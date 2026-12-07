@@ -35,7 +35,7 @@ pub async fn open(args: &crate::Args, home: &Path, code: Option<Arc<code_control
     let api = args.code_public_url.clone().unwrap_or_else(|| format!("http://{}:{}", args.public_host, args.api.port()));
     let mut config = roll_accounts::Config::from_env(&api, &args.web_url, open);
     // The deployment key as every product has it (a sealed start's is in memory only).
-    config.secret_key = args.secret_key().map(|k| roll_accounts::Secret::new(k.trim()));
+    config.secret_key = args.deployment_key().cloned();
     tracing::info!(
         email = !matches!(config.mail, roll_accounts::MailConfig::Off),
         github = config.github.is_some(),
@@ -126,9 +126,10 @@ impl roll_accounts::audit::Audit for AccessAudit {
     }
 
     fn tokens(&self, user: &str) -> Vec<serde_json::Value> {
-        let Ok(all) = self.0.store.list() else { return Vec::new() };
-        all.into_iter()
-            .filter(|g| g.user.as_deref() == Some(user))
+        // Their own, whole (their export is all of their data): one indexed read of theirs.
+        let Ok(theirs) = self.0.store.grants_of_user(user) else { return Vec::new() };
+        theirs
+            .into_iter()
             .map(|g| {
                 serde_json::json!({
                     "id": g.id, "name": g.name, "kind": g.kind, "rules": g.rules, "client": g.client.map(|c| c.name),

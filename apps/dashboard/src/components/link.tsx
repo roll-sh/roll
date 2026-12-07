@@ -1,6 +1,6 @@
 import { Link as RouterLink, type LinkComponentProps } from "@tanstack/react-router";
 import { useContext, type MouseEvent } from "react";
-import { InShell, isExpandedPage, openTeammate, panelViewOf } from "@/lib/bots-panel";
+import { PanelLinks, isExpandedPage, openTeammate, panelViewOf } from "@/lib/bots-panel";
 import { parseSearch } from "@/lib/search";
 
 type Props = Omit<LinkComponentProps<"a">, "to" | "href" | "search" | "hash" | "params" | "from"> & { href: string };
@@ -17,7 +17,7 @@ type Props = Omit<LinkComponentProps<"a">, "to" | "href" | "search" | "hash" | "
  * panel's own expanded pages links go where they say.
  */
 export function Link({ href, onClick, ...props }: Props) {
-  const shell = useContext(InShell);
+  const shell = useContext(PanelLinks);
   const target = href.startsWith("?") ? { to: ".", search: parseSearch(href) } : { href };
   const click = (e: MouseEvent<HTMLAnchorElement>) => {
     onClick?.(e);

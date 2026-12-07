@@ -712,15 +712,15 @@ impl Engine {
         let values = self.masks(id).await?;
         for s in &mut spans {
             // Its code chose all of it: the name, the service (its SDK's resource) and each attribute.
-            s.name = code_preview::runner::mask(&s.name, &values);
-            s.service = code_preview::runner::mask(&s.service, &values);
+            s.name = code_control::ci::mask(&s.name, &values);
+            s.service = code_control::ci::mask(&s.service, &values);
             // Its ids are the code's choice too.
             for x in [&mut s.span, &mut s.parent] {
-                *x = code_preview::runner::mask(x, &values);
+                *x = code_control::ci::mask(x, &values);
             }
             for (k, v) in &mut s.attrs {
-                *k = code_preview::runner::mask(k, &values);
-                *v = code_preview::runner::mask(v, &values);
+                *k = code_control::ci::mask(k, &values);
+                *v = code_control::ci::mask(v, &values);
             }
         }
         // Its N+1, read from the masked statements.

@@ -207,6 +207,7 @@ impl PullRequest {
             draft,
             url: self.html_url,
             author: self.user.map(|u| u.login).filter(|l| !l.is_empty()),
+            author_name: None,
             fork,
             outside: agit,
             head_clone_url,
@@ -284,8 +285,14 @@ pub(super) struct Review {
     pub state: String,
     #[serde(default)]
     pub dismissed: bool,
+    /// Of an older head than the pull request's (set on every push, cleared for the head reviewed).
+    #[serde(default)]
+    pub stale: bool,
     #[serde(default)]
     pub commit_id: Option<String>,
+    /// When the row last changed (a dismissal, a submit): two reads agree only when this does too.
+    #[serde(default)]
+    pub updated_at: Option<String>,
     #[serde(default, deserialize_with = "nullable")]
     pub body: String,
 }

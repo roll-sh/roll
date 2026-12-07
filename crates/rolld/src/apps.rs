@@ -1454,11 +1454,12 @@ pub struct AppsNode {
     pub access: Arc<std::sync::OnceLock<Arc<roll_access::Access>>>,
 }
 
-/// The variable-sealing key: the deployment key (`Args::secret_key`), else a key of this node's
-/// own made once.
-fn sealer(home: &Path, secret_key: Option<&str>) -> anyhow::Result<Sealer> {
-    if let Some(k) = secret_key.filter(|k| k.trim().len() >= 32) {
-        return Sealer::new(k);
+/// The variable-sealing key: the deployment key (`Args::deployment_key`, with a rotation's
+/// previous and next keys), else, only on a node with no deployment key, a key of its own made
+/// once.
+fn sealer(home: &Path, keys: Option<&roll_keyring::DeploymentKeys>) -> anyhow::Result<Sealer> {
+    if let Some(keys) = keys {
+        return Sealer::with_keys(keys);
     }
     let path = home.join("apps").join("key");
     if let Ok(k) = std::fs::read_to_string(&path) {
@@ -1509,7 +1510,7 @@ pub async fn start(
             tokio::task::block_in_place(|| code_sql::Db::connect(url, schema, pg))?
         }
     };
-    let store = tokio::task::block_in_place(|| Store::new(db, sealer(home, args.secret_key().as_deref().map(String::as_str))?).map_err(|e| anyhow::anyhow!("{e}")))?;
+    let store = tokio::task::block_in_place(|| Store::new(db, sealer(home, args.deployment_key())?).map_err(|e| anyhow::anyhow!("{e}")))?;
     let mut cfg = AppsConfig::new(home.to_path_buf());
     cfg.build_timeout = std::time::Duration::from_secs(a.build_timeout_min.clamp(1, 24 * 60) * 60);
     cfg.web_url = Some(args.web_url.trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
@@ -1607,7 +1608,7 @@ pub async fn start(
         // there: a URL a tenant wrote never makes the node relay anything else.
         None => (
             Arc::new(apps_control::runtime::docker::Docker::new(home.join("apps").join("scratch")).with_link_ports(link_ports(listeners)).with_networks(a.networks)),
-            Arc::new(apps_control::runtime::docker::DockerBuilder::new(a.builds.max(1))),
+            Arc::new(apps_control::runtime::docker::DockerBuilder::new(a.builds.max(1)).with_layouts(apps_control::runtime::docker::layouts_beside(&home.join("apps").join("scratch")))),
         ),
     };
     let on_docker = runtime.name() == "docker";
@@ -2060,7 +2061,9 @@ mod tests {
                 post(move |axum::Json(b): axum::Json<serde_json::Value>| async move {
                     s1.lock().unwrap().push(format!("key {} {} {}", b["name"].as_str().unwrap_or(""), b["permission"], b["buckets"]));
                     axum::Json(serde_json::json!({ "id": "AKIA1", "secret_access_key": "s3cr3t" }))
-                }),
+                })
+                // The revoke reads the key first (#2036): an account key limited to this bucket.
+                .get(|| async { axum::Json(serde_json::json!([{ "id": "AKIA1", "buckets": ["photos"], "user": null }])) }),
             )
             .route(
                 "/v1/storage/keys/{id}",

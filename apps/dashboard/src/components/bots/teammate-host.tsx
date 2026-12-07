@@ -1,7 +1,7 @@
 import { useLocation } from "@tanstack/react-router";
 import { Suspense, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { onDemand } from "@/components/on-demand";
-import { closeTeammate, InShell, isExpandedPage, shellPresence, useTeammatePanel } from "@/lib/bots-panel";
+import { closeTeammate, PanelLinks, isExpandedPage, shellPresence, useTeammatePanel } from "@/lib/bots-panel";
 import { useTeamFollow } from "@/lib/bots-team";
 import { useOrgs } from "@/lib/org-scope";
 import { useViewer } from "@/lib/viewer";
@@ -30,10 +30,10 @@ export function TeammateHost() {
 function Hosted() {
   const viewer = useViewer();
   return viewer.status === "signed_in" ? (
-    <InShell.Provider value={true}>
+    <PanelLinks.Provider value={true}>
       <Follow handle={viewer.handle} />
       <Frame />
-    </InShell.Provider>
+    </PanelLinks.Provider>
   ) : null;
 }
 

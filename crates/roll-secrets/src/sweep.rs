@@ -15,6 +15,12 @@ use code_sql::{OptionalExtension, params};
 use serde::Serialize;
 use serde_json::Value as Json;
 
+/// Data keys a sweep reseals at most (sweep.rs, `reseal_keys`), and how many of them may ask KMS.
+const RESEAL_PER_PASS: i64 = 500;
+const RESEAL_KMS_PER_PASS: usize = 50;
+/// How long a node's claim on a data key to reseal holds before another node may take it.
+const RESEAL_CLAIM_MS: i64 = 600_000;
+
 #[derive(Debug, Serialize)]
 pub struct Lease {
     pub id: String,
@@ -284,13 +290,13 @@ impl Secrets {
         let l = self.lease(project, id)?;
         let handle: Option<String> = self.db.read(|c| c.query_row("SELECT handle FROM leases WHERE id = ?", [id], |r| r.get(0)).optional())?;
         let (env, kind, issued_at, expires_at, revoked_at) = (l.environment.clone(), l.kind.clone(), l.issued_at, l.expires_at, l.revoked_at);
-        // As ending one: whoever may delete there, or the caller it was issued to while it may
-        // still reveal there (keeping another's credential alive is as much theirs to decide).
+        // As ending one: whoever may delete there, or the caller it was issued to (the person,
+        // through any of their sessions and tokens: `Secrets::yours`) while it may still reveal there (keeping another's credential alive is as much theirs to decide).
         let at = Scope::at(project, &env, &l.path);
         if !caller.allows(Action::Delete, &at) {
             caller.need(Action::Reveal, &at)?;
             let by: Option<String> = self.db.read(|c| c.query_row("SELECT issued_by FROM leases WHERE id = ?", [id], |r| r.get(0)))?;
-            if by.as_deref() != Some(caller.did()) {
+            if !by.map(|b| self.yours(&b, caller)).transpose()?.unwrap_or(false) {
                 return Err(Error::Forbidden(format!("{id} wasn't issued to you: renewing another's lease needs delete on {env}")));
             }
         }
@@ -327,8 +333,8 @@ impl Secrets {
         self.lease(project, id)
     }
 
-    /// Revoke a lease now: whoever may delete there, or the caller it was issued to while it may
-    /// still reveal there (Terraform's ephemeral reads close their own leases with a read token).
+    /// Revoke a lease now: whoever may delete there, or the caller it was issued to (the person,
+    /// through any of their sessions and tokens: `Secrets::yours`) while it may still reveal there (Terraform's ephemeral reads close their own leases with a read token).
     /// A reader can't end another's: that would drop a running service's credential.
     pub fn revoke_lease(&self, project: &str, id: &str, caller: &Caller) -> Result<()> {
         caller.need(Action::Read, &Scope::project(project))?;
@@ -339,7 +345,7 @@ impl Secrets {
         if !caller.allows(Action::Delete, &at) {
             caller.need(Action::Reveal, &at)?;
             let by: Option<String> = self.db.read(|c| c.query_row("SELECT issued_by FROM leases WHERE id = ?", [id], |r| r.get(0)))?;
-            if by.as_deref() != Some(caller.did()) {
+            if !by.map(|b| self.yours(&b, caller)).transpose()?.unwrap_or(false) {
                 return Err(Error::Forbidden(format!("{id} wasn't issued to you: ending another's lease needs delete on {env}")));
             }
         }
@@ -1135,7 +1141,8 @@ impl Secrets {
         }
         self.expire_shares()?;
         self.expire_value_requests()?;
-        self.reseal_wrapped();
+        self.reseal_keys();
+        self.rekey_data_keys();
         self.sweep_identity_logins()?;
         if let Err(e) = self.sweep_machine_chains() {
             tracing::warn!("sweeping machine chains failed: {e}");
@@ -1189,18 +1196,47 @@ impl Secrets {
 }
 
 impl Secrets {
-    /// After a deployment-key rotation, customer-wrapped data keys sealed inside by the previous
-    /// key are resealed (opening a project does it): a batch per sweep, so the previous key can be
-    /// dropped once health says every one is done. A key KMS refuses stays as it is.
-    fn reseal_wrapped(&self) {
+    /// After a deployment-key rotation, every data key sealed by the previous key is resealed with
+    /// the current one, and which key seals it recorded (`projects.kek_id`, what health counts):
+    /// ordinary and customer-wrapped ones, deleted projects' in their window too (through the
+    /// stored key, not the workspace), so nobody has to read every project before the previous key
+    /// can go. Bounded passes: [`RESEAL_PER_PASS`] rows, at most [`RESEAL_KMS_PER_PASS`] of them
+    /// asking KMS. Each row is claimed in a write first, as the other sweeps claim theirs, so two
+    /// nodes don't both ask KMS for it; a key that doesn't open (or KMS refuses) is tried again
+    /// once its claim lapses. The issuer's and the digest keys' data keys are resealed here too.
+    pub(crate) fn reseal_keys(&self) {
         let Ok(keys) = self.keys() else { return };
-        let current = keys.current_id().to_string();
-        let rows: Vec<(String, String)> = self.db.read(|c| c.query("SELECT project_id, dek FROM projects WHERE dek LIKE 'kms:%' LIMIT 500", (), |r| Ok((r.get(0)?, r.get(1)?)))).unwrap_or_default();
-        // Through the stored key, not the workspace: a deleted project's key is resealed too (and
-        // never sits in the batch failing, ahead of live ones).
-        for (project, _) in rows.into_iter().filter(|(_, d)| crate::kms::sealed_by(d).is_some_and(|id| id != current)).take(50) {
-            if let Err(e) = self.stored_key(&project) {
-                tracing::warn!(%project, "resealing a customer-wrapped data key after a rotation: {e}");
+        for (what, res) in [("the issuer's", if self.clouds.is_some() { crate::issuer::reseal(&self.db, keys, true) } else { Ok(0) }), ("the audit log's digest", crate::audit_key::reseal(&self.db, keys, true))] {
+            if let Err(e) = res {
+                tracing::warn!("resealing {what} keys after a rotation: {e}");
+            }
+        }
+        let Ok(now) = self.db.now_ms() else { return };
+        let lapsed = now - RESEAL_CLAIM_MS;
+        let rows: Vec<(String, String)> = self
+            .db
+            .read(|c| c.query("SELECT project_id, dek FROM projects WHERE (kek_id IS NULL OR kek_id <> ?) AND COALESCE(resealing_at, 0) < ? LIMIT ?", params![keys.current_id(), lapsed, RESEAL_PER_PASS], |r| Ok((r.get(0)?, r.get(1)?))))
+            .unwrap_or_default();
+        let mut asked_kms = 0;
+        for (project, sealed) in rows {
+            if sealed.starts_with("kms:") {
+                if asked_kms == RESEAL_KMS_PER_PASS {
+                    continue;
+                }
+                asked_kms += 1;
+            }
+            let claimed = self.db.write(|c| c.execute("UPDATE projects SET resealing_at = ? WHERE project_id = ? AND dek = ? AND COALESCE(resealing_at, 0) < ?", params![now, project, sealed, lapsed]));
+            if !matches!(claimed, Ok(1)) {
+                continue;
+            }
+            // Opening it reseals it when the previous key sealed it (and records the current key);
+            // one that's still as it was opened with the key it records now.
+            let res = self.open_key(&project, sealed.clone()).and_then(|_| {
+                let id = crate::kms::sealed_by(&sealed).unwrap_or_else(|| keys.current_id().to_string());
+                Ok(self.db.write(|c| c.execute("UPDATE projects SET kek_id = ? WHERE project_id = ? AND dek = ?", params![id, project, sealed]))?)
+            });
+            if let Err(e) = res {
+                tracing::warn!(%project, "resealing a project's data key after a rotation: {e}");
             }
         }
     }

@@ -1047,7 +1047,7 @@ impl Engine {
     /// hour, as a picture is. `visitor`: whose visit sent it ([`Engine::take_upload`]). A fork's
     /// preview's too: what's kept is read as untrusted data wherever it's read.
     pub async fn keep_recording(&self, id: &str, guest: Option<&crate::store::LiveShare>, visitor: &str, service: &str, bytes: Vec<u8>) -> Result<Option<String>> {
-        self.store.row(id)?;
+        let row = self.store.row(id)?;
         if !self.store.keeps_recordings() {
             return Ok(None);
         }
@@ -1063,10 +1063,11 @@ impl Engine {
         self.take_upload(id, guest, visitor)?;
         let owner = guest.map_or_else(|| "team".to_string(), |s| format!("share:{}", s.id));
         let origin = self.service_origin(id, service)?;
+        let canvas = self.store.settings(&row.project_id)?.replay_canvas;
         let (store, id, service, visitor) = (self.store.clone(), id.to_string(), service.to_string(), visitor.to_string());
         tokio::task::spawn_blocking(move || {
-            let json = crate::recording::clean(&bytes, Some(&origin)).map_err(Error::BadRequest)?;
-            store.keep_recording(&id, &owner, &visitor, &service, &json)
+            let json = crate::recording::clean(&bytes, Some(&origin), canvas).map_err(Error::BadRequest)?;
+            store.keep_recording(&id, &owner, &visitor, &service, &crate::recording::for_note(&json))
         })
         .await
         .map_err(|e| Error::Internal(format!("reading a recording: {e}")))?

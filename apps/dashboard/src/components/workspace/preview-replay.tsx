@@ -1,8 +1,9 @@
 import { useReducedMotion } from "@roll/brand";
-import { MessageSquarePlus, MousePointer2, Pause, Play } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { type NoteRecording, type Pictures, type ReplayData, Stage, isShell, shell } from "@/lib/preview-recording";
-import { notePicture, noteRecording, sessionPicture, sessionRecording } from "@/lib/previews-api";
+import { ArrowLeftRight, Check, CircleAlert, Link2, MessageSquarePlus, MousePointer2, Navigation, Pause, Play, TriangleAlert } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { copyPlain } from "@/lib/clipboard";
+import { type NoteRecording, type Pictures, type ReplayData, Stage, isShell, shell, timeline, type TimelineEntry } from "@/lib/preview-recording";
+import { notePicture, noteRecording, sessionLink, sessionPicture, sessionRecording } from "@/lib/previews-api";
 import { MakeFlow } from "./preview-flows";
 import { errorText } from "./previews-common";
 import { Connecting } from "../ui";
@@ -64,16 +65,17 @@ function Replay({ previewId, note }: { previewId: string; note: string }) {
 /**
  * A team member's session kept without a note (LogRocket's and PostHog's session replay): the
  * page in about the minute before something went wrong on it, and a few seconds after. It opens
- * on that moment; "Note this moment" hands the moment shown to the note's form (`onNote`, on the
- * recording's clock).
+ * on that moment, or on `at` (a link's moment, on the recording's clock); "Note this moment"
+ * hands the moment shown to the note's form (`onNote`, on the recording's clock), and "Copy link"
+ * copies the session's `link` at the moment shown.
  */
-export function SessionReplay({ previewId, session, onNote }: { previewId: string; session: string; onNote?: (at: number) => void }) {
+export function SessionReplay({ previewId, session, onNote, at, link }: { previewId: string; session: string; onNote?: (at: number) => void; at?: number; link?: string }) {
   const [data, setData] = useState<ReplayData | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
     sessionRecording(previewId, session).then(
-      (r) => live && (r ? setData(r) : setError("This session is gone: sessions go after the project's days.")),
+      (r) => live && (r ? setData(r) : setError("This session is gone, or isn't yours to watch: sessions go after the project's days, and only those who read the preview's notes watch them.")),
       (e: unknown) => live && setError(errorText(e)),
     );
     return () => {
@@ -83,7 +85,7 @@ export function SessionReplay({ previewId, session, onNote }: { previewId: strin
   const picture = useCallback((n: number) => sessionPicture(previewId, session, n), [previewId, session]);
   if (error) return <p className="mt-1 text-[11.5px] text-subtle">{error}</p>;
   if (!data) return <div className="mt-1 text-muted"><Connecting shape="lines" rows={2} label="Reading the session…" /></div>;
-  return <Player data={data} picture={picture} ends="Ends a few seconds after what went wrong." onNote={onNote} />;
+  return <Player data={data} picture={picture} ends="Ends a few seconds after what went wrong." onNote={onNote} at={at} link={link} />;
 }
 
 /** The pictures roll serves a replay (`pictures`), as `data:` URLs by their URL in the recording,
@@ -108,7 +110,7 @@ async function readPictures(read: (n: number) => Promise<string | null>, urls: s
  * makes every node), with the pointer and clicks drawn over it. The frame takes no pointer and
  * no focus: it's a picture of the page, not the page.
  */
-function Player({ data, picture, ends, onNote }: { data: ReplayData; picture: (n: number) => Promise<string | null>; ends: string; onNote?: (at: number) => void }) {
+function Player({ data, picture, ends, onNote, at: opening, link }: { data: ReplayData; picture: (n: number) => Promise<string | null>; ends: string; onNote?: (at: number) => void; at?: number; link?: string }) {
   const reduced = useReducedMotion();
   const frame = useRef<HTMLIFrameElement>(null);
   const wrap = useRef<HTMLDivElement>(null);
@@ -122,6 +124,9 @@ function Player({ data, picture, ends, onNote }: { data: ReplayData; picture: (n
   // How long the replay is (ms), and whether it holds anything to show.
   const [length, setLength] = useState(0);
   const [empty, setEmpty] = useState(false);
+  // Where the player starts on the recording's clock: the timeline's lines are from there on.
+  const [start, setStart] = useState<number | null>(null);
+  const lines = useMemo(() => (start === null ? [] : timeline(data.recording, start)), [data, start]);
 
   const go = useCallback((time: number) => {
     const s = stage.current;
@@ -138,10 +143,11 @@ function Player({ data, picture, ends, onNote }: { data: ReplayData; picture: (n
     const s = new Stage(doc, data.recording, data.origin, pictures.current);
     stage.current = s;
     setLength(s.end - s.start);
+    setStart(s.start);
     setEmpty(s.empty);
     setPlaying(false);
-    go(s.end - s.start);
-  }, [data, go]);
+    go(opening === undefined ? s.end - s.start : Math.min(Math.max(0, opening - s.start), s.end - s.start));
+  }, [data, go, opening]);
   useEffect(() => {
     if (frame.current?.contentDocument?.readyState === "complete") build();
   }, [build]);
@@ -211,89 +217,229 @@ function Player({ data, picture, ends, onNote }: { data: ReplayData; picture: (n
   const scale = fit > 0 ? Math.min(1, fit / width) : 1;
   const time = view?.time ?? 0;
   return (
-    <div className="mt-1">
-      <div ref={wrap} className="relative overflow-hidden rounded-md border border-line-2 bg-canvas" style={{ height: Math.round(height * scale) }}>
-        <iframe
-          ref={frame}
-          title="The page as its reviewer had it"
-          sandbox="allow-same-origin"
-          srcDoc={shell(data.origin)}
-          referrerPolicy="no-referrer"
-          tabIndex={-1}
-          aria-hidden="true"
-          inert
-          onLoad={build}
-          className="pointer-events-none absolute top-0 left-0 origin-top-left border-0 bg-white"
-          style={{ width, height, transform: `scale(${scale})`, colorScheme: "light" }}
-        />
-        {/* Over the frame: the pointer never reaches the page's own links. */}
-        <div className="absolute inset-0" aria-hidden="true">
-          {view?.click && (
-            <span
-              key={view.click.t}
-              className={`absolute -mt-3 -ml-3 size-6 rounded-full border border-accent ${playing ? "replay-click" : "opacity-70"}`}
-              style={{ left: view.click.x * scale, top: view.click.y * scale }}
+    <div className="mt-1 @container">
+      <div className="flex flex-col gap-2 @3xl:flex-row">
+        <div className="min-w-0 flex-1">
+          <div ref={wrap} className="relative overflow-hidden rounded-md border border-line-2 bg-canvas" style={{ height: Math.round(height * scale) }}>
+            <iframe
+              ref={frame}
+              title="The page as its reviewer had it"
+              sandbox="allow-same-origin"
+              srcDoc={shell(data.origin)}
+              referrerPolicy="no-referrer"
+              tabIndex={-1}
+              aria-hidden="true"
+              inert
+              onLoad={build}
+              className="pointer-events-none absolute top-0 left-0 origin-top-left border-0 bg-white"
+              style={{ width, height, transform: `scale(${scale})`, colorScheme: "light" }}
             />
-          )}
-          {view?.pointer && (
-            <MousePointer2
-              className={`absolute top-0 left-0 size-3.5 fill-canvas text-fg ${playing ? "transition-transform duration-100 ease-linear" : ""}`}
-              strokeWidth={1.5}
-              style={{ transform: `translate(${view.pointer.x * scale}px, ${view.pointer.y * scale}px)` }}
+            {/* Over the frame: the pointer never reaches the page's own links. */}
+            <div className="absolute inset-0" aria-hidden="true">
+              {view?.click && (
+                <span
+                  key={view.click.t}
+                  className={`absolute -mt-3 -ml-3 size-6 rounded-full border border-accent ${playing ? "replay-click" : "opacity-70"}`}
+                  style={{ left: view.click.x * scale, top: view.click.y * scale }}
+                />
+              )}
+              {view?.pointer && (
+                <MousePointer2
+                  className={`absolute top-0 left-0 size-3.5 fill-canvas text-fg ${playing ? "transition-transform duration-100 ease-linear" : ""}`}
+                  strokeWidth={1.5}
+                  style={{ transform: `translate(${view.pointer.x * scale}px, ${view.pointer.y * scale}px)` }}
+                />
+              )}
+            </div>
+          </div>
+          <div className="mt-1.5 flex items-center gap-2">
+            {!reduced && (
+              <button
+                type="button"
+                aria-label={playing ? "Pause the replay" : "Play the replay"}
+                disabled={!view || empty || length === 0}
+                onClick={() => {
+                  // From the start again, once it's at the note.
+                  if (!playing && time >= length) go(0);
+                  setPlaying(!playing);
+                }}
+                className="grid size-6 shrink-0 place-items-center rounded-md border border-line-2 text-fg transition-colors hover:bg-fg/[0.05] disabled:opacity-40"
+              >
+                {playing ? <Pause className="size-3.5" strokeWidth={1.5} /> : <Play className="size-3.5" strokeWidth={1.5} />}
+              </button>
+            )}
+            <input
+              type="range"
+              aria-label="Where in the replay"
+              aria-valuetext={`${clock(time)} of ${clock(length)}`}
+              min={0}
+              max={SCRUB}
+              step={5}
+              value={length > 0 ? Math.round((time / length) * SCRUB) : SCRUB}
+              disabled={!view || empty || length === 0}
+              onChange={(e) => {
+                setPlaying(false);
+                go((Number(e.target.value) / SCRUB) * length);
+              }}
+              className="h-1 min-w-0 flex-1 accent-accent"
             />
-          )}
+            <span className="shrink-0 font-mono text-[10.5px] text-subtle tabular-nums">
+              {clock(time)} / {clock(length)}
+            </span>
+            {onNote && (
+              <button
+                type="button"
+                disabled={!view || empty}
+                onClick={() => stage.current && onNote(stage.current.start + at.current)}
+                className="flex h-6 shrink-0 items-center gap-1 rounded-md border border-line-2 px-2 text-[11px] text-soft transition-colors hover:bg-fg/[0.05] hover:text-fg disabled:opacity-40"
+              >
+                <MessageSquarePlus className="size-3.5" strokeWidth={1.5} />
+                Note this moment
+              </button>
+            )}
+            {link && <CopyLink disabled={!view || empty} make={() => (stage.current ? sessionLink(link, stage.current.start + at.current, window.location.origin) : null)} />}
+          </div>
+          <p className="mt-1 text-[10.5px] text-subtle">
+            {empty ? "This replay holds nothing to show." : `${ends} Nothing they typed is in it, and nothing in it runs or loads from anywhere but the preview.`}
+            {data.outside && " Its page's words are from outside the team."}
+          </p>
         </div>
-      </div>
-      <div className="mt-1.5 flex items-center gap-2">
-        {!reduced && (
-          <button
-            type="button"
-            aria-label={playing ? "Pause the replay" : "Play the replay"}
-            disabled={!view || empty || length === 0}
-            onClick={() => {
-              // From the start again, once it's at the note.
-              if (!playing && time >= length) go(0);
-              setPlaying(!playing);
+        {lines.length > 0 && start !== null && (
+          <Timeline
+            lines={lines}
+            at={start + time}
+            onSeek={(t) => {
+              setPlaying(false);
+              go(Math.min(Math.max(0, t - start), length));
             }}
-            className="grid size-6 shrink-0 place-items-center rounded-md border border-line-2 text-fg transition-colors hover:bg-fg/[0.05] disabled:opacity-40"
-          >
-            {playing ? <Pause className="size-3.5" strokeWidth={1.5} /> : <Play className="size-3.5" strokeWidth={1.5} />}
-          </button>
-        )}
-        <input
-          type="range"
-          aria-label="Where in the replay"
-          aria-valuetext={`${clock(time)} of ${clock(length)}`}
-          min={0}
-          max={SCRUB}
-          step={5}
-          value={length > 0 ? Math.round((time / length) * SCRUB) : SCRUB}
-          disabled={!view || empty || length === 0}
-          onChange={(e) => {
-            setPlaying(false);
-            go((Number(e.target.value) / SCRUB) * length);
-          }}
-          className="h-1 min-w-0 flex-1 accent-accent"
-        />
-        <span className="shrink-0 font-mono text-[10.5px] text-subtle tabular-nums">
-          {clock(time)} / {clock(length)}
-        </span>
-        {onNote && (
-          <button
-            type="button"
-            disabled={!view || empty}
-            onClick={() => stage.current && onNote(stage.current.start + at.current)}
-            className="flex h-6 shrink-0 items-center gap-1 rounded-md border border-line-2 px-2 text-[11px] text-soft transition-colors hover:bg-fg/[0.05] hover:text-fg disabled:opacity-40"
-          >
-            <MessageSquarePlus className="size-3.5" strokeWidth={1.5} />
-            Note this moment
-          </button>
+            from={start}
+            to={start + length}
+          />
         )}
       </div>
-      <p className="mt-1 text-[10.5px] text-subtle">
-        {empty ? "This replay holds nothing to show." : `${ends} Nothing they typed is in it, and nothing in it runs or loads from anywhere but the preview.`}
-        {data.outside && " Its page's words are from outside the team."}
-      </p>
     </div>
   );
+}
+
+/** "Copy link": the session's link at the moment shown, for anyone who reads the preview's notes
+ * (nobody else can open it). Says so for a moment once it's copied. */
+function CopyLink({ make, disabled }: { make: () => string | null; disabled: boolean }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const t = setTimeout(() => setCopied(false), 1500);
+    return () => clearTimeout(t);
+  }, [copied]);
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      title="A link to this moment of the session, for whoever reads this preview's notes"
+      onClick={() => {
+        const url = make();
+        if (url) void copyPlain(url).then(() => setCopied(true), () => {});
+      }}
+      className="flex h-6 shrink-0 items-center gap-1 rounded-md border border-line-2 px-2 text-[11px] text-soft transition-colors hover:bg-fg/[0.05] hover:text-fg disabled:opacity-40"
+    >
+      {copied ? <Check className="size-3.5" strokeWidth={1.5} /> : <Link2 className="size-3.5" strokeWidth={1.5} />}
+      {copied ? "Copied" : "Copy link"}
+    </button>
+  );
+}
+
+/** `1.2 s`, `15 ms`. */
+function took(ms: number): string {
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${ms} ms`;
+}
+
+type RequestLine = Extract<TimelineEntry, { kind: "request" }>;
+
+/**
+ * A replay's timeline beside it (LogRocket's console and network tabs, PostHog's timeline): its
+ * console (the page's errors, its console's errors and warnings, and where it went) and its
+ * network (every request of the visitor's through roll, as a waterfall over the replay's span),
+ * each line at its moment, the ones the replay has passed brighter. Pressing one shows the page at
+ * that moment. The page's words are text and nothing else.
+ */
+function Timeline({ lines, at, from, to, onSeek }: { lines: TimelineEntry[]; at: number; from: number; to: number; onSeek: (t: number) => void }) {
+  const requests = lines.filter((l): l is RequestLine => l.kind === "request");
+  const said = lines.filter((l) => l.kind !== "request");
+  const errors = lines.filter((l) => l.kind === "error" || (l.kind === "console" && l.level === "error")).length;
+  const failed = requests.filter((r) => r.status >= 400).length;
+  const [tab, setTab] = useState<"console" | "network">(said.some((l) => l.kind !== "page") || !requests.length ? "console" : "network");
+  const shown = tab === "console" ? said : requests;
+  const current = shown.reduce((c, l, i) => (l.t <= at ? i : c), -1);
+  const span = Math.max(1, to - from);
+  const tabs: { key: "console" | "network"; label: string; count: string }[] = [
+    { key: "console", label: "Console", count: errors ? `${errors} ${errors === 1 ? "error" : "errors"}` : String(said.length) },
+    { key: "network", label: "Network", count: failed ? `${requests.length}, ${failed} failed` : String(requests.length) },
+  ];
+  return (
+    <section aria-label="Console and network" className="min-w-0 @3xl:w-80 @3xl:shrink-0">
+      <div role="tablist" aria-label="What the session's page said and asked" className="mb-1 flex gap-1">
+        {tabs.map((t) => (
+          <button
+            key={t.key}
+            type="button"
+            role="tab"
+            aria-selected={tab === t.key}
+            onClick={() => setTab(t.key)}
+            className={`flex h-6 items-center gap-1.5 rounded-md px-2 text-[11px] transition-colors ${tab === t.key ? "bg-fg/[0.07] text-fg" : "text-subtle hover:text-soft"}`}
+          >
+            {t.label}
+            <span className="font-mono text-[10.5px] tabular-nums text-subtle">{t.count}</span>
+          </button>
+        ))}
+      </div>
+      <ol role="tabpanel" aria-label={tab === "console" ? "Console" : "Network"} className="max-h-72 space-y-px overflow-y-auto rounded-md border border-line-2 p-1">
+        {shown.length === 0 && <li className="px-1.5 py-1 text-[11.5px] text-subtle">{tab === "console" ? "Nothing said." : "No requests through roll in it."}</li>}
+        {shown.map((l, i) => {
+          const words = l.kind === "error" || l.kind === "console" ? l.text : l.kind === "page" ? l.path : requestWords(l);
+          const what = l.kind === "error" ? "Error" : l.kind === "console" ? (l.level === "error" ? "Console error" : "Console warning") : l.kind === "page" ? "Page" : "Request";
+          return (
+            <li key={`${l.t}:${i}`}>
+              <button
+                type="button"
+                onClick={() => onSeek(l.t)}
+                aria-current={i === current || undefined}
+                aria-label={`${clock(l.t - from)} ${what}: ${words}`}
+                title={words}
+                className={`flex w-full items-start gap-1.5 rounded px-1.5 py-1 text-left text-[11.5px] transition-colors hover:bg-fg/[0.05] ${i === current ? "bg-fg/[0.06]" : ""} ${l.t <= at ? "text-soft" : "text-subtle"}`}
+              >
+                <span className="w-8 shrink-0 font-mono text-[10.5px] text-subtle tabular-nums">{clock(l.t - from)}</span>
+                <LineIcon line={l} />
+                {l.kind === "request" ? (
+                  <span className="min-w-0 flex-1">
+                    <span className="block break-words font-mono text-[11px]">{words}</span>
+                    {/* Its place in the replay's span: when it was sent, for how long. */}
+                    <span className="relative mt-0.5 block h-1 rounded-full bg-fg/[0.06]" aria-hidden="true">
+                      <span
+                        className={`absolute top-0 h-1 rounded-full ${l.status >= 400 ? "bg-danger" : "bg-fg/35"}`}
+                        style={{ left: `${Math.min(100, ((l.t - from) / span) * 100)}%`, width: `max(2px, ${Math.min(100, (l.ms / span) * 100)}%)` }}
+                      />
+                    </span>
+                  </span>
+                ) : (
+                  <span className={`min-w-0 flex-1 break-words ${l.kind === "page" ? "font-mono text-[11px]" : ""}`}>{words}</span>
+                )}
+              </button>
+            </li>
+          );
+        })}
+      </ol>
+    </section>
+  );
+}
+
+function LineIcon({ line: l }: { line: TimelineEntry }) {
+  const cls = "mt-px size-3.5 shrink-0";
+  if (l.kind === "error" || (l.kind === "console" && l.level === "error")) return <CircleAlert className={`${cls} text-danger`} strokeWidth={1.5} aria-hidden="true" />;
+  if (l.kind === "console") return <TriangleAlert className={`${cls} text-muted`} strokeWidth={1.5} aria-hidden="true" />;
+  if (l.kind === "page") return <Navigation className={`${cls} text-muted`} strokeWidth={1.5} aria-hidden="true" />;
+  return <ArrowLeftRight className={`${cls} ${l.status >= 400 ? "text-danger" : "text-muted"}`} strokeWidth={1.5} aria-hidden="true" />;
+}
+
+/** `POST /api/pay 502 · 1.2 s`. */
+function requestWords(l: RequestLine): string {
+  return `${l.method} ${l.path} ${l.status} · ${took(l.ms)}`;
 }

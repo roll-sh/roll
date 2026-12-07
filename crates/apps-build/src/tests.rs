@@ -24,10 +24,7 @@ fn has(plan: &Plan, lines: &[&str]) {
             plan.dockerfile
         );
     }
-    assert!(
-        plan.dockerfile
-            .starts_with("# syntax=docker/dockerfile:1\n")
-    );
+    assert!(!plan.dockerfile.contains("# syntax="), "BuildKit's own frontend: {}", plan.dockerfile);
 }
 
 fn s(v: &str) -> Option<String> {

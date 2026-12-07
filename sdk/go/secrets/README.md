@@ -24,7 +24,11 @@ env, err := c.Export(ctx, "production", "", "dotenv", secrets.Unresolved())
 key, _ := secrets.GenerateKey()
 v, err = c.ResolveSealed(ctx, "production", "", "app:web", key)
 
-// Reload when the environment changes; dynamic credentials' leases are renewed meanwhile.
+// Reload when the environment changes; each dynamic credential's lease is renewed at two thirds
+// of the life it has left (a failed renewal tried again well before it ends), and with
+// RevokeOnStop the leases a change replaced, then the last ones when ctx ends, are revoked
+// (docs/secrets.md, "Renewing leases").
+err = c.Watch(ctx, "production", secrets.Watch{OnChange: func(v *secrets.Values) error { return reload(v.Values) }, RevokeOnStop: true})
 // A TOTP key's one-time code (docs/secrets.md, "TOTP keys"), or one from a seed already resolved.
 otp, err := c.TOTP(ctx, "production", "", "REGISTRY_TOTP")   // otp.Code, otp.ExpiresAt
 otp, err = secrets.TOTPAt(v.Values["REGISTRY_TOTP"], time.Now())
@@ -39,6 +43,8 @@ c.CacheTTL, c.CacheSize = 30*time.Second, 100
 // An OIDC token that changes (a rotated file, one a cloud mints): asked for at each login.
 c, err = secrets.LoginFunc(ctx, api, "idn_…", func(ctx context.Context) (string, error) { return mint(ctx) })
 
+// A change that doesn't resolve (a link down for a moment) keeps the running values and is read
+// again after a backoff until it resolves.
 err = c.Watch(ctx, "production", secrets.Watch{OnChange: func(v *secrets.Values) error {
 	return reload(v.Values)
 }})
@@ -67,7 +73,13 @@ c, err = secrets.LoginWithIdentity(ctx, api, "idn_…", func(ctx context.Context
 	b, err := os.ReadFile(tokenFile)
 	return string(b), err
 })
+// Options for the login and every renewal: its HTTP client, and a plain http:// API on another
+// machine (a network you trust).
+c, err = secrets.Login(ctx, api, "idn_…", oidc, secrets.LoginHTTP(h), secrets.LoginInsecureHTTP())
 ```
+
+A body cut short is an `*Error` with the code `io` (a read is tried again), one over 16 MiB
+`too_large`.
 
 Tests: `go test -race ./...` here (CI's `sdk-go` job), or without Go installed:
 `docker run --rm -v "$PWD":/src -w /src golang:1.24-bookworm go test -race ./...`.

@@ -122,24 +122,25 @@ pub fn inherited_watch(cluster: &Cluster, st: &ClusterState, id: &str) -> bool {
 
 /// Makes connector `id` the branch's own (it was put again, or its configuration written): its
 /// syncs run on the branch from now on.
-pub fn adopt_connector(st: &mut ClusterState, id: &str, now_ms: i64) -> EsResult<()> {
+pub fn adopt_connector(st: &mut ClusterState, id: &str, now_ms: i64) -> EsResult<bool> {
     adopt(st, "connectors", id, now_ms)
 }
 
 /// Makes watch `id` the branch's own (it was put again): its secrets are the branch's.
 pub fn adopt_watch(st: &mut ClusterState, id: &str, now_ms: i64) -> EsResult<()> {
-    adopt(st, "watches", id, now_ms)
+    adopt(st, "watches", id, now_ms).map(|_| ())
 }
 
-fn adopt(st: &mut ClusterState, list: &str, id: &str, now_ms: i64) -> EsResult<()> {
-    let Some(Value::Obj(mut m)) = st.metadata.xpack.get(FAMILY, ID).cloned() else { return Ok(()) };
-    let Some(Value::Arr(list)) = m.get_mut(list) else { return Ok(()) };
+/// Takes `id` off the branch's list of what it inherited; whether it was on it.
+fn adopt(st: &mut ClusterState, list: &str, id: &str, now_ms: i64) -> EsResult<bool> {
+    let Some(Value::Obj(mut m)) = st.metadata.xpack.get(FAMILY, ID).cloned() else { return Ok(false) };
+    let Some(Value::Arr(list)) = m.get_mut(list) else { return Ok(false) };
     let before = list.len();
     list.retain(|x| x.as_str() != Some(id));
     if list.len() == before {
-        return Ok(());
+        return Ok(false);
     }
-    store::put(st, FAMILY, ID, Value::Obj(m), now_ms).map(|_| ())
+    store::put(st, FAMILY, ID, Value::Obj(m), now_ms).map(|_| true)
 }
 
 /// Marks what a branch inherited, once (see the module docs). Call it before the cluster's
@@ -209,7 +210,10 @@ pub async fn mark_inherited(cluster: &Cluster) -> EsResult<()> {
                 store::put(st, crate::opensearch::alerting::JOBS, id, Value::Obj(r), now)?;
             }
             let connectors: Vec<Value> = st.metadata.xpack.iter(crate::xpack::entsearch::connectors::CONNECTORS).map(|(k, _)| Value::from(k.clone())).collect();
-            // The parent's secrets: the stores' entries go, endpoints keep their settings.
+            // The parent's secrets: the stores' entries go, endpoints keep their settings. A
+            // `roll_stream` connector's link (who may read which stream) is one: the branch's
+            // owner links it again through roll's API, which asks their own rights.
+            crate::xpack::entsearch::sync::stream::forget_links(st, now)?;
             store::clear(st, crate::xpack::entsearch::connectors::SECRETS);
             store::clear(st, crate::xpack::fleet::SECRETS);
             // Notification accounts' secure settings stay named (an action says which to set on

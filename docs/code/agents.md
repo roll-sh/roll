@@ -838,7 +838,10 @@ server (`docs/orchestration-v2/orchestrator-mcp-server.md` there), ported in
   of `agent_host::provider::fake` instead of the real ones (`pnpm test:agents`).
 - Machine tokens are stored as sha256 only, looked up on every connect (never cached), and only
   open `/v1/code/agents/connect` (`GET` the link; `DELETE` revokes the machine itself, for
-  `roll agent logout`). Revoking a machine closes its link at once.
+  `roll agent logout`). Revoking a machine closes its link at once. Disabling the person's account,
+  or an admin cutting them off (docs/permissions.md, "Cutting a person off"), revokes every machine
+  of theirs the same way (`Code::suspend_owner`): the link drops and the `rlm_` token and its
+  `rlg_` grants stop; the daemon and its local data stay on the machine.
 - Commands need `Code::owns` on the owner, and an agent token (`agent:<name>`) only drives
   threads, so agents can orchestrate agents without being able to reach past a thread's work
   (`code-control/src/agents/policy.rs`, one function for the routes and the MCP tools that
@@ -1496,6 +1499,8 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
       `standard` (2 vCPU, 4 GB, 8 GB disk), `large` (4, 8, 16) and `xlarge` (4, 16, 32), shared, and
       `vm` (2, 4, 8) and `vm-large` (4, 8, 16). `ROLL_SANDBOX_SIZES` names a tier after the numbers
       (`box=2:4:8@vm`; none is `shared`), and a `vm` size with any other backend is a config error.
+      So is a size whose disk is past what machines allow its memory (16 GB per GB, at most 256 GB:
+      docs/billing.md, "Plans"); the plan's largest disk can hold it lower (`max_disk_gb`).
   - **agent37** (the hosted product before roll's machines): agent37 instances (gVisor) on their Sandbox API, created from a
     workspace template made from our image (`ROLL_AGENT37_TEMPLATE`), `auto_sleep` off, the env in
     the instance's write-only `env`, `metadata.roll_sandbox` = roll's id. The key
@@ -1573,12 +1578,12 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
   integer nano-dollars, the price the exact cost × (1 + markup) rounded once. Each backend says what
   an hour of a size costs (`SandboxBackend::hourly_cost`), running and stopped:
   - **machines**: roll billing's list prices (`roll_billing::machines::Prices`, docs/billing.md),
-    per 730-hour month: `shared` $0.64 a vCPU, $0.85 a GB of memory, `vm` $1.44 and $2.20, and
-    $0.04 a GB of disk in every state, so asleep or stopped it's the disk alone. No price is kept
+    per 730-hour month: `shared` $0.44 a vCPU, $0.85 a GB of memory, `vm` $1.24 and $2.20, and
+    $0.09 a GB of disk in every state, so asleep or stopped it's the disk alone. No price is kept
     in the machines backend: `machines::list_price` asks roll billing's `Prices::hour` (a size's
     month added up, then made an hour once, to the nano-dollar): a `standard` is $5.00 a month
     ($0.006849 an hour; 730 of them come to $4.99999995), a `vm` $12.00 ($0.016438), the disk of
-    either $0.32 ($0.000438). What's charged is roll billing's, from machines' own usage feed (per
+    either $0.72 ($0.000986). What's charged is roll billing's, from machines' own usage feed (per
     millisecond, to the account); these figures are what the canvas shows. The list price holds
     roll's margin, so there's no markup: `ROLL_SANDBOX_MARKUP_PERCENT`, `ROLL_SANDBOX_RATES` or a
     size's cost with this backend is a config error.

@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -95,9 +96,12 @@ type Values struct {
 	Values   map[string]string `json:"values"`
 	Problems []Problem         `json:"problems"`
 	Leases   []string          `json:"leases"`
-	Dynamic  []string          `json:"dynamic"`
-	Linked   []string          `json:"linked"`
-	Followed []Followed        `json:"followed,omitempty"`
+	// LeaseEnds says when each of Leases ends (ms), as the lease list's expires_at; empty from a
+	// server before it.
+	LeaseEnds map[string]int64 `json:"lease_ends,omitempty"`
+	Dynamic   []string         `json:"dynamic"`
+	Linked    []string         `json:"linked"`
+	Followed  []Followed       `json:"followed,omitempty"`
 	// Links are the Linked keys with what each links (the provider's resource kind and the
 	// resource; names only).
 	Links []Link `json:"links,omitempty"`
@@ -249,8 +253,21 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 			return nil, err
 		case err != nil && last:
 			return nil, unanswered(err)
-		case err == nil && (res.StatusCode < 500 || last):
+		case err == nil && !read:
 			return res, nil
+		case err == nil && (res.StatusCode < 500 || last):
+			// A read's answer is read here, so one cut short is tried again like no answer.
+			data, rerr := readAnswer(res.Body)
+			res.Body.Close()
+			switch {
+			case rerr == nil:
+				res.Body = io.NopCloser(bytes.NewReader(data))
+				return res, nil
+			case req.Context().Err() != nil:
+				return nil, req.Context().Err()
+			case last || rerr.Code == "too_large":
+				return nil, rerr
+			}
 		case err == nil:
 			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
 			res.Body.Close()
@@ -333,9 +350,9 @@ func (c *Client) send(ctx context.Context, token, method, path string, body, out
 		return err
 	}
 	defer res.Body.Close()
-	data, err := readAnswer(res.Body)
-	if err != nil {
-		return err
+	data, rerr := readAnswer(res.Body)
+	if rerr != nil {
+		return rerr
 	}
 	if res.StatusCode >= 300 {
 		return failure(res, data)
@@ -424,13 +441,21 @@ func query(path string) string {
 // answerMax is the most of an answer the client reads.
 const answerMax = 16 << 20
 
-// readAnswer reads an answer of at most 16 MiB; a longer one is an error, never cut short.
-func readAnswer(r io.Reader) ([]byte, error) {
+// readAnswer reads an answer of at most 16 MiB; a longer one is an *Error (`too_large`), never cut
+// short, and a body that stops coming is one too (`io`, or `timeout`), as no answer is.
+func readAnswer(r io.Reader) ([]byte, *Error) {
 	data, err := io.ReadAll(io.LimitReader(r, answerMax+1))
-	if err == nil && len(data) > answerMax {
-		return nil, errors.New("roll secrets: the answer is over 16 MiB")
+	if err != nil {
+		e := unanswered(err)
+		if e.Code == "io" {
+			e.Message = "roll secrets: the answer was cut off"
+		}
+		return nil, e
 	}
-	return data, err
+	if len(data) > answerMax {
+		return nil, &Error{Code: "too_large", Message: "roll secrets: the answer is over 16 MiB"}
+	}
+	return data, nil
 }
 
 func orRoot(path string) string {
@@ -847,6 +872,12 @@ func (v *Values) clone() *Values {
 	}
 	out.Problems = append([]Problem(nil), v.Problems...)
 	out.Leases = append([]string(nil), v.Leases...)
+	if v.LeaseEnds != nil {
+		out.LeaseEnds = make(map[string]int64, len(v.LeaseEnds))
+		for k, x := range v.LeaseEnds {
+			out.LeaseEnds[k] = x
+		}
+	}
 	out.Dynamic = append([]string(nil), v.Dynamic...)
 	out.Linked = append([]string(nil), v.Linked...)
 	out.Followed = append([]Followed(nil), v.Followed...)
@@ -953,9 +984,9 @@ func (c *Client) revalidate(ctx context.Context, token, path string, hit cached,
 		c.keep(path, hit, noDynamic)
 		return hit.values, nil
 	}
-	data, err := readAnswer(res.Body)
-	if err != nil {
-		return nil, err
+	data, rerr := readAnswer(res.Body)
+	if rerr != nil {
+		return nil, rerr
 	}
 	if res.StatusCode >= 300 {
 		return nil, failure(res, data)
@@ -992,13 +1023,14 @@ func (c *Client) ResolveSealed(ctx context.Context, env, path, consumer string, 
 		return nil, err
 	}
 	var s struct {
-		Sealed   Sealed     `json:"sealed"`
-		Context  string     `json:"context"`
-		Problems []Problem  `json:"problems"`
-		Leases   []string   `json:"leases"`
-		Dynamic  []string   `json:"dynamic"`
-		Linked   []string   `json:"linked"`
-		Followed []Followed `json:"followed"`
+		Sealed    Sealed           `json:"sealed"`
+		Context   string           `json:"context"`
+		Problems  []Problem        `json:"problems"`
+		Leases    []string         `json:"leases"`
+		LeaseEnds map[string]int64 `json:"lease_ends"`
+		Dynamic   []string         `json:"dynamic"`
+		Linked    []string         `json:"linked"`
+		Followed  []Followed       `json:"followed"`
 	}
 	if err := c.call(ctx, http.MethodPost, e+"/resolve", map[string]any{"consumer": consumer, "path": orRoot(path), "seal_to": PublicKey(key), "seal_version": 2}, &s); err != nil {
 		return nil, err
@@ -1016,7 +1048,7 @@ func (c *Client) ResolveSealed(ctx context.Context, env, path, consumer string, 
 	if err != nil {
 		return nil, &Error{Status: http.StatusBadGateway, Code: "sealed_context", Message: "the sealed values don't open as " + want}
 	}
-	v := Values{Problems: s.Problems, Leases: s.Leases, Dynamic: s.Dynamic, Linked: s.Linked, Followed: s.Followed}
+	v := Values{Problems: s.Problems, Leases: s.Leases, LeaseEnds: s.LeaseEnds, Dynamic: s.Dynamic, Linked: s.Linked, Followed: s.Followed}
 	if err := json.Unmarshal(plain, &v.Values); err != nil {
 		return nil, &Error{Status: http.StatusBadGateway, Message: "the sealed values aren't a map"}
 	}
@@ -1085,10 +1117,19 @@ type Watch struct {
 	Consumer string
 	// Every is how often the digest is checked (default 5 s).
 	Every time.Duration
-	// RenewEvery is how often the latest values' dynamic leases are renewed (default 10 minutes).
+	// RenewEvery is how often a lease whose end the answer doesn't say (a server before
+	// `lease_ends`) is renewed (default 10 minutes), until a renewal says when it ends. A lease
+	// whose end is known is renewed at two thirds of the life it has left, as `roll run --watch`
+	// renews.
 	RenewEvery time.Duration
+	// RevokeOnStop revokes the watch's dynamic credentials' leases when it no longer hands them
+	// out: the ones a change replaced once OnChange has taken the new values, and the current ones
+	// when ctx ends (before Watch returns). Off by default: a lease then ends with its TTL.
+	RevokeOnStop bool
 	// OnChange gets the values at the start and again each time they change. Values that don't
-	// resolve never reach it: what's running keeps the previous ones.
+	// resolve never reach it: what's running keeps the previous ones, and they're read again after
+	// a backoff, as a read that failed is, until they resolve (the digest may not move when a link
+	// recovers).
 	OnChange func(*Values) error
 	// OnError gets a check, a fetch or a renewal that failed; the watch goes on.
 	OnError func(error)
@@ -1115,9 +1156,10 @@ func watchBackoff(err error, failures int, every time.Duration) time.Duration {
 }
 
 // Watch calls w.OnChange with env's values now, then again whenever its digest moves, renewing
-// the dynamic leases of the latest values meanwhile (as `roll run --watch` does), until ctx ends.
-// A read that fails goes to w.OnError and is tried again after a wait (watchBackoff); the watch
-// never stops by itself.
+// the dynamic leases of the latest values meanwhile (as `roll run --watch` does: each at two
+// thirds of the life it has left, a failed renewal tried again with a backoff well before the
+// lease ends), until ctx ends. A read that fails goes to w.OnError and is tried again after a wait
+// (watchBackoff); the watch never stops by itself.
 func (c *Client) Watch(ctx context.Context, env string, w Watch) error {
 	every, renewEvery := w.Every, w.RenewEvery
 	if every <= 0 {
@@ -1131,8 +1173,17 @@ func (c *Client) Watch(ctx context.Context, env string, w Watch) error {
 		fail = func(error) {}
 	}
 	var last string
-	var leases []string
 	var h held
+	// The latest values' leases, each with when it's next renewed; and those handed to OnChange
+	// and not revoked (RevokeOnStop).
+	type renewal struct {
+		end      int64
+		at       time.Time
+		failures int
+	}
+	due := map[string]*renewal{}
+	handed := map[string]bool{}
+	nowMs := func() int64 { return time.Now().UnixMilli() }
 	// Rounds that failed in a row: the wait after one grows with them (watchBackoff).
 	failures := 0
 	failed := func(err error) time.Duration {
@@ -1168,42 +1219,119 @@ func (c *Client) Watch(ctx context.Context, env string, w Watch) error {
 		if err != nil {
 			return failed(err) // the next tick tries again
 		}
+		if len(v.Problems) > 0 {
+			// A read that failed: last stays where it was, so the next tick reads again after the
+			// backoff, whether or not the digest moves again.
+			return failed(&Error{Status: 409, Code: "unresolved", Message: fmt.Sprintf("%s doesn't resolve: %s: %s", env, v.Problems[0].Key, v.Problems[0].Problem)})
+		}
 		failures = 0
 		before := last
 		last = now
-		if len(v.Problems) > 0 {
-			// Nothing running yet: try again each tick. Otherwise the next change tries again.
-			if before == "" {
-				last = ""
+		kept := due
+		due = make(map[string]*renewal, len(v.Leases))
+		for _, id := range v.Leases {
+			if r, ok := kept[id]; ok {
+				due[id] = r
+			} else if wait, ok := renewIn(v.LeaseEnds[id], nowMs(), renewEvery.Milliseconds()); ok {
+				due[id] = &renewal{end: v.LeaseEnds[id], at: time.Now().Add(time.Duration(wait) * time.Millisecond)}
 			}
-			fail(&Error{Status: 409, Code: "unresolved", Message: fmt.Sprintf("%s doesn't resolve: %s: %s", env, v.Problems[0].Key, v.Problems[0].Problem)})
-			return again
+			if w.RevokeOnStop {
+				handed[id] = true
+			}
 		}
-		leases = v.Leases
 		if err := w.OnChange(v); err != nil {
 			if before == "" {
 				last = ""
 			}
 			fail(err)
+		} else if w.RevokeOnStop {
+			// Taken: the leases it replaced are no longer in use.
+			for id := range handed {
+				if !slices.Contains(v.Leases, id) {
+					if err := c.Revoke(ctx, id); err != nil {
+						fail(err)
+					}
+					delete(handed, id)
+				}
+			}
 		}
 		return again
 	}
+	// renewDue renews each lease that's due and schedules it again from what the answer says.
+	renewDue := func() {
+		for id, r := range due {
+			if r.at.After(time.Now()) {
+				continue
+			}
+			l, err := c.Renew(ctx, id, 0)
+			if err == nil {
+				if l.ExpiresAt > 0 {
+					r.end = l.ExpiresAt
+				}
+				r.failures = 0
+				if wait, ok := renewIn(r.end, nowMs(), renewEvery.Milliseconds()); ok {
+					r.at = time.Now().Add(time.Duration(wait) * time.Millisecond)
+				} else {
+					delete(due, id)
+				}
+				continue
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			fail(err)
+			status, after := 0, int64(0)
+			var e *Error
+			if errors.As(err, &e) {
+				status, after = e.Status, min(e.RetryAfter, time.Hour).Milliseconds()
+			}
+			r.failures++
+			if wait, ok := retryIn(r.failures, r.end, nowMs(), after, rand.Float64()); ok && retryable(status) {
+				r.at = time.Now().Add(time.Duration(wait) * time.Millisecond)
+			} else {
+				delete(due, id)
+			}
+		}
+	}
+	// soonest is the wait until the next lease is due, and whether one is.
+	soonest := func() (time.Duration, bool) {
+		var at time.Time
+		for _, r := range due {
+			if at.IsZero() || r.at.Before(at) {
+				at = r.at
+			}
+		}
+		return max(0, time.Until(at)), !at.IsZero()
+	}
 	next := time.NewTimer(0)
-	renew := time.NewTicker(renewEvery)
+	renew := time.NewTimer(time.Hour)
+	renew.Stop()
 	defer next.Stop()
 	defer renew.Stop()
+	schedule := func() {
+		renew.Stop()
+		if d, ok := soonest(); ok {
+			renew.Reset(d)
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
+			if w.RevokeOnStop {
+				// The watch's context has ended: its own, for a few seconds at most.
+				end, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				for id := range handed {
+					_ = c.Revoke(end, id)
+				}
+				cancel()
+			}
 			return ctx.Err()
 		case <-next.C:
 			next.Reset(tick())
+			schedule()
 		case <-renew.C:
-			for _, l := range leases {
-				if _, err := c.Renew(ctx, l, 0); err != nil {
-					fail(err)
-				}
-			}
+			renewDue()
+			schedule()
 		}
 	}
 }

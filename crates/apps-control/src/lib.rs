@@ -39,6 +39,7 @@ pub mod site_rules;
 pub mod tunnel;
 pub mod tcp;
 pub mod template;
+pub mod template_rotate;
 pub mod udp;
 pub mod refs;
 pub mod feedback;
@@ -126,6 +127,8 @@ pub const MAX_SERVICES_PAGE: usize = 500;
 const SERVICES_SCAN: usize = 500;
 /// How long a deleted service is kept, stopped, for a restore (Railway's 48 hours).
 pub const DELETED_KEPT_MS: i64 = 48 * 3600 * 1000;
+/// How many environments' left link keys one prune pass tries again (`Apps::retry_left_link_keys_due`).
+const LEFT_KEYS_PER_PASS: usize = 50;
 use store::{EnvRow, ServiceRow, Store};
 pub use audit::Audit;
 
@@ -344,11 +347,15 @@ pub fn gate_resource(project: &str, service: Option<&str>, env: &str, ephemeral:
     roll_auth::scope::Resource { product: "apps".into(), id: service.map(str::to_string), project: Some(project.to_string()), environment: Some(environment), ..Default::default() }
 }
 
-/// What a same-environment `roll://` reference nobody is bound to says, in a deploy's log and the
-/// environment's notices while it still resolves, and as its refusal after `until` (unix ms).
-pub fn unbound_ref_notice(until: i64) -> String {
+/// What a same-environment `roll://` reference nobody is bound to says at `now`, in a deploy's
+/// log and the environment's notices while it still resolves, and as its refusal from `until`
+/// (unix ms) on.
+pub fn unbound_ref_notice(until: i64, now: i64) -> String {
     let day = chrono::DateTime::from_timestamp_millis(until).map(|t| t.format("%Y-%m-%d").to_string()).unwrap_or_default();
-    format!("re-save this reference to keep it working: it was set before roll apps bound references to who chose them, and it reads as the service only until {day}")
+    match now < until {
+        true => format!("re-save this reference to keep it working: it was set before roll apps bound references to who chose them, and it reads as the service only until {day}"),
+        false => format!("re-save this reference: it was set before roll apps bound references to who chose them, and it's refused since {day}"),
+    }
 }
 
 /// The ownership key of a service.
@@ -893,6 +900,13 @@ type HostAnswer = (Instant, u64, Option<HostTarget>);
 /// and another of the app's ports when it's a custom domain sent there.
 pub type HostTarget = (String, String, Option<String>, Option<u16>);
 
+/// Link keys roll secrets didn't delete from a folder ([`Apps::delete_link_keys`]): which, and
+/// until when (a change request applied, or why it refused, in words that hold no value).
+struct KeysKept {
+    names: Vec<String>,
+    until: String,
+}
+
 /// Another service's values a reference may read: which of them are sealed, and which come from
 /// its roll secrets folder (what reading them asks roll secrets for, as that service).
 struct ServiceValues {
@@ -1241,7 +1255,7 @@ impl Apps {
         let project = o.get("project").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("project is a workspace project id".into()))?.to_string();
         let name = o.get("name").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("name is required".into()))?.to_string();
         check_name("a service name", &name)?;
-        // A template (MySQL, MongoDB) fills in the image, run settings and variables the request leaves out.
+        // A template (MySQL, MongoDB, RabbitMQ) fills in the image, run settings and variables the request leaves out.
         let template = match o.get("template") {
             None | Some(Value::Null) => None,
             Some(Value::String(t)) => Some(template::Template::parse(t)?),
@@ -2140,38 +2154,158 @@ impl Apps {
     /// keys roll apps wrote for its links ([`crate::store::LinkKeys`]), never a key someone put
     /// there themselves. Refused, they stay until the purge, said in the environment's log; a
     /// restore brings the links back and roll apps resolves them until its next move writes them
-    /// again.
+    /// again. What a move left in a project it left is tried again too.
     async fn drop_link_keys(self: &Arc<Self>, id: &str, who: integrations::Asker<'_>) {
+        self.retry_left_link_keys(id, who).await;
         let sid = id.to_string();
         let Ok(((svc, _), envs)) = self.db(move |s| Ok((s.service_any(&sid)?, s.environments(&sid)?))).await else { return };
         for env in envs.into_iter().filter(|e| !e.ephemeral) {
             let (sid, e) = (id.to_string(), env.name.clone());
             let Ok(wrote) = self.db(move |s| s.link_keys(&sid, &e)).await else { continue };
-            if wrote.is_empty() {
-                continue;
-            }
-            let Ok(listed) = self.deps.secrets.service_keys(&svc.project, &env.name, id).await else { continue };
-            let mut gone: Vec<String> = Vec::new();
-            for ((k, r), w) in &wrote {
-                gone.extend(w.names.iter().filter(|n| listed.iter().any(|l| l.name == **n && l.link_key_of(*k, r))).cloned());
-            }
-            if gone.is_empty() {
-                continue;
-            }
+            let names: crate::store::LinkNames = wrote.into_iter().map(|(k, w)| (k, w.names)).collect();
             let log = self.logs.sink(format!("env:{id}/{}", env.name), crate::logs::Stream::System);
-            match self.deps.secrets.write_folder(who, &svc.project, &env.name, id, Vec::new(), gone.clone(), true, &format!("{}'s links, deleted with the service", svc.name)).await {
-                // A count, never names: they were listed as roll apps, and the log's readers may
-                // not read the environment in roll secrets.
-                Ok(integrations::FolderWrite::Applied { .. }) => {
-                    for (k, r) in wrote.into_keys() {
-                        let (sid, e) = (id.to_string(), env.name.clone());
-                        let _ = self.db(move |s| s.put_link_keys(&sid, &e, k, &r, &crate::store::LinkKeys::default())).await;
-                    }
-                    log.line(format!("links: {} key(s) deleted from {} with the service", gone.len(), crate::model::service_folder(id)));
+            // A count, never names: they were listed as roll apps, and the log's readers may not
+            // read the environment in roll secrets.
+            match self.delete_link_keys(integrations::Deleter::Asking(who), &svc.project, &env.name, id, &names, &format!("{}'s links, deleted with the service", svc.name)).await {
+                Ok(0) => {}
+                Ok(n) => {
+                    self.clear_link_keys(id, &env.name, names.into_keys()).await;
+                    log.line(format!("links: {n} key(s) deleted from {} with the service", crate::model::service_folder(id)));
                 }
-                Ok(integrations::FolderWrite::Requested { id: request }) => log.line(format!("links: {} key(s) stay in {} until roll secrets' change request {request} is applied, or the service is purged", gone.len(), crate::model::service_folder(id))),
-                Err(e) => log.line(format!("links: {} key(s) stay in {} until the service is purged: {e:#}", gone.len(), crate::model::service_folder(id))),
+                Err(kept) => log.line(format!("links: {} key(s) stay in {} until {}, or the service is purged", kept.names.len(), crate::model::service_folder(id), kept.until)),
             }
+        }
+    }
+
+    /// Before a move's write (to another project of the same owner): its link keys out of its
+    /// folders in the project it leaves, as `who` (whoever moves it), their issued credentials
+    /// ending at once ([`Apps::delete_link_keys`]): nothing reads them once it's gone, and its
+    /// new project's links write their own. Never holds the move: what roll secrets refuses stays,
+    /// recorded by the write (`left_link_keys`) for its next move or delete to try again, and is
+    /// named here by environment, key and why. What an earlier move left is tried again first. A
+    /// write that then fails leaves the service where it was, its links resolved by roll apps
+    /// until its next variables move writes their keys again (as after a restore).
+    async fn leave_link_keys(self: &Arc<Self>, svc: &crate::store::ServiceRow, who: integrations::Asker<'_>) -> Vec<String> {
+        self.retry_left_link_keys(&svc.id, who).await;
+        let sid = svc.id.clone();
+        let Ok(envs) = self.db(move |s| s.environments(&sid)).await else { return Vec::new() };
+        let mut left = Vec::new();
+        for env in envs {
+            let (sid, e) = (svc.id.clone(), env.name.clone());
+            let Ok(wrote) = self.db(move |s| s.link_keys(&sid, &e)).await else { continue };
+            let names: crate::store::LinkNames = wrote.into_iter().map(|(k, w)| (k, w.names)).filter(|(_, n)| !n.is_empty()).collect();
+            if names.is_empty() {
+                continue;
+            }
+            match self.delete_link_keys(integrations::Deleter::Asking(who), &svc.project, &env.name, &svc.id, &names, &format!("{}'s links, left behind as it moved out of the project", svc.name)).await {
+                Ok(_) => self.clear_link_keys(&svc.id, &env.name, names.into_keys()).await,
+                Err(kept) => left.push(format!("its {} link keys {} (roll secrets didn't delete them: {})", env.name, kept.names.join(", "), kept.until)),
+            }
+        }
+        left
+    }
+
+    /// After a transfer's write: the link keys it recorded as left in `from`'s folders (all of
+    /// them, [`crate::store::Store::accept_transfer`]) deleted from there, their issued
+    /// credentials ending at once (the move is in, so nothing of it reads them): as whoever offered
+    /// it, at their rights now (`offered_by`: the accepter is the other owner, whose token or
+    /// session may not reach that project), else as `who`, the accepter. What roll secrets refuses
+    /// both stays recorded, for the prune sweep to try again as the offerer, and comes back as
+    /// `(links, "its <env> link keys <names> (why)")` for the old side.
+    async fn leave_moved_link_keys(self: &Arc<Self>, id: &str, from: &str, who: integrations::Asker<'_>) -> Vec<(usize, String)> {
+        let sid = id.to_string();
+        let Ok(left) = self.db(move |s| s.left_link_keys(&sid)).await else { return Vec::new() };
+        self.delete_left_link_keys(left.into_iter().filter(|l| l.project == from).collect(), Some(who)).await
+    }
+
+    /// What earlier moves left in projects the service left, tried again as their makers, then as
+    /// `who` (whoever moves or deletes it now).
+    async fn retry_left_link_keys(self: &Arc<Self>, id: &str, who: integrations::Asker<'_>) {
+        let sid = id.to_string();
+        let Ok(left) = self.db(move |s| s.left_link_keys(&sid)).await else { return };
+        self.delete_left_link_keys(left, Some(who)).await;
+    }
+
+    /// The prune sweep's turn at left link keys whose maker is known and whose hour is up, the
+    /// service purged or not (their records outlive it), each claimed first so one node tries it.
+    pub(crate) async fn retry_left_link_keys_due(self: &Arc<Self>) {
+        let Ok(due) = self.db(|s| s.claim_left_link_keys(LEFT_KEYS_PER_PASS)).await else { return };
+        for (_, kept) in self.delete_left_link_keys(due, None).await {
+            tracing::info!(kept, "apps: a moved service's link keys stay in a project it left, tried again in an hour");
+        }
+    }
+
+    /// Each environment's left link keys deleted from the folder of the project the service left:
+    /// as the record's maker (who offered or made the move) at their rights now, else as `who`.
+    /// A record goes once its keys are gone; one that stays keeps why, and the prune sweep tries
+    /// it again an hour on. What stays, as `(links, "its <env> link keys <names> (why)")`.
+    async fn delete_left_link_keys(self: &Arc<Self>, left: Vec<crate::store::LeftKeys>, who: Option<integrations::Asker<'_>>) -> Vec<(usize, String)> {
+        let mut kept = Vec::new();
+        for l in left {
+            let message = "its links, left behind as it moved out of the project";
+            let mut refused: Vec<KeysKept> = Vec::new();
+            let tries = l.maker.as_deref().map(integrations::Deleter::Maker).into_iter().chain(who.map(integrations::Deleter::Asking));
+            let mut gone = false;
+            for by in tries {
+                match self.delete_link_keys(by, &l.project, &l.env, &l.service, &l.names, message).await {
+                    Ok(_) => {
+                        gone = true;
+                        break;
+                    }
+                    Err(k) => refused.push(k),
+                }
+            }
+            let (sid, p, e) = (l.service.clone(), l.project.clone(), l.env.clone());
+            if gone {
+                let _ = self.db(move |s| s.drop_left_link_keys(&sid, &p, &e)).await;
+                continue;
+            }
+            let Some(last) = refused.last() else { continue };
+            let why = refused.iter().map(|k| k.until.as_str()).collect::<Vec<_>>().join("; then ");
+            kept.push((l.names.len(), format!("its {} link keys {} (roll secrets didn't delete them: {why})", l.env, last.names.join(", "))));
+            let _ = self.db(move |s| s.keep_left_link_keys(&sid, &p, &e, &why)).await;
+        }
+        kept
+    }
+
+    /// Delete the names roll apps recorded writing for each link (`wrote`) from `service`'s folder
+    /// of `env` in `project`, as `who` (the asker's grant, or a stored maker at their rights now),
+    /// their issued credentials ending at once (`retire_now`). Only those still there as the
+    /// folder's own `no-inherit` keys linked to that resource
+    /// ([`integrations::ServiceKey::link_key_of`]), never a key someone put there. How many went
+    /// (0: none is there any more), or the names that stay and until when.
+    async fn delete_link_keys(&self, who: integrations::Deleter<'_>, project: &str, env: &str, service: &str, wrote: &crate::store::LinkNames, message: &str) -> std::result::Result<usize, KeysKept> {
+        if wrote.values().all(Vec::is_empty) {
+            return Ok(0);
+        }
+        let listed = self.deps.secrets.service_keys(project, env, service).await.map_err(|e| KeysKept { names: wrote.values().flatten().cloned().collect(), until: format!("roll secrets answers: {e:#}") })?;
+        let gone: Vec<String> = wrote.iter().flat_map(|((k, r), names)| names.iter().filter(|n| listed.iter().any(|l| l.name == **n && l.link_key_of(*k, r))).cloned().collect::<Vec<_>>()).collect();
+        if gone.is_empty() {
+            return Ok(0);
+        }
+        let who = match who {
+            integrations::Deleter::Asking(who) => who,
+            integrations::Deleter::Maker(m) => {
+                return match self.deps.secrets.delete_keys_as_maker(m, project, env, service, gone.clone()).await {
+                    Ok(Ok(_)) => Ok(gone.len()),
+                    Ok(Err(why)) => Err(KeysKept { names: gone, until: format!("whoever made or offered the move may delete them ({why})") }),
+                    Err(e) => Err(KeysKept { names: gone, until: format!("{e:#}") }),
+                };
+            }
+            integrations::Deleter::Nobody => return Err(KeysKept { names: gone, until: "someone who may write the folder deletes them".into() }),
+        };
+        match self.deps.secrets.write_folder(who, project, env, service, Vec::new(), gone.clone(), true, message).await {
+            Ok(integrations::FolderWrite::Applied { .. }) => Ok(gone.len()),
+            Ok(integrations::FolderWrite::Requested { id }) => Err(KeysKept { names: gone, until: format!("roll secrets' change request {id} is applied") }),
+            Err(e) => Err(KeysKept { names: gone, until: format!("{e:#}") }),
+        }
+    }
+
+    /// Roll apps' record of `links`' keys in `env` emptied: they're gone from the folder.
+    async fn clear_link_keys(self: &Arc<Self>, id: &str, env: &str, links: impl IntoIterator<Item = (LinkKind, String)>) {
+        for (k, r) in links {
+            let (sid, e) = (id.to_string(), env.to_string());
+            let _ = self.db(move |s| s.put_link_keys(&sid, &e, k, &r, &crate::store::LinkKeys::default())).await;
         }
     }
 
@@ -2531,15 +2665,28 @@ impl Apps {
         let config = self.db(move |s| s.runtime_config(&sid, &e)).await?;
         let (sid, e) = (r.service.clone(), r.name.clone());
         let (udp_port, scheduled) = self.db(move |s| Ok((s.udp_port(&sid, &e)?, s.scheduled(&sid, &e)?))).await?;
-        // Its own environment's references nobody is bound to: re-saved, they're bound.
+        // Its own environment's references nobody is bound to: re-saved, they're bound. Not one
+        // the next deploy binds on its own (never tried, and the audit log names who set it).
         let (sid, e) = (r.service.clone(), r.name.clone());
-        let unbound = self.db(move |s| s.unbound_references(&sid, &e)).await?;
-        let unbound: Vec<(String, String)> = unbound.into_iter().filter(|(_, v)| matches!(crate::model::secret_ref_env(v), Some(Ok(e)) if e == r.name) && crate::model::secret_ref_folder_ok(v, &r.service)).collect();
-        let notices = match unbound.is_empty() {
+        let (unbound, tried) = self.db(move |s| Ok((s.unbound_references(&sid, &e)?, s.bind_tried(&sid, &e)?))).await?;
+        let mut stuck = Vec::new();
+        for (k, v) in unbound {
+            if !(matches!(crate::model::secret_ref_env(&v), Some(Ok(e)) if e == r.name) && crate::model::secret_ref_folder_ok(&v, &r.service)) {
+                continue;
+            }
+            if tried.get(&k) != Some(&v) {
+                let (sid, e, n) = (r.service.clone(), r.name.clone(), k.clone());
+                if self.db(move |s| s.variable_setter(&sid, &e, &n)).await?.is_some_and(|u| u.starts_with("usr_")) {
+                    continue;
+                }
+            }
+            stuck.push((k, v));
+        }
+        let notices = match stuck.is_empty() {
             true => Vec::new(),
             false => {
-                let until = self.db(|s| s.unbound_refs_until()).await?;
-                unbound.into_iter().map(|(k, v)| format!("{k} ({v}): {}", unbound_ref_notice(until))).collect()
+                let (until, now) = self.db(|s| Ok((s.unbound_refs_until()?, s.now()?))).await?;
+                stuck.into_iter().map(|(k, v)| format!("{k} ({v}): {}", unbound_ref_notice(until, now))).collect()
             }
         };
         let (sid, e) = (r.service.clone(), r.name.clone());
@@ -3995,7 +4142,7 @@ impl Apps {
             let (this, sid, en, active) = (self.clone(), service.to_string(), env.to_string(), row.active.clone().unwrap_or_default());
             tokio::spawn(async move {
                 let log = this.logs.sink(format!("env:{sid}/{en}"), crate::logs::Stream::System);
-                match this.rollback(&sid, &en, &active, Some("roll".into()), true, false).await {
+                match this.rollback(&sid, &en, &active, Some("roll".into()), true, false, None).await {
                     Ok(d) => log.line(format!("taken over with instances that trust an interception CA this node never had: moving them ({}) to the one its proxy serves", d.id)),
                     Err(e) => log.line(format!("taken over with instances that trust an interception CA this node never had, and moving them didn't start: {e}")),
                 }
@@ -4437,11 +4584,13 @@ impl Apps {
                     (Some(maker), _) => self.deps.secrets.resolve_as(&svc.project, &env.name, &svc.id, &r, maker).await.map_err(|e| format!("{e:#}")),
                     // Its own environment's, kept before references were bound and set by nobody
                     // the audit log names: read as the service, as then, for the window only.
-                    (None, Some(until)) if e == env.name && self.store.now()? < until => {
-                        notices.push(format!("{k} ({r}): {}", unbound_ref_notice(until)));
-                        self.deps.secrets.resolve_ref(&svc.project, &env.name, &svc.id, &r).await.map_err(|e| e.to_string())
-                    }
-                    (None, Some(until)) if e == env.name => Err(unbound_ref_notice(until)),
+                    (None, Some(until)) if e == env.name => match self.store.now()? {
+                        now if now < until => {
+                            notices.push(format!("{k} ({r}): {}", unbound_ref_notice(until, now)));
+                            self.deps.secrets.resolve_ref(&svc.project, &env.name, &svc.id, &r).await.map_err(|e| e.to_string())
+                        }
+                        now => Err(unbound_ref_notice(until, now)),
+                    },
                     (None, _) => Err(format!("it names the {e} environment's secret and nobody is bound to it: set it again")),
                 },
                 Some(Err(e)) => Err(e.to_string()),
@@ -4565,21 +4714,40 @@ impl Apps {
     /// write would be now ([`integrations::SecretSource::bind_ref_person`]), into `makers`, each in
     /// the audit trail (`audit.variables.bound`, committed with the binding). One
     /// nobody is named for, or whose person roll secrets refuses, stays unbound: never a guessed
-    /// maker.
+    /// maker. It isn't tried again until the variable is written ([`crate::store::Store::note_bind_tried`]).
     async fn bind_kept_refs(self: &Arc<Self>, svc: &ServiceRow, env: &str, refs: &[(String, String)], makers: &mut BTreeMap<String, String>) {
+        let mut tried = None;
         for (k, r) in refs {
             if makers.contains_key(k) || !matches!(crate::model::secret_ref_env(r), Some(Ok(e)) if e == env) || !crate::model::secret_ref_folder_ok(r, &svc.id) {
                 continue;
             }
-            let (sid, e, n) = (svc.id.clone(), env.to_string(), k.clone());
-            let Ok(Some(user)) = self.db(move |s| s.variable_setter(&sid, &e, &n)).await else { continue };
-            if !user.starts_with("usr_") {
+            if tried.is_none() {
+                let (sid, e) = (svc.id.clone(), env.to_string());
+                tried = Some(self.db(move |s| s.bind_tried(&sid, &e)).await.unwrap_or_default());
+            }
+            if tried.as_ref().is_some_and(|t| t.get(k) == Some(r)) {
                 continue;
             }
+            let untried = async || {
+                let (sid, e, n, rf) = (svc.id.clone(), env.to_string(), k.clone(), r.clone());
+                if let Err(e) = self.db(move |s| s.note_bind_tried(&sid, &e, &n, &rf)).await {
+                    tracing::warn!(service = %svc.id, %env, variable = %k, "apps: noting a reference that stays unbound: {e}");
+                }
+            };
+            let (sid, e, n) = (svc.id.clone(), env.to_string(), k.clone());
+            let user = match self.db(move |s| s.variable_setter(&sid, &e, &n)).await {
+                Ok(Some(user)) if user.starts_with("usr_") => user,
+                Ok(_) => {
+                    untried().await;
+                    continue;
+                }
+                Err(_) => continue,
+            };
             let maker = match self.deps.secrets.bind_ref_person(&user, &svc.project, &svc.id, r, env).await {
                 Ok(m) => m,
                 Err(why) => {
                     tracing::info!(service = %svc.id, %env, variable = %k, %user, "apps: a reference kept before makers stays unbound: {why:#}");
+                    untried().await;
                     continue;
                 }
             };
@@ -5386,7 +5554,7 @@ impl Apps {
         // Checked at each read: a service moved to another project stops being reachable.
         anyhow::ensure!(target.project == service.project && target.id != service.id, "no service {ref} in this project");
         anyhow::ensure!(target.run.kind == RunType::Web, "{} isn't a web service: only a web service has URLs", target.name);
-        // A database made from a template (MySQL, MongoDB): its credentials in this environment, read now,
+        // A database or broker made from a template (MySQL, MongoDB, RabbitMQ): its credentials in this environment, read now,
         // as its own deploy reads them (from its folder once they moved).
         if let Some(t) = target.template.as_deref().and_then(|t| template::Template::parse(t).ok()) {
             anyhow::ensure!(row.is_some(), "{} has no {env} environment", target.name);

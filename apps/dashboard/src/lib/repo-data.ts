@@ -6,7 +6,7 @@
  * readers (`repo-read.ts`) in the browser. Loaders `await import()` this module.
  */
 
-import { ApiError, createCodeApi, isNotFound, type CodeApi, type Owner, type Repo } from "./code-api";
+import { ApiError, createCodeApi, isNotFound, type CodeApi, type Owner, type Repo, type RunFilter } from "./code-api";
 import type { RepoLookup } from "./code-server";
 import { getToken } from "./code-token";
 import { ROLL_API } from "./roll-api";
@@ -100,6 +100,18 @@ export async function change(repo: Repo, number: string) {
   if (inBrowser(repo)) return read.readChange(viewerCode(), repo.full_name, number);
   const { loadChange } = await import("./repo-server");
   return loadChange({ data: { repo: repo.full_name, number } });
+}
+
+export async function runs(repo: Repo, filter: RunFilter) {
+  if (inBrowser(repo)) return read.readRuns(viewerCode(), repo.full_name, filter);
+  const { loadRuns } = await import("./repo-server");
+  return loadRuns({ data: { repo: repo.full_name, filter } });
+}
+
+export async function run(repo: Repo, number: string) {
+  if (inBrowser(repo)) return read.readRun(viewerCode(), repo.full_name, number);
+  const { loadRun } = await import("./repo-server");
+  return loadRun({ data: { repo: repo.full_name, number } });
 }
 
 export async function work(repo: Repo) {

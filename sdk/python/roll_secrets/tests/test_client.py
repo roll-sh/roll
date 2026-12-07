@@ -721,3 +721,131 @@ class AWatchAfterAFailedRead(unittest.TestCase):
         s["limited"] = False
         self.assertTrue(got[1].wait(5))
         self.assertGreaterEqual(s["reads"][-1] - s["refused"], 0.95)
+
+
+class Unresolved(BaseHTTPRequestHandler):
+    """A rolld whose first read after the digest moves has a problem (a link down for a moment), and
+    whose next read, the digest unchanged, resolves."""
+
+    state = {"digest": "d1", "broken": False}
+
+    def log_message(self, *_):
+        pass
+
+    def answer(self, body):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
+    def do_GET(self):
+        self.answer({"digest": Unresolved.state["digest"]})
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        s = Unresolved.state
+        if s["broken"]:
+            s["broken"] = False
+            return self.answer({"values": {}, "problems": [{"key": "DB_PASSWORD", "problem": "the link didn't answer"}], "leases": [], "digest": s["digest"]})
+        self.answer({"values": {"DB_PASSWORD": "fake-" + s["digest"]}, "problems": [], "leases": [], "digest": s["digest"]})
+
+
+class AWatchAfterAChangeThatDidntResolve(unittest.TestCase):
+    def test_reads_it_again_though_the_digest_stays(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Unresolved)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(server.shutdown)
+        c = roll_secrets.Client(f"http://127.0.0.1:{server.server_address[1]}", "rlt_x", project="prj_1")
+        seen, errors, stop = [], [], threading.Event()
+        got = [threading.Event() for _ in range(2)]
+
+        def on_change(v):
+            seen.append(v.values["DB_PASSWORD"])
+            got[len(seen) - 1].set()
+
+        watching = threading.Thread(target=c.watch, args=("production", on_change), kwargs={"every": 0.05, "stop": stop, "on_error": errors.append})
+        watching.start()
+        self.addCleanup(watching.join)
+        self.addCleanup(stop.set)
+        self.assertTrue(got[0].wait(5))
+        Unresolved.state.update(digest="d2", broken=True)
+        self.assertTrue(got[1].wait(5), "the change was never read again")
+        self.assertEqual((seen, [e.code for e in errors]), (["fake-d1", "fake-d2"], ["unresolved"]))
+
+
+class TheRenewalSchedule(unittest.TestCase):
+    def test_matches_every_clients_cases(self):
+        # sdk/testdata/lease-schedule.json: the cases roll run --watch and every client check.
+        with open(os.path.join(os.path.dirname(__file__), "..", "..", "..", "testdata", "lease-schedule.json")) as f:
+            cases = json.load(f)
+        for c in cases["renew"]:
+            self.assertEqual(roll_secrets._renew_in(c["end"], c["now"]), c["in"], c)
+        for c in cases["retry"]:
+            self.assertEqual(roll_secrets._retry_in(c["failures"], c["end"], c["now"], c["retry_after"], c["random"]), c["in"], c)
+        for c in cases["retryable"]:
+            self.assertEqual(roll_secrets._retryable(c["status"]), c["retry"], c)
+
+
+class Leased(BaseHTTPRequestHandler):
+    """A rolld whose values hold a dynamic credential whose lease ends 1.5 s after each read."""
+
+    state = {"n": 1, "renewed": [], "revoked": []}
+
+    def log_message(self, *_):
+        pass
+
+    def answer(self, body, status=200):
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
+    def do_GET(self):
+        s = Leased.state
+        if self.path.split("?")[0].endswith("/digest"):
+            return self.answer({"digest": f"d{s['n']}"})
+        lease = f"lse_{s['n']}"
+        self.answer({"values": {"API_KEY": "fake-key-" + lease}, "problems": [], "leases": [lease], "lease_ends": {lease: int(time.time() * 1000) + 1500}})
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.path.endswith("/renew"):
+            Leased.state["renewed"].append(time.monotonic())
+            return self.answer({"expires_at": int(time.time() * 1000) + 600_000})
+        self.answer({"error": "no delta here"}, 404)
+
+    def do_DELETE(self):
+        Leased.state["revoked"].append(self.path.rsplit("/", 1)[1])
+        self.send_response(204)
+        self.end_headers()
+
+
+class AWatchsLeases(unittest.TestCase):
+    def test_are_renewed_before_they_end_and_revoked_when_replaced_and_at_the_stop(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Leased)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(server.shutdown)
+        c = roll_secrets.Client(f"http://127.0.0.1:{server.server_address[1]}", "rlt_fake", project="prj_1")
+        s, stop, seen = Leased.state, threading.Event(), []
+        began = time.monotonic()
+        # renew_every is only for a lease whose end the answer doesn't say.
+        watching = threading.Thread(target=c.watch, args=("staging", seen.append), kwargs={"every": 0.05, "renew_every": 0.01, "stop": stop, "revoke_on_stop": True})
+        watching.start()
+        self.addCleanup(stop.set)
+        for _ in range(300):
+            if s["renewed"]:
+                break
+            time.sleep(0.01)
+        self.assertTrue(s["renewed"], "never renewed")
+        self.assertGreaterEqual(s["renewed"][0] - began, 0.9, "renewed at two thirds of its 1.5 s, not at once")
+        time.sleep(0.1)
+        self.assertEqual(len(s["renewed"]), 1, "the renewal's answer says when it ends")
+        s["n"] = 2
+        for _ in range(300):
+            if s["revoked"]:
+                break
+            time.sleep(0.01)
+        self.assertEqual(s["revoked"], ["lse_1"])
+        stop.set()
+        watching.join(10)
+        self.assertEqual((len(seen), s["revoked"]), (2, ["lse_1", "lse_2"]))

@@ -1939,7 +1939,7 @@ async fn config_and_key_errors_give_up_without_retrying() {
 
     // A sealed key, then the server's secret is gone or changed.
     for secret in [None, Some("a-different-secret-of-at-least-32-chars")] {
-        let t = setup(move |c, _| c.review.secret_key = secret.map(str::to_string)).await;
+        let t = setup(move |c, _| c.review.secret_key = secret.map(Into::into)).await;
         let owner = t.a.code.db.owner("acme").unwrap().unwrap();
         let row = code_control::ai::store::OwnerProvider {
             provider: "anthropic".into(),
@@ -2315,7 +2315,7 @@ impl code_control::Runner for Failing {
             .collect())
     }
 
-    async fn run(&self, _: &code_control::model::RepoRow, _: Option<&code_control::model::Change>, _: &code_control::Tree<'_>, k: &code_control::model::Check) -> anyhow::Result<code_control::Ran> {
+    async fn run(&self, _: &code_control::model::RepoRow, _: Option<&code_control::model::Change>, _: &code_control::Tree<'_>, k: &code_control::model::Check, _: &code_control::ci::RunLog) -> anyhow::Result<code_control::Ran> {
         Ok(code_control::Ran::from(code_control::model::Check { status: code_control::model::CheckStatus::Failure, summary: Some("error[E0425]: cannot find value `n` in src/parse.rs".into()), ..k.clone() }))
     }
 }
@@ -2339,7 +2339,7 @@ async fn a_failed_check_gets_a_models_diagnosis() {
     let r = t.a.code.find_repo("acme", "api").unwrap();
     let cs = t.a.code.store.resolve(&r.id, &c.head).unwrap().unwrap();
     let settings = t.a.code.settings(&r).await;
-    let job = code_control::ci::Job { repo: &r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false };
+    let job = code_control::ci::Job { repo: &r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: &[], rerun: None };
     let report = |k: &code_control::model::Check| {
         t.a.code.put_check(&c, Some(&c.head), k).unwrap();
     };

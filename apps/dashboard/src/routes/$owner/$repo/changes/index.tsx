@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { ChangeStateIcon, ChecksSummary, changeOrigin, OriginBadge } from "@/components/code/shared";
+import { ChangeAuthor, ChangeStateIcon, ChecksSummary, changeOrigin, OriginBadge } from "@/components/code/shared";
 import { Link } from "@/components/link";
 import { changeHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
@@ -70,7 +70,7 @@ function Changes() {
                     {changeOrigin(c) && <OriginBadge origin={changeOrigin(c)!} />}
                   </p>
                   <p className="mt-0.5 truncate text-[12px] text-subtle">
-                    <span className="font-mono">#{c.number}</span> · {c.author} · {c.state === "landed" ? "landed" : "updated"}{" "}
+                    <span className="font-mono">#{c.number}</span> · <ChangeAuthor change={c} /> · {c.state === "landed" ? "landed" : "updated"}{" "}
                     {ago(c.updated_at, now)}
                     {c.revision > 1 && ` · rev ${c.revision}`}
                     {c.conflict && <span className="text-danger"> · {c.conflict.paths.length} conflicting</span>}

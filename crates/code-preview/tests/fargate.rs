@@ -151,8 +151,16 @@ async fn aws(State(f): State<Fake>, headers: HeaderMap, body: Bytes) -> Response
         "GetLogEvents" => {
             let stream = s("logStreamName");
             let lines = f.0.lock().logs.get(&stream).cloned().unwrap_or_default();
-            let events: Vec<Value> = lines.iter().map(|m| json!({ "timestamp": 1, "message": m, "ingestionTime": 1 })).collect();
-            ok(json!({ "events": events, "nextForwardToken": "f/1", "nextBackwardToken": "b/1" }))
+            // Forward from the start (`f/<index>`) in pages of 100 events (CloudWatch's hold up
+            // to 10,000), the same token at the end; backward: the last `limit`.
+            let (from, to) = if req["startFromHead"] == true {
+                let from = req["nextToken"].as_str().and_then(|t| t.strip_prefix("f/")?.parse().ok()).unwrap_or(0usize).min(lines.len());
+                (from, (from + 100).min(lines.len()))
+            } else {
+                (lines.len().saturating_sub(req["limit"].as_u64().unwrap_or(10_000) as usize), lines.len())
+            };
+            let events: Vec<Value> = lines[from..to].iter().map(|m| json!({ "timestamp": 1, "message": m, "ingestionTime": 1 })).collect();
+            ok(json!({ "events": events, "nextForwardToken": format!("f/{to}"), "nextBackwardToken": "b/1" }))
         }
         other => err(StatusCode::BAD_REQUEST, "UnknownOperationException", other),
     }
@@ -497,11 +505,12 @@ async fn checks_run_as_fargate_tasks_and_leave_nothing_behind() {
     let runner = CheckRunner::new(e.fargate.clone(), 4);
     let plan = runner.plan(&repo, &tree).await.unwrap();
     assert_eq!(plan.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["bad", "ok", "slow", "unpulled"]);
+    let log = code_control::ci::RunLog::discard();
     let (bad, ok, slow, unpulled) = tokio::join!(
-        runner.run(&repo, None, &tree, &plan[0]),
-        runner.run(&repo, None, &tree, &plan[1]),
-        runner.run(&repo, None, &tree, &plan[2]),
-        runner.run(&repo, None, &tree, &plan[3]),
+        runner.run(&repo, None, &tree, &plan[0], &log),
+        runner.run(&repo, None, &tree, &plan[1], &log),
+        runner.run(&repo, None, &tree, &plan[2], &log),
+        runner.run(&repo, None, &tree, &plan[3], &log),
     );
     // ECS couldn't pull the check's image (the registry says it doesn't exist): the table's.
     let unpulled = unpulled.unwrap();
@@ -593,7 +602,7 @@ async fn a_preview_is_a_task_the_node_proxies_to_and_stops() {
 #[tokio::test(flavor = "multi_thread")]
 async fn sandboxes_are_tasks_that_start_again_with_their_sealed_env() {
     let e = env().await;
-    let b = FargateSandboxes::new(e.fargate.clone(), "a-secret-key-for-sealing-at-least-32-bytes!", None).unwrap();
+    let b = FargateSandboxes::new(e.fargate.clone(), &"a-secret-key-for-sealing-at-least-32-bytes!".into(), None).unwrap();
     // What AWS charges for the size each runs at, at its us-east-1 ARM rates: 2 vCPU and 4 GB; 4
     // vCPU, 16 GB and 12 GiB of storage past the 20 every task has. Asleep, nothing.
     let cost = |i: usize| b.hourly_cost(&default_sizes()[i]);
@@ -641,4 +650,35 @@ async fn sandboxes_are_tasks_that_start_again_with_their_sealed_env() {
     b.delete(&id).await.unwrap();
     assert_eq!(b.status(&id).await.unwrap(), BackendState::Stopped);
     until("nothing left in the bucket", 10, async || e.store.keys("code/").await.is_empty().then_some(())).await;
+}
+
+/// A check's whole output is read from CloudWatch, a page at a time from its start, however many
+/// lines it printed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checks_whole_output_is_read_page_by_page() {
+    use code_preview::Isolation;
+    let e = env().await;
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("README.md"), "# hi\n").unwrap();
+    let job = code_preview::Job {
+        kind: code_preview::Kind::Check,
+        name: "roll-check-pages".into(),
+        image: IMAGE.into(),
+        run: "seq 1 1500; echo done".into(),
+        env: Vec::new(),
+        memory_mb: 2048,
+        cpus: 1.0,
+        port: None,
+        change: None,
+        deadline: Duration::from_secs(120),
+        cache: None,
+        network: None,
+        hardened: true,
+    };
+    e.fargate.prepare(&job, tree.path()).await.unwrap();
+    let tail = Arc::new(Mutex::new(code_preview::docker::Tail::new(1 << 20)));
+    assert_eq!(e.fargate.attach(&job.name, tail.clone()).await.unwrap(), 0);
+    let want: Vec<String> = (1..=1500).map(|i| i.to_string()).chain(["done".to_string()]).collect();
+    assert_eq!(tail.lock().text().lines().collect::<Vec<_>>(), want);
+    e.fargate.remove(&job.name).await;
 }

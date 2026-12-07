@@ -178,7 +178,11 @@ impl Source for FakeCode {
     }
 }
 
-/// A product whose branches are `<parent>~<name>`, refusing to touch a parent.
+/// A product whose branches are `<parent>~<name>`, refusing to touch a parent. A copy of a
+/// preview's branch ([`Brancher::snapshot`]) is named as the real products name theirs: Postgres's
+/// is a branch of the project (`<parent>~<name>`), every other kind's a branch of the preview's
+/// branch it was copied from (`<branch>~<name>`). A bucket with a copy can't be deleted (roll
+/// storage refuses to delete a bucket with branches).
 pub struct FakeData {
     pub kind: Kind,
     pub branches: Mutex<HashSet<String>>,
@@ -213,6 +217,8 @@ pub struct FakeData {
     pub fail_restores: AtomicUsize,
     /// The locks other sessions hold on its branches' tables (as `pg_locks` would say).
     pub locks: Mutex<Vec<(String, String)>>,
+    /// The rows each branch holds, written by a test (a copy starts with its branch's).
+    pub rows: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl FakeData {
@@ -237,6 +243,7 @@ impl FakeData {
             fail_masks: AtomicUsize::new(0),
             fail_restores: AtomicUsize::new(0),
             locks: Mutex::new(Vec::new()),
+            rows: Mutex::new(HashMap::new()),
         })
     }
 }
@@ -266,7 +273,7 @@ impl Brancher for FakeData {
         self.branch(parent, name, mode).await.map(Some)
     }
     async fn snapshot(&self, parent: &str, branch: &str, name: &str) -> anyhow::Result<Option<Branched>> {
-        if !matches!(self.kind, Kind::Postgres | Kind::Redis) {
+        if !matches!(self.kind, Kind::Postgres | Kind::Redis | Kind::Bucket) {
             return Ok(None);
         }
         anyhow::ensure!(self.branches.lock().contains(branch), "no branch {branch} to copy");
@@ -274,8 +281,12 @@ impl Brancher for FakeData {
             self.fail_snapshots.fetch_sub(1, Ordering::SeqCst);
             anyhow::bail!("the product is down");
         }
-        let id = format!("{parent}~{name}");
-        self.branches.lock().insert(id.clone());
+        let id = if self.kind == Kind::Postgres { format!("{parent}~{name}") } else { format!("{branch}~{name}") };
+        // Copy-on-write: what the branch holds, as it is now (or the one already named so).
+        if self.branches.lock().insert(id.clone()) {
+            let rows = self.rows.lock().get(branch).cloned().unwrap_or_default();
+            self.rows.lock().insert(id.clone(), rows);
+        }
         Ok(Some(Branched::plain(id)))
     }
     fn restores(&self) -> bool {
@@ -310,12 +321,15 @@ impl Brancher for FakeData {
         self.restored.lock().push((branch.to_string(), point.to_string()));
         Ok(Some(PutBack::Done(Branched::plain(branch.to_string()))))
     }
-    async fn delete_snapshot(&self, parent: &str, _from: &str, snapshot: &str, _kept: Option<&str>, name: &str) -> anyhow::Result<()> {
+    async fn delete_snapshot(&self, parent: &str, from: &str, snapshot: &str, _kept: Option<&str>, name: &str) -> anyhow::Result<()> {
         if self.fail_snapshot_deletes.load(Ordering::SeqCst) > 0 {
             self.fail_snapshot_deletes.fetch_sub(1, Ordering::SeqCst);
             anyhow::bail!("the product is down");
         }
-        self.delete(parent, snapshot, name).await
+        self.delete(if self.kind == Kind::Postgres { parent } else { from }, snapshot, name).await
+    }
+    async fn find_snapshot(&self, parent: &str, from: &str, name: &str) -> anyhow::Result<Option<String>> {
+        self.find(if self.kind == Kind::Postgres { parent } else { from }, name).await
     }
     async fn mask(&self, _parent: &str, branch: &str, _kept: Option<&str>, columns: &std::collections::BTreeMap<String, String>, _relations: &[roll_previews::settings::Relation], _salt: &roll_previews::mask::Salt) -> anyhow::Result<()> {
         if self.fail_masks.load(Ordering::SeqCst) > 0 {
@@ -364,12 +378,17 @@ impl Brancher for FakeData {
     async fn delete(&self, parent: &str, branch: &str, name: &str) -> anyhow::Result<()> {
         let own = format!("{parent}~{name}");
         anyhow::ensure!(branch == own || branch.strip_prefix(&own).is_some_and(|r| r.starts_with("~r")), "refusing to delete {branch}: not {parent}'s branch {name}");
+        if self.kind == Kind::Bucket && let Some(copy) = self.branches.lock().iter().find(|b| b.starts_with(&format!("{branch}~"))) {
+            anyhow::bail!("bucket {branch} has branches ({copy}): delete them first");
+        }
         self.branches.lock().remove(branch);
+        self.rows.lock().remove(branch);
         Ok(())
     }
     async fn connect(&self, _parent: &str, branch: &str, _kept: Option<&str>) -> anyhow::Result<Vec<(String, String)>> {
         let var = match self.kind {
             Kind::Postgres => "DATABASE_URL",
+            Kind::Bucket => "S3_BUCKET",
             _ => "REDIS_URL",
         };
         Ok(vec![(var.into(), format!("fake://{branch}"))])
@@ -387,8 +406,13 @@ impl Brancher for FakeData {
 /// A deploy's variables.
 pub type Vars = Vec<(String, String)>;
 
+/// What a test's page does as a screenshot run takes it: (preview, service, the run's variables).
+pub type OnShot = Box<dyn Fn(&str, &str, &Vars) + Send + Sync>;
+
 #[derive(Default)]
 pub struct FakeApps {
+    /// Pages a screenshot run brings nothing back of (a page that broke without a word).
+    pub drop_pages: Mutex<HashSet<String>>,
     pub deployed: Mutex<HashMap<(String, String), String>>,
     /// Every deploy a deploy hook asked for: (preview, service, its rebuild number).
     pub rebuilt: Mutex<Vec<(String, String, i64)>>,
@@ -528,6 +552,19 @@ pub struct FakeApps {
     pub flows: Mutex<Vec<(String, Vec<roll_previews::flows::FlowRun>)>>,
     /// The other browsers' run fails (no `browser:` pages come back).
     pub no_browsers: std::sync::atomic::AtomicBool,
+    /// A page whose picture isn't `shot`'s, by its entry (`flow:checkout.1`).
+    pub page_png: Mutex<HashMap<String, Vec<u8>>>,
+    /// What a page's run says of it besides its picture, by its entry (a flow checkpoint whose
+    /// replay failed: `step` and `step_at`).
+    pub page_report: Mutex<HashMap<String, roll_previews::PageReport>>,
+    /// What a preview's next flows' runs say of their pages, one map a run, before `page_report`
+    /// (a first try that fails on timing, and a second that passes).
+    pub flow_reports: Mutex<HashMap<String, std::collections::VecDeque<HashMap<String, roll_previews::PageReport>>>>,
+    /// How many screenshot runs fail next (after saying what they were asked).
+    pub fail_shots: AtomicUsize,
+    /// Runs as each screenshot run takes its pages, with the run's preview, service and (on roll's
+    /// runtime) the variables it started with: where a test's page writes.
+    pub on_shot: Mutex<Option<OnShot>>,
 }
 
 #[async_trait]
@@ -735,24 +772,53 @@ impl Apps for FakeApps {
             self.stories_first.lock().push((preview.to_string(), opts.stories_first.clone()));
         }
         self.states.lock().extend(opts.states.iter().map(|s| s.name.clone()));
-        self.flows.lock().push((preview.to_string(), opts.flows.clone()));
-        let pages = opts
-            .pages
-            .iter()
-            .cloned()
+        if !opts.flows.is_empty() {
+            self.flows.lock().push((preview.to_string(), opts.flows.clone()));
+        }
+        // On roll's runtime a run on a copy (`web@flows`) starts with what the engine gives it.
+        let mut vars = Vars::new();
+        if self.runtime.load(Ordering::SeqCst) && service.contains('@') {
+            let source = self.env_source.lock().as_ref().and_then(|w| w.upgrade());
+            if let Some(source) = source {
+                let (t, v) = source.env(preview, service).await?;
+                self.started.lock().push((preview.to_string(), service.to_string(), t.revision, v.clone()));
+                vars = v;
+            }
+        }
+        if let Some(f) = self.on_shot.lock().as_ref() {
+            f(preview, service, &vars);
+        }
+        if self.fail_shots.load(Ordering::SeqCst) > 0 {
+            self.fail_shots.fetch_sub(1, Ordering::SeqCst);
+            anyhow::bail!("the browser crashed");
+        }
+        // A flows' run takes what the runtime's would (`pages_budget`), the rest said as skipped.
+        let (asked, cut): (Vec<String>, Vec<String>) = if opts.pages_only {
+            let (taken, cut) = roll_previews::runtime::shot_pages(opts);
+            (taken.into_iter().cloned().collect(), cut)
+        } else {
+            (opts.pages.clone(), Vec::new())
+        };
+        let dropped = self.drop_pages.lock().clone();
+        let this_run = if opts.flows.is_empty() { None } else { self.flow_reports.lock().get_mut(preview).and_then(|q| q.pop_front()) };
+        let pages = asked
+            .into_iter()
+            .filter(|p| !dropped.contains(p))
             .chain(opts.browsers.iter().filter(|_| !self.no_browsers.load(Ordering::SeqCst)).map(|b| format!("browser:{b}")))
             // A Storybook with two stories, those asked for first, and a change's own.
             .chain(opts.stories.iter().flat_map(|_| ["story:button--primary".to_string(), "story:button--secondary".to_string()]))
             .chain(opts.stories.iter().flat_map(|_| opts.stories_first.iter().filter(|i| !self.new_stories.lock().contains(i)).map(|i| format!("story:{i}")).collect::<Vec<_>>()))
             .chain(opts.stories.iter().filter(|_| !opts.changed.is_empty()).flat_map(|_| self.change_stories.lock().iter().map(|i| format!("story:{i}")).collect::<Vec<_>>()))
-            .map(|path| roll_previews::ports::PageShot { path, png: png.clone(), errors: 0, report: Default::default() })
+            .map(|path| roll_previews::ports::PageShot { png: self.page_png.lock().get(&path).cloned().unwrap_or_else(|| png.clone()), report: this_run.as_ref().and_then(|r| r.get(&path)).or(self.page_report.lock().get(&path)).cloned().unwrap_or_default(), path, errors: 0 })
             .collect();
         self.crops_asked.lock().extend(opts.crops.iter().map(|c| c.note.clone()));
         self.logins.lock().push((preview.to_string(), opts.login.clone()));
         let login = opts.login.as_ref().map(|l| format!("signed in through {} before its pages", l.page));
         let crops = opts.crops.iter().filter(|c| c.selector != "#missing").map(|c| (c.note.clone(), png.clone())).collect();
         let health = self.page_says.lock().clone().map(|said| roll_previews::PageHealth { errors: 1, first_error: Some(said), failed: 0, first_failed: None, unstable: false });
-        Ok(Some(roll_previews::ports::Shot { png, speed: None, health, a11y: None, phone: None, pages, text: None, links: None, api, crops, bodies: self.served.lock().clone(), login, skipped: self.skipped.lock().clone(), container_ms: *self.container_ms.lock() }))
+        let mut skipped = self.skipped.lock().clone();
+        skipped.pages.extend(cut);
+        Ok(Some(roll_previews::ports::Shot { png, speed: None, health, a11y: None, phone: None, pages, text: None, links: None, api, crops, bodies: self.served.lock().clone(), login, skipped, container_ms: *self.container_ms.lock() }))
     }
     async fn try_page(&self, _preview: &str, _service: &str, _path: &str, _steps: &[roll_previews::settings::Step], login: Option<&roll_previews::ports::Login>) -> anyhow::Result<Option<roll_previews::ports::Tried>> {
         self.try_logins.lock().push(login.cloned());
@@ -913,6 +979,8 @@ pub struct Env {
     pub redis: Arc<FakeData>,
     /// A search cluster's fake, placed in the project only by [`env_with_search`].
     pub search: Arc<FakeData>,
+    /// A storage bucket's fake, placed in the project only by [`env_with_bucket`].
+    pub bucket: Arc<FakeData>,
     pub apps: Arc<FakeApps>,
     pub project: String,
 }
@@ -973,28 +1041,33 @@ impl roll_previews::ports::Sealer for HexSealer {
 }
 
 pub fn env(settings: serde_json::Value) -> Env {
-    env_of(settings, false, |_| {})
+    env_of(settings, &[], |_| {})
 }
 
 /// [`env`] with the engine's config changed.
 pub fn env_with_config(settings: serde_json::Value, cfg: impl FnOnce(&mut Config)) -> Env {
-    env_of(settings, false, cfg)
+    env_of(settings, &[], cfg)
 }
 
 /// [`env`] with a search cluster (`srch_logs`) in the project too.
 pub fn env_with_search(settings: serde_json::Value) -> Env {
-    env_of(settings, true, |_| {})
+    env_of(settings, &[(roll_workspace::Kind::Search, "srch_logs")], |_| {})
 }
 
-fn env_of(settings: serde_json::Value, with_search: bool, cfg: impl FnOnce(&mut Config)) -> Env {
+/// [`env`] with a storage bucket (`bkt_files`) in the project too.
+pub fn env_with_bucket(settings: serde_json::Value) -> Env {
+    env_of(settings, &[(roll_workspace::Kind::Bucket, "bkt_files")], |_| {})
+}
+
+fn env_of(settings: serde_json::Value, more: &[(roll_workspace::Kind, &str)], cfg: impl FnOnce(&mut Config)) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let ws = Arc::new(Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
     let p = ws.create("", "shop", "", None).unwrap();
     for (kind, r) in [(roll_workspace::Kind::Repo, "acme/web"), (roll_workspace::Kind::Repo, "acme/api"), (roll_workspace::Kind::Postgres, "prj_db"), (roll_workspace::Kind::Redis, "rdb_cache")] {
         ws.place(roll_workspace::Scope::All, &p.id, kind, r, 0.0, 0.0).unwrap();
     }
-    if with_search {
-        ws.place(roll_workspace::Scope::All, &p.id, roll_workspace::Kind::Search, "srch_logs", 0.0, 0.0).unwrap();
+    for (kind, r) in more {
+        ws.place(roll_workspace::Scope::All, &p.id, *kind, r, 0.0, 0.0).unwrap();
     }
     let store = Arc::new(Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
     // A deployment key, as rolld has one: pasted values are kept sealed.
@@ -1007,6 +1080,7 @@ fn env_of(settings: serde_json::Value, with_search: bool, cfg: impl FnOnce(&mut 
     let pg = FakeData::new(Kind::Postgres, &["prj_db"]);
     let redis = FakeData::new(Kind::Redis, &["rdb_cache"]);
     let search = FakeData::new(Kind::Search, &["srch_logs"]);
+    let bucket = FakeData::new(Kind::Bucket, &["bkt_files"]);
     let apps = Arc::new(FakeApps::default());
     let secrets = Arc::new(FakeSecrets::default());
     // Masked bases off unless a test turns them on: the others test a branch masking its own copy.
@@ -1017,11 +1091,11 @@ fn env_of(settings: serde_json::Value, with_search: bool, cfg: impl FnOnce(&mut 
         store,
         ws.clone(),
         code.clone(),
-        vec![pg.clone(), redis.clone(), search.clone()],
+        vec![pg.clone(), redis.clone(), search.clone(), bucket.clone()],
         apps.clone(),
         secrets.clone(),
         Box::new(|| true),
     );
-    Env { secrets, _dir: dir, ws, engine, code, pg, redis, search, apps, project: p.id }
+    Env { secrets, _dir: dir, ws, engine, code, pg, redis, search, bucket, apps, project: p.id }
 }
 

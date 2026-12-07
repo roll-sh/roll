@@ -274,6 +274,18 @@ pub trait SecretSource: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Delete `keys` from `service`'s own folder of `env` in `project` as `maker` (as roll secrets
+    /// records one: `operator`, `usr_…`, `token:<id>`), at their rights now, their issued
+    /// credentials ending at once: a moved service's link keys taken out of a project it left, as
+    /// whoever offered or made the move. Asked whether or not that project still stands for the
+    /// service (after a transfer it doesn't): it's the maker's own project, at their own rights,
+    /// and only deletes. Keys already gone are skipped, so a retry is safe. `Ok(Ok(n))`: how many
+    /// went. `Ok(Err(why))`: none went (their rights, or a change request it would need), in words
+    /// that hold no value.
+    async fn delete_keys_as_maker(&self, _maker: &str, _project: &str, _env: &str, _service: &str, _keys: Vec<String>) -> anyhow::Result<std::result::Result<usize, String>> {
+        anyhow::bail!("roll secrets isn't on this node")
+    }
+
     /// Rotate the managed link key `key` in `service`'s own folder of `env` (with every key that
     /// shares its credential), as `who`: roll secrets issues a new credential and keeps the
     /// previous one through the key's grace. The key's version before the rotation, and who
@@ -879,13 +891,16 @@ pub enum FolderWrite {
     Requested { id: String },
 }
 
-/// Who deletes a purged service's folders ([`SecretSource::delete_folders`]).
+/// Who deletes a purged service's folders ([`SecretSource::delete_folders`]), or a moved
+/// service's link keys.
 #[derive(Clone, Copy)]
 pub enum Deleter<'a> {
-    /// The person or token asking now (Delete now on a deleted service): their grant.
+    /// The person or token asking now (Delete now on a deleted service, a move or delete): their
+    /// grant.
     Asking(Asker<'a>),
-    /// Whoever deleted the service (as roll secrets records a maker: `operator`, `usr_…`,
-    /// `token:<id>`), at their rights now: the prune sweep's purge.
+    /// Whoever deleted the service, or offered or made its move (as roll secrets records a maker:
+    /// `operator`, `usr_…`, `token:<id>`), at their rights now: the prune sweep's purge, a
+    /// transfer's link keys.
     Maker(&'a str),
     /// Nobody known: a service deleted before roll apps kept who did, or one that never stood.
     Nobody,

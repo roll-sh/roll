@@ -11,6 +11,7 @@ import { Select } from "../agents/ui/select";
 import { Portrait } from "../repo/avatar";
 import { ProjectApps } from "../apps/project-apps";
 import { IconEditor } from "./project-icon";
+import { confirmAction } from "../confirm-dialog";
 
 const field = "w-full rounded-lg border border-line-2 bg-canvas px-3 outline-none transition-colors focus:border-accent/60";
 
@@ -172,7 +173,9 @@ function MoveToOrg({ project }: { project: WorkspaceProject }) {
   const [to, setTo] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const move = async (go: () => Promise<unknown>, scope: Scope) => {
+  // Who reaches the project changes either way (docs/orgs.md, "Transfer"): asked first.
+  const move = async (question: string, action: string, go: () => Promise<unknown>, scope: Scope) => {
+    if (!(await confirmAction(question, { action, danger: false }))) return;
     setBusy(true);
     setError(null);
     try {
@@ -196,7 +199,14 @@ function MoveToOrg({ project }: { project: WorkspaceProject }) {
           It becomes yours ({session.user.handle}): you own it, its own members and canvas stay, and {from.name}&apos;s members keep only what they were given here.
         </p>
         <div className="mt-2.5 flex justify-end">
-          <button type="button" disabled={busy} onClick={() => void move(() => orgsApi.takeProject(project.id), "personal")} className={button}>
+          <button type="button" disabled={busy} onClick={() =>
+              void move(
+                `Move ${project.name} out of ${from.display_name || from.name}? It becomes yours. ${from.name}'s members who reach it only through the organisation lose it, and their leases and tokens confined to it end.`,
+                "Move to me",
+                () => orgsApi.takeProject(project.id),
+                "personal",
+              )
+            } className={button}>
             {busy ? "Moving…" : "Move to me"}
           </button>
         </div>
@@ -220,7 +230,14 @@ function MoveToOrg({ project }: { project: WorkspaceProject }) {
           options={into.map((o) => ({ value: o.id, label: o.display_name || o.name, hint: o.display_name && o.display_name !== o.name ? o.name : undefined, icon: <Portrait name={o.name} size={16} org /> }))}
           className="h-8 min-w-0 flex-1 text-[12.5px]"
         />
-        <button type="button" disabled={busy} onClick={() => void move(() => orgsApi.transferProject(project.id, target.id), target.id as Scope)} className={button}>
+        <button type="button" disabled={busy} onClick={() =>
+            void move(
+              `Move ${project.name} to ${target.display_name || target.name}? Every member of ${target.name} gets its base role (${target.base_project_role}) here, and it belongs to the organisation from then on.`,
+              "Move",
+              () => orgsApi.transferProject(project.id, target.id),
+              target.id as Scope,
+            )
+          } className={button}>
           {busy ? "Moving…" : "Move"}
         </button>
       </div>

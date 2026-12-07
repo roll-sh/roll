@@ -623,6 +623,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/access/enterprise", "which identity providers roll trusts is the operator's"),
     ("/v1/access/enterprise/idps", "which identity providers roll trusts is the operator's"),
     ("/v1/access/tokens/revoke", "an incident's cut-off of many tokens at once is the operator's"),
+    ("/v1/access/people/{user}/revoke", "cutting a person off (every token, connection and session of theirs) is the operator's or an admin's, never a token's"),
     ("/v1/access/enterprise/apps", "which apps an identity provider may sign people in to is the operator's"),
     ("/v1/access/enterprise/apps/{id}", "which apps an identity provider may sign people in to is the operator's"),
     ("/v1/access/enterprise/apps/{id}/rotate", "an enterprise app's credential is the operator's"),
@@ -1570,6 +1571,12 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/orgs/{org}/invites", "workspace", ADMIN, one(&["org"], "org")),
     row("DELETE", "/v1/orgs/{org}/invites/{invite}", "workspace", ADMIN, one(&["org"], "org")),
     row("POST", "/v1/orgs/{org}/invites/{invite}/resend", "workspace", ADMIN, one(&["org"], "org")),
+    // SCIM groups linked to the org (docs/orgs.md, "Groups from an identity provider"): managing
+    // members, so `admin`, as invites; the workspace also asks that the caller's rules cover an
+    // owner's to link or unlink one (only owners do), and that a person is in the group they link.
+    row("GET", "/v1/orgs/{org}/groups", "workspace", ADMIN, one(&["org"], "org")),
+    row("PUT", "/v1/orgs/{org}/groups/{group}", "workspace", ADMIN, one(&["org"], "org")),
+    row("DELETE", "/v1/orgs/{org}/groups/{group}", "workspace", ADMIN, one(&["org"], "org")),
     // An org's billing (docs/billing.md): its members read where it stands this month; its owners
     // and admins read statements (every resource's line) and set the spend cap. Checkout and the
     // portal answer a Stripe link that manages the org's payment: a person's signed-in session's,
@@ -1899,6 +1906,9 @@ static ROWS: &[Row] = &[
     // admin, as an outside integration's setup is; stopping it too (it silences the audit
     // log's copy). Reading it (state, never the headers' values or the URL's query) is a read; a
     // test send to where it already points, a write, as a health alert's is.
+    // A roll stream's topic into the cluster: `read` on the stream is asked by search itself
+    // (`Grant::allows`, and roll-access for the maker on every read).
+    row("POST", "/v1/search/clusters/{id}/connectors/roll-stream", "search", W, one(PG, "cluster")),
     row("GET", "/v1/search/clusters/{id}/export", "search", R, one(PG, "cluster")),
     row("PUT", "/v1/search/clusters/{id}/export", "search", ADMIN, one(PG, "cluster")),
     row("DELETE", "/v1/search/clusters/{id}/export", "search", ADMIN, one(PG, "cluster")),
@@ -2074,6 +2084,9 @@ static ROWS: &[Row] = &[
     // A customer-managed key wrapping the project's data key: seeing, setting and removing it are
     // the project admin's (it decides whether roll can read the project at all).
     row("*", "/v1/secrets/projects/{project}/kms", "secrets", ADMIN, one(&["project"], "project")),
+    // Rotating the project's data key (a new one seals; the sweeper re-encrypts and destroys the
+    // older one): the project admin's, as the wrapping is.
+    row("POST", "/v1/secrets/projects/{project}/kms/rotate-data-key", "secrets", ADMIN, one(&["project"], "project")),
     // AWS roles a project registers for dynamic credentials: listing is a read; adding one (roll
     // assumes it to check) and deleting one are admin.
     row("GET", "/v1/secrets/projects/{project}/aws-roles", "secrets", R, one(&["project"], "project")),
@@ -2249,6 +2262,10 @@ static ROWS: &[Row] = &[
     // Ending a credential only takes access away: whoever could reveal it may.
     row("DELETE", "/v1/secrets/projects/{project}/leases/{id}", "secrets", REVEAL, one(&["project"], "project")),
     // Exporting an environment's folder shares it with another project.
+    // Sharing a folder with another project decides who reads it: roll secrets asks a standing
+    // admin for any new share, and their own signed-in session for a protected folder or one under
+    // a folder policy (D16). Not `.standing().session_only()` here: the row can't tell a protected
+    // folder from any other, and unsharing stays any admin's (a token ends a share in an incident).
     row("PUT", "/v1/secrets/projects/{project}/environments/{env}/exports", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
     // Who and what can read a folder: the project's credentials, as the tokens list (a project admin's).
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/reach", "secrets", ADMIN, one(&["project"], "project")),
@@ -2371,6 +2388,10 @@ static ROWS: &[Row] = &[
     // A new credential for a link, the service redeployed with it and the old one revoked:
     // admin on the service (its credentials), and reveal on the resource, as linking it.
     row("POST", "/v1/apps/services/{id}/links/{kind}/{ref}/rotate", "apps", ADMIN, one(PG, "service")).lends(Lend::Path("kind", "ref")).needs_too(apps_rotate_also),
+    // A template's password, changed in its server (its credentials, as a link's are) and written
+    // to its roll secrets folder once its variables moved; the services that link it are
+    // redeployed only where the grant also deploys them (roll apps asks for each).
+    row("POST", "/v1/apps/services/{id}/environments/{env}/template/rotate", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")).writes_too(WritesToo::ServiceFolder),
     row("*", "/v1/apps/services/{id}", "apps", M, one(PG, "service")),
     // A worker scaled on a stream group's lag or a queue's depth (a roll queue's, a Redis list's) has apps read it for it, and a web service's
     // pushes consume one (and dead-letter into it): read there too, write with a dead letter.
@@ -2554,6 +2575,11 @@ static ROWS: &[Row] = &[
     // grant that names some previews answers theirs and no others. The handler narrows by the
     // same decision before it pages them; this filters what it answers too.
     row("GET", "/v1/previews/projects/{project}/notes", "previews", R, Tgt::List { items: Some("notes"), id_field: "preview", kind: None }),
+    // A project's kept sessions across its previews (docs/previews.md, "Sessions kept without a
+    // note"): each is its preview's (`preview`), read by whoever reads that preview's notes, so a
+    // grant that names some previews answers theirs and no others. The handler narrows by the same
+    // decision before it pages them; this filters what it answers too.
+    row("GET", "/v1/previews/projects/{project}/sessions", "previews", R, Tgt::List { items: Some("sessions"), id_field: "preview", kind: None }),
     // A project's CI bypass secret for private previews: made (and shown once) is reveal.
     row("POST", "/v1/previews/projects/{project}/bypass", "previews", REVEAL, one(&["project"], "project")),
     row("GET", "/v1/previews/projects/{project}/bypass", "previews", ADMIN, one(&["project"], "project")),
@@ -2563,8 +2589,10 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/previews/projects/{project}/hooks/{hook}", "previews", ADMIN, one(&["project"], "project")),
     // A project's flows (docs/previews.md, "Flows"): read with its previews; made, edited and
     // deleted by whoever manages its previews' rules, as the rules are (a developer writes
-    // previews but never decides what every later push replays).
+    // previews but never decides what every later push replays). The list says a typed value is
+    // given without it; one flow's read, with its values, is its editors'.
     row("GET", "/v1/previews/projects/{project}/flows", "previews", R, one(&["project"], "project")),
+    row("GET", "/v1/previews/projects/{project}/flows/{flow}", "previews", ADMIN, one(&["project"], "project")),
     row("POST", "/v1/previews/projects/{project}/flows", "previews", ADMIN, one(&["project"], "project")),
     row("PUT", "/v1/previews/projects/{project}/flows/{flow}", "previews", ADMIN, one(&["project"], "project")),
     row("DELETE", "/v1/previews/projects/{project}/flows/{flow}", "previews", ADMIN, one(&["project"], "project")),
@@ -2671,6 +2699,27 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/repos/{owner}/{repo}/queue/pause", "code", ADMIN, one(REPO, "repo")),
     // What CI keeps for the repo, thrown away: the repo's managers'.
     row("POST", "/v1/code/repos/{owner}/{repo}/ci/reset", "code", ADMIN, one(REPO, "repo")),
+    // Which of the owner's own machines a repo's checks run on, and which secrets environments
+    // each receives (docs/code/ci-runners.md): its managers' (roll code checks manage too). Which
+    // runners there are is read like the repo.
+    row("*", "/v1/code/repos/{owner}/{repo}/ci/runners", "code", ADMIN, one(REPO, "repo")),
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/runners", "code", R, one(REPO, "repo")),
+    row("*", "/v1/code/repos/{owner}/{repo}/ci/runners/{runner}", "code", ADMIN, one(REPO, "repo")),
+    // roll CI's runs and their logs: the repo's readers'. A log is what a check printed with its
+    // secret values masked (a fork's approved head runs with the environment its roll.toml names,
+    // masked the same), so it's read like the repo's code, never
+    // a reveal; a fork's output is its author's text (MCP's lockdown withholds it).
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs", "code", R, one(REPO, "repo")),
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}", "code", R, one(REPO, "repo")),
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/log", "code", R, one(REPO, "repo")),
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/log/stream", "code", R, one(REPO, "repo")),
+    // Stopping a change's run and running a check again: a writer's (a fork's change still needs
+    // approve-run, the owner's).
+    row("POST", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/cancel", "code", W, one(REPO, "repo")),
+    row("POST", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/rerun", "code", W, one(REPO, "repo")),
+    // What the repo's runs cost: spend, read like the owner's usage (roll code asks for the repo's
+    // managers too).
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/usage", "code", R, one(REPO, "repo")),
     row("POST", "/v1/code/repos/{owner}/{repo}/queue/resume", "code", ADMIN, one(REPO, "repo")),
     row("*", "/v1/code/repos/{owner}/{repo}/webhooks", "code", ADMIN, one(REPO, "repo")),
     // Connecting a repo to its host again: the owner's connection (its token) or a remote's login.
@@ -2685,6 +2734,8 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/code/changes/{id}/enqueue", "code", DEPLOY, one(PG, "change")),
     // Running a fork's code with the repo's data is the repo's owner's call.
     row("POST", "/v1/code/changes/{id}/approve-run", "code", ADMIN, one(PG, "change")),
+    // A change's CI runs (as the repo's `…/ci/runs`): read.
+    row("GET", "/v1/code/changes/{id}/runs", "code", R, one(PG, "change")),
     // "Store in roll": a change's credential into roll secrets. A writer's (roll secrets then asks
     // the same grant for `write` in the folder); the target lists the project's environments, so
     // it's a writer's too.
@@ -2719,6 +2770,13 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/bots/digest", "code", R, Tgt::Product),
     row("GET", "/v1/code/owners/{owner}/bots/{handle}", "code", R, Tgt::Product),
     row("GET", "/v1/code/owners/{owner}/bots/{handle}/activity", "code", R, Tgt::Product),
+    // What the owner's CI runs cost: spend, as their review usage (roll code asks for a manager).
+    row("GET", "/v1/code/owners/{owner}/ci/usage", "code", R, Tgt::Product),
+    // An owner's CI runners (machines that run its repos' code): registering one answers its
+    // token, a credential: reveal. Listing and revoking them are the owner's managers'.
+    row("GET", "/v1/code/owners/{owner}/ci/runners", "code", ADMIN, Tgt::Product),
+    row("POST", "/v1/code/owners/{owner}/ci/runners", "code", REVEAL, Tgt::Product),
+    row("DELETE", "/v1/code/owners/{owner}/ci/runners/{runner}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}/", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/github", "code", R, Tgt::Product),
@@ -2969,6 +3027,7 @@ mod tests {
         assert_eq!(action("GET", "/v1/previews/projects/{project}/flows", "/v1/previews/projects/prj_a/flows"), Some(Action::Read), "read with the project's previews");
         for (m, route, path) in [
             ("POST", "/v1/previews/projects/{project}/flows", "/v1/previews/projects/prj_a/flows"),
+            ("GET", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),
             ("PUT", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),
             ("DELETE", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),
         ] {

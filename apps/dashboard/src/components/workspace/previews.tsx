@@ -1,4 +1,4 @@
-import { ExternalLink, GitBranch, MessageSquare, Settings2 } from "lucide-react";
+import { ExternalLink, GitBranch, MessageSquare, MonitorPlay, Settings2 } from "lucide-react";
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { SkeletonList } from "../loading";
 import { counts, matches, openNotes, SHOW_LABEL, type PreviewShow } from "@/lib/preview-filter";
@@ -8,6 +8,7 @@ import { resourceKey, type ResourceView } from "@/lib/workspace-resources";
 import { Inspector } from "./inspector";
 import type { PreviewFeedback } from "./preview-feedback";
 import { ProjectNotes } from "./preview-notes";
+import { ProjectSessions } from "./preview-sessions";
 import { errorText, host, money, previewOf, since, STATE_LABEL, StateDot, usePreviewMark, usePreviews } from "./previews-common";
 import { Connecting } from "../ui";
 import { whenOpened } from "../lazy-dialogs";
@@ -43,6 +44,8 @@ export function ProjectPreviews({
   resolve,
   reviewPage,
   onFeedbackPosted,
+  session: linked,
+  onSessionClosed,
 }: {
   project: WorkspaceProject;
   inventory: Map<string, ResourceView>;
@@ -58,6 +61,10 @@ export function ProjectPreviews({
   reviewPage?: string;
   /** The note was posted: drop it from the address, so it isn't offered again. */
   onFeedbackPosted?: () => void;
+  /** A kept session a link names (`?session=…&of=…&at=…`): the sessions open on its player. */
+  session?: { session: string; of: string; at?: number };
+  /** Its player was closed: drop it from the address. */
+  onSessionClosed?: () => void;
 }) {
   const { list, error, reload, put } = usePreviews(project.id);
   useWarm(SHEET, !!list);
@@ -66,6 +73,9 @@ export function ProjectPreviews({
   const [show, setShow] = useState<PreviewShow>("all");
   // The project's open notes in the list's place, and the one whose thread the sheet shows.
   const [inNotes, setInNotes] = useState(!!notesFirst);
+  // The project's kept sessions in the list's place (as its notes are).
+  const [inSessions, setInSessions] = useState(!!linked);
+  const listing = !inNotes && !inSessions;
   const [picked, setPicked] = useState<{ preview: string; note: string } | null>(null);
   const [resolved, setResolved] = useState(0);
   const [settings, setSettings] = useState<PreviewSettings | null>(null);
@@ -156,10 +166,13 @@ export function ProjectPreviews({
                 )}
               </p>
             </div>
-            <div className="flex gap-1.5">
+            <div className="flex flex-wrap gap-1.5">
               <button
                 className={`${btn} ${inNotes ? "border-line-3 bg-fg/[0.07]" : ""}`}
-                onClick={() => setInNotes((n) => !n)}
+                onClick={() => {
+                  setInNotes((n) => !n);
+                  setInSessions(false);
+                }}
                 aria-pressed={inNotes}
                 title={noted.open ? `${noted.open} open ${noted.open === 1 ? "note" : "notes"} on this project's previews${noted.unanswered ? `, ${noted.unanswered} nobody has answered` : ""}` : "The notes people left on this project's previews"}
               >
@@ -167,6 +180,20 @@ export function ProjectPreviews({
                 Notes
                 {noted.open > 0 && <span className={`font-mono tabular-nums ${noted.unanswered ? "text-accent" : "text-subtle"}`}>{noted.open}</span>}
               </button>
+              {(settings?.sessions?.on || linked) && (
+                <button
+                  className={`${btn} ${inSessions ? "border-line-3 bg-fg/[0.07]" : ""}`}
+                  onClick={() => {
+                    setInSessions((v) => !v);
+                    setInNotes(false);
+                  }}
+                  aria-pressed={inSessions}
+                  title="Team members' visits to this project's previews, kept when something went wrong on them"
+                >
+                  <MonitorPlay className="size-3.5" strokeWidth={1.5} />
+                  Sessions
+                </button>
+              )}
               <button className={btn} onClick={() => setBranching((b) => !b)} aria-expanded={branching} disabled={!repos.length}>
                 <GitBranch className="size-3.5" strokeWidth={1.5} />
                 Preview a branch
@@ -216,8 +243,9 @@ export function ProjectPreviews({
               }}
             />
           )}
-          {!inNotes && list && list.length >= FILTER_FROM && <ListFilter list={list} text={text} show={show} onText={setText} onShow={setShow} />}
-          {!inNotes && list && list.length > 0 && (() => {
+          {inSessions && <ProjectSessions projectId={project.id} previews={list ?? []} onOpen={(id) => setOpenId(id)} linked={linked} onCloseLinked={onSessionClosed} />}
+          {listing && list && list.length >= FILTER_FROM && <ListFilter list={list} text={text} show={show} onText={setText} onShow={setShow} />}
+          {listing && list && list.length > 0 && (() => {
             // Filtered only once there are enough to need it (a short list is read at a glance).
             const shown = list.length >= FILTER_FROM ? list.filter((p) => matches(p, text, show)) : list;
             return shown.length ? (
@@ -242,8 +270,8 @@ export function ProjectPreviews({
               </p>
             );
           })()}
-          {!inNotes && list && list.length === 0 && <Empty repos={repos} onBranch={() => setBranching(true)} />}
-          {!inNotes && !list && !error && <div className="mt-6 text-[12.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>}
+          {listing && list && list.length === 0 && <Empty repos={repos} onBranch={() => setBranching(true)} />}
+          {listing && !list && !error && <div className="mt-6 text-[12.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>}
         </div>
       </div>
 
@@ -422,8 +450,8 @@ function RecentErrors({ preview: p }: { preview: Preview }) {
 function Row({ preview: p, open, onOpen }: { preview: Preview; open: boolean; onOpen: () => void }) {
   const what = previewOf(p);
   return (
-    <li className={`relative border-t border-line first:border-t-0 transition-colors ${open ? "bg-fg/[0.06]" : "hover:bg-fg/[0.03]"}`}>
-      <button onClick={onOpen} aria-label={`${p.title}: ${STATE_LABEL[p.state]}`} className="absolute inset-0 outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent" />
+    <li className={`relative border-t border-line first:border-t-0 transition-colors ${open ? "bg-fg/[0.06] [&_.text-subtle]:text-muted" : "hover:bg-fg/[0.03]"}`}>
+      <button onClick={onOpen} aria-label={`${p.title}: ${STATE_LABEL[p.state]}`} className="absolute inset-0 outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-accent" />
       <div className="pointer-events-none relative px-3 py-2.5">
         <div className="flex items-center gap-2 text-[13px]">
           <StateDot state={p.state} />

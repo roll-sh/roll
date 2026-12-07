@@ -177,6 +177,8 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/github/webhook", post(github_webhook).layer(axum::extract::DefaultBodyLimit::max(25 << 20)))
         .route("/v1/code/github/setup", get(github_setup))
         .merge(crate::review::api::routes())
+        .merge(crate::ci::api::routes())
+        .merge(crate::ci_runners::api::routes())
         .merge(crate::ai::api::routes())
         .merge(crate::agents::api::routes())
         .merge(crate::bots::api::routes())

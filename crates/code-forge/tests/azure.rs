@@ -335,9 +335,12 @@ async fn pull_requests_open_close_and_take_comments() {
     m.json("GET /acme/_apis/connectionData", 200, json!({ "authenticatedUser": { "id": "6f9a2b1c-0000-4000-8000-000000000001", "properties": { "Account": { "$value": "roll@acme.example" } } } }));
     let reviewer = "/acme/My%20Shop/_apis/git/repositories/web/pullRequests/31/reviewers/6f9a2b1c-0000-4000-8000-000000000001";
     m.json(&format!("PUT {reviewer}"), 200, json!({ "vote": -5 }));
-    assert!(!c.set_verdict(&path(), 31, "aa11", Verdict::RequestChanges, &B::new().roll("fix it")).await.unwrap());
+    assert!(!c.set_verdict(&path(), 31, "aa11", Verdict::RequestChanges, &B::new().roll("fix it"), &[]).await.unwrap().kept_body);
     assert_eq!(m.seen("PUT", reviewer)[0].body, json!({ "vote": -5 }));
-    assert_eq!(c.whoami().await.unwrap().name, "roll@acme.example");
+    // Comments name roll by its unique name; replacing a token compares the identity's id, which
+    // a tenant's admin can't give another account.
+    let me = c.whoami().await.unwrap();
+    assert_eq!((me.name.as_str(), me.id.as_deref()), ("roll@acme.example", Some("6f9a2b1c-0000-4000-8000-000000000001")));
 }
 
 #[tokio::test]

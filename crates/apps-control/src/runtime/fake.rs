@@ -73,6 +73,9 @@ pub struct Counts {
     pub builds: AtomicU64,
 }
 
+/// A command run with values in its environment: the container, the command, its environment.
+pub type RunWithEnv = (String, String, Vec<(String, String)>);
+
 #[derive(Default)]
 pub struct Fake {
     /// One runtime for several nodes (as Fargate is): `shares_instances`.
@@ -109,6 +112,9 @@ pub struct Fake {
     pub commands_made: Mutex<Vec<(String, f64, u32)>>,
     /// Each command run in a container without a terminal (`exec_output`): the container, the command.
     pub commands_run: Mutex<Vec<(String, String)>>,
+    /// Each command run with values in its environment (`exec_output_env`): the container, the
+    /// command, its environment. It answers as `exec_output` does.
+    pub commands_env: Mutex<Vec<RunWithEnv>>,
     /// Streamed commands' exit codes ([`Runtime::exec`]), by exec id, once they've exited.
     exits: Arc<Mutex<HashMap<String, i32>>>,
     /// Signals sent to shells and streamed commands ([`Runtime::exec_signal`]), by exec id.
@@ -871,6 +877,12 @@ impl Runtime for Fake {
         Ok(super::ExecOutput { code: Some(code), stdout, stderr: Vec::new(), truncated })
     }
 
+    async fn exec_output_env(&self, name: &str, command: &str, env: &[(&str, &str)], timeout: std::time::Duration, max: usize) -> anyhow::Result<super::ExecOutput> {
+        let out = self.exec_output(name, command, timeout, max).await?;
+        self.commands_env.lock().push((name.to_string(), command.to_string(), env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()));
+        Ok(out)
+    }
+
     async fn udp_address(&self, name: &str, _port: u16) -> Option<SocketAddr> {
         let m = self.instances.lock();
         let i = m.get(name)?;
@@ -1237,7 +1249,7 @@ impl Builder for Fake {
         Ok(Some(super::Scanned { scanner: "fake".into(), found, sbom }))
     }
 
-    async fn build(&self, job: &BuildJob, log: &LogSink, cancel: tokio_util::sync::CancellationToken) -> anyhow::Result<String> {
+    async fn build(&self, job: &BuildJob, log: &LogSink, cancel: tokio_util::sync::CancellationToken) -> anyhow::Result<super::Built> {
         self.counts.builds.fetch_add(1, Ordering::SeqCst);
         log.line(format!("#1 building {}", job.tag));
         if let Some(ms) = std::fs::read_to_string(job.context.join("SLOW_BUILD")).ok().and_then(|t| t.trim().parse().ok()) {
@@ -1285,7 +1297,7 @@ impl Builder for Fake {
         self.build_files.lock().push(contents);
         log.line("#4 DONE 1.2s");
         log.line("#2 DONE");
-        Ok(job.tag.clone())
+        Ok(super::Built { image: job.tag.clone(), resolved: Vec::new() })
     }
 
     async fn remove_image(&self, image: &str) {

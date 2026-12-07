@@ -81,7 +81,7 @@ impl Engine {
     /// credentials, its secrets); when what to mask can't be read, without its details.
     async fn masked_error(&self, id: &str, e: &anyhow::Error) -> String {
         match self.masks(id).await {
-            Ok(hide) => code_preview::runner::mask(&format!("{e:#}"), &hide),
+            Ok(hide) => code_control::ci::mask(&format!("{e:#}"), &hide),
             Err(_) => "(its details are hidden: what to mask in them couldn't be read)".into(),
         }
     }
@@ -1091,7 +1091,7 @@ impl Engine {
                 // request's comment): masked as its logs are.
                 Some((status, said)) => {
                     // Masked whole, then cut: a value the cut splits isn't left half shown.
-                    let said: String = code_preview::runner::mask(&said, &self.masks(&r.id).await?).chars().take(200).collect();
+                    let said: String = code_control::ci::mask(&said, &self.masks(&r.id).await?).chars().take(200).collect();
                     anyhow::bail!("{name} answered {status} on {path}: {said}")
                 }
                 None => {}
@@ -1143,7 +1143,7 @@ impl Engine {
         // 6. A screenshot of the first service, once per head (best effort; it wakes the service):
         // taken after the pass, never in a converge slot. A default branch's again at its head
         // for the stories the open changes took and it hasn't.
-        if ready && s.github.screenshot && (self.store.screenshot_head(&r.id)?.as_deref() != Some(r.build()) || self.stories_due(r).await || self.flows_due(r)) {
+        if ready && s.github.screenshot && (self.store.screenshot_head(&r.id)?.as_deref() != Some(r.build()) || self.stories_due(r).await || self.flows_due(r).await) {
             self.shots_wanted.lock().insert(r.id.clone());
         }
         Ok(())
@@ -1314,16 +1314,19 @@ impl Engine {
         // their own), each a page of its own.
         let own_keys: Vec<String> = states.iter().map(|s| format!("state:{}", s.name)).chain(browsers.iter().map(|b| format!("browser:{b}"))).collect();
         first_paths.extend(own_keys.iter().filter(|k| k.starts_with("state:")).cloned());
-        // The project's flows, after its states: each checkpoint a page of its own (none on a
-        // fork's preview at a head nobody approved).
+        // The project's flows: each checkpoint a page of its own (none on a fork's preview at a
+        // head nobody approved), taken in a run of their own on a copy of the data (below).
         let flows = self.flows_for_run(r).unwrap_or_else(|e| {
             warn!(preview = %r.id, error = %e, "previews: reading the project's flows");
             Vec::new()
         });
         let flow_keys: Vec<String> = flows.iter().flat_map(|f| f.pages()).collect();
-        first_paths.extend(flow_keys.iter().cloned());
-        let own_keys: Vec<String> = own_keys.into_iter().chain(flow_keys).collect();
+        let own_keys: Vec<String> = own_keys.into_iter().chain(flow_keys.iter().cloned()).collect();
         let ran_flows = flows.clone();
+        // Asked for, whatever comes of it: a run that fails or takes nothing doesn't start again
+        // at every converge (a failure is tried once more below, as any screenshot is, and then
+        // waits for the flows or the head to change).
+        let _ = self.store.set_runtime_fact(&r.id, super::flows::FLOWS_RAN, Some(&ran_flows));
         // The open notes' elements not cropped yet, on the first service's pages (a note's link
         // is the preview's first URL and its path): what each note is about, as a picture.
         let crops = self.crops_wanted(r).await;
@@ -1346,13 +1349,36 @@ impl Engine {
         let asked_first = if storybook.is_some() && r.change_id.is_none() { self.stories_wanted(r) } else { Vec::new() };
         let stories_first = if stories.is_some() { asked_first.clone() } else { Vec::new() };
         let story_runs = self.story_runs(r);
-        let opts = crate::ports::ShotOptions { pages: first_paths, hide: hide.clone(), openapi, endpoints, states, flows, browsers, crops, stories, modes, login, changed, stories_first, story_runs };
         let started = std::time::Instant::now();
+        // The flows first, in a browser run of their own: on a copy of the data, run by the first
+        // service again (engine/flows.rs), so what they write never reaches what the preview
+        // serves; a failure there is the run's.
+        let flows_opts = crate::ports::ShotOptions { pages: flow_keys.clone(), hide: hide.clone(), flows, login: login.clone(), pages_only: true, ..Default::default() };
+        let flows_shot = if ran_flows.is_empty() { Ok(None) } else { self.flows_shot(r, &first, flows_opts).await.map(Some) };
+        let (flows_on_copy, flows_own_data) = match &flows_shot {
+            Ok(Some(f)) => (f.on_copy, f.own_data.clone()),
+            _ => (false, None),
+        };
+        // Whether the flows' browser ran (a backend that takes no screenshot takes none of them).
+        let flows_taken = matches!(&flows_shot, Ok(Some(f)) if f.shot.is_some());
+        let opts = crate::ports::ShotOptions { pages: first_paths, hide: hide.clone(), openapi, endpoints, states, flows: Vec::new(), browsers, crops, stories, modes, login, changed, stories_first, story_runs, pages_only: false };
         // The page's words are its code's: what it was given is masked before they're kept (and
         // reach the pull request's comment); a run whose masks can't be read fails as a run.
-        let taken = match self.apps.screenshot(&r.id, &first.name, &opts).await {
-            Ok(Some(mut shot)) => self.mask_shot(&r.id, &mut shot).await.map(|()| Some(shot)).map_err(|e| anyhow::anyhow!("reading what its page mustn't show: {e}")),
-            other => other,
+        let taken = match flows_shot {
+            Err(e) => Err(e),
+            Ok(flows_shot) => match self.apps.screenshot(&r.id, &first.name, &opts).await {
+                Ok(Some(mut shot)) => {
+                    // The flows' checkpoints join the run's pages, with what that run said.
+                    if let Some(f) = flows_shot.and_then(|f| f.shot) {
+                        shot.pages.extend(f.pages.into_iter().filter(|p| flow_keys.contains(&p.path)));
+                        shot.skipped.pages.extend(f.skipped.pages);
+                        shot.bodies.extend(f.bodies);
+                        shot.container_ms += f.container_ms;
+                    }
+                    self.mask_shot(&r.id, &mut shot).await.map(|()| Some(shot)).map_err(|e| anyhow::anyhow!("reading what its page mustn't show: {e}"))
+                }
+                other => other,
+            },
         };
         // What its browsers' containers ran for (the whole run's time where it didn't finish).
         let ran_ms = match &taken {
@@ -1386,15 +1412,21 @@ impl Engine {
                 // `<first>:/` is the screenshot itself (which service is first isn't the person's to know).
                 if let Some(e) = entries.iter().find(|e| crate::settings::page_entry(e) == Some((Some(first.name.as_str()), "/"))) {
                     let errors = shot.health.as_ref().map_or(0, |h| h.errors + h.failed);
-                    let report = crate::PageReport { a11y: shot.a11y.clone(), links: shot.links.clone(), text: shot.text.clone(), unstable: shot.health.as_ref().is_some_and(|h| h.unstable), step: None, step_ms: None, play: None, play_error: None, play_step: None };
+                    let report = crate::PageReport { a11y: shot.a11y.clone(), links: shot.links.clone(), text: shot.text.clone(), unstable: shot.health.as_ref().is_some_and(|h| h.unstable), step: None, step_at: None, timing: false, retried: None, step_ms: None, play: None, play_error: None, play_step: None, flow: None };
                     pages.push(crate::ports::PageShot { path: e.clone(), png: shot.png.clone(), errors, report });
                 }
                 pages.extend(self.other_services_pages(r, &first.name, &entries, &hide, storybook.as_ref()).await);
+                // A flow's checkpoint its run didn't bring back is no pass: it fails its flow there
+                // (main's replay of the same steps failing the same way is main's), and holds.
+                if flows_taken {
+                    pages.extend(super::flows::untaken_checkpoints(&ran_flows, &pages));
+                }
                 // Keeping it compares PNGs (with the push before, every page): CPU work, off the
                 // runtime's workers.
-                // Another browser's page only when this run took it: a failed browsers run leaves
-                // no older picture behind to be compared and reviewed as this head's.
-                let took = |k: &String| !k.starts_with("browser:") || pages.iter().any(|p| p.path == *k);
+                // Another browser's page, or a flow's checkpoint, only when this run took it: a
+                // failed browsers' or flows' run leaves no older picture behind to be compared and
+                // reviewed as this head's.
+                let took = |k: &String| !(k.starts_with("browser:") || k.starts_with("flow:")) || pages.iter().any(|p| p.path == *k);
                 // The stories this run took (or kept): a story gone from Storybook goes.
                 let stories: Vec<String> = pages.iter().filter(|p| p.path.starts_with("story:")).map(|p| p.path.clone()).collect();
                 let wanted: Vec<String> = entries.iter().cloned().chain(width_keys.iter().cloned()).chain(own_keys.iter().filter(|k| took(k)).cloned()).chain(stories).collect();
@@ -1405,12 +1437,24 @@ impl Engine {
                         warn!(preview = %r.id, error = %e, "previews: keeping a note's crop");
                     }
                 }
-                // Each flow's run: what each of its checkpoints said.
-                let _ = self.store.set_runtime_fact(&r.id, super::flows::FLOWS_RAN, Some(&ran_flows));
+                // Each checkpoint with what it shows (its flow's steps up to it, the flows before it
+                // and the data it ran on), so it's compared only with main's that started the same
+                // way; and each flow's run: whether it failed and where, what its checkpoints said.
+                for p in pages.iter_mut() {
+                    if let Some((name, k)) = crate::flows::flow_entry(&p.path)
+                        && let Some(i) = ran_flows.iter().position(|f| f.name == name)
+                    {
+                        p.report.flow = Some(ran_flows[i].digest(k, &ran_flows[..i], flows_on_copy));
+                    }
+                }
                 let at = self.store.now_ms().unwrap_or_default();
                 for f in &ran_flows {
                     let checkpoints = f.pages().into_iter().map(|page| crate::flows::CheckpointRun { step: pages.iter().find(|p| p.path == page).and_then(|p| p.report.step.clone()), page }).collect();
-                    let run = crate::flows::LastRun { preview: r.id.clone(), head: r.build().to_string(), at, checkpoints };
+                    let failed = crate::flows::LastRun::failure(&pages, f);
+                    // Replayed once more after its first try failed on timing: how that went.
+                    let pages_of = f.pages();
+                    let retried = pages.iter().filter(|p| pages_of.contains(&p.path)).find_map(|p| p.report.retried.clone());
+                    let run = crate::flows::LastRun { preview: r.id.clone(), head: r.build().to_string(), at, failed, checkpoints, on_copy: flows_on_copy, own_data: flows_own_data.clone(), retried, recent: Vec::new() };
                     if let Err(e) = self.store.set_flow_run(&r.project_id, &f.name, &run) {
                         warn!(preview = %r.id, error = %e, "previews: a flow's run");
                     }
@@ -1462,6 +1506,8 @@ impl Engine {
                 let again = if first_try { " (trying again)" } else { "" };
                 let _ = self.store.log(&r.id, &format!("couldn't take a screenshot of {}{again}: {e:#}", first.name));
                 if first_try {
+                    // Its flows are still to replay on the one more try.
+                    let _ = self.store.set_runtime_fact::<Vec<crate::flows::FlowRun>>(&r.id, super::flows::FLOWS_RAN, None);
                     self.shots_wanted.lock().insert(r.id.clone());
                 } else {
                     let _ = self.store.set_screenshot_tried(&r.id, r.build());
@@ -1545,7 +1591,7 @@ impl Engine {
                     }
                     if paths.contains(&"/") {
                         let errors = shot.health.as_ref().map_or(0, |h| h.errors + h.failed);
-                        let report = crate::PageReport { a11y: shot.a11y.clone(), links: shot.links.clone(), text: shot.text.clone(), unstable: shot.health.as_ref().is_some_and(|h| h.unstable), step: None, step_ms: None, play: None, play_error: None, play_step: None };
+                        let report = crate::PageReport { a11y: shot.a11y.clone(), links: shot.links.clone(), text: shot.text.clone(), unstable: shot.health.as_ref().is_some_and(|h| h.unstable), step: None, step_at: None, timing: false, retried: None, step_ms: None, play: None, play_error: None, play_step: None, flow: None };
                         out.push(crate::ports::PageShot { path: format!("{svc}:/"), png: shot.png.clone(), errors, report });
                     }
                     // A story is a story whichever service serves it (`story:<id>`).
@@ -1601,16 +1647,22 @@ impl Engine {
     /// head: the open changes keep ones it hasn't, and one of them it hasn't been asked for at it
     /// (a story main's Storybook doesn't have, one the change added, is asked for once).
     pub(super) async fn stories_due(&self, r: &Row) -> bool {
-        if r.change_id.is_some() {
-            return false;
-        }
-        let default = self.source.default_branch(&r.repo).await.ok().flatten();
-        if !(r.is_baseline() || (default.is_some() && r.branch == default)) {
+        if !self.is_main(r).await {
             return false;
         }
         let want = self.stories_wanted(r);
         let asked = self.store.runtime_fact::<StoriesWanted>(&r.id, "stories_wanted").ok().flatten().filter(|f| f.head == r.build()).map(|f| f.ids).unwrap_or_default();
         want.iter().any(|id| !asked.contains(id))
+    }
+
+    /// Whether `r` is main's preview: its repo's default branch's, or the project's baseline.
+    /// What a change's pages are compared with, so what takes stories and flows for them.
+    pub(super) async fn is_main(&self, r: &Row) -> bool {
+        if r.change_id.is_some() {
+            return false;
+        }
+        let default = self.source.default_branch(&r.repo).await.ok().flatten();
+        r.is_baseline() || (default.is_some() && r.branch == default)
     }
 
     pub(super) async fn compare_with_default_branch(&self, r: &Row) {
@@ -1786,10 +1838,10 @@ impl Engine {
                 warn!(preview = %r.id, lease = %l, error = %e, "previews: revoking a job's dynamic credential (it expires by itself)");
             }
         }
-        let (code, tail) = ran.map_err(|e| anyhow::anyhow!("{what}: {}", code_preview::runner::mask(&format!("{e:#}"), &hide)))?;
-        self.drain_job(&r.project_id, &r.id, what, &code_preview::runner::mask(&tail, &hide)).await;
+        let (code, tail) = ran.map_err(|e| anyhow::anyhow!("{what}: {}", code_control::ci::mask(&format!("{e:#}"), &hide)))?;
+        self.drain_job(&r.project_id, &r.id, what, &code_control::ci::mask(&tail, &hide)).await;
         if code != 0 {
-            anyhow::bail!("the {what} command failed with exit code {code}\n\n{}", code_preview::runner::mask(tail.trim_end(), &hide));
+            anyhow::bail!("the {what} command failed with exit code {code}\n\n{}", code_control::ci::mask(tail.trim_end(), &hide));
         }
         Ok(())
     }
@@ -2205,7 +2257,9 @@ impl Engine {
             let id = r.id.clone();
             tokio::task::spawn_blocking(move || i.end(&id)).await?.map_err(|e| anyhow::anyhow!("ending its interception: {e:#}"))?;
         }
-        // Copies a replay of its writes left (a crash before they went), by their names.
+        // Copies a replay of its writes or its flows' run left (a crash before they went), by their
+        // names.
+        self.clear_flow_copies(r).await?;
         if r.change_id.is_some() {
             let main = self.main_preview(r).await?;
             self.clear_replay_copies(r, main.as_ref()).await?;

@@ -525,7 +525,8 @@ Fixed (2026-11-29):
   In light mode the accent, ok and danger colours were too light to read as text on white
   (`#4c8dff` 3.2:1, `#3ddc84` 1.6:1, `#ff3b30` 3.1:1). Light mode takes the same hues a step
   darker: `#2065df` (4.66:1, and 5.27:1 under white text), `#167b43` (4.71:1), `#d61c11`
-  (4.61:1). Dark mode keeps `#4c8dff`, which passes there.
+  (4.61:1), since `#bf160c` (#2153: an error box's red text on its own 10% tint, `bg-danger/10`,
+  was 3.9:1; 4.71:1 now). Dark mode keeps `#4c8dff`, which passes there.
 
   Ratios are the worst case over the surfaces each sits on. To go back, restore the left-hand
   values in globals.css (four lines a mode) and docs/code/agents-design.md's "Text levels"; the
@@ -539,26 +540,16 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Orgs and billing, driven with their APIs (#1996)**: swept and scanned, but the local rolld
-   predates their routes, so New organisation, an org's settings and billing, and the context
-   switcher haven't been used. Build a rolld from main once disk allows, then make an org, invite
-   someone, switch to it, transfer a project and read billing.
-2. **"Make a flow from this" under a real session replay (#2005, #1963)**: the settings side is
-   driven (#2024); the replay side needs a team visitor's recorded session. Run previews' e2e kept
-   (`pv-run.sh`) on a rolld from main, sign in through its outbox, browse the preview, then keep
-   the session as a flow, replay it, note a moment from it.
-3. **This install's own address, not `roll.sh/`**: once #2015 lands with `useSiteHost`
-   (lib/site.ts), New organisation and an org's rename (`orgs/new-org.tsx`,
-   `owner/org-settings.tsx`, from #1996) use it too, and `conventions.test.ts` fails a literal
-   `roll.sh/${…}` in a component outside marketing.
-4. **Other threads' dashboard work as it lands**: code hosts (#2015, #2018), roll CI's runs and
-   live logs (#2030). Sweep, axe and drive each.
-5. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+1. **Other threads' dashboard work as it lands**: code hosting's runner settings for people's own
+   machines (after #2082), previews' next session work, apps' review 19. On the e2e's kept rolld
+   (rebuild it from main first: it predates #2130's `did`/`then`): `pv-restart.sh`, then
+   `review-1206/flows-real.py`; keyboard sweeps are `review-1206/focus-real.mjs` and `focus-return.mjs`.
+2. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-6. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+3. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
@@ -865,6 +856,131 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   (`review-1206/whatif.mjs`): Save waits for the replay, Escape puts the field back unsaved, Save
   saves. On a phone a changed request's route ran out of the review's panel and lost its last
   segment; it wraps (#2039).
+- Orgs as people use them (#1996), driven on a rolld from main (another thread's build, linked, on
+  a copy of the home) with a mail outbox (`review-1206/orgs.mjs`, `orgs-check.mjs`): grace made an
+  org, invited bea by email, bea accepted from her own browser, grace switched to it. An org's Home
+  still read every project for its secrets to fix (grace's own `shop` key), its setup checklist,
+  attention, ideas and recently deleted; they read the context's projects now (`inContext()`,
+  tested). Leave and Remove a member were one click though they end leases and confined tokens;
+  they ask in roll's own dialog (the public frame mounts its own `ConfirmHost`). The only owner was
+  offered Leave the API refuses; same-named orgs read alike in the switcher; an invite's link was
+  cut (#2048). Billing answers 503 `billing_off` here, so its pages weren't driven.
+- The entry every page loads grew 433 KiB to 473 with #1996, by source against the commit before:
+  the public header (in the entry for route skeletons) took an account menu that imported the orgs
+  seam and through it the merge queue's whole view logic for two permission helpers. Those are
+  `lib/code-perms.ts`, the menu loads its orgs when it opens, and the shell guard covers the public
+  header: 462 KiB, Home 782 to 772 (#2049). The billing month on Home, the sidebar's billing view
+  and the switcher show at once and stay.
+- New organisation and an org's rename said `roll.sh/name` on a self-hosted install; they use #2015's
+  `useSiteHost`, and `conventions.test.ts` fails a `roll.sh/` in a component outside marketing
+  (#2053). The sweep and axe on main at 11:50 (after #2015, #2048, #2049, search's #1972): every
+  page clean at both widths and in both schemes, but the README heading anchor the code-hosting
+  thread fixed in `render.rs` (#2050; the local rolld predates it).
+- Previews' 26th review (#2035) reworked the flows editor (a flow read again with its values when
+  opened, "(a value is set)" in the list): driven again at both widths, nothing to change.
+- Billing with billing on, for the first time (`scripts/billing-fakes.mjs`, the local Stripe and
+  machines stand-ins, `sk_test_` only): bea and ada upgraded Free to Pro through its Checkout and
+  the plan, cap, table and the sidebar's card followed. Back from Checkout (`?checkout=done`) the
+  page said nothing, kept the parameter, and would have read Free if Stripe's webhook trailed the
+  redirect; it says "You're on Pro now", reads again until the plan changes, and drops the
+  parameter (#2058, tested).
+- Moving a project into an org or out of one was a click, though either changes who reaches it
+  (org members get its base role; leaving ends their leases and confined tokens). Both ask and say
+  so (#2059).
+- An org's billing as its owner, and billing's whole lifecycle, on the stand-ins (bea's org: Team
+  through Checkout; usage fed through the machines feed past the included $100; a failed payment,
+  the invoice paid, the subscription cancelled): overage, a projection held at the cap, the day the
+  cap is reached, spend by machine, a settled statement, the past-due banner and the fall back to
+  free all hold. Reached from an org's settings, its billing kept the person's own context (the
+  sidebar's card said their own Pro beside the org's Team); billing follows the page's owner now,
+  as projects did (`useFollowScope`, #2062). A failed payment showed only on billing and Home; the
+  sidebar's card says it on every page (#2064). The drives keep each person's session now
+  (`review-1206/lib-head.mjs.txt`), so sign-in codes aren't spent.
+- Billing and the org pages with real data at 390 and 1440 px, dark and light, with axe
+  (`review-1206/phone-billing.mjs`): on a phone the spend table hid what a machine was (it goes
+  under the resource now); the past-due banner was an `<li role="status">`, a list with no item in
+  it to axe (serious; the wrapper is the live region now), and on a phone its words were squeezed
+  beside its button; members' names and addresses were cut with no title, and your own row on
+  People squeezed your name to "bea y…" (#2066). Every one of those pages is clean after.
+- Previews' flows on a copy of their data (#2068): a run that couldn't use copies says why under
+  its flow, and one that did says "on a copy of the data"; driven at both widths, nothing to change.
+- roll CI's pages (#2076), driven with real runs: a change on a local repo with two `roll.toml`
+  checks the Docker runner ran (`test`, 400 coloured lines and a pause; `lint`, failing with exit
+  3), then the repo's CI tab, both runs' pages and the change's checks at 1440 and 390 px in both
+  schemes (`review-1206/ci.mjs`). The tab and the run pages are clean. On the change page a failed
+  check's log excerpt scrolled sideways in its narrow column out of a keyboard's reach (it wraps
+  now), a diff's file frame that scrolls couldn't take the keyboard (a labelled, focusable region
+  now), and light mode's comments, strings and diff line numbers were under 4.5:1 (a step darker
+  in light only) (#2083).
+- access's token list searching on the server (#2074) invites pasting a token to find it. The
+  browser turned a pasted token into its hint only when the box held exactly a token: a config line
+  (`ROLL_TOKEN=rlt_…`), a header, quotes, roll's longer prefixes (`rlph_`, `rlbt_`, `rlmc_`,
+  `rpb_`) or a cut-off paste went out whole in the URL's `q`. A whole secret anywhere in the text
+  is sent as its hint now, any other run of a secret's characters is dropped to its prefix, tested
+  (SECURITY, #2088; the server-side scrub is the access thread's).
+- previews' project sessions list (#2079), driven with its route answered from a fixture: the
+  Previews header's buttons pushed Rules off a phone (they wrap), main's session read "main main",
+  and a session's cut error had no title (#2090).
+- previews' flow checks and failed results (#2092): the list and editor say where and why a flow
+  failed; on a phone a typed value was squeezed to "a val" beside the new Add a check (its own line
+  now, #2105).
+- search's "From a roll stream" (#2063) asked for a stream and topic as blank text: it offers the
+  person's streams and the chosen one's topics as they type, any name or id still taken (#2106).
+- A real flows run, at last (previews' e2e kept on main fb9f912eb2 after #2102 and #2110): a
+  passing flow and one checking for an element that isn't there, run on main's preview, then on
+  the change's after a push (`broken_on_main`). Driven in the Rules dialog, the preview sheet and
+  the change page, at 1440 and 390 px in both schemes (`review-1206/flows-real.mjs`,
+  `flows-results.mjs`). On a wide dialog a failed run's reason wrapped right-aligned into a ragged
+  block (its own line under the row now), and the run's one reason it couldn't use copies of the
+  data was said under every flow (once under the list when it's the same). axe found two things
+  under 4.5:1 that fixtures never showed: the change page dimmed stale and dismissed reviews to
+  2.9:1 (their chip says it; no dimming) and an opened preview row's subtle text was 4.24:1
+  (muted there) (#2117).
+- axe over real data (`review-1206/a11y-real.mjs`: 26 pages against the e2e's kept rolld, both
+  schemes): the Databases page's SQL box had no name, and secrets' "+2 previews" header note,
+  shown only when a project has preview environments, was 2.07:1 (#2119). Every page is clean after.
+- A reply to a preview's note on the change page read "Reply on the preview · `rv_n8ccm8ne32vrf1`":
+  it names the note by its words now, linked to it in the timeline (the body, previews' and code's
+  contract, is unchanged; the helpers are `lib/preview-replies.ts`, #2122).
+- apps' RabbitMQ template (#2108) sat in the Add list beside roll's own Queues with nothing to tell
+  them apart ("RabbitMQ-compatible vhost" against "RabbitMQ 4 message broker"): "RabbitMQ-compatible,
+  run by roll" and "Your own RabbitMQ 4 broker" now (#2124). Code hosts' merge-request authors
+  (`ChangeAuthor`, "ada on GitLab") and GitLab's rotate hint (#2111) read well.
+- The keyboard, against the e2e's kept rolld. Tabbing through 24 pages (`review-1206/focus-real.mjs`,
+  each focused control's look against its unfocused one): a preview row showed nothing focused.
+  Tailwind 4's `outline-none` sets the outline's style to none, so `focus-visible:outline-2` drew a
+  styleless outline; four places had it (preview rows, notes, sessions, automation templates), and
+  a conventions rule now fails on the pattern (#2127). Escape and focus going back
+  (`focus-return.mjs`): the ⌘K palette closes from its own Escape, and Base UI only gives focus back
+  when it closed the dialog itself, so focus fell to the page's body; every `DialogSheet` now gives
+  it back to what opened it, however it closed (#2128).
+- Every overlay with a scrim is a modal dialog now. Five were hand-rolled with no role, no name and
+  no focus handling, so Tab walked the page behind the scrim and closing them left focus nowhere:
+  tasks' and storage's detail drawer (#2131), the phone's navigation (Escape didn't close it either),
+  a repo's Go to file and its `?` keys sheet (#2132), and roll code's token sign-in (#2140). They
+  share `components/use-modal.ts`: focus in and kept there (past an `inert` closed menu), Escape
+  closes, focus back to what opened it; no Base UI on those pages. Their scrims are `--scrim`.
+- apps' template password rotation (#2125): Rotate is off before a deploy and now says why, and
+  "0 redeployed" is "nothing links it yet" (#2143).
+- previews' linked sessions (#2130) took `?of=` and `?session=` from the address into API paths.
+  `encodeURIComponent` keeps dots, so `of=..` walked the browser's call to another route of roll's
+  API with the viewer's session (GETs only, the answer dropped). `lib/api-path.ts` refuses a dot
+  segment in any spelling where requests leave the dashboard (`roll-api`, `code-call`, previews'
+  replay fetches), and the route takes only `pvs_…`/`pv_…` ids (SECURITY, #2148). My first try threw
+  while rendering and showed the next bug: a page's error under the dashboard's frame drew a whole
+  second frame inside the content area (`InFrame` under a layout that had drawn `AppShell`); inside
+  a frame it's only the content area now (#2149).
+- previews' flaky flows (#2120): a second try's first failure is on a line of its own, not in the
+  row's right-hand slot; "failed twice" for one reason; "failed on timing at" (#2150). Its session
+  filters (#2130) wrap at 390 px and pass axe; light mode's red text was 3.9:1 on its own tint in
+  every error box (`#bf160c` now), and a failed load also said "No kept session matches" (#2153).
+- Every request to roll's API checks its path now, not only the two call layers: `apiUrl(path)`
+  (`lib/roll-api.ts`) for the 26 direct fetches and the upload a codemod rewrote (it parses nested
+  template literals), `streamSse` refusing a walking URL once instead of retrying it, and a
+  conventions rule against `fetch(`${ROLL_API}…`)` anywhere in `src/` (SECURITY, #2156).
+- Read and nothing to change: roll CI's follow-up (an outside reporter's link http(s) only, why a
+  log is incomplete), access's checkup saying when its scan looked (#2084), and the cut-off naming
+  code tokens and machine links (#2093).
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who

@@ -160,9 +160,9 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
         products: on.to_vec(),
         // The audit log's hash chain and digests (docs/permissions.md, "Tamper evidence"): with
         // the deployment key only.
-        audit_key: args.secret_key().and_then(|k| roll_access::audit_chain::AuditKey::new(&k)),
+        audit_key: args.deployment_key().and_then(roll_access::audit_chain::AuditKey::with_keys),
         // MCP Events' webhook signing key (`v1a,`), sealed the same way; its own key.
-        events_key: args.secret_key().and_then(|k| roll_access::events_key::EventsKey::new(&k)),
+        events_key: args.deployment_key().and_then(roll_access::events_key::EventsKey::with_keys),
         ..Default::default()
     };
     if config.audit_key.is_none() {
@@ -281,15 +281,15 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
 
 /// Audit sinks (roll_access::sinks): delivered through roll-net's private-address guard, without
 /// redirects, in 10 seconds, reading at most 64 KiB of the answer; each sink's secret sealed with
-/// the deployment key (`Args::secret_key`). Every node sweeps; a claim in the store keeps a batch to one of them.
+/// the deployment key (`Args::deployment_key`). Every node sweeps; a claim in the store keeps a batch to one of them.
 /// `ROLL_ACCESS_SINK_ALLOW_PRIVATE` lets a sink be plain http on a private address (local
 /// development only).
-pub fn sinks(access: &Arc<Access>, secret_key: Option<&str>) {
-    let Some(key) = secret_key else {
+pub fn sinks(access: &Arc<Access>, keys: Option<&roll_keyring::DeploymentKeys>) {
+    let Some(key) = keys else {
         tracing::info!("audit sinks are off: they need ROLL_SECRET_KEY");
         return;
     };
-    let sealer = match code_review::secret::Sealer::new(key) {
+    let sealer = match code_review::secret::Sealer::with_keys(key) {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(error = %e, "audit sinks are off");
@@ -332,8 +332,8 @@ fn sink_aad(prefix: &str, id: &str) -> String {
 /// MCP Events' webhook callbacks (roll_access::event_subs): a transport of their own, as audit
 /// sinks' is, since an agent chooses these URLs and an admin a sink's. `ROLL_MCP_EVENTS_ALLOW_PRIVATE`
 /// lets a callback be plain http on a private address (local development only).
-pub fn event_hooks(access: &Arc<Access>, secret_key: Option<&str>) {
-    let Some(sealer) = secret_key.and_then(|k| code_review::secret::Sealer::new(k).ok()) else {
+pub fn event_hooks(access: &Arc<Access>, keys: Option<&roll_keyring::DeploymentKeys>) {
+    let Some(sealer) = keys.and_then(|k| code_review::secret::Sealer::with_keys(k).ok()) else {
         tracing::info!("MCP Events' webhooks are off: they need ROLL_SECRET_KEY");
         return;
     };
@@ -435,11 +435,11 @@ impl roll_access::sinks::SinkTransport for SinkPost {
 /// `/v1/mcp`. Its client resolves public addresses only and follows no redirect;
 /// `ROLL_MCP_GATEWAY_ALLOW_PRIVATE` lets an upstream be plain http on a private address (local
 /// development only). An upstream's credential is sealed with the deployment key
-/// (`Args::secret_key`), bound to the upstream's id; without the key upstreams take none. One in a
+/// (`Args::deployment_key`), bound to the upstream's id; without the key upstreams take none. One in a
 /// project may be a `roll://` reference instead, read through `secrets` (`secrets::ForMcp`).
 /// Stdio servers run on roll apps (`stdio`: `apps::ForMcp`) when this node runs apps.
-pub fn mcp_gateway(access: &Arc<Access>, secret_key: Option<&str>, secrets: Option<Arc<dyn roll_mcp::gateway::SecretRefs>>, stdio: Option<Arc<dyn roll_mcp::gateway::stdio::Apps>>, locked: bool, api_url: String, web_url: String) -> Option<Arc<roll_mcp::gateway::Gateway>> {
-    let seal = match secret_key.map(code_review::secret::Sealer::new) {
+pub fn mcp_gateway(access: &Arc<Access>, keys: Option<&roll_keyring::DeploymentKeys>, secrets: Option<Arc<dyn roll_mcp::gateway::SecretRefs>>, stdio: Option<Arc<dyn roll_mcp::gateway::stdio::Apps>>, locked: bool, api_url: String, web_url: String) -> Option<Arc<roll_mcp::gateway::Gateway>> {
+    let seal = match keys.map(code_review::secret::Sealer::with_keys) {
         Some(Ok(s)) => Some(Arc::new(UpstreamSeal(s)) as Arc<dyn roll_mcp::gateway::Seal>),
         Some(Err(e)) => {
             tracing::warn!(error = %e, "MCP upstreams take no credential");

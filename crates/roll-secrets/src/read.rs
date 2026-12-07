@@ -58,8 +58,9 @@ impl Row {
 const ROW_COLUMNS: &str = "id, env_id, path, key, owner, version, value, fp, comment, tags, link, updated_at, updated_by, refs, project_id, expires_at, weak, COALESCE(linked_by, updated_by)";
 /// [`ROW_COLUMNS`] as a digest reads them: what goes into its hash (key, id, version, link, the
 /// references), the tags (whether a key is sensitive, for its [`Stamps`]), and the value only of a
-/// row from before references were kept. The rest are blank.
-const DIGEST_COLUMNS: &str = "id, env_id, path, key, owner, version, CASE WHEN refs IS NULL THEN value END, '', '', tags, link, updated_at, '', refs, project_id, expires_at, NULL, ''";
+/// row from before references were kept, and a link's writer (whether it still may: a lapsed live
+/// link moves the digest, `Secrets::live_mark`). The rest are blank.
+const DIGEST_COLUMNS: &str = "id, env_id, path, key, owner, version, CASE WHEN refs IS NULL THEN value END, '', '', tags, link, updated_at, '', refs, project_id, expires_at, NULL, CASE WHEN link IS NULL THEN '' ELSE COALESCE(linked_by, updated_by) END";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
     Ok(Row {
@@ -167,6 +168,10 @@ pub struct Values {
     pub values: BTreeMap<String, Value>,
     pub problems: Vec<Problem>,
     pub leases: Vec<String>,
+    /// When each of `leases` ends (ms), as the lease list's `expires_at` says: a consumer renews
+    /// before then without asking. Absent with no leases.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub lease_ends: BTreeMap<String, i64>,
     /// Keys whose value is a dynamic link's short-lived credential (it ends with its lease: a
     /// consumer that can't renew it, such as a service that scales to zero, should refuse them).
     pub dynamic: Vec<String>,
@@ -504,8 +509,9 @@ pub(crate) struct Digested {
     /// Every frozen folder it read past (project, environment, folder): the caller passed each
     /// freeze ([`Caller::passes_freeze`]).
     passed: BTreeSet<(String, String, String)>,
-    /// Every live link stamped, with its generation and its value's fingerprint then.
-    live: Vec<(Link, i64, String)>,
+    /// Every live link stamped, with who wrote it, its generation and its mark then
+    /// ([`Secrets::live_mark`]).
+    live: Vec<(Link, String, i64, String)>,
     /// Whether it may be reused: nothing it read failed.
     keep: bool,
     /// Each key's stamp, for a watcher's delta read; `None` where it couldn't be proven exact.
@@ -929,6 +935,18 @@ impl Secrets {
     /// stored with it for leak matching when this node hasn't stored that one yet: read first, a
     /// rotation in between leaves the new value under the old generation, which matching skips,
     /// never the old value under the new one.
+    /// A live link's mark in a digest: `lapsed` once whoever wrote it may no longer do what it
+    /// reads ([`Secrets::linker_reaches`]: a read refuses it then, so its digest moves and a
+    /// watcher, `roll run --watch` or a sync, sees the change, and the resource isn't read on their
+    /// behalf); else its value's fingerprint ([`Secrets::live_fp`]).
+    #[allow(clippy::too_many_arguments)]
+    fn live_mark(&self, project: &str, dek: &Dek, l: &Link, by: &str, generation: i64, members: Option<&BTreeSet<(String, String)>>, reads: &mut crate::links::ReadMemo) -> Result<String> {
+        if !self.linker_reaches(by, l)? {
+            return Ok("lapsed".into());
+        }
+        Ok(self.live_fp(project, dek, l, generation, members, reads))
+    }
+
     fn live_fp(&self, project: &str, dek: &Dek, l: &Link, generation: i64, members: Option<&BTreeSet<(String, String)>>, reads: &mut crate::links::ReadMemo) -> String {
         if members.is_some_and(|m| !m.contains(&(l.kind.clone(), l.r#ref.clone()))) {
             return "gone".into();
@@ -1163,7 +1181,7 @@ impl Secrets {
         self.read_quota(caller)?;
         let narrowed = self.caller_for(project, slug, caller)?;
         let (v, problems, leases) = self.reveal_entry(project, slug, &path, key, resolve, &narrowed)?;
-        self.audit_now(project, &narrowed, "secrets.reveal", Some(slug), Some(&path), &[key.to_string()], &format!("revealed {key}{}", lease_note(&leases)));
+        self.audit_read(project, &narrowed, "secrets.reveal", Some(slug), Some(&path), &[key.to_string()], &format!("revealed {key}{}", lease_note(&leases)))?;
         Ok((v, problems))
     }
 
@@ -1292,17 +1310,18 @@ impl Secrets {
         if let Some(p) = problem {
             return Err(Refusal::Unusable(format!("{key} doesn't resolve: {p}")));
         }
-        match once {
+        let audited = match once {
             Some(Once { by, use_id, purpose, to, .. }) => {
                 let to = match to {
                     Some(t) if names::sensitive(&e.row.tags) => format!(", a sensitive key, opted in for {use_id}, sent only to {t}"),
                     Some(t) => format!(", sent only to {t}"),
                     None => String::new(),
                 };
-                self.audit_now(project, by, "secrets.use", Some(slug), Some(path), &[key.to_string()], &format!("used {key} once for {} ({purpose}), as {}{to}", resource.consumer(), by.made_by()))
+                self.audit_read(project, by, "secrets.use", Some(slug), Some(path), &[key.to_string()], &format!("used {key} once for {} ({purpose}), as {}{to}", resource.consumer(), by.made_by()))
             }
-            None => self.audit_now(project, &narrowed, "secrets.resolve", Some(slug), Some(path), &[key.to_string()], &format!("resolved {key} for {consumer}{chosen}")),
-        }
+            None => self.audit_read(project, &narrowed, "secrets.resolve", Some(slug), Some(path), &[key.to_string()], &format!("resolved {key} for {consumer}{chosen}")),
+        };
+        audited.map_err(Refusal::Failed)?;
         Ok(Resolved { value, version: e.row.version, expires_at: e.row.expires_at, placeholder: None })
     }
 
@@ -1452,7 +1471,8 @@ impl Secrets {
             }
             values.insert(e.row.key.clone(), v);
         }
-        let leases = r.finish(slug)?;
+        let lease_ends = r.finish_with_ends(slug)?;
+        let leases: Vec<String> = lease_ends.keys().cloned().collect();
         let mut placeholders = vec![];
         if !to_issue.is_empty() {
             let env_id = self.db.read(|c| envs::by_slug(c, project, slug))?.id;
@@ -1478,13 +1498,13 @@ impl Secrets {
             Some(c) => format!("resolved {} for {c}{as_placeholders}{}", crate::write::plural(keys.len(), "value"), lease_note(&leases)),
             None => format!("exported {}{}", crate::write::plural(keys.len(), "value"), lease_note(&leases)),
         };
-        self.audit_now(project, caller, action, Some(slug), Some(&path), &keys, &summary);
+        self.audit_read(project, caller, action, Some(slug), Some(&path), &keys, &summary)?;
         let ours = |e: &&Entry| !followed.iter().any(|f| f.name == e.row.key);
         let dynamic = entries.iter().filter(ours).filter(|e| e.row.link.as_ref().is_some_and(|l| l.mode == Mode::Dynamic)).map(|e| e.row.key.clone()).collect();
         let links: Vec<Linked> = entries.iter().filter(ours).filter_map(|e| e.row.link.as_ref().map(|l| Linked::of(&e.row.key, l))).collect();
         let linked = links.iter().map(|l| l.name.clone()).collect();
         let plain = entries.iter().filter(ours).filter(|e| names::plain(&e.row.tags) || e.row.link.as_ref().is_some_and(|l| self.plain_field(l))).map(|e| e.row.key.clone()).collect();
-        Ok(Values { values, problems, leases, dynamic, linked, links, plain, withheld, sensitive, followed, placeholders })
+        Ok(Values { values, problems, leases, lease_ends, dynamic, linked, links, plain, withheld, sensitive, followed, placeholders })
     }
 
     /// A folder's own values as they were after change `seq` (or at time `at`): what was stored
@@ -1556,8 +1576,8 @@ impl Secrets {
             }
         }
         let keys: Vec<String> = values.keys().cloned().collect();
-        self.audit_now(project, caller, "secrets.export", Some(slug), Some(&path), &keys, &format!("exported {} as of change #{seq}", crate::write::plural(keys.len(), "value")));
-        Ok((seq, Values { values, problems, leases: vec![], dynamic: vec![], linked, links, plain, withheld, sensitive: vec![], followed, placeholders: vec![] }))
+        self.audit_read(project, caller, "secrets.export", Some(slug), Some(&path), &keys, &format!("exported {} as of change #{seq}", crate::write::plural(keys.len(), "value")))?;
+        Ok((seq, Values { values, problems, leases: vec![], lease_ends: BTreeMap::new(), dynamic: vec![], linked, links, plain, withheld, sensitive: vec![], followed, placeholders: vec![] }))
     }
 
     /// What moves when the project's values may have: its change counter and its resources'
@@ -1669,10 +1689,15 @@ impl Secrets {
         if d.live.is_empty() {
             return Ok(true);
         }
-        let generations = self.db.read(|c| d.live.iter().map(|(l, _, _)| generation(c, l)).collect::<Result<Vec<i64>>>())?;
+        let generations = self.db.read(|c| d.live.iter().map(|(l, _, _, _)| generation(c, l)).collect::<Result<Vec<i64>>>())?;
         let members = self.members(project).ok();
         let mut reads = crate::links::ReadMemo::default();
-        Ok(d.live.iter().zip(generations).all(|((l, generation, fp), now)| now == *generation && self.live_fp(project, dek, l, now, members.as_ref(), &mut reads) == *fp))
+        for ((l, by, generation, fp), now) in d.live.iter().zip(generations) {
+            if now != *generation || self.live_mark(project, dek, l, by, now, members.as_ref(), &mut reads)? != *fp {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn compute_digest(&self, project: &str, slug: &str, path: &str, dek: &Dek, caller: &Caller) -> Result<Digested> {
@@ -1742,7 +1767,7 @@ impl Secrets {
         let reaches = |k: &str| crate::access::reaches(caller, Action::Read, &Scope::at(project, slug, path), k);
         let mut h = Sha256::new();
         let mut dynamic = false;
-        let mut live: Vec<(Link, i64, String)> = vec![];
+        let mut live: Vec<(Link, String, i64, String)> = vec![];
         let mut keep = true;
         let members = OnceCell::new();
         // Each row's line in the hash, by row id, worked out once (its stamp reads it again).
@@ -1771,9 +1796,9 @@ impl Secrets {
                     if generation > 0 {
                         rotated = format!("\0{generation}");
                     }
-                    let fp = self.live_fp(project, dek, l, generation, members.get_or_init(|| self.members(project).ok()).as_ref(), &mut reads);
+                    let fp = self.live_mark(project, dek, l, &e.row.linked_by, generation, members.get_or_init(|| self.members(project).ok()).as_ref(), &mut reads)?;
                     now = format!("\0live:{fp}");
-                    live.push((l.clone(), generation, fp));
+                    live.push((l.clone(), e.row.linked_by.clone(), generation, fp));
                 }
                 format!("{}\0{}\0{}\0{}\0{}{rotated}{now}\n", e.row.key, e.env, e.row.id, e.row.version, e.row.link.as_ref().map(json).unwrap_or_default())
             };
@@ -2008,7 +2033,7 @@ impl Secrets {
             let sensitive = stamps.keys.iter().filter(|k| k.flags & TAINTED != 0 && answered(k)).map(|k| k.key.to_string()).collect();
             let links: Vec<Linked> = stamps.keys.iter().filter_map(|k| k.link.as_ref().map(|l| Linked { name: k.key.to_string(), kind: l.0.to_string(), r#ref: l.1.to_string() })).collect();
             let linked = links.iter().map(|l| l.name.clone()).collect();
-            let v = Values { values, problems, leases: vec![], dynamic: named(DYNAMIC), withheld, sensitive, linked, links, plain: named(PLAIN), followed: vec![], placeholders: vec![] };
+            let v = Values { values, problems, leases: vec![], lease_ends: BTreeMap::new(), dynamic: named(DYNAMIC), withheld, sensitive, linked, links, plain: named(PLAIN), followed: vec![], placeholders: vec![] };
             Delta { delta: true, digest: d.digest.clone(), basis: basis.clone(), removed, stamps: sent, values: v }
         };
         // The stamp the caller holds for a key, if it's the key's now.
@@ -2042,7 +2067,8 @@ impl Secrets {
             }
             values.insert(e.row.key.clone(), v);
         }
-        let leases = r.finish(slug)?;
+        let lease_ends = r.finish_with_ends(slug)?;
+        let leases: Vec<String> = lease_ends.keys().cloned().collect();
         // Gone since the stamps were taken: no longer answered.
         removed.extend(changed.iter().filter(|k| !values.contains_key(&*k.key) && held.stamps.contains_key(&*k.key)).map(|k| k.key.to_string()));
         let all: Vec<String> = stamps.keys.iter().map(|k| k.key.to_string()).collect();
@@ -2054,10 +2080,11 @@ impl Secrets {
         problems.extend(typed);
         let keys: Vec<String> = values.keys().cloned().collect();
         let gone = if removed.is_empty() { String::new() } else { format!(", {} no longer there", removed.len()) };
-        self.audit_now(project, &narrowed, "secrets.export", Some(slug), Some(&path), &keys, &format!("exported {} changed since the reader's last read{gone}{}", crate::write::plural(keys.len(), "value"), lease_note(&leases)));
+        self.audit_read(project, &narrowed, "secrets.export", Some(slug), Some(&path), &keys, &format!("exported {} changed since the reader's last read{gone}{}", crate::write::plural(keys.len(), "value"), lease_note(&leases)))?;
         let sent = changed.iter().filter(|k| values.contains_key(&*k.key)).map(|k| (k.key.to_string(), hex16(k.stamp))).collect();
         let mut out = lists(values, problems, removed, sent);
         out.values.leases = leases;
+        out.values.lease_ends = lease_ends;
         Ok(out)
     }
 
@@ -2136,7 +2163,7 @@ impl Secrets {
             }
             (None, None) => return Err(Error::NotFound(format!("version {version} of {key} is a deletion, or its value was purged"))),
         };
-        self.audit_now(project, caller, "secrets.reveal", Some(slug), Some(&path), &[key.to_string()], &format!("revealed version {version} of {key}"));
+        self.audit_read(project, caller, "secrets.reveal", Some(slug), Some(&path), &[key.to_string()], &format!("revealed version {version} of {key}"))?;
         Ok(v)
     }
 
@@ -2654,11 +2681,16 @@ impl<'a> Resolver<'a> {
 
     /// Record the leases of the dynamic credentials this resolve issued; revoke them if that
     /// fails. Returns their ids.
-    pub fn finish(self, _slug: &str) -> Result<Vec<String>> {
+    pub fn finish(self, slug: &str) -> Result<Vec<String>> {
+        Ok(self.finish_with_ends(slug)?.into_keys().collect())
+    }
+
+    /// [`Resolver::finish`], with when each lease ends (ms), for an answer's `lease_ends`.
+    pub fn finish_with_ends(self, _slug: &str) -> Result<BTreeMap<String, i64>> {
         self.s.note_read(self.project, &self.read, self.caller);
         let issued: Vec<_> = self.issued.into_iter().filter_map(|((env_id, _, _, _), r)| r.ok().map(|(_, handle, link, at, id)| (env_id, handle, link, at, id))).collect();
         if issued.is_empty() {
-            return Ok(vec![]);
+            return Ok(BTreeMap::new());
         }
         let now = self.s.db.now_ms()?;
         let consumer = self.consumer.clone();
@@ -2666,13 +2698,13 @@ impl<'a> Resolver<'a> {
         // Under an approval that ends: the lease ends then too (the sweeper revokes it).
         let cap = |id: &str| self.capped.get(id).and_then(|(a, ..)| a.until).unwrap_or(i64::MAX);
         let project = self.project.to_string();
-        let ids: Vec<String> = issued.iter().map(|i| i.4.clone()).collect();
-        crate::metrics::Counters::add(&self.s.counters.dynamic_issued, ids.len() as u64);
+        let ends: BTreeMap<String, i64> = issued.iter().map(|(_, _, link, _, id)| (id.clone(), (now + link.ttl_minutes() as i64 * 60_000).min(cap(id)))).collect();
+        crate::metrics::Counters::add(&self.s.counters.dynamic_issued, ends.len() as u64);
         let res = self.s.db.write(|c| {
             for (env_id, handle, link, (key, path), id) in &issued {
                 c.execute(
                     "INSERT INTO leases (id, project_id, env_id, key, path, kind, link, handle, consumer, issued_at, expires_at, revoked_at, issued_by) VALUES (?, ?, ?, ?, ?, 'dynamic', ?, ?, ?, ?, ?, NULL, ?)",
-                    params![id, project, env_id, key, path, json(link), json(handle), consumer, now, (now + link.ttl_minutes() as i64 * 60_000).min(cap(id)), by],
+                    params![id, project, env_id, key, path, json(link), json(handle), consumer, now, ends[id], by],
                 )?;
             }
             Ok::<_, Error>(())
@@ -2694,7 +2726,7 @@ impl<'a> Resolver<'a> {
                 self.s.audit_now(&project, &named, "lease.issue", Some(env), Some(path), std::slice::from_ref(key), &format!("issued {key}'s dynamic credential ({id}) under elevation {}, ending by {until}", a.id));
             }
         }
-        Ok(ids)
+        Ok(ends)
     }
 }
 

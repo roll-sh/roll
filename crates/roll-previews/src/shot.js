@@ -87,6 +87,18 @@ listeners.add((m) => {
   else if (m.method === "Network.responseReceived" && p.response?.status >= 400) keep(failed, `${p.response.status} ${p.response.url}`);
   else if (m.method === "Network.loadingFailed" && !p.canceled) keep(failed, `${p.errorText} ${p.requestId}`);
 });
+// The page's requests still unanswered, by id: when each was sent (an event stream's never ends,
+// so it isn't one). A flow's wait that ran out while one sent in the last 10 s was still out is
+// timing, tried once more; on a page at rest, the step can't run (docs/previews.md, "A flow that
+// fails only on timing is replayed once more").
+const unanswered = new Map();
+listeners.add((m) => {
+  const p = m.params || {};
+  if (m.method === "Network.requestWillBeSent" && p.type !== "EventSource") {
+    if (unanswered.size >= 1000) unanswered.delete(unanswered.keys().next().value);
+    unanswered.set(p.requestId, Date.now());
+  } else if (m.method === "Network.loadingFinished" || m.method === "Network.loadingFailed") unanswered.delete(p.requestId);
+});
 // Every check below runs in a world of its own (an isolated world, as an extension's content
 // scripts do): the page's DOM, but none of its JavaScript, so its code can't replace JSON,
 // String, PerformanceObserver or axe and report what it likes. Without that world, no check.
@@ -165,6 +177,19 @@ const SEO = `JSON.stringify({
 // type, whether it's required and its allowed values, and each 2xx response field's type, with
 // `$ref`s inside the document followed (fields to a depth of 4). At most 5000 lines; roll checks
 // each line's shape (`roll_previews::openapi`).
+// Only the pages ($PAGES_ONLY: a flows' run on a copy of the data): the first page is loaded and
+// pictured (its sign-in and cookies are the pages'), but none of its checks or its phone width
+// are taken, which the screenshot run beside it takes.
+const PAGES_ONLY = process.env.PAGES_ONLY === "1";
+// The most other pages a run takes: 10, or a flows' run's every checkpoint (5 flows of 3: roll's
+// `runtime::pages_budget`, which reads as many back).
+const MAX_PAGES = PAGES_ONLY ? 15 : 10;
+// How long one of them may take: past it (a page whose script never yields, a renderer that
+// stopped answering) it's said as broken and the run goes on to the next.
+const PAGE_MS = 90000;
+// A white pixel: a flow's checkpoint whose page broke and gave no picture of its own still has
+// one, so its failure is kept and reviewed.
+const BLANK_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
 const OPENAPI = /^\/[^\s#"'`]{0,199}$/.test(process.env.OPENAPI || "") ? process.env.OPENAPI : null;
 const API = OPENAPI && `(async () => {
   const c = new AbortController();
@@ -436,10 +461,10 @@ const STATES = (() => {
   }
 })();
 // The project's flows ($FLOWS: name → {page, steps, stop?}; docs/previews.md, "Flows"): steps a
-// team member took, from their session replay, replayed from the page's load to each checkpoint
-// (`"shot"`; the page `flow:<name>.<n>` is its nth). Steps roll cut at one it can't replay come
-// with why (`stop`). Each element is waited for up to 5 s, all of them 20 s; the replay stays on
-// the preview's own origin.
+// team member took, from their session replay, and the assertions the team added, replayed once
+// from the page's load, each checkpoint (`"shot"`; the page `flow:<name>.<n>` is its nth) taken
+// on the way. Steps roll cut at one it can't replay come with why (`stop`). Each element is
+// waited for up to 5 s, all of them 20 s; the replay stays on the preview's own origin.
 const FLOWS = (() => {
   try {
     const f = JSON.parse(process.env.FLOWS || "{}");
@@ -506,50 +531,97 @@ const step = async (sessionId, s, until) => {
   return "a step roll doesn't know";
 };
 // One step of a flow: its element waited for (5 s at most), then done as a state's step is. A
-// typed step without its value is never typed.
+// typed step without its value is never typed. What stopped it, if anything: {why, waited}
+// (`waited`: what it waited for never came, an element or an assertion).
 const flowStep = async (sessionId, s, until) => {
   const target = typeof s.click === "string" ? s.click : Array.isArray(s.type) ? s.type[0] : Array.isArray(s.press) ? s.press[0] : null;
+  let came = true;
   if (typeof target === "string") {
     const by = Math.min(until, Date.now() + 5000);
+    came = false;
     while (Date.now() < by) {
       const r = await checkIn({ expression: `!!document.querySelector(${JSON.stringify(target)})`, returnByValue: true }, sessionId).catch(() => null);
-      if (r?.result?.value === true) break;
+      if (r?.result?.value === true) {
+        came = true;
+        break;
+      }
       await sleep(100);
     }
   }
-  if (typeof s.click === "string") return step(sessionId, { click: s.click }, until);
-  if (Array.isArray(s.type) && s.type.length === 2) return typeof s.type[1] === "string" ? step(sessionId, { type: s.type }, until) : `type ${s.type[0]}: its value wasn't kept; give one in the flow`;
+  const said = (why) => (why ? { why, waited: !came } : null);
+  if (typeof s.click === "string") return said(await step(sessionId, { click: s.click }, until));
+  if (Array.isArray(s.type) && s.type.length === 2) return said(typeof s.type[1] === "string" ? await step(sessionId, { type: s.type }, until) : `type ${s.type[0]}: its value wasn't kept; give one in the flow`);
   if (Array.isArray(s.press) && s.press.length === 2 && typeof s.press[0] === "string") {
     const r = await checkIn({ expression: `(() => { const el = document.querySelector(${JSON.stringify(s.press[0])}); if (!el) return false; el.focus(); return true; })()`, returnByValue: true }, sessionId).catch(() => null);
-    return r?.result?.value === true ? step(sessionId, { press: s.press[1] }, until) : `press ${s.press[0]}: nothing matched`;
+    return said(r?.result?.value === true ? await step(sessionId, { press: s.press[1] }, until) : `press ${s.press[0]}: nothing matched`);
   }
   if (typeof s.scroll === "number") {
     await checkIn({ expression: `scrollTo(0, ${Math.max(0, Math.min(Math.floor(s.scroll), 100000))})`, returnByValue: true }, sessionId).catch(() => null);
     await sleep(150);
     return null;
   }
-  if (typeof s.wait === "number") return step(sessionId, { wait: s.wait }, until);
-  return "a step roll doesn't know";
+  if (typeof s.wait === "number") return said(await step(sessionId, { wait: s.wait }, until));
+  // An assertion: waited for up to 5 s (the page may still be answering the step before), then
+  // failed. Its words and selector go in as JSON string literals, only ever compared.
+  const holds = ASSERTS.find(([k]) => typeof s[k] === "string");
+  if (holds) {
+    const [k, test, said] = holds;
+    const by = Math.min(until, Date.now() + 5000);
+    let got = null;
+    for (;;) {
+      got = await checkIn({ expression: test(JSON.stringify(s[k])), returnByValue: true }, sessionId).catch(() => null);
+      if (got?.result?.value === true || Date.now() >= by) break;
+      await sleep(100);
+    }
+    if (got?.result?.value === true) return null;
+    const now = k === "path" ? await checkIn({ expression: "location.pathname", returnByValue: true }, sessionId).catch(() => null) : null;
+    return { why: said(s[k], String(now?.result?.value ?? "").slice(0, 100)), waited: true };
+  }
+  return { why: "a step roll doesn't know", waited: false };
 };
-// A flow's steps from its page's load to its `k`th checkpoint: what stopped them, or null.
-const replayFlow = async (sessionId, flow, k) => {
-  const origin = new URL(process.env.URL).origin;
-  const until = Date.now() + 20000;
-  let shots = 0;
-  for (const s of (Array.isArray(flow.steps) ? flow.steps : []).slice(0, 30)) {
+// A flow's assertions: [key, the check's expression for its JSON-quoted value, what a failure says].
+// Shown means it has a box (`display: none` and detached aren't).
+const SHOWN = (sel) => `[...document.querySelectorAll(${sel})].some((el) => el.getClientRects().length > 0)`;
+const ASSERTS = [
+  ["text", (t) => `(() => { const w = (x) => String(x).replace(/\\s+/g, " ").trim(); return !!document.body && w(document.body.innerText).includes(w(${t})); })()`, (t) => `text "${t}" isn't on the page`],
+  ["present", (sel) => SHOWN(sel), (sel) => `present ${sel}: nothing shown matches`],
+  ["absent", (sel) => `!(${SHOWN(sel)})`, (sel) => `absent ${sel}: still shown`],
+  ["path", (p) => `location.pathname === ${p}`, (p, now) => `path is ${p}: it's ${now}`],
+];
+// Whether the page is still loading: a request it sent in the last 10 s unanswered, or its
+// document not loaded yet (or unreadable: a page between documents).
+const loading = async (sessionId) => {
+  const now = Date.now();
+  if ([...unanswered.values()].some((at) => now - at < 10000)) return true;
+  const r = await checkIn({ expression: "document.readyState", returnByValue: true }, sessionId).catch(() => null);
+  return r?.result?.value !== "complete";
+};
+// Whether the page is still on the preview's origin (a flow's page may have left it).
+const onOrigin = async (sessionId) => {
+  const here = await checkIn({ expression: "location.origin", returnByValue: true }, sessionId).catch(() => null);
+  return here?.result?.value === new URL(process.env.URL).origin;
+};
+// A flow's replay ($FLOWS' `live`: {name, i, shots, until, failed}) on from where it is to its
+// `k`th checkpoint: null, or what stopped it ({why, at, timing}: `at` the step that failed, 1 on,
+// of its steps as listed, none where roll stopped it before a value to give; `timing`: its 20 s
+// ran out, or a wait did while the page was still loading). Its 20 s are the whole flow's.
+const replayFlow = async (sessionId, flow, live, k) => {
+  const steps = (Array.isArray(flow.steps) ? flow.steps : []).slice(0, 30);
+  while (live.i < steps.length) {
+    const s = steps[live.i++];
+    const at = live.i;
     if (s === "shot") {
-      if (++shots === k) return null;
+      if (++live.shots >= k) return null;
       continue;
     }
-    if (Date.now() > until) return "its 20 s were up";
+    if (Date.now() > live.until) return { why: "its 20 s were up", at, timing: true };
     // Never a step on a page another origin serves (a link away, a redirect).
-    const here = await checkIn({ expression: "location.origin", returnByValue: true }, sessionId).catch(() => null);
-    if (here?.result?.value !== origin) return "the page left the preview's origin";
-    const failed = await flowStep(sessionId, s || {}, until);
-    if (failed) return failed;
+    if (!(await onOrigin(sessionId))) return { why: "the page left the preview's origin", at };
+    const failed = await flowStep(sessionId, s || {}, live.until);
+    if (failed) return { why: failed.why, at, timing: Date.now() >= live.until || (failed.waited && (await loading(sessionId))) };
     await sleep(150);
   }
-  return typeof flow.stop === "string" ? flow.stop.slice(0, 200) : "its steps ended before this checkpoint";
+  return { why: typeof flow.stop === "string" ? flow.stop.slice(0, 200) : "its steps ended before this checkpoint", at: null };
 };
 const still = async (sessionId) => {
   await send("Runtime.evaluate", { expression: STILL }, sessionId).catch(() => null);
@@ -851,6 +923,16 @@ const tryIt = async (sessionId) => {
   const { targetId } = await send("Target.createTarget", { url: "about:blank" });
   const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
   await send("Page.enable", {}, sessionId);
+  // A renderer that crashed answers nothing: what waits on it fails now, so its page is said as
+  // broken and the next one loads in a new one.
+  await send("Inspector.enable", {}, sessionId).catch(() => null);
+  listeners.add((m) => {
+    if (m.method !== "Inspector.targetCrashed") return;
+    for (const [id, { fail }] of [...pending]) {
+      pending.delete(id);
+      fail(new Error("the page's renderer crashed"));
+    }
+  });
   // A dialog (`alert`, `confirm`, a "leave this page?") would hold the page until answered:
   // dismissed at once, as Playwright does.
   listeners.add((m) => {
@@ -920,7 +1002,7 @@ const tryIt = async (sessionId) => {
   // Copies: what's caught later (the link check's own requests, other pages) isn't this page's.
   report.errors = errors.slice();
   report.failed = failed.slice();
-  const links = await Promise.race([check({ expression: LINKS, awaitPromise: true, returnByValue: true }, sessionId), sleep(30000).then(() => null)]);
+  const links = PAGES_ONLY ? null : await Promise.race([check({ expression: LINKS, awaitPromise: true, returnByValue: true }, sessionId), sleep(30000).then(() => null)]);
   try {
     report.links = JSON.parse(links?.result?.value || "null");
   } catch {}
@@ -940,8 +1022,8 @@ const tryIt = async (sessionId) => {
       report.api = JSON.parse(api?.result?.value || "null");
     } catch {}
   }
-  report.a11y = await axeReport(sessionId);
-  if (!report.a11y) {
+  report.a11y = PAGES_ONLY ? null : await axeReport(sessionId);
+  if (!report.a11y && !PAGES_ONLY) {
     const a11y = await check({ expression: A11Y, returnByValue: true }, sessionId);
     try {
       report.a11y = JSON.parse(a11y?.result?.value || "null");
@@ -952,6 +1034,7 @@ const tryIt = async (sessionId) => {
   // The same page at a phone's width (390 × 844, at twice the density), to $OUT.phone.png. Best
   // effort: the desktop one is kept whatever happens here.
   try {
+    if (PAGES_ONLY) throw new Error("pages only");
     await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true }, sessionId);
     const again = once("Page.loadEventFired");
     await send("Page.reload", {}, sessionId);
@@ -965,78 +1048,148 @@ const tryIt = async (sessionId) => {
   // page at its other widths (`@768`), each to $OUT.<n>.png, and what went wrong while each
   // loaded to $OUT.pages.json. Best effort too.
   const pages = [];
+  // The flow being replayed: each of its checkpoints after the first goes on from where the one
+  // before left the page (its steps run once: an order placed once), and once it failed, the
+  // rest are taken where it stopped.
+  let live = null;
+  let asked = [];
   try {
-    for (const [n, path] of JSON.parse(process.env.PAGES || "[]").slice(0, 10).entries()) {
-      const width = /^@[1-9][0-9]*$/.test(path) ? Number(path.slice(1)) : null;
-      const mode = /^mode:[a-z0-9-]{1,20}$/.test(path) ? MODES[path.slice(5)] : null;
-      if (mode) {
-        if (mode.color_scheme) await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: mode.color_scheme }] }, sessionId).catch(() => null);
-        if (mode.locale) {
-          await send("Emulation.setLocaleOverride", { locale: mode.locale }, sessionId).catch(() => null);
-          await send("Network.setExtraHTTPHeaders", { headers: { "Accept-Language": mode.locale } }, sessionId).catch(() => null);
-        }
-        if (mode.timezone) await send("Emulation.setTimezoneOverride", { timezoneId: mode.timezone }, sessionId).catch(() => null);
+    asked = JSON.parse(process.env.PAGES || "[]");
+  } catch {}
+  // One page: what it said, and its picture (base64). Written by the loop, never from here: one
+  // abandoned past its time writes nothing.
+  const takePage = async (path, flowAt) => {
+    const width = /^@[1-9][0-9]*$/.test(path) ? Number(path.slice(1)) : null;
+    const mode = /^mode:[a-z0-9-]{1,20}$/.test(path) ? MODES[path.slice(5)] : null;
+    if (mode) {
+      if (mode.color_scheme) await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: mode.color_scheme }] }, sessionId).catch(() => null);
+      if (mode.locale) {
+        await send("Emulation.setLocaleOverride", { locale: mode.locale }, sessionId).catch(() => null);
+        await send("Network.setExtraHTTPHeaders", { headers: { "Accept-Language": mode.locale } }, sessionId).catch(() => null);
       }
-      const state = /^state:[a-z0-9-]{1,40}$/.test(path) ? STATES[path.slice(6)] : null;
-      const flowAt = /^flow:([a-z0-9-]{1,40})\.([1-3])$/.exec(path);
-      const flow = flowAt && FLOWS[flowAt[1]] && typeof FLOWS[flowAt[1]] === "object" ? FLOWS[flowAt[1]] : null;
-      const from = state || flow;
-      const at = from && typeof from.page === "string" && /^\/(?!\/)[^\s#"'`\\]{0,199}$/.test(from.page) ? from.page : null;
-      if (width) await send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: width < 600 }, sessionId);
-      else await send("Emulation.clearDeviceMetricsOverride", {}, sessionId);
-      const before = errors.length + failed.length;
+      if (mode.timezone) await send("Emulation.setTimezoneOverride", { timezoneId: mode.timezone }, sessionId).catch(() => null);
+    }
+    const state = /^state:[a-z0-9-]{1,40}$/.test(path) ? STATES[path.slice(6)] : null;
+    const flow = flowAt && FLOWS[flowAt[1]] && typeof FLOWS[flowAt[1]] === "object" ? FLOWS[flowAt[1]] : null;
+    const k = flowAt ? Number(flowAt[2]) : 0;
+    const goesOn = !!flow && live?.name === flowAt[1] && (!!live.failed || live.shots === k - 1);
+    if (flow && !goesOn) live = { name: flowAt[1], i: 0, shots: 0, until: Date.now() + 20000, failed: null };
+    const from = state || flow;
+    const at = from && typeof from.page === "string" && /^\/(?!\/)[^\s#"'`\\]{0,199}$/.test(from.page) ? from.page : null;
+    if (width) await send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: width < 600 }, sessionId);
+    else await send("Emulation.clearDeviceMetricsOverride", {}, sessionId);
+    const before = errors.length + failed.length;
+    if (!goesOn) {
       const done = once("Page.loadEventFired");
       await send("Page.navigate", { url: width || mode ? process.env.URL : new URL(at || (flowAt ? "/" : path), process.env.URL).href }, sessionId);
       await Promise.race([done, sleep(10000)]);
       await sleep(300);
-      // A state's steps, at most 10, 15 s in all; the first that fails ends them.
-      let stepFailed = null;
-      let stepMs = null;
-      if (state) {
-        await checkIn({ expression: "globalThis.__rollStepMs = 0", returnByValue: true }, sessionId).catch(() => null);
-        const until = Date.now() + 15000;
-        for (const s of (Array.isArray(state.steps) ? state.steps : []).slice(0, 10)) {
-          if (Date.now() > until) break;
-          stepFailed = await step(sessionId, s || {}, until);
-          if (stepFailed) break;
-          await sleep(150);
-        }
-        await sleep(300);
-        const slowest = await checkIn({ expression: "globalThis.__rollStepMs || 0", returnByValue: true }, sessionId).catch(() => null);
-        if (typeof slowest?.result?.value === "number" && slowest.result.value > 0) stepMs = Math.round(slowest.result.value);
-      } else if (flowAt) {
-        stepFailed = flow ? await replayFlow(sessionId, flow, Number(flowAt[2])) : "its flow wasn't given";
-        await sleep(300);
-      }
-      await still(sessionId);
-      const shot = await send("Page.captureScreenshot", { format: "png" }, sessionId);
-      fs.writeFileSync(`${process.env.OUT}.${n}.png`, Buffer.from(shot.data, "base64"));
-      const page = { path, errors: errors.length + failed.length - before, unstable: await moves(sessionId, shot) };
-      if (mode) {
-        await send("Emulation.setEmulatedMedia", { features: [] }, sessionId).catch(() => null);
-        await send("Emulation.setLocaleOverride", {}, sessionId).catch(() => null);
-        await send("Network.setExtraHTTPHeaders", { headers: {} }, sessionId).catch(() => null);
-        await send("Emulation.setTimezoneOverride", { timezoneId: "" }, sessionId).catch(() => null);
-      }
-      if (stepFailed) page.step = stepFailed;
-      if (stepMs != null) page.step_ms = stepMs;
-      // The same checks as the first page's, each bounded in time.
-      const value = async (expression, wait) => {
-        const r = await Promise.race([check({ expression, awaitPromise: !!wait, returnByValue: true }, sessionId), sleep(wait || 5000).then(() => null)]);
-        try {
-          return JSON.parse(r?.result?.value || "null");
-        } catch {
-          return null;
-        }
-      };
-      const textOf = await value(`JSON.stringify(document.body ? String(document.body.innerText || "").slice(0, 40000) : "")`);
-      if (typeof textOf === "string") page.text = textOf;
-      page.seo = await value(SEO);
-      page.links = await value(LINKS, 20000);
-      page.a11y = (await axeReport(sessionId)) || (await value(A11Y));
-      pages.push(page);
     }
-  } catch {}
+    // A state's steps, at most 10, 15 s in all; the first that fails ends them.
+    let stepFailed = null;
+    let stepAt = null;
+    let stepMs = null;
+    if (state) {
+      await checkIn({ expression: "globalThis.__rollStepMs = 0", returnByValue: true }, sessionId).catch(() => null);
+      const until = Date.now() + 15000;
+      for (const s of (Array.isArray(state.steps) ? state.steps : []).slice(0, 10)) {
+        if (Date.now() > until) break;
+        stepFailed = await step(sessionId, s || {}, until);
+        if (stepFailed) break;
+        await sleep(150);
+      }
+      await sleep(300);
+      const slowest = await checkIn({ expression: "globalThis.__rollStepMs || 0", returnByValue: true }, sessionId).catch(() => null);
+      if (typeof slowest?.result?.value === "number" && slowest.result.value > 0) stepMs = Math.round(slowest.result.value);
+    } else if (flowAt && !flow) {
+      stepFailed = "its flow wasn't given";
+    } else if (flowAt) {
+      if (!live.failed) {
+        live.failed = await replayFlow(sessionId, flow, live, k);
+        await sleep(300);
+      }
+      stepFailed = live.failed?.why ?? null;
+      stepAt = live.failed?.at ?? null;
+    }
+    await still(sessionId);
+    let shot = await send("Page.captureScreenshot", { format: "png" }, sessionId);
+    // A flow's checkpoint is the preview's page only: one that left its origin (a click away,
+    // a redirect, before or while it was taken) is a blank page, its checks too, and said.
+    // Its flow fails there (at the checkpoint), and goes no further.
+    if (flowAt && !(await onOrigin(sessionId))) {
+      await send("Page.navigate", { url: "about:blank" }, sessionId).catch(() => null);
+      await sleep(200);
+      shot = await send("Page.captureScreenshot", { format: "png" }, sessionId);
+      if (live && live.name === flowAt[1] && !live.failed?.at) live.failed = { why: "the page left the preview's origin", at: live.i };
+      stepFailed = live?.failed?.why ?? "the page left the preview's origin";
+      stepAt = live?.failed?.at ?? null;
+    }
+    const page = { path, errors: errors.length + failed.length - before, unstable: await moves(sessionId, shot) };
+    if (mode) {
+      await send("Emulation.setEmulatedMedia", { features: [] }, sessionId).catch(() => null);
+      await send("Emulation.setLocaleOverride", {}, sessionId).catch(() => null);
+      await send("Network.setExtraHTTPHeaders", { headers: {} }, sessionId).catch(() => null);
+      await send("Emulation.setTimezoneOverride", { timezoneId: "" }, sessionId).catch(() => null);
+    }
+    if (stepFailed) page.step = stepFailed;
+    if (stepFailed && stepAt) page.step_at = stepAt;
+    if (stepFailed && stepAt && flowAt && live?.failed?.timing) page.timing = true;
+    if (stepMs != null) page.step_ms = stepMs;
+    // The same checks as the first page's, each bounded in time.
+    const value = async (expression, wait) => {
+      const r = await Promise.race([check({ expression, awaitPromise: !!wait, returnByValue: true }, sessionId), sleep(wait || 5000).then(() => null)]);
+      try {
+        return JSON.parse(r?.result?.value || "null");
+      } catch {
+        return null;
+      }
+    };
+    const textOf = await value(`JSON.stringify(document.body ? String(document.body.innerText || "").slice(0, 40000) : "")`);
+    if (typeof textOf === "string") page.text = textOf;
+    page.seo = await value(SEO);
+    page.links = await value(LINKS, 20000);
+    page.a11y = (await axeReport(sessionId)) || (await value(A11Y));
+    return { page, png: shot.data };
+  };
+  for (const [n, path] of (Array.isArray(asked) ? asked : []).slice(0, MAX_PAGES).entries()) {
+    const flowAt = typeof path === "string" ? /^flow:([a-z0-9-]{1,40})\.([1-3])$/.exec(path) : null;
+    let timer = null;
+    try {
+      const took = await Promise.race([takePage(path, flowAt), new Promise((_, fail) => (timer = setTimeout(() => fail(new Error(`it took over ${PAGE_MS / 1000} s`)), PAGE_MS)))]);
+      fs.writeFileSync(`${process.env.OUT}.${n}.png`, Buffer.from(took.png, "base64"));
+      pages.push(took.page);
+    } catch (e) {
+      // This page broke (a call the browser refused, a renderer that crashed or stopped
+      // answering): said, and the run goes on. A flow's checkpoint fails its flow there (its
+      // later ones are taken where it stopped), with a picture, blank where the page gives none.
+      const why = `the page broke while it was taken: ${String(e?.message || e).replace(/[\x00-\x1f]/g, " ").slice(0, 150)}`;
+      const page = { path: String(path), errors: 0, step: why };
+      const bounded = (p) => Promise.race([p.catch(() => null), sleep(5000).then(() => null)]);
+      await bounded(send("Runtime.terminateExecution", {}, sessionId));
+      await bounded(send("Emulation.clearDeviceMetricsOverride", {}, sessionId));
+      if (/^mode:/.test(String(path))) {
+        await bounded(send("Emulation.setEmulatedMedia", { features: [] }, sessionId));
+        await bounded(send("Emulation.setLocaleOverride", {}, sessionId));
+        await bounded(send("Network.setExtraHTTPHeaders", { headers: {} }, sessionId));
+        await bounded(send("Emulation.setTimezoneOverride", { timezoneId: "" }, sessionId));
+      }
+      if (flowAt) {
+        if (live?.name === flowAt[1]) {
+          if (!live.failed?.at) live.failed = { why, at: Math.max(live.i, 1) };
+          page.step = live.failed.why;
+          page.step_at = live.failed.at;
+        } else {
+          page.step_at = 1;
+        }
+        await bounded(send("Page.navigate", { url: "about:blank" }, sessionId));
+        const blank = await bounded(send("Page.captureScreenshot", { format: "png" }, sessionId));
+        fs.writeFileSync(`${process.env.OUT}.${n}.png`, Buffer.from(blank?.data || BLANK_PNG, "base64"));
+      }
+      pages.push(page);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   fs.writeFileSync(process.env.OUT + ".pages.json", JSON.stringify(pages));
   // The open notes' elements ($CROPS: [{note, path, selector, width?, height?, steps?}], checked
   // by roll), each found by its selector in roll's world on its page, scrolled into view and

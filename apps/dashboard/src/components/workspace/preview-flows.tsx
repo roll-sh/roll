@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { type FlowStep, type PreviewFlow, previewsApi } from "@/lib/previews-api";
+import { type FlowAssertion, type FlowStep, type PreviewFlow, previewsApi } from "@/lib/previews-api";
 import { confirmAction } from "../confirm-dialog";
 import { enterSubmits } from "../ui";
 import { errorText, since } from "./previews-common";
@@ -8,15 +8,41 @@ const field = "rounded-lg border border-line-2 bg-canvas px-2.5 outline-none tra
 const btn = "h-7 rounded-md border border-line-2 px-2.5 text-[12px] text-muted transition-colors hover:text-fg disabled:opacity-50";
 const NAME = /^[a-z0-9-]{1,40}$/;
 
-/** A step as a person reads it: `click #pay`, `type #email: (give a value)`, `checkpoint`. */
+/** A step as a person reads it: `click #pay`, `type #email: (give a value)`, `checkpoint`,
+ * `check: text "Order placed" is visible`. */
 export function stepWords(s: FlowStep): string {
   if (s === "shot") return "checkpoint";
   if ("click" in s) return `click ${s.click}`;
-  if ("type" in s) return `type ${s.type[0]}: ${s.type[1] === null ? "(give a value)" : JSON.stringify(s.type[1])}`;
+  if ("type" in s) return `type ${s.type[0]}: ${s.type[1] === null ? "(give a value)" : typeof s.type[1] === "string" ? JSON.stringify(s.type[1]) : "(a value is set)"}`;
   if ("press" in s) return `press ${s.press[1]} on ${s.press[0]}`;
   if ("scroll" in s) return `scroll to ${s.scroll}px`;
-  return `wait ${s.wait} ms`;
+  if ("wait" in s) return `wait ${s.wait} ms`;
+  const [kind, value] = assertionOf(s);
+  return `check: ${CHECKS[kind].words(value)}`;
 }
+
+/** The assertions a flow takes, as its editor offers them. Each is literal: words compared as
+ * words, a selector in the recorder's grammar, a page path (roll checks each again). */
+const CHECKS = {
+  text: { label: "text is visible", placeholder: "Order placed", words: (v: string) => `text ${JSON.stringify(v)} is visible` },
+  present: { label: "element is shown", placeholder: "#receipt", words: (v: string) => `${v} is shown` },
+  absent: { label: "element isn't shown", placeholder: '[data-testid="error"]', words: (v: string) => `${v} isn't shown` },
+  path: { label: "URL path is", placeholder: "/orders", words: (v: string) => `the URL path is ${v}` },
+} as const;
+type CheckKind = keyof typeof CHECKS;
+
+function assertionOf(s: FlowAssertion): [CheckKind, string] {
+  if ("text" in s) return ["text", s.text];
+  if ("present" in s) return ["present", s.present];
+  if ("absent" in s) return ["absent", s.absent];
+  return ["path", s.path];
+}
+
+function isAssertion(s: FlowStep): s is FlowAssertion {
+  return s !== "shot" && ("text" in s || "present" in s || "absent" in s || "path" in s);
+}
+
+const assertion = (kind: CheckKind, value: string): FlowAssertion => (kind === "text" ? { text: value } : kind === "present" ? { present: value } : kind === "absent" ? { absent: value } : { path: value });
 
 /**
  * "Make a flow from this" under a session's or a note's replay (docs/previews.md, "Flows:
@@ -85,6 +111,10 @@ export function Flows({ projectId }: { projectId: string }) {
     };
   }, [projectId]);
   const put = (f: PreviewFlow) => setFlows((all) => (all ?? []).map((x) => (x.id === f.id ? f : x)));
+  // The flows replay in one run, so why it couldn't use copies is usually the same for all: said
+  // once under the list then, not under every row.
+  const ran = flows?.filter((f) => f.last_run) ?? [];
+  const ownData = ran.length > 1 && ran.every((f) => f.last_run?.own_data && f.last_run.own_data === ran[0].last_run?.own_data) ? (ran[0].last_run?.own_data ?? null) : null;
   return (
     <div className="block">
       <span className="mb-1 block text-[12px] font-medium">Flows</span>
@@ -97,8 +127,19 @@ export function Flows({ projectId }: { projectId: string }) {
                 <span className="min-w-0 truncate font-mono text-[11px] text-muted">{f.page}</span>
                 <span className="text-[11px] text-subtle">{plural(f.steps.filter((s) => s !== "shot").length, "step")}</span>
                 {f.to_give > 0 && <span className="text-[11px] text-danger">{f.to_give} to give</span>}
-                <span className="ml-auto text-[11px] text-subtle">{lastRun(f)}</span>
+                <span className={`ml-auto text-[11px] ${f.last_run?.failed ? "text-danger" : "text-subtle"}`}>{lastRun(f)}</span>
               </button>
+              {f.last_run?.failed && open !== f.id && <span className="mt-0.5 block break-words text-[11px] text-danger">{f.last_run.failed.why}</span>}
+              {!f.last_run?.failed && f.last_run?.retried && (
+                <span className="mt-0.5 block break-words text-[11px] text-muted">
+                  Its first try failed at step {f.last_run.retried.step}: {f.last_run.retried.why}
+                </span>
+              )}
+              {f.last_run?.own_data && !ownData && (
+                <span role="note" className="mt-0.5 block text-[11px] text-muted">
+                  Ran on the preview&apos;s own data, so what it wrote stays there: {f.last_run.own_data}.
+                </span>
+              )}
               {open === f.id && <FlowEditor projectId={projectId} flow={f} onSaved={put} onDeleted={() => setFlows((all) => (all ?? []).filter((x) => x.id !== f.id))} />}
             </li>
           ))}
@@ -106,9 +147,14 @@ export function Flows({ projectId }: { projectId: string }) {
       ) : (
         flows && <span className="block text-[11.5px] text-subtle">None yet. Under a session&apos;s or a note&apos;s replay, &ldquo;Make a flow from this&rdquo; makes one.</span>
       )}
+      {ownData && (
+        <span role="note" className="mt-1 block text-[11px] text-muted">
+          They ran on the preview&apos;s own data, so what they wrote stays there: {ownData}.
+        </span>
+      )}
       {error && <span role="alert" className="mt-1 block text-[11px] text-danger">{error}</span>}
       <span className="mt-1 block text-[11px] text-subtle">
-        Steps a team member took, from their session&apos;s replay, replayed on every push; each checkpoint is screenshotted and reviewed against main like a page. Up to 5.
+        Steps a team member took, from their session&apos;s replay, replayed on every push on a copy of the preview&apos;s data, so what they write never stays; each checkpoint is screenshotted and reviewed against main like a page. Up to 5.
       </span>
     </div>
   );
@@ -120,11 +166,36 @@ function lastRun(f: PreviewFlow): string {
   const r = f.last_run;
   if (!r) return "not run yet";
   const stopped = r.checkpoints.find((c) => c.step);
-  return `ran ${since(r.at)} at ${r.head.slice(0, 7)}${stopped ? `, stopped at ${stopped.step}` : ""}`;
+  // A failed flow's reason, and a second try's first failure, are on lines of their own under it.
+  const said = r.failed ? `, failed at step ${r.failed.step}` : stopped ? `, stopped at ${stopped.step}` : r.retried ? ", passed on its second try" : ", passed";
+  const flaky = r.recent?.filter((o) => o === "flaky").length ?? 0;
+  const often = flaky ? ` · flaky in ${flaky} of its last ${plural(r.recent?.length ?? 0, "run")}` : "";
+  return `ran ${since(r.at)} at ${r.head.slice(0, 7)}${r.on_copy ? " on a copy of the data" : ""}${said}${often}`;
 }
 
-/** One flow's steps, editable within its recording's: values given, checkpoints, steps taken out. */
+/** One flow opened: read again with its typed values (the list only says one is set), which only
+ * the project's admins may; roll says so to anyone else. */
 function FlowEditor({ projectId, flow, onSaved, onDeleted }: { projectId: string; flow: PreviewFlow; onSaved: (f: PreviewFlow) => void; onDeleted: () => void }) {
+  const [full, setFull] = useState<PreviewFlow | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    previewsApi.flow(projectId, flow.id).then(
+      (r) => live && setFull(r.flow),
+      (e: unknown) => live && setError(errorText(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [projectId, flow.id, flow.version]);
+  if (error) return <span role="alert" className="mt-2 block text-[11px] text-danger">{error}</span>;
+  if (!full) return <span className="mt-2 block text-[11px] text-subtle">Reading its steps…</span>;
+  return <FlowSteps key={full.version} projectId={projectId} flow={full} onSaved={onSaved} onDeleted={onDeleted} />;
+}
+
+/** One flow's steps, editable within its recording's: values given, checkpoints, checks added
+ * anywhere, steps taken out. The step its last run failed at says so. */
+function FlowSteps({ projectId, flow, onSaved, onDeleted }: { projectId: string; flow: PreviewFlow; onSaved: (f: PreviewFlow) => void; onDeleted: () => void }) {
   const [name, setName] = useState(flow.name);
   const [steps, setSteps] = useState<FlowStep[]>(flow.steps);
   const [busy, setBusy] = useState(false);
@@ -144,29 +215,52 @@ function FlowEditor({ projectId, flow, onSaved, onDeleted }: { projectId: string
   const checkpointAfter = (i: number) => steps[i + 1] === "shot";
   const toggleCheckpoint = (i: number) => setSteps((all) => (checkpointAfter(i) ? all.filter((_, k) => k !== i + 1) : [...all.slice(0, i + 1), "shot", ...all.slice(i + 1)]));
   const changed = name !== flow.name || JSON.stringify(steps) !== JSON.stringify(flow.steps);
+  const addCheck = (at: number) => setSteps((all) => [...all.slice(0, at), { text: "" }, ...all.slice(at)]);
+  const checksOk = steps.every((s) => !isAssertion(s) || assertionOf(s)[1].trim() !== "");
+  // The replay ends at the last checkpoint: a check after it would never run.
+  const lastShot = steps.lastIndexOf("shot");
+  const checkAfterLast = steps.some((s, i) => i > lastShot && isAssertion(s));
+  // Where its last run failed, on the steps it ran (a checkpoint's own failure on the step before it).
+  const failed = flow.last_run?.failed && JSON.stringify(steps) === JSON.stringify(flow.steps) ? flow.last_run.failed : null;
+  const failedAt = failed ? (steps[failed.step - 1] === "shot" ? failed.step - 2 : failed.step - 1) : -1;
   return (
     <div className="mt-2 space-y-2 pb-1">
+      <button type="button" className={btn} onClick={() => addCheck(0)}>
+        Add a check first
+      </button>
       <ol className="space-y-1">
         {steps.map((s, i) =>
           s === "shot" ? null : (
             <li key={i} className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span title={"type" in s ? `type ${s.type[0]}` : stepWords(s)} className="min-w-0 flex-1 truncate font-mono text-[11.5px] max-sm:basis-full">{"type" in s ? `type ${s.type[0]}` : stepWords(s)}</span>
+              {isAssertion(s) ? (
+                <CheckEditor step={s} onChange={(next) => setSteps((all) => all.map((x, k) => (k === i ? next : x)))} />
+              ) : (
+                <span title={"type" in s ? `type ${s.type[0]}` : stepWords(s)} className="min-w-0 flex-1 truncate font-mono text-[11.5px] max-sm:basis-full">{"type" in s ? `type ${s.type[0]}` : stepWords(s)}</span>
+              )}
               {"type" in s && (
                 <input
-                  value={s.type[1] ?? ""}
+                  value={typeof s.type[1] === "string" ? s.type[1] : ""}
                   onChange={(e) => setSteps((all) => all.map((x, k) => (k === i ? { type: [s.type[0], e.target.value === "" ? null : e.target.value] } : x)))}
                   placeholder="a value that isn't a secret"
                   aria-label={`Value typed into ${s.type[0]}`}
-                  className={`${field} h-7 w-48 text-[12px] max-sm:w-auto max-sm:min-w-0 max-sm:flex-1`}
+                  className={`${field} h-7 w-48 text-[12px] max-sm:w-auto max-sm:min-w-0 max-sm:flex-1 max-sm:basis-full`}
                 />
               )}
               <label className="flex items-center gap-1 text-[11px] text-subtle">
                 <input type="checkbox" checked={checkpointAfter(i)} disabled={!checkpointAfter(i) && shots >= 3} onChange={() => toggleCheckpoint(i)} />
                 checkpoint
               </label>
+              <button type="button" className={btn} aria-label={`Add a check after ${stepWords(s)}`} onClick={() => addCheck(i + 1)}>
+                Add a check
+              </button>
               <button type="button" className={btn} aria-label={`Take out ${stepWords(s)}`} onClick={() => setSteps((all) => all.filter((_, k) => k !== i))}>
                 Take out
               </button>
+              {i === failedAt && failed && (
+                <span role="note" className="basis-full text-[11px] text-danger">
+                  Its last run failed here (step {failed.step}): {failed.why}
+                </span>
+              )}
             </li>
           ),
         )}
@@ -175,7 +269,7 @@ function FlowEditor({ projectId, flow, onSaved, onDeleted }: { projectId: string
         <input value={name} onChange={(e) => setName(e.target.value)} aria-label="Flow name" className={`${field} h-7 w-72 min-w-0 font-mono text-[12px] max-sm:w-auto max-sm:flex-1`} spellCheck={false} />
         <button
           type="button"
-          disabled={busy || !changed || !NAME.test(name) || shots < 1}
+          disabled={busy || !changed || !NAME.test(name) || shots < 1 || !checksOk || checkAfterLast}
           className={btn}
           onClick={() =>
             act(async () => {
@@ -201,8 +295,77 @@ function FlowEditor({ projectId, flow, onSaved, onDeleted }: { projectId: string
           Delete
         </button>
         {shots < 1 && <span className="text-[11px] text-subtle">A flow takes at least one checkpoint.</span>}
+        {!checksOk && <span className="text-[11px] text-subtle">Each check needs what it looks for.</span>}
+        {checkAfterLast && <span className="text-[11px] text-subtle">A check after the last checkpoint never runs: put a checkpoint after it.</span>}
       </span>
       {error && <span role="alert" className="block text-[11px] text-danger">{error}</span>}
     </div>
+  );
+}
+
+/** An assertion step in the editor: what it checks, and the words, selector or path. */
+function CheckEditor({ step, onChange }: { step: FlowAssertion; onChange: (s: FlowAssertion) => void }) {
+  const [kind, value] = assertionOf(step);
+  return (
+    <span className="flex min-w-0 flex-1 items-center gap-2 max-sm:basis-full">
+      <select value={kind} onChange={(e) => onChange(assertion(e.target.value as CheckKind, value))} aria-label="What the check looks for" className={`${field} h-7 text-[12px]`}>
+        {(Object.keys(CHECKS) as CheckKind[]).map((k) => (
+          <option key={k} value={k}>
+            {CHECKS[k].label}
+          </option>
+        ))}
+      </select>
+      <input
+        value={value}
+        onChange={(e) => onChange(assertion(kind, e.target.value))}
+        placeholder={CHECKS[kind].placeholder}
+        maxLength={kind === "text" ? 100 : 200}
+        aria-label={`The check's ${kind === "text" ? "text" : kind === "path" ? "path" : "selector"}`}
+        className={`${field} h-7 min-w-0 flex-1 text-[12px] ${kind === "text" ? "" : "font-mono"}`}
+        spellCheck={false}
+      />
+    </span>
+  );
+}
+
+/** A flow's result on a change's preview, in the flat shape both the preview (`visual_review.flows`)
+ * and the change (roll code's `visual_review.flows`) can give. */
+export interface FlowResultLine {
+  name: string;
+  state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky";
+  step?: number | null;
+  why?: string | null;
+  /** How its first try failed on timing, when it was replayed once more ("step 3: its 20 s were up"). */
+  retried?: string | null;
+}
+
+/**
+ * Each flow's result at a change's head (docs/previews.md, "Flows"): passed; failed at a step,
+ * where main's same steps don't (red: its checkpoint waits for a review); broken on main (it fails
+ * the same way there: not the change's, and it holds nothing); stopped by roll before a value to
+ * give; or flaky (it failed on timing and passed when replayed once more: it holds nothing).
+ * Nothing when every flow passed.
+ */
+export function FlowResults({ flows, branch }: { flows: FlowResultLine[]; branch: string }) {
+  if (flows.every((f) => f.state === "passed")) return null;
+  return (
+    <ul aria-label="Flows" className="mt-1 space-y-0.5 text-[11.5px]">
+      {flows.map((f) => (
+        <li key={f.name} className={`break-words ${f.state === "failed" ? "text-danger" : f.state === "passed" ? "text-subtle" : "text-muted"}`}>
+          <span className="font-mono">{f.name}</span> flow{" "}
+          {f.state === "failed"
+            ? f.retried === `step ${f.step}: ${f.why}`
+              ? `failed twice at step ${f.step}: ${f.why}`
+              : `failed at step ${f.step}: ${f.why}${f.retried ? ` (its first try failed at ${f.retried})` : ""}`
+            : f.state === "flaky"
+              ? `passed on its second try, so it's flaky and holds nothing (its first try failed on timing at ${f.retried})`
+              : f.state === "broken_on_main"
+                ? `is broken on ${branch}: it fails the same way there (step ${f.step}: ${f.why}), so it isn't this change's and holds nothing`
+                : f.state === "stopped"
+                  ? `stopped: ${f.why}`
+                  : "passed"}
+        </li>
+      ))}
+    </ul>
   );
 }

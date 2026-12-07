@@ -699,10 +699,20 @@ instance). Only public keys come to roll.
   (`ssh_keys::UNVERIFIED_UNTIL_MS`, checked on every connection). The
   account page marks them and proves one with "Prove" (a challenge for that key, then its
   signature).
-- Ed25519, ECDSA (P-256/384/521) and RSA of 2048 bits or more; not DSA, not certificates, and
-  not the `sk-` hardware forms yet (their signatures say whether the key was touched, and
-  neither ssh-key nor russh checks that, so "touch required" wouldn't hold), never a private key (400 says to paste the `.pub` line). At most 20 a
-  person. A key is on one account only (409 otherwise: it couldn't say who signed in).
+- Ed25519, ECDSA (P-256/384/521), RSA of 2048 bits or more, and security keys' (FIDO, as
+  GitHub and GitLab take them: `sk-ssh-ed25519@openssh.com` and
+  `sk-ecdsa-sha2-nistp256@openssh.com`, `ssh-keygen -t ed25519-sk`); not DSA, not certificates,
+  never a private key (400 says to paste the `.pub` line). At most 20 a person. A key is on one
+  account only (409 otherwise: it couldn't say who signed in).
+- A security key signs as OpenSSH's PROTOCOL.u2f says (`sshsig.rs`): `SHA-256(application) ‖
+  flags ‖ counter ‖ SHA-256(data)`, the flags and counter after the signature. Its proof must
+  have been made with a touch: a signature without the user-presence flag is 400
+  `bad_signature` ("wasn't touched"), as `ssh-keygen -Y verify` refuses it. The challenge's
+  command names `~/.ssh/id_ed25519_sk` or `id_ecdsa_sk`.
+- roll apps' SSH listener doesn't sign security keys in yet: russh (0.65) verifies their
+  signatures but doesn't hand its handler the signature's flags, so the listener couldn't refuse
+  one made without a touch. It refuses their algorithms (`KEY_ALGORITHMS` in
+  `apps-control/src/ssh.rs`) until russh passes the flags on.
 - The listener finds a key by its SHA-256 fingerprint (as `ssh-keygen -lf` prints it) on every
   connection and asks for its person as they are now: a person who can't sign in any more
   (disabled, deleted, outside the allowed domains) has no key. What they may reach is decided by
@@ -946,6 +956,12 @@ succeeds. Disabling again records it again, and every hook runs again (a retry f
 failure left). Enabling the account gives nothing back: revoked leases stay revoked, and the person
 asks for new ones.
 
+To end everything a person holds without disabling them, an admin cuts them off instead
+(docs/permissions.md, "Cutting a person off"): their tokens, connections and machine clients are
+revoked, their sessions end, and so do their sign-ins to the gateway's upstreams; their roll code
+owner is cut off as disabling does (its tokens revoked, its agent machines' links closed). They can
+sign in again.
+
 On a fleet, a run claims one person at a time in a write and renews the claim every 20 seconds
 while their hooks run, so a slow hook (a bulk deactivation's mail, an authorization server that
 answers slowly) never lets another node take the person and run everything again. Each hook's
@@ -1061,7 +1077,7 @@ same callback; on success it redirects to `return_to` (default `/app/account`).
 | `POST /v1/accounts/invites/{id}/resend` | | `Invite` with a fresh `token` and `url`, valid another 7 days, mailed again; the old link stops at once, and so do sign-ins already begun with it (sudo mode for an invite that makes an admin); 409 used, or the address has an account now |
 | `GET /v1/accounts/users` | | `User[]`, oldest first; each with `last_active_at` (a sign-in or a session's use, noted every five minutes; `null` if not since roll began keeping it). People (exported as CSV from the page: handle, name, address, admin, turned off, second factors, dormant, last active, made; cells defused as the audit export's are) marks anyone with none in 90 days as dormant, as GitHub Enterprise's dormant users report does: turning off accounts nobody uses closes a way in |
 | `PATCH /v1/accounts/users/{id}` | `{admin?, disabled?}` | `User`; disabling deletes the user's sessions and cuts off their roll code owner (its tokens are revoked and its machines' links closed; turning the account back on gives none of them back); disabling or dropping `admin` offboards them ([Offboarding](#offboarding)) |
-| `DELETE /v1/accounts/users/{id}/sessions` | | 204: signs the user out everywhere |
+| `DELETE /v1/accounts/users/{id}/sessions` | | 204: signs the user out everywhere (sessions only: their tokens, connections, roll code tokens and agent machines keep working; `POST /v1/access/people/{id}/revoke` ends those too, docs/permissions.md "Cutting a person off") |
 | `GET /v1/accounts/users/{id}/sessions` | | `Session[]`: the person's sessions (none `current`) |
 | `DELETE /v1/accounts/users/{id}/sessions/{session}` | | 204: ends that one session (a lost laptop); 404 if it isn't theirs |
 | `GET /v1/accounts/users/{id}/activity` | query `before?`, `limit?` | `{events}`: the person's security log, the same events they see of themselves (Okta's per-user System Log); "Security log" on a person in People |
@@ -1137,7 +1153,7 @@ account has yet, is the operator's log only.
 | `ROLL_ACCOUNTS_MAIL_FROM`, `ROLL_ACCOUNTS_OUTBOX` | see "Mail" |
 | `ROLL_ACCOUNTS_GITHUB_CLIENT_ID`, `ROLL_ACCOUNTS_GITHUB_CLIENT_SECRET` | a GitHub OAuth app; callback `<api>/v1/accounts/oauth/github/callback` |
 | `ROLL_ACCOUNTS_GOOGLE_CLIENT_ID`, `ROLL_ACCOUNTS_GOOGLE_CLIENT_SECRET` | a Google OAuth client (web); callback `<api>/v1/accounts/oauth/google/callback` |
-| `ROLL_SECRET_KEY` | seals TOTP seeds and SSO client secrets; TOTP and SSO are off without it |
+| `ROLL_SECRET_KEY` | seals TOTP seeds and SSO client secrets; TOTP and SSO are off without it. rolld hands accounts the deployment key, so the same key wrapped by a key service or given by a sealed start works too, and a rotation's previous and next keys open what the old key sealed (docs/secrets.md, "Encryption" and "Key rotation") |
 | `ROLL_ACCOUNTS_SSO_ALLOW_PRIVATE` | `1`: SSO providers on private addresses and plain http (local development and tests only) |
 | `ROLL_ACCOUNTS_DOH` | the DNS-over-HTTPS endpoint (`application/dns-json`) SSO domains' TXT records are read from (default Cloudflare's) |
 | `ROLL_CODE_PUBLIC_URL`, `ROLL_WEB_URL` | the API's and the dashboard's public URLs (the edge sets `https://api.<domain>` and `https://<domain>`). `ROLL_WEB_URL` unset with `ROLL_DASHBOARD_ORIGIN` set is that list's first origin (never a request's Host), and rolld logs the one in effect at start: invites, sign-in mails, passkeys and OAuth's metadata name it |

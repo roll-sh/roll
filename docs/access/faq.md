@@ -26,7 +26,7 @@ sends with `roll token whoami`.
 
 | Text | Fix |
 | --- | --- |
-| the token isn't valid: it was revoked, expired, or never existed | Make a new token, or `roll login` again. `roll token show tok_…` says when it was revoked or expired. |
+| the token isn't valid: it was revoked, expired, or never existed | Make a new token, or `roll login` again. `roll token show tok_…` says when it was revoked or expired (an admin who cut you off says why there: [Cutting a person off](../permissions.md#cutting-a-person-off)). |
 | this token is for roll's MCP server (/v1/mcp) only: call the API with a token made for it | A client's OAuth token works on `/v1/mcp` only. Use a scoped token (`roll token create`) for the API. |
 | roll's policy doesn't let this client connect: an admin lists the clients that may (the access page's policy, OAuth clients) | An admin adds the client to the policy's OAuth clients (**Token policy** panel). |
 

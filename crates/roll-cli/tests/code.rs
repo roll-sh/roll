@@ -1672,3 +1672,123 @@ async fn a_branch_opens_a_change_that_status_shows_and_land_lands() {
     assert!(ok(&site, &["log", "acme/web", "-n", "5"]).contains("init"));
     assert!(ok(&site, &["show"]).contains("+export const login = () => true;"));
 }
+
+/// A runner whose one check, `t`, prints a line with a terminal control sequence in it (a title
+/// change, as a hostile tree's test could) and exits 2.
+struct Hostile;
+
+#[async_trait::async_trait]
+impl code_control::Runner for Hostile {
+    async fn plan(&self, _: &code_control::model::RepoRow, _: &code_control::Tree<'_>) -> anyhow::Result<Vec<code_control::model::Check>> {
+        Ok(vec![code_control::model::Check { name: "t".into(), status: code_control::model::CheckStatus::Queued, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None, decision: None, diagnosis: None }])
+    }
+    async fn run(&self, _: &code_control::model::RepoRow, _: Option<&code_control::model::Change>, _: &code_control::Tree<'_>, k: &code_control::model::Check, log: &code_control::ci::RunLog) -> anyhow::Result<code_control::Ran> {
+        // A run with no secret values arms its log with none before it prints.
+        log.mask(&[]);
+        log.write(b"compiling\n\x1b]0;pwned\x07test x ... FAILED\n");
+        let check = code_control::model::Check { status: code_control::model::CheckStatus::Failure, summary: Some("failed with exit code 2".into()), ..k.clone() };
+        Ok(code_control::Ran { check, timings: None, outcome: code_control::RunOutcome::Ran, warmth: None, end: Some(code_control::JobEnd::Exited(2)), runner: None })
+    }
+}
+
+/// `roll code ci …`: a change's failed run listed and shown, its log printed and followed to its
+/// end (the control sequence in it never reaching the terminal), run again, and what CI cost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ci_runs_show_logs_rerun_and_usage() {
+    let e = env(None).await;
+    e.ok(&["code", "owners", "create", "acme", "--org"]).await;
+    e.ok(&["code", "create", "acme/api"]).await;
+    e.write("roll.toml", "[checks.t]\nimage = \"busybox\"\nrun = \"true\"\n");
+    e.ok(&["code", "land", "acme/api", "--base", "main", "-m", "init", "roll.toml"]).await;
+    e.write("x.txt", "x\n");
+    e.ok(&["code", "change", "create", "acme/api", "-t", "x", "--base", "main", "x.txt"]).await;
+    let code = e._code.clone();
+    let r = code.find_repo("acme", "api").unwrap();
+    let c = code.db.change_by_number(&r.id, 1).unwrap().unwrap();
+    let settings = code.settings(&r).await;
+    let cs = code.store.resolve(&r.id, &c.head).unwrap().unwrap();
+    let job = code_control::ci::Job { repo: &r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: &[1], rerun: None };
+    code.ci_check(&job, &Hostile, &|| true, &|_| {}).await.unwrap();
+    code.set_runner(Arc::new(Hostile));
+
+    let runs = e.ok(&["code", "ci", "runs", "acme/api", "--change", "1"]).await;
+    assert!(runs.contains("t") && runs.contains("failure") && runs.contains("exit 2") && runs.contains("#1"), "{runs}");
+    let n = e.json(&["code", "ci", "runs", "acme/api"]).await["runs"][0]["number"].as_i64().unwrap().to_string();
+    let shown = e.ok(&["code", "ci", "show", "acme/api", &n]).await;
+    assert!(shown.contains("exit code 2") && shown.contains("change #1"), "{shown}");
+    for args in [&["code", "ci", "logs", "acme/api", &n][..], &["code", "ci", "logs", "acme/api", &n, "-f"][..]] {
+        let out = e.run(args, None).await;
+        assert!(out.status.success(), "{}", stderr(&out));
+        let text = stdout(&out);
+        assert!(text.contains("compiling\n") && text.contains("test x ... FAILED"), "{text}");
+        assert!(!text.contains('\x1b') && !text.contains('\x07'), "a control sequence reached the terminal: {text:?}");
+    }
+    assert!(stderr(&e.run(&["code", "ci", "logs", "acme/api", &n, "-f"], None).await).contains("run ended: failure"));
+    let again = e.ok(&["code", "ci", "rerun", "acme/api", &n]).await;
+    assert!(again.contains("queued"), "{again}");
+    assert!(e.fails(&["code", "ci", "cancel", "acme/api", &n], 1).await.contains("already ended"));
+    let usage = e.json(&["code", "ci", "usage", "acme"]).await;
+    assert_eq!(usage["owner"], "acme");
+    assert!(e.ok(&["code", "ci", "usage", "acme/api"]).await.contains("acme"));
+}
+
+/// `roll ci runner …` (docs/code/ci-runners.md): a runner registered and enabled from the CLI,
+/// the real `roll ci runner up` (its fake engine: nothing runs) taking a change's check from a
+/// live API through roll's real runner, then disabled and revoked, which stops `up` for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ci_runner_commands_and_up() {
+    let e = env(None).await;
+    e.ok(&["code", "owners", "create", "acme", "--org"]).await;
+    e.ok(&["code", "create", "acme/api"]).await;
+    e.write("roll.toml", "[checks.t]\nimage = \"busybox\"\nrun = \"echo built by $CI\"\n");
+    e.ok(&["code", "land", "acme/api", "--base", "main", "-m", "init", "roll.toml"]).await;
+    let reg = e.json(&["ci", "runner", "add", "acme", "box"]).await;
+    let token = reg["token"].as_str().unwrap().to_string();
+    assert!(token.starts_with("rlci_"), "{reg}");
+    assert!(e.ok(&["ci", "runner", "add", "acme", "box2"]).await.contains("shown once"));
+    e.write("runner.token", &format!("{token}\n"));
+    assert!(e.ok(&["code", "ci", "runner", "enable", "acme/api", "box"]).await.contains("no secrets environments"));
+    assert!(e.ok(&["ci", "runner", "fallback", "acme/api", "off"]).await.contains("fallback to roll's own runner: off"));
+    assert!(e.ok(&["ci", "runner", "show", "acme/api"]).await.contains("box"));
+    let status = e.ok(&["ci", "runner", "status", "--token-file", "runner.token"]).await;
+    assert!(status.contains("runner box") && status.contains("of acme"), "{status}");
+    let state = e._dir.path().join("runner-state");
+    let mut up = e.cmd(&["ci", "runner", "up", "--token-file", "runner.token", "--state", state.to_str().unwrap()]).env("ROLL_CI_RUNNER_FAKE", "1").stderr(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let mut online = false;
+    for _ in 0..100 {
+        if e.ok(&["ci", "runner", "list", "acme"]).await.lines().any(|l| l.starts_with("box ") && l.contains("online")) {
+            online = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(online, "`roll ci runner up` never came online");
+    e.write("x.txt", "x\n");
+    e.ok(&["code", "change", "create", "acme/api", "-t", "x", "--base", "main", "x.txt"]).await;
+    let code = e._code.clone();
+    let r = code.find_repo("acme", "api").unwrap();
+    let c = code.db.change_by_number(&r.id, 1).unwrap().unwrap();
+    let settings = code.settings(&r).await;
+    let cs = code.store.resolve(&r.id, &c.head).unwrap().unwrap();
+    let job = code_control::ci::Job { repo: &r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: &[1], rerun: None };
+    // roll's own runner here would need Docker: the check goes to the runner instead.
+    let runner = code_preview::CheckRunner::new(Arc::new(code_preview::docker::Docker), 1);
+    let checks = code.ci_check(&job, &runner, &|| true, &|_| {}).await.unwrap();
+    let k = checks.iter().find(|k| k.name == "t").unwrap();
+    assert_eq!(k.status, code_control::model::CheckStatus::Success, "{k:?}");
+    let n = k.decision.as_ref().unwrap().run.unwrap().to_string();
+    let shown = e.ok(&["ci", "show", "acme/api", &n]).await;
+    assert!(shown.contains("runner    box") && shown.contains("nothing:"), "{shown}");
+    assert!(e.ok(&["ci", "logs", "acme/api", &n]).await.contains("built by true"));
+    assert!(e.ok(&["ci", "runner", "disable", "acme/api", "box"]).await.contains("no longer go to box"));
+    assert!(e.ok(&["ci", "runner", "revoke", "acme", "box"]).await.contains("revoked runner box"));
+    let ended = tokio::task::spawn_blocking(move || {
+        let status = up.wait().unwrap();
+        let mut err = String::new();
+        std::io::Read::read_to_string(&mut up.stderr.take().unwrap(), &mut err).unwrap();
+        (status, err)
+    });
+    let (status, err) = tokio::time::timeout(std::time::Duration::from_secs(30), ended).await.expect("`up` stops once revoked").unwrap();
+    assert!(!status.success() && err.contains("refused this runner's token"), "{status:?}: {err}");
+    assert!(e.fails(&["ci", "runner", "status", "--token-file", "runner.token"], 1).await.contains("refuses this token"));
+}

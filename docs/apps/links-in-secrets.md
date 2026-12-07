@@ -97,8 +97,11 @@ resources.
    links to that resource: never a key a person put there, nor one inherited or imported. An
    unlink waits (409) while a change request for the link's keys is open, or when deleting them
    needs approval. A refused link never holds the variables' move: they move without it, and the
-   answer says why (`links_refused`). Moving the service to another owner leaves the keys in the
-   old project's folders, named in the move's `left_out`.
+   answer says why (`links_refused`). Moving the service to another project or owner deletes
+   those names from the old project's folders first, the same way, as the mover and with the
+   immediate retire (#2016), so their issued credentials end at once; what roll secrets refuses
+   stays, named in the move's `left_out`, and is tried again at its next move or delete (README,
+   "Moving to another owner").
    Another service never reads a link's keys (`${{ api.DATABASE_URL }}`, a template's link):
    `own_values` skips them.
 
@@ -188,7 +191,16 @@ test. The managed kinds and B's use came next (below).
 - **Options.** Changing a search link's `indices` or `access` once its keys are in a folder (or its
   credential was handed over) is a 409: the keys keep the options they were issued with, and
   nothing reissues them. Unlink it and link it again.
-- **Not done.** Moving a service to another owner leaves the managed keys in the old project's
-  folders, as #1899 leaves the live ones. Two services that linked one resource with the same
+- **Moving away.** A service moved to another project or owner takes its link keys, live and
+  managed, out of the old project's folders with `retire_now` (#2016): its issued bucket, stream,
+  queue and search credentials end at once. A move to another project of the same owner deletes
+  them before its write, as the mover. A transfer to another owner deletes them right after its
+  write, as whoever offered it, at their rights then (roll secrets' `delete_keys_as_maker`), and
+  as the accepter only if that's refused. A refusal never holds the move; the keys stay, named in
+  `left_out`, recorded (`left_link_keys`, with who made or offered the move) and tried again as
+  them by the prune sweep every hour and at the service's next move or delete, past its purge,
+  until they're gone. The old `/services/<id>` folder stays: it holds the variables the service moved there,
+  which stay the old project's, and roll apps never deletes a folder it doesn't purge.
+- **Not done.** Two services that linked one resource with the same
   options before #1976 still share one credential in an environment until either folder's next
   rotation, which splits it (the rotated folder gets its own, and the other keeps the old one).

@@ -240,7 +240,7 @@ impl Secrets {
             }
         };
         let code = t.code(self.db.now_ms()?);
-        self.audit_now(project, &narrowed, "secrets.totp", Some(slug), Some(&path), &[key.to_string()], &format!("made a one-time code of {key}{}", crate::read::lease_note(&leases)));
+        self.audit_read(project, &narrowed, "secrets.totp", Some(slug), Some(&path), &[key.to_string()], &format!("made a one-time code of {key}{}", crate::read::lease_note(&leases)))?;
         Ok(code)
     }
 

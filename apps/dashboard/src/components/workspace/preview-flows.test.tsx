@@ -2,11 +2,11 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { previewsApi, type PreviewFlow } from "@/lib/previews-api";
-import { Flows, MakeFlow } from "./preview-flows";
+import { FlowResults, Flows, MakeFlow } from "./preview-flows";
 
 vi.mock("@/lib/previews-api", async (orig) => {
   const real = await orig<typeof import("@/lib/previews-api")>();
-  return { ...real, previewsApi: { ...real.previewsApi, makeFlow: vi.fn(), flows: vi.fn(), updateFlow: vi.fn() } };
+  return { ...real, previewsApi: { ...real.previewsApi, makeFlow: vi.fn(), flows: vi.fn(), flow: vi.fn(), updateFlow: vi.fn() } };
 });
 
 const SESSION = `pvs_${"a".repeat(24)}`;
@@ -39,11 +39,77 @@ it("makes a flow from a replay, then gives its typed value", async () => {
   expect(await screen.findByRole("status")).toHaveTextContent("3 steps; 1 typed value to give");
 
   vi.mocked(previewsApi.flows).mockResolvedValue({ flows: [flow], log: [] });
+  vi.mocked(previewsApi.flow).mockResolvedValue({ flow });
   vi.mocked(previewsApi.updateFlow).mockResolvedValue({ flow: { ...flow, steps: [flow.steps[0], { type: [EMAIL, "ada@example.com"] }, flow.steps[2], "shot"], to_give: 0, version: 2 } });
   render(<Flows projectId="prj_1" />);
   await userEvent.click(await screen.findByRole("button", { name: /checkout.*1 to give/ }));
-  await userEvent.type(screen.getByRole("textbox", { name: `Value typed into ${EMAIL}` }), "ada@example.com");
+  await userEvent.type(await screen.findByRole("textbox", { name: `Value typed into ${EMAIL}` }), "ada@example.com");
   await userEvent.click(screen.getByRole("button", { name: "Save" }));
   expect(previewsApi.updateFlow).toHaveBeenCalledWith("prj_1", "pvf_1", { steps: [{ click: "#add" }, { type: [EMAIL, "ada@example.com"] }, { press: [EMAIL, "Enter"] }, "shot"], version: 1 });
   expect(await screen.findByRole("button", { name: /checkout.*3 steps/ })).not.toHaveTextContent("to give");
+});
+
+/** A flow that couldn't run on a copy of the data says so in the list, and why: what it wrote
+ * stayed in the preview's own data. One that passed on its second try says so, and how often it
+ * was flaky lately. */
+it("says when a flow ran on the preview's own data, and when it was flaky", async () => {
+  const ran = { preview: "pv_1", head: "cs_abcdef1", at: Date.now(), checkpoints: [{ page: "flow:checkout.1" }] };
+  vi.mocked(previewsApi.flows).mockResolvedValue({
+    flows: [
+      { ...flow, id: "pvf_own", name: "checkout", last_run: { ...ran, on_copy: false, own_data: "queue:jobs can't be copied" } },
+      { ...flow, id: "pvf_copy", name: "signup", last_run: { ...ran, on_copy: true, retried: { step: 2, why: "its 20 s were up" }, recent: ["passed", "flaky", "passed", "flaky"] } },
+    ],
+    log: [],
+  });
+  render(<Flows projectId="prj_1" />);
+  expect(await screen.findByRole("note")).toHaveTextContent("Ran on the preview's own data, so what it wrote stays there: queue:jobs can't be copied.");
+  expect(screen.getAllByRole("note")).toHaveLength(1);
+  expect(screen.getByRole("button", { name: /signup/ })).toHaveTextContent("on a copy of the data, passed on its second try · flaky in 2 of its last 4 runs");
+  expect(screen.getByText("Its first try failed at step 2: its 20 s were up")).toBeVisible();
+});
+
+/** A flow whose last run failed says where in the list and at its step in the editor; a check
+ * added after a step is saved in its place among the recorded steps. */
+it("shows where a flow failed, and adds a check after a step", async () => {
+  const failed = { ...flow, to_give: 0, steps: [{ click: "#add" }, "shot"] as PreviewFlow["steps"], last_run: { preview: "pv_1", head: "cs_abcdef1", at: Date.now(), failed: { step: 1, why: "click #add: nothing matched" }, checkpoints: [{ page: "flow:checkout.1", step: "click #add: nothing matched" }] } };
+  vi.mocked(previewsApi.flows).mockResolvedValue({ flows: [failed], log: [] });
+  vi.mocked(previewsApi.flow).mockResolvedValue({ flow: failed });
+  vi.mocked(previewsApi.updateFlow).mockResolvedValue({ flow: { ...failed, version: 2 } });
+  render(<Flows projectId="prj_1" />);
+  const row = await screen.findByRole("button", { name: /checkout/ });
+  expect(row).toHaveTextContent("failed at step 1");
+  expect(screen.getByText("click #add: nothing matched")).toBeVisible();
+  await userEvent.click(row);
+  expect(await screen.findByRole("note")).toHaveTextContent("Its last run failed here (step 1): click #add: nothing matched");
+  await userEvent.click(screen.getByRole("button", { name: "Add a check after click #add" }));
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "What the check looks for" }), "URL path is");
+  await userEvent.type(screen.getByRole("textbox", { name: "The check's path" }), "/orders");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(previewsApi.updateFlow).toHaveBeenCalledWith("prj_1", "pvf_1", { steps: [{ click: "#add" }, { path: "/orders" }, "shot"], version: 1 });
+});
+
+/** A change's flows say which failed (the change's, red), which fail the same way on main
+ * (broken there, holding nothing) and which passed only on a second try (flaky, holding nothing);
+ * all passing says nothing. */
+it("tells a change's failed flow from one broken on main", () => {
+  const { rerender } = render(
+    <FlowResults
+      branch="main"
+      flows={[
+        { name: "checkout", state: "failed", step: 3, why: 'text "Order placed" isn\'t on the page' },
+        { name: "search", state: "broken_on_main", step: 1, why: "click #q: nothing matched" },
+        { name: "signup", state: "passed" },
+        { name: "cart", state: "flaky", retried: "step 2: its 20 s were up" },
+        { name: "pay", state: "failed", step: 2, why: "its 20 s were up", retried: "step 2: its 20 s were up" },
+      ]}
+    />,
+  );
+  const lines = screen.getAllByRole("listitem");
+  expect(lines[0]).toHaveTextContent('checkout flow failed at step 3: text "Order placed" isn\'t on the page');
+  expect(lines[1]).toHaveTextContent("search flow is broken on main: it fails the same way there (step 1: click #q: nothing matched), so it isn't this change's and holds nothing");
+  expect(lines[2]).toHaveTextContent("signup flow passed");
+  expect(lines[3]).toHaveTextContent("cart flow passed on its second try, so it's flaky and holds nothing (its first try failed on timing at step 2: its 20 s were up)");
+  expect(lines[4]).toHaveTextContent("pay flow failed twice at step 2: its 20 s were up");
+  rerender(<FlowResults branch="main" flows={[{ name: "signup", state: "passed" }]} />);
+  expect(screen.queryByRole("list", { name: "Flows" })).toBeNull();
 });

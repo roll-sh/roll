@@ -125,11 +125,12 @@ async fn runner_reports_success_failure_and_timeouts() {
     let plan = runner.plan(&s.repo, &tree).await.unwrap();
     assert_eq!(plan.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["bad", "noimage", "ok", "slow"]);
     assert!(plan.iter().all(|k| k.status == CheckStatus::Queued));
+    let log = code_control::ci::RunLog::discard();
     let (bad, noimage, ok, slow) = tokio::join!(
-        runner.run(&s.repo, None, &tree, &plan[0]),
-        runner.run(&s.repo, None, &tree, &plan[1]),
-        runner.run(&s.repo, None, &tree, &plan[2]),
-        runner.run(&s.repo, None, &tree, &plan[3]),
+        runner.run(&s.repo, None, &tree, &plan[0], &log),
+        runner.run(&s.repo, None, &tree, &plan[1], &log),
+        runner.run(&s.repo, None, &tree, &plan[2], &log),
+        runner.run(&s.repo, None, &tree, &plan[3], &log),
     );
     let (bad, noimage, ok, slow) = (bad.unwrap(), noimage.unwrap(), ok.unwrap(), slow.unwrap());
     assert_eq!(ok.check.status, CheckStatus::Success, "{:?}", ok.check.summary);
@@ -176,7 +177,7 @@ async fn land(code: &Arc<Code>, repo: &RepoRow, base: &ChangesetId, files: Value
 }
 
 async fn run(runner: &CheckRunner, repo: &RepoRow, tree: &Tree<'_>, name: &str) -> code_control::model::Check {
-    runner.run(repo, None, tree, &code_preview::runner::queued(name)).await.unwrap().check
+    runner.run(repo, None, tree, &code_preview::runner::queued(name), &code_control::ci::RunLog::discard()).await.unwrap().check
 }
 
 fn summary(k: &code_control::model::Check) -> &str {
@@ -334,7 +335,7 @@ impl Drop for Ci {
         let filter = format!("label=sh.roll.code.ci={}", self.prefix);
         if let Ok(o) = Command::new("docker").args(["ps", "-aq", "--filter", &filter]).output() {
             for id in String::from_utf8_lossy(&o.stdout).split_whitespace() {
-                let _ = Command::new("docker").args(["rm", "-f", id]).output();
+                let _ = Command::new("docker").args(["rm", "-fv", id]).output();
             }
         }
         if let Ok(o) = Command::new("docker").args(["volume", "ls", "-q", "--filter", &filter]).output() {
@@ -538,6 +539,64 @@ async fn a_jobs_background_process_is_gone_with_its_container() {
     assert!(!ps.lines().any(|l| l.starts_with("sleep 234567")), "{ps}");
     let running = format!("label=sh.roll.code.ci={}", c.prefix);
     assert_eq!(docker::docker(&["ps", "-aq", "--filter", &running, "--filter", "label=sh.roll.code=check"]).await.unwrap(), "");
+}
+
+/// A check printing as fast as it can: everything it printed is kept, and past the cap the log is
+/// cut and says so, never short and unmarked; the summary ends with its last line either way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fast_checks_output_is_kept_whole_or_cut_at_its_cap() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    // About 26 MB and 2.3 MB, each in about a second.
+    let toml = format!(
+        "[checks.flood]\nimage = \"{IMAGE}\"\nrun = \"seq 1 2000000 | sed 's/^/unit /'; echo done\"\n\
+         [checks.fast]\nimage = \"{IMAGE}\"\nrun = \"seq 1 180000 | sed 's/^/unit /'; echo done\"\n"
+    );
+    let (repo, _) = landed(&code, "fast", json!({ "roll.toml": { "content": toml } })).await;
+    let c = ci();
+    let change = code.create_change(&repo, &Caller::Admin, &json!({ "title": "c", "message": "c", "files": { "x": { "content": "1" } } }), None).await.unwrap();
+    let settings = code.settings(&repo).await;
+    let cs = code.store.resolve(&repo.id, &change.head).unwrap().unwrap();
+    let numbers = [change.number];
+    let job = code_control::ci::Job { repo: &repo, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&change), base: None, only: None, probe: false, changes: &numbers, rerun: None };
+    code.ci_check(&job, &c.runner, &|| true, &|_| {}).await.unwrap();
+    let get = async |path: String| {
+        let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let res = code_control::api::router(code.clone()).oneshot(req).await.unwrap();
+        serde_json::from_slice::<Value>(&axum::body::to_bytes(res.into_body(), 64 << 20).await.unwrap()).unwrap()
+    };
+    let runs = get(format!("/v1/code/changes/{}/runs", change.id)).await["runs"].clone();
+    let run = |name: &str| runs.as_array().unwrap().iter().find(|r| r["check"] == name).cloned().unwrap();
+    let log = async |r: &Value| {
+        let (mut text, mut offset) = (String::new(), 0);
+        loop {
+            let v = get(format!("/v1/code/repos/acme/fast/ci/runs/{}/log?offset={offset}&limit=1048576", r["number"])).await;
+            text.push_str(v["text"].as_str().unwrap());
+            offset = v["next"].as_u64().unwrap();
+            if offset >= v["size"].as_u64().unwrap() {
+                return text;
+            }
+        }
+    };
+    let (flood, fast) = (run("flood"), run("fast"));
+    for r in [&flood, &fast] {
+        assert_eq!((r["status"].as_str(), r["log"]["incomplete"].as_bool()), (Some("success"), Some(false)), "{r}");
+        assert!(r["summary"].as_str().unwrap().ends_with("done"), "{}", r["summary"]);
+    }
+    let fast_log = log(&fast).await;
+    let want: String = (1..=180_000).map(|i| format!("unit {i}\n")).chain(["done\n".to_string()]).collect();
+    assert_eq!(fast["log"]["cut"], false, "{fast}");
+    assert!(fast_log == want, "{} bytes of {}, ending {:?}", fast_log.len(), want.len(), &fast_log[fast_log.len().saturating_sub(80)..]);
+    let flood_log = log(&flood).await;
+    let cap = code_control::ci::RunsConfig::default().log_cap;
+    assert_eq!(flood["log"]["cut"], true, "{flood}");
+    let marker = code_control::ci::logs::cut_marker(cap);
+    assert!(flood_log.ends_with(&marker), "ends {:?}", &flood_log[flood_log.len().saturating_sub(300)..]);
+    assert_eq!(flood_log.len() as u64, cap + marker.len() as u64);
+    assert!(flood_log.starts_with("unit 1\nunit 2\n"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -776,7 +835,7 @@ async fn measure_cold_and_warm() {
     let c = ci();
     let syncs = std::sync::Mutex::new((Vec::new(), Vec::new()));
     let one = async |cs: ChangesetId, name: &str, stage: Stage| {
-        let ran = c.runner.run(&repo, None, &Tree { code: &code, repo: &repo.id, cs, stage, trusted: true }, &code_preview::runner::queued(name)).await.unwrap();
+        let ran = c.runner.run(&repo, None, &Tree { code: &code, repo: &repo.id, cs, stage, trusted: true }, &code_preview::runner::queued(name), &code_control::ci::RunLog::discard()).await.unwrap();
         assert_eq!(ran.check.status, CheckStatus::Success, "{:?}", ran.check.summary);
         let t = ran.timings.unwrap();
         let mut s = syncs.lock().unwrap();
@@ -870,7 +929,7 @@ async fn measure_a_node_build() {
         let order = if i % 2 == 0 { ["cold", "warm"] } else { ["warm", "cold"] };
         for arm in order {
             let t = Instant::now();
-            let ran = c.runner.run(&repo, None, &Tree { code: &code, repo: &repo.id, cs: head, stage: Stage::Landing, trusted: true }, &code_preview::runner::queued(arm)).await.unwrap();
+            let ran = c.runner.run(&repo, None, &Tree { code: &code, repo: &repo.id, cs: head, stage: Stage::Landing, trusted: true }, &code_preview::runner::queued(arm), &code_control::ci::RunLog::discard()).await.unwrap();
             assert_eq!(ran.check.status, CheckStatus::Success, "{:?}", ran.check.summary);
             println!("{i} {arm}: {:.1} s ({})", t.elapsed().as_secs_f64(), summary(&ran.check).lines().next().unwrap_or_default());
             if arm == "cold" { cold.push(t.elapsed()) } else { warm.push(t.elapsed()) }
@@ -883,4 +942,105 @@ async fn measure_a_node_build() {
         println!("{what}: median {:.1} s, min {:.1} s, max {:.1} s, n {}", v[v.len() / 2].as_secs_f64(), v[0].as_secs_f64(), v[v.len() - 1].as_secs_f64(), v.len());
     }
     println!("{:?}", c.pool.counts());
+}
+
+/// roll secrets with one environment, `staging`.
+struct StagingSecrets;
+
+#[async_trait::async_trait]
+impl code_control::SecretEnv for StagingSecrets {
+    async fn for_repo(&self, _: &str, environment: &str, _: &str) -> anyhow::Result<Vec<(String, String)>> {
+        anyhow::ensure!(environment == "staging", "no such environment");
+        Ok(vec![("DEPLOY_TOKEN".into(), "s3cret-staging-value".into())])
+    }
+    async fn for_owner(&self, _: &str, _: &str, _: &str, _: &str, _: code_control::Asker<'_>) -> anyhow::Result<code_control::Revealed> {
+        anyhow::bail!("not in this test")
+    }
+    async fn leaks(&self, _: &str, _: Vec<String>) -> anyhow::Result<Vec<code_control::FoundLeak>> {
+        Ok(Vec::new())
+    }
+}
+
+/// roll CI on an owner's own machine (docs/code/ci-runners.md), for real: the runner (`ci_runner`,
+/// in process, on this machine's Docker) takes a change's checks over its link and runs each in a
+/// hardened container: one passes, one fails with its code, one prints a secret value (masked in
+/// roll's log, which never saw it in the clear: it went sealed), one runs past its timeout. Every
+/// container the runner made is gone afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runner_on_this_machines_docker_runs_a_changes_checks() {
+    let _serial = SERIAL.lock().await;
+    if std::env::var_os("ROLL_E2E").is_none() || !docker_or_skip().await {
+        eprintln!("skipping: set ROLL_E2E=1 (with Docker) to run a runner on this machine's Docker");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Objects::new(&StorageConfig::Local(dir.path().join("objects"))).unwrap();
+    let code = Code::open(Config::local(dir.path().to_path_buf()), objects).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let router = code_control::api::router(code.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    code.create_owner(&Caller::Admin, "acme", OwnerKind::Org, None).unwrap();
+    let repo = code.create_repo(&Caller::Admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
+    let toml = format!(
+        "[checks.ok]\nimage = \"{IMAGE}\"\nrun = \"test -f README.md && echo fine\"\n\
+         [checks.bad]\nimage = \"{IMAGE}\"\nrun = \"echo boom >&2; exit 3\"\n\
+         [checks.secret]\nimage = \"{IMAGE}\"\nrun = \"echo token=$DEPLOY_TOKEN\"\nsecrets = \"staging\"\n\
+         [checks.slow]\nimage = \"{IMAGE}\"\nrun = \"sleep 30\"\ntimeout = 2\n"
+    );
+    let files = json!({ "README.md": { "content": "# hi\n" }, "roll.toml": { "content": toml } });
+    code.land_api(&repo, &Caller::Admin, &serde_json::from_value(json!({ "message": "m", "files": files })).unwrap(), None, false).await.unwrap();
+    let http = reqwest::Client::new();
+    let reg: Value = http.post(format!("{api}/v1/code/owners/acme/ci/runners")).json(&json!({ "name": "box" })).send().await.unwrap().json().await.unwrap();
+    let (token, runner_id) = (reg["token"].as_str().unwrap().to_string(), reg["runner"]["id"].as_str().unwrap().to_string());
+    assert!(http.put(format!("{api}/v1/code/repos/acme/web/ci/runners/box")).json(&json!({ "environments": ["staging"] })).send().await.unwrap().status().is_success());
+    let state = tempfile::tempdir().unwrap();
+    let cfg = ci_runner::Config { api: api.clone(), token, slots: 4, state: state.path().to_path_buf(), version: "test".into(), engine: ci_runner::Engine::Docker };
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let up = tokio::spawn(ci_runner::up(cfg, |e| eprintln!("runner: {e:?}"), async move {
+        let _ = stop_rx.await;
+    }));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !code_control::ci_runners::store::runners(code.db.sql(), &repo.owner_id).unwrap().iter().any(|r| r.seen_until > code_sql::now_ms()) {
+        assert!(Instant::now() < deadline, "the runner never came online");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let c = code.create_change(&repo, &Caller::Admin, &json!({ "title": "c", "message": "c", "files": { "x.txt": { "content": "x" } } }), None).await.unwrap();
+    let cs = code.store.resolve_or_404(&repo.id, &c.head).unwrap();
+    let settings = code.settings(&repo).await;
+    let job = code_control::ci::Job { repo: &repo, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: &[1], rerun: None };
+    let runner = CheckRunner::new(Arc::new(docker::Docker), 4).with_secrets(Arc::new(StagingSecrets));
+    let checks = tokio::time::timeout(Duration::from_secs(300), code.ci_check(&job, &runner, &|| true, &|_| {})).await.expect("the checks end").unwrap();
+    let get = |name: &str| checks.iter().find(|k| k.name == name).unwrap().clone();
+    let log = |k: &code_control::model::Check| {
+        let (code, repo, n, http, api) = (code.clone(), repo.clone(), k.decision.as_ref().unwrap().run.unwrap() as i64, http.clone(), api.clone());
+        async move {
+            let row = code.db.ci_run(&repo.id, n).unwrap().unwrap();
+            assert_eq!(row.runner.as_ref().map(|r| r.1.as_str()), Some("box"), "{row:?}");
+            let piece: Value = http.get(format!("{api}/v1/code/repos/acme/web/ci/runs/{n}/log")).send().await.unwrap().json().await.unwrap();
+            piece["text"].as_str().unwrap_or_default().to_string()
+        }
+    };
+    let ok = get("ok");
+    assert_eq!(ok.status, CheckStatus::Success, "{:?}", ok.summary);
+    assert!(log(&ok).await.contains("fine"));
+    let bad = get("bad");
+    assert!(bad.status == CheckStatus::Failure && bad.summary.as_deref().unwrap().contains("exit code 3"), "{:?}", bad.summary);
+    let secret = get("secret");
+    assert_eq!(secret.status, CheckStatus::Success, "{:?}", secret.summary);
+    let text = log(&secret).await;
+    assert!(text.contains("token=***") && !text.contains("s3cret"), "{text}");
+    let slow = get("slow");
+    assert!(slow.status == CheckStatus::Failure && slow.summary.as_deref().unwrap().contains("timed out"), "{:?}", slow.summary);
+    let _ = stop_tx.send(());
+    let _ = up.await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let left = docker::docker(&["ps", "-aq", "--filter", &format!("label=sh.roll.ci-runner={runner_id}")]).await.unwrap();
+        if left.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the runner left containers: {left}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }

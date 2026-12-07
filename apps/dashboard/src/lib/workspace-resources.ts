@@ -470,7 +470,7 @@ export const KIND_BLURB: Record<ResourceKind, string> = {
   search: "Elasticsearch-compatible",
   stream: "Kafka-compatible topics",
   bucket: "S3-compatible storage",
-  queue: "RabbitMQ-compatible vhost",
+  queue: "RabbitMQ-compatible, run by roll",
   tasks: "Messages, schedules, workflows",
   repo: "From GitHub, or new on roll",
   service: "Your code, scales to zero",

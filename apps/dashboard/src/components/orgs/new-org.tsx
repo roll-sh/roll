@@ -6,6 +6,7 @@ import { addOrg } from "@/lib/org-scope";
 import { NameHint, useOwnerName } from "../code/names";
 import { Portrait } from "../repo/avatar";
 import { ErrorNote } from "../ui";
+import { useSiteHost } from "@/lib/site";
 
 const field = "h-9 w-full rounded-lg border border-line-2 bg-canvas px-3 text-[13px] outline-none transition-colors placeholder:text-subtle focus:border-accent/60";
 
@@ -15,6 +16,7 @@ const field = "h-9 w-full rounded-lg border border-line-2 bg-canvas px-3 text-[1
  * makes it is its owner; it becomes the app's context and its settings open next, to invite people.
  */
 export function NewOrg() {
+  const site = useSiteHost();
   const navigate = useNavigate();
   const [name, setName] = useState("");
   const [display, setDisplay] = useState("");
@@ -71,7 +73,7 @@ export function NewOrg() {
             />
           </span>
           <span className="mt-1 block">
-            {name ? <NameHint status={status} available={`roll.sh/${name} is free`} /> : <span className="block h-4 text-[11px] text-subtle">Its page and repositories live at roll.sh/name.</span>}
+            {name ? <NameHint status={status} available={`${site}/${name} is free`} /> : <span className="block h-4 text-[11px] text-subtle">Its page and repositories live at {site}/name.</span>}
           </span>
         </label>
         <label className="block">

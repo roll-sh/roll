@@ -16,8 +16,13 @@ steps:
 ```
 
 Inputs: `api-url`, `environment`, `identity` or `token`, and optionally `project`, `path` (a
-folder), `audience`, `export` (`false`: to the step's outputs instead of the environment) and
-`allow`. Output: `keys`, the names it exported.
+folder), `audience`, `export` (`false`: to the step's outputs instead of the environment),
+`dynamic` and `allow`. Output: `keys`, the names it exported.
+
+Dynamic credentials (keys linked in `dynamic` mode) are left out and named: each read issues one,
+and nothing would revoke it when the job ends. `dynamic: true` reads them; each then works until
+its lease's TTL. No call to roll follows a redirect: a 3xx fails the step, so the job's OIDC token
+goes nowhere else.
 
 Each value is masked whole and line by line, escaped as the runner reads a workflow command back
 (`%`, CR and LF, as `@actions/core`'s `setSecret`), so a value holding `%25` is masked as itself.

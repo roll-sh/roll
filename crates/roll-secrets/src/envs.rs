@@ -712,7 +712,7 @@ impl Secrets {
         }
         let dek = self.project(project)?;
         let now = self.db.now_ms()?;
-        self.db.write(|c| {
+        let env = self.db.write(|c| {
             let mut env = by_slug(c, project, slug)?;
             if let Some(n) = &change.name {
                 c.execute("UPDATE environments SET name = ? WHERE id = ?", [n, &env.id])?;
@@ -750,7 +750,13 @@ impl Secrets {
                 audit::record(c, self.keys()?, project, caller, "environment.rename", Some(new), None, &[], &format!("renamed {slug} to {new}"), now)?;
             }
             one(c, env)
-        })
+        })?;
+        // Rules name environments by slug: whoever reached it only by its old name (or reaches no
+        // `production`) has their dynamic leases there end now (members.rs).
+        if let Some(new) = change.slug.as_deref().filter(|s| *s != slug) {
+            self.env_narrowed(project, &env.id, &format!(", it was renamed from {slug} to {new}"));
+        }
+        Ok(env)
     }
 
     pub fn order_environments(&self, project: &str, order: &[String], caller: &Caller) -> Result<Vec<Environment>> {
@@ -804,7 +810,7 @@ impl Secrets {
         let now = self.db.now_ms()?;
         // Whether the URL may hear a decoy was used: set by someone who sees decoys.
         let session = self.sees_decoys(project, caller);
-        self.db.write(|c| {
+        let (out, narrowed) = self.db.write(|c| {
             let env = by_slug(c, project, slug)?;
             match &p.notify_url {
                 Some(Some(u)) => {
@@ -843,9 +849,17 @@ impl Secrets {
                 Some(event) => audit::record_event(c, self.keys()?, project, caller, "environment.policy", Some(slug), None, &[], &summary, now, event)?,
                 None => audit::record(c, self.keys()?, project, caller, "environment.policy", Some(slug), None, &[], &summary, now)?,
             }
+            // Protecting it takes it from every rule that reaches only unprotected environments
+            // (a developer's by default).
+            let narrowed = (p.protected && !env.protected).then(|| env.id.clone());
             let env = by_id(c, &env.id)?;
-            one(c, env)
-        })
+            Ok((one(c, env)?, narrowed))
+        })?;
+        // Their dynamic leases there end now, not when they expire (members.rs).
+        if let Some(id) = narrowed {
+            self.env_narrowed(project, &id, ", it was protected");
+        }
+        Ok(out)
     }
 
     /// Delete an environment. An ephemeral one goes at once, with everything in it (its leases
@@ -1057,6 +1071,60 @@ impl Secrets {
             out.kept.push(FolderKept { environment, kept });
         }
         Ok(out)
+    }
+
+    /// Deletes `keys` (shared values only) from `path` in `env` of `project` as `by` would now
+    /// (the maker's rights, checked on this call, never cached): roll apps taking a moved
+    /// service's link keys out of the project it left, as the person who offered the move, while
+    /// the rest of its folder (another owner's variables moved there) stays. One write through
+    /// [`Secrets::batch`], so its checks (rights key by key, protected environments, folder
+    /// policies), its change and its audit entry (as `by`, roll acting for them as `why`) are the
+    /// route's. Keys that aren't there any more are skipped, so a retry is safe. `Ok(n)`: how many
+    /// went (0: none was there, or the environment or project is gone). `Err(kept)`: none went,
+    /// and why, in roll secrets' words (never a value). `retire_now`: [`Op::Delete`]'s.
+    /// No `Workspace::trusts` check: it acts for nothing, only as `by` at their rights now (after a
+    /// transfer the project no longer stands for the service, which is the case it exists for). So
+    /// the caller picks only keys that are still its own to pick (roll apps: the folder's own
+    /// `no-inherit` keys still linked to the resource it recorded), never names alone: a key someone
+    /// made since under the same name isn't the maker's choice to delete.
+    #[allow(clippy::too_many_arguments)]
+    pub fn delete_keys_as_maker(&self, project: &str, env: &str, path: &str, keys: &[String], by: &str, why: &str, retire_now: bool) -> Result<std::result::Result<usize, Kept>> {
+        let path = names::path(path)?;
+        let caller = match self.maker_caller(by, why) {
+            Ok(c) => c,
+            Err(Error::Forbidden(w)) => return Ok(Err(Kept::Forbidden(w))),
+            Err(e) => return Err(e),
+        };
+        // A key deleted meanwhile fails the write (`NotFound`): look again, a few times.
+        for _ in 0..3 {
+            let there: Vec<String> = match self.db.read(|c| -> Result<Vec<String>> {
+                let e = by_slug(c, project, env)?;
+                Ok(c.query("SELECT key FROM secrets WHERE env_id = ? AND path = ? AND owner = ''", [&e.id, &path], |r| r.get::<_, String>(0))?)
+            }) {
+                Ok(t) => t,
+                Err(Error::NotFound(_)) => return Ok(Ok(0)),
+                Err(e) => return Err(e),
+            };
+            let gone: Vec<&String> = keys.iter().filter(|k| there.contains(k)).collect();
+            if gone.is_empty() {
+                return Ok(Ok(0));
+            }
+            let batch = crate::write::Batch {
+                path: Some(path.clone()),
+                message: Some(why.chars().take(names::MESSAGE_MAX).collect()),
+                ops: gone.iter().map(|k| crate::write::Op::Delete { key: (*k).clone(), kind: None, path: None, if_version: None, retire_now }).collect(),
+                if_seq: None,
+                confirm: None,
+            };
+            match self.batch(project, env, batch, &caller) {
+                Ok(_) => return Ok(Ok(gone.len())),
+                Err(Error::NotFound(_)) => continue,
+                Err(Error::Forbidden(w)) => return Ok(Err(Kept::Forbidden(w))),
+                Err(Error::Conflict("approval_required", w)) => return Ok(Err(Kept::NeedsApproval(w))),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Conflict("conflict", format!("{env}:{path}'s keys kept changing while roll deleted {why}'s: try again")))
     }
 
     pub fn imports(&self, project: &str, slug: &str, path: &str, caller: &Caller) -> Result<Vec<Import>> {

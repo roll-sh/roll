@@ -8,6 +8,7 @@ pub mod api;
 pub mod bots;
 pub mod broken;
 pub mod ci;
+pub mod ci_runners;
 pub mod chatops;
 pub mod checkout;
 pub mod cluster;
@@ -39,7 +40,7 @@ pub mod streams;
 pub mod trackers;
 pub mod webhooks;
 
-pub use ext::{About, Asker, Cause, CredentialValue, FoundLeak, GrantReach, PreviewBackend, PushScan, Ran, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
+pub use ext::{About, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FoundLeak, GrantReach, PreviewBackend, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
 pub use orgs::{OrgAccess, OrgPeople, OrgPerson, OrgReach, Orgs, PublicOrg, RepoPermission};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
 
@@ -128,6 +129,10 @@ pub struct Config {
     pub sandboxes: agents::sandbox::SandboxConfig,
     /// How roll CI tries again when it couldn't run a check itself (docs/code/ci-decisions.md).
     pub ci_retry: ci::Retry,
+    /// roll CI's run records, logs and metering (docs/code/ci-runs.md).
+    pub ci_runs: ci::RunsConfig,
+    /// CI runners' leases and waits (docs/code/ci-runners.md).
+    pub ci_runners: ci_runners::RunnerConfig,
 }
 
 /// What `Debug` shows for a key, a token or a secret.
@@ -165,6 +170,8 @@ impl std::fmt::Debug for Config {
             repo_idle_release,
             sandboxes,
             ci_retry,
+            ci_runs,
+            ci_runners,
         } = self;
         f.debug_struct("Config")
             .field("home", home)
@@ -195,6 +202,8 @@ impl std::fmt::Debug for Config {
             .field("repo_idle_release", repo_idle_release)
             .field("sandboxes", sandboxes)
             .field("ci_retry", ci_retry)
+            .field("ci_runners", ci_runners)
+            .field("ci_runs", ci_runs)
             .finish()
     }
 }
@@ -294,6 +303,8 @@ impl Config {
             repo_idle_release: std::time::Duration::from_secs(30 * 60),
             sandboxes: agents::sandbox::SandboxConfig::default(),
             ci_retry: ci::Retry::default(),
+            ci_runs: ci::RunsConfig::default(),
+            ci_runners: ci_runners::RunnerConfig::default(),
         }
     }
 }
@@ -561,6 +572,12 @@ pub struct Code {
     pub(crate) settings_cache: Mutex<HashMap<String, SettingsAt>>,
     /// What roll couldn't run, per (repo, `queue` or `main`), on this node ([`ci::Trouble`]).
     pub(crate) ci_troubles: Mutex<HashMap<(String, &'static str), ci::Trouble>>,
+    /// roll CI's runs going on this node: their logs and how to stop them (`ci::runs`).
+    pub(crate) ci_live: ci::Live,
+    /// Runs waiting on owners' own runners here, and runners' links open here.
+    pub(crate) ci_runners: ci_runners::Runners,
+    /// Where run logs go (code-store's object store: `code/<repo>/ci/…`).
+    pub(crate) objects: pg_storage::Objects,
     /// `.roll/review.yaml` and CODEOWNERS per repo, at the default head they were read at.
     pub(crate) review_configs: Mutex<HashMap<String, Arc<review::ReviewConfig>>>,
     /// What review rules need to know about a change's diff, per (repo, merge base, head).
@@ -718,6 +735,9 @@ impl Code {
             queues: queue::Queues::default(),
             settings_cache: Mutex::new(HashMap::new()),
             ci_troubles: Mutex::new(HashMap::new()),
+            ci_live: Default::default(),
+            ci_runners: Default::default(),
+            objects: objects.clone(),
             review_configs: Mutex::new(HashMap::new()),
             review_facts: Cache::new(16_384),
             leak_facts: Cache::new(16_384),
@@ -924,21 +944,38 @@ impl Code {
         }
     }
 
-    /// Cut an owner off at once (its person's account was disabled, docs/accounts.md): every
-    /// token it holds stops working and every machine's link closes. Re-enabling the account
-    /// gives none of them back.
+    /// Cut an owner off at once (its person's account was disabled, docs/accounts.md, or an admin
+    /// cut them off, docs/permissions.md): every token it holds stops working and every machine's
+    /// link closes. Re-enabling the account gives none of them back.
     pub async fn suspend_owner(&self, owner_id: &str) -> Result<()> {
+        self.end_owner_tokens(owner_id)?;
+        self.end_owner_machines(owner_id).await?;
+        Ok(())
+    }
+
+    /// [`Code::suspend_owner`]'s first half: every token the owner holds is deleted. How many.
+    pub fn end_owner_tokens(&self, owner_id: &str) -> Result<usize> {
+        let mut n = 0;
         for t in self.db.tokens(owner_id)? {
             if let Some(id) = t["id"].as_str() {
                 self.db.delete_token(owner_id, id)?;
+                n += 1;
             }
         }
+        Ok(n)
+    }
+
+    /// [`Code::suspend_owner`]'s second half: every live machine of the owner's is revoked (its
+    /// `rlm_` token and its `rlg_` grants end, its link closes); the daemon and its data stay on
+    /// the machine. How many.
+    pub async fn end_owner_machines(&self, owner_id: &str) -> Result<usize> {
+        let mut n = 0;
         for m in agents::store::machines(self.db.sql(), owner_id)? {
-            if !m.revoked {
-                agents::api::revoke(self, owner_id, &m.id).await?;
+            if !m.revoked && agents::api::revoke(self, owner_id, &m.id).await? {
+                n += 1;
             }
         }
-        Ok(())
+        Ok(n)
     }
 
     /// Whether `name` could be a new owner's name: valid, not reserved, not taken.

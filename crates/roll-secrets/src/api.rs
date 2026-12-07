@@ -131,6 +131,7 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route("/v1/secrets/findings", get(all_health))
         .route(&format!("{P}/rotations"), get(rotations))
         .route(&format!("{P}/kms"), get(kms_key).put(set_kms_key).delete(unset_kms_key))
+        .route(&format!("{P}/kms/rotate-data-key"), post(rotate_data_key))
         .route(&format!("{P}/aws-roles"), get(aws_roles).post(add_aws_role))
         .route(&format!("{P}/aws-roles/{{id}}"), axum::routing::delete(delete_aws_role).patch(update_aws_role))
         .route(&format!("{P}/aws-users"), get(aws_users).post(add_aws_user))
@@ -206,7 +207,18 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route("/v1/secrets/value-requests/{token}", get(peek_value_request))
         .route("/v1/secrets/value-requests/{token}/answer", post(answer_value_request))
         .merge(crate::acme::routes())
+        // A deployment key that opens none of the store's data keys serves nothing (lib.rs).
+        .route_layer(axum::middleware::from_fn_with_state(s.clone(), refuse_wrong_key))
         .with_state(s)
+}
+
+/// 503 with why, on every route, while this node's deployment key opens none of the store's data
+/// keys: nothing is read, written, sealed or signed under it.
+async fn refuse_wrong_key(State(s): S, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    match s.key_refused() {
+        Some(why) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": why, "code": "wrong_key" }))).into_response(),
+        None => next.run(req).await,
+    }
 }
 
 /// The status and code an error answers with (the workspace answers secrets' refusals with them).
@@ -225,7 +237,7 @@ pub fn status_of(e: &Error) -> (StatusCode, Option<&'static str>) {
         Error::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, Some("no_key")),
         Error::KeyDenied(_) => (StatusCode::LOCKED, Some("kms_denied")),
         Error::Frozen(_) => (StatusCode::LOCKED, Some("frozen")),
-        Error::Link(_) => (StatusCode::BAD_GATEWAY, Some("link")),
+        Error::Link(_) | Error::Throttled(..) => (StatusCode::BAD_GATEWAY, Some("link")),
         Error::Db(_) | Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, None),
     }
 }
@@ -550,8 +562,8 @@ async fn policy(State(s): S, Who(c): Who, Path((project, env)): Path<(String, St
 async fn folders(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, Query(q): Q) -> crate::Result<Response> {
     let path = crate::names::path(&path_of(&q))?;
     let p = path.clone();
-    let folders = blocking(s, move |s| s.folders(&project, &env, &p, &c)).await?;
-    Ok(ok(json!({ "path": path, "folders": folders })))
+    let (folders, can) = blocking(s, move |s| Ok::<_, Error>((s.folders(&project, &env, &p, &c)?, c.can(&project, &env, &p)))).await?;
+    Ok(ok(json!({ "path": path, "folders": folders, "can": can })))
 }
 
 #[derive(Deserialize)]
@@ -1095,7 +1107,7 @@ async fn resolve(State(s): S, Who(c): Who, Path((project, env)): Path<(String, S
         Some((to, context)) => {
             let plain = zeroize::Zeroizing::new(serde_json::to_vec(&v.values).expect("JSON"));
             let sealed = crate::crypto::seal_to(&to, &context, &plain).map_err(|e| Error::BadRequest(e.to_string()))?;
-            ok(json!({ "sealed": sealed, "context": context, "problems": v.problems, "leases": v.leases, "dynamic": v.dynamic, "linked": v.linked, "followed": v.followed, "placeholders": v.placeholders }))
+            ok(json!({ "sealed": sealed, "context": context, "problems": v.problems, "leases": v.leases, "lease_ends": v.lease_ends, "dynamic": v.dynamic, "linked": v.linked, "followed": v.followed, "placeholders": v.placeholders }))
         }
     };
     Ok(secret_response(out))
@@ -1710,9 +1722,17 @@ struct KmsBody {
     key: String,
 }
 
-/// The customer-managed key wrapping the project's data key (`{key: null}` when none).
+/// The customer-managed key wrapping the project's data key (`{key: null}` when none), and the
+/// project's data keys: which seals, which older ones are still held and how much they still seal.
 async fn kms_key(State(s): S, Who(c): Who, Path(project): Path<String>) -> crate::Result<Response> {
-    Ok(ok(json!({ "key": blocking(s, move |s| s.kms_key(&project, &c)).await? })))
+    let (key, data_key) = blocking(s, move |s| Ok((s.kms_key(&project, &c)?, s.data_keys(&project, &c)?))).await?;
+    Ok(ok(json!({ "key": key, "data_key": data_key })))
+}
+
+/// A new current data key for the project; the sweeper re-encrypts what older keys sealed and then
+/// destroys them (docs/secrets.md, "Rotating a project's data key").
+async fn rotate_data_key(State(s): S, Who(c): Who, Path(project): Path<String>) -> crate::Result<Response> {
+    Ok(ok(json!({ "data_key": blocking(s, move |s| s.rotate_data_key(&project, &c)).await? })))
 }
 
 async fn set_kms_key(State(s): S, Who(c): Who, Path(project): Path<String>, b: Bytes) -> crate::Result<Response> {

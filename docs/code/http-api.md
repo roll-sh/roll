@@ -314,7 +314,11 @@ Check   = {name, status: "queued" | "running" | "success" | "failure" | "cancell
                        stage?: "change" | "queue" | "main" /* deferred: who runs it instead; reused: where the pass came from */,
                        retried?: true /* failed, flaky by its history, ran once more */,
                        errored?: true /* roll couldn't run it (its runner, not the check): never a pass, never an excuse */,
-                       unrunnable?: true /* its tree's roll.toml asks for what can't run (no such image…): the tree's failure */}
+                       unrunnable?: true /* its tree's roll.toml asks for what can't run (no such image…): the tree's failure */,
+                       run?: number /* its run record (GET …/ci/runs/{run}): the whole log, timings, cost */,
+                       from_run?: number /* reused, tested_tree: the run whose pass stands, when known */,
+                       from_runner?: string /* reused, tested_tree, a skip since main's last pass: the owner's own runner
+                                               (run_…) that pass ran on; absent: roll's own (docs/code/ci-runners.md) */}
              /* roll CI's, on runner checks only (docs/code/ci-decisions.md); a reported check has none */,
            diagnosis?: {what, cause, look_at: [{path, why}] /* 5 at most */, model}
              /* a model's read of a failed runner check on a trusted change, with the owner's reviewer on: advice only */}
@@ -347,13 +351,16 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           base_change?: {branch, percent, phone_percent: number | null, head?: string | null, load_ms?: number, a11y_added?: number, errors_added?: number, text?: TextDiff, links_added?: number, seo_added?: number, api?: TextDiff /* its API operations against the branch's */, api_breaking?: string[] /* what it breaks inside the operations both keep */, endpoints?: {path, ms, status, main_ms: number | null, slower, shape_changes?: {path, main, now: string | null}[]}[] /* github.endpoints' times against the branch's */} /* how much the page differs from the project's preview of the default branch */,
                           pages?: [{path, errors, percent: number | null, base_percent: number | null}] /* the project's other pages (github.pages): errors while each loaded, its change since the push before, against the default branch */,
                           speed_budget?: {load_ms, bytes} /* the project's github.budget (0: no limit), for roll/speed */,
-                          visual_review?: {state: 'unchanged' | 'changed' | 'accepted' | 'refused' /* refused: by is who, reason why; roll/visual fails */, branch, percent, by: string | null, required, head?, pages?: {path /* '': the first page; 'stories:untaken': the stories below */, percent, by: string | null}[] /* each page that differs, accepted per page */, untaken? /* stories the change touched its preview's run didn't take: under review until accepted as not taken */} /* the roll/visual status (the project's visual_review; required: a visual blocker too) */,
+                          visual_review?: {state: 'unchanged' | 'changed' | 'accepted' | 'refused' /* refused: by is who, reason why; roll/visual fails */, branch, percent, by: string | null, required, head?, pages?: {path /* '': the first page; 'stories:untaken': the stories below */, percent, by: string | null, failed? /* a flow's checkpoint under review because its flow failed there where main's same steps didn't: "step 4: click #pay: nothing matched" */}[] /* each page that differs, accepted per page */, untaken? /* stories the change touched its preview's run didn't take: under review until accepted as not taken */, flows?: {name, state: 'passed' | 'failed' | 'broken_on_main' | 'stopped' | 'flaky', step?, why?, retried? /* its first try failed on timing and it was replayed once more: "step 3: its 20 s were up" */}[] /* each of the project's flows replayed at its head (docs/previews.md, "A failed flow is its own result"); broken_on_main and flaky (passed on its second try) hold nothing */} /* the roll/visual status (the project's visual_review; required: a visual blocker too) */,
                           notes?: {path, note, by, crop_url?}[] /* the preview page's open notes, newest first, at most 10; untrusted text; crop_url: a public preview's signed picture of the note's element */, issues?: string[] /* the Linear issues the change names: `ENG-123` in its title, or at the start of its branch's last part (`ada/eng-123-fix`); at most 3 */} /* roll previews (docs/previews.md) */}
 Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, title, body, author,
            state: "open" | "queued" | "landed" | "conflict" | "closed",
            base, head, revision, work_item: string | null, branch: string | null /* git branch it was pushed as */,
            github_pr: number | null, github_url: string | null /* the merge request's number and URL on any host */,
-           origin: null | {host: "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "azure", number, url: string | null} /* the host's merge request */,
+           origin: null | {host: "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "azure", number, url: string | null,
+                    author?: string /* who opened it there, as the host shows the account (Bitbucket's nickname); an account on
+                                       that host, never a roll user's, and vouching for nothing in roll; absent until the host
+                                       names them, and for a merge request roll opened as its own account */} /* the host's merge request */,
            trusted: bool /* false for a pull request from a fork: no automatic checks or preview */,
            run_approved: bool /* a writer approved running this untrusted change's current head */,
            outside: bool /* !trusted: written by someone outside the repo; MCP's lockdown withholds its text */,
@@ -369,7 +376,7 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
 Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "settings" /* queue repos: the default branch's roll.toml can't be used, the queue holds */
                    | "ci" /* queue repos: roll couldn't run the queue's checks lately; holds the queue, keeps no change out of line */ | "needs_approval" | "needs_codeowner" | "changes_requested"
                    | "unresolved_threads" | "review_pending" | "review_required"
-                   | "visual" /* its preview's pages differ from main's and nobody accepted them (visual_review = "required") */
+                   | "visual" /* its preview's pages differ from main's, or a flow failed where main's didn't, and nobody accepted them (visual_review = "required") */
                    | "bot_authored" /* a bot wrote a changeset of it: a person with write access approves it at its current revision (Bots) */
                    | "secret_leak" /* it adds a roll secrets value; names keys, never values (docs/secrets.md) */
                    | "secret_missing" /* a notice, on a trusted change in a repo that isn't public: it reads an environment variable some roll secrets environment doesn't set (the key only) */
@@ -416,6 +423,9 @@ POST /v1/code/changes/{id}/checks {name, status, url?, summary?, head?, source?:
         Outside CI that filters by path reports a check it didn't need to run as `success`, with a
         summary saying so ("no changes under src/"): `skipped` keeps a required check unmet */
      head: the changeset the check ran on (any unique prefix); 409 if the change has moved past it
+     url: an absolute http:// or https:// URL with a host, at most 2048 characters, else 400 (the
+     dashboard and the hosts' statuses link it); a check stored before the rule with any other
+     link reads back with `url: null`
 POST /v1/code/changes/{id}/preview → Change · DELETE → Change
 GET  /v1/code/changes/{id}/unstored/{fingerprint} → UnstoredTarget            writers
 POST /v1/code/changes/{id}/unstored/{fingerprint}/store {key?, environment?, path?} → UnstoredStored     writers
@@ -485,11 +495,201 @@ Entry = {id, change, number, title, author, position: number | null, lane, state
 AuditEntry = {id, at, actor, action: "queue_bypass" | "queue_pause" | "queue_resume" | "queue_lane" | "approve_run"
                                      | "review_bypass" | "review_dismiss" | "review_settings" | "review_app_create"
                                      | "review_app_update" | "review_app_rotate" | "review_app_delete"
-                                     | "preview_bypass" /* an admin landed over the project's previews rules */, detail: object}
+                                     | "preview_bypass" /* an admin landed over the project's previews rules */
+                                     | "ci_reset" | "ci_cancel" | "ci_rerun" /* detail: {run, check, …} */, detail: object}
+```
+
+## CI runs
+
+Every decision roll CI makes about a check on a head, and every run of one (a flaky retry and a
+person's rerun each get their own), is a record numbered per repo (docs/code/ci-runs.md). A
+repo keeps its newest 10,000 records and none older than 90 days; usage isn't pruned with them.
+
+```
+GET  /v1/code/repos/{owner}/{repo}/ci/runs?change=&check=&status=&stage=&changeset=&before=&limit= → RunList
+                                    readers of the repo; newest first; change: a number or chg_…; status: RunStatus;
+                                    stage: RunStage; before: a run number (the next page); limit 1-200 (50).
+                                    400 for a status, stage or change that isn't one; 404 for a change that isn't the repo's
+GET  /v1/code/changes/{id}/runs?all= → ChangeRuns
+                                    readers; the change's runs at its current head (every head's with all=true), newest
+                                    first, and the failed ones' summaries: which check failed and why in one call
+GET  /v1/code/repos/{owner}/{repo}/ci/runs/{number} → Run        readers; 404 when there's no such run
+GET  /v1/code/repos/{owner}/{repo}/ci/runs/{number}/log?offset=&limit=&tail= → LogPiece
+                                    readers; bytes [offset, offset + limit) of the masked log (limit default 65,536,
+                                    at most 1,048,576), or the last `tail` bytes (at most 1,048,576); 400 with both
+                                    offset and tail. A piece never splits a UTF-8 character: `next` is where the next
+                                    one starts. While the run goes it holds what's in object storage so far.
+GET  /v1/code/repos/{owner}/{repo}/ci/runs/{number}/log/stream?offset= → text/event-stream
+                                    readers; under the event streams' limits (429 past them, as /events); on a cluster
+                                    it runs on the repo's owner; a run waiting to start is waited for. Events:
+                                      log  {offset, next, text}       what's there from `offset`, then each piece as it's written
+                                      end  {size, cut, incomplete, status: RunStatus | null, outcome: string | null}   once, last
+                                      error {error}                    reading the log failed; the stream ends
+                                      waiting {status: "queued", said}   the run hasn't started within 5 minutes: the
+                                                                        stream ends; follow again from the same offset
+                                                                        (`roll code ci logs -f` does, and so does the
+                                                                        dashboard's run page: lib/ci-follow.ts)
+POST /v1/code/repos/{owner}/{repo}/ci/runs/{number}/cancel → Run
+                                    writers (agent tokens too); stops a change's own run: one waiting to start never
+                                    starts (free); a running one's container goes and its room is given back, and it's
+                                    charged for the time its job had; answers once its record says so (status
+                                    "cancelled", outcome {kind: "cancelled", stopped_by}). 409 when it already ended,
+                                    or for the merge queue's and the default branch's runs (pause the queue or dequeue
+                                    the change). Audited `ci_cancel`.
+POST /v1/code/repos/{owner}/{repo}/ci/runs/{number}/rerun → 202 Run (queued)
+                                    writers; runs that run's check again on its change's current head, always as a run
+                                    (no skip, reuse or deferral; decision.rerun_by says who). 409 for a run that isn't a
+                                    change's, or a change that's landed or closed; 403 for a fork's change (trusted:
+                                    false) whose head no writer approved (approve-run); 404 when the head's roll.toml
+                                    doesn't declare the check; 422 when checks don't run on this server. Audited `ci_rerun`.
+GET  /v1/code/repos/{owner}/{repo}/ci/usage?month=YYYY-MM → CiUsage   the repo's managers (not agent tokens); 400 for a bad month
+GET  /v1/code/owners/{owner}/ci/usage?month=YYYY-MM → CiUsage         those who manage the owner (not agent tokens); default:
+                                                                      this UTC month
+
+RunStatus = "queued" | "running" | "success" | "failure" | "skipped" | "cancelled"
+RunStage  = "change" /* a change's head */ | "queue" /* a batch's tip, a bisecting step, a change's deferred check */
+          | "main" /* the default branch after a landing, and finding the culprit of a red one */
+          | "probe" /* roll asking whether a check runs on the base at all: roll's cost */
+Run = {repo /* full name */, number, check, stage: RunStage,
+       change: {id, number: number | null} | null /* the change it ran for (stage change) */,
+       changes: number[] /* the change numbers the tree was for: the change's, a batch's in landing order */,
+       changeset /* cs_… */, tree: string | null /* the git tree id, when derived */,
+       trusted: bool, outside: bool /* !trusted: what it printed is a fork's text; MCP's lockdown withholds `summary` */,
+       decision: {kind: "run" | "skipped" | "blocked" | "reused" | "tested_tree" | "deferred" | "removed", reason,
+                  from: {changeset, stage: string | null, run: number | null} | null /* reused, tested_tree, a skip since main's last pass */,
+                  retry_of: number | null /* a flaky retry: the run it retried */,
+                  rerun_by: string | null /* who asked for it to run again */},
+       status: RunStatus,
+       outcome: null /* not ended */ | {kind: "passed" | "failed" | "timed_out" | "out_of_memory" | "couldnt_run"
+                                            | "cancelled" | "lost" /* its node went away before it ended */
+                                            | "not_run" /* decided without running, or blocked */,
+                                      exit_code: number | null,
+                                      whose: "roll" | "spec" | null /* couldnt_run: roll's failure, or its roll.toml's */,
+                                      about: "image" | "secrets" | "size" | "table" | null /* spec: the part of its table */,
+                                      stopped_by: string | null /* cancelled: who; "roll" when roll stopped waiting */},
+       summary: string | null /* the end of its output (masked), as the change's check */,
+       warm: {warm: bool, why: string} | null /* on the repo's kept state or a fresh copy, and why */,
+       node: string | null /* "local", or the cluster node */,
+       runner: {class: "roll"} | {class: "self", id /* run_… */, name} /* where it ran: roll's own runner, or the
+                                                                          owner's own machine (free: cost.free says so) */,
+       size: {cpus, memory_mb} | null,
+       timings: {queued_ms, preparing_ms, running_ms, first_output_ms} | null /* each number | null; null until it started */,
+       log: {bytes /* in object storage */, cut: bool /* passed the cap (16 MiB); the log says where */,
+             incomplete: bool /* it stops short of the job's output: the runner couldn't read all of it,
+                                 or object storage refused its end; the log's last line says why */,
+             short_why: string | null /* that reason */, live: bool /* still being written */},
+       cost: null /* not ended */ | Money & {billed_ms, charged_to: "owner" | "roll" | "none",
+                                             free: string | null /* why the owner pays nothing */,
+                                             free_kind: FreeKind | null},
+       created_at, started_at: number | null, finished_at: number | null}
+FreeKind = "no_rates" /* it ran on a node with no runner rates set */ | "roll" /* roll's failure */
+         | "probe" /* roll ran it on the base */ | "unrunnable" /* what its roll.toml asks for can't run */
+         | "stopped" /* stopped or cancelled before its job started */
+         | "not_run" /* skipped, reused, tested tree, deferred, blocked, removed */ | "lost" /* its node went away */
+         | "own_runner" /* it ran on the owner's own runner (docs/code/ci-runners.md) */
+Money = {cost_nanos /* what the runner's provider charged, nano-dollars */, markup_nanos, price_nanos /* cost + markup */,
+         cost_usd, markup_usd, price_usd /* the same in dollars, to the micro-dollar */}
+RunList    = {repo, runs: Run[], next_before: number | null /* pass as before= for the next page */}
+ChangeRuns = {repo, change /* number */, id, head, runs: Run[],
+              failed: [{run, check, outside: bool, summary: string | null, log_bytes}]}
+LogPiece   = {repo, run, offset, next, size /* bytes so far */, done: bool /* the run ended */, cut: bool,
+              outside: bool /* a fork's text: MCP's lockdown withholds it */, text}
+CiUsage = {owner, repo: string | null, month, markup_percent,
+           repos: [UsageAmounts & {repo, checks: [UsageAmounts & {check}]}],
+           totals: UsageAmounts}
+UsageAmounts = Money & {runs /* charged to the owner */, not_run /* decided without running, or blocked by a need: free */,
+                        free_runs /* ran or tried at no charge to the owner: roll's failures, probes */,
+                        free: {no_rates, roll, probe, unrunnable, stopped, own_runner /* free_runs by why (FreeKind) */,
+                               unrecorded /* counted before roll kept why */},
+                        preparing_ms, running_ms, billed_ms /* the owner's runs */,
+                        roll_cost_nanos /* what roll's own failures and probes cost roll */}
 ```
 
 Repo `stats.queue_depth` (and `GET /v1/code`'s) counts changes waiting for the lander and in the
 merge queue.
+
+## CI runners
+
+Runners on owners' own machines (docs/code/ci-runners.md): registered to an owner, enabled per
+repo by its managers (a repo setting, never `roll.toml`), each job a hardened container of the
+machine's Docker. A run there is free (`Run.runner.class` is `self`); its passes stand only for
+runs that would go to that same runner, and go when it's disabled or revoked.
+
+```
+GET    /v1/code/owners/{owner}/ci/runners → {runners: CiRunner[]}
+                                    those who manage the owner (not agent tokens); anyone else 404
+POST   /v1/code/owners/{owner}/ci/runners {name} → 201 {runner: CiRunner, token /* rlci_…, answered once */}
+                                    those who manage the owner; name 1-64 of [A-Za-z0-9._-]; 409 when the owner
+                                    has a runner of that name, or 100 runners
+DELETE /v1/code/owners/{owner}/ci/runners/{runner} → 204
+                                    those who manage the owner; runner: its id or name. Its token stops at once, its
+                                    link closes (4401), its enablements go, its passes are void, and the attempts it
+                                    held are lost (roll's failure, retried as docs/code/ci-decisions.md says).
+                                    Audited `ci_runner_revoked` in each repo it was enabled for
+GET    /v1/code/repos/{owner}/{repo}/ci/runners → RepoRunners    the repo's writers
+PATCH  /v1/code/repos/{owner}/{repo}/ci/runners {fallback: bool} → RepoRunners
+                                    the repo's managers (not agent tokens): with fallback on, a check whose runners
+                                    are all away (or none takes it within a minute) runs on roll's own runner, and
+                                    so does one whose secrets environment no enabled runner may receive; off (the
+                                    default), it waits for one of them (an hour at most, then it's roll's failure).
+                                    Audited `ci_runner_fallback`
+PUT    /v1/code/repos/{owner}/{repo}/ci/runners/{runner} {environments?: string[]} → RepoRunners
+                                    the repo's managers; one of the owner's runners; environments: the secrets
+                                    environments it may receive for the repo's checks (default none; at most 20);
+                                    a protected environment never reaches a check, a runner's included. 404 for a
+                                    runner that isn't the owner's. Audited `ci_runner_enabled`
+DELETE /v1/code/repos/{owner}/{repo}/ci/runners/{runner} → 204
+                                    the repo's managers; its passes in the repo are void, and what it runs for the
+                                    repo now is lost. 404 when it isn't enabled. Audited `ci_runner_disabled`
+
+CiRunner    = {id /* run_… */, name, owner, registered_by, created_at,
+               online: bool /* its link was heard within the last minute */,
+               machine: RunnerHello | null /* what its last hello said: version, os, arch, slots, cpus, memory_mb, docker */,
+               repos: string[] /* full names of the repos that enabled it */}
+RepoRunners = {repo, fallback: bool,
+               runners: [{id, name, online: bool, environments: string[], enabled_by, enabled_at}]}
+```
+
+The runner's own calls take only its token (`Authorization: Bearer rlci_…`), looked up on every
+call; a job that isn't one of its owner's jobs that may go to it is a 404. On a cluster a job's
+calls run on its repo's owner (`/v1/code/ci/jobs/` is a routed prefix). The wire types are
+`agent_proto::ci`.
+
+```
+GET  /v1/code/ci/connect           WebSocket: RunnerFrame up (hello, pong, room), LinkFrame down (welcome, offer,
+                                   ping, notice); without an upgrade → {runner, name, owner}. 401 without a live
+                                   runner token. Close codes: 4400 protocol, 4401 revoked, 4409 replaced by a newer link (that runner
+                                   process stops), 4429 too many frames (120 a minute)
+POST /v1/code/ci/jobs/{job}/{attempt}/claim {seal_key} → Start
+                                   takes `attempt` of a waiting job, fenced in one write (the job waits at attempt − 1,
+                                   the runner is enabled for its repo, holds fewer leases than its slots, 16 at most);
+                                   the answer holds the attempt's grant, its env (no secret value) and `sealed_env`: the
+                                   values of a secrets environment the repo lets this runner receive, read now, sealed to
+                                   the claim's `seal_key` (the claiming process's public key, X25519 base64url;
+                                   agent_proto::seal, context `roll-ci-job:{job}:{attempt}`). 400 without a seal_key;
+                                   409 when it isn't waiting for that attempt or another runner took it; 503 when it
+                                   couldn't start in time
+POST /v1/code/ci/jobs/{job}/{attempt}/renew → {cancel: bool, lease_ms}
+                                   every lease_ms / 3; 409 once the attempt isn't live (lost, ended, another's)
+POST /v1/code/ci/jobs/{job}/{attempt}/output?seq=N  (raw bytes, at most 1 MiB) → {cancel, lease_ms}
+                                   numbered from 1; a number sent again is answered and not taken twice; 409 before
+                                   the attempt started (nothing is taken before the run's log is armed with its
+                                   values), out of order, or once it isn't live
+POST /v1/code/ci/jobs/{job}/{attempt}/ended {end, prepare_ms, run_ms} → {taken: true} | {taken: false, already: true}
+                                   taken once; the same attempt's end again is answered, never counted; 409 for an
+                                   attempt that isn't live (its lease lapsed, it was cancelled)
+GET  /v1/code/ci/jobs/{job}/{attempt}/tree → application/gzip (a roll_fetch bundle, no env), streamed
+                                   only with the attempt's grant (Bearer rlg_…), while it runs, before its deadline, at
+                                   most twice per attempt; 401 otherwise (the runner's own token included; nothing is spent
+                                   for a grant that doesn't open it); 503 while the node holds as many tree answers as it
+                                   may (4), or the owner does (2), or packs as many as it may (2): nothing spent, try again.
+                                   An answer ends 10 minutes after it began, in an error if it wasn't read to its end
+
+Every call above but the link's upgrade spends the runner's budget on the node (20 calls a second,
+200 at once; output also 4 MiB a second; renewals a budget of their own, 5 a second, 20 at once):
+past it, 429 with Retry-After. A runner's links open at most every 2 s per node (429 otherwise); a
+newer link replaces an older one on another node at the older one's next ping (4409).
+```
 
 ## Reviews
 
@@ -502,7 +702,7 @@ Reviewer = {kind: "user" | "agent" | "app" | "roll", name, app: string | null /*
 Review   = {id /* rv_… */, change, revision /* the change revision it reviewed */, head, reviewer: Reviewer,
             verdict: "approve" | "request_changes" | "comment", body, source: "roll" | the host's kind ("github", "gitlab", "gitea"…), url: string | null,
             outside: bool /* its author can't push to the repo (GitHub's author_association, or a roll caller without write access); MCP's lockdown withholds it */,
-            decides: bool /* its verdict counts toward the rules; false for reviews shown for information (Gitea's, Forgejo's and Bitbucket Data Center's: hosts.md's table) */,
+            decides: bool /* its verdict counts toward the rules; false for reviews shown for information (Bitbucket Data Center's: hosts.md's table) */,
             stale: bool /* reviewed an older revision */, dismissed: bool, dismissed_by: string | null,
             dismiss_reason: string | null, created_at, updated_at,
             ai: null | ReviewAi /* roll's reviewer only, see "roll's reviewer" */,
@@ -1398,7 +1598,8 @@ POST   /v1/code/repos/{owner}/{repo}/webhooks/{id}/deliveries/{did}/redeliver �
 POST   /v1/code/repos/{owner}/{repo}/statuses/{rev} {state, context? /* default "default" */, target_url?, description?}
        → 201 {changeset, git_commit: sha | null, status: Status, changes: string[] /* changes it became a check on */}
        writers; `rev` is a git commit (what CI knows), a changeset or a branch; 404 unknown; 400 bad state,
-       non-http(s) target_url, context over 100 characters
+       a target_url that isn't an absolute http(s) URL with a host of at most 2048 characters, context over
+       100 characters; a status stored before that rule with another link reads back with `target_url: null`
 GET    /v1/code/repos/{owner}/{repo}/statuses/{rev} → {changeset, git_commit, state /* combined */, total_count,
        statuses: Status[]}      readers; combined: failure if any failed or errored, else pending if any is
        pending (or there are none), else success
@@ -2106,10 +2307,14 @@ POST   /v1/code/owners/{owner}/hosts {kind, base_url? /* default the host's publ
        400 github (roll's App) or git (a plain remote's login goes with the repo), or what the host needs is missing
 PUT    /v1/code/owners/{owner}/hosts/{id} {token, username?, scheme? /* left out: the connection's own */} → Connection
        the token replaced in place, so its repos stay connected: kept only once the host takes it and it acts as the account the
-       connection was made as (by the host's id for the account, else its name; a connection that never learned its account:
-       the token must reach each of its repos, as the same repository by the host's id). Then refused_at is null and its repos
-       are woken (a look now; mirrors retry within their backoff). 409 another account's token (add it as a new connection and
-       reconnect repos through it: PUT …/remote), 422 the host refused it or can't say whose it is, 404 another owner's
+       connection was made as, by the host's id for the account (Azure DevOps': the identity's id, not its unique name). A
+       connection that knows only its account's name (made before roll kept Azure's id, and refused before a look learned it)
+       compares the name, and one that never learned its account compares nothing: then the token must also reach each of its
+       repos, as the same repository by the host's id. Then refused_at is null and its repos are woken (a look now; mirrors
+       retry within their backoff). 409 another account's token (add it as a new connection and reconnect repos through it:
+       PUT …/remote); a new GitLab project or group access token is always another account (a new bot), and its 409 says to
+       rotate the connection's token on GitLab instead, which keeps the bot. 422 the host refused it or can't say whose it is,
+       404 another owner's
 DELETE /v1/code/owners/{owner}/hosts/{id} → 204   the token is forgotten; repos connected through it stay, disconnected
        (remote.connected false, the mirror paused) until connected again (PUT …/remote)
 GET    /v1/code/owners/{owner}/hosts/{id}/repos?search=&cursor=&limit= → {repos: [{path, id, description, private, archived,
@@ -2135,9 +2340,10 @@ POST   /v1/code/hosts/hooks/{repo id}   a host's webhook for one connected repo,
        recorded keeps only the headers the host's parsing reads, never its secret; one given up on is kept 7 days
 ```
 
-A change from a host's merge request has `origin: {host, number, url}` (and, as before, the number
-and URL in `github_pr` and `github_url`, whatever the host); a work item from a host's issue has
-`origin` and the `source` `<host>#<number>`.
+A change from a host's merge request has `origin: {host, number, url, author?}` (and, as before, the
+number and URL in `github_pr` and `github_url`, whatever the host); a work item from a host's issue
+has `origin` and the `source` `<host>#<number>`. A change made from a merge request has the
+opener's name as its `author` too; `origin.author` is what says it's an account on the host.
 
 ## GitHub
 

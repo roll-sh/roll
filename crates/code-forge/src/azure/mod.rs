@@ -292,6 +292,13 @@ impl Client {
 
 /// A comment's id as roll keeps it: Azure's comments are numbered within a thread, so the thread
 /// comes too (`<thread>.<comment>`).
+/// The id of the identity the credentials are, from the organization's connection data: a GUID,
+/// what votes go by and what a token's account is told by.
+fn identity_id(data: &Value) -> Option<String> {
+    let id = data["authenticatedUser"]["id"].as_str()?;
+    (!id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')).then(|| id.to_ascii_lowercase())
+}
+
 fn comment_id(thread: u64, comment: u64) -> String {
     format!("{thread}.{comment}")
 }
@@ -411,7 +418,10 @@ impl Forge for Client {
         Client::change(self, repo, number).await
     }
 
-    /// The unique name (`someone@contoso.com`) comments carry as their author.
+    /// The unique name (`someone@contoso.com`) comments carry as their author, and the identity's
+    /// id, which a tenant's admin can't hand to another account as they can the name. Comment
+    /// events name authors by unique name only (no `author_id`), so roll's own comments are still
+    /// told by the name; replacing the connection's token compares the id.
     async fn whoami(&self) -> Result<crate::forge::Me> {
         let data = self.connection_data().await?;
         let user = &data["authenticatedUser"];
@@ -421,8 +431,7 @@ impl Forge for Client {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .ok_or_else(|| ForgeError::Invalid("Azure DevOps' connection data has no user".into()))?;
-        // Comment events name authors by unique name only: no id to compare.
-        Ok(crate::forge::Me { name, id: None, product: None })
+        Ok(crate::forge::Me { name, id: identity_id(&data), product: None, bot: false })
     }
 
     /// Protected when a required (blocking) branch policy applies to it: Azure then takes changes
@@ -632,11 +641,9 @@ impl Forge for Client {
         Ok(hooks::votes(&self.pull_request(&at, number).await?))
     }
 
-    async fn set_verdict(&self, repo: &RepoPath, number: u64, _head: &str, verdict: Verdict, _body: &crate::body::Body) -> Result<bool> {
+    async fn set_verdict(&self, repo: &RepoPath, number: u64, _head: &str, verdict: Verdict, _body: &crate::body::Body, _given: &[String]) -> Result<crate::forge::Placed> {
         let a = self.at(repo)?;
-        let me = self.connection_data().await?;
-        let id = me["authenticatedUser"]["id"].as_str().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')).map(str::to_owned);
-        let id = id.ok_or_else(|| ForgeError::Invalid("Azure DevOps' connection data has no user id".into()))?;
+        let id = identity_id(&self.connection_data().await?).ok_or_else(|| ForgeError::Invalid("Azure DevOps' connection data has no user id".into()))?;
         let vote = match verdict {
             Verdict::Approve => 10,
             Verdict::RequestChanges => -5,
@@ -644,7 +651,7 @@ impl Forge for Client {
         };
         let url = self.repo_url(&a, &["pullRequests", &number.to_string(), "reviewers", &id], &[]);
         self.send(Method::PUT, url, Some(&json!({ "vote": vote }))).await?;
-        Ok(false)
+        Ok(crate::forge::Placed::default())
     }
 
     /// Abandon it. Abandoning an abandoned one is fine; a completed one stays completed.

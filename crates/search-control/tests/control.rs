@@ -6230,6 +6230,8 @@ async fn stored_task(e: &Env, u: &str, p: &str, path: &str, body: Value) -> Stri
 mod cloud_repositories;
 #[path = "control/grpc.rs"]
 mod grpc;
+#[path = "control/roll_stream.rs"]
+mod roll_stream;
 use grpc::grpc;
 
 fn gzip(raw: &[u8]) -> Vec<u8> {

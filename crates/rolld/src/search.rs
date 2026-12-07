@@ -324,7 +324,7 @@ impl Search {
     /// in the system database and acknowledgements once writes are in object storage.
     #[allow(clippy::too_many_arguments)]
     /// `open`: the daemon enforces no operator token (one person's own node).
-    pub async fn start(home: &Path, args: &SearchArgs, storage: &StorageConfig, public_host: &str, node: &str, cluster: &Arc<roll_cluster::Cluster>, system_database: Option<&str>, db_connections: usize, public: Option<&crate::edge::Public>, secret_key: Option<&str>, open: bool, fleet_names: &[String]) -> anyhow::Result<Self> {
+    pub async fn start(home: &Path, args: &SearchArgs, storage: &StorageConfig, public_host: &str, node: &str, cluster: &Arc<roll_cluster::Cluster>, system_database: Option<&str>, db_connections: usize, public: Option<&crate::edge::Public>, keys: Option<&roll_keyring::DeploymentKeys>, open: bool, fleet_names: &[String]) -> anyhow::Result<Self> {
         let mut cfg = SearchConfig::local(home.join("search"));
         let fleet = (cluster.backend_name() != "memory").then(|| cluster.clone());
         cfg.node_name = node.to_string();
@@ -396,7 +396,7 @@ impl Search {
         // a key of its own (`<home>/search/key`, search_control::control::node_key), a fleet
         // refuses to start search (every node opens every password), and clients' secrets are
         // refused unless --search-allow-unsealed-secrets.
-        cfg.sealer = secret_key.and_then(search_control::Sealer::from_secret);
+        cfg.sealer = keys.and_then(search_control::Sealer::from_keys);
         cfg.unsealed_secrets = args.search_allow_unsealed_secrets;
         // Behind the edge, cluster URLs name `<cluster>.search.<region>.<domain>` over HTTPS.
         if let Some(p) = public {
@@ -887,4 +887,37 @@ pub fn fix_links(c: &search_control::Control, ws: &roll_workspace::Workspace, se
             Err(e) => tracing::warn!(project, name, error = %e, "keeping roll secrets search links by id failed"),
         }
     }
+}
+
+/// roll streams for roll search's `roll_stream` connectors (docs/search/guides/roll-streams.md):
+/// streams' own records route on every product's routes (no gate), called in process as roll's own
+/// work after roll-access says the connector's maker still reads the stream, on every page
+/// (`search_control::streams::Routed`).
+pub fn streams_for_search(broker: Arc<stream_broker::Broker>, routes: Arc<std::sync::OnceLock<axum::Router>>, access: Arc<roll_access::Access>) -> search_control::streams::Routed {
+    use search_control::streams::Failure;
+    let resolve: search_control::streams::ResolveFn = Arc::new(move |stream: &str, topic: &str| {
+        let b = &broker;
+        let find = || b.find_stream(stream).filter(|s| s.topic(topic).is_some()).map(|s| s.id.clone());
+        // On a fleet the topic may be newer than what this node has of the stream.
+        find().or_else(|| b.refresh_streams().ok().and_then(|_| find())).ok_or_else(|| match b.find_stream(stream) {
+            Some(_) => Failure::Refused(format!("topic {topic} doesn't exist in stream {stream}")),
+            None => Failure::Refused(format!("stream {stream} doesn't exist")),
+        })
+    });
+    let gate = access.clone();
+    let reaches: search_control::streams::ReachesFn = Arc::new(move |maker: &str, stream: &str| {
+        let read = roll_auth::scope::Action::Read;
+        match maker.strip_prefix(search_control::alerts::OPERATOR_TOKEN) {
+            _ if maker == search_control::remotes::OPERATOR => true,
+            Some(grant) => access.grant_reaches(grant, "streams", "stream", stream, read),
+            None => access.person_reaches(maker, "streams", "stream", stream, read),
+        }
+    });
+    // At link time, the caller's own read of the topic as the gate would decide it: the token's
+    // rules with their project and the policy's agent rules, or the person's session now.
+    let may_link: search_control::streams::MayLinkFn = Arc::new(move |acting: String, agent: bool, path: String| {
+        let gate = gate.clone();
+        Box::pin(async move { gate.acting_may(&acting, agent, "GET", &path, None).await })
+    });
+    search_control::streams::Routed { routes, resolve, reaches, may_link }
 }

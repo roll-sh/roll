@@ -179,6 +179,9 @@ redis = "rdb_…"        # roll Redis database to branch
   the default branch's tree with the build outputs (`node_modules`, `target/`) and cache of its
   passing landed runs. A run sees only its changeset's changes on top, and whatever it writes is
   thrown away. A fork's head and a check with `fresh = true` run cold. See [ci.md](ci.md).
+- **Your own machines** can run a repo's checks: `roll ci runner up` on a machine with Docker,
+  enabled for the repo by its managers. A run there is free, and its passes stand only for its
+  own runs. See [ci-runners.md](ci-runners.md).
 - **roll CI decides first.** A check is skipped when nothing under its `paths` changed. A pass on
   the same inputs is reused, and a tree the merge queue already passed isn't tested again after
   it lands. A flaky check is retried once. With `select = "auto"`, a check that history says won't

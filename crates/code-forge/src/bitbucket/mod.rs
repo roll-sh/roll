@@ -304,7 +304,7 @@ impl Forge for Client {
         let me: model::Account = self.get(self.url(&["user"])).await?;
         let name = me.id().filter(|id| !id.is_empty()).ok_or_else(|| ForgeError::Invalid("Bitbucket's /user has no uuid".into()))?;
         // The uuid is both: drafts name authors by it.
-        Ok(crate::forge::Me { id: Some(name.clone()), name, product: None })
+        Ok(crate::forge::Me { id: Some(name.clone()), name, product: None, bot: false })
     }
 
     /// `user` is a Bitbucket account's `{uuid}` (what drafts carry as `author`) or its Atlassian
@@ -467,7 +467,7 @@ impl Forge for Client {
         Ok(verdicts)
     }
 
-    async fn set_verdict(&self, repo: &RepoPath, number: u64, _head: &str, verdict: Verdict, _body: &crate::body::Body) -> Result<bool> {
+    async fn set_verdict(&self, repo: &RepoPath, number: u64, _head: &str, verdict: Verdict, _body: &crate::body::Body, _given: &[String]) -> Result<crate::forge::Placed> {
         let n = number.to_string();
         let url = |what: &str| self.repo_url(repo, &["pullrequests", &n, what]);
         let gone = |r: Result<bytes::Bytes>| match r {
@@ -488,7 +488,7 @@ impl Forge for Client {
                 gone(self.call(Method::DELETE, url("request-changes")?, None).await)?;
             }
         }
-        Ok(false)
+        Ok(crate::forge::Placed::default())
     }
 
     /// Bitbucket calls closing without merging "declining".

@@ -52,7 +52,7 @@ pub struct AppEntry {
     /// new commit on `branch` (its default branch when none is named).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<String>,
-    /// Or one of roll's templates ([`crate::templates::TEMPLATES`]: `mysql`, `mongodb`): its image, run
+    /// Or one of roll's templates ([`crate::templates::TEMPLATES`]: `mysql`, `mongodb`, `rabbitmq`): its image, run
     /// settings and generated variables are filled in when the service is made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
@@ -398,8 +398,9 @@ pub(crate) fn count_nodes(text: &str) -> Result<(), ProjectError> {
 }
 
 /// A Compose file as roll.toml text: image and build services as `[apps.<name>]`, Postgres and
-/// Redis containers as roll's own `[databases.<name>]` and MongoDB ones as the `mongodb`
-/// template's service (linked from what depends on them), and notes on what isn't carried over
+/// Redis containers as roll's own `[databases.<name>]`, MongoDB ones as the `mongodb` template's
+/// service and RabbitMQ ones as the `rabbitmq` template's (linked from what depends on them), and
+/// notes on what isn't carried over
 /// (volumes, networks, commands, health checks).
 pub fn compose_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError> {
     // Aliases expand as the file is read (a "billion laughs" file of a few KB is gigabytes): its
@@ -425,6 +426,8 @@ pub fn compose_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError
             Some("redis")
         } else if repo == "mongo" || repo == "mongodb-community-server" {
             Some("mongodb")
+        } else if repo == "rabbitmq" {
+            Some("rabbitmq")
         } else {
             None
         }
@@ -451,6 +454,7 @@ pub fn compose_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError
     let sets = |kind: &str| match kind {
         "postgres" => "DATABASE_URL",
         "redis" => "REDIS_URL",
+        "rabbitmq" => "AMQP_URL",
         _ => "MONGODB_URL",
     };
     let (mut out, mut notes) = (String::new(), Vec::new());
@@ -513,14 +517,26 @@ pub fn compose_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError
             _ => Vec::new(),
         };
         // A link sets its own URL: the Compose one (`postgres://…@db:5432`) names a container
-        // that won't exist, and a service's variables would win over the link's.
-        let (vars, dropped_vars): (Vec<_>, Vec<_>) = vars.into_iter().partition(|(var, value)| {
-            !linked.iter().any(|(host, (_, kind))| {
-                var == sets(kind) || value.contains(&format!("@{host}:")) || value.contains(&format!("//{host}:")) || value.contains(&format!("@{host}/")) || value.contains(&format!("//{host}/"))
-            })
-        });
+        // that won't exist, and a service's variables would win over the link's. One of the app's
+        // own names for it (`MONGO_URL`, `MONGODB_URI`, `RABBITMQ_URL`) is kept as a reference to the link's.
+        let (mut kept, mut dropped_vars, mut renamed) = (Vec::new(), Vec::new(), Vec::new());
+        for (var, value) in vars {
+            let to = |host: &str| value.contains(&format!("@{host}:")) || value.contains(&format!("//{host}:")) || value.contains(&format!("@{host}/")) || value.contains(&format!("//{host}/"));
+            match linked.iter().find(|(host, (_, kind))| var == sets(kind) || to(host)) {
+                Some((_, (_, kind))) if var == sets(kind) => dropped_vars.push(var),
+                Some((_, (n, kind))) => {
+                    renamed.push(format!("{var} = ${{{{ {} }}}} (the link to {n} sets it)", sets(kind)));
+                    kept.push((var, format!("${{{{ {} }}}}", sets(kind))));
+                }
+                None => kept.push((var, value)),
+            }
+        }
+        let vars = kept;
         if !dropped_vars.is_empty() {
-            notes.push(format!("{k}: {} left out: the link sets the database's URL", dropped_vars.iter().map(|(v, _)| v.as_str()).collect::<Vec<_>>().join(", ")));
+            notes.push(format!("{k}: {} left out: the link sets the database's URL", dropped_vars.join(", ")));
+        }
+        if !renamed.is_empty() {
+            notes.push(format!("{k}: the database's URL kept under the app's own name: {}", renamed.join(", ")));
         }
         if !vars.is_empty() {
             out.push_str(&format!("[apps.{name}.variables]\n"));
@@ -535,9 +551,14 @@ pub fn compose_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError
         }
     }
     for (k, (name, kind)) in &dbs {
-        if *kind == "mongodb" {
-            out.push_str(&format!("[apps.{name}]\ntemplate = \"mongodb\"\n\n"));
-            notes.push(format!("{k}: roll's mongodb template (private, on a volume, its password made and sealed) instead of a container; its link sets MONGODB_URL. It's new and empty: move its documents with mongodump and mongorestore"));
+        let moves = match *kind {
+            "mongodb" => "move its documents with mongodump and mongorestore",
+            "rabbitmq" => "load its definitions with rabbitmqctl import_definitions; messages don't move, so drain its queues first",
+            _ => "",
+        };
+        if !moves.is_empty() {
+            out.push_str(&format!("[apps.{name}]\ntemplate = {}\n\n", q(kind)));
+            notes.push(format!("{k}: roll's {kind} template (private, on a volume, its password made and sealed) instead of a container; its link sets {}. It's new and empty: {moves}", sets(kind)));
             continue;
         }
         out.push_str(&format!("[databases.{name}]\nkind = {}\n\n", q(kind)));
@@ -585,9 +606,16 @@ mod tests {
         assert!(!web.variables.contains_key("DATABASE_URL") && notes.iter().any(|n| n.contains("DATABASE_URL left out")), "the link sets it: {notes:?}");
         assert!(compose_to_toml("services:\n  web_1:\n    image: a\n  web-1:\n    image: b\n").is_err(), "two services, one name");
         // A MongoDB container is the mongodb template's service, linked; its URL is the link's.
-        let (text, _) = compose_to_toml("services:\n  api:\n    image: payload:3\n    environment:\n      MONGO_URL: mongodb://root:pw@mongo:27017/app\n    depends_on: [mongo]\n  mongo:\n    image: mongo:8\n").unwrap();
+        // The app's own name for its URL stays, pointing at the link's, and the note says so.
+        let (text, notes) = compose_to_toml("services:\n  api:\n    image: payload:3\n    environment:\n      MONGO_URL: mongodb://root:pw@mongo:27017/app\n    depends_on: [mongo]\n  mongo:\n    image: mongo:8\n").unwrap();
         let f = parse_project(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
-        assert_eq!((f.apps["mongo"].template.as_deref(), f.apps["api"].links.as_slice(), f.apps["api"].variables.contains_key("MONGO_URL")), (Some("mongodb"), &["mongo".to_string()][..], false), "{text}");
+        assert_eq!((f.apps["mongo"].template.as_deref(), f.apps["api"].links.as_slice(), f.apps["api"].variables["MONGO_URL"].value()), (Some("mongodb"), &["mongo".to_string()][..], Some("${{ MONGODB_URL }}")), "{text}");
+        assert!(notes.iter().any(|n| n.contains("MONGO_URL = ${{ MONGODB_URL }}")), "{notes:?}");
+        // So is a RabbitMQ one, as the rabbitmq template's: AMQP_URL is the link's own, RABBITMQ_URL the app's name for it.
+        let (text, _) = compose_to_toml("services:\n  worker:\n    image: celery:5\n    environment:\n      AMQP_URL: amqp://guest:guest@rabbitmq:5672/\n      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/\n    depends_on: [rabbitmq]\n  rabbitmq:\n    image: rabbitmq:3-management\n").unwrap();
+        let f = parse_project(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        let w = &f.apps["worker"];
+        assert_eq!((f.apps["rabbitmq"].template.as_deref(), w.links.as_slice(), !w.variables.contains_key("AMQP_URL"), w.variables["RABBITMQ_URL"].value()), (Some("rabbitmq"), &["rabbitmq".to_string()][..], true, Some("${{ AMQP_URL }}")), "{text}");
         // A build's Dockerfile and stage are carried.
         let (text, _) = compose_to_toml("services:\n  api:\n    build:\n      context: ./api\n      dockerfile: Dockerfile.prod\n      target: runtime\n").unwrap();
         let b = parse_project(&text).unwrap_or_else(|e| panic!("{e}\n{text}")).apps["api"].build.clone().unwrap_or_default();

@@ -4,6 +4,126 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-07 14:05 CET.** The seventy-fourth review (the runtime surfaces) is done, and every finding from it is fixed on main. Landed since #2116, each with main's CI green:
+- #2121, security (the 74th's client and integration items):
+  - the CSI provider's strict read and the GitHub Action follow no redirect;
+  - the operator, the Action (unless `dynamic: true`) and `data.roll_secrets_values` leave dynamic keys out and name them;
+  - all six clients' watches retry a change that didn't resolve;
+  - the TypeScript client has a request timeout;
+  - Go logins can opt in to plain http;
+  - .NET's `ToString` prints counts;
+  - a box's `v` is compared as an integer;
+  - Python and Ruby keep one connection per client (TLS reads: 3.7 to 0.49 ms in Python, 6.8 to 0.31 ms in Ruby, on loopback).
+- #2135, security (the 74th's CLI items):
+  - every client the CLI builds follows no redirect (a unit test fails on any other constructor);
+  - `roll.toml` entries with control or bidi characters are ignored and everything printed from it is escaped;
+  - `roll ssh` removes its key on SIGINT, SIGTERM and SIGHUP (and Windows console events);
+  - the steering list gains `PS0`, zsh's prompts, `GLIBC_TUNABLES`, `FCEDIT` and `KUBECTL_EXTERNAL_DIFF`, matched in any case;
+  - `roll run` warns of leases nothing renews, `--watch` revokes replaced and last leases (`--keep-leases`);
+  - inherited `roll://` variables resolve;
+  - the CLI's references parse with the shared exact rule.
+- From the other threads: roll apps adds the same shell and loader names to its build-argument list (`steers_a_process`), keeping its own list.
+
+In flight: rotating a project's data key (the 73rd's §3.1; its work is backed up on `wip/secrets-rotate-data-key`). FIPS past step 1 waits on the user's four decisions:
+- MD5 and SHA-1 for non-security uses;
+- argon2 or PBKDF2;
+- Ed25519 or P-256;
+- the P-256 sealed box in all six clients at once.
+
+Ranked next:
+1. Land data-key rotation.
+2. Lease expiry in the values answer (the 74th's gap 1): `lease_ends` per lease, renewal at two thirds of the remaining life with backoff, in `roll run --watch`, the six clients and the Lambda extension (one round trip less per lease at a cold start); and revoking on stop in the clients' watches (gap 2, opt-in `revokeOnStop`).
+3. The seventy-fifth review (cold, read only). Candidates with no cold read lately: the dashboard's secrets pages since #2034; syncs and their platforms; links' providers in rolld.
+4. Rewriting other products' sealed data after a deployment-key rotation (apps variables, TOTP and SSO seeds, reviewer keys), so `_PREVIOUS` can go once roll secrets says `resealed: all`.
+5. Follow-ups:
+   - other registrations made as `operator`;
+   - GitHub App pushes to repos not linked to a secrets project;
+   - a Health warning for loose GitHub identities;
+   - .NET's handler.
+6. The 65th's remaining gaps:
+   - transit RSA and ECDSA P-256 keys and `auto_rotate_period`;
+   - renewing a root CA.
+7. FIPS past step 1, once the user decides.
+
+**State, 2026-12-07 08:50 CET.** The seventy-third review is done, and every finding from it is fixed on main. Landed since #2072, each with main's CI green:
+- #2080 (the 69th's §11): Home's Health is kept per project until its change number or audit head moves (at most 60 s), filtered for each caller after the cache; `missing` takes one view per (environment, folder); reads no longer make notification subscriptions due (`audit_heads.event_seq`); a sink waits out `Retry-After` (capped at the backoff's hour). The operator's Home on 200 fake projects: 1.23 s every load before, 7.9 ms after the first.
+- #2087: `Secrets::delete_keys_as_maker`, named keys out of a folder as their stored maker may now, for roll apps' moved services (#2097 uses it).
+- #2091, security (the 73rd's store items):
+  - a request's sealed values go once it's applied, closed or stale, and purge and retention reach rejected ones, so a purged value can't be read through the request that wrote it;
+  - a start whose key opens nothing serves 503 `wrong_key` and mints nothing; `append` never nulls a head a key it lacks MACed; a project's head is made with it, so a deleted log reads as `head`;
+  - the `PUT …/kms` probe takes only a denial as proof of the pin;
+  - a restore's writes go in under `production_approvals`;
+  - the sweeper reseals every data key (500 a pass);
+  - `Unwrapper` asks KMS once per miss (single flight);
+  - `ROLL_SECRETS_AUDIT_REQUIRED` refuses reads whose audit row can't commit; docs say database copies of purged values stay readable until the deployment key goes;
+  - Health counts by `projects.kek_id`, opening and writing nothing; `GET …/audit?key=` reads a side table.
+- #2115, security (the 73rd's §1.1, high): the deployment key is resolved once (plain, wrapped or sealed) and every product gets it as a `roll_keyring::Keyring` (current, previous, next); `ROLL_SECRET_KEY_NEXT` for a rolling fleet rotation; no setting is silently ignored; AWS KMS calls time out after 10 s. A key a KMS can't unwrap now refuses the start (it used to leave roll secrets at 503 and every other product keyless).
+- From the other threads: roll apps' #2085 and #2097 (a transfer deletes the old project's link keys as whoever offered it, through `delete_keys_as_maker`, only the folder's own link keys).
+
+In flight: the seventy-fourth review (cold, read only). FIPS past step 1 waits on the user's four decisions:
+- MD5 and SHA-1 for non-security uses;
+- argon2 or PBKDF2;
+- Ed25519 or P-256;
+- the P-256 sealed box in all six clients at once.
+
+Ranked next:
+1. The seventy-fourth review (cold, read only): the runtime surfaces nobody has read cold lately: `roll run` and `roll run --watch`, the six clients' resolve and sealed paths, the GitHub Action, the Lambda extension, the CSI provider and the Kubernetes operator, against the server as it is now.
+2. Fix what it finds.
+3. Rotating a project's data key (the 73rd's §3.1): re-encrypt each current version in batches and drop the old key, so a purge is final against database copies.
+4. Rewriting other products' sealed data after a deployment-key rotation (apps variables, TOTP and SSO seeds, reviewer keys), so `_PREVIOUS` can go once roll secrets says `resealed: all`.
+5. Follow-ups:
+   - other registrations made as `operator`;
+   - GitHub App pushes to repos not linked to a secrets project;
+   - a Health warning for loose GitHub identities;
+   - .NET's handler.
+6. The 65th's remaining gaps:
+   - transit RSA and ECDSA P-256 keys and `auto_rotate_period`;
+   - renewing a root CA.
+7. FIPS past step 1, once the user decides.
+
+**State, 2026-12-06 16:40 CET (after #2028's entry).** The seventieth, seventy-first and seventy-second reviews are done, and every finding from them is fixed on main. Landed since #2028, each with main's CI green:
+- #2034 (the 71st's dashboard items): change-request links open any request, the clipboard clear survives switching windows, Escape closes History.
+- #2036, security (the 70th's link and lease items):
+  - linking a resource asks the caller's rights on it, and its maker is re-checked at every use;
+  - Postgres permissions parse strictly and AWS IAM users are exclusive;
+  - leases on deleted Postgres branches end;
+  - a demotion revokes dynamic credentials.
+- #2046, security (the 71st's server items): imports onto protected environments are a standing admin's and follow their maker; a reopened request asks every approver again; environment deletes respect folder policies; approver mail goes only to people who may read.
+- #2056: rolld's bucket link test answers the key list that #2036's revoke reads first (main's `rolld --bin rolld` was red).
+- #2070, security (the 72nd's §1, §2.1, §5.2 and leftovers):
+  - sharing a protected folder with another project is a standing admin's (`decides_for_others`); unsharing stays any admin's, a token's too;
+  - protecting or renaming an environment revokes leases whose holder can no longer reveal them (`revoke_unreaching_leases`);
+  - a request whose author may no longer make every change in it is `stale` at apply;
+  - offboarding reads only the person's own rows, tokens and identities (roll-auth's `try_grants_of`);
+  - a live link whose writer lapsed shows `lapsed` in the digest;
+  - an approver list naming nobody who could approve is refused;
+  - reviewing a request needs a session.
+- #2071 (the 72nd's §2.2-2.4 and §5.1):
+  - shares, secret requests and leases made through any of a person's sessions or tokens are theirs (`Caller::person_behind`), across `roll login` and `roll logout`;
+  - find reads only the caller's projects, by a `(project_id, key)` range, keyset-paged, case-sensitive everywhere, 30 a minute per caller, and answers `{places, truncated}` (1836 ms to 0.47 ms on 200k fake rows in SQLite);
+  - three roll MCP descriptions say what each call does and who may make it.
+
+In flight: the seventy-third review (cold, read only). FIPS past step 1 waits on the user's four decisions:
+- MD5 and SHA-1 for non-security uses;
+- argon2 or PBKDF2;
+- Ed25519 or P-256;
+- the P-256 sealed box in all six clients at once.
+
+Ranked next:
+1. The seventy-third review (cold, read only): the key hierarchy and crypto (data keys, `ROLL_SECRET_KEY` rotation, every KMS wrapper, backups); the audit log's chain, digests and completeness; versions, retention, purge, recovery and promote across environments; background work on several nodes.
+2. Fix what it finds.
+3. Follow-ups:
+   - honouring `Retry-After` for sinks;
+   - Health and Home caching (69th §11);
+   - other registrations made as `operator`;
+   - GitHub App pushes to repos not linked to a secrets project;
+   - a Health warning for loose GitHub identities;
+   - .NET's handler.
+4. The 65th's remaining gaps:
+   - transit RSA and ECDSA P-256 keys and `auto_rotate_period`;
+   - renewing a root CA.
+5. FIPS past step 1, once the user decides.
+
 **State, 2026-12-06 16:45.** The sixty-ninth review is done, and every finding from it is fixed on main. So is roll apps' review 17. The seventieth review's import and resolve findings are fixed; its link and lease findings are in flight. Landed since 01:45, each with main's CI green:
 - #1990 (the 69th's CLI items):
   - every secret the CLI reads at a terminal is read without echo (`read_secret`), with Windows prompts and leftover pasted lines discarded on Unix;

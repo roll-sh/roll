@@ -103,6 +103,8 @@ pub struct Under<'a> {
     /// Run what's asked afresh, taking no substitute (no skip, reuse or tested tree): a question
     /// about now (the base answering for a batch's failure).
     pub probe: bool,
+    /// The changes the tree is for (their numbers, in landing order), for its run records.
+    pub changes: &'a [u64],
 }
 
 /// A required check a batch's change removed from `roll.toml` ([`Under::removed`]).
@@ -119,7 +121,7 @@ pub struct Removal {
 impl Under<'static> {
     /// A head of the default branch (a batch's base, bisecting a broken main).
     pub fn main() -> Under<'static> {
-        Under { stage: Stage::Main, base: None, trusted: true, removed: None, probe: false }
+        Under { stage: Stage::Main, base: None, trusted: true, removed: None, probe: false, changes: &[] }
     }
 
     /// The head a batch is built on, answering now whether a check the batch failed fails there
@@ -317,6 +319,8 @@ impl Code {
                         let n = v.untaken_waiting().unwrap_or(0);
                         Some(Blocker::new("visual", format!("{n} {} it touched {} taken by its preview's run: someone must accept {} as not taken", if n == 1 { "story" } else { "stories" }, if n == 1 { "wasn't" } else { "weren't" }, if n == 1 { "it" } else { "them" })))
                     }
+                    // A flow that failed where main's same steps didn't: a broken flow, not a picture.
+                    "changed" if let Some((flow, failed)) = v.flow_failed() => Some(Blocker::new("visual", format!("its flow {flow} failed at {failed}, where main's doesn't: fix it, or someone else accepts it on its preview"))),
                     "changed" => Some(Blocker::new("visual", format!("its pages differ from {} by {:.1}%: someone must accept them on its preview", v.branch, v.percent.max(0.1)))),
                     "accepted" if own(v.by.as_deref()) => Some(Blocker::new("visual", "its visual change was accepted by its own author: someone else must accept it")),
                     "refused" => Some(Blocker::new("visual", format!("{} refused its visual change: push again, or someone accepts it on its preview", v.by.as_deref().unwrap_or("someone")))),
@@ -932,7 +936,7 @@ impl Code {
             // What was deferred is a change-stage run of the change's own head (its class
             // `change`: a landing never takes a pass from it), shown in the batch while it runs.
             let cs = self.store.resolve_or_404(repo_id, &m.change.head)?;
-            let own = Under { stage: Stage::Change, base: None, trusted: m.change.trusted && !m.change.outside, removed: None, probe: false };
+            let own = Under { stage: Stage::Change, base: None, trusted: m.change.trusted && !m.change.outside, removed: None, probe: false, changes: std::slice::from_ref(&m.change.number) };
             let res = self.test_at(&r, &settings, &cs, Some(&owed), Some(w), own).await?;
             let failed = res.failed();
             // Only a run answers for the change: an owed check roll couldn't run, that timed out
@@ -960,8 +964,9 @@ impl Code {
             paid.extend(owed);
         }
         // Checks the default branch requires that this batch removes from roll.toml itself.
+        let numbers: Vec<u64> = members.iter().map(|m| m.change.number).collect();
         let removed = self.removed_by(&r, head, &members, &paid).await?;
-        let under = Under { stage: Stage::Queue, base: head, trusted: trusted(members.len()), removed: Some(&removed), probe: false };
+        let under = Under { stage: Stage::Queue, base: head, trusted: trusted(members.len()), removed: Some(&removed), probe: false, changes: &numbers };
         let result = self.test_at(&r, &settings, &tip, None, Some(w), under).await?;
         if self.restart_if_dirty(&r, &members, w)? {
             return Ok(true);
@@ -1011,7 +1016,7 @@ impl Code {
             }
             self.emit_queue(&r);
             let removed = self.removed_by(&r, head, &members[..mid], &paid).await?;
-            let result = self.test_at(&r, &settings, &members[mid - 1].tip, None, Some(w), Under { trusted: trusted(mid), removed: Some(&removed), ..under }).await?;
+            let result = self.test_at(&r, &settings, &members[mid - 1].tip, None, Some(w), Under { trusted: trusted(mid), removed: Some(&removed), changes: &numbers[..mid], ..under }).await?;
             if let Some(k) = result.checks.iter().find(|k| k.errored()) {
                 return self.couldnt_run(&r, head, &members, w, k, &result.checks).await;
             }
@@ -1157,7 +1162,7 @@ impl Code {
     async fn runs_on(&self, r: &RepoRow, settings: &Settings, cs: &ChangesetId, check: &str, stage: Stage, trusted: bool) -> anyhow::Result<RunsNow> {
         let Some(runner) = self.runner.read().clone() else { return Ok(RunsNow::Unknown) };
         let only: BTreeSet<String> = [check.to_string()].into();
-        let job = Job { repo: r, settings, stage, cs: *cs, trusted, change: None, base: None, only: Some(&only), probe: true };
+        let job = Job { repo: r, settings, stage, cs: *cs, trusted, change: None, base: None, only: Some(&only), probe: true, changes: &[], rerun: None };
         let timeout = Duration::from_secs(settings.queue.timeout_s);
         let Ok(Ok(checks)) = tokio::time::timeout(timeout, self.ci_check(&job, &*runner, &|| true, &|_| {})).await else { return Ok(RunsNow::Unknown) };
         Ok(if checks.iter().any(|k| k.name == check && k.ran() && !k.decision.as_ref().is_some_and(|d| d.unrunnable)) { RunsNow::Runs } else { RunsNow::Not })
@@ -1338,7 +1343,7 @@ impl Code {
             for name in required.iter().filter(|n| !declared.contains(*n)) {
                 let k = match under.removed.and_then(|m| m.get(name)) {
                     Some(Removal { credited: true, why, .. }) => {
-                        let d = crate::model::Decision { kind: crate::model::DecisionKind::Removed, reason: why.clone(), from: None, stage: None, retried: false, errored: false, unrunnable: false };
+                        let d = crate::model::Decision { kind: crate::model::DecisionKind::Removed, reason: why.clone(), from: None, stage: None, retried: false, errored: false, unrunnable: false, run: None, from_run: None, from_runner: None };
                         Check { name: name.clone(), status: CheckStatus::Skipped, source: "runner".into(), url: None, summary: Some(why.clone()), started_at: None, finished_at: Some(now()), decision: Some(d), diagnosis: None }
                     }
                     Some(Removal { credited: false, why, .. }) => failure(name.clone(), format!("required by the merge queue (the default branch declares it): {why}")),
@@ -1348,7 +1353,7 @@ impl Code {
                 absent.push(k);
             }
         }
-        let job = Job { repo: r, settings, stage: under.stage, cs: *cs, trusted: under.trusted, change: None, base: under.base, only: run_only.as_ref(), probe: under.probe };
+        let job = Job { repo: r, settings, stage: under.stage, cs: *cs, trusted: under.trusted, change: None, base: under.base, only: run_only.as_ref(), probe: under.probe, changes: under.changes, rerun: None };
         let timeout = Duration::from_secs(settings.queue.timeout_s);
         let mut incomplete = false;
         let mut checks = match tokio::time::timeout(timeout, self.ci_check(&job, &*runner, &|| true, &report)).await {
@@ -1586,7 +1591,7 @@ impl Code {
 
 /// A check roll couldn't run (its side, never the tree's): it excuses, accuses and passes nothing.
 fn errored(name: &str, summary: String) -> Check {
-    let decision = crate::model::Decision { kind: crate::model::DecisionKind::Run, reason: summary.clone(), from: None, stage: None, retried: false, errored: true, unrunnable: false };
+    let decision = crate::model::Decision { kind: crate::model::DecisionKind::Run, reason: summary.clone(), from: None, stage: None, retried: false, errored: true, unrunnable: false, run: None, from_run: None, from_runner: None };
     Check { name: name.into(), status: CheckStatus::Failure, source: "runner".into(), url: None, summary: Some(summary), started_at: None, finished_at: Some(now()), decision: Some(decision), diagnosis: None }
 }
 

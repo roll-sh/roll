@@ -254,6 +254,23 @@ impl CheckStatus {
     }
 }
 
+/// The longest link a check or a commit status may carry.
+pub const LINK_MAX: usize = 2048;
+
+/// Whether `u` is a link a check or status may carry: an absolute `http://` or `https://` URL with
+/// a host, at most [`LINK_MAX`] bytes. They come from outside reporters (a writer's or an agent's
+/// token, a review app, an outside CI), and the dashboard and the hosts' statuses link them: a
+/// `javascript:` or `data:` one would run for whoever clicks it. Checked when one is reported and
+/// again when one is read, so a row stored before the rule links nothing.
+pub fn web_link(u: &str) -> bool {
+    u.len() <= LINK_MAX && url::Url::parse(u).is_ok_and(|p| matches!(p.scheme(), "http" | "https") && p.host_str().is_some_and(|h| !h.is_empty()))
+}
+
+/// [`web_link`]'s refusal, for the field `field`.
+pub fn not_a_link(field: &str) -> String {
+    format!("{field} must be an absolute http:// or https:// URL with a host, at most {LINK_MAX} characters")
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Check {
     pub name: String,
@@ -345,6 +362,16 @@ pub struct Decision {
     /// run (bisected, reverted), but never retried, learned from or kept for reuse.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unrunnable: bool,
+    /// The run record of this decision (`GET …/ci/runs/{run}`): its whole log, timings and cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
+    /// `reused`, `tested_tree`: the run whose pass stands for this one, when it's still known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_run: Option<u64>,
+    /// `reused`, `tested_tree` (and a skip since the default branch's last pass): the owner's own
+    /// runner that pass ran on (its id); none: roll's own (docs/code/ci-runners.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_runner: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -750,6 +777,28 @@ pub struct PreviewVisualReview {
     /// Refused: why (one line).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Each of the project's flows replayed at its head (docs/previews.md, "Flows"): `passed`,
+    /// `failed` (its checkpoint then waits in `pages`, `failed` set), `broken_on_main` (main's
+    /// same steps fail the same way: holds nothing), `stopped` (by roll, before a value to give)
+    /// or `flaky` (failed on timing, passed when replayed once more: holds nothing).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flows: Vec<PreviewFlowResult>,
+}
+
+/// A flow's result on a change's preview.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PreviewFlowResult {
+    pub name: String,
+    pub state: String,
+    /// Failed or broken on main: the step (1 on) and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// Its first try failed on timing and it was replayed once more: how that try failed
+    /// ("step 3: its 20 s were up"). Flaky, or failed on both tries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retried: Option<String>,
 }
 
 /// A visual review's entry (`pages[].path`) for the stories the change touched that the run
@@ -769,9 +818,21 @@ pub struct PreviewPageReview {
     /// It moves by itself (two captures a second apart differ): the difference may be only that.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unstable: bool,
+    /// A flow's checkpoint under review because its flow failed there where main's didn't:
+    /// "step 4: click #pay: nothing matched".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
 }
 
 impl PreviewVisualReview {
+    /// A failed flow's checkpoint nobody accepted: its flow's name and what it says.
+    pub fn flow_failed(&self) -> Option<(&str, &str)> {
+        self.pages.iter().filter(|p| p.by.is_none()).find_map(|p| {
+            let name = p.path.strip_prefix("flow:")?.rsplit_once('.')?.0;
+            Some((name, p.failed.as_deref()?))
+        })
+    }
+
     /// How many stories the change touched weren't taken, when nobody accepted them as not taken.
     pub fn untaken_waiting(&self) -> Option<u32> {
         (self.untaken > 0 && self.pages.iter().any(|p| p.path == UNTAKEN_STORIES && p.by.is_none())).then_some(self.untaken)
@@ -1383,13 +1444,18 @@ pub struct Origin {
     pub host: code_forge::HostKind,
     pub number: u64,
     pub url: Option<String>,
+    /// A change's: the account on the host that opened its merge request, as the host shows it
+    /// to people (never roll's own account there). It's a name on that host, not a roll user's,
+    /// and vouches for nothing in roll. `None` until the host names them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
 }
 
 impl Origin {
     /// A work item's `source` (`gitlab#12`) and URL.
     pub fn of_source(source: &str, url: Option<String>) -> Option<Origin> {
         let (host, number) = source.split_once('#')?;
-        Some(Origin { host: code_forge::HostKind::parse(host)?, number: number.parse().ok()?, url })
+        Some(Origin { host: code_forge::HostKind::parse(host)?, number: number.parse().ok()?, url, author: None })
     }
 }
 

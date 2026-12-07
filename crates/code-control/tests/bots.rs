@@ -1880,7 +1880,7 @@ impl code_control::Runner for NoChecks {
         Ok(vec![])
     }
 
-    async fn run(&self, _: &code_control::model::RepoRow, _: Option<&code_control::model::Change>, _: &code_control::Tree<'_>, _: &code_control::model::Check) -> anyhow::Result<code_control::Ran> {
+    async fn run(&self, _: &code_control::model::RepoRow, _: Option<&code_control::model::Change>, _: &code_control::Tree<'_>, _: &code_control::model::Check, _: &code_control::ci::RunLog) -> anyhow::Result<code_control::Ran> {
         anyhow::bail!("nothing to run")
     }
 }

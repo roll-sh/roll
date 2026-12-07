@@ -87,6 +87,16 @@ hooks for roll to register its webhooks.
 Git over HTTPS uses the same credential: roll sends it as the password of HTTP Basic (a PAT with
 any username, as Azure documents; an Entra token the way Git Credential Manager sends one).
 
+### Replacing the credential
+
+roll knows the credential's account by two things from the organization's connection data: its
+unique name (`someone@contoso.com`), which is how comments and votes name their authors and so how
+roll recognises its own, and the identity's id. A new token replaces the connection's only when it
+is the same identity, by id: a tenant's admin can rename an account and give its old unique name to
+someone else, so the name alone isn't proof. A new PAT of the same person, or a new secret of the
+same service principal, is the same identity. A connection made before roll kept the id learns it
+on its next look at Azure; see [hosts.md](../hosts.md), "Connections".
+
 ## What roll registers
 
 Azure DevOps has service hooks rather than webhooks: one subscription per event. On each

@@ -304,12 +304,13 @@ pub enum AppsCmd {
     /// https://github.com/owner/name`; a private one with `--git-username` and its token on stdin),
     /// an image (`--image`) or a template (`--template mysql`: MySQL 8.4 on a volume, private,
     /// its passwords generated and sealed, linked for `DATABASE_URL`; `--template mongodb`:
-    /// MongoDB 8 the same way, linked for `MONGODB_URL`).
+    /// MongoDB 8 the same way, linked for `MONGODB_URL`; `--template rabbitmq`: RabbitMQ 4 the
+    /// same way, linked for `AMQP_URL`).
     Create {
         name: String,
         #[arg(long, short = 'p')]
         project: String,
-        /// A database roll runs as a service: `mysql` or `mongodb`.
+        /// A database or broker roll runs as a service: `mysql`, `mongodb` or `rabbitmq`.
         #[arg(long, conflicts_with_all = ["repo", "git", "image", "kind", "schedule", "timezone"])]
         template: Option<String>,
         #[arg(long, conflicts_with_all = ["image", "git"])]
@@ -921,8 +922,8 @@ pub enum AppsCmd {
     SshKeySign {
         /// The challenge's nonce.
         nonce: String,
-        /// The key's private half (default: ~/.ssh/id_ed25519, id_ecdsa or id_rsa, the first
-        /// that exists).
+        /// The key's private half (default: ~/.ssh/id_ed25519, id_ecdsa, id_rsa, id_ed25519_sk
+        /// or id_ecdsa_sk, the first that exists).
         #[arg(short = 'i', long)]
         key: Option<PathBuf>,
     },
@@ -1208,6 +1209,14 @@ pub enum AppsCmd {
         /// Only this environment (the others keep the old credential until their next deploy).
         #[arg(long, short = 'e')]
         env: Option<String>,
+    },
+    /// Give a MySQL, MongoDB or RabbitMQ template service a new password for the user its links
+    /// hand out (RDS's in-place rotation): changed in the running server, stored sealed, and the
+    /// services that link it in the environment redeployed with it. The old one is revoked once
+    /// nothing that linked it before runs.
+    RotatePassword {
+        #[command(flatten)]
+        target: Target,
     },
     /// Stop a queued or running deploy (the live one keeps serving).
     Cancel {
@@ -2429,7 +2438,7 @@ fn ssh_key_sign(nonce: &str, key: Option<PathBuf>) -> anyhow::Result<()> {
     let command = |key: &str| format!("printf '%s' '{nonce}' | ssh-keygen -Y sign -n roll-ssh-key -f {key}");
     let key = key.or_else(|| {
         let ssh = crate::sys::home()?.join(".ssh");
-        ["id_ed25519", "id_ecdsa", "id_rsa"].into_iter().map(|f| ssh.join(f)).find(|p| p.is_file())
+        ["id_ed25519", "id_ecdsa", "id_rsa", "id_ed25519_sk", "id_ecdsa_sk"].into_iter().map(|f| ssh.join(f)).find(|p| p.is_file())
     });
     let Some(key) = key else {
         println!("{}", command("~/.ssh/id_ed25519"));
@@ -3646,7 +3655,7 @@ async fn up_all(api: &Api, json_out: bool, dir: &Path, u: &Up) -> anyhow::Result
                 let source = entry_source(a);
                 let made_links: Vec<Value> = db_links(a).iter().map(|l| json!({ "kind": f.databases[l].kind, "ref": dbs[&(f.databases[l].kind.clone(), l.clone())] })).collect();
                 let mut body = json!({ "project": project, "name": n, "source": source, "links": made_links });
-                // A template (MySQL, MongoDB) fills in its run settings and generated, sealed variables.
+                // A template (MySQL, MongoDB, RabbitMQ) fills in its run settings and generated, sealed variables.
                 if let Some(t) = &a.template {
                     body["template"] = json!(t);
                 }
@@ -4089,6 +4098,10 @@ fn print_service(v: &Value) {
     if v["template"] == "mongodb" {
         let n = s(&v["name"]);
         println!("  MongoDB, private: {n}.<env>.internal:27017 (`roll apps link service {n} -s <app>` gives an app MONGODB_URL)");
+    }
+    if v["template"] == "rabbitmq" {
+        let n = s(&v["name"]);
+        println!("  RabbitMQ, private: {n}.<env>.internal:5672 (`roll apps link service {n} -s <app>` gives an app AMQP_URL; `roll apps proxy -s {n} --port 15672` opens its management UI)");
     }
     for e in v["environments"].as_array().into_iter().flatten() {
         let latest = match e["latest"]["status"].as_str() {
@@ -5891,6 +5904,10 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             let svc = service(api, &target).await?;
             let path = format!("/v1/apps/services/{}/links/{}/{}/rotate", enc(&s(&svc["id"])), enc(&kind), enc(&r#ref));
             api.post(&path, json!({ "environment": env })).await?
+        }
+        AppsCmd::RotatePassword { target } => {
+            let svc = service(api, &target).await?;
+            api.post(&format!("{}/template/rotate", env_path(&svc, &target.env)), json!({})).await?
         }
         AppsCmd::Cancel { deployment, target } => {
             let svc = service(api, &target).await?;

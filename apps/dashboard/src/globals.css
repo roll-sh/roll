@@ -39,6 +39,11 @@
   /* A solid red button's fill, under white text: light mode's red in both themes (5:1; #ff3b30 is
      3.5:1, short of AA for 12-13 px labels). */
   --danger-fill: #d61c11;
+  /* A CI log's terminal colours that have no token of their own (ci-log.ts maps every SGR colour
+     onto the 16 classes below); never orange. */
+  --ansi-yellow: #d9c75b;
+  --ansi-magenta: #c38ae6;
+  --ansi-cyan: #5cc8d6;
   --font-geist-sans: "Geist Variable", "Geist Fallback";
   --font-geist-mono: "Geist Mono Variable", "Geist Mono Fallback";
   color-scheme: dark;
@@ -55,10 +60,14 @@
     --line: #ebebeb;
     --line-2: #dcdcdc;
     /* The accent, ok and danger hues a step darker, so they read as text on white (AA, 4.5:1):
-       #4c8dff was 3.2:1, #3ddc84 1.6:1, #ff3b30 3.1:1 (docs/dashboard-polish.md, "Accessibility"). */
+       #4c8dff was 3.2:1, #3ddc84 1.6:1, #ff3b30 3.1:1 (docs/dashboard-polish.md, "Accessibility").
+       Danger reads on its own 10% tint too (an error box, `bg-danger/10`): #d61c11 was 3.9:1 there. */
     --accent: #2065df;
     --ok: #167b43;
-    --danger: #d61c11;
+    --danger: #bf160c;
+    --ansi-yellow: #7a6a00;
+    --ansi-magenta: #8f2fa3;
+    --ansi-cyan: #0b6f7c;
     color-scheme: light;
   }
 }
@@ -702,6 +711,16 @@ body {
 .sh-comment {
   color: var(--subtle);
   font-style: italic;
+}
+@media (prefers-color-scheme: light) {
+  /* On light's diff rows `--subtle` fell under 4.5:1 (axe): a step darker. */
+  .sh-comment {
+    color: var(--muted);
+  }
+  /* And a diff's line numbers on an added or removed row's tint. */
+  [data-diff-frame] td.text-subtle {
+    color: var(--muted);
+  }
 }
 .sh-heading {
   color: var(--fg);
@@ -1473,3 +1492,25 @@ body {
 
 /* A bot's head (components/bots/bot-avatar.tsx) moves through SVG transforms that lib/bot-head.ts
    writes on the page's one ticker, not CSS animations: a still head then costs no frames at all. */
+
+/* A CI log's colours (lib/ci-log.ts): the one escape a log may use, onto these classes only. */
+.ansi-fg-0, .ansi-fg-8 { color: var(--subtle); }
+.ansi-fg-1, .ansi-fg-9 { color: var(--danger); }
+.ansi-fg-2, .ansi-fg-10 { color: var(--ok); }
+.ansi-fg-3, .ansi-fg-11 { color: var(--ansi-yellow); }
+.ansi-fg-4, .ansi-fg-12 { color: var(--accent); }
+.ansi-fg-5, .ansi-fg-13 { color: var(--ansi-magenta); }
+.ansi-fg-6, .ansi-fg-14 { color: var(--ansi-cyan); }
+.ansi-fg-7, .ansi-fg-15 { color: var(--fg); }
+.ansi-bg-0, .ansi-bg-8 { background: var(--panel-2); }
+.ansi-bg-1, .ansi-bg-9 { background: color-mix(in srgb, var(--danger) 22%, transparent); }
+.ansi-bg-2, .ansi-bg-10 { background: color-mix(in srgb, var(--ok) 22%, transparent); }
+.ansi-bg-3, .ansi-bg-11 { background: color-mix(in srgb, var(--ansi-yellow) 22%, transparent); }
+.ansi-bg-4, .ansi-bg-12 { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.ansi-bg-5, .ansi-bg-13 { background: color-mix(in srgb, var(--ansi-magenta) 22%, transparent); }
+.ansi-bg-6, .ansi-bg-14 { background: color-mix(in srgb, var(--ansi-cyan) 22%, transparent); }
+.ansi-bg-7, .ansi-bg-15 { background: var(--line-2); }
+.ansi-b { font-weight: 600; }
+.ansi-d { opacity: 0.7; }
+.ansi-i { font-style: italic; }
+.ansi-u { text-decoration: underline; }

@@ -655,10 +655,11 @@ The `roll` CLI calls Railway's public API from your machine. Your Railway token 
 | the volume | `run.volume`, with the same mount path and its size in GB, rounded up |
 | a Postgres or Redis service that a variable of a service reads | a roll Postgres or Redis database with the service's name, linked from that service |
 | a MongoDB service that a variable of a service reads | an app with `template = "mongodb"` and the service's name, linked from that service: its link sets `MONGODB_URL`, and `MONGO_URL`, `MONGOHOST`, `MONGOPORT`, `MONGOUSER` and `MONGOPASSWORD` read it |
+| a RabbitMQ service that a variable of a service reads | an app with `template = "rabbitmq"` and the service's name, linked from that service: its link sets `AMQP_URL`, and `RABBITMQ_URL`, `RABBITMQ_PRIVATE_URL`, `RABBITMQ_DEFAULT_USER`, `RABBITMQ_DEFAULT_PASS` and the like read it and its parts |
 
 Railway has one kind of service, and a database is a service that runs a database's image. The
 import reads a service as a database when its image is `postgres`, `postgres-ssl`, `postgis`,
-`pgvector`, `timescaledb`, `redis`, `valkey`, `mysql`, `mariadb` or `mongo`. The import never
+`pgvector`, `timescaledb`, `redis`, `valkey`, `mysql`, `mariadb`, `mongo` or `rabbitmq`. The import never
 asks for a database service's own variables.
 
 A volume is new and empty. The files on Railway's volume do not move: copy them over before you
@@ -666,7 +667,8 @@ change the DNS records. One instance writes a volume, so a service with a volume
 `run.min_instances = 1`: one instance that is always on, as on Railway. A service that sleeps
 when idle on Railway keeps no instance. A volume over 500 GB becomes a volume of 500 GB, and the note says so. A roll database is
 new and empty too: move a Postgres database's rows with `pg_dump` and `pg_restore`, and a
-MongoDB database's documents with `mongodump` and `mongorestore`.
+MongoDB database's documents with `mongodump` and `mongorestore`. A RabbitMQ broker's messages
+don't move: drain its queues, then load its definitions with `rabbitmqctl import_definitions`.
 
 Not carried over, and said in a note:
 

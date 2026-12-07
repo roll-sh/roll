@@ -82,9 +82,18 @@ async fn world() -> World {
         let (s, v) = a.req("POST", &format!("{p}/land"), Some(json!({ "message": "init", "files": files })), admin).await;
         assert_eq!(s, OK, "{v}");
         ids.insert(format!("{name}.cs"), v["changeset"].as_str().unwrap().to_string());
-        let (_, c) = a.req("POST", &format!("{p}/changes"), Some(json!({ "title": "c", "message": "c", "files": { "c.txt": { "content": "c\n" } } })), admin).await;
+        let change_files = json!({ "c.txt": { "content": "c\n" }, "roll.toml": { "content": "[checks.t]\nimage = \"busybox\"\nrun = \"true\"\n" } });
+        let (_, c) = a.req("POST", &format!("{p}/changes"), Some(json!({ "title": "c", "message": "c", "files": change_files })), admin).await;
         ids.insert(format!("{name}.change"), c["id"].as_str().unwrap().to_string());
         ids.insert(format!("{name}.cn"), c["number"].to_string());
+        // One CI run of the change's head: run 1 of the repo.
+        let r = a.code.repo_by_id(c["repo_id"].as_str().unwrap()).unwrap();
+        let change = a.code.change_or_404(c["id"].as_str().unwrap()).unwrap();
+        let settings = a.code.settings(&r).await;
+        let cs = a.code.store.resolve(&r.id, &change.head).unwrap().unwrap();
+        let job = code_control::ci::Job { repo: &r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&change), base: None, only: None, probe: false, changes: &[], rerun: None };
+        a.code.ci_check(&job, &Passes, &|| true, &|_| {}).await.unwrap();
+        ids.insert(format!("{name}.run"), "1".into());
         let (_, w) = a.req("POST", &format!("{p}/work"), Some(json!({ "title": "w" })), admin).await;
         ids.insert(format!("{name}.work"), w["id"].as_str().unwrap().to_string());
         ids.insert(format!("{name}.wn"), w["number"].to_string());
@@ -116,7 +125,7 @@ impl World {
     /// `{delivery}`, `{cs}` (that repo's), `{token}` filled in.
     fn path(&self, repo: &str, path: &str) -> String {
         let mut p = path.replace("{r}", repo);
-        for k in ["change", "cn", "work", "wn", "hook", "delivery", "cs"] {
+        for k in ["change", "cn", "work", "wn", "hook", "delivery", "cs", "run"] {
             p = p.replace(&format!("{{{k}}}"), &self.ids[&format!("{repo}.{k}")]);
         }
         p.replace("{token}", &self.ids["token"])
@@ -124,6 +133,22 @@ impl World {
 }
 
 const R: &str = "/v1/code/repos/acme/{r}";
+
+/// A runner whose one check, `t`, passes.
+struct Passes;
+
+#[async_trait::async_trait]
+impl code_control::Runner for Passes {
+    async fn plan(&self, _: &code_control::model::RepoRow, _: &code_control::Tree<'_>) -> anyhow::Result<Vec<code_control::model::Check>> {
+        Ok(vec![code_control::model::Check { name: "t".into(), status: code_control::model::CheckStatus::Queued, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None, decision: None, diagnosis: None }])
+    }
+    async fn run(&self, _: &code_control::model::RepoRow, _: Option<&code_control::model::Change>, _: &code_control::Tree<'_>, k: &code_control::model::Check, log: &code_control::ci::RunLog) -> anyhow::Result<code_control::Ran> {
+        // A run with no secret values arms its log with none before it prints.
+        log.mask(&[]);
+        log.write(b"ok\n");
+        Ok(code_control::model::Check { status: code_control::model::CheckStatus::Success, summary: Some("ok".into()), ..k.clone() }.into())
+    }
+}
 
 /// Routes that read a repo (`Code::readable`).
 fn reads() -> Vec<(&'static str, String)> {
@@ -151,7 +176,12 @@ fn reads() -> Vec<(&'static str, String)> {
         repo("/queue"),
         repo("/ci"),
         repo("/stargazers"),
+        repo("/ci/runs"),
+        repo("/ci/runs/{run}"),
+        repo("/ci/runs/{run}/log"),
+        repo("/ci/runs/{run}/log/stream"),
         ("GET", "/v1/code/changes/{change}".into()),
+        ("GET", "/v1/code/changes/{change}/runs".into()),
         ("GET", "/v1/code/work/{work}".into()),
         ("GET", "/v1/code/work/{work}/blockers".into()),
     ]
@@ -175,6 +205,9 @@ fn writes() -> Vec<(&'static str, String)> {
         repo("POST", "/work/claim"),
         repo("POST", "/statuses/main"),
         repo("POST", "/ci/suggest"),
+        repo("POST", "/ci/runs/{run}/cancel"),
+        repo("POST", "/ci/runs/{run}/rerun"),
+        repo("GET", "/ci/runners"),
         repo("GET", "/audit"),
         change("PATCH", ""),
         change("POST", "/enqueue"),
@@ -216,6 +249,10 @@ fn manages() -> Vec<(&'static str, String)> {
         repo("POST", "/queue/pause"),
         repo("POST", "/queue/resume"),
         repo("POST", "/ci/reset"),
+        repo("GET", "/ci/usage"),
+        repo("PATCH", "/ci/runners"),
+        repo("PUT", "/ci/runners/box"),
+        repo("DELETE", "/ci/runners/box"),
         repo("PUT", "/remote"),
         repo("POST", "/transfer"),
         ("POST", "/v1/code/changes/{change}/approve-run".into()),
@@ -232,6 +269,8 @@ fn owner_writes() -> Vec<(&'static str, String)> {
         ("DELETE", "/v1/code/owners/acme/hosts/hc_x".into()),
         ("PUT", "/v1/code/owners/acme/hosts/hc_x".into()),
         ("PUT", "/v1/code/owners/acme/pins".into()),
+        ("POST", "/v1/code/owners/acme/ci/runners".into()),
+        ("DELETE", "/v1/code/owners/acme/ci/runners/run_x".into()),
     ]
 }
 
@@ -320,6 +359,20 @@ async fn every_repo_route_follows_the_auth_matrix() {
     ] {
         assert_eq!(call(a, "GET", "/v1/code/owners/acme/tokens", None, token).await, want, "{who}");
         assert_eq!(call(a, "GET", "/v1/code/owners/acme/hosts", None, token).await, want, "{who}");
+        assert_eq!(call(a, "GET", "/v1/code/owners/acme/ci/runners", None, token).await, want, "{who}");
+    }
+    // A CI runner's link and its jobs' calls take only a runner's token (a job's tree only its
+    // attempt's grant): no caller's token opens them, the operator's included.
+    for (who, token) in [("admin", Some(ADMIN)), ("owner", acme), ("agent", agent), ("anonymous", None), ("unknown runner", Some("rlci_0000"))] {
+        assert_eq!(call(a, "GET", "/v1/code/ci/connect", None, token).await, UNAUTHORIZED, "{who}");
+        for what in ["claim", "renew", "output?seq=1", "ended"] {
+            assert_eq!(call(a, "POST", &format!("/v1/code/ci/jobs/cij_x/1/{what}"), Some(&json!({})), token).await, UNAUTHORIZED, "{who}: {what}");
+        }
+        assert_eq!(call(a, "GET", "/v1/code/ci/jobs/cij_x/1/tree", None, token).await, UNAUTHORIZED, "{who}: tree");
+    }
+    // What the owner's CI runs cost: those who manage it.
+    for (who, token, want) in [("admin", Some(ADMIN), OK), ("owner", acme, OK), ("agent", agent, FORBIDDEN), ("another owner", other, FORBIDDEN), ("anonymous", None, UNAUTHORIZED)] {
+        assert_eq!(call(a, "GET", "/v1/code/owners/acme/ci/usage", None, token).await, want, "{who}");
     }
     // Connecting a host with the owner's credentials is the owner's to manage, as its tokens are.
     let connect = json!({ "owner": "acme", "name": "mirror", "source": { "git": { "url": "https://git.example.com/acme/app.git" } } });
@@ -640,6 +693,8 @@ async fn bad_tokens_are_401_on_every_route() {
         ("DELETE", "/v1/code/owners/acme/follow".into()),
         ("PUT", format!("{R}/star")),
         ("DELETE", format!("{R}/star")),
+        ("GET", "/v1/code/owners/acme/ci/usage".into()),
+        ("GET", "/v1/code/owners/acme/ci/runners".into()),
     ]);
     routes.extend(PROFILE_READS.map(|p| ("GET", p.to_string())));
     for token in ["rlc_0000", "rla_0000", "hunter2", w.revoked.as_str()] {
@@ -711,6 +766,14 @@ async fn statuses_of_every_route() {
         ("PATCH", x.into(), Some(json!({ "default_branch": "a..b" })), StatusCode::BAD_REQUEST),
         ("PATCH", "/v1/code/repos/acme/nope".into(), Some(json!({ "description": "d" })), NOT_FOUND),
         ("DELETE", "/v1/code/repos/acme/nope".into(), None, NOT_FOUND),
+        // CI runs: one that isn't there, filters and months that aren't one.
+        ("GET", format!("{x}/ci/runs/99"), None, NOT_FOUND),
+        ("GET", format!("{x}/ci/runs/99/log"), None, NOT_FOUND),
+        ("POST", format!("{x}/ci/runs/99/rerun"), None, NOT_FOUND),
+        ("POST", format!("{x}/ci/runs/99/cancel"), None, NOT_FOUND),
+        ("GET", format!("{x}/ci/runs?status=nope"), None, StatusCode::BAD_REQUEST),
+        ("GET", format!("{x}/ci/runs?change=nope"), None, StatusCode::BAD_REQUEST),
+        ("GET", format!("{x}/ci/usage?month=2026-1"), None, StatusCode::BAD_REQUEST),
         // Reads of a missing repo or revision.
         ("GET", "/v1/code/repos/acme/nope/refs".into(), None, NOT_FOUND),
         ("GET", format!("{x}/tree/nope/"), None, NOT_FOUND),

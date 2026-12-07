@@ -64,7 +64,7 @@ impl Scanner {
         ];
         if let Err(e) = super::docker::docker_within(&args, Some(Duration::from_secs(600))).await {
             // A CLI that gave up leaves its container running.
-            let _ = super::docker::docker(&["rm", "-f", &name]).await;
+            let _ = super::docker::docker(&["rm", "-fv", &name]).await;
             return Err(e.context("the scan failed"));
         }
         let report = out.join("report.json");
@@ -96,7 +96,7 @@ impl Scanner {
                 Ok(())
             }
             Err(e) => {
-                let _ = super::docker::docker(&["rm", "-f", &name]).await;
+                let _ = super::docker::docker(&["rm", "-fv", &name]).await;
                 // One downloaded before (by this process or an earlier one) goes on, tried again
                 // in ten minutes.
                 if super::docker::docker(&["volume", "inspect", DB_VOLUME]).await.is_ok() {

@@ -183,7 +183,7 @@ impl Client {
         if found.is_none() && read != Read::Atomic {
             return Err(ForgeError::TooMany(format!("more users match {name:?} than roll reads to find its own account")));
         }
-        let me = Me { name: found.as_ref().and_then(User::login).unwrap_or(name), id: Some(id.to_string()), product: None };
+        let me = Me { name: found.as_ref().and_then(User::login).unwrap_or(name), id: Some(id.to_string()), product: None, bot: false };
         let known = (me, found.map(|u| u.slug).filter(|s| !s.is_empty()));
         *self.me.lock().expect("me") = Some(known.clone());
         Ok(known)
@@ -572,7 +572,7 @@ impl Forge for Client {
 
     /// roll's account's status on the pull request, at `head` (the server refuses it if the head
     /// moved). Its text isn't kept with it: the caller says it in a comment.
-    async fn set_verdict(&self, repo: &RepoPath, number: u64, head: &str, verdict: Verdict, _body: &crate::body::Body) -> Result<bool> {
+    async fn set_verdict(&self, repo: &RepoPath, number: u64, head: &str, verdict: Verdict, _body: &crate::body::Body, _given: &[String]) -> Result<crate::forge::Placed> {
         let at = self.locate(repo).await?;
         let (_, slug) = self.me().await?;
         let Some(slug) = slug else {
@@ -588,7 +588,7 @@ impl Forge for Client {
             body["lastReviewedCommit"] = json!(head);
         }
         self.send(Method::PUT, self.pr_url(&at, number, &["participants", &slug]), Some(&body)).await?;
-        Ok(false)
+        Ok(crate::forge::Placed::default())
     }
 
     /// Everyone's status now: each person has one, so one review each, for anyone who decided

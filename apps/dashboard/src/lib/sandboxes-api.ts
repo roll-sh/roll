@@ -277,7 +277,7 @@ const LIMITS: Record<string, string> = {
   tiers: "The plan doesn't include VM sandboxes",
   max_shared: "This size is larger than the plan allows",
   max_vm: "This VM size is larger than the plan allows",
-  max_disk_gb: "This disk is larger than the plan allows",
+  max_disk_gb: "This size's disk is larger than the plan allows",
   spend_cap: "This month's spend cap is reached",
 };
 

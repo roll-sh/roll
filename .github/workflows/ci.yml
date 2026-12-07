@@ -232,6 +232,8 @@ jobs:
         run: node --test sdk/github-action/test.js
       - name: The roll apps deploy GitHub Action (sdk/apps-github-action)
         run: node --test sdk/apps-github-action/test.js
+      - name: Removed containers take their anonymous volumes (docker rm -fv)
+        run: node scripts/docker-rm-volumes.mjs
       - name: Validate test scripts
         run: |
           for script in scripts/test-*.sh scripts/lib/*.sh scripts/nosql-conformance.sh; do

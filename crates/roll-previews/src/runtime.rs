@@ -1066,7 +1066,9 @@ impl Runtime {
     /// A team visitor's session replay (`POST /__roll/session?why=`), sent by their page when
     /// something went wrong on it: from this page (its own origin), read only as far as
     /// [`crate::recording::MAX`], kept sealed when the project keeps sessions
-    /// ([`crate::Engine::keep_session`]). `{session}`, or `{}` where nothing is kept.
+    /// ([`crate::Engine::keep_session`]), with this visitor's own requests through roll in the
+    /// last [`crate::notes::NOTE_REQUESTS_MS`] for its timeline (the lines this node kept, as
+    /// `/__roll/requests` reads them). `{session}`, or `{}` where nothing is kept.
     async fn own_session(&self, preview: &str, service: &str, user: &str, visitor: Option<&OwnVisit>, req: Request) -> Response {
         let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
         let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
@@ -1077,8 +1079,10 @@ impl Runtime {
         let why = req.uri().query().unwrap_or("").split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == "why").map(|(_, v)| percent_decode(v)).unwrap_or_default();
         let Ok(bytes) = axum::body::to_bytes(req.into_body(), crate::recording::MAX).await else { return (StatusCode::PAYLOAD_TOO_LARGE, "a session is 2 MiB at most").into_response() };
         let Ok(engine) = self.engine() else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+        let Ok(now) = self.store.now_ms() else { return (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response() };
+        let lines = self.own_lines(preview, &OwnVisit(visitor.clone()), now - crate::notes::NOTE_REQUESTS_MS);
         let headers = [(header::CACHE_CONTROL, "no-store")];
-        match engine.keep_session(preview, user, visitor, service, &why, bytes.to_vec()).await {
+        match engine.keep_session(preview, user, visitor, service, &why, bytes.to_vec(), lines, now).await {
             Ok(Some(id)) => (StatusCode::CREATED, headers, axum::Json(serde_json::json!({ "session": id }))).into_response(),
             Ok(None) => (headers, axum::Json(serde_json::json!({}))).into_response(),
             Err(crate::Error::Conflict(m)) => (StatusCode::TOO_MANY_REQUESTS, m).into_response(),
@@ -1758,7 +1762,7 @@ impl Runtime {
         let Ok(now) = self.store.now_ms() else { return (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response() };
         let since = now - crate::notes::NOTE_REQUESTS_MS;
         let lines: Vec<crate::RequestLine> = match visitor {
-            Some(me) => self.requests.lock().get(preview).map(|k| k.iter().rev().filter(|(l, who)| who.as_ref() == Some(me) && l.at >= since).take(crate::notes::NOTE_REQUESTS).map(|(l, _)| l.clone()).collect()).unwrap_or_default(),
+            Some(me) => self.own_lines(preview, me, since).into_iter().take(crate::notes::NOTE_REQUESTS).collect(),
             None => Vec::new(),
         };
         let count = lines.len();
@@ -1770,6 +1774,19 @@ impl Runtime {
             Err(crate::Error::Conflict(m)) => (StatusCode::TOO_MANY_REQUESTS, m).into_response(),
             Err(e) => e.into_response(),
         }
+    }
+
+    /// Visitor `me`'s own requests through roll on preview `preview` since `since` (ms), newest
+    /// first, as this node kept them.
+    fn own_lines(&self, preview: &str, me: &OwnVisit, since: i64) -> Vec<crate::RequestLine> {
+        self.requests.lock().get(preview).map(|k| k.iter().rev().filter(|(l, who)| who.as_ref() == Some(me) && l.at >= since).map(|(l, _)| l.clone()).collect()).unwrap_or_default()
+    }
+
+    /// A request line as the proxy keeps it for the visit whose page carries `visit` (its
+    /// `roll_own_` cookie), for tests that have no service to proxy to.
+    #[cfg(test)]
+    pub(crate) fn log_request(&self, preview: &str, line: crate::RequestLine, visit: &str) {
+        self.requests.lock().entry(preview.to_string()).or_default().push_back((line, Some(OwnVisit(crate::store::bypass_hash(visit)))));
     }
 
     /// A write to keep for replays on copies of the data (`replay_writes`): to a trusted change's
@@ -2232,12 +2249,15 @@ const FLAGS_COOKIE: &str = "roll_flags";
 const FLAGS_HEADER: HeaderName = HeaderName::from_static("x-roll-flags");
 
 /// `record`: where a recording can be kept sealed, the days this visitor's sessions are kept
-/// (0: none are; only a note takes a recording), or `None`: nothing is recorded.
-fn feedback_script(target: &str, guest: bool, own_screen: bool, record: Option<u32>, draft: bool, flags: &[crate::settings::FlagRule], flags_cookie: &str) -> Response {
+/// (0: none are; only a note takes a recording), or `None`: nothing is recorded. `canvas`: the
+/// project records canvases (`replay_canvas`).
+#[allow(clippy::too_many_arguments)]
+fn feedback_script(target: &str, guest: bool, own_screen: bool, record: Option<u32>, canvas: bool, draft: bool, flags: &[crate::settings::FlagRule], flags_cookie: &str) -> Response {
     // The recorder (a function, `recorder.js`) only where a recording can be kept sealed.
     let recorder = if record.is_some() { format!("({}\n)", include_str!("recorder.js")) } else { "null".to_string() };
     let js = include_str!("feedback.js")
         .replace("__ROLL_RECORDER__", &recorder)
+        .replace("__ROLL_CANVAS__", if canvas { "true" } else { "false" })
         .replace("__ROLL_TARGET__", &serde_json::to_string(target).unwrap_or_else(|_| "\"\"".into()))
         .replace("__ROLL_GUEST__", if guest { "true" } else { "false" })
         .replace("__ROLL_SCREEN__", if own_screen { "true" } else { "false" })
@@ -2493,7 +2513,7 @@ fn browser_story_shots(out: &str, ids: &[&String], browsers: &[&String]) -> Vec<
     shots
 }
 
-const SHOT_OUTPUT_MAX: usize = BODIES_LINE_MAX + (crate::settings::MAX_PAGES + 2) * SCREENSHOT_MAX * 4 / 3 + 3 * SHOT_REPORT_MAX + crate::store::CROPS_PER_RUN * crate::store::CROP_MAX * 4 / 3 + (64 << 10);
+const SHOT_OUTPUT_MAX: usize = BODIES_LINE_MAX + (crate::flows::MAX_FLOW_PAGES + 2) * SCREENSHOT_MAX * 4 / 3 + 3 * SHOT_REPORT_MAX + crate::store::CROPS_PER_RUN * crate::store::CROP_MAX * 4 / 3 + (64 << 10);
 
 /// The header automation sends a project's bypass secret in (docs/previews.md, "Safety").
 pub const BYPASS_HEADER: &str = "x-roll-preview-bypass";
@@ -2823,12 +2843,13 @@ impl Runtime {
     }
 
     /// A running service's container and port, started if it sleeps: where a browser run joins
-    /// its network (a screenshot, an agent's run). `None` off Docker or for a service it doesn't run.
+    /// its network (a screenshot, an agent's run; a flows' run on a copy, `web@flows`). `None`
+    /// off Docker or for a service it doesn't run.
     async fn running_target(&self, preview: &str, service: &str) -> anyhow::Result<Option<(String, u16)>> {
         if self.iso.name() != "docker" {
             return Ok(None);
         }
-        let Some(host) = self.store.services(preview)?.into_iter().find(|s| s.name == service).map(|s| s.host) else { return Ok(None) };
+        let Some(host) = self.store.service_host(preview, service)? else { return Ok(None) };
         let me = self.me.upgrade().ok_or_else(|| anyhow::anyhow!("the preview runtime is stopping"))?;
         match me.ready(preview, service, self.cfg.wait).await {
             Ok(_) => {}
@@ -3195,14 +3216,7 @@ impl Runtime {
         let shot = format!("roll-previews-shot-{}", name.trim_start_matches("roll-previews-"));
         let mut args = shot_args(&shot, name, port);
         args.extend(["--env".into(), "AXE=/tmp/axe.js".into()]);
-        let wanted: Vec<&String> = opts
-            .pages
-            .iter()
-            .filter(|p| crate::settings::page_path_ok(p) || crate::settings::width_entry(p).is_some() || crate::settings::state_entry(p).is_some() || crate::flows::flow_entry(p).is_some() || crate::settings::mode_entry(p).is_some())
-            .collect();
-        // A run takes ten; the rest are said, never dropped quietly.
-        let cut: Vec<String> = wanted.iter().skip(crate::settings::MAX_PAGES).map(|p| p.to_string()).collect();
-        let pages: Vec<&String> = wanted.into_iter().take(crate::settings::MAX_PAGES).collect();
+        let (pages, cut) = shot_pages(opts);
         args.extend(["--env".into(), format!("PAGES={}", serde_json::to_string(&pages)?)]);
         let hide: Vec<&String> = opts.hide.iter().filter(|s| crate::settings::selector_ok(s)).take(crate::settings::MAX_HIDE).collect();
         args.extend(["--env".into(), format!("HIDE={}", serde_json::to_string(&hide)?)]);
@@ -3243,6 +3257,9 @@ impl Runtime {
         if !crops.is_empty() {
             args.extend(["--env".into(), format!("CROPS={}", serde_json::to_string(&crops)?)]);
         }
+        if opts.pages_only {
+            args.extend(["--env".into(), "PAGES_ONLY=1".into()]);
+        }
         let mut input = login_line(opts)?;
         input.extend_from_slice(AXE_JS.as_bytes());
         args.extend(["--env".into(), "LOGIN_FILE=/tmp/login.json".into()]);
@@ -3255,10 +3272,11 @@ impl Runtime {
             "-c".into(),
             format!(
                 "IFS= read -r L; printf '%s' \"$L\" > /tmp/login.json; L=; cat > /tmp/axe.js; {} >/dev/null 2>&1 && base64 -w0 /tmp/s.png && echo && (cat /tmp/s.png.json 2>/dev/null || true) && echo && (base64 -w0 /tmp/s.png.phone.png 2>/dev/null || true) \
-                 && echo && (cat /tmp/s.png.pages.json 2>/dev/null || true) && for n in 0 1 2 3 4 5 6 7 8 9; do echo; base64 -w0 /tmp/s.png.$n.png 2>/dev/null || true; done \
+                 && echo && (cat /tmp/s.png.pages.json 2>/dev/null || true) && for n in {}; do echo; base64 -w0 /tmp/s.png.$n.png 2>/dev/null || true; done \
                  && echo && (cat /tmp/s.png.crops.json 2>/dev/null || true) && for n in 0 1 2 3 4 5 6 7 8 9; do echo; base64 -w0 /tmp/s.png.crop.$n.png 2>/dev/null || true; done \
                  && echo && (cat /tmp/s.png.bodies.json 2>/dev/null || true)",
-                self.cfg.screenshot_command
+                self.cfg.screenshot_command,
+                (0..pages_budget(opts)).map(|n| n.to_string()).collect::<Vec<_>>().join(" ")
             ),
         ]);
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -3336,8 +3354,8 @@ impl Runtime {
         let png = b64e.decode(b64.trim()).map_err(|e| anyhow::anyhow!("the screenshot isn't a PNG: {e}"))?;
         anyhow::ensure!(png.starts_with(b"\x89PNG") && png.len() <= SCREENSHOT_MAX, "the screenshot isn't a PNG of at most {SCREENSHOT_MAX} bytes");
         let phone = b64e.decode(phone.trim()).ok().filter(|p| p.starts_with(b"\x89PNG") && p.len() <= SCREENSHOT_MAX);
-        // Ten page lines, then what the crops said and their PNGs.
-        let page_lines: Vec<&str> = lines.by_ref().take(10).collect();
+        // A line for each page it may take, then what the crops said and their PNGs.
+        let page_lines: Vec<&str> = lines.by_ref().take(pages_budget(opts)).collect();
         let crops_said = report(lines.next());
         let crop_lines: Vec<&str> = lines.by_ref().take(10).collect();
         let bodies = served_bodies(lines.next());
@@ -3628,6 +3646,8 @@ impl Runtime {
             Outcome::TimedOut => Ok((124, format!("timed out after {}s\n{}", job.seed.timeout_s, out.log))),
             Outcome::OutOfMemory => Ok((137, format!("ran out of memory ({} MiB)\n{}", job.seed.memory_mb, out.log))),
             Outcome::CouldntRun(c) => Err(c.into()),
+            // A seed has no run log, so no one can stop it this way.
+            Outcome::Stopped => Err(anyhow::anyhow!("the seed was stopped before it ended")),
         }
     }
 
@@ -3880,6 +3900,25 @@ async fn preview_network(preview: &str, pool: roll_net::subnets::Pool) -> anyhow
 
 /// The other pages a screenshot run took: what it said about each (`[{path, errors}]`, in order)
 /// and their PNGs, one line each. Only paths that were asked for, each once.
+/// How many pages a screenshot run takes: 10 (`settings::MAX_PAGES`), or a flows' run's every
+/// checkpoint (`flows::MAX_FLOW_PAGES`: a project's flows at their limits, none ever cut).
+/// `shot.js` takes the same.
+pub fn pages_budget(opts: &crate::ports::ShotOptions) -> usize {
+    if opts.pages_only { crate::flows::MAX_FLOW_PAGES } else { crate::settings::MAX_PAGES }
+}
+
+/// The pages a screenshot run takes of those `opts` asks for (the ones roll checks), and those
+/// past its [`pages_budget`]: said (`skipped`), never dropped quietly.
+pub fn shot_pages(opts: &crate::ports::ShotOptions) -> (Vec<&String>, Vec<String>) {
+    let wanted: Vec<&String> = opts
+        .pages
+        .iter()
+        .filter(|p| crate::settings::page_path_ok(p) || crate::settings::width_entry(p).is_some() || crate::settings::state_entry(p).is_some() || crate::flows::flow_entry(p).is_some() || crate::settings::mode_entry(p).is_some())
+        .collect();
+    let cut = wanted.iter().skip(pages_budget(opts)).map(|p| p.to_string()).collect();
+    (wanted.into_iter().take(pages_budget(opts)).collect(), cut)
+}
+
 fn page_shots<'a>(asked: &[&String], said: &str, pngs: impl Iterator<Item = &'a str>) -> Vec<crate::ports::PageShot> {
     use base64::Engine as _;
     #[derive(serde::Deserialize)]
@@ -3900,6 +3939,10 @@ fn page_shots<'a>(asked: &[&String], said: &str, pngs: impl Iterator<Item = &'a 
         #[serde(default)]
         step: Option<String>,
         #[serde(default)]
+        step_at: Option<u32>,
+        #[serde(default)]
+        timing: bool,
+        #[serde(default)]
         step_ms: Option<f64>,
     }
     let said: Vec<Said> = serde_json::from_str(said.trim()).unwrap_or_default();
@@ -3907,6 +3950,8 @@ fn page_shots<'a>(asked: &[&String], said: &str, pngs: impl Iterator<Item = &'a 
     for (s, b64) in said.into_iter().zip(pngs).take(asked.len()) {
         let Ok(png) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else { continue };
         if png.starts_with(b"\x89PNG") && png.len() <= SCREENSHOT_MAX && asked.iter().any(|a| **a == s.path) && !out.iter().any(|p| p.path == s.path) {
+            // A flow's step its replay failed at: one of its 30, only with what it said.
+            let step_at = s.step_at.filter(|n| (1..=crate::flows::MAX_FLOW_STEPS as u32).contains(n)).filter(|_| s.step.is_some());
             // Read as the first page's are (the same bounds), from what this page's run wrote.
             let report = crate::PageReport {
                 a11y: s.a11y.and_then(|a| crate::PageA11y::parse(&serde_json::json!({ "a11y": a, "seo": s.seo }).to_string())),
@@ -3915,11 +3960,16 @@ fn page_shots<'a>(asked: &[&String], said: &str, pngs: impl Iterator<Item = &'a 
                 unstable: s.unstable,
                 // A state's step that found nothing (the page's own words in it: one bounded line).
                 step: s.step.map(|t| t.chars().filter(|c| !c.is_control()).take(200).collect()),
+                // Its failure was timing (as the browser saw the page): only with one.
+                timing: s.timing && step_at.is_some(),
+                step_at,
+                retried: None,
                 // The page's own number: one that could be a time (a minute at most).
                 step_ms: s.step_ms.filter(|m| m.is_finite() && (0.0..=60_000.0).contains(m)).map(|m| m.round() as u32),
                 play: None,
                 play_error: None,
                 play_step: None,
+                flow: None,
             };
             out.push(crate::ports::PageShot { path: s.path, png, errors: s.errors.min(10_000), report });
         }
@@ -4105,14 +4155,15 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
         // a fork's code would be the one taking it (the upload refuses it too).
         let own_screen = rt.store.row(&preview).is_ok_and(|r| r.trusted);
         let (record, draft) = (rt.store.keeps_recordings(), rt.store.keeps_drafts());
+        let canvas = rt.store.row(&preview).and_then(|r| rt.store.settings(&r.project_id)).is_ok_and(|s| s.replay_canvas);
         // A signed-in team visitor's sessions, where the project keeps them.
         let sessions = match (req.extensions().get::<SignedIn>(), rt.engine(), rt.store.row(&preview)) {
             (Some(_), Ok(e), Ok(r)) => e.session_days(&r).ok().flatten(),
             _ => None,
         };
         return match t {
-            Feedback::Team(url) => feedback_script(url, false, own_screen, record.then_some(sessions.unwrap_or(0)), draft, &rt.flags_of(&preview), &rt.host_only(format!("{FLAGS_COOKIE}_{preview}"))),
-            Feedback::Guest(_) => feedback_script("", true, own_screen, record.then_some(0), draft, &rt.flags_of(&preview), &rt.host_only(format!("{FLAGS_COOKIE}_{preview}"))),
+            Feedback::Team(url) => feedback_script(url, false, own_screen, record.then_some(sessions.unwrap_or(0)), canvas, draft, &rt.flags_of(&preview), &rt.host_only(format!("{FLAGS_COOKIE}_{preview}"))),
+            Feedback::Guest(_) => feedback_script("", true, own_screen, record.then_some(0), canvas, draft, &rt.flags_of(&preview), &rt.host_only(format!("{FLAGS_COOKIE}_{preview}"))),
         };
     }
     // A team reviewer's note waits here for roll's window, and only whether it was posted goes

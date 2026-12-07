@@ -315,7 +315,7 @@ async fn reviews_go_to_diff_discussions_and_approvals() {
     m.on("POST", &format!("{PROJECT}/merge_requests/4/discussions/6a9c1750b37d513a43987b574953fceb50b03ce7/notes"), vec![answer(201, json!({ "id": 91 }))]);
     m.on("PUT", &format!("{PROJECT}/merge_requests/4/discussions/6a9c1750b37d513a43987b574953fceb50b03ce7"), vec![answer(200, json!({}))]);
     m.on("POST", &format!("{PROJECT}/merge_requests/4/approve"), vec![answer(201, json!({}))]);
-    m.on("GET", "/api/v4/user", vec![answer(200, json!({ "id": 9, "username": "project_42_bot_1" }))]);
+    m.on("GET", "/api/v4/user", vec![answer(200, json!({ "id": 9, "username": "project_42_bot_1", "bot": true }))]);
     let gl = client(&m);
 
     let at = Position { path: "src/app.rs".into(), side: Side::New, line: 12, start_line: 10 };
@@ -326,13 +326,13 @@ async fn reviews_go_to_diff_discussions_and_approvals() {
     assert_eq!(gl.reply(&repo(), 4, &id, &B::new().roll("fixed")).await.unwrap(), "91");
     gl.resolve_thread(&repo(), 4, &id, true).await.unwrap();
     assert!(matches!(gl.reply(&repo(), 4, "../../x", &B::new().roll("no")).await, Err(ForgeError::Invalid(_))), "a thread id is GitLab's hex");
-    assert!(!gl.set_verdict(&repo(), 4, &"h".repeat(40), Verdict::Approve, &B::new().roll("ok")).await.unwrap());
+    assert!(!gl.set_verdict(&repo(), 4, &"h".repeat(40), Verdict::Approve, &B::new().roll("ok"), &[]).await.unwrap().kept_body);
     // No request for changes over REST: the approval is taken back (the caller's text says it).
     m.on("POST", &format!("{PROJECT}/merge_requests/4/unapprove"), vec![answer(201, json!({}))]);
-    assert!(!gl.set_verdict(&repo(), 4, "h", Verdict::RequestChanges, &B::new().roll("no")).await.unwrap());
+    assert!(!gl.set_verdict(&repo(), 4, "h", Verdict::RequestChanges, &B::new().roll("no"), &[]).await.unwrap().kept_body);
     assert!(m.seen().iter().any(|s| s.path.ends_with("/unapprove")));
     let me = gl.whoami().await.unwrap();
-    assert_eq!((me.name.as_str(), me.id.as_deref()), ("project_42_bot_1", Some("9")));
+    assert_eq!((me.name.as_str(), me.id.as_deref(), me.bot), ("project_42_bot_1", Some("9"), true), "an access token's bot: GitLab makes one per token");
     // Who approves now, in one read: each approval named after its approver, of no head (only
     // its event says which).
     m.on("GET", &format!("{PROJECT}/merge_requests/4/approvals"), vec![answer(200, json!({ "approved_by": [{ "user": { "id": 7, "username": "ada" } }] }))]);

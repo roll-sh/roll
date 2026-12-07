@@ -23,6 +23,9 @@ const BOT: &str = "roll-bot";
 /// Another token of the same account, and one of another account.
 const ROTATED: &str = "glpat-rotated";
 const OTHERS: &str = "glpat-mallory";
+/// Another account under roll's account's name (a reused name), and a new access token's own bot.
+const NAMESAKE: &str = "glpat-namesake";
+const NEW_BOT: &str = "glpat-new-bot";
 
 /// The host: its merge requests and issues, what roll asked of it, and whether it's down.
 #[derive(Default)]
@@ -52,8 +55,12 @@ struct Host {
     reviews: Mutex<Option<Vec<code_forge::ReviewDraft>>>,
     /// Why its reviews can't be read whole now, if they can't.
     reviews_error: Mutex<Option<fn() -> ForgeError>>,
+    /// How many verdicts roll's account gave (each a review with an id, as on Gitea).
+    reviews_made: AtomicUsize,
     /// Tokens the host no longer takes (revoked, expired).
     revoked: Mutex<Vec<String>>,
+    /// The host says its id for an account (else only its name, as Azure DevOps did to roll).
+    says_ids: AtomicBool,
 }
 
 impl Host {
@@ -70,8 +77,10 @@ impl Host {
 struct Conn {
     host: Arc<Host>,
     good: bool,
-    /// Who the token acts as.
+    /// Who the token acts as: its name, the host's id for it, and whether it's a token's own bot.
     account: &'static str,
+    id: &'static str,
+    bot: bool,
 }
 
 impl Conn {
@@ -171,7 +180,8 @@ impl Forge for Conn {
         if self.host.whoami_down.load(Ordering::SeqCst) {
             return Err(ForgeError::Transient("503 from the host".into()));
         }
-        Ok(code_forge::Me { name: self.account.into(), id: None, product: None })
+        let id = self.host.says_ids.load(Ordering::SeqCst).then(|| self.id.to_string());
+        Ok(code_forge::Me { name: self.account.into(), id, product: None, bot: self.bot })
     }
 
     async fn start_thread(&self, _: &RepoPath, number: u64, _: &str, at: &code_forge::Position, body: &code_forge::body::Body) -> code_forge::Result<String> {
@@ -192,13 +202,19 @@ impl Forge for Conn {
         Ok(())
     }
 
-    async fn set_verdict(&self, _: &RepoPath, number: u64, _: &str, v: code_forge::Verdict, _: &code_forge::body::Body) -> code_forge::Result<bool> {
+    async fn set_verdict(&self, _: &RepoPath, number: u64, _: &str, v: code_forge::Verdict, _: &code_forge::body::Body, given: &[String]) -> code_forge::Result<code_forge::Placed> {
         self.allowed()?;
         if v == code_forge::Verdict::Comment && self.host.refuse_withdrawal.load(Ordering::SeqCst) {
             return Err(ForgeError::Refused { status: 403, message: "you need admin rights to dismiss a review".into() });
         }
         self.host.calls.lock().push(format!("verdict {number} {v:?}"));
-        Ok(false)
+        // Like Gitea, each verdict is a review of its own, taken back by its id.
+        if v == code_forge::Verdict::Comment {
+            self.host.calls.lock().push(format!("taken back {}", given.join(",")));
+            return Ok(code_forge::Placed::default());
+        }
+        let id = self.host.reviews_made.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(code_forge::Placed { kept_body: false, review: Some(format!("rv{id}")) })
     }
 
     async fn reviews(&self, _: &RepoPath, number: u64) -> code_forge::Result<Vec<code_forge::ReviewDraft>> {
@@ -249,12 +265,15 @@ impl Connector for Wire {
     fn connect(&self, _: HostKind, _: reqwest::Client, _: &str, login: Option<Login>) -> code_forge::Result<Arc<dyn Forge>> {
         let token = login.map(|l| l.token.expose().to_string()).unwrap_or_default();
         let account = match token.as_str() {
-            TOKEN | ROTATED => Some(BOT),
-            OTHERS => Some("mallory"),
+            TOKEN | ROTATED => Some((BOT, "7", false)),
+            OTHERS => Some(("mallory", "8", false)),
+            NAMESAKE => Some((BOT, "9", false)),
+            NEW_BOT => Some(("project_42_bot_2", "10", true)),
             _ => None,
         };
         let good = account.is_some() && !self.0.revoked.lock().contains(&token);
-        Ok(Arc::new(Conn { host: self.0.clone(), good, account: account.unwrap_or(BOT) }))
+        let (account, id, bot) = account.unwrap_or((BOT, "7", false));
+        Ok(Arc::new(Conn { host: self.0.clone(), good, account, id, bot }))
     }
 
     fn verify(&self, _: HostKind, h: &Headers<'_>, _: &[u8], secret: &str) -> code_forge::Result<()> {
@@ -321,7 +340,11 @@ impl Connector for Wire {
             })]);
         }
         let n = v["change"].as_u64().unwrap_or(0);
-        let d = self.0.changes.lock().iter().find(|d| d.number == n).cloned();
+        let mut d = self.0.changes.lock().iter().find(|d| d.number == n).cloned();
+        // Someone else acted on it (`by`): like GitLab, the delivery doesn't say who opened it.
+        if v["by"].is_string() {
+            d.iter_mut().for_each(|d| (d.author, d.author_name) = (None, None));
+        }
         Ok(d.map(Event::Change).into_iter().collect())
     }
 }
@@ -339,6 +362,7 @@ fn mr(number: u64, branch: &str, sha: &str, fork: Option<&str>) -> ChangeDraft {
         draft: false,
         url: Some(format!("https://gitlab.example/acme/app/-/merge_requests/{number}")),
         author: Some("ada".into()),
+        author_name: None,
         fork: fork.map(str::to_string),
         outside: false,
         head_clone_url: None,
@@ -564,6 +588,18 @@ async fn a_webhook_must_verify_and_counts_once() {
     let changes = a.ok("GET", "/v1/code/repos/acme/app/changes", None).await;
     assert_eq!(changes.as_array().unwrap().iter().filter(|c| c["origin"]["number"] == 7).count(), 1);
 
+    // A new merge request first heard of from someone else's action (the delivery doesn't say who
+    // opened it): read in full, it's by the account that opened it, as the host shows them (told
+    // by its id, shown by its nickname, as on Bitbucket Cloud), and says that's an account there.
+    let mut opened = mr(8, "feature-c", &remote.feature, None);
+    (opened.author, opened.author_name) = (Some("{0b5e-grace}".into()), Some("grace".into()));
+    host.changes.lock().push(opened);
+    assert_eq!(deliver(&a, &repo_id, &secret, "d8", json!({ "change": 8, "by": "bob" })).await, 200);
+    let changes = a.ok("GET", "/v1/code/repos/acme/app/changes", None).await;
+    let c8 = changes.as_array().unwrap().iter().find(|c| c["origin"]["number"] == 8).cloned().unwrap_or_else(|| panic!("MR 8: {changes}"));
+    assert_eq!((c8["author"].as_str(), c8["origin"]["author"].as_str(), c8["origin"]["host"].as_str()), (Some("grace"), Some("grace"), Some("gitlab")), "{c8}");
+    assert_eq!(a.code.db.change(c8["id"].as_str().unwrap()).unwrap().unwrap().github_author.as_deref(), Some("{0b5e-grace}"));
+
     // The connection goes: the repo stays, disconnected, and its hook stops answering.
     let conns = a.ok("GET", "/v1/code/owners/acme/hosts", None).await;
     assert_eq!(conns["connections"][0]["repos"][0], "acme/app");
@@ -590,6 +626,10 @@ async fn a_refused_token_is_replaced_in_place() {
     let conn = || async { a.ok("GET", "/v1/code/owners/acme/hosts", None).await["connections"][0].clone() };
     let id = conn().await["id"].as_str().unwrap().to_string();
     assert!(conn().await["refused_at"].is_null());
+    // Made when the host named its account only by name (Azure DevOps until roll read the id): the
+    // next look learns the id, and replacing compares it from then on.
+    host.says_ids.store(true, Ordering::SeqCst);
+    a.code.host_reconcile_now(&repo_id).await.expect("a look");
     host.revoked.lock().push(TOKEN.into());
     assert!(a.code.host_reconcile_now(&repo_id).await.is_err());
     assert!(conn().await["refused_at"].is_i64(), "the reconcile noticed: {}", conn().await);
@@ -599,6 +639,13 @@ async fn a_refused_token_is_replaced_in_place() {
     assert_eq!(put("nope").await.0, 422);
     let (s, body) = put(OTHERS).await;
     assert_eq!(s, 409, "another account's token would move the repository: {body}");
+    let (s, body) = put(NAMESAKE).await;
+    assert_eq!(s, 409, "another account under the same name: {body}");
+    // A new GitLab access token is a new bot: refused, saying why and what to do instead.
+    let (s, body) = put(NEW_BOT).await;
+    let why = body["error"].as_str().unwrap_or_default();
+    assert_eq!(s, 409, "{body}");
+    assert!(why.contains("GitLab makes a new bot for every project or group access token") && why.contains("Rotate the connection's token on GitLab"), "{why}");
     let (s, body) = put(ROTATED).await;
     assert_eq!(s, 200, "{body}");
     assert!(body["refused_at"].is_null() && body["replaced_at"].is_i64() && !body.to_string().contains(ROTATED), "{body}");
@@ -933,6 +980,7 @@ async fn reviews_go_both_ways_and_only_writers_approvals_decide() {
     .await;
     host.refuse_withdrawal.store(false, Ordering::SeqCst);
     until("roll's approval taken back on the host", || async { host.calls().iter().any(|c| c == "verdict 5 Comment") }).await;
+    assert!(host.calls().contains(&"taken back rv1".to_string()), "by the id its review was given: {:?}", host.calls());
     until("the note gone", || async { a.ok("GET", "/v1/code/repos/acme/app", None).await["remote"]["notes"].is_null() }).await;
 
     // roll requests changes on the new head, then that review is dismissed: roll's account takes
@@ -943,6 +991,7 @@ async fn reviews_go_both_ways_and_only_writers_approvals_decide() {
     let mine = mine.as_array().unwrap().iter().find(|r| r["source"] == "roll" && r["verdict"] == "request_changes").unwrap()["id"].as_str().unwrap().to_string();
     a.ok("POST", &format!("/v1/code/changes/{c5}/reviews/{mine}/dismiss"), Some(json!({ "reason": "fine now" }))).await;
     until("the request taken back", || async { host.calls().iter().filter(|c| *c == "verdict 5 Comment").count() == 2 }).await;
+    assert!(host.calls().contains(&"taken back rv2".to_string()), "{:?}", host.calls());
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(host.calls().iter().filter(|c| *c == "verdict 5 Approve").count(), 1, "roll approved a head no roll review approved: {:?}", host.calls());
 
@@ -1017,10 +1066,10 @@ async fn reviews_go_both_ways_and_only_writers_approvals_decide() {
     until("bo asked again", || async { deciding("bo", "request_changes").await }).await;
 }
 
-/// Reviews from Gitea and Forgejo (their list can't yet be read whole with certainty) and from
-/// Bitbucket Data Center (two of its reviewers' behaviours are undocumented) are shown in roll but
-/// don't decide: a writer's approval there doesn't meet `required_approvals`, and their request for
-/// changes doesn't block. The same verdicts from GitLab do both.
+/// Reviews from Bitbucket Data Center (two of its reviewers' behaviours are undocumented) are shown
+/// in roll but don't decide: a writer's approval there doesn't meet `required_approvals`, and their
+/// request for changes doesn't block. The same verdicts from Gitea and Forgejo (read as two whole
+/// reads that agree) do both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn informational_hosts_reviews_are_shown_but_dont_decide() {
     let Setup { a, repo_id, .. } = connected().await;
@@ -1053,18 +1102,17 @@ async fn informational_hosts_reviews_are_shown_but_dont_decide() {
             .unwrap();
     };
     assert!(blockers().await.contains(&"needs_approval".to_string()));
-    for source in ["gitea", "bitbucket-dc"] {
-        say(source, "lee", code_control::review::Verdict::Approve);
-        say(source, "bo", code_control::review::Verdict::RequestChanges);
-        let now = blockers().await;
-        assert!(now.contains(&"needs_approval".to_string()) && !now.contains(&"changes_requested".to_string()), "{source}: {now:?}");
-        let shown = a.ok("GET", &format!("/v1/code/changes/{c5}/reviews"), None).await;
-        assert!(shown.as_array().unwrap().iter().any(|r| r["source"] == source && r["verdict"] == "approve" && r["decides"] == false), "{source}: {shown}");
-    }
-    say("gitlab", "lee", code_control::review::Verdict::Approve);
-    say("gitlab", "bo", code_control::review::Verdict::RequestChanges);
+    say("bitbucket-dc", "lee", code_control::review::Verdict::Approve);
+    say("bitbucket-dc", "bo", code_control::review::Verdict::RequestChanges);
     let now = blockers().await;
-    assert!(!now.contains(&"needs_approval".to_string()) && now.contains(&"changes_requested".to_string()), "{now:?}");
+    assert!(now.contains(&"needs_approval".to_string()) && !now.contains(&"changes_requested".to_string()), "{now:?}");
+    let shown = a.ok("GET", &format!("/v1/code/changes/{c5}/reviews"), None).await;
+    assert!(shown.as_array().unwrap().iter().any(|r| r["source"] == "bitbucket-dc" && r["verdict"] == "approve" && r["decides"] == false), "{shown}");
+    say("gitea", "lee", code_control::review::Verdict::Approve);
+    let now = blockers().await;
+    assert!(!now.contains(&"needs_approval".to_string()) && !now.contains(&"changes_requested".to_string()), "a Gitea writer's approval counts: {now:?}");
+    say("gitea", "bo", code_control::review::Verdict::RequestChanges);
+    assert!(blockers().await.contains(&"changes_requested".to_string()), "a Gitea writer's request for changes blocks");
 }
 
 /// While the host can't say which account is roll's, nobody's words are read (roll's own approval

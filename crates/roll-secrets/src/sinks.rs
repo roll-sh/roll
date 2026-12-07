@@ -174,11 +174,11 @@ impl std::fmt::Debug for NewSink {
     }
 }
 
-fn sink_aad(project: &str, id: &str) -> String {
+pub(crate) fn sink_aad(project: &str, id: &str) -> String {
     format!("roll-secrets:sink:{project}:{id}")
 }
 
-fn token_aad(project: &str, id: &str) -> String {
+pub(crate) fn token_aad(project: &str, id: &str) -> String {
     format!("roll-secrets:sink-token:{project}:{id}")
 }
 
@@ -426,7 +426,8 @@ impl Secrets {
     /// One pass of the sinks' own task (rolld runs [`SINK_WORKERS`] of them on each node, every
     /// few seconds): the due sinks, the longest waiting first, each claimed in a write and drained
     /// for up to [`TURN`] while it's behind, the pass for up to [`PASS`]. A failed delivery backs
-    /// off ([`backoff`]) and is sent again; the cursor only moves past what a sink took.
+    /// off ([`backoff`], or longer when the endpoint asked with `Retry-After`) and is sent again; the
+    /// cursor only moves past what a sink took.
     pub fn sweep_sinks(&self) -> Result<crate::Swept> {
         let mut out = crate::Swept::default();
         let Some(deliver) = self.deliver.clone() else { return Ok(out) };
@@ -476,11 +477,14 @@ impl Secrets {
             Err(e) => {
                 let why = clip(&e.to_string());
                 tracing::warn!(sink = %d.id, "an audit delivery failed: {why}");
+                // An endpoint that asked to be left alone a while (429 or 503 with `Retry-After`)
+                // isn't tried before then, up to the longest backoff.
+                let asked = if let Error::Throttled(_, ms) = &e { *ms } else { 0 };
                 self.db.write(|c| {
                     let failures: i64 = c.query_row("SELECT COALESCE(failures, 0) FROM audit_sinks WHERE id = ?", [&d.id], |r| r.get(0)).optional()?.unwrap_or(0) + 1;
                     c.execute(
                         "UPDATE audit_sinks SET status = 'error', error = ?, running_until = 0, retry_at = ?, failures = ?, failing_since = COALESCE(failing_since, ?) WHERE id = ? AND running_until = ?",
-                        params![why, at + backoff(failures), failures, at, d.id, hold],
+                        params![why, at + backoff(failures).max(asked.min(BACKOFF_MAX_MS)), failures, at, d.id, hold],
                     )?;
                     Ok::<_, Error>(())
                 })?;
@@ -595,9 +599,30 @@ fn stop_after_head(c: &code_sql::Conn<'_>, project: &str, id: &str, stop: &str, 
     Ok(())
 }
 
+/// The longest a sink waits between tries: an hour.
+const BACKOFF_MAX_MS: i64 = 3_600_000;
+
 /// How long a sink waits after its `failures`th failure in a row: 1, 2, 4… minutes, at most an hour.
 fn backoff(failures: i64) -> i64 {
-    (60_000_i64 << (failures - 1).clamp(0, 6)).min(3_600_000)
+    (60_000_i64 << (failures - 1).clamp(0, 6)).min(BACKOFF_MAX_MS)
+}
+
+/// A `Retry-After` header's wait (delay-seconds, or an HTTP date as of `now_ms`), in milliseconds,
+/// at most the longest backoff: a peer never sets a longer wait. `None` for anything else, or a
+/// value longer than any real one.
+pub fn retry_after(value: &str, now_ms: i64) -> Option<i64> {
+    let v = value.trim();
+    if v.is_empty() || v.len() > 64 {
+        return None;
+    }
+    if v.bytes().all(|b| b.is_ascii_digit()) {
+        // Too many digits for a u64 is past the cap anyway.
+        let secs = v.parse::<u64>().unwrap_or(u64::MAX);
+        return Some(i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX).min(BACKOFF_MAX_MS));
+    }
+    let at = httpdate::parse_http_date(v).ok()?;
+    let ms = at.duration_since(std::time::UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_millis()).ok()).unwrap_or(i64::MAX);
+    Some(ms.saturating_sub(now_ms).clamp(0, BACKOFF_MAX_MS))
 }
 
 /// An error as a sink's `error` keeps it.

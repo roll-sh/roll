@@ -245,6 +245,20 @@ export function changeOrigin(c: Pick<Change, "origin" | "github_pr" | "github_ur
   return c.github_pr != null ? { host: "github", number: c.github_pr, url: c.github_url } : null;
 }
 
+/**
+ * Who opened a change. One from a host's merge request is by an account on that host, never a roll
+ * user, so it's named with its host ("ada on GitLab"); any other is by its author.
+ */
+export function ChangeAuthor({ change: c, className }: { change: Pick<Change, "author" | "origin">; className?: string }) {
+  const on = c.origin?.author ? c.origin : null;
+  if (!on) return <span className={className}>{c.author}</span>;
+  return (
+    <span title={`An account on ${hostName(on.host)}, not a roll user`}>
+      <span className={className}>{on.author}</span> on {hostName(on.host)}
+    </span>
+  );
+}
+
 /** A change's merge request in a list: its host's icon and number, in the same quiet badge as a work item's issue. */
 export function OriginBadge({ origin }: { origin: Origin }) {
   return (

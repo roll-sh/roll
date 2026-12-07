@@ -57,6 +57,26 @@ pub const WAITING: usize = 5;
 pub const SESSIONS_KEPT: usize = 50;
 pub const SAMPLED_KEPT: usize = 5;
 pub const PROJECT_SESSION_BYTES: usize = 64 << 20;
+/// A replay's timeline (docs/previews.md, "A kept session's errors and requests"): the most of
+/// its page's errors a recording keeps (the last ones), each a line as a note's is
+/// ([`crate::notes::page_line`]); the most of its console's lines (`console.error` and
+/// `console.warn`, the last ones), each such a line too; the most of its page changes; the most
+/// requests roll adds to a kept session (its visitor's every one through roll in the time it
+/// covers: as many as roll's proxy keeps, [`crate::runtime::REQUESTS_KEPT`]), and the most bytes
+/// they add. A request is a failed or slow one when it failed (400 or more) or took [`SLOW_MS`]
+/// or longer: those are kept first when they don't all fit.
+pub const LOG_ERRORS: usize = 20;
+pub const LOG_CONSOLE: usize = 50;
+pub const LOG_NAVS: usize = 50;
+pub const LOG_REQUESTS: usize = crate::runtime::REQUESTS_KEPT;
+pub const LOG_BYTES: usize = 48 << 10;
+pub const SLOW_MS: u64 = 1000;
+/// What a kept session's summary says a person did (its `did`, [`LogSummary`]): at most this many
+/// distinct selectors clicked, pages visited and statuses answered, and request paths for search.
+pub const DID_CLICKS: usize = 32;
+pub const DID_VISITS: usize = 16;
+pub const DID_STATUSES: usize = 16;
+pub const SUMMARY_PATHS: usize = 50;
 
 /// Why a page sent a session (`?why=`), as the page says (its code shares the recorder's realm):
 /// the words roll knows, each once, in this order; none of them is a sample. Never what bounds
@@ -152,7 +172,8 @@ enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sel: Option<String>,
     },
-    /// Typing into the field `sel` names: never what was typed. `pw`: a password field.
+    /// Typing into the field `sel` names: never what was typed. `pw`: a password field (`sel`
+    /// empty when the recorder couldn't name it: a flow still ends there).
     Input {
         t: u64,
         sel: String,
@@ -164,6 +185,18 @@ enum Event {
     Size { t: u64, w: u32, h: u32 },
     /// What canvas `id` draws, from then on: a small `data:` picture of it.
     Canvas { t: u64, id: u32, d: String },
+    /// An uncaught error or a rejected promise on the page (`m`: its message, the page's words),
+    /// as the recorder heard it.
+    Error { t: u64, m: String },
+    /// A `console.error` or `console.warn` the page made (`l`: `error` or `warn`; `m`: its
+    /// arguments as one line, the page's words), heard where its sessions are kept. Only a kept
+    /// session keeps them, masked ([`session_log`]); a note's recording doesn't ([`for_note`]).
+    Console { t: u64, l: String, m: String },
+    /// The page's address changed to `path` (never its query), or a segment started on it.
+    Nav { t: u64, path: String },
+    /// A request of the visitor's that roll's proxy answered (`t`: when it was sent): roll's own
+    /// word, added as a session is kept ([`session_log`]). One a page sends is dropped.
+    Req { t: u64, method: String, path: String, status: u16, ms: u64 },
 }
 
 /// An element (`n`, with its attributes) or a text node (`x`), under `p` (0: the document).
@@ -529,8 +562,10 @@ pub fn picture_path_ok(path: &str) -> bool {
 
 /// What a page sent as its recording, checked and made safe to keep: its shape and size, masked
 /// by the recorder's own rules whatever the recorder did, and nothing active in it, with the
-/// pictures it shows from `origin` (where its page was served from) listed. The JSON that's kept.
-pub fn clean(bytes: &[u8], origin: Option<&str>) -> Result<String, String> {
+/// pictures it shows from `origin` (where its page was served from) listed. Canvases' pictures
+/// only with `canvas` (the project's `replay_canvas`, read as it's kept: never the page's word);
+/// without, a canvas plays as a box. The JSON that's kept.
+pub fn clean(bytes: &[u8], origin: Option<&str>, canvas: bool) -> Result<String, String> {
     if bytes.len() > MAX {
         return Err(format!("a recording is {} MiB at most", MAX >> 20));
     }
@@ -545,7 +580,7 @@ pub fn clean(bytes: &[u8], origin: Option<&str>) -> Result<String, String> {
         return Err("a recording starts with a snapshot".into());
     }
     // The page's path only, as a note's is.
-    rec.path = format!("/{}", rec.path.split(['?', '#']).next().unwrap_or("").trim_start_matches('/')).chars().filter(|c| !c.is_whitespace() && !c.is_control()).take(300).collect();
+    rec.path = page_path(&rec.path);
     let mut known: HashMap<u32, Known> = HashMap::new();
     let mut listed = Listed::new(origin, &rec.path);
     let mut kept = Kept::default();
@@ -615,10 +650,11 @@ pub fn clean(bytes: &[u8], origin: Option<&str>) -> Result<String, String> {
                     }
                 }
             }
-            // Only a canvas's that was kept outside a masked region, of a type the player draws,
-            // within the caps.
+            // Only where the project records canvases, a canvas's that was kept outside a masked
+            // region, of a type the player draws, within the caps.
             Event::Canvas { id, d, .. } => {
-                *keep = known.get(id).is_some_and(|k| k.canvas && !k.masked) && canvas_picture_ok(d) && pictures < MAX_CANVAS_FRAMES && picture_bytes + d.len() <= MAX_CANVAS_BYTES;
+                *keep = canvas
+                    && known.get(id).is_some_and(|k| k.canvas && !k.masked) && canvas_picture_ok(d) && pictures < MAX_CANVAS_FRAMES && picture_bytes + d.len() <= MAX_CANVAS_BYTES;
                 if *keep {
                     pictures += 1;
                     picture_bytes += d.len();
@@ -630,18 +666,66 @@ pub fn clean(bytes: &[u8], origin: Option<&str>) -> Result<String, String> {
                     *sel = None;
                 }
             }
+            // A password field roll can't name is kept unnamed: a flow still stops there.
             Event::Input { sel, pw, .. } => {
-                *keep = selector_ok(sel);
                 *pw = (*pw != 0) as u32;
+                if *pw != 0 && !selector_ok(sel) {
+                    sel.clear();
+                }
+                *keep = selector_ok(sel) || (*pw != 0 && sel.is_empty());
             }
             Event::Key { sel, key, .. } => *keep = selector_ok(sel) && FLOW_KEYS.contains(&key.as_str()),
+            // A line as a note's error is (the last [`LOG_ERRORS`] of them, below).
+            Event::Error { m, .. } => {
+                *m = crate::notes::page_line(m);
+                *keep = !m.is_empty();
+            }
+            // The same, of a console's error or warning (the last [`LOG_CONSOLE`]).
+            Event::Console { l, m, .. } => {
+                *m = crate::notes::page_line(m);
+                *keep = !m.is_empty() && matches!(l.as_str(), "error" | "warn");
+            }
+            // A page's path as the recording's own is (the last [`LOG_NAVS`]).
+            Event::Nav { path, .. } => *path = page_path(path),
+            // Only roll says what its proxy answered.
+            Event::Req { .. } => *keep = false,
             Event::Scroll { .. } | Event::Move { .. } | Event::Size { .. } => {}
         }
     }
+    // The last so many of each kind of line: the earliest go.
+    keep_last(&rec.events, &mut keep, LOG_ERRORS, |e| matches!(e, Event::Error { .. }));
+    keep_last(&rec.events, &mut keep, LOG_CONSOLE, |e| matches!(e, Event::Console { .. }));
+    keep_last(&rec.events, &mut keep, LOG_NAVS, |e| matches!(e, Event::Nav { .. }));
     let mut keep = keep.into_iter();
     rec.events.retain(|_| keep.next().unwrap_or(false));
     rec.pictures = listed.list;
     serde_json::to_string(&rec).map_err(|e| e.to_string())
+}
+
+/// Of the events `of` picks that are kept, the last `most` only: the earliest go.
+fn keep_last(events: &[Event], keep: &mut [bool], most: usize, of: impl Fn(&Event) -> bool) {
+    let n = events.iter().zip(keep.iter()).filter(|(e, k)| **k && of(e)).count();
+    let mut over = n.saturating_sub(most);
+    for (e, k) in events.iter().zip(keep.iter_mut()) {
+        if over > 0 && *k && of(e) {
+            *k = false;
+            over -= 1;
+        }
+    }
+}
+
+/// A page's path as a recording keeps it: no query or fragment, no space or control character,
+/// 300 characters at most, from `/`.
+fn page_path(path: &str) -> String {
+    format!("/{}", path.split(['?', '#']).next().unwrap_or("").trim_start_matches('/')).chars().filter(|c| !c.is_whitespace() && !c.is_control()).take(300).collect()
+}
+
+/// A cleaned recording as a note keeps it: without its console's lines, which only a kept
+/// session masks ([`session_log`]).
+pub fn for_note(json: &str) -> String {
+    let Ok(mut rec) = serde_json::from_str::<Recording>(json) else { return json.to_string() };
+    rec.events.retain(|e| !matches!(e, Event::Console { .. }));
+    serde_json::to_string(&rec).unwrap_or_else(|_| json.to_string())
 }
 
 /// The pictures in nodes just read in: an element's, and a `<style>`'s text's.
@@ -669,6 +753,191 @@ pub fn summary(json: &str) -> (String, u64) {
         events: Vec<At>,
     }
     serde_json::from_str::<Summary>(json).map(|s| (s.path, s.at.saturating_sub(s.events.first().map_or(s.at, |e| e.t)))).unwrap_or_default()
+}
+
+/// What a kept session's timeline holds besides what its page heard: the requests roll's proxy
+/// answered its visitor (`lines`, newest first, their paths masked as a note's are), every one
+/// sent in the time it covers, each on the recording's clock at when it was sent (`received`:
+/// when roll got the upload, which the page sent at its moment): its network waterfall. Within
+/// [`LOG_REQUESTS`], [`LOG_BYTES`] and the recording's [`MAX`], the failed or slow ones first,
+/// then the newest. Its errors', console lines' and page changes' words are masked with `masks`
+/// (the preview's values, as its note's lines are). Without `masks` (they couldn't be read) none of
+/// them is kept: no line without its masks. Only ever a cleaned recording ([`clean`]).
+pub fn session_log(json: &str, masks: Option<&[String]>, lines: &[crate::RequestLine], received: i64) -> String {
+    let Ok(mut rec) = serde_json::from_str::<Recording>(json) else { return json.to_string() };
+    let first = rec.events.first().map_or(rec.at, |e| e.t());
+    let Some(masks) = masks else {
+        rec.events.retain(|e| !matches!(e, Event::Error { .. } | Event::Console { .. } | Event::Nav { .. }));
+        return serde_json::to_string(&rec).unwrap_or_else(|_| json.to_string());
+    };
+    for e in &mut rec.events {
+        match e {
+            Event::Error { m, .. } | Event::Console { m, .. } => *m = crate::notes::page_line(&code_control::ci::mask(m, masks)),
+            Event::Nav { path, .. } => *path = page_path(&code_control::ci::mask(path, masks)),
+            _ => {}
+        }
+    }
+    let mut budget = LOG_BYTES.min(MAX.saturating_sub(json.len()));
+    let mut added = Vec::new();
+    let (bad, fine): (Vec<_>, Vec<_>) = lines.iter().partition(|l| worth_a_line(l));
+    for l in bad.into_iter().chain(fine) {
+        if added.len() == LOG_REQUESTS {
+            break;
+        }
+        let sent = l.at - l.ms as i64;
+        let Some(t) = u64::try_from(rec.at as i64 - (received - sent)).ok().filter(|t| (first..=rec.at).contains(t)) else { continue };
+        let e = Event::Req { t, method: l.method.clone(), path: l.path.clone(), status: l.status, ms: l.ms };
+        let n = serde_json::to_string(&e).map_or(usize::MAX, |s| s.len() + 1);
+        if n > budget {
+            break;
+        }
+        budget -= n;
+        added.push(e);
+    }
+    // In time with the rest, after what happened at the same moment.
+    added.sort_by_key(Event::t);
+    let mut events = Vec::with_capacity(rec.events.len() + added.len());
+    let mut added = added.into_iter().peekable();
+    for e in std::mem::take(&mut rec.events) {
+        while added.peek().is_some_and(|a| a.t() < e.t()) {
+            events.extend(added.next());
+        }
+        events.push(e);
+    }
+    events.extend(added);
+    rec.events = events;
+    serde_json::to_string(&rec).unwrap_or_else(|_| json.to_string())
+}
+
+/// A failed or slow request.
+pub fn worth_a_line(l: &crate::RequestLine) -> bool {
+    l.status >= 400 || l.ms >= SLOW_MS
+}
+
+/// What a kept session's list says of its timeline, searches and filters by: its errors' words
+/// (each once, in order), how many requests and console lines it shows, its requests' paths
+/// (each once, [`SUMMARY_PATHS`] at most) and what its person did ([`Did`]). Sealed beside the
+/// recording, so neither a search nor a filter opens one.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LogSummary {
+    pub errors: Vec<String>,
+    pub requests: usize,
+    #[serde(default)]
+    pub console: usize,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub did: Vec<Did>,
+}
+
+/// One thing a session's person did or met, and when (on its recording's clock, ms): the first
+/// time and the last. `k`: `click` (`v`: the selector), `visit` (`v`: the page's path), `error`
+/// (an uncaught one; `v` empty) or `status` (`v`: a request's status, as digits).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Did {
+    pub k: String,
+    #[serde(default)]
+    pub v: String,
+    pub first: u64,
+    pub last: u64,
+}
+
+/// A step a project's sessions are filtered by (`did`, `then`): `click:<selector>`,
+/// `visit:<path>`, `error`, or `status:<n>` (a request answered `n` or more).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    Click(String),
+    Visit(String),
+    Error,
+    Status(u16),
+}
+
+impl Step {
+    /// A step as a filter names it, or `None`.
+    pub fn parse(s: &str) -> Option<Step> {
+        if s == "error" {
+            return Some(Step::Error);
+        }
+        let (k, v) = s.split_once(':')?;
+        match k {
+            "click" if selector_ok(v) => Some(Step::Click(v.to_string())),
+            "visit" if v.starts_with('/') && v.len() <= 300 => Some(Step::Visit(page_path(v))),
+            "status" => v.parse::<u16>().ok().filter(|n| (100..=599).contains(n)).map(Step::Status),
+            _ => None,
+        }
+    }
+
+    /// The first and last time a session's summary says this happened, or `None`.
+    pub fn when(&self, s: &LogSummary) -> Option<(u64, u64)> {
+        let hits = s.did.iter().filter(|d| match self {
+            Step::Click(sel) => d.k == "click" && d.v == *sel,
+            Step::Visit(path) => d.k == "visit" && d.v == *path,
+            Step::Error => d.k == "error",
+            Step::Status(n) => d.k == "status" && d.v.parse::<u16>().is_ok_and(|v| v >= *n),
+        });
+        hits.fold(None, |w, d| Some(w.map_or((d.first, d.last), |(f, l): (u64, u64)| (f.min(d.first), l.max(d.last)))))
+    }
+}
+
+/// Whether a session's summary holds `did`, and `then` after it (some time `then` happened at or
+/// after the first time `did` did).
+pub fn did(s: &LogSummary, did: &Step, then: Option<&Step>) -> bool {
+    let Some((first, _)) = did.when(s) else { return false };
+    then.is_none_or(|b| b.when(s).is_some_and(|(_, last)| first <= last))
+}
+
+/// A kept recording's [`LogSummary`] (a session's, after [`session_log`]).
+pub fn log_summary(json: &str) -> LogSummary {
+    let Ok(rec) = serde_json::from_str::<Recording>(json) else { return LogSummary::default() };
+    let mut s = LogSummary::default();
+    let mut did: Vec<Did> = Vec::new();
+    let mut note = |k: &str, v: &str, t: u64, most: usize| {
+        if let Some(d) = did.iter_mut().find(|d| d.k == k && d.v == v) {
+            (d.first, d.last) = (d.first.min(t), d.last.max(t));
+        } else if did.iter().filter(|d| d.k == k).count() < most {
+            did.push(Did { k: k.into(), v: v.into(), first: t, last: t });
+        }
+    };
+    let mut navs = false;
+    for e in &rec.events {
+        match e {
+            Event::Error { t, m } => {
+                if !s.errors.contains(m) {
+                    s.errors.push(m.clone());
+                }
+                note("error", "", *t, 1);
+            }
+            Event::Console { .. } => s.console += 1,
+            Event::Req { t, path, status, .. } => {
+                s.requests += 1;
+                if s.paths.len() < SUMMARY_PATHS && !s.paths.contains(path) {
+                    s.paths.push(path.clone());
+                }
+                note("status", &status.to_string(), *t, DID_STATUSES);
+            }
+            Event::Click { t, sel: Some(sel), .. } => note("click", sel, *t, DID_CLICKS),
+            Event::Nav { t, path } => {
+                navs = true;
+                note("visit", path, *t, DID_VISITS);
+            }
+            _ => {}
+        }
+    }
+    // A recording from a recorder that told no page change: its page, all along.
+    if !navs && let Some(first) = rec.events.first() {
+        note("visit", &rec.path, first.t(), DID_VISITS);
+        note("visit", &rec.path, rec.at, DID_VISITS);
+    }
+    s.did = did;
+    s
+}
+
+impl Event {
+    fn t(&self) -> u64 {
+        match self {
+            Event::Snap { t, .. } | Event::Mut { t, .. } | Event::Scroll { t, .. } | Event::Move { t, .. } | Event::Click { t, .. } | Event::Input { t, .. } | Event::Key { t, .. } | Event::Size { t, .. } | Event::Canvas { t, .. } | Event::Error { t, .. } | Event::Console { t, .. } | Event::Nav { t, .. } | Event::Req { t, .. } => *t,
+        }
+    }
 }
 
 /// A cleaned recording ending at `at` on its clock instead (a session's moment a note was left
@@ -734,7 +1003,7 @@ mod tests {
             ] },
             { "k": "mut", "t": 5, "text": [[4, "@import url(https://evil.example/later.css); p{color:blue}"]] },
         ] });
-        let out = super::clean(rec.to_string().as_bytes(), None).unwrap();
+        let out = super::clean(rec.to_string().as_bytes(), None, true).unwrap();
         for gone in ["@import", "69mport", "evil.example", "javascript", "EXPRESSION", "BINDING", "x-evil", "\"link\"", "app.css"] {
             assert!(!out.contains(gone), "{gone} in {out}");
         }
@@ -761,7 +1030,7 @@ mod tests {
             ] },
             { "k": "mut", "t": 5, "attr": [[7, "style", format!("background:url(\"{own}/secret-later.png\")")], [6, "src", "/secret-later.png"]] },
         ] });
-        let out = super::clean(rec.to_string().as_bytes(), Some(own)).unwrap();
+        let out = super::clean(rec.to_string().as_bytes(), Some(own), true).unwrap();
         assert!(!out.contains("secret"), "{out}");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["pictures"], serde_json::json!([format!("{own}/hero.png"), format!("{own}/badge.png")]), "{out}");
@@ -804,7 +1073,7 @@ mod tests {
             { "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": nodes },
             { "k": "mut", "t": 5, "add": later, "attr": [[51, "onclick", "steal()"], [62, "onmouseover", "steal()"]] },
         ] });
-        let out = super::clean(rec.to_string().as_bytes(), None).unwrap();
+        let out = super::clean(rec.to_string().as_bytes(), None, true).unwrap();
         for gone in ["script", "steal", "onclick", "onmouseover", "@import", "evil.example", "javascript", "depth 17;"] {
             assert!(!out.contains(gone), "{gone} in {out}");
         }
@@ -852,7 +1121,7 @@ mod tests {
             { "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": nodes },
             { "k": "mut", "t": 5, "attr": [[7, "data-roll-same", "5"], [10, "data-roll-same", "20"]] },
         ] });
-        let out: serde_json::Value = serde_json::from_str(&super::clean(rec.to_string().as_bytes(), None).unwrap()).unwrap();
+        let out: serde_json::Value = serde_json::from_str(&super::clean(rec.to_string().as_bytes(), None, true).unwrap()).unwrap();
         let named: Vec<(u64, &str)> = out["events"][0]["nodes"].as_array().unwrap().iter().filter_map(|n| Some((n["i"].as_u64()?, n["a"]["data-roll-same"].as_str()?))).collect();
         assert_eq!(&named[..1], &[(10, "5")], "{named:?}");
         assert!(named[1..].iter().all(|&(i, of)| (100..160).contains(&i) && of == "20"), "{named:?}");
@@ -897,7 +1166,7 @@ mod tests {
             { "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": nodes },
             { "k": "mut", "t": 5, "rm": [4], "add": later, "attr": [[70, "onclick", "steal()"]] },
         ] });
-        let out = super::clean(rec.to_string().as_bytes(), None).unwrap();
+        let out = super::clean(rec.to_string().as_bytes(), None, true).unwrap();
         for gone in ["script", "steal", "onload", "onclick", "masked words", "not a frame's", "own name", "both kinds"] {
             assert!(!out.contains(gone), "{gone} in {out}");
         }
@@ -943,7 +1212,7 @@ mod tests {
         let each = 60 << 10;
         events.extend((0..12).map(|k| canvas(20 + k, 3, pic("jpeg", each))));
         let rec = serde_json::json!({ "v": 1, "path": "/", "at": 40, "events": events });
-        let out: serde_json::Value = serde_json::from_str(&super::clean(rec.to_string().as_bytes(), None).unwrap()).unwrap();
+        let out: serde_json::Value = serde_json::from_str(&super::clean(rec.to_string().as_bytes(), None, true).unwrap()).unwrap();
         let kept: Vec<u64> = out["events"].as_array().unwrap().iter().filter(|e| e["k"] == "canvas").map(|e| e["t"].as_u64().unwrap()).collect();
         let fit = (super::MAX_CANVAS_BYTES - pic("webp", 100).len() - pic("png", 100).len() - pic("jpeg", 100).len()) / pic("jpeg", each).len();
         let mut want = vec![1, 2, 3];

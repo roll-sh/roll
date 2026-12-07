@@ -1,6 +1,7 @@
 import { SecretsError } from "./errors.js";
 import { openSealed, publicKey } from "./seal.js";
 import { redacted } from "./redact.js";
+import { renewIn, retryable, retryIn } from "./leases.js";
 import type { Deleted, ExportFormat, Lease, Problem, SealedValues, Secret, SecretInfo, Totp, TransitPublicKey, Values, ValuesDelta, Written } from "./types.js";
 
 export type ClientOptions = {
@@ -39,6 +40,12 @@ export type ClientOptions = {
    * loopback: anything else throws `SecretsError` (400, `config`), as every roll client does.
    */
   insecureHttp?: boolean;
+  /**
+   * How long one request may take (ms) before it's a `SecretsError` with the code `timeout`, as
+   * every roll client's: 30 s by default, plus the wait of a long-polled digest; 0 for none. Each
+   * try of a read has its own.
+   */
+  timeoutMs?: number;
 };
 
 export type WatchOptions = {
@@ -49,10 +56,24 @@ export type WatchOptions = {
   consumer?: string;
   /** The values at the start, and again each time they change. */
   onChange: (values: Values) => void | Promise<void>;
-  /** A check, a fetch or a lease renewal that failed; the watch goes on. A change that doesn't resolve keeps the previous values. */
+  /**
+   * A check, a fetch or a lease renewal that failed; the watch goes on. A change that doesn't
+   * resolve keeps the previous values and is read again after a backoff, as a read that failed is,
+   * until it resolves (the digest may not move when a link recovers).
+   */
   onError?: (error: unknown) => void;
-  /** How often `Values.leases` are renewed (default 10 minutes, as `roll run --watch`). */
+  /**
+   * How often a lease whose end the answer doesn't say (a server before `lease_ends`) is renewed
+   * (default 10 minutes), until a renewal says when it ends. A lease whose end is known is renewed
+   * at two thirds of the life it has left, as `roll run --watch` renews.
+   */
   renewMs?: number;
+  /**
+   * Revoke the watch's dynamic credentials' leases when it no longer hands them out: the ones a
+   * change replaced once `onChange` has taken the new values, and the current ones when it stops
+   * (the promise `stop` returns waits for those). Off by default: a lease then ends with its TTL.
+   */
+  revokeOnStop?: boolean;
 };
 
 const enc = encodeURIComponent;
@@ -101,6 +122,38 @@ function unanswered(e: unknown, signal?: AbortSignal | null): unknown {
 
 const RETRY_MS = 250;
 
+/** How long one request may take by default (`ClientOptions.timeoutMs`). */
+const TIMEOUT_MS = 30_000;
+
+/** A fetch whose request may take `waitMs` more than the timeout (a long poll's wait). */
+type Fetcher = (url: string, init: RequestInit, waitMs?: number) => Promise<Response>;
+
+/**
+ * `f` with each request ended after `timeoutMs` (plus its `waitMs`): a `TimeoutError` that
+ * `unanswered` makes the code `timeout`. The caller's own `signal` still aborts it.
+ */
+function timed(f: typeof fetch, timeoutMs: number): Fetcher {
+  return (url, init, waitMs = 0) => {
+    if (!(timeoutMs > 0)) return f(url, init);
+    const timeout = AbortSignal.timeout(timeoutMs + waitMs);
+    return f(url, { ...init, signal: init.signal ? either(init.signal, timeout) : timeout });
+  };
+}
+
+/** A signal that aborts when either does (`AbortSignal.any`, which Node has only from 20.3). */
+function either(a: AbortSignal, b: AbortSignal): AbortSignal {
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([a, b]);
+  const c = new AbortController();
+  for (const s of [a, b]) {
+    if (s.aborted) {
+      c.abort(s.reason);
+      break;
+    }
+    s.addEventListener("abort", () => c.abort(s.reason), { once: true });
+  }
+  return c.signal;
+}
+
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 
 /**
@@ -119,12 +172,12 @@ function noRedirects(f: typeof fetch): typeof fetch {
 }
 
 /** `doFetch` with a read tried again `retries` times when roll didn't answer or answered 5xx (`ClientOptions.retries`). */
-async function fetchRetrying(doFetch: typeof fetch, retries: number, url: string, init: RequestInit): Promise<Response> {
+async function fetchRetrying(doFetch: Fetcher, retries: number, url: string, init: RequestInit, waitMs = 0): Promise<Response> {
   const read = (init.method ?? "GET") === "GET";
   for (let n = 0; ; n++) {
     let res: Response;
     try {
-      res = await doFetch(url, init);
+      res = await doFetch(url, init, waitMs);
     } catch (e) {
       const err = unanswered(e, init.signal);
       if (!read || n >= retries || !(err instanceof SecretsError) || err.status !== 0 || err.code === "redirect") throw err;
@@ -139,6 +192,9 @@ async function fetchRetrying(doFetch: typeof fetch, retries: number, url: string
     return res;
   }
 }
+
+/** A response's text; a body that stops coming (the timeout, the network) is `unanswered`. */
+const textOf = (res: Response, signal?: AbortSignal | null) => res.text().catch((e: unknown) => Promise.reject(unanswered(e, signal)));
 
 /**
  * A success's body, parsed. One that doesn't parse (a proxy's page, a body cut short) is a
@@ -206,7 +262,7 @@ export type LoginOptions = Omit<ClientOptions, "token"> & {
  * A logged-in client's token, kept fresh as the Go and Python clients keep theirs: a new login once
  * less than a fifth of its life (at least a minute) is left, or when the server refuses it.
  */
-function relogin(base: string, identity: string, source: TokenSource, doFetch: typeof fetch) {
+function relogin(base: string, identity: string, source: TokenSource, doFetch: Fetcher) {
   let token = "";
   let issued = 0;
   let expires = 0;
@@ -222,7 +278,7 @@ function relogin(base: string, identity: string, source: TokenSource, doFetch: t
     }).catch((e: unknown) => {
       throw unanswered(e);
     });
-    const text = await res.text();
+    const text = await textOf(res);
     if (!res.ok) throw failure(res, text);
     const a = parseAnswer(text) as { token?: string; project?: string | null; expires_at?: number | null };
     if (!a.token) throw new SecretsError("the login answered no token", 502);
@@ -262,7 +318,7 @@ function relogin(base: string, identity: string, source: TokenSource, doFetch: t
  */
 export async function loginWithIdentity(options: LoginOptions): Promise<SecretsClient> {
   const { identity, tokenSource, ...rest } = options;
-  const login = relogin(checkedApi(options.api, options.insecureHttp).replace(/\/+$/, ""), identity, tokenSource, noRedirects(options.fetch ?? fetch));
+  const login = relogin(checkedApi(options.api, options.insecureHttp).replace(/\/+$/, ""), identity, tokenSource, timed(noRedirects(options.fetch ?? fetch), options.timeoutMs ?? TIMEOUT_MS));
   await login.renew();
   return makeClient({ ...rest, token: "", project: options.project ?? login.project() ?? undefined }, login);
 }
@@ -335,9 +391,9 @@ type Held = { last: { values: Values; digest: string; basis?: string; stamps: Re
 
 function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) {
   const base = checkedApi(options.api, options.insecureHttp).replace(/\/+$/, "");
-  const rawFetch = noRedirects(options.fetch ?? fetch);
+  const rawFetch = timed(noRedirects(options.fetch ?? fetch), options.timeoutMs ?? TIMEOUT_MS);
   const retries = Math.max(0, options.retries ?? 2);
-  const doFetch = ((url: string, init: RequestInit) => fetchRetrying(rawFetch, retries, url, init)) as typeof fetch;
+  const doFetch: Fetcher = (url, init, waitMs) => fetchRetrying(rawFetch, retries, url, init, waitMs);
   let project: Promise<string> | null = options.project ? Promise.resolve(options.project) : null;
 
   /** `send` with the client's token; a logged-in client's that the server refuses is renewed, then tried once more. */
@@ -350,17 +406,22 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
     return send(await login.token(token));
   }
 
-  async function call(method: string, path: string, body?: unknown, raw = false, signal?: AbortSignal): Promise<unknown> {
+  /** `waitMs`: how long the server may hold the request on purpose (a long poll), on top of the timeout. */
+  async function call(method: string, path: string, body?: unknown, raw = false, signal?: AbortSignal, waitMs = 0): Promise<unknown> {
     const res = await authed((token) =>
-      doFetch(`${base}${path}`, {
-        method,
-        headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
-        body: body === undefined ? undefined : JSON.stringify(body),
-        cache: "no-store",
-        signal,
-      }),
+      doFetch(
+        `${base}${path}`,
+        {
+          method,
+          headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+          body: body === undefined ? undefined : JSON.stringify(body),
+          cache: "no-store",
+          signal,
+        },
+        waitMs,
+      ),
     );
-    const text = await res.text();
+    const text = await textOf(res, signal);
     if (!res.ok) throw failure(res, text);
     return raw ? text : text ? parseAnswer(text) : null;
   }
@@ -420,7 +481,7 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
       hit.at = now();
       return hit.values;
     }
-    const text = await res.text();
+    const text = await textOf(res);
     if (!res.ok) throw failure(res, text);
     const v = parseAnswer(text) as Values;
     const etag = res.headers.get("etag")?.replace(/^W\//, "").replace(/"/g, "") ?? null;
@@ -562,7 +623,8 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
    */
   async function digest(environment: string, path?: string, o: { since?: string; waitSeconds?: number; signal?: AbortSignal } = {}): Promise<string> {
     const wait = o.since && o.waitSeconds ? { since: o.since, wait: String(Math.min(25, Math.max(1, Math.round(o.waitSeconds)))) } : {};
-    return ((await call("GET", `${await env(environment)}/digest${qs({ path, ...wait })}`, undefined, false, o.signal)) as { digest: string }).digest;
+    const waitMs = wait.wait ? Number(wait.wait) * 1000 : 0;
+    return ((await call("GET", `${await env(environment)}/digest${qs({ path, ...wait })}`, undefined, false, o.signal, waitMs)) as { digest: string }).digest;
   }
 
   async function renew(lease: string, ttlMinutes?: number): Promise<Lease> {
@@ -576,27 +638,78 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
 
   /**
    * Calls `onChange` with the values now, then follows the digest and calls it again whenever they
-   * change, renewing the dynamic leases of the latest values every 10 minutes meanwhile (as
-   * `roll run --watch` does). It long-polls (a change arrives within a second or two); a server
-   * that answers at once is asked again every `intervalMs`. Returns the function that stops it.
+   * change, renewing the dynamic leases of the latest values meanwhile, each at two thirds of the
+   * life it has left (as `roll run --watch` does; a renewal that fails is tried again with a
+   * backoff, well before the lease ends). It long-polls (a change arrives within a second or two);
+   * a server that answers at once is asked again every `intervalMs`. Returns the function that
+   * stops it, whose promise settles once `revokeOnStop` has revoked the leases.
    */
-  function watch(environment: string, o: WatchOptions): () => void {
+  function watch(environment: string, o: WatchOptions): () => Promise<void> {
     const every = Math.max(1, o.intervalMs ?? 5000);
     const fail = o.onError ?? (() => {});
     let stopped = false;
     // Stopping abandons a held long poll (nothing is called back after stop).
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let leases: string[] = [];
+    // The latest values' leases, each with when it's next renewed.
+    let due = new Map<string, { end: number | null; at: number; failures: number }>();
+    let renewTimer: ReturnType<typeof setTimeout> | undefined;
+    let renewing = false;
+    // Leases handed to `onChange` and not revoked (`revokeOnStop`).
+    let handed = new Set<string>();
     let last: string | null = null;
     // Always a fresh read: the digest moved, so a kept answer is the old one. Only what changed
     // since the values this watch holds.
     const held: Held = { last: null, off: false };
     const load = () => (o.consumer ? resolve(environment, { consumer: o.consumer, path: o.path }) : deltaValues(environment, o.path, held));
+    const schedule = () => {
+      clearTimeout(renewTimer);
+      if (stopped || renewing || !due.size) return;
+      const next = Math.min(...[...due.values()].map((d) => d.at));
+      renewTimer = setTimeout(renewDue, Math.min(2 ** 31 - 1, Math.max(0, next - Date.now())));
+    };
+    const renewDue = async () => {
+      renewing = true;
+      for (const [id, d] of due) {
+        if (stopped || d.at > Date.now()) continue;
+        try {
+          const l = await renew(id);
+          d.end = typeof l?.expires_at === "number" ? l.expires_at : d.end;
+          d.failures = 0;
+          const wait = renewIn(d.end, Date.now(), Math.max(1, o.renewMs ?? 600_000));
+          if (wait === null) due.delete(id);
+          else d.at = Date.now() + wait;
+        } catch (e) {
+          if (!stopped) fail(e);
+          const status = e instanceof SecretsError ? e.status : 0;
+          const after = e instanceof SecretsError && e.retryAfter !== null ? Math.min(e.retryAfter, 3600) * 1000 : null;
+          const wait = retryable(status) ? retryIn(++d.failures, d.end, Date.now(), after, Math.random()) : null;
+          if (wait === null) due.delete(id);
+          else d.at = Date.now() + wait;
+        }
+      }
+      renewing = false;
+      schedule();
+    };
     const take = async (v: Values) => {
-      if (v.problems.length) throw new SecretsError(`${environment} doesn't resolve: ${v.problems.map((p) => `${p.key}: ${p.problem}`).join("; ")}`, 409, "unresolved");
-      leases = v.leases;
+      const next = new Map<string, { end: number | null; at: number; failures: number }>();
+      for (const id of v.leases) {
+        const end = v.lease_ends?.[id] ?? null;
+        const wait = renewIn(end, Date.now(), Math.max(1, o.renewMs ?? 600_000));
+        const kept = due.get(id);
+        if (kept) next.set(id, kept);
+        else if (wait !== null) next.set(id, { end, at: Date.now() + wait, failures: 0 });
+      }
+      due = next;
+      schedule();
+      if (o.revokeOnStop) for (const id of v.leases) handed.add(id);
       await o.onChange(v);
+      // Taken: the leases it replaced are no longer in use.
+      if (o.revokeOnStop) {
+        const now = new Set(v.leases);
+        for (const id of handed) if (!now.has(id)) revoke(id).catch(fail);
+        handed = now;
+      }
     };
     // Rounds that failed in a row: the wait after one grows with them (`watchBackoff`).
     let failures = 0;
@@ -612,12 +725,18 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
         if (last === null || now !== last) {
           const before = last;
           last = now;
-          // A load that failed (the network, the server) is retried on the next tick; a change
-          // that doesn't resolve keeps what's running, and the next change tries again.
+          // A load that failed (the network, the server), or a change that doesn't resolve, keeps
+          // what's running and is read again after a backoff, until it resolves: the digest may
+          // not move when a link recovers (as `roll run --watch`).
           const v = await load().catch((e) => {
             last = before;
             throw e;
           });
+          if (v.problems.length) {
+            last = before;
+            throw new SecretsError(`${environment} doesn't resolve: ${v.problems.map((p) => `${p.key}: ${p.problem}`).join("; ")}`, 409, "unresolved");
+          }
+          // A callback that throws waits for the next change (the first: the next round).
           await take(v).catch((e) => {
             if (before === null) last = null;
             fail(e);
@@ -631,18 +750,14 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
       }
       if (!stopped) timer = setTimeout(tick, next);
     };
-    const renewing = setInterval(
-      () => {
-        for (const l of leases) renew(l).catch(fail);
-      },
-      Math.max(1, o.renewMs ?? 600_000),
-    );
     void tick();
-    return () => {
+    return async () => {
       stopped = true;
       abort.abort();
       clearTimeout(timer);
-      clearInterval(renewing);
+      clearTimeout(renewTimer);
+      if (o.revokeOnStop) await Promise.all([...handed].map((id) => revoke(id).catch(() => {})));
+      handed.clear();
     };
   }
 

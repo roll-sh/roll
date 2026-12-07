@@ -28,12 +28,33 @@ pub enum Token {
         /// With --product: only those whose rule names this resource (an id or project).
         #[arg(long, requires = "product")]
         resource: Option<String>,
-        /// Workload tokens instead (a CI job's, for minutes; the latest 500).
+        /// Workload tokens instead (a CI job's, for minutes).
         #[arg(long, conflicts_with_all = ["product", "resource"])]
         workloads: bool,
         /// Only people's tokens waiting for an admin's approval (the policy's approve_people).
         #[arg(long, conflicts_with = "workloads")]
         pending: bool,
+        /// Only those whose name, id or hint holds this.
+        #[arg(long)]
+        search: Option<String>,
+        /// Only this person's (usr_…).
+        #[arg(long)]
+        user: Option<String>,
+        /// live, suspended, revoked or expired; several joined by commas.
+        #[arg(long)]
+        status: Option<String>,
+        /// Only the token with this hint (rlt_…a1b2, as lists show it).
+        #[arg(long)]
+        hint: Option<String>,
+        /// Rows a page (500 unless given, at most 1000).
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Every page, not only the first.
+        #[arg(long)]
+        all: bool,
+        /// The page after this one (the cursor a page ends with).
+        #[arg(long, conflicts_with = "all")]
+        after: Option<String>,
     },
     /// Show a token's rules, expiry and last use.
     Show { id: String },
@@ -1434,6 +1455,25 @@ fn when(ms: &Value) -> String {
     }
 }
 
+/// `GET /v1/access/tokens` with `query`: the page after `after`, or with `all` every page. The
+/// tokens and the cursor of what's left (none once `all` read everything).
+async fn token_pages(api: &Api, query: &[(&str, String)], mut after: Option<String>, all: bool) -> anyhow::Result<(Vec<Value>, Option<String>)> {
+    let mut out = Vec::new();
+    loop {
+        let mut q: Vec<String> = query.iter().map(|(k, v)| format!("{k}={}", urlencoding::encode(v))).collect();
+        if let Some(a) = &after {
+            q.push(format!("after={}", urlencoding::encode(a)));
+        }
+        let path = if q.is_empty() { "/v1/access/tokens".to_string() } else { format!("/v1/access/tokens?{}", q.join("&")) };
+        let page = api.get(&path).await?;
+        out.extend(page["tokens"].as_array().cloned().unwrap_or_default());
+        after = page["next"].as_str().map(str::to_string);
+        if !all || after.is_none() {
+            return Ok((out, after));
+        }
+    }
+}
+
 fn print_grant(g: &Value) {
     let state = if !g["revoked_at"].is_null() {
         "revoked"
@@ -1595,26 +1635,30 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
             lifecycle(json_out, &g, "confirmed: its review's clock starts again")?;
         }
         Token::Deny { id } => decide(api, json_out, &id, false).await?,
-        Token::List { product, resource, workloads, pending } => {
-            let mut query: Vec<String> = Vec::new();
+        Token::List { product, resource, workloads, pending, search, user, status, hint, limit, all, after } => {
+            // A pending token is live; finding them all means every page.
+            let (status, all) = if pending { (status.or(Some("live".into())), true) } else { (status, all) };
+            let mut query: Vec<(&str, String)> = Vec::new();
             if workloads {
-                query.push("kind=workload".into());
+                query.push(("kind", "workload".into()));
             }
-            if let Some(p) = &product {
-                query.push(format!("product={}", urlencoding::encode(p)));
+            for (k, v) in [("product", product), ("resource", resource), ("q", search), ("user", user), ("status", status), ("hint", hint)] {
+                if let Some(v) = v {
+                    query.push((k, v));
+                }
             }
-            if let Some(r) = &resource {
-                query.push(format!("resource={}", urlencoding::encode(r)));
+            if let Some(n) = limit {
+                query.push(("limit", n.to_string()));
             }
-            let path = if query.is_empty() { "/v1/access/tokens".to_string() } else { format!("/v1/access/tokens?{}", query.join("&")) };
-            let list = api.get(&path).await?;
+            let filtered = !query.is_empty() || pending;
+            let (list, next) = token_pages(api, &query, after, all).await?;
             if json_out {
-                println!("{}", serde_json::to_string_pretty(&list)?);
+                println!("{}", serde_json::to_string_pretty(&json!({ "tokens": list, "next": next }))?);
                 return Ok(());
             }
-            let list: Vec<Value> = list.as_array().cloned().unwrap_or_default().into_iter().filter(|g| !pending || g["pending"] == true).collect();
+            let list: Vec<&Value> = list.iter().filter(|g| !pending || g["pending"] == true).collect();
             if list.is_empty() {
-                if path.contains('?') || pending {
+                if filtered {
                     println!("none");
                 } else {
                     println!("no tokens yet: roll token create <name> --preset read-only");
@@ -1622,6 +1666,9 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
             }
             for g in &list {
                 print_grant(g);
+            }
+            if let Some(n) = next {
+                eprintln!("more: the same command with --after {n}, or --all");
             }
         }
         Token::Show { id } => {
@@ -1713,15 +1760,17 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
         Token::WhoCan(args) => who_can(api, json_out, args).await?,
         Token::Policy(args) => policy(api, json_out, *args).await?,
         Token::Checkup => {
-            let list = api.get("/v1/access/checkup").await?;
+            let answer = api.get("/v1/access/checkup").await?;
             if json_out {
-                println!("{}", serde_json::to_string_pretty(&list)?);
+                println!("{}", serde_json::to_string_pretty(&answer)?);
                 return Ok(());
             }
-            let list = list.as_array().cloned().unwrap_or_default();
+            let list = answer["tokens"].as_array().cloned().unwrap_or_default();
             if list.is_empty() {
                 println!("nothing needs attention");
             }
+            // Narrower rules are the hourly scan's, so they say when it ran.
+            let scanned = when(&answer["computed_at"]);
             for c in &list {
                 println!("{}  {}", s(&c["grant"]["id"]), s(&c["grant"]["name"]));
                 for f in c["findings"].as_array().into_iter().flatten() {
@@ -1735,7 +1784,8 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
                         "rotate_identity" => "roll token client list, then roll token client rotate <mcl_…> --issuer <its issuer> --subject <one project's or repository's subject> (e.g. --issuer https://oidc.circleci.com/org/<org id> --subject 'org/<org id>/project/<project id>/user/*')".to_string(),
                         other => other.to_string(),
                     };
-                    println!("  {}: {fix}", s(&f["why"]));
+                    let why = if f["kind"] == "narrower" { format!("{} (as of {scanned})", s(&f["why"])) } else { s(&f["why"]) };
+                    println!("  {why}: {fix}");
                 }
             }
         }

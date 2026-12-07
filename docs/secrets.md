@@ -111,7 +111,10 @@ behave alike in these places:
   never more than its interval; at least a 429's `Retry-After` (at most an hour); and the whole
   interval after a 401 or 403, since asking again soon won't change it. It never stops by itself:
   each failure goes to its error callback (each client's error carries a 429's `retryAfter`), and a
-  token given `reveal` back recovers without a restart. When the first values' callback throws,
+  token given `reveal` back recovers without a restart. A change that doesn't resolve (a link
+  down for a moment while a rotator rotates it) is such a failure: the running values stay, and
+  it's read again after the same backoff until it resolves, whether or not the digest moves again
+  (it may not when the link recovers), as `roll run --watch` does. When the first values' callback throws,
   nothing is running yet, so the next round delivers the same values again; after that, a callback
   that throws waits for the next change. Closing Java's watch (and so a Spring
   context with `roll.secrets.refresh`) starts no request once it has begun, cancels the one in
@@ -121,7 +124,7 @@ behave alike in these places:
   call to roll goes out with redirects off, whatever client the caller handed in, and the caller's
   own is never changed: Go's `HTTP` and Java's `httpClient` are copied with redirects off (Java's
   only when it follows them), TypeScript's `fetch` is called with `redirect: "manual"`, and
-  Python's urllib, Ruby's Net::HTTP and .NET's own `HttpClient` follow none. A 301, 302, 303, 307
+  Python's http.client, Ruby's Net::HTTP and .NET's own `HttpClient` follow none. A 301, 302, 303, 307
   or 308 is the client's error with the code `redirect`, naming the status and nothing of the
   body (a browser's opaque redirect is status 0): set the API's URL to where it points. .NET can't
   change an `HttpClient` from outside, so one passed in `RollSecretsOptions.HttpClient` must be
@@ -130,7 +133,11 @@ behave alike in these places:
   which .NET drops on every redirect). Calls to other services keep their own behaviour: GitHub
   Actions' OIDC token (every client), and Python's AWS calls (STS, the container and instance
   credentials endpoints). No client cuts an answer short: the Go, Python, Java, .NET and Ruby
-  clients fail on one over 16 MiB.
+  clients fail on one over 16 MiB. The `roll` CLI follows none either: every HTTP client it builds
+  comes from one constructor (`roll-cli/src/main.rs`, `http`; a unit test fails on any other), and
+  a 301, 302, 303, 307 or 308 from the API (or a proxy or ingress in front of it) is an error with
+  the code `redirect` naming the status and where it pointed, so a `roll secrets set` never sends
+  its value again, and a workload login never its OIDC token, wherever a redirect points.
 
   **Upgrading:** an API URL that answered with a redirect (a proxy sending `http://` to
   `https://`, an old host name, a trailing slash) fails at its first request with the code
@@ -150,7 +157,7 @@ behave alike in these places:
   | --- | --- |
   | `roll` (the CLI, `roll run`, `roll agent up`) | `--insecure-http`, or `ROLL_INSECURE_HTTP=1` |
   | TypeScript (`@roll/secrets`) | `insecureHttp: true`, or `ROLL_INSECURE_HTTP=1` |
-  | Go (`sdk/go/secrets`) | `Client.InsecureHTTP`, or `ROLL_INSECURE_HTTP=1` |
+  | Go (`sdk/go/secrets`) | `Client.InsecureHTTP` (a login's: `secrets.LoginInsecureHTTP()`), or `ROLL_INSECURE_HTTP=1` |
   | Python (`roll_secrets`) | `insecure_http=True` (`Client`, `login_with_identity`), or `ROLL_INSECURE_HTTP=1` |
   | Java | `Builder.insecureHttp(true)`, or `ROLL_INSECURE_HTTP=1` |
   | .NET | `RollSecretsOptions.InsecureHttp`, or `ROLL_INSECURE_HTTP=1` |
@@ -170,15 +177,30 @@ behave alike in these places:
   kind only (never the URL's token or a value), so `except SecretsError: use_cached()` holds in an
   outage. A read (a GET) that got no answer or a 5xx is tried again `retries` times (2 by default,
   0 for none; Go's `Retries`: 0 is the default, negative none) after 250 ms and then 500 ms, with
-  jitter; never a write, and never a 4xx. A 2xx whose body doesn't parse (a proxy's page, a body
-  cut short) is the client's error too, status 0 and the code `invalid`, with no cause: a JSON
-  parser's error can quote the body (Ruby's message, Python's `.doc`, V8's `SyntaxError`, a byte
-  or a number in Go's), so it's dropped, never wrapped.
+  jitter; never a write, and never a 4xx. A body that stops short of its length (the connection
+  cut) is no answer too (`io`, and a read is tried again), and one over 16 MiB fails. A 2xx whose
+  body doesn't parse (a proxy's page) is the client's error too, status 0 and the code `invalid`,
+  with no cause: a JSON parser's error can quote the body (Ruby's message, Python's `.doc`, V8's
+  `SyntaxError`, a byte or a number in Go's), so it's dropped, never wrapped. Every request has a
+  timeout, a long poll's wait on top: TypeScript's `timeoutMs` (30 s; 0 for none), Python's and
+  Ruby's `timeout` (30 s), Java's and .NET's 30 s, Go's `HTTP` client's (60 s by default). A
+  login's options in Go (`secrets.LoginHTTP(h)`, `secrets.LoginInsecureHTTP()`) apply to the login
+  and every renewal.
+- **Connections are kept.** TypeScript's `fetch` and the Go, Java and .NET clients keep
+  connections to roll open between requests; Python (http.client) and Ruby (Net::HTTP) keep one
+  per client and thread, reopened after an error or once the server closed it, through the proxy
+  the environment names (`HTTPS_PROXY`, `NO_PROXY`), so a watch's long polls and a service's reads
+  pay one TLS handshake, not one each. Against a fake rolld on loopback (300 reads in a row):
+  Python 0.92 → 0.43 ms a read in plain http and 3.7 → 0.49 ms over TLS; Ruby 1.4 → 0.24 ms and
+  6.8 → 0.31 ms.
 - **Leases.** `renew` (`Renew`, `RenewAsync`) pushes a dynamic credential's lease out; `revoke`
   (`Revoke`, `RevokeAsync`) ends it now (`DELETE …/leases/{id}`), for a consumer that's done with
-  it before its TTL. The Lambda extension revokes its sandbox's leases at SHUTDOWN.
+  it before its TTL. A `Values` says when each lease ends (`lease_ends`, Go's `LeaseEnds`, Java's
+  `leaseEnds()`, .NET's `LeaseEnds`), and a watch renews each at two thirds of the life it has
+  left, revoking what it no longer hands out when asked (`revokeOnStop`): ["Renewing
+  leases"](#renewing-leases). The Lambda extension revokes its sandbox's leases at SHUTDOWN.
 - **Printed, a `Values` names its keys only.** Go's `String`/`GoString`/`Format`/`LogValue`,
-  Python's `__repr__`, Java's `toString`, .NET's and Ruby's `inspect`, and TypeScript's
+  Python's `__repr__`, Java's `toString`, .NET's `ToString`, Ruby's `inspect`, and TypeScript's
   `toString`, `toJSON` and `util.inspect` say `Values{keys: […], problems: n, leases: n}`, so a
   logged or stringified answer never carries a value; the values are read through `values`.
 
@@ -254,6 +276,52 @@ c = RollSecrets.from_env
 c.watch("staging") { |v| reload(v.values) }
 ```
 
+### Renewing leases
+
+A dynamic credential lives as long as its lease (`ttl_minutes`: 15 minutes to 7 days; below,
+"Links"). Every answer that issues one says when each lease ends: `lease_ends` maps each of
+`leases` to its end (Unix ms, the lease list's `expires_at`), in a values read, a resolve (its
+sealed form too, in the clear beside the box: an id and a time, never a value) and a watcher's
+delta read. A renewal's answer (`Lease`) says the new end. Vault answers `lease_duration` the
+same way, and Vault Agent renews at two thirds of it.
+
+Everything of roll's that renews (`roll run --watch`, `roll secrets render --watch`, `roll secrets
+agent`, the six clients' watches) follows one schedule:
+
+- **Two thirds of the life left.** A lease is renewed once two thirds of the life it had left when
+  its end was said have passed (at least a second later): a 60-minute lease at 40 minutes, a
+  15-minute one at 10. Its renewal's answer says the new end, and the next renewal is two thirds
+  of the way to that.
+- **A failed renewal is tried again before the lease ends.** One that got no answer, a 429 or a
+  5xx is tried again after 1 s, doubling up to a minute, with jitter (between half and all of it),
+  at least a 429's `Retry-After`, and never later than half the life the lease has left: a
+  15-minute lease whose renewal fails at 10 minutes is tried about ten times before it ends, not
+  once 10 minutes later. Any other refusal won't change by asking again (409: the lease ended, it
+  would outlive its 30 days, or its resource left the project; 403: the caller may no longer
+  renew it), so the lease ends when it's due and the next change's read issues a new one. A
+  watch's error callback sees each failure; `roll run` names the lease and when it ends.
+- **A server before `lease_ends`.** A lease whose end the answer doesn't say is renewed 10 minutes
+  after it was issued (`renewMs`, `RenewEvery`, `renew_every`, Java's `renewEvery`), as every watch
+  did before, and from then on as its renewal's answer says.
+
+`sdk/testdata/lease-schedule.json` holds the schedule's cases; roll-cli's and each client's tests
+check them (`leases.rs`, `leases.test.ts`, `leases_test.go`, `TheRenewalSchedule`,
+`theRenewalScheduleMatchesEveryClients`, `TheRenewalScheduleMatchesEveryClients`,
+`TheRenewalScheduleTest`).
+
+**Revoking.** `roll run --watch` revokes the leases a restart replaced once the command that held
+them has stopped, and its last ones when the command ends (`--keep-leases` leaves them to their
+TTL). A client's watch does the same when asked to: `revokeOnStop` (Go's `Watch.RevokeOnStop`,
+Python's and Ruby's `revoke_on_stop`, Java's `WatchOptions.revokeOnStop(true)`, .NET's
+`WatchOptions.RevokeOnStop`). A lease a change replaced is revoked once the change callback has
+taken the new values (one it threw on keeps the old ones, which are revoked once a later change is
+taken or the watch stops), and the current ones when the watch stops: TypeScript's `stop()` (its
+promise settles once they're revoked), Go's `ctx` ending (before `Watch` returns), Python's and
+Ruby's `stop` (before `watch` returns), Java's `close()` and .NET's `Dispose`/`DisposeAsync`
+(after the watch's loop ends). It's off by default: what a watch hands on can outlive it (a file
+it wrote, a process it configured), and a lease left alone ends with its TTL. Revoking is best
+effort: a failure goes to the error callback (none once stopped), and the lease ends with its TTL.
+
 ## On Windows
 
 `roll` builds for Windows on x86_64 and ARM64 (`x86_64-pc-windows-msvc`,
@@ -319,7 +387,11 @@ do. It speaks the same HTTP API as the CLI and the clients, with a roll token or
   secret is in the state (sensitive). Any change replaces it, and destroying it revokes it.
 - **`roll_machine_client`** is roll-access's: a machine client that signs in with CI's own OIDC
   token or a public key, never a secret (docs/permissions.md, "Machine clients"). It needs the operator's token.
-- **`data.roll_secrets_values`** is an environment's resolved values, for another provider.
+- **`data.roll_secrets_values`** is an environment's resolved values, for another provider. It
+  never issues a dynamic credential (`dynamic=false`): each plan and refresh would issue one, kept
+  in the state with nothing to renew or revoke it. Those keys are left out and named in
+  `dynamic_keys`; the ephemeral `roll_secrets_values` reads them (`dynamic = true`, revoked when the
+  run ends).
 - **What a project registers itself**: **`roll_secrets_ca`** (domains, `allow_ip`, `max_days`; the
   CA's `certificate` out), **`roll_secrets_ssh_ca`** (principals, host domains; its `public_key` and
   `known_hosts` out), **`roll_secrets_transit_key`** (an encryption key, with `deletion_protection` on by
@@ -455,7 +527,12 @@ id-token: write`. A job using it: [GitHub Actions](secrets/platforms.md#github-a
   space-separated, any case) exports one anyway. GitHub's runner refuses `NODE_OPTIONS` from `GITHUB_ENV` itself since 2.309.0
   ([changelog](https://github.blog/changelog/2023-10-05-github-actions-node_options-is-now-restricted-from-github_env/)).
   The step's outputs (`export: false`) steer nothing and get every value.
-- No dependencies: Node's own `fetch`, nothing to bundle or audit.
+- No dependencies: Node's own `fetch`, nothing to bundle or audit. No call to roll follows a
+  redirect (`redirect: "manual"`): a 3xx fails the step naming the status, so the job's OIDC token
+  goes nowhere else ("No client follows a redirect").
+- **Dynamic credentials are left out** (`dynamic=false`) and named, as Ansible and the CSI provider
+  read: each read issues one, and nothing would revoke it when the job ends. `dynamic: true` reads
+  them; each then works until its lease's TTL.
 - **`client-id: mcl_…`** signs the job in to roll for any product as a trusted machine client
   (docs/permissions.md, "Machine clients": `roll token client create --github owner/repo`), with
   the same OIDC token, and exports that token, masked first, as `ROLL_TOKEN`; with an
@@ -582,7 +659,12 @@ Three ways, as the best products offer (the steps for each, and a sidecar agent:
   `spec.rolloutRestart` names the Deployments, StatefulSets and DaemonSets that read the Secret: a change restarts them (`kubectl rollout
   restart`'s annotation), each one that opts in with a `roll.sh/restart-on` annotation naming the
   RollSecret (so a RollSecret's author can't restart a workload that didn't ask). One that couldn't
-  be restarted waits in `status.pendingRestarts` and is tried again on every pass.
+  be restarted waits in `status.pendingRestarts` and is tried again on every pass. The operator
+  never reads a dynamic credential (`dynamic=false`): each read would issue one, and its lease ends
+  at its TTL without moving the digest, so the Secret (and pods' environment, until they restart)
+  would hold a dead credential with nothing saying so. Those keys are left out of the Secret, named
+  in `status.dynamicKeys` and in a Warning event (`DynamicKeysLeftOut`); a pod reads them itself (the
+  CSI provider with `dynamic: "true"`, or a client).
 - **Push (the `kubernetes` sync)**: roll writes a Secret with credentials for the cluster it holds,
   sealed. For clusters roll can reach and the operator can't run in.
 
@@ -646,9 +728,10 @@ to install. An app moves between it and the Lambda extension unchanged:
   folders kept; past it, the one read longest ago goes. `--prefetch production:/,staging:/api`
   (`ROLL_PREFETCH`) reads folders before the agent answers. A folder with a key that doesn't
   resolve is never kept. A folder holding a dynamic credential is kept only within its leases: the
-  agent renews each lease when it keeps the folder (that's when it learns when the lease ends), then
-  every 10 minutes or at half its life, as `roll run --watch` does, and stops keeping the folder
-  when a renewal fails or a fifth of the soonest lease's life is left. Nothing is written to disk
+  answer says when each ends (from a server before `lease_ends`, the agent renews each lease when
+  it keeps the folder, to learn it), the agent renews them at two thirds of the soonest one's life
+  left (["Renewing leases"](#renewing-leases)), and stops keeping the folder when a renewal fails
+  or a fifth of the soonest lease's life is left. Nothing is written to disk
   but the token file.
 - **Logs** go to stderr: a line per request without its query string (`GET /secrets/DATABASE_URL 200
   1ms`), folders that changed, lease ids and roll's error messages, never a value.
@@ -818,12 +901,15 @@ A project's data key can be wrapped once more by a KMS key in the customer's own
 Infisical's external KMS does (`PUT …/kms {key: "arn:aws:kms:…"}`, `roll secrets kms set ARN`;
 admin). Opening it then needs both roll's deployment key and the customer's key, so the customer
 can make the project's values unreadable to roll at once by revoking roll's grant or disabling the
-key. The values themselves aren't re-encrypted; only the data key is wrapped.
+key. The values themselves aren't re-encrypted; only the data key is wrapped. A rotation of the
+data key ("Rotating a project's data key") wraps the new key ring with the same customer key.
 - **The key policy** grants roll's role `kms:Encrypt` and `kms:Decrypt` with the conditions
   `kms:EncryptionContext:roll = secrets` and `kms:EncryptionContext:project = prj_…`. Setting a key
   encrypts and decrypts with it first, and also tries a made-up project: a key that would wrap any
   project's data key (another customer's, which roll's role may be allowed to use) is refused, so
-  no tenant can bind their project to someone else's key.
+  no tenant can bind their project to someone else's key. Only KMS refusing the made-up project
+  proves the pin: when it doesn't answer that try (a throttle, a timeout, a 5xx), the key isn't set
+  and the answer is 503 ("couldn't check the key's policy"), never a key bound unchecked.
 - **Format**: `kms:v1:<key>:<deployment key id>:<ciphertext>`, wrapping the data key as roll's
   deployment key seals it; the KMS encryption context is `{roll: secrets, project: <id>}`, in the
   key's own region.
@@ -831,8 +917,9 @@ key. The values themselves aren't re-encrypted; only the data key is wrapped.
   key) is kept in memory for 60 s, so a request doesn't wait on KMS. After that the project answers
   423 `kms_denied`, naming the key and KMS's reason, never a value (and `roll run --fallback`
   doesn't start from its file on it); a KMS that doesn't answer is 503. A refusal is remembered as
-  long, so a revoked project doesn't ask KMS at every request. Changing the wrapping (`PUT` or
-  `DELETE …/kms`) always asks KMS, never the memory: a revoked key can't be swapped out.
+  long, so a revoked project doesn't ask KMS at every request. Requests that miss the memory
+  together wait for one KMS call, not one each. Changing the wrapping (`PUT` or `DELETE …/kms`)
+  always asks KMS, never the memory: a revoked key can't be swapped out.
 - **Rotating the deployment key**: the id of the deployment key inside tells health which wrapped
   projects are still sealed by the previous one, and the sweeper reseals them (50 a pass), so the
   previous key is dropped only once health says `all`. A reseal KMS won't wrap leaves the project
@@ -913,14 +1000,23 @@ Values are encrypted at rest with envelope encryption:
 ```
 ROLL_SECRET_KEY ──HKDF-SHA256(salt "roll-secrets", info "kek:v1")──▶ KEK (AES-256-GCM)
 KEK seals each project's random 32-byte data key  (aad "roll-secrets:dek:<project>")
+  …or, once rotated, its key ring                 (aad "roll-secrets:dek:v2:<project>")
 data key encrypts every value                     (aad "roll-secrets:v1:<project>:<secret id>:<version>")
 ```
 
-- **The deployment key** is `ROLL_SECRET_KEY` (at least 32 characters), the key that already seals
-  review keys, chat tokens and sandboxes. Without it, a single node generates a key file at
-  `<home>/secrets.key` (mode 0600) and logs that it did. A node using the system database refuses to
-  serve secrets without `ROLL_SECRET_KEY` (every route answers 503 and says why), because nodes must
-  share the key.
+- **The deployment key** is `ROLL_SECRET_KEY` (at least 32 characters), or the same key wrapped by
+  a key service (below) or given by a sealed start's shares ("Starting sealed"). rolld resolves it
+  once, before any product starts, and hands that one key to every product that seals with it:
+  roll secrets, roll apps' variables, accounts' authenticator seeds and SSO secrets, roll-access's
+  audit chain and MCP Events' signing keys, the edge's certificates, roll search's cluster
+  secrets, roll code's reviewer keys, chat tokens, webhooks and sandboxes, audit sinks, MCP
+  Events' webhooks, the MCP gateway's upstream credentials and previews' own variables. No
+  product reads `ROLL_SECRET_KEY` itself. A key shorter than 32 characters, or settings in
+  conflict ("One KMS at a time"), stop rolld from starting, named. Without any key, a single node
+  generates a key file at `<home>/secrets.key` (mode 0600) for roll secrets alone and logs that it
+  did (roll apps and roll search keep keys of their own then; the other products go without). A
+  node using the system database refuses to serve secrets without `ROLL_SECRET_KEY` (every route
+  answers 503 and says why), because nodes must share the key.
 - **The deployment key from AWS KMS.** Instead of the key itself, a node can hold it encrypted:
   `ROLL_SECRET_KEY_KMS` is the base64 `CiphertextBlob` of
   `aws kms encrypt --key-id <key> --plaintext fileb://key --encryption-context roll=secrets`.
@@ -928,8 +1024,8 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   roll cloud), so the plaintext key is never in the environment or on disk, a stolen environment
   is useless without KMS access, and every startup is a CloudTrail event. The encryption context
   binds the ciphertext to roll secrets. Rotation works the same with `ROLL_SECRET_KEY_KMS_PREVIOUS`.
-  If KMS can't decrypt it, every route answers 503 with KMS's error code (never key material), and
-  health reports `"key": "kms"`.
+  Every KMS call ends after 10 seconds. If KMS can't decrypt it, rolld doesn't start, and says why
+  with KMS's error code (never key material); health reports `"key": "kms"`.
 - **The deployment key from Google Cloud KMS.** The same with a key in Cloud KMS:
   `ROLL_SECRET_KEY_GCP_KMS` holds the key's name and the ciphertext,
   `projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>:<base64 ciphertext>`,
@@ -954,8 +1050,8 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   way is refused, so `key wrap --gcp` never prints a setting that wouldn't open.
   rolld's account needs `roles/cloudkms.cryptoKeyDecrypter` on the key, and whoever wraps it
   `roles/cloudkms.cryptoKeyEncrypter`. Rotation works the same with
-  `ROLL_SECRET_KEY_GCP_KMS_PREVIOUS`. If Cloud KMS can't decrypt it, every route answers 503 with
-  Google's status (`403 PERMISSION_DENIED`, never key material), and health reports
+  `ROLL_SECRET_KEY_GCP_KMS_PREVIOUS`. If Cloud KMS can't decrypt it, rolld doesn't start, and says
+  why with Google's status (`403 PERMISSION_DENIED`, never key material); health reports
   `"key": "gcp-kms"`.
 - **The deployment key from Azure Key Vault.** The same with a key in Key Vault or a Managed HSM:
   `ROLL_SECRET_KEY_AZURE_KV` holds the key's id, with its version, and the wrapped key,
@@ -974,8 +1070,8 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   `IDENTITY_ENDPOINT`, else the instance metadata service; `AZURE_CLIENT_ID` picks a user-assigned
   one). rolld's identity needs the key's unwrap or decrypt permission (Key Vault Crypto Service
   Encryption User, or Managed HSM Crypto User), and whoever wraps it wrap or encrypt. Rotation
-  works the same with `ROLL_SECRET_KEY_AZURE_KV_PREVIOUS`. If Azure can't unwrap it, every route
-  answers 503 with Azure's codes (`403 Forbidden (ForbiddenByRbac)`, never key material), and
+  works the same with `ROLL_SECRET_KEY_AZURE_KV_PREVIOUS`. If Azure can't unwrap it, rolld doesn't
+  start, and says why with Azure's codes (`403 Forbidden (ForbiddenByRbac)`, never key material);
   health reports `"key": "azure-kv"`.
 - **The deployment key from Vault Transit.** The same with a Transit key in HashiCorp Vault or
   OpenBao: `ROLL_SECRET_KEY_VAULT_TRANSIT` holds the key's API URL and Transit's ciphertext,
@@ -992,9 +1088,9 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   token (`VAULT_KUBERNETES_ROLE`, the mount `VAULT_KUBERNETES_PATH`, default `kubernetes`). rolld's
   policy needs `update` on `<mount>/decrypt/<name>`, and whoever wraps it on `<mount>/encrypt/<name>`.
   Rotation works the same with `ROLL_SECRET_KEY_VAULT_TRANSIT_PREVIOUS` (rotating the Transit key
-  itself needs nothing from roll: older versions still decrypt). If Vault can't decrypt it, every
-  route answers 503 with Vault's status and error (`403 permission denied`, never key material),
-  and health reports `"key": "vault-transit"`. `pnpm test:secrets --docker` runs it against a real
+  itself needs nothing from roll: older versions still decrypt). If Vault can't decrypt it, rolld
+  doesn't start, and says why with Vault's status and error (`403 permission denied`, never key
+  material); health reports `"key": "vault-transit"`. `pnpm test:secrets --docker` runs it against a real
   OpenBao (2.7.3, dev mode): wrapping with every field roll sends, unwrapping, `associated_data`
   refusing another context, a rotated key still opening the old version's ciphertext, and
   `roll secrets key wrap --vault`.
@@ -1012,22 +1108,110 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   A token whose OAEP knows only SHA-1 (SoftHSM 2.6) refuses SHA-256, and then the setting says
   `rsa-oaep-sha1:` (a FIPS build refuses that: "A FIPS build"). Make the key on the HSM with its own tools, sensitive and not extractable.
   Rotation works the same with `ROLL_SECRET_KEY_PKCS11_PREVIOUS`. If the token can't unwrap it,
-  every route answers 503 with the PKCS#11 function and return value (`C_Decrypt:
-  EncryptedDataInvalid`, never key material), and health reports `"key": "pkcs11"`. `roll` on
+  rolld doesn't start, and says why with the PKCS#11 function and return value (`C_Decrypt:
+  EncryptedDataInvalid`, never key material); health reports `"key": "pkcs11"`. `roll` on
   Windows on Arm doesn't speak PKCS#11 (no bindings for it): wrap the key on another machine.
-- **One KMS at a time.** rolld refuses to start with the settings of two (a `_PREVIOUS` counts),
-  and names them. Moving the key to another KMS doesn't change the key: wrap the same key with the
-  new one, set its setting and drop the old one's. The key shares (next section) stay the recovery
-  path whatever wraps the key.
+- **One KMS at a time.** rolld refuses to start with the settings of two (a `_PREVIOUS` or `_NEXT`
+  counts), and names them. Moving the key to another KMS doesn't change the key: wrap the same key
+  with the new one, set its setting and drop the old one's. The key shares (next section) stay the
+  recovery path whatever wraps the key.
+- **No setting is ignored.** Each of the three keys (current, previous, next) comes from exactly one
+  setting: in the clear (`ROLL_SECRET_KEY`, `ROLL_SECRET_KEY_PREVIOUS`, `ROLL_SECRET_KEY_NEXT`) or
+  wrapped by the one key service (`ROLL_SECRET_KEY_KMS`, `…_KMS_PREVIOUS`, `…_KMS_NEXT`, and the
+  same for `_GCP_KMS`, `_AZURE_KV`, `_VAULT_TRANSIT` and `_PKCS11`). Mixing is fine: moving from a
+  key in the clear onto a KMS and a new key at once is `ROLL_SECRET_KEY_KMS=<the new key, wrapped>`
+  with `ROLL_SECRET_KEY_PREVIOUS=<the old key>`. rolld refuses to start, naming both, when one key
+  is set twice (`ROLL_SECRET_KEY` beside `ROLL_SECRET_KEY_KMS`, or `ROLL_SECRET_KEY_PREVIOUS` beside
+  `ROLL_SECRET_KEY_KMS_PREVIOUS`), and when a previous or next key is set without a current one.
 - **Split into shares.** `roll secrets key split` and `combine` hold the deployment key as N-of-M
   shares, and rolld can start sealed and be unsealed by them, with the key never in its
   environment or on its disk (see "Splitting the deployment key" and "Starting sealed").
-- **Key rotation.** Set the new key as `ROLL_SECRET_KEY` and the old one as
-  `ROLL_SECRET_KEY_PREVIOUS`. A data key that opens only with the previous key is resealed with the
-  new key on first use, so the previous key can be dropped once `GET /v1/secrets/health` reports
-  `"resealed": all`.
+- **Key rotation.** Set the new key as `ROLL_SECRET_KEY` (or wrapped, as above) and the old one as
+  `ROLL_SECRET_KEY_PREVIOUS`. Every product seals with the new key from then on and opens with
+  either (see "The deployment key" above for the list). A roll secrets data key that opens only
+  with the previous key is resealed with the new key on first use, and the sweeper reseals the
+  rest in passes of 500 (50 of them customer-wrapped, which ask KMS), each claimed by one node:
+  projects nobody reads and deleted projects in their recovery window too, and the issuer's and the
+  digest keys' data keys. Each seal records which deployment key made it (its id), and health
+  counts those, opening nothing and writing nothing: roll secrets is done with the previous key
+  once `GET /v1/secrets/health` reports `"resealed": all`. A data key written before roll recorded
+  the id counts as not resealed until the sweeper has opened it once. Other products reseal only
+  what they write again: the edge's certificates at renewal, roll-access's audit chain head at its
+  next row, its digest and MCP Events keys at their scheduled rotation (90 days), and sandboxes at
+  their next start; the rest (apps variables, authenticator seeds, SSO secrets, reviewer keys, chat
+  tokens, webhooks, search cluster secrets, sinks and MCP upstream credentials, previews'
+  variables) stay sealed with the previous key until they're set again. So keep
+  `ROLL_SECRET_KEY_PREVIOUS` set after roll secrets reports `"resealed": all`: drop it only once
+  each of those was written again, or when losing what wasn't (people enrol their authenticator
+  again, owners enter their keys again) is the point, as after a leak.
+- **A wrong key serves nothing.** A deployment key that opens none of the store's data keys (a
+  typo, or a rotation without `ROLL_SECRET_KEY_PREVIOUS`) is refused at start: every roll secrets
+  route answers 503 `wrong_key` saying so, and no digest or issuer key is made under it. Restart
+  with the store's key.
+- **Several nodes.** A node whose deployment keys don't include the one the store last recorded
+  (one not yet restarted while others rotated, without the next key below) neither breaks nor
+  replaces what the others wrote: a write that would append to an audit log the new key MACed
+  fails with 503 and leaves the head as it was, and it makes no signing key of its own. Rotate a
+  fleet in two steps, as the next point says, and no node is ever in that state.
+- **Rotating a fleet.** Nodes restart one at a time, so for a while some have the new key and some
+  the old. `ROLL_SECRET_KEY_NEXT` is a key a node opens with (and checks MACs with) but never seals
+  with, so the two halves read each other's writes:
+  1. On every node, add `ROLL_SECRET_KEY_NEXT=<new key>` and restart them one by one. Nothing is
+     sealed with it yet.
+  2. On every node, set `ROLL_SECRET_KEY=<new key>`, `ROLL_SECRET_KEY_PREVIOUS=<old key>`, and drop
+     `ROLL_SECRET_KEY_NEXT`; restart them one by one. A node already moved seals with the new key,
+     which the nodes not yet moved open as their next key; they seal with the old one, which the
+     moved nodes open as their previous key. Audit heads MACed on either side check on both.
+  3. Drop `ROLL_SECRET_KEY_PREVIOUS` as "Key rotation" says.
+
+  With a key service, `_KMS_NEXT` (`_GCP_KMS_NEXT`, …) holds the next key wrapped. A sealed start
+  takes no previous or next key: finish a rotation before starting sealed.
 - **Values are bound to their row.** The associated data names the project, the secret's id and its
   version. A ciphertext copied to another row, project or version doesn't decrypt.
+- **Rotating a project's data key.** `POST …/kms/rotate-data-key` (`roll secrets kms
+  rotate-data-key`; admin) makes a new data key, which seals everything from then on; older ones
+  are kept only until nothing is sealed under them, as Vault's keyring and Infisical's project keys
+  rotate.
+  - **The key ring.** A rotated project's `dek` is `v2:`: every data key it holds (the current one
+    first, each with its id) and the fingerprint key, sealed by the deployment key as one, and
+    wrapped again by the customer's key where one wraps it (the rotation asks KMS then, outside any
+    write). The fingerprint key was derived from the project's first data key and stays through
+    rotations, so fingerprints keep comparing (it opens nothing).
+  - **Each value names its key.** A value sealed by any key but the project's first starts with two
+    marker bytes and the key's id, then the nonce, ciphertext and tag. The first key's (id 0) carry
+    none, as every value did before, so the old format reads as it is. The associated data doesn't
+    change: still the row's.
+  - **Re-encryption.** The sweeper re-encrypts everything sealed with the project's data key: values
+    and their whole history, change requests' pending values, managed credentials' parts, GitHub
+    App lease tokens, encryption keys' versions, value requests' keys, notify URLs, and every
+    registration's keys and credentials (CAs, SSH CAs, ACME bindings, SaaS rotators, public
+    certificates and their ACME accounts, rotators, databases outside roll, GitHub Apps, syncs,
+    audit sinks, Snowflake, Atlas, directories, Kubernetes clusters). `data_keys.rs` lists them,
+    and a test fails on a file that seals with a project's data key without being listed. One-time
+    shares (sealed by the client), value requests' answers and backups (sealed to someone else's
+    key) aren't under the data key. It goes in batches of 500 rows: each read, re-encrypted, then
+    written in one write that also renews the node's claim on the project (a node that lost the
+    claim writes nothing), up to 20,000 rows a sweep. Every row is a compare-and-swap on the
+    ciphertext read, so a write in between wins, and a round that changed anything is followed by
+    another. Fingerprints, versions and digests don't move, so nothing redeploys for it.
+  - **Destroying the older key.** Once a whole round finds every row under the current key, and that
+    round began 10 minutes after the rotation (longer than any request holds a key ring it read),
+    the ring is sealed again with the current key alone, written only if it's still what was read
+    and the node still holds the claim, and the audit log says so (`project.data_key`). A row that
+    opens with no key held keeps the older key (`GET …/kms` counts it as `unreadable`): nothing is
+    destroyed while something it might open is left. A rotation while the last one's older key is
+    still held is a 409 (`rekeying`). `GET …/kms` says how many sealed things are still under older
+    keys, and health how many projects are re-encrypting.
+  - **What it's for.** A data key that leaked (a memory dump, a debugger on a node) stops opening
+    anything the store holds once its rotation's older key is destroyed, and no key seals an
+    unbounded number of values. It doesn't reach copies of the database: a backup or snapshot from
+    before the older key was destroyed holds that key too, sealed by the deployment key ("Purge and
+    retention", "Database copies").
+  - **Rolling it out.** A node from before rotation opens `v1:` data keys only: it refuses a `v2:`
+    ring (500 for that project) and doesn't read a value that names a key, so it never seals
+    anything under a key it doesn't know. It reads and writes every project nobody rotated as
+    before, since new nodes seal with key 0, unmarked, until a rotation. Finish upgrading every node
+    before rotating a project's data key.
 - **Fingerprints.** Each version stores `fp`, the first 8 bytes of HMAC-SHA256(fingerprint key,
   value), where the fingerprint key is derived from the project's data key. The overview grid uses
   fingerprints to flag environments whose values differ, without revealing any value. They reveal
@@ -1099,8 +1283,9 @@ roll secrets unseal                                   # each holder: their share
   posts first. It can't be set beside `ROLL_SECRET_KEY`,
   `ROLL_SECRET_KEY_KMS`, `ROLL_SECRET_KEY_GCP_KMS`, `ROLL_SECRET_KEY_AZURE_KV`,
   `ROLL_SECRET_KEY_VAULT_TRANSIT`, `ROLL_SECRET_KEY_PKCS11` or their
-  `_PREVIOUS`: finish a rotation (health reports `"resealed": all`)
-  before starting sealed, and split the new key.
+  `_PREVIOUS` and `_NEXT` (nor `ROLL_SECRET_KEY_PREVIOUS` or `_NEXT`): finish a rotation (health
+  reports `"resealed": all`, and the other products' data is written again: "Encryption", "Key
+  rotation") before starting sealed, and split the new key.
 - **Unsealing.** `POST /v1/secrets/unseal {"share": "rlks_…"}` takes one share and answers the
   progress, `{"sealed": true, "have": 1, "need": 3}`; `GET` answers the same without a share. No
   answer or log carries a share. `roll secrets unseal` reads the share without echo on a terminal
@@ -1466,14 +1651,33 @@ new version of its secret, and a delete makes a tombstone version, so history is
 
 After a leak and a rotation, the old value shouldn't stay readable in history.
 `POST …/secrets/{key}/purge?path= {before_version?}` (`admin`) drops the stored ciphertext of the
-key's older versions (default: all but the current one), which nothing can decrypt again. The
-history rows stay, marked `purged`, so history still says what changed and when. Revealing a purged
-version answers 404. A rollback that would need a purged value leaves that key as it is and says so
-in its `warnings`. A project can also keep old values for a while only
+key's older versions (default: all but the current one) from the database. The history rows stay,
+marked `purged`, so history still says what changed and when. Revealing a purged version answers
+404. A rollback that would need a purged value leaves that key as it is and says so in its
+`warnings`. A project can also keep old values for a while only
 (`PATCH /v1/secrets/projects/{project} {history_days}`, 1–3650, `null` for good): the sweeper purges
 versions older than that, never a secret's current version. `roll secrets purge` and a retention
 shorter than the project's say what they destroy and ask for the environment's or the project's
 name before they go ahead; where there's no terminal to ask on, they refuse unless `--yes`.
+- **Change requests.** A request carries its proposed values only while it can still be applied
+  (open, approved) or reopened (rejected): applying, closing it or its going stale drops them in
+  the same write, so what it wrote lives only in the key's history, where purge reaches it, and
+  `…/requests/{id}/values` answers 409 for it. A rejected request that proposed a value for the
+  purged key is closed and its values dropped by the purge, and retention does the same to
+  rejected requests older than `history_days`.
+- **Database copies.** A purge isn't crypto-shredding: a copy of the database from before the purge
+  (a backup, a snapshot, point-in-time recovery) still holds the ciphertext and the data key that
+  sealed it, sealed by the deployment key, so whoever has both that copy and that deployment key
+  reads the purged value. Rotating the project's data key ("Rotating a project's data key") doesn't
+  change that: the copy holds the older data key too, and destroying it in the live database
+  doesn't reach the copy. A purge is final against a copy once whatever opens the copy's data key
+  is gone:
+  - **the deployment key**: rotate it ("Key rotation") and destroy the old one once roll secrets
+    reports `"resealed": all`, after every product it seals for no longer needs it; or
+  - **the customer's key**, for a project with one: move the project to a new KMS key (`PUT …/kms`)
+    and schedule the old key's deletion in KMS, which copies from before the move are wrapped by.
+
+  Until then the value stays readable in such a copy until the copy expires.
 
 ### References
 
@@ -1517,6 +1721,18 @@ shared with the others, with both sides' consent:
 
 1. The owning project's admin **exports** a folder to a project: `PUT …/environments/{env}/exports?path=`
    `[{project}]` (admin on that folder; audited `exports.set`). `roll secrets exports add <project>`.
+   Sharing with a project it isn't shared with yet decides who reads the folder, so it's an admin's
+   on their standing role (D16: 403 for a time-boxed elevation; an admin's token acts on its
+   person's standing role). From a protected environment, or a folder under a change policy, it's
+   also their own signed-in call, as that folder's imports are (403 `needs_session` for any token,
+   an admin's or `roll login`'s, and for a call through roll's MCP server; the operator's token
+   is unchanged). The route's catalogue row stays `admin`: it can't tell a protected folder from
+   any other, and unsharing (a shorter list) is any admin's, a token's too, so an incident can end
+   a share at once. Each export is bound to who made it (`created_by`: the person, or a person's
+   token until it ends) and counts on every read only while they're still an admin of
+   the folder on their standing role: removed, demoted, or only elevated there, it stops (and an
+   elevation later never brings it back). Exports that stay keep their maker when the list
+   changes.
 2. That project's admin **imports** it like any folder, naming the project:
    `{"project": "<id>", "environment": "production", "path": "/shared"}` (admin on the importing
    folder, since every reader of it will read the shared values; refused with 403 unless the folder
@@ -2050,8 +2266,10 @@ A link is `{kind, ref, field, mode, options}`:
   holds it: it keeps working for `grace_minutes`, then the sweeper revokes it. A delete meant to end
   what the key reaches (an unlinked resource; a deleted service, whose folder roll apps' purge
   deletes so) asks for `retire_now` (an op's
-  field, `?retire_now=true` on a key's or a folder's `DELETE`, `Secrets::delete_folder_as_maker`'s
-  argument): with the delete's own permission, every credential the key held ends now, the
+  field, `?retire_now=true` on a key's or a folder's `DELETE`, the argument of
+  `Secrets::delete_folder_as_maker` and of `Secrets::delete_keys_as_maker`, which takes only the named
+  keys out of a folder as their stored maker may now, as roll apps does with a moved service's
+  link keys): with the delete's own permission, every credential the key held ends now, the
   current one and a previous version's still in its grace, each once no remaining key holds it
   (a pair's other key, a key of the same folder: a folder's delete takes them all). They're
   revoked after the change commits (a failed revoke is the sweeper's, at once), and a
@@ -2064,12 +2282,25 @@ A link is `{kind, ref, field, mode, options}`:
   who stays but is narrowed (a developer limited to `development`, an admin made viewer, an
   elevation ended) loses at once the leases issued to them, or through a token of theirs, in the
   folders they may no longer reveal, each a `lease.revoke` row naming them (`member_changed`, after
-  the role's change, outside any transaction); the ones their role still reveals keep working. A
+  the role's change, outside any transaction); the ones their role still reveals keep working. The
+  same goes when the environment changes under them: protecting it (a developer's role reaches
+  only environments that aren't protected) or renaming it (rules name environments by slug)
+  revokes, after the change commits, each live lease there whose holder (the person or token it
+  was issued to, as they are now) may no longer reveal its key, with a `lease.revoke` row saying
+  why ("…, it was protected"). Folder policies decide approvals, not who reads, so they narrow
+  nothing. A
   long-running consumer renews instead of restarting: `POST …/leases/{id}/renew` pushes the expiry
   out by the link's TTL (at most 30 days from issue), and the provider follows where the product
   enforces its own expiry (a Postgres role's `VALID UNTIL`). A resource no longer the project's (moved
-  to another project, or off the canvas) isn't renewed: 409, and its lease ends when it's due. `roll run --watch` renews its leases
-  every 10 minutes. `Values.dynamic` names the keys that hold one, for a consumer that can't renew
+  to another project, or off the canvas) isn't renewed: 409, and its lease ends when it's due. An
+  answer that issues one says when each lease ends (`lease_ends`). `roll run --watch` renews each
+  lease at two thirds of the life it has left, a failed renewal tried again well before it ends
+  (["Renewing leases"](#renewing-leases)), revokes the ones a restart replaced once the command holding them has stopped,
+  and revokes the last ones when the command ends (`--keep-leases` leaves them to their TTL).
+  `roll run` without `--watch` execs the command, so nothing renews them: it says so on stderr,
+  naming the keys and when each lease ends (the lease list's `expires_at`), and runs anyway, since a
+  migration or a one-off job is done long before its TTL. Something long-running wants `--watch`,
+  or a link with a longer `ttl`. `Values.dynamic` names the keys that hold one, for a consumer that can't renew
   (a service that scales to zero refuses them). Only
   the lease's metadata is stored, never the credential.
 - **When a secret, an environment or the project goes**, what it issued is revoked first, while
@@ -2215,7 +2446,9 @@ person while they can sign in and their session allows it (an admin account alwa
 token as its person even once it ends, a token with no person by its own rules while roll-access
 honours it, the operator always. A writer who left, was narrowed or whose token ended stops the
 link: a live or dynamic key resolves to nothing, with a problem saying who linked it (never as the
-operator for them); a managed one isn't rotated (`relink`, 409, and `rotation_failing`) and keeps its
+operator for them), and a live one's part of its folder's digest moves to "lapsed" at once (the
+resource isn't read for the digest either), so `roll run --watch`, syncs and every watcher see the
+change; a managed one isn't rotated (`relink`, 409, and `rotation_failing`) and keeps its
 last credential until someone who may links it again. A leak's rotation goes on regardless: ending
 a leaked credential comes first. Health lists each such key (`link_lapsed`).
 
@@ -4367,7 +4600,12 @@ long-lived public keys on every server. Servers trust one CA key (`TrustedUserCA
   environment's `SSH_CERT` and `SSH_KEY` (`--cert`, `--identity` for other keys; a dynamic link gets
   a pair for this session), writes them to a private temporary directory (0700, the key 0600), runs
   `ssh -i … -o CertificateFile=… -o IdentitiesOnly=yes` with the rest of the arguments, deletes both
-  when it exits, and exits with ssh's code. A person never handles the key. Hosts the project's
+  when it exits, and exits as ssh did. It deletes them too when roll is ended first: from before the
+  key is written, a Ctrl-C (while it's still being read, before ssh has the terminal), SIGTERM or
+  SIGHUP (a closed terminal) removes the directory and ends roll by the same signal; once ssh
+  runs, SIGTERM and SIGHUP are passed on to it (a Ctrl-C from the terminal reaches ssh itself), and
+  the directory goes when ssh exits. On Windows, Ctrl-C and Ctrl-Break before ssh starts, and
+  closing the console, logging off or shutting down while it runs, do the same. A person never handles the key. Hosts the project's
   SSH CAs sign are trusted by their CA (their `@cert-authority` lines are added after the user's own
   `known_hosts`, which keeps any host the user accepts), so there's no "trust this host?" on first
   use. `--key` and `sign-user` read only a public key line: given a private key's path they read
@@ -4599,7 +4837,7 @@ roll secrets transit sign NAME | verify NAME SIGNATURE | hmac NAME | public NAME
 roll secrets transit import NAME [--vault-version N]                                # the key on stdin
 roll secrets kubernetes [--name N] [--namespace NS] [--refresh 1h] [--url URL]   # ESO manifests
 roll secrets reach [KEY]                     # who and what can read it
-roll run [-p project] [-e production] [--path /] [--env-file .env]… [--allow-unresolved] [--totp-codes] [--watch] [--mask | --no-mask] [--allow NAME]… [--fallback FILE [--fallback-max-age 7d]] -- <command…>
+roll run [-p project] [-e production] [--path /] [--env-file .env]… [--allow-unresolved] [--totp-codes] [--watch [--keep-leases]] [--mask | --no-mask] [--allow NAME]… [--fallback FILE [--fallback-max-age 7d]] -- <command…>
 roll ssh [-p project] [-e production] [--cert SSH_CERT] [--identity SSH_KEY] -- <ssh arguments…>
 roll completions bash|zsh|fish|powershell
 ```
@@ -4629,7 +4867,11 @@ roll completions bash|zsh|fish|powershell
   any segments, the whole name: `release/*` matches `release/1.2`; the longest matching pattern
   wins, else `environment`). It sits beside roll code's `unstored_credentials`. Any other key, and
   anything that looks like an API URL, a token or a value, is named and ignored: a repository never
-  chooses where a token goes.
+  chooses where a token goes. A pattern, a project or a path holding a control character (a
+  terminal escape: one could erase the line that says `branch ** → staging` and write another) or a
+  bidi control is ignored too, and everything of the file roll prints (what it suggests, what it
+  ignored, the file's path) has those characters written as escapes (`\u{1b}`), so the table the
+  approval shows is the table approved.
   - It's used only once the person has approved that exact table for that directory: `roll secrets
     setup` with no flags shows it and asks in a terminal, `roll secrets setup --approve` approves it
     in a script. The approval keeps the directory and a SHA-256 of the table as used in
@@ -4670,7 +4912,11 @@ roll completions bash|zsh|fish|powershell
   whose name is a loader's, a shell's, a runtime's or a tool's (`PATH`, `HOME`, `LD_*`, `DYLD_*`,
   `NODE_*`, `npm_config_*`, `GIT_*`, `PYTHON*`, `JAVA_*`, `SSH_*`, `*_OPTS`, `*_OPTIONS`,
   `*_PROXY`, `CC`, `MAKEFLAGS`, and names whose value is itself a command: `CMAKE_*`, `CCACHE_*`,
-  `GOCACHEPROG`, `VIMINIT`, `MANOPT`, `RSYNC_RSH`, `DBUS_*_BUS_ADDRESS`…, in any case; a few inert ones such as `NODE_ENV` and `RUST_LOG`
+  `GOCACHEPROG`, `VIMINIT`, `MANOPT`, `RSYNC_RSH`, `DBUS_*_BUS_ADDRESS`, `FCEDIT`,
+  `KUBECTL_EXTERNAL_DIFF`…; the prompts a shell expands with command substitution: bash's `PS0`
+  to `PS4` and `PROMPT_COMMAND`, zsh's `PROMPT`, `PROMPT2` to `PROMPT4`, `RPROMPT`, `RPROMPT2`,
+  `RPS1`, `RPS2`, `SPROMPT` and `PROMPT_EOL_MARK` under `PROMPT_SUBST`; glibc's `GLIBC_TUNABLES`;
+  in any case; a few inert ones such as `NODE_ENV` and `RUST_LOG`
   are set) is left out and named on stderr (`not set here (they'd steer this machine's programs;
   --allow NAME sets one anyway): NODE_OPTIONS`), never its value. `--allow NAME` (repeatable, any
   case) sets one for that run. The shell's own variables and an env file's plain values are this
@@ -4741,6 +4987,11 @@ roll completions bash|zsh|fish|powershell
     group) and roll exits non-zero, saying the token was refused: the process it fed doesn't
     outlive it. Anything else (no answer, a 5xx, a refusal of one read) keeps it running and
     trying. `roll secrets render --watch` does the same, its file left as it was.
+  - **Dynamic credentials end with what used them.** Each lease is renewed at two thirds of the
+    life it has left, and a renewal that got no answer, a 429 or a 5xx is tried again with a
+    backoff, well before the lease ends (["Renewing leases"](#renewing-leases)); a restart revokes the ones it replaced once the old command has stopped, and the command's end
+    revokes the last ones (best effort, a failure named by the lease's route). `--keep-leases`
+    leaves them to their TTL.
 - `roll secrets edit` opens the folder's own keys as a `.env` in `$EDITOR` (a 0600 file under
   `$XDG_RUNTIME_DIR` when there is one, removed after; vim and emacs started without their swap,
   backup, undo, viminfo, auto-save and lock files, which would keep values beside it or past a
@@ -4889,8 +5140,10 @@ exist) never falls back, and neither does a file older than `--fallback-max-age`
   offline), else from the token. A workload identity's tokens change at every login, so it needs
   `ROLL_FALLBACK_KEY`, and a login that gets no answer goes on to the file.
 - "Can't be reached" is a network error or a 5xx, from the login, the project's lookup or the
-  values; a 4xx (a revoked token, a customer's key that refused: 423) or an answer that isn't
-  roll's never falls back. With `--fallback`, rolld gets 5 s to connect and 30 s to answer.
+  values; a 4xx (a revoked token, a customer's key that refused: 423), a redirect, or an answer
+  that isn't roll's never falls back. The 503s of a node with the wrong deployment key
+  (`wrong_key`) and of an audit that has to be written and can't (`no_key`) are 5xx too, so the run
+  starts from the file: its values were read, and audited, when they were fetched. With `--fallback`, rolld gets 5 s to connect and 30 s to answer.
 - The project as asked for (`-p`), the project, environment, folder and fetch time are associated
   data: a file can't be swapped for another project's or environment's, or edited to look fresher.
 - It's written 0600 through a new file renamed over the old one. Only what resolved cleanly is
@@ -6223,6 +6476,10 @@ with no keys left, a new restore takes the project over. In order:
    a warning says why. The restore's audit row says whether it came back.
 2. **Environments and keys.** Values are written before any environment is protected, so a restore
    isn't a change request; managed links issue fresh credentials from the restored registrations.
+   That holds for the protection the empty project was born with too (production needing approvals
+   under the policy's `production_approvals`): the restore's own writes into the project it claimed
+   go in, and the protection stays. An archive that protects anything needs the restorer to decide
+   for others, as setting that protection does.
 3. **Identities and syncs**, in one write, with no maker: identities come back disabled and syncs
    paused, with the reason `restored from a backup`. Each identity is checked first as making it
    is: its TTL, an AWS one's role pattern, a machine one's empty fields, an OIDC one's issuer URL
@@ -6332,7 +6589,9 @@ would go, so it carries the shape of the configuration and no value.
 - `roll://ENV/KEY` is a key in this project's environment, `roll://ENV/folder/sub/KEY` one in a
   folder, `roll://PROJECT@ENV/KEY` one in another project (its name, or its `prj_…` id with a
   scoped token; a name that more than one project has, under different owners, is refused: give
-  the id). Segments are letters, digits, `-`, `_` and `.` (never `.` or `..`).
+  the id). An environment is its slug, folders are letters, digits, `-` and `_`, and a key is a
+  key's name. One parser decides what is a reference (`roll_secrets_ref::Reference::parse`, as
+  every product's): exactly `roll://`, so ` roll://…` or `ROLL://…` is an error, never plain text.
 - In the dashboard, a key's menu has **Copy reference**: the reference to the folder it's shown
   in, so it resolves to what that folder reads (its own value, an import, an inherited one). On a
   page that isn't https the browser has no clipboard, and the note shows the reference to copy.
@@ -6342,6 +6601,12 @@ would go, so it carries the shape of the configuration and no value.
   plain values as written, references resolved, and the file's entries win over the environment's
   (the shell's own variables still win over both unless `--override`). A file such as
   `DB_URL=roll://production/DATABASE_URL` and `PORT=8080` runs with production's value and 8080.
+- `roll run` resolves the references in its own environment too, as `op run` does: `docker run -e
+  DB_URL=roll://production/DATABASE_URL`, a CI job's `env:`, a manifest's. They're this machine's
+  own settings, as trusted as an env file: the same audited reads under the caller's access, named
+  on stderr (`resolving this shell's roll:// references: DB_URL`), masked as roll's values are, and
+  kept in `--fallback`'s file as an env file's are. Like the shell's own variables they win over the
+  environment's values, unless `--override`; a malformed one is an error naming the variable.
 - `roll secrets render` resolves references in a template where they stand (a reference runs to
   the first space, quote, bracket or comma) and fills `${KEY}` around them; neither kind of value is
   read again as a template.
@@ -6349,7 +6614,8 @@ would go, so it carries the shape of the configuration and no value.
   caller's own access: a reference to an environment the token can't read fails, naming it, and so
   does one to a key that isn't set or doesn't resolve. Nothing new runs on the server.
 - `roll run --watch` and `roll secrets render --watch` follow every environment a file references
-  too (their digests), and renew each dynamic credential's lease at its own project.
+  too (their digests, asked together, so ten folders wait for the slowest rather than their sum),
+  and renew each dynamic credential's lease at its own project.
 - A dotenv file is read as every `.env` is ("Quoting" under `roll run`): one `KEY=value` per
   line, a quoted value going on over as many lines as it takes; a quote nothing closes is refused,
   and its errors name the line, never its text.
@@ -6527,7 +6793,14 @@ minutes.
 `roll secrets find STRIPE_KEY` (or `GET /v1/secrets/search?key=`) lists every project, environment
 and folder that holds a key, among those the caller may read (a token, its own project's), with its
 version, when it changed and whether it's linked: never its value. `STRIPE_*` finds every key that
-starts with `STRIPE_`. For rotating an organisation-wide key: where is it, so nothing is missed.
+starts with `STRIPE_`, case-sensitive as keys are (`stripe_*` finds nothing), on one node and in a
+cluster alike. For rotating an organisation-wide key: where is it, so nothing is missed.
+- Only the projects the caller's grant names are read (a token's project, a person's
+  memberships), as a key range on an index: other tenants' rows are never scanned. A token limited
+  to some keys finds those keys.
+- It answers `{places, truncated}`: at most 500 places, from at most 100,000 rows read. `truncated`
+  says there are more; narrow the key (a longer prefix, or the exact key) for the rest.
+- 30 searches a minute per caller, across every node (429 past it).
 In the dashboard, "Set everywhere…" under an exact key's places then gives each place one new value:
 one change per environment, a change request where it's protected, and a linked place rotated by
 its provider instead; each place's outcome is listed, so a refusal in one doesn't hide the rest.
@@ -6550,7 +6823,10 @@ open it.
   routes are public; the id is 120 random bits.
 - Creating, opening (with the opener's address) and revoking are in the project's audit log.
   `GET …/shares` lists a project's shares (never their ciphertext); `DELETE …/shares/{id}` revokes
-  one. A project has at most 200 open at once.
+  one: its maker's or a project admin's. The maker is the person, however they made it, so a
+  share `roll secrets share` made through `roll login` is revoked from their dashboard too, and
+  after `roll logout`. The same goes for cancelling a secret request and ending or renewing a
+  lease. A token with no person counts only as itself. A project has at most 200 open at once.
 - **It opens at its maker's rights now.** Opening checks that whoever made it may still `reveal`
   where it came from, or in the project for one without `from` (`registration_reaches`: a
   person's token stands for its person). One whose maker was removed, demoted or disabled ends
@@ -7484,6 +7760,9 @@ maker both reach `admin` there. An admin account's review is recorded as the per
 so it counts while they're still an admin (or their session has `admin` there); only the
 operator's own (`ROLL_ADMIN_TOKEN`, no session) is recorded as `operator` and counts as
 recorded. An approver list names an admin by their `usr_…` (or a role), not as `operator`.
+Reviewing is itself a person's signed-in call (or the operator's token): any other token, and a
+call through roll's MCP server, gets 403 `needs_session`, asked by `review_request` as well as at
+the gate, so the tokens' and logins' approvals above are ones recorded before that.
 
 Approvals are counted **per person**, and kept from the request's author by person: a request
 and each review record the person behind their principal (`person`: a session's user, an admin
@@ -7578,7 +7857,10 @@ they read them, and they can't). When their account is disabled (an admin, SCIM)
 admin's or is deleted, rolld calls `Secrets::person_offboarded`, which runs the same hook in every
 project holding an open share, a live lease, a shared folder or a key bound to hosts they made
 (themselves, or a token or identity of theirs) and in their memberships' projects, never one only
-others made things in (`SecretsMemberRechecks` counts them): a disabled person counts as no
+others made things in (`SecretsMemberRechecks` counts them). It looks only at what's theirs:
+roll-access lists every grant they own, ended ones too (`Grants::try_grants_of`), and the
+identities those or they made, so it reads their rows alone, never every token's in the
+deployment; a lookup that fails is an error (rolld logs it), never "they made nothing". A disabled person counts as no
 member anywhere (docs/accounts.md, "Offboarding"). Enabled again, they get nothing back.
 
 So removing or demoting a member stops or narrows what they made at once. rolld asks roll-accounts
@@ -8214,7 +8496,10 @@ approval). A request:
   environment's `approvers`, a folder policy's) is checked when it's written: each is a member of
   the project who may review there now (an admin of it on their standing role, `usr_…`), a group
   that exists, a role (`role:admin`, `role:owner`…), `operator`, or a `token:`/`identity:` id; 400
-  for anything else, so a typo or someone outside the project is never named. A restore keeps an
+  for anything else, so a typo or someone outside the project is never named. A list must also
+  name someone who could approve now (a group with an admin of the project in it, a role someone
+  here has with admin there): one that names nobody is a 400 too, since its gate could never be
+  met and only a bypass would move a request; an empty list is by design (any admin). A restore keeps an
   archive's lists as they were (one who isn't a member here never approves, and is never mailed);
 - **mails each person who may approve it** when it opens (every kind: a change, an environment's
   delete, a leak's rotation), and again when it's reopened after a reject: the project's members
@@ -8253,7 +8538,11 @@ approval). A request:
   roll's MCP server): it discards others' reviews. Withdrawing it is still `…/close` (its author,
   or an admin there on their standing role);
 - applies as one change when approved (`…/apply`), and only if no key it touches changed since it
-  was opened (otherwise it is `stale` and must be refreshed);
+  was opened (otherwise it is `stale` and must be refreshed), and only while its author may still
+  make each change it carries, as they are now (their person; a person's token stands for them even
+  once it ends): one who left the project, was narrowed or demoted, or whose token with no person
+  was revoked makes it `stale` (409 naming them), whatever its approvals or a bypass: the
+  approvers vouched for a change from someone on the team;
 - can be applied without approvals by a caller with `admin` passing `{"bypass": true, "reason":
   "…"}` (`roll secrets requests apply ID --bypass --reason …`). With a **`bypass` list** on the
   environment's protection (`{"bypass": ["usr_…", "group:<id>", "role:owner"]}`, at most 50; a role
@@ -8423,6 +8712,18 @@ activity show it as "approved by …". This is how roll secrets does access requ
 `reveal` an approver grants, as Infisical's and 1Password's): a token that asks for `reveal`.
 Listing metadata isn't audited. Revealing, exporting, resolving and every write are.
 
+**When a read's row can't be written.** A write and its audit row commit together, or neither
+does. A read of values is answered first and its row written beside it, so by default a read whose
+row can't be written (the database failing, the log's head refused) still answers, and the failure
+is only in rolld's log: such a read goes unaudited. `ROLL_SECRETS_AUDIT_REQUIRED=1` (rolld's
+environment; `on`/`true` too, off unless set) makes reveals, exports, resolves, request reveals,
+one-time codes and backups answer only once their row is committed, else 503 `no_key` ("the read's
+audit row couldn't be written"), as Vault refuses a request no audit device logs. Reads are still
+written in batches, so it costs a wait on the batch, not a transaction each.
+
+**One key's rows** (`GET …/audit?key=K`) come from an index written with each row, not a scan of
+the project's log; rows from before the chain began (they have no `seq`) aren't found by key.
+
 **An admin account's session** acts with the operator's rights but is recorded as its person:
 `actor` is their `usr_…`, and `as_operator` is `true` (in CSV, an `as_operator` column), so the row
 still says it had the operator's rights. Vault's audit entries name the token's entity whatever its
@@ -8477,7 +8778,8 @@ days, and each project's rows are a hash chain roll signs hourly ("Tamper eviden
   up one task for at most its timeout. Each pass takes the due sinks longest-waiting first, and
   drains a sink that's behind batch after batch for up to 5 s (the pass for up to 20 s), renewing
   its claim at each batch. A failed batch is sent again after 1, 2, 4… minutes, at most an hour
-  apart; the sink's `status` is `error` with its `error` (the host and what failed, never the URL),
+  apart, and no sooner than an endpoint that answered 429 or 503 with `Retry-After` (seconds or a
+  date) asked, up to that hour: a peer's header never sets a longer wait; the sink's `status` is `error` with its `error` (the host and what failed, never the URL),
   `failing_since` and `retry_at`, and health says `sink_failing` once it has failed for 30 minutes.
 - **A test event**: `POST …/audit/sinks/{id}/test` (`roll secrets sinks test ID`, the dashboard's
   send button) sends one event (`action` `sink.test`, `"test": true` beside `events`, no audit row in
@@ -8565,7 +8867,9 @@ removes one of theirs (an admin, any). Creating and removing one is in the audit
 
 Delivery follows the feed as any follower does. A subscription keeps a cursor, starting at the
 head when it's made. One worker on each node (`Secrets::sweep_notifications`, every 5 s) takes up
-to 200 subscriptions with new events, the longest waiting first (`due_at`: when each was last taken,
+to 200 subscriptions with new events (the project's newest row with an event, `audit_heads.event_seq`,
+past the cursor: reads move the audit head but carry no event, so they make none due; one behind only
+by rows without an event is taken at most every 15 minutes), the longest waiting first (`due_at`: when each was last taken,
 or its retry), and claims each in a write (a hold, compare-and-swap on its cursor). A pass sends at
 most 200 messages, and one subscription at most 20 events or 10 seconds of sending; the rest go on
 the next pass, so no subscription holds a pass or starves the others. It reads the events after the
@@ -8800,6 +9104,10 @@ with signed digests, so such a change shows:
 - **Older rows** written before the chain have no `seq` or hash: they count as `unchained`, the
   chain starts at the first row after them, and they're dropped by age as before. A row written by
   a node still running an older roll during an upgrade shows as `unchained` too.
+- **A deleted log**: every project's head is made, MACed, with the project (one from before has
+  its head made once, at the first start with the deployment key). Rows and head deleted together
+  don't read as a new log: `verify` reports `head` for a project with changes or chained rows and
+  no head, and roll writes nothing to it (a write there fails with 500).
 - **What it can't show without a sink**: someone holding both the database and `ROLL_SECRET_KEY`
   can rewrite anything and sign it again, MAC and digests alike. Someone who can write only the
   database can put back a copy of its rows and head from earlier: once that copy's newest digest is
@@ -8820,7 +9128,7 @@ isn't in the workspace is 404.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/secrets/health` | | `{ok, fips, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"pkcs11"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days) |
+| `GET /v1/secrets/health` | | `{ok, error?, fips, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"pkcs11"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, rekeying, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `rekeying`: projects still re-encrypting after a data key rotation; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days; `error`: why a wrong deployment key serves nothing, when it is one, and every route then answers 503 `wrong_key`) |
 | `GET`, `POST /v1/secrets/unseal` | `{share}` (`POST`) | `{sealed, have?, need?, error?}`: a sealed node's progress (public; see "Starting sealed"); 429 with `Retry-After` past the limits |
 | `GET` | | `{project, environments: Environment[], previews: number, history_days: number \| null, validity_checks: "on" \| "off", leaks: {rotate: "managed" \| "off"}, breakglass: string[], deletion: {window_days, holds: string \| null}}` (`deletion`: what deleting the workspace project takes with it, as its refusal says it, and how many days it stays recoverable; `leaks.rotate`: "When a value leaks") |
 | `PATCH` | `{history_days?, validity_checks?: "on" \| "off", leaks?: {rotate: "managed" \| "off"}, breakglass?: string[]}` (`breakglass`: who may push past a pre-receive hook, at most 100 of a pusher's login through one hook's token, `alice@token:<id>` (taken once that token's hook has named a pusher), a bare `alice` (bound to the one scan-only token whose hook has named alice; 400 when none has, or several have), `token:<id>` and `*`; `[]` no one; a list that lets anyone past is a standing admin's signed-in session or the operator's (an elevation 403, any other token or a call through roll's MCP server 403 `needs_session`), `[]` any admin's; the answer is the list as stored, and `breakglass_hooks: {"token:<id>": name}`, each bound scan-only token's name as roll-access has it now) | what changed, as given (`admin`; validity checks audited as `validity.checks`, leak rotation as `leaks.rotate`, break glass as `scan.breakglass`) |
@@ -8839,7 +9147,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/folder-policies` | | `FolderPolicy[]` |
 | `PUT /environments/{env}/folder-policies?path=` | `{approvals?, approvers?, approval_ttl_days?}` | `FolderPolicy` (`admin`: a standing admin's signed-in session or the operator, any other token or a call through roll's MCP server 403 `needs_session`; `approval_ttl_days` 1–30, kept when absent, 7 for a new policy) |
 | `DELETE /environments/{env}/folder-policies?path=` | | 204; 404 when the folder has none (`admin`, as `PUT`) |
-| `GET /environments/{env}/folders?path=` | | `{path, folders: Folder[]}` |
+| `GET /environments/{env}/folders?path=` | | `{path, folders: Folder[], can: Action[]}` (`can`: of `read`, `reveal`, `write`, `delete` and `admin`, what the caller may do in the folder, or be asked for at the gate (`ask`); a rule limited to some keys counts. The dashboard offers only these; every request is still decided on its own) |
 | `POST /environments/{env}/folders` | `{path}` | 201 `Folder` |
 | `DELETE /environments/{env}/folders?path=&retire_now=` | | `{change: Change \| null}` (`retire_now=true`: every key's, as a delete's; other people's personal values under it go too, but `keys` counts only shared keys and the caller's own, and `change` is `null` when it deleted only others', as the change view shows it) |
 | `GET /environments/{env}/imports?path=` | | `Import[]` |
@@ -8876,7 +9184,7 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/reach/cut-off?path=&key=` | `{why, tokens?, identities?, leases?, placeholders?, shares?, syncs?, backups?, freeze?}` | `CutOff`: what was cut, what was left to the operator (`skipped`: tokens reaching beyond the project) and what failed, with why (a project admin's; idempotent) |
 | `DELETE /environments/{env}/reach/cut-off?path=` | | 204: the folder's freeze lifted (a project admin's by their standing role, never an elevation's: 403; 404 when it isn't frozen) |
 | `GET /environments/{env}/digest?path=&since=&wait=` | | `{digest}` (read: changes when the values would; a rule limited to some keys gets the digest of those keys alone, which no other key's write moves; a live link counts its value's keyed fingerprint as the product answers, read at most every 10 s, and at once when roll rotates it or the product's own password, reset or restore route changes it). With `since` (a digest the caller has) and `wait` (seconds, at most 25), a long poll: it answers as soon as the digest differs, else with the same one when `wait` runs out (at most 32 held per caller, an admin's session counting as its person and not as the one `operator`, and each login of a workload identity on its own; at most 512 per workload identity, so a fleet on one identity still holds its polls; and 4096 per node; past that it answers at once); `roll run --watch`, `roll secrets render --watch` and every runtime client's watch (TypeScript, Go, Python, Java, .NET and Ruby) use it (and roll apps' redeploys in process, through `SecretSource::wait_digest`: one held poll per environment), so a change to the project's own values reaches them in a second or two (a live link's product-side change, or another project's shared folder, within about 10 s) |
-| `POST /environments/{env}/resolve` | `{path?, consumer, seal_to?, seal_version?, untrusted?, dynamic?, codes?, placeholders?, placeholder_minutes?, maker?}` | `Values` or `{sealed, context, problems, leases, dynamic, linked, followed, placeholders}` (`placeholders: true`: each key bound to hosts is an `rlph_…` placeholder in `values`, named in `placeholders`, for 1 to 43,200 minutes (default 1,440); refused for a workload identity's login; `maker`: who made the consumer, who must reveal here; not a sensitive key's for a reader that couldn't read it unless its binding has `untrusted`; not a key holding a reference, which is left out as a problem; `dynamic: false`: a consumer that can't renew leases, such as a preview's service, gets no dynamic credential; those keys are left out, named in `dynamic`; a key linked to a resource the ephemeral environment branched is left out and named in `followed`, in the clear beside a sealed box: names only) |
+| `POST /environments/{env}/resolve` | `{path?, consumer, seal_to?, seal_version?, untrusted?, dynamic?, codes?, placeholders?, placeholder_minutes?, maker?}` | `Values` or `{sealed, context, problems, leases, lease_ends, dynamic, linked, followed, placeholders}` (`placeholders: true`: each key bound to hosts is an `rlph_…` placeholder in `values`, named in `placeholders`, for 1 to 43,200 minutes (default 1,440); refused for a workload identity's login; `maker`: who made the consumer, who must reveal here; not a sensitive key's for a reader that couldn't read it unless its binding has `untrusted`; not a key holding a reference, which is left out as a problem; `dynamic: false`: a consumer that can't renew leases, such as a preview's service, gets no dynamic credential; those keys are left out, named in `dynamic`; a key linked to a resource the ephemeral environment branched is left out and named in `followed`, in the clear beside a sealed box: names only) |
 | `GET /environments/{env}/changes?before=&limit=` | | `Change[]` newest first (without the changes that only wrote another person's personal values; `keys` never counts those) |
 | `POST /environments/{env}/changes` | `Batch` | 201 `Applied` |
 | `POST /environments/{env}/diff` | `{dotenv} \| {json}, path?` | `{added, changed, same, missing, references, linked}`: a local copy against the folder by fingerprint, names only (`reveal`, audited) |
@@ -8888,14 +9196,14 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/requests?state=&limit=&before=` | | `Request[]`, newest first (200 at most); with `limit` (1-200) or `before`: `{requests: Request[], next?}`, `next` the next page's `before` while more may follow (`state` filters in SQL, one of `Request.state`'s or a 400, folder reach after it: a page is read again, 10 times at most, until it's full) |
 | `POST /environments/{env}/requests` | `Batch` | 201 `Request` of the shared ops (the caller's `type: "personal"` ops are written with it, needing no approval; 400 when there are no others) |
 | `GET /environments/{env}/requests/{id}` | | `Request` |
-| `GET /environments/{env}/requests/{id}/values?key=&path=` | | `RequestValue[]` (`reveal`; audited: the value now and the one proposed; `key`: that item alone, 404 when the request doesn't change it) |
+| `GET /environments/{env}/requests/{id}/values?key=&path=` | | `RequestValue[]` (`reveal`; audited: the value now and the one proposed; `key`: that item alone, 404 when the request doesn't change it; 409 once it's applied, closed or stale, when it carries no value) |
 | `POST /environments/{env}/requests/{id}/review` | `{verdict: "approve"\|"reject", comment?}` | `Request` |
 | `POST /environments/{env}/requests/{id}/apply` | `{bypass?, reason?}` (`reason` required with `bypass`, audited; `bypass` as rollback's) | `Request` |
 | `POST /environments/{env}/requests/{id}/close` | | `Request` |
 | `POST /environments/{env}/requests/{id}/reopen` | | `Request` (its author, or a standing admin from their signed-in session or the operator: 403 for an elevation, 403 `needs_session` for a token or a call through roll MCP; 409 unless it's `rejected`: every review dropped, `open`, its approvers mailed again) |
 | `GET /links` | | `LinkTarget[]` |
 | `GET /leases` | | `Lease[]` |
-| `DELETE /leases/{id}` | | 204 (whoever may delete there, or the caller it was issued to while it may still reveal there; 403 for another's) |
+| `DELETE /leases/{id}` | | 204 (whoever may delete there, or the person it was issued to, from any of their sessions and tokens, while they may still reveal there; 403 for another's) |
 | `POST /leases/{id}/renew` | `{ttl_minutes?}` | `Lease` (as ending one: `delete` there, or the caller it was issued to with `reveal`) |
 | `GET /placeholders` | | `PlaceholderRecord[]`, newest first, where the caller may read (never the placeholder) |
 | `DELETE /placeholders?consumer=` | | `{ended}`: the consumer's live placeholders the caller may `delete` |
@@ -8918,7 +9226,7 @@ isn't in the workspace is 404.
 | `PUT /required` | `Required[]` | `Required[]` (replaces the list; `admin`) |
 | `GET /shares` | | `Share[]` newest first |
 | `POST /shares` | `{ciphertext, note?, views?, ttl_minutes?, from?: {environment, path?, key}}` | 201 `Share` (`from`: the key the value came from, `reveal` there) |
-| `DELETE /shares/{id}` | | 204 |
+| `DELETE /shares/{id}` | | 204 (whoever made it, from any of their sessions and tokens, or an admin; 403 for another's) |
 | `GET /syncs` | | `{syncs: Sync[], kinds: SyncKind[]}` |
 | `POST /syncs` | `NewSync` | 201 `Sync & {signing_secret?}` (shown once; `admin`) |
 | `POST /syncs/preview` | `NewSync` | `{names, credentials, missing_credentials, unknown_keys}`: what it would push, before it exists (`admin`; names only, the platform isn't called) |
@@ -8929,7 +9237,7 @@ isn't in the workspace is 404.
 | `POST /v1/secrets/shares/{id}/open` (public) | | `{ciphertext}` (one open used) |
 | `POST /environments/{env}/value-requests?path=` | `NewValueRequest` | 201 `ValueRequest` with its `token` (`rlq_…`, only here) and `link` (`write` on the folder) |
 | `GET /value-requests` | | `ValueRequest[]` newest first (never a key or a token) |
-| `DELETE /value-requests/{id}` | | 204 (whoever asked, or an admin of the folder) |
+| `DELETE /value-requests/{id}` | | 204 (whoever asked, from any of their sessions and tokens, or an admin of the folder) |
 | `GET /v1/secrets/value-requests/{token}` (public) | | `{id, note, keys, expires_at, public_key, asked_by, project}` (who asked and the project, as roll knows them now); 404 for anything but a live token; 410 `gone` once answered, expired or cancelled, or once whoever asked can't write there (which closes it) |
 | `POST /v1/secrets/value-requests/{token}/answer` (public) | `{values: Record<string, Sealed>}` | 204; 410 `gone`; 429 past 5 a minute per request or 10 per address |
 | `GET /audit/verify?since=` | | `AuditVerification`: the chain walked from its start (or the last digest before `since`) and the first break; `legacy` (digests the issuer key signed before the digest key) and `pulled` (digests on pulled keys, and the good digest covering each) when there are any |
@@ -8949,7 +9257,8 @@ isn't in the workspace is 404.
 | `POST /scan` | `{candidates: string[], breakglass?: boolean, pusher?: string, refs?: string[]}` (at most 20,000 candidates and 100 refs; `breakglass`: the push it checks goes through anyway, audited as `secrets.scan.breakglass`, 403 unless the project's `breakglass` list names the token, or `pusher` through this token; `pusher` and `refs` go in the audit row as text, as the hook's word) | `{index, environment, key?, path?}[]`: candidates that are values, in the environments and folders the caller may `scan`, with `key` and `path` only where it may also `read` ("On the git server: a pre-receive hook"); only candidates of 16 characters or more with fair entropy, in each part someone who knows the value's shape wouldn't know, are tried, never sensitive or personal values; 429 past 600 calls or 400,000 tried candidates a minute, or 2,000,000 an hour, per token, 60 calls or 200,000 a minute, or 1,000,000 an hour, per token and `pusher`, or 2,000,000 a minute or 10,000,000 an hour per project, naming the budget and when it has room again |
 | `POST /validity` | `{credentials: {value, pair?}[]}` (at most 200; `pair`: an AWS access key id's secret access key) | `{validity_checks: "on" \| "off", results: Checked[]}`, one per credential in order (`write` on the project); while checks are off, `results` is empty and nothing is asked. `Checked` is `{fingerprint, kind, result: "live" \| "invalid" \| "unknown", account?, checked_at?, why?, rotator?: "aws-iam" \| "github-app"}` ("Is it live?") |
 | `GET /unstored/{fingerprint}` | | `Checked`: a credential's last check (`read`; 404 when it hasn't been checked) |
-| `GET /kms` | | `{key: string \| null}`: the customer-managed key wrapping the project's data key (admin) |
+| `GET /kms` | | `{key: string \| null, data_key: {current, older: number[], rotated_at: number \| null, left, unreadable}}`: the customer-managed key wrapping the project's data key, and its data keys: the current one's id, older ones still held, how many sealed things are still under them and how many of those open with no key held (admin; "Rotating a project's data key") |
+| `POST /kms/rotate-data-key` | | `{data_key}` as above: a new current data key; the sweeper re-encrypts what the older one sealed, then destroys it (admin, audited `project.data_key`; 409 `rekeying` while the last rotation's is still under way) |
 | `PUT /kms` | `{key}` (a KMS key's ARN) | `{key}` after encrypting and decrypting with it (admin; 400 when roll can't use it) |
 | `DELETE /kms` | | `{key: null}`: the data key sealed by roll's deployment key alone again (admin) |
 | `GET /aws-roles` | | `AwsRole[]` (`read` on the project) |
@@ -9059,7 +9368,7 @@ isn't in the workspace is 404.
 | `POST /transit/{name}/hmac/verify` | `{input, hmac}` or `{items: […]}` | `{valid}` or `{items}` (`write`: it answers guesses) |
 | `GET /transit/{name}/public` | | `TransitPublicKey[]`: `{version, public_key (base64), pem, jwk}` for every version (`read`) |
 | `GET /v1/secrets/whoami` | | `{principal, project?, scopes?, personal}` (`personal`: the caller can own personal values, "Secrets") |
-| `GET /v1/secrets/search?key=` | | `Place[]`: every project, environment and folder holding `key` (`PREFIX*` for a prefix) that the caller may read; never values |
+| `GET /v1/secrets/search?key=` | | `{places: Place[], truncated}`: every project, environment and folder holding `key` (`PREFIX*` for a prefix, case-sensitive) that the caller may read, key by key; never values. `truncated`: there are more (over 500 places, or 100,000 rows read). 429 past 30 searches a minute |
 | `GET /v1/secrets/deleted` | | `DeletedProject[]`: `{project, name, environment?, deleted_at, deleted_by, purge_at}` for each deleted project, and each deleted environment (`environment`) of a project that isn't, in its recovery window that the caller may recover, soonest purged first |
 | `POST /recover` | | `{project, name, recovered_at, rotated, rotation_failed: string[]}`: a deleted project back, with its workspace project and canvas (`admin`, or the person whose project it was; audited as `project.recover`) |
 
@@ -9139,7 +9448,7 @@ type Change = { seq: number; environment: string; path: string; message: string;
 type ChangeDetail = Change & { items: Item[]; state?: { key: string; path: string; version: number; fp: string; comment: string; tags: string[]; link: Link | null; at: number }[] };
 // what: added | changed | deleted | comment | tags | link | rotated
 type Version = { version: number; seq: number; op: "set" | "delete"; what: string[]; purged: boolean; fp: string | null; comment: string; tags: string[]; link: Link | null; at: number; by: string };
-type Values = { values: Record<string, string>; problems: { key: string; problem: string }[]; leases: string[]; dynamic: string[]; linked: string[]; links?: Linked[]; plain?: string[]; withheld: string[]; sensitive: string[]; followed: Followed[]; placeholders?: Placeholder[]; digest?: string; seq?: number }; // digest (with ?digest=1, not with seq or at): the folder's `…/digest`, taken just before this read; seq: with ?seq= or ?at=, the change the values are as of; links: linked's keys with what each links, {name, kind, ref} (the provider's resource kind and the resource; names only), so a consumer that replaces some resources with its own (roll apps' environments with data of their own) leaves out only the keys reaching those; placeholders: keys bound to hosts answered as rlph_… in values (a resolve that asked); plain: of linked, keys whose link field isn't a credential (a host, a port), which a consumer hiding secret values in logs may show (every other value is a secret); followed: keys linked to what the ephemeral environment's preview branched, not in values; leases: ids of dynamic credentials issued; dynamic: the keys holding one; linked: keys from any link (addresses a consumer on another network rewrites)
+type Values = { values: Record<string, string>; problems: { key: string; problem: string }[]; leases: string[]; lease_ends?: Record<string, number>; dynamic: string[]; linked: string[]; links?: Linked[]; plain?: string[]; withheld: string[]; sensitive: string[]; followed: Followed[]; placeholders?: Placeholder[]; digest?: string; seq?: number }; // digest (with ?digest=1, not with seq or at): the folder's `…/digest`, taken just before this read; seq: with ?seq= or ?at=, the change the values are as of; links: linked's keys with what each links, {name, kind, ref} (the provider's resource kind and the resource; names only), so a consumer that replaces some resources with its own (roll apps' environments with data of their own) leaves out only the keys reaching those; placeholders: keys bound to hosts answered as rlph_… in values (a resolve that asked); plain: of linked, keys whose link field isn't a credential (a host, a port), which a consumer hiding secret values in logs may show (every other value is a secret); followed: keys linked to what the ephemeral environment's preview branched, not in values; leases: ids of dynamic credentials issued; lease_ends: when each of them ends (ms, the lease list's expires_at; absent with none: a consumer renews before then without asking, "Renewing leases"); dynamic: the keys holding one; linked: keys from any link (addresses a consumer on another network rewrites)
 type ValuesDelta = Values & { delta: boolean; digest: string; basis?: string; removed: string[]; stamps: Record<string, string> }; // delta: only the keys changed since the answer held are in values (and their stamps in stamps), removed the names it no longer answers, every list the folder's whole; not delta: the full set, every key's stamp; basis (sent back with the next claim) absent when the stamps couldn't be worked out
 type Grid = { path: string; environments: string[]; rows: { key: string; cells: Record<string, Cell | null>; status: "same" | "different" | "missing"; required: boolean }[]; folders: string[]; previews: number };
 type Reach = { environment: string; path: string; key: string | null; protected: boolean; untrusted: boolean; tokens: Holder[]; identities: Holder[]; syncs: { id: string; kind: string; target: unknown; last_synced_at: number | null }[]; placeholders: { id: string; key: string; consumer: string; maker: string | null; through: string; expires_at: number }[]; projects: string[]; imported_by: string[]; truncated: boolean; readers: { actor: string; last_at: number; reads: number }[]; uncounted: string }; // untrusted: checks, sandboxes and previews may read it (not protected)
@@ -9207,7 +9516,9 @@ type Approval = { id: string; by?: string[]; until?: number }; // by: who approv
 ## Tables
 
 ```sql
-projects(project_id PK, dek TEXT, seq INTEGER, created_at)          -- dek: the sealed data key
+projects(project_id PK, dek TEXT, seq INTEGER, created_at, dek_rotated_at, rekey_since, rekey_claim,
+         rekey_claimed_at, rekey_cursor)  -- dek: the sealed data key (v1:) or key ring (v2:);
+         -- rekey_*: while older data keys are held: since when, the node re-encrypting, where it is
 environments(id PK, project_id, slug, name, position, kind, base_id, labels, expires_at,
              protected, approvals, approvers, created_at, UNIQUE(project_id, slug))
 folders(env_id, path, created_at, PRIMARY KEY (env_id, path))
@@ -9347,6 +9658,32 @@ once after each change and then reused (`Secrets::digest_of`, read.rs):
   readers with different permissions compute in either order after a change: each gets its own
   digest.
 
+**Home's Health.** `GET /v1/secrets/findings` (Home, `roll secrets health --all`) asks the Health
+of every project the caller may read: an operator's is every project on the server. Each node keeps
+a project's Health as worked out with every right (`health::HealthCache`), never one caller's
+answer. Each finding carries what a caller needs to be told of it (read on its folder, its
+environment or the whole project, admin, reveal for a weak value or a public key's kind, whether
+they see decoys), and each request keeps what its caller may see, then names owners and dismissals
+and sorts. Where a view decided (a required key an import or the base supplies, a sensitive key a
+sync's target holds), a caller whose view isn't the operator's (a rule on some environments,
+folders or keys, an untrusted consumer) gets it worked out again from their own view. A kept Health
+is reused while the project's change number and audit head stand still (every write moves the
+first; reads of values, leaks, dismissals, a decoy's use and settings each write an audit row), and
+for at most a minute, for what writes no row of the project (the clock, members, other products'
+rights, roll's policy). The daily reminders work Health out afresh. A node keeps at most 200,000
+findings across projects; past that the least recently used go. `missing` takes each folder's view once, however many required keys it has.
+Measured 2026-12-06 on ai-server with a throwaway test (not kept) on SQLite, a debug build: 200
+projects of 20 keys and two required keys each (1,000 findings), the operator's Home asked six
+times in a row, before (`b0d66ad0b`) and after.
+
+| | before | after |
+| --- | --- | --- |
+| the first load | 1.23 s | 0.60 s |
+| each load after it (median of five) | 1.23 s | 7.9 ms |
+
+The first load halves because `missing` stopped taking a view per key. The ones after it are a
+read of every project's change number and audit head, then each caller's filter.
+
 `… --example bench -- stampede 100,1000` has that many identities hold one folder's digest (9,900
 keys), then changes one key and times every identity's conditional read (a miss: the first
 digest after the change) and then its read (`digest=1`, as `roll run --watch` asks), 64 at a
@@ -9381,6 +9718,27 @@ still covers 304s, and a product changing its own password.
 
 Every lookup by key inside a request is a hash map (a grid of ~11k keys over 5 environments took
 3.07 s before that, 0.43 s after, on a debug build).
+
+### Data key rotation
+
+`cargo run -p roll-secrets --release --example bench -- rekey 10000 5` writes 10,000 fake keys
+five times (50,000 versions plus 10,000 current values), rotates the project's data key, and runs
+the sweeper's re-encryption step until the older key is destroyed. Measured once on 2026-12-07 on
+ai-server, SQLite, release, under load averages of 37 to 55:
+
+| | |
+| --- | --- |
+| the rotation (`POST …/kms/rotate-data-key`) | 168 ms |
+| a pass of 20,000 rows (read, re-encrypted, written back 500 to a write) | 300–379 ms |
+| passes 4–7: the last row, then the round that finds every row under the new key and destroys the older one | 418, 118, 55 and 11 ms |
+| all 60,000 rows, to the older key destroyed | 2.75 s in 7 passes (46 µs a row) |
+
+At rolld's sweep every 30 s, that project is done in about three and a half minutes, plus the
+10 minutes' grace before the older key goes. A row costs a decryption and an encryption of its
+value and a compare-and-swap; versions are read in their `(project_id, seq)` index's order, so a
+pass doesn't sort the project's history. The round that only checks reads every row again and
+decrypts it once with the current key (a row whose bytes merely start like the current key's id
+must still open with it).
 
 ### Delta reads
 

@@ -143,6 +143,21 @@ CREATE TABLE IF NOT EXISTS link_keys (
     at INTEGER NOT NULL,
     PRIMARY KEY (service, env, kind, ref)
 ) WITHOUT ROWID;
+-- A moved service's link keys roll secrets didn't delete from a project it left (`project`'s
+-- folder of `env`): `names` (JSON), tried again at its next move or delete
+-- (`Apps::leave_link_keys`), and by the prune sweep when `maker` (who offered or made the move, as
+-- roll secrets records a maker) is known, at `next_at`, `why` the last refusal. Kept past the
+-- service's purge: a row goes only once its keys are gone.
+CREATE TABLE IF NOT EXISTS left_link_keys (
+    service TEXT NOT NULL,
+    project TEXT NOT NULL,
+    env TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    names TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (service, project, env, kind, ref)
+) WITHOUT ROWID;
 -- Who chose a variable's roll:// reference into another environment (roll secrets' maker): each
 -- deploy reads it as them.
 CREATE TABLE IF NOT EXISTS variable_makers (
@@ -150,6 +165,15 @@ CREATE TABLE IF NOT EXISTS variable_makers (
     env TEXT NOT NULL,
     name TEXT NOT NULL,
     maker TEXT NOT NULL,
+    PRIMARY KEY (service, env, name)
+) WITHOUT ROWID;
+-- A reference kept before roll apps bound references that the deploys couldn't bind to who set it
+-- (nobody named, or roll secrets refused them): not tried again until the variable is written.
+CREATE TABLE IF NOT EXISTS variable_bind_tries (
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    name TEXT NOT NULL,
+    reference TEXT NOT NULL,
     PRIMARY KEY (service, env, name)
 ) WITHOUT ROWID;
 -- A remote build cache (Turborepo, Nx), one a project's environment and source (`ns`,
@@ -1005,12 +1029,17 @@ CREATE INDEX IF NOT EXISTS service_transfers_to ON service_transfers (to_project
 CREATE INDEX IF NOT EXISTS service_transfers_from ON service_transfers (from_project, created_at);
 ";
 
-/// Variable values at rest: AES-256-GCM under a key derived from `ROLL_SECRET_KEY` (or the node's
-/// own key file), with the row's identity as associated data. Stored as base64 of
+/// Variable values at rest: AES-256-GCM under a key derived from the deployment key (or the
+/// node's own key file), with the row's identity as associated data. Stored as base64 of
 /// `rav1 ‖ nonce ‖ ciphertext`. It also holds the key mails' unsubscribe links are signed with,
-/// derived from the same secret (so every node checks a link any node made).
+/// derived from the same secret (so every node checks a link any node made). Sealed and signed with
+/// the current deployment key; opened and checked with the previous and next ones too, while a
+/// rotation runs (docs/secrets.md, "Key rotation").
 #[derive(Clone)]
-pub struct Sealer(Aes256Gcm, [u8; 32]);
+pub struct Sealer(roll_keyring::Ring<SealerKey>);
+
+#[derive(Clone)]
+struct SealerKey(Aes256Gcm, [u8; 32]);
 
 impl std::fmt::Debug for Sealer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1019,22 +1048,38 @@ impl std::fmt::Debug for Sealer {
 }
 
 impl Sealer {
+    /// One secret alone (a node's own key file).
     pub fn new(secret: &str) -> anyhow::Result<Sealer> {
+        Ok(Sealer(roll_keyring::Ring::of(Sealer::key(secret)?)))
+    }
+
+    /// The deployment key: its current key seals, every one opens.
+    pub fn with_keys(keys: &roll_keyring::DeploymentKeys) -> anyhow::Result<Sealer> {
+        Ok(Sealer(keys.ring(Sealer::key)?))
+    }
+
+    fn key(secret: &str) -> anyhow::Result<SealerKey> {
         anyhow::ensure!(secret.trim().len() >= 32, "the apps sealing key must be at least 32 characters");
         let key = Sha256::digest(format!("roll-apps-variables:{}", secret.trim()).as_bytes());
         let links = Sha256::digest(format!("roll-apps-unsubscribe:{}", secret.trim()).as_bytes());
-        Ok(Sealer(Aes256Gcm::new_from_slice(&key).expect("32-byte key"), links.into()))
+        Ok(SealerKey(Aes256Gcm::new_from_slice(&key).expect("32-byte key"), links.into()))
     }
 
     /// The key an email notification's one-click unsubscribe link is signed with.
     pub(crate) fn unsubscribe_key(&self) -> &[u8] {
-        &self.1
+        &self.0.sealing().1
+    }
+
+    /// Whether `check` holds for a key a link may have been signed with (the previous and next
+    /// deployment keys' too).
+    pub(crate) fn any_unsubscribe_key(&self, mut check: impl FnMut(&[u8]) -> bool) -> bool {
+        self.0.any(|k| check(&k.1))
     }
 
     fn seal(&self, aad: &str, value: &str) -> String {
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).expect("system randomness");
-        let ct = self.0.encrypt(Nonce::from_slice(&nonce), Payload { msg: value.as_bytes(), aad: aad.as_bytes() }).expect("encrypt");
+        let ct = self.0.sealing().0.encrypt(Nonce::from_slice(&nonce), Payload { msg: value.as_bytes(), aad: aad.as_bytes() }).expect("encrypt");
         let mut out = b"rav1".to_vec();
         out.extend_from_slice(&nonce);
         out.extend(ct);
@@ -1049,7 +1094,7 @@ impl Sealer {
             return Err(bad());
         }
         let (nonce, ct) = rest.split_at(12);
-        let pt = self.0.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: aad.as_bytes() }).map_err(|_| bad())?;
+        let pt = self.0.open(|k| k.0.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: aad.as_bytes() }).ok()).ok_or_else(bad)?;
         String::from_utf8(pt).map_err(|_| bad())
     }
 }
@@ -1252,6 +1297,13 @@ pub struct Snapshot {
     pub vars: BTreeMap<String, String>,
     #[serde(default)]
     pub sealed: BTreeSet<String>,
+    /// Who chose each `roll://` reference then (roll secrets' maker), by variable: a rollback
+    /// restores them with the values. Only for `project`'s (a transfer leaves its makers behind).
+    #[serde(default)]
+    pub makers: BTreeMap<String, String>,
+    /// The project the service was in then; None: a snapshot from before makers were kept.
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 pub type LinkRow = (LinkKind, String, String, Option<crate::integrations::Minted>);
@@ -1282,7 +1334,7 @@ pub struct ServiceRow {
     pub build: Build,
     pub run: Run,
     pub created_at: i64,
-    /// The template it was made from (`mysql`, `mongodb`), kept for its life: it stays private, and a link
+    /// The template it was made from (`mysql`, `mongodb`, `rabbitmq`), kept for its life: it stays private, and a link
     /// to it reads its credentials ([`crate::template::Template`]).
     pub template: Option<String>,
 }
@@ -1447,6 +1499,22 @@ fn json<T: serde::de::DeserializeOwned>(s: &str) -> code_sql::Result<T> {
     serde_json::from_str(s).map_err(|e| code_sql::Error::Conversion(e.to_string()))
 }
 
+/// A service leaving project `from`: the link keys roll apps still records in its folders there
+/// (a same-owner move deleted the rest first, `Apps::leave_link_keys`; a transfer deletes them
+/// right after, `Apps::leave_moved_link_keys`) are kept as left behind in `from`, to be deleted as
+/// `maker` (who made or offered the move) or tried again by its next move or delete, and are no
+/// longer this project's. How many links'.
+fn leave_link_keys(c: &code_sql::Conn<'_>, id: &str, from: &str, now: i64, maker: Option<&str>) -> Result<usize> {
+    c.execute(
+        "INSERT INTO left_link_keys (service, project, env, kind, ref, names, at, maker, next_at) SELECT service, ?, env, kind, ref, names, ?, ?, ? FROM link_keys WHERE service = ? AND names <> '[]' \
+         ON CONFLICT (service, project, env, kind, ref) DO UPDATE SET names = excluded.names, at = excluded.at, maker = excluded.maker, why = NULL, next_at = excluded.next_at",
+        params![from, now, maker, now + LEFT_KEYS_RETRY_MS, id],
+    )?;
+    let left: i64 = c.query_row("SELECT COUNT(DISTINCT kind || ':' || ref) FROM link_keys WHERE service = ? AND names <> '[]'", [id], |r| r.get(0))?;
+    c.execute("DELETE FROM link_keys WHERE service = ?", [id])?;
+    Ok(left as usize)
+}
+
 /// The move itself, inside a write ([`Store::move_service`], [`Store::accept_transfer`]): a
 /// service of `to` already named `name` is a conflict; what it used so far stays `from`'s; its
 /// previews' hostnames go to `to`'s preview domain.
@@ -1505,7 +1573,42 @@ fn close_alerts_of(c: &code_sql::Conn<'_>, service: &str, at: i64) -> code_sql::
     Ok(())
 }
 
-const TRANSFER_COLS: &str = "id, service, service_name, from_project, to_project, by_actor, created_at, expires_at, state, decided_by, decided_at, settled_at, stopped_at, revoked_at";
+/// How long left link keys wait before the prune sweep tries them again.
+pub const LEFT_KEYS_RETRY_MS: i64 = 3_600_000;
+
+/// The link keys a move left in one environment's folder of a project the service left
+/// (`left_link_keys`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LeftKeys {
+    pub service: String,
+    pub project: String,
+    pub env: String,
+    pub names: LinkNames,
+    /// Who they're deleted as, at their rights then: who offered or made the move, as roll
+    /// secrets records a maker. None: a move before roll apps kept who.
+    pub maker: Option<String>,
+}
+
+const LEFT_COLS: &str = "service, project, env, kind, ref, names, maker";
+type LeftRow = (String, String, String, String, String, String, Option<String>);
+
+fn left_row(r: &code_sql::Row<'_>) -> code_sql::Result<LeftRow> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+}
+
+/// Rows by service, project and environment, oldest first: the newest move's maker wins.
+fn group_left(rows: Vec<LeftRow>) -> Vec<LeftKeys> {
+    let mut out: BTreeMap<(String, String, String), LeftKeys> = BTreeMap::new();
+    for (service, project, env, kind, r, names, maker) in rows {
+        let Ok(kind) = LinkKind::parse(&kind) else { continue };
+        let left = out.entry((service.clone(), project.clone(), env.clone())).or_insert_with(|| LeftKeys { service, project, env, names: LinkNames::new(), maker: None });
+        left.names.insert((kind, r), serde_json::from_str(&names).unwrap_or_default());
+        left.maker = maker.or(left.maker.take());
+    }
+    out.into_values().collect()
+}
+
+const TRANSFER_COLS: &str = "id, service, service_name, from_project, to_project, by_actor, created_at, expires_at, state, decided_by, decided_at, settled_at, stopped_at, revoked_at, offered_by";
 
 /// A transfer as kept, a pending one past its expiry read as `expired` (`now`: the database's clock).
 fn transfer_row(r: &code_sql::Row<'_>, now: i64) -> code_sql::Result<Transfer> {
@@ -1527,6 +1630,7 @@ fn transfer_row(r: &code_sql::Row<'_>, now: i64) -> code_sql::Result<Transfer> {
         settling: state_is_accepted && r.get::<_, Option<i64>>(11)?.is_none(),
         stopped: r.get::<_, Option<i64>>(12)?.is_some(),
         revoked: r.get::<_, Option<i64>>(13)?.is_some(),
+        offered_by: r.get(14)?,
         offered: None,
     })
 }
@@ -1541,6 +1645,11 @@ pub struct Transfer {
     pub to_project: String,
     /// Who offered it.
     pub by: Option<String>,
+    /// Who offered it, as roll secrets records a maker (`operator`, `usr_…`, `token:<id>`): the
+    /// service's link keys leave its old project's folders as them, at their rights then
+    /// ([`crate::Apps::leave_moved_link_keys`]). Only from what rolld's gate put on the offer.
+    #[serde(skip)]
+    pub offered_by: Option<String>,
     pub created_at: i64,
     pub expires_at: i64,
     /// `pending`, `accepted`, `cancelled` or `expired`.
@@ -1573,6 +1682,8 @@ pub struct Offered {
 pub struct Accept<'a> {
     pub id: &'a str,
     pub by: Option<&'a str>,
+    /// Who offered it, as roll secrets records a maker ([`Transfer::offered_by`]).
+    pub offered_by: Option<&'a str>,
     pub service: &'a str,
     pub from: &'a str,
     pub to: &'a str,
@@ -1856,10 +1967,16 @@ impl Store {
         // Who deleted it (`operator`, `usr_…`, `token:<id>`): its purge deletes its roll secrets
         // folders as them, at their rights then.
         db.add_column("services", "deleted_by", "TEXT")?;
+        // Who offered a transfer, and who a move's left link keys are deleted as (each as roll
+        // secrets records a maker), why they stayed last, and when the prune sweep tries again.
+        db.add_column("service_transfers", "offered_by", "TEXT")?;
+        db.add_column("left_link_keys", "maker", "TEXT")?;
+        db.add_column("left_link_keys", "why", "TEXT")?;
+        db.add_column("left_link_keys", "next_at", "INTEGER NOT NULL DEFAULT 0")?;
         // Whether other builders' files name its commands when its build doesn't say
         // (`build.read_builder_files`): a service made before they were read keeps its build.
         db.add_column("services", "builder_files", "INTEGER NOT NULL DEFAULT 0")?;
-        // The template a service was made from (`mysql`, `mongodb`).
+        // The template a service was made from (`mysql`, `mongodb`, `rabbitmq`).
         db.add_column("services", "template", "TEXT")?;
         db.add_column("runs", "instance", "TEXT")?;
         db.add_column("domains", "warned_at", "INTEGER")?;
@@ -2352,7 +2469,7 @@ impl Store {
     /// A service moved to project `to` in one write: what it used so far stays project `from`'s
     /// (as when it's deleted: the month's spend never moves with it), and a service of `to`
     /// already named `name` is a conflict.
-    pub fn move_service(&self, id: &str, from: &str, to: &str, name: &str) -> Result<()> {
+    pub fn move_service(&self, id: &str, from: &str, to: &str, name: &str, maker: Option<&str>) -> Result<()> {
         let now = self.now()?;
         self.write(|c| {
             // Links either way, again here: one made since they were read holds it too.
@@ -2360,6 +2477,7 @@ impl Store {
             if linked {
                 return Err(Error::Refused(Code::MoveBlocked, "a link was made to or from it meanwhile: remove it first".into()));
             }
+            leave_link_keys(c, id, from, now, maker)?;
             move_in(c, id, from, to, name)?;
             // An incident its checks opened ends on the old project's status page, with the move,
             // and its open alerts close there.
@@ -2379,8 +2497,8 @@ impl Store {
                 return Err(Error::Refused(Code::AlreadyOffered, format!("it's already offered ({other}): cancel that first")));
             }
             c.execute(
-                "INSERT INTO service_transfers (id, service, service_name, from_project, to_project, by_actor, created_at, expires_at, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')",
-                params![t.id, t.service, t.service_name, t.from_project, t.to_project, t.by, t.created_at, t.expires_at],
+                "INSERT INTO service_transfers (id, service, service_name, from_project, to_project, by_actor, created_at, expires_at, state, offered_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+                params![t.id, t.service, t.service_name, t.from_project, t.to_project, t.by, t.created_at, t.expires_at, t.offered_by],
             )?;
             Ok(())
         })
@@ -2429,7 +2547,7 @@ impl Store {
     /// owner's. Its answer is kept for a repeated accept ([`Store::transfer_result`]), and the
     /// transfer stays unsettled until [`Store::settle_transfer`].
     pub fn accept_transfer(&self, a: &Accept<'_>) -> Result<Accepted> {
-        let Accept { id, by, service, from, to, name, secrets } = *a;
+        let Accept { id, by, offered_by, service, from, to, name, secrets } = *a;
         let now = self.now()?;
         self.write(|c| {
             let n = c.execute(
@@ -2515,19 +2633,17 @@ impl Store {
                 c.execute("DELETE FROM variables WHERE service = ? AND env = ? AND name = ?", [service, env, n])?;
             }
             c.execute("DELETE FROM variable_makers WHERE service = ?", [service])?;
+            c.execute("DELETE FROM variable_bind_tries WHERE service = ?", [service])?;
             // Its folders are the old project's: its variables there stay there (named with the
             // old project's secrets below), and a deploy here starts as roll apps' own.
             c.execute("DELETE FROM variables WHERE service = ? AND moved = 1", [service])?;
             c.execute("DELETE FROM env_stores WHERE service = ?", [service])?;
             c.execute("DELETE FROM move_refusals WHERE service = ?", [service])?;
-            // Its links' keys in those folders are live links to its old links' resources: they
-            // stay there for whoever may delete them (its new owner can't write the old project).
-            let link_keys: i64 = c.query_row("SELECT COUNT(DISTINCT kind || ':' || ref) FROM link_keys WHERE service = ?", [service], |r| r.get(0))?;
-            c.execute("DELETE FROM link_keys WHERE service = ?", [service])?;
+            // Its links' keys in those folders are recorded as left there, and deleted from there
+            // right after this write (`Apps::leave_moved_link_keys`); what roll secrets refuses
+            // stays recorded, and is said then ([`Store::transfer_keys_left`]).
+            leave_link_keys(c, service, from, now, offered_by)?;
             let mut left_out: Vec<String> = references.iter().map(|(e, n)| format!("{e} variable {n} (a roll:// reference)")).collect();
-            if link_keys > 0 {
-                left_out.push(format!("its links' keys in its old project's roll secrets folders ({}: live links to its old links' resources, to delete there)", counted(link_keys as usize, "link")));
-            }
             let mut named_left = left_out.clone();
             if !secrets.is_empty() {
                 named_left.push(format!("its old project's secrets {}", secrets.join(", ")));
@@ -2665,6 +2781,27 @@ impl Store {
         })
     }
 
+    /// An accepted transfer's link keys roll secrets didn't delete from its old project's
+    /// folders (`kept`: by environment, key and why, the old side's to read): counted in its
+    /// answer, kept for a repeated accept, and named in the old project's trail. The answer.
+    pub fn transfer_keys_left(&self, id: &str, service: &str, from: &str, kept: &[(usize, String)]) -> Result<serde_json::Value> {
+        let now = self.now()?;
+        let links: usize = kept.iter().map(|(n, _)| n).sum();
+        self.write(|c| {
+            let result: Option<String> = c.query_row("SELECT result FROM service_transfers WHERE id = ?", [id], |r| r.get(0)).optional()?.flatten();
+            let mut answer: serde_json::Value = result.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_else(|| serde_json::json!({ "id": service, "transfer": id }));
+            let said = format!("its links' keys in its old project's roll secrets folders ({}: roll secrets didn't delete them as whoever offered it, nor as you; roll apps tries again as them, and whoever may write that project can delete them there)", counted(links, "link"));
+            match answer["left_out"].as_array_mut() {
+                Some(l) => l.push(said.into()),
+                None => answer["left_out"] = serde_json::json!([said]),
+            }
+            c.execute("UPDATE service_transfers SET result = ? WHERE id = ?", params![answer.to_string(), id])?;
+            let named: Vec<&str> = kept.iter().map(|(_, w)| w.as_str()).collect();
+            insert_event(c, now, "audit.service.transfer_keys_left", "", "", None, &serde_json::json!({ "transfer": id, "service": service, "project": from, "left_out": named }))?;
+            Ok(answer)
+        })
+    }
+
     /// An accepted transfer's answer, as its write kept it.
     pub fn transfer_result(&self, id: &str) -> Result<Option<serde_json::Value>> {
         let kept: Option<Option<String>> = self.db.query_row("SELECT result FROM service_transfers WHERE id = ?", [id], |r| r.get(0)).optional()?;
@@ -2732,7 +2869,7 @@ impl Store {
             c.execute("DELETE FROM deploy_git WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM state WHERE key LIKE ?", [format!("%:{id}/%")])?;
             c.execute("DELETE FROM status_days WHERE key LIKE ?", [format!("%:{id}/%")])?;
-            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "env_stores", "move_refusals", "link_keys", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks"] {
+            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_bind_tries", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "env_stores", "move_refusals", "link_keys", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ?"), [id])?;
             }
             match c.execute("DELETE FROM services WHERE id = ?", [id])? {
@@ -2872,7 +3009,7 @@ impl Store {
             if n == 0 {
                 return Err(Error::NotFound(format!("service {service} has no environment {env}")));
             }
-            for t in ["variables", "env_stores", "move_refusals", "link_keys", "variable_files", "error_groups", "domains", "preview_hosts", "runs", "jobs", "metrics", "deploy_keys", "env_access", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "form_submissions", "env_data", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives"] {
+            for t in ["variables", "env_stores", "move_refusals", "link_keys", "variable_files", "error_groups", "domains", "preview_hosts", "runs", "jobs", "metrics", "deploy_keys", "env_access", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_bind_tries", "variable_runtime_only", "visit_tickets", "visit_sessions", "form_submissions", "env_data", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ? AND env = ?"), [service, env])?;
             }
             // Its schedules', challenge's and base images' state goes with it.
@@ -4400,7 +4537,7 @@ impl Store {
     /// `env`'s own variables as `deployment` went live with them, and which were sealed, sealed
     /// under it (what a rollback to it restores; stored by [`Store::switch_active`]).
     pub fn seal_snapshot(&self, deployment: &str, service: &str, env: &str) -> Result<String> {
-        let snap = Snapshot { vars: self.variables(service, env)?, sealed: self.sealed_variables(service, env)? };
+        let snap = Snapshot { vars: self.variables(service, env)?, sealed: self.sealed_variables(service, env)?, makers: self.variable_makers(service, env)?, project: Some(self.service(service)?.project) };
         Ok(self.sealer.seal(&format!("snapshot:{deployment}"), &serde_json::to_string(&snap).expect("JSON")))
     }
 
@@ -4409,7 +4546,7 @@ impl Store {
         row.map(|s| {
             let json = self.sealer.open(&format!("snapshot:{deployment}"), &s)?;
             // Before sealed variables, a snapshot was the map alone.
-            Ok(serde_json::from_str(&json).or_else(|_| serde_json::from_str(&json).map(|vars| Snapshot { vars, sealed: Default::default() })).unwrap_or_default())
+            Ok(serde_json::from_str(&json).or_else(|_| serde_json::from_str(&json).map(|vars| Snapshot { vars, ..Default::default() })).unwrap_or_default())
         })
         .transpose()
     }
@@ -4468,6 +4605,7 @@ impl Store {
             c.execute("DELETE FROM move_refusals WHERE service = ? AND env = ?", [service, env])?;
             for n in unset.iter().chain(set.keys()) {
                 c.execute("DELETE FROM variable_makers WHERE service = ? AND env = ? AND name = ?", [service, env, n])?;
+                c.execute("DELETE FROM variable_bind_tries WHERE service = ? AND env = ? AND name = ?", [service, env, n])?;
             }
             for (n, m) in makers {
                 c.execute("INSERT INTO variable_makers (service, env, name, maker) VALUES (?, ?, ?, ?)", [service, env, n, m])?;
@@ -4588,8 +4726,9 @@ impl Store {
 
     /// Who set variable `name` of `env` last, by the audit log: the actor of the newest
     /// `audit.variables*` entry that sets or unsets it, when that entry is a `PATCH …/variables`
-    /// (`audit.variables`). None when the log names none (kept 90 days), or the newest is another
-    /// kind of write (a rollback's restore, a move).
+    /// (`audit.variables`) or a rollback's restore (`audit.variables.restored`: who rolled back
+    /// chose to put it back). None when the log names none (kept 90 days), or the newest is another
+    /// kind of write (a move).
     pub fn variable_setter(&self, service: &str, env: &str, name: &str) -> Result<Option<String>> {
         let rows: Vec<(String, String)> = self.db.query("SELECT kind, data FROM events WHERE service = ? AND env = ? AND kind LIKE 'audit.variables%' ORDER BY seq DESC LIMIT 1000", [service, env], |r| Ok((r.get(0)?, r.get(1)?)))?;
         for (kind, data) in rows {
@@ -4598,9 +4737,24 @@ impl Store {
             if !(names("set") || names("unset")) {
                 continue;
             }
-            return Ok((kind == "audit.variables").then(|| d["actor"].as_str().map(str::to_string)).flatten());
+            return Ok(matches!(kind.as_str(), "audit.variables" | "audit.variables.restored").then(|| d["actor"].as_str().map(str::to_string)).flatten());
         }
         Ok(None)
+    }
+
+    /// The references of `env` its deploys couldn't bind ([`Store::note_bind_tried`]), by variable.
+    pub fn bind_tried(&self, service: &str, env: &str) -> Result<BTreeMap<String, String>> {
+        Ok(self.db.query("SELECT name, reference FROM variable_bind_tries WHERE service = ? AND env = ?", [service, env], |r| Ok((r.get(0)?, r.get(1)?)))?.into_iter().collect())
+    }
+
+    /// Variable `name` of `env`, holding `reference` with no maker, couldn't be bound to who set
+    /// it: not tried again until it's written ([`Store::change_variables_made`]).
+    pub fn note_bind_tried(&self, service: &str, env: &str, name: &str, reference: &str) -> Result<()> {
+        self.execute(
+            "INSERT INTO variable_bind_tries (service, env, name, reference) VALUES (?, ?, ?, ?) ON CONFLICT (service, env, name) DO UPDATE SET reference = excluded.reference",
+            params![service, env, name, reference],
+        )?;
+        Ok(())
     }
 
     /// The environment's `roll://` references with no maker: `(name, reference)`.
@@ -4713,6 +4867,47 @@ impl Store {
 
     /// A link's [`LinkKeys`] in `env` kept; nothing to keep (no name, no request, no refusal)
     /// deletes them.
+    /// The link keys moves left in the folders of projects the service left, by project and
+    /// environment: what its next move or delete tries to delete again.
+    pub fn left_link_keys(&self, service: &str) -> Result<Vec<LeftKeys>> {
+        let rows: Vec<LeftRow> = self.db.query(&format!("SELECT {LEFT_COLS} FROM left_link_keys WHERE service = ? ORDER BY at"), [service], left_row)?;
+        Ok(group_left(rows))
+    }
+
+    /// Up to `limit` environments' left link keys whose maker is known and whose retry is due,
+    /// each claimed in the same write until [`LEFT_KEYS_RETRY_MS`] from now (so one node tries
+    /// it): the prune sweep's retry, the service purged or not.
+    pub fn claim_left_link_keys(&self, limit: usize) -> Result<Vec<LeftKeys>> {
+        let now = self.now()?;
+        self.write(|c| {
+            let due: Vec<(String, String, String)> = c.query(
+                "SELECT DISTINCT service, project, env FROM left_link_keys WHERE maker IS NOT NULL AND next_at <= ? ORDER BY service, project, env LIMIT ?",
+                params![now, limit as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let mut rows = Vec::new();
+            for (service, project, env) in &due {
+                c.execute("UPDATE left_link_keys SET next_at = ? WHERE service = ? AND project = ? AND env = ?", params![now + LEFT_KEYS_RETRY_MS, service, project, env])?;
+                rows.extend(c.query(&format!("SELECT {LEFT_COLS} FROM left_link_keys WHERE service = ? AND project = ? AND env = ? ORDER BY at"), params![service, project, env], left_row)?);
+            }
+            Ok(group_left(rows))
+        })
+    }
+
+    /// The link keys left in `project`'s folder of `env` are gone (deleted, or not there any more).
+    pub fn drop_left_link_keys(&self, service: &str, project: &str, env: &str) -> Result<()> {
+        self.execute("DELETE FROM left_link_keys WHERE service = ? AND project = ? AND env = ?", [service, project, env])?;
+        Ok(())
+    }
+
+    /// The link keys left in `project`'s folder of `env` stayed again, `why` (no value): tried
+    /// again by the prune sweep after [`LEFT_KEYS_RETRY_MS`].
+    pub fn keep_left_link_keys(&self, service: &str, project: &str, env: &str, why: &str) -> Result<()> {
+        let now = self.now()?;
+        self.execute("UPDATE left_link_keys SET why = ?, next_at = ? WHERE service = ? AND project = ? AND env = ?", params![why, now + LEFT_KEYS_RETRY_MS, service, project, env])?;
+        Ok(())
+    }
+
     pub fn put_link_keys(&self, service: &str, env: &str, kind: LinkKind, r#ref: &str, keys: &LinkKeys) -> Result<()> {
         if keys.names.is_empty() && keys.request.is_none() && keys.refused.is_none() {
             self.execute("DELETE FROM link_keys WHERE service = ? AND env = ? AND kind = ? AND ref = ?", [service, env, kind.as_str(), r#ref])?;
@@ -7277,6 +7472,10 @@ impl Store {
         self.sealer.unsubscribe_key()
     }
 
+    pub(crate) fn any_unsubscribe_key(&self, check: impl FnMut(&[u8]) -> bool) -> bool {
+        self.sealer.any_unsubscribe_key(check)
+    }
+
     /// What `person` asked of `project`'s email (`None`: everything its targets send them).
     pub fn notify_pref(&self, project: &str, person: &str) -> Result<Option<MyNotifications>> {
         let row: Option<(String, i64)> = self.db.query_row("SELECT pref, updated_at FROM notify_prefs WHERE project = ? AND person = ?", [project, person], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
@@ -7931,6 +8130,11 @@ impl Store {
         })
     }
 
+    /// Every key starting with `prefix`, and its value.
+    pub fn states_from(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        Ok(self.db.query("SELECT key, value FROM state WHERE substr(key, 1, ?) = ?", params![prefix.len() as i64, prefix], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    }
+
     pub fn set_state(&self, key: &str, value: &str) -> Result<()> {
         self.write(|c| {
             c.execute("DELETE FROM state WHERE key = ?", [key])?;
@@ -8239,6 +8443,25 @@ mod tests {
         assert!(s.publish_stale_audits(i64::MAX).unwrap().is_empty(), "once");
     }
 
+    /// A move's left link keys outlive the service's purge (their record goes only once they're
+    /// deleted), as the move's maker, and the prune sweep claims each environment's once an hour.
+    #[test]
+    fn left_link_keys_outlive_the_purge_and_are_claimed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
+        s.execute("INSERT INTO services (id, project, name, source, build, run, created_at) VALUES ('svc_a', 'prj_new', 'api', '{}', '{}', '{}', 0)", params![]).unwrap();
+        s.put_link_keys("svc_a", "production", LinkKind::Bucket, "assets", &LinkKeys { names: vec!["AWS_ACCESS_KEY_ID".into()], ..Default::default() }).unwrap();
+        s.write(|c| leave_link_keys(c, "svc_a", "prj_old", 0, Some("usr_ada"))).unwrap();
+        s.delete_service("svc_a").unwrap();
+        let left = s.left_link_keys("svc_a").unwrap();
+        assert!(matches!(&left[..], [l] if l.project == "prj_old" && l.maker.as_deref() == Some("usr_ada") && l.names.len() == 1), "{left:?}");
+        assert_eq!(s.claim_left_link_keys(50).unwrap(), left, "due: tried as its maker");
+        assert!(s.claim_left_link_keys(50).unwrap().is_empty(), "claimed for an hour: no other node tries it meanwhile");
+        s.drop_left_link_keys("svc_a", "prj_old", "production").unwrap();
+        assert!(s.left_link_keys("svc_a").unwrap().is_empty());
+    }
+
     /// Two notifiers (a handover) never queue an event twice for a target, the one whose
     /// cursor moved under it queues nothing, and a claimed delivery isn't handed out again.
     #[test]
@@ -8311,6 +8534,9 @@ mod tests {
         assert!(s.switch_active(&sw(Some("dep_new"), "dep_next", 2)).unwrap());
     }
 }
+
+/// The key names roll apps wrote for each link (kind, ref) in one environment's folder.
+pub type LinkNames = BTreeMap<(LinkKind, String), Vec<String>>;
 
 /// What one link put in a service's roll secrets folder in one environment ([`Store::link_keys`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

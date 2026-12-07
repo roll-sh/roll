@@ -13,6 +13,7 @@ import { codeApi, type CodeInfo, type Owner, type Repo } from "@/lib/code-api";
 import { managesOrg, orgsApi, type Org, type OrgMember } from "@/lib/orgs-api";
 import { orgPeople } from "@/lib/orgs-seam";
 import { useWorkspace } from "@/lib/workspace-store";
+import { ConfirmHost } from "../confirm-dialog";
 import { Connecting, ErrorNote, input, primary } from "../ui";
 import { LeaveButton, ORG_SECTIONS, OrgSettings, VisibilityButton } from "./org-settings";
 import { Empty } from "./owner-repos";
@@ -77,6 +78,7 @@ export function OwnerPeople({ org }: { org: Org }) {
   if (people === null) return <Empty>Couldn&apos;t load {org.name}&apos;s people. Reload to try again.</Empty>;
   return (
     <div className="space-y-3">
+      <ConfirmHost />
       <p className="text-[13px] text-muted">
         {people.length} {people.length === 1 ? "person" : "people"} in {org.display_name || org.name}.
         {managesOrg(org.role) && (
@@ -90,10 +92,11 @@ export function OwnerPeople({ org }: { org: Org }) {
       </p>
       <ul className="divide-y divide-line rounded-xl border border-line bg-panel">
         {people.map((p) => (
-          <li key={p.user} className="flex items-center gap-3 px-4 py-3">
+          <li key={p.user} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
             <Portrait name={p.handle} size={32} />
-            <span className="min-w-0 flex-1">
-              <Link href={`/${p.handle}`} className="block truncate text-[14px] font-medium hover:text-accent">
+            {/* Room for the name before the role and Leave: they wrap under it on a phone. */}
+            <span className="min-w-0 flex-1 basis-36">
+              <Link href={`/${p.handle}`} title={p.handle} className="block truncate text-[14px] font-medium hover:text-accent">
                 {p.handle}
                 {p.user === me && <span className="ml-1.5 text-[12px] font-normal text-subtle">you</span>}
               </Link>
@@ -101,7 +104,7 @@ export function OwnerPeople({ org }: { org: Org }) {
             </span>
             <span className="rounded-full border border-line px-2 py-0.5 text-[11px] text-muted">{p.role}</span>
             {p.user === me && <VisibilityButton org={org} member={p} onChanged={(m) => setPeople((all) => all?.map((x) => (x.user === m.user ? { ...x, public: m.public } : x)))} />}
-            {p.user === me && <LeaveButton org={org} />}
+            {p.user === me && <LeaveButton org={org} onlyOwner={p.role === "owner" && people.filter((x) => x.role === "owner").length === 1} />}
           </li>
         ))}
       </ul>
@@ -119,13 +122,17 @@ export function OwnerSettings({ owner, repos, info, org }: { owner: Owner; repos
   const item = "flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-muted transition-colors duration-150 hover:bg-panel hover:text-fg";
   return (
     <div className="grid gap-10 lg:grid-cols-[13rem_minmax(0,1fr)]">
+      {/* The public frame has no AppShell to draw roll's own "are you sure" (leave, remove). */}
+      <ConfirmHost />
       <nav className="hidden text-[13px] lg:block" aria-label="Settings">
         <ul className="sticky top-[calc(var(--public-top)+2rem)] space-y-0.5">
           {[
             ["profile", "Profile"],
-            ...(org ? ORG_SECTIONS.filter(([id]) => id !== "danger" || org.role == null || org.role === "owner") : []),
+            ...(org ? ORG_SECTIONS.filter(([id]) => (id !== "danger" || org.role == null || org.role === "owner") && (id !== "tokens" || managesOrg(org.role))) : []),
+            ["ci-runners", "CI runners"],
             ["review-apps", "Review apps"],
             ["billing", "Review spend"],
+            ["ci-usage", "CI run time"],
           ].map(([id, label]) => (
             <li key={id}>
               <a href={`#${id}`} className={item}>

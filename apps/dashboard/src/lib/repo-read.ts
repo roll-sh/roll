@@ -5,7 +5,7 @@
  * API's host ever sees that cookie. Each returns `now` so relative times match on both sides.
  */
 
-import { ApiError, isNotFound, type ChangesetSummary, type CodeApi, type Owner, type OwnerProfile, type Repo, type Tree } from "./code-api";
+import { ApiError, isNotFound, type ChangesetSummary, type CodeApi, type Owner, type OwnerProfile, type Repo, type RunFilter, type Tree } from "./code-api";
 import { topRepos } from "./owner-page";
 
 /** The current time in Unix seconds. */
@@ -159,6 +159,25 @@ export async function readChange(code: CodeApi, repo: string, number: string) {
     soft(code.statuses(repo, c.head)),
   ]);
   return { c, diff, reviews, threads, status, statuses, now: nowSeconds() };
+}
+
+/** A repo's CI runs (one page, filtered as the API filters) and its checks' names for the filter. */
+export async function readRuns(code: CodeApi, repo: string, filter: RunFilter) {
+  const [list, ci] = await Promise.all([
+    code.ciRuns(repo, { ...filter, limit: 50 }).catch((e) => {
+      // A change that isn't the repo's (404) or a filter it refuses (400): no page, said on it.
+      if (isNotFound(e) || (e instanceof ApiError && e.status === 400)) return null;
+      throw e;
+    }),
+    code.ci(repo).catch(() => null),
+  ]);
+  return { list, checks: ci?.checks.map((c) => c.name) ?? [], now: nowSeconds() };
+}
+
+/** One CI run's record. */
+export async function readRun(code: CodeApi, repo: string, number: string) {
+  const n = Number(number);
+  return { run: Number.isInteger(n) && n > 0 ? await orNull(code.ciRun(repo, n)) : null, now: nowSeconds() };
 }
 
 export async function readWork(code: CodeApi, repo: string) {

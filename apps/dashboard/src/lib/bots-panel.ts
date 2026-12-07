@@ -140,7 +140,7 @@ export const isExpandedPage = (pathname: string) => panelViewOf(pathname, () => 
  * Inside the dashboard's frame (its pages and the panel itself), a link to a bot opens the panel
  * instead of leaving the page (`components/link`); public pages outside it keep their links.
  */
-export const InShell = createContext(false);
+export const PanelLinks = createContext(false);
 
 let known: (owner: string, handle: string) => boolean = () => false;
 /** The team's store says which bots the viewer works with (`bots-team.ts`). */

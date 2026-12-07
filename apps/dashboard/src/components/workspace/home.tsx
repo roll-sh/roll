@@ -6,9 +6,9 @@ import { attention, nextSteps } from "@/lib/home-overview";
 import type { DeletedProject, ProjectFindings } from "@roll/secrets/types";
 import { allFindings, deletedProjects, recoverEnvironment, recoverProject } from "@/lib/secrets-home";
 import { toFix } from "@/lib/secrets-health";
-import { resourceKey } from "@/lib/workspace-resources";
+import type { ResourceView } from "@/lib/workspace-resources";
 import { loadWorkspace, useWorkspace, type WorkspaceState } from "@/lib/workspace-store";
-import { projectInScope, scopedOrg, useOrgs } from "@/lib/org-scope";
+import { inContext, scopedOrg, useOrgs } from "@/lib/org-scope";
 import { useContextBilling } from "@/lib/billing-summary";
 import { AppShell } from "../app-shell";
 import { Loaded, LoadFailed, SkeletonCards } from "../loading";
@@ -30,25 +30,20 @@ import { ISSUE_TITLE } from "@/lib/secrets-issues";
 export function Home() {
   const ws = useWorkspace();
   const orgs = useOrgs();
-  // The switcher's context (lib/org-scope.ts): the projects listed are its.
-  const projects = ws.projects.filter((p) => projectInScope(p, orgs.scope));
+  // The switcher's context (lib/org-scope.ts): everything below reads its projects only.
+  const { projects, inventory, loose, shows } = inContext(ws.projects, ws.inventory, orgs.scope);
   const inOrg = scopedOrg(orgs);
   const billing = useContextBilling();
   const { data: agents, problem } = useAgentsState();
-  const placed = new Set(ws.projects.flatMap((p) => p.resources.map(resourceKey)));
   const personal = orgs.scope === "personal";
-  // What's on no project is a person's own: shown in their context only.
-  const loose = personal ? [...ws.inventory.values()].filter((v) => !placed.has(resourceKey(v))) : [];
-  const ours = new Set(projects.flatMap((p) => p.resources.map(resourceKey)));
-  const inventory = new Map([...ws.inventory].filter(([k]) => ours.has(k) || (personal && !placed.has(k))));
   const ready = ws.status !== "loading";
   const known = ws.status === "ready";
-  const wants = known ? attention(ws.projects, ws.inventory) : [];
+  const wants = known ? attention(projects, inventory) : [];
   const threads = agents ? threadsOf(agents) : [];
   const waiting = threads.filter((t) => t.status === "waiting").length;
-  const steps = nextSteps(ws.projects, ws.inventory, agents ? agents.machines.size > 0 || agents.threads.size > 0 : null);
+  const steps = nextSteps(projects, inventory, agents ? agents.machines.size > 0 || agents.threads.size > 0 : null);
   // An empty project is where the next thing goes.
-  const emptiest = ws.projects.find((p) => !p.resources.length) ?? ws.projects[0];
+  const emptiest = projects.find((p) => !p.resources.length) ?? projects[0];
 
   return (
     <AppShell wide crumb={<HomeCrumb ws={ws} projects={projects} billing={billing} personal={personal} />} actions={<HomeActions connected={steps.some((s) => s.key === "agent" && s.done)} />}>
@@ -76,7 +71,7 @@ export function Home() {
 
       <div className="grid items-start gap-3 lg:grid-cols-12">
         <div className="flex min-w-0 flex-col gap-3 lg:col-span-8">
-          <HomePrompt agents={agents} problem={problem} ideas={ideas(ws)} />
+          <HomePrompt agents={agents} problem={problem} ideas={ideas(inventory)} />
 
           <section>
             <div className="flex h-9 items-center gap-2 px-0.5">
@@ -129,8 +124,8 @@ export function Home() {
       </div>
 
       {/* Found after the page shows (nothing when none), so below everything that's already there. */}
-      <SecretsToFix />
-      <RecentlyDeleted />
+      <SecretsToFix shows={shows} />
+      <RecentlyDeleted shows={shows} />
     </AppShell>
   );
 }
@@ -138,8 +133,8 @@ export function Home() {
 const PILL = "flex h-6 items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] transition-colors duration-150 hover:bg-fg/[0.04]";
 
 /** Goals that fit what the workspace holds: about what's failing first, then its repositories, then anything. */
-function ideas(ws: WorkspaceState): string[] {
-  const views = [...ws.inventory.values()];
+function ideas(inventory: Map<string, ResourceView>): string[] {
+  const views = [...inventory.values()];
   const failed = views.find((v) => v.state === "failed");
   const repo = views.find((v) => v.kind === "repo");
   return [
@@ -150,8 +145,8 @@ function ideas(ws: WorkspaceState): string[] {
   ].slice(0, 3);
 }
 
-/** Secrets that need fixing now (open critical and serious findings: leaked, expired, missing, exposed…), in every project: nothing when none. */
-function SecretsToFix() {
+/** Secrets that need fixing now (open critical and serious findings: leaked, expired, missing, exposed…), in the context's projects: nothing when none. */
+function SecretsToFix({ shows }: { shows: (project: string) => boolean }) {
   const [projects, setProjects] = useState<ProjectFindings[]>([]);
   useEffect(() => {
     let live = true;
@@ -163,12 +158,13 @@ function SecretsToFix() {
       live = false;
     };
   }, []);
-  if (!projects.length) return null;
+  const mine = projects.filter((p) => shows(p.project));
+  if (!mine.length) return null;
   return (
     <section className="arrive mt-10">
       <h2 className="text-[15px] font-semibold tracking-[-0.03em]">Secrets to fix</h2>
       <div className="mt-3 divide-y divide-line rounded-xl border border-line-2 bg-panel">
-        {projects.map((p) =>
+        {mine.map((p) =>
           p.findings.slice(0, 5).map((f) => (
             <Link
               key={`${p.project}/${f.environment}/${f.path}/${f.key}/${f.issue}`}
@@ -195,8 +191,12 @@ function SecretsToFix() {
 /** One row of "Recently deleted": a project, or an environment of one. */
 const deletedKey = (d: DeletedProject) => (d.environment ? `${d.project}/${d.environment}` : d.project);
 
-/** Deleted projects and environments whose secrets are still recoverable (roll secrets' window): nothing when none. */
-function RecentlyDeleted() {
+/**
+ * Deleted projects and environments whose secrets are still recoverable (roll secrets' window), in
+ * the context: an environment by its project's; a whole project (its owner went with it) in the
+ * person's own. Nothing when none.
+ */
+function RecentlyDeleted({ shows }: { shows: (project: string) => boolean }) {
   const [deleted, setDeleted] = useState<DeletedProject[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -210,7 +210,8 @@ function RecentlyDeleted() {
       live = false;
     };
   }, []);
-  if (!deleted.length) return null;
+  const mine = deleted.filter((d) => shows(d.project));
+  if (!mine.length) return null;
   const recover = async (p: DeletedProject) => {
     setBusy(deletedKey(p));
     setError(null);
@@ -231,7 +232,7 @@ function RecentlyDeleted() {
       <p className="mt-0.5 text-[12.5px] text-muted">Their secrets are kept until the date shown; restoring a project brings its canvas back, and restoring an environment makes its secrets and references work again.</p>
       {error && <p className="mt-2 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">{error}</p>}
       <div className="mt-3 divide-y divide-line rounded-xl border border-line-2 bg-panel">
-        {deleted.map((p) => (
+        {mine.map((p) => (
           <div key={deletedKey(p)} className="flex items-center gap-3 px-3 py-2 text-[12.5px]">
             <span className="text-fg">
               {p.name}

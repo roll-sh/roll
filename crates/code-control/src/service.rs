@@ -1200,11 +1200,16 @@ impl Code {
         if s("source") == Some("runner") {
             return Err(Error::Invalid("source \"runner\" is roll's own checks runner's: report as \"external\" (or \"github\")".into()));
         }
+        let url = match s("url") {
+            Some(u) if crate::model::web_link(u) => Some(u.to_string()),
+            Some(_) => return Err(Error::Invalid(crate::model::not_a_link("url"))),
+            None => None,
+        };
         let check = Check {
             name: name.into(),
             status,
             source: s("source").filter(|v| ["external", "github"].contains(v)).unwrap_or("external").into(),
-            url: s("url").map(Into::into),
+            url,
             summary: s("summary").map(|v| v.chars().take(4000).collect()),
             started_at: (status != CheckStatus::Queued).then_some(t),
             finished_at: status.finished().then_some(t),

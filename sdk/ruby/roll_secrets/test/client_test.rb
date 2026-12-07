@@ -498,6 +498,41 @@ class AWatchAfterAFailedReadTest < Minitest::Test
   end
 end
 
+class AWatchAfterAChangeThatDidntResolveTest < Minitest::Test
+  include Pop
+
+  # The first read after the digest moved has a problem (a link down for a moment); the watch reads
+  # it again after a backoff, though the digest doesn't move again, as +roll run --watch+ does.
+  def test_reads_it_again_though_the_digest_stays
+    lock = Mutex.new
+    state = { digest: "d1", broken: false }
+    server = FakeServer.new do |_method, target, _headers, _body|
+      path, = FakeServer.split(target)
+      lock.synchronize do
+        next FakeServer.json(200, { "digest" => state[:digest] }) if path.end_with?("/digest")
+        if state[:broken]
+          state[:broken] = false
+          next FakeServer.json(200, { "values" => {}, "problems" => [{ "key" => "DB_PASSWORD", "problem" => "the link didn't answer" }], "leases" => [] })
+        end
+        FakeServer.json(200, { "values" => { "DB_PASSWORD" => "fake-#{state[:digest]}" }, "problems" => [], "leases" => [] })
+      end
+    end
+    c = RollSecrets::Client.new(server.url, "rlt_test", project: "prj_1")
+    seen = Queue.new
+    errors = Queue.new
+    stop = RollSecrets::Stop.new
+    watching = Thread.new { c.watch("production", every: 0.05, stop: stop, on_error: ->(e) { errors << e }) { |v| seen << v.values["DB_PASSWORD"] } }
+    assert_equal "fake-d1", pop(seen)
+    lock.synchronize { state.update(digest: "d2", broken: true) }
+    assert_equal "unresolved", pop(errors).code
+    assert_equal "fake-d2", pop(seen), "the change was never read again"
+  ensure
+    stop&.set
+    watching&.join
+    server&.close
+  end
+end
+
 class TotpTest < Minitest::Test
   B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 
@@ -537,6 +572,71 @@ class ATransitKeyTest < Minitest::Test
     raw = [0, 255, 128, 7].pack("C*")
     assert_equal raw, cards.decrypt(cards.encrypt(raw))
   ensure
+    server&.close
+  end
+end
+
+class TheRenewalScheduleTest < Minitest::Test
+  # sdk/testdata/lease-schedule.json: the cases roll run --watch and every client check.
+  def test_matches_every_clients_cases
+    cases = JSON.parse(File.read(File.join(__dir__, "..", "..", "..", "testdata", "lease-schedule.json")))
+    same = ->(want, got, c) { want.nil? ? assert_nil(got, c.inspect) : assert_equal(want, got, c.inspect) }
+    cases["renew"].each { |c| same.call(c["in"], RollSecrets::Leases.renew_in(c["end"], c["now"]), c) }
+    cases["retry"].each { |c| same.call(c["in"], RollSecrets::Leases.retry_in(c["failures"], c["end"], c["now"], c["retry_after"], c["random"]), c) }
+    cases["retryable"].each { |c| assert_equal c["retry"], RollSecrets::Leases.retryable?(c["status"]), c.inspect }
+  end
+end
+
+class AWatchsLeasesTest < Minitest::Test
+  include Pop
+
+  # A lease the answer says ends in 1.5 s is renewed at two thirds of that (not at once, nor every
+  # +renew_every+); with +revoke_on_stop+, the lease a change replaced is revoked, and the last one
+  # when the watch stops.
+  def test_are_renewed_before_they_end_and_revoked_when_replaced_and_at_the_stop
+    lock = Mutex.new
+    state = { n: 1, renewed: [], revoked: [] }
+    now_ms = -> { (Time.now.to_f * 1000).to_i }
+    server = FakeServer.new do |method, target, _headers, _body|
+      path, = FakeServer.split(target)
+      lock.synchronize do
+        lease = "lse_#{state[:n]}"
+        if path.end_with?("/digest")
+          FakeServer.json(200, { "digest" => "d#{state[:n]}" })
+        elsif path.end_with?("/renew")
+          state[:renewed] << Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          FakeServer.json(200, { "expires_at" => now_ms.call + 600_000 })
+        elsif method == "DELETE"
+          state[:revoked] << path.split("/").last
+          FakeServer.json(200, {})
+        elsif path.end_with?("/values")
+          FakeServer.json(200, { "values" => { "API_KEY" => "fake-key-#{lease}" }, "problems" => [], "leases" => [lease], "lease_ends" => { lease => now_ms.call + 1500 } })
+        else
+          FakeServer.json(404, { "error" => "no delta here" })
+        end
+      end
+    end
+    c = RollSecrets::Client.new(server.url, "rlt_fake", project: "prj_1")
+    seen = Queue.new
+    stop = RollSecrets::Stop.new
+    began = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    watching = Thread.new { c.watch("staging", every: 0.05, renew_every: 0.01, stop: stop, revoke_on_stop: true) { |v| seen << v.leases } }
+    assert_equal ["lse_1"], pop(seen)
+    sleep 0.01 until lock.synchronize { state[:renewed].any? } || Process.clock_gettime(Process::CLOCK_MONOTONIC) - began > 4
+    sleep 0.1
+    lock.synchronize do
+      assert_equal 1, state[:renewed].size, "renewed once: the renewal's answer says when it ends"
+      assert_operator state[:renewed][0] - began, :>=, 0.9, "renewed at two thirds of its 1.5 s, not at once"
+      state[:n] = 2
+    end
+    assert_equal ["lse_2"], pop(seen)
+    sleep 0.01 until lock.synchronize { state[:revoked].any? } || Process.clock_gettime(Process::CLOCK_MONOTONIC) - began > 8
+    stop.set
+    watching.join
+    assert_equal %w[lse_1 lse_2], state[:revoked]
+  ensure
+    stop&.set
+    watching&.join
     server&.close
   end
 end

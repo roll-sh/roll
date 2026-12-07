@@ -313,6 +313,16 @@ async fn changes_and_work() {
     assert!(v["blockers"][0]["message"].as_str().unwrap().contains("test (not run)"), "{v}");
     let v = a.ok("POST", &format!("/v1/code/changes/{id}/checks"), Some(json!({ "name": "test", "status": "running" }))).await;
     assert_eq!(v["checks"][0]["status"], "running");
+    // A check's link is an http(s) URL with a host: anything else is refused, and one stored
+    // before the rule reads back without it.
+    let (s, body) = a.req("POST", &format!("/v1/code/changes/{id}/checks"), Some(json!({ "name": "test", "status": "running", "url": "javascript:alert(document.cookie)" })), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("http:// or https://"), "{body}");
+    let v = a.ok("POST", &format!("/v1/code/changes/{id}/checks"), Some(json!({ "name": "test", "status": "running", "url": "https://ci.example.com/b/1" }))).await;
+    assert_eq!(v["checks"][0]["url"], "https://ci.example.com/b/1");
+    a.code.db.sql().execute("UPDATE check_reports SET url = 'data:text/html,<script>1</script>' WHERE name = 'test'", ()).unwrap();
+    let v = a.ok("GET", &format!("/v1/code/changes/{id}"), None).await;
+    assert_eq!((v["checks"][0]["name"].as_str(), &v["checks"][0]["url"]), (Some("test"), &serde_json::Value::Null), "{v}");
     let v = a.ok("POST", &format!("/v1/code/changes/{id}/checks"), Some(json!({ "name": "test", "status": "success", "summary": "42 passed" }))).await;
     assert_eq!(v["checks"][0]["status"], "success");
     assert!(v["checks"][0]["finished_at"].is_i64());

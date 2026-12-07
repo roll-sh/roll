@@ -311,9 +311,24 @@ impl CodeSource {
                     by: v.by.clone(),
                     required: v.required,
                     head: Some(v.head.clone()).filter(|h| !h.is_empty()),
-                    pages: v.pages.iter().map(|p| code_control::model::PreviewPageReview { path: p.path.clone(), percent: (p.percent * 10.0).round() / 10.0, by: p.by.clone(), unstable: p.unstable }).collect(),
+                    pages: v
+                        .pages
+                        .iter()
+                        .map(|p| code_control::model::PreviewPageReview { path: p.path.clone(), percent: (p.percent * 10.0).round() / 10.0, by: p.by.clone(), unstable: p.unstable, failed: p.failed.as_ref().map(crate::flows::FlowFailure::said) })
+                        .collect(),
                     untaken: v.untaken,
                     reason: v.reason.clone(),
+                    flows: v
+                        .flows
+                        .iter()
+                        .map(|f| code_control::model::PreviewFlowResult {
+                            name: f.name.clone(),
+                            state: serde_json::to_value(f.state).ok().and_then(|s| s.as_str().map(str::to_string)).unwrap_or_default(),
+                            step: f.failed.as_ref().map(|x| x.step),
+                            why: f.failed.as_ref().map(|x| x.why.clone()).or_else(|| f.stop.clone()),
+                            retried: f.retried.as_ref().map(crate::flows::FlowFailure::said),
+                        })
+                        .collect(),
                 }),
                 page_a11y: p.page_a11y.as_ref().map(|a| code_control::model::PreviewPageA11y {
                     issues: a.issues.iter().map(|i| code_control::model::PreviewA11yIssue { kind: i.kind.clone(), count: i.count, first: i.first.clone(), impact: i.impact.clone(), help: i.help.clone() }).collect(),

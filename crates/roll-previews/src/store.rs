@@ -484,8 +484,12 @@ CREATE TABLE IF NOT EXISTS note_recordings (
 -- A team visitor's session replay kept without a note (`POST /__roll/session`, the project's
 -- `sessions` rule): cleaned as a note's (`recording::clean`), packed and sealed, bound to its
 -- preview and row. `why`: what the page said went wrong (`error,request,rage`; empty: a sample).
--- `stored`: the sealed bytes, counted against the project's cap. Gone with the preview, past the
--- project's `days`, or when the rule is turned off.
+-- `stored`: the sealed bytes (with `log`'s), counted against the project's cap. `log`: what its
+-- timeline holds as its list says, searches and filters it (`recording::LogSummary`), sealed; `''`
+-- for one kept before. `errors` and `top_status`: how many errors its page had and the highest
+-- status its requests were answered (0 before), so a filter on them narrows the rows read before
+-- any summary is opened. Gone with the preview, past the project's `days`, or when the rule is
+-- turned off.
 CREATE TABLE IF NOT EXISTS sessions (
     preview_id TEXT NOT NULL,
     project_id TEXT NOT NULL,
@@ -571,6 +575,10 @@ CREATE TABLE IF NOT EXISTS restore_points (
 );
 ";
 
+/// A page against the baseline's at its path: how much differs (basis points), the change's
+/// signature, and why it wasn't compared when it wasn't.
+type PageAgainstBase = (String, Option<i64>, Option<String>, Option<&'static str>);
+
 /// [`Store::set_page_shots`]'s rows, prepared: path, PNG, errors, the one before, change, report.
 type PageShotRow = (String, String, i64, Option<(String, String)>, Option<i64>, Option<String>);
 
@@ -591,12 +599,12 @@ fn upsert_page_shots(c: &Conn<'_>, id: &str, head: &str, rows: &[PageShotRow]) -
             Some((prev_head, prev_png)) => c.execute(
                 "INSERT INTO page_shots (preview_id, path, head, png, prev_head, prev_png, change_bp, errors, report) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (preview_id, path) DO UPDATE SET head = excluded.head, png = excluded.png, prev_head = excluded.prev_head, prev_png = excluded.prev_png, \
-                 change_bp = excluded.change_bp, errors = excluded.errors, base_bp = NULL, base_sig = NULL, report = excluded.report, against = NULL",
+                 change_bp = excluded.change_bp, errors = excluded.errors, base_bp = NULL, base_sig = NULL, base_none = NULL, report = excluded.report, against = NULL",
                 params![id, path, head, png, prev_head, prev_png, change_bp, errors, report],
             )?,
             None => c.execute(
                 "INSERT INTO page_shots (preview_id, path, head, png, errors, report) VALUES (?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT (preview_id, path) DO UPDATE SET head = excluded.head, png = excluded.png, errors = excluded.errors, base_bp = NULL, base_sig = NULL, report = excluded.report, against = NULL",
+                 ON CONFLICT (preview_id, path) DO UPDATE SET head = excluded.head, png = excluded.png, errors = excluded.errors, base_bp = NULL, base_sig = NULL, base_none = NULL, report = excluded.report, against = NULL",
                 params![id, path, head, png, errors, report],
             )?,
         };
@@ -1137,8 +1145,42 @@ pub struct NewSession<'a> {
     pub why: &'a [&'a str],
     /// How long it runs (ms).
     pub ms: u64,
-    /// The project's `sessions.days`.
-    pub days: u32,
+    /// Its timeline as its list says and searches it.
+    pub log: &'a crate::recording::LogSummary,
+}
+
+/// What a project's list of kept sessions asks for ([`Store::project_sessions`]): each filter
+/// unset when empty (`why`: `error`, `request`, `rage` or `sample`), kept after `since` and up to
+/// `until` (ms), past `after` (a page's last `(at, id)`). `did` and `then` (what its person did,
+/// and after it) are read from each session's sealed summary by the engine; here only their
+/// errors and statuses narrow the rows, by the plain `errors` and `top_status`.
+#[derive(Clone, Debug, Default)]
+pub struct SessionFilter {
+    pub by: String,
+    pub path: String,
+    pub why: String,
+    pub since: i64,
+    pub until: Option<i64>,
+    pub after: Option<(i64, String)>,
+    pub did: Option<crate::recording::Step>,
+    pub then: Option<crate::recording::Step>,
+}
+
+impl SessionFilter {
+    /// What the steps ask of the plain columns: some error, and a status of at least so much.
+    fn narrows(&self) -> (bool, u16) {
+        let steps = || self.did.iter().chain(self.then.iter());
+        let error = steps().any(|s| *s == crate::recording::Step::Error);
+        let status = steps().filter_map(|s| if let crate::recording::Step::Status(n) = s { Some(*n) } else { None }).max().unwrap_or(0);
+        (error, status)
+    }
+}
+
+/// A row of a project's kept sessions: its preview, the session, and its sealed timeline summary.
+pub struct ProjectSessionRow {
+    pub preview: String,
+    pub session: crate::Session,
+    sealed_log: String,
 }
 
 /// A kept session's recording, opened: its JSON and the service whose page sent it.
@@ -1153,8 +1195,20 @@ fn recording_aad(preview: &str, token: &str) -> String {
 }
 
 /// What a kept session is sealed to: its preview and its row.
+/// What a flow's sealed typed value starts with: a control character, which no value given
+/// in the clear may hold (`FlowStep::ok`).
+const SEALED_VALUE: &str = "\u{1}";
+
+fn flow_value_aad(project: &str, flow: &str, step: usize, sel: &str) -> String {
+    format!("preview-flow:{project}:{flow}:{step}:{sel}")
+}
+
 fn session_aad(preview: &str, id: &str) -> String {
     format!("preview-session:{preview}:{id}")
+}
+
+fn session_log_aad(preview: &str, id: &str) -> String {
+    format!("preview-session-log:{preview}:{id}")
 }
 
 fn draft_aad(preview: &str, token: &str) -> String {
@@ -1329,6 +1383,17 @@ impl Store {
         if !db.has_column("note_crops", "own")? {
             db.add_column("note_crops", "own", "TEXT")?;
         }
+        // A kept session's timeline, as its list says and searches it (sealed; `''` from before).
+        if !db.has_column("sessions", "log")? {
+            db.add_column("sessions", "log", "TEXT NOT NULL DEFAULT ''")?;
+        }
+        // What a filter on errors and statuses reads in the clear (0 for one kept before).
+        if !db.has_column("sessions", "errors")? {
+            db.add_column("sessions", "errors", "INTEGER NOT NULL DEFAULT 0")?;
+        }
+        if !db.has_column("sessions", "top_status")? {
+            db.add_column("sessions", "top_status", "INTEGER NOT NULL DEFAULT 0")?;
+        }
         // Whose visit's page sent what waits for a note (`visit:<hash>`: [`Store::take_upload`]'s
         // key, never anything of the person): the waiting rows are capped per visitor, so nobody
         // pushes out another reviewer's before their note claims it. A row from before has none.
@@ -1388,7 +1453,9 @@ impl Store {
                 db.add_column("base_history", col, "TEXT")?;
             }
         }
-        for col in ["report", "against"] {
+        // `base_none`: why a page wasn't compared with the baseline (a flow's checkpoint main
+        // hasn't replayed with the same steps).
+        for col in ["report", "against", "base_none"] {
             if !db.has_column("page_shots", col)? {
                 db.add_column("page_shots", col, "TEXT")?;
             }
@@ -2889,21 +2956,50 @@ impl Store {
             None => (None, None),
         };
         let phone = bp(ours.phone.as_ref(), theirs.phone.as_ref());
-        let page_bps: Vec<(String, Option<i64>, Option<String>)> = ours
+        let report = |m: &std::collections::BTreeMap<String, String>, p: &str| m.get(p).and_then(|r| serde_json::from_str::<crate::PageReport>(r).ok());
+        // A flow's checkpoint has a baseline only in main's of the same steps (a flow edited
+        // since the change branched, or made after its merge base, has none yet there): never
+        // compared across them, so never under review for what the edit changed.
+        let unlike = |path: &str| -> Option<&'static str> {
+            crate::flows::flow_entry(path)?;
+            let (now, then) = (report(&ours.page_reports, path).and_then(|r| r.flow), report(&theirs.page_reports, path).and_then(|r| r.flow));
+            match (now, then) {
+                (Some(a), Some(b)) if a == b && theirs.pages.contains_key(path) => None,
+                (Some(_), Some(_)) => Some("no baseline yet: main replayed other steps of this flow at the change's merge base (the flow changed since)"),
+                _ => Some("no baseline yet: main hasn't replayed this flow at the change's merge base"),
+            }
+        };
+        let page_bps: Vec<PageAgainstBase> = ours
             .pages
             .iter()
-            .map(|(path, png)| match compared(png, theirs.pages.get(path)) {
-                Some((bp, sig)) => (path.clone(), Some(bp), sig),
-                None => (path.clone(), None, None),
+            .map(|(path, png)| match unlike(path) {
+                Some(why) => (path.clone(), None, None, Some(why)),
+                None => match compared(png, theirs.pages.get(path)) {
+                    Some((bp, sig)) => (path.clone(), Some(bp), sig, None),
+                    None => (path.clone(), None, None, None),
+                },
             })
             .collect();
+        // A flow's checkpoint: how main's replay of the same steps went there, at the merge base,
+        // else at main's latest run (a flow edited since the change branched is replayed by main
+        // at once: whether it fails there too is what says a failure isn't the change's).
+        let latest = if at.is_some() && ours.pages.keys().any(|p| crate::flows::flow_entry(p).is_some() && unlike(p).is_some()) { self.latest_shots(base)? } else { None };
+        let flow_main = |path: &str| -> Option<Option<crate::flows::FlowFailure>> {
+            let now = report(&ours.page_reports, path)?.flow?;
+            [Some(&theirs), latest.as_ref()].into_iter().flatten().find_map(|main| {
+                let r = report(&main.page_reports, path).filter(|r| r.flow.as_deref() == Some(now.as_str()) && main.pages.contains_key(path))?;
+                Some(crate::flows::FlowFailure::of(&r))
+            })
+        };
         // Each other page's checks against main's page at the same path.
-        let report = |m: &std::collections::BTreeMap<String, String>, p: &str| m.get(p).and_then(|r| serde_json::from_str::<crate::PageReport>(r).ok());
         let page_against: Vec<(String, Option<String>)> = ours
             .pages
             .keys()
             .map(|path| {
-                let against = report(&ours.page_reports, path).zip(report(&theirs.page_reports, path)).map(|(a, b)| a.against(&b));
+                let mut against = report(&ours.page_reports, path).zip(report(&theirs.page_reports, path)).filter(|_| unlike(path).is_none()).map(|(a, b)| a.against(&b));
+                if let Some(main) = flow_main(path) {
+                    against.get_or_insert_with(Default::default).flow_main = Some(main);
+                }
                 (path.clone(), against.and_then(|a| serde_json::to_string(&a).ok()))
             })
             .collect();
@@ -2922,8 +3018,8 @@ impl Store {
                  base_links = ?, base_api = ?, base_api_breaking = ?, base_api_unread = ?, base_sig = ? WHERE preview_id = ?",
                 params![base, branch, change, phone, theirs.head, theirs.speed, theirs.a11y, theirs.health, text, theirs.links, api, api_breaking, api_unread, first_sig, id],
             )?;
-            for (path, bp, sig) in &page_bps {
-                c.execute("UPDATE page_shots SET base_bp = ?, base_sig = ? WHERE preview_id = ? AND path = ?", params![bp, sig, id, path])?;
+            for (path, bp, sig, none) in &page_bps {
+                c.execute("UPDATE page_shots SET base_bp = ?, base_sig = ?, base_none = ? WHERE preview_id = ? AND path = ?", params![bp, sig, none, id, path])?;
             }
             for (path, against) in &page_against {
                 c.execute("UPDATE page_shots SET against = ? WHERE preview_id = ? AND path = ?", params![against, id, path])?;
@@ -3076,19 +3172,19 @@ impl Store {
 
     /// The other pages' screenshots, by path: how each changed and compares with the baseline's.
     pub fn page_checks(&self, id: &str) -> Result<Vec<crate::PageCheck>> {
-        type Raw = (String, i64, Option<String>, Option<i64>, Option<i64>, Option<String>, Option<String>, Option<String>);
+        type Raw = (String, i64, Option<String>, Option<i64>, Option<i64>, Option<String>, Option<String>, Option<String>, Option<String>);
         let rows: Vec<Raw> = self.db.read(|c| {
-            c.query("SELECT path, errors, prev_head, change_bp, base_bp, report, against, base_sig FROM page_shots WHERE preview_id = ? ORDER BY path", [id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+            c.query("SELECT path, errors, prev_head, change_bp, base_bp, report, against, base_sig, base_none FROM page_shots WHERE preview_id = ? ORDER BY path", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
             })
         })?;
         Ok(rows
             .into_iter()
-            .map(|(path, errors, since, change, base, report, against, sig)| {
+            .map(|(path, errors, since, change, base, report, against, sig, base_none)| {
                 let report: crate::PageReport = report.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default();
-                (path, errors, since, change, base, report, against.and_then(|a| serde_json::from_str(&a).ok()), sig)
+                (path, errors, since, change, base, report, against.and_then(|a| serde_json::from_str(&a).ok()), sig, base_none)
             })
-            .map(|(path, errors, since, change, base, report, against, sig)| crate::PageCheck {
+            .map(|(path, errors, since, change, base, report, against, sig, base_none)| crate::PageCheck {
                 path,
                 errors: errors as u32,
                 since: since.filter(|_| change.is_some()),
@@ -3099,11 +3195,14 @@ impl Store {
                 against,
                 unstable: report.unstable,
                 step: report.step,
+                step_at: report.step_at,
+                retried: report.retried,
                 step_ms: report.step_ms,
                 play: report.play,
                 play_error: report.play_error,
                 play_step: report.play_step,
                 base_group: sig.filter(|_| base.is_some()),
+                base_none,
             })
             .collect())
     }
@@ -3184,7 +3283,8 @@ impl Store {
     /// After a screenshot: each page accepted at the head just before is accepted at this one when
     /// it looks exactly as it did there (Chromatic carries accepted baselines forward), so a push
     /// that changes nothing visible isn't reviewed again, and one that changes a page asks only
-    /// about that page. `true` when an acceptance moved.
+    /// about that page. A flow's checkpoint whose replay failed at this head is never carried: its
+    /// failure needs someone at this head. `true` when an acceptance moved.
     /// `threshold`: the project's `github.visual_threshold`; a page that changed less is as it was.
     pub fn carry_acceptance(&self, id: &str, threshold: f64) -> Result<bool> {
         let as_was = move |bp: Option<i64>| bp.is_some_and(|bp| bp as f64 / 100.0 <= threshold);
@@ -3199,8 +3299,14 @@ impl Store {
             if as_was(desktop) && (phone.is_none() || as_was(phone)) {
                 same.push(String::new());
             }
-            let pages: Vec<(String, Option<String>, Option<i64>)> = c.query("SELECT path, prev_head, change_bp FROM page_shots WHERE preview_id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            same.extend(pages.into_iter().filter(|(_, h, bp)| h.as_deref() == Some(prev.as_str()) && as_was(*bp)).map(|(p, _, _)| p));
+            // (path, the head before, change, report)
+            type Page = (String, Option<String>, Option<i64>, Option<String>);
+            let pages: Vec<Page> =
+                c.query("SELECT path, prev_head, change_bp, report FROM page_shots WHERE preview_id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            // Never onto a flow's checkpoint whose replay failed at this head: that failure is
+            // under review whatever its picture, until someone accepts it here.
+            let failed = |report: &Option<String>| report.as_deref().and_then(|r| serde_json::from_str::<crate::PageReport>(r).ok()).is_some_and(|r| crate::flows::FlowFailure::of(&r).is_some());
+            same.extend(pages.into_iter().filter(|(path, h, bp, report)| h.as_deref() == Some(prev.as_str()) && as_was(*bp) && !(crate::flows::flow_entry(path).is_some() && failed(report))).map(|(p, ..)| p));
             let mut moved = false;
             for path in same {
                 moved |= c.execute("UPDATE visual_page_accepts SET head = ? WHERE preview_id = ? AND path = ? AND head = ?", [head.as_str(), id, path.as_str(), prev.as_str()])? > 0;
@@ -3240,14 +3346,28 @@ impl Store {
                 let unstable = if path.is_empty() { first_unstable } else { pages.iter().any(|p| p.path == *path && p.unstable) };
                 // Its group, when another page under review shares it.
                 let group = sig_of(path).filter(|g| changed.iter().filter(|(q, _)| sig_of(q).as_ref() == Some(g)).count() > 1);
-                crate::PageReview { path: path.clone(), percent: *percent, by: a.as_ref().map(|(by, _)| by.clone()), at: a.map(|(_, at)| at), unstable, group, refused: refusal(path) }
+                crate::PageReview { path: path.clone(), percent: *percent, by: a.as_ref().map(|(by, _)| by.clone()), at: a.map(|(_, at)| at), unstable, group, refused: refusal(path), failed: None }
             })
             .collect();
+        // A flow that failed where main's same steps didn't: its checkpoint is under review for
+        // that, whatever its picture (a failure on main too is main's, and holds nothing).
+        let flows = crate::flows::results(pages);
+        for f in flows.iter().filter(|f| f.state == crate::flows::FlowState::Failed) {
+            let Some(path) = &f.page else { continue };
+            match reviews.iter_mut().find(|p| p.path == *path) {
+                Some(p) => p.failed = f.failed.clone(),
+                None => {
+                    let a = accepted(path);
+                    let percent = pages.iter().find(|p| p.path == *path).and_then(|p| p.base_percent).unwrap_or(0.0);
+                    reviews.push(crate::PageReview { path: path.clone(), percent, by: a.as_ref().map(|(by, _)| by.clone()), at: a.map(|(_, at)| at), unstable: false, group: None, refused: refusal(path), failed: f.failed.clone() });
+                }
+            }
+        }
         // The stories the change touched that this head's run didn't take: unseen, so under
         // review as one more entry (never carried to another head: each run leaves its own).
         if untaken > 0 {
             let a = accepted(crate::UNTAKEN_STORIES);
-            reviews.push(crate::PageReview { path: crate::UNTAKEN_STORIES.into(), percent: 0.0, by: a.as_ref().map(|(by, _)| by.clone()), at: a.map(|(_, at)| at), unstable: false, group: None, refused: refusal(crate::UNTAKEN_STORIES) });
+            reviews.push(crate::PageReview { path: crate::UNTAKEN_STORIES.into(), percent: 0.0, by: a.as_ref().map(|(by, _)| by.clone()), at: a.map(|(_, at)| at), unstable: false, group: None, refused: refusal(crate::UNTAKEN_STORIES), failed: None });
         }
         let percent = changed.iter().map(|(_, p)| *p).fold(0.0_f64, f64::max);
         // One page refused is the change's: it fails, whoever accepted the rest.
@@ -3268,7 +3388,7 @@ impl Store {
             None => (last.and_then(|p| p.by.clone()), last.and_then(|p| p.at)),
         };
         let reason = refused.map(|r| r.reason);
-        Ok(Some(crate::VisualReview { state, branch: base.branch.clone(), percent, by, at, required: rule == crate::settings::VisualReviewRule::Required, head: shot.unwrap_or_default(), pages: reviews, untaken, reason }))
+        Ok(Some(crate::VisualReview { state, branch: base.branch.clone(), percent, by, at, required: rule == crate::settings::VisualReviewRule::Required, head: shot.unwrap_or_default(), pages: reviews, untaken, reason, flows }))
     }
 
     /// Another page's screenshot (`previous`: the one before it).
@@ -3915,20 +4035,57 @@ impl Store {
         self.flow(project, &id)?.ok_or_else(|| Error::Internal("a flow just made is gone".into()))
     }
 
-    /// `project`'s flows, by name.
+    /// `project`'s flows, by name, their typed values opened.
     pub fn flows(&self, project: &str) -> Result<Vec<crate::flows::Flow>> {
-        Ok(self.db.read(|c| c.query(&format!("SELECT {FLOW_COLUMNS} FROM flows WHERE project_id = ? ORDER BY name"), [project], flow_row))?)
+        let flows = self.db.read(|c| c.query(&format!("SELECT {FLOW_COLUMNS} FROM flows WHERE project_id = ? ORDER BY name"), [project], flow_row))?;
+        Ok(flows.into_iter().map(|f| self.open_flow(project, f)).collect())
     }
 
     pub fn flow(&self, project: &str, id: &str) -> Result<Option<crate::flows::Flow>> {
-        Ok(self.db.read(|c| c.query_row(&format!("SELECT {FLOW_COLUMNS} FROM flows WHERE project_id = ? AND id = ?"), [project, id], flow_row).optional())?)
+        let flow = self.db.read(|c| c.query_row(&format!("SELECT {FLOW_COLUMNS} FROM flows WHERE project_id = ? AND id = ?"), [project, id], flow_row).optional())?;
+        Ok(flow.map(|f| self.open_flow(project, f)))
+    }
+
+    /// A flow's typed values as kept: each sealed with the deployment key, bound to the project,
+    /// the flow, the step and its field ([`SEALED_VALUE`] first). None is kept in the clear: with
+    /// no key, a value is refused (and there's no recording to make a flow from either).
+    fn seal_flow_values(&self, project: &str, id: &str, steps: &[crate::flows::FlowStep]) -> Result<Vec<crate::flows::FlowStep>> {
+        use crate::flows::FlowStep;
+        steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| match s {
+                FlowStep::Type(sel, Some(v)) => {
+                    let sealer = self.sealer.get().ok_or_else(|| Error::BadRequest("a flow's typed values are kept sealed, and roll has no deployment key here".into()))?;
+                    Ok(FlowStep::Type(sel.clone(), Some(format!("{SEALED_VALUE}{}", sealer.seal(&flow_value_aad(project, id, i, sel), v)))))
+                }
+                other => Ok(other.clone()),
+            })
+            .collect()
+    }
+
+    /// A flow with its typed values opened; one that doesn't open with this key is no value
+    /// (the flow stops before it, as before one was given).
+    fn open_flow(&self, project: &str, mut f: crate::flows::Flow) -> crate::flows::Flow {
+        use crate::flows::FlowStep;
+        let sealer = self.sealer.get();
+        for (i, s) in f.steps.iter_mut().enumerate() {
+            if let FlowStep::Type(sel, value) = s
+                && let Some(sealed) = value.as_deref().and_then(|v| v.strip_prefix(SEALED_VALUE))
+            {
+                *value = sealer.and_then(|k| k.open(&flow_value_aad(project, &f.id, i, sel), sealed));
+            }
+        }
+        f.to_give = f.steps.iter().filter(|s| matches!(s, FlowStep::Type(_, None))).count();
+        f
     }
 
     /// A flow renamed or given new steps (checked by the caller), its version raised: 404 for one
     /// the project hasn't, 409 when `version` isn't its own or the name is another's.
     pub fn update_flow(&self, project: &str, id: &str, name: Option<&str>, steps: Option<&[crate::flows::FlowStep]>, version: Option<i64>, by: &str) -> Result<crate::flows::Flow> {
         let now = self.now_ms()?;
-        let steps = steps.map(json_of).transpose()?;
+        let steps = steps.map(|s| self.seal_flow_values(project, id, s)).transpose()?;
+        let steps = steps.as_deref().map(json_of).transpose()?;
         self.db.write(|c| {
             let Some((old_name, at)) = c.query_row("SELECT name, version FROM flows WHERE project_id = ? AND id = ?", [project, id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).optional()? else {
                 return Err(Error::NotFound("no such flow".into()));
@@ -3971,10 +4128,19 @@ impl Store {
         })?)
     }
 
-    /// A flow's latest run, by its name (one deleted meanwhile records nothing).
+    /// A flow's latest run, by its name (one deleted meanwhile records nothing), its outcome added
+    /// to the last [`crate::flows::RECENT_RUNS`] its run before kept (`recent`: how often it's flaky).
     pub fn set_flow_run(&self, project: &str, name: &str, run: &crate::flows::LastRun) -> Result<()> {
-        let json = json_of(run)?;
-        self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE flows SET last_run = ? WHERE project_id = ? AND name = ?", params![json, project, name]).map(drop)?))
+        self.db.write(|c| {
+            let before: Option<String> = c.query_row("SELECT last_run FROM flows WHERE project_id = ? AND name = ?", params![project, name], |r| r.get(0)).optional()?.flatten();
+            let mut run = run.clone();
+            run.recent = before.and_then(|b| serde_json::from_str::<crate::flows::LastRun>(&b).ok()).map(|b| b.recent).unwrap_or_default();
+            run.recent.push(run.outcome());
+            let over = run.recent.len().saturating_sub(crate::flows::RECENT_RUNS);
+            run.recent.drain(..over);
+            let json = json_of(&run)?;
+            Ok::<_, Error>(c.execute("UPDATE flows SET last_run = ? WHERE project_id = ? AND name = ?", params![json, project, name]).map(drop)?)
+        })
     }
 
     // ── deploy hooks: a secret URL that rebuilds a project's previews of some branches ──
@@ -4623,18 +4789,28 @@ impl Store {
     /// nothing of the project's past `days`, at most [`crate::recording::SESSIONS_KEPT`] a preview
     /// (of them [`crate::recording::SAMPLED_KEPT`] sampled ones), and
     /// [`crate::recording::PROJECT_SESSION_BYTES`] sealed a project, the oldest going first and
-    /// sampled ones before those where something went wrong. Its id, or `None` without the key.
+    /// sampled ones before those where something went wrong. The project's `sessions` rule is
+    /// read again in that write: one turned off while this was read keeps nothing (turning it off
+    /// deletes in a write of its own). Its id, or `None` without the key or with the rule off.
     pub fn keep_session(&self, k: &NewSession<'_>, json: &str) -> Result<Option<String>> {
         let Some(sealer) = self.sealer.get() else { return Ok(None) };
         let now = self.now_ms()?;
         let sid = format!("pvs_{}", new_token());
         let sealed = sealer.seal(&session_aad(k.preview, &sid), &crate::recording::pack(json));
+        let log = sealer.seal(&session_log_aad(k.preview, &sid), &serde_json::to_string(k.log).map_err(|e| Error::Internal(e.to_string()))?);
         let why = k.why.join(",");
-        self.db.write(|c| {
-            c.execute("DELETE FROM sessions WHERE project_id = ? AND at <= ?", params![k.project, now - days_ms(k.days)])?;
+        let top_status = k.log.did.iter().filter(|d| d.k == "status").filter_map(|d| d.v.parse::<i64>().ok()).max().unwrap_or(0);
+        let errors = k.log.errors.len() as i64;
+        let kept = self.db.write(|c| {
+            let raw: Option<String> = c.query_row("SELECT json FROM settings WHERE project_id = ?", [k.project], |r| r.get(0)).optional()?;
+            let rule = raw.and_then(|s| serde_json::from_str::<Settings>(&s).ok()).map(|s| s.sessions).unwrap_or_default();
+            if !rule.on {
+                return Ok::<_, Error>(false);
+            }
+            c.execute("DELETE FROM sessions WHERE project_id = ? AND at <= ?", params![k.project, now - days_ms(rule.days)])?;
             c.execute(
-                "INSERT INTO sessions (preview_id, project_id, id, user_id, handle, service, path, why, ms, size, stored, sealed, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![k.preview, k.project, sid, k.user, k.handle, k.service, k.path, why, k.ms as i64, json.len() as i64, sealed.len() as i64, sealed, now],
+                "INSERT INTO sessions (preview_id, project_id, id, user_id, handle, service, path, why, ms, size, stored, sealed, log, errors, top_status, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![k.preview, k.project, sid, k.user, k.handle, k.service, k.path, why, k.ms as i64, json.len() as i64, (sealed.len() + log.len()) as i64, sealed, log, errors, top_status, now],
             )?;
             c.execute(
                 "DELETE FROM sessions WHERE preview_id = ?1 AND why = '' AND id NOT IN (SELECT id FROM sessions WHERE preview_id = ?1 AND why = '' ORDER BY at DESC, id LIMIT ?2)",
@@ -4654,9 +4830,9 @@ impl Store {
                 c.execute("DELETE FROM sessions WHERE preview_id = ? AND id = ?", [&preview, &id])?;
                 total -= n;
             }
-            Ok::<_, Error>(())
+            Ok(true)
         })?;
-        Ok(Some(sid))
+        Ok(kept.then_some(sid))
     }
 
     /// A preview's kept sessions kept after `since` (ms), newest first, without their recordings.
@@ -4664,9 +4840,50 @@ impl Store {
         Ok(self.db.read(|c| {
             c.query("SELECT id, handle, service, path, why, ms, size, at FROM sessions WHERE preview_id = ? AND at > ? ORDER BY at DESC, id", params![id, since], |r| {
                 let why: String = r.get(4)?;
-                Ok(crate::Session { id: r.get(0)?, by: r.get(1)?, service: r.get(2)?, path: r.get(3)?, why: why.split(',').filter(|w| !w.is_empty()).map(str::to_string).collect(), ms: r.get(5)?, size: r.get(6)?, at: r.get(7)? })
+                Ok(crate::Session { id: r.get(0)?, by: r.get(1)?, service: r.get(2)?, path: r.get(3)?, why: why.split(',').filter(|w| !w.is_empty()).map(str::to_string).collect(), ms: r.get(5)?, size: r.get(6)?, at: r.get(7)?, link: String::new() })
             })
         })?)
+    }
+
+    /// A project's kept sessions that pass `f`, newest first (by time, then id), without their
+    /// recordings, `limit` of them from `f.after` on: every preview's, for the caller to keep those
+    /// it reads.
+    pub fn project_sessions(&self, project: &str, f: &SessionFilter, limit: usize) -> Result<Vec<ProjectSessionRow>> {
+        let (after_at, after_id) = f.after.clone().unwrap_or((i64::MAX, String::new()));
+        let why_like = format!("%,{},%", f.why);
+        let (error, status) = f.narrows();
+        Ok(self.db.read(|c| {
+            c.query(
+                "SELECT preview_id, id, handle, service, path, why, ms, size, at, log FROM sessions WHERE project_id = ?1 AND at > ?2 AND at <= ?3 \
+                 AND (?4 = '' OR handle = ?4) AND (?5 = '' OR path = ?5) AND (?6 = '' OR (?6 = 'sample' AND why = '') OR (',' || why || ',') LIKE ?7) \
+                 AND (?11 = 0 OR errors > 0) AND top_status >= ?12 \
+                 AND (at < ?8 OR (at = ?8 AND id < ?9)) ORDER BY at DESC, id DESC LIMIT ?10",
+                params![project, f.since, f.until.unwrap_or(i64::MAX), f.by, f.path, f.why, why_like, after_at, after_id, limit as i64, error as i64, i64::from(status)],
+                |r| {
+                    let why: String = r.get(5)?;
+                    let session = crate::Session { id: r.get(1)?, by: r.get(2)?, service: r.get(3)?, path: r.get(4)?, why: why.split(',').filter(|w| !w.is_empty()).map(str::to_string).collect(), ms: r.get(6)?, size: r.get(7)?, at: r.get(8)?, link: String::new() };
+                    Ok(ProjectSessionRow { preview: r.get(0)?, session, sealed_log: r.get(9)? })
+                },
+            )
+        })?)
+    }
+
+    /// A kept session as if kept at `at` (ms), for tests that list sessions in time.
+    #[cfg(test)]
+    pub(crate) fn kept_at(&self, preview: &str, id: &str, at: i64) {
+        self.db.write(|c| c.execute("UPDATE sessions SET at = ? WHERE preview_id = ? AND id = ?", params![at, preview, id]).map_err(Error::from)).unwrap();
+    }
+
+    /// The people a project's sessions kept after `since` are of, by preview (`(preview, handle)`).
+    pub fn session_people(&self, project: &str, since: i64) -> Result<Vec<(String, String)>> {
+        Ok(self.db.read(|c| c.query("SELECT DISTINCT preview_id, handle FROM sessions WHERE project_id = ? AND at > ?", params![project, since], |r| Ok((r.get(0)?, r.get(1)?))))?)
+    }
+
+    /// A row's timeline summary, opened: empty for one kept before sessions had one, or one that
+    /// doesn't open with this key.
+    pub fn session_log(&self, row: &ProjectSessionRow) -> crate::recording::LogSummary {
+        let opened = self.sealer.get().filter(|_| !row.sealed_log.is_empty()).and_then(|s| s.open(&session_log_aad(&row.preview, &row.session.id), &row.sealed_log));
+        opened.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
     }
 
     /// A kept session's recording, opened (kept after `since`): `None` when there's none, or it
@@ -5903,11 +6120,12 @@ mod tests {
     #[test]
     fn sessions_hold_their_caps_and_their_days() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        /// The deployment key, as big as the test wants a sealed session to be.
+        /// The deployment key, as big as the test wants a sealed session's recording to be.
         struct Padded(AtomicUsize);
         impl crate::ports::Sealer for Padded {
             fn seal(&self, aad: &str, plain: &str) -> String {
-                format!("v1:{}|{}|{}", hex::encode(aad), hex::encode(plain), "x".repeat(self.0.load(Ordering::SeqCst)))
+                let pad = if aad.starts_with("preview-session:") { self.0.load(Ordering::SeqCst) } else { 0 };
+                format!("v1:{}|{}|{}", hex::encode(aad), hex::encode(plain), "x".repeat(pad))
             }
             fn open(&self, aad: &str, sealed: &str) -> Option<String> {
                 let rest = sealed.strip_prefix(&format!("v1:{}|", hex::encode(aad)))?;
@@ -5925,7 +6143,7 @@ mod tests {
         let mut n = 0;
         // Kept one after another (each a moment later than the last).
         let mut keep = |preview: &str, why: &[&str]| {
-            let k = NewSession { preview, project: "prj_1", user: "usr_ada", handle: "ada", service: "web", path: "/checkout", why, ms: 4000, days: 3 };
+            let k = NewSession { preview, project: "prj_1", user: "usr_ada", handle: "ada", service: "web", path: "/checkout", why, ms: 4000, log: &Default::default() };
             let id = store.keep_session(&k, r#"{"v":1}"#).unwrap().unwrap();
             n += 1;
             store.db.write(|c| c.execute("UPDATE sessions SET at = ? WHERE id = ?", params![now - 100_000 + n, id]).map_err(Error::from)).unwrap();
@@ -5965,6 +6183,8 @@ mod tests {
         assert!(!store.sessions(&a.id, since).unwrap().is_empty());
         store.put_settings("prj_1", &crate::Settings::default()).unwrap();
         assert!(store.sessions(&a.id, since).unwrap().is_empty(), "off keeps nothing");
+        let late = NewSession { preview: &a.id, project: "prj_1", user: "usr_ada", handle: "ada", service: "web", path: "/", why: &["error"], ms: 1, log: &Default::default() };
+        assert_eq!(store.keep_session(&late, r#"{"v":1}"#).unwrap(), None, "an upload read while it was on keeps nothing once it's off");
     }
 
     fn store() -> (tempfile::TempDir, Store) {

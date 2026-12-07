@@ -482,7 +482,7 @@ type Grant = {
   client?: { id: string; name: string; uri?: string }; // OAuth only
   rate_per_minute?: number; // 1–100,000 requests a minute across the fleet (each node a share); absent: no limit
   sponsor?: string;      // usr_…: who answers for a grant no person owns ("Sponsors, suspending and access reviews")
-  suspended?: { at: number; why: "admin" | "person" | "review_missed" | "sponsor_offboarded"; by: string; note?: string }; // refused with 401 suspended
+  suspended?: { at: number; why: "admin" | "person" | "org_admin" | "review_missed" | "sponsor_offboarded"; by: string; note?: string }; // refused with 401 suspended
   reviewed_at?: number;  // its sponsor's last confirmation: an access review's clock
 };
 
@@ -1542,9 +1542,11 @@ type Approval = {
   decided only from a person's signed-in session. roll secrets asks the same of applying or rolling
   back without approval (`bypass`, a body field, so it decides it itself), and of a restore that
   sets protection, folder policies or break-glass, a break-glass list, an environment's rename,
-  a protected folder's imports (the route's row can't tell a protected folder from any other, so
-  the product decides) and reopening someone else's rejected change request, in the functions
-  that make each change, so every path to one asks it. Every token
+  a protected folder's imports and sharing a protected folder with another project (the routes'
+  rows can't tell a protected folder from any other, and unsharing stays any admin's, so the
+  product decides) and reopening someone else's rejected change request, in the functions
+  that make each change, so every path to one asks it; review's `session_only` row is asked again
+  in the product too. Every token
   (their own, `roll login`'s `rlo_…`, an agent's, a workload's) gets 403 `needs_session` with the
   dashboard page to do it in (`url`, which `roll` prints); the operator's token is unchanged. A call
   through roll's MCP server is refused too, even on the person's own session: an agent would be
@@ -1860,7 +1862,8 @@ not a second system:
   are decided by the person's standing rules alone; roll secrets' bypass, `role:`
   approvers and decoys ask `Grants::try_standing`, as do the changes it decides by their body (a
   restore that sets protection, folder policies or break-glass, a break-glass list, an
-  environment's rename: rules name environments by slug); members, invites and groups are
+  environment's rename: rules name environments by slug, sharing a folder with another project:
+  every reader of the other side reads it); members, invites and groups are
   workspace rules, which an elevation never has.
 - `GET /v1/access/elevations?project=&state=&mine=1` (their own, plus what they may decide; the
   operator every one), `GET …/{id}`, and `DELETE …/{id} {why?}` to end it early (its requester,
@@ -2144,7 +2147,9 @@ database could edit or delete its rows. As CloudTrail's log file validation does
 secrets' audit log does (docs/secrets.md, "Tamper evidence"), the log is a hash chain with signed
 digests, so such a change shows. It reuses `crates/roll-secrets-chain` (the hash construction, the
 digests, the keys and the walk that checks them); roll-access's rows have a canonical form of
-their own there (`access.rs`). It's on with `ROLL_SECRET_KEY`; without the key nothing is chained
+their own there (`access.rs`). It's on with the deployment key (`ROLL_SECRET_KEY`, or the same key wrapped or sealed; a
+rotation's previous and next keys check heads and open the digest key too: docs/secrets.md, "Key
+rotation"); without the key nothing is chained
 (a chain without a key proves nothing to a database writer) and rows go by age as before.
 
 - **The chain.** Every row gets a `seq` (1, 2, 3… for the whole deployment) and `hash =
@@ -2427,8 +2432,9 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   (`rlt_…a1b2`: its prefix and last four characters, as Stripe lists keys) so a token found in a
   config or a leak report can be matched to its row; rotating changes it. The last six characters
   are a checksum of the rest, so the hint tells nothing about the secret. An OAuth connection has
-  none (its tokens change every hour). The access page's filter takes a whole token pasted in and
-  finds its row by the hint, in the browser: the secret is never sent.
+  none (its tokens change every hour). The access page's search takes a whole token pasted in,
+  turns it into its hint in the browser, and sends only the hint: the secret is never sent (the
+  list refuses a `hint` or `q` that holds one, `400`).
 - A product that makes tokens of its own for its caller (roll secrets' project tokens) makes them
   with `Access::create_grant` and the caller's request: the function `POST /v1/access/tokens` is,
   with the same owner, coverage, policy and caps, never a second way in. Its page lists them with
@@ -2437,7 +2443,7 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   token for 5 to 60 minutes from `Access::mint_workload`: rules within the identity's scope, owned
   by whoever set the identity up (none while they can't sign in), its `ip_allow` the identity's.
   The login is the authentication, so no caller is gated. Workload tokens (`kind: "workload"`)
-  stay out of the token list (`?kind=workload` lists the latest 500), the checkup, the expiry
+  stay out of the token list (`?kind=workload` lists them instead, a page at a time), the checkup, the expiry
   digest, new-network notices and the tokens' caps (10,000 live of their own, 1,000 per owner; bootstrap
   tokens, machine credentials and their machines' logins, below, aren't counted), and go a day after
   they end. One is fixed: never edited, rotated or grown by a remembered approval (`409`), only
@@ -2525,7 +2531,7 @@ most serious first, and its fix.
 | `never_expires` | no expiry | give it one |
 | `secret_client` | a machine client that signs in with a secret | rotate it to a key or CI's own identity (`rotate_client`) |
 | `unused` | no request in 30 days (or never, 30 days after it was made) | revoke |
-| `narrower` | its requests in the last 30 days needed less than its rules allow (its tighten proposal is narrower; checked for up to 200 recently used tokens) | tighten |
+| `narrower` | its requests in the last 30 days needed less than its rules allow (its tighten proposal is narrower; the hourly scans', 200 recently used tokens a scan, taking turns: "Stored findings") | tighten |
 | `roams` | used from five or more networks, with no address limit | limit its addresses |
 | `suspended` | suspended (first: it doesn't work) | resume it, or (its sponsor offboarded) name a sponsor |
 | `pending` | a person's token waits for an admin's approval: it doesn't work until one decides (left out of the person's own checkup) | approve or deny it |
@@ -2538,6 +2544,37 @@ fix on them. A person's checkup is their own tokens' and the ones they sponsor: 
 hourly look for new findings (`checkup_finding` on `access.alert`) leaves out `suspended` and
 `review_due` (each is its own alert when it happens) and `no_sponsor` (it would be news about every
 old token at once).
+
+#### Stored findings
+
+`narrower` costs a 30-day audit query per token, so the route doesn't work it out: the hourly scan
+does, and the route answers what it kept, with `computed_at`. Every other finding is read live
+from the grants and two counts (networks, machine clients), so a fix shows at once.
+
+- The answer changed from a bare list to `{computed_at, tokens}` (2026-12, gap review 9), so that
+  it can say how old its stored part is. Clients of the list read `tokens`.
+- Each scan checks up to 200 recently used live tokens: never-checked ones first (and ones whose
+  rules changed since their check), the most recently used of them first, then the ones checked
+  longest ago. Every recently used token is checked within ceil(N / 200) hours, whatever N is.
+- `checkup_findings` keeps one row per checked token: a stamp of the rules it was checked with,
+  whether it's narrower, and its own `computed_at`. One write per scan replaces the rows of the
+  tokens it checked, drops the rows of tokens no longer live, keeps every other row, and touches
+  only the database.
+- A stored finding is up to ceil(N / 200) hours old (an hour for up to 200 tokens). That's safe:
+  it's advice about what to tighten, never an access decision (grants are still looked up on every
+  request), and the answer says when it was worked out.
+- The answer's `computed_at` is the oldest check among the tokens the caller sees (listed or not:
+  a token left out was checked too), or `null` when none of them has been checked yet.
+- A check counts only for a grant that's still live with the rules it was checked with: a
+  revoked, expired or deleted token leaves the answer at once, and a tighten or any edit of its
+  rules drops its `narrower` until it's checked again (first in the next scan).
+- On a fleet the node that claims the hourly look (`checkup_scan` in the store, as the alerts'
+  claim) scans and writes; the others only read.
+- Before any scan has run (the first answer after an upgrade), `computed_at` is `null` and the answer
+  is the live findings alone; one node (claimed for ten minutes) runs the first scan in the
+  background.
+- The access page shows when narrower findings were worked out ("As of 14:05"), and so does `roll
+  token checkup`.
 
 ### New networks
 
@@ -2994,6 +3031,15 @@ applied. The provider (`sdk/terraform-provider-roll`, its README) manages tokens
 (`roll_access_policy`) and the MCP gateway's upstreams (`roll_mcp_upstream`; reviewing and
 curating their tools stays a person's).
 
+`roll_access_policy` takes over every setting of the policy, since `PUT /v1/access/policy` replaces
+it whole: one left out of the file is off, and roll's reading of each is read back, so a setting
+changed outside Terraform shows as drift. Access reviews are `reviews_every_days`; their `since`
+stays roll's, so an apply that keeps them on never restarts their clock. roll-access's
+`tests/terraform_policy.rs` fails when the policy gains a setting the provider doesn't take over, as
+access reviews once were (turned off by every apply, unseen). Destroying the resource writes
+nothing: roll's policy stays as last applied, guardrails and reviews on, since a destroy is also a
+moved state or a renamed resource. Turning a setting off is a change in the file, applied first.
+
 ## Revoking at once
 
 An incident's cut-off revokes many tokens in one write: `POST /v1/access/tokens/revoke {ids, why}`
@@ -3006,6 +3052,62 @@ it off"), a project admin's: it revokes only the tokens reach lists for that fol
 sees them, 500 a call, and of those only the ones whose every rule names that project alone. A
 token that reaches beyond it (the operator's `*`, another project) is left to the operator and
 listed as `skipped`; the operator's cut-off revokes them too.
+
+## Cutting a person off
+
+An admin can cut a person off at once without disabling them (a stolen laptop, a phished
+password), as Okta's `DELETE /users/{id}/sessions?oauthTokens=true` does: `POST
+/v1/access/people/{user}/revoke {why, sessions?}` (the operator's, or a roll admin's; never a
+token's, and no MCP tool: wiping someone's credentials is a person's call). In one roll-access write
+it revokes every live token, `roll login`, OAuth connection and machine client the person owns, and
+what was exchanged from them (each one's secrets gone, `why` on each), and closes every pending
+approval of theirs (each card saying an admin cut its person off). Workload tokens aren't touched:
+they end on their own within minutes. Then, outside the write, the hooks rolld registers
+(`Access::on_person_revoked`) end the rest: their sessions on every device (roll accounts' sign out
+everywhere; `sessions: false` keeps them), their own sign-ins to the MCP gateway's upstreams
+(each a `drop` by the admin, the authorization server told, as offboarding does), and their roll
+code owner is cut off as a disabled person's is (`Code::suspend_owner`): its tokens are deleted,
+then each of its agent machines is revoked, so its link closes and its `rlm_` token and per-command
+`rlg_` grants stop (the daemon and its data stay on the person's computer; docs/code/agents.md,
+"Machines"). Each revoked grant gets an audit row naming who and why.
+
+It answers `{user, ended: {tokens, connections, machine_clients, approvals, sessions?,
+upstream_sign_ins?, code_tokens?, machine_links?}, revoked: Grant[]}` (each `?` is there when this
+node runs what it counts), and it's idempotent: a second call revokes nothing more
+and answers 200 with zeros. A hook that fails answers 502 `incomplete`, naming what didn't end,
+after everything else did; calling again finishes it. Their account stays on, so they can sign in
+again and make new tokens: disable them (docs/accounts.md, "Offboarding") to keep them out. People
+in the dashboard lists each person's tokens and connections (`GET /v1/access/tokens?user=`) beside
+"Sign out and revoke everything"; the CLI is `roll access people revoke <user> --why …`.
+
+## Org admins
+
+An org's owners and admins (docs/orgs.md) stop the tokens inside their org, so an org of 200
+people doesn't wait on roll's one admin, after Entra's administrative units (an admin role scoped to
+part of a tenant) and Agent ID's sponsors, who disable but don't re-enable
+(`crates/roll-access/src/org_admins.rs`). Decided 2026-12-06 (safest; the stopping half only):
+
+- **Inside the org** is a grant whose every rule, its temporary ones too, names only the org or a
+  project in its namespace, and that asks for nothing else: the reading of a removal's revocations
+  and roll secrets' cut-off (`roll_auth::roles::confined_within`). Which projects are the org's is
+  the workspace's (a project's owner, never a canvas), read with the person's org role on every
+  request (`Workspace::org_admin_reach`), never cached: losing the role ends it at once. A decoy
+  or a workload login is never inside.
+- **They list** them, whoever's, with `GET /v1/access/tokens?org={org}` (its name or `org_…`; the
+  same pages and filters as the rest, not `kind=workload`; `access_list_tokens`'s `org`). The
+  operator may ask too. Anyone else gets 404, as for an org they aren't in.
+- **They suspend and revoke** them (`…/suspend`, `DELETE /v1/access/tokens/{id}`, the same tools),
+  from their session or a token of theirs that may. A suspension's `why` is `org_admin`, `by` the
+  admin; its owner or sponsor is told and may resume it, as a roll admin may. A grant reaching
+  anything outside the org (another org's project, `*`, a product-wide resource) isn't there for
+  them: 404, so they don't learn it exists.
+- **Never more:** making, changing, widening, rotating and resuming stay with its owner or a roll
+  admin (an org admin's resume is 403). An admin who can stop but not grant can't raise anyone's
+  reach.
+- **Audited:** each stop's row (source `access`) names the admin (`args.by`) and the org
+  (`args.org`), a token's call included.
+- The dashboard's org settings show "Tokens in this org" to its owners and admins, with Suspend
+  and Revoke, never Resume.
 
 ## Sponsors, suspending and access reviews
 
@@ -3069,8 +3171,8 @@ losing it, and is looked at again on a schedule (`crates/roll-access/src/sponsor
   covers, as it may revoke it (counted as an admin's). Anyone else gets 404.
 - `POST /v1/access/tokens/{id}/resume` (`roll token resume <id>`): it works again from its next
   request, and a sponsored grant's review clock starts again. A person's call, never a token's (no
-  MCP tool): an admin resumes any; its owner or sponsor resumes a person's suspension, and its
-  sponsor a missed review's. An admin's suspension and a sponsor's offboarding are an admin's to
+  MCP tool): an admin resumes any; its owner or sponsor resumes a person's or an org admin's
+  suspension, and its sponsor a missed review's. An admin's suspension and a sponsor's offboarding are an admin's to
   lift (403).
 - Every suspend and resume is in the audit log (source `access`, decision `suspend` or `resume`,
   who in `args.by`); roll's own suspensions write a row with `args.by: "roll"` and why. The person
@@ -3226,6 +3328,41 @@ agent loop; it isn't billing.
   `upstream_rate_limited` with that limit in `RateLimit-*` (the grant's allowance isn't written
   over it), and over MCP it's a tool error, since the connection itself isn't over anything.
 
+## Listing tokens
+
+`GET /v1/access/tokens` answers a page at a time, filtered and ordered in the database (Okta's and
+Entra's lists do the same): no request reads every grant, and the access page asks only for the
+page it shows. Decided 2026-12-06 (safest; an unbounded answer was the bug, so it's a breaking
+change and roll's own clients changed with it):
+
+- **The page.** `{tokens, next}`, newest first (`created_at`, then `id`). `limit` is 500 when
+  absent, 1 to 1,000 when given (`400` otherwise). `next` is an opaque cursor (the last row's
+  `created_at` and `id`), `null` on the last page; `after=<next>` asks for the page after it, and a
+  cursor the list didn't give is a `400`. Rows made while paging never repeat or shift a row.
+- **Filters**, all in the query and all combined: `q` (a substring of the name, id or hint, any
+  case), `user` (`usr_…`: that person's), `status` (`live`, `suspended`, `revoked` or `expired`,
+  several joined by commas; `live` works now, `suspended` is stopped until resumed, a revoked one
+  is `revoked` even past its expiry), `hint` (exactly that hint, `rlt_…a1b2`: a pasted token's,
+  worked out by the caller; a `hint` or `q` holding a secret is a `400`), `product` and `resource`
+  (as before), `kind=workload` and `org` (the tokens inside an org, its owners' and admins' view:
+  "Org admins"). A person sees their own and those they sponsor, whatever they ask, and with `org`
+  the org's.
+  A filter on `product` can leave a page short of `limit` while `next` is set: a rule the database
+  narrowed to is checked against the rules themselves.
+- **Activity** is each row's last 24 hours (this hour and the 23 before) `{allowed, denied,
+  asked}`, from per-hour counters (`grant_activity`) the audit writer adds to in the same write as
+  the grants' usage counts, never a scan of the audit log per request. Only a token's own requests
+  count (`source` `api` or `mcp`), as before. An upgrade fills the last day from the audit log once.
+- **Roll's own clients.** The access page searches and pages on the server and polls only the page
+  it shows, and People's view of one person (`user`) asks for their working ones a page at a time;
+  `roll token list` takes `--search`, `--user`, `--status`, `--hint`, `--limit`,
+  `--after` and `--all` (every page); `access_list_tokens` takes the same fields; roll secrets'
+  project tokens page through theirs.
+- **Other readers.** `GET /v1/access/clients` reads one row per connected client, not every grant;
+  a person's export reads only theirs (`grants_user`); roll's own sweeps (the checkup, expiry
+  reminders, roll secrets' report of tokens outliving its guardrail) still read every grant they
+  decide about, and say so where they do.
+
 ## Storage
 
 On a single node the data is SQLite at `<home>/access.db`; with the system database
@@ -3241,6 +3378,7 @@ audit(id PRIMARY KEY, at, grant_id, …)
 oauth_clients(id PRIMARY KEY, name, redirect_uris JSON, uri, created_at, last_used_at)
 oauth_codes(hash PRIMARY KEY, client_id, grant JSON, redirect_uri, challenge, resource, expires_at)
 quota_use(grant_id, rule /* the rule's key */, action, day /* UTC, days since 1970 */, n, PRIMARY KEY (grant_id, rule, action, day))
+grant_activity(grant_id, hour /* hours since 1970 */, allowed, denied, asked, PRIMARY KEY (grant_id, hour))
 ```
 
 ## One CLI home
@@ -3275,7 +3413,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `GET /v1/access` | any grant | the caller: the operator, or its own grant (rules, expiry) |
 | `GET /v1/access/catalog` | any grant | products, actions, presets, every classified route, and `lifetime_caps` (`[{product, days, why}]`: products whose own policy caps the grants that reach them) |
 | `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?, agent?, at?}` → `{decision, product, action, resource, route, rule, why?, code?, guardrail?, unusual?, also?}` (`also: [{product, action, resource, outcome, why?}]`: what the route also writes as the caller in another product, as that product decides it inside the request, `allow` or `deny`, never part of `decision`; apps' deploys and redeploys writing roll secrets, "A deploy writes roll secrets as its caller"; a guardrail's refusal: `code: policy_never`, `guardrail: {index, text, entry, unmet?}`; a call of an upstream's tool is checked against its argument constraints from `body.arguments`, and one that missed a rule's set names it in `rule` (`kind: "unmet"`) and `why`, never the value; `agent`: decided as an MCP call; `at`: rules' time windows decided for that RFC 3339 time, "Time windows", and quotas counted for its day, "Quotas", answered as `quota: {action, quota, used, resets_at}`): what the evaluator would decide, without running it, and the rule that would allow or ask (`rule`, "Which rule decided"; `null` for a denial, but for the constraint sets a call missed). A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
-| `GET /v1/access/tokens` | access read | grants, newest first (no secrets), each with `activity`: its last day's requests `{allowed, denied, asked}`; `?product=` (and `&resource=`) only those with a rule on that product by name (naming that `{id}` or `{project}`), as a product's page lists its own tokens; `?kind=workload` the workload tokens instead |
+| `GET /v1/access/tokens` | access read | `{tokens, next}`: a page of grants, newest first (no secrets), each with `activity`: its last 24 hours' requests `{allowed, denied, asked}`; `?limit=` (500 when absent, at most 1,000), `&after=` (the previous page's `next`), `&q=` (name, id or hint), `&user=`, `&status=` (`live`, `suspended`, `revoked`, `expired`, comma-joined), `&hint=` (a token's hint, never the token), `&product=` (and `&resource=`) only those with a rule on that product by name (naming that `{id}` or `{project}`), as a product's page lists its own tokens; `&kind=workload` the workload tokens instead ("Listing tokens") |
 | `POST /v1/access/tokens` | access admin | `{name, rules, expires_at?, ip_allow?, rate_per_minute?, decoy?}` → 201 `{grant, token}`; `token` is shown this once; `decoy`: a honeytoken ("Decoy tokens"); 403 `reauth_required` from a session without a recent proof |
 | `GET /v1/access/tokens/{id}` | access read | a grant, and `quota_use: {today: [{rule, action, quota, used}], resets_at}` when its rules have quotas ("Quotas"); a held OAuth connection's `client_changed: {fields, was, now}` ("When a client changes") |
 | `PATCH /v1/access/tokens/{id}` | access admin | `{name?, rules?, expires_at?, ip_allow?, rate_per_minute?}`: narrow or widen (within the caller's own); `rate_per_minute: null` takes the limit off |
@@ -3285,11 +3423,12 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `PUT /v1/access/tokens/{id}/sponsor` | access admin: an admin only | `{sponsor: "usr_…"}`, a person who can sign in → the grant; 409 for a person's own; resumes one suspended for its sponsor's offboarding ("Sponsors") |
 | `POST /v1/access/tokens/{id}/confirm` | access admin: its sponsor or an admin; never a token | its access review: the clock starts again, and a missed review's suspension ends → the grant ("Access reviews") |
 | `POST /v1/access/tokens/revoke` | operator | `{ids, why}`: every listed token revoked at once, all or none (404 for an unknown id), `why` on each → `{revoked: Grant[]}` |
+| `POST /v1/access/people/{user}/revoke` | operator | `{why, sessions?: true}`: cut a person off ("Cutting a person off") → `{user, ended: {tokens, connections, machine_clients, approvals, sessions?, upstream_sign_ins?, code_tokens?, machine_links?}, revoked: Grant[]}`; idempotent; 502 `incomplete` when a hook failed (call again) |
 | `POST /v1/access/requests` | the token itself | `{product, action, resource?, environment?, path?, index?, for, reason}`: ask for one more rule for a while ("Access requests"); `202` the pending approval |
 | `DELETE /v1/access/tokens/{id}/temporary/{approval}` | operator | take back what an approval allowed it for a while, and the approval if its request hasn't used it |
 | `POST /v1/access/simulate` | access admin | `{token, rules}`, `{policy: {never?, agents_ask?, flow_guard?, unusual?}, replace?}` (lists added to the policy's unless `replace`) or `{upstream: {id, tool, action?, constraints?}}`, with `days?` (1-90, 7) and `max?` (1-20,000, 5,000) → `{days, since, rows: [{audit_id, at, grant, user?, route, product, resource, action, was, would_be, rule_was, rule_would_be}], totals: {replayed, changed, gained, lost, may, skipped}, capped, lists?}`: the last days' requests replayed against a proposed change; read-only, no values ("What would change") |
 | `POST /v1/access/tokens/{id}/tighten` | operator | `{from, days?}`: apply the proposal, made again now, if its rules are still `from` (else 409) → the grant |
-| `GET /v1/access/checkup` | access read | the live tokens that need attention: `[{grant, findings: [{kind, why, fix}]}]` ("Checkup") |
+| `GET /v1/access/checkup` | access read | the live tokens that need attention: `{computed_at, tokens: [{grant, findings: [{kind, why, fix}]}]}`, `computed_at` the oldest check behind the stored `narrower` findings (`null` when none of the caller's tokens has been checked yet) ("Stored findings") |
 | `GET /v1/access/reach` | access admin (a person: their own lines) | `?product=&resource=&action=&index=&environment=&limit=&after=&at=` → `{product, resource, action, lines: [{kind, id, name, user?, handle?, outcome, rule?, role?, ask_otherwise?, expires_at?, last_used_at?}], total, next, people?, never?, agents_never?}`: every principal that can ("Who can do X") |
 | `GET /v1/access/tokens/{id}/networks` | access read | the networks it's been used from: `[{network, first_at, last_at}]`, newest first ("New networks") |
 | `GET /v1/access/tokens/{id}/tools` | access read | what an agent connected with it is offered over MCP: `{tools: [{name, title, product, read_only, destructive}], prompts, context_tokens}` (served by roll-mcp, which reads the token as the caller first); the token page shows it |

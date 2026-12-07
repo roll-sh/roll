@@ -1,6 +1,6 @@
 import { useNavigate } from "@tanstack/react-router";
-import { ArrowUpRight, Eye, EyeOff, Mail, RotateCw, Trash2, UserMinus, X } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { ArrowUpRight, Eye, EyeOff, Link2, Mail, RotateCw, Trash2, Unlink, UserMinus, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Field, Segmented, useAction } from "@/components/code/shared";
 import { Link } from "@/components/link";
 import { Select } from "@/components/agents/ui/select";
@@ -13,23 +13,33 @@ import {
   BASE_REPO_PERMISSIONS,
   coversOrgRole,
   grantableOrgRoles,
+  managesOrg,
+  ORG_GROUP_ROLES,
   orgsApi,
   type BaseProjectRole,
   type BaseRepoPermission,
   type Org,
+  type OrgGroup,
+  type OrgGroupRole,
   type OrgInvite,
   type OrgMember,
   type OrgRole,
 } from "@/lib/orgs-api";
 import { loadOrgs } from "@/lib/org-scope";
+import { confirmAction } from "../confirm-dialog";
 import { NameHint, useOwnerName } from "../code/names";
 import { btn, Connecting, CopyButton, danger, ErrorNote, input, primary, useCopy } from "../ui";
+import { useSiteHost } from "@/lib/site";
+import { workspaceApi, type Group } from "@/lib/workspace-api";
+import { OrgTokens } from "./org-tokens";
 
 /** The org-only settings sections, in the settings nav's order (`OwnerSettings`). */
 export const ORG_SECTIONS = [
   ["members", "Members"],
   ["invites", "Invitations"],
+  ["groups", "Identity provider groups"],
   ["base", "Base permissions"],
+  ["tokens", "Tokens"],
   ["rename", "Rename"],
   ["danger", "Delete"],
 ] as const;
@@ -71,12 +81,14 @@ export function OrgSettings({ org, onChanged }: { org: Org; onChanged: () => voi
     <>
       <Members org={org} members={members} reload={reload} />
       <Invitations org={org} invites={invites} reload={reload} />
+      <GroupLinks org={org} reloadMembers={reload} />
       <BasePermissions org={org} onChanged={onChanged} />
       <Section id="org-billing" title="Billing" lead={`${org.name}'s plan, this month's usage, its spend cap and statements.`}>
         <Link href={billingPage({ org: org.name })} className={btn}>
           Open billing <ArrowUpRight className="size-3.5" strokeWidth={1.5} />
         </Link>
       </Section>
+      {managesOrg(org.role) && <OrgTokens org={org} />}
       <Rename org={org} />
       {(org.role == null || org.role === "owner") && <DeleteOrg org={org} />}
     </>
@@ -98,15 +110,23 @@ export function Members({ org, members, reload }: { org: Org; members: OrgMember
           {members.map((m) => {
             const mine = m.user === me;
             const may = !mine && coversOrgRole(org.role, m.role);
+            // Kept in by a linked group: their identity provider takes them out (the API's 403 `managed`).
+            const kept = (m.via ?? []).length > 0;
             return (
               <li key={m.user} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
                 <Portrait name={m.handle} size={30} />
                 <span className="min-w-0 flex-1">
-                  <Link href={`/${m.handle}`} className="block truncate text-[14px] font-medium hover:text-accent">
+                  <Link href={`/${m.handle}`} title={m.handle} className="block truncate text-[14px] font-medium hover:text-accent">
                     {m.handle}
                     {mine && <span className="ml-1.5 text-[12px] font-normal text-subtle">you</span>}
                   </Link>
-                  <span className="block truncate font-mono text-[12px] text-subtle">{m.inactive ? "can't sign in" : (m.email ?? `@${m.handle}`)}</span>
+                  <span title={m.inactive ? undefined : (m.email ?? undefined)} className="block truncate font-mono text-[12px] text-subtle">{m.inactive ? "can't sign in" : (m.email ?? `@${m.handle}`)}</span>
+                  {kept && (
+                    <span className="block truncate text-[12px] text-muted">
+                      via {m.via!.map((v) => v.name).join(", ")}
+                      {m.direct ? " and invited" : ""}
+                    </span>
+                  )}
                 </span>
                 {may ? (
                   <Select
@@ -120,20 +140,23 @@ export function Members({ org, members, reload }: { org: Org; members: OrgMember
                 ) : (
                   <span className="rounded-full border border-line px-2 py-0.5 text-[11.5px] text-muted">{m.role}</span>
                 )}
-                {may && (
+                {may && !kept && (
                   <button
                     type="button"
                     aria-label={`Remove ${m.handle}`}
                     title={`Remove ${m.handle}`}
                     disabled={busy !== null}
-                    onClick={() => void run(`remove:${m.user}`, () => orgsApi.removeMember(org.id, m.user))}
+                    onClick={async () => {
+                      if (!(await confirmAction(`Remove ${m.handle} from ${org.name}? They lose its projects and repositories, and their tokens confined to them stop working.`, { action: "Remove" }))) return;
+                      void run(`remove:${m.user}`, () => orgsApi.removeMember(org.id, m.user));
+                    }}
                     className="grid size-8 place-items-center rounded-lg text-subtle transition-colors hover:bg-fg/[0.05] hover:text-danger disabled:opacity-40"
                   >
                     <UserMinus className="size-4" strokeWidth={1.5} />
                   </button>
                 )}
                 {mine && <VisibilityButton org={org} member={m} onChanged={() => void reload()} />}
-                {mine && <LeaveButton org={org} />}
+                {mine && !kept && <LeaveButton org={org} onlyOwner={m.role === "owner" && members.filter((x) => x.role === "owner").length === 1} />}
               </li>
             );
           })}
@@ -177,11 +200,12 @@ export function VisibilityButton({ org, member, onChanged }: { org: Org; member:
   );
 }
 
-/** Leaving the org: any member, unless they're its last owner (the API's 409 says so). */
-export function LeaveButton({ org }: { org: Org }) {
+/** Leaving the org, asked first: any member but its only owner, who's told what to do instead (the API refuses with 409 too). */
+export function LeaveButton({ org, onlyOwner }: { org: Org; onlyOwner: boolean }) {
   const navigate = useNavigate();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  if (onlyOwner) return <span className="text-[12px] text-subtle">Make another owner to leave</span>;
   return (
     <span className="flex items-center gap-2">
       {error && <span className="max-w-56 text-[12px] text-danger">{error}</span>}
@@ -190,6 +214,8 @@ export function LeaveButton({ org }: { org: Org }) {
         className={btn}
         disabled={busy}
         onClick={async () => {
+          const name = org.display_name || org.name;
+          if (!(await confirmAction(`Leave ${name}? You lose its projects and repositories, and your tokens confined to them stop working.`, { action: "Leave", danger: true }))) return;
           setBusy(true);
           setError(null);
           try {
@@ -250,7 +276,7 @@ function Invitations({ org, invites, reload }: { org: Org; invites: OrgInvite[] 
             Invited <span className="text-fg">{link.to}</span>. They&apos;re emailed when they have an account; this link shows only now:
           </p>
           <p className="mt-2 flex items-center gap-2 rounded-lg border border-line bg-bg px-2.5 py-1.5 font-mono text-[12px]">
-            <span className="min-w-0 flex-1 truncate">{link.url}</span>
+            <span className="min-w-0 flex-1 break-all">{link.url}</span>
             <CopyButton id="invite" text={link.url} copied={copied} onCopy={copy} />
           </p>
         </div>
@@ -300,6 +326,119 @@ function Invitations({ org, invites, reload }: { org: Org; invites: OrgInvite[] 
   );
 }
 
+const GROUP_ROLE_HINT: Record<OrgGroupRole, string> = { admin: "manages", member: "base permissions" };
+
+/**
+ * SCIM groups linked to the org (docs/orgs.md, "Groups from an identity provider"): everyone in one
+ * is a member, as long as the provider keeps them in it. Owners link and unlink, only groups they're
+ * in (roll's operator: any SCIM group); a group never makes an owner. Admins see the list.
+ */
+function GroupLinks({ org, reloadMembers }: { org: Org; reloadMembers: () => Promise<void> }) {
+  const owner = org.role == null || org.role === "owner";
+  const [links, setLinks] = useState<OrgGroup[] | null>(null);
+  const [groups, setGroups] = useState<Group[]>([]);
+  const [group, setGroup] = useState("");
+  const [role, setRole] = useState<OrgGroupRole>("member");
+  const load = useCallback(async () => {
+    setLinks(await orgsApi.groups(org.id).catch(() => [] as OrgGroup[]));
+    if (owner) setGroups(await workspaceApi.groups().catch(() => [] as Group[]));
+  }, [org.id, owner]);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  const { busy, error, run } = useAction(async () => {
+    await Promise.all([load(), reloadMembers()]);
+  });
+  // Only SCIM groups link; a person only those they're in, the operator any.
+  const offered = useMemo(() => {
+    const linked = new Set((links ?? []).map((l) => l.group));
+    return groups.filter((g) => g.source.startsWith("scim:") && !linked.has(g.id) && (org.role == null || g.yours));
+  }, [groups, links, org.role]);
+  const picked = offered.some((g) => g.id === group) ? group : (offered[0]?.id ?? "");
+  return (
+    <Section
+      id="groups"
+      title="Groups from your identity provider"
+      lead={`Everyone in a linked group is a member of ${org.name} while your identity provider keeps them in it. Invited members keep their own role; a group never makes an owner.`}
+    >
+      {owner && (
+        <form
+          className="flex flex-wrap items-end gap-2 rounded-xl border border-line bg-panel p-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!picked) return;
+            void run("link", () => orgsApi.linkGroup(org.id, picked, role));
+          }}
+        >
+          {offered.length === 0 ? (
+            <p className="min-w-0 flex-1 text-[13px] text-muted">No group to link: groups come from your identity provider over SCIM, and you link the ones you&apos;re in.</p>
+          ) : (
+            <>
+              <div className="min-w-0 space-y-1">
+                <span className="block text-[11px] text-subtle">Group</span>
+                <Select label="Group" value={picked} onChange={setGroup} options={offered.map((g) => ({ value: g.id, label: g.name, hint: `${g.members} ${g.members === 1 ? "person" : "people"}` }))} className="h-8 w-64 max-w-full" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <span className="block text-[11px] text-subtle">Role</span>
+                <Select label="Role for the group" value={role} onChange={setRole} options={ORG_GROUP_ROLES.map((r) => ({ value: r, label: r, hint: GROUP_ROLE_HINT[r] }))} className={ROLE_SELECT} />
+              </div>
+              <button type="submit" className={`${primary} h-8`} disabled={!picked || busy !== null}>
+                <Link2 className="size-3.5" strokeWidth={1.5} /> {busy === "link" ? "Linking…" : "Link group"}
+              </button>
+            </>
+          )}
+        </form>
+      )}
+      <ErrorNote error={error} />
+      {links === null ? (
+        <Connecting shape="lines" rows={2} label="Loading groups…" />
+      ) : (
+        links.length > 0 && (
+          <ul className="mt-3 divide-y divide-line rounded-xl border border-line bg-panel">
+            {links.map((l) => (
+              <li key={l.group} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3 text-[13px]">
+                <span className="min-w-0 flex-1">
+                  <span title={l.name} className="block truncate font-medium">
+                    {l.name}
+                  </span>
+                  <span className="block text-[12px] text-muted">
+                    <span className="font-mono">{l.members}</span> {l.members === 1 ? "person" : "people"} · <span className="font-mono text-subtle">since {day(l.added_at)}</span>
+                  </span>
+                </span>
+                {owner ? (
+                  <Select
+                    label={`${l.name}'s role`}
+                    value={l.role}
+                    disabled={busy !== null}
+                    onChange={(r) => r !== l.role && void run(`role:${l.group}`, () => orgsApi.linkGroup(org.id, l.group, r))}
+                    options={ORG_GROUP_ROLES.map((r) => ({ value: r, label: r, hint: GROUP_ROLE_HINT[r] }))}
+                    className={ROLE_SELECT}
+                  />
+                ) : (
+                  <span className="rounded-full border border-line px-2 py-0.5 text-[11.5px] text-muted">{l.role}</span>
+                )}
+                {owner && (
+                  <button
+                    type="button"
+                    className={btn}
+                    disabled={busy !== null}
+                    onClick={async () => {
+                      if (!(await confirmAction(`Unlink ${l.name} from ${org.name}? Its people who weren't invited leave the org, and their tokens confined to it stop working.`, { action: "Unlink" }))) return;
+                      void run(`unlink:${l.group}`, () => orgsApi.unlinkGroup(org.id, l.group));
+                    }}
+                  >
+                    <Unlink className="size-3.5" strokeWidth={1.5} /> Unlink
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        )
+      )}
+    </Section>
+  );
+}
+
 const REPO_ABOUT: Record<BaseRepoPermission, string> = {
   none: "Members see only public repositories.",
   read: "Members read and clone every repository, private ones too.",
@@ -336,11 +475,12 @@ function BasePermissions({ org, onChanged }: { org: Org; onChanged: () => void }
 /** A new name: the old one keeps leading here (301 at the API, 308 for pages) until someone takes it. */
 function Rename({ org }: { org: Org }) {
   const navigate = useNavigate();
+  const site = useSiteHost();
   const [name, setName] = useState("");
   const status = useOwnerName(name === org.name ? "" : name);
   const { busy, error, run } = useAction(async () => {});
   return (
-    <Section id="rename" title="Rename" lead={`roll.sh/${org.name} and its repositories' old addresses redirect to the new name until someone takes the old one.`}>
+    <Section id="rename" title="Rename" lead={`${site}/${org.name} and its repositories' old addresses redirect to the new name until someone takes the old one.`}>
       <form
         className="flex flex-wrap items-start gap-2 rounded-xl border border-line bg-panel p-4"
         onSubmit={(e) => {
@@ -356,7 +496,7 @@ function Rename({ org }: { org: Org }) {
         <span className="min-w-0 flex-1">
           <input aria-label="New name" className={`${input} h-8 w-full font-mono`} value={name} placeholder={org.name} onChange={(e) => setName(e.target.value.toLowerCase())} spellCheck={false} autoComplete="off" />
           <span className="mt-1 block">
-            <NameHint status={status} available={`roll.sh/${name} is free`} />
+            <NameHint status={status} available={`${site}/${name} is free`} />
           </span>
         </span>
         <button type="submit" className={`${btn} h-8`} disabled={status.state !== "available" || busy !== null}>

@@ -1038,7 +1038,7 @@ impl Runtime for Docker {
             }
             let tar = b.into_inner()?;
             if let Err(e) = self.copy_to(&spec.name, "/", Box::new(std::io::Cursor::new(tar))).await {
-                let _ = docker(&["rm", "-f", &spec.name]).await;
+                let _ = docker(&["rm", "-fv", &spec.name]).await;
                 return Err(e.context("writing its files"));
             }
         }
@@ -1478,7 +1478,7 @@ impl Runtime for Docker {
         let (s, e, r) = (format!("label={LABEL}={service}"), format!("label={LABEL}.env={env}"), format!("label={LABEL}.role=peer"));
         let Ok(listed) = docker(&["ps", "-a", "--filter", &s, "--filter", &e, "--filter", &r, "--format", "{{.Names}}"]).await else { return };
         for n in listed.lines().map(str::trim).filter(|n| !n.is_empty()) {
-            let _ = docker(&["rm", "-f", n]).await;
+            let _ = docker(&["rm", "-fv", n]).await;
         }
         // A closed environment's peer's way out goes with it.
         self.remove_network(&format!("{name}-out")).await;
@@ -1495,7 +1495,7 @@ impl Runtime for Docker {
         let (relays, others): (Vec<&str>, Vec<&str>) = on.lines().filter(|l| !l.trim().is_empty()).partition(|n| n.starts_with(super::links::NAME_PREFIX) || n.starts_with(super::egress::NAME_PREFIX));
         if others.is_empty() {
             for r in relays {
-                let _ = docker(&["rm", "-f", r]).await;
+                let _ = docker(&["rm", "-fv", r]).await;
             }
             let _ = docker(&["network", "rm", name]).await;
             if let Some(p) = &self.egress {
@@ -1570,8 +1570,41 @@ impl Runtime for Docker {
     }
 
     async fn exec_output(&self, name: &str, command: &str, timeout: Duration, max: usize) -> anyhow::Result<super::ExecOutput> {
+        self.exec_output_env(name, command, &[], timeout, max).await
+    }
+
+    async fn exec_output_env(&self, name: &str, command: &str, env: &[(&str, &str)], timeout: Duration, max: usize) -> anyhow::Result<super::ExecOutput> {
         use tokio::io::AsyncReadExt;
         anyhow::ensure!(name.starts_with(super::PREFIX), "{name} isn't a roll apps instance");
+        // Values through an env file (0600, removed once it ran), as a container's are: never in
+        // the docker CLI's arguments, and Docker's exec record keeps no environment.
+        let env_file = match env.is_empty() {
+            true => None,
+            false => {
+                let mut lines = String::new();
+                for (k, v) in env {
+                    anyhow::ensure!(!v.contains('\n'), "{k} has a line break, which an env file can't take");
+                    lines.push_str(&format!("{k}={v}\n"));
+                }
+                tokio::fs::create_dir_all(&self.scratch).await?;
+                let path = self.scratch.join(format!("exec-{}.env", crate::model::random(16)));
+                write_private(&path, lines.as_bytes()).await?;
+                Some(path)
+            }
+        };
+        struct Gone(Option<std::path::PathBuf>);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let _gone = Gone(env_file.clone());
+        let mut args: Vec<String> = vec!["exec".into(), "-i".into()];
+        if let Some(p) = &env_file {
+            args.extend(["--env-file".into(), p.display().to_string()]);
+        }
         // Killed in the container at its timeout, with everything it started: ending `docker exec`
         // here leaves the command running, and `timeout` kills only its own child. It runs in a
         // process group of its own (`setsid`, busybox's and util-linux's) that a watcher kills
@@ -1581,8 +1614,9 @@ impl Runtime for Docker {
         // of its own.
         let secs = timeout.as_secs().max(1).to_string();
         let wrap = r#"c=$(cat); if command -v setsid >/dev/null 2>&1; then setsid sh -c "$c" </dev/null & p=$!; setsid sh -c 'sleep "$0"; kill -9 -"$1"' "$0" "$p" >/dev/null 2>&1 & w=$!; else sh -c "$c" </dev/null & p=$!; (sleep "$0"; kill -9 "$p") >/dev/null 2>&1 & w=$!; fi; wait "$p"; r=$?; kill -9 -"$w" 2>/dev/null || kill -9 "$w" 2>/dev/null; exit "$r""#;
+        args.extend([name.to_string(), "sh".into(), "-c".into(), wrap.into(), secs]);
         let mut child = Command::new("docker")
-            .args(["exec", "-i", name, "sh", "-c", wrap, &secs])
+            .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1793,6 +1827,10 @@ impl Runtime for Docker {
         let _ = docker(&["buildx", "rm", "-f", &open_builder_name(project)]).await;
         let _ = docker(&["buildx", "rm", "-f", &closed]).await;
         self.remove_network(&closed).await;
+        // And their OCI layouts ([`DockerBuilder::with_layouts`]).
+        let layouts = layouts_beside(&self.scratch);
+        let _ = std::fs::remove_dir_all(layouts.join(open_builder_name(project)));
+        let _ = std::fs::remove_dir_all(layouts.join(&closed));
     }
 
     async fn sweep_build_networks(&self, projects: &std::collections::HashSet<String>) {
@@ -1818,6 +1856,15 @@ impl Runtime for Docker {
             }
         }
         let ours: std::collections::HashSet<String> = projects.iter().map(|p| build_network_name(p)).collect();
+        // The OCI layouts of builders of no project (this home's only).
+        if let Ok(listed) = std::fs::read_dir(layouts_beside(&self.scratch)) {
+            for d in listed.filter_map(|e| e.ok()) {
+                let name = d.file_name().to_string_lossy().into_owned();
+                if !builders.contains(&name) && !ours.contains(&name) {
+                    let _ = std::fs::remove_dir_all(d.path());
+                }
+            }
+        }
         let prefix = format!("{}build-", super::PREFIX);
         let Ok(listed) = docker(&["network", "ls", "--filter", &format!("label={LABEL}.project"), "--format", "{{.Name}}\t{{.CreatedAt}}"]).await else { return };
         for line in listed.lines() {
@@ -1845,7 +1892,7 @@ impl Runtime for Docker {
     async fn reap_egress(&self, used: &super::egress::InUse) {
         let Some(p) = &self.egress else { return };
         for (network, digest) in p.reap(used) {
-            let _ = docker(&["rm", "-f", &super::egress::relay_name(&network, &digest)]).await;
+            let _ = docker(&["rm", "-fv", &super::egress::relay_name(&network, &digest)]).await;
         }
     }
 
@@ -2263,7 +2310,7 @@ async fn drop_dead_relays(key: &str) {
         let Ok(src) = docker(&["inspect", "-f", "{{range .Mounts}}{{.Source}}{{end}}", relay]).await else { continue };
         // Gone for certain: a directory this process may not read (another rolld's) is no proof.
         if !src.trim().is_empty() && matches!(std::fs::symlink_metadata(src.trim()), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
-            let _ = docker(&["rm", "-f", relay]).await;
+            let _ = docker(&["rm", "-fv", relay]).await;
         }
     }
 }
@@ -2295,16 +2342,33 @@ fn buildkitd_config() -> String {
 /// credentials file, in the builder's container.
 const LAYERS_SESSION: &str = "/run/roll-layers/credentials";
 
+/// Builders this process found as it wants them, running ([`isolated_builder`]): what they were
+/// checked for, and their container's id. While that container still runs, buildx isn't asked
+/// again (its `inspect` is a CLI start and a read of the builder's every node, each build).
+static READY: std::sync::LazyLock<Mutex<HashMap<String, (String, String)>>> = std::sync::LazyLock::new(Default::default);
+
 /// The builder on a build's network, made once for `proxy` (BuildKit pulls base images and
 /// fetches URLs through it too), its cache bounded ([`buildkitd_config`]); one for an older
 /// proxy address, or made before its cache was bounded (no `env.ROLL_CACHE`), goes. With the
 /// layer cache (`layers`), its BuildKit reads the session from [`LAYERS_SESSION`] and nothing
 /// else of AWS's (no config file, no metadata endpoint), and dials `direct` (the cache's relay)
-/// itself, not through the proxy; a builder made without those is made again.
-async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::RemoteLayers>) -> anyhow::Result<()> {
+/// itself, not through the proxy; a builder made without those is made again. Whether its
+/// container runs already.
+async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::RemoteLayers>) -> anyhow::Result<bool> {
     let wanted = format!("env.HTTPS_PROXY={}", egress.proxy);
     let bounded = format!("env.ROLL_CACHE={BUILDER_CACHE}");
     let direct = layers.and_then(|l| l.direct.as_deref());
+    let checked = format!("{wanted}\n{bounded}\n{direct:?}\n{}", layers.is_some());
+    let container = format!("buildx_buildkit_{}0", egress.builder);
+    // Checked before and still the same container, running: a builder removed (`buildx rm`) or
+    // made again by anyone has another, or none.
+    let known = READY.lock().get(&egress.builder).filter(|(c, _)| *c == checked).map(|(_, id)| id.clone());
+    if let Some(id) = known {
+        if docker(&["inspect", "-f", "{{.Id}} {{.State.Running}}", &container]).await.is_ok_and(|s| s == format!("{id} true")) {
+            return Ok(true);
+        }
+        READY.lock().remove(&egress.builder);
+    }
     if let Ok(info) = docker(&["buildx", "inspect", &egress.builder]).await {
         // `Driver Options: … env.HTTPS_PROXY="http://…"`.
         if info.contains(&format!("env.HTTPS_PROXY=\"{}\"", egress.proxy))
@@ -2312,8 +2376,14 @@ async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::Re
             && direct.is_none_or(|d| info.contains(&format!("env.NO_PROXY=\"{d}\"")))
             && (layers.is_none() || info.contains(&format!("env.AWS_SHARED_CREDENTIALS_FILE=\"{LAYERS_SESSION}\"")))
         {
-            return Ok(());
+            // `Status:                running` (its one node's).
+            let running = info.lines().any(|l| l.trim_start().strip_prefix("Status:").is_some_and(|s| s.trim() == "running"));
+            if running && let Ok(id) = docker(&["inspect", "-f", "{{.Id}}", &container]).await {
+                READY.lock().insert(egress.builder.clone(), (checked, id));
+            }
+            return Ok(running);
         }
+        READY.lock().remove(&egress.builder);
         let _ = docker(&["buildx", "rm", "-f", &egress.builder]).await;
     }
     // buildx reads the file as it makes the builder.
@@ -2333,8 +2403,8 @@ async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::Re
         args.extend(["--driver-opt", &session, "--driver-opt", "env.AWS_CONFIG_FILE=/dev/null", "--driver-opt", "env.AWS_EC2_METADATA_DISABLED=true"]);
     }
     match docker(&args).await {
-        Ok(_) => Ok(()),
-        Err(e) if e.to_string().contains("existing instance") => Ok(()),
+        Ok(_) => Ok(false),
+        Err(e) if e.to_string().contains("existing instance") => Ok(false),
         Err(e) => Err(e.context("a build's builder")),
     }
 }
@@ -2342,11 +2412,14 @@ async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::Re
 /// The layer cache's session where `builder`'s BuildKit reads it ([`LAYERS_SESSION`], 0600 in its
 /// container, which no build step sees), through the container's stdin: never argv, a file on the
 /// host or the cache's attributes. Builds of one project on one builder share the file; each
-/// writes a session of that project's, and the newest stands.
-async fn hand_session(builder: &str, g: &crate::layer_cache::Grant) -> anyhow::Result<()> {
+/// writes a session of that project's, and the newest stands. `running`: its container runs
+/// already ([`isolated_builder`]).
+async fn hand_session(builder: &str, running: bool, g: &crate::layer_cache::Grant) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
     // Its container runs from the first build on (`--bootstrap` starts it now).
-    docker(&["buildx", "inspect", "--bootstrap", builder]).await?;
+    if !running {
+        docker(&["buildx", "inspect", "--bootstrap", builder]).await?;
+    }
     let dir = LAYERS_SESSION.rsplit_once('/').map_or("/run", |(d, _)| d);
     let script = format!("umask 077 && mkdir -p {dir} && cat > {dir}/.new.$$ && mv {dir}/.new.$$ {LAYERS_SESSION}");
     let mut child = Command::new("docker")
@@ -2394,7 +2467,7 @@ async fn metadata_probe(runtime: Option<&str>, pool: &super::subnets::NetworkPoo
     args.extend([VOLUME_IMAGE, "sh", "-c", METADATA_PROBE]);
     // Its image may need pulling first.
     let ran = docker_within(&args, Some(Duration::from_secs(300))).await;
-    let _ = docker(&["rm", "-f", &name]).await;
+    let _ = docker(&["rm", "-fv", &name]).await;
     let _ = docker(&["network", "rm", &name]).await;
     Ok(ran.context("the probe's container")?.lines().any(|l| l.trim() == "answered"))
 }
@@ -2404,7 +2477,7 @@ async fn remove_probes() {
     let label = format!("label={LABEL}=probe");
     if let Ok(ids) = docker(&["ps", "-aq", "--filter", &label]).await {
         for id in ids.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let _ = docker(&["rm", "-f", id]).await;
+            let _ = docker(&["rm", "-fv", id]).await;
         }
     }
     if let Ok(ids) = docker(&["network", "ls", "-q", "--filter", &label]).await {
@@ -2478,12 +2551,122 @@ pub struct DockerBuilder {
     /// prioritized production builds): ten pull requests' builds don't hold up a hotfix.
     reserved: tokio::sync::Semaphore,
     scanner: super::scan::Scanner,
+    /// Where each builder's OCI layouts are ([`layouts_beside`]): with them, a build on a
+    /// project's builder is exported to one and pulled into the daemon from loopback
+    /// ([`super::layout`]) rather than sent whole (`--load`).
+    layouts: Option<PathBuf>,
+    /// Each builder's layouts, each held by the build that uses it: two builds of a project at
+    /// once never write to one layout.
+    held: Mutex<HashMap<String, Vec<Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl DockerBuilder {
     pub fn new(at_once: usize) -> DockerBuilder {
-        DockerBuilder { slots: tokio::sync::Semaphore::new(at_once), reserved: tokio::sync::Semaphore::new(1), scanner: Default::default() }
+        DockerBuilder { slots: tokio::sync::Semaphore::new(at_once), reserved: tokio::sync::Semaphore::new(1), scanner: Default::default(), layouts: None, held: Default::default() }
     }
+
+    /// Images into the daemon through a loopback registry from layouts under `dir` (the
+    /// runtime's [`layouts_beside`] its scratch directory, which removes a project's with it).
+    pub fn with_layouts(mut self, dir: PathBuf) -> DockerBuilder {
+        self.layouts = Some(dir);
+        self
+    }
+
+    /// A layout of `builder`'s no other build holds, and its hold.
+    fn layout(&self, root: &std::path::Path, builder: &str) -> (PathBuf, tokio::sync::OwnedMutexGuard<()>) {
+        let mut held = self.held.lock();
+        let all = held.entry(builder.to_string()).or_default();
+        for (i, m) in all.iter().enumerate() {
+            if let Ok(g) = m.clone().try_lock_owned() {
+                return (root.join(builder).join(i.to_string()), g);
+            }
+        }
+        let m = Arc::new(tokio::sync::Mutex::new(()));
+        all.push(m.clone());
+        (root.join(builder).join((all.len() - 1).to_string()), m.try_lock_owned().expect("a new lock"))
+    }
+}
+
+/// Where a runtime whose scratch directory is `scratch` keeps its builders' OCI layouts
+/// ([`DockerBuilder::with_layouts`]).
+pub fn layouts_beside(scratch: &std::path::Path) -> PathBuf {
+    scratch.with_file_name("layouts")
+}
+
+/// The most a layout keeps: past it, every blob but the last image's goes after its pull.
+const LAYOUT_MAX: u64 = 1 << 30;
+
+/// Pulls from loopback that failed one after another; at [`LOOPBACK_GIVE_UP`] this process
+/// builds with `--load` only (a daemon that can't reach this host's loopback in a way
+/// [`loopback_pulls`] couldn't tell).
+static LOOPBACK_FAILED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const LOOPBACK_GIVE_UP: u32 = 3;
+
+/// Whether the daemon can pull from a registry on this host's 127.0.0.1 over plain HTTP: it's on
+/// a local socket ([`Engine::local`]; not a remote host), it isn't rootless (its network
+/// namespace has a loopback of its own), and it treats `127.0.0.0/8` as an insecure registry
+/// range (its default, unless `insecure-registries` was set without it). Asked of the daemon
+/// once a process.
+async fn loopback_pulls() -> bool {
+    static ASKED: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+    *ASKED
+        .get_or_init(|| async {
+            if Engine::local().is_none() {
+                return false;
+            }
+            let Ok(info) = docker(&["info", "--format", "{{json .SecurityOptions}}\t{{json .RegistryConfig.InsecureRegistryCIDRs}}"]).await else { return false };
+            let ok = loopback_daemon(&info);
+            if !ok {
+                tracing::info!(%info, "apps: images go into the daemon with --load (it can't pull from this host's loopback)");
+            }
+            ok
+        })
+        .await
+}
+
+/// [`loopback_pulls`]'s verdict on `docker info`'s security options and insecure registry
+/// ranges (`["name=seccomp,…","name=rootless"]\t["127.0.0.0/8","::1/128"]`).
+fn loopback_daemon(info: &str) -> bool {
+    let Some((security, insecure)) = info.split_once('\t') else { return false };
+    let security: Vec<String> = serde_json::from_str(security).unwrap_or_default();
+    let insecure: Vec<String> = serde_json::from_str(insecure).unwrap_or_default();
+    !security.iter().any(|o| o.split(',').any(|kv| kv == "name=rootless")) && insecure.iter().any(|c| c == "127.0.0.0/8")
+}
+
+/// The images a build's metadata file (`buildx --metadata-file`) says BuildKit built on: each
+/// material of its provenance that's a Docker image (`pkg:docker/<name>@<tag>?platform=…`,
+/// BuildKit's package URL of the reference), as `<name>:<tag>` and the digest it resolved to.
+/// Nothing for a material named by digest (its digest is its name: `FROM node:22@sha256:…`, whose
+/// purl keeps the tag and puts the digest in a `digest=` qualifier) or not understood.
+fn resolved_images(metadata: &[u8]) -> Vec<(String, String)> {
+    let Ok(m) = serde_json::from_slice::<serde_json::Value>(metadata) else { return Vec::new() };
+    let decode = |s: &str| percent_encoding::percent_decode_str(s).decode_utf8().ok().map(|s| s.into_owned());
+    let materials = m["buildx.build.provenance"]["materials"].as_array().cloned().unwrap_or_default();
+    materials
+        .iter()
+        .filter_map(|x| {
+            let purl = x["uri"].as_str()?.strip_prefix("pkg:docker/")?;
+            let (purl, qualifiers) = purl.split_once('?').unwrap_or((purl, ""));
+            if qualifiers.split(['&', '#']).any(|q| q.starts_with("digest=")) {
+                return None;
+            }
+            let purl = purl.split('#').next()?;
+            let (name, version) = purl.rsplit_once('@')?;
+            let (name, tag) = (decode(name)?, decode(version)?);
+            let hex = x["digest"]["sha256"].as_str()?;
+            let digest = (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())).then(|| format!("sha256:{hex}"))?;
+            (!name.is_empty() && !tag.is_empty() && !tag.contains([':', '@', '/'])).then(|| (format!("{name}:{tag}"), digest))
+        })
+        .collect()
+}
+
+/// The image a build's metadata file says it exported (`containerimage.digest`: its manifest, or
+/// its index when it has attestations), when that's a sha256 digest.
+fn image_digest(metadata: &[u8]) -> Option<String> {
+    let m: serde_json::Value = serde_json::from_slice(metadata).ok()?;
+    let d = m["containerimage.digest"].as_str()?;
+    let hex = d.strip_prefix("sha256:")?;
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then(|| d.to_string())
 }
 
 #[async_trait]
@@ -2492,7 +2675,7 @@ impl Builder for DockerBuilder {
         "docker"
     }
 
-    async fn build(&self, job: &BuildJob, log: &LogSink, cancel: tokio_util::sync::CancellationToken) -> anyhow::Result<String> {
+    async fn build(&self, job: &BuildJob, log: &LogSink, cancel: tokio_util::sync::CancellationToken) -> anyhow::Result<super::Built> {
         let _slot = match self.slots.try_acquire() {
             Ok(s) => s,
             Err(_) if job.priority => match self.reserved.try_acquire() {
@@ -2520,113 +2703,158 @@ impl Builder for DockerBuilder {
         // file only rolld can read (a 0700 directory, removed when the build ends).
         let secrets = tempfile::Builder::new().prefix("roll-apps-build-").tempdir().context("a directory for the build's secrets")?;
         let args = super::build_args(job);
-        let mut cmd = Command::new("docker");
-        cmd.env_clear();
-        for k in CLI_ENV {
-            if let Some(v) = std::env::var_os(k) {
-                cmd.env(k, v);
-            }
-        }
-        cmd.env("DOCKER_BUILDKIT", "1");
-        match &job.egress {
-            // On the project's builder (its closed builds' or its other builds'), whose network
-            // reaches only the proxy to public hosts: its steps get it as the proxy
-            // variables every package manager reads, BuildKit pulls and fetches through it, and
-            // the image is loaded into the daemon's after.
-            Some(e) => {
-                isolated_builder(e, job.remote_layers.as_ref()).await?;
-                cmd.args(["buildx", "build", "--builder", &e.builder, "--load", "--progress", "plain", "--file"]).arg(&dockerfile);
-                for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
-                    cmd.arg("--build-arg").arg(format!("{k}={}", e.proxy));
-                }
-                // The project's layers in roll storage, read first and written after (every
-                // layer, `mode=max`; a failed write fails nothing). The session goes to BuildKit
-                // apart ([`hand_session`]), never in the cache's attributes, which BuildKit keeps
-                // in its builds' history, nor argv; the CLI reads no AWS credentials of its own
-                // (buildx would add them to those attributes).
-                // Storage being down never fails a build: BuildKit skips a cache it can't read
-                // and `ignore-error` a write it can't make; a session it can't be handed skips
-                // the cache.
-                let layers = match &job.remote_layers {
-                    Some(r) => match hand_session(&e.builder, &r.grant).await {
-                        Ok(()) => Some(r),
-                        Err(err) => {
-                            log.line(format!("the layer cache's session couldn't reach the builder ({err:#}): this build reads only this node's layers"));
-                            None
-                        }
-                    },
-                    None => None,
-                };
-                if let Some(r) = layers {
-                    let g = &r.grant;
-                    let at = |names: &str| format!("type=s3,endpoint_url={},use_path_style=true,region={},bucket={},prefix={},name={names}", g.endpoint, g.region, g.bucket, g.prefix);
-                    for name in &r.import {
-                        cmd.arg("--cache-from").arg(at(name));
-                    }
-                    if !r.export.is_empty() {
-                        cmd.arg("--cache-to").arg(format!("{},mode=max,ignore-error=true", at(&r.export.join(";"))));
-                    }
-                    cmd.env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null").env("AWS_CONFIG_FILE", "/dev/null").env("AWS_EC2_METADATA_DISABLED", "true");
-                }
-            }
-            // Only where the runtime has no egress proxies (a remote daemon, macOS,
-            // `ROLL_APPS_LINK_RELAY=0`): the daemon's BuildKit on its default network, which
-            // reaches what the host reaches. Links are reached the way instances reach them.
-            None => {
-                cmd.args(["build", "--progress", "plain", "--file"]).arg(&dockerfile).args(["--add-host", "host.docker.internal:host-gateway"]);
-            }
-        }
-        cmd.args(["--tag", &job.tag, "--label", &format!("{LABEL}={}", job.service), "--label", &format!("{LABEL}.deployment={}", job.deployment)]);
-        if let Some(t) = &job.target {
-            cmd.args(["--target", t]);
-        }
-        for (i, (k, v)) in job.env.iter().enumerate() {
-            let file = secrets.path().join(i.to_string());
-            write_private(&file, v.as_bytes()).await?;
-            cmd.arg("--secret").arg(format!("id={k},src={}", file.display()));
-        }
-        // `--build-arg K` (no `=`) reads the value from the CLI's environment.
-        for k in &args {
-            let v = job.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str()).unwrap_or_default();
-            cmd.env(k, v).arg("--build-arg").arg(k);
-        }
-        if !job.env.is_empty() && !job.own_dockerfile {
-            cmd.arg("--build-arg").arg(format!("ROLL_BUILD_ENV={}", job.env_hash));
-        }
-        if let Some(v) = &job.layers {
-            cmd.env(apps_build::LAYERS_ARG, v).arg("--build-arg").arg(apps_build::LAYERS_ARG);
-        }
-        if job.no_cache {
-            cmd.args(["--no-cache", "--pull"]);
-        }
-        let mut child = cmd
-            .arg(&job.context)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .context("running docker build")?;
-        let out = tokio::spawn(pump(child.stdout.take().expect("piped"), log.clone()));
-        let err = tokio::spawn(pump(child.stderr.take().expect("piped"), log.clone()));
-        let status = tokio::select! {
-            s = child.wait() => s?,
-            _ = tokio::time::sleep(job.timeout) => {
-                let _ = child.kill().await;
-                bail!("the build took longer than {} minutes", job.timeout.as_secs() / 60);
-            }
-            _ = cancel.cancelled() => {
-                let _ = child.kill().await;
-                bail!("canceled");
-            }
+        let metadata = secrets.path().join("metadata.json");
+        // On a project's builder, the image goes into the daemon from a layout of the builder's
+        // through a registry on loopback ([`super::layout`]), where the daemon can pull from it;
+        // `--load` (the whole image as a tarball) otherwise, and again for a build whose pull
+        // failed.
+        let mut layout = match (&job.egress, &self.layouts) {
+            (Some(e), Some(root)) if LOOPBACK_FAILED.load(std::sync::atomic::Ordering::Relaxed) < LOOPBACK_GIVE_UP && loopback_pulls().await => Some(self.layout(root, &e.builder)),
+            _ => None,
         };
-        let _ = (out.await, err.await);
-        if !status.success() {
-            bail!("the build failed (docker build exited with {})", status.code().unwrap_or(-1));
+        loop {
+            let mut cmd = Command::new("docker");
+            cmd.env_clear();
+            for k in CLI_ENV {
+                if let Some(v) = std::env::var_os(k) {
+                    cmd.env(k, v);
+                }
+            }
+            cmd.env("DOCKER_BUILDKIT", "1");
+            match &job.egress {
+                // On the project's builder (its closed builds' or its other builds'), whose network
+                // reaches only the proxy to public hosts: its steps get it as the proxy
+                // variables every package manager reads, BuildKit pulls and fetches through it, and
+                // the image is loaded into the daemon's after.
+                Some(e) => {
+                    let running = isolated_builder(e, job.remote_layers.as_ref()).await?;
+                    cmd.args(["buildx", "build", "--builder", &e.builder, "--progress", "plain", "--file"]).arg(&dockerfile);
+                    match &layout {
+                        Some((dir, _)) => cmd.arg("--output").arg(format!("type=oci,tar=false,dest={}", dir.display())),
+                        None => cmd.arg("--load"),
+                    };
+                    // What BuildKit resolved each image it built on to, from its own record of the
+                    // build (its provenance's materials), which the build's steps can't write.
+                    cmd.arg("--metadata-file").arg(&metadata).env("BUILDX_METADATA_PROVENANCE", "min");
+                    for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+                        cmd.arg("--build-arg").arg(format!("{k}={}", e.proxy));
+                    }
+                    // The project's layers in roll storage, read first and written after (every
+                    // layer, `mode=max`; a failed write fails nothing). The session goes to BuildKit
+                    // apart ([`hand_session`]), never in the cache's attributes, which BuildKit keeps
+                    // in its builds' history, nor argv; the CLI reads no AWS credentials of its own
+                    // (buildx would add them to those attributes).
+                    // Storage being down never fails a build: BuildKit skips a cache it can't read
+                    // and `ignore-error` a write it can't make; a session it can't be handed skips
+                    // the cache.
+                    let layers = match &job.remote_layers {
+                        Some(r) => match hand_session(&e.builder, running, &r.grant).await {
+                            Ok(()) => Some(r),
+                            Err(err) => {
+                                log.line(format!("the layer cache's session couldn't reach the builder ({err:#}): this build reads only this node's layers"));
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    if let Some(r) = layers {
+                        let g = &r.grant;
+                        let at = |names: &str| format!("type=s3,endpoint_url={},use_path_style=true,region={},bucket={},prefix={},name={names}", g.endpoint, g.region, g.bucket, g.prefix);
+                        for name in &r.import {
+                            cmd.arg("--cache-from").arg(at(name));
+                        }
+                        if !r.export.is_empty() {
+                            cmd.arg("--cache-to").arg(format!("{},mode=max,ignore-error=true", at(&r.export.join(";"))));
+                        }
+                        cmd.env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null").env("AWS_CONFIG_FILE", "/dev/null").env("AWS_EC2_METADATA_DISABLED", "true");
+                    }
+                }
+                // Only where the runtime has no egress proxies (a remote daemon, macOS,
+                // `ROLL_APPS_LINK_RELAY=0`): the daemon's BuildKit on its default network, which
+                // reaches what the host reaches. Links are reached the way instances reach them.
+                None => {
+                    cmd.args(["build", "--progress", "plain", "--file"]).arg(&dockerfile).args(["--add-host", "host.docker.internal:host-gateway"]);
+                }
+            }
+            cmd.args(["--tag", &job.tag, "--label", &format!("{LABEL}={}", job.service), "--label", &format!("{LABEL}.deployment={}", job.deployment)]);
+            if let Some(t) = &job.target {
+                cmd.args(["--target", t]);
+            }
+            for (i, (k, v)) in job.env.iter().enumerate() {
+                let file = secrets.path().join(i.to_string());
+                write_private(&file, v.as_bytes()).await?;
+                cmd.arg("--secret").arg(format!("id={k},src={}", file.display()));
+            }
+            // `--build-arg K` (no `=`) reads the value from the CLI's environment.
+            for k in &args {
+                let v = job.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str()).unwrap_or_default();
+                cmd.env(k, v).arg("--build-arg").arg(k);
+            }
+            if !job.env.is_empty() && !job.own_dockerfile {
+                cmd.arg("--build-arg").arg(format!("ROLL_BUILD_ENV={}", job.env_hash));
+            }
+            if let Some(v) = &job.layers {
+                cmd.env(apps_build::LAYERS_ARG, v).arg("--build-arg").arg(apps_build::LAYERS_ARG);
+            }
+            if job.no_cache {
+                cmd.args(["--no-cache", "--pull"]);
+            }
+            let mut child = cmd
+                .arg(&job.context)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .context("running docker build")?;
+            let out = tokio::spawn(pump(child.stdout.take().expect("piped"), log.clone()));
+            let err = tokio::spawn(pump(child.stderr.take().expect("piped"), log.clone()));
+            let status = tokio::select! {
+                s = child.wait() => s?,
+                _ = tokio::time::sleep(job.timeout) => {
+                    let _ = child.kill().await;
+                    bail!("the build took longer than {} minutes", job.timeout.as_secs() / 60);
+                }
+                _ = cancel.cancelled() => {
+                    let _ = child.kill().await;
+                    bail!("canceled");
+                }
+            };
+            let _ = (out.await, err.await);
+            if !status.success() {
+                bail!("the build failed (docker build exited with {})", status.code().unwrap_or(-1));
+            }
+            if let Some((dir, _)) = &layout {
+                let began = std::time::Instant::now();
+                let pulled = match image_digest(&std::fs::read(&metadata).unwrap_or_default()) {
+                    Some(root) => super::layout::into_daemon(dir, &root, &job.tag, Duration::from_secs(600)).await,
+                    None => Err(anyhow::anyhow!("the build's metadata names no image")),
+                };
+                match pulled {
+                    Ok((keep, sent)) => {
+                        LOOPBACK_FAILED.store(0, std::sync::atomic::Ordering::Relaxed);
+                        log.line(format!("pulled the image into Docker from the builder's layout in {} ms ({:.1} MB it didn't have)", began.elapsed().as_millis(), sent as f64 / 1e6));
+                        let dir = dir.clone();
+                        let _ = tokio::task::spawn_blocking(move || super::layout::prune(&dir, &keep, LAYOUT_MAX)).await;
+                    }
+                    Err(e) => {
+                        // A layout that let a pull down goes whole; the image comes from the builder's
+                        // cache again, sent with `--load`.
+                        LOOPBACK_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        tracing::warn!(error = %format!("{e:#}"), "apps: an image couldn't be pulled from its builder's layout");
+                        log.line(format!("the image couldn't be pulled into Docker from the builder's layout ({e:#}): sending it whole"));
+                        let _ = std::fs::remove_dir_all(dir);
+                        layout = None;
+                        continue;
+                    }
+                }
+            }
+            break;
         }
         // The tag is the deployment's own (`roll-apps-<service>:<deployment>`), never moved.
         docker(&["image", "inspect", "-f", "{{.Id}}", &job.tag]).await?;
-        Ok(job.tag.clone())
+        let resolved = std::fs::read(&metadata).map(|m| resolved_images(&m)).unwrap_or_default();
+        Ok(super::Built { image: job.tag.clone(), resolved })
     }
 
     fn shares_caches(&self) -> bool {
@@ -2663,6 +2891,39 @@ impl Builder for DockerBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_builds_base_digests_come_from_its_provenance_materials() {
+        let hex = "be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb";
+        let old = "0".repeat(64);
+        let m = serde_json::json!({ "buildx.build.provenance": { "materials": [
+            // `FROM node:22-slim@sha256:<old>` beside an unpinned `FROM node:22-slim`: never the tag's.
+            { "uri": format!("pkg:docker/node@22-slim?digest=sha256%3A{old}&platform=linux%2Famd64"), "digest": { "sha256": old } },
+            { "uri": "pkg:docker/node@22-slim?platform=linux%2Famd64", "digest": { "sha256": hex } },
+            { "uri": "pkg:docker/ghcr.io/acme/base@1.2?platform=linux%2Famd64", "digest": { "sha256": hex } },
+            { "uri": "pkg:docker/localhost%3A5000/x@1", "digest": { "sha256": hex } },
+            { "uri": "pkg:docker/alpine@sha256%3A0000", "digest": { "sha256": hex } },
+            { "uri": "pkg:docker/busybox@1", "digest": { "sha256": "short" } },
+            { "uri": "https://example.com/a.tar", "digest": { "sha256": hex } },
+        ] } });
+        let got = resolved_images(m.to_string().as_bytes());
+        let d = format!("sha256:{hex}");
+        assert_eq!(got, [("node:22-slim".to_string(), d.clone()), ("ghcr.io/acme/base:1.2".to_string(), d.clone()), ("localhost:5000/x:1".to_string(), d)]);
+        assert!(resolved_images(b"not json").is_empty());
+        // Matched to the Dockerfile's names however they're spelled.
+        assert!(crate::registry::same_image("node:22-slim", "docker.io/library/node:22-slim") && crate::registry::same_image("node", "node:latest"));
+        assert!(!crate::registry::same_image("node:22", "node:22-slim") && !crate::registry::same_image("ghcr.io/acme/base:1.2", "acme/base:1.2"));
+    }
+
+    #[test]
+    fn images_come_from_loopback_only_where_the_daemon_pulls_from_it() {
+        let open = r#"["name=apparmor","name=seccomp,profile=builtin","name=cgroupns"]"#;
+        assert!(loopback_daemon(&format!("{open}\t[\"127.0.0.0/8\",\"::1/128\"]")));
+        // Rootless: its loopback is its own namespace's. Insecure registries set without loopback.
+        assert!(!loopback_daemon("[\"name=seccomp,profile=builtin\",\"name=rootless\"]\t[\"127.0.0.0/8\"]"));
+        assert!(!loopback_daemon(&format!("{open}\t[\"10.0.0.0/8\"]")));
+        assert!(!loopback_daemon("not docker info"));
+    }
 
     #[test]
     fn the_builder_sweep_removes_only_old_builders_of_no_project() {

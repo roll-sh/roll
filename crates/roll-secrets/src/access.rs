@@ -96,8 +96,20 @@ pub fn reaches(caller: &Caller, action: Action, at: &Scope<'_>, key: &str) -> bo
 /// What a caller may do.
 pub trait Grants: Send + Sync + std::fmt::Debug {
     fn allows(&self, action: Action, at: &Scope<'_>) -> bool;
+    /// Whether `action` at `at` is worth offering the caller: [`Grants::allows`] it, or a rule
+    /// would have rolld's gate put the request to a person (`ask`). Only for what the dashboard
+    /// shows (`can`); every request is still decided by [`Grants::allows`].
+    fn offers(&self, action: Action, at: &Scope<'_>) -> bool {
+        self.allows(action, at)
+    }
     /// The one project the caller is limited to, if any (`whoami`, and the CLI's default).
     fn project(&self) -> Option<&str> {
+        None
+    }
+    /// Every project it could reach, when each of its rules about secrets names its projects: a
+    /// search across projects (`find`) reads those projects' rows alone, not every tenant's. More
+    /// than it reaches is fine (each row is asked again); fewer never is. `None`: any project.
+    fn projects(&self) -> Option<std::collections::BTreeSet<String>> {
         None
     }
     /// A consumer running code nobody vetted (`Secrets::untrusted`): not even a folder another
@@ -243,8 +255,17 @@ impl Grants for Within {
     fn allows(&self, action: Action, at: &Scope<'_>) -> bool {
         self.1.allows(action, at) && self.0.allows(action, at)
     }
+    fn offers(&self, action: Action, at: &Scope<'_>) -> bool {
+        self.1.offers(action, at) && self.0.offers(action, at)
+    }
     fn project(&self) -> Option<&str> {
         self.0.project().or_else(|| self.1.project())
+    }
+    fn projects(&self) -> Option<std::collections::BTreeSet<String>> {
+        match (self.0.projects(), self.1.projects()) {
+            (Some(a), Some(b)) => Some(a.intersection(&b).cloned().collect()),
+            (a, b) => a.or(b),
+        }
     }
     fn reads_code(&self, project: &str, repo: &str) -> bool {
         self.1.reads_code(project, repo) && self.0.reads_code(project, repo)
@@ -312,6 +333,9 @@ impl Grants for Narrowed {
     }
     fn project(&self) -> Option<&str> {
         self.0.project()
+    }
+    fn projects(&self) -> Option<std::collections::BTreeSet<String>> {
+        self.0.projects()
     }
     fn untrusted(&self) -> bool {
         true
@@ -578,23 +602,34 @@ pub struct Minted {
 #[derive(Debug)]
 pub struct GrantGrants(pub roll_auth::Grant, pub Protected);
 
-impl Grants for GrantGrants {
-    fn allows(&self, action: Action, at: &Scope<'_>) -> bool {
+impl GrantGrants {
+    /// What `action` at `at` is on, as rolld's gate saw it: the project is also its id, so a rule
+    /// naming it by id (`{id: "prj_…"}`, as the builder and Tighten write it) reaches it as one
+    /// naming the project does.
+    fn resource(&self, action: roll_auth::scope::Action, at: &Scope<'_>) -> roll_auth::scope::Resource {
         use roll_auth::scope;
-        let action = scope_action(action);
         // A project-wide read that answers per environment and folder (its environments' names,
         // health, findings, the audit log) answers only what the grant reaches in each: a rule
         // limited to some of them takes part in it, as roll-access's `filters_itself` routes do.
         // One about the project as a whole (`Scope::whole`) needs a rule over all of it.
         // A scanner's check (`scan`) matches per environment and folder the same way.
         let filtered = at.env.is_none() && matches!(action, scope::Action::Read | scope::Action::Scan) && !at.whole;
-        // The resource as rolld's gate saw it: the project is also its id, so a rule naming it by
-        // id (`{id: "prj_…"}`, as the builder and Tighten write it) reaches it as one naming the
-        // project does.
         let protected = at.env.and_then(|e| self.1.get(at.project, e));
-        let r = scope::Resource { product: "secrets".into(), id: Some(at.project.into()), project: Some(at.project.into()), environment: at.env.map(Into::into), protected, path: at.path.map(Into::into), filters_itself: filtered, key: at.key.map(Into::into), filters_keys: at.by_key, ..Default::default() };
+        scope::Resource { product: "secrets".into(), id: Some(at.project.into()), project: Some(at.project.into()), environment: at.env.map(Into::into), protected, path: at.path.map(Into::into), filters_itself: filtered, key: at.key.map(Into::into), filters_keys: at.by_key, ..Default::default() }
+    }
+}
+
+impl Grants for GrantGrants {
+    fn allows(&self, action: Action, at: &Scope<'_>) -> bool {
+        let action = scope_action(action);
         // `ask` pauses a whole request at the gate; inside the product it's a no.
-        self.0.allows(&r, action) == scope::Outcome::Allow
+        self.0.allows(&self.resource(action, at), action) == roll_auth::scope::Outcome::Allow
+    }
+
+    /// An `ask` too: the gate puts the request to a person, so the dashboard still offers it.
+    fn offers(&self, action: Action, at: &Scope<'_>) -> bool {
+        let action = scope_action(action);
+        self.0.allows(&self.resource(action, at), action) != roll_auth::scope::Outcome::Deny
     }
 
     /// One key, as rolld's gate judges a request naming it (the project's id, the key as its index).
@@ -606,6 +641,21 @@ impl Grants for GrantGrants {
 
     fn limits_keys(&self) -> bool {
         self.0.scope.0.iter().any(|r| r.keys.is_some())
+    }
+
+    /// A project is reached only through a rule about secrets (or `*`) that names it, by name or by
+    /// id (a secrets resource's id is its project's), or one about every resource.
+    fn projects(&self) -> Option<std::collections::BTreeSet<String>> {
+        use roll_auth::scope::{Resources, Selector};
+        let mut found = std::collections::BTreeSet::new();
+        for r in self.0.scope.0.iter().filter(|r| r.product == "secrets" || r.product == "*") {
+            let Resources::Some(sel) = &r.resources else { return None };
+            found.extend(sel.iter().map(|s| match s {
+                Selector::Project { project } => project.clone(),
+                Selector::Id { id, .. } => id.clone(),
+            }));
+        }
+        Some(found)
     }
 
     /// A key is reached only through a rule about secrets (or `*`) that lists it, or one that lists none.
@@ -873,6 +923,14 @@ impl Caller {
         self.grants.allows(action, at)
     }
 
+    /// What the caller may be offered in folder `path` of `env` ([`Grants::offers`]): the
+    /// dashboard's `can`, so it shows only actions that won't be refused. A rule limited to some
+    /// keys counts (it reaches those). Never a check: every request is asked again.
+    pub fn can(&self, project: &str, env: &str, path: &str) -> Vec<&'static str> {
+        let at = Scope::at(project, env, path).by_key();
+        [Action::Read, Action::Reveal, Action::Write, Action::Delete, Action::Admin].into_iter().filter(|a| self.grants.offers(*a, &at)).map(Action::as_str).collect()
+    }
+
     /// As [`Caller::need`], for encryption key `name` of `project`: a grant limited to that key
     /// reaches it too.
     pub fn need_key(&self, action: Action, project: &str, name: &str) -> crate::Result<()> {
@@ -908,6 +966,17 @@ impl Caller {
     /// admin's session or a person's own token, else the principal.
     pub fn made_by(&self) -> &str {
         self.maker.as_deref().unwrap_or(&self.principal)
+    }
+
+    /// The person this caller is (`usr_…`): their session, or a token of theirs (`roll login`'s
+    /// connection, one they made) acting as them. Never an admin's session (the operator), a token
+    /// with no person, a workload identity's login, or something roll runs as someone: what's
+    /// theirs to decide stays the person's own call.
+    pub(crate) fn person_behind(&self) -> Option<&str> {
+        if is_person(&self.principal) {
+            return Some(&self.principal);
+        }
+        self.maker.as_deref().filter(|m| self.principal.starts_with("token:") && is_person(m))
     }
 
     /// Who to record as having done something that acts later as them (a folder shared with

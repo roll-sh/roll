@@ -112,6 +112,8 @@ pub fn router(ws: Arc<Workspace>) -> Router {
         .route("/v1/orgs/{org}/invites", get(org_invites).post(org_invite))
         .route("/v1/orgs/{org}/invites/{invite}", delete(revoke_org_invite))
         .route("/v1/orgs/{org}/invites/{invite}/resend", post(resend_org_invite))
+        .route("/v1/orgs/{org}/groups", get(org_groups))
+        .route("/v1/orgs/{org}/groups/{group}", put(link_org_group).delete(unlink_org_group))
         .route("/v1/org-invites", get(my_org_invites))
         .route("/v1/org-invites/{invite}/accept", post(accept_org_invite))
         .route("/v1/org-invites/{invite}/decline", post(decline_org_invite))
@@ -622,6 +624,24 @@ async fn resend_org_invite(State(ws): S, me: Caller, Path((org, invite)): Path<(
 async fn revoke_org_invite(State(ws): S, me: Caller, Path((org, invite)): Path<(String, String)>) -> crate::Result<StatusCode> {
     let actor = me.actor();
     blocking(ws, move |ws| ws.revoke_org_invite(&actor, &org, &invite)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn org_groups(State(ws): S, me: Caller, Path(org): Path<String>) -> crate::Result<Response> {
+    let actor = me.actor();
+    Ok(Json(blocking(ws, move |ws| ws.org_groups(&actor, &org)).await?).into_response())
+}
+
+/// Link a SCIM group to the org as `member` or `admin` (its owners): its people are members.
+async fn link_org_group(State(ws): S, me: Caller, Path((org, group)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let OrgRoleBody { role } = body(&b)?;
+    let actor = me.actor();
+    Ok(Json(blocking(ws, move |ws| ws.link_org_group(&actor, &org, &group, &role)).await?).into_response())
+}
+
+async fn unlink_org_group(State(ws): S, me: Caller, Path((org, group)): Path<(String, String)>) -> crate::Result<StatusCode> {
+    let actor = me.actor();
+    blocking(ws, move |ws| ws.unlink_org_group(&actor, &org, &group)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

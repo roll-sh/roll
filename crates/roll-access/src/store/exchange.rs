@@ -29,6 +29,7 @@ pub fn parent_of(g: &Grant) -> Option<&str> {
 pub const ENDED_REVOKED: &str = "its token was revoked while it waited: a revoked token's request never runs";
 pub const ENDED_SUSPENDED: &str = "its token was suspended while it waited: a suspended token's request never runs, whoever approves it";
 pub const ENDED_PERSON: &str = "its token's person can't sign in any more: their tokens' requests never run, whoever approves them";
+pub const ENDED_CUT_OFF: &str = "an admin cut its token's person off while it waited: their tokens' requests never run, whoever approves them";
 
 /// The pending approvals of grant `root` and of every token exchanged from it, expired with
 /// `why` (shown on their cards), inside the write that revokes or suspends it: an approver can't

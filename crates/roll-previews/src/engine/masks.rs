@@ -1,7 +1,7 @@
 //! What a preview's output mustn't show: its services' logs (the dashboard, the API, `roll preview
 //! logs`) and its jobs' output (the activity, and a teardown's in the pull request's comment) are
 //! read by anyone who can read the preview, and its code, a fork's included, can print what it was
-//! given. As checks' summaries are (`code_preview::runner::mask`), every value the preview got
+//! given. As checks' summaries are (`code_control::ci::mask`), every value the preview got
 //! from roll secrets, the project's and the preview's own variables, and its branches'
 //! credentials are replaced by `***` (each line of 6 characters or more).
 
@@ -45,13 +45,13 @@ impl Engine {
     /// `lines` as anyone who reads the preview may see them.
     pub(super) async fn masked(&self, id: &str, lines: Vec<String>) -> Result<Vec<String>> {
         let values = self.masks(id).await?;
-        Ok(lines.into_iter().map(|l| code_preview::runner::mask(&l, &values)).collect())
+        Ok(lines.into_iter().map(|l| code_control::ci::mask(&l, &values)).collect())
     }
 
     /// `text` (a service's error with its output's tail, say) as anyone who reads the preview may
     /// see it.
     pub(crate) async fn mask_text(&self, id: &str, text: &str) -> Result<String> {
-        Ok(code_preview::runner::mask(text, &self.masks(id).await?))
+        Ok(code_control::ci::mask(text, &self.masks(id).await?))
     }
 
     /// The preview's values to mask: what its starts and jobs were given, and what its secrets,
@@ -89,6 +89,8 @@ impl Engine {
         // What the app's sign-in types as written (`github.login`): it may be a password someone
         // pasted, and the app's code can print what it's sent.
         values.extend(s.github.login.iter().flat_map(|l| l.steps.literals()));
+        // What the project's flows type (a typed step's given value): the same, for its replays.
+        values.extend(self.store.flows(&r.project_id)?.iter().flat_map(|f| f.given()));
         let mut all = self.log_masks.lock();
         let m = all.entry(id.to_string()).or_default();
         m.read_at = now;
@@ -170,7 +172,7 @@ impl Engine {
 fn mask_strings<T: serde::Serialize + serde::de::DeserializeOwned>(v: &mut T, values: &[String]) {
     fn walk(j: &mut serde_json::Value, values: &[String]) {
         match j {
-            serde_json::Value::String(s) => *s = code_preview::runner::mask(s, values),
+            serde_json::Value::String(s) => *s = code_control::ci::mask(s, values),
             serde_json::Value::Array(a) => a.iter_mut().for_each(|x| walk(x, values)),
             serde_json::Value::Object(o) => o.values_mut().for_each(|x| walk(x, values)),
             _ => {}
@@ -331,7 +333,7 @@ mod tests {
         let v = secret_values(&secrets, &[], &own, &branches);
         assert_eq!(v, ["sk_test_abcdef", "line-one\nline-two", "s3cretpw", "p%40ss-word", "p@ss-word", "wJalrXUtnFEMI"]);
         let line = "connecting to postgres://pv_abc:p@ss-word@pv-abc.postgres.internal with sk_test_abcdef, line-two";
-        assert_eq!(code_preview::runner::mask(line, &v), "connecting to postgres://pv_abc:***@pv-abc.postgres.internal with ***, ***");
+        assert_eq!(code_control::ci::mask(line, &v), "connecting to postgres://pv_abc:***@pv-abc.postgres.internal with ***, ***");
         // roll secrets' `plain` (a linked host): shown, but a URL's password in one isn't.
         // A branch's JSON value (roll search's browser keys): each credential field on its own,
         // never an id or a name.

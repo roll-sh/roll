@@ -171,6 +171,13 @@ pub(crate) struct ImageRef {
     reference: String,
 }
 
+/// Whether two references name one image: the same registry, repository and tag
+/// (`node:22-slim` is `docker.io/library/node:22-slim`).
+pub(crate) fn same_image(a: &str, b: &str) -> bool {
+    let (a, b) = (ImageRef::parse(a), ImageRef::parse(b));
+    (a.registry, a.repo, a.reference) == (b.registry, b.repo, b.reference)
+}
+
 impl ImageRef {
     pub(crate) fn parse(image: &str) -> ImageRef {
         let (name, reference) = match image.rsplit_once(':') {

@@ -1,6 +1,6 @@
 import { Lock, Rocket, Trash2, Unlock } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { appsApi, formatFirewall, formatHeaders, parseAllowList, parseFirewall, parseHeaders, PRODUCTION, shortSha, type Backup, type Environment, type EnvRunField, type Service, type Snippet, type Sso, type Visitor, formatRoutes, parseRoutes } from "@/lib/apps-api";
+import { appsApi, formatFirewall, formatHeaders, parseAllowList, parseFirewall, parseHeaders, PRODUCTION, shortSha, type Backup, type Environment, type EnvRunField, type Service, type Snippet, type Sso, type TemplateRotation, type Visitor, formatRoutes, parseRoutes } from "@/lib/apps-api";
 import { Field } from "../redis/shared";
 import { CompareSection } from "./env-compare";
 import { btn, Confirm, CopyButton, danger, input, Panel, primary, useCopy } from "../ui";
@@ -947,6 +947,8 @@ export function EnvironmentPanel({ service, env, runner, onDeleted }: { service:
 
         <OwnRun service={service} env={env} runner={runner} />
 
+        {service.template && <TemplatePassword service={service} env={env} runner={runner} />}
+
         {service.run.volume && <Backups service={service} env={env} runner={runner} />}
 
         {env.name !== PRODUCTION && (
@@ -1065,6 +1067,45 @@ function VolumeMeter({ used, sizeGb }: { used: { bytes: number; at: number }; si
       <p className={`mt-1 text-[11.5px] ${pct >= 90 ? "text-danger" : "text-subtle"}`}>
         {size(used.bytes)} of {sizeGb} GB ({pct}%), measured {since(used.at, Date.now())}
       </p>
+    </div>
+  );
+}
+
+/** A template database's password, rotated in its running server: the services that link it are
+ *  redeployed with the new one, and the old one works until nothing that linked it before runs. */
+function TemplatePassword({ service, env, runner }: { service: Service; env: Environment; runner: Runner }) {
+  const [done, setDone] = useState<TemplateRotation | null>(null);
+  const rotate = async () => {
+    const r = await runner.run("template-rotate", () => appsApi.rotateTemplate(service.id, env.name));
+    if (r) setDone(r);
+  };
+  return (
+    <div className="space-y-2 px-5 py-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <p className="text-[13px] font-medium">Password</p>
+          <p className="mt-1 text-[12px] text-muted">A new password for the user its links get, changed in the running server. The services that link it redeploy with it, and the old one works until they're live.</p>
+        </div>
+        <SureButton
+          className={btn}
+          disabled={runner.busy !== null || !env.active}
+          sure="Sure? Linked services redeploy"
+          onSure={() => void rotate()}
+          title="If a password leaked, or on a schedule: nothing that links it loses its connection"
+        >
+          Rotate password
+        </SureButton>
+      </div>
+      {!env.active && <p className="text-[11.5px] text-subtle">Once it&apos;s deployed: there&apos;s no running server to change it in yet.</p>}
+      {done && (
+        <p className="text-[11.5px] text-subtle">
+          Links get <span className="font-mono">{done.user}</span>&apos;s new password
+          {done.deployments.length === 0 && done.waiting.length === 0
+            ? ": nothing links it yet, so nothing redeployed"
+            : `: ${done.deployments.length} ${done.deployments.length === 1 ? "service" : "services"} redeployed${done.live ? "" : ", still deploying"}`}
+          {done.waiting.length > 0 && <>; not redeployed, so on the old password until their next deploy: {done.waiting.join("; ")}</>}.
+        </p>
+      )}
     </div>
   );
 }

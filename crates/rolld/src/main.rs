@@ -340,9 +340,13 @@ struct Args {
     /// secrets key split` prints it; replaces ROLL_SECRET_KEY (docs/secrets.md, "Starting sealed").
     #[arg(long, env = "ROLL_SECRET_KEY_SEALED")]
     secret_key_sealed: Option<String>,
-    /// The deployment key a sealed start's shares gave: in memory only, never the environment.
+    /// The deployment key (`secrets::deployment_key`): a sealed start's shares, or the
+    /// environment's settings, any wrapped one unwrapped once at startup. In memory only.
     #[arg(skip)]
-    unsealed_key: Option<std::sync::Arc<zeroize::Zeroizing<String>>>,
+    deployment_key: Option<roll_keyring::DeploymentKeys>,
+    /// Where [`Args::deployment_key`] came from (roll secrets' health says).
+    #[arg(skip)]
+    key_source: Option<roll_secrets::KeySource>,
     /// Once every listener accepts, write where each one is to this file, as a JSON object of
     /// flag names and addresses (`{"api":"127.0.0.1:41234","s3":…}`; written to a temporary file
     /// and renamed). A listener given port 0 gets a port from the OS: tests start rolld that way
@@ -352,14 +356,12 @@ struct Args {
 }
 
 impl Args {
-    /// The deployment key: what a sealed start's shares gave this node, else `ROLL_SECRET_KEY`.
-    /// Every product that seals with it asks here (never the environment itself), so a sealed
-    /// start's key reaches them all in memory.
-    fn secret_key(&self) -> Option<zeroize::Zeroizing<String>> {
-        match &self.unsealed_key {
-            Some(k) => Some(zeroize::Zeroizing::new(k.as_str().to_string())),
-            None => std::env::var("ROLL_SECRET_KEY").ok().filter(|k| !k.trim().is_empty()).map(zeroize::Zeroizing::new),
-        }
+    /// The deployment key: what a sealed start's shares gave this node, else what
+    /// `ROLL_SECRET_KEY` or a key service's setting gave (unwrapped before any product starts),
+    /// with the previous and next keys of a rotation. Every product that seals with it asks here
+    /// (never the environment itself), so a wrapped or sealed key reaches them all in memory.
+    fn deployment_key(&self) -> Option<&roll_keyring::DeploymentKeys> {
+        self.deployment_key.as_ref()
     }
 
     /// The products this node runs: one set, from `--products` and the older switches.
@@ -478,8 +480,13 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     if let Some(s) = args.secret_key_sealed.as_deref().filter(|s| !s.trim().is_empty()) {
         let sealed = roll_secrets::unseal::Sealed::parse(s).map_err(anyhow::Error::msg)?;
         let Some((listener, key)) = sealed::unseal(&args, &home, sealed, &listeners).await? else { return Ok(()) };
-        args.unsealed_key = Some(std::sync::Arc::new(key));
+        args.deployment_key = Some(roll_keyring::DeploymentKeys::new(key, None, None).map_err(anyhow::Error::msg)?);
+        args.key_source = Some(roll_secrets::KeySource::Shares);
         api_listener = Some(listener);
+    } else if let Some((keys, source)) = secrets::deployment_key().await? {
+        // Unwrapped once, here, before any product starts: every product gets the same keys.
+        args.deployment_key = Some(keys);
+        args.key_source = Some(source);
     }
     let storage_opts = storage::StorageOpts::from(&args);
     let storage = match &args.s3_bucket {
@@ -551,7 +558,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
 
     // roll search: same object storage; the Elasticsearch REST listener and `/v1/search`.
     let search = match on.on(Product::Search) {
-        true => Some(search::Search::start(&home, &args.search, &storage, &args.public_host, &args.node, &cluster, args.code.cluster.system_database.as_deref(), args.db_budget()?.search, edge::Public::of(&args).as_ref(), args.secret_key().as_deref().map(String::as_str), !auth.enforcing(), &served_names::fleet_names(&args)).await?),
+        true => Some(search::Search::start(&home, &args.search, &storage, &args.public_host, &args.node, &cluster, args.code.cluster.system_database.as_deref(), args.db_budget()?.search, edge::Public::of(&args).as_ref(), args.deployment_key(), !auth.enforcing(), &served_names::fleet_names(&args)).await?),
         false => None,
     };
 
@@ -772,6 +779,48 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         let a = access.clone();
         offboarding.on_offboarded("access.approvals", Box::new(move |user| a.person_offboarded(user).map(|_| ()).map_err(|e| e.to_string())));
     }
+    // An admin cutting a person off (docs/permissions.md, "Cutting a person off"): after their
+    // tokens and connections, their sessions end (sign out everywhere), unless the call keeps them.
+    {
+        let accounts = accounts.clone();
+        access.on_person_revoked("sessions", move |user, _by| {
+            let a = accounts.clone();
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || match a.revoke_sessions(&user) {
+                    Ok(n) => Ok(n),
+                    // Nobody by that id signs in: no session to end.
+                    Err(roll_accounts::Error::NotFound(_)) => Ok(0),
+                    Err(e) => Err(e.to_string()),
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            })
+        });
+    }
+    // …and their roll code owner is cut off as a disabled person's is (`Code::suspend_owner`, in
+    // its two halves so the answer counts each): its tokens, then its machines' links (each `rlm_`
+    // token and its `rlg_` grants; the daemon and its data stay on the person's computer).
+    if let Some(code) = code.as_ref().map(|c| c.code.clone()) {
+        let owner_of = |accounts: std::sync::Arc<roll_accounts::Accounts>, user: String| async move {
+            tokio::task::spawn_blocking(move || accounts.code_owner_id(&user)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+        };
+        let (a, c) = (accounts.clone(), code.clone());
+        access.on_person_revoked("code_tokens", move |user, _by| {
+            let (a, c) = (a.clone(), c.clone());
+            Box::pin(async move {
+                let Some(owner) = owner_of(a, user).await? else { return Ok(0) };
+                tokio::task::spawn_blocking(move || c.end_owner_tokens(&owner)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+            })
+        });
+        let (a, c) = (accounts.clone(), code);
+        access.on_person_revoked("machine_links", move |user, _by| {
+            let (a, c) = (a.clone(), c.clone());
+            Box::pin(async move {
+                let Some(owner) = owner_of(a, user).await? else { return Ok(0) };
+                c.end_owner_machines(&owner).await.map_err(|e| e.to_string())
+            })
+        });
+    }
     // SCIM's groups are the workspace's (docs/members-v1-1.md): a person's grant reads their
     // group roles in the same query as their memberships.
     accounts.set_directory(std::sync::Arc::new(workspace::Directory(workspace.clone())));
@@ -804,6 +853,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // A search branch stays in the project its parent is at home in (docs/members.md): the
     // members who could branch it reach the copy, and no other project gains it.
     if let Some(s) = &search {
+        // `roll_stream` connectors read roll streams' records route in process, as far as whoever
+        // linked them may still read the stream (docs/search/guides/roll-streams.md).
+        if let Some(st) = &streams {
+            s.control.set_streams(std::sync::Arc::new(search::streams_for_search(st.broker.clone(), products_api.routes(), access.clone())));
+        }
         // Health alerts post to chat through roll code's installs, and send as far as their maker
         // may still read the cluster, as roll-access decides it on every send.
         s.control.set_alert_chat(std::sync::Arc::new(search::AlertChat { accounts: people.accounts.clone(), code: code.as_ref().map(|c| c.code.clone()) }));
@@ -974,8 +1028,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         access.on_leaked("rpb_", move |secret, _why| e.revoke_leaked_bypass(secret));
     }
     // The audit log streamed to SIEMs (it needs ROLL_SECRET_KEY to keep each sink's secret).
-    access::sinks(&access, args.secret_key().as_deref().map(String::as_str));
-    access::event_hooks(&access, args.secret_key().as_deref().map(String::as_str));
+    access::sinks(&access, args.deployment_key());
+    access::event_hooks(&access, args.deployment_key());
     // Trusted machine clients' issuers' keys: the guarded client roll secrets' identities use.
     let _ = access.oidc_fetch.set(secrets::oidc_fetch(&args, !auth.enforcing()));
     // …and the issuers whose CI tokens open a project's private previews (`bypass_issuers`).
@@ -999,7 +1053,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let gateway_secrets = std::sync::Arc::new(secrets::ForMcp(secrets.clone())) as std::sync::Arc<dyn roll_mcp::gateway::SecretRefs>;
     // Its stdio servers run on roll apps, as services of their projects.
     let gateway_apps = apps.as_ref().map(|a| std::sync::Arc::new(apps::ForMcp::new(a.apps.clone(), access.clone())) as std::sync::Arc<dyn roll_mcp::gateway::stdio::Apps>);
-    let gateway = access::mcp_gateway(&access, args.secret_key().as_deref().map(String::as_str), Some(gateway_secrets), gateway_apps, auth.enforcing(), access::api_url(&args), args.web_url.clone());
+    let gateway = access::mcp_gateway(&access, args.deployment_key(), Some(gateway_secrets), gateway_apps, auth.enforcing(), access::api_url(&args), args.web_url.clone());
     if let Some(g) = &gateway {
         router = router.merge(roll_mcp::gateway::routes(g.clone()));
         logs::GatewayMetrics::start(g);
@@ -1017,6 +1071,13 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                 }
             });
         }));
+        // An admin cutting a person off (docs/permissions.md, "Cutting a person off"): their own
+        // sign-ins to upstream MCP servers end, each connection's audit row naming who did it.
+        let gw = g.clone();
+        access.on_person_revoked("upstream_sign_ins", move |user, by| {
+            let g = gw.clone();
+            Box::pin(async move { g.drop_person(&user, &by).await })
+        });
         // Someone who can't sign in any more (disabled or deleted): their own sign-ins to upstream
         // MCP servers end, and the authorization servers are told (docs/mcp.md, "A person's own
         // sign-in"). A demoted admin keeps theirs: it never rested on being an admin.
@@ -1378,7 +1439,7 @@ async fn start_code(
         // roll's reviewer: ROLL_REVIEW_PROVIDER, ROLL_REVIEW_ANTHROPIC_API_KEY, ROLL_SECRET_KEY, … (docs/code/reviews.md).
         review: {
             let mut review = code_control::ai::AiConfig::from_env();
-            review.secret_key = args.secret_key().map(|k| k.to_string());
+            review.secret_key = args.deployment_key().cloned();
             review
         },
         // roll code agents' sandboxes: ROLL_SANDBOX_BACKEND, ROLL_AGENT37_API_KEY, … (docs/code/agents.md).
@@ -1389,13 +1450,17 @@ async fn start_code(
         ..code_control::Config::local(home.to_path_buf())
     };
     args.code.apply(&mut code_config, &args.public_host, args.api)?;
+    // roll CI's runs cost what their provider charges plus roll's markup (docs/code/ci-runs.md).
+    if let Some(m) = std::env::var("ROLL_CODE_RUNNER_MARKUP_PERCENT").ok().filter(|v| !v.trim().is_empty()) {
+        code_config.ci_runs.markup = code_control::pricing::Markup::parse(&m).ok_or_else(|| anyhow::anyhow!("ROLL_CODE_RUNNER_MARKUP_PERCENT is a whole number of percent up to 1000, not {m:?}"))?;
+    }
     if args.code.cluster.system_db_connections.is_some()
         && let Some(d) = code_config.database.as_mut()
     {
         d.connections = args.db_budget()?.code;
     }
     // Docker on this host, or a Fargate task per run (ROLL_CODE_RUNNER; isolation.rs).
-    let isolation = isolation::setup(home, &mut code_config.sandboxes, args.secret_key().as_deref().map(String::as_str)).await?;
+    let isolation = isolation::setup(home, &mut code_config.sandboxes, args.deployment_key()).await?;
     let code = code_control::Code::open(code_config, objects)?;
     // The engine starts once main has plugged in orgs, the gate and secrets (below, then main).
     code.defer_automations();
@@ -1465,6 +1530,17 @@ async fn start_code(
         _ => code_preview::CheckRunner::new(isolation.clone(), args.code_runner_concurrency),
     }
     .with_secrets(std::sync::Arc::new(secrets.clone()));
+    // What a run costs where it runs: AWS's rates on Fargate, the operator's on their own node.
+    let runner = match code_preview::RunnerRates::from_lookup(isolation.name(), |k| std::env::var(k).ok())? {
+        Some(r) => {
+            info!(vcpu_hour_nanos = r.rates.vcpu, gb_hour_nanos = r.rates.memory_gb, markup = code.config.ci_runs.markup.0, "roll code: CI runs metered");
+            runner.with_rates(r)
+        }
+        None => {
+            info!("roll code: CI runs cost nothing here (no runner rates: ROLL_CODE_RUNNER_RATES)");
+            runner
+        }
+    };
     code.set_secret_env(std::sync::Arc::new(secrets));
     let checks = code_preview::start(&code, std::sync::Arc::new(runner), previews.clone());
     Ok(CodeNode { code, previews, isolation, _checks: checks })

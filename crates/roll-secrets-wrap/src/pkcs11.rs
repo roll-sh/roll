@@ -289,7 +289,7 @@ mod tests {
             // (SoftHSM's OAEP is SHA-1's: rsa-oaep-sha1.)
             assert!(setting.starts_with(&format!("{target}#{mech}")) && !setting.contains(key), "{setting}");
             let chosen = crate::Chosen::from_env(|k| (k == "ROLL_SECRET_KEY_PKCS11").then(|| setting.clone())).unwrap().unwrap();
-            assert_eq!(chosen.unwrap(&hsm).await.unwrap().0.as_str(), key, "{mech}");
+            assert_eq!(chosen.keys(Some(&hsm)).await.unwrap().current(), key, "{mech}");
             // The context binds: as GCM's associated data (tokens differ on the code they answer:
             // SoftHSM's is GeneralError), or sealed in front of the key for OAEP.
             let e = hsm.unwrap(&setting, Context(&[("roll", "apps")])).await.unwrap_err();

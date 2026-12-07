@@ -60,6 +60,7 @@ id! {
 }
 
 pub mod automation;
+pub mod ci;
 pub mod endpoint;
 pub mod gateway;
 pub mod identity;

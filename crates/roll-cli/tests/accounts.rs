@@ -3,7 +3,7 @@
 //! mail, the answer never shows the invite's token unless `--link` asks for its link, and that
 //! link is the invite's own.
 
-use roll_accounts::{Accounts, Config, MailConfig, Secret};
+use roll_accounts::{Accounts, Config, MailConfig};
 use roll_auth::{Access, AdminToken, Gate, Origins, Rule};
 use serde_json::{Value, json};
 use std::process::{Command, Output};
@@ -29,7 +29,7 @@ async fn the_operator_invites_the_first_person_from_the_cli() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("http://{}", listener.local_addr().unwrap());
     // A first run: no mail, no providers.
-    let config = Config { api_url: api.clone(), web_url: WEB.into(), mail: MailConfig::Off, github: None, google: None, secret_key: Some(Secret::new("0123456789abcdef0123456789abcdef")), open: false, sso_allow_private: false };
+    let config = Config { api_url: api.clone(), web_url: WEB.into(), mail: MailConfig::Off, github: None, google: None, secret_key: Some("0123456789abcdef0123456789abcdef".into()), open: false, sso_allow_private: false };
     let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("accounts.db")), "accounts").unwrap();
     let accounts = Arc::new(Accounts::new(db, config, None).await.unwrap());
     let gate = Gate::with_sessions(Some(AdminToken::new(OPERATOR).unwrap()), vec![Rule { route: "/v1/accounts", access: Access::Product("accounts") }], accounts.sessions(), Origins::parse(WEB).unwrap(), &api);

@@ -1,9 +1,11 @@
 import { LucideProvider, Menu, X } from "lucide-react";
-import { useLocation } from "@tanstack/react-router";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useLocation, useNavigate } from "@tanstack/react-router";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { WaitingApprovals } from "./access/waiting";
 import { AgentsControl } from "./agents/agents-control";
 import { ShellDialogSheet as DialogSheet } from "./lazy-dialogs";
+import { useModal } from "./use-modal";
+import { InShell } from "./shell-context";
 import { ContentBoundary } from "./error-page";
 import { GoKeys } from "./go-keys";
 import { NavProgress } from "./loading";
@@ -11,7 +13,7 @@ import { MarkLogo } from "./mark-state";
 import { ReauthDialog } from "./reauth-dialog";
 import { Link } from "@/components/link";
 import { useSession } from "@/lib/accounts-session";
-import { InShell, ROOM, useDocked, useHostsPanel } from "@/lib/bots-panel";
+import { PanelLinks, ROOM, useDocked, useHostsPanel } from "@/lib/bots-panel";
 import { rememberPlace } from "@/lib/recent-places";
 import { useUnreachableSince } from "@/lib/reach";
 import { ROLL_API } from "@/lib/roll-api";
@@ -97,8 +99,9 @@ export function AppShell({
   );
 
   return (
+    <InShell.Provider value={true}>
     <LucideProvider strokeWidth={1.5}>
-      <InShell.Provider value={true}>
+      <PanelLinks.Provider value={true}>
       <div data-agents className={`flex w-full ${bleed ? "h-svh overflow-hidden" : "min-h-svh"}`}>
         {/* The first stop for a keyboard: past the sidebar and the top bar, to the page. */}
         <a href="#main" className="sr-only rounded-md bg-panel px-3 py-1.5 text-[12.5px] text-fg shadow-pop focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50">
@@ -158,12 +161,7 @@ export function AppShell({
           style={{ width: docked ? ROOM : 0 }}
         />
 
-        {drawer && (
-          <div className="fixed inset-0 z-40 md:hidden" onMouseDown={(e) => e.target === e.currentTarget && setDrawer(false)}>
-            <div className="absolute inset-0 bg-[var(--scrim)]" onClick={() => setDrawer(false)} />
-            <aside className="rise absolute inset-y-0 left-0 w-64 border-r border-line-2 bg-bg shadow-sheet">{sidebar}</aside>
-          </div>
-        )}
+        {drawer && <PhoneNav onClose={() => setDrawer(false)}>{sidebar}</PhoneNav>}
 
         <NewProjectHost />
         <NewBotHost />
@@ -187,8 +185,23 @@ export function AppShell({
           <PaletteAsk onClose={() => setPaletteOpen(false)} />
         </DialogSheet>
       </div>
-      </InShell.Provider>
+      </PanelLinks.Provider>
     </LucideProvider>
+    </InShell.Provider>
+  );
+}
+
+/** The sidebar on a phone, over the page: a modal dialog (focus in and kept there, Escape closes it). */
+function PhoneNav({ onClose, children }: { onClose: () => void; children: ReactNode }) {
+  const panel = useRef<HTMLElement>(null);
+  useModal(panel, onClose);
+  return (
+    <div className="fixed inset-0 z-40 md:hidden" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="absolute inset-0 bg-(--scrim)" onClick={onClose} />
+      <aside ref={panel} role="dialog" aria-modal="true" aria-label="Navigation" tabIndex={-1} className="rise absolute inset-y-0 left-0 w-64 border-r border-line-2 bg-bg shadow-sheet outline-none">
+        {children}
+      </aside>
+    </div>
   );
 }
 

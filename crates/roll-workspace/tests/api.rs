@@ -861,6 +861,67 @@ async fn an_org_is_made_joined_and_left_and_always_keeps_an_owner() {
     assert!(lost.is_empty(), "{lost:?}");
 }
 
+/// SCIM groups linked to an org (docs/orgs.md, "Groups from an identity provider"): only an owner
+/// in the group links one, never as `owner`; the provider's PATCH adds and removes members in its
+/// write, so a person's session reaches the org on their next request and not after; a direct
+/// member keeps their own role when the group drops them, and a group never lowers it.
+#[tokio::test]
+async fn scim_groups_linked_to_an_org_make_and_unmake_its_members() {
+    use roll_workspace::GroupOp;
+    let api = Api::new();
+    let (ann, bob, cat, dan) = (Some("usr_ann"), Some("usr_bob"), Some("usr_cat"), Some("usr_dan"));
+    api.call_as(ann, Method::POST, "/v1/orgs", Some(json!({ "name": "acme" }))).await;
+    let (_, web) = api.call_as(ann, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "web", "org": "acme" }))).await;
+    let web = format!("/v1/workspace/projects/{}", web["id"].as_str().unwrap());
+    let (_, inv) = api.call_as(ann, Method::POST, "/v1/orgs/acme/invites", Some(json!({ "handle": "dan", "role": "admin" }))).await;
+    api.call_as(dan, Method::POST, &format!("/v1/org-invites/{}/accept", inv["id"].as_str().unwrap()), None).await;
+    let (eng, _) = api.ws.scim_create("sso_acme", "eng", None, &["usr_ann".into(), "usr_bob".into(), "usr_dan".into()]).unwrap();
+    let (ops, _) = api.ws.scim_create("sso_acme", "ops", None, &["usr_cat".into()]).unwrap();
+    let link = |g: &str| format!("/v1/orgs/acme/groups/{g}");
+
+    // Only an owner links, never as owner, and only a group they're in.
+    let (s, _) = api.call_as(dan, Method::PUT, &link(&eng.id), Some(json!({ "role": "member" }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "an admin doesn't link groups");
+    let (s, _) = api.call_as(ann, Method::PUT, &link(&eng.id), Some(json!({ "role": "owner" }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "a group never makes an owner");
+    let (s, _) = api.call_as(ann, Method::PUT, &link(&ops.id), Some(json!({ "role": "member" }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "not a group she's in");
+    let (s, l) = api.call_as(ann, Method::PUT, &link(&eng.id), Some(json!({ "role": "member" }))).await;
+    assert_eq!((s, l["role"].as_str(), l["members"].as_i64()), (StatusCode::OK, Some("member"), Some(3)), "{l}");
+
+    // bob is a member from this write on: the org and its project, on his next request.
+    let (s, org) = api.call_as(bob, Method::GET, "/v1/orgs/acme", None).await;
+    assert_eq!((s, org["role"].as_str()), (StatusCode::OK, Some("member")));
+    assert_eq!(api.call_as(bob, Method::GET, &web, None).await.0, StatusCode::OK);
+    let (_, members) = api.call_as(ann, Method::GET, "/v1/orgs/acme/members", None).await;
+    let row = |who: &str| members.as_array().unwrap().iter().find(|m| m["user"] == who).cloned().unwrap();
+    assert_eq!((row("usr_bob")["direct"].as_bool(), row("usr_bob")["via"][0]["name"].as_str()), (Some(false), Some("eng")), "{members}");
+    assert_eq!((row("usr_ann")["role"].as_str(), row("usr_dan")["role"].as_str()), (Some("owner"), Some("admin")), "a group never lowers a direct role");
+    let (s, e) = api.call_as(ann, Method::DELETE, "/v1/orgs/acme/members/usr_bob", None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("managed")), "his identity provider keeps him");
+
+    // The provider's PATCH: cat in, bob and dan out, in its own write.
+    assert_eq!(api.call_as(cat, Method::GET, "/v1/orgs/acme", None).await.0, StatusCode::NOT_FOUND);
+    api.ws.scim_patch("sso_acme", &eng.id, &[GroupOp::AddMembers(vec!["usr_cat".into()]), GroupOp::RemoveMembers(vec!["usr_bob".into(), "usr_dan".into()])]).unwrap();
+    assert_eq!(api.call_as(cat, Method::GET, "/v1/orgs/acme", None).await.0, StatusCode::OK);
+    assert_eq!(api.call_as(bob, Method::GET, "/v1/orgs/acme", None).await.0, StatusCode::NOT_FOUND, "out on his next request");
+    assert_eq!(api.call_as(bob, Method::GET, &web, None).await.0, StatusCode::NOT_FOUND);
+    let (s, org) = api.call_as(dan, Method::GET, "/v1/orgs/acme", None).await;
+    assert_eq!((s, org["role"].as_str()), (StatusCode::OK, Some("admin")), "dan was invited: he stays as he was");
+
+    // A link raised to admin raises cat; unlinked, cat leaves and ann stays the owner.
+    api.call_as(ann, Method::PUT, &link(&eng.id), Some(json!({ "role": "admin" }))).await;
+    let (_, org) = api.call_as(cat, Method::GET, "/v1/orgs/acme", None).await;
+    assert_eq!(org["role"], "admin");
+    let (_, linked) = api.call_as(dan, Method::GET, "/v1/orgs/acme/groups", None).await;
+    assert_eq!(linked.as_array().map(|l| l.iter().map(|g| g["name"].as_str().unwrap()).collect::<Vec<_>>()), Some(vec!["eng"]));
+    assert_eq!(api.call_as(ann, Method::DELETE, &link(&eng.id), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(api.call_as(cat, Method::GET, "/v1/orgs/acme", None).await.0, StatusCode::NOT_FOUND);
+    assert!(api.ws.memberships_of("usr_cat").unwrap().is_empty());
+    let (_, org) = api.call_as(ann, Method::GET, "/v1/orgs/acme", None).await;
+    assert_eq!((org["role"].as_str(), org["members"].as_i64()), (Some("owner"), Some(2)));
+}
+
 /// An org's projects (docs/orgs.md): its owners and admins make them, members have the base role
 /// (a change counts on the next request), a project moves in only for an admin of both, a rename
 /// redirects, and an org is deleted only when it's empty.

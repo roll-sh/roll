@@ -1,4 +1,4 @@
-import { GitMerge, MessagesSquare, ScrollText, SlidersHorizontal, Sparkles, Webhook, type LucideIcon } from "lucide-react";
+import { GitMerge, MessagesSquare, ScrollText, Server, SlidersHorizontal, Sparkles, Webhook, type LucideIcon } from "lucide-react";
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { codeApi, validRepoName, type AuditEntry, type CodeInfo, type LandPolicy, type Queue, type Repo, type Visibility } from "@/lib/code-api";
 import { remoteHost } from "@/lib/hosts";
@@ -9,6 +9,7 @@ import { Picker } from "../agents/ui/picker";
 import { Select } from "../agents/ui/select";
 import { Portrait } from "../repo/avatar";
 import { ago, btn, Confirm, Connecting, input, SaveBar } from "../ui";
+import { RepoRunnersSection } from "./ci-runners";
 import { ReviewSettingsPanel } from "./review-settings";
 import { LearningsPanel, ReviewerPanel } from "./reviewer-settings";
 import { RemoteSheet } from "./remote-panel";
@@ -27,6 +28,7 @@ const SECTIONS = [
   { id: "landing", label: "Landing", icon: GitMerge, about: "How a pull request gets onto the default branch." },
   { id: "reviews", label: "Reviews", icon: MessagesSquare, about: "Who has to approve a pull request before it lands." },
   { id: "reviewer", label: "roll reviewer", icon: Sparkles, about: "roll's own review of each pull request, and what it has learned here." },
+  { id: "runners", label: "CI runners", icon: Server, about: "Which of the owner's own machines run this repository's checks, and when roll's runner steps in." },
   { id: "hooks", label: "Webhooks & CI", icon: Webhook, about: "The events this repository sends out, and the statuses CI sends in." },
   { id: "audit", label: "Audit log", icon: ScrollText, about: "Bypasses, pauses, approvals and settings changes, newest first." },
 ] as const satisfies readonly { id: string; label: string; icon: LucideIcon; about: string }[];
@@ -122,6 +124,9 @@ export function SettingsTab({
             <ReviewerPanel repo={repo} writer={writer} tick={tick} busy={busy} run={run} />
             <LearningsPanel repo={repo} writer={writer} tick={tick} busy={busy} run={run} />
           </div>
+        </div>
+        <div {...shown("runners")}>
+          <RepoRunnersSection repo={repo} manage={writer} />
         </div>
         <div {...shown("hooks")}>
           <WebhooksPanel repo={repo} writer={writer} busy={busy} run={run} />

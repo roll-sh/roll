@@ -58,14 +58,21 @@ for what's left.
 
 A plan's limits on roll's machines (pushed to machines on every plan change and at boot):
 
-| plan | awake | machines | creates / min, / day | largest shared | largest VM | VM memory awake |
-| --- | --- | --- | --- | --- | --- | --- |
-| free | 1 | 2 | 2 / 20 | 2 vCPU / 4 GB | none | 0 |
-| pro | 25 | 100 | 10 / 500 | 4 / 16 GB | 4 / 8 GB | 32 GB |
-| team | 150 | 1,000 | 30 / 3,000 | 8 / 32 GB | 16 / 64 GB | 512 GB |
-| scale | 750 | 10,000 | 100 / 20,000 | 8 / 32 GB | 32 / 128 GB | 2 TB |
+| plan | awake | machines | creates / min, / day | largest shared | largest VM | largest disk | VM memory awake |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| free | 1 | 2 | 2 / 20 | 2 vCPU / 4 GB | none | 8 GB | 0 |
+| pro | 25 | 100 | 10 / 500 | 4 / 16 GB | 4 / 8 GB | 64 GB | 32 GB |
+| team | 150 | 1,000 | 30 / 3,000 | 8 / 32 GB | 16 / 64 GB | 256 GB | 512 GB |
+| scale | 750 | 10,000 | 100 / 20,000 | 8 / 32 GB | 32 / 128 GB | 256 GB | 2 TB |
 
-Free's idle machines sleep after five minutes. Enterprise's limits are the operator's, per account.
+Free's idle machines sleep after five minutes. Enterprise's limits are the operator's, per account;
+until they're set, only its largest disk is held (256 GB).
+
+Under the plan's largest disk, machines hold every machine to 64 GB, or 16 GB of disk per GB of its
+memory past 4 GB (a part GB counts whole), and no disk is ever over 256 GB: up to 4 GB of memory
+takes up to 64 GB, 8 GB up to 128 GB, 12 GB up to 192 GB, and 16 GB of memory or more 256 GB. A size past that is machines' `400 invalid_spec`; a disk
+past the plan's is `403 size_not_allowed` (`"limit": "max_disk_gb"`). Quotas with a `max_disk_gb`
+over 256, in `ROLL_BILLING_PLANS` or the operator's terms, are refused.
 
 The defaults live in `crates/roll-billing/src/plans.rs`. `ROLL_BILLING_PLANS` names a JSON file of
 `Plan`s that replaces them (an operator running their own roll).
@@ -82,8 +89,8 @@ Per 730-hour month, billed per millisecond:
 
 | | vCPU | memory, per GB | disk, per GB |
 | --- | --- | --- | --- |
-| shared | $0.64 | $0.85 | $0.04 |
-| VM | $1.44 | $2.20 | $0.04 |
+| shared | $0.44 | $0.85 | $0.09 |
+| VM | $1.24 | $2.20 | $0.09 |
 
 - **Size premium** on vCPU and memory (not disk), by the machine's memory: ×1.00 up to 32 GB, ×1.05
   up to 64 GB, ×1.10 up to 128 GB.
@@ -94,7 +101,7 @@ Per 730-hour month, billed per millisecond:
   intervals a move splits one run into count as one start. Reserved VMs are exempt.
 
 Examples: a shared 2/4 with 8 GB of disk is $5.00 a month; a VM 2/4/8 is $12.00; a VM 16 vCPU /
-64 GB / 128 GB is $177.152; a VM 32 / 128 / 256 is $370.688. Asleep, the shared 2/4/8 is $0.32.
+64 GB / 128 GB is $180.192; a VM 32 / 128 / 256 is $376.448. Asleep, the shared 2/4/8 is $0.72.
 
 `GET /v1/billing/plans` answers all of this.
 

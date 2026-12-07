@@ -105,13 +105,14 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/projects/{project}/settings", get(settings).put(put_settings))
         .route("/v1/previews/projects/{project}/usage", get(usage))
         .route("/v1/previews/projects/{project}/notes", get(project_notes))
+        .route("/v1/previews/projects/{project}/sessions", get(project_sessions))
         .route("/v1/previews/projects/{project}/mask-suggestions", get(mask_suggestions))
         .route("/v1/previews/projects/{project}/subset-estimate", post(subset_estimate))
         .route("/v1/previews/projects/{project}/bypass", get(bypass).post(rotate_bypass).delete(delete_bypass))
         .route("/v1/previews/projects/{project}/hooks", get(hooks).post(create_hook))
         .route("/v1/previews/projects/{project}/hooks/{hook}", axum::routing::delete(delete_hook))
         .route("/v1/previews/projects/{project}/flows", get(flows).post(make_flow))
-        .route("/v1/previews/projects/{project}/flows/{flow}", axum::routing::put(update_flow).delete(delete_flow))
+        .route("/v1/previews/projects/{project}/flows/{flow}", get(flow).put(update_flow).delete(delete_flow))
         .route_layer(axum::middleware::from_fn_with_state(engine.clone(), scoped))
         // A deploy hook: the secret in its path is the credential (rolld's gate lets it through).
         .route("/v1/previews/hooks/{secret}", axum::routing::post(run_hook))
@@ -363,6 +364,81 @@ async fn project_notes(AxState(e): S, Path(project): Path<String>, Query(q): Que
     let mut v = json!({ "notes": notes, "next": next });
     mark_guests(&mut v);
     Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectSessionsQuery {
+    /// The person's handle.
+    by: Option<String>,
+    /// The page, exactly (its path).
+    path: Option<String>,
+    /// `error`, `request`, `rage` or `sample`.
+    why: Option<String>,
+    preview: Option<String>,
+    branch: Option<String>,
+    /// Kept after this and up to `until` (ms).
+    since: Option<i64>,
+    until: Option<i64>,
+    /// Words in the page, its errors' words or its requests' paths.
+    q: Option<String>,
+    /// What its person did (`click:<selector>`, `visit:<path>`, `error`, `status:<n>`), and,
+    /// with `then`, did after it.
+    did: Option<String>,
+    then: Option<String>,
+    limit: Option<usize>,
+    /// The `next` of the page before.
+    after: Option<String>,
+}
+
+/// The most sessions a page of a project's list holds.
+const PROJECT_SESSIONS_MAX: usize = 100;
+/// Why a session was kept, as a project's list filters it (`sample`: nothing went wrong).
+const SESSION_WHY: [&str; 4] = ["error", "request", "rage", "sample"];
+
+/// A project's kept sessions across its previews, newest first, a page at a time (`{sessions,
+/// next, people, on, days}`): filtered by person, page, why, preview, branch and time, by what its
+/// person did (`did`, and `then` after it), and searched in each one's page, errors and request
+/// paths (`q`). Only the previews the caller reads are read from,
+/// each asked as its notes are ([`reads`]), so a grant that names some of the project's previews
+/// sees those previews' sessions and no others. A fork's preview's are outside.
+async fn project_sessions(AxState(e): S, Path(project): Path<String>, Query(q): Query<ProjectSessionsQuery>, ext: axum::http::Extensions) -> crate::Result<Response> {
+    let limit = q.limit.unwrap_or(50).clamp(1, PROJECT_SESSIONS_MAX);
+    let after = match q.after.as_deref() {
+        None => None,
+        Some(a) => Some(a.split_once('.').and_then(|(at, id)| Some((at.parse::<i64>().ok()?, id.to_string()))).filter(|(_, id)| session_id_ok(id)).ok_or_else(|| Error::BadRequest("after is a page's next".into()))?),
+    };
+    let why = q.why.unwrap_or_default();
+    if !why.is_empty() && !SESSION_WHY.contains(&why.as_str()) {
+        return Err(Error::BadRequest(format!("why is error, request, rage or sample, not {why}")));
+    }
+    let words = q.q.unwrap_or_default();
+    if words.chars().count() > 200 {
+        return Err(Error::BadRequest("q is 200 characters at most".into()));
+    }
+    let step = |s: Option<String>, name: &str| {
+        s.map(|s| crate::recording::Step::parse(&s).ok_or_else(|| Error::BadRequest(format!("{name} is click:<selector>, visit:<path>, error or status:<100 to 599>, not {}", s.chars().take(60).collect::<String>())))).transpose()
+    };
+    let (did, then) = (step(q.did, "did")?, step(q.then, "then")?);
+    if then.is_some() && did.is_none() {
+        return Err(Error::BadRequest("then is what was done after did: give did too".into()));
+    }
+    let filter = crate::store::SessionFilter { by: q.by.unwrap_or_default(), path: q.path.unwrap_or_default(), why, since: q.since.unwrap_or(0), until: q.until, after, did, then };
+    let (only_preview, only_branch) = (q.preview, q.branch);
+    let v = blocking(e, move |e| {
+        e.workspace_project(&project)?;
+        let rows: Vec<_> = e.store.rows(Some(&project))?.into_iter().filter(|r| only_preview.as_ref().is_none_or(|p| *p == r.id) && only_branch.as_ref().is_none_or(|b| r.branch.as_ref() == Some(b)) && reads(&ext, r)).collect();
+        let (sessions, next, people) = e.project_sessions(&project, &rows, filter, words.trim(), limit)?;
+        let rule = e.store.settings(&project)?.sessions;
+        Ok(json!({ "sessions": sessions, "next": next, "people": people, "on": rule.on, "days": rule.days }))
+    })
+    .await?;
+    let outside = v["sessions"].as_array().is_some_and(|s| s.iter().any(|s| s["outside"] == true));
+    let mut resp = ([(axum::http::header::CACHE_CONTROL, "private, no-store")], Json(v)).into_response();
+    if outside {
+        resp.headers_mut().insert(roll_auth::lockdown::OUTSIDE_HEADER, axum::http::HeaderValue::from_static("true"));
+    }
+    Ok(resp)
 }
 
 #[derive(Deserialize)]
@@ -2034,13 +2110,27 @@ async fn delete_hook(AxState(e): S, Path((project, hook)): Path<(String, String)
 }
 
 /// `GET …/flows`: the project's flows by name, and the latest makes, changes and deletes of them.
+/// A typed step's given value is only said to be (`{"set": true}`): whoever reads the previews
+/// lists them, and only the project's admins read the values (`GET …/flows/{flow}`).
 async fn flows(AxState(e): S, Path(project): Path<String>) -> crate::Result<Json<Value>> {
     let (flows, log) = blocking(e, move |e| {
         e.workspace_project(&project)?;
         Ok::<_, Error>((e.store.flows(&project)?, e.store.flow_log(&project)?))
     })
     .await?;
+    let flows: Vec<Value> = flows.iter().map(crate::flows::Flow::listed).collect();
     Ok(Json(json!({ "flows": flows, "log": log })))
+}
+
+/// `GET …/flows/{flow}` → `{flow}`: one flow with its typed values, for its editor (the
+/// project's admins, as editing it is).
+async fn flow(AxState(e): S, Path((project, flow)): Path<(String, String)>) -> crate::Result<Json<Value>> {
+    let flow = blocking(e, move |e| {
+        e.workspace_project(&project)?;
+        e.store.flow(&project, &flow)?.ok_or_else(|| Error::NotFound("no such flow".into()))
+    })
+    .await?;
+    Ok(Json(json!({ "flow": flow })))
 }
 
 #[derive(Deserialize)]
@@ -2080,11 +2170,9 @@ struct FlowEdit {
 async fn update_flow(AxState(e): S, Path((project, flow)): Path<(String, String)>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, b: Bytes) -> crate::Result<Json<Value>> {
     let b: FlowEdit = serde_json::from_slice(&b).map_err(|err| Error::BadRequest(format!("expected {{name?, steps?, version?}}: {err}")))?;
     let (_, by) = maker_of(who, grant);
-    let flow = blocking(e, move |e| {
-        e.workspace_project(&project)?;
-        e.update_flow(&project, &flow, b.name.as_deref(), b.steps.as_deref(), b.version, &by)
-    })
-    .await?;
+    let p = project.clone();
+    blocking(e.clone(), move |e| e.workspace_project(&p).map(drop)).await?;
+    let flow = e.update_flow(&project, &flow, b.name.as_deref(), b.steps.as_deref(), b.version, &by).await?;
     Ok(Json(json!({ "flow": flow })))
 }
 

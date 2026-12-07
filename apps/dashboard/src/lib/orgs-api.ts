@@ -50,6 +50,35 @@ export interface OrgMember {
   inactive?: boolean;
   /** Whether they show their membership on the org's page to everyone (their own choice; off at first). */
   public?: boolean;
+  /** They're a member themselves (invited, or the org's maker), not only through `via`. */
+  direct?: boolean;
+  /** The linked groups that make them a member, highest role first: their identity provider keeps them in. */
+  via?: OrgVia[];
+}
+
+/** A linked group that makes a person a member. */
+export interface OrgVia {
+  group: string;
+  name: string;
+  role: OrgGroupRole;
+}
+
+/** The roles a linked group gives: never owner (owners are people). */
+export const ORG_GROUP_ROLES = ["member", "admin"] as const;
+export type OrgGroupRole = (typeof ORG_GROUP_ROLES)[number];
+
+/** A SCIM group linked to an org: everyone in it is a member with `role` (docs/orgs.md, "Groups from an identity provider"). */
+export interface OrgGroup {
+  org: string;
+  group: string;
+  name: string;
+  /** `scim:<SSO connection>`. */
+  source: string;
+  role: OrgGroupRole;
+  /** How many people are in the group. */
+  members: number;
+  added_by: string;
+  added_at: number;
 }
 
 export interface OrgInvite {
@@ -99,6 +128,12 @@ export const orgsApi = {
   revokeInvite: (o: string, invite: string) => call<null>("DELETE", `${org(o)}/invites/${encodeURIComponent(invite)}`),
   /** A fresh link for a pending invite, mailed again: the old link stops working. In the answer once. */
   resendInvite: (o: string, invite: string) => call<OrgInvite & { url: string }>("POST", `${org(o)}/invites/${encodeURIComponent(invite)}/resend`),
+  /** The SCIM groups linked to the org (its owners and admins). */
+  groups: (o: string) => call<OrgGroup[]>("GET", `${org(o)}/groups`),
+  /** Link a SCIM group, or change its role: an owner's, and only a group they're in (roll's operator: any). Its people are members at once. */
+  linkGroup: (o: string, group: string, role: OrgGroupRole) => call<OrgGroup>("PUT", `${org(o)}/groups/${encodeURIComponent(group)}`, { role }),
+  /** Its people who aren't members another way leave the org; invited members stay as they were. */
+  unlinkGroup: (o: string, group: string) => call<null>("DELETE", `${org(o)}/groups/${encodeURIComponent(group)}`),
   /** The signed-in person's own pending org invites (a session's, never a token's). */
   myInvites: () => call<OrgInvite[]>("GET", "/v1/org-invites"),
   /** `invite`: its id (`oin_…`) or the link's token (`?org_invite=`). */

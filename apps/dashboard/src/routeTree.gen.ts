@@ -80,6 +80,8 @@ import { Route as PackagesOwnerSplatRouteImport } from './routes/packages/$owner
 import { Route as OwnerRepoChangesIndexRouteImport } from './routes/$owner/$repo/changes/index'
 import { Route as OwnerRepoChangesNumberRouteImport } from './routes/$owner/$repo/changes/$number'
 import { Route as OwnerRepoChangesetIdRouteImport } from './routes/$owner/$repo/changeset/$id'
+import { Route as OwnerRepoCiIndexRouteImport } from './routes/$owner/$repo/ci/index'
+import { Route as OwnerRepoCiNumberRouteImport } from './routes/$owner/$repo/ci/$number'
 import { Route as OwnerRepoCommitsRevRouteImport } from './routes/$owner/$repo/commits/$rev'
 import { Route as OwnerRepoInfoRefsRouteImport } from './routes/$owner/$repo/info/refs'
 import { Route as OwnerRepoWorkIndexRouteImport } from './routes/$owner/$repo/work/index'
@@ -461,6 +463,16 @@ const OwnerRepoChangesetIdRoute = OwnerRepoChangesetIdRouteImport.update({
   path: '/changeset/$id',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
+const OwnerRepoCiIndexRoute = OwnerRepoCiIndexRouteImport.update({
+  id: '/ci/',
+  path: '/ci/',
+  getParentRoute: () => OwnerRepoRouteRoute,
+} as any)
+const OwnerRepoCiNumberRoute = OwnerRepoCiNumberRouteImport.update({
+  id: '/ci/$number',
+  path: '/ci/$number',
+  getParentRoute: () => OwnerRepoRouteRoute,
+} as any)
 const OwnerRepoCommitsRevRoute = OwnerRepoCommitsRevRouteImport.update({
   id: '/commits/$rev',
   path: '/commits/$rev',
@@ -660,6 +672,7 @@ export interface FileRoutesByFullPath {
   '/app/storage/': typeof AppStorageIndexRoute
   '/$owner/$repo/changes/$number': typeof OwnerRepoChangesNumberRoute
   '/$owner/$repo/changeset/$id': typeof OwnerRepoChangesetIdRoute
+  '/$owner/$repo/ci/$number': typeof OwnerRepoCiNumberRoute
   '/$owner/$repo/commits/$rev': typeof OwnerRepoCommitsRevRoute
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRoute
@@ -676,6 +689,7 @@ export interface FileRoutesByFullPath {
   '/app/storage/-/iam': typeof AppStorageChar91Char93IamRoute
   '/app/storage/-/signin': typeof AppStorageChar91Char93SigninRoute
   '/$owner/$repo/changes/': typeof OwnerRepoChangesIndexRoute
+  '/$owner/$repo/ci/': typeof OwnerRepoCiIndexRoute
   '/$owner/$repo/work/': typeof OwnerRepoWorkIndexRoute
   '/agents/s/$id/': typeof AgentsSIdIndexRoute
   '/app/queues/queues/': typeof AppQueuesQueuesIndexRoute
@@ -756,6 +770,7 @@ export interface FileRoutesByTo {
   '/app/storage': typeof AppStorageIndexRoute
   '/$owner/$repo/changes/$number': typeof OwnerRepoChangesNumberRoute
   '/$owner/$repo/changeset/$id': typeof OwnerRepoChangesetIdRoute
+  '/$owner/$repo/ci/$number': typeof OwnerRepoCiNumberRoute
   '/$owner/$repo/commits/$rev': typeof OwnerRepoCommitsRevRoute
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRoute
@@ -772,6 +787,7 @@ export interface FileRoutesByTo {
   '/app/storage/-/iam': typeof AppStorageChar91Char93IamRoute
   '/app/storage/-/signin': typeof AppStorageChar91Char93SigninRoute
   '/$owner/$repo/changes': typeof OwnerRepoChangesIndexRoute
+  '/$owner/$repo/ci': typeof OwnerRepoCiIndexRoute
   '/$owner/$repo/work': typeof OwnerRepoWorkIndexRoute
   '/agents/s/$id': typeof AgentsSIdIndexRoute
   '/app/queues/queues': typeof AppQueuesQueuesIndexRoute
@@ -854,6 +870,7 @@ export interface FileRoutesById {
   '/app/storage/': typeof AppStorageIndexRoute
   '/$owner/$repo/changes/$number': typeof OwnerRepoChangesNumberRoute
   '/$owner/$repo/changeset/$id': typeof OwnerRepoChangesetIdRoute
+  '/$owner/$repo/ci/$number': typeof OwnerRepoCiNumberRoute
   '/$owner/$repo/commits/$rev': typeof OwnerRepoCommitsRevRoute
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRoute
@@ -870,6 +887,7 @@ export interface FileRoutesById {
   '/app/storage/-/iam': typeof AppStorageChar91Char93IamRoute
   '/app/storage/-/signin': typeof AppStorageChar91Char93SigninRoute
   '/$owner/$repo/changes/': typeof OwnerRepoChangesIndexRoute
+  '/$owner/$repo/ci/': typeof OwnerRepoCiIndexRoute
   '/$owner/$repo/work/': typeof OwnerRepoWorkIndexRoute
   '/agents/s/$id/': typeof AgentsSIdIndexRoute
   '/app/queues/queues/': typeof AppQueuesQueuesIndexRoute
@@ -953,6 +971,7 @@ export interface FileRouteTypes {
     | '/app/storage/'
     | '/$owner/$repo/changes/$number'
     | '/$owner/$repo/changeset/$id'
+    | '/$owner/$repo/ci/$number'
     | '/$owner/$repo/commits/$rev'
     | '/$owner/$repo/info/refs'
     | '/$owner/$repo/work/$number'
@@ -969,6 +988,7 @@ export interface FileRouteTypes {
     | '/app/storage/-/iam'
     | '/app/storage/-/signin'
     | '/$owner/$repo/changes/'
+    | '/$owner/$repo/ci/'
     | '/$owner/$repo/work/'
     | '/agents/s/$id/'
     | '/app/queues/queues/'
@@ -1049,6 +1069,7 @@ export interface FileRouteTypes {
     | '/app/storage'
     | '/$owner/$repo/changes/$number'
     | '/$owner/$repo/changeset/$id'
+    | '/$owner/$repo/ci/$number'
     | '/$owner/$repo/commits/$rev'
     | '/$owner/$repo/info/refs'
     | '/$owner/$repo/work/$number'
@@ -1065,6 +1086,7 @@ export interface FileRouteTypes {
     | '/app/storage/-/iam'
     | '/app/storage/-/signin'
     | '/$owner/$repo/changes'
+    | '/$owner/$repo/ci'
     | '/$owner/$repo/work'
     | '/agents/s/$id'
     | '/app/queues/queues'
@@ -1146,6 +1168,7 @@ export interface FileRouteTypes {
     | '/app/storage/'
     | '/$owner/$repo/changes/$number'
     | '/$owner/$repo/changeset/$id'
+    | '/$owner/$repo/ci/$number'
     | '/$owner/$repo/commits/$rev'
     | '/$owner/$repo/info/refs'
     | '/$owner/$repo/work/$number'
@@ -1162,6 +1185,7 @@ export interface FileRouteTypes {
     | '/app/storage/-/iam'
     | '/app/storage/-/signin'
     | '/$owner/$repo/changes/'
+    | '/$owner/$repo/ci/'
     | '/$owner/$repo/work/'
     | '/agents/s/$id/'
     | '/app/queues/queues/'
@@ -1751,6 +1775,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoChangesetIdRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
+    '/$owner/$repo/ci/': {
+      id: '/$owner/$repo/ci/'
+      path: '/ci'
+      fullPath: '/$owner/$repo/ci/'
+      preLoaderRoute: typeof OwnerRepoCiIndexRouteImport
+      parentRoute: typeof OwnerRepoRouteRoute
+    }
+    '/$owner/$repo/ci/$number': {
+      id: '/$owner/$repo/ci/$number'
+      path: '/ci/$number'
+      fullPath: '/$owner/$repo/ci/$number'
+      preLoaderRoute: typeof OwnerRepoCiNumberRouteImport
+      parentRoute: typeof OwnerRepoRouteRoute
+    }
     '/$owner/$repo/commits/$rev': {
       id: '/$owner/$repo/commits/$rev'
       path: '/commits/$rev'
@@ -1931,10 +1969,12 @@ interface OwnerRepoRouteRouteChildren {
   OwnerRepoIndexRoute: typeof OwnerRepoIndexRoute
   OwnerRepoChangesNumberRoute: typeof OwnerRepoChangesNumberRoute
   OwnerRepoChangesetIdRoute: typeof OwnerRepoChangesetIdRoute
+  OwnerRepoCiNumberRoute: typeof OwnerRepoCiNumberRoute
   OwnerRepoCommitsRevRoute: typeof OwnerRepoCommitsRevRoute
   OwnerRepoInfoRefsRoute: typeof OwnerRepoInfoRefsRoute
   OwnerRepoWorkNumberRoute: typeof OwnerRepoWorkNumberRoute
   OwnerRepoChangesIndexRoute: typeof OwnerRepoChangesIndexRoute
+  OwnerRepoCiIndexRoute: typeof OwnerRepoCiIndexRoute
   OwnerRepoWorkIndexRoute: typeof OwnerRepoWorkIndexRoute
   OwnerRepoBlobRevSplatRoute: typeof OwnerRepoBlobRevSplatRoute
   OwnerRepoTreeRevSplatRoute: typeof OwnerRepoTreeRevSplatRoute
@@ -1949,10 +1989,12 @@ const OwnerRepoRouteRouteChildren: OwnerRepoRouteRouteChildren = {
   OwnerRepoIndexRoute: OwnerRepoIndexRoute,
   OwnerRepoChangesNumberRoute: OwnerRepoChangesNumberRoute,
   OwnerRepoChangesetIdRoute: OwnerRepoChangesetIdRoute,
+  OwnerRepoCiNumberRoute: OwnerRepoCiNumberRoute,
   OwnerRepoCommitsRevRoute: OwnerRepoCommitsRevRoute,
   OwnerRepoInfoRefsRoute: OwnerRepoInfoRefsRoute,
   OwnerRepoWorkNumberRoute: OwnerRepoWorkNumberRoute,
   OwnerRepoChangesIndexRoute: OwnerRepoChangesIndexRoute,
+  OwnerRepoCiIndexRoute: OwnerRepoCiIndexRoute,
   OwnerRepoWorkIndexRoute: OwnerRepoWorkIndexRoute,
   OwnerRepoBlobRevSplatRoute: OwnerRepoBlobRevSplatRoute,
   OwnerRepoTreeRevSplatRoute: OwnerRepoTreeRevSplatRoute,

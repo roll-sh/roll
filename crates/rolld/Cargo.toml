@@ -82,6 +82,7 @@ roll-billing.workspace = true
 roll-secrets.workspace = true
 # The deployment key wrapped by a cloud KMS: the interface, its settings and Google Cloud KMS.
 roll-secrets-wrap.workspace = true
+roll-keyring.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

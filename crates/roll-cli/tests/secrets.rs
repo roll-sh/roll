@@ -93,6 +93,18 @@ struct Polls {
     values_down: std::sync::atomic::AtomicBool,
     /// How many of the next reads made with a token (`/values` or `/values/delta`) fail (503).
     token_reads_failing: std::sync::atomic::AtomicUsize,
+    /// When set (ms), a values answer says each of its leases ends that long from now (and the
+    /// ends it said are kept here), so a watch renews within the test's time.
+    lease_ends_in: std::sync::atomic::AtomicU64,
+    lease_ends: std::sync::Mutex<Vec<i64>>,
+    /// How many of the next lease renewals fail (503), and every renewal asked: when (ms) and how
+    /// it was answered.
+    renewals_failing: std::sync::atomic::AtomicUsize,
+    renewals: std::sync::Mutex<Vec<(i64, u16)>>,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
 }
 
 async fn flaky_digest(axum::extract::State(p): axum::extract::State<Arc<Polls>>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
@@ -115,7 +127,27 @@ async fn flaky_digest(axum::extract::State(p): axum::extract::State<Arc<Polls>>,
     if read && roll_auth::bearer(req.headers()).is_some() && p.token_reads_failing.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    next.run(req).await
+    if req.uri().path().ends_with("/renew") {
+        let failed = p.renewals_failing.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+        let res = if failed { axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response() } else { next.run(req).await };
+        p.renewals.lock().unwrap().push((now_ms(), res.status().as_u16()));
+        return res;
+    }
+    let ends_in = p.lease_ends_in.load(Ordering::SeqCst);
+    let res = next.run(req).await;
+    if !read || ends_in == 0 {
+        return res;
+    }
+    let (mut parts, body) = res.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return axum::response::Response::from_parts(parts, axum::body::Body::from(bytes)) };
+    if let Some(ends) = v["lease_ends"].as_object_mut() {
+        let end = now_ms() + ends_in as i64;
+        ends.values_mut().for_each(|e| *e = end.into());
+        p.lease_ends.lock().unwrap().push(end);
+    }
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    axum::response::Response::from_parts(parts, axum::body::Body::from(serde_json::to_vec(&v).unwrap()))
 }
 
 /// The workspace, secrets and access routers on a local port, with the project `shop`.
@@ -181,7 +213,7 @@ async fn start() -> Server {
     start_with(false).await
 }
 
-/// A bucket whose access keys roll manages: each one issued is new.
+/// A bucket whose access keys roll manages, or issues per read (dynamic): each one issued is new.
 #[derive(Default)]
 struct Keys(std::sync::atomic::AtomicU32);
 
@@ -190,7 +222,7 @@ impl roll_secrets::LinkProvider for Keys {
         "bucket"
     }
     fn fields(&self) -> &[roll_secrets::links::Field] {
-        &[roll_secrets::links::Field { field: "secret", label: "Secret", modes: &[roll_secrets::Mode::Managed], secret: true, suggest: "API_KEY", credential: Some("key") }]
+        &[roll_secrets::links::Field { field: "secret", label: "Secret", modes: &[roll_secrets::Mode::Managed, roll_secrets::Mode::Dynamic], secret: true, suggest: "API_KEY", credential: Some("key") }]
     }
     fn read(&self, _: &str, _: &str, _: &roll_secrets::Link) -> roll_secrets::Result<roll_secrets::Value> {
         Err(roll_secrets::Error::Link("no live fields".into()))
@@ -321,6 +353,13 @@ async fn roll_run_injects_an_environments_secrets_and_refuses_unresolved_referen
     // Masked, the references are concealed and the file's own plain values aren't.
     let logged = ok(&api, &[("CI", "true")], &["run", "-p", "shop", "-e", "production", "--env-file", env_file.to_str().unwrap(), "--", "sh", "-c", "echo $DB $OTHER $PORT"], None).await;
     assert_eq!(logged.trim(), "<concealed by roll> <concealed by roll> 7000");
+    // So are this shell's own variables holding one (`docker run -e DB=roll://…`), named on stderr
+    // and masked as roll's values are.
+    let inherited = roll(&api, &[("DB", "roll://production/DATABASE_URL")], &["run", "-p", "shop", "-e", "production", "--no-mask", "--", "sh", "-c", "echo $DB"], None).await;
+    assert_eq!((inherited.code, inherited.stdout.trim()), (Some(0), "postgres://app:s3cret@db.internal:5432/shop"), "{}", inherited.stderr);
+    assert!(inherited.stderr.contains("resolving this shell's roll:// references: DB"), "{}", inherited.stderr);
+    let logged = ok(&api, &[("DB", "roll://production/DATABASE_URL"), ("CI", "true")], &["run", "-p", "shop", "-e", "production", "--", "sh", "-c", "echo $DB"], None).await;
+    assert_eq!(logged.trim(), "<concealed by roll>");
     std::fs::write(&env_file, "MISSING=roll://production/NOPE\n").unwrap();
     let refused = roll(&api, &[], &["run", "-p", "shop", "-e", "production", "--env-file", env_file.to_str().unwrap(), "--", "true"], None).await;
     assert!(refused.code != Some(0) && refused.stderr.contains("roll://production/NOPE"), "{}", refused.stderr);
@@ -983,6 +1022,17 @@ async fn a_repos_roll_toml_suggests_where_its_secrets_are_and_the_person_approve
     assert_eq!(ok(&api, &e, &echo, None).await.trim(), "stg");
     let doctor = roll(&api, &e, &["secrets", "doctor"], None).await.stdout;
     assert!(doctor.contains("ok   using shop staging:/ (project from roll.toml, environment from roll.toml (branch release/*), path from the default)") && doctor.contains(": approved"), "{doctor}");
+
+    // A pattern holding a terminal escape (erase the line, write the clipboard) is left out, and
+    // nothing the repo wrote reaches the terminal raw: the approval shows what's approved.
+    toml("project = \"shop\"\nenvironment = \"development\"\nbranches = { \"\\u001b[2K\\rrelease/*\" = \"staging\", \"\\u001b]52;c;ZmFrZQ==\\u0007\" = \"staging\" }\n\"\\u001b[31mcolour\" = 1\n");
+    for args in [&echo[..], &["secrets", "setup", "--approve"][..]] {
+        let o = roll(&api, &e, args, None).await;
+        let all = format!("{}{}", o.stdout, o.stderr);
+        assert!(!all.contains(['\u{1b}', '\u{7}']) && all.contains("branches.\\u{1b}[2K\\u{d}release/*: a branch glob") && all.contains("\\u{1b}[31mcolour: not a key"), "{args:?}: {all:?}");
+        let said = if args[0] == "run" { "(it was: project shop, environment development, branch release/* → staging; now: project shop, environment development)" } else { "[secrets] for" };
+        assert!(all.contains(said) && !all.contains("→ staging, branch"), "{args:?}: {all:?}");
+    }
 }
 
 /// A workspace project deleted with its secrets comes back with `roll secrets recover`, by name.
@@ -1859,4 +1909,172 @@ async fn public_certs_take_the_dns_credential_on_stdin_and_say_the_renewal_caps(
     assert!(shown.contains("renewals held until") && shown.contains("1 of 3"), "{shown}");
     ok(api, &[], &run(&["rm", "web"]), None).await;
     assert_eq!(ok(api, &[], &run(&["ls"]), None).await.trim(), "");
+}
+
+/// The CLI follows no redirect (the 74th review): a 307 from what answers as rolld (a proxy, an
+/// ingress) is an error naming it, and nothing reaches where it points, the value never sent again.
+#[tokio::test]
+async fn a_redirect_from_rolld_is_refused_and_nothing_reaches_its_target() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let serve = |app: axum::Router| async move {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        url
+    };
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = hits.clone();
+    let target = serve(axum::Router::new().fallback(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        async { "[]" }
+    }))
+    .await;
+    let api = serve(axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let to = format!("{target}{uri}");
+        async move { (axum::http::StatusCode::TEMPORARY_REDIRECT, [(axum::http::header::LOCATION, to)]) }
+    }))
+    .await;
+    let o = roll(&api, &[("ROLL_ADMIN_TOKEN", "fake-admin-token")], &["secrets", "-p", "shop", "-e", "production", "set", "API_KEY=fake-Zx9qL2vR7mTk4WbN"], None).await;
+    assert!(o.code != Some(0) && o.stderr.contains("307 Temporary Redirect") && o.stderr.contains("roll doesn't follow redirects"), "{}", o.stderr);
+    assert!(!o.stderr.contains("fake-Zx9q"), "{}", o.stderr);
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "a redirect's target got a request");
+}
+
+/// `roll ssh` (the 74th review): the session's key goes with roll however it ends; SIGTERM while
+/// ssh runs leaves no `roll-ssh-*` directory, and roll ends as ssh did.
+#[cfg(unix)]
+#[tokio::test]
+async fn roll_ssh_ended_by_sigterm_leaves_no_key_behind() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::Duration;
+    let s = start().await;
+    ok(&s.api, &[], &["secrets", "-p", "shop", "-e", "production", "set", "SSH_CERT=ssh-ed25519-cert-v01@openssh.com AAAAfake", "SSH_KEY=fake-private-key"], None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (bin, tmp, started) = (dir.path().join("bin"), dir.path().join("tmp"), dir.path().join("started"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(bin.join("ssh"), "#!/bin/sh\ntouch \"$STARTED\"\nexec sleep 30\n").unwrap();
+    std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut roll = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll"))
+        .args(["ssh", "-p", "shop", "-e", "production", "--", "deploy@fake-host"])
+        .env("ROLL_API_URL", &s.api)
+        .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()))
+        .env("TMPDIR", &tmp)
+        .env("STARTED", &started)
+        .env_remove("ROLL_TOKEN")
+        .env_remove("ROLL_ADMIN_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let begun = std::time::Instant::now();
+    while !started.exists() {
+        assert!(begun.elapsed() < Duration::from_secs(20), "ssh never started");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let left = || std::fs::read_dir(&tmp).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("roll-ssh-")).count();
+    assert_eq!(left(), 1, "the key is there while ssh runs");
+    // SAFETY: kill(2) on the roll process this test started.
+    unsafe { libc::kill(roll.id().unwrap() as libc::pid_t, libc::SIGTERM) };
+    let status = tokio::time::timeout(Duration::from_secs(10), roll.wait()).await.expect("roll exits with ssh").unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGTERM));
+    assert_eq!(left(), 0, "the key outlived roll");
+}
+
+/// `roll run --watch` (the 74th review): a restart ends the dynamic credential it replaced once the
+/// command holding it has stopped, and the command's end ends the last one.
+#[cfg(unix)]
+#[tokio::test]
+async fn roll_run_watch_revokes_the_leases_a_restart_replaced_and_its_last_at_the_end() {
+    use std::time::Duration;
+    let s = start().await;
+    let prj = s.projects.list(roll_workspace::Scope::All).unwrap().into_iter().find(|p| p.name == "shop").unwrap().id;
+    let http = reqwest::Client::new();
+    let placed = http.put(format!("{}/v1/workspace/projects/{prj}/resources/bucket/k1", s.api)).json(&serde_json::json!({ "x": 0, "y": 0 })).send().await.unwrap();
+    assert!(placed.status().is_success(), "{}", placed.text().await.unwrap());
+    let link = serde_json::json!({ "link": { "kind": "bucket", "ref": "k1", "field": "secret", "mode": "dynamic" } });
+    let linked = http.put(format!("{}/v1/secrets/projects/{prj}/environments/production/secrets/API_KEY", s.api)).json(&link).send().await.unwrap();
+    assert!(linked.status().is_success(), "{}", linked.text().await.unwrap());
+    let seen_at = s._dir.path().join("seen");
+    let lines = || std::fs::read_to_string(&seen_at).unwrap_or_default().lines().count();
+    let wait_for = |n: usize| async move {
+        let begun = std::time::Instant::now();
+        while lines() < n {
+            assert!(begun.elapsed() < Duration::from_secs(20), "waited for start {n}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let leases = || s.secrets.leases(&prj, &roll_secrets::Caller::operator()).unwrap();
+    let live = || leases().iter().filter(|l| l.revoked_at.is_none()).count();
+    let script = r#"trap 'exit 0' TERM; echo "$API_KEY" >> "$SEEN"; while :; do sleep 0.05; done"#;
+    let mut roll = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll"))
+        .args(["run", "-p", "shop", "-e", "production", "--watch", "--interval", "1", "--no-mask", "--", "sh", "-c", script])
+        .env("ROLL_API_URL", &s.api)
+        .env("SEEN", &seen_at)
+        .env_remove("ROLL_TOKEN")
+        .env_remove("ROLL_ADMIN_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    wait_for(1).await;
+    assert_eq!((leases().len(), live()), (1, 1));
+    ok(&s.api, &[], &["secrets", "-p", "shop", "-e", "production", "set", "OTHER=moved"], None).await;
+    wait_for(2).await;
+    assert_eq!((leases().len(), live()), (2, 1), "the replaced credential's lease is revoked");
+    // SAFETY: kill(2) on the roll process this test started.
+    unsafe { libc::kill(roll.id().unwrap() as libc::pid_t, libc::SIGTERM) };
+    let status = tokio::time::timeout(Duration::from_secs(10), roll.wait()).await.expect("roll exits with its command").unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(live(), 0, "the last credential's lease ends with the command");
+}
+
+/// `roll run --watch` renews a lease at two thirds of the life the answer says it has left, and a
+/// renewal that fails is tried again soon, before the lease ends, not at the next 10-minute tick.
+#[cfg(unix)]
+#[tokio::test]
+async fn roll_run_watch_renews_before_the_end_after_a_failed_renewal() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    let s = start().await;
+    let prj = s.projects.list(roll_workspace::Scope::All).unwrap().into_iter().find(|p| p.name == "shop").unwrap().id;
+    let http = reqwest::Client::new();
+    let placed = http.put(format!("{}/v1/workspace/projects/{prj}/resources/bucket/k1", s.api)).json(&serde_json::json!({ "x": 0, "y": 0 })).send().await.unwrap();
+    assert!(placed.status().is_success(), "{}", placed.text().await.unwrap());
+    let link = serde_json::json!({ "link": { "kind": "bucket", "ref": "k1", "field": "secret", "mode": "dynamic" } });
+    let linked = http.put(format!("{}/v1/secrets/projects/{prj}/environments/production/secrets/API_KEY", s.api)).json(&link).send().await.unwrap();
+    assert!(linked.status().is_success(), "{}", linked.text().await.unwrap());
+    // The lease ends 9 s after the read (as the answer says): renewed at 6 s, which fails once.
+    s.polls.lease_ends_in.store(9000, Ordering::SeqCst);
+    s.polls.renewals_failing.store(1, Ordering::SeqCst);
+    let mut roll = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll"))
+        .args(["run", "-p", "shop", "-e", "production", "--watch", "--interval", "1", "--no-mask", "--", "sh", "-c", "trap 'exit 0' TERM; while :; do sleep 0.05; done"])
+        .env("ROLL_API_URL", &s.api)
+        .env_remove("ROLL_TOKEN")
+        .env_remove("ROLL_ADMIN_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let begun = std::time::Instant::now();
+    while s.polls.renewals.lock().unwrap().len() < 2 {
+        assert!(begun.elapsed() < Duration::from_secs(30), "renewals: {:?}", s.polls.renewals.lock().unwrap());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let end = s.polls.lease_ends.lock().unwrap()[0];
+    let renewals = s.polls.renewals.lock().unwrap().clone();
+    assert_eq!(renewals.iter().map(|r| r.1).collect::<Vec<_>>(), [503, 200]);
+    assert!(renewals[0].0 >= end - 9000 + 5000, "renewed at two thirds of its life, not at once: {renewals:?}, ending {end}");
+    assert!(renewals[1].0 < end, "tried again before the lease ended: {renewals:?}, ending {end}");
+    // SAFETY: kill(2) on the roll process this test started.
+    unsafe { libc::kill(roll.id().unwrap() as libc::pid_t, libc::SIGTERM) };
+    let status = tokio::time::timeout(Duration::from_secs(10), roll.wait()).await.expect("roll exits with its command").unwrap();
+    assert_eq!(status.code(), Some(0));
 }

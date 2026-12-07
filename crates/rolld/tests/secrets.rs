@@ -54,7 +54,7 @@ impl Drop for Rolld {
             if let Ok(out) = Command::new("docker").args(["ps", "-aq", "--filter", &label]).output() {
                 let ids: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(String::from).collect();
                 if !ids.is_empty() {
-                    let _ = Command::new("docker").args(["rm", "-f"]).args(&ids).output();
+                    let _ = Command::new("docker").args(["rm", "-fv"]).args(&ids).output();
                 }
             }
             // Its projects' networks too: each holds a subnet of the host's.
@@ -490,6 +490,50 @@ async fn pg_rows(url: &str, sql: &str) -> Result<Vec<Vec<String>>, tokio_postgre
             _ => None,
         })
         .collect())
+}
+
+/// A lease on a product that's off on this node (`ROLL_PRODUCTS`) isn't counted revoked: the
+/// router's empty 404 says nothing about the key. The lease stays, Health shows it, and the key
+/// is revoked once a node runs the product again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lease_isnt_revoked_while_its_product_is_off_on_the_node() {
+    let home = Arc::new(tempfile::tempdir().unwrap());
+    // The harness reads roll search's listener, so search runs every time.
+    let r = Rolld::start_in(home.clone(), "streams,search", false, &[], "/v1/info").await;
+    let p = Project::new(&r).await;
+    let sid = r.post("/v1/streams", json!({ "name": "events" })).await["id"].as_str().unwrap().to_string();
+    r.post(&format!("/v1/streams/{sid}/topics"), json!({ "name": "orders", "partitions": 1 })).await;
+    let ops: Vec<Value> = [("KAFKA_USERNAME", "username"), ("KAFKA_PASSWORD", "password")].iter().map(|(key, field)| json!({ "op": "set", "key": key, "link": { "kind": "stream", "ref": sid, "field": field, "mode": "dynamic" } })).collect();
+    r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{}/resources/stream/{sid}", p.id), Some(json!({ "x": 0, "y": 0 }))).await;
+    r.post(&format!("/v1/secrets/projects/{}/environments/production/changes", p.id), json!({ "ops": ops })).await;
+    let resolved = r.post(&format!("/v1/secrets/projects/{}/environments/production/resolve", p.id), json!({ "consumer": "app:web" })).await;
+    let lease = resolved["leases"][0].as_str().unwrap_or_else(|| panic!("{resolved}")).to_string();
+    let (user, password) = (resolved["values"]["KAFKA_USERNAME"].as_str().unwrap().to_string(), resolved["values"]["KAFKA_PASSWORD"].as_str().unwrap().to_string());
+    let project = p.id.clone();
+    let reads = |r: &Rolld| {
+        let req = r.http.get(format!("{}/v1/streams/{sid}/topics/orders/records", r.api)).basic_auth(&user, Some(&password));
+        async move { req.send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(reads(&r).await, 200);
+    drop(r);
+
+    // Streams off: ending the lease fails and keeps it, and Health says so.
+    let r = Rolld::start_in(home.clone(), "search", false, &[], "/v1/info").await;
+    let ended = r.http.delete(format!("{}/v1/secrets/projects/{project}/leases/{lease}", r.api)).bearer_auth(TOKEN).send().await.unwrap();
+    let (status, why) = (ended.status(), ended.text().await.unwrap());
+    assert!(!status.is_success() && why.contains("isn't running on this node"), "{status} {why}");
+    let leases = r.get(&format!("/v1/secrets/projects/{project}/leases")).await;
+    let row = leases.as_array().unwrap().iter().find(|l| l["id"] == lease.as_str()).unwrap_or_else(|| panic!("{leases}"));
+    assert!(row["revoked_at"].is_null(), "counted revoked while its key still works: {row}");
+    let health = r.get(&format!("/v1/secrets/projects/{project}/health")).await;
+    assert!(health.to_string().contains("revoke_failing"), "{health}");
+    drop(r);
+
+    // Streams back: the key still worked all along, and now it's revoked.
+    let r = Rolld::start_in(home, "streams,search", false, &[], "/v1/info").await;
+    assert_eq!(reads(&r).await, 200);
+    r.call(reqwest::Method::DELETE, &format!("/v1/secrets/projects/{project}/leases/{lease}"), None).await;
+    assert_eq!(reads(&r).await, 401);
 }
 
 /// A data copy's own role, on real computes (roll apps' `data copy`, end to end: the tools in a
@@ -1162,8 +1206,13 @@ async fn linking_a_resource_asks_the_writer_about_it_and_their_link_lapses_with_
     assert!(a.status().is_success(), "{}", a.text().await.unwrap());
     let values = format!("/v1/secrets/projects/{}/environments/development/values?path=/", p.id);
     assert_eq!(r.get(&values).await["values"]["REDIS_URL"].as_str(), Some(url.as_str()));
+    let digest = format!("/v1/secrets/projects/{}/environments/development/digest?path=/", p.id);
+    let before = r.get(&digest).await["digest"].clone();
 
     r.call(reqwest::Method::DELETE, &format!("/v1/access/tokens/{grant}"), None).await;
+    // Its digest moves with it (72nd review's leftover), so `roll run --watch` and syncs see it.
+    let after = r.get(&digest).await["digest"].clone();
+    assert!(before.is_string() && after != before, "{before} {after}");
     let v = r.get(&values).await;
     let problem = v["problems"].as_array().into_iter().flatten().find(|p| p["key"] == "REDIS_URL").map(|p| p["problem"].to_string()).unwrap_or_default();
     assert!(v["values"]["REDIS_URL"].as_str() == Some("") && problem.contains("may no longer reach") && !v.to_string().contains(&url), "{v}");
@@ -1571,14 +1620,19 @@ async fn a_variables_reference_reads_only_what_its_setter_may_reveal() {
 /// reads a link's key; an environment with data of its own gets its branches' URLs. Unlinking
 /// deletes the folder's keys, and a managed key's credential at once. A linked bucket's access key, a credential of the link's own, is
 /// issued by roll secrets per environment and per service: production's and staging's differ, a
-/// second service linking the bucket gets its own (rotating web's never ends it), a preview gets
+/// second service linking the bucket gets its own (rotating web's never ends it) and, moved to
+/// another owner, leaves none of its link keys in the old folder (that key ends), a preview gets
 /// neither, and the link's old shared key is revoked once nothing that may hold it runs (with
 /// Docker: not while a deployment made before the move still runs).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_productions() {
+    const DASHBOARD: &str = "https://roll.sh";
     let docker = std::env::var("ROLL_SECRETS_DOCKER").is_ok_and(|v| v == "1");
+    let home = Arc::new(tempfile::tempdir().unwrap());
+    let outbox = home.path().join("outbox");
+    let signs_in = [("ROLL_ACCOUNTS_OUTBOX", outbox.to_str().unwrap()), ("ROLL_DASHBOARD_ORIGIN", DASHBOARD)];
     // With search: the harness reads every rolld's search address.
-    let r = &Rolld::start(if docker { "postgres,apps,redis,search,storage" } else { "apps,redis,search,storage" }, docker).await;
+    let r = &Rolld::start_in(home, if docker { "postgres,apps,redis,search,storage" } else { "apps,redis,search,storage" }, docker, &signs_in, "/v1/info").await;
     let project = Project::new(r).await.id;
     let svc = r.post("/v1/apps/services", json!({ "project": project, "name": "web", "source": { "kind": "upload" } })).await;
     let web = svc["id"].as_str().unwrap().to_string();
@@ -1702,7 +1756,43 @@ async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_
         assert!(began.elapsed() < Duration::from_secs(60), "web's previous key is retired");
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    assert!(puts(worker_key).await, "worker's key keeps working after web's rotation");
+    assert!(puts(worker_key.clone()).await, "worker's key keeps working after web's rotation");
+    // Moved to another owner's project, worker leaves no link key in this project's folder: they
+    // go as whoever offered it (this project's side), though the token accepting it may not touch
+    // this project's secrets, and the key roll secrets issued there ends at once.
+    let cookie = sign_in(r, &outbox).await;
+    let session: Value = r.http.get(format!("{}/v1/accounts/session", r.api)).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let hers = r.http.post(format!("{}/v1/workspace/projects", r.api)).header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", session["csrf"].as_str().unwrap()).json(&json!({ "name": "notes" }));
+    let hers = hers.send().await.unwrap().json::<Value>().await.unwrap()["id"].as_str().unwrap().to_string();
+    let offered = r.post(&format!("/v1/apps/services/{worker}/transfer"), json!({ "project": hers })).await;
+    let accept = format!("/v1/apps/transfers/{}/accept", offered["id"].as_str().unwrap());
+    // An accept its write refuses (a service of that name there now) leaves its keys, and the
+    // credentials it runs on, as they were.
+    let clash = r.post("/v1/apps/services", json!({ "project": hers, "name": "worker", "source": { "kind": "upload" } })).await["id"].as_str().unwrap().to_string();
+    let refused = r.http.post(format!("{}{accept}", r.api)).bearer_auth(TOKEN).json(&json!({})).send().await.unwrap();
+    let (st, why) = (refused.status().as_u16(), refused.text().await.unwrap());
+    assert!(st == 409 && why.contains("already has a service named worker"), "{st} {why}");
+    let old_folder = r.get(&format!("{secrets}/production/secrets?path=/services/{worker}")).await;
+    assert!(old_folder.as_array().unwrap().iter().any(|k| k["link"]["kind"] == "bucket"), "its link key stays: {old_folder}");
+    assert!(puts(worker_key.clone()).await, "its key still works");
+    for _ in 0..2 {
+        r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{clash}"), None).await;
+    }
+    let rules = json!([{ "product": "apps", "resources": [{ "project": hers }], "actions": { "read": "allow", "admin": "allow" } }]);
+    let theirs = r.post("/v1/access/tokens", json!({ "name": "notes-admin", "rules": rules })).await["token"].as_str().unwrap().to_string();
+    let accepted = r.http.post(format!("{}{accept}", r.api)).bearer_auth(&theirs).json(&json!({})).send().await.unwrap();
+    let (st, accepted) = (accepted.status().as_u16(), accepted.text().await.unwrap());
+    assert!(st == 200 && !accepted.contains("links' keys"), "{st} {accepted}");
+    let old_folder = r.get(&format!("{secrets}/production/secrets?path=/services/{worker}")).await;
+    assert!(old_folder.as_array().unwrap().iter().all(|k| k["link"].is_null()), "no link key stays behind: {old_folder}");
+    let audit = r.get(&format!("/v1/secrets/projects/{project}/audit?env=production")).await;
+    let by_offerer = audit.as_array().unwrap().iter().find(|e| e["actor"] == format!("apps:move:{worker}")).cloned();
+    assert!(by_offerer.is_some(), "deleted as whoever offered it, roll acting for them: {audit}");
+    let began = Instant::now();
+    while puts(worker_key.clone()).await {
+        assert!(began.elapsed() < Duration::from_secs(60), "the key issued in the old project stops working");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 
     // A preview based on production, as roll previews makes it: its branches' URLs as its own
     // keys, and what it branched named.
@@ -2421,7 +2511,7 @@ mod public_certs {
 
     impl Drop for Started {
         fn drop(&mut self) {
-            let _ = docker(&["rm", "-f", &self.ca, &self.dns]);
+            let _ = docker(&["rm", "-fv", &self.ca, &self.dns]);
             let _ = docker(&["network", "rm", &self.network]);
         }
     }

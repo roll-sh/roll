@@ -6,7 +6,7 @@
 
 import { withSession } from "./code-token";
 import { approvalPath as approval, approvalsApi, askedBecause, isRoot, PRODUCT_NAMES, productName, query } from "./access-approvals";
-import { apiHeaders, call, ROLL_API } from "./roll-api";
+import { apiHeaders, call, apiUrl, ROLL_API } from "./roll-api";
 
 export { approvableTogether, approvalsApi, approvalWhere, askedBecause, productName, RISKY } from "./access-approvals";
 
@@ -161,6 +161,25 @@ export interface AgentSees {
   live: boolean;
 }
 
+/** What cutting a person off ended (`POST /v1/access/people/{user}/revoke`). `sessions`,
+ *  `upstream_sign_ins`, `code_tokens` and `machine_links` are there when this server ended them. */
+export interface PersonRevoked {
+  user: string;
+  ended: {
+    tokens: number;
+    connections: number;
+    machine_clients: number;
+    approvals: number;
+    sessions?: number;
+    upstream_sign_ins?: number;
+    /** roll code owner tokens. */
+    code_tokens?: number;
+    /** Agent machines whose link closed (their `rlm_` token revoked). */
+    machine_links?: number;
+  };
+  revoked: Grant[];
+}
+
 export interface Grant {
   id: string;
   name: string;
@@ -212,8 +231,8 @@ export interface Grant {
 /** Why and since when a grant is suspended (docs/permissions.md, "Suspending a grant"). */
 export interface Suspension {
   at: number;
-  /** `admin` and `sponsor_offboarded`: only an admin lifts it; `person` and `review_missed`: its owner or sponsor may. */
-  why: "admin" | "person" | "review_missed" | "sponsor_offboarded";
+  /** `admin` and `sponsor_offboarded`: only an admin lifts it; `person`, `org_admin` (an admin of the org it stays inside) and `review_missed`: its owner or sponsor may. */
+  why: "admin" | "person" | "org_admin" | "review_missed" | "sponsor_offboarded";
   /** `operator`, a person (`usr_…`), a token (`tok_…`) or `roll`. */
   by: string;
   note?: string;
@@ -223,6 +242,7 @@ export interface Suspension {
 export const SUSPENDED_WHY: Record<Suspension["why"], string> = {
   admin: "an admin suspended it",
   person: "its owner or sponsor suspended it",
+  org_admin: "an admin of its org suspended it",
   review_missed: "its access review was missed",
   sponsor_offboarded: "its sponsor was offboarded",
 };
@@ -358,6 +378,15 @@ export interface Checkup {
     why: string;
     fix: "approve" | "tighten" | "expire" | "revoke" | "limit_addresses" | "rotate_client" | "rotate_identity" | "resume" | "confirm" | "sponsor";
   }[];
+}
+
+/**
+ * The checkup's answer (`GET /v1/access/checkup`): `narrower` findings are the hourly scan's, worked
+ * out at `computed_at` (`null`: not yet); every other finding is live.
+ */
+export interface CheckupAnswer {
+  computed_at: number | null;
+  tokens: Checkup[];
 }
 
 /** Checkup findings, most serious first. */
@@ -1348,18 +1377,26 @@ export const accessApi = {
   /** Removes an app and revokes every person's connection to it. */
   removeEnterpriseApp: (id: string) => call<{ revoked: number }>("DELETE", `/v1/access/enterprise/apps/${encodeURIComponent(id)}`),
   catalog: () => call<Catalog>("GET", "/v1/access/catalog"),
-  tokens: () => call<Grant[]>("GET", "/v1/access/tokens"),
+  /** A page of tokens and connections, newest first, filtered on the server. */
+  tokens: (q: TokenQuery = {}) => call<TokenPage>("GET", tokenListPath(q)),
+  /** A page of one person's tokens, connections and machine clients (revoked ones too), for People. */
+  tokensOf: (user: string, q: TokenQuery = {}) => call<TokenPage>("GET", tokenListPath({ ...q, user })),
+  /** Cut a person off at once (an admin's): every token, connection and machine client of theirs
+   *  revoked, their pending approvals closed, their sessions ended (unless `sessions: false`), their
+   *  sign-ins to upstream MCP servers, their roll code tokens and their agent machines' links. Safe
+   *  to call again. */
+  revokePerson: (user: string, why: string, sessions = true) => call<PersonRevoked>("POST", `/v1/access/people/${encodeURIComponent(user)}/revoke`, { why, sessions }),
   /** A step-up's proposal, the signed-in person's own (an error for anyone else's). */
   stepUp: (id: string) => call<StepUp>("GET", `/v1/access/oauth/step-ups/${encodeURIComponent(id)}`),
-  /** The latest workload tokens (they're not in `tokens`). */
-  workloads: () => call<Grant[]>("GET", "/v1/access/tokens?kind=workload"),
+  /** A page of workload tokens (they're not in `tokens`). */
+  workloads: (q: TokenQuery = {}) => call<TokenPage>("GET", tokenListPath({ ...q, kind: "workload" })),
   token: (id: string) => call<Grant>("GET", token(id)),
   /** The token is in the answer this once. */
   create: (g: NewGrant) => call<{ grant: Grant; token: string }>("POST", "/v1/access/tokens", g),
   update: (id: string, patch: Partial<NewGrant>) => call<Grant>("PATCH", token(id), patch),
   revoke: (id: string) => call<Grant>("DELETE", token(id)),
   /** The live tokens that need attention, each with its findings and their fixes. */
-  checkup: () => call<Checkup[]>("GET", "/v1/access/checkup"),
+  checkup: () => call<CheckupAnswer>("GET", "/v1/access/checkup"),
   /** Who can do one action on one resource, a page by id (an admin's; a person gets their own lines). */
   whoCan: (q: { product: string; resource?: string; action: Action; environment?: string; index?: string; limit?: number; after?: string }) =>
     call<Reach>("GET", `/v1/access/reach${query(q)}`),
@@ -1405,7 +1442,7 @@ export const accessApi = {
   audit: (f: AuditFilter = {}) => call<AuditEvent[]>("GET", `/v1/access/audit${query(f)}`),
   /** The log as CSV (a spreadsheet) or JSON lines (a log tool), for a download. */
   auditExport: async (f: AuditFilter = {}, format: "csv" | "jsonl" = "csv") => {
-    const res = await fetch(`${ROLL_API}/v1/access/audit${query({ ...f, format })}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+    const res = await fetch(apiUrl(`/v1/access/audit${query({ ...f, format })}`), withSession({ headers: apiHeaders(), cache: "no-store" }));
     if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
     return res.blob();
   },
@@ -1440,18 +1477,70 @@ export const accessApi = {
 
 // ── pure helpers (tested in access-api.test.ts) ──
 
+/** A page of the token list (`GET /v1/access/tokens`; docs/permissions.md, "Listing tokens"). */
+export interface TokenPage {
+  tokens: Grant[];
+  /** The cursor of the page after this one; null on the last. */
+  next: string | null;
+}
+
+/** A grant's state as the list filters it: `live` works now, `suspended` is stopped until resumed. */
+export type TokenState = "live" | "suspended" | "revoked" | "expired";
+
+/** What the token list is asked for: every field is the server's filter, combined. */
+export interface TokenQuery {
+  /** A substring of the name, id or hint. */
+  q?: string;
+  /** Exactly this hint (`rlt_…a1b2`): a pasted token's, never the token. */
+  hint?: string;
+  user?: string;
+  status?: TokenState[];
+  product?: string;
+  resource?: string;
+  kind?: "workload";
+  /** Only those inside this org (`org_…` or its name), whoever's: its owners' and admins' view. */
+  org?: string;
+  /** Rows a page (the server's 500 when absent, at most 1,000). */
+  limit?: number;
+  after?: string;
+}
+
+/** What the access page's token list shows (revoked and expired ones are in its fold). */
+export const ACTIVE_TOKENS: TokenState[] = ["live", "suspended"];
+
+/** The token list's path for `q`, as the access page asks it (and prefetches it). */
+export function tokenListPath(q: TokenQuery = {}): string {
+  return `/v1/access/tokens${query({ ...q, status: q.status?.join(",") })}`;
+}
+
+/** A pasted roll secret's hint (its prefix and last four, as lists show it); null for anything else. */
+/** A roll secret's prefix (`roll_auth::credentials::SECRET_PREFIXES`: `rlt_`, `rlo_`, … `rlph_`,
+ * `rlmc_`, `rpb_`) and its characters (lowercase base32). */
+const SECRET_RUN = /\b(?:rl[a-z]{1,2}|rpb)_[a-z2-7]{8,}/g;
+const WHOLE_SECRET = /\b((?:rl[a-z]{1,2}|rpb)_[a-z2-7]{30,})\b/;
+
+/** The hint of a whole secret found anywhere in `typed` (a config line, `Bearer …`, quoted), as
+ * roll stores it (`rlt_…wxyz`); `null` when there's none. */
+export function hintOf(typed: string): string | null {
+  const m = WHOLE_SECRET.exec(typed);
+  if (!m) return null;
+  const t = m[1];
+  return `${t.slice(0, t.indexOf("_") + 1)}…${t.slice(-4)}`;
+}
+
 /**
- * Whether a token matches what someone typed in the list's filter: every word in its name, id,
- * hint, client, person or the products it reaches. A whole secret pasted in matches the token it
- * is by its hint (prefix and last four), so a token found in a config finds its row; it's only
- * compared here, never sent.
+ * What the list's search box asks the server: a whole secret pasted in, alone or in a line of a
+ * config, becomes its hint here, in the browser, so a token found in a config finds its row; any
+ * other run of a secret's characters after a roll prefix (a cut-off paste) is dropped to its prefix.
+ * No part of a secret is ever sent. Anything else is a substring of a name, id or hint.
  */
-export function grantMatches(g: Pick<Grant, "name" | "id" | "hint" | "client" | "user" | "created_by" | "rules">, typed: string): boolean {
-  const q = typed.trim().toLowerCase();
-  if (!q) return true;
-  if (/^rl[a-z]_[a-z2-7]{30,}$/.test(q)) return Boolean(g.hint) && g.hint === `${q.slice(0, q.indexOf("_") + 1)}…${q.slice(-4)}`;
-  const hay = [g.name, g.id, g.hint ?? "", g.client?.name ?? "", g.user ?? "", g.created_by, ...g.rules.map((r) => r.product)].join(" ").toLowerCase();
-  return q.split(/\s+/).every((w) => hay.includes(w));
+export function tokenSearch(typed: string): Pick<TokenQuery, "q" | "hint"> {
+  const t = typed.trim();
+  if (!t) return {};
+  const hint = hintOf(t);
+  if (hint) return { hint };
+  const q = t.replace(SECRET_RUN, (run) => run.slice(0, run.indexOf("_") + 1)).trim();
+  return q ? { q } : {};
 }
 
 /** Who an audit row is by: a change's person (`args.by`), else a request's grant, else the operator. */

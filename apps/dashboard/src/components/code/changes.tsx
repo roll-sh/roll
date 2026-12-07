@@ -6,6 +6,7 @@ import { useWorkspace } from "@/lib/workspace-store";
 import { codeApi, type Blocker, type Change, type ChangeState, type Compare, type Lane, type LandResult, type Repo, type Status, type Verdict } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
 import { checkRows } from "@/lib/ci";
+import { ChangeChecks } from "./ci-runs";
 import { canWrite, isAdmin, landSummary, landVerb } from "@/lib/queue";
 import { addDraft, draftFor, emptyPending, removeDraft, reviewHeadline, reviewPayload, updateDraft, type LineSelection } from "@/lib/review";
 import { CodeShell } from "./shell";
@@ -22,6 +23,7 @@ import type { ThreadActions } from "./thread";
 import { repoCrumb, RepoGate, useRepo } from "./frame";
 import {
   BlockerList,
+  ChangeAuthor,
   ChangeStateBadge,
   ChangeStateIcon,
   CheckIcon,
@@ -105,7 +107,7 @@ export function ChangesTab({ repo, tick }: { repo: Repo; tick: number }) {
                     {changeOrigin(c) && <OriginBadge origin={changeOrigin(c)!} />}
                   </p>
                   <p className="truncate font-mono text-[11px] text-subtle">
-                    #{c.number} · {c.author} · {shortId(c.head)} · rev {c.revision}
+                    #{c.number} · <ChangeAuthor change={c} /> · {shortId(c.head)} · rev {c.revision}
                     {c.draft && " · draft"}
                     {c.state === "queued" && c.queue?.position != null && <span className="text-accent"> · queue #{c.queue.position}</span>}
                     {c.review && c.state !== "landed" && c.state !== "closed" && c.review.state !== "pending" && (
@@ -420,7 +422,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                 {c.queue && (c.state === "queued" || c.queue.state === "ejected") && <QueuePill queue={c.queue} />}
                 {c.draft && <span className="rounded-full border border-line px-2 py-0.5 text-[12px] text-subtle">draft</span>}
                 <span>
-                  <span className="font-medium text-fg">{c.author}</span>{" "}
+                  <ChangeAuthor change={c} className="font-medium text-fg" />{" "}
                   {c.state === "landed" ? "landed this on" : c.state === "closed" ? "wanted to land this on" : "wants to land this on"}{" "}
                   <span className="rounded-md border border-line-2 bg-raised px-1.5 py-0.5 font-mono text-[11.5px] text-fg">{r.default_branch}</span>
                 </span>
@@ -546,7 +548,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                     />
                   </Part>
                 )}
-                <ChecksPart repo={r.full_name} change={c} policy={r.land_policy} required={r.required_checks} />
+                <ChecksPart repo={r.full_name} change={c} policy={r.land_policy} required={r.required_checks} writer={writer} onChanged={() => void load()} />
                 <Part title="Review">
                   <div className="space-y-4">
                     <ReviewStatusView repo={c.repo} summary={c.review} status={review.status} requests={review.requests} ended={c.state === "landed" || c.state === "closed" ? c.state : undefined} />
@@ -695,7 +697,21 @@ function EjectedNote({ reason, output }: { reason: string; output: string | null
   );
 }
 
-function ChecksPart({ repo, change, policy, required }: { repo: string; change: Change; policy: Repo["land_policy"]; required: string[] }) {
+function ChecksPart({
+  repo,
+  change,
+  policy,
+  required,
+  writer,
+  onChanged,
+}: {
+  repo: string;
+  change: Change;
+  policy: Repo["land_policy"];
+  required: string[];
+  writer: boolean;
+  onChanged: () => void;
+}) {
   // Commit statuses posted for the head (external CI): they're checks already; this adds who posted them.
   const [statuses, setStatuses] = useState<Status[] | null>(null);
   // Refetch when a check moves (a status arrives as one), not on every poll.
@@ -723,28 +739,10 @@ function ChecksPart({ repo, change, policy, required }: { repo: string; change: 
             : "No checks reported yet. roll.toml checks run automatically; external CI posts commit statuses."}
         </p>
       ) : (
-        <ul className="-my-1">
-          {rows.map((ck) => (
-            <li key={ck.name} className="flex items-center gap-2.5 py-1.5">
-              <CheckIcon status={ck.status} />
-              <div className="min-w-0 flex-1">
-                <p className="truncate font-mono text-[12px]">
-                  {ck.name}
-                  {required.includes(ck.name) && gated && <span className="ml-1.5 text-[10px] text-subtle">required</span>}
-                </p>
-                {ck.summary && <p className={`truncate text-[11px] ${ck.errored ? "text-danger" : "text-subtle"}`}>{ck.summary}</p>}
-              </div>
-              <span className="shrink-0 text-right text-[11px] text-subtle" title={ck.updated ? `updated ${ago(ck.updated)}` : undefined}>
-                {ck.source}
-                {ck.creator && <span className="block font-mono text-[10px]">{ck.creator}</span>}
-              </span>
-              {ck.url && (
-                <a href={ck.url} target="_blank" rel="noreferrer" className="text-subtle hover:text-fg" aria-label={`Open ${ck.name}`}>
-                  <ExternalLink className="size-3.5" />
-                </a>
-              )}
-            </li>
-          ))}
+        <div className="-my-1">
+          <ChangeChecks change={change} rows={rows} required={required} gated={gated} writer={writer} onChanged={onChanged} />
+          {missing.length > 0 && (
+            <ul>
           {missing.map((m) => (
             <li key={m} className="flex items-center gap-2.5 py-1.5">
               <CheckIcon status="queued" />
@@ -753,7 +751,9 @@ function ChecksPart({ repo, change, policy, required }: { repo: string; change: 
               </p>
             </li>
           ))}
-        </ul>
+            </ul>
+          )}
+        </div>
       )}
     </Part>
   );

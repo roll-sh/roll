@@ -90,7 +90,7 @@ impl Runner for QueueRunner {
             .collect())
     }
 
-    async fn run(&self, _repo: &RepoRow, _change: Option<&Change>, tree: &Tree<'_>, check: &Check) -> anyhow::Result<Ran> {
+    async fn run(&self, _repo: &RepoRow, _change: Option<&Change>, tree: &Tree<'_>, check: &Check, _log: &code_control::ci::RunLog) -> anyhow::Result<Ran> {
         if let Some(g) = &self.gate {
             g.acquire().await?.forget();
         }
@@ -632,7 +632,7 @@ async fn blockers_keep_changes_out_of_the_queue() {
             regressions: None,
             regressions_accepted_by: None,
             regressions_compared: false,
-            visual_review: Some(code_control::model::PreviewVisualReview { state: state.into(), branch: "main".into(), percent: 8.0, by: by.map(Into::into), required: true, head: None, pages: Vec::new(), untaken: 0, reason: None }),
+            visual_review: Some(code_control::model::PreviewVisualReview { state: state.into(), branch: "main".into(), percent: 8.0, by: by.map(Into::into), required: true, head: None, pages: Vec::new(), untaken: 0, reason: None, flows: Vec::new() }),
             notes: Vec::new(),
             issues: Vec::new(),
         }),
@@ -640,6 +640,13 @@ async fn blockers_keep_changes_out_of_the_queue() {
     a.code.report_environment(&id(&c), Some(&preview("changed", None))).unwrap();
     let v = a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await;
     assert_eq!(kinds(&v), ["visual"]);
+    // A flow that failed on its preview where main's didn't says which, and where.
+    let mut failed = preview("changed", None);
+    failed.environment.as_mut().unwrap().visual_review.as_mut().unwrap().pages =
+        vec![code_control::model::PreviewPageReview { path: "flow:checkout.1".into(), percent: 0.0, by: None, unstable: false, failed: Some("step 1: click #add: nothing matched".into()) }];
+    a.code.report_environment(&id(&c), Some(&failed)).unwrap();
+    let v = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
+    assert_eq!(v["blockers"][0]["message"], "its flow checkout failed at step 1: click #add: nothing matched, where main's doesn't: fix it, or someone else accepts it on its preview");
     // Its own author's acceptance doesn't count; someone else's does.
     let author = v["author"].as_str().unwrap().to_string();
     a.code.report_environment(&id(&c), Some(&preview("accepted", Some(&author)))).unwrap();
@@ -1772,7 +1779,7 @@ async fn land_files(a: &App, r: &RepoRow, files: Value) -> code_store::Changeset
 async fn check_change_head(a: &App, r: &RepoRow, runner: &QueueRunner, c: &Change) {
     let settings = a.code.settings(r).await;
     let cs = a.code.store.resolve(&r.id, &c.head).unwrap().unwrap();
-    let job = code_control::ci::Job { repo: r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: c.trusted, change: Some(c), base: None, only: None, probe: false };
+    let job = code_control::ci::Job { repo: r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: c.trusted, change: Some(c), base: None, only: None, probe: false, changes: &[], rerun: None };
     let report = |k: &Check| {
         a.code.put_check(c, Some(&c.head), k).unwrap();
     };
@@ -1780,7 +1787,7 @@ async fn check_change_head(a: &App, r: &RepoRow, runner: &QueueRunner, c: &Chang
 }
 
 fn queue_stage(base: code_store::ChangesetId, trusted: bool) -> code_control::queue::Under<'static> {
-    code_control::queue::Under { stage: code_control::ci::Stage::Queue, base: Some(base), trusted, removed: None, probe: false }
+    code_control::queue::Under { stage: code_control::ci::Stage::Queue, base: Some(base), trusted, removed: None, probe: false, changes: &[] }
 }
 
 /// roll CI: a check skipped because what it `needs` failed never passes. On a change's head it

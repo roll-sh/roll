@@ -64,11 +64,19 @@ pub(super) struct Named {
 pub(super) struct Account {
     pub uuid: Option<String>,
     pub account_id: Option<String>,
+    pub nickname: Option<String>,
+    pub display_name: Option<String>,
 }
 
 impl Account {
     pub fn id(&self) -> Option<String> {
         self.uuid.clone().or_else(|| self.account_id.clone())
+    }
+
+    /// How Bitbucket shows the account to people (its nickname, else its display name): never
+    /// what roll tells it by, since both can change and repeat.
+    pub fn name(&self) -> Option<String> {
+        [&self.nickname, &self.display_name].into_iter().flatten().map(|n| n.trim()).find(|n| !n.is_empty()).map(|n| n.chars().take(100).collect())
     }
 }
 
@@ -198,6 +206,7 @@ impl PullRequest {
             draft: self.draft.unwrap_or(false),
             url: self.links.html(),
             author: self.author.as_ref().and_then(Account::id),
+            author_name: self.author.as_ref().and_then(Account::name),
             fork,
             // A deleted fork's pull request names no source repository: its code is still outside.
             outside: self.source.repo_name().is_none(),

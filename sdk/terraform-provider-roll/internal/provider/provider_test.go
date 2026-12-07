@@ -63,11 +63,19 @@ type fakeRolld struct {
 }
 
 // tokenPolicy serves GET and PUT /v1/access/policy: a PUT replaces it, and the settings roll
-// always answers are there whether set or not.
+// always answers are there whether set or not. When reviews started is roll's, kept while they
+// stay on.
 func (f *fakeRolld) tokenPolicy(r *http.Request, write func(int, any)) {
 	if r.Method == http.MethodPut {
+		was, _ := f.accessPolicy["reviews"].(map[string]any)
 		f.accessPolicy = map[string]any{}
 		_ = json.NewDecoder(r.Body).Decode(&f.accessPolicy)
+		if reviews, ok := f.accessPolicy["reviews"].(map[string]any); ok {
+			reviews["since"] = float64(len(f.received) + 1)
+			if was != nil {
+				reviews["since"] = was["since"]
+			}
+		}
 	}
 	out := map[string]any{"max_days": nil, "require_expiry": false, "max_idle_days": nil, "approve_people": []any{}, "approval_rules": []any{}}
 	for k, v := range f.accessPolicy {
@@ -693,14 +701,17 @@ func (f *fakeRolld) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				values[key] = k["value"].(string)
 			}
 		}
-		leases := []string{}
-		if r.URL.Query().Get("dynamic") == "true" {
+		// As rolld: a dynamic credential is issued unless the read says dynamic=false.
+		leases, dynamic := []string{}, []string{}
+		if r.URL.Query().Get("dynamic") != "false" {
 			lease := fmt.Sprintf("lse_%d", len(f.issued)+1)
 			f.issued = append(f.issued, lease)
 			leases = append(leases, lease)
 			values["TEMP_PASSWORD"] = "temporary"
+		} else {
+			dynamic = append(dynamic, "TEMP_PASSWORD")
 		}
-		write(200, map[string]any{"values": values, "problems": []any{}, "leases": leases})
+		write(200, map[string]any{"values": values, "problems": []any{}, "leases": leases, "dynamic": dynamic})
 		return
 	}
 	key, valueRoute := strings.CutSuffix(parts[2], "/value")
@@ -793,6 +804,9 @@ resource "roll_secrets_sync" "deploys" {
 					resource.TestCheckResourceAttr("roll_secret.db", "version", "1"),
 					resource.TestCheckResourceAttr("roll_secret.db", "path", "/"),
 					resource.TestCheckResourceAttr("data.roll_secrets_values.production", "values.DB_URL", "postgres://db/shop"),
+					// No dynamic credential in the state: left out and named.
+					resource.TestCheckNoResourceAttr("data.roll_secrets_values.production", "values.TEMP_PASSWORD"),
+					resource.TestCheckResourceAttr("data.roll_secrets_values.production", "dynamic_keys.0", "TEMP_PASSWORD"),
 					resource.TestCheckResourceAttr("roll_secrets_identity.ci", "ttl_minutes", "15"),
 					resource.TestCheckResourceAttr("roll_secrets_sync.deploys", "signing_secret", "whsec_once"),
 					resource.TestCheckResourceAttr("roll_secrets_token.deploy", "token", "rlt_made_tok_1"),

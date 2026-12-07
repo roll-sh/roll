@@ -3,8 +3,9 @@
 What guards each of roll search's flows a person relies on: every `/v1/search` route, every MCP
 tool for search, every `roll search` command and the dashboard's search flows, each with the tests
 that cover it. A flow with no test is listed as a **gap**. [docs/code/test-coverage.md](../code/test-coverage.md)
-is the model; unlike roll code's map, no test enforces this one yet. When you add, rename or remove a
-route, a tool, a command, a dashboard flow or a test that covers one, update its row here.
+is the model. `roll-cli`'s `every_search_command_is_in_the_coverage_map` enforces the commands' table;
+nothing enforces the rest yet. When you add, rename or remove a route, a tool, a command, a
+dashboard flow or a test that covers one, update its row here.
 
 What runs them (README, [Tests](README.md#tests)):
 
@@ -19,7 +20,7 @@ What runs them (README, [Tests](README.md#tests)):
 
 Paths are relative to `crates/`, except the dashboard rows, which are relative to
 `apps/dashboard/src/components/search/`. `file.rs::name` names a test function; `control.rs` and
-`cluster.rs` are `search-control/tests/` (`cloud_repositories.rs` is under `tests/control/`), and
+`cluster.rs` are `search-control/tests/` (`cloud_repositories.rs` and `roll_stream.rs` are under `tests/control/`), and
 `search.rs` in the CLI table is `roll-cli/tests/search.rs`.
 
 The layers under the control plane have their own tests, not mapped here: the engine crates' unit
@@ -137,6 +138,7 @@ token) and `pnpm test:mcp-sweep` (every route with a tool answers its tool's arg
 | `POST /v1/search/clusters/{id}/site-verifications` | `control.rs::crawler_site_tokens_follow_the_clusters_project`, `control.rs::crawler_sites_verified_for_higher_limits`, `control.rs::crawler_verifications_are_each_clusters` |
 | `DELETE /v1/search/clusters/{id}/site-verifications/{site}` | `control.rs::crawler_verifications_are_each_clusters` |
 | `POST /v1/search/clusters/{id}/site-verifications/{site}/check` | `control.rs::crawler_site_tokens_follow_the_clusters_project`, `control.rs::crawler_sites_verified_for_higher_limits`, `control.rs::crawler_verifications_are_each_clusters` |
+| `POST /v1/search/clusters/{id}/connectors/roll-stream` | `control.rs::roll_stream::a_roll_stream_topic_lands_in_an_index` (records of a real broker's topic become documents, end to end in process; a value that isn't JSON lands in `<index>-dead-letter`; after the cluster unloads the next sync reads only the new records, no duplicates; a token reading another tenant's stream, and a stream or topic that doesn't exist, get the same 403 and nothing is made; a connector made through the cluster's own endpoint never reads; a maker who loses read stops the next page), `roll_stream::a_console_request_cannot_forge_the_link`, `roll_stream::keys_are_documents_and_tombstones_delete_them`, `roll_stream::binary_keys_never_share_a_document`, `roll_stream::records_too_large_for_a_page_never_wedge_the_connector`, `roll_stream::a_cluster_that_pushes_back_keeps_the_cursor`, `search-es/tests/connectors.rs::a_branch_never_reads_a_stream_as_its_parents_maker`, `search-es` `sync::tests::a_stream_connectors_schedule_never_wakes_a_sleeping_cluster`, `search-server` `node::tests::a_stream_sync_never_keeps_an_idle_cluster_awake`, dashboard `stream-link.test.tsx`, `rolld/tests/auth.rs::every_control_plane_route_needs_the_operator_token`; **gap**: rolld's own wiring (`rolld/src/search.rs::streams_for_search`) and a takeover on the fleet |
 | `POST /v1/search/clusters/{id}/crawl-test` | `control.rs::crawler_sites_verified_for_higher_limits`, dashboard `connectors.test.tsx` |
 | `POST /v1/search/clusters/{id}/chat/{profile}` | `control.rs::completion_tokens_are_metered` |
 | `GET /v1/search/clusters/{id}/inference/secrets` | `rolld/tests/node.rs::an_inference_endpoint_keyed_by_a_secret_follows_its_rotation` |
@@ -246,7 +248,10 @@ Every command of `roll search` (`roll-cli/src/search.rs`, `search_chat.rs`, `sea
 run by `roll-cli/tests/search.rs` as the real `roll` binary against an in-process control plane.
 `roll search migrate`'s other sources (Elasticsearch, OpenSearch, Algolia, Typesense) are the
 control plane's tests (`control.rs::migrating_from_another_cluster`, `importing_from_algolia`,
-`importing_from_typesense`); the CLI runs Meilisearch's.
+`importing_from_typesense`); the CLI runs Meilisearch's. `roll-cli`'s
+`every_search_command_is_in_the_coverage_map` (`src/main.rs`) fails when a command has no row here,
+a row names a command `roll` doesn't have, or a row names a test `tests/search.rs` doesn't have; a
+command with no test says **gap**.
 
 | Command | Tests (`roll-cli/tests/search.rs`) |
 | --- | --- |
@@ -320,6 +325,11 @@ control plane's tests (`control.rs::migrating_from_another_cluster`, `importing_
 | `roll search alerts delete` | **gap** |
 | `roll search alerts test` | **gap** |
 | `roll search alerts deliveries` | **gap** |
+| `roll search export get` | `export_pushes_to_a_collector_and_skips_a_refused_batch` |
+| `roll search export set` | `export_pushes_to_a_collector_and_skips_a_refused_batch` |
+| `roll search export test` | `export_pushes_to_a_collector_and_skips_a_refused_batch` |
+| `roll search export skip` | `export_pushes_to_a_collector_and_skips_a_refused_batch` |
+| `roll search export delete` | `export_pushes_to_a_collector_and_skips_a_refused_batch` |
 
 ## Dashboard flows
 
@@ -345,6 +355,7 @@ browser origins and usage, derived keys, snapshots' history window).
 | Import a file: previewed before anything is sent, indexed in bulk under the ids picked, the refused documents named | `import.test.tsx` › previews a CSV file before sending anything, then indexes it in bulk under the ids picked, naming the documents refused |
 | Alerts tab (Watcher): a watch from a template (a plain-http webhook refused), deleted once its name is typed | `watcher.test.tsx` › creates a watch from a template, refusing a plain-http webhook, and deletes it once its name is typed |
 | Health alert rules (Performance tab): each rule's state, a stopped rule says so, a test send | `performance.test.tsx` › shows each health alert rule's state, and sends a test to its targets |
+| Export (Performance tab): push to a collector (header values sent, never shown), another host refused in the API's words, a test that fails, a held batch skipped behind a confirm | `otlp-export.test.tsx` › sets a push to a collector, sends a test, shows the failure and skips the batch it refuses |
 | Discover: a view's fields, histogram and rows in the viewer's zone, filter pills | `discover.test.tsx` › shows a view's fields, its documents over time and its rows in the viewer's zone, and a field's top values as filters |
 | Discover: saved searches opened from the URL, saved new or over | `discover.test.tsx` › opens a saved search from the URL, and saves the view as a new one or over the one opened |
 | Discover: surrounding documents | `discover.test.tsx` › shows a document among the ones just before and after it in time, with the filters and not the query |
@@ -352,6 +363,7 @@ browser origins and usage, derived keys, snapshots' history window).
 | Discover: live tail, and its gap rows | `discover.test.tsx` › follows a view live from the URL: new documents arrive at the top, read with an overlap and no histogram; › marks a burst Live couldn't read in full with a gap row that opens the range as ordinary Discover |
 | Connectors: a Postgres connector (its password never shown), Sync now | `connectors.test.tsx` › opens a Postgres connector in the console, never shows its password, and follows Sync now to its end |
 | Connectors: a crawler from a tested URL | `connectors.test.tsx` › tests a URL from the empty state, then makes it a crawler under a free id and starts its first crawl |
+| Connectors: from a roll stream | `stream-link.test.tsx` › links a stream's topic to an index named after it, and shows roll's refusal when the stream can't be read |
 | Migrate from another cluster: inspect, copy under a new name, alias | `migrate.test.tsx` › inspects a remote, copies the picked index under a new name with progress, then points the old name at it |
 | Migrate from Algolia: mapped for review, then copied | `migrate.test.tsx` › maps an Algolia index for review before anything is made, then starts the copy |
 | Playground chat: sources, then the streamed answer with citations | `playground-chat.test.tsx` › shows the sources first, then streams the answer as text with its citations |

@@ -141,8 +141,9 @@ roll has no heap rule. The limits that apply instead:
 - For a dashboard budget of a second, plan about 30M documents per shard for full-range
   aggregations.
 
-These numbers come from one shard on a 4-core cgroup. Several shards and several tenants on one
-node aren't measured yet.
+These numbers come from one shard on a 4-core cgroup. Several shards and several tenants on the
+same cores are measured below ("Several shards", "Several tenants", 2026-12-07); the runs on S3
+wait for credentials ("On S3").
 
 ### Method
 
@@ -313,7 +314,7 @@ First and second query after the port opens; two starts each.
 4. **Still to measure:**
    - the cold start on S3 at 4–10 GiB;
    - several shards and several tenants on one node (`FairScheduler` hands out turns per request,
-     not CPU);
+     not CPU): measured since ("Several shards", "Several tenants");
    - the indexing rate at which one merge thread stops keeping up (between 20,000 and 40,000
      docs/s here);
    - a high-cardinality aggregation against the request breaker;
@@ -332,7 +333,7 @@ These numbers were measured at 49f034736c, the first version of #1677. Its revie
 changed how merges take threads and memory: a merge's BP and HNSW fan-out now comes from the
 pool (a merge on a pool thread runs BP on one thread, where each merge used up to 8 before),
 merges reserve their memory first, and own threads are capped per node. The rerun on that
-version waits for disk on the shared host.
+version is "#1677's final version" below.
 
 The check is the size-ceiling harness at a small scale: one shard, unthrottled, to 1 GiB (about
 4 minutes of indexing), a checkpoint bench at 1 GiB, cold starts and a quiet bench. It ran once
@@ -391,10 +392,256 @@ dictionaries, as BP itself does; on one segment of 4,000 documents and nine of 4
 gave 200,000. A 2^18 merge measured again with these changes: 120 MiB reserved, a 122–123 MiB
 peak (1.0×).
 
-Not measured yet: several tenants sharing one node's pool under load (the unit tests check the
-rule: `search_index::merge::budget`, two shards sharing a pool in `search-index/tests/shard.rs`,
-and two payers on one node in `search-server/tests/persist.rs`); and the reservation of a
-vector merge's HNSW graph, which is estimated from its `m`.
+Not measured yet: the reservation of a vector merge's HNSW graph, which is estimated from its
+`m`. Several tenants sharing one node's pool under load: "Several tenants" below (the unit tests
+check the rule: `search_index::merge::budget`, two shards sharing a pool in
+`search-index/tests/shard.rs`, and two payers on one node in `search-server/tests/persist.rs`).
+
+### The scale runs (2026-12-07)
+
+Short runs on `main` at `8149c5b7b3` plus this section's harness changes (`4d114f14e4`: no
+change to the engine): #1677's merges on its final version, one cluster with 4 shards, and 4
+tenants on one node. They use the same machine and pinning as the rest of this section:
+
+- **Machine.** An Intel Xeon W-2295 (18 cores, 36 threads, 125 GiB). `search-dev` (release)
+  ran in a `systemd-run --user` unit with 8 GiB, pinned to CPUs 14-17,32-35 (4 cores, 8
+  threads). The clients ran on 10-13,28-31, under the host's lane locks b and c.
+- **Object store.** `--data-dir` (a local directory). Each run's data directory was capped and
+  deleted after the run.
+- **Load.** The host was shared. Each table gives the 1-minute load and the foreign cores (busy
+  time on the server's 8 CPUs that wasn't the server). Nothing artificial ran.
+
+Raw outputs are in `~/.cache/rsearch/t3-0783bda0-scale/` on the machine that ran them.
+
+#### #1677's final version
+
+The "Merge threads" check again: one shard to 1 GiB, a checkpoint bench, then a quiet bench (no
+cold starts). It ran unthrottled, as #1677's arms did. The host was quieter this time, so
+unthrottled meant 100,000 documents a second instead of 34,000. It also ran twice paced at
+34,000, #1677's rate. The second paced run added `--stats-file` (the node's merge budget every
+second).
+
+| | B, #1677's first version (49f034736c) | unthrottled | paced 34,000 (1) | paced 34,000 (2) |
+| --- | ---: | ---: | ---: | ---: |
+| documents, indexing time | 7.3M, 213 s | 7.0M, 70 s | 7.2M, 210 s | 7.2M, 210 s |
+| docs/s | 34,225 | 100,000 | 33,881 | 34,071 |
+| foreign cores (mean), load | 4.3, 90–190 | 0.08, 13–21 | 1.65, 20–39 | 1.8, 33–55 |
+| merges running | up to 4 | up to 4 | up to 3 | up to 4 |
+| segments past the first minute | 14–50 | 54–89 | **14–35, then 60–305 over the last 55 s** | 10–56 |
+| segments at the 1 GiB checkpoint | 21 | 57 | **314** | 26 |
+| segments at the quiet bench | 18 | 15 | 11 | 11 |
+| server CPU a document | 105 µs | 75 µs | 97 µs | 98 µs |
+| `text_match` p50, 1 client, checkpoint / quiet | 7.1 / 3.9 ms | 6.3 / 2.3 ms | **36.3** / 3.8 ms | 4.5 / 2.7 ms |
+| `filter_count` p50, 1 client, checkpoint / quiet | 8.1 / 7.1 ms | 6.6 / 2.4 ms | 16.6 / 3.4 ms | 4.1 / 3.9 ms |
+| anonymous memory, peak | 1,186 MiB | 1,091 MiB | 1,538 MiB | 970 MiB |
+
+- **At full speed the pool keeps up.** At three times #1677's rate, segments stayed at 54–89
+  with 4 merges running. Each document cost 75 µs of server CPU against 105, on a quiet host.
+  Part of that difference is the quiet host (busy sibling threads make each thread's work
+  slower). Part of it is that a merge on a pool thread now runs BP on one thread.
+- **One large merge can stop all the others for about a minute.** In paced run (1), at 155 s
+  (0.75 GiB), one merge started and was still the only one running 55 s later. Until then,
+  a merge had finished about every 2 s; now `merges_total` stayed at 84. Segments grew from
+  35 to 305, about 5 a second, which is the indexing rate. The server used 2.6–2.8 of its 8
+  threads, so CPU wasn't what held the merges back. That merge also set the run's memory peak
+  (1,538 MiB, at 155 s). The 1 GiB checkpoint caught the backlog: `text_match` took 36 ms instead
+  of 6. Run (2) didn't hit this. Its largest merges came earlier, at 0.4 GiB, and reserved 483–512
+  MiB of the node's 512 MiB merge memory (an eighth of the node's 4 GiB budget) while segments
+  stayed at 22–49.
+- **The cause is the memory rule.** A merge starts only if every running merge's reservation
+  plus its own fits under the limit, unless no merge is running (`MergeBudget`, "Memory"). The
+  only other rule that could hold back a pool merge is the pool share, and with one shard that
+  share is the whole pool of 4. So one merge whose reservation fills the 512 MiB (BP's budget
+  goes up to 768 MiB, plus 44 bytes a document) runs alone, and every small merge waits for it
+  to finish. On a node with more memory the limit is higher, but so is the size of the largest
+  merge. This is a backlog that clears, not unbounded growth: the quiet bench found 11 segments
+  29 s after the writes stopped. Repro: `RATE=34000 CHECKPOINTS_GIB=1 SKIP_COLD=1 EXTRA="--stats-file …"`
+  `scripts/bench-search-size.sh`, then read the stats file's `reserved` and `merging` while
+  `_stats`' `merges.total` stops moving. Fixed: "Small merges beside a large one" below.
+- `_count` matched the acknowledged documents in every run, and nothing failed.
+
+#### Small merges beside a large one
+
+The fix for the stall above. An eighth of the merge memory is now kept for small merges (those
+reserving at most half of it), and a natural merge is planned to fit the other seven eighths
+(architecture.md, "Write path"): BP is left out when its phase doesn't fit, and the spill
+streams keep less in memory when the writer's doesn't. Large merges start only within those
+seven eighths, or alone among large merges; small ones start in their own room whatever the
+large ones hold. On this node that is 448 MiB for large merges and 64 MiB kept for merges of
+32 MiB or less (a first-tier merge here reserves 12–35 MiB).
+
+The same paced run, once, from `main` with #2133 plus this change (`640e37bc05`), against the
+two paced runs above:
+
+| | paced 34,000 (1), before | paced 34,000 (2), before | paced 34,000, after |
+| --- | ---: | ---: | ---: |
+| documents, indexing time | 7.2M, 210 s | 7.2M, 210 s | 7.2M, 210 s |
+| docs/s | 33,881 | 34,071 | 34,071 |
+| foreign cores (mean), load | 1.65, 20–39 | 1.8, 33–55 | 2.6, 30–157 |
+| most reserved at once (limit 512 MiB) | not recorded | 511 MiB | 452 MiB |
+| longest time with no merge finishing (5 s samples) | **55 s, to the end of indexing** | 5 s | 5 s |
+| merges finished while indexing | 84 | 104 | 113 |
+| segments past the first minute | **14–305** | 10–56 | 13–41 |
+| segments at the 1 GiB checkpoint | **314** | 26 | 29 |
+| `text_match` p50, 1 client, checkpoint / quiet | **36.3** / 3.8 ms | 4.5 / 2.7 ms | 4.6 / 1.7 ms |
+| `filter_count` p50, 1 client, checkpoint / quiet | 16.6 / 3.4 ms | 4.1 / 3.9 ms | 5.1 / 2.5 ms |
+| anonymous memory, peak | 1,538 MiB | 970 MiB | 1,108 MiB |
+| merges written without BP to fit | 0 | 0 | 1 (5,190,470 documents) |
+
+- **The merge that stalled run (1) ran beside the small ones.** Run (1)'s stall began at 155 s,
+  when a merge of about 5.2M documents started. The after run reached the same merge at about
+  170 s: 5,190,470 documents. Its BP phase (768 MiB of forward index, plus 44 bytes a
+  document) didn't fit the 448 MiB, so it was planned without BP and reserved 399–415 MiB.
+  While it ran, `merges_total` went from 90 to 113 and segments stayed at 18–30.
+- **Within the limit.** The most reserved at any one-second check was 452 MiB: the large
+  merges' 448 MiB at most, plus small ones. `_count` matched the 7,155,000 acknowledged
+  documents, and nothing failed.
+- **The reservations were the right size; the rule was the problem.** In run (1) the 5.2M-document
+  merge grew the process's anonymous memory by about 830 MiB (707 → 1,537 MiB at 150–155 s):
+  BP built its forward index to its 768 MiB budget. In run (2) the merge that reserved 482 MiB
+  grew it by 300–330 MiB in the 5 s samples, which can miss BP's peak. #1677's probe measured
+  1.0× on a 2^18-document merge sampled every 2 ms. The part that can overstate is the
+  quarter of headroom on BP's list. That headroom is capacity that is never written, so it
+  isn't resident: BP's part of a reservation is at most 1.25× what BP holds. It stays, because
+  the merge's whole reservation measured 1.0×. So the stall came from one rule, not from an
+  overestimate: one merge that the limit let run alone could hold the whole limit.
+- **The cost: BP on the largest merges of a small node.** With a 4 GiB node budget, BP now
+  reorders merges whose phase fits 448 MiB (about 2M of these documents), where before it
+  went up to its own 768 MiB cap. At 1 GiB, the quiet bench found no loss (`text_match` 1.7 ms
+  against 2.7–3.8). The share grows with the node: with an 8 GiB node budget it is 896 MiB,
+  more than BP's cap. Keeping BP on those merges is in Next: a forward index of 4 bytes a
+  posting, or on disk as Lucene's is.
+- **What the kept room doesn't cover.** A merge that can't be fitted (only HNSW graphs and doc
+  maps can't) still runs alone among large merges, past the 448 MiB. Small merges still run
+  beside it, and their room bounds what they add. BP's fan-out still borrows every free pool
+  thread while it runs (up to about 10 s here, `lent` 4). That time is spent merging, not
+  waiting, so it was left as it is.
+
+Gate: the deterministic test `search_index::merge::budget::tests::small_merges_run_beside_a_large_one_within_the_limit`
+(a large merge holds the most it may, or 510 of 512 MiB unfitted; small merges on its pool
+threads and on another shard start and finish 100 times while it runs, within the limit, or
+within the large one plus the room). It fails with #1677's rule put back. Raw outputs:
+`~/.cache/rsearch/t3-77576928-merge/` on the machine that ran it.
+
+#### Several shards
+
+One cluster with one index of 4 shards on the same 8 threads. Indexing used the size ceiling's
+harness (`SHARDS=4`, unthrottled to 2 GiB). Searches used "Searches ahead of bulk"'s probe
+(`SHARDS=4`): a top-10 `match` probed 5 times a second, before, during and after 30 s of bulk
+indexing, on 2M documents force-merged first.
+
+Indexing, against the unthrottled one-shard run above (1 GiB):
+
+| | 1 shard | 4 shards |
+| --- | ---: | ---: |
+| documents, indexing time | 7.0M, 70 s | 14.0M, 190 s |
+| docs/s | 100,000 | 73,700 (48,700–146,000 a 5 s sample; 63,000 a minute past the first) |
+| server threads busy (of 8), foreign cores | 7.55, 0.08 | 6.88, 1.05 (up to 1.6) |
+| server CPU a document | 75 µs | 93 µs |
+| merged bytes a document | 313 | 351 |
+| segments past the first 30 s (all shards) | 54–89 | 88–327 |
+| segments per shard | | 20–60, one shard up to 197 |
+| `text_match` p50, 1 client, checkpoint / quiet | 6.3 / 2.3 ms (1 GiB) | 16.7 / 3.6 ms (1 GiB), 17.2 / 3.6 ms (2 GiB) |
+| the WAL at its peak | 76 MiB | 2,789 MiB |
+| anonymous memory, peak | 1,091 MiB | 1,893 MiB |
+
+Probe, p50 / p90 / p99 in ms (`took` p99 is the server's own time). The load was 24–41:
+
+| arm | idle | during bulk | `took` p99 | docs/s during the probe | segments after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 shard, as fast as it takes | 2.4 / 4.7 | 12.5 / 27.7 / 45.6 | 30 | 89,795 | 48 |
+| 4 shards, as fast as it takes | 2.4 / 5.2 | 27.5 / 51.5 / 79.5 | 60 | 93,477 | 85 |
+| 1 shard, 20,000 docs/s | 1.8 / 3.1 | 3.9 / 8.6 / 16.4 | 8 | 18,806 | 9 |
+| 4 shards, 20,000 docs/s | 3.2 / 4.5 | 4.5 / 8.7 / 15.9 | 10 | 18,808 | 36 |
+
+- **Indexing doesn't scale with shards on the same cores.** One shard already kept 7.5 of the 8
+  threads busy (8 bulk clients, and in `search-dev` the cluster's write pool has the host's 8
+  threads). With 4 shards, each document cost about a quarter more CPU (93 µs against 75). Merges
+  account for only some of that: 12% more bytes merged a document. Foreign load was higher
+  during that run too, so the rate fell to 63,000–74,000. More shards pay off on more cores,
+  which on roll means more nodes: a cluster's shards all live on one node.
+- **Merges mostly keep up.** With 4 shards, the pool of 4 is split across the shards, so each
+  merging shard gets about one pool thread beside its own. Shards stayed at 20–60 segments.
+  Toward the end, one shard grew to 197 segments while the others stayed at 34–65, which looks
+  like the same large-merge stall. It merged down to 55 by the end of the run and to 8 at the
+  quiet bench. At 20,000 docs/s all 4 shards together stayed at 36 segments.
+- **A top-10 search stays fast up to 20,000 docs/s: 4 shards answer like 1** (p99 16 ms). At
+  full speed, a 4-shard search takes about twice as long as a 1-shard one (p50 27.5 against
+  12.5 ms, p99 80 against 46). The server's own time doubles with it (`took` p99 60 against
+  30), so the extra time is spent in the server, not before the request is read. These runs
+  can't tell whether the 4-shard search's slices wait on the search pool behind bulk preparation
+  (#1888's leftover) or only share the CPU. Even so, it's 80 ms at p99 with all 8 threads busy,
+  where #1888 measured 0.7–1.2 s before its fix.
+- **The WAL stays about a minute of writes, but with several shards it's the full minute.** A
+  shard commits once it holds 64 MiB in memory or its log is 60 s old. One shard written at
+  100,000 docs/s crossed 64 MiB every few seconds, so its WAL stayed at 21–76 MiB. Each of 4
+  shards written at 16,000 docs/s stayed under 64 MiB, so all of them committed on age. The WAL
+  then rose to 2.8 GiB before every commit (60 s at 63,000 docs/s), and crash recovery would
+  replay up to that. This is the documented bound, as in Elasticsearch, whose translog flushes
+  at 10 GB or after a time limit. It's not a lost write: `_count` matched the 14,050,000
+  acknowledged documents.
+- The cgroup's `memory.peak` reached the 8 GiB limit in every run. That is page cache (the
+  segments and the WAL, reclaimable): anonymous memory peaked at 0.97–1.9 GiB.
+
+#### Several tenants
+
+`search-dev --tenants 4` serves 4 clusters, `t1`…`t4`, each its own payer, under rolld's node
+limits (new in this change):
+
+- `2 × cores` requests running node-wide, writes on half of them;
+- each cluster's thread pools sized for one processor, so each cluster runs one write at a time,
+  as on the fleet.
+
+`scripts/bench-search-fairness.sh` gives each tenant a one-shard index of the same access log
+and runs four phases:
+
+1. **all.** Every tenant bulk-indexes as fast as the node takes it, for 90 s, with 4 clients
+   each.
+2. **idle.** Nothing writes, for 10 s.
+3. **flood.** `t1` alone indexes with 8 clients, for 45 s.
+4. **idle.** Nothing writes, for 10 s again.
+
+A top-10 `match` is probed twice a second on every tenant throughout. The server's
+`--stats-file` records the node's merge budget, with its peak in every second. The load was
+25–51; the foreign cores averaged 0.33 in phase 1 and 2.3 in phase 3.
+
+| phase | t1 | t2 | t3 | t4 |
+| --- | ---: | ---: | ---: | ---: |
+| all: docs/s | 24,097 | 24,373 | 24,483 | 24,538 |
+| all: probe p50 / p90 / p99 ms | 10.8 / 22.6 / 50.7 | 11.1 / 27.1 / 281 | 12.1 / 25.3 / 55.5 | 11.4 / 28.0 / 270 |
+| all: segments | 6–23 | 6–31 | 6–24 | 5–27 |
+| idle: probe p50 / p99 ms | 3.9 / 7.0 | 7.4 / 33.4 | 5.6 / 8.5 | 4.9 / 8.6 |
+| flood: docs/s | **47,142** | – | – | – |
+| flood: probe p50 / p90 / p99 ms | 7.1 / 15.8 / 128 | 8.7 / 18.2 / 43.2 | 8.0 / 16.2 / 33.4 | 5.8 / 16.7 / 39.9 |
+
+- **Writes are shared fairly.** Four tenants flooding at once got 24,100–24,500 docs/s each,
+  within 2% of one another: 97,500 in all, the node's full rate with one shard ("#1677's final
+  version" above). The server used 7.5 of its 8 threads.
+- **A quiet tenant isn't slowed by a noisy one.** While `t1` flooded, the other three tenants'
+  top-10 answered at a p50 of 5.8–8.7 ms and a p99 of 33–43 ms, against 3.9–7.4 ms and 7–33 ms
+  with nothing writing. When every tenant indexed, its own searches took 11–12 ms at p50. Two
+  of them had a p99 of 270–281 ms, and the server's own time was the same (`took` 262–275 ms),
+  so the time was spent inside the search: a search that coincided with its own shard's
+  refresh or merge.
+- **One tenant alone gets about half the node.** Flooding alone with 8 clients, `t1` indexed
+  47,000 docs/s, and the server used 3.8 of its 8 threads. A cluster on the fleet runs one
+  write at a time (its write pool is sized for one processor). Bulk preparation fans out onto
+  the shared pool, but each bulk's indexing is serial. So on this node one tenant's indexing
+  tops out at about 47,000 docs/s, even with CPU free. Elasticsearch sizes the write pool from
+  the node's processors. Here a node shared by several tenants gives each one processor's worth
+  of write threads.
+- **Merge memory stayed within the node's limit.** The most reserved at any 100 ms check was
+  532.5 MB, against a limit of 536.9 MB (512 MiB). Merges waited for memory (at most 1 shard
+  waiting), up to 4 merged at once, and the pool lent all 4 threads. Anonymous memory peaked at
+  1,455 MiB. With 4 tenants, no merge's reservation filled the limit alone, so the stall in
+  "#1677's final version" didn't occur. Every tenant's `_count` matched its acknowledged
+  documents (4,370,000 and 2,230,000–2,245,000), and nothing failed.
+
+#### On S3
+
+Not run. This host has no S3 credentials (`ROLL_E2E_S3_BUCKET` isn't set), and a local MinIO
+would measure the local disk, not S3. The cold start at 4–10 GiB and the takeover download
+wait for credentials (Next).
 
 ### Rerun
 
@@ -403,6 +650,10 @@ cargo build --release -p search-server --bin search-dev
 # 60 GB free plus MAX_DATA_GIB are needed; the data directory is deleted at the end.
 CAP_S=1020 MAX_DATA_GIB=30 scripts/bench-search-size.sh target/release/search-dev ~/size-ceiling
 # a paced run: RATE=20000 CHECKPOINTS_GIB=1; on a shared host: LOCKS="<lane lock files>"
+# several shards: SHARDS=4; no cold starts: SKIP_COLD=1; the node's merge budget every second:
+# EXTRA="--stats-file <file>"
+# several tenants (4 clusters under rolld's node limits; results in ~/tenants/out/tenants/):
+TENANTS=4 scripts/bench-search-fairness.sh target/release/search-dev ~/tenants
 ```
 
 The run writes `<work dir>/out/<RUN>/`:
@@ -528,10 +779,12 @@ After review round 1 (2026-12-05), one interleaved pair of D on one load window,
   buffer is written leaves it to the next refresh), and
   `an_interval_set_back_after_minus_one_schedules_held_writes`.
 
-Not measured: several shards and tenants on one node, and a sliced search (`function_score`,
-several shards) whose slices queue on the search pool behind bulk preparation
-(`api/bulk_ahead.rs` runs on the same pool): a separate pool for bulk preparation is the next
-step if that shows.
+Several shards and tenants: "Several shards" and "Several tenants" above (2026-12-07; `SHARDS`
+in this harness). A 4-shard top-10 search answers like a 1-shard one at 20,000 docs/s. At full
+speed it takes about twice as long (p99 80 against 46 ms), with the server's own time doubled
+too. Whether its slices queue on the search pool behind bulk preparation (`api/bulk_ahead.rs`
+runs on the same pool) or only share the CPU isn't decided yet. A separate pool for bulk
+preparation is the next step if it's the queue.
 
 ```sh
 cargo build --release -p search-server --bin search-dev

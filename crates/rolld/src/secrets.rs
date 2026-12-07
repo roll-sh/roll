@@ -308,53 +308,43 @@ impl Api {
         })
     }
 
-    /// Delete a product's resource; one that's already gone (404) is done.
+    /// Delete a product's resource; one its product says is already gone ([`product_gone`]) is
+    /// done. A 404 that isn't the product's (it's off on this node) is an error: the caller tries
+    /// again later, and the credential is never counted revoked while it may still work.
     fn delete_gone(&self, path: &str) -> roll_secrets::Result<()> {
+        let route = path.split('?').next().unwrap_or(path);
         match self.call_status(Method::DELETE, path, None)? {
-            (s, _) if s.is_success() || s == axum::http::StatusCode::NOT_FOUND => Ok(()),
-            (s, v) => Err(Error::Link(format!("DELETE {}: {} {}", path.split('?').next().unwrap_or(path), s.as_u16(), v.get("error").and_then(Json::as_str).unwrap_or(s.as_str())))),
+            (s, _) if s.is_success() => Ok(()),
+            (s, v) if product_gone(s, &v) => Ok(()),
+            (s, v) => Err(not_done(&format!("DELETE {route}"), s, &v)),
         }
     }
 }
 
-/// The deployment key: the one a sealed start's shares gave (`ROLL_SECRET_KEY_SEALED`), the one
-/// wrapper whose setting is set (`ROLL_SECRET_KEY_KMS`, `_GCP_KMS`, `_AZURE_KV`, `_VAULT_TRANSIT`, `_PKCS11`: a ciphertext,
-/// unwrapped at startup), `ROLL_SECRET_KEY`, else (one node) a generated key file.
+/// Whether a 404 is the product saying the resource is gone: its own error answer (JSON with an
+/// `error`). A product that's off on this node (`ROLL_PRODUCTS`) has no routes in [`Api`]'s
+/// router, which answers an empty 404, and a node's answer for a product that's off names the
+/// product ([`crate::products::Products::off_routes`]). Neither says anything about the resource.
+fn product_gone(status: axum::http::StatusCode, v: &Json) -> bool {
+    status == axum::http::StatusCode::NOT_FOUND && v["error"].is_string() && v.get("product").is_none()
+}
+
+/// A product's answer that isn't a success, as an error naming `what` was asked: a 404 that isn't
+/// the product's own ([`product_gone`]) says the product is off here, so the work is tried again.
+fn not_done(what: &str, s: axum::http::StatusCode, v: &Json) -> Error {
+    if s == axum::http::StatusCode::NOT_FOUND && !product_gone(s, v) {
+        return Error::Link(format!("{what}: its product isn't running on this node (ROLL_PRODUCTS), so roll tries again later"));
+    }
+    Error::Link(format!("{what}: {} {}", s.as_u16(), v.get("error").and_then(Json::as_str).unwrap_or(s.as_str())))
+}
+
+/// roll secrets' key-encryption keys: the deployment key rolld unwrapped at startup
+/// ([`deployment_key`], or a sealed start's shares), else (one node) a generated key file of
+/// roll secrets' own.
 fn keyring(args: &crate::Args, home: &Path, shared: bool) -> (Result<Keyring, String>, KeySource) {
-    use roll_secrets_wrap::{Chosen, Kind};
-    if let Some(k) = &args.unsealed_key {
-        return (Keyring::new(k, None).map_err(|e| e.to_string()), KeySource::Shares);
-    }
-    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    match Chosen::from_env(env) {
-        // rolld refused to start with two (`check_wrappers`); this is for completeness.
-        Err(e) => return (Err(e), KeySource::Missing),
-        Ok(Some(chosen)) => {
-            let run = async {
-                let wrapper: Box<dyn roll_secrets_wrap::Wrapper> = match chosen.kind {
-                    Kind::AwsKms => Box::new(AwsKms(aws_config::defaults(aws_config::BehaviorVersion::latest()).load().await)),
-                    Kind::GcpKms => Box::new(roll_secrets_wrap::gcp::GcpKms::from_env()?),
-                    Kind::AzureKeyVault => Box::new(roll_secrets_wrap::azure::AzureKeyVault::from_env()?),
-                    Kind::VaultTransit => Box::new(roll_secrets_wrap::vault::VaultTransit::from_env()?),
-                    Kind::Pkcs11 => Box::new(roll_secrets_wrap::pkcs11::Pkcs11::from_env()?),
-                };
-                let (key, previous) = chosen.unwrap(&*wrapper).await?;
-                Keyring::new(&key, previous.as_deref().map(String::as_str)).map_err(|e| e.to_string())
-            };
-            let keyring = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(run));
-            let source = match chosen.kind {
-                Kind::AwsKms => KeySource::Kms,
-                Kind::GcpKms => KeySource::GcpKms,
-                Kind::AzureKeyVault => KeySource::AzureKv,
-                Kind::VaultTransit => KeySource::VaultTransit,
-                Kind::Pkcs11 => KeySource::Pkcs11,
-            };
-            return (keyring, source);
-        }
-        Ok(None) => {}
-    }
-    if let Some(k) = args.secret_key() {
-        return (Keyring::new(&k, env("ROLL_SECRET_KEY_PREVIOUS").as_deref()).map_err(|e| e.to_string()), KeySource::Env);
+    if let Some(keys) = args.deployment_key() {
+        let keyring = Keyring::new(keys.current(), keys.previous()).and_then(|k| k.with_next(keys.next())).map_err(|e| e.to_string());
+        return (keyring, args.key_source.unwrap_or(KeySource::Env));
     }
     if shared {
         return (Err("roll secrets needs ROLL_SECRET_KEY on every node that shares the system database".into()), KeySource::Missing);
@@ -374,11 +364,50 @@ fn keyring(args: &crate::Args, home: &Path, shared: bool) -> (Result<Keyring, St
     (Keyring::new(&key, None).map_err(|e| e.to_string()), KeySource::File)
 }
 
-/// Refuse to start with two wrappers' settings: the deployment key comes from one at a time.
+/// The deployment key from the environment (docs/secrets.md, "Encryption"): `ROLL_SECRET_KEY`,
+/// or one key service's setting (`ROLL_SECRET_KEY_KMS`, `_GCP_KMS`, `_AZURE_KV`, `_VAULT_TRANSIT`,
+/// `_PKCS11`: a ciphertext), with a rotation's `_PREVIOUS` and `_NEXT` keys, each in the clear or
+/// wrapped. A wrapped one is unwrapped here, once, before any product starts; a node whose key
+/// service won't unwrap it doesn't start, and says why (the service's code, never key material).
+/// None when nothing is set.
+pub async fn deployment_key() -> anyhow::Result<Option<(roll_keyring::DeploymentKeys, KeySource)>> {
+    use roll_secrets_wrap::{Chosen, Kind};
+    let Some(chosen) = Chosen::from_env(|k| std::env::var(k).ok()).map_err(anyhow::Error::msg)? else { return Ok(None) };
+    let wrapper: Option<Box<dyn roll_secrets_wrap::Wrapper>> = match chosen.kind {
+        None => None,
+        Some(Kind::AwsKms) => Some(Box::new(AwsKms(aws_kms_config(aws_config::defaults(aws_config::BehaviorVersion::latest()).load().await)))),
+        Some(Kind::GcpKms) => Some(Box::new(roll_secrets_wrap::gcp::GcpKms::from_env().map_err(anyhow::Error::msg)?)),
+        Some(Kind::AzureKeyVault) => Some(Box::new(roll_secrets_wrap::azure::AzureKeyVault::from_env().map_err(anyhow::Error::msg)?)),
+        Some(Kind::VaultTransit) => Some(Box::new(roll_secrets_wrap::vault::VaultTransit::from_env().map_err(anyhow::Error::msg)?)),
+        Some(Kind::Pkcs11) => Some(Box::new(roll_secrets_wrap::pkcs11::Pkcs11::from_env().map_err(anyhow::Error::msg)?)),
+    };
+    let keys = chosen.keys(wrapper.as_deref()).await.map_err(|e| anyhow::anyhow!("the deployment key: {e}"))?;
+    let source = match chosen.wrapped_current() {
+        None => KeySource::Env,
+        Some(Kind::AwsKms) => KeySource::Kms,
+        Some(Kind::GcpKms) => KeySource::GcpKms,
+        Some(Kind::AzureKeyVault) => KeySource::AzureKv,
+        Some(Kind::VaultTransit) => KeySource::VaultTransit,
+        Some(Kind::Pkcs11) => KeySource::Pkcs11,
+    };
+    Ok(Some((keys, source)))
+}
+
 pub use syncs::check_fake;
 
+/// Refuse to start with the deployment key's settings in conflict (two key services, one key set
+/// twice, a previous or next key without a current one): none is ever ignored.
 pub fn check_wrappers() -> anyhow::Result<()> {
     roll_secrets_wrap::Chosen::from_env(|k| std::env::var(k).ok()).map(drop).map_err(anyhow::Error::msg)
+}
+
+/// AWS KMS calls end after [`KMS_TIMEOUT`] (the SDK's default has a connect timeout only): a KMS
+/// that accepts and then stalls fails the call, rather than holding startup or a request's thread.
+const KMS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn aws_kms_config(conf: aws_config::SdkConfig) -> aws_config::SdkConfig {
+    let timeouts = aws_config::timeout::TimeoutConfig::builder().operation_timeout(KMS_TIMEOUT).build();
+    conf.into_builder().timeout_config(timeouts).build()
 }
 
 /// AWS KMS holding the deployment key (`ROLL_SECRET_KEY_KMS`: the base64 `CiphertextBlob` of `aws
@@ -437,11 +466,11 @@ pub struct CustomerKms {
 
 impl CustomerKms {
     pub fn new(conf: Option<aws_config::SdkConfig>) -> CustomerKms {
-        CustomerKms { conf: tokio::sync::OnceCell::new_with(conf) }
+        CustomerKms { conf: tokio::sync::OnceCell::new_with(conf.map(aws_kms_config)) }
     }
 
     async fn client(&self, key: &str) -> Result<aws_sdk_kms::Client, String> {
-        let conf = self.conf.get_or_init(|| aws_config::load_defaults(aws_config::BehaviorVersion::latest())).await;
+        let conf = self.conf.get_or_init(|| async { aws_kms_config(aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await) }).await;
         // arn:aws:kms:<region>:<account>:key/<id>: the key's own region.
         let region = key.split(':').nth(3).filter(|r| !r.is_empty()).ok_or("the key's ARN names no region")?;
         Ok(aws_sdk_kms::Client::from_conf(aws_sdk_kms::config::Builder::from(conf).region(aws_sdk_kms::config::Region::new(region.to_string())).build()))
@@ -689,6 +718,13 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     if let Ok(n) = std::env::var("ROLL_SECRETS_READS_PER_MINUTE") {
         secrets.set_reads_per_minute(n.trim().parse().map_err(|_| anyhow::anyhow!("ROLL_SECRETS_READS_PER_MINUTE is a number of reads a minute (0: no limit), not {n:?}"))?);
     }
+    // Reads of values (reveals, exports, resolves, backups) answer only once their audit row is
+    // committed, else 503 (docs/secrets.md, "Audit log"): off unless set.
+    secrets.set_audit_required(match std::env::var("ROLL_SECRETS_AUDIT_REQUIRED").unwrap_or_default().trim() {
+        "" | "0" | "false" | "off" => false,
+        "1" | "true" | "on" => true,
+        v => anyhow::bail!("ROLL_SECRETS_AUDIT_REQUIRED is on or off, not {v:?}"),
+    });
     // Where clients reach rolld: a CA's certificates name its CRL there.
     secrets.set_public_api(args.code_public_url.clone().unwrap_or_else(|| format!("http://{}:{}", args.public_host, args.api.port())));
     // How often roll's issuer key rotates (90 days unless set).
@@ -1074,8 +1110,9 @@ impl Postgres {
     /// A lease's handle, checked before any SQL runs on its word as the superuser: its role is
     /// one `issue` makes ([`issued_role`]) and its endpoint is a branch's of the linked project.
     /// [`Held::Nothing`]: it names neither, so nothing was issued. [`Held::Gone`]: the project
-    /// (404) or the branch is gone, and its endpoint with every role on it, so there's nothing
-    /// left to end. A role name roll didn't make is refused whatever else is gone.
+    /// (roll Postgres's own 404, [`product_gone`]) or the branch is gone, and its endpoint with
+    /// every role on it, so there's nothing left to end. A role name roll didn't make is refused
+    /// whatever else is gone.
     fn handle<'a>(&self, project: &str, h: &'a Json) -> roll_secrets::Result<Held<'a>> {
         let (Some(role), Some(endpoint)) = (h["role"].as_str(), h["endpoint"].as_str()) else { return Ok(Held::Nothing) };
         if !issued_role(role) {
@@ -1083,8 +1120,8 @@ impl Postgres {
         }
         let path = format!("/v1/projects/{}", enc(project));
         let p = match self.0.call_status(Method::GET, &path, None)? {
-            (s, _) if s == axum::http::StatusCode::NOT_FOUND => return Ok(Held::Gone),
-            (s, v) if !s.is_success() => return Err(Error::Link(format!("GET /v1/projects/{{id}}: {} {}", s.as_u16(), v.get("error").and_then(Json::as_str).unwrap_or(s.as_str())))),
+            (s, v) if product_gone(s, &v) => return Ok(Held::Gone),
+            (s, v) if !s.is_success() => return Err(not_done("GET /v1/projects/{id}", s, &v)),
             (_, v) => v,
         };
         if !p["branches"].as_array().into_iter().flatten().any(|b| b["endpoint"]["id"] == endpoint) {
@@ -2477,6 +2514,7 @@ fn over_root(mut root: roll_secrets::Values, own: roll_secrets::Values) -> (roll
     root.values.extend(own.values);
     root.problems.extend(own.problems);
     root.leases.extend(own.leases);
+    root.lease_ends.extend(own.lease_ends);
     root.dynamic.extend(own.dynamic);
     root.withheld.extend(own.withheld);
     root.sensitive.extend(own.sensitive);
@@ -2917,6 +2955,26 @@ impl apps_control::integrations::SecretSource for ForApps {
                 }));
             }
             Ok(out)
+        })
+        .await?
+    }
+
+    /// A moved service's link keys out of its folder in a project it left, as whoever made or
+    /// offered the move (`Secrets::delete_keys_as_maker`: their rights checked now, audited as
+    /// `apps:move:<id>` acting for them), their issued credentials ending at once. Unlike a folder
+    /// write, this doesn't ask whether the project still stands for the service (after a transfer
+    /// it doesn't): it deletes only, in the maker's own project at their own rights, and only keys
+    /// roll apps listed as its links' there.
+    async fn delete_keys_as_maker(&self, maker: &str, project: &str, env: &str, service: &str, keys: Vec<String>) -> anyhow::Result<Result<usize, String>> {
+        let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
+        let (maker, project, env, service) = (maker.to_string(), project.to_string(), env.to_string(), service.to_string());
+        tokio::task::spawn_blocking(move || {
+            let folder = apps_control::model::service_folder(&service);
+            match secrets.delete_keys_as_maker(&project, &env, &folder, &keys, &maker, &format!("apps:move:{service}"), true) {
+                Ok(Ok(n)) => Ok(Ok(n)),
+                Ok(Err(kept)) => Ok(Err(format!("{}: {}", kept.name(), kept.why()))),
+                Err(e) => Err(anyhow::anyhow!("{e}")),
+            }
         })
         .await?
     }
@@ -3582,15 +3640,10 @@ impl roll_secrets::Workloads for Workloads {
         }
     }
 
-    /// Each token as roll-access answers it now: gone once revoked or expired, or (a person's own)
-    /// once its person can't sign in.
-    fn grants(&self) -> roll_secrets::Result<Vec<roll_auth::Grant>> {
-        let list = self.0.store.list().map_err(|e| Error::Internal(format!("listing roll-access's tokens: {e}")))?;
-        Ok(self.now(list.into_iter().filter(|g| g.revoked_at.is_none())))
-    }
-
     fn outliving(&self, days: u32) -> roll_secrets::Result<Vec<roll_secrets::guardrails::Outliving>> {
-        let list = self.0.store.list().map_err(|e| Error::Internal(format!("listing roll-access's tokens: {e}")))?;
+        // Every unrevoked one, whole: the operator's report names each token that outlives the
+        // guardrail, and a page would leave some out.
+        let list = self.0.store.unrevoked().map_err(|e| Error::Internal(format!("listing roll-access's tokens: {e}")))?;
         let (now, past) = (code_sql::now_ms(), code_sql::now_ms() + i64::from(days) * 86_400_000);
         Ok(list
             .into_iter()
@@ -4056,7 +4109,7 @@ fn bind_for_code(secrets: &Secrets, resource: &roll_secrets::ResourceRef, refere
 /// it is until the relay asks again (so does "roll secrets is starting", before this is reached).
 fn machine_refusal(e: roll_secrets::Refusal) -> anyhow::Error {
     match e {
-        roll_secrets::Refusal::Failed(e @ (Error::Db(_) | Error::Internal(_) | Error::Unavailable(_) | Error::TooMany(_) | Error::Link(_))) => e.into(),
+        roll_secrets::Refusal::Failed(e @ (Error::Db(_) | Error::Internal(_) | Error::Unavailable(_) | Error::TooMany(_) | Error::Link(_) | Error::Throttled(..))) => e.into(),
         e => code_control::Refused(e.to_string()).into(),
     }
 }

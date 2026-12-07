@@ -12,6 +12,7 @@ pub mod codebuild;
 pub mod docker;
 pub mod egress;
 pub mod ingress;
+pub mod layout;
 pub mod engine;
 pub mod fake;
 pub mod fargate;
@@ -481,6 +482,12 @@ pub trait Runtime: Send + Sync {
     async fn exec_output(&self, _name: &str, _command: &str, _timeout: std::time::Duration, _max: usize) -> anyhow::Result<ExecOutput> {
         anyhow::bail!("this runtime can't run a command in a container")
     }
+    /// [`Runtime::exec_output`] with `env` in the command's environment: a value that must never be
+    /// on a command line or in Docker's exec record (a template's new password), in a 0600 env file
+    /// removed once it ran.
+    async fn exec_output_env(&self, _name: &str, _command: &str, _env: &[(&str, &str)], _timeout: std::time::Duration, _max: usize) -> anyhow::Result<ExecOutput> {
+        anyhow::bail!("this runtime can't run a command in a container")
+    }
     /// A connection to `port` inside a running instance (any port, any network: its own
     /// namespace's loopback), as a byte stream.
     async fn dial(&self, _name: &str, _port: u16) -> anyhow::Result<Box<dyn ShellStream>> {
@@ -731,14 +738,18 @@ impl std::fmt::Debug for BuildJob {
     }
 }
 
-/// Names that steer a process (the loader, Go's runtime, the shell, TLS trust, the docker CLI's
-/// own settings): never set in the environment of a process of roll's, so never a build argument.
-/// Every value still reaches the build as a BuildKit secret, which isn't an environment.
+/// Names that steer a process (the loader, glibc's tunables, Go's runtime, the shell and its
+/// prompts, TLS trust, the docker CLI's own settings): never set in the environment of a process
+/// of roll's, so never a build argument. Every value still reaches the build as a BuildKit
+/// secret, which isn't an environment. Narrower than `roll run`'s list (roll-cli's
+/// `steering.json`): that one guards a person's machine and refuses `NODE_`, `PYTHON` and the
+/// like, which are ordinary `ARG`s in a Dockerfile.
 pub fn steers_a_process(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
     const PREFIXES: [&str; 16] = ["DOCKER_", "BUILDKIT_", "BUILDX_", "COMPOSE_", "LD_", "DYLD_", "GCONV_", "MALLOC_", "SSL_", "XDG_", "BASH_FUNC_", "AWS_", "OTEL_", "GRPC_", "SSH_", "GIT_"];
-    const NAMES: [&str; 30] = [
-        "PATH", "HOME", "USER", "SHELL", "TMPDIR", "ENV", "BASH_ENV", "IFS", "CDPATH", "SHELLOPTS", "BASHOPTS", "PS4", "PROMPT_COMMAND", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+    const NAMES: [&str; 46] = [
+        "PATH", "HOME", "USER", "SHELL", "TMPDIR", "ENV", "BASH_ENV", "ZDOTDIR", "IFS", "CDPATH", "SHELLOPTS", "BASHOPTS", "PROMPT_COMMAND", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+        "PS0", "PS1", "PS2", "PS3", "PS4", "PROMPT", "PROMPT2", "PROMPT3", "PROMPT4", "RPROMPT", "RPROMPT2", "RPS1", "RPS2", "SPROMPT", "PROMPT_EOL_MARK", "GLIBC_TUNABLES",
         "HOSTALIASES", "LOCPATH", "LOCALDOMAIN", "NLSPATH", "RES_OPTIONS", "TZDIR", "GODEBUG", "GOGC", "GOMAXPROCS", "GOMEMLIMIT", "GOTRACEBACK", "GORACE", "GOFLAGS",
     ];
     PREFIXES.iter().any(|p| n.starts_with(p)) || NAMES.contains(&n.as_str())
@@ -786,11 +797,23 @@ pub struct Adopted {
     pub started_at: Option<i64>,
 }
 
+/// What a build made.
+#[derive(Clone, Debug, Default)]
+pub struct Built {
+    /// The image reference instances run.
+    pub image: String,
+    /// The images it was built on, each as its Dockerfile named it (`node:22-slim`) and the
+    /// digest the builder resolved it to (`sha256:…`, what the tag's registry served then), read
+    /// from the builder's own record of the build, never from what its steps print. Empty where
+    /// the builder can't say.
+    pub resolved: Vec<(String, String)>,
+}
+
 #[async_trait]
 pub trait Builder: Send + Sync {
     fn name(&self) -> &'static str;
-    /// Build the image, its output going to `log`: the image reference instances run.
-    async fn build(&self, job: &BuildJob, log: &LogSink, cancel: tokio_util::sync::CancellationToken) -> anyhow::Result<String>;
+    /// Build the image, its output going to `log`.
+    async fn build(&self, job: &BuildJob, log: &LogSink, cancel: tokio_util::sync::CancellationToken) -> anyhow::Result<Built>;
     /// Remove an image no deployment needs any more.
     async fn remove_image(&self, image: &str);
     /// A service deleted for good: whatever its builds keep of their own (a registry repository
@@ -870,7 +893,7 @@ mod tests {
         job.own_dockerfile = false;
         assert!(build_args(&job).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
-        for n in ["BASH_ENV", "ld_preload", "GODEBUG", "DOCKER_HOST", "SSL_CERT_FILE", "PATH"] {
+        for n in ["BASH_ENV", "ld_preload", "GODEBUG", "DOCKER_HOST", "SSL_CERT_FILE", "PATH", "glibc_tunables", "PS0", "Prompt"] {
             assert!(steers_a_process(n), "{n}");
         }
         for n in ["NPM_TOKEN", "GOOGLE_API_KEY", "LOCATION", "DATABASE_URL"] {

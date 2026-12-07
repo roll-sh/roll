@@ -40,6 +40,7 @@ export interface Quotas {
   tiers?: ("shared" | "vm")[];
   max_shared?: MaxSize;
   max_vm?: MaxSize;
+  /** The largest disk, in GB: at most 256 (a machine's memory can hold it lower: 64 GB, or 16 GB per GB past 4 GB). */
   max_disk_gb?: number;
   creates_per_minute?: number;
   creates_per_day?: number;

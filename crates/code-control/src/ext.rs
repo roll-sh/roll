@@ -88,6 +88,36 @@ pub struct Timings {
     pub first_output: Option<std::time::Duration>,
     pub cpus: f64,
     pub memory_mb: u32,
+    /// What the run's size costs where it ran, as its provider counts it; `None` where nobody
+    /// said (a Docker node without `ROLL_CODE_RUNNER_RATES`): then it costs nothing.
+    pub billing: Option<Billing>,
+}
+
+/// What an hour of a run's size costs its provider (nano-dollars, [`crate::pricing`]) and how the
+/// provider counts time: Fargate by the second, a minute at least; an operator's own node by the
+/// millisecond.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Billing {
+    pub hourly_cost: i64,
+    pub step: std::time::Duration,
+    pub minimum: std::time::Duration,
+}
+
+impl Billing {
+    /// The time the provider charges for `used` (preparing and running).
+    pub fn billed(&self, used: std::time::Duration) -> std::time::Duration {
+        let step = self.step.as_millis().max(1);
+        let ms = used.as_millis().div_ceil(step) * step;
+        std::time::Duration::from_millis(ms as u64).max(self.minimum)
+    }
+}
+
+/// Whether a run started on the repo's kept state (warm) or from a copy of its tree (cold), and
+/// why, as the runner says it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Warmth {
+    pub warm: bool,
+    pub why: String,
 }
 
 /// A finished run: the check as it ended, its [`Timings`] when it got room on the node, and
@@ -97,6 +127,27 @@ pub struct Ran {
     pub check: Check,
     pub timings: Option<Timings>,
     pub outcome: RunOutcome,
+    /// How it got its workspace, when it got one.
+    pub warmth: Option<Warmth>,
+    /// How its job ended, when it ran: its exit code, or why there is none.
+    pub end: Option<JobEnd>,
+    /// The owner's own runner it ran on (docs/code/ci-runners.md); `None`: roll's own.
+    pub runner: Option<RanOn>,
+}
+
+/// A customer's runner a run went to: its id (what passes are kept under) and its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RanOn {
+    pub id: String,
+    pub name: String,
+}
+
+/// How a job that started ended ([`RunOutcome::Ran`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobEnd {
+    Exited(i32),
+    TimedOut,
+    OutOfMemory,
 }
 
 /// Whether a run says anything about its tree.
@@ -141,14 +192,14 @@ pub enum About {
 
 impl From<Check> for Ran {
     fn from(check: Check) -> Ran {
-        Ran { check, timings: None, outcome: RunOutcome::Ran }
+        Ran { check, timings: None, outcome: RunOutcome::Ran, warmth: None, end: None, runner: None }
     }
 }
 
 impl Ran {
     /// A failure because the check couldn't run.
     pub fn couldnt_run(check: Check, cause: Cause, about: Option<About>) -> Ran {
-        Ran { check, timings: None, outcome: RunOutcome::CouldntRun { cause, about } }
+        Ran { check, timings: None, outcome: RunOutcome::CouldntRun { cause, about }, warmth: None, end: None, runner: None }
     }
 }
 
@@ -157,9 +208,11 @@ impl Ran {
 pub trait Runner: Send + Sync {
     /// The checks to run for this tree, as queued [`Check`]s.
     async fn plan(&self, repo: &RepoRow, tree: &Tree<'_>) -> anyhow::Result<Vec<Check>>;
-    /// Run one check to completion. An `Err` is a failure of roll's, as a
-    /// [`RunOutcome::CouldntRun`] with [`Cause::Roll`] would be.
-    async fn run(&self, repo: &RepoRow, change: Option<&Change>, tree: &Tree<'_>, check: &Check) -> anyhow::Result<Ran>;
+    /// Run one check to completion, its whole output written to `log` as it comes (with the
+    /// check's secret values given to [`crate::ci::RunLog::mask`] before the job starts). An `Err`
+    /// is a failure of roll's, as a [`RunOutcome::CouldntRun`] with [`Cause::Roll`] would be.
+    /// Dropping the future stops the run and frees its room (a cancel, the queue's timeout).
+    async fn run(&self, repo: &RepoRow, change: Option<&Change>, tree: &Tree<'_>, check: &Check, log: &crate::ci::RunLog) -> anyhow::Result<Ran>;
     /// Why the runner can't use this `roll.toml` text (its `[checks.*]` tables), if it can't.
     /// The landing settings only read `[queue]` and `[main]`, so without this a broken check
     /// table would look healthy in the queue's settings until a run failed.

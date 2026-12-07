@@ -52,8 +52,10 @@ pub struct Hosted {
 #[derive(Clone)]
 pub struct AiConfig {
     pub hosted: Option<Hosted>,
-    /// Seals owners' own keys (`ROLL_SECRET_KEY`); without it bring-your-own-key is refused.
-    pub secret_key: Option<String>,
+    /// Seals owners' own keys: the deployment key rolld holds (`ROLL_SECRET_KEY`, or a wrapped
+    /// or sealed one; the previous and next ones open too). Without it bring-your-own-key is
+    /// refused.
+    pub secret_key: Option<roll_keyring::DeploymentKeys>,
     /// Reviews running at once.
     pub concurrency: usize,
     pub rates: Rates,
@@ -151,7 +153,6 @@ impl AiConfig {
                 secondary_model: get("ROLL_REVIEW_SECONDARY_MODEL"),
             }),
         };
-        c.secret_key = get("ROLL_SECRET_KEY");
         if let Some(n) = get("ROLL_REVIEW_CONCURRENCY").and_then(|v| v.parse().ok()) {
             c.concurrency = n;
         }
@@ -303,7 +304,7 @@ impl Code {
 
 impl Ai {
     pub fn new(config: &crate::Config) -> Ai {
-        let (sealer, sealer_error) = match config.review.secret_key.as_deref().map(Sealer::new) {
+        let (sealer, sealer_error) = match config.review.secret_key.as_ref().map(Sealer::with_keys) {
             Some(Ok(s)) => (Some(s), None),
             Some(Err(e)) => (None, Some(e.to_string())),
             None => (None, None),
@@ -1007,7 +1008,6 @@ mod tests {
         let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|(a, _)| *a == k).map(|(_, v)| v.to_string());
         let c = AiConfig::from_lookup(env(&[
             ("ANTHROPIC_API_KEY", "sk-1-hosted-key"),
-            ("ROLL_SECRET_KEY", "server-secret-key-0123456789abcdef"),
             ("ROLL_REVIEW_MODEL", "claude-sonnet-5-5"),
             ("ROLL_REVIEW_CONCURRENCY", "4"),
         ]));

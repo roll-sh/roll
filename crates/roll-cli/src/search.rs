@@ -162,6 +162,104 @@ pub enum Search {
     /// kept by roll (they hold while it sleeps), sent to webhooks and chat channels.
     #[command(subcommand)]
     Alerts(Alerts),
+    /// Push the cluster's metrics, slow log and audit log to an OpenTelemetry collector over
+    /// OTLP/HTTP (docs/search/guides/metrics-prometheus-datadog.md, "Push over OTLP").
+    #[command(subcommand)]
+    Export(Export),
+}
+
+#[derive(Subcommand)]
+pub enum Export {
+    /// The export's status, its collector, its headers' names and each stream's state.
+    Get { cluster: String },
+    /// Sets the export, or changes it (each stream keeps its place). Header values are read from
+    /// a file, never from the command line: `--header-file collector.headers`, one `Name: value`
+    /// a line (`-` reads them from stdin).
+    Set {
+        cluster: String,
+        /// The collector's base URL, as you'd give OTEL_EXPORTER_OTLP_ENDPOINT (an https URL on a
+        /// public address; roll adds /v1/metrics and /v1/logs).
+        #[arg(long)]
+        url: String,
+        /// metrics, slowlog and/or audit, comma separated (default all three).
+        #[arg(long, value_delimiter = ',')]
+        streams: Vec<String>,
+        /// The collector's headers (its key), one `Name: value` a line; `-` reads stdin. They
+        /// replace every header the export has. Left out, the ones it has stay, on the same
+        /// collector only: another scheme, host or port needs its headers again.
+        #[arg(long, conflicts_with = "no_headers")]
+        header_file: Option<String>,
+        /// Send no headers (replaces the ones it has).
+        #[arg(long)]
+        no_headers: bool,
+    },
+    /// Sends one test log record to the collector and waits (up to 30 s) for its answer; fails
+    /// when the collector refuses it.
+    Test { cluster: String },
+    /// Moves a stream (metrics, slowlog or audit) past the batch its collector refuses: the
+    /// collector never gets those records. What came after it is sent as usual.
+    Skip { cluster: String, stream: String },
+    /// Stops the export; each stream's place goes with it.
+    Delete { cluster: String },
+}
+
+/// The collector's headers from `Name: value` lines (blank lines and `#` comments skipped). An
+/// error names the line, never what's on it: it may hold a key.
+fn parse_headers(text: &str) -> anyhow::Result<serde_json::Map<String, Value>> {
+    let mut out = serde_json::Map::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else { bail!("--header-file line {}: not `Name: value`", i + 1) };
+        let (name, value) = (name.trim(), value.trim());
+        if name.is_empty() || value.is_empty() {
+            bail!("--header-file line {}: a header needs a name and a value", i + 1);
+        }
+        out.insert(name.to_string(), json!(value));
+    }
+    Ok(out)
+}
+
+/// Unix ms as how long ago.
+fn ago_ms(ms: i64) -> String {
+    ago(ms / 1000)
+}
+
+fn print_export(v: &Value) {
+    let e = &v["export"];
+    if e.is_null() {
+        println!("no export: roll search export set <cluster> --url https://… --header-file <file>");
+        return;
+    }
+    println!("status   {}{}", s(&e["status"]), e["paused"].as_str().map(|p| format!(" ({p})")).unwrap_or_default());
+    println!("url      {}", s(&e["url"]));
+    let names: Vec<&str> = e["headers"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    println!("headers  {}", if names.is_empty() { "none".to_string() } else { format!("{} (values never shown)", names.join(", ")) });
+    let t = &e["test"];
+    if t["state"] == "queued" {
+        println!("test     queued");
+    } else if let Some(at) = t["at"].as_i64() {
+        println!("test     {} {}", if t["ok"] == true { "taken".to_string() } else { format!("failed: {}", s(&t["error"])) }, ago_ms(at));
+    }
+    for name in ["metrics", "slowlog", "audit"] {
+        let st = &e["streams"][name];
+        if st.is_null() {
+            continue;
+        }
+        let state = if st["state"] == "error" { "held" } else { st["state"].as_str().unwrap_or("") };
+        let last = st["last_success_at"].as_i64().map_or("nothing delivered yet".to_string(), |at| format!("delivered {}", ago_ms(at)));
+        let rejected = st["rejected"].as_i64().filter(|r| *r > 0).map(|r| format!(", {r} rejected")).unwrap_or_default();
+        println!("{name:<8} {state:<8} {last}, {} records sent{rejected}", st["records"]);
+        if let Some(err) = st["last_error"].as_str() {
+            let retry = st["retry_at"].as_i64().map(|at| format!("; {} failures in a row, next try at {} UTC", st["failures"], key_time(at))).unwrap_or_default();
+            println!("         last error: {err}{retry}");
+        }
+    }
+    if e["streams"].as_object().is_some_and(|m| m.values().any(|st| st["state"] == "error")) {
+        println!("a held batch goes again on its own; one the collector will never take: roll search export skip <cluster> <stream>");
+    }
 }
 
 #[derive(Subcommand)]
@@ -1554,6 +1652,92 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                 }
             }
         }
+        Search::Export(x) => {
+            let cluster = match &x {
+                Export::Get { cluster } | Export::Set { cluster, .. } | Export::Test { cluster } | Export::Skip { cluster, .. } | Export::Delete { cluster } => cluster.clone(),
+            };
+            let c = find(api, &cluster).await?;
+            let base = format!("/v1/search/clusters/{}/export", urlencoding::encode(&s(&c["id"])));
+            match x {
+                Export::Get { .. } => {
+                    let v = api.get(&base).await?;
+                    if !as_json {
+                        print_export(&v);
+                        return Ok(());
+                    }
+                    v
+                }
+                Export::Set { url, streams, header_file, no_headers, .. } => {
+                    let mut body = json!({ "url": url });
+                    if !streams.is_empty() {
+                        body["streams"] = json!(streams);
+                    }
+                    if no_headers {
+                        body["headers"] = json!({});
+                    } else if let Some(f) = header_file {
+                        let text = if f == "-" {
+                            let mut s = String::new();
+                            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).context("reading the headers from stdin")?;
+                            s
+                        } else {
+                            std::fs::read_to_string(&f).with_context(|| format!("can't read {f}"))?
+                        };
+                        body["headers"] = Value::Object(parse_headers(&text)?);
+                    }
+                    let v = api.call(Method::PUT, &base, Some(body)).await?;
+                    if !as_json {
+                        print_export(&v);
+                        println!("check it: roll search export test {cluster}");
+                        return Ok(());
+                    }
+                    v
+                }
+                Export::Test { .. } => {
+                    api.post(&format!("{base}/test"), json!({})).await?;
+                    let mut v = api.get(&base).await?;
+                    for _ in 0..30 {
+                        if v["export"]["test"]["at"].is_i64() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        v = api.get(&base).await?;
+                    }
+                    let t = v["export"]["test"].clone();
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&t)?);
+                    } else if t["ok"] == true {
+                        println!("the collector took the test record");
+                    } else if t["at"].is_i64() {
+                        // The failure goes to stderr with a non-zero exit, below.
+                    } else {
+                        println!("the test is still queued: roll search export get {cluster} shows the collector's answer");
+                    }
+                    if t["ok"] == false {
+                        bail!("the test failed: {}", s(&t["error"]));
+                    }
+                    return Ok(());
+                }
+                Export::Skip { stream, .. } => {
+                    let v = api.post(&format!("{base}/streams/{}/skip", urlencoding::encode(&stream)), json!({})).await?;
+                    if !as_json {
+                        match v["skipped"].as_i64() {
+                            Some(n) => println!("skipped {n} {} of {stream}: the collector never gets them", if n == 1 { "record" } else { "records" }),
+                            None => println!("skipped the audit object that wouldn't read, unread"),
+                        }
+                        return Ok(());
+                    }
+                    v
+                }
+                Export::Delete { .. } => {
+                    api.call(Method::DELETE, &base, None).await?;
+                    if !as_json {
+                        println!("export of {} removed", s(&c["name"]));
+                        return Ok(());
+                    }
+                    json!({ "deleted": true })
+                }
+            }
+        }
         Search::BrowserKeys(BrowserKeys::Create { cluster, name, application, indices, expires_in, per_minute, per_ip_per_minute }) => {
             let c = find(api, &cluster).await?;
             let mut body = json!({ "name": name });
@@ -2100,6 +2284,13 @@ mod tests {
         assert!(matches!(t.s, Search::Clusters(Clusters::Branch { ref at, .. }) if at.as_deref() == Some("15m")));
         let t = T::try_parse_from(["t", "alerts", "create", "app", "--metric", "p99_ms", "--op", ">", "--threshold", "500", "--window", "5m", "--slack", "chi_1/C1"]).unwrap();
         assert!(matches!(t.s, Search::Alerts(Alerts::Create { ref op, threshold, ref slack, .. }) if op == ">" && threshold == 500.0 && slack.len() == 1));
+        let t = T::try_parse_from(["t", "export", "set", "app", "--url", "https://otlp.example.com", "--streams", "slowlog,audit", "--header-file", "-"]).unwrap();
+        assert!(matches!(t.s, Search::Export(Export::Set { ref streams, ref header_file, .. }) if streams.len() == 2 && header_file.as_deref() == Some("-")));
+        assert!(T::try_parse_from(["t", "export", "set", "app", "--url", "https://x", "--header-file", "h", "--no-headers"]).is_err());
+        let h = parse_headers("# the collector's key\nAuthorization: Bearer a:b\n\nX-Scope-OrgID : t1\n").unwrap();
+        assert_eq!(Value::Object(h), json!({ "Authorization": "Bearer a:b", "X-Scope-OrgID": "t1" }));
+        let e = parse_headers("Authorization Bearer secret-value").unwrap_err().to_string();
+        assert!(e.contains("line 1") && !e.contains("secret-value"), "{e}");
         let t = T::try_parse_from(["t", "request", "app", "GET", "/_cat/indices?v"]).unwrap();
         assert!(matches!(t.s, Search::Request { ref method, ref body, .. } if method == "GET" && body.is_none()));
         let t = T::try_parse_from(["t", "request", "app", "POST", "/_bulk", "@bulk.ndjson"]).unwrap();

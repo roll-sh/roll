@@ -13,18 +13,18 @@ vi.mock("@/lib/org-scope", async (orig) => ({ ...(await orig()), useOrgs: () => 
 vi.mock("@/lib/bots-team", async (orig) => ({ ...(await orig()), useTeamFollow: () => {} }));
 
 const { Link } = await import("@/components/link");
-const { InShell, panelViewOf, resetTeammatePanel, teammatePanel, useHostsPanel } = await import("@/lib/bots-panel");
+const { PanelLinks, panelViewOf, resetTeammatePanel, teammatePanel, useHostsPanel } = await import("@/lib/bots-panel");
 const { TeammateHost } = await import("./teammate-host");
 
 /** A page in its frame, as `AppShell` hosts the panel (each page mounts a frame of its own). */
 function Page({ name }: { name: string }) {
   useHostsPanel();
   return (
-    <InShell.Provider value={true}>
+    <PanelLinks.Provider value={true}>
       <h1>{name}</h1>
       <Link href="/app/bots/acme/rev">Rev</Link>
       <Link href="/b">Elsewhere</Link>
-    </InShell.Provider>
+    </PanelLinks.Provider>
   );
 }
 

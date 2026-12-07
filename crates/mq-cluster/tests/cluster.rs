@@ -721,7 +721,7 @@ fn docker(args: &[&str]) -> Result<String, String> {
 }
 
 extern "C" fn remove_container() {
-    let _ = Command::new("docker").args(["rm", "-f", DDB_CONTAINER]).output();
+    let _ = Command::new("docker").args(["rm", "-fv", DDB_CONTAINER]).output();
 }
 
 fn answers_http(addr: &str) -> bool {

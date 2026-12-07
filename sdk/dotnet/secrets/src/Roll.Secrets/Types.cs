@@ -82,6 +82,7 @@ public sealed class SecretValues
         Values = new ReadOnlyDictionary<string, string>(new Dictionary<string, string>(values));
         Problems = lists.Problems;
         Leases = lists.Leases;
+        LeaseEnds = lists.LeaseEnds;
         Dynamic = lists.Dynamic;
         Linked = lists.Linked;
         Links = lists.Links;
@@ -112,6 +113,18 @@ public sealed class SecretValues
         }
         Problems = problems.ToArray();
         Leases = Json.Strings(o, "leases").ToArray();
+        var ends = new Dictionary<string, DateTimeOffset>();
+        if (o.ValueKind == JsonValueKind.Object && o.TryGetProperty("lease_ends", out var e) && e.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var p in e.EnumerateObject())
+            {
+                if (p.Value.ValueKind == JsonValueKind.Number && p.Value.TryGetInt64(out long ms))
+                {
+                    ends[p.Name] = DateTimeOffset.FromUnixTimeMilliseconds(ms);
+                }
+            }
+        }
+        LeaseEnds = new ReadOnlyDictionary<string, DateTimeOffset>(ends);
         Dynamic = Json.Strings(o, "dynamic").ToArray();
         Linked = Json.Strings(o, "linked").ToArray();
         Links = links.ToArray();
@@ -146,6 +159,12 @@ public sealed class SecretValues
 
     /// <summary>The leases of the dynamic credentials issued for this answer.</summary>
     public IReadOnlyList<string> Leases { get; }
+
+    /// <summary>
+    /// When each of <see cref="Leases"/> ends, as the lease list's <c>expires_at</c>; empty from a
+    /// server before it.
+    /// </summary>
+    public IReadOnlyDictionary<string, DateTimeOffset> LeaseEnds { get; }
 
     /// <summary>
     /// Keys that hold a dynamic credential. A read with <see cref="ValuesOptions.Dynamic"/> false
@@ -184,9 +203,12 @@ public sealed class SecretValues
     /// </summary>
     public string Digest { get; }
 
-    /// <summary>Names keys, never values.</summary>
+    /// <summary>
+    /// Names keys, never values, as every client's <c>Values{keys: […], problems: n, leases: n}</c>:
+    /// lease ids are counted, not printed (they're the handle for renew and revoke).
+    /// </summary>
     public override string ToString() =>
-        $"SecretValues {{ Keys = [{string.Join(", ", Values.Keys)}], Problems = {Problems.Count}, Leases = [{string.Join(", ", Leases)}], Dynamic = [{string.Join(", ", Dynamic)}], Linked = [{string.Join(", ", Linked)}] }}";
+        $"Values{{keys: [{string.Join(", ", Values.Keys.Order(StringComparer.Ordinal))}], problems: {Problems.Count}, leases: {Leases.Count}}}";
 }
 
 /// <summary>

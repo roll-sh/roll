@@ -126,6 +126,17 @@ it("a solid red button's label is on the fill that reads (AA)", () => {
   expect(found, "White text on `bg-danger` is 3.5:1 in dark mode: use `bg-danger-fill` (globals.css).").toEqual([]);
 });
 
+it("a focus outline over `outline-none` names its style, so it shows", () => {
+  const found = files.flatMap((f) => f.src.split("\n").flatMap((l, i) => (/\boutline-none\b/.test(l) && /\bfocus(-visible|-within)?:outline-\d/.test(l) && !/\bfocus(-visible|-within)?:outline-(solid|dashed|dotted|double)\b/.test(l) ? [`${f.rel}:${i + 1}`] : [])));
+  expect(found, "Tailwind 4's `outline-none` sets the outline's style to none, so a focus `outline-2` alone draws nothing: add `focus-visible:outline-solid` (or use `outline-hidden`).").toEqual([]);
+});
+
+it("requests to roll's API check their path (apiUrl), so an id from an address can't walk it", () => {
+  const raw = /\b(?:fetch|open)\(\s*(?:"[A-Z]+",\s*)?`\$\{ROLL_API\}/;
+  const found = [...sources(srcRoot)].flatMap((p) => readFileSync(p, "utf8").split("\n").flatMap((l, i) => (raw.test(l) ? [`${relative(srcRoot, p)}:${i + 1}`] : [])));
+  expect(found, "Build the URL with `apiUrl(path)` from lib/roll-api (it refuses a `.`/`..` segment), not `${ROLL_API}${…}`.").toEqual([]);
+});
+
 it("hovers and selections use the foreground colour, which shows in light mode too", () => {
   const found = files.flatMap((f) => (f.src.match(/\bbg-white\/\[[^\]]+\]/g) ?? []).map((m) => `${f.rel}: ${m}`));
   expect(found, "`bg-white/[…]` is white on white in light mode: use `bg-fg/[…]` (the same alpha reads the same in dark).").toEqual([]);
@@ -374,3 +385,9 @@ it("a native select says what it picks (a label, or aria-label where none shows)
   }
   expect(found, "A `<select>` with no name reads as \"combo box\" to a screen reader (axe `select-name`, critical): wrap it in a `<label>` with its words, or give it `aria-label` when its row says it already.").toEqual([]);
 }, 30_000);
+
+it("an address on this install says this install's name, not roll.sh", () => {
+  // `files` leaves out marketing, whose pages are roll.sh's own. A link to roll's site stays.
+  const found = files.flatMap((f) => [...f.src.matchAll(/(?<!https:\/\/(?:docs\.)?)\broll\.sh\//g)].map((m) => `${f.rel}:${f.src.slice(0, m.index).split("\n").length}`));
+  expect(found, "Self-hosted, a page lives on the server's own name: `const site = useSiteHost()` (lib/site.ts), then `${site}/${name}`.").toEqual([]);
+});

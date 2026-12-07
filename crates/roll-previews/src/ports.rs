@@ -221,6 +221,14 @@ pub trait Brancher: Send + Sync {
         Ok(None)
     }
 
+    /// The [`Self::snapshot`] of the preview's branch `from` named `name`, if one exists (a copy
+    /// a crash left behind). By default a branch of `from` itself, as Redis, NoSQL, buckets and
+    /// search make one; a product whose copies are branches of `parent` (Postgres: the project's)
+    /// looks there instead. Never `from` itself, nor `parent`.
+    async fn find_snapshot(&self, _parent: &str, from: &str, name: &str) -> anyhow::Result<Option<String>> {
+        self.find(from, name).await
+    }
+
     /// Mask columns of a branch (its parent stays as it is): NoSQL adds them to the branch's read
     /// policy, Postgres rewrites them in the branch (`crate::mask`), search rewrites the fields in
     /// the branch's documents. `kept` is what branching kept (a search branch's credentials).
@@ -558,6 +566,10 @@ pub struct ShotOptions {
     /// variables resolved.
     #[serde(default)]
     pub login: Option<Login>,
+    /// Only `pages`: the first page's checks and phone width aren't taken (a flows' run on a
+    /// copy of the data, beside the run that takes them).
+    #[serde(default)]
+    pub pages_only: bool,
 }
 
 /// A screenshot run's sign-in (`github.login`) with its `$NAME`s in place: it may hold a

@@ -241,7 +241,8 @@ impl Db {
                 Ok(Status {
                     context: r.get(0)?,
                     state: r.get(1)?,
-                    target_url: r.get(2)?,
+                    // Stored before links were checked: shown without one.
+                    target_url: r.get::<_, Option<String>>(2)?.filter(|u| crate::model::web_link(u)),
                     description: r.get(3)?,
                     creator: r.get(4)?,
                     created_at: r.get(5)?,
@@ -1010,13 +1011,8 @@ impl Code {
             return Err(Error::Invalid("context is at most 100 characters".into()));
         }
         let target_url = match s("target_url") {
-            Some(u) => {
-                let parsed = url::Url::parse(u).map_err(|e| Error::Invalid(format!("target_url: {e}")))?;
-                if !matches!(parsed.scheme(), "http" | "https") {
-                    return Err(Error::Invalid("target_url must be http(s)".into()));
-                }
-                Some(u.to_string())
-            }
+            Some(u) if crate::model::web_link(u) => Some(u.to_string()),
+            Some(_) => return Err(Error::Invalid(crate::model::not_a_link("target_url"))),
             None => None,
         };
         let description: Option<String> = s("description").map(|d| d.chars().take(1000).collect());

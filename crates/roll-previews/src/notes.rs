@@ -487,7 +487,7 @@ impl Draft {
         let last = |l: &mut Vec<String>, most: usize| {
             let over = l.len().saturating_sub(most);
             l.drain(..over);
-            l.iter_mut().for_each(|s| cut(s, 200));
+            l.iter_mut().for_each(|s| *s = page_line(s));
         };
         cut(&mut d.path, 2000);
         cut(&mut d.selector, 300);
@@ -501,6 +501,14 @@ impl Draft {
     }
 }
 
+/// A line of what went wrong on a page (an error, a request, a step), as a note and a replay's
+/// timeline keep it: on one line, its runs of whitespace one space, cut to
+/// [`PAGE_LINE_CHARS`] characters. The page's words: shown as text, never anything else.
+pub fn page_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(PAGE_LINE_CHARS).collect()
+}
+pub const PAGE_LINE_CHARS: usize = 200;
+
 /// The most of its reviewer's own requests through roll a note carries, newest first.
 pub const NOTE_REQUESTS: usize = 50;
 /// How far back they go from when the note's form opened (ms).
@@ -510,16 +518,15 @@ pub const NOTE_REQUESTS_MS: i64 = 120_000;
 /// of HTTP's own said as `OTHER` (a method is the client's word, and a note's lines are read
 /// where its words are).
 pub fn note_requests(lines: impl IntoIterator<Item = crate::RequestLine>) -> Vec<crate::RequestLine> {
-    lines
-        .into_iter()
-        .take(NOTE_REQUESTS)
-        .map(|mut l| {
-            if !matches!(l.method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS") {
-                l.method = "OTHER".into();
-            }
-            l
-        })
-        .collect()
+    lines.into_iter().take(NOTE_REQUESTS).map(request_line).collect()
+}
+
+/// A request line with a method that isn't one of HTTP's own said as `OTHER`.
+pub fn request_line(mut l: crate::RequestLine) -> crate::RequestLine {
+    if !matches!(l.method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS") {
+        l.method = "OTHER".into();
+    }
+    l
 }
 
 /// The largest picture a reviewer may send of their own tab.

@@ -12,7 +12,7 @@ fn s(v: &Value) -> String {
 /// sequence's start among them) or a bidirectional override becomes U+FFFD, so nothing in it can set
 /// the terminal's title, write its clipboard, move its cursor or reorder what's shown. Lines and
 /// tabs stay.
-fn printable(t: &str) -> String {
+pub(crate) fn printable(t: &str) -> String {
     t.replace("\r\n", "\n")
         .chars()
         .map(|c| if (c.is_control() && c != '\n' && c != '\t') || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') { '\u{fffd}' } else { c })
@@ -38,7 +38,7 @@ fn note_text(arg: &str) -> anyhow::Result<String> {
 /// One line of a preview's log as the terminal gets it: its colours (SGR, `ESC [ … m`) kept, as
 /// logs have them, and every other escape (the title, the clipboard (OSC 52), links, cursor moves)
 /// and control character dropped or shown as U+FFFD.
-fn log_line(t: &str) -> String {
+pub(crate) fn log_line(t: &str) -> String {
     let mut out = String::with_capacity(t.len());
     let mut it = t.chars().peekable();
     while let Some(c) = it.next() {

@@ -130,6 +130,28 @@ pub enum Access {
     Policy(Box<crate::access::AccessPolicy>),
     Audit(Box<crate::access::Audit>),
     Sinks(crate::access::Sinks),
+    /// People's credentials (an admin's).
+    #[command(subcommand)]
+    People(AccessPeople),
+}
+
+#[derive(Subcommand)]
+pub enum AccessPeople {
+    /// Cut a person off at once without disabling them: every token, `roll login`, MCP connection
+    /// and machine client of theirs is revoked, their pending approvals close, their sessions end,
+    /// and so do their own sign-ins to the MCP gateway's upstreams, their roll code tokens and
+    /// their agent machines' links. Safe to run again.
+    ///   roll access people revoke ada --why "laptop stolen"
+    Revoke {
+        /// A `usr_…` id or a handle.
+        user: String,
+        /// Why: it's on every revoked token and in the audit log.
+        #[arg(long)]
+        why: String,
+        /// Leave their sessions signed in (only their credentials end).
+        #[arg(long)]
+        keep_sessions: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -472,6 +494,35 @@ pub async fn access(api: &Api, as_json: bool, cmd: Access) -> anyhow::Result<()>
                 println!("{}", serde_json::to_string_pretty(&v)?);
             } else {
                 v.as_array().into_iter().flatten().for_each(print_elevation);
+            }
+        }
+        Access::People(AccessPeople::Revoke { user, why, keep_sessions }) => {
+            let id = if user.starts_with("usr_") {
+                user.clone()
+            } else {
+                let all = api.get("/v1/accounts/users").await?;
+                let found = all.as_array().into_iter().flatten().find(|u| u["handle"] == user.as_str()).map(|u| s(&u["id"]));
+                found.ok_or_else(|| anyhow::anyhow!("nobody has the handle {user}"))?
+            };
+            let out = api.post(&format!("/v1/access/people/{id}/revoke"), json!({ "why": why, "sessions": !keep_sessions })).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                return Ok(());
+            }
+            let e = &out["ended"];
+            let n = |k: &str| e[k].as_u64().unwrap_or(0);
+            println!("{id}: revoked {} token(s), {} connection(s) and {} machine client(s); closed {} approval(s)", n("tokens"), n("connections"), n("machine_clients"), n("approvals"));
+            if let Some(k) = e["sessions"].as_u64() {
+                println!("ended {k} session(s)");
+            }
+            if let Some(k) = e["upstream_sign_ins"].as_u64() {
+                println!("ended {k} sign-in(s) to MCP servers roll fronts");
+            }
+            if let Some(k) = e["code_tokens"].as_u64() {
+                println!("revoked {k} roll code token(s)");
+            }
+            if let Some(k) = e["machine_links"].as_u64() {
+                println!("closed {k} agent machine link(s)");
             }
         }
         Access::End { id, why } => {

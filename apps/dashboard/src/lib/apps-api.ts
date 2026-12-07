@@ -6,7 +6,7 @@
 import { operatorHeaders, withSession } from "./code-token";
 import { readDotenv } from "./dotenv";
 import { deployStatus, enc, env, PRODUCTION, qs, servicesApi, sshInfo, svc } from "./apps-services";
-import { ApiError, apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
+import { ApiError, apiHeaders, call, onApiStatus, apiUrl, ROLL_API } from "./roll-api";
 
 export { deployStatus, hostOf, instanceStateLabel, instanceTone, mainEnvironment, PRODUCTION, servicesApi, sourceLabel } from "./apps-services";
 import { followScreen, streamSse, type ScreenHandlers } from "./sse";
@@ -415,7 +415,7 @@ export interface Service {
   source: Source;
   build: Build;
   run: Run;
-  /** The template it was made from: `mysql` or `mongodb`, a database on a volume, private for good; a link to it gives `DATABASE_URL` (MySQL) or `MONGODB_URL`. */
+  /** The template it was made from: `mysql`, `mongodb` or `rabbitmq`, a database (broker) on a volume, private for good; a link to it gives `DATABASE_URL` (MySQL), `MONGODB_URL` or `AMQP_URL` (RabbitMQ). */
   template?: ServiceTemplate;
   /** The private registry login its image pulls with (the password is never returned). */
   registry: { server: string; username: string } | null;
@@ -460,8 +460,8 @@ export interface ProjectImport {
   databases: Record<string, { kind: "postgres" | "redis" | "bucket" | "stream" | "nosql" | "search" }>;
 }
 
-/** A database roll runs as a service (docs/apps/README.md, "MySQL" and "MongoDB"). */
-export type ServiceTemplate = "mysql" | "mongodb";
+/** A database or broker roll runs as a service (docs/apps/README.md, "MySQL", "MongoDB" and "RabbitMQ"). */
+export type ServiceTemplate = "mysql" | "mongodb" | "rabbitmq";
 
 export interface NewService {
   project: string;
@@ -1375,6 +1375,18 @@ export interface Rotation {
   live: boolean;
 }
 
+/** What a template's password rotation did (`POST …/template/rotate`, docs/apps/http-api.md). */
+export interface TemplateRotation {
+  template: ServiceTemplate;
+  /** The user its links get now (MongoDB's and RabbitMQ's take turns: `app`, `app_2`). */
+  user: string;
+  /** The linked services' redeploys, followed until they settled. */
+  deployments: { service: string; environment: string; id: string; status: DeployStatus }[];
+  /** Linked services not redeployed, and why: they keep the old password until their next deploy. */
+  waiting: string[];
+  live: boolean;
+}
+
 /** `reference`: one of its own with `${{ … }}` in it, filled in at the deploy. */
 export type VariableSource = "service" | "secret" | "link" | "roll" | "reference";
 
@@ -2218,7 +2230,7 @@ export const appsApi = {
   remove: (id: string) =>
     call<{ secrets: { deleted: string[]; kept: { environment: string; kept: string }[] } } | null>("DELETE", svc(id)),
   /** Move it to another project of the same owner (refused, naming them, while it's tied to its own). */
-  move: (id: string, project: string) => call<{ id: string; project: string; redeployed: { environment: string; deployment: string }[] }>("POST", `${svc(id)}/move`, { project }),
+  move: (id: string, project: string) => call<{ id: string; project: string; redeployed: { environment: string; deployment: string }[]; left_out?: string[] }>("POST", `${svc(id)}/move`, { project }),
   /** Offer it to a project of another owner, whose admin accepts it within 7 days. */
   offerTransfer: (id: string, project: string) => call<Transfer>("POST", `${svc(id)}/transfer`, { project }),
   serviceTransfers: (id: string) => call<Transfer[]>("GET", `${svc(id)}/transfers`),
@@ -2345,6 +2357,8 @@ export const appsApi = {
   pushStates: (id: string, e: string) => call<PushState[]>("GET", `${env(id, e)}/push`),
   /** A new `ROLL_CONFIG_URL` token (a leaked address): the old one reads until a deploy made after it is live. */
   rotateConfig: (id: string, e: string) => call<Environment>("POST", `${env(id, e)}/config/rotate`),
+  /** A template's password changed in its server, the services that link it redeployed with it; the old one revoked once nothing that linked it before runs. */
+  rotateTemplate: (id: string, e: string) => call<TemplateRotation>("POST", `${env(id, e)}/template/rotate`),
   /** `expect`: the deployment of `from` that was looked at; a 409 when `from` runs another now. */
   promote: (id: string, e: string, from: string, expect?: string) => call<Deployment>("POST", `${env(id, e)}/promote`, { from, ...(expect ? { expect } : {}) }),
   backups: (id: string, e: string) => call<Backup[]>("GET", `${env(id, e)}/volume/backups`),
@@ -2394,7 +2408,7 @@ export const appsApi = {
     e: string,
     q: { q?: string; where?: string; since?: number; before?: number; instance?: string; deployment?: string; stream?: string; level?: LogLevel; http?: boolean; by?: string; status?: string; min_ms?: number; tail?: number },
   ): Promise<{ lines: LogLine[]; truncated: boolean }> => {
-    const res = await fetch(`${ROLL_API}${env(id, e)}/logs${qs({ ...q, http: q.http || undefined, tail: q.tail ?? 500 })}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+    const res = await fetch(apiUrl(`${env(id, e)}/logs${qs({ ...q, http: q.http || undefined, tail: q.tail ?? 500 })}`), withSession({ headers: apiHeaders(), cache: "no-store" }));
     onApiStatus(res.status);
     const data = await res.json().catch(() => null);
     if (!res.ok) throw refusal(res, data);
@@ -2402,7 +2416,7 @@ export const appsApi = {
   },
   /** What's at `path` (absolute) in a running instance, as a tar (`GET …/files`, admin); the instance answering is `X-Roll-Instance`. */
   downloadFiles: async (id: string, e: string, path: string, instance?: string): Promise<{ tar: Blob; instance: string | null }> => {
-    const res = await fetch(`${ROLL_API}${env(id, e)}/files${qs({ path, instance })}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+    const res = await fetch(apiUrl(`${env(id, e)}/files${qs({ path, instance })}`), withSession({ headers: apiHeaders(), cache: "no-store" }));
     onApiStatus(res.status);
     if (!res.ok) {
       const data = await res.json().catch(() => null);
@@ -2412,7 +2426,7 @@ export const appsApi = {
   },
   /** A browser check's last failure: its screenshot (PNG) or Playwright trace (zip). */
   checkFailure: async (id: string, e: string, check: string, which: "screenshot" | "trace"): Promise<Blob> => {
-    const res = await fetch(`${ROLL_API}${env(id, e)}/checks/${encodeURIComponent(check)}/${which}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+    const res = await fetch(apiUrl(`${env(id, e)}/checks/${encodeURIComponent(check)}/${which}`), withSession({ headers: apiHeaders(), cache: "no-store" }));
     onApiStatus(res.status);
     if (!res.ok) {
       const data = await res.json().catch(() => null);
@@ -2422,7 +2436,7 @@ export const appsApi = {
   },
   /** A tar written under the directory `path` in a running instance (`PUT …/files`, admin: what's written runs next). */
   uploadFiles: async (id: string, e: string, path: string, tar: Blob, instance?: string): Promise<{ instance: string; path: string }> => {
-    const res = await fetch(`${ROLL_API}${env(id, e)}/files${qs({ path, instance })}`, withSession({ method: "PUT", headers: { ...apiHeaders(), "content-type": "application/x-tar" }, body: tar }));
+    const res = await fetch(apiUrl(`${env(id, e)}/files${qs({ path, instance })}`), withSession({ method: "PUT", headers: { ...apiHeaders(), "content-type": "application/x-tar" }, body: tar }));
     onApiStatus(res.status);
     const data = await res.json().catch(() => null);
     if (!res.ok) throw refusal(res, data);
@@ -2434,7 +2448,7 @@ export const appsApi = {
   uploadDeploy: async (id: string, e: string, body: Blob, message?: string): Promise<Deployment> => {
     const headers: Record<string, string> = { ...apiHeaders(), "content-type": "application/gzip" };
     if (message) headers["x-roll-message"] = encodeURIComponent(message);
-    const res = await fetch(`${ROLL_API}${env(id, e)}/deploys`, withSession({ method: "POST", headers, body }));
+    const res = await fetch(apiUrl(`${env(id, e)}/deploys`), withSession({ method: "POST", headers, body }));
     onApiStatus(res.status);
     const data = await res.json().catch(() => null);
     if (!res.ok) throw refusal(res, data);

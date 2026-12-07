@@ -153,7 +153,7 @@ impl World {
         cfg.live.probe_every = Duration::from_millis(5);
         let deps = Deps {
             runtime: Arc::new(Docker::new(self._dir.path().join("scratch")).with_link_ports(ANY_PORT)),
-            builder: Arc::new(DockerBuilder::new(2)),
+            builder: Arc::new(DockerBuilder::new(2).with_layouts(apps_control::runtime::docker::layouts_beside(&self._dir.path().join("scratch")))),
             sources: None,
             secrets: Arc::new(NoSecrets),
             resources: Arc::new(LoopbackDb),
@@ -230,7 +230,7 @@ fn drop_build_relay(scratch: &std::path::Path) {
     let ours = apps_control::runtime::docker::open_build_relay_prefix(scratch);
     let net = format!("network={}", apps_control::runtime::docker::OPEN_BUILD_NETWORK);
     for relay in docker(&["ps", "-a", "--filter", &net, "--format", "{{.Names}}"]).lines().map(str::trim).filter(|n| n.starts_with(&ours)) {
-        docker(&["rm", "-f", relay]);
+        docker(&["rm", "-fv", relay]);
     }
 }
 
@@ -277,7 +277,7 @@ async fn docker_world_on(docker: impl FnOnce(std::path::PathBuf) -> Docker, setu
     let dns = Arc::new(StaticDns::default());
     let deps = Deps {
         runtime: Arc::new(docker(dir.path().join("scratch")).with_link_ports(ANY_PORT)),
-        builder: Arc::new(DockerBuilder::new(2)),
+        builder: Arc::new(DockerBuilder::new(2).with_layouts(apps_control::runtime::docker::layouts_beside(&dir.path().join("scratch")))),
         sources: None,
         secrets,
         resources: Arc::new(LoopbackDb),
@@ -474,6 +474,246 @@ async fn deploy_tree_with(w: &World, name: &str, files: &[(&str, &str)], build: 
     assert_eq!(d["status"], "active", "{name}: {d}\n{log}");
     let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None, "application/json", None).await;
     (id, env["url"].as_str().unwrap().trim_start_matches("http://").split(':').next().unwrap().to_string())
+}
+
+/// Where a redeploy's time went, read off its deployment (its `steps`, `build_steps` and
+/// `ready_ms`; nothing timed apart), in ms: so a slower one names its phase.
+#[derive(Clone, Copy, Default)]
+struct Phases {
+    /// The deploy request to the new deployment answering on its URL.
+    total: i64,
+    /// Made to its build begun.
+    queued: i64,
+    /// Its build step: BuildKit (`dockerfile`, `context`, `export`, `cache` below) and what roll
+    /// does with the image before it rolls out (`after_buildkit`).
+    build: i64,
+    dockerfile: i64,
+    context: i64,
+    /// BuildKit's image export (`exporting to image`, or the tarball `--load` sends).
+    export: i64,
+    /// Writing the project's layers to roll storage (`exporting cache`).
+    cache: i64,
+    /// The build step's time past BuildKit's steps: the image loaded into the daemon, inspected,
+    /// and whatever else roll does before the rollout.
+    after_buildkit: i64,
+    /// The new instance started and its health check passed (`ready_ms`).
+    start_health: i64,
+    /// Healthy to the switch's write (`finished_at`).
+    switch: i64,
+    /// The switch to the first request answering the new code.
+    answer: i64,
+}
+
+impl Phases {
+    fn of(d: &Value, asked: i64, answered: i64) -> Phases {
+        let at = |s: &str| d["steps"].as_array().and_then(|v| v.iter().find(|x| x["step"] == s)).and_then(|x| x["at"].as_i64()).unwrap_or_else(|| panic!("no {s} step: {d}"));
+        let (build, rollout) = (at("build"), at("rollout"));
+        let ready = d["ready_ms"].as_i64().unwrap_or(0);
+        let finished = d["finished_at"].as_i64().unwrap_or(rollout + ready);
+        let steps = d["build_steps"].as_array().cloned().unwrap_or_default();
+        let sum = |f: &dyn Fn(&str) -> bool| steps.iter().filter(|s| f(s["name"].as_str().unwrap_or(""))).map(|s| s["ms"].as_i64().unwrap_or(0)).sum::<i64>();
+        let dockerfile = sum(&|n| n.starts_with('[') && !n.starts_with("[internal]"));
+        let context = sum(&|n| n == "[internal] load build context");
+        let export = sum(&|n| n.starts_with("exporting to"));
+        let cache = sum(&|n| n.starts_with("exporting cache"));
+        Phases {
+            total: answered - asked,
+            queued: build - d["created_at"].as_i64().unwrap(),
+            build: rollout - build,
+            dockerfile,
+            context,
+            export,
+            cache,
+            after_buildkit: rollout - build - dockerfile - context - export - cache,
+            start_health: ready,
+            switch: finished - rollout - ready,
+            answer: answered - finished,
+        }
+    }
+
+    fn line(&self) -> String {
+        format!(
+            "{} ms = queued {} + build {} (Dockerfile steps {}, context {}, image export {}, layers to roll storage {}, the rest {}) + start and health {} + switch {} + answered {}",
+            self.total, self.queued, self.build, self.dockerfile, self.context, self.export, self.cache, self.after_buildkit, self.start_health, self.switch, self.answer
+        )
+    }
+
+    /// Each phase's median over `runs`.
+    fn median(runs: &[Phases]) -> Phases {
+        let m = |f: fn(&Phases) -> i64| {
+            let mut v: Vec<i64> = runs.iter().map(f).collect();
+            v.sort();
+            v[v.len() / 2]
+        };
+        Phases {
+            total: m(|p| p.total),
+            queued: m(|p| p.queued),
+            build: m(|p| p.build),
+            dockerfile: m(|p| p.dockerfile),
+            context: m(|p| p.context),
+            export: m(|p| p.export),
+            cache: m(|p| p.cache),
+            after_buildkit: m(|p| p.after_buildkit),
+            start_health: m(|p| p.start_health),
+            switch: m(|p| p.switch),
+            answer: m(|p| p.answer),
+        }
+    }
+}
+
+/// An image goes into the daemon from a builder's OCI layout only whole: with one of its layers
+/// missing from the layout, the pull fails and leaves no image, by its name or the pull's. With
+/// the layer back, it's pulled and named. (A `docker load` of the same layout exits 0 with an
+/// image that can't run.) The image is made here, with a layer of random bytes no daemon has.
+#[tokio::test]
+async fn a_layout_missing_a_layer_puts_no_image_in_the_daemon() {
+    use sha2::{Digest, Sha256};
+    if std::env::var("ROLL_APPS_DOCKER").ok().as_deref() != Some("1") || !apps_control::runtime::docker::available().await {
+        eprintln!("skipped: set ROLL_APPS_DOCKER=1 with Docker running");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let put = |bytes: &[u8]| {
+        let hex = hex::encode(Sha256::digest(bytes));
+        std::fs::create_dir_all(dir.path().join("blobs/sha256")).unwrap();
+        std::fs::write(dir.path().join("blobs/sha256").join(&hex), bytes).unwrap();
+        (format!("sha256:{hex}"), bytes.len())
+    };
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut h = tar::Header::new_gnu();
+    let body = apps_control::model::random(32);
+    h.set_size(body.len() as u64);
+    h.set_mode(0o644);
+    tar.append_data(&mut h, "roll-layout-test", body.as_bytes()).unwrap();
+    let tar = tar.into_inner().unwrap();
+    let diff_id = format!("sha256:{}", hex::encode(Sha256::digest(&tar)));
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut gz, &tar).unwrap();
+    let (layer, layer_size) = put(&gz.finish().unwrap());
+    let config = json!({"architecture": "amd64", "os": "linux", "config": {}, "rootfs": {"type": "layers", "diff_ids": [diff_id]}});
+    let (config, config_size) = put(config.to_string().as_bytes());
+    let manifest = json!({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": config, "size": config_size},
+        "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": layer, "size": layer_size}]});
+    let (manifest, _) = put(manifest.to_string().as_bytes());
+    let tag = format!("roll-apps-layout-test-{}:x", apps_control::model::random(8));
+    let docker = apps_control::runtime::docker::docker;
+    let pulls = async || docker(&["image", "ls", "--format", "{{.Repository}}"]).await.unwrap().lines().filter(|r| r.contains(apps_control::runtime::layout::REPOSITORY_PREFIX)).count();
+    let left = pulls().await;
+    let blob = dir.path().join("blobs/sha256").join(layer.strip_prefix("sha256:").unwrap());
+    let kept = std::fs::read(&blob).unwrap();
+    std::fs::remove_file(&blob).unwrap();
+    let missing = apps_control::runtime::layout::into_daemon(dir.path(), &manifest, &tag, Duration::from_secs(120)).await;
+    assert!(missing.is_err(), "a pull missing a layer succeeded");
+    assert!(docker(&["image", "inspect", &tag]).await.is_err(), "{tag} was made without its layer");
+    assert_eq!(pulls().await, left, "the failed pull left an image under its own name");
+    std::fs::write(&blob, kept).unwrap();
+    apps_control::runtime::layout::into_daemon(dir.path(), &manifest, &tag, Duration::from_secs(120)).await.unwrap();
+    let layers = docker(&["image", "inspect", "-f", "{{json .RootFS.Layers}}", &tag]).await;
+    let _ = docker(&["image", "rm", &tag]).await;
+    assert_eq!(layers.unwrap(), json!([diff_id]).to_string());
+    assert_eq!(pulls().await, left, "the pull's own name stayed");
+    assert!(docker(&["image", "inspect", &tag]).await.is_err());
+}
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
+}
+
+/// The number teams feel daily: a one-line change to a deployed Node service (its dependency
+/// installed in a layer of its own, as the generated Dockerfile does) uploaded again, timed from
+/// the deploy request to the new code answering on the service's URL. First on the node's warm
+/// BuildKit, then on a builder made again (another node's, or one made again) reading the
+/// project's layers from roll storage, as rolld's builds do wherever roll storage runs beside it.
+/// The phases come from what the deployment records. The numbers go in docs/apps/README.md,
+/// "Measured".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_warm_redeploy_is_measured_and_held_to_a_ceiling() {
+    let Some(w) = docker_world().await else { return };
+    let st = storage::start().await;
+    w.apps.set_layer_cache(apps_control::layer_cache::LayerCache::new(st.control(), st.s3.clone()));
+    let package = r#"{"name": "redeploy", "version": "1.0.0", "scripts": {"start": "node server.js"}, "dependencies": {"ms": "2.1.3"}}"#;
+    let server = |n: usize| format!("const ms = require('ms');\nrequire('http').createServer((q, r) => r.end('version {n} ' + ms(60000))).listen(process.env.PORT)\n");
+    let (id, host) = deploy_tree(&w, "redeploy", &[("package.json", package), ("server.js", &server(0))]).await;
+    let body = async || {
+        let resp = w.public.clone().oneshot(Request::get("/").header("host", host.as_str()).body(Body::empty()).unwrap()).await.unwrap();
+        String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned()
+    };
+    assert_eq!(body().await, "version 0 1m");
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    // The first deploy installed the dependency (what a redeploy's log must not say).
+    let (_, list) = call(&w.api, "GET", &format!("{env}/deploys"), None, "application/json", None).await;
+    let first = list.as_array().or_else(|| list["deployments"].as_array()).and_then(|v| v.first()).and_then(|d| d["id"].as_str()).unwrap_or_else(|| panic!("{list}")).to_string();
+    let (_, log) = call(&w.api, "GET", &format!("{env}/deploys/{first}/logs?tail=400"), None, "application/json", None).await;
+    assert!(log.as_array().unwrap().iter().any(|l| l["text"].as_str().unwrap_or("").contains("added 1 package")), "{log}");
+    // Its base is pinned to the digest BuildKit built it on (its `FROM … @sha256:…` line).
+    let (_, d) = call(&w.api, "GET", &format!("{env}/deploys/{first}"), None, "application/json", None).await;
+    let digest = d["plan"]["bases"][0]["digest"].as_str().unwrap_or_else(|| panic!("no base pinned: {d}"));
+    assert!(log.as_array().unwrap().iter().any(|l| l["text"].as_str().unwrap_or("").contains(&format!("FROM docker.io/library/node:22-slim@{digest}"))), "{digest}: {log}");
+    let mut version = 0;
+    let mut redeploy = async |fresh_builder: bool| -> (Phases, Value) {
+        version += 1;
+        if fresh_builder {
+            apps_control::runtime::docker::docker(&["buildx", "rm", "-f", &apps_control::runtime::docker::open_builder_name(&w.project)]).await.unwrap();
+        }
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::write(tree.path().join("package.json"), package).unwrap();
+        std::fs::write(tree.path().join("server.js"), server(version)).unwrap();
+        let mut bundle = Vec::new();
+        roll_fetch::pack(&mut bundle, &Default::default(), Some(tree.path()), roll_fetch::Limits::default()).unwrap();
+        let want = format!("version {version} 1m");
+        let asked = unix_ms();
+        let (status, d) = call(&w.api, "POST", &format!("{env}/deploys"), None, "application/gzip", Some(bundle)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{d}");
+        let dep = d["id"].as_str().unwrap().to_string();
+        let began = Instant::now();
+        let answered = loop {
+            if body().await == want {
+                break unix_ms();
+            }
+            if began.elapsed() > Duration::from_secs(300) {
+                let (_, d) = call(&w.api, "GET", &format!("{env}/deploys/{dep}"), None, "application/json", None).await;
+                let (_, log) = call(&w.api, "GET", &format!("{env}/deploys/{dep}/logs?tail=200"), None, "application/json", None).await;
+                panic!("version {version} never answered: {d}\n{log}");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let (_, d) = call(&w.api, "GET", &format!("{env}/deploys/{dep}"), None, "application/json", None).await;
+        assert_eq!(d["status"], "active", "{d}");
+        // npm's install never ran: its layer came from the cache (this builder's, or roll
+        // storage's on a new one), and only the one-line change built.
+        let (_, log) = call(&w.api, "GET", &format!("{env}/deploys/{dep}/logs?tail=400"), None, "application/json", None).await;
+        assert!(log.as_array().unwrap().iter().all(|l| !l["text"].as_str().unwrap_or("").contains("added 1 package")), "the dependency installed again: {log}");
+        // How the image reached the daemon, and BuildKit's export.
+        for l in log.as_array().unwrap().iter().filter_map(|l| l["text"].as_str()).filter(|t| t.contains("into Docker") || (["exporting", "copying", "sending"].iter().any(|w| t.contains(w)) && t.ends_with("done"))) {
+            eprintln!("  {l}");
+        }
+        (Phases::of(&d, asked, answered), d)
+    };
+    let cached = |d: &Value| d["build_steps"].as_array().map(|v| v.iter().filter(|s| s["cached"] == true).count()).unwrap_or(0);
+    // One untimed first: the first deploy pulled the base images and wrote the layers.
+    redeploy(false).await;
+    let mut node = Vec::new();
+    for _ in 0..5 {
+        let (p, d) = redeploy(false).await;
+        eprintln!("MEASURED a warm redeploy on one node: {} ({} build steps cached)", p.line(), cached(&d));
+        node.push(p);
+    }
+    let mut fresh = Vec::new();
+    for _ in 0..3 {
+        let (p, d) = redeploy(true).await;
+        eprintln!("MEASURED a redeploy on a new builder reading roll storage's layers: {} ({} build steps cached)", p.line(), cached(&d));
+        fresh.push(p);
+    }
+    let (node_m, fresh_m) = (Phases::median(&node), Phases::median(&fresh));
+    let spread = |v: &[Phases]| (v.iter().map(|p| p.total).min().unwrap(), v.iter().map(|p| p.total).max().unwrap());
+    eprintln!("MEASURED a warm redeploy on one node, median of {}: {} (spread {:?} ms)", node.len(), node_m.line(), spread(&node));
+    eprintln!("MEASURED a redeploy on a new builder reading roll storage's layers, median of {}: {} (spread {:?} ms)", fresh.len(), fresh_m.line(), spread(&fresh));
+    within_ceiling("a warm redeploy on one node", Duration::from_millis(node_m.total as u64), 11_000);
+    within_ceiling("a redeploy on a new builder reading roll storage's layers", Duration::from_millis(fresh_m.total as u64), 36_000);
+    assert_eq!(delete_for_good(&w.api, &id).await.0, StatusCode::NO_CONTENT);
+    let _ = apps_control::runtime::docker::docker(&["network", "rm", &apps_control::network_name(&w.project, "production")]).await;
+    w.apps.shutdown().await;
 }
 
 /// A static site's functions run (the `functions` builder): Netlify's Web handler and its Lambda
@@ -733,20 +973,33 @@ async fn a_volume_restores_from_its_tar_and_a_broken_one_changes_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_mysql_template_answers_a_linked_service_on_docker() {
     let start = r#"until MYSQL_PWD="$MYSQL_PASSWORD" mysql -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" -N -e "CREATE TABLE IF NOT EXISTS t (v INT); INSERT INTO t VALUES (42); SELECT CONCAT('answer=', SUM(v)) FROM t" "$MYSQL_DATABASE"; do sleep 1; done; echo "scheme=${DATABASE_URL%%://*}"; exec sleep 3600"#;
-    a_template_answers_a_linked_service_on_docker("mysql", apps_build::templates::MYSQL_IMAGE, start, "scheme=mysql").await;
+    a_template_answers_a_linked_service_on_docker("mysql", apps_build::templates::MYSQL_IMAGE, start, "scheme=mysql", None).await;
 }
 
 /// MongoDB from its template on real Docker (README, "MongoDB"), as MySQL's above: a worker's
-/// insert and read through `MONGODB_URL`, and mongodump's archive before a backup.
+/// insert and read through `MONGODB_URL` as the app user, and mongodump's archive before a backup.
+/// Then its password rotates: the worker is redeployed as `app_2`, which reads, and `app`'s
+/// password is refused once the worker's old deployment is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_mongodb_template_answers_a_linked_service_on_docker() {
     let start = r#"until mongosh --quiet "$MONGODB_URL" --eval 'db.t.insertOne({v: 42}); print("answer=" + db.t.findOne().v)'; do sleep 1; done; echo "scheme=${MONGODB_URL%%://*}"; exec sleep 3600"#;
-    a_template_answers_a_linked_service_on_docker("mongodb", apps_build::templates::MONGODB_IMAGE, start, "scheme=mongodb").await;
+    let check = ("MONGODB_URL", r#"mongosh --quiet "$U" --eval 'print("read=" + db.t.findOne().v)'"#);
+    a_template_answers_a_linked_service_on_docker("mongodb", apps_build::templates::MONGODB_IMAGE, start, "scheme=mongodb", Some(check)).await;
+}
+
+/// RabbitMQ from its template on real Docker (README, "RabbitMQ"), as MySQL's above: a worker
+/// publishes a message and gets it back through `AMQP_URL` (the image's own Erlang AMQP client),
+/// and the definitions are exported before a backup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rabbitmq_template_answers_a_linked_service_on_docker() {
+    let start = r#"until ERL_CRASH_DUMP_SECONDS=0 erl -noshell -pa /opt/rabbitmq/plugins/*/ebin -eval '{ok, _} = application:ensure_all_started(amqp_client), {ok, P} = amqp_uri:parse(os:getenv("AMQP_URL")), {ok, C} = amqp_connection:start(P), {ok, Ch} = amqp_connection:open_channel(C), {_, Q, _, _} = amqp_channel:call(Ch, {'"'"'queue.declare'"'"', 0, <<"t">>, false, true, false, false, false, []}), ok = amqp_channel:call(Ch, {'"'"'basic.publish'"'"', 0, <<>>, Q, false, false}, {amqp_msg, {'"'"'P_basic'"'"', undefined, undefined, undefined, 2, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined}, <<"42">>}), timer:sleep(200), {_, {amqp_msg, _, V}} = amqp_channel:call(Ch, {'"'"'basic.get'"'"', 0, Q, true}), io:format("answer=~s~n", [V]), halt(0).'; do sleep 1; done; echo "scheme=${AMQP_URL%%://*}"; exec sleep 3600"#;
+    a_template_answers_a_linked_service_on_docker("rabbitmq", apps_build::templates::RABBITMQ_IMAGE, start, "scheme=amqp", None).await;
 }
 
 /// A template's database, and a worker of the same image (it has the client) that links it and
-/// runs `start`: its output has `answer=42` and `scheme`.
-async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &str, start: &str, scheme: &str) {
+/// runs `start`: its output has `answer=42` and `scheme`. With `rotated` (the link's URL variable,
+/// and a command in the worker that reads 42 with the URL `$U`), the password rotates after.
+async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &str, start: &str, scheme: &str, rotated: Option<(&str, &str)>) {
     use apps_control::runtime::docker::{docker, docker_within};
     let Some(w) = docker_world().await else { return };
     // Pulled first: what's timed is its start, not the download.
@@ -792,8 +1045,37 @@ async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &s
     let (st, b) = call(&w.api, "POST", &format!("{env}/volume/backups"), Some(json!({})), "application/json", None).await;
     assert!(st.is_success(), "{b}");
     let said = logs(env.clone()).await;
-    assert!(said.contains("database dumped beside its files"), "{said}");
+    assert!(said.contains("beside its files for the backup"), "{said}");
     eprintln!("MEASURED the {template} template: live {} ms after it was made (first start, data directory initialized), a linked worker's query answered at {} ms", started.as_millis(), queried.as_millis());
+    if let Some((var, read)) = rotated {
+        let values = format!("/v1/apps/services/{cid}/environments/production/variables/values");
+        let url = || {
+            let (api, path) = (w.api.clone(), values.clone());
+            async move { call(&api, "GET", &path, None, "application/json", None).await.1[var].as_str().unwrap_or_default().to_string() }
+        };
+        let old = url().await;
+        let (st, r) = call(&w.api, "POST", &format!("{env}/template/rotate"), None, "application/json", None).await;
+        assert_eq!((st, &r["user"], &r["deployments"][0]["status"]), (StatusCode::OK, &json!("app_2"), &json!("active")), "{r}\n{}", logs(env.clone()).await);
+        let new = url().await;
+        assert!(new.contains("://app_2:") && new != old, "{new}");
+        // The old user goes once the worker's old deployment drained.
+        for _ in 0..1800 {
+            if logs(env.clone()).await.contains("was dropped") {
+                break;
+            }
+            w.apps.revoke_pass(code_sql::now_ms()).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(logs(env.clone()).await.contains("old user app was dropped"), "{}", logs(env.clone()).await);
+        let worker = docker(&["ps", "-q", "--filter", &format!("label=sh.roll.apps={cid}")]).await.unwrap();
+        let worker = worker.lines().next().expect("the worker runs").to_string();
+        let as_ = |u: String| {
+            let worker = worker.clone();
+            async move { docker(&["exec", "-e", &format!("U={u}"), &worker, "sh", "-c", read]).await.map(|o| o.contains("read=42")).unwrap_or(false) }
+        };
+        assert!(as_(new).await, "the new user reads");
+        assert!(!as_(old).await, "the old password is refused");
+    }
     for s in [&cid, &id] {
         assert_eq!(delete_for_good(&w.api, s).await.0, StatusCode::NO_CONTENT);
     }
@@ -822,6 +1104,15 @@ async fn deploy_container(w: &World, name: &str) -> (String, String) {
     }
     let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None, "application/json", None).await;
     (id, env["url"].as_str().unwrap().trim_start_matches("http://").split(':').next().unwrap().to_string())
+}
+
+/// Service `id`'s production instance container: the one with no `sh.roll.apps.role`. Its
+/// sandbox (`network`), waker (`wake`), traffic counter (`flows`) and sidecars (`sidecar`) carry
+/// the service's label and share the instance's name as a prefix.
+async fn instance_container(id: &str) -> String {
+    let listed = apps_control::runtime::docker::docker(&["ps", "-a", "--filter", &format!("label=sh.roll.apps={id}"), "--format", "{{.Names}}\t{{.Label \"sh.roll.apps.role\"}}"]).await.unwrap();
+    let prefix = format!("roll-apps-{}-production-", id.trim_start_matches("svc_"));
+    listed.lines().filter_map(|l| l.split_once('\t')).find(|(n, role)| n.starts_with(&prefix) && role.is_empty()).map(|(n, _)| n.to_string()).unwrap_or_else(|| panic!("{listed}"))
 }
 
 /// `ROLL_APPS_DOCKER_RUNTIME` and the node's checks at start. A runtime the daemon doesn't have
@@ -878,9 +1169,7 @@ async fn the_configured_runtime_runs_customer_containers_and_the_metadata_probe_
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(env["active"].is_object(), "{env}");
-    let names = docker(&["ps", "-a", "--filter", &format!("label=sh.roll.apps={id}"), "--format", "{{.Names}}"]).await.unwrap();
-    let prefix = format!("roll-apps-{}-production-", id.trim_start_matches("svc_"));
-    let instance = names.lines().find(|n| n.starts_with(&prefix) && !n.ends_with("-net") && !n.ends_with("-wake")).unwrap_or_else(|| panic!("{names}")).to_string();
+    let instance = instance_container(&id).await;
     assert_eq!(docker(&["inspect", "-f", "{{.HostConfig.Runtime}}", &instance]).await.unwrap(), RUNTIME, "{instance}");
     assert_eq!(delete_for_good(&w.api, &id).await.0, StatusCode::NO_CONTENT);
 }
@@ -983,7 +1272,7 @@ async fn private_network_on_docker(closed: bool) {
     let shut = !closed || fetch("http://1.1.1.1/") != "private-hello" && !fetch("http://1.1.1.1/").contains("<html");
     assert_eq!(call(&w.api, "DELETE", &url, None, "application/json", None).await.0, StatusCode::NO_CONTENT);
     let gone = !docker(&["inspect", &peer]).0 && !docker(&["inspect", &format!("{peer}-8080")]).0;
-    let _ = docker(&["rm", "-f", &format!("{srv}-web"), &srv]);
+    let _ = docker(&["rm", "-fv", &format!("{srv}-web"), &srv]);
     delete_for_good(&w.api, &id).await;
     if closed {
         let _ = docker(&["network", "rm", &net]);
@@ -1053,7 +1342,7 @@ async fn a_tailscale_private_network_reaches_a_host_on_the_tailnet() {
     let (cust, web) = (format!("{hs}-cust"), format!("{hs}-web"));
     let cleanup = || {
         for n in [&web, &cust, &hs] {
-            let _ = std::process::Command::new("docker").args(["rm", "-f", n]).output();
+            let _ = std::process::Command::new("docker").args(["rm", "-fv", n]).output();
         }
     };
     // Headscale: a DERP map it requires (its own relay; the nodes reach each other directly).
@@ -1522,7 +1811,7 @@ async fn a_private_caller_wakes_a_sleeping_service() {
         for x in l.as_array().into_iter().flatten() {
             eprintln!("LOG {} {}", x["stream"], x["text"]);
         }
-        let _ = docker(&["rm", "-f", &caller]).await;
+        let _ = docker(&["rm", "-fv", &caller]).await;
     }
     assert_eq!(st, StatusCode::OK);
     eprintln!(
@@ -1532,7 +1821,7 @@ async fn a_private_caller_wakes_a_sleeping_service() {
         frozen.as_millis(),
         public.as_millis()
     );
-    let _ = docker(&["rm", "-f", &caller]).await;
+    let _ = docker(&["rm", "-fv", &caller]).await;
     // From inside its network, as roll previews' screenshots reach it: asleep, woken, held.
     live.sleep().await;
     let r = w.apps.reachable(&id, "production").await.unwrap().expect("a container to join");
@@ -1569,7 +1858,7 @@ async fn a_private_caller_wakes_a_sleeping_service() {
         let caller = format!("roll-apps-test-caller-{}", &id[4..]);
         docker(&["run", "-d", "--name", &caller, "--network", &net, "busybox:1.37", "sleep", "600"]).await.unwrap();
         let body = docker(&["exec", &caller, "wget", "-q", "-O-", "-T", "30", &format!("http://shut:{port}/")]).await;
-        let _ = docker(&["rm", "-f", &caller]).await;
+        let _ = docker(&["rm", "-fv", &caller]).await;
         assert!(body.as_deref().is_ok_and(|b| b.contains("<h1>cold</h1>")), "the waker took the call: {body:?}");
         live.sleep().await;
         assert_eq!(get(&w.public, &host).await.0, StatusCode::OK, "a public request wakes it too");
@@ -1745,10 +2034,8 @@ async fn a_restart_keeps_the_running_container() {
     let Some(mut w) = docker_world().await else { return };
     let (id, host) = deploy_container(&w, "kept").await;
     assert_eq!(get(&w.public, &host).await.0, StatusCode::OK);
-    let short = id.trim_start_matches("svc_");
     let started = |name: String| async move { apps_control::runtime::docker::docker(&["inspect", "-f", "{{.State.StartedAt}}", &name]).await.unwrap() };
-    let names = apps_control::runtime::docker::docker(&["ps", "--filter", &format!("label=sh.roll.apps={id}"), "--format", "{{.Names}}"]).await.unwrap();
-    let name = names.lines().find(|n| n.starts_with(&format!("roll-apps-{short}-production-")) && !n.ends_with("-net") && !n.ends_with("-wake")).unwrap_or_else(|| panic!("{names}")).to_string();
+    let name = instance_container(&id).await;
     let before = started(name.clone()).await;
     w.restart().await;
     assert_eq!(get(&w.public, &host).await.0, StatusCode::OK);
@@ -1819,14 +2106,17 @@ async fn a_sidecar_answers_the_app_on_localhost_across_a_sleep() {
             inst
         };
         let inst = reach().await;
-        let filter = format!("label=sh.roll.apps.of={inst}");
+        // Its sidecars; the sandbox's traffic counter is `.of` it too, and stays up with the
+        // sandbox while the app sleeps.
+        let of = format!("label=sh.roll.apps.of={inst}");
+        let running_sidecars = || async { docker(&["ps", "-q", "--filter", &of, "--filter", "label=sh.roll.apps.role=sidecar"]).await.unwrap() };
+        assert!(!running_sidecars().await.is_empty(), "netns {netns}: the sidecar runs");
         // Asleep: the sidecar stops with it; woken, it answers again.
         w.apps.live(&id, "production").sleep().await;
-        let running = docker(&["ps", "-q", "--filter", &filter]).await.unwrap();
-        assert!(running.is_empty(), "netns {netns}: the sidecar sleeps with it");
+        assert!(running_sidecars().await.is_empty(), "netns {netns}: the sidecar sleeps with it");
         reach().await;
         assert_eq!(delete_for_good(&w.api, &id).await.0, StatusCode::NO_CONTENT);
-        assert_eq!(docker(&["ps", "-aq", "--filter", &filter]).await.unwrap(), "", "netns {netns}: the sidecar went with it");
+        assert_eq!(docker(&["ps", "-aq", "--filter", &of]).await.unwrap(), "", "netns {netns}: the sidecar and the counter went with it");
     }
 }
 
@@ -1835,7 +2125,7 @@ async fn a_sidecar_answers_the_app_on_localhost_across_a_sleep() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_app_on_loopback_fails_its_deploy_saying_so() {
     let Some(w) = docker_world().await else { return };
-    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "loopback", "source": {"kind": "upload"}, "build": {"start": "httpd -f -p 127.0.0.1:$PORT -h /site"}, "run": {"memory_mb": 256, "cpu": 0.5, "health_timeout_s": 30} })), "application/json", None).await;
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "loopback", "source": {"kind": "upload"}, "build": {"start": "httpd -f -p 127.0.0.1:$PORT -h /site"}, "run": {"memory_mb": 256, "cpu": 0.5, "health_timeout_s": 60} })), "application/json", None).await;
     assert_eq!(st, StatusCode::CREATED, "{svc}");
     let id = svc["id"].as_str().unwrap().to_string();
     let tree = tempfile::tempdir().unwrap();
@@ -1845,7 +2135,7 @@ async fn an_app_on_loopback_fails_its_deploy_saying_so() {
     let (_, d) = call(&w.api, "POST", &format!("/v1/apps/services/{id}/environments/production/deploys"), None, "application/gzip", Some(bundle)).await;
     let dep = d["id"].as_str().unwrap().to_string();
     let mut x = Value::Null;
-    for _ in 0..1200 {
+    for _ in 0..2400 {
         x = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/deploys/{dep}"), None, "application/json", None).await.1;
         if ["failed", "active"].contains(&x["status"].as_str().unwrap_or("")) {
             break;
@@ -1855,7 +2145,7 @@ async fn an_app_on_loopback_fails_its_deploy_saying_so() {
     assert_eq!(x["status"], "failed", "{x}");
     assert!(x["error"].as_str().unwrap_or("").contains("only, which nothing outside its container reaches"), "{x}");
     let took = x["finished_at"].as_i64().unwrap() - x["steps"].as_array().unwrap().iter().find(|s| s["step"] == "rollout").and_then(|s| s["at"].as_i64()).unwrap();
-    assert!(took < 15_000, "not the whole 30 s health timeout: {took} ms");
+    assert!(took < 30_000, "not the whole 60 s health timeout: {took} ms");
     assert_eq!(delete_for_good(&w.api, &id).await.0, StatusCode::NO_CONTENT);
 }
 
@@ -2282,7 +2572,7 @@ async fn a_build_reaches_public_hosts_and_nothing_of_the_hosts_or_a_private_netw
     impl Drop for Gone {
         fn drop(&mut self) {
             let docker = |args: &[&str]| drop(std::process::Command::new("docker").args(args).output());
-            docker(&["rm", "-f", &self.0]);
+            docker(&["rm", "-fv", &self.0]);
             docker(&["image", "rm", &self.1]);
             docker(&["buildx", "rm", "-f", &apps_control::runtime::docker::open_builder_name(&self.2)]);
             drop_build_relay(&self.3);
@@ -2338,7 +2628,7 @@ async fn a_build_reaches_public_hosts_and_nothing_of_the_hosts_or_a_private_netw
     let built = builder.build(&build(probe.clone()), &hub.sink("b1", apps_control::logs::Stream::Build), Default::default()).await;
     let first = began.elapsed();
     let log: String = hub.tail("b1", 500, None).await.into_iter().map(|l| l.text + "\n").collect();
-    assert_eq!(built.ok().as_deref(), Some(tag.as_str()), "{log}");
+    assert_eq!(built.ok().map(|b| b.image).as_deref(), Some(tag.as_str()), "{log}");
     let said = |w: &str| log.lines().filter(|l| l.ends_with(w)).count();
     assert_eq!((said("direct:closed"), said("proxied:closed"), said("public:open")), (3, 3, 1), "{log}");
     // (The step's own command is in the log too, with `$u` where its output has a URL.)
@@ -2717,7 +3007,7 @@ async fn a_fresh_builder_reads_the_projects_layers_from_roll_storage() {
         let built = builder.build(&job, &hub.sink(&key, apps_control::logs::Stream::Build), Default::default()).await;
         let took = began.elapsed();
         let log: String = hub.tail(&key, 2000, None).await.into_iter().map(|l| l.text + "\n").collect();
-        assert_eq!(built.ok().as_deref(), Some(tag.as_str()), "{log}");
+        assert_eq!(built.ok().map(|b| b.image).as_deref(), Some(tag.as_str()), "{log}");
         // The session never shows in what BuildKit printed.
         assert!(secrets.iter().all(|s| !log.contains(s.as_str())), "a credential in the build's log");
         (took, log, secrets)

@@ -28,7 +28,7 @@ pub mod orgs;
 pub use events::{EventPage, EventsQuery, FeedEvent};
 pub use groups::{Counts, Group, GroupMember, GroupOp, GroupRole};
 pub use members::{Actor, HomeRow, Homed, Invite, Member, MemberEvent, People, Person, TrustBasis};
-pub use orgs::{Namespace, Org, OrgChange, OrgInvite, OrgMember, OrgOwners, OrgReach, OrgRole};
+pub use orgs::{Namespace, Org, OrgChange, OrgGroup, OrgInvite, OrgMember, OrgOwners, OrgReach, OrgRole, OrgVia};
 
 use code_sql::{Db, OptionalExtension, Target, params};
 use serde::Serialize;
@@ -339,6 +339,9 @@ impl Workspace {
         db.add_column("deleted_projects", "elevation", "TEXT")?;
         // A member's own choice to show an org on their public profile (docs/orgs.md).
         db.add_column("org_members", "public", "INTEGER NOT NULL DEFAULT 0")?;
+        // An org member's own role apart from their linked groups' (docs/orgs.md, "Groups from an
+        // identity provider"): NULL is `role` itself, so every membership from before is theirs.
+        db.add_column("org_members", "direct", "TEXT")?;
         db.migrate("workspace-owners-copy", |c| {
             if !c.has_column("projects_v1", "id")? {
                 return Ok(());

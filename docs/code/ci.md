@@ -28,13 +28,16 @@ the Docker backend) and `crates/code-preview/src/runner.rs` (the checks runner o
    run's changeset into a new, empty writable layer of the run's own (below). Cold: the whole
    tree is copied into the run's container.
 4. **Run.** A container of the check's image, hardened ([Hardening](#hardening)), runs
-   `sh -c <run>` in `/workspace`. Its output streams into its summary.
-5. **End.** The container is removed, with every process it started. A warm run's writable layer
+   `sh -c <run>` in `/workspace`. Its output streams into its log and summary.
+5. **End.** Its output is read to its end ([ci-runs.md](ci-runs.md#logs), "Read to its end"),
+   then the container is removed, with every process it started. A warm run's writable layer
    is thrown away, unless the run is promoted ([Promotion](#promotion)).
 
 A check's summary says how it ran: `passed in 12.0s, warm, 3 paths written`, or
 `passed in 14.1s, cold: fresh = true`. The result carries its timings for metering: time
-queued, preparing (`sync`) and running, and time to the first output (`code_control::Timings`).
+queued, preparing (`sync`) and running, and time to the first output (`code_control::Timings`),
+and what its size costs where it ran (`Timings::billing`). Every run is a record with its whole
+output, and its cost: [ci-runs.md](ci-runs.md).
 
 ## The blessed state
 
@@ -351,16 +354,25 @@ environment), and code from outside the repo never sees it.
 | `ROLL_CODE_RUNNER_RUNTIME` | `auto` | `auto` (`runsc` when Docker has it), `default`, or a runtime's name |
 | `ROLL_CODE_RUNNER_CAPS` | `CHOWN,DAC_OVERRIDE,FOWNER,FSETID,SETUID,SETGID,KILL` | the capabilities check containers keep (`none`: none) |
 | `ROLL_CODE_RUNNER_CONCURRENCY` | `2` | on Fargate only: checks at once from one node (each its own task) |
+| `ROLL_CODE_RUNNER_RATES` | Fargate: AWS's for us-east-1 and eu-west-1; Docker: none (runs cost nothing) | what a vCPU-hour and a GB-hour cost the node's provider (`vcpu=USD,memory_gb=USD`): [ci-runs.md](ci-runs.md#metering) |
+| `ROLL_CODE_RUNNER_MARKUP_PERCENT` | `20` | roll's markup on that cost |
 
 ## On the fleet
 
 `ROLL_CODE_RUNNER=fargate` keeps one Fargate task per check run in this change, cold.
 
+An owner's own machines can run its repos' checks: [ci-runners.md](ci-runners.md) (`roll ci runner
+up`). A trusted check of a repo whose managers enabled a runner goes to it, each job a container
+of that machine's Docker hardened as here.
+
 The pool is written against `code_preview::pool::Backend`, which says nothing about Docker: make
 the store ready, run a job over layers or over a copy of a tree, write a run's writable layer or
 a sealed layer from a tar and whiteouts, list a run's layer and its merged view, keep or drop a
-run's layer, flatten, list and drop layers. The next wave puts the same pool on Fargate, agent37
-sandboxes and customers' own machines through a job-pulling agent; what's written and promoted
+run's layer, flatten, list and drop layers. The next wave puts the same pool on customers' own
+machines and on **hosted runners on roll's own machines**: a `vm`-tier machine per key running the
+same runner, asleep between jobs at disk cost and woken by a job
+([ci-agent.md](ci-agent.md#7-hosted-checks-on-rolls-machines-revision-3)). That replaces the
+earlier plan of Fargate and agent37 for hosted checks. What's written and promoted
 (`pool/layers.rs`) stays the same.
 
 Not done yet:
@@ -377,9 +389,6 @@ Not done yet:
 - **Image pulls go to any host a tenant names**, from the daemon. Closing it takes an allowlist of
   registries (or a pull-through proxy roll controls) between the daemon and the network, with
   `PublicOnly` rules for a registry a tenant chooses.
-- run time metered per owner (the timings are there),
-- full logs with a live stream,
-- the runs API, MCP tools, `roll ci …` and the dashboard.
 
 ## Measured
 

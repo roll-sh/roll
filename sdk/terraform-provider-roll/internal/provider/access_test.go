@@ -1,14 +1,19 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http/httptest"
 	"regexp"
 	"slices"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -19,7 +24,9 @@ import (
 // is made; then a token, the token policy and an MCP upstream are made, changed in place (the
 // token's secret and the upstream's id stay), and adopted by import. An upstream's credential is
 // sent once and is never in the state; a new project registers it again there; a policy setting
-// this provider doesn't know survives it.
+// this provider doesn't know survives it. The policy's access reviews stay on (their clock too)
+// through a change of another setting, turned off outside Terraform they show as drift, and
+// destroying the policy leaves roll's as it is, guardrails and reviews on.
 func TestAccessAsCode(t *testing.T) {
 	t.Parallel()
 	f := &fakeRolld{tokens: map[string]map[string]any{}, accessPolicy: map[string]any{"a_newer_setting": true}}
@@ -70,6 +77,7 @@ resource "roll_access_policy" "tokens" {
   approve_people = ["reveal", "admin"]
   approval_rules = jsonencode([{ product = "secrets", actions = ["reveal"], environments = ["production"], approvals = 2 }])
   never          = jsonencode([{ product = "postgres", actions = ["delete"], environments = ["production"] }])
+  reviews_every_days = 90
 }
 resource "roll_mcp_upstream" "docs" {
   name                  = "docs"
@@ -92,6 +100,8 @@ resource "roll_mcp_upstream" "docs" {
 			return check(f.tokens["tok_1"], f.accessPolicy, f.upstreams["mcpu_1"])
 		}
 	}
+	// The policy's reviews as roll answered them first: their clock (`since`) must not restart.
+	var reviewsOn map[string]any
 	resource.UnitTest(t, resource.TestCase{
 		TerraformVersionChecks:   []tfversion.TerraformVersionCheck{tfversion.SkipBelow(tfversion.Version1_11_0)},
 		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){"roll": providerserver.NewProtocol6WithError(New("test")())},
@@ -107,6 +117,7 @@ resource "roll_mcp_upstream" "docs" {
 					resource.TestCheckResourceAttr("roll_token.agent", "id", "tok_1"),
 					resource.TestCheckResourceAttr("roll_token.agent", "token", "rlt_made_tok_1"),
 					resource.TestCheckResourceAttr("roll_access_policy.tokens", "approve_people.#", "2"),
+					resource.TestCheckResourceAttr("roll_access_policy.tokens", "reviews_every_days", "90"),
 					resource.TestCheckResourceAttr("roll_mcp_upstream.docs", "id", "mcpu_1"),
 					resource.TestCheckResourceAttr("roll_mcp_upstream.docs", "origin", "https://mcp.example.com"),
 					resource.TestCheckResourceAttr("roll_mcp_upstream.docs", "credential_header", "Authorization"),
@@ -116,6 +127,10 @@ resource "roll_mcp_upstream" "docs" {
 						rules, _ := json.Marshal(token["rules"])
 						if string(rules) != `[{"actions":{"delete":"ask","read":"allow"},"product":"postgres","resources":"*"}]` || token["expires_at"] != float64(1893456000000) {
 							return fmt.Errorf("token made: %v", token)
+						}
+						reviewsOn, _ = policy["reviews"].(map[string]any)
+						if reviewsOn["every_days"] != float64(90) || reviewsOn["since"] == nil {
+							return fmt.Errorf("reviews sent: %v", policy)
 						}
 						if policy["max_days"] != float64(90) || policy["require_expiry"] != true || policy["a_newer_setting"] != true || fmt.Sprint(policy["approval_rules"]) != "[map[actions:[reveal] approvals:2 environments:[production] product:secrets]]" || fmt.Sprint(policy["never"]) != "[map[actions:[delete] environments:[production] product:postgres]]" || policy["exempt_admins"] != false {
 							return fmt.Errorf("policy sent: %v", policy)
@@ -138,7 +153,7 @@ resource "roll_mcp_upstream" "docs" {
 						if rules := fmt.Sprint(token["rules"]); rules != "[map[actions:map[delete:ask read:allow write:allow] product:postgres resources:*]]" {
 							return fmt.Errorf("rules %s", rules)
 						}
-						if policy["max_days"] != float64(30) || fmt.Sprint(upstream["limits"]) != "map[calls_per_minute:120 per_caller_per_minute:<nil>]" {
+						if policy["max_days"] != float64(30) || fmt.Sprint(policy["reviews"]) != fmt.Sprint(reviewsOn) || fmt.Sprint(upstream["limits"]) != "map[calls_per_minute:120 per_caller_per_minute:<nil>]" {
 							return fmt.Errorf("policy %v, upstream %v", policy, upstream)
 						}
 						return nil
@@ -166,14 +181,66 @@ resource "roll_mcp_upstream" "docs" {
 			{ResourceName: "roll_token.agent", ImportState: true, ImportStateVerify: true, ImportStateVerifyIgnore: []string{"token"}},
 			{ResourceName: "roll_mcp_upstream.docs", ImportState: true, ImportStateVerify: true, ImportStateVerifyIgnore: []string{"url", "credential_wo_version"}},
 			{ResourceName: "roll_access_policy.tokens", ImportState: true, ImportStateId: "policy", ImportStateVerify: true},
+			{
+				// Reviews turned off outside Terraform: the plan shows it.
+				PreConfig: func() {
+					f.mu.Lock()
+					defer f.mu.Unlock()
+					delete(f.accessPolicy, "reviews")
+				},
+				Config:             config(`read = "allow", delete = "ask", write = "allow"`, 30, 120, "prj_shop"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
+				// Applied again: on, with a clock of their own from now.
+				Config: config(`read = "allow", delete = "ask", write = "allow"`, 30, 120, "prj_shop"),
+				Check:  resource.TestCheckResourceAttr("roll_access_policy.tokens", "reviews_every_days", "90"),
+			},
 		},
 		CheckDestroy: func(*terraform.State) error {
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			if f.tokens["tok_1"]["revoked_at"] == nil || len(f.upstreams) != 0 || fmt.Sprint(f.accessPolicy) != "map[a_newer_setting:true]" {
+			// The policy stays as it was last applied: guardrails and reviews on.
+			reviews, _ := f.accessPolicy["reviews"].(map[string]any)
+			if f.tokens["tok_1"]["revoked_at"] == nil || len(f.upstreams) != 0 || f.accessPolicy["a_newer_setting"] != true || fmt.Sprint(f.accessPolicy["never"]) != "[map[actions:[delete] environments:[production] product:postgres]]" || reviews["every_days"] != float64(90) {
 				return fmt.Errorf("left behind: tokens %v, upstreams %v, policy %v", f.tokens, f.upstreams, f.accessPolicy)
 			}
 			return nil
 		},
 	})
+}
+
+// Every setting roll_access_policy names (accessPolicyKeys, the ones it takes over) is one it
+// sends and reads back: with all of them set, the body has exactly those keys, and roll's answer
+// of it fills a model that sends the same again. roll-access's tests/terraform_policy.rs holds the
+// list to roll's own policy.
+func TestAccessPolicyWritesAndReadsEverySetting(t *testing.T) {
+	ctx := context.Background()
+	m := accessPolicyModel{
+		MaxDays: types.Int64Value(90), RequireExpiry: types.BoolValue(true), MaxIdleDays: types.Int64Value(30),
+		ApprovePeople: types.SetValueMust(types.StringType, []attr.Value{types.StringValue("reveal")}),
+		ApprovalRules: types.StringValue(`[{"product":"secrets","actions":["reveal"],"approvals":2}]`),
+		AgentsAsk:     types.StringValue(`[{"product":"apps","actions":["deploy"]}]`),
+		MCPLockdown:   types.BoolValue(true), MCPReadOnly: types.BoolValue(true), MCPRequireGrant: types.BoolValue(true),
+		OAuthClients:        types.ListValueMust(types.StringType, []attr.Value{types.StringValue("claude.ai")}),
+		ApprovalWaitMinutes: types.Int64Value(60), FlowGuard: types.StringValue("refuse"), Unusual: types.StringValue("ask"),
+		Never:        types.StringValue(`[{"product":"postgres","actions":["delete"]}]`),
+		ExemptAdmins: types.BoolValue(true), ReviewsEveryDays: types.Int64Value(90),
+	}
+	var d diag.Diagnostics
+	sent := m.body(ctx, &d)
+	keys := slices.Sorted(maps.Keys(sent))
+	if want := slices.Sorted(slices.Values(accessPolicyKeys)); !slices.Equal(keys, want) {
+		t.Fatalf("sends %v, takes over %v", keys, want)
+	}
+	raw, _ := json.Marshal(sent)
+	var answer map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &answer)
+	var back accessPolicyModel
+	back.fill(answer, &m)
+	again, _ := json.Marshal(back.body(ctx, &d))
+	if d.HasError() || string(again) != string(raw) {
+		t.Fatalf("read back as %s, sent %s (%v)", again, raw, d)
+	}
 }

@@ -14,6 +14,7 @@ import { btn, Connecting, EmptyPanel, ErrorNote, LoadError } from "../ui";
 import { Card, SpendBreakdown, SpendCap, ThisMonth } from "./billing-month";
 import { Statements } from "./billing-statements";
 import { ComparePlans } from "./compare-plans";
+import { useFollowScope } from "@/lib/org-scope";
 
 /** How many past months the statements list reads. */
 const PAST_MONTHS = 12;
@@ -56,6 +57,8 @@ export function BillingPage({ owner }: { owner: BillingOwner }) {
     if (owner === "me" && session.status !== "signed_in") return;
     void load();
   }, [load, owner, session.status]);
+  // Whose billing this is is the context: the sidebar's spend card and Home follow it here.
+  useFollowScope(state.status !== "ready" ? null : owner === "me" ? "me" : (state.org?.id ?? null));
 
   if (owner === "me" && (session.status === "anonymous" || session.status === "offline")) {
     return <Frame title="Billing" lead="Your own plan and usage.">{<EmptyPanel>Sign in to see your billing.</EmptyPanel>}</Frame>;
@@ -177,7 +180,7 @@ function Frame({ title, lead, who, aside, children }: { title: string; lead?: st
 
 /** The plan as it stands: what it costs, what it includes, its main limits; the portal for a subscription. */
 function PlanCard({ plan, summary, manages, busy, onPortal }: { plan: Plan | undefined; summary: BillingSummary; manages: boolean; busy: string | null; onPortal: () => void }) {
-  const limits = plan ? planRows([plan]).filter((r) => ["Machines awake", "Machines", "Largest shared", "Largest VM"].includes(r.label)) : [];
+  const limits = plan ? planRows([plan]).filter((r) => ["Machines awake", "Machines", "Largest shared", "Largest VM", "Largest disk"].includes(r.label)) : [];
   return (
     <Card title="Plan" aside={summary.custom ? "terms set by roll" : summary.subscribed ? "via Stripe" : undefined}>
       <div className="px-4 pb-4">
@@ -254,18 +257,22 @@ function States({ summary, now, manages, onPortal }: { summary: BillingSummary; 
   }
   if (!notes.length) return null;
   return (
-    <ul className="mb-3 space-y-2">
-      {notes.map((n) => (
-        <li key={n.key} role="status" className={`rise flex flex-wrap items-start gap-3 rounded-xl border px-4 py-3 ${n.tone === "danger" ? "border-danger/40 bg-danger/[0.06]" : "border-line-2 bg-panel"}`}>
-          <span className={`mt-0.5 ${n.tone === "danger" ? "text-danger" : "text-muted"}`}>{n.icon}</span>
-          <span className="min-w-0 flex-1">
-            <span className="block text-[13px] font-medium">{n.title}</span>
-            <span className="block text-[12.5px] leading-relaxed text-muted">{n.body}</span>
-          </span>
-          {n.act}
-        </li>
-      ))}
-    </ul>
+    // The list is the live region: a `status` role on an item would take its place as an item.
+    <div role="status">
+      <ul className="mb-3 space-y-2">
+        {notes.map((n) => (
+          <li key={n.key} className={`rise flex flex-wrap items-start gap-3 rounded-xl border px-4 py-3 ${n.tone === "danger" ? "border-danger/40 bg-danger/[0.06]" : "border-line-2 bg-panel"}`}>
+            <span className={`mt-0.5 ${n.tone === "danger" ? "text-danger" : "text-muted"}`}>{n.icon}</span>
+            {/* Room for the words before the action: on a phone the button goes under them. */}
+            <span className="min-w-0 flex-1 basis-60">
+              <span className="block text-[13px] font-medium">{n.title}</span>
+              <span className="block text-[12.5px] leading-relaxed text-muted">{n.body}</span>
+            </span>
+            {n.act}
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 

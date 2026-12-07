@@ -138,6 +138,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/deploys/{{dep}}/cancel"), post(cancel))
         .route(&format!("{env}/redeploy"), post(redeploy))
         .route(&format!("{env}/config/rotate"), post(rotate_config))
+        .route(&format!("{env}/template/rotate"), post(rotate_template))
         .route(&format!("{env}/push"), get(push_states))
         .route(&format!("{env}/promote"), post(promote))
         .route(&format!("{env}/hook"), post(put_hook).delete(delete_hook))
@@ -258,7 +259,7 @@ async fn on_transfer_owner(State(apps): S, req: Request, next: Next) -> Response
 }
 
 async fn offer_transfer(State(apps): S, Path(id): Path<String>, ext: Extensions, Json(body): Json<Value>) -> R {
-    Ok((StatusCode::CREATED, Json(apps.offer_transfer(&id, body, actor(&ext)).await?)).into_response())
+    Ok((StatusCode::CREATED, Json(apps.offer_transfer(&id, body, actor(&ext), recorded_maker(&ext)).await?)).into_response())
 }
 
 async fn service_transfers(State(apps): S, Path(id): Path<String>) -> R {
@@ -270,7 +271,7 @@ async fn project_transfers(State(apps): S, Path(project): Path<String>) -> R {
 }
 
 async fn accept_transfer(State(apps): S, Path(tid): Path<String>, ext: Extensions) -> R {
-    ok(apps.accept_transfer(&tid, [roll_auth::Grant::on(&ext), roll_auth::SessionGrant::on(&ext)], actor(&ext)).await?)
+    ok(apps.accept_transfer(&tid, [roll_auth::Grant::on(&ext), roll_auth::SessionGrant::on(&ext)], asker(&ext), actor(&ext)).await?)
 }
 
 async fn cancel_transfer(State(apps): S, Path(tid): Path<String>, ext: Extensions) -> R {
@@ -680,7 +681,7 @@ async fn patch_service(State(apps): S, Path(id): Path<String>, ext: Extensions, 
 /// what became of its roll secrets folders when it had any (deleted as the caller, or kept and
 /// why).
 async fn delete_service(State(apps): S, Path(id): Path<String>, ext: Extensions) -> R {
-    match apps.delete_service(&id, actor(&ext), asker(&ext), deleter(&ext)).await? {
+    match apps.delete_service(&id, actor(&ext), asker(&ext), recorded_maker(&ext)).await? {
         Some(v) => ok(v),
         None => Ok(StatusCode::NO_CONTENT.into_response()),
     }
@@ -744,6 +745,14 @@ async fn put_link(State(apps): S, Path((id, kind, r)): Path<(String, String, Str
     }
     apps.settings_changed();
     ok(l)
+}
+
+/// A template's password changed in its server, stored, and the services that link it redeployed
+/// with it; the old one revoked once nothing that linked it before runs (`template_rotate.rs`).
+/// 202 while a redeploy is still going.
+async fn rotate_template(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
+    let rot = apps.rotate_template(&id, &env, asker(&ext), actor(&ext)).await?;
+    Ok((if rot.live { StatusCode::OK } else { StatusCode::ACCEPTED }, Json(rot)).into_response())
 }
 
 /// A new credential for the link, its environments redeployed with it, the old one revoked once
@@ -1311,7 +1320,7 @@ async fn deploy_sbom(State(apps): S, Path((id, env, dep)): Path<(String, String,
 
 /// `POST /v1/apps/services/{id}/move {project}`: to another project of the same owner.
 async fn move_service(State(apps): S, Path(id): Path<String>, ext: Extensions, Json(body): Json<Value>) -> R {
-    Ok(Json(apps.move_service(&id, body, [roll_auth::Grant::on(&ext), roll_auth::SessionGrant::on(&ext)], actor(&ext)).await?).into_response())
+    Ok(Json(apps.move_service(&id, body, [roll_auth::Grant::on(&ext), roll_auth::SessionGrant::on(&ext)], asker(&ext), actor(&ext), recorded_maker(&ext)).await?).into_response())
 }
 
 /// `GET …/deploys/{dep}/provenance`: its image's signed SLSA provenance (a DSSE envelope).
@@ -1689,11 +1698,12 @@ fn maker(ext: &Extensions) -> Option<String> {
     person(ext)
 }
 
-/// Who deletes a service, for its purge to delete its roll secrets folders as later (at their
-/// rights then), as roll secrets' `Caller::made_by` records a maker: the person behind a session
+/// Who asks, recorded for what's done as them later (at their rights then): a deleted service's
+/// purge deletes its roll secrets folders as them, and a move's or transfer's left link keys go as
+/// whoever made or offered it. As roll secrets' `Caller::made_by` records a maker: the person behind a session
 /// or their own token (`usr_…`), a token of nobody's by itself (`token:<grant id>`), or the
 /// operator. Only from what rolld's gate put on the request, never from its body.
-fn deleter(ext: &Extensions) -> Option<String> {
+fn recorded_maker(ext: &Extensions) -> Option<String> {
     if let Some(g) = token(ext) {
         return Some(g.user.as_deref().map_or_else(|| format!("token:{}", g.id), str::to_string));
     }
@@ -1845,7 +1855,7 @@ async fn rollback(State(apps): S, Path((id, env, dep)): Path<(String, String, St
     if let Some(dry) = with_data(&o)? {
         return rollback_with_data(&apps, &id, &env, Some(&dep), None, &ext, keep, dry).await;
     }
-    let d = apps.rollback(&id, &env, &dep, actor(&ext), keep, over).await?;
+    let d = apps.rollback(&id, &env, &dep, actor(&ext), keep, over, Some(asker(&ext))).await?;
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
 }
 
@@ -1873,7 +1883,7 @@ async fn rollback_previous(State(apps): S, Path((id, env)): Path<(String, String
     if let Some(dry) = with_data(&o)? {
         return rollback_with_data(&apps, &id, &env, None, from, &ext, keep, dry).await;
     }
-    let d = apps.rollback_previous(&id, &env, actor(&ext), keep, from).await?;
+    let d = apps.rollback_previous(&id, &env, actor(&ext), keep, from, Some(asker(&ext))).await?;
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
 }
 
