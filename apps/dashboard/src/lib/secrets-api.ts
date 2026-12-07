@@ -101,7 +101,9 @@ export function secretsApi(project: string) {
     /** A credential's last check, by its fingerprint. */
     unstored: (fingerprint: string) => req<CheckedCredential>("GET", `${P}/unstored/${enc(fingerprint)}`),
     /** The customer-managed KMS key wrapping the project's data key (admin), if one does. */
-    kms: () => req<{ key: string | null }>("GET", `${P}/kms`),
+    kms: () => req<{ key: string | null; data_key: DataKeys }>("GET", `${P}/kms`),
+    /** A new data key for the project: the sweeper re-encrypts what the older one sealed, then destroys it (admin). */
+    rotateDataKey: () => req<{ data_key: DataKeys }>("POST", `${P}/kms/rotate-data-key`),
     /** Wrap the data key with a KMS key's ARN: roll encrypts and decrypts with it first. */
     setKms: (key: string) => req<{ key: string }>("PUT", `${P}/kms`, { key }),
     /** Back to roll's deployment key alone (the KMS key must still answer). */
@@ -378,6 +380,8 @@ export function secretsApi(project: string) {
 }
 
 export type SecretsApi = ReturnType<typeof secretsApi>;
+/** A project's data keys (`GET …/kms`): the current one's id (0 is the first), older ones still held, how many sealed things are still under them, and how many of those open with no key held. */
+export type DataKeys = { current: number; older: number[]; rotated_at: number | null; left: number; unreadable: number };
 
 export const secretsHealth = () => req<Health>("GET", "/v1/secrets/health");
 export const secretsWhoami = () => req<WhoAmI>("GET", "/v1/secrets/whoami");

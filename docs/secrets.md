@@ -818,7 +818,8 @@ A project's data key can be wrapped once more by a KMS key in the customer's own
 Infisical's external KMS does (`PUT …/kms {key: "arn:aws:kms:…"}`, `roll secrets kms set ARN`;
 admin). Opening it then needs both roll's deployment key and the customer's key, so the customer
 can make the project's values unreadable to roll at once by revoking roll's grant or disabling the
-key. The values themselves aren't re-encrypted; only the data key is wrapped.
+key. The values themselves aren't re-encrypted; only the data key is wrapped. A rotation of the
+data key ("Rotating a project's data key") wraps the new key ring with the same customer key.
 - **The key policy** grants roll's role `kms:Encrypt` and `kms:Decrypt` with the conditions
   `kms:EncryptionContext:roll = secrets` and `kms:EncryptionContext:project = prj_…`. Setting a key
   encrypts and decrypts with it first, and also tries a made-up project: a key that would wrap any
@@ -916,6 +917,7 @@ Values are encrypted at rest with envelope encryption:
 ```
 ROLL_SECRET_KEY ──HKDF-SHA256(salt "roll-secrets", info "kek:v1")──▶ KEK (AES-256-GCM)
 KEK seals each project's random 32-byte data key  (aad "roll-secrets:dek:<project>")
+  …or, once rotated, its key ring                 (aad "roll-secrets:dek:v2:<project>")
 data key encrypts every value                     (aad "roll-secrets:v1:<project>:<secret id>:<version>")
 ```
 
@@ -1083,6 +1085,50 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   takes no previous or next key: finish a rotation before starting sealed.
 - **Values are bound to their row.** The associated data names the project, the secret's id and its
   version. A ciphertext copied to another row, project or version doesn't decrypt.
+- **Rotating a project's data key.** `POST …/kms/rotate-data-key` (`roll secrets kms
+  rotate-data-key`; admin) makes a new data key, which seals everything from then on; older ones
+  are kept only until nothing is sealed under them, as Vault's keyring and Infisical's project keys
+  rotate.
+  - **The key ring.** A rotated project's `dek` is `v2:`: every data key it holds (the current one
+    first, each with its id) and the fingerprint key, sealed by the deployment key as one, and
+    wrapped again by the customer's key where one wraps it (the rotation asks KMS then, outside any
+    write). The fingerprint key was derived from the project's first data key and stays through
+    rotations, so fingerprints keep comparing (it opens nothing).
+  - **Each value names its key.** A value sealed by any key but the project's first starts with two
+    marker bytes and the key's id, then the nonce, ciphertext and tag. The first key's (id 0) carry
+    none, as every value did before, so the old format reads as it is. The associated data doesn't
+    change: still the row's.
+  - **Re-encryption.** The sweeper re-encrypts everything sealed with the project's data key: values
+    and their whole history, change requests' pending values, managed credentials' parts, GitHub
+    App lease tokens, encryption keys' versions, value requests' keys, notify URLs, and every
+    registration's keys and credentials (CAs, SSH CAs, ACME bindings, SaaS rotators, public
+    certificates and their ACME accounts, rotators, databases outside roll, GitHub Apps, syncs,
+    audit sinks, Snowflake, Atlas, directories, Kubernetes clusters). `data_keys.rs` lists them,
+    and a test fails on a file that seals with a project's data key without being listed. One-time
+    shares (sealed by the client), value requests' answers and backups (sealed to someone else's
+    key) aren't under the data key. It goes in batches of 500 rows: each read, re-encrypted, then
+    written in one write that also renews the node's claim on the project (a node that lost the
+    claim writes nothing), up to 20,000 rows a sweep. Every row is a compare-and-swap on the
+    ciphertext read, so a write in between wins, and a round that changed anything is followed by
+    another. Fingerprints, versions and digests don't move, so nothing redeploys for it.
+  - **Destroying the older key.** Once a whole round finds every row under the current key, and that
+    round began 10 minutes after the rotation (longer than any request holds a key ring it read),
+    the ring is sealed again with the current key alone, written only if it's still what was read
+    and the node still holds the claim, and the audit log says so (`project.data_key`). A row that
+    opens with no key held keeps the older key (`GET …/kms` counts it as `unreadable`): nothing is
+    destroyed while something it might open is left. A rotation while the last one's older key is
+    still held is a 409 (`rekeying`). `GET …/kms` says how many sealed things are still under older
+    keys, and health how many projects are re-encrypting.
+  - **What it's for.** A data key that leaked (a memory dump, a debugger on a node) stops opening
+    anything the store holds once its rotation's older key is destroyed, and no key seals an
+    unbounded number of values. It doesn't reach copies of the database: a backup or snapshot from
+    before the older key was destroyed holds that key too, sealed by the deployment key ("Purge and
+    retention", "Database copies").
+  - **Rolling it out.** A node from before rotation opens `v1:` data keys only: it refuses a `v2:`
+    ring (500 for that project) and doesn't read a value that names a key, so it never seals
+    anything under a key it doesn't know. It reads and writes every project nobody rotated as
+    before, since new nodes seal with key 0, unmarked, until a rotation. Finish upgrading every node
+    before rotating a project's data key.
 - **Fingerprints.** Each version stores `fp`, the first 8 bytes of HMAC-SHA256(fingerprint key,
   value), where the fingerprint key is derived from the project's data key. The overview grid uses
   fingerprints to flag environments whose values differ, without revealing any value. They reveal
@@ -1536,12 +1582,19 @@ name before they go ahead; where there's no terminal to ask on, they refuse unle
   `…/requests/{id}/values` answers 409 for it. A rejected request that proposed a value for the
   purged key is closed and its values dropped by the purge, and retention does the same to
   rejected requests older than `history_days`.
-- **Database copies.** A purge isn't crypto-shredding: the project's data key, which opened the
-  dropped ciphertext, still exists. A copy of the database from before the purge (a backup, a
-  snapshot, point-in-time recovery) still holds the ciphertext and the data key, sealed by the
-  deployment key: whoever has both that copy and the deployment key that sealed its data key reads
-  the purged value. It stays readable there until that copy expires or that deployment key is
-  destroyed (after a rotation, once nothing needs it as the previous key).
+- **Database copies.** A purge isn't crypto-shredding: a copy of the database from before the purge
+  (a backup, a snapshot, point-in-time recovery) still holds the ciphertext and the data key that
+  sealed it, sealed by the deployment key, so whoever has both that copy and that deployment key
+  reads the purged value. Rotating the project's data key ("Rotating a project's data key") doesn't
+  change that: the copy holds the older data key too, and destroying it in the live database
+  doesn't reach the copy. A purge is final against a copy once whatever opens the copy's data key
+  is gone:
+  - **the deployment key**: rotate it ("Key rotation") and destroy the old one once roll secrets
+    reports `"resealed": all`, after every product it seals for no longer needs it; or
+  - **the customer's key**, for a project with one: move the project to a new KMS key (`PUT …/kms`)
+    and schedule the old key's deletion in KMS, which copies from before the move are wrapped by.
+
+  Until then the value stays readable in such a copy until the copy expires.
 
 ### References
 
@@ -8956,7 +9009,7 @@ isn't in the workspace is 404.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/secrets/health` | | `{ok, error?, fips, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"pkcs11"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days; `error`: why a wrong deployment key serves nothing, when it is one, and every route then answers 503 `wrong_key`) |
+| `GET /v1/secrets/health` | | `{ok, error?, fips, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"pkcs11"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, rekeying, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `rekeying`: projects still re-encrypting after a data key rotation; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days; `error`: why a wrong deployment key serves nothing, when it is one, and every route then answers 503 `wrong_key`) |
 | `GET`, `POST /v1/secrets/unseal` | `{share}` (`POST`) | `{sealed, have?, need?, error?}`: a sealed node's progress (public; see "Starting sealed"); 429 with `Retry-After` past the limits |
 | `GET` | | `{project, environments: Environment[], previews: number, history_days: number \| null, validity_checks: "on" \| "off", leaks: {rotate: "managed" \| "off"}, breakglass: string[], deletion: {window_days, holds: string \| null}}` (`deletion`: what deleting the workspace project takes with it, as its refusal says it, and how many days it stays recoverable; `leaks.rotate`: "When a value leaks") |
 | `PATCH` | `{history_days?, validity_checks?: "on" \| "off", leaks?: {rotate: "managed" \| "off"}, breakglass?: string[]}` (`breakglass`: who may push past a pre-receive hook, at most 100 of a pusher's login through one hook's token, `alice@token:<id>` (taken once that token's hook has named a pusher), a bare `alice` (bound to the one scan-only token whose hook has named alice; 400 when none has, or several have), `token:<id>` and `*`; `[]` no one; a list that lets anyone past is a standing admin's signed-in session or the operator's (an elevation 403, any other token or a call through roll's MCP server 403 `needs_session`), `[]` any admin's; the answer is the list as stored, and `breakglass_hooks: {"token:<id>": name}`, each bound scan-only token's name as roll-access has it now) | what changed, as given (`admin`; validity checks audited as `validity.checks`, leak rotation as `leaks.rotate`, break glass as `scan.breakglass`) |
@@ -9085,7 +9138,8 @@ isn't in the workspace is 404.
 | `POST /scan` | `{candidates: string[], breakglass?: boolean, pusher?: string, refs?: string[]}` (at most 20,000 candidates and 100 refs; `breakglass`: the push it checks goes through anyway, audited as `secrets.scan.breakglass`, 403 unless the project's `breakglass` list names the token, or `pusher` through this token; `pusher` and `refs` go in the audit row as text, as the hook's word) | `{index, environment, key?, path?}[]`: candidates that are values, in the environments and folders the caller may `scan`, with `key` and `path` only where it may also `read` ("On the git server: a pre-receive hook"); only candidates of 16 characters or more with fair entropy, in each part someone who knows the value's shape wouldn't know, are tried, never sensitive or personal values; 429 past 600 calls or 400,000 tried candidates a minute, or 2,000,000 an hour, per token, 60 calls or 200,000 a minute, or 1,000,000 an hour, per token and `pusher`, or 2,000,000 a minute or 10,000,000 an hour per project, naming the budget and when it has room again |
 | `POST /validity` | `{credentials: {value, pair?}[]}` (at most 200; `pair`: an AWS access key id's secret access key) | `{validity_checks: "on" \| "off", results: Checked[]}`, one per credential in order (`write` on the project); while checks are off, `results` is empty and nothing is asked. `Checked` is `{fingerprint, kind, result: "live" \| "invalid" \| "unknown", account?, checked_at?, why?, rotator?: "aws-iam" \| "github-app"}` ("Is it live?") |
 | `GET /unstored/{fingerprint}` | | `Checked`: a credential's last check (`read`; 404 when it hasn't been checked) |
-| `GET /kms` | | `{key: string \| null}`: the customer-managed key wrapping the project's data key (admin) |
+| `GET /kms` | | `{key: string \| null, data_key: {current, older: number[], rotated_at: number \| null, left, unreadable}}`: the customer-managed key wrapping the project's data key, and its data keys: the current one's id, older ones still held, how many sealed things are still under them and how many of those open with no key held (admin; "Rotating a project's data key") |
+| `POST /kms/rotate-data-key` | | `{data_key}` as above: a new current data key; the sweeper re-encrypts what the older one sealed, then destroys it (admin, audited `project.data_key`; 409 `rekeying` while the last rotation's is still under way) |
 | `PUT /kms` | `{key}` (a KMS key's ARN) | `{key}` after encrypting and decrypting with it (admin; 400 when roll can't use it) |
 | `DELETE /kms` | | `{key: null}`: the data key sealed by roll's deployment key alone again (admin) |
 | `GET /aws-roles` | | `AwsRole[]` (`read` on the project) |
@@ -9343,7 +9397,9 @@ type Approval = { id: string; by?: string[]; until?: number }; // by: who approv
 ## Tables
 
 ```sql
-projects(project_id PK, dek TEXT, seq INTEGER, created_at)          -- dek: the sealed data key
+projects(project_id PK, dek TEXT, seq INTEGER, created_at, dek_rotated_at, rekey_since, rekey_claim,
+         rekey_claimed_at, rekey_cursor)  -- dek: the sealed data key (v1:) or key ring (v2:);
+         -- rekey_*: while older data keys are held: since when, the node re-encrypting, where it is
 environments(id PK, project_id, slug, name, position, kind, base_id, labels, expires_at,
              protected, approvals, approvers, created_at, UNIQUE(project_id, slug))
 folders(env_id, path, created_at, PRIMARY KEY (env_id, path))

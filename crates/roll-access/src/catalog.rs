@@ -2079,6 +2079,9 @@ static ROWS: &[Row] = &[
     // A customer-managed key wrapping the project's data key: seeing, setting and removing it are
     // the project admin's (it decides whether roll can read the project at all).
     row("*", "/v1/secrets/projects/{project}/kms", "secrets", ADMIN, one(&["project"], "project")),
+    // Rotating the project's data key (a new one seals; the sweeper re-encrypts and destroys the
+    // older one): the project admin's, as the wrapping is.
+    row("POST", "/v1/secrets/projects/{project}/kms/rotate-data-key", "secrets", ADMIN, one(&["project"], "project")),
     // AWS roles a project registers for dynamic credentials: listing is a read; adding one (roll
     // assumes it to check) and deleting one are admin.
     row("GET", "/v1/secrets/projects/{project}/aws-roles", "secrets", R, one(&["project"], "project")),
