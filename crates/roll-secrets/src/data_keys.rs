@@ -342,8 +342,8 @@ impl Secrets {
 
     /// One sweep's re-encryption: projects whose older data keys are still held, each claimed for
     /// this node, [`BATCH`] rows at a time, at most [`ROWS_PER_PASS`] rows looked at. How many
-    /// rows it re-encrypted.
-    pub(crate) fn rekey_data_keys(&self) -> usize {
+    /// rows it re-encrypted (the sweeper's step; public for the bench).
+    pub fn rekey_data_keys(&self) -> usize {
         let Ok(now) = self.db.now_ms() else { return 0 };
         let rows: Vec<String> = self
             .db
@@ -363,7 +363,6 @@ impl Secrets {
     }
 
     fn rekey_project(&self, project: &str, budget: &mut usize) -> Result<usize> {
-        let keys = self.keys()?;
         let now = self.db.now_ms()?;
         let token = crate::names::new_id("rk", 16);
         // Claimed before anything is read: two nodes never work on one project at once.
@@ -376,6 +375,16 @@ impl Secrets {
         if claimed != 1 {
             return Ok(0);
         }
+        let res = self.rekey_claimed(project, &token, budget);
+        // Let go at the end of the pass (a pass that destroyed the older key already did), so the
+        // next sweep of any node goes on from the cursor; a node that dies lets go when it lapses.
+        self.db.write(|c| c.execute("UPDATE projects SET rekey_claim = NULL, rekey_claimed_at = NULL WHERE project_id = ? AND rekey_claim = ?", params![project, token]))?;
+        res
+    }
+
+    fn rekey_claimed(&self, project: &str, token: &str, budget: &mut usize) -> Result<usize> {
+        let keys = self.keys()?;
+        let now = self.db.now_ms()?;
         let (since, cursor): (i64, Option<String>) = self.db.read(|c| c.query_row("SELECT rekey_since, rekey_cursor FROM projects WHERE project_id = ?", [project], |r| Ok((r.get(0)?, r.get(1)?))))?;
         let mut cur = cursor.and_then(|c| serde_json::from_str::<Cursor>(&c).ok()).unwrap_or(Cursor { started: now, ..Default::default() });
         // The ring as stored now (a deleted project's too, in its window): the claim holder alone
@@ -391,7 +400,7 @@ impl Secrets {
                 // A round is over.
                 let clean = !cur.dirty && cur.broken == 0;
                 if clean && cur.started >= since + self.rekey_grace_ms() {
-                    self.destroy_older(project, &token, keys)?;
+                    self.destroy_older(project, token, keys)?;
                     return Ok(moved);
                 }
                 // Rows that don't open keep the older keys: say how many, and wait for a change.
@@ -400,7 +409,7 @@ impl Secrets {
                 if wait {
                     // Nothing more to move until the grace passes (or a row that doesn't open is
                     // written again): the next sweep starts the next round.
-                    self.store_cursor(project, &token, &cur)?;
+                    self.store_cursor(project, token, &cur)?;
                     return Ok(moved);
                 }
                 continue;
@@ -432,17 +441,17 @@ impl Secrets {
                 if c.execute("UPDATE projects SET rekey_claimed_at = ?, rekey_cursor = ? WHERE project_id = ? AND rekey_claim = ?", params![at, cursor, project, token])? != 1 {
                     return Ok::<_, Error>(None);
                 }
-                let mut n = 0;
                 let keyed = s.order.iter().map(|o| format!("{o} = ?")).collect::<Vec<_>>().join(" AND ");
+                // Only where the row still holds what was read: a write since then wins. One round
+                // trip for the batch on Postgres.
                 let sql = format!("UPDATE {} SET {col} = ? WHERE project_id = ? AND {keyed} AND {col} = ?", s.table, col = s.column);
-                for (key, old, new) in &writes {
+                let rows = writes.iter().map(|(key, old, new)| {
                     let mut p = vec![new.clone(), Cell::Text(project.to_string())];
                     p.extend(key.iter().cloned());
                     p.push(old.clone());
-                    // Only where the row still holds what was read: a write since then wins.
-                    n += c.execute(&sql, p)?;
-                }
-                Ok(Some(n))
+                    p
+                });
+                Ok(Some(if writes.is_empty() { 0 } else { c.execute_many(&sql, rows)? }))
             })?;
             match wrote {
                 Some(n) => moved += n,

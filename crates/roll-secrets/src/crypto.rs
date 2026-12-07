@@ -777,6 +777,31 @@ mod tests {
     }
 
     #[test]
+    fn a_rotated_ring_opens_what_older_keys_sealed_until_they_are_destroyed() {
+        let keys = Keyring::new(&"a".repeat(32), None).unwrap();
+        let (first, _) = keys.new_dek("prj_a");
+        let aad = value_aad("prj_a", "sec_1", 1);
+        let old = first.seal(&aad, &Value::new("fake-old"));
+        let stored = keys.seal_ring("prj_a", &first.rotated());
+        assert!(keys.open_dek("prj_b", &stored).is_err(), "bound to its project");
+        let (ring, _) = keys.open_dek("prj_a", &stored).unwrap();
+        assert_eq!((ring.current_id(), ring.old_ids()), (1, vec![0]));
+        assert_eq!(ring.open(&aad, &old).unwrap().expose(), "fake-old");
+        assert!(first.open(&aad, &ring.seal(&aad, &Value::new("fake-new"))).is_err(), "the first key alone doesn't open the new one's");
+        assert_eq!(ring.fingerprint("x"), first.fingerprint("x"), "fingerprints compare across rotations");
+        let Rekeyed::New(moved) = ring.rekey(&aad, &old).unwrap() else { panic!("the first key sealed it") };
+        assert!(matches!(ring.rekey(&aad, &moved).unwrap(), Rekeyed::Current));
+        assert!(ring.rekey(&value_aad("prj_a", "sec_1", 2), &old).is_err(), "still bound to its row");
+        let only = ring.current_only();
+        assert_eq!(only.open(&aad, &moved).unwrap().expose(), "fake-old");
+        assert!(only.open(&aad, &old).is_err(), "the first key destroyed");
+        // A deployment key rotation reseals the ring as a ring.
+        let next = Keyring::new(&"b".repeat(32), Some(&"a".repeat(32))).unwrap();
+        let (again, resealed) = next.open_dek("prj_a", &stored).unwrap();
+        assert!(resealed.unwrap().starts_with("v2:") && again.open(&aad, &old).is_ok());
+    }
+
+    #[test]
     fn sealed_boxes_open_only_for_their_recipient_and_context() {
         let sk = [7u8; 32];
         let b = seal_to(&public_key(&sk), "ctx", b"A=1").unwrap();
