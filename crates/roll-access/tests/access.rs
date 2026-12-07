@@ -5941,7 +5941,7 @@ async fn an_org_admin_stops_the_tokens_inside_their_org() {
     }
     let ann = roll_workspace::Actor { id: "usr_ann".into(), user: Some("usr_ann".into()), ..Default::default() };
     let org = d.workspace.create_org(&ann, Some("usr_ann"), "acme", None).unwrap();
-    let (invite, _) = d.workspace.org_invite(&ann, "acme", None, Some("bob@acme.test"), "admin").unwrap();
+    let (invite, _) = d.workspace.org_invite(&roll_workspace::Actor::operator(), "acme", None, Some("bob@acme.test"), "admin").unwrap();
     d.workspace.answer_org_invite("usr_bob", &invite.id, true, None).unwrap();
     let inside = d.workspace.create(&org.id, "web", "", None).unwrap().id;
     let outside = d.workspace.create("", "ops", "", None).unwrap().id;
@@ -5972,7 +5972,7 @@ async fn an_org_admin_stops_the_tokens_inside_their_org() {
     assert_eq!(d.as_user("usr_cat", Method::POST, &at(&ci, "resume"), None).await.0, StatusCode::OK);
 
     // Demoted to member, the next request is a stranger's.
-    d.workspace.set_org_role(&ann, "acme", "usr_bob", "member").unwrap();
+    d.workspace.set_org_role(&roll_workspace::Actor::operator(), "acme", "usr_bob", "member").unwrap();
     assert_eq!(d.as_user("usr_bob", Method::GET, "/v1/access/tokens?org=acme", None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(d.as_user("usr_bob", Method::DELETE, &format!("/v1/access/tokens/{ci}"), None).await.0, StatusCode::NOT_FOUND);
     let (s, g) = d.as_user("usr_ann", Method::DELETE, &format!("/v1/access/tokens/{ci}"), None).await;
