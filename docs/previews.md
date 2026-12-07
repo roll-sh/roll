@@ -3766,7 +3766,7 @@ service's: "Notes on every preview", below).
   - **Bounds.** 5 flows a project, 30 steps a flow, 3 checkpoints. A replay waits for each step's
     element up to 5 s (the page may still be loading what the click asked for) and has 20 s for
     all of its steps, the whole flow's. The first step that fails ends it, and fails the flow
-    there (below). A page that breaks while it's taken (a call the browser refuses, a renderer
+    there (below; a failure on timing is tried once more). A page that breaks while it's taken (a call the browser refuses, a renderer
     that crashed, or one that answered nothing for 90 s: its script is stopped) is said as broken
     and the run goes on to the next page; a flow's checkpoint fails its flow there, on a blank
     picture where the page gives none, and its later checkpoints are taken where it stopped. A
@@ -3788,8 +3788,9 @@ service's: "Notes on every preview", below).
     goes no further). roll stopping it before a typed step without its value isn't a failure:
     that checkpoint says only `step`, and the flow is `stopped`.
     - **Each flow's result** on a change's preview is in its visual review
-      (`visual_review.flows[]`: `{name, state, failed?: {step, why}, page?, stop?}`): `passed`,
-      `failed`, `broken_on_main` or `stopped`; and on the flow's last run (`last_run.failed`).
+      (`visual_review.flows[]`: `{name, state, failed?: {step, why}, page?, stop?, retried?:
+      {step, why}}`): `passed`, `failed`, `broken_on_main`, `stopped` or `flaky` (below); and on
+      the flow's last run (`last_run.failed`).
       Main's result for the same steps is the checkpoint's `against.flow_main` (`null`: it
       passed there), read from main's run at the change's merge base, else from main's latest
       run (which replays a flow at once when it's made or edited), whichever replayed the same
@@ -3810,6 +3811,56 @@ service's: "Notes on every preview", below).
     - **Broken on main.** A flow that fails at the same step for the same reason on main's same
       steps is main's, not the change's: `broken_on_main`, said in the sheet, on the change and
       under the checkpoint ("fails the same way on main"), and it holds nothing.
+    - **A flow that fails only on timing is replayed once more** (Playwright's and Cypress's
+      `retries`, Trunk's and BuildPulse's flaky tests). Flows replay the preview's own code on a
+      cold copy of its data (above), so a replay can fail with nothing wrong in the change: a slow
+      first request, an element that comes late, the 20 s spent. Meticulous serves recorded
+      responses, so its replays are deterministic and it needs none of this; roll tells timing
+      apart from a step that can't run, and tries a timing failure once more.
+      - **Timing, or a step that can't run.** A failure is timing (`timing` on its checkpoint's
+        report) when the flow's 20 s ran out, or when a wait ran out (a step's element, an
+        assertion's 5 s) while the page was still loading: a request it sent in the last 10 s
+        still unanswered, or its document not loaded yet. Anything else is a step that can't run
+        and is never tried again: an element that isn't there on a page at rest, an assertion
+        that's false on a page at rest, a page that left the origin, a page that broke while it
+        was taken, a checkpoint the run brought nothing of. The browser decides, where it saw
+        the page (`shot.js`). A page that keeps a request open (polling) reads as loading, so its
+        misses are tried once more, which costs only the second try.
+      - **How.** Once a screenshot run, after its flows' run: the flows that failed on timing are
+        replayed in one more flows' run, on fresh copies of every branch (made and deleted as the
+        first run's are, `<branch>-f` again) by a fresh `<service>@flows`, with the same limits.
+        The flows before the last of them are replayed too, in the same order, so each starts
+        from the data it started from in the first run and in main's (what its digest says);
+        only the flows that failed on timing take the second run's checkpoints, and every other
+        flow keeps its first. Never on the same copy: a flow that placed an order before its 20 s
+        ran out would place a second, and its checkpoint would show two where main's shows one.
+        Never on a warm service, and never with longer limits: the second try starts as cold as
+        the first and main's did, so a change that made the cold start slower, or a flow that now
+        takes 25 s, fails both tries and holds; only chance is forgiven. Not where the flows ran
+        on the preview's own data (roll apps, a branch that can't be copied): a second try would
+        write a second time into what people use, so the failure stands, and the activity says it
+        wasn't tried again and why. Bounded: one more run a screenshot run and never a third try,
+        at most the first run's checkpoints (15) under the same budgets, about 16 s more ("Flows on
+        a copy"), only when a flow failed on timing. A second run that can't be made (a copy that
+        fails, a browser that breaks) leaves the first try's failure standing, said in the
+        activity.
+      - **Flaky.** A flow that failed on timing and passes on its second try is `flaky`: it holds
+        nothing, its checkpoints are the second try's (compared with main's as any are), and its
+        result keeps how the first try failed (`retried: {step, why}`). It's said in the visual
+        review (`visual_review.flows[].state`: in the sheet and the change's preview panel,
+        "passed on its second try; its first failed at step 3: its 20 s were up"), in the
+        activity, and on the flow's last run (`last_run.retried`).
+      - **A timing failure that persists holds**, as any failure does: failed on both tries, it's
+        `failed` at the second try's step and why (`retried` keeps the first's), unless main's
+        same steps fail at the same step the same way (`broken_on_main`, above). Main's result is
+        after its own second try: a flow flaky on main counts as passed there. Holding only where
+        main's same steps passed within the limits was the other way, and it lets a failure
+        through: a change whose page never stops loading at step 2 would pass whenever main is
+        slow at step 9.
+      - **How often.** Each flow keeps its last 20 runs' outcomes (`last_run.recent`: `passed`,
+        `failed`, `flaky` or `stopped`, oldest first), whichever preview ran it, and the flows
+        list says "flaky in 3 of its last 20 runs": a flow that's often flaky wants a wait, or an
+        assertion where it's slow.
 
   - **Whose recordings.** Only a team visitor's: a session (only ever kept for a team visitor), or
     a note's recording that a team visitor's page sent (never a share link's guest's). Never from
