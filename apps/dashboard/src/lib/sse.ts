@@ -4,6 +4,7 @@
  * EventSource does.
  */
 
+import { apiPath } from "./api-path";
 import { withSession } from "./code-token";
 
 export interface SseEvent {
@@ -60,8 +61,16 @@ export function streamSse(url: string | (() => string), opts: SseOptions): () =>
   let attempt = 0;
   (async () => {
     while (!ctrl.signal.aborted) {
+      const target = typeof url === "function" ? url() : url;
       try {
-        const res = await doFetch(typeof url === "function" ? url() : url, withSession({ headers: { accept: "text/event-stream", ...opts.headers?.() }, signal: ctrl.signal, cache: "no-store" }));
+        apiPath(target);
+      } catch {
+        // An id from an address that walks the path (`..`): never followed, never retried.
+        opts.onOpen?.(false);
+        break;
+      }
+      try {
+        const res = await doFetch(target, withSession({ headers: { accept: "text/event-stream", ...opts.headers?.() }, signal: ctrl.signal, cache: "no-store" }));
         if (!res.ok || !res.body) throw new Error(`${res.status}`);
         opts.onOpen?.(true);
         attempt = 0;

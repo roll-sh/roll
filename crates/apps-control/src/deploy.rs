@@ -138,7 +138,7 @@ impl Apps {
             // An upload from a git checkout names its commit (for the list; nothing reads it).
             (_, true, _) => (revision.clone(), None, Trigger::Upload),
             (_, false, Some(img)) => {
-                Source::Image { image: img.clone() }.check()?;
+                Source::Image { image: img.clone() }.check_for(self.roll_registry_host().as_deref())?;
                 (None, Some(img), trigger)
             }
             (Source::Upload, false, None) => return Err(Error::BadRequest("this service deploys uploads: run `roll up` in its directory, or redeploy (`POST …/redeploy`) to apply variables and settings".into())),
@@ -1307,9 +1307,10 @@ impl Apps {
                 self.db(move |s| s.set_status(&id, &[DeployStatus::Queued], DeployStatus::Building, None)).await?;
                 let sid = svc.id.clone();
                 self.check_registry(img).await?;
-                // The login goes only to the registry it's for, whatever the image names now.
-                let login = self.pull_login(&sid, img).await?;
-                let pinned = self.deps.runtime.pull(img, log, login.as_ref()).await?;
+                // The login goes only to the registry it's for, whatever the image names now; an
+                // image in roll's own registry is pinned in process first.
+                let (roll_pinned, login) = self.pull_plan(&sid, img).await?;
+                let pinned = self.deps.runtime.pull(roll_pinned.as_deref().unwrap_or(img), log, login.as_ref()).await?;
                 log.line(format!("pinned {pinned}"));
                 // A project that requires signed images: this digest's cosign signature first.
                 self.check_signed(&svc.project, &pinned, login.as_ref(), log).await?;
@@ -1943,7 +1944,8 @@ impl Apps {
     /// speaks plain HTTP to loopback (`127.0.0.1.nip.io:5000/x` passes [`Source::check`]).
     pub(crate) async fn check_registry(&self, image: &str) -> anyhow::Result<()> {
         let Some(host) = registry_host(image) else { return Ok(()) };
-        if self.cfg.allow_private {
+        // roll's own registry: resolved in process, never a tenant's choice of address.
+        if self.cfg.allow_private || self.roll_registry_of(image).is_some() {
             return Ok(());
         }
         let name = host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(h, _)| h);

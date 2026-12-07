@@ -1,0 +1,54 @@
+import { Star } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Link } from "@/components/link";
+import { codeApi, type Repo } from "@/lib/code-api";
+import { useViewer } from "@/lib/viewer";
+
+const BUTTON =
+  "flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-line-2 px-2.5 text-[12.5px] font-medium tracking-[-0.01em] outline-none transition-colors duration-150 hover:bg-panel-2 focus-visible:ring-2 focus-visible:ring-accent/70";
+
+/** A star, filled in its yellow once given. */
+export function StarMark({ on, className = "size-3.5" }: { on: boolean; className?: string }) {
+  return <Star className={className} style={on ? { color: "var(--star)", fill: "var(--star)" } : undefined} />;
+}
+
+/**
+ * Star a repo, and how many have. It shows at once and goes back if the API says no; someone
+ * signed out is sent to sign in. Nothing for a repo whose answer carries no stars (an older API).
+ */
+export function StarButton({ repo }: { repo: Repo }) {
+  const viewer = useViewer();
+  const [star, setStar] = useState({ on: repo.viewer_starred ?? false, count: repo.stars_count ?? 0 });
+  // The page is read again as the viewer once the browser knows them: that answer says whether they starred it.
+  useEffect(() => setStar({ on: repo.viewer_starred ?? false, count: repo.stars_count ?? 0 }), [repo.viewer_starred, repo.stars_count]);
+  if (repo.stars_count === undefined) return null;
+  const inside = (
+    <>
+      <StarMark on={star.on} />
+      {/* In a narrow repo bar (a teammate panel beside the page) the mark and the count say it. */}
+      <span className="@max-[60rem]/bar:sr-only">{star.on ? "Starred" : "Star"}</span>
+      {star.count > 0 && <span className="font-mono text-[11.5px] font-normal text-muted tabular-nums">{star.count.toLocaleString("en-US")}</span>}
+    </>
+  );
+  if (viewer.status === "anonymous") {
+    return (
+      <Link href="/signin" className={BUTTON}>
+        {inside}
+      </Link>
+    );
+  }
+  const toggle = async () => {
+    const was = star;
+    setStar({ on: !was.on, count: Math.max(0, was.count + (was.on ? -1 : 1)) });
+    try {
+      await (was.on ? codeApi.unstar(repo.full_name) : codeApi.star(repo.full_name));
+    } catch {
+      setStar(was);
+    }
+  };
+  return (
+    <button type="button" aria-pressed={star.on} onClick={toggle} disabled={viewer.status === "checking"} className={BUTTON}>
+      {inside}
+    </button>
+  );
+}

@@ -48,7 +48,7 @@ export function Dock({
             onClick={onAdd}
             aria-expanded={open}
             title="Everything a project can take (A). Or right-click the canvas to add it there."
-            className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-fg pr-2 pl-2.5 text-[12.5px] font-medium text-bg transition-[opacity,transform] duration-150 hover:opacity-90 active:scale-[0.97] motion-reduce:transition-none"
+            className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-fg pr-2 pl-2.5 text-[12.5px] font-medium text-bg transition-[opacity,scale] duration-150 hover:opacity-90 active:scale-[0.97] motion-reduce:transition-none"
           >
             <Plus className="size-3.5" />
             Add

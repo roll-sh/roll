@@ -52,7 +52,7 @@ export function PreviewSettingsDialog({
       onClose={onClose}
       onExited={() => setKey((k) => k + 1)}
       title="Preview rules"
-      lead="Which changes get a preview, how their data is branched, and when they sleep and go."
+      lead="Which pull requests get a preview, how their data is branched, and when they sleep and go."
       className="w-[min(600px,100%)]"
     >
       {settings ? (
@@ -235,13 +235,13 @@ function Form({
     >
       <Toggle label="Previews for this project" note="A change or pull request in its repos gets one when it matches the rules below." checked={s.enabled} onChange={(v) => set("enabled", v)} />
 
-      <Section title="Which changes">
-        <Field label="Branches" note="Globs on the change's branch, separated by commas. * is every branch.">
+      <Section title="Which pull requests">
+        <Field label="Branches" note="Globs on the pull request's branch, separated by commas. * is every branch.">
           <input value={branches} onChange={(e) => setBranches(e.target.value)} className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
         </Field>
         <Toggle label="Draft changes too" checked={s.drafts} onChange={(v) => set("drafts", v)} />
         <Toggle label="Only when asked" note="Only changes with [preview] in their title get one." checked={s.manual} onChange={(v) => set("manual", v)} />
-        <Field label="Paths" note="A change must touch one of these, gitignore-style (apps/web/, *.ts). Empty is any path.">
+        <Field label="Paths" note="A pull request must touch one of these, gitignore-style (apps/web/, *.ts). Empty is any path.">
           <input value={paths} onChange={(e) => setPaths(e.target.value)} placeholder="any path" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
         </Field>
         <Field label="Ignored paths" note="Touching only these doesn't count (docs/, *.md).">
@@ -251,7 +251,7 @@ function Form({
           <input value={skipAuthors} onChange={(e) => setSkipAuthors(e.target.value)} placeholder="nobody" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
         </Field>
         <p className="text-muted">
-          A change's title overrides these: <span className="font-mono text-[12px]">[skip preview]</span> skips it, <span className="font-mono text-[12px]">[preview]</span> asks for one.
+          A pull request's title overrides these: <span className="font-mono text-[12px]">[skip preview]</span> skips it, <span className="font-mono text-[12px]">[preview]</span> asks for one.
         </p>
       </Section>
 
@@ -531,7 +531,7 @@ function Form({
         />
         <Job
           label="Release"
-          note="Runs at each new head of the change, before its services deploy: migrations. The schema it leaves is compared with the parent's."
+          note="Runs at each new head of the pull request, before its services deploy: migrations. The schema it leaves is compared with the parent's."
           job={s.release ?? null}
           placeholder={["node:22", "npm ci && npm run migrate"]}
           onChange={(j) => set("release", j)}
@@ -539,13 +539,13 @@ function Form({
         {s.release && (
           <Toggle
             label="Rehearse when queued"
-            note="When a change is queued to land, its release runs once more on fresh branches of the parents as they are now (masked as the rules say): a preview's data may be days old."
+            note="When a pull request is queued to land, its release runs once more on fresh branches of the parents as they are now (masked as the rules say): a preview's data may be days old."
             checked={s.rehearse_when_queued ?? false}
             onChange={(v) => set("rehearse_when_queued", v)}
           />
         )}
         {s.release && (
-          <Field group label="Release checks" note="Check: the release is rehearsed on today's data at every head of a change, beside main's code on its migrated data. Required: also keeps it from landing in roll until both pass at its head.">
+          <Field group label="Release checks" note="Check: the release is rehearsed on today's data at every head of a pull request, beside main's code on its migrated data. Required: also keeps it from landing in roll until both pass at its head.">
             <Choice value={s.release_checks ?? "off"} options={["off", "check", "required"]} onChange={(v) => set("release_checks", v)} labels={{ off: "Off", check: "At every head", required: "Required to land" }} />
           </Field>
         )}
@@ -629,13 +629,13 @@ function Form({
         <Toggle label="A screenshot of each push" note="The first service's page at desktop and phone widths, timed and checked for errors and accessibility, in roll and the pull request." checked={!!s.github.screenshot} onChange={(v) => set("github", { ...s.github, screenshot: v })} />
         {s.github.screenshot && (
           <Toggle
-            label="Compare each change with the default branch (roll keeps a preview of it)"
+            label="Compare each pull request with the default branch (roll keeps a preview of it)"
             checked={s.github.baseline !== false}
             onChange={(v) => set("github", { ...s.github, baseline: v })}
           />
         )}
         {s.github.screenshot && (
-          <Field group label="Visual review" note="A change whose pages differ from the default branch's waits for someone to accept it, at each push (the roll/visual status); required also keeps it from landing in roll.">
+          <Field group label="Visual review" note="A pull request whose pages differ from the default branch's waits for someone to accept it, at each push (the roll/visual status); required also keeps it from landing in roll.">
             <Choice
               value={s.visual_review ?? "off"}
               options={["off", "check", "required"]}
@@ -657,21 +657,21 @@ function Form({
         <Field
           group
           label="Regressions against main"
-          note="A change whose routes are slower than on the default branch's preview, or whose output has errors that one doesn't, fails the roll/regressions status until they're gone or someone accepts them (routes need traces); required also keeps it from landing in roll."
+          note="A pull request whose routes are slower than on the default branch's preview, or whose output has errors that one doesn't, fails the roll/regressions status until they're gone or someone accepts them (routes need traces); required also keeps it from landing in roll."
         >
           <Choice value={s.regressions ?? "off"} options={["off", "check", "required"]} onChange={(v) => set("regressions", v)} labels={{ off: "Off", check: "A check", required: "Required to land" }} />
         </Field>
         <Field
           group
           label="Production's browser checks"
-          note="roll apps runs a service's production browser checks once on each preview head. A check posts the roll/browser-checks status (pending while they run, failing while one fails); required also keeps the change from landing in roll until they pass."
+          note="roll apps runs a service's production browser checks once on each preview head. A check posts the roll/browser-checks status (pending while they run, failing while one fails); required also keeps the pull request from landing in roll until they pass."
         >
           <Choice value={s.browser_checks ?? "report"} options={["report", "check", "required"]} onChange={(v) => set("browser_checks", v)} labels={{ report: "Shown", check: "A check", required: "Required to land" }} />
         </Field>
         <Field
           group
           label="Open notes"
-          note="Notes left on a change's preview, the team's and guests' alike. A check posts the roll/notes status, pending while any is open; required also keeps the change from landing in roll until every one is resolved."
+          note="Notes left on a pull request's preview, the team's and guests' alike. A check posts the roll/notes status, pending while any is open; required also keeps the pull request from landing in roll until every one is resolved."
         >
           <Choice value={s.notes ?? "off"} options={["off", "check", "required"]} onChange={(v) => set("notes", v)} labels={{ off: "Off", check: "A check", required: "Required to land" }} />
         </Field>
@@ -701,7 +701,7 @@ function Form({
           </Field>
         )}
         {s.github.screenshot && storybook.trim() && (
-          <Field label="Story runs" note="How many screenshot containers take the stories side by side, each up to 40, the change's touched stories first: 1 to 4. Each is billed as a browser run.">
+          <Field label="Story runs" note="How many screenshot containers take the stories side by side, each up to 40, the pull request's touched stories first: 1 to 4. Each is billed as a browser run.">
             <select value={storyRuns} onChange={(e) => setStoryRuns(Number(e.target.value))} className={`${field} h-8 w-24 text-[12px]`}>
               {[1, 2, 3, 4].map((n) => (
                 <option key={n} value={n}>
@@ -832,7 +832,7 @@ function Job({ label, note, job, placeholder, onChange }: { label: string; note:
       <Field label={`${label} image`} note={note}>
         <input value={job?.image ?? ""} placeholder={placeholder[0]} onChange={(e) => change({ image: e.target.value })} className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
       </Field>
-      <Field label={`${label} command`} note="sh -c in the change's tree, with the branches' DATABASE_URL, REDIS_URL and the rest.">
+      <Field label={`${label} command`} note="sh -c in the pull request's tree, with the branches' DATABASE_URL, REDIS_URL and the rest.">
         <input value={job?.run ?? ""} placeholder={placeholder[1]} onChange={(e) => change({ run: e.target.value })} className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
       </Field>
     </div>

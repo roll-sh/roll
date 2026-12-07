@@ -1,6 +1,7 @@
 import { CircleDot, CirclePlay, Code2, GitCommitHorizontal, GitPullRequest, ListOrdered, Search, Settings, type LucideIcon } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
 import { Link } from "@/components/link";
+import { tabLink } from "@/components/tab-link";
 import type { Repo } from "@/lib/code-api";
 
 interface Tab {
@@ -25,8 +26,8 @@ export function repoTabs(repo: Repo, writer: boolean): Tab[] {
       href: `${base}/commits/${encodeURIComponent(repo.default_branch)}`,
       match: (p) => /^\/(commits|changeset)\//.test(p.slice(base.length)),
     },
-    { label: "Changes", icon: GitPullRequest, href: `${base}/changes`, count: repo.stats.open_changes, match: under("changes") },
-    { label: "Work", icon: CircleDot, href: `${base}/work`, count: repo.stats.open_work, match: under("work") },
+    { label: "Pull requests", icon: GitPullRequest, href: `${base}/changes`, count: repo.stats.open_changes, match: under("changes") },
+    { label: "Issues", icon: CircleDot, href: `${base}/work`, count: repo.stats.open_work, match: under("work") },
   ];
   if (repo.land_policy !== "post_merge") tabs.push({ label: "Queue", icon: ListOrdered, href: `${base}/queue`, count: repo.stats.queue_depth, busy: true, match: under("queue") });
   tabs.push({ label: "CI", icon: CirclePlay, href: `${base}/ci`, match: under("ci") });
@@ -39,7 +40,7 @@ export function repoTabs(repo: Repo, writer: boolean): Tab[] {
 export function RepoTabs({ repo, writer }: { repo: Repo; writer: boolean }) {
   const pathname = useLocation({ select: (l) => l.pathname });
   return (
-    <nav className="-mb-px flex gap-1 overflow-x-auto scroll-fade-x [scrollbar-width:none]" aria-label="Repository">
+    <nav className="-mb-px -ml-2.5 flex min-w-0 flex-1 gap-1 overflow-x-auto scroll-fade-x [scrollbar-width:none]" aria-label="Repository">
       {repoTabs(repo, writer).map((t) => {
         const active = t.match(pathname);
         const Icon = t.icon;
@@ -48,9 +49,7 @@ export function RepoTabs({ repo, writer }: { repo: Repo; writer: boolean }) {
             key={t.label}
             href={t.href}
             aria-current={active ? "page" : undefined}
-            className={`flex shrink-0 items-center gap-1.5 border-b-[1.5px] px-2.5 pt-1 pb-3 text-[13.5px] transition-colors duration-150 ${
-              active ? "border-fg font-medium text-fg" : "border-transparent text-muted hover:text-fg"
-            }`}
+            className={tabLink(active)}
           >
             <Icon className="size-4" />
             {t.label}

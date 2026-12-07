@@ -15,6 +15,11 @@ export const RESERVED_NAMES = [
   "favicon.ico",
   "_next",
   "_serverfn",
+  // roll packages: a package's page (`/packages/<owner>/<name>`) and the registry (`/v2/…`).
+  "packages",
+  "v2",
+  // The feed (`/feed`): trending repositories and people, and a signed-in person's own.
+  "feed",
   "install.sh",
   "install.ps1",
   // Web conventions.

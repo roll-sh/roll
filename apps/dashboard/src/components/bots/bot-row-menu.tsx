@@ -1,0 +1,64 @@
+import { Eraser, MessageCircle, Pause, Play, UserRound } from "lucide-react";
+import { useState } from "react";
+import { Menu, MenuItem, MenuPopup, MenuSeparator } from "@/components/agents/ui/menu";
+import { openTeammate } from "@/lib/bots-panel";
+import { chatChanged, putTeamBot, type TeamRow } from "@/lib/bots-team";
+import { useViewer } from "@/lib/viewer";
+
+/** A row's menu (a right-click, or its "…"): Open, Profile, Start fresh, Pause or Resume. */
+export function RowMenu({ row: r, at, onClose }: { row: TeamRow; at: Element | { x: number; y: number } | null; onClose: () => void }) {
+  const b = r.bot;
+  const viewer = useViewer();
+  const me = viewer.status === "signed_in" ? viewer.handle : null;
+  const [anchor] = useState(at);
+  const point = anchor && !(anchor instanceof Element) ? anchor : null;
+  const view = (pane?: "profile") => openTeammate({ kind: "bot", owner: b.owner, handle: b.handle, ...(pane ? { pane } : {}) });
+  // Its person, or whoever made it, may pause it (an org's admins too: the server says no to anyone else).
+  const pauses = !b.estop && b.state !== "stopped" && !!me && (b.owner_user === me || b.created_by === me || b.owner === me);
+  const act = async (f: (api: typeof import("@/lib/bots-api").viewerBots) => Promise<unknown>) => {
+    const { viewerBots } = await import("@/lib/bots-api");
+    return f(viewerBots);
+  };
+  return (
+    <Menu defaultOpen onOpenChange={(o) => o || onClose()}>
+      <MenuPopup
+        aria-label={`${b.display_name}'s actions`}
+        anchor={point ? { getBoundingClientRect: () => DOMRect.fromRect({ x: point.x, y: point.y, width: 0, height: 0 }) } : ((anchor as Element | null) ?? undefined)}
+        align={point ? "start" : "end"}
+        sideOffset={point ? 2 : 4}
+        className="w-48"
+      >
+        <MenuItem onClick={() => view()}>
+          <MessageCircle className="size-3.5" />
+          Open
+        </MenuItem>
+        <MenuItem onClick={() => view("profile")}>
+          <UserRound className="size-3.5" />
+          Profile
+        </MenuItem>
+        <MenuItem
+          disabled={!r.chat}
+          onClick={() =>
+            void act(async (api) => {
+              await api.freshChat(b.owner, b.handle);
+              chatChanged(b.id);
+            }).catch(() => null)
+          }
+        >
+          <Eraser className="size-3.5" />
+          Start fresh
+        </MenuItem>
+        {pauses && (
+          <>
+            <MenuSeparator />
+            <MenuItem onClick={() => void act(async (api) => putTeamBot(await (b.state === "active" ? api.pause(b.owner, b.handle) : api.resume(b.owner, b.handle)))).catch(() => null)}>
+              {b.state === "active" ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}
+              {b.state === "active" ? "Pause" : "Resume"}
+            </MenuItem>
+          </>
+        )}
+      </MenuPopup>
+    </Menu>
+  );
+}
+

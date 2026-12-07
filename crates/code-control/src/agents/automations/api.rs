@@ -53,7 +53,7 @@ fn owner_ref(o: &Owner) -> OwnerRef {
 
 fn found(code: &Code, o: &Owner, id: &str) -> Result<defs::AutomationRow> {
     match defs::get(code.db.sql(), id)? {
-        Some(a) if a.owner_id == o.id && a.deleted_at.is_none() => Ok(a),
+        Some(a) if a.owner_id == o.id && a.deleted_at.is_none() && !crate::bots::hidden_automation(&a.id) => Ok(a),
         _ => Err(Error::NotFound(format!("automation {id}"))),
     }
 }
@@ -328,7 +328,7 @@ async fn run_now(State(code): S, caller: Caller, Path((owner, id)): Path<(String
     match &caller {
         _ if Code::manages(&caller, &o.id) => {}
         Caller::Anonymous => return Err(Error::Unauthorized),
-        c if c.agent().is_some() && Code::owns(c, &o.id) => {
+        c if c.agent().is_some() && Code::acts_for(c, &o.id) => {
             if !found(&code, &o, &id)?.spec.allow_agents {
                 return Err(Error::Forbidden("this automation doesn't let agents run it (allow_agents)".into()));
             }

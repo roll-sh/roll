@@ -7,7 +7,7 @@
 
 import { withSession } from "./code-token";
 import { withReauth } from "./reauth";
-import { ApiError, ROLL_API } from "./roll-api";
+import { ApiError, apiUrl } from "./roll-api";
 
 export type ChatLinkPlatform = "slack" | "discord";
 
@@ -36,7 +36,7 @@ const enc = encodeURIComponent;
 
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(
-    `${ROLL_API}${path}`,
+    apiUrl(path),
     withSession({ method, headers: body === undefined ? {} : { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body), cache: "no-store" }),
   );
   const raw = await res.text();

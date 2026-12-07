@@ -392,6 +392,17 @@ pub async fn worktree_checkout(repo: &Path, path: &Path, branch: &str) -> anyhow
     Ok(())
 }
 
+/// A branch name roll hands git as is: letters, digits and `/._-`, no empty or dotted part, no
+/// leading `-`.
+pub fn valid_branch(b: &str) -> bool {
+    !b.is_empty()
+        && b.len() <= 200
+        && !b.starts_with('-')
+        && b.bytes().all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c))
+        && b.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+        && !b.contains("..")
+}
+
 /// Whether `refs/heads/<branch>` exists.
 pub async fn branch_exists(repo: &Path, branch: &str) -> anyhow::Result<bool> {
     Ok(git(repo, &["rev-parse", "-q", "--verify"]).arg(format!("refs/heads/{branch}^{{commit}}")).try_run().await?.is_some())

@@ -492,6 +492,50 @@ async fn pg_rows(url: &str, sql: &str) -> Result<Vec<Vec<String>>, tokio_postgre
         .collect())
 }
 
+/// A lease on a product that's off on this node (`ROLL_PRODUCTS`) isn't counted revoked: the
+/// router's empty 404 says nothing about the key. The lease stays, Health shows it, and the key
+/// is revoked once a node runs the product again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lease_isnt_revoked_while_its_product_is_off_on_the_node() {
+    let home = Arc::new(tempfile::tempdir().unwrap());
+    // The harness reads roll search's listener, so search runs every time.
+    let r = Rolld::start_in(home.clone(), "streams,search", false, &[], "/v1/info").await;
+    let p = Project::new(&r).await;
+    let sid = r.post("/v1/streams", json!({ "name": "events" })).await["id"].as_str().unwrap().to_string();
+    r.post(&format!("/v1/streams/{sid}/topics"), json!({ "name": "orders", "partitions": 1 })).await;
+    let ops: Vec<Value> = [("KAFKA_USERNAME", "username"), ("KAFKA_PASSWORD", "password")].iter().map(|(key, field)| json!({ "op": "set", "key": key, "link": { "kind": "stream", "ref": sid, "field": field, "mode": "dynamic" } })).collect();
+    r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{}/resources/stream/{sid}", p.id), Some(json!({ "x": 0, "y": 0 }))).await;
+    r.post(&format!("/v1/secrets/projects/{}/environments/production/changes", p.id), json!({ "ops": ops })).await;
+    let resolved = r.post(&format!("/v1/secrets/projects/{}/environments/production/resolve", p.id), json!({ "consumer": "app:web" })).await;
+    let lease = resolved["leases"][0].as_str().unwrap_or_else(|| panic!("{resolved}")).to_string();
+    let (user, password) = (resolved["values"]["KAFKA_USERNAME"].as_str().unwrap().to_string(), resolved["values"]["KAFKA_PASSWORD"].as_str().unwrap().to_string());
+    let project = p.id.clone();
+    let reads = |r: &Rolld| {
+        let req = r.http.get(format!("{}/v1/streams/{sid}/topics/orders/records", r.api)).basic_auth(&user, Some(&password));
+        async move { req.send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(reads(&r).await, 200);
+    drop(r);
+
+    // Streams off: ending the lease fails and keeps it, and Health says so.
+    let r = Rolld::start_in(home.clone(), "search", false, &[], "/v1/info").await;
+    let ended = r.http.delete(format!("{}/v1/secrets/projects/{project}/leases/{lease}", r.api)).bearer_auth(TOKEN).send().await.unwrap();
+    let (status, why) = (ended.status(), ended.text().await.unwrap());
+    assert!(!status.is_success() && why.contains("isn't running on this node"), "{status} {why}");
+    let leases = r.get(&format!("/v1/secrets/projects/{project}/leases")).await;
+    let row = leases.as_array().unwrap().iter().find(|l| l["id"] == lease.as_str()).unwrap_or_else(|| panic!("{leases}"));
+    assert!(row["revoked_at"].is_null(), "counted revoked while its key still works: {row}");
+    let health = r.get(&format!("/v1/secrets/projects/{project}/health")).await;
+    assert!(health.to_string().contains("revoke_failing"), "{health}");
+    drop(r);
+
+    // Streams back: the key still worked all along, and now it's revoked.
+    let r = Rolld::start_in(home, "streams,search", false, &[], "/v1/info").await;
+    assert_eq!(reads(&r).await, 200);
+    r.call(reqwest::Method::DELETE, &format!("/v1/secrets/projects/{project}/leases/{lease}"), None).await;
+    assert_eq!(reads(&r).await, 401);
+}
+
 /// A data copy's own role, on real computes (roll apps' `data copy`, end to end: the tools in a
 /// container beside a deployed service, one roll Postgres copied into another). The source has
 /// what a dump can carry in: a table, a `SECURITY DEFINER` function, an extension the copy's role

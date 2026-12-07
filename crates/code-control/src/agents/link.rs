@@ -90,19 +90,17 @@ pub(crate) async fn serve(code: Arc<Code>, machine: MachineRow, mut socket: WebS
     super::pull::start(&code);
     let attached = {
         let _order = hub.order.lock().await;
-        let attached = code.agents.attach(&machine.id, &machine.owner_id);
+        // The hello's info is stored before the machine reads online: nobody sees it online
+        // without its providers (a bot's home checked against them, the dashboard's pickers).
         match store::touch_machine(code.db.sql(), &machine.id, Some(&info)) {
             Ok(Some(m)) => {
+                let attached = code.agents.attach(&machine.id, &machine.owner_id);
                 code.publish_machine(&m);
                 attached
             }
-            Ok(None) => {
-                code.agents.detach(&machine.id, attached.conn);
-                return close(socket, CLOSE_REVOKED, "the machine was revoked").await;
-            }
+            Ok(None) => return close(socket, CLOSE_REVOKED, "the machine was revoked").await,
             Err(e) => {
                 tracing::warn!(error = %e, "agent link: saving hello");
-                code.agents.detach(&machine.id, attached.conn);
                 return close(socket, 1011, "try again").await;
             }
         }

@@ -330,6 +330,7 @@ impl roll_edge::http::Observe for EdgeAccess {
             Host::Search(_) => Some("search"),
             Host::Preview(_) => Some("preview"),
             Host::App(_) => Some("apps"),
+            Host::Oci => Some("packages"),
             Host::Dashboard | Host::Api | Host::Git | Host::Pg(_) | Host::Site(_) | Host::Origin | Host::Unknown => None,
         };
         let (route, product) = match (routed, by_host) {

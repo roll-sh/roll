@@ -58,7 +58,7 @@ export function ConnectAgent({
   const body = (
     <>
         <p className="text-[12px] text-subtle">
-          roll code is an MCP server: agents search and read code, claim work, open changes, review and land, without a checkout.
+          roll code is an MCP server: agents search and read code, claim issues, open pull requests, review and land, without a checkout.
         </p>
         <label className="flex items-center gap-2 text-[12px] text-muted">
           <input type="checkbox" checked={lockdown} onChange={(e) => setLockdown(e.target.checked)} className="accent-accent" />

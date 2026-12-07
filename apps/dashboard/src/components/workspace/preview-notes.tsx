@@ -131,7 +131,7 @@ function NoteRow({ note: n, project, open, onOpen }: { note: ProjectNote; projec
             </span>
           )}
           {n.work && (
-            <span className="shrink-0 rounded border border-line-2 px-1 font-mono text-[10.5px] text-muted tabular-nums" title="A work item was made of it">
+            <span className="shrink-0 rounded border border-line-2 px-1 font-mono text-[10.5px] text-muted tabular-nums" title="An issue was made of it">
               #{n.work.number}
             </span>
           )}

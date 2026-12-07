@@ -1,7 +1,7 @@
 import { ChevronRight, ClipboardPaste, KeyRound, Search } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
-import { walkArrows } from "@/components/ui";
+import { walkArrows } from "@/components/menu-keys";
 import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
 import { TEMPLATES } from "@/lib/templates";
 import { CREATABLE, KIND_BLURB, KIND_LABEL, resourceKey, type ResourceView } from "@/lib/workspace-resources";

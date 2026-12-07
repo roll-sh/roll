@@ -28,6 +28,7 @@ roll-gateway.workspace = true
 serde.workspace = true
 roll-cluster.workspace = true
 code-control.workspace = true
+packages-control.workspace = true
 code-github.workspace = true
 code-review.workspace = true
 roll-net.workspace = true

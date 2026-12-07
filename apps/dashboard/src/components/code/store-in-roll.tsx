@@ -25,7 +25,7 @@ export function StoreInRoll({ change, notice, onStored }: { change: string; noti
         onClose={() => setOpen(false)}
         onExited={() => setN((k) => k + 1)}
         title="Store in roll"
-        lead={`roll reads the credential at ${notice.path}:${notice.line} from the change and keeps it as a new key. Its value is never shown.`}
+        lead={`roll reads the credential at ${notice.path}:${notice.line} from the pull request and keeps it as a new key. Its value is never shown.`}
       >
         <Form key={n} change={change} fingerprint={notice.fingerprint} onClose={() => setOpen(false)} onStored={onStored} />
       </Dialog>
@@ -162,7 +162,7 @@ function Stored({ stored, onClose }: { stored: UnstoredStored; onClose: () => vo
         </button>
       </div>
       <p className="mt-3 text-[11.5px] text-subtle">
-        roll never rewrites the change: its author still has to change the code, and rotate the key if it was ever pushed anywhere else. Until then the change adds a
+        roll never rewrites the pull request: its author still has to change the code, and rotate the key if it was ever pushed anywhere else. Until then the pull request adds a
         value roll secrets holds.
       </p>
       <div className="mt-4 flex flex-wrap items-center justify-end gap-2">

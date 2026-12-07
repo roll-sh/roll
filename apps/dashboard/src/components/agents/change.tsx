@@ -51,7 +51,7 @@ export function publishLabel(thread: Thread, project: Project | undefined): stri
   // Not a roll code repo: the daemon commits on the thread's branch and pushes it to `origin`.
   if (!project?.repo) return project?.git?.remote ? "Commit and push to origin" : "Publish (no remote to push to)";
   const open = thread.change && thread.change.status !== "landed" && thread.change.status !== "closed";
-  return open ? `Publish again (#${thread.change!.number})` : "Publish as a change";
+  return open ? `Publish again (#${thread.change!.number})` : "Open a pull request";
 }
 
 /**
@@ -81,7 +81,7 @@ export function ChangeChip({ change, className = "" }: { change: ThreadChange; c
       {...tab}
       onClick={(e) => e.stopPropagation()}
       title={`${change.repo}#${change.number}${change.detail ? ` · ${change.detail}` : ""}`}
-      aria-label={`Change ${change.number}, ${changeStatusLabel[change.status]}`}
+      aria-label={`Pull request ${change.number}, ${changeStatusLabel[change.status]}`}
       className={`inline-flex min-w-0 shrink-0 items-center gap-1 rounded-full border px-1.5 py-px font-mono text-[10.5px] leading-[16px] hover:bg-panel-2 ${toneClass[tone]}`}
     >
       <GitPullRequest className="size-3 shrink-0" />#{change.number}
@@ -96,7 +96,7 @@ export function ChangeChip({ change, className = "" }: { change: ThreadChange; c
  * nothing.
  */
 export function rebasePrompt(change: Pick<ThreadChange, "number" | "detail">): string {
-  return `Change #${change.number} conflicts with the default branch${change.detail ? ` (in ${change.detail})` : ""}. Fetch from origin and rebase this branch onto the default branch as it is on origin (the local copy may be behind), resolve the conflicts, run the checks, and tell me when it's ready to publish again.`;
+  return `Pull request #${change.number} conflicts with the default branch${change.detail ? ` (in ${change.detail})` : ""}. Fetch from origin and rebase this branch onto the default branch as it is on origin (the local copy may be behind), resolve the conflicts, run the checks, and tell me when it's ready to publish again.`;
 }
 
 /**
@@ -106,7 +106,10 @@ export function rebasePrompt(change: Pick<ThreadChange, "number" | "detail">): s
  */
 export function rebaseProgress(runs: readonly Run[], change: Pick<ThreadChange, "number">): "none" | "rebasing" | "rebased" {
   const last = runs.at(-1);
-  if (!last?.prompt.startsWith(`Change #${change.number} conflicts with the default branch`)) return "none";
+  if (!last) return "none";
+  // Runs asked before the wording moved to "pull request" start with "Change #".
+  const asked = (word: string) => last.prompt.startsWith(`${word} #${change.number} conflicts with the default branch`);
+  if (!asked("Pull request") && !asked("Change")) return "none";
   if (last.status === "completed") return "rebased";
   return last.status === "failed" || last.status === "interrupted" || last.status === "cancelled" || last.status === "rolled_back" ? "none" : "rebasing";
 }
@@ -191,7 +194,7 @@ export function WorkChip({ work, onRelease, className = "" }: { work: WorkRef; o
         <span className="font-mono text-subtle">#{work.number}</span> {work.title}
       </a>
       {onRelease && (
-        <button data-nodrag onClick={onRelease} aria-label="Let go of the work item" title="Let go of it (the claim stays)" className="shrink-0 text-subtle hover:text-fg">
+        <button data-nodrag onClick={onRelease} aria-label="Let go of the issue" title="Let go of it (the claim stays)" className="shrink-0 text-subtle hover:text-fg">
           <X className="size-3" />
         </button>
       )}
@@ -278,7 +281,7 @@ export function PublishForm({ thread, project, machine, onDone }: { thread: Thre
           <span className="font-mono text-[11px] text-subtle">{done.commit.slice(0, 8)}</span>
           {done.change !== null && (done.url || project?.repo) && (
             <a href={project?.repo ? changePageHref(`${project.repo.owner}/${project.repo.repo}`, done.change) : done.url!} {...(project?.repo ? tab : { target: "_blank", rel: "noreferrer" })} className="inline-flex items-center gap-0.5 text-accent hover:underline">
-              change #{done.change} <ArrowUpRight className="size-3" />
+              pull request #{done.change} <ArrowUpRight className="size-3" />
             </a>
           )}
           <button onClick={onDone} className="ml-auto text-subtle hover:text-fg" aria-label="Close">
@@ -374,7 +377,7 @@ export function TakeWorkForm({ thread, repo, onDone }: { thread: Thread; repo: s
   return (
     <form
       data-nodrag
-      aria-label="Take a work item"
+      aria-label="Take an issue"
       className="flex flex-wrap items-center gap-2 border-t border-line px-4 py-2.5"
       onSubmit={(e) => {
         e.preventDefault();
@@ -386,7 +389,7 @@ export function TakeWorkForm({ thread, repo, onDone }: { thread: Thread; repo: s
           {busy === "next" ? <span className="shimmer">Claiming…</span> : `Claim the next in ${repo}`}
         </button>
       )}
-      <input value={ref} onChange={(e) => setRef(e.target.value)} placeholder={repo ? `or ${repo}#12` : "owner/repo#12, or owner/repo for the next"} aria-label="Work item" className={`${input} min-w-0 flex-1 basis-40 font-mono text-[12px]`} />
+      <input value={ref} onChange={(e) => setRef(e.target.value)} placeholder={repo ? `or ${repo}#12` : "owner/repo#12, or owner/repo for the next"} aria-label="Issue" className={`${input} min-w-0 flex-1 basis-40 font-mono text-[12px]`} />
       <button type="submit" disabled={busy !== null || !parsed} className={btn}>
         {busy === "ref" ? <span className="shimmer">Taking…</span> : "Take"}
       </button>

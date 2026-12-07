@@ -101,13 +101,20 @@ pub(crate) fn immediate(code: &Code, install: Option<&Install>, i: &Interaction)
         Interaction::Ping => (wire::respond::pong(), false),
         Interaction::Other(_) => (wire::respond::deferred_update(), false),
         _ if install.is_none() => say("This server isn't connected to roll. The roll owner connects it in the agents settings."),
-        Interaction::Command { user_id, options, .. } => {
+        Interaction::Command { user_id, user_name, options, .. } => {
             let install = install.expect("checked");
             if !install.allows(user_id) {
                 return say("Only people the roll owner allows can use roll here.");
             }
-            if options.get("prompt").is_none_or(|p| p.trim().is_empty()) {
+            let Some(prompt) = options.get("prompt").filter(|p| !p.trim().is_empty()) else {
                 return say("Tell roll what to do: `/roll prompt: fix the flaky login test`.");
+            };
+            // A bot asked (`/roll prompt: @rev …`): as the person, once their account is linked.
+            if let Some((_, handle)) = super::bots::asked(code, install, prompt) {
+                return match super::product::presser(code, install, user_id, user_name) {
+                    Err(tell) => say(&tell),
+                    Ok(_) => (wire::respond::message(&format!("Asked @{handle}: the answer comes to this channel."), true), true),
+                };
             }
             if !super::anyone_listens(code, &install.owner_id, SOURCE, "command") {
                 return say("No automation answers this yet. In roll, add one with a Discord trigger.");
@@ -161,8 +168,21 @@ pub(super) async fn handle(code: &Arc<Code>, install: &Install, action: &str, _k
         Err(e) => return Handled::Fail(e),
     };
     match i {
-        Interaction::Command { id, guild_id, channel_id, user_id, user_name, options, .. } => {
+        Interaction::Command { id, guild_id, channel_id, user_id, user_name, options, token, .. } => {
             let prompt = options.get("prompt").cloned().unwrap_or_default();
+            if let Some((owner, handle)) = super::bots::asked(code, install, &prompt) {
+                let from = super::bots::From { install, channel: &channel_id, thread: &id, user: &user_id, user_name: &user_name, key: &id };
+                return match super::bots::ask(code, &from, (&owner, &handle), &prompt).await {
+                    super::bots::Asked::Done => Handled::Done,
+                    super::bots::Asked::Tell(t) => {
+                        if let Some((config, client)) = code.discord() {
+                            let _ = client.follow_up(&config.application_id, &token, &t).await;
+                        }
+                        Handled::Done
+                    }
+                    super::bots::Asked::Retry(why) => Handled::Retry(why),
+                };
+            }
             let data = json!({ "guild": guild_id, "channel": channel_id, "user": user_id, "user_name": user_name, "prompt": prompt, "text": prompt });
             let e = NewEvent { source: SOURCE.into(), kind: "command".into(), id: format!("{}:{id}", install.team_id), data, summary: format!("command: {prompt}"), automation: None };
             match code.automation_event(&install.owner_id, e) {

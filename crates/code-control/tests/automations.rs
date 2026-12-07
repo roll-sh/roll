@@ -48,6 +48,7 @@ async fn world_on(a: App, serve: bool) -> World {
         assert!(s == StatusCode::CREATED || s == StatusCode::CONFLICT, "{v}");
     }
     let owner = mint(&a, "acme", "me").await;
+    a.bot("acme", "bot", &[], Some(ADMIN)).await;
     let agent = mint(&a, "acme", "agent:bot").await;
     a.code.automations.set_tick(Duration::from_millis(50));
     let url = if serve { a.serve().await } else { String::new() };

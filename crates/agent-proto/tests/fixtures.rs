@@ -124,6 +124,7 @@ fn thread() -> Thread {
         updated_at: T,
         archived_at: None,
         inbox: Box::new(Inbox { visited_at: Some(T - 60_000), ..Inbox::default() }),
+        private_to: None,
     }
 }
 
@@ -161,6 +162,8 @@ fn shelved() -> Vec<Thread> {
             }),
             ..idle("00000000000000a2")
         },
+        // A bot's chat with one person: only they see it.
+        Thread { private_to: Some("own_ana".into()), ..idle("00000000000000a3") },
     ]
 }
 
@@ -190,6 +193,23 @@ fn run_rec() -> Run {
         usage: Usage::default(),
         context: Some(ContextUsage { used_tokens: 18_500, max_tokens: None, total_processed_tokens: None, ..Default::default() }),
         error: None,
+        limit: None,
+    }
+}
+
+/// A run that stopped on the plan's limit.
+fn limited_run() -> Run {
+    Run {
+        id: RunId::from_suffix("8899aabbccddeeff"),
+        ordinal: 4,
+        status: RunStatus::Failed,
+        steers: vec![],
+        steered_at: vec![],
+        attachments: vec![],
+        completed_at: Some(T + 600),
+        error: Some("Claude usage limit reached. Send the message again once the limit resets.".into()),
+        limit: Some(RunLimit { resets_at: Some(T + 3_600_000) }),
+        ..run_rec()
     }
 }
 
@@ -213,7 +233,9 @@ fn entities() -> Vec<Entity> {
         Entity::Thread(thread()),
         Entity::Thread(shelved()[0].clone()),
         Entity::Thread(shelved()[1].clone()),
+        Entity::Thread(shelved()[2].clone()),
         Entity::Run(run_rec()),
+        Entity::Run(limited_run()),
         Entity::Node(node_rec(1, None, NodeStatus::Completed, NodeBody::Message { text: "Looking at the test.".into() })),
         Entity::Node(node_rec(2, None, NodeStatus::Completed, NodeBody::Reasoning { text: "The lease expires…".into() })),
         Entity::Node(node_rec(3, None, NodeStatus::Completed, NodeBody::Plan { text: "1. Reproduce\n2. Fix".into() })),
@@ -430,6 +452,42 @@ fn commands() -> Vec<Command> {
             attachments: vec![],
             orchestrator: true,
         },
+        Command::BotStart {
+            project: Some(prj()),
+            provider: ProviderId::claude(),
+            model: Some("claude-opus-5-5".into()),
+            effort: None,
+            title: "@rev on acme/web#214".into(),
+            prompt: "You are @rev.".into(),
+            thread: None,
+            branch: "bot/rev/a1b2c3".into(),
+            mcp: BotMcp {
+                name: "roll".into(),
+                url: "https://roll.sh/v1/code/mcp".into(),
+                headers: std::collections::BTreeMap::from([("Authorization".into(), "Bearer rlo_example".into())]),
+            },
+            isolated: true,
+            pool: Some(BotPool { base_url: "http://10.0.0.5:8317".into(), client: "mch_home".into(), sealed: sealed() }),
+            lead: false,
+            agents: 2,
+            private_to: Some("own_ana".into()),
+        },
+        Command::BotStart {
+            project: None,
+            provider: ProviderId::claude(),
+            model: None,
+            effort: None,
+            title: "@lead on acme/web#40".into(),
+            prompt: "You are @lead.".into(),
+            thread: None,
+            branch: String::new(),
+            mcp: BotMcp { name: "roll".into(), url: "https://roll.sh/v1/code/mcp".into(), headers: std::collections::BTreeMap::new() },
+            isolated: true,
+            pool: None,
+            lead: true,
+            agents: 0,
+            private_to: None,
+        },
         Command::ThreadConfigure {
             thread: thr(),
             title: Some("Renamed".into()),
@@ -501,6 +559,19 @@ fn commands() -> Vec<Command> {
         Command::GatewayUsage { from: T - 7 * 86_400_000, to: T, by: UsageBy::Machine, bucket: UsageBucket::Day },
         Command::GatewayLog { after: Some(41), before: None, limit: 50, errors: true },
         Command::GatewayLogBody { seq: 42 },
+        Command::PoolSetup { settings: PoolSettings { strategy: PoolStrategy::FillFirst } },
+        Command::PoolSettings { settings: PoolSettings { strategy: PoolStrategy::Weighted } },
+        Command::PoolStatus {},
+        Command::PoolSigninStart { provider: "claude".into() },
+        Command::PoolSigninFinish { signin: "psi_01".into(), state: "st-1".into(), sealed: sealed() },
+        Command::PoolSigninStatus { state: "st-1".into() },
+        Command::PoolSigninCancel { state: "st-1".into() },
+        Command::PoolAccountSet { account: "claude-ana.json".into(), settings: PoolAccountSettings { enabled: true, priority: 10, weight: 2, cap_percent: 50 } },
+        Command::PoolAccountRemove { account: "claude-ana.json".into() },
+        Command::PoolClient { client: "mch_home".into(), seal_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into() },
+        Command::PoolClientRevoke { client: "mch_home".into() },
+        Command::PoolCooldownReset {},
+        Command::PoolRemove {},
         Command::RegistryInstall { agent: "goose".into() },
         Command::RegistryRemove { agent: "goose".into() },
         Command::DiffGet { thread: thr(), run: Some(run()) },
@@ -521,6 +592,7 @@ fn covered_command(c: &Command) {
         | Command::ProjectPull { .. }
         | Command::ProjectCleanup { .. }
         | Command::ThreadCreate { .. }
+        | Command::BotStart { .. }
         | Command::ThreadConfigure { .. }
         | Command::ThreadFork { .. }
         | Command::ThreadArchive { .. }
@@ -563,6 +635,19 @@ fn covered_command(c: &Command) {
         | Command::GatewayUsage { .. }
         | Command::GatewayLog { .. }
         | Command::GatewayLogBody { .. }
+        | Command::PoolSetup { .. }
+        | Command::PoolSettings { .. }
+        | Command::PoolStatus {}
+        | Command::PoolSigninStart { .. }
+        | Command::PoolSigninFinish { .. }
+        | Command::PoolSigninStatus { .. }
+        | Command::PoolSigninCancel { .. }
+        | Command::PoolAccountSet { .. }
+        | Command::PoolAccountRemove { .. }
+        | Command::PoolClient { .. }
+        | Command::PoolClientRevoke { .. }
+        | Command::PoolCooldownReset {}
+        | Command::PoolRemove {}
         | Command::RegistryInstall { .. }
         | Command::RegistryRemove { .. }
         | Command::RegistryList {}
@@ -678,6 +763,28 @@ fn replies() -> Vec<Reply> {
         }),
         Reply::GatewayLog { entries: vec![log_entry()] },
         Reply::GatewayLogBody(LogBody { seq: 42, request: "{\"model\":\"fast\"}".into(), response: "event: message_start\n".into(), truncated: true }),
+        Reply::PoolStatus(PoolStatus {
+            running: true,
+            version: "v8.4.2".into(),
+            url: Some("http://10.0.0.5:8317".into()),
+            local_url: "http://127.0.0.1:8317".into(),
+            accounts: vec![PoolAccountInfo {
+                name: "claude-ana.json".into(),
+                provider: "claude".into(),
+                health: PoolHealth {
+                    state: PoolAccountState::Capped,
+                    windows: vec![PoolWindow { id: "5h".into(), used_percent: 62, resets_at: Some(1765031400) }],
+                    recovery_stage: Some("inference_verified".into()),
+                    checked_at: Some(1765020000),
+                },
+                requests: Some(120),
+            }],
+            clients: vec!["mch_home".into()],
+            error: None,
+        }),
+        Reply::PoolSignin(PoolSigninStarted { url: "https://claude.ai/oauth/authorize?state=st-1".into(), state: "st-1".into() }),
+        Reply::PoolSigninStatus(PoolSigninStatus { state: PoolSigninState::Ok, error: None, account: Some("claude-ana.json".into()) }),
+        Reply::PoolClient(PoolClientKey { client: "mch_home".into(), sealed: sealed(), url: None, local_url: "http://127.0.0.1:8317".into() }),
         Reply::Registry(RegistryList {
             agents: vec![
                 RegistryAgent {
@@ -751,6 +858,10 @@ fn covered_reply(r: &Reply) {
         | Reply::GatewayUsage(_)
         | Reply::GatewayLog { .. }
         | Reply::GatewayLogBody(_)
+        | Reply::PoolStatus(_)
+        | Reply::PoolSignin(_)
+        | Reply::PoolSigninStatus(_)
+        | Reply::PoolClient(_)
         | Reply::Registry(_)
         | Reply::Error(_) => {}
     }
@@ -1221,7 +1332,7 @@ fn asleep() -> Vec<Machine> {
 
 fn stream() -> Vec<StreamEvent> {
     vec![
-        StreamEvent::Entity(Box::new(Mirrored { cursor: 7, machine: mch(), entity: Entity::Thread(thread()) })),
+        StreamEvent::Entity(Box::new(Mirrored { cursor: 7, machine: mch(), entity: Entity::Thread(thread()), private_to: None })),
         StreamEvent::Machine { cursor: 8, machine: machine() },
         StreamEvent::MachineRemoved { cursor: 9, machine: mch() },
         StreamEvent::Delta { machine: mch(), delta: deltas().remove(1) },
@@ -1231,13 +1342,16 @@ fn stream() -> Vec<StreamEvent> {
         StreamEvent::AutomationRemoved { cursor: 13, automation: automation_samples::aut(3) },
         StreamEvent::AutomationRun { cursor: 14, run: Box::new(automation_samples::run(automation::RunState::Waiting)) },
         StreamEvent::Notice { notice: automation_samples::notice() },
+        StreamEvent::BotSession { session: Box::new(serde_json::json!({ "id": "bss_1", "bot": "bot_1", "handle": "rev", "live": { "step": { "id": "nod_1", "kind": "test", "arg": "cargo test", "count": null, "result": null, "status": "running", "started_at": 1_700_000_000, "ended_at": null, "output": null, "lines": null }, "plan": [] } })) },
+        StreamEvent::Bot { bot: Box::new(serde_json::json!({ "id": "bot_1", "owner": "acme", "handle": "rev", "state": "active", "busy": 1, "display": "blocked", "waiting": { "reason": "plan_paced", "resume_at": 1_700_000_600 } })) },
+        StreamEvent::BotRequest { item: Box::new(serde_json::json!({ "owner": "acme", "bot": { "id": "bot_1", "handle": "rev" }, "request": { "id": "brq_1", "session": "bss_1", "kind": "question", "state": "open" }, "subject": { "kind": "chat", "id": "bss_1" } })) },
     ]
 }
 
 fn covered_stream(e: &StreamEvent) {
     match e {
         StreamEvent::Entity(_) | StreamEvent::Machine { .. } | StreamEvent::MachineRemoved { .. } | StreamEvent::Delta { .. } | StreamEvent::Canvas { .. } | StreamEvent::Settings { .. } => {}
-        StreamEvent::Automation { .. } | StreamEvent::AutomationRemoved { .. } | StreamEvent::AutomationRun { .. } | StreamEvent::Notice { .. } => {}
+        StreamEvent::Automation { .. } | StreamEvent::AutomationRemoved { .. } | StreamEvent::AutomationRun { .. } | StreamEvent::Notice { .. } | StreamEvent::BotSession { .. } | StreamEvent::Bot { .. } | StreamEvent::BotRequest { .. } => {}
     }
 }
 
@@ -1304,7 +1418,7 @@ fn fixtures() {
     p.iter().for_each(covered_poll);
     check("login_polls", p);
     let machines = std::iter::once(machine()).chain(asleep()).collect();
-    check("state", vec![State { cursor: 9, machines, entities: vec![Mirrored { cursor: 7, machine: mch(), entity: Entity::Project(project()) }] }]);
+    check("state", vec![State { cursor: 9, machines, entities: vec![Mirrored { cursor: 7, machine: mch(), entity: Entity::Project(project()), private_to: None }] }]);
     check("command_requests", vec![CommandRequest { id: "cmd_1".into(), command: Command::RunInterrupt { thread: thr() } }]);
     check(
         "device_logins",
@@ -1374,8 +1488,8 @@ fn every_variant_of_every_tagged_enum_is_sampled() {
     let tags = |v: serde_json::Value, key: &str| -> std::collections::BTreeSet<String> {
         v.as_array().unwrap().iter().map(|x| x[key].as_str().unwrap().to_string()).collect()
     };
-    assert_eq!(tags(serde_json::to_value(commands()).unwrap(), "type").len(), 57, "commands");
-    assert_eq!(tags(serde_json::to_value(replies()).unwrap(), "type").len(), 20, "replies");
+    assert_eq!(tags(serde_json::to_value(commands()).unwrap(), "type").len(), 71, "commands");
+    assert_eq!(tags(serde_json::to_value(replies()).unwrap(), "type").len(), 24, "replies");
     assert_eq!(tags(serde_json::to_value(entities()).unwrap(), "kind").len(), 8, "entities");
     let bodies: std::collections::BTreeSet<String> = entities()
         .iter()

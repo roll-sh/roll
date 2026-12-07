@@ -12,7 +12,8 @@ import { ArrowUpRight, Check, CircleSlash, LoaderCircle, Lock, Search } from "lu
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { codeApi, type HostConnection, type HostInfo, type HostKind, type HostRepo } from "@/lib/code-api";
 import { HOSTS, remoteHost, remoteUrlProblem } from "@/lib/hosts";
-import { Connecting, enterSubmits, walkArrows } from "../ui";
+import { Connecting, enterSubmits } from "../ui";
+import { walkArrows } from "../menu-keys";
 import { HostIcon } from "./host-mark";
 
 export const field =

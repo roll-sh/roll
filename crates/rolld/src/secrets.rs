@@ -308,13 +308,34 @@ impl Api {
         })
     }
 
-    /// Delete a product's resource; one that's already gone (404) is done.
+    /// Delete a product's resource; one its product says is already gone ([`product_gone`]) is
+    /// done. A 404 that isn't the product's (it's off on this node) is an error: the caller tries
+    /// again later, and the credential is never counted revoked while it may still work.
     fn delete_gone(&self, path: &str) -> roll_secrets::Result<()> {
+        let route = path.split('?').next().unwrap_or(path);
         match self.call_status(Method::DELETE, path, None)? {
-            (s, _) if s.is_success() || s == axum::http::StatusCode::NOT_FOUND => Ok(()),
-            (s, v) => Err(Error::Link(format!("DELETE {}: {} {}", path.split('?').next().unwrap_or(path), s.as_u16(), v.get("error").and_then(Json::as_str).unwrap_or(s.as_str())))),
+            (s, _) if s.is_success() => Ok(()),
+            (s, v) if product_gone(s, &v) => Ok(()),
+            (s, v) => Err(not_done(&format!("DELETE {route}"), s, &v)),
         }
     }
+}
+
+/// Whether a 404 is the product saying the resource is gone: its own error answer (JSON with an
+/// `error`). A product that's off on this node (`ROLL_PRODUCTS`) has no routes in [`Api`]'s
+/// router, which answers an empty 404, and a node's answer for a product that's off names the
+/// product ([`crate::products::Products::off_routes`]). Neither says anything about the resource.
+fn product_gone(status: axum::http::StatusCode, v: &Json) -> bool {
+    status == axum::http::StatusCode::NOT_FOUND && v["error"].is_string() && v.get("product").is_none()
+}
+
+/// A product's answer that isn't a success, as an error naming `what` was asked: a 404 that isn't
+/// the product's own ([`product_gone`]) says the product is off here, so the work is tried again.
+fn not_done(what: &str, s: axum::http::StatusCode, v: &Json) -> Error {
+    if s == axum::http::StatusCode::NOT_FOUND && !product_gone(s, v) {
+        return Error::Link(format!("{what}: its product isn't running on this node (ROLL_PRODUCTS), so roll tries again later"));
+    }
+    Error::Link(format!("{what}: {} {}", s.as_u16(), v.get("error").and_then(Json::as_str).unwrap_or(s.as_str())))
 }
 
 /// roll secrets' key-encryption keys: the deployment key rolld unwrapped at startup
@@ -1089,8 +1110,9 @@ impl Postgres {
     /// A lease's handle, checked before any SQL runs on its word as the superuser: its role is
     /// one `issue` makes ([`issued_role`]) and its endpoint is a branch's of the linked project.
     /// [`Held::Nothing`]: it names neither, so nothing was issued. [`Held::Gone`]: the project
-    /// (404) or the branch is gone, and its endpoint with every role on it, so there's nothing
-    /// left to end. A role name roll didn't make is refused whatever else is gone.
+    /// (roll Postgres's own 404, [`product_gone`]) or the branch is gone, and its endpoint with
+    /// every role on it, so there's nothing left to end. A role name roll didn't make is refused
+    /// whatever else is gone.
     fn handle<'a>(&self, project: &str, h: &'a Json) -> roll_secrets::Result<Held<'a>> {
         let (Some(role), Some(endpoint)) = (h["role"].as_str(), h["endpoint"].as_str()) else { return Ok(Held::Nothing) };
         if !issued_role(role) {
@@ -1098,8 +1120,8 @@ impl Postgres {
         }
         let path = format!("/v1/projects/{}", enc(project));
         let p = match self.0.call_status(Method::GET, &path, None)? {
-            (s, _) if s == axum::http::StatusCode::NOT_FOUND => return Ok(Held::Gone),
-            (s, v) if !s.is_success() => return Err(Error::Link(format!("GET /v1/projects/{{id}}: {} {}", s.as_u16(), v.get("error").and_then(Json::as_str).unwrap_or(s.as_str())))),
+            (s, v) if product_gone(s, &v) => return Ok(Held::Gone),
+            (s, v) if !s.is_success() => return Err(not_done("GET /v1/projects/{id}", s, &v)),
             (_, v) => v,
         };
         if !p["branches"].as_array().into_iter().flatten().any(|b| b["endpoint"]["id"] == endpoint) {
@@ -2492,6 +2514,7 @@ fn over_root(mut root: roll_secrets::Values, own: roll_secrets::Values) -> (roll
     root.values.extend(own.values);
     root.problems.extend(own.problems);
     root.leases.extend(own.leases);
+    root.lease_ends.extend(own.lease_ends);
     root.dynamic.extend(own.dynamic);
     root.withheld.extend(own.withheld);
     root.sensitive.extend(own.sensitive);
