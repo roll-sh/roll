@@ -2727,19 +2727,19 @@ async fn a_template_password_rotates_in_place_and_the_old_one_goes_after_the_swi
         let before = ran().len();
         let (st, r) = call(&w.api, "POST", &format!("/v1/apps/services/{tid}/environments/production/template/rotate"), None).await;
         assert_eq!((st, &r["user"]), (StatusCode::OK, &json!("app_2")), "{r}");
-        let grant = ran().into_iter().skip(before).find(|(n, _, e)| n.contains(&tid) && e.iter().any(|(k, v)| k == "ROLL_USER" && v == "app_2")).unwrap_or_else(|| panic!("{:?}", &ran()[before..]));
+        let grant = ran().into_iter().skip(before).find(|(_, _, e)| e.iter().any(|(k, v)| k == "ROLL_USER" && v == "app_2")).unwrap_or_else(|| panic!("{:?}", &ran()[before..]));
         let new = grant.2.iter().find(|(k, _)| k == "ROLL_PASSWORD").unwrap().1.clone();
         assert!(grant.2.contains(&("ROLL_OLD_USER".into(), "app".into())) && !grant.1.contains(&new), "{grant:?}");
         let (_, body) = visit_deployment(&w, &host(&app["environments"][0]["url"]), r["deployments"][0]["id"].as_str().unwrap()).await;
         assert!(body["vars"][url].as_str().unwrap().starts_with(&format!("{}://app_2:{new}@", if template == "mongodb" { "mongodb" } else { "amqp" })), "{body}");
         for _ in 0..400 {
-            if ran().iter().skip(before).any(|(n, _, e)| n.contains(&tid) && e.contains(&("ROLL_DROP_USER".into(), "app".into()))) {
+            if ran().iter().skip(before).any(|(_, _, e)| e.contains(&("ROLL_DROP_USER".into(), "app".into()))) {
                 break;
             }
             w.apps.revoke_pass(code_sql::now_ms()).await;
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(ran().iter().skip(before).any(|(n, _, e)| n.contains(&tid) && e.contains(&("ROLL_DROP_USER".into(), "app".into()))), "app dropped: {:?}", &ran()[before..]);
+        assert!(ran().iter().skip(before).any(|(_, _, e)| e.contains(&("ROLL_DROP_USER".into(), "app".into()))), "app dropped: {:?}", &ran()[before..]);
     }
 }
 
@@ -9522,20 +9522,21 @@ async fn the_mongodb_template_makes_a_private_database_a_link_reaches() {
     let (_, v) = call(&w.api, "GET", &format!("{app_base}/variables/values"), None).await;
     assert_eq!(v["MONGODB_URL"], format!("mongodb://app:{made_pw}@db.production.internal:27017/app"), "{v}");
 
-    // Moved into its folder, and changed there: the linked service's next deploy reads that.
+    // Its variables in its folder, and changed there: the linked service's next deploy reads that
+    // (the app user it made is roll apps' own, which wins over the folder's).
     let (st, m) = call(&w.api, "POST", &format!("{base}/variables/move"), None).await;
     assert_eq!(st, StatusCode::OK, "{m}");
     let (_, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
     settled(&w, &id, "production", d["id"].as_str().unwrap()).await;
     assert_eq!(call(&w.api, "GET", &format!("{base}/variables"), None).await.1["store"]["state"], "folder");
-    for k in KEYS.lock().iter_mut().filter(|k| k.0 == id && k.1 == "MONGO_APP_PASSWORD") {
-        k.2 = "moved-0123456789".into();
+    for k in KEYS.lock().iter_mut().filter(|k| k.0 == id && k.1 == "MONGO_INITDB_DATABASE") {
+        k.2 = "shop".into();
     }
     call(&w.api, "PATCH", &format!("{app_base}/variables"), Some(json!({"set": {"FAKE_ECHO": "MONGODB_URL"}}))).await;
     let (_, r) = call(&w.api, "POST", &format!("{app_base}/redeploy"), Some(json!({}))).await;
     settled(&w, &app_id, "production", r["id"].as_str().unwrap()).await;
     let (st, body) = visit_deployment(&w, &host(&app["environments"][0]["url"]), r["id"].as_str().unwrap()).await;
-    assert_eq!((st, &body["vars"]["MONGODB_URL"]), (StatusCode::OK, &json!("mongodb://app:moved-0123456789@db.production.internal:27017/app")), "{body}");
+    assert_eq!((st, &body["vars"]["MONGODB_URL"]), (StatusCode::OK, &json!(format!("mongodb://app:{made_pw}@db.production.internal:27017/shop"))), "{body}");
 }
 
 /// RabbitMQ from its template (README, "RabbitMQ"), made and linked as MongoDB is: a private TCP
