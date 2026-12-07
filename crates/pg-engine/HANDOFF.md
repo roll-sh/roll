@@ -26717,6 +26717,46 @@ index-only scans whose plan reads one column of a multi-column key, or none, pay
 **Checks** (on the code commit): the a352_, explain and stat goldens, the lib tests (verify), quick-check with
 `QC_CHECKED=1`, crash-binary. Agents 360 and 362 told the parscan lines first; neither's work meets them.
 
+## An index-only count counts its chunk's entries without making them where no data key is needed (agent 352)
+
+The next step HANDOFF "A count(*) through an index-only scan counts its runs instead of making a row of every entry"
+named: its chunks still made every entry (the index walk building each key and derived value, `IndexChunk::fetch_in`
+copying each into the batch), most of what was left of part's count. cand/a352-19.
+
+**What changed** (`exec/parscan.rs`, `exec/sizing.rs`, `storage/mod.rs`, `storage/sst.rs`).
+
+- `IndexChunk::fill_count` counts the entries through the index scan's own count (`TxnScan::fill_count`,
+  `Scan::fill_count`, `Block::run_count`: cand/a352-17's keyless walk) where no entry's data key is needed: the heap
+  has no visibility model (`IosVis` None: a table past the model), or every page is all-visible as the model watches
+  it (`IosVis::all_visible`), asked at each fill. `IosVis::entries` counts a heap fetch by each entry's data key, and
+  in those two cases it counts none and reads no key. Any other fill (a page not all-visible in a modelled heap,
+  entries given as keys) is today's, counted. A page made not all-visible between two fills is counted as fetches by
+  its entries' keys from the next fill on.
+- `Block::run_count` and `Scan::fill_count` take an index's derived blocks: a count reads no value. (A derived entry's
+  value field is its key tail's length; one with an empty tail, 0, stops the walk as a deletion does, and the merge
+  decides it.)
+- A modelled heap's chunk takes its first fill today's way (`Fetcher::index_only` sets the all-visible watch there),
+  the others counted.
+- For tests: `pause_index_only_after(k)` stops the scan after `k` fills (between two), and `fill_count` has the
+  pause's point as `fetch_in` has it, once a fill (`IndexChunk::paused`).
+
+Tests: `storage::tests::runs_take_derived_index_entries` counts alone (`fill_count`) as many as its batches;
+`parallel_scan::an_index_only_count_tests_the_pages_at_each_fill`: a count whose first fills were counted without
+their entries, another session's UPDATE between two fills, fetches counted after it and no more than a scan from the
+start, the snapshot's count.
+
+**Measured** (BENCH "An index-only count counts its chunk's entries: the plain dist pair"): part 87.37 M -> 43.84 M
+user instructions a statement (-49.8%, 437 -> 219 a row), lineitem 2.364 G -> 0.586 G (-75.2%, 394 -> 98 a row). With
+cand/a352-18, part's count is 1,188 -> 219 a row and lineitem's 1,158 -> 98. The 22 +0.03% (hashes equal), the bulk
+script and l0probe level.
+
+**Left.** part's count is 219 a row against lineitem's 98: part's heap is modelled, so each chunk's first fill makes
+its entries to let the model set its all-visible watch, and chunks of a 200,000-row table are small. A watch the scan
+sets once, before its chunks start, would count those too.
+
+**Checks** (on the code commit): the lib tests, parallel_scan's index-only tests, the a352_ goldens, quick-check with
+`QC_CHECKED=1`, crash-binary. Agents 360 and 362 told the parscan lines first; neither's work meets them.
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the

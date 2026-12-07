@@ -3990,6 +3990,73 @@ both), the checks the same in every pass.
 none/point_cold is a cold read: its passes differ by 7-10% within each arm (b100 44,782 and 40,640; n100 40,397 and
 43,310).
 
+## An index-only count counts its chunk's entries: the plain dist pair (2026-12-07, agent 352)
+
+HANDOFF "An index-only count counts its chunk's entries without making them where no data key is needed" has what
+changed. Plain dist builds (`tools/dist.sh`): **b102** = cand/a352-18's tip (`88237ae17f`, the code that landed),
+**n102** = this candidate's code on it (`49e842d973`; replayed onto origin `d95e035e81` with the same lines).
+
+### count(*) of TPC-H's part and lineitem (`tq-prof.sh`, lane C, B / N / N / B; user instructions a statement, perf stat over 10)
+
+| | b102 | n102 | n102 | b102 |
+|---|---:|---:|---:|---:|
+| part (200,000 rows) | 87.38 M | 43.84 M | 43.85 M | 87.37 M |
+| lineitem (5,999,795 rows) | 2.364 G | 0.586 G | 0.586 G | 2.364 G |
+
+part -49.8% (437 -> 219 a row), lineitem -75.2% (394 -> 98 a row). Before cand/a352-18 (BENCH "A count(*) through an
+index-only scan counts its runs: the plain dist pair"): part 1,188 a row, lineitem 1,158.
+
+### TPC-H SF1, the 22 (lane C, two passes each, b102 / n102 / n102 / b102; hashes equal in every pass)
+
+| | b102 -> n102, G user instructions |
+|---|---|
+| q01 | 6.0605 -> 6.0603 (-0.00%) |
+| q02 | 1.5352 -> 1.5361 (+0.06%) |
+| q03 | 3.2316 -> 3.2316 (+0.00%) |
+| q04 | 0.9216 -> 0.9215 (-0.01%) |
+| q05 | 1.7837 -> 1.7839 (+0.01%) |
+| q06 | 2.6921 -> 2.6920 (-0.01%) |
+| q07 | 2.2130 -> 2.2127 (-0.02%) |
+| q08 | 1.0115 -> 1.0108 (-0.07%) |
+| q09 | 6.8888 -> 6.8873 (-0.02%) |
+| q10 | 4.2486 -> 4.2524 (+0.09%) |
+| q11 | 0.4790 -> 0.4796 (+0.12%) |
+| q12 | 5.7071 -> 5.7088 (+0.03%) |
+| q13 | 3.5291 -> 3.5392 (+0.28%) |
+| q14 | 0.9666 -> 0.9674 (+0.09%) |
+| q15 | 1.0573 -> 1.0572 (-0.00%) |
+| q16 | 1.9597 -> 1.9590 (-0.04%) |
+| q17 | 1.3207 -> 1.3208 (+0.01%) |
+| q18 | 13.8919 -> 13.8956 (+0.03%) |
+| q19 | 0.3622 -> 0.3622 (-0.01%) |
+| q20 | 0.5388 -> 0.5387 (-0.02%) |
+| q21 | 4.6961 -> 4.6963 (+0.00%) |
+| q22 | 0.4456 -> 0.4457 (+0.01%) |
+| sum | 65.541 -> 65.559 (+0.03%) |
+
+No query of the 22 counts through an index-only scan; q13 is the query whose passes vary most.
+
+### The bulk script by step (lane C, B / N / N / B)
+
+Every step within 0.003 G of the other arm's (count_after 0.272 on both), the checks the same in every pass.
+
+### l0probe (lane B, B / N / N / B; user instructions a read, the mean of two)
+
+| state | cell | b102 | n102 |
+|---|---|---:|---:|
+| l0_30 | point | 33,056 | 32,982 (-0.22%) |
+| l0_30 | range100 | 270,896 | 270,734 (-0.06%) |
+| l0_30 | range1k | 1,710,898 | 1,711,958 (+0.06%) |
+| l0mem | point | 33,151 | 33,106 (-0.14%) |
+| l0mem | range100 | 276,675 | 276,636 (-0.01%) |
+| l0mem | range1k | 1,755,311 | 1,755,346 (+0.00%) |
+| none | point | 32,324 | 32,348 (+0.07%) |
+| none | point_cold | 42,032 | 43,220 (+2.83%) |
+| none | range100 | 264,007 | 264,062 (+0.02%) |
+| none | range1k | 1,670,323 | 1,670,580 (+0.02%) |
+
+none/point_cold is a cold read: b102's own passes are 40,288 and 43,776.
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds
