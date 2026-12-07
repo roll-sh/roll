@@ -1289,22 +1289,16 @@ impl Apps {
         };
         // A template's generated ones, under any the request gives, all sealed.
         let made = template.map(|t| t.variables()).unwrap_or_default();
-        // And its files (MongoDB's first-start script), not sealed: they hold no secret.
-        let files = template.map(|t| t.files()).unwrap_or_default();
-        let variables = match made.is_empty() && files.is_empty() {
+        let variables = match made.is_empty() {
             true => variables,
             false => {
                 let mut m = variables.and_then(|v| v.as_object().cloned()).unwrap_or_default();
                 for (k, v) in &made {
                     m.entry(*k).or_insert(json!(v));
                 }
-                for (k, v, _) in &files {
-                    m.entry(*k).or_insert(json!(v));
-                }
                 Some(Value::Object(m))
             }
         };
-        let files: serde_json::Map<String, Value> = files.into_iter().map(|(k, _, path)| (k.to_string(), json!(path))).collect();
         // Which of them are sealed from the start (a template's generated secrets).
         let mut sealed: Vec<Value> = match o.get("sealed") {
             None | Some(Value::Null) => Vec::new(),
@@ -1415,7 +1409,7 @@ impl Apps {
         }
         self.ensure_environment(&row, PRODUCTION, Some(branch.as_deref()), Some(false), &pname).await?;
         if let Some(set) = variables {
-            self.change_variables(&row.id, PRODUCTION, json!({ "set": set, "seal": sealed, "files": files }), who, deploys).await?;
+            self.change_variables(&row.id, PRODUCTION, json!({ "set": set, "seal": sealed }), who, deploys).await?;
         }
         for (kind, r, body) in links {
             // A link that doesn't check out makes no service: nothing to clean up by hand.

@@ -9497,9 +9497,8 @@ async fn the_mongodb_template_makes_a_private_database_a_link_reaches() {
     let (_, v) = call(&w.api, "GET", &format!("{app_base}/variables/values"), None).await;
     let password = v["MONGODB_PASSWORD"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
     assert_eq!(password.len(), 32, "generated");
-    // The app user (readWrite on its database, made on the first start by its script), never root.
+    // The app user (readWrite on its database, made once its first deploy is live), never root.
     assert_eq!(v["MONGODB_URL"], format!("mongodb://app:{password}@db.production.internal:27017/app"), "{v}");
-    assert!(listed["vars"].as_array().unwrap().iter().any(|x| x["name"] == "MONGO_APP_INIT" && x["file"] == "/docker-entrypoint-initdb.d/roll-app-user.js"), "{listed}");
     // A service made before the app user links root until its next deploy makes one.
     call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"unset": ["MONGO_APP_USERNAME", "MONGO_APP_PASSWORD"]}))).await;
     let (_, v) = call(&w.api, "GET", &format!("{app_base}/variables/values"), None).await;

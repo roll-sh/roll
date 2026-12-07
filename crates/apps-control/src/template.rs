@@ -99,7 +99,8 @@ impl Template {
                 ("MYSQL_PASSWORD", crate::model::random(32)),
             ],
             // The root user lives in `admin`, for backups and you; links get the app user, made in
-            // the app's database with `readWrite` on it (by [`MONGODB_INIT`] on the first start).
+            // the app's database with `readWrite` on it once a deploy is live
+            // (`Apps::mongodb_app_user`).
             Template::Mongodb => vec![
                 ("MONGO_INITDB_ROOT_USERNAME", "root".into()),
                 ("MONGO_INITDB_ROOT_PASSWORD", crate::model::random(32)),
@@ -222,15 +223,6 @@ impl Template {
         }
     }
 
-    /// Variables kept as files in its instances, made with the service: (name, value, path).
-    /// MongoDB's makes the app user on the first start, beside root ([`MONGODB_INIT`]).
-    pub fn files(self) -> Vec<(&'static str, &'static str, &'static str)> {
-        match self {
-            Template::Mongodb => vec![("MONGO_APP_INIT", MONGODB_INIT, "/docker-entrypoint-initdb.d/roll-app-user.js")],
-            Template::Mysql | Template::Rabbitmq => Vec::new(),
-        }
-    }
-
     /// The variables naming the user a link hands out, and its password: what a rotation changes.
     pub fn link_user(self) -> (&'static str, &'static str) {
         match self {
@@ -311,13 +303,6 @@ impl Template {
         }
     }
 }
-
-/// MongoDB's app user, made on the first start (the image runs it in `MONGO_INITDB_DATABASE`, as
-/// root): the link's user, `readWrite` on the app's database only.
-pub const MONGODB_INIT: &str = "// roll apps: the app user links hand out (docs/apps/README.md, \"MongoDB\"), made on the first start beside root.
-const e = process.env;
-if (e.MONGO_APP_USERNAME && e.MONGO_APP_PASSWORD && !db.getUser(e.MONGO_APP_USERNAME)) db.createUser({ user: e.MONGO_APP_USERNAME, pwd: e.MONGO_APP_PASSWORD, roles: [{ role: \"readWrite\", db: db.getName() }] });
-";
 
 /// `body` run by mongosh as root (the instance's own `MONGO_INITDB_ROOT_*`), signed in from its
 /// script so no password is in its arguments; `d` is `ROLL_DB`.

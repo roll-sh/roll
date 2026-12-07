@@ -7028,11 +7028,13 @@ Render's private services). Payload, Strapi on Mongo and older Node stacks run o
   32 random characters, made when the service is; `MONGO_INITDB_DATABASE` is `app`. The image
   makes the root user in `admin` on its first start. Root is for backups and you; links get an
   **app user**: `MONGO_APP_USERNAME` is `app` and `MONGO_APP_PASSWORD` is 32 random characters,
-  made in the `app` database with `readWrite` on it only. The first start makes it too:
-  `MONGO_APP_INIT` is a script kept as a file at
-  `/docker-entrypoint-initdb.d/roll-app-user.js` ("Variables as files"), which the image runs once,
-  as root, after it made root. All five credentials are sealed service variables that go to the
-  instance as environment values, never on a command line.
+  made in the `app` database with `readWrite` on it only. roll makes it in the running server as
+  soon as the first deploy is live (`mongosh` as root in the instance, the password in its
+  environment), so a linked service's first connections may wait a few seconds for it; drivers
+  that retry, or a restart, get through. It isn't made by an init script on the first start: the
+  image's init phase listens on 127.0.0.1 only, and a longer one makes roll's start check refuse
+  the deploy. All five credentials are sealed service variables that go to the instance as
+  environment values, never on a command line.
 - **Services made before the app user:** they linked root. Their next deploy (any deploy of `db`
   that goes live) makes the app user in the running server and stores its variables, sealed, in
   roll apps' own rows; the services that link `db` get it from their next deploy, and the

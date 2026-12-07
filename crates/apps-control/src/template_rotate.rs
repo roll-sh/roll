@@ -375,9 +375,12 @@ impl Apps {
         }
     }
 
-    /// After a MongoDB environment's deployment went live: its app user made (a service made
-    /// before it had one: then links get it from their next deploy) or given its password again
-    /// (a volume restored from before it), so the variables and the server agree.
+    /// After a MongoDB environment's deployment went live: its app user made as its variables say
+    /// (a new service's first deploy; a volume restored from before it) or given its password
+    /// again, so the variables and the server agree. A service made before it had one gets one,
+    /// and links get it from their next deploy. Not on the first start itself (an init script):
+    /// the image's init phase listens on 127.0.0.1 only, which a longer one makes roll's start
+    /// check refuse.
     pub(crate) async fn mongodb_app_user(self: &Arc<Self>, service: &str, env: &str) {
         let k = key(service, env);
         // A rotation in progress owns the users.
