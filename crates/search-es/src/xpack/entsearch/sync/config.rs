@@ -12,7 +12,7 @@ pub const SECRET_KIND: &str = "connector configuration";
 /// What a sensitive value shows as. Writing it back keeps the stored value.
 pub const REDACTED: &str = "********";
 /// The services roll runs.
-pub const SERVICES: [&str; 3] = ["postgresql", "s3", super::crawler::SERVICE];
+pub const SERVICES: [&str; 4] = ["postgresql", "s3", super::crawler::SERVICE, super::stream::SERVICE];
 
 /// Whether roll runs this connector's syncs: an Elastic-managed connector of a service roll
 /// implements. Self-managed connectors are left to the tenant's connector service.
@@ -102,9 +102,22 @@ const CRAWLER: &[FieldDef] = &[
     },
 ];
 
+/// `roll_stream` (docs/search/guides/roll-streams.md): what it reads is the link roll's API made
+/// (`super::stream`), which these show.
+const ROLL_STREAM: &[FieldDef] = &[
+    FieldDef { tooltip: Some("The roll stream's id, as linked."), ..f("stream", "Stream", Ty::Str, empty, true, false) },
+    FieldDef { tooltip: Some("The topic, as linked."), ..f("topic", "Topic", Ty::Str, empty, true, false) },
+    FieldDef { tooltip: Some("earliest: the topic from its beginning; latest: only records produced after the first sync."), ..f("start", "Start from", Ty::Str, || Value::from("earliest"), false, false) },
+    FieldDef {
+        tooltip: Some("offset: each record is a document (_id partition-offset); key: each key is a document, its latest record (a record without a value deletes it)."),
+        ..f("id_from", "Document id from", Ty::Str, || Value::from("offset"), false, false)
+    },
+];
+
 fn schema_of(service: &str) -> &'static [FieldDef] {
     match service {
         "postgresql" => POSTGRES,
+        super::stream::SERVICE => ROLL_STREAM,
         super::crawler::SERVICE => CRAWLER,
         _ => S3,
     }
@@ -263,6 +276,7 @@ fn target_fields(service: &str) -> &'static [&'static str] {
     match service {
         "postgresql" => &["host", "port", "username", "database", "ssl_enabled", "ssl_ca"],
         super::crawler::SERVICE => &["auth_origin"],
+        super::stream::SERVICE => &["stream", "topic"],
         _ => &["endpoint", "region", "aws_access_key_id", "buckets"],
     }
 }
