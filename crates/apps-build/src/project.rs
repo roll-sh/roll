@@ -615,7 +615,7 @@ mod tests {
         let (text, _) = compose_to_toml("services:\n  worker:\n    image: celery:5\n    environment:\n      AMQP_URL: amqp://guest:guest@rabbitmq:5672/\n      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/\n    depends_on: [rabbitmq]\n  rabbitmq:\n    image: rabbitmq:3-management\n").unwrap();
         let f = parse_project(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
         let w = &f.apps["worker"];
-        assert_eq!((f.apps["rabbitmq"].template.as_deref(), w.links.as_slice(), w.variables.get("AMQP_URL").is_none(), w.variables["RABBITMQ_URL"].value()), (Some("rabbitmq"), &["rabbitmq".to_string()][..], true, Some("${{ AMQP_URL }}")), "{text}");
+        assert_eq!((f.apps["rabbitmq"].template.as_deref(), w.links.as_slice(), !w.variables.contains_key("AMQP_URL"), w.variables["RABBITMQ_URL"].value()), (Some("rabbitmq"), &["rabbitmq".to_string()][..], true, Some("${{ AMQP_URL }}")), "{text}");
         // A build's Dockerfile and stage are carried.
         let (text, _) = compose_to_toml("services:\n  api:\n    build:\n      context: ./api\n      dockerfile: Dockerfile.prod\n      target: runtime\n").unwrap();
         let b = parse_project(&text).unwrap_or_else(|e| panic!("{e}\n{text}")).apps["api"].build.clone().unwrap_or_default();
