@@ -583,3 +583,82 @@ fn rechosen_plans_follow_the_range_width() {
     assert!(rechosen >= 15, "{rechosen} of 20 key ranges rechosen");
     assert!(restarted >= 15, "{restarted} trees restarted");
 }
+
+/// Prepared statements whose trees restart (`Session::kept_tree`) while another session
+/// changes their tables: each execution after the change runs what PostgreSQL 18.6 runs
+/// (the index the UPDATE's plan read dropped and made again, a column added, a BEFORE ROW
+/// trigger on the INSERT's table, the SELECT's result type changed, the table dropped).
+#[test]
+fn restarted_trees_follow_another_sessions_ddl() {
+    use pg_engine::session::{Session, state::SessionState};
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = engine_session(open_store(dir.path()), "kept");
+    let mut b = Session::new(SessionState::new(a.state.db.clone(), a.state.cluster.clone(), "postgres", 4244));
+    a.query("CREATE TABLE acc (id int PRIMARY KEY, bal int NOT NULL)").unwrap();
+    a.query("INSERT INTO acc SELECT g, 0 FROM generate_series(1, 20) g").unwrap();
+    a.query("CREATE TABLE hist (id int NOT NULL, d int NOT NULL)").unwrap();
+    let (upd, sel, ins) = (
+        "UPDATE acc SET bal = bal + $2 WHERE id = $1",
+        "SELECT bal FROM acc WHERE id = $1",
+        "INSERT INTO hist (id, d) VALUES ($1, $2)",
+    );
+    let run = |s: &mut Session, id: i32, d: i32| -> Result<String, String> {
+        let (id, d) = (id.to_string(), d.to_string());
+        s.query("BEGIN").unwrap();
+        let r = (|| {
+            ext(s, "u", upd, &[Some(&id), Some(&d)])?;
+            ext(s, "i", ins, &[Some(&id), Some(&d)])?;
+            ext(s, "s", sel, &[Some(&id)])
+        })();
+        s.query(if r.is_ok() { "COMMIT" } else { "ROLLBACK" }).unwrap();
+        r
+    };
+    for i in 1..=10 {
+        assert_eq!(run(&mut a, i, i).unwrap(), format!("{:?}", Value::Int4(i)));
+    }
+    // The primary key the UPDATE and SELECT read, dropped; a unique index made in its place.
+    b.query("ALTER TABLE acc DROP CONSTRAINT acc_pkey").unwrap();
+    assert_eq!(run(&mut a, 3, 10).unwrap(), format!("{:?}", Value::Int4(13)));
+    b.query("CREATE UNIQUE INDEX acc_id ON acc (id)").unwrap();
+    assert_eq!(run(&mut a, 3, 10).unwrap(), format!("{:?}", Value::Int4(23)));
+    // A column added; a BEFORE ROW trigger on the INSERT's table changes its rows.
+    b.query("ALTER TABLE acc ADD COLUMN note text DEFAULT 'n'").unwrap();
+    b.query("CREATE FUNCTION tenfold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.d := NEW.d * 10; RETURN NEW; END $$").unwrap();
+    b.query("CREATE TRIGGER tenfold BEFORE INSERT ON hist FOR EACH ROW EXECUTE FUNCTION tenfold()").unwrap();
+    assert_eq!(run(&mut a, 4, 1).unwrap(), format!("{:?}", Value::Int4(5)));
+    assert_eq!(one(&mut a, "SELECT d FROM hist WHERE id = 4 ORDER BY d DESC LIMIT 1"), Some(Value::Int4(10)));
+    assert_eq!(one(&mut a, "SELECT sum(d) FROM hist"), Some(Value::Int8(55 + 20 + 10)));
+    // The SELECT's result type changed under its cached plan; the INSERT's table dropped.
+    b.query("ALTER TABLE acc ALTER COLUMN bal TYPE bigint").unwrap();
+    assert_eq!(run(&mut a, 5, 1).unwrap_err(), "cached plan must not change result type");
+    b.query("DROP TABLE hist").unwrap();
+    assert_eq!(run(&mut a, 5, 1).unwrap_err(), "relation \"hist\" does not exist");
+    assert_eq!(one(&mut a, "SELECT bal FROM acc WHERE id = 5"), Some(Value::Int8(5)));
+}
+
+/// The unnamed portal (`session::Portals`' slot): each Bind replaces it, a named portal stays
+/// beside it until a Close ends it.
+#[test]
+fn each_bind_replaces_the_unnamed_portal() {
+    use pg_engine::session::Outcome;
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = engine_session(open_store(dir.path()), "kept");
+    a.query("CREATE TABLE acc (id int PRIMARY KEY, bal bigint NOT NULL)").unwrap();
+    a.query("INSERT INTO acc VALUES (1, 1)").unwrap();
+    let rows = |o: (Outcome, bool)| match o.0 {
+        Outcome::Done(q) => format!("{:?}", q.rows),
+        _ => String::new(),
+    };
+    a.query("BEGIN").unwrap();
+    a.parse_message("q", "SELECT bal + $1 FROM acc WHERE id = 1", &[]).unwrap();
+    a.bind_message("", "q", vec![Some(b"100".to_vec())], &[], Vec::new(), false).unwrap();
+    a.bind_message("p", "q", vec![Some(b"200".to_vec())], &[], Vec::new(), false).unwrap();
+    a.bind_message("", "q", vec![Some(b"300".to_vec())], &[], Vec::new(), false).unwrap();
+    assert_eq!(rows(a.execute_portal("", 0).unwrap()), format!("{:?}", [[Value::Int8(301)]]));
+    assert_eq!(rows(a.execute_portal("p", 0).unwrap()), format!("{:?}", [[Value::Int8(201)]]));
+    a.close_portal("p").unwrap();
+    let Err(e) = a.execute_portal("p", 0) else { panic!("portal p ran after its Close") };
+    assert_eq!(e.into_data().message, "portal \"p\" does not exist");
+    a.sync().unwrap();
+    a.query("COMMIT").unwrap();
+}

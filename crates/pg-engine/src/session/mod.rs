@@ -281,6 +281,71 @@ pub struct Portal {
     planned: Option<Arc<BoundQuery>>,
 }
 
+/// The session's bound portals: the unnamed one in a slot of its own (each Bind naming no
+/// portal replaces it, and Execute takes it out for its run and puts it back), the named
+/// ones by name.
+#[derive(Default)]
+pub struct Portals {
+    unnamed: Option<Portal>,
+    named: hashbrown::HashMap<String, Portal>,
+}
+
+impl Portals {
+    pub fn get(&self, name: &str) -> Option<&Portal> {
+        match name.is_empty() {
+            true => self.unnamed.as_ref(),
+            false => self.named.get(name),
+        }
+    }
+
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut Portal> {
+        match name.is_empty() {
+            true => self.unnamed.as_mut(),
+            false => self.named.get_mut(name),
+        }
+    }
+
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+
+    pub fn remove(&mut self, name: &str) -> Option<Portal> {
+        match name.is_empty() {
+            true => self.unnamed.take(),
+            false => self.named.remove(name),
+        }
+    }
+
+    pub fn insert(&mut self, name: String, p: Portal) -> Option<Portal> {
+        match name.is_empty() {
+            true => self.unnamed.replace(p),
+            false => self.named.insert(name, p),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.unnamed = None;
+        self.named.clear();
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Portal> {
+        self.unnamed.iter().chain(self.named.values())
+    }
+
+    /// The portals' names, the unnamed one's ("") first.
+    pub fn names(&self) -> Vec<String> {
+        self.unnamed.iter().map(|_| String::new()).chain(self.named.keys().cloned()).collect()
+    }
+}
+
+impl std::ops::Index<&String> for Portals {
+    type Output = Portal;
+
+    fn index(&self, name: &String) -> &Portal {
+        self.get(name).expect("a portal")
+    }
+}
+
 /// How far a portal's statement has run (its PortalStatus, and the rows PortalRun holds).
 enum PortalRun {
     /// Not run yet: the next Execute runs it.
@@ -377,7 +442,7 @@ pub struct Session {
     /// The analysis of the statement a Parse last bound, when it plans again alone
     /// (`litplan::analyzed_bound`).
     last_unplanned: Option<Arc<crate::sql::binder::Analyzed>>,
-    pub portals: hashbrown::HashMap<String, Portal>,
+    pub portals: Portals,
     pub cancel: Arc<AtomicBool>,
     /// The server's loop clears `cancel` when it waits for the client (else a transaction's
     /// start does: an embedded caller's cancel ends with the statement it meant).
@@ -948,7 +1013,7 @@ impl Session {
             return Err(e);
         }
         if commit && let Err(e) = (|| {
-            let names: Vec<_> = self.portals.keys().cloned().collect();
+            let names = self.portals.names();
             for name in names {
                 self.close_portal(&name)?;
             }

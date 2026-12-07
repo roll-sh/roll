@@ -10633,6 +10633,232 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Short write transactions, lever 3: a HOT chain asked newest first (agent 351)
+
+`cand/a351-23`: one code commit on origin's `90f1ed55ee` and this section. It was measured on
+`e9899d585b`: b30 is that commit, and n61 is the commit on it. The rebase was clean, and the code
+is the same. BENCH "Short write transactions, lever 3" has the tables.
+
+**What it was.** HANDOFF "Short write transactions: TPC-B's per-statement work" parked the size
+model's kill pass at 12.1k instructions of a TPC-B transaction:
+- `Kills::done` → `Btree::kill_walk` → `kill_needed` → `Heap::chain_dead` 7.0k → `Vis::state`
+  4.5k.
+- `chain_dead` (kill_prior_tuple's all_dead) asked each version of a HOT chain whether it is
+  dead, from the root, and stopped at the first that isn't.
+- On an updated row between prunes (tellers and branches), the dead versions come first and the
+  live one last. So every scan of the row asked about every dead version before the live one.
+
+**Built** (`catalog/heapsim.rs`):
+- `chain_dead` walks the chain first, line pointers only (redirects followed, the versions kept
+  in a `SmallVec` of 8), then asks the versions newest first.
+- The answer is unchanged:
+  - true when the walk ends (a version not HOT-updated or with no next, or a dead or unused line
+    pointer) and every version on it is dead;
+  - false for a non-dead version, or a chain that doesn't end within the page's line pointers.
+- Every `chain_dead` caller gets the same answers: the kill pass, `index_scanned`, the btree
+  inserts' deletions.
+- This is not the per-(page, line pointer) memo first proposed. Asking in the other order needs
+  no state that pruning would have to invalidate.
+
+**Results** (plain dist):
+- **TPC-B-like, 32 clients, 480,000 seeded, lane A** (B/N/N/B): the connection threads' exact
+  instructions a transaction are b30 286,295 and 286,330, n61 281,782 and 281,961. That is
+  −4.4k (−1.5%), with every end state equal and no failed transaction.
+- **Byte-identical**: one client, 40,000 seeded transactions, autovacuum off on the four tables,
+  b30 / n61 / n61 / b30. Equal on all four runs (the two b30 runs equal too, so the run is
+  deterministic):
+  - the ctid:xmin digests of `pgbench_accounts`, `pgbench_tellers`, `pgbench_branches` and
+    `pgbench_history`;
+  - the relation sizes;
+  - `seq_scan` / `seq_tup_read` / `idx_scan` / `n_tup_upd` / `n_tup_hot_upd` / `n_dead_tup`;
+  - the balances.
+
+  Those runs' instruction counts follow their tps (the connection threads' polling) and say
+  nothing about speed.
+- **The bulk script** (one run an arm): every step within 0.1%.
+  - Equal: the ctids after COPY and after the UPDATE, xmins 754/758, `n_tup_upd` / hot / newpage
+    500,000 / 0 / 500,000.
+  - Equal: disk use and relation sizes after DELETE and VACUUM, the row check.
+- **TPC-H SF 0.1**: the 22 once level (b30 11.4783 and 11.4846, n61 11.4802 and 11.4802), hashes
+  equal.
+- **OLTP** (one client, 40,000 operations, B/N/N/B): every case inside each arm's own spread.
+- **crash-binary** against n61: seeds 1-3 and `--power drop` 1-3, all ok.
+
+Verification:
+- Debug: `sizing relsize btsim` lib tests (16), `big_tables bulk_delete` (2).
+- `tools/quick-check.sh` didn't run before the hand-in: free disk read 38-51 GB from 01:10 to
+  01:35 UTC, under the 70 GB start floor. The batch train is its quick-check, as the coordinator
+  allowed for this work. It stays queued here.
+
+**Lines replaced** (for the push guard): none added by a recent commit. They come from
+`2a71a91a59` and `0808ed9ac5` (2026-11-17).
+
+**Next in the TPC-B profile** (HANDOFF "Short write transactions: TPC-B's per-statement work"):
+- `sizing::updated` 13.5k;
+- commit 29.7k (`release_locks` 4.5k);
+- `extended_activity` 5.4k.
+
+## Short write transactions: TPC-B's per-statement work in the connection threads (agent 351)
+
+`cand/a351-22`: two code commits on origin's `e9899d585b` and this section. They were measured on
+`99ff470fc8`: b29 is that commit, and n60 is the same two commits on it. The rebases onto
+`8da1580f3a` and then `e9899d585b` were clean, and the code is the same. BENCH "Short write transactions: per-statement
+work" has the tables.
+
+**Where a transaction's instructions go** (b29, plain dist, lane A, 32 clients, 160,000
+transactions, `perf record --call-graph lbr -c 4000003` of the connection threads; exact count
+279,521 a transaction).
+
+By statement, from scripts that run the transaction's statements one more at a time
+(`~/.cache/a351/runs/tpcbs/s0..s5.sql`, exact counts):
+
+| Statement | Instructions |
+|---|---:|
+| BEGIN / END | 15.4k |
+| UPDATE accounts | 70.5k |
+| SELECT abalance | 27.7k |
+| UPDATE tellers | 59.7k |
+| UPDATE branches | 60.6k |
+| INSERT history | 45.1k |
+
+By layer (271.9k sampled):
+
+| Layer | Instructions | Share |
+|---|---:|---:|
+| Executor | 121.6k | 44.7% |
+| Session and wire | 70.0k | 25.7% |
+| Commit and memtable | 29.7k | 10.9% |
+| Bind | 26.8k | 9.9% |
+| Transaction and locks | 6.9k | |
+| Other | 16.9k | |
+
+What the layers hold:
+- **Executor**:
+  - UpdateNode 83.6k, of which the scan is 42.1k. The point probe is 22.7k, and its first storage
+    read under the snapshot (`TxnState::first_snap`) is 12.3k.
+  - `update_row_rls` 25.2k, of which the size model's `sizing::updated` is 13.5k.
+  - The size model's kill pass 12.1k.
+  - Restarting the prepared plans' trees (`exec::reopen`) 16.2k.
+- **Commit**: `Memtable::insert` 11.8k, `apply_hot` 6.7k, `release_locks` 4.5k.
+- **Session**: no function is over 6.2k.
+  - The portal map 4.5k, plus `close_portal` 2.4k.
+  - Activity reporting 6.1k, plus `message_starts` 2.2k.
+  - `with_search_path` 4.25k, `log_sent` 2.6k.
+
+Nothing plans or binds a prepared statement again per execution.
+
+**Built:**
+1. **The restart keeps what the plan alone decides** (`exec/dml.rs`):
+   - `UpdateNode::restart` keeps `UpdateShape`: the columns assigned, whether the source gives
+     each row once, and whether an assignment is volatile.
+   - `InsertNode::restart` keeps `deferrable_shape`: `model_deferrable` without the BEFORE ROW
+     triggers that fire.
+   - A kept tree goes with its plan, catalog version and settings generation
+     (`Session::kept_tree`), so nothing new decides when the kept parts go.
+   - What can change between executions without a new plan is still asked each time: the
+     triggers that fire (session_replication_role), the replica identity and foreign-table
+     checks, the statement triggers, and the transaction's state.
+2. **Per-message fixed costs** (`session/mod.rs`, `server.rs`, `exec/spill.rs`):
+   - The unnamed portal is a slot beside the map of named portals (`session::Portals`).
+   - `Conn::log_sent`, after every message, returns at once when there is nothing to log.
+
+**Results** (exact connection-thread instructions a transaction; every run's end state the same):
+- **32 clients, 480,000 transactions, seeded** (B/N/N/B): b29 290,223 and 282,554; n60 275,074
+  and 274,994. That is −11.4k on the means (−4.0%).
+- **8 clients, 160,000 transactions, seeded**: b29 268,372 and 272,661; n60 260,236 and 261,369.
+  That is −9.7k (−3.6%).
+- **BEGIN / END alone** (8 clients): b29 16,267 and 19,326; n60 13,465 and 15,338.
+- **End state**: the seeded runs' digests of `pgbench_accounts`, `pgbench_tellers`,
+  `pgbench_branches` and `pgbench_history` are equal on every run of both builds, with no failed
+  transaction.
+- **Why the exact counts move with throughput**: the connection threads spend instructions
+  polling for the client's next message, so a run with lower tps counts more. One b29 run read
+  7.7k above the other.
+- **The coordinator's target (−13 to −20k) was not reached.**
+  - Lever 1 was estimated at −5 to −8k. Most of the restart's 16.2k is work an execution's
+    parameters decide: the LP_DEAD marker started over (`Kills::again`), the index scan counted
+    in pgstat, the key encoded again. The parts kept are about 3k.
+  - Lever 2 delivered about what was estimated for the parts built.
+- **TPC-H SF 0.1**: the 22 once level (b29 11.5074 and 11.5100, n60 11.5092 and 11.5080), hashes
+  equal.
+- **OLTP** (one client, 40,000 operations):
+  - `point_select`, `range_scan_100` and `secondary_lookup` (two runs an arm) are inside each
+    arm's own spread.
+  - `insert` and `update_indexed`, three runs an arm on a quiet server, are level: insert +1.2%
+    on the means, inside b29's own 3% spread; update_indexed −1.0%.
+  - A first run of those two was cut short when my disk gate's cleanup removed the n60 server
+    mid-run, and was dropped.
+- **crash-binary** against n60: seeds 1-3 and `--power drop` seeds 1-3, all ok.
+
+**Parked** (numbers from the b29 profile above, per transaction):
+- **The size model's kill pass, 12.1k.**
+  - What it is: `Kills::done` → `Btree::kill_walk` 10.8k → `kill_needed` 8.7k →
+    `Heap::chain_dead` 7.0k → `Vis::state` 4.5k.
+  - Why it costs: it simulates _bt_killitems / kill_prior_tuple on the hot tellers and branches
+    rows. For every entry it passes it walks the HOT chain and asks each version's visibility,
+    on every statement.
+  - The lever: keep the chain's dead/live answer per (page, line pointer) for the statement's
+    snapshot.
+  - Estimate: −4 to −7k. It must leave ctids, `n_tup_*` and relation sizes byte-identical.
+- **`sizing::updated`, 13.5k**: `untracked_write` 3.7k, `settle_left` 1.7k, `Lps::settle` 1.6k,
+  `put_quiet` 1.5k, `locate_row` 1.2k. No part is above a third of it.
+- **Commit, 29.7k**:
+  - The skiplist insert (8.8k of `Memtable::insert`'s 11.8k) is roll's counterpart of
+    PostgreSQL's heap page writes.
+  - `release_locks` 4.5k (a HashMap with SmallVec keys): perhaps −2k.
+- **Session, rest**:
+  - `extended_activity` 5.4k parses the Bind/Execute body again and looks the statement or portal
+    up by name.
+  - `with_search_path` 4.25k makes an `Arc<CatalogNames>` per statement context. A session-held
+    one keyed by the catalog snapshot would keep an old catalog alive past its statement, so it
+    wasn't built.
+
+Verification:
+- Debug: `kept_plans` (with the two new tests) and `wire`, 12 and 76 passed.
+- The new DDL test's sequence was run on PostgreSQL 18.7 with PREPARE / EXECUTE in two sessions.
+  It gave the same results and errors.
+- `tools/quick-check.sh` with `QC_CHECKED=1` on `c4f21dd1d3` (the code head on `8da1580f3a`): all ok.
+  - It wasn't run again after the rebase onto `e9899d585b`, whose two commits (format 5's VACUUM
+    measure) change none of these files.
+  - 508 tests in 22 binaries, plus `kept_plans`, `big_tables`, `crash_ctids` and `crash_random`.
+  - The same tests again under verify-checked.
+  - regress 51,148 / 51,150 units, 0 newly differing; isolation 1,647 / 1,648; pg_dump 14,609 passed.
+
+**Lines replaced** (for the push guard): none added by a recent commit. The newest replaced line
+is from `f8fd406c72` (2026-11-16).
+
+## Format 5's rewrite: add_row's key in one buffer (agent 351)
+
+`cand/a351-24`: one code commit on origin's `90f1ed55ee` and this section. It was measured on
+`e9899d585b`: b30 is that commit, and n62 is the commit on it. The rebase was clean, and the
+code is the same. BENCH "Format 5's rewrite: add_row's key in one buffer" has the table.
+
+**What it was.** Agent 356 found that round 40 (`3ab08c5518`, the rewrite writing its rows by
+`SstWriter::add_row`) made format 5's DELETE +2.3% (4.250 → 4.346 G) while format 4's went
+−1.1%. Their profile put the extra in the rewrite thread: `Out::row` and malloc/free.
+- `add_row`'s fast path excludes column blocks, so under format 5 every row goes `add_from`'s
+  way.
+- That way allocated a `Vec` for the row's key (user key + version) per row.
+
+**Built** (`storage/sst.rs`): the key is put together in a buffer the writer keeps (`row_key`),
+taken for the call and given back. The bytes written and the codec choice are unchanged.
+
+**Results** (plain dist, lane C, `bulk.sh` with `ROLL_COLBLOCKS=1`, B/N/N/B):
+- **Format 5's DELETE a quarter: 4.330 / 4.332 → 4.288 / 4.288 G (−1.0%)**, the same every
+  run. That is about 0.044 of the 0.096 G round 40 added; the rest isn't this allocation.
+- Equal on both builds: bytes written (64.6 MB), disk use and relation sizes after it, the ctids
+  after the UPDATE, and the row check.
+- Format 4 doesn't take this path for a rewrite's rows (its fast path), so it was not measured
+  again.
+
+Verification:
+- Debug: the `storage::` lib tests (80 passed).
+- `tools/quick-check.sh` was not run: free disk read 31-51 GB, under the 70 GB start floor. The
+  batch train is its quick-check.
+
+**Lines replaced** (for the push guard): in `storage/sst.rs`, the four lines of `add_row`'s
+non-fast branch that my own `3ab08c5518` added (2026-12-05, round 40).
+
 ## Bulk writes, round 43: the UPDATE's size model by part; an index's columns found once (agent 351)
 
 `cand/a351-21`: one code commit on origin's `99ff470fc8` and this section, measured on `9f367bbbba` (b28) and the commit on it (n52, `b2213e3c10`).
@@ -25953,6 +26179,120 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A subquery with window functions is a query level of its own; a dropped subquery scan's charge (agent 361)
+
+The coordinator's third item after "A plain run finds the tree EXPLAIN shows without an EXPLAIN build of its
+own", left in "A window function nothing reads is not computed": a window subquery's own ORDER BY, LIMIT or
+DISTINCT showed above its Subquery Scan where PostgreSQL has them inside it. cand/a361-16.
+
+**What it was.** PostgreSQL never pulls a subquery with window functions up into the query (is_simple_subquery:
+hasWindowFuncs); it plans it apart and scans it (a Subquery Scan, dropped by setrefs when trivial). roll pulled
+it up and marked its windows with the subquery's name (`WindowCall::subquery`), so EXPLAIN knew whose windows
+they were, not where the subquery ended: the scan was shown right over the windows' projection, under the
+subquery's own Sort, Limit or Unique, and with the windows dropped (the section before) no scan was shown.
+
+**What changed.**
+
+- `binder/select.rs`: a FROM subquery with window functions (`optimize::window_unsafe` finds them under its
+  projection, sort, LIMIT, DISTINCT and filters) is bound as a subquery planned apart, `Plan::Barrier`, as the
+  ones PostgreSQL keeps for an ORDER BY, LIMIT, grouping or volatile outputs already were. Its windows aren't
+  marked. Its whole row stays a Var of it.
+- `binder/optimize.rs`: a clause goes into such a level only by the columns every window partitions by
+  (check_output_expressions, targetIsInAllPartitionLists: `window_unsafe`, in the Barrier arm of the pushdown),
+  and `push_into_level` puts it below the windows. A key compared under a collation of its own (the binder's
+  `collated_key` of a nondeterministic one) is no such column, as `window_pushable` has it for the windows
+  still pulled up.
+- `explain.rs`: `shown_subqueries` counts a window's PARTITION BY or ORDER BY key that the select list lacks
+  as a resjunk column of the subquery (`window_junk`); a grouping on a computed key above the subquery makes
+  its scan compute that (shown always); an aggregate with DISTINCT or ORDER BY reads it through a Sort (a
+  small target list); a projection over a filtered subquery that isn't its columns in order is the scan's
+  own target list. `run_conditions` reaches the windows through the Barrier (the WindowAgg under the Subquery
+  Scan); the Filter arm puts what is left of the filter on the scan, and drops a scan only the filter kept
+  once every clause became a run condition (`unfiltered_scan`).
+- The executor passes what is read of a subquery planned apart on to its input (`exec/nodes.rs`, below):
+  without it the window's Sort below such a subquery held every column again (`Disk: 664kB` for 392, and
+  rows of equal keys numbered otherwise: the result difference "A window's Sort holds PostgreSQL's tuple"
+  fixed, back through the boundary).
+
+**What the suites caught on the way**, each a pushdown or scan rule the old marks had right and the first
+versions of this change had wrong; each is pinned:
+
+| caught by | what | pinned by |
+|---|---|---|
+| golden `collate_icu` (a wrong result, a count of 1 for 2) | `x = 'abc' COLLATE case_sensitive` pushed below a window partitioned under a case-insensitive collation | `collate_icu.sql` (its two `pushdown_ci` window statements) |
+| regress `subselect:249`, `:250` (a wrong count) | `a *= ROW(1.0)::t_rec` pushed below a window partitioned by `a`: another operator family than the partition's equality | `a361_window_level.sql` (the `a361v_p` statements: plan and result), regress `subselect` |
+| regress `window:289` | the Subquery Scan dropped where the outer select list leaves out a column only the run condition read | `a361_window_level.sql` (`SELECT id, e FROM (...) s WHERE r < 3`), regress `window` |
+| golden `a7_partial_joins` (in the candidate before) | the scan charged for a semi join's IN subquery | `a7_partial_joins.sql` |
+
+**A dropped subquery scan's charge** (not windows only). A subquery planned apart that carries a resjunk
+column (an ORDER BY key its select list lacks; a window's key) and is read through its physical target list
+(under an aggregate, as a join's outer side) is charged cpu_tuple_cost a row though setrefs drops its
+Subquery Scan: cost_subqueryscan decides by trivial_pathtarget, before createplan gives the scan the physical
+list. roll charged nothing there (the Barrier arm's junk case). `SELECT sum(id) FROM (SELECT id FROM t ORDER
+BY e) s` is `Aggregate  (cost=21.84..21.85)`, PostgreSQL's; was 18.84. Four plain ORDER BY subqueries
+measured (`~/.cache/a361/sq2.sql`): all four differed, none does.
+
+**A point select skips drop_unused_outputs** (`paths.rs`). The section before added 87 user instructions to a
+prepared point select, +0.19% (the pass's code grew): 46,242 to 46,254 an execute on origin `88862ea1a1`,
+46,329 to 46,347 on cand/a361-15's code, five of six runs each, on a quiet machine. The method, for the next
+point-select round: `~/.cache/a361/pinstr1.sh` with `PI_SET=pt`, that is `perf stat -e instructions:u -p` the
+server over `pi-pt.sql` (4,000 EXECUTEs of the prepared `SELECT b FROM a361_a WHERE id = $1`, 20,000 rows, one
+session) after one pass of the same file, the count divided by 4,000; it needs a quiet machine (the server's
+thread does more a statement when its client is slow). A lone scan under the statement's own select list, all
+of it read, has nothing to drop: the pass isn't run for it. **Not measured**: the machine was under
+load for the whole measurement, and the single-session count that showed the 87 instructions (46,242 an
+execute when quiet) reads 56 to 63 thousand on both binaries then (BENCH); the two are level within that
+spread. The skip changes no plan: the pass finds nothing to drop on such a plan.
+
+**exec/nodes.rs** (agent 360's): three edits. The Barrier arm of `open_node` opens its input with the mask it
+was given (`open_need`, 1 line and a comment); `Plan::Barrier` joins the nodes that take the mask under
+EXPLAIN ANALYZE in `open` and `open_need` (the two `matches!` lists). By line in the hand-in.
+
+**Measured** (BENCH "A subquery with window functions is a query level of its own: the plain dist pair"; plain
+dist builds, b22 = origin `90f1ed55ee`, n23 = this on it; user instructions only, the machine under load
+throughout). The window statement with its window read: 209.88 -> 211.60 M a statement (+0.8%: its subquery
+is planned as a level of its own each time; PostgreSQL 122.49). The unread-window statement, the cast join,
+the grouped LIMIT statements, the planning statements: level. TPC-H SF1, two passes an arm: hashes equal, the
+582 plan lines unchanged, the 22 65.531 -> 65.540 G (+0.01%). Point select: no clean reading (above).
+
+Probes against PostgreSQL 18.6: the golden's 19 statements identical; `w1.sql` (12 plans of window subqueries,
+with costs): PostgreSQL's shape in all 12 (5 differed in shape), 9 differ by widths only; `sq2.sql` (4 plain
+ORDER BY subqueries with costs): none differs (all 4 did); `w3.sql`, `c4.sql`, the grouping probes and the 104
+EXPLAINs of the join search: as before.
+
+**Tests.** `tests/sql/a361_window_level.sql`, recorded from PostgreSQL 18.6: 15 plans (the subquery's ORDER BY,
+LIMIT and DISTINCT inside its scan; run conditions with the scan dropped, kept for a resjunk key, kept for a
+column only the run condition read, and with a filter left; a clause pushed below the windows, kept above
+them, split between the two, kept above for its operator family; the scan under a computed group key and
+under a DISTINCT aggregate's sort; a join), 8 results, and 4 plans with costs of plain ORDER BY subqueries read
+through their physical target list.
+
+**Gates.** quick-check with `QC_CHECKED=1` on the code commit (`80f4be6387`, on origin `90f1ed55ee`): all ok
+(478 tests in 13 binaries, the same on the checked build, regress 51148/51150 with 0 newly differing,
+isolation 1647/1648, pg_dump 14609; clippy with nothing new in the changed files). The first quick-check of
+this change failed its regress step with the three units of the table above; the whole golden suite failed
+`collate_icu` before that. Both pass now (769 golden files). The plain dist pair above. `crash-binary` on
+n23: ok (seed 150774710, 7 rounds of kills, 176 s). On n23: the golden's statements and the probes as on the
+verify build. All of that on `80f4be6387`; the commit here is that one rebased onto origin `d95e035e81`
+(no conflict), and on it the build and the whole golden suite again, nothing else.
+
+**Left.**
+
+- Widths and VERBOSE target lists of a window subquery (`~/.cache/a361/w1.sql`: 9 of 12 plans differ by widths
+  only; `w2.sql`: the WindowAgg's and its Sort's Output lists, a computed partition key's cost on the scan and
+  in the WindowAgg's target, the WindowAgg's startup with a partition key): PostgreSQL's subquery target list
+  has the windows' keys as junk columns and NULLs for unread columns; roll's projection has neither.
+- The scan's charge where a plain column of the subquery is left unread, or its columns are read in another
+  order than the subquery's (measured in the section before): roll's masks of what is read don't tell a semi
+  join's own condition apart.
+- A sorted grouping on the subquery's plain columns (a GroupAggregate over a Sort): PostgreSQL's Sort asks for
+  a small target list, so the scan shows when it has a junk column or an unread one; roll's Sort there is the
+  grouping's own, made after the subquery's scan was decided.
+- Windows still marked, not planned apart: a CTE's inlined body, a view's, a SQL function's inlined body, an
+  INSERT ... SELECT's (`mark_subquery_windows`' other callers); a UNION ALL arm with windows
+  (`own_query_level` is unchanged).
+- The window statement's own cost (2.1 times PostgreSQL's), the small figures, planning time: not started.
+
 ## A window function nothing reads is not computed; a window subquery's Subquery Scan names its columns (agent 361)
 
 The coordinator's items after "A plain run finds the tree EXPLAIN shows without an EXPLAIN build of its own":
@@ -26136,6 +26476,162 @@ stayed under the 70 GB floor for the hour after the dist pair.
   in the statement's own tree only, as `ordered_plan` did.
 - The inner index scan of the LIMIT statements (64.7% of them): routed to agents 352 and 360.
 - The unread WindowAgg and the Subquery Scan's output names: next (in the working tree).
+
+## A bare count(*) counts a block's rows without making their keys; a nested loop's inner index scan measured near parity (agent 352)
+
+The coordinator's item (d): the count after the bulk script's DELETE. One bare `SELECT count(*) FROM bulk` on agent 362's
+kept table (750,000 rows after its DELETE) was 133.3 M user instructions (178 a row, Intel PT). The block run
+`Block::run_rows_to` was 105 M of it: it makes every row's key and pushes key and value into the batch, and the
+count reads neither. cand/a352-17.
+
+**What changed** (`storage/sst.rs`, `storage/mod.rs`, `storage/batch.rs`, `txn/mod.rs`, `exec/parscan.rs`).
+
+- A scan whose plan reads nothing of its rows (`Pre::counts`: no filter, probe or group key, every aggregate a
+  count(*) with a count state) asks its fill how many rows come next (`FillRows::fill_count`,
+  `Reader::next_count`, up to 4,096 at a time) once the batch has aggregated one run. The default `fill_count`
+  fills and counts, so every other source (`KeyedFill`, `DisplacedFill`, an index chunk) is as before.
+- `TxnScan::fill_count` passes it to the store when none of the transaction's writes are left in the range.
+- `Scan::fill_count`: where the next row (`position`) is the head of a row block wholly inside the range and
+  before every other source's head, the block's rows after it are counted where they lie
+  (`Block::run_count`); any other row goes `fill_batch`'s way into the reader's batch, counted there.
+- `Block::run_count` makes no key:
+  - an entry that shares all of the user key before it is an older version of it, passed (user keys are
+    prefix-free: `keys::put_bytes` ends a string with `00 01` and escapes a 0 byte as `00 FF`; an integer is a
+    tag and 8 bytes);
+  - a restart's entry stores its key whole: one that differs from the row before where that row stored its own
+    bytes is another key; one equal there stops the walk, and `position` decides with its exact compare
+    (nothing is counted on a match);
+  - a deletion, a version past the snapshot, a derived value and `max` stop it too; `pos` is put there by
+    `Block::at`. At the block's end the block's last user key is the key decided, so its older versions at the
+    next block's start are passed there.
+- The batch can't refuse a counted run (`Partials::batch_run` refuses other arguments, states, keys and sums'
+  overflow, none of which `Pre::counts` lets through). The branch is kept, unreachable: a `debug_assert`, and in
+  release the run's rows go into the part one at a time through `Partials::batch_row`, which reads no column of a
+  count(*).
+
+Test: `storage::tests::counts_without_keys_match_the_rows` (the executor's keys: "ab" then "abc" after the same
+integer, integers sharing 7 and 6 bytes; a key whose 600 versions span blocks, its newest seen in their middle at
+one snapshot; older versions keeping part of the version before; restart keys equal to the row before's own bytes
+but another key; fills of 1 to 4,096 rows against `fill_batch` and the model, also under a memtable).
+
+**The walk, measured by Intel PT** (one bare count(*), the kept table, user instructions):
+
+| | statement | a row | block walk |
+|---|---:|---:|---|
+| origin | 133.3 M | 178 | `run_rows_to` 105.0 M |
+| first form: keys kept in a buffer for the restarts | 93.6 M | 125 | `run_count` 66.7 M (~98 an entry) |
+| cand/a352-17: no key buffer | 80.7 M | 107.5 | `run_count` 53.9 M (~79 an entry) |
+
+**Next: the walk's last 76 instructions an entry.** The statement is 108 a row now, under pgrust's 119 (BENCH
+"Analytic CPU, round 25"); the estimate for this walk was 40-45 an entry. What the loop still spends: three varint bounds checks, each reloading the block's base from the stack;
+the version load and compare; the bounds check on the row's own-bytes slice; about ten stack stores and reloads
+(`tail`, `toff`, `vat`, `klen` and the limits live across the loop). Unchecked indexing inside the block (its
+entries were checked when it was read) and fewer live values are the next attempt. `count(*), sum(c)` (the bulk
+script's count step) reads a value and takes today's walk: a keyless run of values (`run_values`) needs the row
+path's odd rows (an out-of-line value, a decode error) to keep their keys.
+
+**Measured** (BENCH "A bare count(*) counts a block's rows without making their keys: the plain dist pair"; plain
+dist b98 = origin `88862ea1a1`, n98 = this candidate's code on it):
+
+- The bare count after the bulk script's DELETE: 133.8 M -> 81.2 M user instructions (-39.4%, 178 -> 108 a row;
+  pgrust 119, PostgreSQL 18.6 380), the same in all four passes.
+- The bulk script by step: level (its `count(*), sum(c)` reads a column and takes today's walk: 0.272 G on both).
+- count(*) of part and lineitem: level (index-only scans of the primary key, not the store's walk; ~1,170
+  instructions a row there, each entry through `partial_row`: a keyless count of an index's entries is the same
+  idea one level up).
+- The 22: -0.01%, every query within 0.07%, hashes equal. l0probe: every cell within 0.05%. lsm-states: ranges
+  level; point cells -1.5% to +1.1%, inside each arm's own spread between runs.
+
+**The nested loop's inner index scan, measured** (the coordinator's item from agent 361's profile, "Where the
+LIMIT statements' time goes": "about 5,400 instructions a row"). The statement is 361's `SELECT n.g, sum(n.f) FROM
+a360_n n JOIN a360_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g LIMIT 3`, 3,000 runs (pgbench, prepared, one
+client), user instructions of the server by perf record. Plan as 18.6's: Limit, GroupAggregate, Nested Loop, inner
+Index Scan on a360_n_g.
+
+| state | roll (cand/a352-16's tip, plain dist) | PostgreSQL 18.6 |
+|---|---:|---:|
+| the tables in the memtable (as loaded) | 1.36 M | |
+| the tables in files (another table's 45 MB rotated the memtable, then CHECKPOINT) | 1.356 M | 1.185 M |
+
+- **Near parity: +14% in files.** About 1,640 instructions a fetched row (827 rows a statement). The "5,400 a row"
+  came before later landings; an older build ran the statement as a chunked hash join (4.05 M).
+- **Where roll's goes, in files:** the store's sorted point read (`get_sorted_snap` 16%, block reads ~7.5%: agent
+  360's side); `fetch_rows`' own frame 5.8%; per-rescan work: catalog key lookups (`KeyMap::find` / `asc_key`)
+  5.5%, `FuncDef` clones 3.4%, pgstat `tab` 2.9%, `bind_scan` 2.2%; the heap model's `Lps::get` 2.9%; the run's
+  sort 1.9%.
+- **CHECKPOINT flushes only frozen memtables.** A table written lately stays in the active one, and reads of it
+  search the skip list: ~30% of the statement measured that way. To read a table from files, rotate the memtable
+  first, as l0probe does.
+- **The per-rescan work doesn't generalize.** In TPC-H's nested loops (perf record, cand/a352-16's tip) no symbol
+  of it reaches 1%:
+
+| query | the largest of bind_scan, pgstat tab / ensure, KeyMap find / asc_key, ExecCtx::catalog, FuncDef / DataType clones, Deparser::expr_here |
+|---|---|
+| q21 | pgstat `ensure` + `tab` 0.59% |
+| q02 | `ensure` + `tab` 0.35% |
+| q20 | 0.12% each |
+| q17 | `tab` 0.06% |
+
+  Left as it is.
+
+**Parked.**
+
+- **The over-read under a LIMIT.** The inner scan reads every row of its last key: a run of equal keys is put in
+  root-TID order (`heap_order`) before its first row goes out, where PostgreSQL's btree has them in TID order and
+  stops inside the fourth key (827 rows read against 621, ~25% in this shape). A run could stream in TID order
+  from the model's btree (its entries are in TID order; `Heap::keys_at` gives their rows' keys).
+- **q17's runs of equal keys over a table past the model** (`scan::heap_order` 1.29% of q17). Borrowing the run's
+  keys instead of copying them (a dropped candidate) was level in its pair: the cost is `sizing::row_roots`' setup
+  for each run (`ExecCtx::catalog`, the shard's read lock twice, the visibility setup) before `heaps.get()` finds no
+  modelled heap, not the copies. The fix: remember per scan that its table isn't modelled (one bool in `ScanNode`,
+  only where it fits padding; const-assert the size). Expected about −1% on q17.
+
+**Checks** (on the candidate's code commit `892cae50ad`): the lib tests (verify), quick-check with `QC_CHECKED=1`
+all ok (494 tests, the checked build, crash, regress 51,148 / 51,150 units matching and none newly differing,
+isolation, pg_dump), crash-binary seeds 1-3 and `--power drop`. Agents 360 and 362 told the parscan lines first; neither's work meets them.
+
+## A count(*) through an index-only scan counts its runs instead of making a row of every entry (agent 352)
+
+The coordinator's next item after cand/a352-17: TPC-H's count(*) of part and of lineitem run as parallel index-only
+scans of the primary key at ~1,170 user instructions a row, where cand/a352-17's keyless walk never applies.
+cand/a352-18.
+
+**Why it cost that.** `Pre::compile` refused every index-only scan (`d.ios.is_some()`), so a chunk of index entries
+went the row path: `IndexChunk::fetch_in` copied each entry into the batch (`push_copy`), `Reader::next_row_with`
+handed it on, and `partial_row` made it a row (`Decode::ios_row`: the key columns decoded into a new `Vec`) to count
+it. Shares of the statement (perf record): the row path and its `Value`s 33%, the allocator 19%, the chunk loop 14%,
+the entries' copies 9%, the index walk 17%.
+
+**What changed** (`exec/parscan.rs`). An index-only scan whose plan reads nothing of its rows (`ios_counts`: no
+filter, stage, key column, computed value or group key; every aggregate a count(*)) goes the batch way: a run is
+counted (`Pre::decode_none`, `Partials::batch_run`, then `Reader::next_count`), never made a row. The chunk's fill
+is the same, so everything PostgreSQL's index-only scan counts stays as it was: the entries the snapshot sees, a
+heap fetch for each on a page not all-visible (`IndexChunk::fetch_in`, `sizing::IosVis`: Heap Fetches,
+idx_tup_fetch), the rows read (idx_tup_read, from the chunk's count of rows read, as for the row path).
+
+Test: golden a352_ios_counts gains two cases recorded from PostgreSQL 18.6: in parallel after a DELETE without
+VACUUM (pages not all-visible: Heap Fetches 23,014, idx_tup_read and idx_tup_fetch, the count), and with the
+transaction's own DELETE not committed (its count, then the count after ROLLBACK).
+
+**Measured** (BENCH "A count(*) through an index-only scan counts its runs: the plain dist pair"): part 237.6 M ->
+87.4 M user instructions a statement (-63.2%, 1,188 -> 437 a row), lineitem 6.95 G -> 2.364 G (-65.9%, 1,158 ->
+394 a row); the 22 +0.03% (hashes equal), the bulk script and l0probe level.
+
+**Next: the entries themselves** (`IndexChunk::fill_count`). Of what is left, the index walk (`run_rows_derived`)
+is 46%, `IndexChunk::fill` 13%, the entries' copies (`push_copy` and its libc moves) ~21%. A count could walk the
+index's blocks without making the entries (`Block::run_count` taking derived entries: a count reads no derived
+value) and push nothing, where no entry's data key is needed: `IosVis` counts a heap fetch by each entry's data
+key, so only where the scan has no visibility model or every page is all-visible (`Fetcher::all_visible`). Estimate
+~437 -> ~150-200 a row. A design note to the coordinator first.
+
+**Noted: an index-only scan's row decodes every key column when `need` is None.** `Decode::ios_row` (and
+`row_with`) decode `cols[..ios_read(cols, need)]`; with the scan's `need` None (the ScanNode's, as for this count)
+that is every key column of the index, made into `Value`s in a new `Vec`, whatever the plan reads. Other
+index-only scans whose plan reads one column of a multi-column key, or none, pay for the others the same way. A
+`need` made from what the plan reads (the aggregates' arguments, the filter's columns, the output) would bound it.
+
+**Checks** (on the code commit): the a352_, explain and stat goldens, the lib tests (verify), quick-check with
+`QC_CHECKED=1`, crash-binary. Agents 360 and 362 told the parscan lines first; neither's work meets them.
 
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
@@ -28110,6 +28606,94 @@ rounds, `power_cut_at_every_point` and `power_cut_after_a_full_disk_at_every_poi
 **Left.** (1) `run_wanted`'s merged call (above): its words need a form that costs less than the call there. (2) The
 count's walk is ~144 instructions a row in `run_rows_to` (n36, Intel PT) for an 8-byte value: varint decodes of shared / unshared /
 value length, the visibility test, the batch push (32 key bytes and a 16-byte entry a row).
+
+## Analytic CPU, round 32: the multi-batch hash join by its parts; a Parallel Hash's Memory Usage as PostgreSQL counts it (agent 360)
+
+BENCH "Analytic CPU, round 32" has the tables. The cell is agent 362's scouting join (`~/.cache/a362/bench/scout.sh`):
+`SELECT count(*), sum(y.a::bigint) FROM bulk x JOIN bulk y ON x.id = y.id WHERE x.c > 1` over 1M rows at work_mem
+4 MB, a Parallel Hash Join in 8 batches (1 MB: 32). Measured on origin's `88862ea1a1` and handed in as `cand/a360-13`
+on `e9899d585b` (a351-21 and format 5's VACUUM / ANALYZE decoding landed between: an UPDATE's index columns, VACUUM's
+and ANALYZE's rows; nothing the join or the 22 run). Measured on `99ff470fc8`
+too, before a361-13 landed: the same within 0.01% (a361-13 changes how a plain run finds the tree EXPLAIN shows; the join
+is the same, f30 -> f31 +0.00%).
+
+**Where the 10.1 G went** (line-table build of `9448fc735c`, 12,353 samples). The build side 23% (the parallel scan
+handing rows over 13.9%, `build_insert` and the batch files 5.0%, key evaluation, tuple lengths and hashing 3.6%); the
+probe side 20.5% (rows read back from the outer batch files 5.8%, the loop 4.2%, spilling outer rows 2.4%, key
+evaluation 1.9%, tuple lengths 1.4%); reloading batches 2-8 9.7% (the table made again, `Built::compact` and
+`keyed`, 5.0%; each row's key evaluated and normalised again, 3.7%); the workers' scans 15.7%; the aggregate 6.4%;
+allocation and `Value` drops spread over these, ~11%. PostgreSQL 18.6: 4.33 G on the same lane.
+
+**What changed.**
+
+- **B1, the build narrows its rows** (`HashJoinNode::build_hashed`, `inner_narrow`, `Narrow::dropping`). A hash
+  join's build narrowed its inner rows to the columns the table keeps only when four or more columns go. Each
+  batch's table kept only those columns anyway (`Built::compact`, a copy a row at each batch's load). Now a table
+  planned in batches, or a Parallel Hash's, narrows when any column goes. The batch files hold only those columns,
+  and there's no compaction at each load.
+  - Narrowing every build at one column cost q18 +0.18%. Its one Hash is a single batch over the HAVING aggregate's
+    57 rows. Every hot function was instruction-for-instruction identical between the two builds; only the hash
+    build's code differed. One-batch tables that aren't a Parallel Hash's keep the four-column rule.
+- **B2, a batch's table keeps an integer key as integers** (`load_batch`). A batch loaded from its file, or batch 0
+  after it grew, evaluated each row's key and normalised it into a vector. Now one integer key that is a column of
+  the rows is read there (`Built::of_ints`), as the build does while there is one batch. A primary key's rows also
+  take `keyed`'s every-key-distinct path.
+- **B3, the outer side's rows** (`next_outer`). Batch 0's outer rows hash a key that is a column where it is, with
+  no key vector a row. Rows saved to a later batch's file drop the columns nothing reads in the row itself, with no
+  new row.
+- **C, a Parallel Hash's Memory Usage** (`hashjoin::parallel_memory_kb`, `InnerStats`, `HashTuples`, explain's
+  `Detail::HashInfo`). It was the rows of a process times the planner's width plus 40 (14,209 kB here, where
+  PostgreSQL prints 6,944). PostgreSQL 18.6 counts the largest batch a participant attached to
+  (ExecHashTableDetachBatch's spacePeak): its 32 kB chunks and the bucket array.
+  - Each participant fills chunks of its own (ExecParallelHashTupleAlloc). A tuple past 8 kB takes a chunk of its
+    own size.
+  - A single batch whose buckets grew counts half of each new bucket array (ExecParallelHashIncreaseNumBuckets).
+  - Under EXPLAIN ANALYZE the executor keeps each Hash's tuples, (hash value, t_len) of its target list. Explain
+    puts them in their batches with the buckets and batches it prints, and packs them into chunks. Batch 0 gets one
+    chunk more when several participants build it.
+  - Two facts made this harder than the formula:
+    - EXPLAIN ANALYZE runs its own tree, so `ctx.parallel_hashes` (from the plan's) doesn't find its Hash.
+    - EXPLAIN picks the join's orientation by its own costs. Here it hashes the filtered `x`, which roll's join
+      reads as its outer side while it builds on `y`.
+  - So the build's rows are recorded in `InnerStats`, under the keys its other EXPLAIN counters use, and the outer
+    rows the same way. EXPLAIN takes the list its Hash is keyed by.
+  - The plain run gets no new test a row: the outer rows share the probe loop's one test for EXPLAIN ANALYZE's
+    per-row work with a merge join's walk.
+
+**PostgreSQL's own number varies.** The same query prints one chunk, sometimes two, more or fewer from run to run, as
+its participants happen to share the tuples. This was measured on PostgreSQL 18.6 over the bulk table: 6 runs each
+of 3 queries at 4 sizes. It was measured again over the golden's tables: 8 to 10 runs each of 9 queries. On small
+tables the processes that take part in a scan (`loops`) vary too, as does the batch count of a batch that grows past
+its first.
+- The model gives 18.6's most common value, or one tied for it, in every bulk case (with the bucket growth for the
+  one-batch case). On the golden's tables it gives that value in 7 of 9 cases and a value 18.6 printed in the
+  others.
+- The golden `a360_parallel_hash_batches` shows each Memory Usage as the range 18.6's runs fall in: the largest
+  batch's tuples packed in chunks, up to one chunk more for each participant but one. It shows only the Hash's
+  line under EXPLAIN ANALYZE, and the plan from EXPLAIN (COSTS OFF). It covers 16, 8 and 1 batches; inner, left
+  with NULL outer keys, and full joins; one-column and text inner tuples; the leader not taking part; and a batch
+  whose buckets grew. Its output was the same in 8 of 8 runs on 18.6.
+
+**Measured** (BENCH has the tables; plain dist builds, alternated):
+- **The join:** 10.134 → 8.885 G at 4 MB (-12.33%), 10.385 → 9.094 G at 1 MB (-12.43%), results equal.
+  - Each part on its own, on `9f367bbbba`: B1 -2.74 / -2.93%, B2 -5.50 / -5.39%, B3 -4.45 / -4.51%.
+  - C's first form, with a test a build row, cost +0.09%. The form handed in has none.
+  - EXPLAIN ANALYZE at 4 MB is 18.6's line for line (Memory Usage 6,944 kB); at 1 MB it prints 1,760 kB, 18.6's
+    most common value.
+- **The 22:** 65.499 → 65.527 G (+0.04%), hashes equal. Two passes put q13 at +0.35% and q11 at -0.45%; on 5-run
+  windows in both orders q13 -0.07%, q11 -0.01%, q09 -0.01%, q18 +0.02% (on `99ff470fc8`: q02 +0.02%, q18
+  +0.02%, q13 0.00%).
+- **Checks:** `crash-binary.py` seeds 1-3 and `--power drop` seed 1: ok. The a360 goldens pass.
+  `quick-check.sh` with `QC_CHECKED=1` on this head: see the hand-in report.
+
+**Left.**
+1. **Lever A, the build's hand-over.** The build's scan still hands its rows over one at a time when the table is
+   in batches: about 14% of the join. `ctx.parallel_hashes` doesn't find this join's Hash in a plain run: its
+   addresses are EXPLAIN's tree's, and the plain run executes the plan's. So the scan workers' path of
+   `cand/a362-15` (keys computed there, rows narrowed there) doesn't reach this join either. Agent 360 owns the
+   multi-batch extension of that path.
+2. **The batch files.** Reading outer rows back and spilling them are ~8% between them. `pgrust`'s 1.77 G suggests
+   how far it goes.
 
 ## Analytic CPU, round 31: a point fetch's seek by its parts; a key's word read with one load (agent 360)
 
@@ -31444,6 +32028,30 @@ format 4's alone), format 5 not.
 check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALYZE +8.2%, the rest as
 `cand/a356-9` below. The default stays off.
 
+**The flip table on the shipped build, 2026-12-07** (PGO **pm5**, origin `e9899d585b`; BENCH
+"Storage format 5: the flip table on the shipped build, with and without (B)"). The flip rule (the
+default flips only when nothing measured is worse with format 5) **is not met. The default stays off.**
+- **Better with format 5:**
+  - the 22: -9.7% (60.46 -> 54.61 G);
+  - peak memory over the 22: -17.5%;
+  - the store: -5.3%;
+  - range reads on TPC-H data: -9.9% / -11.3%; point selects there: -1.9%;
+  - after the bulk DELETE: the sums -15.1%, `count_after` -20.5%.
+- **Worse with format 5:**
+  - the bulk DELETE: +21.8%. About 2.3 points of that is the per-row key allocation agent 351 has a
+    fix for (`SstWriter::add_row`, pending).
+  - `pgbench_accounts`' primary-key range reads: +14.8% at 100 rows, +27.2% at 1,000 rows.
+  - select-only: +7.5% at 8 clients, +2.1% at 32.
+  - TPC-H queries: q14 +20.7%, q05 +4.3%, q16 +0.9%, q13 +0.6%.
+  - the TPC-H SF1 load: +5.0%.
+  - TPC-B-like: +1.2% / +3.4% (exact counts of the connection threads).
+  - the bulk script's ANALYZE: +2.1%; its `count(*)` steps: +2.0%; INSERT ... SELECT: +0.3%.
+- **With (B)** (`cand/a356-11`: the DELETE's rewrite writes rows):
+  - The DELETE is +0.6% against format 4, and every later bulk step is level with format 4. That
+    includes the sums' and `count_after`'s gains, which go away: the table stays in row blocks
+    until a compaction.
+  - The whole bulk script: +0.1% against format 4, where format 5 without (B) is +2.1%.
+
 **`cand/a356-14`** (plain dist, **r40** on `1303d649ef`; VACUUM and ANALYZE over column blocks): with
 the table in column blocks, format 4 against format 5 is VACUUM **-8.2%** (was +4.1%) and ANALYZE
 +0.8% (was +6.3%); format 4 unchanged. **Still worse with format 5:** ANALYZE +0.8% on a table in
@@ -31576,6 +32184,68 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Storage format 5: the flip table on the shipped build, with and without (B) (agent 356)
+
+The coordinator asked for this re-measure for the user's decision on the default. The question is
+what flipping `ROLL_COLBLOCKS` on would cost and gain on the shipped build, with the bulk DELETE's
+rewrite writing columns (origin) and writing rows ((B), `cand/a356-11`, held). BENCH "Storage format
+5: the flip table on the shipped build, with and without (B)" has every cell, the runs and how they
+were made. The binaries are two PGO builds from one profile, trained once with the switch off and
+once on: **pm5** is origin `e9899d585b`, and **pm5b** is that plus (B) (`f9be339396`). Both formats
+ran on the same binary, two alternating runs each. **The default stays off.**
+
+**What flipping gains** (format 4 -> format 5, pm5):
+- TPC-H: the 22 -9.7% (60.46 -> 54.61 G). q17 -57%, q12 -32%, q01 -30% and q10 -22% lead, and 16
+  of the 22 are lower. Every result hash is equal.
+- Peak memory over the 22: -17.5% (1,653 -> 1,363 MB). The store of TPC-H SF1: -5.3% (584 -> 553 MB).
+- Range reads on a table's own key (TPC-H `orders`, 400 and 4,000 rows): -9.9% / -11.3%. Point
+  selects there: -1.9%.
+- Scans of the bulk script's table after its DELETE (which rewrote it into column blocks): `sum`
+  -15.1%, `count_after` -20.5%.
+- Idle sessions use the same memory.
+
+**What flipping costs**, largest first:
+1. **The bulk DELETE: +21.8%** (3.38 -> 4.12 G). The rewrite encodes column blocks. About 2.3
+   points of that is a key `Vec` allocated per row, because `SstWriter::add_row`'s fast path
+   excludes column blocks. Agent 351 has the fix (sst.rs only) and lands it after this table.
+   (B) takes the DELETE to +0.6%.
+2. **Primary-key range reads that go through an index: +14.8% at 100 rows, +27.2% at 1,000 rows**
+   (`pgbench_accounts`, whose primary key is added after the load, so a read is an `Index Scan`
+   that fetches the rows by key). This hasn't been measured with column blocks before: the earlier
+   flip tables' range reads were on `orders`, whose rows are read in place. In format 5's profile,
+   `ScanNode::each_picked_cols` is 52% and `fetch_dense_cols` 12%. Format 4 spends that work in
+   `run_each_kept_picked` 44% and `fetch_dense_ref` 10%, so the keyed fetch decodes each picked row
+   from the columns at a higher cost than the row path. **Select-only** (one row by key) is +7.5% at
+   8 clients and +2.1% at 32: `each_picked_point_cols` and `PointReader::get_raw_found` against
+   `point::file_get`.
+3. **TPC-H q14: +20.7%** (0.874 -> 1.056 G); q05 +4.3%, q16 +0.9%, q13 +0.6%. Format 4 moved since
+   the 2026-12-01 table (q14 1.164 -> 0.874 G on PGO), format 5 less (1.309 -> 1.056).
+4. **The TPC-H SF1 load: +5.0%** (567.5 -> 595.7 G). Compactions encode the column blocks.
+5. **TPC-B-like: +1.2% at 8 clients, +3.4% at 32** (the connection threads' exact counts).
+6. The bulk script's ANALYZE +2.1%, its two `count(*)` steps +2.0%, INSERT ... SELECT +0.3%. VACUUM
+   is -0.7% (`cand/a356-14`).
+
+**What (B) changes** (pm5b, format 5, against pm5):
+- The bulk DELETE: +0.6% against format 4 (was +21.8%). The whole bulk script: +0.1% against format
+  4 (format 5 without (B): +2.1%).
+- **Its price:** the table the DELETE rewrote stays in row blocks until a compaction re-encodes it,
+  and a read-only table is never compacted. So the gains on reads after the DELETE go away: the sums
+  are level with format 4 instead of -15.1%, and `count_after` is level instead of -20.5%. ANALYZE
+  and the `count(*)` steps are level too (format 5 without (B): +2.0-2.1%).
+- Nothing outside the bulk script changes, because nothing else rewrites.
+
+**Profile staleness.** The profile was trained on `b604719151`; `e9899d585b` changed only planning
+code since. The builds report 0.55% of the hot functions' counts dropped, the largest being
+`Ddl::measure_rows_with` (VACUUM's measure, 0.25%). The same binary runs both formats.
+
+**Next, if the flip is pursued**, by what the rule needs:
+1. The keyed fetch from column blocks (`each_picked_cols`, `fetch_dense_cols`, the point path).
+   It is the largest cost outside the DELETE, and it touches every OLTP workload.
+2. The DELETE: 351's allocation fix first. Then (B), or the encode cost itself (the round-trip
+   check stays in full: the user's call).
+3. q14 and q05.
+4. The load's encode.
 
 ## Storage format 5: VACUUM decodes indexed columns straight from column blocks; ANALYZE's sampled rows made once (`cand/a356-14`, agent 356)
 

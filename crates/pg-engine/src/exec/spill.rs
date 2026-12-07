@@ -64,6 +64,11 @@ impl TempUsage {
         std::mem::take(&mut *self.logged.lock())
     }
 
+    /// Whether `take_logged` has lines to give.
+    pub fn any_logged(&self) -> bool {
+        !self.logged.lock().is_empty()
+    }
+
     /// pg_stat_statements' (temp_blks_read, temp_blks_written) of the running statement.
     pub fn take_blocks(&self) -> (i64, i64) {
         (self.blks_read.swap(0, Ordering::Relaxed), self.blks_written.swap(0, Ordering::Relaxed))
