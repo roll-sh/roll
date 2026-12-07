@@ -10633,6 +10633,90 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Short write transactions: the commit path and a Bind's UTF8 text, measured and dropped; a single-search memtable update parked (agent 351)
+
+`cand/a351-25`: this section alone, no code. Two commits were built, measured, and dropped (local
+branch `a351-28-dropped`), and the bigger change they point at is set out below for scheduling.
+BENCH "Short write transactions: the commit path, measured and dropped" has the runs.
+
+**What was tried** (plain dist on `90f1ed55ee`: b31 is that commit, n63 adds the first commit,
+n64 adds both):
+1. **A Bind's text parameters in UTF8 to a UTF8 database, checked once and copied once.**
+   - `mbconv::to_utf8` ran `verify`, `convert` (a borrow), a copy, and `String::from_utf8`'s
+     second check.
+   - The change: text without a NUL that the standard library's UTF-8 check accepts becomes the
+     String. pg_utf8_verifystr accepts what UTF-8 does, less NUL, so the answer and the errors
+     are the same.
+2. **The commit's hot-chain trims, searching fewer memtables.**
+   - `Store::apply_hot` searched every memtable in the view for each version a kept hot range
+     trims, with a fresh `mvcc_key`.
+   - The change: each memtable keeps its oldest commit (`min_ts`, beside `max_ts`). A trimmed
+     version is searched for only where the memtable's span covers its commit and its key
+     filters may hold its key. The key is built once in one buffer.
+
+**Why they were dropped.**
+- **TPC-B-like, 32 clients, 480,000 seeded, lane A**, run b31 / n63 / n64 / n64 / n63 / b31. The
+  connection threads' exact instructions a transaction:
+  - b31: 276,083 and 276,052
+  - n63: 272,527 and 275,658
+  - n64: 277,003 and 276,937
+
+  End states are equal and no transaction failed. tps follows the foreign load (2.0-2.8 cores)
+  and separates nothing.
+- **LBR profiles of n63 and n64:**
+  - `apply_hot` reads 7.1k → 6.75k, about −0.4k. That's all the trims buy.
+  - A trimmed version is almost always in the one live memtable, so the span check rarely skips a
+    search, and the search that stays is the cost.
+  - The UTF8 path's saving is inside the sampling noise.
+- **Every gate on n64 was green:**
+  - `crash_random` with power loss (14), `crash_async_commit` (2), `crash_ctids` (11),
+    `crash_bulk` (8), the `storage::` lib tests (81);
+  - crash-binary seeds 1-3, `--power drop` 1-3 and `--power keep --set synchronous_commit=off`
+    1-3;
+  - the bulk script level, with its ctids and row check equal;
+  - the 22 level, hashes equal.
+
+  So these are measured nulls, not breakages.
+
+**Where the commit path's time is** (n61 profile, a TPC-B transaction at 32 clients):
+- `commit_grouped` is 21.6k under the commit lock: `Memtable::insert` 10.4k and
+  `Store::apply_hot` 6.75k.
+- Both are mostly crossbeam skiplist searches. `apply_hot`'s are inlined (`map.remove` of each
+  trimmed version); the hottest instruction is the tower walk's pointer load.
+- A hot row's commit (TPC-B's tellers and branches) searches its key twice: once to remove the
+  version its chain trims, once to insert the new version, which sits next to it in the
+  skiplist.
+
+### Parked: one search per hot key per commit
+
+- **Saving**: one skiplist search of about 1.5-2k instructions per trimmed version. That's about
+  2 a TPC-B transaction, so about 3-4k, all of it under the commit lock (so it also shortens the
+  serialized part of every commit).
+- **What it needs.** crossbeam-skiplist has no hinted insert and no cursor removal. Two ways:
+  - **Vendor the skiplist** and add an insert that returns the position it found (the tower of
+    predecessors), plus a removal of the next entry from there. A hot key's commit then
+    searches once, inserts the new version, and unlinks the trimmed one beside it.
+    - Lock-free removal must keep crossbeam's epoch rules: readers holding an old view may still
+      be walking the unlinked node.
+  - **Or a memtable keyed by user key**, each key holding its versions newest first. A commit
+    pushes its version and drops the trimmed ones under that key's own lock.
+    - Readers find the key once, then walk its short list.
+    - Every memtable read path changes shape.
+- **Storage paths that change:**
+  - `Memtable::insert` / `get`;
+  - the range iteration readers and `point::mem_get` / `newest_after` use;
+  - the flush of a frozen memtable to L0 (it iterates in storage-key order);
+  - `Store::apply_hot` (`Hot::apply`'s `dropped` callback);
+  - `changed_after`.
+
+  `hot.rs`'s chains are unchanged. 352's L0 merge and 356's format-5 writer read the memtable
+  only through the flush, so they see the same entries in the same order.
+- **Gates**:
+  - power cuts and asynchronous commit under crash (`crash_random`, `crash_async_commit`,
+    crash-binary `--power`);
+  - the 480k TPC-B with seeded end states;
+  - a concurrent-reader stress on a hot key while its versions are trimmed.
+
 ## Short write transactions, lever 3: a HOT chain asked newest first (agent 351)
 
 `cand/a351-23`: one code commit on origin's `90f1ed55ee` and this section. It was measured on

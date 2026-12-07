@@ -2062,6 +2062,30 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Short write transactions: the commit path, measured and dropped (2026-12-07, agent 351)
+
+HANDOFF "Short write transactions: the commit path and a Bind's UTF8 text, measured and dropped"
+has what was tried and the parked design. Plain dist builds:
+- **b31**: `90f1ed55ee`.
+- **n63**: a Bind's UTF8 text checked once.
+- **n64**: + the commit's trims searching fewer memtables.
+
+TPC-B-like, lane A, 32 clients, 480,000 seeded, in the order b31 n63 n64 n64 n63 b31. The
+connection threads' exact instructions a transaction:
+
+| | b31 | n63 | n64 |
+|---|---:|---:|---:|
+| exact instructions a transaction | 276,083 / 276,052 | 272,527 / 275,658 | 277,003 / 276,937 |
+| tps | 2,244 / 2,246 | 3,294 / 2,163 | 2,707 / 1,880 |
+| end state, failed transactions | equal, 0 | equal, 0 | equal, 0 |
+
+- A second pair with LBR profiles (160,000): n63 267,443, n64 270,435.
+- `Store::apply_hot` 7.1k → 6.75k sampled. Nothing else moved outside the sampling noise.
+- On n64:
+  - the bulk script level, every step (UPDATE half 9.764 / 9.765, DELETE a quarter 3.607 /
+    3.607), with ctids and the row check equal;
+  - the 22 once: b31 11.3972 / 11.4003, n64 11.4114 / 11.4003, hashes equal.
+
 ## Short write transactions, lever 3: a HOT chain asked newest first (2026-12-07, agent 351)
 
 HANDOFF "Short write transactions, lever 3" has what changed. Plain dist builds:
