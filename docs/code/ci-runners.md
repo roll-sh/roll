@@ -250,11 +250,15 @@ A runner can make roll do only so much, whatever it sends: past a limit roll ans
 - **Warm state on the runner.** P1 runs each job over a fresh copy of its tree (as roll's own
   runner does for a fork's change): the pool's blessed state (ci.md) reads the store directly, so
   running it on a runner needs roll to send layers and deltas (ci-agent.md, "The tree, layers and
-  the grant"). A runner's Docker still keeps its pulled images.
+  the grant"; phase H3 of section 7, shared with hosted runners). A runner's Docker still keeps
+  its pulled images.
 - **Device login** (`roll ci runner login` with a code to confirm in the dashboard, as `roll agent
   login` does): today a manager registers the runner and hands its token over.
 - **A leaked runner token** isn't revoked on sight yet (roll-access's `revoke_leaked` for
   `rlci_`); revoke it with `roll ci runner revoke`.
 - A section in the repository's settings page to enable runners (the contract is complete:
   `apps/dashboard/src/lib/code-api.ts`, "CI runners").
-- Hosted runners (P2) and the namespace-per-job mode (P3) of ci-agent.md.
+- Hosted runners: the same runner on roll's own machines, one `vm` machine per key, asleep
+  between jobs (ci-agent.md, [section 7](ci-agent.md#7-hosted-checks-on-rolls-machines-revision-3),
+  phases H0–H6; this replaces the agent37 plan of its P2). The namespace-per-job mode (P3) is
+  optional and later.
