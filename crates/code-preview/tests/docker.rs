@@ -1166,3 +1166,28 @@ async fn a_check_doesnt_reach_the_nodes_host() {
         }
     }
 }
+
+/// docs/code/ci.md, "Measured": what resolving a check's image costs on a node: its first check
+/// of it (the registry asked, anonymously, for the digest) and every later one (the answer kept).
+/// `cargo test -p code-preview --test docker measure_image_resolution -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn measure_image_resolution() {
+    for image in [IMAGE, "node:22-bookworm-slim", "rust:1", "ghcr.io/astral-sh/uv:latest"] {
+        let mut first = Vec::new();
+        for _ in 0..5 {
+            let images = Images::new(Registries::Listed(code_preview::images::DEFAULT_REGISTRIES.map(String::from).to_vec()), false).unwrap();
+            let t = Instant::now();
+            images.pin(image).await.unwrap();
+            first.push(t.elapsed());
+        }
+        let images = Images::current();
+        images.pin(image).await.unwrap();
+        let t = Instant::now();
+        for _ in 0..1000 {
+            images.pin(image).await.unwrap();
+        }
+        first.sort();
+        println!("{image}: first {:.0} ms median ({:.0}-{:.0}), then {:.1} µs each", first[2].as_secs_f64() * 1e3, first[0].as_secs_f64() * 1e3, first[4].as_secs_f64() * 1e3, t.elapsed().as_secs_f64() * 1e6 / 1000.0);
+    }
+}
