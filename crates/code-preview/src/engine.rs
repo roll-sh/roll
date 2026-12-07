@@ -22,6 +22,8 @@ use tokio::net::UnixStream;
 
 /// Bytes read from one ordinary answer.
 const ANSWER_MAX: usize = 8 << 20;
+/// The most of a job's output that goes on as one piece ([`Engine::logs`]).
+const LOG_PIECE: usize = 256 << 10;
 /// How long a call that should be quick may take.
 const QUICK: Duration = Duration::from_secs(60);
 
@@ -204,26 +206,99 @@ impl Engine {
         self.call(Method::POST, &format!("/containers/{}/start", enc(id)), empty(), None).await.map(|_| ())
     }
 
-    /// A container's stdout and stderr as they come, until it ends.
-    pub async fn logs(&self, id: &str) -> anyhow::Result<tokio::sync::mpsc::Receiver<Bytes>> {
+    /// A container's stdout and stderr as they come. Docker ends the stream once the container
+    /// has ended and its whole log was sent: the channel closes then. A stream that breaks first
+    /// (the daemon, a frame cut short) gives one error and closes: what came before it is all
+    /// there is.
+    pub async fn logs(&self, id: &str) -> anyhow::Result<tokio::sync::mpsc::Receiver<anyhow::Result<Bytes>>> {
         let res = self.send(Method::GET, &format!("/containers/{}/logs?follow=1&stdout=1&stderr=1", enc(id)), empty(), None).await?;
         if !res.status().is_success() {
             return Err(refused(res.status().as_u16(), "logs"));
         }
+        // Bounded: a reader that falls behind holds the daemon's stream back (nothing is dropped).
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         let mut body = res.into_body();
         tokio::spawn(async move {
+            use futures::FutureExt;
             let mut demux = Demux::default();
-            while let Some(Ok(frame)) = body.frame().await {
-                let Ok(data) = frame.into_data() else { continue };
-                for chunk in demux.push(&data) {
-                    if tx.send(chunk).await.is_err() {
-                        return;
+            let mut next = body.frame().await;
+            loop {
+                // Docker writes a line at a time, often a chunk each: what has already come goes
+                // on as one piece (up to `LOG_PIECE`), not a send, a lock and a write per line.
+                let mut piece = Vec::new();
+                let mut ended = false;
+                loop {
+                    match next {
+                        None => {
+                            ended = true;
+                            break;
+                        }
+                        Some(Err(e)) => {
+                            if !piece.is_empty() {
+                                let _ = tx.send(Ok(piece.into())).await;
+                            }
+                            let _ = tx.send(Err(refused(0, format!("its log stream broke: {e}")))).await;
+                            return;
+                        }
+                        Some(Ok(f)) => {
+                            if let Ok(d) = f.into_data() {
+                                demux.push_into(&d, &mut piece);
+                            }
+                        }
+                    }
+                    if piece.len() >= LOG_PIECE {
+                        next = body.frame().await;
+                        break;
+                    }
+                    match body.frame().now_or_never() {
+                        Some(f) => next = f,
+                        None => {
+                            if !piece.is_empty() && tx.send(Ok(std::mem::take(&mut piece).into())).await.is_err() {
+                                return;
+                            }
+                            next = body.frame().await;
+                        }
                     }
                 }
+                if !piece.is_empty() && tx.send(Ok(piece.into())).await.is_err() {
+                    return;
+                }
+                if ended {
+                    break;
+                }
+            }
+            if !demux.buf.is_empty() {
+                let _ = tx.send(Err(refused(0, "its log stream ended inside a frame"))).await;
             }
         });
         Ok(rx)
+    }
+
+    /// The last `lines` lines of a container's stdout and stderr, at most the last `keep` bytes of
+    /// them: the end of an output that wasn't read to its end.
+    pub async fn logs_end(&self, id: &str, lines: usize, keep: usize) -> anyhow::Result<Vec<u8>> {
+        let path = format!("/containers/{}/logs?stdout=1&stderr=1&tail={lines}", enc(id));
+        let run = async {
+            let res = self.send(Method::GET, &path, empty(), None).await?;
+            if !res.status().is_success() {
+                return Err(refused(res.status().as_u16(), "logs"));
+            }
+            let mut body = res.into_body();
+            let mut demux = Demux::default();
+            let mut out: Vec<u8> = Vec::new();
+            while let Some(frame) = body.frame().await {
+                let Ok(data) = frame.map_err(|e| refused(0, e.to_string()))?.into_data() else { continue };
+                out.extend_from_slice(&demux.push(&data));
+                if out.len() > 2 * keep.max(1) {
+                    out.drain(..out.len() - keep);
+                }
+            }
+            if out.len() > keep {
+                out.drain(..out.len() - keep);
+            }
+            anyhow::Ok(out)
+        };
+        tokio::time::timeout(QUICK, run).await.map_err(|_| refused(0, format!("no answer to {path} within {} s", QUICK.as_secs())))?
     }
 
     /// Wait for a container to end: its exit code.
@@ -399,26 +474,40 @@ struct Demux {
 }
 
 impl Demux {
-    fn push(&mut self, data: &[u8]) -> Vec<Bytes> {
-        self.push_tagged(data).into_iter().map(|(_, b)| b).collect()
+    /// Every whole frame's payload in `data` (and what came before it), stdout and stderr in the
+    /// order they came, as one piece. Docker sends a frame per line: per-frame work here is what
+    /// bounds how fast a job's output is read.
+    fn push(&mut self, data: &[u8]) -> Bytes {
+        let mut out = Vec::with_capacity(data.len());
+        self.push_into(data, &mut out);
+        out.into()
+    }
+
+    /// [`Demux::push`] onto the end of `out`.
+    fn push_into(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        self.frames(data, |_, payload| out.extend_from_slice(payload));
     }
 
     fn push_tagged(&mut self, data: &[u8]) -> Vec<(u8, Bytes)> {
-        self.buf.extend_from_slice(data);
         let mut out = Vec::new();
-        loop {
-            if self.buf.len() < 8 {
-                break;
-            }
-            let len = u32::from_be_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]) as usize;
-            if self.buf.len() < 8 + len {
-                break;
-            }
-            let stream = self.buf[0];
-            let chunk = Bytes::copy_from_slice(&self.buf[8..8 + len]);
-            self.buf.drain(..8 + len);
-            out.push((stream, chunk));
-        }
+        self.frames(data, |stream, payload| out.push((stream, Bytes::copy_from_slice(payload))));
         out
+    }
+
+    /// Each whole frame's stream and payload; a frame's start that hasn't all come yet is kept.
+    fn frames(&mut self, data: &[u8], mut each: impl FnMut(u8, &[u8])) {
+        self.buf.extend_from_slice(data);
+        let mut at = 0;
+        while self.buf.len() - at >= 8 {
+            let h = &self.buf[at..at + 8];
+            let len = u32::from_be_bytes([h[4], h[5], h[6], h[7]]) as usize;
+            if self.buf.len() - at - 8 < len {
+                break;
+            }
+            each(h[0], &self.buf[at + 8..at + 8 + len]);
+            at += 8 + len;
+        }
+        // Once per piece, not per frame.
+        self.buf.drain(..at);
     }
 }
