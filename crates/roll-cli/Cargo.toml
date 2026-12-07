@@ -94,6 +94,9 @@ code-forge.workspace = true
 # macOS only. On Windows they say so.
 [target.'cfg(unix)'.dependencies]
 agent-host.workspace = true
+# `roll ci runner up`: jobs from roll on this machine's Docker (Linux and macOS; on Windows it
+# says to run it in WSL).
+ci-runner.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
