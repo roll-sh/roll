@@ -7089,9 +7089,9 @@ It reads `mq`'s variables in the same environment at each deploy, from its roll 
 once they've moved there, as MySQL's link does. Celery takes `CELERY_BROKER_URL = "${{ AMQP_URL }}"`.
 
 **Changing the password.** The image applies `RABBITMQ_DEFAULT_*` only to an empty data
-directory: change it in RabbitMQ first (`rabbitmqctl change_password app` through `roll apps
-shell -s mq`, which reads it from its prompt), then set `RABBITMQ_DEFAULT_PASS` on `mq` to the same
-value and redeploy the apps that link it.
+directory: change it in RabbitMQ first (`rabbitmqctl change_password app '…'` through `roll apps
+shell -s mq`, where only the instance sees its arguments), then set `RABBITMQ_DEFAULT_PASS` on
+`mq` to the same value and redeploy the apps that link it.
 
 **Backups and restore.** The volume is backed up daily, the newest seven kept ("Volume backups").
 Before each backup, roll runs `rabbitmqctl export_definitions` in the running instance into
