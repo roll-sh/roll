@@ -6,7 +6,12 @@
 //!            [--data-dir .roll/search-dev [--s3-bucket b [--s3-endpoint url] [--s3-prefix p]]]
 //!            [--tls-cert cert.pem --tls-key key.pem]
 //!            [-E node.attr.rack=r1 ...] [--test-features] [--yaml-test-cluster]
+//!            [--tenants N] [--stats-file node-stats.jsonl]
 //! ```
+//!
+//! `--tenants N` serves N clusters instead, `t1`…`tN`, each behind Basic auth (user and password
+//! `t<i>`) and a payer of its own, under rolld's node limits: several tenants on one node
+//! (docs/benchmarks/search.md, "Several tenants").
 //!
 //! `--yaml-test-cluster` sets up the node like the clusters Elasticsearch's YAML REST suites run
 //! against (`node.attr.testattr=test`, `node.processors=2`, `path.repo` in the temp directory, test
@@ -100,6 +105,16 @@ struct Args {
     /// processors; 0: one merge thread per shard).
     #[arg(long)]
     merge_threads: Option<usize>,
+    /// Serve this many clusters, `t1`…`tN`, each with the Basic user and password `t<i>` and a
+    /// payer of its own, under rolld's node limits: `2 × cores` requests running node-wide (writes
+    /// on half of them), and each cluster's thread pools sized for one processor. 0: one cluster
+    /// (`--cluster`), no authentication, no node-wide cap.
+    #[arg(long, default_value_t = 0)]
+    tenants: usize,
+    /// Append the node's merge budget, running slots and each cluster's metered CPU as a JSON
+    /// line to this file every second (benchmarks).
+    #[arg(long)]
+    stats_file: Option<std::path::PathBuf>,
     /// PEM certificate chain for HTTPS.
     #[arg(long, requires = "tls_key")]
     tls_cert: Option<std::path::PathBuf>,
@@ -128,11 +143,23 @@ async fn run() -> anyhow::Result<()> {
         other => anyhow::bail!("unknown dialect [{other}], expected elasticsearch or opensearch"),
     };
     let catalog = Arc::new(StaticCatalog::new());
-    let mut spec = ClusterSpec::new(args.cluster.clone());
-    spec.dialect = dialect;
-    spec.max_in_flight = 256;
-    spec.destructive_requires_name = args.destructive_requires_name;
-    catalog.insert(spec);
+    let tenants = args.tenants;
+    if tenants == 0 {
+        let mut spec = ClusterSpec::new(args.cluster.clone());
+        spec.dialect = dialect;
+        spec.max_in_flight = 256;
+        spec.destructive_requires_name = args.destructive_requires_name;
+        catalog.insert(spec);
+    }
+    for i in 1..=tenants {
+        let name = format!("t{i}");
+        let mut spec = ClusterSpec::new(name.clone()).with_password(name.clone());
+        spec.dialect = dialect;
+        spec.destructive_requires_name = args.destructive_requires_name;
+        spec.owner = Some(name.clone());
+        spec.payer = Some(name);
+        catalog.insert(spec);
+    }
     let mut node_settings = Vec::new();
     if args.yaml_test_cluster {
         node_settings.push(("node.attr.testattr".to_string(), "test".to_string()));
@@ -170,15 +197,16 @@ async fn run() -> anyhow::Result<()> {
     let cfg = NodeConfig {
         max_body_bytes,
         node_name: args.node_name,
-        default_cluster: Some(args.cluster.clone()),
+        default_cluster: (tenants == 0).then(|| args.cluster.clone()),
         idle_unload: Some(args.idle_unload_ms.map_or(Duration::from_secs(args.idle_unload), Duration::from_millis))
             .filter(|d| !d.is_zero() && args.data_dir.is_some()),
-        // One tenant: no node-wide cap beyond the cluster's own.
-        max_running: usize::MAX,
+        // One tenant: no node-wide cap beyond the cluster's own. Several: rolld's (`2 × cores`).
+        max_running: if tenants == 0 { usize::MAX } else { 0 },
         node_settings,
         test_features: args.test_features || args.yaml_test_cluster,
-        // One tenant: the host's numbers are its own.
-        host_metrics: true,
+        // One tenant: the host's numbers are its own. Several: as on rolld, where a cluster's
+        // pools are sized for one processor.
+        host_metrics: tenants == 0,
         // As rolld does: stored secrets sealed under ROLL_SECRET_KEY when it's set.
         sealer: std::env::var("ROLL_SECRET_KEY").ok().and_then(|k| search_es::seal::Sealer::from_secret(&k)),
         embedder: match &args.embed_dir {
@@ -221,6 +249,9 @@ async fn run() -> anyhow::Result<()> {
     }
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!(addr = %listener.local_addr()?, cluster = args.cluster, persistent = args.data_dir.is_some(), "roll search (dev) listening");
+    if let Some(path) = &args.stats_file {
+        tokio::spawn(write_stats(node.clone(), path.clone()));
+    }
     let shutdown = search_server::Shutdown::new();
     let server = tokio::spawn(search_server::serve_until(listener, node.clone(), opts, shutdown.clone()));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -245,4 +276,45 @@ async fn run() -> anyhow::Result<()> {
     shutdown.trigger();
     let _ = tokio::time::timeout(Duration::from_secs(30), server).await;
     node.shutdown(Duration::from_secs(30)).await
+}
+
+/// `--stats-file`: one JSON line a second with the node's merge budget (the most it held at any
+/// of the second's 100 ms checks: pool threads lent, shards merging and waiting, bytes reserved),
+/// its running slots, and each cluster's metered CPU so far (it takes what SIGUSR1 would log).
+async fn write_stats(node: Arc<Node>, path: std::path::PathBuf) {
+    use std::io::Write;
+    let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else {
+        tracing::warn!(path = %path.display(), "can't open the stats file");
+        return;
+    };
+    let mut cpu_us: std::collections::BTreeMap<String, u64> = Default::default();
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut peak = [0usize; 5];
+    for n in 1u64.. {
+        tick.tick().await;
+        let m = node.merge_budget();
+        for (p, v) in peak.iter_mut().zip([m.lent(), m.merging(), m.reserved(), m.waiting(), m.forcing()]) {
+            *p = (*p).max(v);
+        }
+        if n % 10 != 0 {
+            continue;
+        }
+        for (cluster, d) in node.take_request_cpu() {
+            *cpu_us.entry(cluster).or_default() += d.as_micros() as u64;
+        }
+        let l = m.limits();
+        let slots = |s: Option<&Arc<search_server::limits::FairScheduler>>| s.map(|s| serde_json::json!({"running": s.running(), "waiting": s.waiting(), "capacity": s.capacity()}));
+        let [lent, merging, reserved, waiting, forcing] = std::mem::take(&mut peak);
+        let line = serde_json::json!({
+            "t": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()),
+            "merge": {"lent": lent, "merging": merging, "reserved": reserved, "waiting": waiting, "forcing": forcing,
+                      "pool": l.pool, "own": l.own, "per_shard": l.per_shard, "memory": l.memory},
+            "slots": slots(node.scheduler()),
+            "write_slots": slots(node.write_scheduler()),
+            "cpu_us": cpu_us,
+        });
+        if writeln!(f, "{line}").is_err() {
+            return;
+        }
+    }
 }
