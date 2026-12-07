@@ -5097,6 +5097,71 @@ The first point cell is the noisy one in every run (round 22, round 3 of the ran
 | range100 | 275,040 | 277,332 | 273,390 (-0.6%) | 275,911 (-0.5%) |
 | range1k | 1,730,742 | 1,733,947 | 1,723,776 (-0.4%) | 1,726,997 (-0.4%) |
 
+## Analytic CPU, round 34: spilled rows decoded in line; a batched join's outer rows decoded into one vector (2026-12-07, agent 360)
+
+HANDOFF "Analytic CPU, round 34" has what it means.
+- **Plain dist builds on `b083147586`:** **n32** = the base, **t1** = + the decode, **t2** = + the outer vector
+  (`cand/a360-15`'s code), **t3** = + the encode (dropped).
+- **Earlier forms of the decode, on `375cda5c05` and cand/a360-14:** r0 = the base, p1 = the decode with `reserve`,
+  q1 = with `reserve_exact`.
+- **The cells:** the join over `bulk` (`~/.cache/a360/bench/hj.sh`); agent 362's sort and group cells (the same
+  statements, `bench/sortcells.sh`), 3 runs a window. The arms alternated in both orders.
+
+### The join (G user instructions, a run)
+
+| | 4 MB (8 batches) | 1 MB (32 batches) |
+|---|---:|---:|
+| n32 -> t1 (the decode) | 7.426 -> 7.136 (-3.90%) | 7.622 -> 7.303 (-4.18%) |
+| t1 -> t2 (the outer vector) | 7.138 -> 7.097 (-0.57%) | 7.301 -> 7.254 (-0.64%) |
+| t2 -> t3 (the encode, dropped) | 7.098 -> 7.095 (-0.04%) | 7.254 -> 7.253 (-0.01%) |
+| **n32 -> t2 (the hand-in's code)** | **7.425 -> 7.096 (-4.43%)** | **7.622 -> 7.254 (-4.82%)** |
+| PostgreSQL 18.6, same lane | 4.33 | |
+
+Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) the same in every run.
+
+### Agent 362's cells (M user instructions, a run; results the same in every run)
+
+| cell | r0 -> p1 (`reserve`) | n30 -> q1 (`reserve_exact`) | n32 -> t1 (the decode) | t2 -> t3 (the encode) |
+|---|---:|---:|---:|---:|
+| sort_int | +0.35% | -0.78% | 2380.0 -> 2332.4 (-2.00%) | -0.04% |
+| sort_text | +2.15% | +1.44% | 3698.1 -> 3660.4 (-1.02%) | +0.00% |
+| lim_100k (bounded, to tape) | -1.17% | -1.96% | 4093.9 -> 3984.1 (-2.68%) | -0.09% |
+| lim_20k_text | +0.01% | +0.00% | 3231.9 -> 3231.9 (-0.00%) | +0.00% |
+| group_100k | -0.01% | -0.02% | 2083.7 -> 2083.3 (-0.02%) | +0.00% |
+| window | -2.43% | -2.92% | 7681.0 -> 7429.6 (-3.27%) | -0.02% |
+| inc_all (Incremental Sort, no bound) | -0.06% | +0.01% | 8669.0 -> 8668.2 (-0.01%) | -0.00% |
+
+### TPC-H SF1, the 22 (lane C, n32 / t2 / t2 / n32; hashes equal in every pass)
+
+| | n32 -> t2, G user instructions | passes |
+|---|---|---|
+| q01 | 6.0598 -> 6.0600 (+0.00%) | 2 / 2 |
+| q02 | 1.5340 -> 1.5334 (-0.04%) | 2 / 2 |
+| q03 | 3.2296 -> 3.2296 (-0.00%) | 2 / 2 |
+| q04 | 0.9215 -> 0.9216 (+0.01%) | 2 / 2 |
+| q05 | 1.7820 -> 1.7823 (+0.02%) | 2 / 2 |
+| q06 | 2.6919 -> 2.6919 (-0.00%) | 2 / 2 |
+| q07 | 2.2122 -> 2.2124 (+0.01%) | 2 / 2 |
+| q08 | 1.0087 -> 1.0085 (-0.01%) | 2 / 2 |
+| q09 | 6.8880 -> 6.8872 (-0.01%) | 2 / 2 |
+| q10 | 4.2426 -> 4.2489 (+0.15%) | 2 / 2 |
+| q11 | 0.4805 -> 0.4776 (-0.60%) | 2 / 2 |
+| q12 | 5.7071 -> 5.7088 (+0.03%) | 2 / 2 |
+| q13 | 3.5091 -> 3.5282 (+0.54%) | 2 / 2 |
+| q14 | 0.9686 -> 0.9686 (-0.00%) | 2 / 2 |
+| q15 | 1.0573 -> 1.0572 (-0.01%) | 2 / 2 |
+| q16 | 1.9600 -> 1.9615 (+0.07%) | 2 / 2 |
+| q17 | 1.3196 -> 1.3208 (+0.09%) | 2 / 2 |
+| q18 | 13.8878 -> 13.8836 (-0.03%) | 2 / 2 |
+| q19 | 0.3620 -> 0.3622 (+0.05%) | 2 / 2 |
+| q20 | 0.5385 -> 0.5385 (+0.02%) | 2 / 2 |
+| q21 | 4.6950 -> 4.6956 (+0.01%) | 2 / 2 |
+| q22 | 0.4454 -> 0.4455 (+0.01%) | 2 / 2 |
+| sum | 65.501 -> 65.524 (+0.03%) | |
+
+Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
+(-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
+
 ## Analytic CPU, round 33: the multi-batch hash join's build through the scan's workers; a fixed-width tuple's length kept (2026-12-07, agent 360)
 
 HANDOFF "Analytic CPU, round 33" has what it means.

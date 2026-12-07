@@ -28977,6 +28977,63 @@ rounds, `power_cut_at_every_point` and `power_cut_after_a_full_disk_at_every_poi
 count's walk is ~144 instructions a row in `run_rows_to` (n36, Intel PT) for an 8-byte value: varint decodes of shared / unshared /
 value length, the visibility test, the batch push (32 key bytes and a 16-byte entry a row).
 
+## Analytic CPU, round 34: spilled rows decoded in line; a batched join's outer rows decoded into one vector (agent 360)
+
+BENCH "Analytic CPU, round 34" has the tables. The cells are agent 362's join (round 32's), at work_mem 4 MB (8
+batches) and 1 MB (32), and agent 362's sort and group cells. It is measured on origin's `b083147586` and handed in as
+`cand/a360-15` on `782bf8095c`. Between them landed a351's size-model rounds and agent 361's cast fast path. The cast
+fast path changes the join's outer filter (`c > 1::float8`), not the spill files.
+
+**What changed.**
+
+- **Spilled rows decoded in line** (`exec/spill.rs`: `decode_spilled`, `RowReader::read_row` / `read_sized_row(s)` /
+  `read_tagged_row(_into)`, and the hash join's batch reload).
+  - A spill file's row was decoded by `storage::row::decode_row`: a call to the general `decode_value` for each
+    value. A batch-file row of [int4, NULL, NULL, NULL] cost ~450 instructions.
+  - Now NULLs, the fixed-width kinds and text are decoded in place. Text goes through `storage::row::text`, as
+    `decode_value` does. Any other value, or one cut short, goes through `decode_value`, so it errors as before.
+  - A tagged row's 12-byte header is read in one `take`.
+  - `storage::row` is unchanged: the read and write paths of stored rows don't go through this.
+  - Sort runs, merges, hash join batches and the other spill readers all use it.
+  - The first form cost sort_text +2.15% and then +1.44%, for two reasons:
+    - A new vector was made with `reserve`. That makes room for four values at least, and grows through Vec's
+      out-of-line `finish_grow`. Now it's `with_capacity` of exactly the row's values.
+    - Text still went through `decode_value` after a tag test.
+- **A later batch's outer rows decoded into one vector** (`HashJoinNode::spare`, `HashTable::read_into`). The probe
+  hands the vector of the outer row it finished with to the next row's decode, while it reads a batch's outer file.
+- **Tried and dropped: spilled rows encoded in line** (`put_row`, the hash join's `Lead`), byte-identical to
+  `encode_value`. On its own, on this base: the join -0.04% / -0.01%, the sort cells within ±0.09%.
+
+**Tests.** `decode_spilled_is_decode_row` covers:
+- every value kind `storage::row` encodes without outside state: the fixed-width kinds at their edges, NaN, -0 and
+  infinities; text and bytea of 0, 1, 126, 127 and 128 bytes; numerics, arrays, a composite, ranges, a multirange
+  and the other varlenas;
+- each value alone, all of them together, and together with NULLs in every place, and NULLs alone;
+- rows cut short.
+
+The comparison is with `decode_row`, by Debug and by encoding again, into a vector that held another row.
+
+**Measured** (BENCH has the tables; plain dist builds alternated, 5 runs a window):
+- **The join:** 7.425 → 7.096 G at 4 MB (-4.43%), 7.622 → 7.254 G at 1 MB (-4.82%), results and EXPLAIN ANALYZE
+  unchanged. Roll is now 1.64× PostgreSQL 18.6's 4.33 G (1.71× after round 33).
+  - Each part on its own: the decode -3.90 / -4.18%; the outer vector -0.57 / -0.64%.
+- **362's cells** (the decode): sort_int -2.00%, sort_text -1.02%, lim_100k (a bounded sort to tape) -2.68%,
+  window -3.27%. group_100k, lim_20k_text and inc_all (an Incremental Sort without a bound) are level. Results are
+  the same.
+- **The 22:** 65.501 → 65.524 G (+0.03%), hashes equal. On 5-run windows in both orders: q10 +0.01%, q11 -0.30%,
+  q13 -0.06%, q17 0.00%.
+- **Checks:** `crash-binary.py` seeds 1-3 and `--power drop` seed 1: ok. `quick-check.sh` with `QC_CHECKED=1` on
+  this head: see the hand-in report.
+
+**Left.**
+- **The join's hashed side.** The plan's join builds on `y` while EXPLAIN shows `x` hashed: explain.rs's join arm
+  picks the partial hash join's sides itself (`swapped`). Building on the shown side would be an executor change here
+  (build on the join's left when `ParallelHash::inner` is it).
+- **An empty Parallel Hash under EXPLAIN ANALYZE** (agent 361). The outer scan shows `actual rows=0.33 loops=3` and
+  `Memory Usage: 8kB`, where 18.6 shows `(never executed)` and `0kB`: ExecHashJoin makes no first-outer-row read for
+  a shared table. Repro: the join with `x.c > 100000`, 2 workers.
+- Batch files' writes and the build's inserts are what's left of the spill cost.
+
 ## Analytic CPU, round 33: the multi-batch hash join's build through the scan's workers; a fixed-width tuple's length kept (agent 360)
 
 BENCH "Analytic CPU, round 33" has the tables. Same cell as round 32: agent 362's scouting join
