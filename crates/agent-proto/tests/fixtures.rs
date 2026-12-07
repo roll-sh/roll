@@ -124,6 +124,7 @@ fn thread() -> Thread {
         updated_at: T,
         archived_at: None,
         inbox: Box::new(Inbox { visited_at: Some(T - 60_000), ..Inbox::default() }),
+        private_to: None,
     }
 }
 
@@ -161,6 +162,8 @@ fn shelved() -> Vec<Thread> {
             }),
             ..idle("00000000000000a2")
         },
+        // A bot's chat with one person: only they see it.
+        Thread { private_to: Some("own_ana".into()), ..idle("00000000000000a3") },
     ]
 }
 
@@ -230,6 +233,7 @@ fn entities() -> Vec<Entity> {
         Entity::Thread(thread()),
         Entity::Thread(shelved()[0].clone()),
         Entity::Thread(shelved()[1].clone()),
+        Entity::Thread(shelved()[2].clone()),
         Entity::Run(run_rec()),
         Entity::Run(limited_run()),
         Entity::Node(node_rec(1, None, NodeStatus::Completed, NodeBody::Message { text: "Looking at the test.".into() })),
@@ -465,6 +469,8 @@ fn commands() -> Vec<Command> {
             isolated: true,
             pool: Some(BotPool { base_url: "http://10.0.0.5:8317".into(), client: "mch_home".into(), sealed: sealed() }),
             lead: false,
+            agents: 2,
+            private_to: Some("own_ana".into()),
         },
         Command::BotStart {
             project: None,
@@ -479,6 +485,8 @@ fn commands() -> Vec<Command> {
             isolated: true,
             pool: None,
             lead: true,
+            agents: 0,
+            private_to: None,
         },
         Command::ThreadConfigure {
             thread: thr(),
@@ -1324,7 +1332,7 @@ fn asleep() -> Vec<Machine> {
 
 fn stream() -> Vec<StreamEvent> {
     vec![
-        StreamEvent::Entity(Box::new(Mirrored { cursor: 7, machine: mch(), entity: Entity::Thread(thread()) })),
+        StreamEvent::Entity(Box::new(Mirrored { cursor: 7, machine: mch(), entity: Entity::Thread(thread()), private_to: None })),
         StreamEvent::Machine { cursor: 8, machine: machine() },
         StreamEvent::MachineRemoved { cursor: 9, machine: mch() },
         StreamEvent::Delta { machine: mch(), delta: deltas().remove(1) },
@@ -1410,7 +1418,7 @@ fn fixtures() {
     p.iter().for_each(covered_poll);
     check("login_polls", p);
     let machines = std::iter::once(machine()).chain(asleep()).collect();
-    check("state", vec![State { cursor: 9, machines, entities: vec![Mirrored { cursor: 7, machine: mch(), entity: Entity::Project(project()) }] }]);
+    check("state", vec![State { cursor: 9, machines, entities: vec![Mirrored { cursor: 7, machine: mch(), entity: Entity::Project(project()), private_to: None }] }]);
     check("command_requests", vec![CommandRequest { id: "cmd_1".into(), command: Command::RunInterrupt { thread: thr() } }]);
     check(
         "device_logins",

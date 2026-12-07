@@ -20,6 +20,8 @@ type S = State<Arc<Code>>;
 
 /// Sessions a page answers.
 const PAGE: i64 = 50;
+/// The most leads above a bot (its lead, that one's, …; §5.11).
+pub const REPORTS_DEPTH: usize = 8;
 /// Most repos one bot's access names.
 const MAX_ACCESS: usize = 200;
 
@@ -37,6 +39,8 @@ pub(crate) fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/agents/{owner}/bots/{handle}/chat/stop", axum::routing::post(super::sessions::chat_stop))
         .route("/v1/code/agents/{owner}/bots/{handle}/chat/fresh", axum::routing::post(super::sessions::chat_fresh))
         .route("/v1/code/agents/{owner}/bots/{handle}/chat/read", axum::routing::post(super::sessions::chat_read))
+        .route("/v1/code/agents/{owner}/bots/{handle}/exchanges", get(super::exchanges::list).post(super::exchanges::send))
+        .route("/v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo", axum::routing::post(super::manage::undo))
         .route("/v1/code/changes/{id}/comments", get(super::comments::list_change).post(super::comments::post_change))
         .route("/v1/code/changes/{id}/comments/{cid}", axum::routing::patch(super::comments::edit_change).delete(super::comments::delete_change))
         .route("/v1/code/work/{id}/comments", get(super::comments::list_work).post(super::comments::post_work))
@@ -289,7 +293,52 @@ pub(crate) fn bot_json(code: &Code, b: &BotRow) -> Result<Value> {
         "budget": budget_json(&b.budget), "instructions_rev": rev, "busy": busy, "display": display,
         "created_by": code.owner_name_of(&b.created_by), "created_at": b.created_at, "updated_at": b.updated_at,
         "usd_month": usd_month(code, &b.id)?, "last_activity": last_activity, "waiting": waiting(code, &b.id)?,
+        "reports_to": reports_to_handle(code, b)?, "team": team_of(code, &b.id)?,
     }))
+}
+
+/// The handle of the lead `b` reports to (§5.11), or null.
+fn reports_to_handle(code: &Code, b: &BotRow) -> Result<Value> {
+    Ok(match &b.reports_to {
+        Some(id) => super::bot_by_id(code.db.sql(), id)?.map_or(Value::Null, |l| json!(l.handle)),
+        None => Value::Null,
+    })
+}
+
+/// The handles of the bots that report to `lead` (§5.11), by handle.
+pub(crate) fn team_of(code: &Code, lead: &str) -> Result<Vec<String>> {
+    Ok(code.db.sql().query("SELECT handle FROM bots WHERE reports_to = ? ORDER BY handle_lower", [lead], |r| r.get(0))?)
+}
+
+/// The lead a bot of `owner_id` reports to (`reports_to`: a handle or null; §5.11), inside the
+/// write that saves it: a bot of the same owner that leads, never `me` or one that reports up to
+/// it. `Some(None)` clears it; `None` when the input doesn't say.
+pub(crate) fn reports_to_input(c: &code_sql::Conn<'_>, owner_id: &str, me: Option<&str>, v: Option<&Value>) -> Result<Option<Option<String>>> {
+    let handle = match v {
+        None => return Ok(None),
+        Some(Value::Null) => return Ok(Some(None)),
+        Some(Value::String(h)) => h.trim().trim_start_matches('@').to_ascii_lowercase(),
+        Some(_) => return Err(bad("reports_to is a lead's handle, or null")),
+    };
+    let lead: Option<(String, bool)> =
+        c.query_row("SELECT id, can_lead FROM bots WHERE owner_id = ? AND handle_lower = ?", params![owner_id, handle], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0))).optional()?;
+    let Some((lead, leads)) = lead else { return Err(bad(format!("reports_to names no bot @{handle} here"))) };
+    if !leads {
+        return Err(bad(format!("@{handle} doesn't lead: a bot reports to a lead")));
+    }
+    // Up the chain from the lead: never back to `me` (bounded: a chain this long is refused).
+    let mut at = Some(lead.clone());
+    for _ in 0..REPORTS_DEPTH {
+        let Some(id) = at else { break };
+        if Some(id.as_str()) == me {
+            return Err(Error::Coded(400, "cycle", format!("@{handle} already reports, through its leads, to this bot.")));
+        }
+        at = c.query_row("SELECT reports_to FROM bots WHERE id = ?", [id.as_str()], |r| r.get::<_, Option<String>>(0)).optional()?.flatten();
+    }
+    if at.is_some() {
+        return Err(Error::Coded(400, "too_deep", format!("@{handle}'s leads go {REPORTS_DEPTH} deep, the most roll keeps.")));
+    }
+    Ok(Some(Some(lead)))
 }
 
 /// What a bot spent this month (`BotRow.usd_month`): its turns' `usage.usd` (keys only; plans
@@ -527,7 +576,8 @@ pub(crate) fn chat_summary(code: &Code, s: &SessionRow) -> Result<Value> {
         let summary = report.as_deref().map(|r| parse_json(r, Value::Null)).and_then(|r| r["summary"].as_str().map(str::to_string)).filter(|t| !t.trim().is_empty());
         let asked = || {
             let from = match asked_by.as_deref() {
-                Some(a) if a == s.subject_id && origin != super::turn::CARRY_ON_ORIGIN => "me",
+                // Another bot's message, and the answers back, aren't the person's words (§5.10).
+                Some(a) if a == s.subject_id && !matches!(origin.as_str(), super::turn::CARRY_ON_ORIGIN | super::exchanges::EXCHANGE_ORIGIN | super::exchanges::REPLIES_ORIGIN) => "me",
                 _ => "roll",
             };
             json!({ "text": plain_line(&message), "at": created_at, "from": from })
@@ -604,7 +654,7 @@ pub(crate) fn turns_json(code: &Code, session_id: &str, only: Option<&str>) -> R
 fn turns_query(code: &Code, session_id: &str, only: Option<&str>, page: Page) -> Result<Vec<Value>> {
     let mut rows: Vec<Value> = code.db.sql().query(
         "SELECT id, session_id, seq, origin, asked_by, principal, attended, message, model, state, reason, resume_at, credential, home, thread_id, run_id, loaded, usage, \
-         created_at, started_at, ended_at, report, steers, reason_text FROM bot_turns WHERE session_id = ? AND (? IS NULL OR id = ?) AND seq < ? ORDER BY seq DESC LIMIT ?",
+         created_at, started_at, ended_at, report, steers, reason_text, relayed_by, root_turn FROM bot_turns WHERE session_id = ? AND (? IS NULL OR id = ?) AND seq < ? ORDER BY seq DESC LIMIT ?",
         params![session_id, only, only, page.before, page.limit],
         |r| {
             Ok(json!({
@@ -618,6 +668,7 @@ fn turns_query(code: &Code, session_id: &str, only: Option<&str>, page: Page) ->
                 "created_at": r.get::<_, i64>(18)?, "started_at": r.get::<_, Option<i64>>(19)?, "ended_at": r.get::<_, Option<i64>>(20)?,
                 "report": r.get::<_, Option<String>>(21)?.map(|c| parse_json(&c, Value::Null)),
                 "steers": r.get::<_, Option<String>>(22)?.map_or_else(|| json!([]), |s| parse_json(&s, json!([]))),
+                "relayed_by": r.get::<_, Option<String>>(24)?, "root_turn": r.get::<_, Option<String>>(25)?,
             }))
         },
     )?;
@@ -645,6 +696,14 @@ fn turns_query(code: &Code, session_id: &str, only: Option<&str>, page: Page) ->
                     t[k] = json!(code.owner_name_of(&id));
                 }
             }
+            // Bots talking to each other (§5.10): the bot that sent this turn its message, and what
+            // this turn sent.
+            if let Some(b) = t["relayed_by"].as_str().and_then(|b| super::bot_by_id(code.db.sql(), b).ok().flatten()) {
+                t["relayed_by"] = json!(b.handle);
+            }
+            let id = t["id"].as_str().unwrap_or_default().to_string();
+            t["actions"] = json!(super::manage::actions_of(code, &id));
+            t["exchanges"] = json!(super::exchanges::sent_by(code.db.sql(), &id).unwrap_or_default().iter().map(|x| super::exchanges::exchange_json(code, x)).collect::<Vec<_>>());
             if let Some(steers) = t["steers"].as_array_mut() {
                 for s in steers.iter_mut() {
                     let by = s["by"].as_str().map(|b| code.owner_name_of(b));
@@ -902,8 +961,63 @@ async fn list(State(code): S, caller: Caller, Path(owner): Path<String>) -> Resu
     Ok(Json(bots.iter().map(|b| bot_view(&code, &caller, b)).collect::<Result<_>>()?))
 }
 
+/// A new bot's choices nobody said (§10.2's defaults, kept here once): its home the owner's first
+/// online machine with a provider (else a sandbox), that provider and its default model, its look
+/// from its handle, who sees it (an org's everyone, a person's own just them), and what it may
+/// touch: for a person, every repo of the owner's they reach at their own level; for a bot (§4.4),
+/// what it reaches itself within its person's rights.
+fn fill_defaults(code: &Code, caller: &Caller, o: &Owner, mut b: Value) -> Result<Value> {
+    if !b.is_object() {
+        return Err(bad("a bot is an object"));
+    }
+    let handle = b["handle"].as_str().unwrap_or_default().trim().to_string();
+    if b.get("home").is_none_or(Value::is_null) {
+        let machines: Vec<crate::agents::store::MachineRow> = crate::agents::store::machines(code.db.sql(), &o.id).unwrap_or_default().into_iter().filter(|m| !m.revoked && m.sandbox.is_none()).collect();
+        let with = |m: &crate::agents::store::MachineRow| m.info.as_ref().is_some_and(|i| !i.providers.is_empty());
+        let pick = machines.iter().find(|m| code.agents.online(&m.id) && with(m)).or_else(|| machines.iter().find(|m| code.agents.online(&m.id)));
+        b["home"] = match pick {
+            Some(m) => json!({ "kind": "machine", "id": m.id }),
+            None if code.sandboxes.backend.is_some() || machines.is_empty() => json!({ "kind": "sandbox" }),
+            None => json!({ "kind": "machine", "id": machines[0].id }),
+        };
+    }
+    let providers = home_input(code, o, &b["home"]).ok().and_then(|h| h.1).unwrap_or_default();
+    if b.get("provider").and_then(Value::as_str).is_none_or(|p| p.trim().is_empty()) {
+        b["provider"] = json!(providers.first().map_or("claude", |p| p.id.0.as_str()));
+    }
+    if b.get("model").is_none()
+        && let Some(p) = providers.iter().find(|p| b["provider"] == p.id.0.as_str())
+    {
+        b["model"] = json!(p.models.iter().find(|m| m.default).map(|m| m.id.clone()));
+    }
+    if b.get("avatar").is_none_or(Value::is_null) {
+        let n = handle.bytes().fold(0usize, |a, c| a.wrapping_mul(31).wrapping_add(c as usize));
+        b["avatar"] = json!({ "kind": "generated", "seed": handle, "color": AVATAR_COLORS[n % AVATAR_COLORS.len()] });
+    }
+    if b.get("visibility").is_none_or(Value::is_null) {
+        b["visibility"] = json!(if o.kind == OwnerKind::User { "members" } else { "public" });
+    }
+    if b.get("access").is_none_or(Value::is_null) {
+        let rows: Vec<Value> = match caller.bot() {
+            Some(me) => me.repos.iter().filter_map(|(id, p)| code.db.repo_by_id(id).ok().flatten().filter(|r| o.kind == OwnerKind::User || r.owner_id == o.id).map(|r| json!({ "repo": r.full_name(), "level": level_name(*p) }))).collect(),
+            None => code
+                .db
+                .repos(Some(&o.id))?
+                .into_iter()
+                .filter_map(|r| Code::permission_on(caller, &r).map(|p| json!({ "repo": r.full_name(), "level": level_name(p) })))
+                .collect(),
+        };
+        b["access"] = json!(rows);
+    }
+    Ok(b)
+}
+
 async fn create(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
-    let o = admin_owner(&code, &caller, &owner)?;
+    let (o, acting) = super::manage::gate(&code, &caller, &owner, super::manage::Change::Create)?;
+    if let Some(a) = &acting {
+        super::manage::check_create_input(a, &b)?;
+    }
+    let b = fill_defaults(&code, &caller, &o, b)?;
     let handle = b["handle"].as_str().unwrap_or_default().trim().to_string();
     check_handle(&code, &o, &handle)?;
     let display_name = one_line(b.get("display_name"), "display_name", 64)?.filter(|d| !d.is_empty()).unwrap_or_else(|| handle.clone());
@@ -930,13 +1044,23 @@ async fn create(State(code): S, caller: Caller, Path(owner): Path<String>, Body(
         if taken.is_some() {
             return Err(handle_taken(&o, &handle));
         }
+        // A lead's turn that makes a bot is its lead, unless it says otherwise (§5.11).
+        let reports_to = match (reports_to_input(c, &o.id, None, b.get("reports_to"))?, &acting) {
+            (Some(r), _) => r,
+            (None, Some(a)) if a.bot.can_lead && a.bot.owner_id == o.id => Some(a.bot.id.clone()),
+            (None, _) => None,
+        };
+        if let Some(a) = &acting {
+            super::manage::check_creates(c, a)?;
+            super::manage::receipt(c, a, "bot.created", &id, &format!("Made @{handle}"), &json!({}))?;
+        }
         let t = now();
         c.execute(
             "INSERT INTO bots (id, owner_id, handle, handle_lower, display_name, role, avatar, visibility, can_lead, provider, model, effort, credential, endpoint_id, teammates, home, \
-             owner_user, budget, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             owner_user, budget, created_by, created_at, updated_at, reports_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 id, o.id, handle, handle, display_name, role, avatar, visibility, can_lead as i64, provider, model, effort, credential, endpoint_id, teammates, home, owner_user,
-                budget, actor, t, t
+                budget, actor, t, t, reports_to
             ],
         )?;
         c.execute("INSERT INTO bot_instructions (bot_id, rev, text, edited_by, created_at) VALUES (?, 1, ?, ?, ?)", params![id, instructions, actor, t])?;
@@ -954,9 +1078,23 @@ async fn show(State(code): S, caller: Caller, Path((owner, handle)): Path<(Strin
     Ok(Json(bot_view(&code, &caller, &b)?))
 }
 
-async fn edit(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Body(p): Body) -> Result<Json<Value>> {
-    let o = admin_owner(&code, &caller, &owner)?;
-    let mut b = bot_or_404(&code, &o, &handle)?;
+pub(crate) async fn edit(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Body(p): Body) -> Result<(StatusCode, Json<Value>)> {
+    let target = bot_or_404(&code, &member_owner(&code, &caller, &owner)?, &handle)?;
+    let fields: Vec<String> = p.as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    // A bot asks for another to lead; the person says yes (§4.4).
+    if let Some(me) = caller.bot()
+        && fields.iter().any(|f| f == "can_lead")
+        && me.bot.id != target.id
+        && fields.len() == 1
+    {
+        let (_, a) = super::manage::gate(&code, &caller, &owner, super::manage::Change::State(&target))?;
+        let a = a.ok_or_else(|| Error::Forbidden("a bot asks".into()))?;
+        let title = format!("@{} wants @{} to {}", a.bot.handle, target.handle, if p["can_lead"] == true { "lead goals" } else { "stop leading goals" });
+        return super::manage::approval(&code, &a, &target, "can_lead", title, json!({ "can_lead": p["can_lead"] }));
+    }
+    let (o, acting) = super::manage::gate(&code, &caller, &owner, super::manage::Change::Edit(&target, &fields))?;
+    let before = target.clone();
+    let mut b = target;
     let mut changed: Vec<&str> = Vec::new();
     let new_handle = match p.get("handle").and_then(Value::as_str).map(|h| h.trim().to_string()) {
         Some(h) if h != b.handle => {
@@ -1029,6 +1167,9 @@ async fn edit(State(code): S, caller: Caller, Path((owner, handle)): Path<(Strin
         b.effort = v;
         changed.push("effort");
     }
+    if p.get("reports_to").is_some() {
+        changed.push("reports_to");
+    }
     if changed.iter().any(|c| matches!(*c, "home" | "provider" | "model")) {
         let ps = match providers {
             Some(ps) => ps,
@@ -1037,9 +1178,14 @@ async fn edit(State(code): S, caller: Caller, Path((owner, handle)): Path<(Strin
         check_model(ps.as_deref(), &b.provider, b.model.as_deref())?;
     }
     if changed.is_empty() {
-        return Ok(Json(bot_json(&code, &b)?));
+        return Ok((StatusCode::OK, Json(bot_json(&code, &b)?)));
     }
     let actor = code.bot_actor(&caller);
+    // What undoes a bot's edit (§4.4): each changed field as it was.
+    let undo = json!({ "fields": changed.iter().map(|f| (f.to_string(), match *f {
+        "display_name" => json!(before.display_name), "avatar" => json!(before.avatar), "role" => json!(before.role),
+        "model" => json!(before.model), "effort" => json!(before.effort), "reports_to" => json!(before.reports_to), _ => Value::Null,
+    })).collect::<serde_json::Map<_, _>>() });
     let handle_now = new_handle.clone().unwrap_or_else(|| b.handle.clone());
     code.db.sql().write(|c| {
         if new_handle.is_some() {
@@ -1051,9 +1197,17 @@ async fn edit(State(code): S, caller: Caller, Path((owner, handle)): Path<(Strin
             // Its tokens keep working under its new name.
             c.execute("UPDATE owner_tokens SET name = ? WHERE bot_id = ?", params![format!("agent:{handle_now}"), b.id])?;
         }
+        let reports_to = match reports_to_input(c, &o.id, Some(&b.id), p.get("reports_to"))? {
+            Some(r) => r,
+            None => b.reports_to.clone(),
+        };
+        // A bot that stops leading has no team (§5.11).
+        if !b.can_lead {
+            c.execute("UPDATE bots SET reports_to = NULL WHERE reports_to = ?", [b.id.as_str()])?;
+        }
         c.execute(
             "UPDATE bots SET handle = ?, handle_lower = ?, display_name = ?, role = ?, avatar = ?, visibility = ?, can_lead = ?, provider = ?, model = ?, effort = ?, credential = ?, \
-             endpoint_id = ?, teammates = ?, home = ?, allow = ?, fix_checks = ?, budget = ?, updated_at = ? WHERE id = ?",
+             endpoint_id = ?, teammates = ?, home = ?, allow = ?, fix_checks = ?, budget = ?, reports_to = ?, updated_at = ? WHERE id = ?",
             params![
                 handle_now,
                 handle_now,
@@ -1072,11 +1226,16 @@ async fn edit(State(code): S, caller: Caller, Path((owner, handle)): Path<(Strin
                 b.allow,
                 b.fix_checks as i64,
                 b.budget,
+                reports_to,
                 now(),
                 b.id
             ],
         )?;
         audit(c, &o.id, Some(&b.id), &actor, "edited", &json!({ "fields": changed }))?;
+        if let Some(a) = &acting {
+            let kind = if a.bot.id == b.id { "self.updated" } else { "bot.updated" };
+            super::manage::receipt(c, a, kind, &b.id, &super::manage::edit_text(a, &b, &changed), &undo)?;
+        }
         Ok::<_, Error>(())
     })?;
     // A raised budget: turns held on it look again now (§7.4).
@@ -1084,14 +1243,33 @@ async fn edit(State(code): S, caller: Caller, Path((owner, handle)): Path<(Strin
         code.wake_held(&o.id)?;
     }
     let bot = super::bot_by_id(code.db.sql(), &b.id)?.ok_or_else(|| Error::NotFound(format!("bot {}", b.id)))?;
-    Ok(Json(bot_json(&code, &bot)?))
+    if let Some(a) = &acting {
+        code.push_bot_session(&a.turn.session);
+    }
+    Ok((StatusCode::OK, Json(bot_json(&code, &bot)?)))
 }
 
 /// Delete a bot: its sessions stop, its tokens go, its audit stays (§8.1).
-async fn remove(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>) -> Result<StatusCode> {
+pub(crate) async fn remove(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>) -> Result<axum::response::Response> {
+    use axum::response::IntoResponse;
+    if caller.bot().is_some() {
+        // A bot asks the person to delete a bot (§4.4).
+        let target = bot_or_404(&code, &member_owner(&code, &caller, &owner)?, &handle)?;
+        let (_, a) = super::manage::gate(&code, &caller, &owner, super::manage::Change::State(&target))?;
+        let a = a.ok_or_else(|| Error::Forbidden("a bot asks".into()))?;
+        let title = format!("@{} wants to delete @{}", a.bot.handle, target.handle);
+        return super::manage::approval(&code, &a, &target, "delete", title, json!({})).map(IntoResponse::into_response);
+    }
     let o = admin_owner(&code, &caller, &owner)?;
     let b = bot_or_404(&code, &o, &handle)?;
     let actor = code.bot_actor(&caller);
+    delete_bot(&code, &b, &actor)?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Delete `b` for `actor` in one write: its sessions stop, its tokens go, its audit stays.
+pub(crate) fn delete_bot(code: &Code, b: &BotRow, actor: &str) -> Result<()> {
+    let o_id = b.owner_id.clone();
     code.db.sql().write(|c| {
         let t = now();
         c.execute(
@@ -1109,11 +1287,12 @@ async fn remove(State(code): S, caller: Caller, Path((owner, handle)): Path<(Str
         for s in schedules {
             super::schedules::drop_on(c, &b.owner_id, &s)?;
         }
+        c.execute("UPDATE bots SET reports_to = NULL WHERE reports_to = ?", [b.id.as_str()])?;
         c.execute("DELETE FROM bots WHERE id = ?", [b.id.as_str()])?;
-        audit(c, &o.id, Some(&b.id), &actor, "deleted", &json!({ "handle": b.handle }))?;
+        audit(c, &o_id, Some(&b.id), actor, "deleted", &json!({ "handle": b.handle }))?;
         Ok::<_, Error>(())
     })?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 async fn access(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>) -> Result<Json<Vec<Value>>> {
@@ -1122,7 +1301,18 @@ async fn access(State(code): S, caller: Caller, Path((owner, handle)): Path<(Str
     Ok(Json(access_json(&code, &b.id)?))
 }
 
-async fn set_access(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Body(v): Body) -> Result<Json<Vec<Value>>> {
+pub(crate) async fn set_access(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Body(v): Body) -> Result<(StatusCode, Json<Value>)> {
+    if caller.bot().is_some() {
+        // A bot asks the person to change a bot's access (§4.4); the person's own rights decide it then.
+        let target = bot_or_404(&code, &member_owner(&code, &caller, &owner)?, &handle)?;
+        let (_, a) = super::manage::gate(&code, &caller, &owner, super::manage::Change::State(&target))?;
+        let a = a.ok_or_else(|| Error::Forbidden("a bot asks".into()))?;
+        if !v.is_array() {
+            return Err(bad("access is a list of {repo, level}"));
+        }
+        let title = format!("@{} wants to change what @{} may touch", a.bot.handle, target.handle);
+        return super::manage::approval(&code, &a, &target, "access", title, v);
+    }
     let o = admin_owner(&code, &caller, &owner)?;
     let b = bot_or_404(&code, &o, &handle)?;
     let rows = access_input(&code, &caller, &o, &v)?;
@@ -1133,7 +1323,7 @@ async fn set_access(State(code): S, caller: Caller, Path((owner, handle)): Path<
         audit(c, &o.id, Some(&b.id), &actor, "access", &json!({ "repos": rows.iter().map(|(r, l)| json!({ "repo": r, "level": l })).collect::<Vec<_>>() }))?;
         Ok::<_, Error>(())
     })?;
-    Ok(Json(access_json(&code, &b.id)?))
+    Ok((StatusCode::OK, Json(json!(access_json(&code, &b.id)?))))
 }
 
 #[derive(Deserialize)]

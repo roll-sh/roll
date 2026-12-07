@@ -5,7 +5,7 @@
 
 use super::comments::{Kept, QUEUED, bot_author, comment_value, emit_comments, event};
 use super::turn::stop_on;
-use super::{BotRow, bot_by_handle, bot_by_id};
+use super::{BotCaller, BotRow, bot_by_handle, bot_by_id};
 use crate::db::now;
 use crate::model::{Change, CheckStatus, OwnerKind, RepoRow, WorkItem, WorkPerson};
 use crate::review::{Reviewer, ReviewerKind};
@@ -141,10 +141,16 @@ impl Code {
     /// caller. A bot only delegates as a lead, the children of its approved goal (§5.7, 4), and
     /// then the goal's approver asks; delegating a goal to a lead opens the goal (§5.7, 1).
     pub(crate) async fn assign_work(&self, caller: &Caller, r: &RepoRow, w: &WorkItem, patch: &Value) -> Result<()> {
+        let to_itself = |b: &BotCaller| -> Result<bool> {
+            let Some(who) = patch.get("delegate").and_then(Value::as_str) else { return Ok(false) };
+            Ok(named_bot(self, r, who)?.is_some_and(|d| d.id == b.bot.id) && self.db.sql().read(|c| super::goals::parent_of(c, &w.id))?.is_none())
+        };
         let handout = match caller.bot() {
             Some(b) if !b.bot.can_lead || patch.get("assignee").is_some() || patch.get("delegate").is_none() => {
                 return Err(Error::Coded(403, "cannot_summon", "A bot doesn't assign or delegate issues: a person does, or a goal's lead hands out its issues.".into()));
             }
+            // A lead takes a goal from its chat (§5.11).
+            Some(b) if to_itself(b)? => Some(self.lead_takes_goal(caller, r, w)?),
             Some(_) => Some(self.lead_handout(caller, w, patch.get("delegate").is_some_and(Value::is_string))?),
             None => None,
         };

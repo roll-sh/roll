@@ -498,7 +498,7 @@ fn files_schema() -> Value {
 /// Tools that reach outside roll (MCP's `openWorldHint`): a model provider (an AI review, a coding
 /// agent's turns and automations) or a branch's remote (publishing an agent's work).
 /// Tools whose effect can't be undone: clients ask a person first.
-const DESTRUCTIVE: [&str; 3] = ["close_change", "stop_preview", "delete_agent_automation"];
+const DESTRUCTIVE: [&str; 4] = ["close_change", "stop_preview", "delete_agent_automation", "delete_bot"];
 const OPEN_WORLD: [&str; 9] = ["request_ai_review", "create_agent_thread", "send_agent_message", "respond_agent_request", "claim_agent_work", "run_agent_automation", "retry_agent_automation_run", "enable_agent_automation", "publish_agent_thread"];
 
 /// The routes each tool calls, as `(tool, method, route)` in the router's pattern: a lookup it
@@ -543,6 +543,19 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("stop_bot_session", "POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/stop"),
     ("report", "POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/report"),
     ("remember", "POST", "/v1/code/agents/{owner}/bots/{handle}/memory"),
+    ("message_teammate", "POST", "/v1/code/agents/{owner}/bots/{handle}/exchanges"),
+    ("teammate_replies", "GET", "/v1/code/agents/{owner}/bots/{handle}/exchanges"),
+    ("make_bot", "POST", "/v1/code/agents/{owner}/bots"),
+    ("change_bot", "PATCH", "/v1/code/agents/{owner}/bots/{handle}"),
+    ("delete_bot", "DELETE", "/v1/code/agents/{owner}/bots/{handle}"),
+    ("set_bot_access", "PUT", "/v1/code/agents/{owner}/bots/{handle}/access"),
+    ("set_bot_instructions", "PUT", "/v1/code/agents/{owner}/bots/{handle}/instructions"),
+    ("pause_bot", "POST", "/v1/code/agents/{owner}/bots/{handle}/pause"),
+    ("resume_bot", "POST", "/v1/code/agents/{owner}/bots/{handle}/resume"),
+    ("list_routines", "GET", "/v1/code/agents/{owner}/bots/{handle}/schedules"),
+    ("make_routine", "POST", "/v1/code/agents/{owner}/bots/{handle}/schedules"),
+    ("change_routine", "PATCH", "/v1/code/agents/{owner}/bots/{handle}/schedules/{id}"),
+    ("remove_routine", "DELETE", "/v1/code/agents/{owner}/bots/{handle}/schedules/{id}"),
     ("heartbeat_work", "POST", "/v1/code/work/{id}/heartbeat"),
     ("heartbeat_work", "GET", "/v1/code/repos/{owner}/{repo}/work/{number}"),
     ("complete_work", "POST", "/v1/code/work/{id}/complete"),
@@ -820,7 +833,7 @@ fn every_tool() -> Vec<Value> {
         tool(
             "delegate_work",
             "Delegate a work item",
-            "Hand a work item to a bot (it starts on it), or take it back with null. A goal's lead hands out the goal's issues once its plan is approved; the 4th hand-out of one issue asks a person instead.",
+            "Hand a work item to a bot (it starts on it), or take it back with null. A goal's lead hands out the goal's issues once its plan is approved; the 4th hand-out of one issue asks a person instead. A lead hands a top-level issue to itself to take it as a goal, while the person who asked waits.",
             json!({ "work": work.clone(), "bot": json!({ "type": ["string", "null"], "description": "The bot (its handle, owner/handle or id), or null" }) }),
             &["work", "bot"],
             false,
@@ -961,6 +974,129 @@ fn every_tool() -> Vec<Value> {
             "For a bot, with its turn's token (or its admins): keep a short note for its later turns (at most 2 KiB, 500 notes). With repo, it loads only in that repo; without, everywhere. Learned in a private repo, it never loads in a public one. Never a secret.",
             json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "text": s("The note"), "repo": json!({ "type": ["string", "null"], "description": "\"owner/name\" it's about, or null for everywhere" }) }),
             &["owner", "bot", "text"],
+            false,
+        ),
+        tool(
+            "message_teammate",
+            "Message another bot",
+            "For a bot, with its turn's own token: send another bot a message. mode ask wants its answer, work hands it work and wants its report, tell wants no reply. It runs as a turn in your person's chat with that bot, within their rights; once your turn has ended, roll starts your next turn with every answer. A chain passes through at most 3 bots and never back up itself; at most 12 messages for one ask; the same message to the same bot is answered once. A refusal (cannot_summon, too_deep, ancestor, too_many_messages) is a sentence to act on.",
+            json!({
+                "owner": s("Owner of the sending bot (you)"), "bot": s("Your handle"), "to": s("The bot's handle (your owner's), or owner/handle"),
+                "mode": json!({ "type": "string", "enum": ["ask", "work", "tell"] }), "message": s("What you send (markdown)"),
+            }),
+            &["owner", "bot", "to", "message"],
+            false,
+        ),
+        tool(
+            "teammate_replies",
+            "Read your teammates' replies",
+            "For a bot, with its turn's own token: what you sent other bots for this ask, and how each went (sent, running, answered, failed, stalled, stopped) with the first lines of each reply. Answers read here aren't brought to you again.",
+            json!({ "owner": s("Owner of the bot (you)"), "bot": s("Your handle") }),
+            &["owner", "bot"],
+            true,
+        ),
+        tool(
+            "make_bot",
+            "Make a bot",
+            "Make a bot for the owner, as its admins do, or (a bot, with its turn's token) for the person waiting on you when they manage the owner's bots: within their rights, at most 5 a turn. Only handle is required; roll fills in the rest (a home, a provider, a face and colour, what it may reach). A bot never chooses how a bot pays, a budget, an allow-list or a lead. Each one is a receipt on your turn the person can undo.",
+            json!({
+                "owner": s("Owner of the new bot"), "handle": s("Its handle (lowercase)"), "display_name": s("Its name"), "role": s("What it's for, in a line"),
+                "instructions": s("What it's told on every turn (markdown)"), "reports_to": json!({ "type": ["string", "null"], "description": "The lead it reports to (its handle); a lead making a bot is its lead unless this says otherwise" }),
+                "avatar": json!({ "type": "object", "description": "{kind: generated, seed, color}" }),
+            }),
+            &["owner", "handle"],
+            false,
+        ),
+        tool(
+            "change_bot",
+            "Change a bot",
+            "Change a bot's settings, as its admins do. A bot (with its turn's token, for a person who manages the owner's bots and is waiting) changes only name, look, description, instructions, model and effort, its own or another's; a lead or what pays is a person's yes. A receipt on your turn the person can undo.",
+            json!({
+                "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "display_name": s("Its name"), "role": s("What it's for"),
+                "avatar": json!({ "type": "object", "description": "{kind: generated, seed, color}" }), "model": s("Its model"), "effort": s("Its effort"),
+                "reports_to": json!({ "type": ["string", "null"], "description": "The lead it reports to (its handle), or null" }),
+            }),
+            &["owner", "bot"],
+            false,
+        ),
+        tool(
+            "delete_bot",
+            "Delete a bot",
+            "Delete a bot, as its admins do. From a bot this asks the person waiting on it (an approval in their chat) and nothing happens until they say yes.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle") }),
+            &["owner", "bot"],
+            false,
+        ),
+        tool(
+            "set_bot_access",
+            "Set what a bot may reach",
+            "Set the repos a bot may reach and at what level (within the setter's own rights). From a bot this asks the person waiting on it and nothing happens until they say yes.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "access": json!({ "type": "array", "items": { "type": "object", "properties": { "repo": { "type": "string" }, "level": { "type": "string", "enum": ["read", "write"] } }, "required": ["repo", "level"] } }) }),
+            &["owner", "bot", "access"],
+            false,
+        ),
+        tool(
+            "set_bot_instructions",
+            "Set a bot's instructions",
+            "Replace what a bot is told on every turn (markdown), as its admins do, or from a bot's turn for a person who manages the owner's bots and is waiting. base_rev is the revision you're replacing (list_bots answers each bot's instructions_rev; 0 for none): another edit since is stale_rev. Kept as a revision; a receipt the person can undo.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "text": s("The instructions"), "base_rev": json!({ "type": "integer", "description": "The revision you're replacing" }) }),
+            &["owner", "bot", "text", "base_rev"],
+            false,
+        ),
+        tool(
+            "pause_bot",
+            "Pause a bot",
+            "Pause a bot: it takes no new work, and what it's waiting on from other bots stops. As its admins do, or from a bot's turn for a person who manages the owner's bots and is waiting; a receipt the person can undo.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle") }),
+            &["owner", "bot"],
+            false,
+        ),
+        tool(
+            "resume_bot",
+            "Resume a bot",
+            "Resume a paused bot, as pause_bot.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle") }),
+            &["owner", "bot"],
+            false,
+        ),
+        tool(
+            "list_routines",
+            "List a bot's routines",
+            "A bot's routines (scheduled asks): what each asks, when (cron or once), its check before the model (only_if), who made it, its last run and why it's off.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle") }),
+            &["owner", "bot"],
+            true,
+        ),
+        tool(
+            "make_routine",
+            "Make a routine",
+            "Have a bot ask itself something on a schedule, unattended, within its maker's rights. Its admins make one; a bot's turn makes one for the person waiting on it when they manage the owner's bots (at most 5 of theirs on one bot, 20 in all; never more often than every 15 minutes). cron repeats (with timezone); at (Unix seconds) runs once then turns itself off. only_if skips a firing without asking the model: default_branch_moved (since its last run) or open_changes (in the bot's repo).",
+            json!({
+                "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "message": s("What it asks (markdown)"),
+                "cron": s("When it repeats (five fields)"), "timezone": s("IANA timezone for cron (default UTC)"), "at": json!({ "type": "integer", "description": "Once, at this time (Unix seconds)" }),
+                "only_if": json!({ "type": ["string", "null"], "enum": ["default_branch_moved", "open_changes", null] }),
+            }),
+            &["owner", "bot", "message"],
+            false,
+        ),
+        tool(
+            "change_routine",
+            "Change a routine",
+            "Change a bot's routine (message, cron, timezone, at, only_if, enabled). A bot's turn changes only its person's own routines; a receipt they can undo.",
+            json!({
+                "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "id": s("The routine's id"), "message": s("What it asks"),
+                "cron": s("When it repeats"), "timezone": s("IANA timezone"), "at": json!({ "type": "integer", "description": "Once, at this time (Unix seconds)" }),
+                "only_if": json!({ "type": ["string", "null"], "enum": ["default_branch_moved", "open_changes", null] }), "enabled": json!({ "type": "boolean" }),
+            }),
+            &["owner", "bot", "id"],
+            false,
+        ),
+        tool(
+            "remove_routine",
+            "Remove a routine",
+            "Remove a bot's routine. A bot's turn removes only its person's own routines.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "id": s("The routine's id") }),
+            &["owner", "bot", "id"],
             false,
         ),
         tool(
@@ -1802,6 +1938,43 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
             let owner = c.owner(args)?;
             let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (its handle)"))?;
             pass(c.post(&format!("/v1/code/agents/{}/bots/{}/memory", seg(owner), seg(bot)), body_of(args, &["owner", "bot"])).await)
+        }
+        "message_teammate" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (your handle)"))?;
+            pass(c.post(&format!("/v1/code/agents/{}/bots/{}/exchanges", seg(owner), seg(bot)), body_of(args, &["owner", "bot"])).await)
+        }
+        "teammate_replies" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (your handle)"))?;
+            pass(c.get(&format!("/v1/code/agents/{}/bots/{}/exchanges", seg(owner), seg(bot))).await)
+        }
+        "make_bot" => {
+            let owner = c.owner(args)?;
+            pass(c.post(&format!("/v1/code/agents/{}/bots", seg(owner)), body_of(args, &["owner"])).await)
+        }
+        "change_bot" | "delete_bot" | "set_bot_access" | "set_bot_instructions" | "pause_bot" | "resume_bot" | "list_routines" | "make_routine" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (its handle)"))?;
+            let base = format!("/v1/code/agents/{}/bots/{}", seg(owner), seg(bot));
+            let body = body_of(args, &["owner", "bot"]);
+            pass(match name {
+                "change_bot" => c.api(Method::PATCH, &base, Some(body)).await,
+                "delete_bot" => c.delete(&base).await,
+                "set_bot_access" => c.api(Method::PUT, &format!("{base}/access"), Some(body["access"].clone())).await,
+                "set_bot_instructions" => c.api(Method::PUT, &format!("{base}/instructions"), Some(body)).await,
+                "pause_bot" => c.post(&format!("{base}/pause"), json!({})).await,
+                "resume_bot" => c.post(&format!("{base}/resume"), json!({})).await,
+                "list_routines" => c.get(&format!("{base}/schedules")).await,
+                _ => c.post(&format!("{base}/schedules"), body).await,
+            })
+        }
+        "change_routine" | "remove_routine" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (its handle)"))?;
+            let id = str_arg(args, "id").ok_or_else(|| fail("id is required (the routine's)"))?;
+            let path = format!("/v1/code/agents/{}/bots/{}/schedules/{}", seg(owner), seg(bot), seg(id));
+            pass(if name == "remove_routine" { c.delete(&path).await } else { c.api(Method::PATCH, &path, Some(body_of(args, &["owner", "bot", "id"]))).await })
         }
         "review" => {
             let id = c.change_id(args).await?;

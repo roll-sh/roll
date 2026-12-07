@@ -203,6 +203,18 @@ pub(crate) struct Private {
     /// whether its provider starts without the checkout's own config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) bot: Option<BotPrivate>,
+    /// An agent a bot's turn started (docs/code/bots.md, "Agents a bot starts"): it runs as the
+    /// bot does (its isolation and pool), with no MCP server at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bot_child: Option<BotChild>,
+}
+
+/// What an agent a bot started keeps from the bot: how its provider runs, never a token.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct BotChild {
+    pub isolated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<agent_proto::BotPool>,
 }
 
 /// What a bot's thread keeps for its provider sessions (docs/code/bots.md §7.3: the turn's token
@@ -215,6 +227,10 @@ pub(crate) struct BotPrivate {
     /// is opened only as the provider's session starts. `Debug` never prints the box.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<agent_proto::BotPool>,
+    /// How many agents the turn may run at once: with any, its session also gets this daemon's
+    /// orchestrator MCP as server `agents`.
+    #[serde(default)]
+    pub agents: u8,
 }
 
 /// A publish queued on GitHub while roll was unreachable (docs/code/agents.md, "When roll is down").
@@ -642,7 +658,7 @@ impl Host {
                 };
                 self.thread_create(spec, prompt, attachments).await
             }
-            Command::BotStart { project, provider, model, effort, title, prompt, thread, branch, mcp, isolated, pool, lead } => {
+            Command::BotStart { project, provider, model, effort, title, prompt, thread, branch, mcp, isolated, pool, lead, agents, private_to } => {
                 let spec = threads::NewThread {
                     // A lead's turn runs in a directory of its own (`bot_start`); a worker's needs its repo's.
                     project: project.unwrap_or_else(|| ProjectId(String::new())),
@@ -656,7 +672,7 @@ impl Host {
                     title: Some(title),
                     orchestrator: false,
                 };
-                self.bot_start(spec, prompt, thread, branch, BotPrivate { mcp, isolated, pool }, lead).await
+                self.bot_start(spec, prompt, thread, branch, BotPrivate { mcp, isolated, pool, agents }, lead, private_to).await
             }
             Command::ThreadConfigure { thread, title, provider, model, effort, options, runtime_mode, interaction_mode } => {
                 self.thread_configure(&thread, title, provider, model, effort, options, runtime_mode, interaction_mode).await

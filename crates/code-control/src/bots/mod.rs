@@ -13,9 +13,11 @@ pub(crate) mod authority;
 pub(crate) mod comments;
 pub(crate) mod credential;
 pub mod events;
+pub(crate) mod exchanges;
 pub(crate) mod goals;
 pub(crate) mod inbox;
 pub(crate) mod limits;
+pub(crate) mod manage;
 pub(crate) mod memory;
 pub(crate) mod pool;
 pub mod mentions;
@@ -327,6 +329,20 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     // The Slack or Discord thread a chat turn was asked from (`chat_bot_threads.id`): its report
     // goes back there.
     ("bot_turns", "chat_thread", "TEXT"),
+    // Bots talking to each other (§5.10): the person's turn a chain started from, the bot that
+    // sent a receiving turn its message, and that message's exchange (a resumed sender's too).
+    ("bot_turns", "root_turn", "TEXT"),
+    ("bot_turns", "relayed_by", "TEXT"),
+    ("bot_turns", "exchange_id", "TEXT"),
+    // Routines (§11): a one-off, the check before the model, and the default branch's head it saw.
+    ("owner_bot_settings", "agents_per_turn", "INTEGER NOT NULL DEFAULT 2"),
+    ("bot_schedules", "once", "INTEGER NOT NULL DEFAULT 0"),
+    ("bot_schedules", "only_if", "TEXT"),
+    ("bot_schedules", "seen_head", "TEXT"),
+    // The lead a bot reports to (§5.11): a bot of the same owner that leads, or none.
+    ("bots", "reports_to", "TEXT"),
+    // What a goal's person was last told of each issue (§5.11): `{work_id: "done" | "stuck"}`.
+    ("bot_goals", "told", "TEXT NOT NULL DEFAULT '{}'"),
 ];
 
 /// The longest instructions are (16 KiB).
@@ -367,10 +383,12 @@ pub struct BotRow {
     pub updated_at: i64,
     /// Its own emergency stop (§5.9): no turn starts while it's on.
     pub estop: bool,
+    /// The lead it reports to (§5.11), a bot id.
+    pub reports_to: Option<String>,
 }
 
 pub(crate) const BOT_COLS: &str = "id, owner_id, handle, display_name, role, avatar, visibility, state, can_lead, provider, model, effort, credential, \
-     endpoint_id, teammates, home, owner_user, allow, fix_checks, budget, created_by, created_at, updated_at, estop";
+     endpoint_id, teammates, home, owner_user, allow, fix_checks, budget, created_by, created_at, updated_at, estop, reports_to";
 
 pub(crate) fn bot_row(r: &Row<'_>) -> code_sql::Result<BotRow> {
     Ok(BotRow {
@@ -398,7 +416,14 @@ pub(crate) fn bot_row(r: &Row<'_>) -> code_sql::Result<BotRow> {
         created_at: r.get(21)?,
         updated_at: r.get(22)?,
         estop: r.get::<_, i64>(23)? != 0,
+        reports_to: r.get(24)?,
     })
+}
+
+/// Whether `bot` reports to `lead` now (§5.11): its lead takes it work without an allow list,
+/// while it still leads.
+pub(crate) fn reports_to(bot: &BotRow, lead: &BotRow) -> bool {
+    lead.can_lead && bot.owner_id == lead.owner_id && bot.reports_to.as_deref() == Some(lead.id.as_str())
 }
 
 impl BotRow {

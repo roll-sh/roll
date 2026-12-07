@@ -798,6 +798,20 @@ server (`docs/orchestration-v2/orchestrator-mcp-server.md` there), ported in
   user's goal, and its tasks are ordinary subagents on the canvas under it. T3 has no such role
   (its threads delegate when the user asks them to); roll adds it so a goal typed outside any
   conversation becomes agents on the canvas.
+- **A bot's agents** (docs/code/bots.md §5.13). A roll bot's turn (`bot.start`) runs with roll
+  code's MCP as `roll`, and, when `bot.start.agents` isn't 0, this server beside it as `agents`
+  (`mcp::BOT_SERVER_NAME`). Its tasks are bounded tighter than a user's: at most `agents` live at
+  once (and `BOT_AGENTS_MAX` = 4), depth 1 (a child can't delegate: `no_agents`), only the
+  bot's provider (`provider_unavailable`), and a lead's turn gets none (`no_agents`). A child runs
+  with no MCP servers (no roll token, no orchestrator), the bot's isolation and, on an org's pool,
+  the turn's pool endpoint (`Private.bot_child`); its results never wake the bot's thread, and the
+  daemon stops them when the bot's run ends (`Tasks::stop_later` from `finish_run`).
+- **Private threads.** `Thread.private_to` (an owner id; `bot.start.private_to` sets it, a fork and
+  a subagent copy it) marks a chat's thread and its children as one person's. The relay stores it
+  with every record of the thread (`agent_entities.private_to`) and gives those records, their
+  events and shares only to that person (and the operator): an org's token, its other admins and
+  every bot get nothing, and a command or share naming the thread is a 404. The daemon's own
+  store and the machine's disk are the machine owner's as before.
 - **Tested end to end** without a model: `ROLL_AGENT_FAKE=1 roll agent up` also offers
   `orchestrate` (`provider::fake::Script::Orchestrate`), a fake orchestrator model that calls this
   server over HTTP as Codex or Claude would (`orchestrator_capabilities`, then an async

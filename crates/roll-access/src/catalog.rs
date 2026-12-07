@@ -2815,6 +2815,13 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/chat/stop", "agents", W, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/chat/fresh", "agents", W, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/chat/read", "agents", W, one(&["owner"], "owner")),
+    // Bots talking to each other (§5.10): only a bot's own turn sends or reads its messages (a
+    // grant's caller is a person, refused by the route), and sending is write.
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/exchanges", "agents", R, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/exchanges", "agents", W, one(&["owner"], "owner")),
+    // Undoing what a bot's turn changed (§4.4): the person it worked for, or the owner's admins,
+    // as the route decides; a grant needs write.
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo", "agents", W, one(&["owner"], "owner")),
     // An org's pool (§6.3): reading it is read, setting it up, changing and removing it its
     // admins'. A member adds and tunes their own account (write); the sign-in's poll is write
     // too, because its answer is what files the account. Nothing here answers a credential: a

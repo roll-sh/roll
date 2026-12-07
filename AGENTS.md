@@ -216,15 +216,25 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     one place (`bots/credential.rs`), never cached, and every turn records the setting that
     decided it. A lead writes no code: that's grants (`refuse_lead_code`), not prompts. Wake-ups
     are durable (`bot_inbox`, written with their cause; a lead's from the sweep, keyed by its
-    subtree's fingerprint): never drive a bot from the broadcast channel. Tests:
+    subtree's fingerprint): never drive a bot from the broadcast channel. Bots message each other
+    only as a turn in the root person's chat with the receiver (`bots/exchanges.rs`: its requests
+    go to that person, never to the sending bot, and every limit is a constant there). A bot's turn
+    changes bots only within its person's rights, while they wait on it, all in `bots/manage.rs`
+    (receipts with Undo; deleting, access and leading are the person's yes). Its agents run on its
+    own credential with no MCP, and a chat's threads are its person's alone in the agents mirror
+    (`private_to`). A bot reports to at most one lead of its owner (`reports_to`, no cycles): its
+    lead may ask it without an allow list (`bots::reports_to`), and a lead takes a goal from a chat
+    only while that person waits (`goals::lead_takes_goal`). Tests:
     `code-control/tests/bots.rs`, the pool's in `agent-host/tests/pool.rs`. In the dashboard a bot lives in the
     sidebar's Bots section and the teammate panel beside every page (`lib/bots-panel.ts`,
     `lib/bots-team.ts`; docs/code/bots.md §10.2), its head moving with what it's doing
     (`lib/bot-motion.ts`; still under reduced motion): a link to a bot opens the panel;
     `/app/bots/…` are the panel expanded, the addresses links from outside use. Keep it simple (the
-    user's request): the panel is a chat first, everything else behind its history and "…" (one
-    settings sheet of folded groups); a bot is made in a small popup from a name, a face and a
-    colour, every other choice defaulted (`lib/bot-defaults.ts`). Never a row of tabs or a page of
+    user's request): a messenger. The panel is one ongoing chat per person per bot (no chat list
+    or history; Start fresh is a marker), the sidebar's rows are a roster (each chat's last line,
+    its time and unread count), and everything else is behind the header's "…" and the profile
+    sheet (identity and look, then folded groups); a bot is made in a small popup from a name, a
+    face, a colour and a role, every other choice defaulted (`lib/bot-defaults.ts`). Never a row of tabs or a page of
     fields, and no machinery on the surface unless it's why the bot can't run (`lib/bot-blocker.ts`).
   - roll's own reviewer is `crates/code-review` (providers, prompts, modes, pricing; no routes),
     `crates/code-index` (symbols, references and trigram search per repo, following the default
@@ -256,7 +266,8 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     guarded client; never write a second verifier, and never make the shared-issuer rule optional.
   - Owner-management routes check `Code::manages`/`check_manage`, not `owns`/`check_write`:
     agent tokens (`agent:<name>`) work code but never manage the owner, and review only as their
-    own agent.
+    own agent. The one exception is a bot's turn changing the owner's bots for a person who
+    manages it and waits on it (`bots/manage.rs`, docs/code/bots.md §4.4).
   - Verdicts from outside decide only when the author can: GitHub reviews only from
     `OWNER`/`MEMBER`/`COLLABORATOR`, and roll's own approval only for a review that read every
     file (`code_review::engine::guard_approval`). Model output is untrusted data.

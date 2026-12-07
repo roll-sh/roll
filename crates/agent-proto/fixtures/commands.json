@@ -112,7 +112,9 @@
         "nonce": "AAECAwQFBgcICQoL",
         "ct": "bm90IGEgcmVhbCBrZXksIGp1c3QgYSBzaGFwZQ"
       }
-    }
+    },
+    "agents": 2,
+    "private_to": "own_ana"
   },
   {
     "type": "bot.start",

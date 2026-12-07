@@ -296,10 +296,11 @@ async fn a_member_cap_turns_the_account_off_until_the_reset() {
 
 /// A bot's turn on the pool (`bot.start`'s `pool`): its provider gets the pool as its endpoint,
 /// with the client key sealed to this home, and none of the machine's own endpoint, whose key
-/// must never reach the pool's host.
+/// must never reach the pool's host. An agent it starts runs on the pool too, never on the
+/// machine's own sign-in or key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pool_turn_runs_on_the_pool_and_not_the_machines_key() {
-    let claude = FakeProvider::new("claude");
+    let claude = FakeProvider::with("claude", Capabilities::default(), agent_host::provider::fake::Script::Manual);
     let w = World::new(vec![claude.clone()]).await;
     let seal_key = w.host.info().await.seal_key.unwrap();
     let own = EndpointSpec {
@@ -333,6 +334,8 @@ async fn a_pool_turn_runs_on_the_pool_and_not_the_machines_key() {
         isolated: true,
         pool: Some(pool),
         lead: false,
+        agents: 1,
+        private_to: None,
     };
     // A box sealed for another home's client doesn't open here.
     let mut wrong = pool.clone();
@@ -346,4 +349,24 @@ async fn a_pool_turn_runs_on_the_pool_and_not_the_machines_key() {
     assert!(env.values().any(|v| v == "rpk_client"), "{:?}", env.keys());
     let everything = format!("{:?} {:?} {:?}", cfg.env, cfg.args, session.config.env);
     assert!(!everything.contains("sk-machine-KEY") && !everything.contains("api.example.com"), "the machine's endpoint reached a pool turn");
+    // Its agent, through the `agents` server it was given.
+    let agents = session.config.mcp.iter().find(|s| s.name == "agents").expect("an agents server").clone();
+    let http = reqwest::Client::new();
+    let auth = agents.headers.iter().find(|(k, _)| k == "Authorization").unwrap().1.clone();
+    let call = |body: serde_json::Value| http.post(&agents.url).header("Authorization", &auth).header("Accept", "application/json, text/event-stream").json(&body).send();
+    call(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "0" } } })).await.unwrap();
+    let r: serde_json::Value = call(serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "delegate_task", "arguments": { "task": "Part 1" } } }))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let kid = w.wait("the agent's session", |_| claude.sessions().into_iter().nth(1)).await;
+    let cfg = kid.config.provider.clone().expect("the pool for the agent too");
+    let env: std::collections::BTreeMap<_, _> = cfg.env.iter().cloned().collect();
+    assert_eq!(env.get("ANTHROPIC_BASE_URL").map(String::as_str), Some("http://10.0.0.5:8317"));
+    let everything = format!("{:?} {:?} {:?}", cfg.env, cfg.args, kid.config.env);
+    assert!(!everything.contains("sk-machine-KEY") && !everything.contains("api.example.com"), "the machine's endpoint reached a bot's agent");
+    assert!(kid.config.mcp.is_empty());
 }

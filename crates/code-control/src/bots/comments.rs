@@ -167,7 +167,7 @@ struct Ack {
 
 /// Whose rights a turn of `bot` that `author`'s mention starts would act within, if the mention
 /// starts one (§7.2): a person with write access to the repo now, or a bot in the target's
-/// `allow` acting for its own turn's principal; and the bot must be able to act in the repo
+/// `allow` (or the lead it reports to, §5.11) acting for its own turn's principal; and the bot must be able to act in the repo
 /// within those rights (§4.1).
 fn summoner(code: &Code, caller: &Caller, author: &Author, bot: &BotRow, r: &RepoRow) -> Result<Option<(String, bool)>> {
     let (principal, attended) = match author {
@@ -177,7 +177,7 @@ fn summoner(code: &Code, caller: &Caller, author: &Author, bot: &BotRow, r: &Rep
             let allowed = json_list(&bot.allow);
             let me_named = format!("{}/{}", code.owner_name_of(&me.owner_id), me.handle);
             match principal {
-                Some(p) if me.id != bot.id && (allowed.contains(&me.id) || allowed.contains(&me_named)) => (p.clone(), false),
+                Some(p) if me.id != bot.id && (allowed.contains(&me.id) || allowed.contains(&me_named) || super::reports_to(bot, me)) => (p.clone(), false),
                 _ => return Ok(None),
             }
         }

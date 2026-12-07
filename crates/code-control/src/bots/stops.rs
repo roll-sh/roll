@@ -153,14 +153,27 @@ async fn resume(State(code): S, caller: Caller, Path((owner, handle)): Path<(Str
 }
 
 async fn set_state(code: Arc<Code>, caller: Caller, owner: String, handle: String, state: &str) -> Result<Json<Value>> {
-    let o = admin_owner(&code, &caller, &owner)?;
-    let bot = bot_or_404(&code, &o, &handle)?;
+    let target = bot_or_404(&code, &member_owner(&code, &caller, &owner)?, &handle)?;
+    let (o, acting) = super::manage::gate(&code, &caller, &owner, super::manage::Change::State(&target))?;
+    let bot = target;
     if bot.state != state {
         let actor = code.bot_actor(&caller);
-        code.db.sql().write(|c| -> code_sql::Result<()> {
+        let by = caller_id(&caller);
+        let (kept, mut promised, moved) = code.db.sql().write(|c| -> code_sql::Result<(Vec<Kept>, Promises, Vec<String>)> {
+            let (mut promised, mut kept) = (Promises::default(), Vec::new());
             c.execute("UPDATE bots SET state = ?, updated_at = ? WHERE id = ?", params![state, now(), bot.id])?;
-            audit(c, &o.id, Some(&bot.id), &actor, if state == "paused" { "paused" } else { "resumed" }, &json!({}))
+            audit(c, &o.id, Some(&bot.id), &actor, if state == "paused" { "paused" } else { "resumed" }, &json!({}))?;
+            // A pause stops what the bot's turns set other bots doing (§5.10).
+            let moved = if state == "paused" { super::exchanges::cascade_from_bot(c, &mut promised, &mut kept, &bot.id, &by)? } else { vec![] };
+            if let Some(a) = &acting {
+                let (kind, verb) = if state == "paused" { ("bot.paused", "Paused") } else { ("bot.resumed", "Resumed") };
+                let who = if a.bot.id == bot.id { "itself".to_string() } else { format!("@{}", bot.handle) };
+                super::manage::receipt(c, a, kind, &bot.id, &format!("{verb} {who}"), &json!({}))?;
+            }
+            Ok((kept, promised, moved))
         })?;
+        emit_comments(&code, &mut promised, kept);
+        super::exchanges::after(&code, moved);
         if state == "active" {
             code.wake_held(&o.id)?;
         }

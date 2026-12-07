@@ -45,7 +45,7 @@ pub(crate) fn settings_json(code: &Code, owner_id: &str, s: &OwnerSettings) -> V
         "default_credential": s.default_credential, "default_endpoint": s.default_endpoint, "unattended": s.unattended,
         "unattended_endpoint": s.unattended_endpoint, "asker_fallback": s.asker_fallback, "personal_bots": s.personal_bots,
         "second_person": s.second_person, "estop": s.estop, "estop_by": s.estop_by.as_deref().map(|u| code.owner_name_of(u)), "estop_at": s.estop_at,
-        "digest_hour": s.digest_hour, "tz": s.tz, "effective_default": effective_default(code, owner_id),
+        "digest_hour": s.digest_hour, "tz": s.tz, "agents_per_turn": s.agents_per_turn, "effective_default": effective_default(code, owner_id),
         "updated_by": s.updated_by.as_deref().map(|u| code.owner_name_of(u)), "updated_at": s.updated_at,
     })
 }
@@ -89,6 +89,9 @@ async fn save(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b)
             "personal_bots" => s.personal_bots = v.as_bool().ok_or_else(|| Error::Invalid("personal_bots is true or false".into()))?,
             "second_person" => s.second_person = v.as_bool().ok_or_else(|| Error::Invalid("second_person is true or false".into()))?,
             "digest_hour" => s.digest_hour = v.as_i64().filter(|h| (0..24).contains(h)).ok_or_else(|| Error::Invalid("digest_hour is 0 to 23".into()))?,
+            "agents_per_turn" => {
+                s.agents_per_turn = v.as_i64().filter(|n| (0..=super::credential::AGENTS_MAX).contains(n)).ok_or_else(|| Error::Invalid(format!("agents_per_turn is 0 to {}", super::credential::AGENTS_MAX)))?
+            }
             "tz" => {
                 let tz = v.as_str().ok_or_else(|| Error::Invalid("tz is a time zone's name".into()))?;
                 tz.parse::<chrono_tz::Tz>().map_err(|_| Error::Invalid(format!("{tz} isn't a time zone")))?;
@@ -117,11 +120,11 @@ async fn save(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b)
         let at = now();
         c.execute(
             &format!(
-                "INSERT INTO owner_bot_settings (owner_id, {SETTINGS_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                "INSERT INTO owner_bot_settings (owner_id, {SETTINGS_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (owner_id) DO UPDATE SET default_credential = excluded.default_credential, default_endpoint = excluded.default_endpoint, \
                  unattended = excluded.unattended, unattended_endpoint = excluded.unattended_endpoint, asker_fallback = excluded.asker_fallback, \
                  personal_bots = excluded.personal_bots, second_person = excluded.second_person, digest_hour = excluded.digest_hour, tz = excluded.tz, \
-                 updated_by = excluded.updated_by, updated_at = excluded.updated_at"
+                 agents_per_turn = excluded.agents_per_turn, updated_by = excluded.updated_by, updated_at = excluded.updated_at"
             ),
             params![
                 o.id,
@@ -138,7 +141,8 @@ async fn save(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b)
                 s.digest_hour,
                 s.tz,
                 by,
-                at
+                at,
+                s.agents_per_turn
             ],
         )?;
         audit(c, &o.id, None, &by, "settings", &json!({ "fields": changed }))

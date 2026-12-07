@@ -43,8 +43,10 @@ pub(crate) fn asker(code: &Code, caller: &Caller, bot: &BotRow) -> Result<Asker>
         let allowed = json_list(&bot.allow);
         let named = format!("{}/{}", code.owner_name_of(&me.bot.owner_id), me.bot.handle);
         return match &me.principal {
-            Some(p) if me.bot.id != bot.id && (allowed.contains(&me.bot.id) || allowed.contains(&named)) => Ok(Asker { by: me.bot.id.clone(), principal: p.clone(), attended: false }),
-            _ => Err(cannot_summon(format!("@{} doesn't take work from @{}: its allow list would have to name it.", bot.handle, me.bot.handle))),
+            Some(p) if me.bot.id != bot.id && (allowed.contains(&me.bot.id) || allowed.contains(&named) || super::reports_to(bot, &me.bot)) => {
+                Ok(Asker { by: me.bot.id.clone(), principal: p.clone(), attended: false })
+            }
+            _ => Err(cannot_summon(format!("@{} doesn't take work from @{}: its allow list would have to name it, or it would report to it.", bot.handle, me.bot.handle))),
         };
     }
     match caller {

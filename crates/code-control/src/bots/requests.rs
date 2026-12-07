@@ -626,6 +626,10 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, Path((owner, id))
     })??;
     let Answered { owner, session, kept, mut promised, expired } = done;
     emit_comments(&code, &mut promised, kept);
+    // A bot's change that waited for the person (§4.4): theirs to make now, through its route.
+    if !expired && r.kind == "approval" && r.payload["data"]["for"] == "manage" && option.as_deref() == Some("approve") {
+        super::manage::approved(&code, &caller, &r.payload["data"]).await?;
+    }
     code.wake_automations(&owner);
     code.push_bot_session(&session);
     if expired {

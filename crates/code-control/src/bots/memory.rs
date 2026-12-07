@@ -85,8 +85,10 @@ struct InstructionsPut {
 /// when `base_rev` is still the latest (409 `stale_rev`: someone saved since). The same text
 /// again adds none.
 async fn set_instructions(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<Json<Value>> {
-    let o = admin_owner(&code, &caller, &owner)?;
-    let bot = bot_or_404(&code, &o, &handle)?;
+    let target = bot_or_404(&code, &super::api::member_owner(&code, &caller, &owner)?, &handle)?;
+    let fields = ["instructions".to_string()];
+    let (o, acting) = super::manage::gate(&code, &caller, &owner, super::manage::Change::Edit(&target, &fields))?;
+    let bot = target;
     let p: InstructionsPut = serde_json::from_value(b).map_err(|e| Error::Invalid(format!("{{text, base_rev}}: {e}")))?;
     if p.text.len() > MAX_INSTRUCTIONS {
         return Err(too_large("Instructions are", MAX_INSTRUCTIONS));
@@ -98,12 +100,17 @@ async fn set_instructions(State(code): S, caller: Caller, Path((owner, handle)):
         if rev != p.base_rev {
             return Err(Error::Coded(409, "stale_rev", format!("The instructions are at revision {rev} now: read them again and edit that.")));
         }
-        if latest.is_some_and(|(_, t)| t == p.text) {
+        if latest.as_ref().is_some_and(|(_, t)| *t == p.text) {
             return Ok(());
         }
         c.execute("INSERT INTO bot_instructions (bot_id, rev, text, edited_by, created_at) VALUES (?, ?, ?, ?, ?)", params![bot.id, rev + 1, p.text, actor, now()])?;
         c.execute("UPDATE bots SET updated_at = ? WHERE id = ?", params![now(), bot.id])?;
         audit(c, &o.id, Some(&bot.id), &actor, "instructions", &json!({ "rev": rev + 1 }))?;
+        if let Some(a) = &acting {
+            let kind = if a.bot.id == bot.id { "self.updated" } else { "bot.updated" };
+            let undo = json!({ "fields": {}, "instructions": latest.as_ref().map_or("", |(_, t)| t.as_str()) });
+            super::manage::receipt(c, a, kind, &bot.id, &super::manage::edit_text(a, &bot, &["instructions"]), &undo)?;
+        }
         Ok(())
     })?;
     Ok(Json(instructions_json(&code, &bot.id)?))

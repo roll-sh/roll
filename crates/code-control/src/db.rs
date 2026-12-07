@@ -523,6 +523,9 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("owner_tokens", "prefix", "TEXT"),
     ("owner_tokens", "last_used_at", "INTEGER"),
     // Databases from before device logins said which machine asks.
+    // A bot's private chat and the agents it starts (docs/code/bots.md, "Agents a bot starts"):
+    // the person who alone sees the record.
+    ("agent_entities", "private_to", "TEXT"),
     ("agent_logins", "hostname", "TEXT"),
     ("agent_logins", "os", "TEXT"),
     // Agents databases from before sandboxes.
@@ -636,6 +639,8 @@ impl Db {
             crate::bots::SCHEMA,
             crate::bots::pool::SCHEMA,
             crate::bots::goals::SCHEMA,
+            crate::bots::exchanges::SCHEMA,
+            crate::bots::manage::SCHEMA,
         ] {
             sql.ensure_schema(schema)?;
         }
@@ -650,6 +655,12 @@ impl Db {
         // A person has one chat with a bot (docs/code/bots.md §2.1): their earlier chat sessions
         // (and test chats) fold into the newest, oldest turns first.
         sql.migrate("bot_chats_one_per_person", crate::bots::sessions::fold_chats)?;
+        // A carry-on (bots.md §5.8, 2) was written as `chat` before it had its own origin, so it
+        // read as the person's words: its key (`carry_on:<turn>`) is only ever a carry-on's.
+        sql.migrate("bot_carry_on_origin", |c| {
+            c.execute("UPDATE bot_turns SET origin = 'carry_on' WHERE substr(key, 1, 9) = 'carry_on:' AND origin <> 'carry_on'", ())?;
+            Ok(())
+        })?;
         sql.migrate("agent_tokens_need_a_bot", |c| {
             c.execute("DELETE FROM owner_tokens WHERE name LIKE 'agent:%' AND bot_id IS NULL", ())?;
             Ok(())

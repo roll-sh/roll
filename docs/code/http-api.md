@@ -775,6 +775,9 @@ GET   /v1/code/work/{id} → WorkItem · PATCH {title?, body?, labels?, priority
       same write its session on the issue and a `delegate` turn, and the caller answers for it when nobody
       does; 403 `cannot_summon` when the caller may not summon it, it can't reach the repo, or the caller is a
       bot that isn't the goal's lead (Goals). Changing or clearing the delegate stops the previous bot's session there.
+      A lead's turn delegating a top-level issue to itself takes it as a goal for the person waiting on the turn,
+      who answers for it (403 `beyond_your_rights` unattended, 403 `cannot_summon` when they don't write the
+      repo, 409 `taken` when another bot has it).
 POST  /v1/code/work/{id}/heartbeat | /release | /complete {agent?} → WorkItem
 ```
 
@@ -785,7 +788,9 @@ an owner: an org's bot, or a person's own (`personal`). The dashboard's types ar
 field for field. Errors from these routes also carry `code` (`{error, code}`), and a bot someone may
 not see is a 404, never a 403. People are named by their owner name. "Member" is `Code::manages` or
 a member of the owner (an org's people; the person for a personal bot); "admin" is `Code::manages`,
-never a bot. A bot's own token (`agent:<handle>`) reads as a member and manages nothing (403).
+never a bot. A bot's own token (`agent:<handle>`) reads as a member and manages nothing (403), but
+for one exception: in a turn whose person manages the owner and waits on it, it changes bots as
+that person could (docs/code/bots.md §4.4: "a bot's turn" below).
 
 ```
 Home        = {kind: "machine", id, label /* the machine's name */} | {kind: "sandbox", id: null, size /* one of the server's sandbox sizes (GET …/sandboxes) */, label}
@@ -809,7 +814,8 @@ Bot = {id /* bot_… */, owner, handle, display_name, role, avatar: Avatar,
        usd_month /* this month's turns' usage.usd (keys only) */, last_activity: number | null,
        waiting: {reason, text, resume_at: number | null /* s; the dashboard words it */} | null /* its oldest held turn's */,
        chat?: ChatSummary | null /* the caller's own chat with it: null before they wrote to it (and for a caller who
-                                   can't chat: an org's token); absent in a `bot` event that isn't the caller's own */}
+                                   can't chat: an org's token); absent in a `bot` event that isn't the caller's own */,
+       reports_to: string | null /* the lead it reports to (a handle; bots.md §5.11) */, team: string[] /* the bots that report to it, by handle */}
 ChatSummary = {id /* bss_…: the chat */, display: DisplayState, updated_at,
                last: {text /* the first line, plain, ≤ 200 characters */, at, from: "bot" | "me" | "roll"} | null
                      /* the newest turn's: the bot's answer once it reported; else roll's words for an end without one (a
@@ -818,15 +824,27 @@ ChatSummary = {id /* bss_…: the chat */, display: DisplayState, updated_at,
                unread /* the bot's finished replies (done, failed, refused) and the requests it raised since the person
                          last read the chat (`…/chat/read`, or writing to it) */}
 BotCreate = {handle, display_name, avatar?: Avatar /* null: a generated face with no seed */, role?, visibility? /* "public" */, can_lead?, provider, model?, effort?, credential?,
-             endpoint_id?, teammates?, home: HomeInput, instructions /* at most 64 KiB */, access: BotAccess[], budget?}
+             endpoint_id?, teammates?, home: HomeInput, instructions /* at most 64 KiB */, access: BotAccess[], budget?,
+             reports_to?: string | null /* a lead of the owner; a lead's turn making a bot: that lead unless said */}
 BotPatch  = any of BotCreate's fields but instructions and access, plus allow?: string[] /* bots that may summon it: ids or "owner/handle" */, fix_checks?
+            /* reports_to: 400 when it names no lead of the owner, 400 `cycle` when that lead reports (through its leads) to this
+               bot, 400 `too_deep` past 8 leads up; a bot that stops leading, or is deleted, leaves its team with none */
+BotAction = {id /* bac_… */, kind: "bot.created" | "self.updated" | "bot.updated" | "bot.paused" | "bot.resumed" | "routine.created"
+             | "routine.updated" | "routine.removed", target /* bot_… or bsc_… */, text /* roll's one line: "Made @ivy" */, at,
+             undone_at: number | null, undoable}
+Exchange  = {id /* bex_… */, bot /* the receiver's handle */, owner, from /* the sender's handle */, mode: "ask" | "work" | "tell", message,
+             state: "sent" | "running" | "answered" | "stopped" | "stalled" | "failed", reply: string | null /* the receiving turn's report's
+             first lines, at most 4,000 characters; roll's words for a stall or a failure */, turn: string | null /* the receiving turn */,
+             at, ended_at: number | null}
 Instructions = {rev /* 0: none */, text, edited_by, created_at, revisions: {rev, edited_by, created_at}[] /* newest first, 100 */}
 InstructionsRevision = {rev, text, edited_by, created_at}
 MemoryEntry = {id /* bmm_… */, repo: string | null, text, private, source: {kind: "turn", turn, session} | {kind: "person", user},
                edited_by: string | null, created_at, updated_at}
 
 GET    /v1/code/agents/{owner}/bots → Bot[]                     member; 404 others (401 anonymous)
-POST   /v1/code/agents/{owner}/bots BotCreate → 201 Bot          admin (403 others)
+POST   /v1/code/agents/{owner}/bots BotCreate → 201 Bot          admin (403 others); a bot's turn (bots.md §4.4): its access at most
+       the bot's own within its person's, never `credential`, `endpoint_id`, `teammates`, `allow`, `budget` or `can_lead` (403
+       `not_yours_to_change`), unsaid choices defaulted on the server; at most 5 per person's ask (429 `too_many_bots`)
        400 `bad_handle` (1–39 of a-z, 0-9 and -, not starting or ending in -; not a reserved name,
        the owner's own name or one of an org's people), 409 `handle_taken`, 400 `no_home` (a machine
        that isn't the owner's), 400 `no_model` (a model the home's provider doesn't list), 413 `too_large`,
@@ -834,18 +852,22 @@ POST   /v1/code/agents/{owner}/bots BotCreate → 201 Bot          admin (403 ot
        An owner that's a person makes a personal bot. `settings`, `me`, `seats`, `audit`, `options`, `test`, `estop`,
        `requests`, `pool`, `inbox` and `digest` are routes, never handles.
 GET    /v1/code/agents/{owner}/bots/{handle} → Bot              member
-PATCH  /v1/code/agents/{owner}/bots/{handle} BotPatch → Bot     admin; a new handle renames its tokens too; a new budget wakes turns held on it
-DELETE /v1/code/agents/{owner}/bots/{handle} → 204              admin: stops its turns and sessions, deletes its tokens, access, instructions, inbox and reservations; keeps its audit
-POST   /v1/code/agents/{owner}/bots/{handle}/pause → Bot        admin: `paused`; its new turns hold (`paused`), a running one finishes
-POST   /v1/code/agents/{owner}/bots/{handle}/resume → Bot       admin: `active`; its held turns look again at once
+PATCH  /v1/code/agents/{owner}/bots/{handle} BotPatch → Bot     admin; a new handle renames its tokens too; a new budget wakes turns held on it.
+       A bot's turn: its own display_name, avatar, role, model and effort; another bot's, and its reports_to (403
+       `not_yours_to_change` for anything else). `can_lead` alone on another bot → 202 {approval: BotRequest}: its person decides
+DELETE /v1/code/agents/{owner}/bots/{handle} → 204              admin: stops its turns and sessions, deletes its tokens, access, instructions, inbox and reservations; keeps its audit.
+       A bot's turn → 202 {approval: BotRequest} ("@lead wants to delete @ivy"): done as its person on their yes
+POST   /v1/code/agents/{owner}/bots/{handle}/pause → Bot        admin, a bot's turn: `paused`; its new turns hold (`paused`), a running one finishes;
+       what its turns sent other bots stops
+POST   /v1/code/agents/{owner}/bots/{handle}/resume → Bot       admin, a bot's turn: `active`; its held turns look again at once
 POST   /v1/code/agents/{owner}/bots/{handle}/estop {on} → Bot   on: a member (403 a bot), off: an admin (403 a member). On stops every open session
        of the bot in one write (as `…/stop` does) and refuses its turns (`estop`) until it's off. 400 without `on`.
 GET    /v1/code/agents/{owner}/bots/{handle}/access → BotAccess[]                     member
-PUT    /v1/code/agents/{owner}/bots/{handle}/access BotAccess[] → BotAccess[]         admin; 403 `beyond_your_rights`
+PUT    /v1/code/agents/{owner}/bots/{handle}/access BotAccess[] → BotAccess[]         admin; 403 `beyond_your_rights`. A bot's turn → 202 {approval}
 GET    /v1/code/agents/{owner}/bots/{handle}/instructions → Instructions              member
 GET    /v1/code/agents/{owner}/bots/{handle}/instructions/{rev} → InstructionsRevision member; 404 no such revision
 PUT    /v1/code/agents/{owner}/bots/{handle}/instructions {text, base_rev} → Instructions
-       admin: a new revision when `base_rev` is the latest (409 `stale_rev` otherwise; the same text adds none). 413 `too_large` (64 KiB).
+       admin, a bot's turn: a new revision when `base_rev` is the latest (409 `stale_rev` otherwise; the same text adds none). 413 `too_large` (64 KiB).
 GET    /v1/code/agents/{owner}/bots/{handle}/memory?repo= → MemoryEntry[]             member; newest first (500 at most); `repo` ("owner/name"): that repo's only
 POST   /v1/code/agents/{owner}/bots/{handle}/memory {text, repo: string | null} → 201 MemoryEntry
        the bot itself with a turn's token (its source is that turn), or an admin (its source is them). `repo` is one the
@@ -855,17 +877,33 @@ PATCH  /v1/code/agents/{owner}/bots/{handle}/memory/{id} {text} → MemoryEntry 
 DELETE /v1/code/agents/{owner}/bots/{handle}/memory/{id} → 204                        admin
 GET    /v1/code/agents/{owner}/bots/{handle}/schedules → ScheduledAsk[]               member; oldest first
 POST   /v1/code/agents/{owner}/bots/{handle}/schedules ScheduledAskInput → 201 ScheduledAsk
-       admin, as a person (403 an org's token, the operator and a bot: each run acts within its maker's rights).
-       400 a bad cron (five fields) or timezone, 400 `too_often` (two firings under 15 minutes apart), 409 `too_many` (20 a bot),
-       413 `too_large` (16 KiB).
+       admin, as a person (403 an org's token and the operator: each run acts within its maker's rights); a bot's turn makes
+       one for its person, who's its maker (bots.md §5.12). 400 a bad cron (five fields) or timezone, 400 `too_often` (two
+       firings under 15 minutes apart), 400 an `at` less than a minute ahead, 400 an unknown `only_if`, 409 `too_many` (20 a
+       bot, 5 of them one person's), 413 `too_large` (16 KiB).
 PATCH  /v1/code/agents/{owner}/bots/{handle}/schedules/{id} Partial<ScheduledAskInput> → ScheduledAsk
-       admin, as a person: the editor becomes its maker; turning it on clears `note`.
-DELETE /v1/code/agents/{owner}/bots/{handle}/schedules/{id} → 204                     admin; a run under way stops
+       admin, as a person: the editor becomes its maker; turning it on clears `note`. A bot's turn: only its person's own (404 others).
+DELETE /v1/code/agents/{owner}/bots/{handle}/schedules/{id} → 204                     admin, a bot's turn (its person's own); a run under way stops
 POST   /v1/code/agents/{owner}/bots/{handle}/schedules/{id}/run {key} → 201 Turn      admin: runs it now (200 and the same turn for the same `key`).
        409 `schedule_off` when its maker can no longer manage the bot: it turns off, and `note` says why.
        Each run (a firing or this) is one unattended turn in its maker's chat with the bot (`origin: "schedule"`,
        `asked_by: null`, `principal`: its maker), after the turns before it, paid by the owner's unattended setting,
        never anyone's plan, and counted against pacing, budgets and caps like any turn. `last.session` is that chat.
+       Run now skips `only_if`. A firing whose `only_if` fails asks nothing: `note` says why ("Skipped: …"). A `once`
+       routine turns itself off after its run ("Ran once.").
+GET    /v1/code/agents/{owner}/bots/{handle}/exchanges → Exchange[]
+POST   /v1/code/agents/{owner}/bots/{handle}/exchanges {to /* a handle, or owner/handle */, mode? /* "ask" */, message} → 201 Exchange
+       the bot's own turn under way only (403 `not_a_turn` for anyone else; 409 `turn_ended`): a message to another bot,
+       run as a turn in the root person's chat with it (origin `exchange`, `relayed_by` the sender), within the least of
+       its rights and that person's (bots.md §5.10). 200 and the first exchange for the same message to the same bot in
+       one person's ask. 403 `cannot_summon` (the person couldn't ask it themselves), 409 `ancestor` (itself, or a bot on
+       the way here), 409 `too_deep` (3 bots), 429 `too_many_messages` (12 for one ask), 413 `too_large`. A receiving turn
+       with no progress for 4 hours ends `stalled`. Once the sending turn has ended and every ask and work it sent has,
+       one turn in its session (origin `bot`) carries every answer, labelled. GET: what this ask's turns of the bot sent;
+       answers read here aren't brought back.
+POST   /v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo → BotAction
+       the person the turn worked for, or an admin (404 others; 403 a bot): undoes it exactly. 409 `undone`, `in_use` (a
+       bot it made has worked since), `not_undoable`
 GET    /v1/code/agents/{owner}/bots/{handle}/audit?before= → AuditEntry[]             admin; newest first, 50 a page
 GET    /v1/code/agents/{owner}/bots/{handle}/usage?month=2026-12 → BotUsage            member; the month's turns that ran (this month by default; 400 a bad month)
 GET    /v1/code/agents/{owner}/bots/{handle}/chat?before=&limit= → Chat
@@ -908,8 +946,9 @@ POST   /v1/code/agents/{owner}/bots/{handle}/sessions/{id}/report Report → 204
 ```
 
 ```
-ScheduledAskInput = {message, cron /* five fields */, timezone? /* IANA, "UTC" */, enabled? /* true */}
-ScheduledAsk = {id /* bsc_… */, bot, message, cron, timezone, enabled, next_run_at: number | null /* s; null when off */,
+ScheduledAskInput = {message, cron /* five fields */ | at /* s: once, at that minute (UTC), at least a minute ahead */, timezone? /* IANA, "UTC" */,
+                     enabled? /* true */, only_if?: "default_branch_moved" | "open_changes" | null /* checked before the model runs */}
+ScheduledAsk = {id /* bsc_… */, bot, message, cron, timezone, enabled, once, only_if: string | null, next_run_at: number | null /* s; null when off */,
                 last: {at, session, display: DisplayState} | null, note: string | null /* why it turned itself off */,
                 created_by /* its maker: the last to set it up or edit it */, created_at, updated_at}
 Mentionable = {kind: "person" | "bot", id /* a person's owner name; a bot's id */, name /* what follows the @: `owner/handle` for another owner's bot */,
@@ -943,7 +982,11 @@ Chat    = Session & {older: number | null /* the `before` of the page before thi
            fresh: {at, after /* the seq of the newest turn before it */}[] /* where the person started fresh, oldest first; the latest 50 */,
            read_at: number | null, summary: ChatSummary | null}
           /* turns: one page (see `…/chat`); requests: the page's turns' and every open one */
-Turn    = {id /* btn_… */, session, seq, origin: "mention" | "chat" | "schedule" /* a scheduled ask, in its maker's chat */ | "carry_on" /* the continuation after a plan's limit */ | …, asked_by: string | null, principal, attended, message,
+Turn    = {id /* btn_… */, session, seq, origin: "mention" | "chat" | "schedule" /* a scheduled ask, in its maker's chat */ | "carry_on" /* the continuation after a plan's limit */
+           | "exchange" /* another bot's message (relayed_by) */ | "bot" /* the answers to what it sent */ | "progress" /* a goal's line from its
+           lead, written by roll with no model: done at once, its message and report's summary the line */ | …, asked_by: string | null, principal, attended, message,
+           relayed_by: string | null /* the bot that sent it (a handle) */, root_turn: string | null /* the person's turn its chain started from */,
+           exchanges: Exchange[] /* what it sent other bots */, actions: BotAction[] /* what it changed of bots and routines */,
            model: string | null, state: "queued" | "dispatching" | "running" | "waiting" | "held" | "stopping" | "done" | "failed" | "stopped" | "refused",
            reason: string | null /* no_report, needs_input, stopped, turn_minutes, home_refused, clone_failed; and the credential's and the limits' (Settings, below) */,
            reason_text: string | null /* the words its end or hold showed (a chat has no tracking comment); null for a plain done
@@ -965,7 +1008,8 @@ Report  = {status: "done" | "failed" | "needs_input", summary /* at most 64 KiB 
 LiveStep = {id, kind: "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "other", arg, count: number | null,
             result: string | null /* "exit 1" */, status: "running" | "done" | "failed", started_at, ended_at: number | null,
             output: string | null /* a command's output, its last 16 KiB; members only */, lines: {added, removed} | null /* an edit with diffs */}
-SessionLive = {step: LiveStep | null /* the step it's running; null while it thinks or writes */, plan: {text, status}[]}
+SessionLive = {step: LiveStep | null /* the step it's running; null while it thinks or writes */, plan: {text, status}[],
+               agents: {thread /* thr_… */, title, state: "running" | "waiting" | "done" | "failed" | "stopped"}[] /* the agents its turn started (bots.md §5.13) */}
 WorkLog  = {turn, plan: {text, status}[], steps: LiveStep[] /* its last 50, oldest first */, activity_at: number | null}
 ```
 
@@ -1025,6 +1069,7 @@ OwnerBotSettings = {default_credential: "auto" | "owner_plan" | "asker_plan" | "
                     unattended: "auto" | "pool" | "endpoint", unattended_endpoint: string | null, asker_fallback: string | null,
                     personal_bots, second_person /* a bot's change needs a writer other than its asker */, estop, estop_by: string | null,
                     estop_at: number | null, digest_hour, tz, effective_default /* read-only: what auto means now */,
+                    agents_per_turn /* agents a worker's turn may run at once, 0 to 4 (2); 0: none (bots.md §5.13) */,
                     updated_by: string | null, updated_at: number | null}
 MemberSetup = {home: Home | null, providers: string[], home_online, auth: {provider, auth: "ready" | "missing" | "unknown"}[]}
 Seat        = {member, turns_asked, turns_own_plan, turns_pool, minutes, tokens, bots: string[], pool_accounts: {id, state: PoolAccountState}[]}
@@ -1198,7 +1243,9 @@ the goal in `planning`. The lead writes the plan, a person who writes the repo a
 for changes, through the plan request), and the lead makes the goal's issues (`create_work` with
 `parent_id`), sets their order (`blockers`) and hands each one out (`PATCH /work/{id}` `delegate`).
 A lead writes no code: its turns have no checkout, and changes, file writes, git grants, clones
-and publishes answer 403 `lead_no_code`.
+and publishes answer 403 `lead_no_code`. The person who answers for a goal (its assignee, else its
+plan's approver) gets a line from the lead in their chat with it, with no model turn (a `progress`
+turn): when a plan is ready, and when an issue is newly done or stuck (docs/code/bots.md §5.11).
 
 ```
 Acceptance = {id, text /* ≤ 1,000 bytes */, check: string | null /* a check that proves it */}

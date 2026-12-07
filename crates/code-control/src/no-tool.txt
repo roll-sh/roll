@@ -146,14 +146,9 @@ GET /v1/code/review-apps/{id}/deliveries                                        
 POST /v1/code/review-apps/{id}/deliveries/{did}/redeliver                       an admin's: review apps hold an rla_ token
 POST /v1/code/review-apps/{id}/rotate                                           a credential: the new token is answered once
 GET /v1/code/threads/{id}                                                       get_change answers a change's threads in full
-POST /v1/code/agents/{owner}/bots                                               a person's: making a bot and choosing what it may reach
-DELETE /v1/code/agents/{owner}/bots/{handle}                                    a person's: deleting a bot
 GET /v1/code/agents/{owner}/bots/{handle}                                       list_bots answers each bot in full
-PATCH /v1/code/agents/{owner}/bots/{handle}                                     a person's: a bot's settings
 GET /v1/code/agents/{owner}/bots/{handle}/access                                the dashboard's bot settings: what a bot may reach
-PUT /v1/code/agents/{owner}/bots/{handle}/access                                a person's: what a bot may reach, within their own rights
 GET /v1/code/agents/{owner}/bots/{handle}/instructions                          the dashboard's bot settings: the prompt reads them for the bot
-PUT /v1/code/agents/{owner}/bots/{handle}/instructions                          a person's: what a bot is told, by the people who manage it
 GET /v1/code/agents/{owner}/bots/{handle}/instructions/{rev}                    the dashboard's revision diff
 GET /v1/code/agents/{owner}/bots/{handle}/memory                                the prompt carries what a turn loads; the list is the dashboard's
 PATCH /v1/code/agents/{owner}/bots/{handle}/memory/{id}                         a person's: editing what a bot remembered
@@ -172,8 +167,6 @@ GET /v1/code/bots/inbox                                                         
 GET /v1/code/bots/digest                                                        a person's day across their owners, in the dashboard
 POST /v1/code/agents/{owner}/bots/estop                                         a person's: stopping every bot is a person's call, never an agent's
 POST /v1/code/agents/{owner}/bots/{handle}/estop                                a person's: stopping a bot is a person's call, never an agent's
-POST /v1/code/agents/{owner}/bots/{handle}/pause                                a person's: pausing a bot is its admins' call
-POST /v1/code/agents/{owner}/bots/{handle}/resume                               a person's: resuming a bot is its admins' call
 GET /v1/code/agents/{owner}/bots/pool                                           a credential's: the org's pool of its members' sign-ins
 POST /v1/code/agents/{owner}/bots/pool                                          a credential's: setting up the org's pool
 PATCH /v1/code/agents/{owner}/bots/pool                                         a credential's: the org's pool's settings
@@ -192,11 +185,8 @@ GET /v1/code/changes/{id}/bot-sessions                                          
 GET /v1/code/changes/{id}/comments                                              no tool yet (comment_change posts)
 DELETE /v1/code/changes/{id}/comments/{cid}                                     a person's: removing a comment in the conversation
 PATCH /v1/code/changes/{id}/comments/{cid}                                      a person's: editing their comment (a bot's tracking comment is edited by roll)
-GET /v1/code/agents/{owner}/bots/{handle}/schedules                             the dashboard's bot page: a schedule is a person's to set up
-POST /v1/code/agents/{owner}/bots/{handle}/schedules                            a person's: a scheduled ask runs within its maker's rights, so a person makes it
-PATCH /v1/code/agents/{owner}/bots/{handle}/schedules/{id}                      a person's: editing a schedule makes the editor its maker
-DELETE /v1/code/agents/{owner}/bots/{handle}/schedules/{id}                     a person's: removing a bot's schedule
 POST /v1/code/agents/{owner}/bots/{handle}/schedules/{id}/run                   a person's: Run now on the bot's page (ask_bot asks a bot)
+POST /v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo                    a person's: undoing what a bot did for them is their call, never a bot's
 GET /v1/code/owners/{owner}/bots                                                the public profile's bots (list_bots is the owner's own)
 GET /v1/code/owners/{owner}/bots/{handle}                                       the public profile's bot page
 GET /v1/code/owners/{owner}/bots/{handle}/activity                              the public profile's bot page

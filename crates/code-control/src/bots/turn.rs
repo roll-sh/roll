@@ -367,7 +367,38 @@ fn plan_of(nodes: &[Node]) -> Value {
 fn live_of_run(code: &Code, machine: &str, thread: &str, run: &str, members: bool) -> Value {
     let nodes = nodes_of(code, machine, thread, run);
     let step = nodes.iter().rev().find_map(|n| step_of(n, members)).filter(|s| s["status"] == "running");
-    json!({ "step": step, "plan": plan_of(&nodes) })
+    json!({ "step": step, "plan": plan_of(&nodes), "agents": agents_of(code, machine, &nodes) })
+}
+
+/// The agents a run started (docs/code/bots.md, "Agents a bot starts"): each one's thread on the
+/// home, its title and how it's going (`running`, `waiting`, `done`, `failed`, `stopped`).
+fn agents_of(code: &Code, machine: &str, nodes: &[Node]) -> Value {
+    let agents: Vec<Value> = nodes
+        .iter()
+        .filter_map(|n| match &n.body {
+            NodeBody::Subagent { child: Some(child), prompt, .. } => {
+                let title = match crate::agents::store::mirrored(code.db.sql(), machine, agent_proto::EntityKind::Thread, child.as_str()).ok().flatten() {
+                    Some(Entity::Thread(t)) => t.title,
+                    _ => first_line(prompt, 80),
+                };
+                let state = match n.status {
+                    NodeStatus::Running => "running",
+                    NodeStatus::Waiting => "waiting",
+                    NodeStatus::Completed => "done",
+                    NodeStatus::Failed => "failed",
+                    _ => "stopped",
+                };
+                Some(json!({ "thread": child, "title": title, "state": state }))
+            }
+            _ => None,
+        })
+        .collect();
+    json!(agents)
+}
+
+/// How many agents a run has going now (they count in their plan's pacing, §5.8).
+pub(crate) fn agents_running(code: &Code, machine: &str, thread: &str, run: &str) -> usize {
+    nodes_of(code, machine, thread, run).iter().filter(|n| matches!(n.body, NodeBody::Subagent { .. }) && matches!(n.status, NodeStatus::Running | NodeStatus::Waiting)).count()
 }
 
 /// The run's last step's argument, whatever became of it (a turn that ended without its report
@@ -392,7 +423,7 @@ pub(crate) fn live_of_session(code: &Code, session: &str, members: bool) -> Valu
         .flatten();
     match found {
         Some((Some(m), Some(t), Some(r))) => live_of_run(code, &m, &t, &r, members),
-        Some(_) => json!({ "step": null, "plan": [] }),
+        Some(_) => json!({ "step": null, "plan": [], "agents": [] }),
         None => Value::Null,
     }
 }
@@ -542,7 +573,9 @@ impl Code {
         let Some((t, s, bot)) = load(self, turn)? else { return Ok(()) };
         // A stopped turn says what it kept, as a report's `changed` (§5.9), unless it reported.
         let stopped = (end.state == "stopped").then(|| json!({ "status": "failed", "summary": end.tracking, "changed": kept_changed(self, &s, &bot.id), "left": [] }).to_string());
-        let done = self.db.sql().write(|c| -> code_sql::Result<Option<(Vec<Kept>, Promises)>> {
+        // (comments, promises, the sessions that moved)
+        type Ended = Option<(Vec<Kept>, Promises, Vec<String>)>;
+        let done = self.db.sql().write(|c| -> code_sql::Result<Ended> {
             let mut promised = Promises::default();
             let at = now();
             let n = c.execute(
@@ -605,15 +638,19 @@ impl Code {
                     kept.extend(super::events::turn(c, &mut promised, &s.id, "turn.queued", Some(&next))?);
                 }
             }
+            // Bots talking to each other (§5.10): its exchange ends with it, a sender may get its
+            // answers, and a stopped sender's receivers stop.
+            let moved = super::exchanges::turn_ended(c, &mut promised, &mut kept, &t.id, t.stopped_by.as_deref())?;
             c.execute("UPDATE bot_sessions SET updated_at = ? WHERE id = ?", params![at, s.id])?;
             c.execute(
                 "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'next', ?, ?) ON CONFLICT (key) DO NOTHING",
                 params![bot.owner_id, bot.id, format!("next:{}", t.id), json!({ "session": s.id, "after": t.id }).to_string(), at],
             )?;
-            Ok(Some((kept, promised)))
+            Ok(Some((kept, promised, moved)))
         })?;
-        if let Some((kept, mut promised)) = done {
+        if let Some((kept, mut promised, moved)) = done {
             emit_comments(self, &mut promised, kept);
+            super::exchanges::after(self, moved);
             // A chat report, sent at once rather than at the worker's next pass.
             crate::chatops::bots::send_reports(self, &t.id);
             self.wake_automations(&bot.owner_id);
@@ -889,6 +926,11 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         }
         _ => return Ok(StepOutcome::Done(json!({ "skip": true }))),
     }
+    // Another bot's message that hasn't moved in hours ends, and its sender is told (§5.10).
+    if super::exchanges::stalled(code, &t.id) {
+        code.end_turn(&t.id, stalled_end(code, &t)).map_err(retry)?;
+        return Ok(StepOutcome::Done(json!({ "skip": true })));
+    }
     // A continuation after a plan's limit waits until it resets (§5.8, 2).
     let waiting: Option<(String, String, i64)> = code
         .db
@@ -1033,7 +1075,11 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         _ => None,
     };
     let chat_with = (s.subject_kind == "chat").then(|| code.owner_name_of(&s.subject_id));
+    // Agents it may start on its home (docs/code/bots.md, "Agents a bot starts"): the owner's
+    // setting, read now; a lead starts none.
+    let agents = if bot.can_lead { 0 } else { super::credential::owner_settings(code.db.sql(), &bot.owner_id).map_err(retry)?.agents_per_turn.clamp(0, super::credential::AGENTS_MAX) };
     let ask = super::prompt::Ask {
+        agents,
         bot: &bot,
         chat_with: chat_with.as_deref(),
         recap: recap.as_deref(),
@@ -1046,9 +1092,10 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         branch: &branch,
         asked_by,
         message: &t.message,
-        // A carry-on's words are roll's own.
-        message_untrusted: !t.attended && !scheduled && t.origin != CARRY_ON_ORIGIN,
+        // A carry-on's words are roll's own, and so is the turn that brings a bot its answers.
+        message_untrusted: !t.attended && !scheduled && t.origin != CARRY_ON_ORIGIN && t.origin != super::exchanges::REPLIES_ORIGIN,
         origin: &t.origin,
+        relayed: (t.origin == super::exchanges::EXCHANGE_ORIGIN).then(|| super::exchanges::relayed(code, &t.id)).flatten(),
     };
     let (prompt, loaded) = super::prompt::build(code, &ask).await.map_err(retry)?;
     // 7. The turn's token: the bot's API and MCP credential, until its end plus the grace.
@@ -1073,6 +1120,9 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         isolated: true,
         pool,
         lead: bot.can_lead,
+        agents: agents as u8,
+        // A person's chat is theirs alone, and so are the agents it starts.
+        private_to: (s.subject_kind == "chat").then(|| s.subject_id.clone()),
     };
     let thread = match code.machine_command(&m, format!("bot_{}", t.id), "roll".into(), cmd, None).await {
         Reply::Created { id } => id,
@@ -1155,6 +1205,10 @@ fn recap_of(code: &Code, s: &SessionRow, t: &TurnRow) -> code_sql::Result<Option
         .into_iter()
         .rev()
         .map(|(origin, asked_by, message, report)| {
+            // A goal's progress, told here with no turn of the model's (§5.11).
+            if origin == super::goals::PROGRESS_ORIGIN {
+                return format!("roll told them, from you:\n{}", cut(&message, RECAP_ANSWER));
+            }
             let who = match asked_by.as_deref() {
                 Some(a) if origin != CARRY_ON_ORIGIN && !a.starts_with("bot_") => format!("@{}", code.owner_name_of(a)),
                 _ if origin == "schedule" => "A scheduled ask".to_string(),
@@ -1243,6 +1297,13 @@ async fn project_on(code: &Code, ctx: &mut StepContext, m: &MachineRow, repo: &R
             Ok(None)
         }
     }
+}
+
+/// How a receiving turn that stalled ends (§5.10).
+fn stalled_end(code: &Code, t: &TurnRow) -> End {
+    let from = super::exchanges::relayed(code, &t.id).map_or_else(|| "the bot that asked".to_string(), |(h, _)| format!("@{h}"));
+    let hours = super::exchanges::STALL_S / 3600;
+    End::said("stopped", Some("stalled".into()), format!("Stopped: no progress in {hours} hours, so roll ended it and told {from}."))
 }
 
 fn stopped_text(code: &Code, s: &SessionRow, t: &TurnRow) -> String {
@@ -1366,6 +1427,12 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         st["overtime"] = json!(true);
         t.state = "stopping".into();
     }
+    // Another bot's message with no step for hours (§5.10): it stops like a stop.
+    if matches!(t.state.as_str(), "running" | "waiting") && !run_over && super::exchanges::stalled(code, &t.id) {
+        code.db.sql().execute("UPDATE bot_turns SET state = 'stopping' WHERE id = ? AND state IN ('running', 'waiting')", [t.id.as_str()]).map_err(retry)?;
+        st["stalled"] = json!(true);
+        t.state = "stopping".into();
+    }
     // Stop (§5.9): interrupt once; stopped when the mirror shows it, or after ABANDON_MS.
     if t.state == "stopping" {
         if st["stopping_since"].is_null() {
@@ -1387,7 +1454,9 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         }
         let since = st["stopping_since"].as_i64().unwrap_or(at_ms);
         if run_over || run.is_none() && !th.status.is_busy() || at_ms - since >= ABANDON_MS {
-            let end = if st["overtime"].as_bool() == Some(true) {
+            let end = if st["stalled"].as_bool() == Some(true) {
+                stalled_end(code, &t)
+            } else if st["overtime"].as_bool() == Some(true) {
                 End::said("stopped", Some("turn_minutes".into()), format!("Stopped after {minutes} minutes. Say 'continue' to go on."))
             } else {
                 End::said("stopped", Some("stopped".into()), stopped_text(code, &s, &t))
@@ -1466,6 +1535,7 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     let text = tracking_text(&live, waiting);
     if st["live"] != live {
         st["live"] = live;
+        super::exchanges::progressed(code, &t.id);
         code.push_bot_session(&s.id);
     }
     if st["tracked"].as_str() != Some(text.as_str()) && at_ms - st["tracked_at"].as_i64().unwrap_or(0) >= TRACK_EVERY_MS {
@@ -1510,15 +1580,21 @@ pub(crate) fn stop_on(c: &Conn<'_>, promised: &mut Promises, kept: &mut Vec<Kept
         c.query_row("SELECT '@' || name FROM owners WHERE id = ?", [by], |r| r.get(0)).optional()?
     };
     let text = format!("Stopped by {}.", name.as_deref().unwrap_or(super::OPERATOR));
+    let waiting: Vec<String> = c.query("SELECT id FROM bot_turns WHERE session_id = ? AND state IN ('queued', 'held')", [session], |r| r.get(0))?;
     c.execute(
         "UPDATE bot_turns SET state = 'stopped', reason = 'stopped', reason_text = ?, resume_at = NULL, stopped_by = ?, ended_at = ? WHERE session_id = ? AND state IN ('queued', 'held')",
         params![text, by, at, session],
     )?;
+    // Bots talking to each other (§5.10): what these turns set going stops with them.
+    for t in &waiting {
+        super::exchanges::turn_ended(c, promised, kept, t, Some(by))?;
+    }
     c.execute("DELETE FROM bot_reservations WHERE turn_id IN (SELECT id FROM bot_turns WHERE session_id = ? AND state = 'stopped')", [session])?;
     let active: Option<String> =
         c.query_row("SELECT id FROM bot_turns WHERE session_id = ? AND state IN ('dispatching', 'running', 'waiting') ORDER BY seq LIMIT 1", [session], |r| r.get(0)).optional()?;
     if let Some(turn) = &active {
         c.execute("UPDATE bot_turns SET state = 'stopping', stopped_by = ? WHERE id = ?", params![by, turn])?;
+        super::exchanges::cascade(c, promised, kept, turn, by)?;
         c.execute(
             "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'stop', ?, ?) ON CONFLICT (key) DO NOTHING",
             params![owner_id, bot_id, format!("stop:{turn}"), json!({ "session": session, "turn": turn }).to_string(), at],

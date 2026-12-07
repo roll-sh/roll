@@ -89,6 +89,7 @@ impl Host {
             updated_at: at,
             archived_at: None,
             inbox: Box::default(),
+            private_to: None,
         };
         self.store.put_thread_state(&id, &Private { auto_title, ..Private::default() })?;
         let in_worktree = thread.worktree.is_some();
@@ -112,7 +113,13 @@ impl Host {
     /// A bot's turn (`bot.start`): its thread goes on, or a new one starts on `branch` in a worktree
     /// of the repo's project. A lead's (`lead`) gets no checkout at all: an empty directory of its
     /// own under the daemon's `leads` project, which is no repository.
-    pub(crate) async fn bot_start(&self, spec: NewThread, prompt: String, thread: Option<ThreadId>, branch: String, bot: BotPrivate, lead: bool) -> Res<Reply> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn bot_start(&self, spec: NewThread, prompt: String, thread: Option<ThreadId>, branch: String, mut bot: BotPrivate, lead: bool, private_to: Option<String>) -> Res<Reply> {
+        // A lead starts no agents (docs/code/bots.md §7.5): it writes no code, and neither would they.
+        if lead {
+            bot.agents = 0;
+        }
+        bot.agents = bot.agents.min(super::tasks::BOT_AGENTS_MAX);
         if prompt.trim().is_empty() {
             return Err(Fail::Invalid("the prompt is empty".into()));
         }
@@ -125,6 +132,7 @@ impl Host {
                 return Err(Fail::Conflict("the bot's thread is still running".into()));
             }
             rt.private.bot = Some(bot);
+            rt.thread.private_to = private_to;
             rt.thread.provider = spec.provider;
             rt.thread.model = spec.model;
             rt.thread.effort = spec.effort;
@@ -194,6 +202,7 @@ impl Host {
             updated_at: at,
             archived_at: None,
             inbox: Box::default(),
+            private_to: private_to.clone(),
         };
         self.store.put_thread_state(&id, &Private { bot: Some(bot), ..Private::default() })?;
         self.put(vec![Entity::Thread(thread)])?;
@@ -396,6 +405,8 @@ impl Host {
             updated_at: at_ms,
             archived_at: None,
             inbox: Box::default(),
+            // A fork of a bot's private chat is as private.
+            private_to: s.private_to.clone(),
         };
         // Nothing is forked yet: the fork's first session forks the parent's native conversation
         // when it can, else hands the summary over (T3's lazy fork resolution).

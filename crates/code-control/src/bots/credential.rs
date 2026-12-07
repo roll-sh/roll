@@ -31,7 +31,15 @@ pub(crate) struct OwnerSettings {
     pub tz: String,
     pub updated_by: Option<String>,
     pub updated_at: Option<i64>,
+    /// How many agents one of the owner's bots' turns may run at once (docs/code/bots.md, "Agents
+    /// a bot starts"): 0 to [`AGENTS_MAX`], [`AGENTS_DEFAULT`] when unset.
+    pub agents_per_turn: i64,
 }
+
+/// The most agents a turn may run at once (the daemon holds to it too).
+pub(crate) const AGENTS_MAX: i64 = 4;
+/// What a turn may run at once when its owner hasn't said.
+pub(crate) const AGENTS_DEFAULT: i64 = 2;
 
 impl Default for OwnerSettings {
     fn default() -> Self {
@@ -50,12 +58,13 @@ impl Default for OwnerSettings {
             tz: "UTC".into(),
             updated_by: None,
             updated_at: None,
+            agents_per_turn: AGENTS_DEFAULT,
         }
     }
 }
 
 pub(crate) const SETTINGS_COLS: &str = "default_credential, default_endpoint, unattended, unattended_endpoint, asker_fallback, personal_bots, second_person, estop, estop_by, \
-     estop_at, digest_hour, tz, updated_by, updated_at";
+     estop_at, digest_hour, tz, updated_by, updated_at, agents_per_turn";
 
 /// `owner_bot_settings` for `owner_id`, read now.
 pub(crate) fn owner_settings(db: &code_sql::Db, owner_id: &str) -> code_sql::Result<OwnerSettings> {
@@ -76,6 +85,7 @@ pub(crate) fn owner_settings(db: &code_sql::Db, owner_id: &str) -> code_sql::Res
                 tz: r.get(11)?,
                 updated_by: r.get(12)?,
                 updated_at: r.get(13)?,
+                agents_per_turn: r.get(14)?,
             })
         })
         .optional()?;

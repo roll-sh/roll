@@ -518,6 +518,12 @@ pub struct Thread {
     /// Settled, snoozed, seen (docs/code/agents.md, "Settling").
     #[serde(default)]
     pub inbox: Box<Inbox>,
+    /// A roll bot's chat with one person (docs/code/bots.md §2.1, "Agents a bot starts"): that
+    /// person's roll id. The thread, the agents it starts and everything in them are shown only
+    /// to them (the relay filters them out for everyone else); the daemon sets it from
+    /// `bot.start` and on the agents the bot starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_to: Option<String>,
 }
 
 /// Where a thread sits in its owner's inbox: T3 Code's settle and snooze state
@@ -599,6 +605,10 @@ pub struct InboxBefore {
 }
 
 /// For `skip_serializing_if`: a flag that's off isn't written, so records without it read the same.
+fn is_zero_u8(n: &u8) -> bool {
+    *n == 0
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -2247,6 +2257,15 @@ pub enum Command {
         /// runs in an empty directory of its thread's own (no project, no worktree, no branch).
         #[serde(default, skip_serializing_if = "is_false")]
         lead: bool,
+        /// How many agents the turn may run at once (docs/code/bots.md, "Agents a bot starts"):
+        /// with any, its session also gets this daemon's orchestrator MCP as server `agents`, and
+        /// the agents run on the bot's provider and credential with no MCP server of their own.
+        /// 0 (and a lead's turn, always): none.
+        #[serde(default, skip_serializing_if = "is_zero_u8")]
+        agents: u8,
+        /// The person whose chat this is ([`Thread::private_to`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        private_to: Option<String>,
     },
     /// Change what future runs use. Switching provider hands the conversation over with a
     /// summary (T3's provider handoff).
@@ -3036,6 +3055,10 @@ pub struct Mirrored {
     pub cursor: u64,
     pub machine: MachineId,
     pub entity: Entity,
+    /// The person the record's thread is private to ([`Thread::private_to`]), as the relay keeps
+    /// it beside the record: never sent, only used to decide who sees it.
+    #[serde(skip)]
+    pub private_to: Option<String>,
 }
 
 /// `GET /v1/code/agents/{owner}/state`.

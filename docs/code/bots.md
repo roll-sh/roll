@@ -675,7 +675,7 @@ message the person also sees.
 | Never approves | the review submit route: an `approve` verdict from a bot caller | `403 bot_approve` "Bots don't approve. Leave a comment or request changes." |
 | Never lands, enqueues or bypasses | land, enqueue and bypass routes | `403 bot_land` "Bots don't land. A person lands this change." |
 | Never resolves another's thread | `/v1/code/threads/{id}/resolve` when the thread's author isn't this bot | `403 bot_resolve` "Bots resolve only their own threads." |
-| Never manages the owner | `check_manage` (`service.rs:170`), unchanged: `manages` is false | existing |
+| Never manages the owner, except changing bots in a turn as §4.4 says | `check_manage` (`service.rs:170`), unchanged: `manages` is false; owner settings, credentials, endpoints, the pool, members, tokens and billing take `admin_owner`, which refuses a bot; bots only through `bots/manage.rs` | existing; `not_yours_to_change`, `beyond_your_rights` |
 | Agent commands it may send | `agents/policy.rs` `agent_may`, unchanged: no full access, terminals, file writes, request answers, projects, endpoints or gateway | existing |
 
 ### 4.3 A bot's change needs a person
@@ -691,6 +691,34 @@ There's a new rule in `Code::blockers` (`crates/code-control/src/queue.rs:225`),
 
 Rules and repo instructions come from the default branch's head, never from the change (AGENTS.md,
 "Landing rules are blockers").
+
+### 4.4 A bot changes bots, within its person's rights
+
+The one exception to "a bot manages nothing", all of it in `crates/code-control/src/bots/manage.rs`:
+a bot's turn changes the owner's bots through the same routes a person uses (`make_bot`,
+`change_bot`, `set_bot_instructions`, `pause_bot`, `resume_bot`, `delete_bot`, `set_bot_access`),
+and only when the turn's person (`principal`) manages the owner now (`Code::manages`, read on every
+request) and is waiting on it (`attended`): 403 `beyond_your_rights` otherwise. An agent token
+outside a turn manages nothing (403 `not_a_turn`).
+
+- **Itself:** its name, look (seed, colour), one-line description (`role`), instructions (a new
+  revision) and model and effort (`SELF_FIELDS`). Never its access, budget, caps, credential
+  settings, `can_lead`, visibility, home, allow list or lead: 403 `not_yours_to_change`.
+- **Other bots of the owner:** the same fields and whom one reports to (`OTHERS_FIELDS`, §5.11);
+  make one (the input of `POST …/bots`, every unsaid choice defaulted on the server as the
+  dashboard's popup does, never a credential, endpoint, allow list, budget or `can_lead`; its access
+  at most the making bot's within the person's; plan limits count it; at most `CREATES_PER_TURN` =
+  5 per ask, 429 `too_many_bots`); pause and resume one.
+- **Never direct:** deleting a bot, changing its access, or making it lead (or stop leading) raises
+  an `approval` request to the person ("@lead wants to delete @ivy", 202 with it), done on their yes
+  through the same route, as them.
+- **Receipts.** Each change is a row on the turn (`Turn.actions`, `bot_actions`: `{id, kind, target,
+  text, at, undone_at, undoable}`, kinds `bot.created`, `self.updated`, `bot.updated`,
+  `bot.paused`, `bot.resumed`, `routine.created`, `routine.updated`, `routine.removed`) and an audit
+  row naming the person and the bot. `POST …/bots/{handle}/actions/{id}/undo` is the person's or
+  the owner's admins' (never a bot's): a bot it made that never worked is deleted (409 `in_use`
+  once it has), a field goes back to what it was, a pause or resume flips back, a routine goes or
+  comes back as it was (409 `undone`, `not_undoable`).
 
 ---
 
@@ -926,6 +954,117 @@ Each flow names existing functions with their file, and new ones as **new**.
 5. **Emergency stop** (`POST …/bots/{handle}/estop`, or `POST /v1/code/agents/{owner}/bots/estop`
    for the owner) does all of this for every open session of the bot or owner, and refuses new
    turns until it's turned off.
+
+### 5.10 Bots talking to each other
+
+A bot, in one of its turns, sends another bot of an owner it can see a message
+(`message_teammate`, `POST …/bots/{handle}/exchanges` with `{to, mode, message}`, its turn's own
+token): `ask` (it wants the answer), `work` (it hands work over and wants the report) or `tell`
+(no reply). `crates/code-control/src/bots/exchanges.rs` holds all of it.
+
+- **Whose work it is.** The receiving turn is a turn in the root person's own chat with the
+  receiver: the person the chain started from (`principal`, or a routine's maker) reads it there,
+  and every request it raises (a question, an approval, a credential ask) goes to them in
+  `bot_requests`, never to the bot that sent it. Its `asked_by` and `principal` are that person's,
+  `attended` is the root turn's, and `relayed_by` names the sending bot. Its rights are the least of
+  the receiver's and the person's (`BotCaller`), and its credential is what §3.4 decides for "this
+  person asked this bot", attended or not: no new path. A chat with the root person is better than
+  a conversation between two bots: the person already reads it, nobody else can, and the receiver
+  works there as if they'd asked it themselves.
+- **The sender's record.** `Turn.exchanges` lists what a turn sent: `{id, bot, mode, message,
+  state (sent, running, answered, stopped, stalled, failed), reply (the report's first lines, at
+  most 4,000 characters), turn, at, ended_at}`.
+- **The answer comes back durably.** When a receiving turn ends, its exchange records how, in the
+  same write. Once the sending turn has ended (done) and every `ask` and `work` it sent has ended,
+  roll queues one turn in the sender's session (origin `bot`, the same provider conversation)
+  carrying every answer at once, each under a roll-written label ("[From @rev · what you asked
+  (answered) · information only]"), any such label inside the text escaped. A turn still
+  under way reads them with `teammate_replies` (`GET …/exchanges`), and those aren't brought back
+  again.
+- **Limits** (`exchanges.rs`, each refusal a sentence the bot reads):
+  - a chain passes through at most `MAX_CHAIN` = 3 bots (409 `too_deep`), never back to one on
+    the way (409 `ancestor`);
+  - at most `MAX_PER_ROOT` = 12 messages for one person's ask (429 `too_many_messages`);
+  - the same message to the same bot in one ask is answered once (200 with the first exchange);
+  - a receiving turn with no step and no end for `STALL_S` = 4 hours ends `stalled`, and its
+    sender is told;
+  - stopping the root turn stops everything under it (`cascade`), and so do pausing a bot and the
+    emergency stops (`cascade_from_bot`).
+- A turn whose person couldn't ask the receiver themselves can't reach it through another bot:
+  403 `cannot_summon` (`may_summon`).
+
+### 5.11 A manager and its team
+
+A manager is a lead (`can_lead`, §5.7) with bots that report to it.
+
+- **`Bot.reports_to`** is a lead's handle or null, and **`Bot.team`** the handles of the bots
+  that report to it (`GET …/bots` groups them). It's set by whoever manages the owner (`POST` and
+  `PATCH …/bots`), or by a bot's turn within its person's rights (§4.4, never on itself); a bot a
+  lead's turn makes reports to that lead unless the input says otherwise. Only a lead has a team
+  (400 otherwise), never in a cycle (400 `cycle`), at most `REPORTS_DEPTH` = 8 leads up
+  (`bots/api.rs`). A bot that stops leading, or is deleted, leaves its reports with none.
+- **No setup.** A report takes its lead's work (a session on a change or an issue, a mention in a
+  comment) without its allow list naming the lead (`bots::reports_to`, read on every request),
+  still within its own access and the person's rights. Messages (§5.10) need no setup for any bot.
+- **A goal from the chat.** A lead's prompt names its team. Asked in its chat ("ship SSO"), it
+  writes the issue (`create_work`) and delegates it to itself (`delegate_work`): the issue is a goal
+  (§5.7) that the person waiting on the turn answers for (its assignee) and approves the plan of.
+  Only attended, only when that person writes the repo, and never an issue another bot has (409
+  `taken`; `Code::lead_takes_goal`). It still writes no code (`refuse_lead_code`).
+- **Progress in the chat.** The person who answers for a goal hears in their chat with its lead,
+  with no model turn (`goals::tell_person`: a turn of origin `progress`, done at once, unread as
+  usual): when a plan is ready to approve, and at each sweep when an issue is newly done or stuck
+  (it needs someone, or it's gone quiet), once per change (`bot_goals.told`).
+
+### 5.12 Routines from a chat
+
+A bot's turn makes, changes, pauses and removes routines (`make_routine`, `change_routine`,
+`remove_routine`, `list_routines` on the schedules routes) for the person waiting on it, as that
+person: only when they manage the owner and are attended (§4.4), and only their own routines (any
+other is a 404). Each is a receipt on the turn with Undo (`routine.created` drops it,
+`routine.updated` puts it back). A routine runs as its maker, unattended, on the credential §3.4
+decides for unattended work.
+
+- **Still admins'.** A member doesn't make routines: an unattended run spends the owner's
+  unattended credential (§3.4, §6.6), whose use is the admins' to decide, and nothing would cap a
+  member's own routines against it. A bot makes them only for a person who manages the owner.
+- **At most** 20 a bot, 5 of them one person's (`MAX_PER_PERSON`, 409 `too_many`), runs at least 15
+  minutes apart.
+- **Once.** `at` (Unix seconds, at least a minute ahead) in place of `cron` makes a routine that
+  runs at that minute (`once`; a cron of that minute in UTC on the automations engine, no second
+  scheduler) and then turns itself off with the note "Ran once."
+- **A check before the model.** `only_if` is `default_branch_moved` (the repo's default branch
+  moved since the last run) or `open_changes` (it has open changes). When it fails nothing runs
+  and the routine's note says why ("Skipped: acme/web's main hasn't moved since the last run.").
+  Run now skips the check.
+
+### 5.13 Agents a bot starts
+
+A worker bot's turn starts agents with roll's agents feature: besides roll code's MCP server
+(`roll`), it gets the daemon's orchestrator tools as a second server, `agents` (`delegate_task`,
+`task_status`, `task_wait`, `task_cancel`, `task_send`, `list_tasks`). The turn's `roll` header
+never reaches a child.
+
+- **The same credential.** A child runs on the bot's provider (another is refused
+  `provider_unavailable`), with the bot's isolation and the same plan, pool endpoint or key as the
+  turn: nothing new is minted.
+- **Depth 1, no roll tools.** A child has no MCP servers at all: it reads and edits the checkout and
+  reports to the bot, and the bot comments, pushes and opens changes. It can't delegate further.
+- **At most** `agents_per_turn` live at once (an owner setting, 0 to 4, default 2; 0 turns it off;
+  `AGENTS_MAX`, `AGENTS_DEFAULT` in `bots/credential.rs`, the daemon's own cap `BOT_AGENTS_MAX` =
+  4). A lead gets none. Each live child counts where §6.6's pacing (row 8, `PLAN_LIVE` = 2) counts
+  live sessions on a plan, so a bot with agents never runs more at once on one subscription than that allows.
+- **They end with the turn.** When the bot's run ends, is stopped, paused or emergency-stopped,
+  the daemon stops its children (`Tasks::stop_later` from `finish_run`). A child's result never
+  wakes the bot's thread: the bot waits for it in its turn (`task_wait`).
+- **Shown live.** `SessionLive.agents` is `{thread, title, state}` for each child of the running
+  turn, from the mirror; the agents canvas shows them under the bot's thread.
+- **Private as the chat.** A chat's thread and its children carry their person
+  (`Thread.private_to`, set by the daemon from `bot.start`'s `private_to`). The relay keeps it per
+  mirrored record (`agent_entities.private_to`), and the agents API, its snapshot, records, events
+  and shares give them only to that person and the operator; an org's own token, its other admins
+  and every bot get nothing, and a command or share naming one is a 404. The machine is still the
+  org's: anyone with a shell on it can read the provider's files on its disk.
 
 ---
 
@@ -1529,9 +1668,9 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | Method and path | Who | Request → response | Errors | Action |
 | --- | --- | --- | --- | --- |
 | `GET …/bots` | member | → `Bot[]` | 404 | R |
-| `POST …/bots` | admin | `BotCreate` → `Bot` | 400 `bad_handle`, 409 `handle_taken`, 400 `no_home`, 400 `no_model` | ADMIN |
+| `POST …/bots` | admin; a bot's turn for a person who manages the owner (§4.4) | `BotCreate` (with `reports_to`) → `Bot` | 400 `bad_handle`, 409 `handle_taken`, 400 `no_home`, 400 `no_model`, 400 `cycle`, 403 `not_yours_to_change`, 429 `too_many_bots` | ADMIN |
 | `GET …/bots/{handle}` | member | → `Bot` | 404 | R |
-| `PATCH …/bots/{handle}` | admin, person | `BotPatch` → `Bot` | 400, 409 `handle_taken` | ADMIN |
+| `PATCH …/bots/{handle}` | admin, person; a bot's turn (§4.4) | `BotPatch` (with `reports_to`) → `Bot`; from a bot, `can_lead` alone → 202 `{approval}` | 400, 400 `cycle`, 409 `handle_taken`, 403 `not_yours_to_change` | ADMIN |
 | `DELETE …/bots/{handle}` | admin, person | → 204. Stops its sessions, deletes its tokens, keeps its audit. | 404 | ADMIN |
 | `PUT …/bots/{handle}/avatar` | admin, person | `image/png` or `image/webp`, at most 512 KiB, square → `Bot` | 400 `bad_image`, 413 | ADMIN |
 | `GET …/bots/{handle}/instructions` | member | → `Instructions` | 404 | R |
@@ -1554,9 +1693,11 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | `POST …/bots/{handle}/sessions/{id}/stop` | writer, member, the asker | `{}` → `Session` | | W |
 | `POST …/bots/{handle}/sessions/{id}/report` | bot (that turn's token only) | `Report` → 204 | 409 `not_your_turn` | W |
 | `GET …/bots/{handle}/schedules` | member | → `ScheduledAsk[]` | | R |
-| `POST …/bots/{handle}/schedules` | admin, as a person | `ScheduledAskInput` → `ScheduledAsk` | 400 `too_often` (under 15 minutes apart), 409 `too_many` (20) | ADMIN |
-| `PATCH`, `DELETE …/bots/{handle}/schedules/{id}` | admin, as a person | `Partial<ScheduledAskInput>` → `ScheduledAsk`; 204 | | ADMIN |
+| `POST …/bots/{handle}/schedules` | admin, as a person; a bot's turn for its person (§5.12) | `ScheduledAskInput` (`cron` or `at`, `only_if`) → `ScheduledAsk` | 400 `too_often` (under 15 minutes apart), 409 `too_many` (20, 5 a person) | ADMIN |
+| `PATCH`, `DELETE …/bots/{handle}/schedules/{id}` | admin, as a person; a bot's turn, its person's own | `Partial<ScheduledAskInput>` → `ScheduledAsk`; 204 | | ADMIN |
 | `POST …/bots/{handle}/schedules/{id}/run` | admin | `{key}` → `Session` (Run now) | 409 `schedule_off` | ADMIN |
+| `GET`, `POST …/bots/{handle}/exchanges` | the bot's own turn | `{to, mode, message}` → `Exchange` (201, or 200 when already sent); → `Exchange[]` | 403 `not_a_turn`, `cannot_summon`; 409 `turn_ended`, `ancestor`, `too_deep`; 429 `too_many_messages`; 413 | W |
+| `POST …/bots/{handle}/actions/{id}/undo` | the turn's person, an admin | → `BotAction` | 403 for a bot; 404; 409 `undone`, `in_use`, `not_undoable` | W |
 | `POST …/bots/requests/{id}/answer` | the request's person, or any writer when it names none | `{option, text}` → `BotRequest` | 409 `answered`, 410 `expired` | W |
 | `GET …/bots/settings` | member | → `OwnerBotSettings` | | R |
 | `PUT …/bots/settings` | admin | `OwnerBotSettings` (without read-only fields) → `OwnerBotSettings` | 400 `no_endpoint`, 400 `no_pool` | ADMIN |
@@ -1700,9 +1841,10 @@ Where the build differs from this design, both here and in `http-api.md`:
 - A turn's token isn't deleted when the turn ends: its expiry moves to the end plus 10 minutes
   (`TURN_TOKEN_GRACE_S`), so a provider's last call still lands, and it's gone a day later. Each
   attempt at starting a turn mints one; none is reused.
-- A bot's turn hands the provider roll code's MCP server as `roll`, in place of the daemon's own
-  orchestrator server (both are named `roll`): a bot delegates through roll code (slice 5), never
-  through the daemon.
+- A bot's turn hands the provider roll code's MCP server as `roll`, and a worker's (not a lead's)
+  the daemon's orchestrator server as `agents` beside it when `agents_per_turn` isn't 0 (§5.13):
+  it hands work to bots through roll code (§5.10, §5.11) and starts agents on its home through the
+  daemon, at the user's request.
 - A turn made by `POST …/sessions` or `…/messages` has the origin `chat`, whatever its subject.
 - A person's chat with a bot (§2.2, "A chat") is its own route, never a session someone opens:
   `GET|POST …/bots/{handle}/chat`, `…/chat/stop`, `…/chat/fresh` and `…/chat/read`
@@ -1734,9 +1876,9 @@ Where the build differs from this design, both here and in `http-api.md`:
   (bot, person) folds into the newest, the older turns ahead in order (renumbered), their requests,
   Slack and Discord threads and schedules' `last_session` moved with them, the older rows deleted;
   the kept one is reopened and read up to now.
-- Still to do: a provider thread of a chat on an org's machine is in that org's agents mirror,
-  which its admins read (the machine is theirs); a chat stays private in roll's own routes and
-  events, not on the machine running it.
+- A chat's provider thread and its agents are its person's in the org's agents mirror too
+  (`private_to`, §5.13): the relay gives them to nobody else. The machine is still the org's, and
+  a shell on it reads its disk.
 - `needs_input` ends the turn as `done` with the reason `needs_input`; the question is its answer,
   and a `question` request.
 - `reason_text` is stored: a chat has no tracking comment, so it's where the end's words are.
@@ -2028,13 +2170,19 @@ each. A land or a refused turn is a result, not an error.
 | `set_work_blockers` | `PUT /v1/code/work/{id}/blockers` | leads |
 | `update_work_plan` | `PUT /v1/code/work/{id}/plan` | leads |
 | `remember` | `POST …/bots/{handle}/memory` | bots |
+| `bot_chat`, `chat_bot` | `GET`, `POST …/bots/{handle}/chat` | people's agents |
+| `message_teammate`, `teammate_replies` | `POST`, `GET …/bots/{handle}/exchanges` | bots (§5.10) |
+| `make_bot`, `change_bot`, `delete_bot` | `POST …/bots`, `PATCH`, `DELETE …/bots/{handle}` | bots within their person's rights (§4.4), admins' agents |
+| `set_bot_access`, `set_bot_instructions` | `PUT …/bots/{handle}/access`, `…/instructions` | as above (access is the person's yes) |
+| `pause_bot`, `resume_bot` | `POST …/bots/{handle}/pause`, `…/resume` | as above |
+| `list_routines`, `make_routine`, `change_routine`, `remove_routine` | `GET`, `POST …/schedules`, `PATCH`, `DELETE …/schedules/{id}` | bots for their person (§5.12), admins' agents |
 | `report` | `POST …/sessions/{id}/report` | bots (the terminal call, §7.6) |
 
 The existing `create_work`, `request_review`, `comment` and `claim_work` stay as they are.
 
 There's no tool for these routes, and each gets a line in `no-tool.txt` saying why:
-- **a person's call**: bot create/edit/delete, instructions, access, settings, `bots/me`,
-  pause/resume/estop, answering a request, approving a plan;
+- **a person's call**: settings, `bots/me`, the emergency stops, answering a request, approving a
+  plan, undoing what a bot did;
 - **a credential's**: the pool's routes;
 - **an admin view**: seats, audit;
 - **binary**: the avatar upload.
@@ -2156,18 +2304,23 @@ bots page; the addresses under `/app/bots/…` are the panel expanded to the win
 
 **A. The sidebar's Bots section** (`components/bots/sidebar-bots.tsx`, on every dashboard page,
 below Projects; the phone's drawer has it too)
-- One row per bot the viewer works with (theirs and their orgs'): the living head at 28px
-  (`BotAvatar` with its state and `activity`, "writing" while the answer streams, asleep when
-  off or paused), the name, and one quiet line of what it's doing: "Reading src/lib.rs",
-  "Running `cargo test`", "Asks: Keep going with the rest?", "On hold · 0:29", "Paused";
-  nothing when idle. A clock while it works. No "bot" chip inside the section. Its colour tints
-  the row faintly on hover (7%) and while its panel is open (11%).
+- A messenger's roster: one row per bot the viewer works with (theirs and their orgs'): the
+  living head at 28px (`BotAvatar` with its state and `activity`, "writing" while the answer
+  streams, asleep when off or paused), the name, the time of the viewer's chat's last line at the
+  right (muted, mono; a clock while it works), and one line (`rosterLine`, `lib/bots-team.ts`):
+  what it's doing while it works ("Reading src/lib.rs", "Asks: Keep going with the rest?"), else
+  why it can't run ("Paused."), else the chat's last line ("You: …" for the viewer's own), else
+  its role when they've never written. Unread replies put a count in the accent and brighten the
+  name; they clear as the chat is read. No "bot" chip inside the section. Its colour tints the
+  row faintly on hover (7%) and while its panel is open (11%).
+- Right-click or the row's hover **…** opens a `pop` menu: Open, Profile, Start fresh, and Pause
+  or Resume for whoever may.
 - The row model is `teamRow` (`lib/bots-team.ts`, pure): a question waiting on the viewer
-  first, then working, on hold, idle, off (stopped or paused); by name within each. A row that
-  changes place slides there (220 ms, FLIP); its line crossfades (150 ms).
+  first, then working, on hold, idle, off (stopped or paused); newest chat first within each,
+  then by name. A row that changes place slides there (220 ms, FLIP); its line crossfades (150 ms).
 - The header's count is only what waits on the viewer; **Needs you** sits at the top while there
   is any and folds away (200 ms) when the last one is answered. **+** opens New bot (screen 3).
-- The first six rows show; **Show all N** opens the rest in place.
+- The first eight rows show; **Show all N** opens the rest in place.
 - Hovering a row (300 ms; focus at once; not on touch) shows a `pop` card: its head, its name,
   what it's doing (else its role), what it's on, the plan around its current item, and **Stop**
   while it works. Nothing else.
@@ -2186,36 +2339,49 @@ below Projects; the phone's drawer has it too)
 - It belongs to the document, not a page: it stays open on the same bot while the viewer moves
   around (Home, a project, a repo or pull request page for someone signed in), and the tab
   remembers it across a reload.
-- **It's a chat.** The header is one line: the head (32px, following the pointer), the name, and
-  a quiet state line only when there's something to say (what it's doing and its clock, or why it
-  can't run). Three icon buttons: **Earlier chats**, **…** and ×. Nothing else: no handle, no
-  runs-on chip, no switches or tabs. A faint wash of its colour sits behind the header.
-- The body is the chat (`Chat` in `teammate.tsx`, built on `components/bots/chat.tsx`):
-  - empty: the head larger (80px), looking at you, "Hi, I'm Rev." for a bot made in the last
-    quarter of an hour, else "Ask Rev anything", and three or four suggestions that fill the
-    composer (`suggestions`: a lead's first is "Plan a feature"),
+- **It's one conversation**, the viewer's one chat with the bot (`Messenger` in `teammate.tsx`,
+  `useChat` in `use-chat.ts`): no list of chats, no history, no test chat. The header is one
+  line: the head (it opens the profile), the name and the "bot" chip, a state line (what it's
+  doing and its clock, else its role), the model chip (a picker of its computer's models for
+  whoever may change it, named as the machine names them), **…** and Shrink or ×. A faint wash of
+  its colour sits behind the header.
+- The body is the transcript (`ChatTranscript`, `components/bots/chat.tsx`: one component per
+  kind of line, so a new kind is one entry in `LINES`), at the foot like a messenger's, in a
+  column about 760px wide:
+  - the person's words in a bubble, the bot's reply beside its head; a routine's turn as roll's
+    quiet line ("Weekdays at 09:00 · …"), a carry-on and "Started fresh · 14:06" quiet too; a day
+    line where the day changes,
+  - older turns load as the reader scrolls up, keeping their place; the chat opens at its end,
   - working: its plan and live steps; a request: its card (`RequestChoices`, the one card
-    everywhere); a session on a pull request or an issue: a line naming it, with **New chat**,
-  - the composer, with at most one hint line ("Sent. It reads it after this step.").
+    everywhere),
+  - empty: a greeting at the foot ("Hi, I'm Rev." and its role) with three suggestions that fill
+    the composer, not a recorded message,
+  - the composer, a pill ("Message Rev"), with at most one hint line ("Sent. It reads it after
+    this step.") and Stop while it works.
+- Open and shown (the tab visible), the chat is marked read (`POST …/chat/read`); the roster's
+  count goes at once, since reading sends no event.
+- Its work elsewhere is one slim line under the header ("Working on #12 · PR #40", each a link to
+  that session's page); **Work** in **…** lists it.
 - **Can't run** (`lib/bot-blocker.ts`, pure): the state line says why in one plain sentence, with
   the one thing that fixes it in the accent: "Paused." **Resume** · "Stopped. It takes no work
   until it's turned back on." **Turn back on** · "Nothing is set up to run it yet." **Set up a
   computer** · "Its computer, studio, is offline." **Change** · "Claude isn't signed in on
   studio." · on hold: the reason, counting down. A bot that can run says nothing there.
-- **Earlier chats** slides a list over the chat (240 ms, the drawer curve): **New chat** first,
-  then its sessions newest first (glyph, title, one line, when). Picking one shows it as the chat.
-- **…** (`pop`): Pause or Resume, Settings, Open full view, then Delete.
-- **Settings** slides one sheet over the chat with a back arrow (`components/bots/bot-settings.tsx`):
-  groups folded to one line each with their current value, one open at a time:
-  - **Look**: name, face (a row of faces and a shuffle), colour (`components/bots/look.tsx`),
-  - **What it does**: its role and instructions, and what it remembers,
-  - **Model**: where it runs, provider, model and effort, and who pays in plain words (the
-    credential picker, §10.3, inside),
-  - **Access**: its repos and levels, "It never does more than the person who asks it can.",
-  - **Schedules**, **Activity** (the audit log),
-  - **Advanced**: budget, who sees it, teammates, can lead, emergency stop, delete.
-  `?settings=<group>` on the expanded address opens one (a turn held on its budget links to
-  Advanced). Machinery shows only when it's the person's problem.
+- **…** (`pop`): Profile, Start fresh (a marker: the next turn starts a new provider
+  conversation; the transcript keeps everything above a quiet "Started fresh" line), Work, Pause
+  or Resume, Open full view (in the panel), then Delete.
+- **The profile** slides one sheet in from the right (240 ms, the drawer curve; over the chat in
+  the panel and on narrow windows, beside it from 1280px; `components/bots/bot-settings.tsx`):
+  the head large and alive, the name edited in place, its handle and the "bot" chip, what it
+  does in one line, its look (faces as real heads, the ten colours), all applied at once with a
+  quiet "Saved · Undo". Then groups folded to one line each with their current value, one open
+  at a time: **Instructions** (full width; its versions fold under "Version 3 · by @ada · 9h
+  ago", each a diff; the one thing with a Save), **Memory**, **Model** (where it runs, provider,
+  model and effort), **Who pays** (the credential picker, §10.3), **Access**, **Routines**
+  (scheduled asks), **Activity** (the audit log), **Advanced** (budget, who sees it, teammates,
+  Manager, emergency stop, delete). `?settings=<group>` on the expanded address opens it there
+  (a turn held on its budget links to Advanced). Machinery shows only when it's the person's
+  problem.
 - The same components as the expanded page, never a second chat or session view.
 - **Needs you** opens it on the requests (the same list as `/app/bots/inbox`); an asking row
   opens straight to its card. Answering anywhere (the panel, a session, a pull request) takes the
@@ -2223,10 +2389,13 @@ below Projects; the phone's drawer has it too)
 - **Expand** fills the window at the view's address; **Shrink** comes back to the page it was
   expanded from (Back does too). A deep link (a tracking comment, Slack, mail) lands expanded.
 - Inside the dashboard's frame (and a public page's, for someone signed in) a plain click on a
-  link to a bot, one of its sessions, Needs you, or the profile of a bot the viewer works with
-  opens the panel (`components/link.tsx`); a modified click, a new tab and the expanded pages
-  still go where the link says. Public pages for others keep linking to the profile.
-- ⌘K's "ask a bot" sends, then opens the chat it started in the panel.
+  link to a bot, Needs you, or the profile of a bot the viewer works with opens the panel
+  (`components/link.tsx`); a modified click, a new tab and the expanded pages still go where the
+  link says. A work session (`…/sessions/$id`) is a page of its own. Public pages for others keep
+  linking to the profile.
+- A repo page's tab bar gives way by its own width (container queries), so the docked panel never
+  makes it scroll sideways.
+- ⌘K's "ask a bot" writes into the viewer's chat with it, then opens that chat in the panel.
 - Heads shown elsewhere (mention lists, a goal's lanes, the profile, comments) live as the row
   does for a bot the viewer works with (`LiveBotAvatar`); a chat's, a session's and a tracking
   comment's head act out their own live step.
@@ -2265,27 +2434,28 @@ over Home)
     click, made unique when it's taken (`rev-2`, …),
   - **Face**: a row of seven faces in the chosen colour and a shuffle for more,
   - **Colour**: the ten swatches, starting on one the owner's bots don't have yet,
-  - **What should it do?** (optional): one line, or a preset: Reviewer, Fixer, Writer, Lead
-    (Lead can lead),
+  - **Role**: four cards, Engineer (the default), Reviewer, Writer and Manager ("Plans a goal,
+    hands the pieces to other bots, checks them and reports. Writes no code."; made with
+    `can_lead` and a manager's instructions) (`lib/bot-templates.ts`),
   - **Create** (Enter).
   "in rollhq ▾" beside the handle only when the person can make a bot in more than one place; it
-  starts on the org the sidebar is on.
+  starts on the owner of the page the viewer is on, else the org the sidebar is on.
 - Everything else is defaulted (`lib/bot-defaults.ts`, pure): the owner's first online computer
   with a signed-in provider, else any online computer, else a sandbox; that provider's default
   model at medium effort (a preset's own effort when it has one); who pays: Inherit; who sees
   it: everyone for an org's bot, its members for a member's own bot; access: every repo of the
   owner's the maker can reach, at the maker's own level (a Reviewer reads). A bot never acts past
   its asker's rights and its changes wait for a person, so this widens nothing.
-- Create closes the dialog, the row arrives in the sidebar, and the panel opens on the new bot,
-  which greets. A bot nothing can run yet is still made: its panel says the one thing to do.
+- Create closes the dialog, the row arrives in the sidebar, and the panel opens on the new bot
+  (from a bot's full view, the new bot's full view), which greets. A bot nothing can run yet is still made: its panel says the one thing to do.
   No second screen, no test chat.
 
 **4. A bot, expanded** (`/app/bots/$owner/$handle`, `?settings=<group>` opening a settings group;
 a session at `…/sessions/$id`; a lead's goal at `…/goals/$work`)
-- The panel filling the window: the chat first, its settings in a column beside it where there's
-  room (from 1024px; below, the sheet over the chat), **Shrink** in the top bar and "Bots / @rev"
-  as the crumb.
-- **Instructions** (in What it does): an editor and revisions; each revision opens as a diff.
+- The panel filling the window, a messenger edge to edge: the slim header, the transcript and
+  the composer in one column, the profile beside it from 1280px (over it below), **Shrink** in
+  the header and "Bots" as the crumb (the header names the bot).
+- **Instructions** (in the profile): an editor and revisions; each revision opens as a diff.
 - **What it remembers**: a list of entries with a "private" tag where it applies, provenance
   ("from a session on !214, 3 Dec" or "added by @ana"), edit and delete.
 
@@ -2358,8 +2528,8 @@ sidebar's Bots section)
 - A bot that would hold right now shows why, as a muted line ("on hold: plan at 82%").
 
 **13. The command palette** (`components/palette-ask.tsx`)
-- `@` lists the viewer's bots; the line asks the one picked, which starts a chat and opens it in
-  the teammate panel. "New bot" opens the dialog (screen 3).
+- `@` lists the viewer's bots; the line goes into the viewer's chat with the one picked, which
+  opens in the teammate panel. "New bot" opens the dialog (screen 3).
 
 **14. A bot session in the agents surface**
 - It opens in the existing conversation sheet (transcript, work log, composer, request cards,
@@ -2504,7 +2674,7 @@ export interface BotUsage {
 }
 export interface AuditEntry { id: number; actor: string; action: string; detail: Record<string, unknown>; at: number }
 
-export interface Subject { kind: SubjectKind; id: string; repo: string | null; number: number | null; title: string }
+export interface Subject { kind: SubjectKind; id: string | null; repo: string | null; number: number | null; title: string } // id: null for a chat
 export interface SessionCreate {
   subject: { kind: "change" | "work"; id: string };   // talking to a bot is its chat: ChatSend
   message: string; model?: string | null; key: string;

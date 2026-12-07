@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 const MCP: &str = "/v1/code/mcp";
 
 /// The tools docs/code/mcp.md lists.
-const TOOLS: [&str; 90] = [
+const TOOLS: [&str; 103] = [
     "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "create_change", "revise_change", "land", "get_change",
     "list_changes", "claim_work", "heartbeat_work", "release_work", "complete_work", "list_work", "create_work", "comment", "review", "queue_status",
     "request_ai_review", "list_agent_machines", "list_agent_threads", "create_agent_thread", "send_agent_message", "respond_agent_request",
@@ -26,19 +26,20 @@ const TOOLS: [&str; 90] = [
     "test_agent_automation",
     "list_agent_sandboxes", "stop_agent_sandbox", "get_agent_sandbox_usage",
     "comment_change", "comment_work", "list_bots", "bot_session", "ask_bot", "bot_chat", "chat_bot", "message_bot", "stop_bot_session", "report",
-    "remember", "delegate_work", "set_work_blockers", "update_work_plan", "mentionable",
+    "remember", "delegate_work", "set_work_blockers", "update_work_plan", "mentionable", "message_teammate", "teammate_replies", "make_bot", "change_bot",
+    "delete_bot", "set_bot_access", "set_bot_instructions", "pause_bot", "resume_bot", "list_routines", "make_routine", "change_routine", "remove_routine",
 ];
 /// The agents tools (not repo-scoped: `agent_tools_drive_a_machine_like_their_routes`,
 /// `agent_tools_work_in_roll_code_like_their_routes`, `automation_tools_map_onto_their_routes` and
 /// `bot_tools_map_onto_their_routes`).
-const AGENT_TOOLS: usize = 34;
+const AGENT_TOOLS: usize = 47;
 /// The ones that only read (`readOnlyHint`).
-const READ_ONLY: [&str; 36] = [
+const READ_ONLY: [&str; 38] = [
     "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "get_change", "list_changes", "list_work", "queue_status", "list_refs",
     "get_commit_statuses", "get_work", "get_ai_review_pricing", "get_review_usage", "list_ai_reviews", "get_reviewer", "get_review_rules",
     "list_review_learnings", "get_repo_audit", "get_agent_automation_catalog", "list_agent_sandboxes", "get_agent_sandbox_usage",
     "list_agent_machines", "list_agent_threads", "list_agent_automations", "list_agent_automation_runs", "get_agent_automation_run",
-    "list_bots", "bot_session", "bot_chat", "mentionable",
+    "list_bots", "bot_session", "bot_chat", "mentionable", "teammate_replies", "list_routines",
 ];
 
 struct Client<'a> {
@@ -152,12 +153,12 @@ async fn transport_sessions_and_protocol() {
         // A model provider or a branch's remote is outside roll; a repo's own reads and writes aren't.
         let open = ["request_ai_review", "create_agent_thread", "publish_agent_thread", "retry_agent_automation_run"].contains(&t["name"].as_str().unwrap());
         // What can't be undone asks a person first: a closed change, a preview's data, an automation.
-        let destructive = ["close_change", "stop_preview", "delete_agent_automation"].contains(&t["name"].as_str().unwrap());
+        let destructive = ["close_change", "stop_preview", "delete_agent_automation", "delete_bot"].contains(&t["name"].as_str().unwrap());
         assert_eq!(t["annotations"]["destructiveHint"], destructive, "{}", t["name"]);
         // A read, or only PUTs and DELETEs: retrying it is safe (a plan's `base_rev` answers the
         // second one `stale_rev`, changing nothing).
         let idempotent = read_only
-            || ["dequeue_change", "stop_preview", "release_agent_work", "delete_agent_automation", "set_work_blockers", "update_work_plan"].contains(&t["name"].as_str().unwrap());
+            || ["dequeue_change", "stop_preview", "release_agent_work", "delete_agent_automation", "set_work_blockers", "update_work_plan", "delete_bot", "set_bot_access", "set_bot_instructions", "remove_routine"].contains(&t["name"].as_str().unwrap());
         assert_eq!(t["annotations"]["idempotentHint"], idempotent, "{}", t["name"]);
         if open || ["read_file", "land", "comment"].contains(&t["name"].as_str().unwrap()) {
             assert_eq!(t["annotations"]["openWorldHint"], open, "{}", t["name"]);
@@ -1295,6 +1296,27 @@ async fn bot_tools_map_onto_their_routes() {
     assert!(refused.contains("Only a bot's turn reports"), "{refused}");
     let kept = person.tool("remember", json!({ "owner": "ada", "bot": "rev", "text": "ada likes small commits", "repo": "ada/app" })).await;
     assert_eq!((kept["repo"].as_str(), kept["private"].as_bool(), kept["source"]["kind"].as_str()), (Some("ada/app"), Some(true), Some("person")), "{kept}");
+    // Making and changing bots and routines are their routes.
+    let made = person.tool("make_bot", json!({ "owner": "ada", "handle": "scribe", "role": "Writes the docs" })).await;
+    assert_eq!((made["handle"].as_str(), made["role"].as_str()), (Some("scribe"), Some("Writes the docs")), "{made}");
+    let changed = person.tool("change_bot", json!({ "owner": "ada", "bot": "scribe", "display_name": "Docs" })).await;
+    assert_eq!(changed["display_name"].as_str(), Some("Docs"), "{changed}");
+    let told = person.tool("set_bot_instructions", json!({ "owner": "ada", "bot": "scribe", "text": "Short sentences.", "base_rev": made["instructions_rev"] })).await;
+    assert_eq!(told["text"].as_str(), Some("Short sentences."), "{told}");
+    let reach = person.tool("set_bot_access", json!({ "owner": "ada", "bot": "scribe", "access": [{ "repo": "ada/app", "level": "read" }] })).await;
+    assert_eq!(reach["items"], json!([{ "repo": "ada/app", "level": "read" }]));
+    assert_eq!(person.tool("pause_bot", json!({ "owner": "ada", "bot": "scribe" })).await["state"].as_str(), Some("paused"));
+    assert_eq!(person.tool("resume_bot", json!({ "owner": "ada", "bot": "scribe" })).await["state"].as_str(), Some("active"));
+    let routine = person.tool("make_routine", json!({ "owner": "ada", "bot": "rev", "message": "Look at the open changes.", "cron": "0 9 * * 1", "only_if": "open_changes" })).await;
+    assert_eq!((routine["only_if"].as_str(), routine["once"].as_bool()), (Some("open_changes"), Some(false)), "{routine}");
+    let id = routine["id"].as_str().unwrap();
+    assert_eq!(person.tool("list_routines", json!({ "owner": "ada", "bot": "rev" })).await["items"][0]["id"].as_str(), Some(id));
+    let off = person.tool("change_routine", json!({ "owner": "ada", "bot": "rev", "id": id, "enabled": false })).await;
+    assert_eq!(off["enabled"].as_bool(), Some(false), "{off}");
+    person.tool("remove_routine", json!({ "owner": "ada", "bot": "rev", "id": id })).await;
+    assert_eq!(person.tool("list_routines", json!({ "owner": "ada", "bot": "rev" })).await["items"], json!([]));
+    person.tool("delete_bot", json!({ "owner": "ada", "bot": "scribe" })).await;
+    assert!(person.tool_err("message_teammate", json!({ "owner": "ada", "bot": "rev", "to": "scribe", "message": "hi" })).await.contains("turn"), "only a bot's turn sends");
     // acme's bot isn't one of ada's: the routes' 404s.
     let mut acme_bot = c;
     assert!(acme_bot.tool_err("bot_session", json!({ "owner": "ada", "bot": "rev", "session": session })).await.starts_with("not found"));
@@ -1710,6 +1732,19 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         ("report", "nothing: the bot's own report goes in"),
         ("remember", "the note as kept, from the bot or its admins"),
         ("update_work_plan", "the plan as its goal's lead or a writer wrote it"),
+        ("message_teammate", "the bot's own message, sent for its person"),
+        ("teammate_replies", "other bots' answers, to turns that started only from a writer's words (docs/code/bots.md §7.2)"),
+        ("make_bot", "the bot as made, by its admins or for one"),
+        ("change_bot", "the bot as its admins set it up"),
+        ("delete_bot", "nothing, or the approval it asks"),
+        ("set_bot_access", "what the bot may reach, or the approval it asks"),
+        ("set_bot_instructions", "the instructions as its admins wrote them"),
+        ("pause_bot", "the bot's state"),
+        ("resume_bot", "the bot's state"),
+        ("list_routines", "routines as the people who manage the bot set them up"),
+        ("make_routine", "the routine as made"),
+        ("change_routine", "the routine as changed"),
+        ("remove_routine", "nothing"),
     ];
     let mut tools: Vec<&str> = code_control::mcp::ROUTES.iter().map(|r| r.0).collect();
     tools.dedup();

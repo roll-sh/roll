@@ -66,6 +66,9 @@ CREATE TABLE IF NOT EXISTS bot_goals (
 CREATE INDEX IF NOT EXISTS bot_goals_due ON bot_goals (state, swept_at);
 "#;
 
+/// The origin of a line a goal's lead says in its person's chat with no model turn (§5.11).
+pub(crate) const PROGRESS_ORIGIN: &str = "progress";
+
 /// The longest plan text (32 KiB).
 const MAX_PLAN_TEXT: usize = 32 << 10;
 /// Child issues per goal (§7.5): the plan's children and the issues made.
@@ -555,8 +558,10 @@ async fn put_plan(State(code): State<Arc<Code>>, caller: Caller, Path(id): Path<
     let by = caller_id(&caller)?;
     let turn = caller.bot().and_then(|b| b.turn.clone());
     let lead = caller.bot().map(|b| b.bot.handle.clone());
+    let mut chat = None;
     let session = code.db.sql().write(|c| -> code_sql::Result<std::result::Result<Option<Opened>, Error>> {
         let (mut promised, mut kept) = (Promises::default(), Vec::new());
+        chat = None;
         if let Err(e) = lead_may(c, &caller, Some(&w.id))? {
             return Ok(Err(e));
         }
@@ -586,11 +591,22 @@ async fn put_plan(State(code): State<Arc<Code>>, caller: Caller, Path(id): Path<
                 "data": { "for": "plan", "work": w.id, "rev": rev },
             });
             kept.extend(super::requests::open(c, &mut promised, &g.session_id, turn.as_deref(), "plan", assignee.or(starter).as_deref(), &payload, None, None, &format!("plan:{}:{rev}", w.id))?);
+            // And a line in its person's chat with the lead (§5.11).
+            if let Some(me) = caller.bot() {
+                let issues = format!("{} issue{}", children.len(), if children.len() == 1 { "" } else { "s" });
+                let text = format!("My plan v{rev} for goal #{n} {} is ready: {issues}.{budget_line} Approve it on #{n}, or ask for changes.", w.title, n = w.number);
+                if let Some(s) = tell_person(&code, c, &mut promised, &mut kept, &me.bot, &w, None, &format!("plan:{}:{rev}", w.id), &text)? {
+                    chat = Some(s);
+                }
+            }
         }
         Ok(Ok(Some((g.session_id, kept, promised))))
     })??;
     if let Some((s, kept, mut promised)) = session {
         emit_comments(&code, &mut promised, kept);
+        code.push_bot_session(&s);
+    }
+    if let Some(s) = chat {
         code.push_bot_session(&s);
     }
     let list = code.db.sql().read(|c| plans(c, &w.id))?;
@@ -722,6 +738,69 @@ pub(crate) fn open_goal(c: &Conn<'_>, work_id: &str, bot_id: &str, session: &str
     Ok(())
 }
 
+/// Inside a write: a line from a goal's lead in the chat of the person who answers for the goal
+/// (its assignee, else whoever approved its plan; §5.11), as a turn roll writes and ends at once,
+/// with no model, unread as usual. Once per `key`. The chat is opened if it wasn't, when that
+/// person can talk to the lead at all. The chat's session, when a line was written.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tell_person(
+    code: &Code,
+    c: &Conn<'_>,
+    promised: &mut Promises,
+    kept: &mut Vec<Kept>,
+    lead: &BotRow,
+    goal: &WorkItem,
+    principal: Option<&str>,
+    key: &str,
+    text: &str,
+) -> code_sql::Result<Option<String>> {
+    let assignee: Option<String> = c.query_row("SELECT assignee FROM work_items WHERE id = ?", [goal.id.as_str()], |r| r.get(0)).optional()?.flatten();
+    let Some(person) = assignee.or_else(|| principal.map(str::to_string)) else { return Ok(None) };
+    if !code.person_caller(&person).ok().flatten().is_some_and(|p| Code::bot_member(&p, &lead.owner_id)) {
+        return Ok(None);
+    }
+    let key = format!("progress:{key}");
+    if c.query_row("SELECT 1 FROM bot_turns WHERE key = ?", [key.as_str()], |_| Ok(())).optional()?.is_some() {
+        return Ok(None);
+    }
+    let at = now();
+    let found: Option<String> =
+        c.query_row("SELECT id FROM bot_sessions WHERE bot_id = ? AND subject_kind = 'chat' AND subject_id = ? AND open = 1", params![lead.id, person], |r| r.get(0)).optional()?;
+    let (session, opened) = match found {
+        Some(s) => (s, false),
+        None => {
+            let s = new_id("bss");
+            c.execute(
+                "INSERT INTO bot_sessions (id, bot_id, subject_kind, subject_id, repo_id, started_by, created_at, updated_at) VALUES (?, ?, 'chat', ?, ?, ?, ?, ?)",
+                params![s, lead.id, person, goal.repo_id, person, at, at],
+            )?;
+            (s, true)
+        }
+    };
+    let turn = new_id("btn");
+    let seq: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_turns WHERE session_id = ?", [session.as_str()], |r| r.get(0))?;
+    c.execute(
+        "INSERT INTO bot_turns (id, session_id, seq, key, origin, principal, attended, message, state, report, created_at, started_at, ended_at) \
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'done', ?, ?, ?, ?)",
+        params![turn, session, seq, key, PROGRESS_ORIGIN, person, text, json!({ "summary": text }).to_string(), at, at, at],
+    )?;
+    c.execute("UPDATE bot_sessions SET updated_at = ? WHERE id = ?", params![at, session])?;
+    kept.extend(super::events::turn(c, promised, &session, if opened { "session.opened" } else { "turn.finished" }, Some(&turn))?);
+    Ok(Some(session))
+}
+
+/// What a goal's person hears of an issue (§5.11): `done`, `stuck` (it needs someone, or it's
+/// gone quiet), or nothing worth a line.
+fn mark_of(ch: &Child) -> Option<&'static str> {
+    if ch.done.done {
+        Some("done")
+    } else if ch.open_requests > 0 || ch.quiet {
+        Some("stuck")
+    } else {
+        None
+    }
+}
+
 impl Code {
     /// `create_work` with a `parent_id` or `acceptance` (§5.7, 4): the parent's goal counts the
     /// child, within the caps (§7.5), then the child is made with its parent and criteria.
@@ -807,6 +886,29 @@ impl Code {
     /// A lead hands out a child of its goal (§5.7, 4): the goal's principal asks, unattended.
     /// The 4th hand-out of one issue opens a `blocked` request for that person instead (§7.5).
     /// `delegating`: to a bot (counted), not clearing the delegate.
+    /// A lead's turn delegates a top-level issue to itself (§5.11): it takes it as a goal, for
+    /// the person waiting on the turn, who answers for it and approves its plan. Only attended
+    /// (that person is there now), only when they could delegate it themselves (they write the
+    /// repo), and never an issue another bot has.
+    pub(crate) fn lead_takes_goal(&self, caller: &Caller, r: &RepoRow, w: &WorkItem) -> Result<super::sessions::Asker> {
+        let Some(me) = caller.bot() else { return Err(Error::Unauthorized) };
+        let Some(t) = me.turn.as_deref().and_then(|t| super::turn::turn_by_id(self.db.sql(), t).ok().flatten()) else {
+            return Err(Error::Coded(403, "not_a_turn", format!("@{} takes a goal only in one of its turns.", me.bot.handle)));
+        };
+        let person = self.owner_name_of(&t.principal);
+        if !t.attended {
+            return Err(Error::Coded(403, "beyond_your_rights", format!("@{} takes a goal only while @{person} waits on it: ask them first.", me.bot.handle)));
+        }
+        if !self.person_caller(&t.principal)?.is_some_and(|p| Code::writes(&p, r)) {
+            return Err(Error::Coded(403, "cannot_summon", format!("@{person} can't hand out work in {}, so @{} can't take #{} for them.", r.full_name(), me.bot.handle, w.number)));
+        }
+        if let Some(other) = w.delegate_id.as_deref().filter(|d| *d != me.bot.id) {
+            let name = bot_by_id(self.db.sql(), other)?.map_or_else(|| "another bot".to_string(), |b| format!("@{}", b.handle));
+            return Err(Error::Coded(409, "taken", format!("#{} is {name}'s: a person hands it on.", w.number)));
+        }
+        Ok(super::sessions::Asker { by: t.principal.clone(), principal: t.principal, attended: true })
+    }
+
     pub(crate) fn lead_handout(&self, caller: &Caller, w: &WorkItem, delegating: bool) -> Result<super::sessions::Asker> {
         let Some(me) = caller.bot() else { return Err(Error::Unauthorized) };
         let parent = self.db.sql().read(|c| parent_of(c, &w.id))?;
@@ -1277,7 +1379,9 @@ impl Code {
                 )
             };
             let principal = g.principal.clone().unwrap_or_else(|| lead.created_by.clone());
+            let mut chats: Vec<String> = Vec::new();
             let (queued, carded, mut promised) = self.db.sql().write(|c| -> code_sql::Result<(Option<Queued>, Vec<Kept>, Promises)> {
+                chats.clear();
                 let mut promised = Promises::default();
                 let at = now();
                 let Some(cur) = goal_of(c, &goal)? else { return Ok((None, vec![], promised)) };
@@ -1285,7 +1389,32 @@ impl Code {
                 c.execute("UPDATE bot_goals SET swept_at = ?, state = ? WHERE work_id = ?", params![at, state, goal])?;
                 // The goal's card: where each issue is, every sweep (nothing when it reads the same).
                 let line = goal_line(&children, goal_spent(c, &goal)?);
-                let carded: Vec<Kept> = card_on(self, c, &mut promised, &w, Some((&line, &lines)))?.into_iter().collect();
+                let mut carded: Vec<Kept> = card_on(self, c, &mut promised, &w, Some((&line, &lines)))?.into_iter().collect();
+                // Its person's chat with the lead: a line for each issue newly done or stuck.
+                let told_raw: String = c.query_row("SELECT told FROM bot_goals WHERE work_id = ?", [goal.as_str()], |r| r.get(0))?;
+                let mut told = parse_json(&told_raw, json!({}));
+                let news: Vec<String> = children
+                    .iter()
+                    .filter_map(|ch| {
+                        let mark = mark_of(ch)?;
+                        (told[ch.w.id.as_str()] != mark).then(|| {
+                            told[ch.w.id.as_str()] = json!(mark);
+                            format!("- #{} {}: {}", ch.w.number, ch.w.title, child_line(ch))
+                        })
+                    })
+                    .collect();
+                if !news.is_empty() {
+                    c.execute("UPDATE bot_goals SET told = ? WHERE work_id = ?", params![told.to_string(), goal])?;
+                    let head = match all_done {
+                        true => format!("Every issue of goal #{} {} is done: I'm writing the report.", w.number, w.title),
+                        false => format!("Goal #{} {}: {line}.", w.number, w.title),
+                    };
+                    let text = format!("{head}\n\n{}", news.join("\n"));
+                    let key = format!("{goal}:{}", hex::encode(Sha256::digest(told.to_string())));
+                    if let Some(s) = tell_person(self, c, &mut promised, &mut carded, &lead, &w, g.principal.as_deref(), &key, &text)? {
+                        chats.push(s);
+                    }
+                }
                 if cur.fingerprint.as_deref() == Some(fp.as_str()) {
                     return Ok((None, carded, promised));
                 }
@@ -1305,6 +1434,9 @@ impl Code {
                 Ok((Some(queued), carded, promised))
             })?;
             emit_comments(self, &mut promised, carded);
+            for s in &chats {
+                self.push_bot_session(s);
+            }
             if children.iter().any(|c| c.done.done) {
                 unblocked = true;
             }

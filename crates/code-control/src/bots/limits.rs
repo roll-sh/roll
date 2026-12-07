@@ -72,19 +72,34 @@ pub(crate) fn plan_busy(code: &Code, t: &TurnRow, credential: &Value) -> Result<
     if !is_plan(credential) {
         return Ok(None);
     }
-    let rows: Vec<(String, Option<String>)> = code.db.sql().query(
-        "SELECT session_id, credential FROM bot_turns WHERE state IN ('dispatching', 'running', 'waiting', 'stopping') AND session_id != ? AND credential IS NOT NULL",
+    type Live = (String, Option<String>, Option<String>, Option<String>, Option<String>);
+    let rows: Vec<Live> = code.db.sql().query(
+        "SELECT t.session_id, t.credential, s.machine_id, t.thread_id, t.run_id FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id \
+         WHERE t.state IN ('dispatching', 'running', 'waiting', 'stopping') AND t.session_id != ? AND t.credential IS NOT NULL",
         [t.session.as_str()],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
     let mut live = std::collections::BTreeSet::new();
-    for (session, c) in rows {
+    // The agents those turns started run on the same plan (docs/code/bots.md, "Agents a bot
+    // starts"): each one counts as a session.
+    let mut agents = 0;
+    for (session, c, machine, thread, run) in rows {
         let c = parse_json(c.as_deref().unwrap_or("{}"), Value::Null);
-        if is_plan(&c) && c["plan_of"] == credential["plan_of"] && c["provider"] == credential["provider"] {
-            live.insert(session);
+        if is_plan(&c)
+            && c["plan_of"] == credential["plan_of"]
+            && c["provider"] == credential["provider"]
+            && live.insert(session)
+            && let (Some(m), Some(th), Some(r)) = (machine, thread, run)
+        {
+            agents += super::turn::agents_running(code, &m, &th, &r);
         }
     }
-    Ok((live.len() >= PLAN_LIVE).then(|| format!("{} already has {PLAN_LIVE} bot sessions running.", capitalized(&plan_name(credential)))))
+    let plan = capitalized(&plan_name(credential));
+    Ok(match (live.len() + agents >= PLAN_LIVE, agents) {
+        (false, _) => None,
+        (true, 0) => Some(format!("{plan} already has {PLAN_LIVE} bot sessions running.")),
+        (true, _) => Some(format!("{plan} already runs {} bot sessions and agents, and {PLAN_LIVE} at once is the most.", live.len() + agents)),
+    })
 }
 
 /// §5.8: an unattended turn on a plan whose window on the home is at [`PACE_PERCENT`] or more

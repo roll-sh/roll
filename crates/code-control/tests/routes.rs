@@ -364,7 +364,8 @@ async fn every_repo_route_follows_the_auth_matrix() {
 /// bots included) and its admins' to change, never a bot's; a bot nobody may see is a 404. The
 /// conversation on a change or an issue is its repo's readers' to read and a person's or a bot's
 /// to post in (an org's token is neither); a comment is its author's to edit, and its author's or
-/// the repo's admins' to delete. An owner's public bots answer everyone.
+/// the repo's admins' to delete. An owner's public bots answer everyone. Messages between bots
+/// are a bot's own turn's, and undoing a turn's change its person's or an admin's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bot_routes_follow_the_auth_matrix() {
     let w = world().await;
@@ -459,6 +460,22 @@ async fn bot_routes_follow_the_auth_matrix() {
         for (p, ok) in [("stop", OK), ("fresh", OK), ("read", StatusCode::NO_CONTENT)] {
             assert_eq!(call(a, "POST", &format!("{chat}/{p}"), None, token).await, if read == OK { ok } else { read }, "{who}: POST {chat}/{p}");
         }
+    }
+    // Messages between bots are a bot's own turn's (§5.10), and undoing what a turn changed is
+    // its person's or an admin's, never a bot's (§4.4).
+    let undo = format!("{bots}/spare/actions/bac_nope/undo");
+    for (who, token, sends, undoes) in [
+        ("admin", Some(ADMIN), FORBIDDEN, NOT_FOUND),
+        ("owner", acme, FORBIDDEN, NOT_FOUND),
+        ("its bot", agent, FORBIDDEN, FORBIDDEN),
+        ("review app", app_in, NOT_FOUND, NOT_FOUND),
+        ("another owner", other, NOT_FOUND, NOT_FOUND),
+        ("anonymous", None, UNAUTHORIZED, UNAUTHORIZED),
+    ] {
+        for m in ["GET", "POST"] {
+            assert_eq!(call(a, m, &format!("{bots}/spare/exchanges"), Some(&json!({})), token).await, sends, "{who}: {m} exchanges");
+        }
+        assert_eq!(call(a, "POST", &undo, None, token).await, undoes, "{who}: POST {undo}");
     }
     // A scheduled ask runs within its maker's rights: a person's, never an org's token or the
     // operator's.

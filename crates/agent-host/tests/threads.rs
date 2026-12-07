@@ -1526,6 +1526,8 @@ async fn a_leads_turn_gets_no_checkout() {
         isolated: true,
         pool: None,
         lead,
+        agents: 0,
+        private_to: None,
     };
     assert!(is_err(&w.run(start(false)).await, ErrorCode::NotFound), "a worker needs its repo's project");
     let Reply::Created { id } = w.run(start(true)).await else { panic!("the lead's turn didn't start") };

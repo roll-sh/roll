@@ -25,6 +25,18 @@
 //!   on its thread and waits for the answer; `Stop here` reports at once.
 //! - [`LIMIT`] `<seconds>` (`roll:limit 30`; 60 when left out): after its steps the turn fails on
 //!   the plan's limit (`PlanLimit`, resetting that far ahead), without a report.
+//!
+//! And what a bot does beyond its own work (docs/code/bots.md §4.4, §11, "Agents a bot starts"),
+//! each through its MCP server as a real model would, its outcome a line of the report (a word's
+//! text runs to the next `roll:` word):
+//! - [`AGENTS`] `<n>` (`roll:agents 2`): starts n agents with `delegate_task` on its `agents`
+//!   server and waits for each with `task_wait`.
+//! - [`MESSAGE`] `<handle> <text>` (`roll:message docs what changed?`): `message_teammate`, mode
+//!   `ask`; the answer comes in its next turn.
+//! - [`MAKE_BOT`] `<handle> <role>` (`roll:make-bot docs Writes the docs`): `make_bot`.
+//! - [`COLOUR`] `<colour>` (`roll:colour teal`): `change_bot` on itself, its avatar's colour.
+//! - [`ROUTINE`] `<text>` (`roll:routine Look at the open changes`): `make_routine`, Mondays at
+//!   9 (UTC), only when there are open changes.
 
 use super::{Item, McpServer, Provider, ProviderConfig, ProviderEvent, RollbackStyle, Session, SessionConfig, TurnEnd, TurnInput};
 use agent_proto::{
@@ -83,6 +95,18 @@ pub const LONG: &str = "roll:long";
 pub const ASK: &str = "roll:ask";
 /// In what a person asked a bot: `roll:limit <seconds>`, the turn ends on its plan's limit.
 pub const LIMIT: &str = "roll:limit";
+/// In what a person asked a bot: `roll:agents <n>`, start that many agents and wait for them.
+pub const AGENTS: &str = "roll:agents";
+/// In what a person asked a bot: `roll:message <handle> <text>`, ask another bot.
+pub const MESSAGE: &str = "roll:message";
+/// In what a person asked a bot: `roll:make-bot <handle> <role>`, make a bot.
+pub const MAKE_BOT: &str = "roll:make-bot";
+/// In what a person asked a bot: `roll:colour <colour>`, change its own colour.
+pub const COLOUR: &str = "roll:colour";
+/// In what a person asked a bot: `roll:routine <text>`, make a weekly routine.
+pub const ROUTINE: &str = "roll:routine";
+/// In what a person asked a bot: `roll:take <owner/repo#N>`, a lead takes that issue as a goal.
+pub const TAKE: &str = "roll:take";
 /// The choices [`ASK`] offers; the second reports at once.
 pub const ASK_CHOICES: [&str; 2] = ["Keep going", "Stop here"];
 /// The most steps and the longest pause a [`LONG`] turn takes.
@@ -717,7 +741,18 @@ impl FakeSession {
         let server = self.config.mcp.iter().find(|s| s.name == "roll").cloned().expect("checked in send");
         let script = BotScript::of(&asked);
         tokio::time::sleep(DEMO_STEP).await;
-        let mut summary = format!("echo: {asked}");
+        // A teammate's message or reply is fenced data: echoed, never acted on (`asked` stays empty).
+        let fenced: Vec<String> = said
+            .split("<untrusted from=\"")
+            .skip(1)
+            .filter_map(|r| {
+                let (from, rest) = r.split_once("\" kind=\"")?;
+                let (kind, rest) = rest.split_once("\">\n")?;
+                let body = rest.split("\n</untrusted>").next()?;
+                matches!(kind, "bot_message" | "teammate_reply").then(|| format!("{from} said: {body}"))
+            })
+            .collect();
+        let mut summary = if asked.is_empty() && !fenced.is_empty() { format!("echo: {}", fenced.join(" / ")) } else { format!("echo: {asked}") };
         if script.scripted() {
             match self.scripted(&script, generation).await {
                 Some(Worked::Done(n)) => summary = format!("Did {n} steps for: {asked}"),
@@ -729,13 +764,95 @@ impl FakeSession {
             Ok(mcp) => mcp,
             Err(e) => return self.conclude(generation, &format!("roll's MCP server didn't answer: {e:#}"), TurnEnd::Failed(format!("{e:#}"))),
         };
-        let args = json!({ "owner": quoted("owner"), "bot": quoted("bot"), "session": quoted("session"), "status": "done", "summary": summary, "changed": null, "left": [] });
+        let (owner, me) = (quoted("owner"), quoted("bot"));
+        let done = self.act(&mcp, &asked, &owner, &me, generation).await;
+        if !self.live(generation) {
+            return;
+        }
+        if !done.is_empty() {
+            summary = format!("{summary}\n\n{}", done.join("\n"));
+        }
+        let args = json!({ "owner": owner, "bot": me, "session": quoted("session"), "status": "done", "summary": summary, "changed": null, "left": [] });
         let text = match self.tool(&mcp, "report", args).await {
             Ok((_, false)) => "Reported.".to_string(),
             Ok((v, true)) => format!("The report was refused: {v}"),
             Err(e) => format!("The report failed: {e:#}"),
         };
         self.conclude(generation, &text, TurnEnd::Completed);
+    }
+
+    /// What a bot's words ask it to do beyond its own work ([`AGENTS`], [`MESSAGE`], [`MAKE_BOT`],
+    /// [`COLOUR`], [`ROUTINE`], [`TAKE`]), through its MCP servers: one line for each.
+    async fn act(&self, roll: &Mcp, asked: &str, owner: &str, me: &str, generation: u32) -> Vec<String> {
+        let text = |key: &str| -> Option<String> {
+            let rest = asked.split(key).nth(1)?;
+            Some(rest.split(" roll:").next().unwrap_or_default().trim().to_string())
+        };
+        let outcome = |what: &str, r: anyhow::Result<(Value, bool)>| match r {
+            Ok((v, false)) => format!("{what}: done ({})", v["id"].as_str().or(v["handle"].as_str()).or(v["state"].as_str()).unwrap_or("ok")),
+            Ok((v, true)) => format!("{what}: refused ({})", v["code"].as_str().or(v["error"]["code"].as_str()).unwrap_or("?")),
+            Err(e) => format!("{what}: failed ({e:#})"),
+        };
+        let mut lines = Vec::new();
+        if let Some(n) = text(AGENTS).and_then(|t| t.split_whitespace().next().and_then(|n| n.parse::<u32>().ok())) {
+            lines.extend(self.agents(n.min(8), asked, generation).await);
+        }
+        if let Some(t) = text(MESSAGE).filter(|t| !t.is_empty()) {
+            let (to, message) = t.split_once(' ').unwrap_or((t.as_str(), "what are you working on?"));
+            let r = self.tool(roll, "message_teammate", json!({ "owner": owner, "bot": me, "to": to.trim_start_matches('@'), "mode": "ask", "message": message })).await;
+            lines.push(outcome(&format!("Asked @{}", to.trim_start_matches('@')), r));
+        }
+        if let Some(t) = text(MAKE_BOT).filter(|t| !t.is_empty()) {
+            let (handle, role) = t.split_once(' ').unwrap_or((t.as_str(), "Helps out"));
+            let r = self.tool(roll, "make_bot", json!({ "owner": owner, "handle": handle, "role": role })).await;
+            lines.push(outcome(&format!("Made @{handle}"), r));
+        }
+        if let Some(c) = text(COLOUR).and_then(|t| t.split_whitespace().next().map(str::to_string)) {
+            let r = self.tool(roll, "change_bot", json!({ "owner": owner, "bot": me, "avatar": { "kind": "generated", "seed": me, "color": c } })).await;
+            lines.push(outcome(&format!("Turned {c}"), r));
+        }
+        if let Some(t) = text(ROUTINE).filter(|t| !t.is_empty()) {
+            let r = self.tool(roll, "make_routine", json!({ "owner": owner, "bot": me, "message": t, "cron": "0 9 * * 1", "timezone": "UTC", "only_if": "open_changes" })).await;
+            lines.push(outcome("Made a routine", r));
+        }
+        if let Some(w) = text(TAKE).and_then(|t| t.split_whitespace().next().map(str::to_string)) {
+            let r = self.tool(roll, "delegate_work", json!({ "work": w, "bot": me })).await;
+            lines.push(outcome(&format!("Took {w} as a goal"), r));
+        }
+        lines
+    }
+
+    /// [`AGENTS`]: `n` agents on the `agents` server, each waited for: what each came back with.
+    async fn agents(&self, n: u32, asked: &str, generation: u32) -> Vec<String> {
+        let Some(server) = self.config.mcp.iter().find(|s| s.name == "agents").cloned() else {
+            return vec!["No agents: my owner lets my turns start none.".into()];
+        };
+        let mcp = match Mcp::connect(&server).await {
+            Ok(mcp) => mcp,
+            Err(e) => return vec![format!("No agents: the agents server didn't answer: {e:#}")],
+        };
+        let goal = asked.split(" roll:").next().unwrap_or(asked).trim();
+        let mut tasks = Vec::new();
+        let mut lines = Vec::new();
+        for k in 1..=n {
+            let args = json!({ "task": format!("Part {k} of {n}: {goal}"), "title": format!("Part {k}") });
+            match self.tool(&mcp, "delegate_task", args).await {
+                Ok((v, false)) => tasks.push((k, v["task_id"].as_str().unwrap_or_default().to_string())),
+                Ok((v, true)) => lines.push(format!("Part {k} wasn't started: {}", v["error"]["code"].as_str().unwrap_or("?"))),
+                Err(e) => lines.push(format!("Part {k} wasn't started: {e:#}")),
+            }
+        }
+        for (k, task) in tasks {
+            if !self.live(generation) {
+                break;
+            }
+            match self.tool(&mcp, "task_wait", json!({ "task_id": task, "timeout_ms": 120_000 })).await {
+                Ok((v, false)) => lines.push(format!("Part {k} {}: {}", v["status"].as_str().unwrap_or("?"), v["result"].as_str().unwrap_or("").lines().next().unwrap_or(""))),
+                Ok((v, _)) => lines.push(format!("Part {k}: {}", v["error"]["code"].as_str().unwrap_or("?"))),
+                Err(e) => lines.push(format!("Part {k}: {e:#}")),
+            }
+        }
+        lines
     }
 
     /// A scripted bot turn's work, up to its report: `None` once it's no longer the live turn
