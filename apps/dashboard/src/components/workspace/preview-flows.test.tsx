@@ -64,7 +64,8 @@ it("says when a flow ran on the preview's own data, and when it was flaky", asyn
   render(<Flows projectId="prj_1" />);
   expect(await screen.findByRole("note")).toHaveTextContent("Ran on the preview's own data, so what it wrote stays there: queue:jobs can't be copied.");
   expect(screen.getAllByRole("note")).toHaveLength(1);
-  expect(screen.getByRole("button", { name: /signup/ })).toHaveTextContent("on a copy of the data, passed on its second try (its first failed at step 2: its 20 s were up) · flaky in 2 of its last 4 runs");
+  expect(screen.getByRole("button", { name: /signup/ })).toHaveTextContent("on a copy of the data, passed on its second try · flaky in 2 of its last 4 runs");
+  expect(screen.getByText("Its first try failed at step 2: its 20 s were up")).toBeVisible();
 });
 
 /** A flow whose last run failed says where in the list and at its step in the editor; a check
@@ -107,8 +108,8 @@ it("tells a change's failed flow from one broken on main", () => {
   expect(lines[0]).toHaveTextContent('checkout flow failed at step 3: text "Order placed" isn\'t on the page');
   expect(lines[1]).toHaveTextContent("search flow is broken on main: it fails the same way there (step 1: click #q: nothing matched), so it isn't this change's and holds nothing");
   expect(lines[2]).toHaveTextContent("signup flow passed");
-  expect(lines[3]).toHaveTextContent("cart flow passed on its second try, so it's flaky and holds nothing: its first failed at step 2: its 20 s were up on timing");
-  expect(lines[4]).toHaveTextContent("pay flow failed at step 2: its 20 s were up, on its second try too (its first failed at step 2: its 20 s were up)");
+  expect(lines[3]).toHaveTextContent("cart flow passed on its second try, so it's flaky and holds nothing (its first try failed on timing at step 2: its 20 s were up)");
+  expect(lines[4]).toHaveTextContent("pay flow failed twice at step 2: its 20 s were up");
   rerender(<FlowResults branch="main" flows={[{ name: "signup", state: "passed" }]} />);
   expect(screen.queryByRole("list", { name: "Flows" })).toBeNull();
 });
