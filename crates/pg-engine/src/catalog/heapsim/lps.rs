@@ -100,6 +100,16 @@ impl Slot {
     }
 }
 
+/// A line pointer as `Lps::link` gives it.
+pub enum Link<'a> {
+    /// A small slot's version (no next version: a chain's last).
+    Small(Tup),
+    Full(&'a Tup),
+    Redirect(u16),
+    /// Dead or unused.
+    End,
+}
+
 /// A line pointer as `Lps::shapes` gives it.
 #[derive(Clone, Copy, Debug)]
 pub enum Shape {
@@ -189,6 +199,18 @@ impl Lps {
             _ if s.low() == 1 => Lp::Unused,
             _ => Lp::Dead,
         }
+    }
+
+    /// Line pointer `i` (0-based) for a walk along a HOT chain (`Heap::chain_dead`): a whole
+    /// version by reference, not copied.
+    pub fn link(&self, i: usize) -> Option<Link<'_>> {
+        let s = self.slot_at(i)?;
+        Some(match s.tag() {
+            T_SMALL => Link::Small(s.small_tup(self.own)),
+            T_FULL => Link::Full(&self.full[s.low() as usize]),
+            T_REDIRECT => Link::Redirect(s.low() as u16),
+            _ => Link::End,
+        })
     }
 
     /// Line pointer `i` (0-based).

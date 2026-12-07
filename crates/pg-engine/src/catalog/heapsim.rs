@@ -2828,13 +2828,16 @@ impl Heap {
         // (The chain's versions found first, then asked newest first: every one must be dead,
         // and on an updated row's chain the newest is the live one, so one answer settles it
         // where asking from the root went through each dead version before it.)
-        let mut chain: smallvec::SmallVec<[Tup; 8]> = smallvec::SmallVec::new();
+        // (Whole versions by reference; a small slot's, which has no next version, is the
+        // chain's last: `tail`.)
+        let mut chain: smallvec::SmallVec<[&Tup; 16]> = smallvec::SmallVec::new();
+        let mut tail = None;
         let mut off = tid.1;
         let mut ended = false;
         for _ in 0..=page.lps.len() {
-            match page.lps.get((off as usize).wrapping_sub(1)) {
-                Some(Lp::Redirect(o)) => off = o,
-                Some(Lp::Normal(t)) => {
+            match page.lps.link((off as usize).wrapping_sub(1)) {
+                Some(lps::Link::Redirect(o)) => off = o,
+                Some(lps::Link::Full(t)) => {
                     let last = !t.hot_updated() || t.next == 0;
                     off = t.next;
                     chain.push(t);
@@ -2843,14 +2846,19 @@ impl Heap {
                         break;
                     }
                 }
-                Some(Lp::Dead) | Some(Lp::Unused) | None => {
+                Some(lps::Link::Small(t)) => {
+                    tail = Some(t);
+                    ended = true;
+                    break;
+                }
+                Some(lps::Link::End) | None => {
                     ended = true;
                     break;
                 }
             }
         }
         // (A chain that doesn't end within the page's line pointers: not dead.)
-        ended && chain.iter().rev().all(|t| t.status(v) == Htsv::Dead)
+        ended && tail.is_none_or(|t| t.status(v) == Htsv::Dead) && chain.iter().rev().all(|t| t.status(v) == Htsv::Dead)
     }
 }
 
