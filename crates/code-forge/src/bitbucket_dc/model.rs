@@ -270,6 +270,7 @@ impl PullRequest {
             draft: self.draft.unwrap_or(false),
             url: self.links.web(),
             author: self.author.as_ref().and_then(|a| a.user.login()),
+            author_name: None,
             fork,
             // A pull request whose source repository is gone: outside code still.
             outside: from.is_none(),

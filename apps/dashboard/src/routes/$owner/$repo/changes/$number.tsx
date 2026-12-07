@@ -5,7 +5,7 @@ import { DiffViewer } from "@/components/code/diff";
 import { PreviewEnvironmentView } from "@/components/code/preview-environment";
 import { ReviewStatusView, ReviewTimeline } from "@/components/code/review";
 import { SearchForm } from "@/components/code/search";
-import { BlockerList, ChangeStateBadge, changeOrigin, CheckIcon, ChecksSummary, OriginLink, QueuePill } from "@/components/code/shared";
+import { BlockerList, ChangeAuthor, ChangeStateBadge, changeOrigin, CheckIcon, ChecksSummary, OriginLink, QueuePill } from "@/components/code/shared";
 import { Link } from "@/components/link";
 import { KeysTarget } from "@/components/repo/finder";
 import { changeHref, changesetHref } from "@/components/repo/paths";
@@ -66,7 +66,7 @@ function ChangeView() {
           <ChangeStateBadge state={c.state} />
           {c.queue && (c.state === "queued" || c.queue.state === "ejected") && <QueuePill queue={c.queue} />}
           {c.draft && <span className="rounded-full border border-line px-2 py-0.5 text-[12px] text-subtle">draft</span>}
-          <span className="text-fg">{c.author}</span>
+          <ChangeAuthor change={c} className="text-fg" />
           <span>
             opened {ago(c.created_at, now)}
             {c.revision > 1 && ` · revision ${c.revision}`}
