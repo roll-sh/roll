@@ -135,7 +135,8 @@ async fn world(toml: &str) -> World {
 async fn world_with(toml: &str, f: impl FnOnce(&mut code_control::ci_runners::RunnerConfig)) -> World {
     let app = common::app_with(|c| {
         c.ci_runners.lease = Duration::from_millis(1500);
-        c.ci_runners.claim_wait = Duration::from_millis(500);
+        // Long enough that a slow claim (Postgres, a loaded machine) is never overtaken by the fallback.
+        c.ci_runners.claim_wait = Duration::from_secs(10);
         c.ci_runners.wait = Duration::from_secs(20);
         f(&mut c.ci_runners);
     });
