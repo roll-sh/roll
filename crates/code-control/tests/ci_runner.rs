@@ -453,10 +453,11 @@ async fn a_runners_passes_stand_only_for_its_own_runs_and_go_when_it_is_disabled
     enable(&w, "other", json!([])).await;
     let mut ws_other = link(&w, &other).await;
     let checks = check_change(&w, &via, files.clone(), true);
-    let o = tokio::select! {
-        o = offer(&mut ws, 10) => o.unwrap(),
-        o = offer(&mut ws_other, 10) => o.unwrap(),
-    };
+    // Both are offered it, and both offers are read: one left unread on box's link would be the
+    // next thing this test reads there, for a job that has ended by then.
+    let (o, also) = tokio::join!(offer(&mut ws, 10), offer(&mut ws_other, 10));
+    let o = o.unwrap();
+    assert_eq!(also.unwrap()["job"], o["job"]);
     run_offered(&w, &token, &o, "ok\n", 0).await;
     assert_eq!(the(&checks.await.unwrap()).decision.as_ref().unwrap().kind, DecisionKind::Run);
     // With the fallback on, a run may end up on roll's own runner: only roll's passes stand for
