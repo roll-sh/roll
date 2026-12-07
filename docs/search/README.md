@@ -1989,10 +1989,8 @@ on the watchdog's machine, are folded in):
   leave: apps' `otlp` drains onto `roll-otlp` (roll apps'); an export to a second collector, or
   metrics and logs to different URLs, which Datadog's agentless intakes need; billing an
   export's CPU and egress (waits for the user's call on background CPU);
-- a roll-cli test that every `roll search` command has a row in [test-coverage.md](test-coverage.md),
-  as `every_code_command_is_in_the_coverage_map` does for `roll code`; then the map's
-  dashboard gaps and a browser-level run of the search pages against a real rolld, as
-  `scripts/agents-e2e.mjs` does for the agents (gap 10);
+- the [test-coverage.md](test-coverage.md) map's dashboard gaps, and a browser-level run of the
+  search pages against a real rolld, as `scripts/agents-e2e.mjs` does for the agents (gap 10);
 - item 37 (Elasticsearch 9.6; [compatibility.md](compatibility.md#version-policy)): when 9.6.0
   ships, compare its suite, then move the target (Kibana 9.6 waits on it), then ES|QL
   federation over S3, slices and the `dense_vector` query;
