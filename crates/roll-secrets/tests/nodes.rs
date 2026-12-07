@@ -529,6 +529,69 @@ fn a_rolling_key_rotation_never_breaks_a_head_or_makes_keys_on_a_node_left_behin
 /// After a rotation the sweepers reseal every data key, a project nobody reads and a deleted
 /// one's in its window too, each claimed by one node: health says `all` without a read, and a node
 /// with only the new key reads them.
+/// Two nodes' sweepers re-encrypting one project after its data key rotated (docs/secrets.md,
+/// "Rotating a project's data key"), while a third thread writes: one node holds the claim at a
+/// time, a write made meanwhile keeps its value, everything reads afterwards, and the older key is
+/// destroyed once.
+#[test]
+fn two_sweepers_re_encrypt_a_rotated_project_once_and_lose_no_concurrent_write() {
+    let dir = scratch();
+    let ws_db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
+    let ws = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
+    let project = ws.create("", "shop", "", None).unwrap().id;
+    let (a, b) = (node(dir.path(), ws.clone()), node(dir.path(), ws));
+    let op = Caller::operator();
+    // 1,500 fake keys, so a round is several batches.
+    for chunk in 0..3 {
+        let ops = (0..500).map(|i| set(&format!("K{}", chunk * 500 + i), &format!("fake-{chunk}-{i}"))).collect();
+        a.batch(&project, "production", Batch { path: None, message: None, ops, if_seq: None, confirm: None }, &op).unwrap();
+    }
+    for s in [&a, &b] {
+        s.set_rekey_grace_ms(0);
+    }
+    b.rotate_data_key(&project, &op).unwrap();
+    let writer = {
+        let (b, project) = (b.clone(), project.clone());
+        std::thread::spawn(move || {
+            for i in 0..30 {
+                b.batch(&project, "production", Batch { path: None, message: None, ops: vec![set("K7", &format!("fake-new-{i}"))], if_seq: None, confirm: None }, &Caller::operator()).unwrap();
+            }
+        })
+    };
+    let sweepers: Vec<_> = [a.clone(), b.clone()]
+        .into_iter()
+        .map(|s| {
+            let project = project.clone();
+            std::thread::spawn(move || {
+                for _ in 0..50 {
+                    s.sweep().unwrap();
+                    if s.data_keys(&project, &Caller::operator()).unwrap().older.is_empty() {
+                        return;
+                    }
+                }
+            })
+        })
+        .collect();
+    writer.join().unwrap();
+    for h in sweepers {
+        h.join().unwrap();
+    }
+    // A round that began while the writer wrote saw its rows change: the next one finds all done.
+    for _ in 0..3 {
+        a.sweep().unwrap();
+    }
+    let keys = a.data_keys(&project, &op).unwrap();
+    assert_eq!((keys.current, keys.older.len(), keys.left), (1, 0, 0), "{keys:?}");
+    for s in [&a, &b] {
+        let v = s.values(&project, "production", "/", true, None, &op).unwrap();
+        assert_eq!((v.values.len(), v.values["K7"].expose(), v.values["K1499"].expose()), (1500, "fake-new-29", "fake-2-499"));
+    }
+    assert_eq!(a.versions(&project, "production", "/", "K7", None, &op).unwrap().len(), 31);
+    let destroyed = a.audit(&project, roll_secrets::AuditFilter { action: Some("project.data_key".into()), limit: Some(10), ..Default::default() }, &op).unwrap();
+    assert_eq!(destroyed.iter().filter(|r| r.summary.starts_with("destroyed")).count(), 1, "{destroyed:?}");
+    assert!(b.verify_audit(&project, Default::default(), &op).unwrap().ok);
+}
+
 #[test]
 fn the_sweepers_reseal_data_keys_nobody_reads_after_a_rotation() {
     let dir = scratch();

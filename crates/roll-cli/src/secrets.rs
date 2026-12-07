@@ -784,8 +784,8 @@ pub enum Secrets {
     /// the role to check), remove.
     #[command(subcommand, name = "aws-users")]
     AwsUsers(AwsUsersCmd),
-    /// The customer-managed key wrapping the project's data key: show it, `set` a KMS key's ARN,
-    /// or `rm` it (roll's deployment key alone again).
+    /// The project's data key: the customer-managed key wrapping it (show it, `set` a KMS key's
+    /// ARN, or `rm` it: roll's deployment key alone again), and `rotate-data-key` for a new one.
     Kms {
         #[command(subcommand)]
         cmd: Option<KmsCmd>,
@@ -1362,6 +1362,10 @@ pub enum KmsCmd {
     Set { key: String },
     /// Back to roll's deployment key alone (the KMS key must still answer).
     Rm,
+    /// A new data key for the project: it seals from now on, roll re-encrypts everything the older
+    /// one sealed in the background, then destroys it (`roll secrets kms` shows how much is left).
+    #[command(name = "rotate-data-key")]
+    RotateDataKey,
 }
 
 #[derive(Subcommand)]
@@ -4207,6 +4211,15 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 None => c.call(Method::GET, &format!("{}/kms", c.base()), None).await?,
                 Some(KmsCmd::Set { key }) => c.call(Method::PUT, &format!("{}/kms", c.base()), Some(json!({ "key": key }))).await?,
                 Some(KmsCmd::Rm) => c.call(Method::DELETE, &format!("{}/kms", c.base()), None).await?,
+                Some(KmsCmd::RotateDataKey) => {
+                    let v = c.call(Method::POST, &format!("{}/kms/rotate-data-key", c.base()), None).await?;
+                    if json_out {
+                        return print(&v);
+                    }
+                    let d = &v["data_key"];
+                    println!("data key {} seals from now on; roll re-encrypts the {} sealed thing(s) the older key holds and then destroys it", d["current"], d["left"]);
+                    return Ok(());
+                }
             };
             if json_out {
                 return print(&v);
@@ -4214,6 +4227,15 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             match v["key"].as_str() {
                 Some(k) => println!("the data key is wrapped by {k}: revoking roll's use of it locks roll out of this project"),
                 None => println!("no customer-managed key: roll's deployment key seals the data key"),
+            }
+            let d = &v["data_key"];
+            if let Some(current) = d["current"].as_u64() {
+                let older: Vec<String> = d["older"].as_array().into_iter().flatten().map(|i| i.to_string()).collect();
+                match (older.is_empty(), d["unreadable"].as_u64().unwrap_or(0)) {
+                    (true, _) => println!("data key {current} seals everything"),
+                    (false, 0) => println!("data key {current} seals; {} sealed thing(s) still under data key {}, which is destroyed once none is", d["left"], older.join(", ")),
+                    (false, n) => println!("data key {current} seals; {} sealed thing(s) still under data key {}, {n} of which open with no key held: the older key is kept for them", d["left"], older.join(", ")),
+                }
             }
         }
         Secrets::AwsRoles(a) => match a {

@@ -63,7 +63,7 @@ pub struct Settings {
     pub bindings: Vec<Binding>,
 }
 
-pub(super) fn eab_aad(project: &str, id: &str) -> String {
+pub(crate) fn eab_aad(project: &str, id: &str) -> String {
     format!("roll-secrets:acme-eab:{project}:{id}")
 }
 
