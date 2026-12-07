@@ -78,7 +78,19 @@ impl Runner for Via {
                 let (status, end) = match rr.end {
                     RunnerEnd::Exited(0) => (CheckStatus::Success, JobEnd::Exited(0)),
                     RunnerEnd::Exited(c) => (CheckStatus::Failure, JobEnd::Exited(c)),
-                    other => panic!("{other:?}"),
+                    RunnerEnd::TimedOut => (CheckStatus::Failure, JobEnd::TimedOut),
+                    RunnerEnd::OutOfMemory => (CheckStatus::Failure, JobEnd::OutOfMemory),
+                    // A person stopped it: roll CI records the run as cancelled.
+                    RunnerEnd::Stopped => {
+                        let mut r: Ran = Check { status: CheckStatus::Cancelled, summary: Some("stopped".into()), ..check.clone() }.into();
+                        r.runner = Some(rr.runner);
+                        return Ok(r);
+                    }
+                    RunnerEnd::Couldnt { cause, about, why } => {
+                        let mut r = Ran::couldnt_run(Check { status: CheckStatus::Failure, summary: Some(why), ..check.clone() }, cause, about);
+                        r.runner = Some(rr.runner);
+                        return Ok(r);
+                    }
                 };
                 let mut r: Ran = Check { status, summary: Some(format!("on runner {}", rr.runner.name)), ..check.clone() }.into();
                 r.end = Some(end);
