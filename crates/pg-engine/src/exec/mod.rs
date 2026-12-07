@@ -69,8 +69,8 @@ pub struct Computed {
     /// Of those, the ones each value reads as a distance's column argument and nothing else
     /// reads: not decoded, the distance computed over the stored bytes (`K::dist_raw`).
     pub raw: Vec<usize>,
-    /// A bounded sort's wish over value `topk.col` (`Node::topk_below`).
-    pub topk: Option<TopK>,
+    /// A bounded sort's wish over value `topk.t.col` (`Node::topk_below`).
+    pub topk: Option<TopWish>,
     /// Nothing reads the rows' order (a Parallel Hash's inner side, whose participants
     /// insert in no set order): a modelled heap's rows may come as stored, not put in heap
     /// order first.
@@ -112,6 +112,16 @@ impl TopK {
             }
         }
     }
+}
+
+/// A bounded sort's wish with its word on when it holds (`Node::topk_below`): `heap` is set
+/// once the sort's bounded heap is in use. Until then no row may be dropped for the wish:
+/// the sort may still quicksort all its rows (its input ending early) or go to tape (its
+/// bound not fitting work_mem), and either takes every row.
+#[derive(Clone, Debug)]
+pub struct TopWish {
+    pub t: TopK,
+    pub heap: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A row as `Node::each_stored` hands it out.
@@ -297,7 +307,7 @@ pub trait Node {
     /// that may be among its first `k` by column `col` (`TopK`): a parallel scan's workers
     /// computing that column may drop rows its bounded heap would discard as they come
     /// (`take_skipped` counts them). True when this node passes it on.
-    fn topk_below(&mut self, _t: TopK) -> bool {
+    fn topk_below(&mut self, _t: TopWish) -> bool {
         false
     }
 

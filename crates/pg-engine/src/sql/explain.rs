@@ -2427,6 +2427,17 @@ fn shown_subqueries(root: &Plan, needed: &HashMap<usize, Vec<bool>>) -> HashMap<
                     None => level(input, true, needed, out),
                 }
             }
+            // (A projection of a filtered subquery that isn't all its columns in order: the
+            // scan checking the filter computes it, so what it returns is its own target
+            // list, not the subquery's; with the filter gone into the subquery's run
+            // conditions the scan stays for that.)
+            Plan::Project { input: filter, exprs } if matches!(&**filter, Plan::Filter { input, .. } if barrier(input)) => {
+                let Plan::Filter { input, .. } = &**filter else { unreachable!() };
+                let w = super::binder::plan_width(input);
+                let identity = exprs.len() == w && exprs.iter().enumerate().all(|(i, e)| matches!(e, Expr::Col(j, _) if *j == i));
+                out.insert(addr(input), demand || !identity);
+                go(input, demand || !identity, needed, out);
+            }
             Plan::Filter { input, .. } if barrier(input) => {
                 out.insert(addr(input), demand);
                 go(input, demand, needed, out);
@@ -2455,6 +2466,18 @@ fn shown_subqueries(root: &Plan, needed: &HashMap<usize, Vec<bool>>) -> HashMap<
             // the subquery's scan is trivial then.)
             Plan::Distinct { input, on: None, .. } if hashed_columns_of(input).is_some() => {
                 go(hashed_columns_of(input).expect("checked"), false, needed, out)
+            }
+            // (A grouping on keys that aren't the subquery's plain columns: its scan
+            // computes them, a target list of its own that can't be the physical one
+            // (use_physical_tlist's sortgroupref labels), so the scan isn't trivial.)
+            Plan::Agg { input, groups, .. } if barrier(input) && groups.iter().any(|g| !matches!(g, Expr::Col(..))) => {
+                out.insert(addr(input), true);
+                go(input, true, needed, out);
+            }
+            // (An aggregate with DISTINCT or ORDER BY reads its input sorted: the Sort
+            // PostgreSQL puts there asks for a small target list, make_ordered_path.)
+            Plan::Agg { input, aggs, .. } if barrier(input) && aggs.iter().any(|a| a.distinct || !a.order_by.is_empty()) => {
+                go(input, true, needed, out)
             }
             // (create_windowagg_plan asks its input for a small target list too.)
             Plan::Sort { input, .. } | Plan::Window { input, .. } => go(input, true, needed, out),
@@ -6178,6 +6201,12 @@ impl Builder<'_, '_> {
                         };
                         let (internal, exported) = (pick(&c.internal), pick(&c.exported));
                         let mut node = c.node;
+                        // (Its target list has its resjunk columns, which the scan's lacks:
+                        // not trivial_pathtarget, so the scan setrefs drops was charged
+                        // cpu_tuple_cost a row, cost_subqueryscan.)
+                        let x = node.rows * costs::CPU_TUPLE_COST;
+                        node.total_cost += x;
+                        node.hidden_cost += x;
                         if node.cols.len() == c.exported.len() {
                             node.cols = exprs
                                 .iter()
@@ -13966,12 +13995,19 @@ impl Builder<'_, '_> {
         let Plan::Barrier { input, sorted, cols, .. } = &**barrier else { return c };
         let demand = self.shown.get(&addr(barrier)).copied().unwrap_or(false);
         let partial = self.needed.get(&addr(barrier)).is_some_and(|m| m.iter().take(cols.len()).any(|x| !x));
-        let kept = demand && (barrier_junk(input, *sorted).is_some() || window_junk(input) || partial);
-        if !kept && c.node.node_type == "Subquery Scan" && c.node.children.len() == 1 {
+        let own_target = barrier_junk(input, *sorted).is_some() || window_junk(input) || partial;
+        if !(demand && own_target) && c.node.node_type == "Subquery Scan" && c.node.children.len() == 1 {
             let scan = std::mem::take(&mut c.node);
             let relationship = scan.relationship;
             let mut level = scan.children.into_iter().next().expect("checked");
             level.relationship = relationship;
+            // (Dropped for its physical target list, it was charged all the same when its
+            // own wasn't the subquery's: trivial_pathtarget.)
+            if own_target {
+                let x = level.rows * costs::CPU_TUPLE_COST;
+                level.total_cost += x;
+                level.hidden_cost += x;
+            }
             c.node = level;
         }
         c

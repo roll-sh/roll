@@ -1115,11 +1115,7 @@ fn fill_sample(scan: &mut crate::txn::TxnScan, batch: &mut crate::storage::batch
 /// Row `i` of `batch` as stored, made from its column block when `fill_sample` left it unmade.
 fn stored_row(batch: &crate::storage::batch::RowBatch, lz: &crate::storage::batch::LazyRows, i: usize) -> Vec<u8> {
     match lz.row_of(i) {
-        Some((blk, row)) => {
-            let mut v = Vec::new();
-            blk.rows_into(&[row], None, &mut v, &mut Vec::with_capacity(1));
-            v
-        }
+        Some((blk, row)) => blk.row_vec(row),
         None => batch.get(i).1.to_vec(),
     }
 }

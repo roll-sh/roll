@@ -29063,6 +29063,192 @@ part's processes each run once were not measured on PostgreSQL and are not count
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
 
+## Sorts and groupings, round 32: arithmetic keys by kernels on the row path, a merge's sources read a few rows at a call; count(DISTINCT) by hashing looked at and left (`cand/a362-20`, agent 362)
+
+`cand/a362-20`: two code commits (`fb078fffc2`, `780aedb6aa`) on `cand/a362-19t` and this section; BENCH "Sorts and
+groupings, round 32" has the tables. The coordinator's items after the bounded sort: the keys
+`eval` computed a row at a time in the two-key sort and the 100,000 groups (about 0.66 G
+each), the rows a merge reads back from its runs (0.37 G of the int sort), and whether
+`count(DISTINCT text)` can hash where pgrust does.
+
+**1. Arithmetic by kernels on the row path** (`nodes::arith_kernels`, `eval_with`; first
+commit). `eval` of `a % 100000` for a row evaluated both operands into values, checked the
+call's strictness and called the function through its definition: about 600 instructions.
+`kernel::K::Int` and `K::Num` (integer + − × % and numeric + − ×: the kernels a scan's
+workers and filters use) read the operands as numbers and make the result, and leave what
+isn't plain numbers to `eval`: a zero divisor, an overflow, a value past an i128. Three
+places that evaluate expressions a row at a time compile such expressions once and call
+`eval_with(kernel, expr, row)`, which falls back to `eval` when the kernel declines:
+- a grouping's keys (`AggNode::run`'s row path; the kernels kept on the node,
+  `AggNode::key_kernels`, so a correlated SubPlan's runs don't compile them again);
+- a projection's outputs that aren't moved columns (`ProjectNode::kernels`, made at the
+  first row from the expressions as they are evaluated then; `project_moving`);
+- a sort's keys that aren't columns of its input (`ExtSort::kernels`; `put`, `extend`).
+Only top-level calls that compile to `K::Int` or `K::Num` are taken; everything else is
+`eval`'s as before. Values, types, NULLs and errors are `eval`'s (the golden below).
+
+**2. A merge's sources read a few rows at a call** (`spill::RowReader::read_sized_rows`,
+`extsort::Merge::ahead`; second commit). The merge asked a run's reader for one row at a
+time: three requests for the buffer's next bytes (the tape word, the length, the row) and a
+decode. A source now decodes the rows that lie whole in the bytes it has read already, up to
+32 rows and 4 kB of them at a call, into a queue the heap takes from. The rows, their order
+and the tape model's reads (`TapeSim`, driven by what the heap takes) are unchanged; a run's
+reader never reads past its run. The row itself is still a vector a row: `Sorted::Merge`
+gives rows to its reader one by one.
+
+**3. `count(DISTINCT text)` by hashing: not done.** PostgreSQL's plan is `Aggregate` over
+`Sort` over `Seq Scan` (the planner presorts for the DISTINCT aggregate), so the sort is a
+plan node, and besides the count it shows in three places: EXPLAIN ANALYZE's Sort lines
+(`external merge  Disk: 23392kB`, the engine's too); the temporary file's size in
+`temp_file_limit`, `pg_stat_database.temp_bytes`, pg_stat_statements' temp blocks and
+`log_temp_files` (`exec/spill.rs` counts PostgreSQL's file size for each); and work_mem,
+which the sort honours by spilling and a hash set of every distinct value would not. A hash
+path would have to run the sort anyway under EXPLAIN ANALYZE, model the file's size without
+merging (possible for one merge pass from the runs' bytes, not for several, whose size
+follows the merge's order), and fall back to a sort when its set outgrows work_mem with part
+of the input already consumed. That is a second execution path for one aggregate shape with
+its own ways to differ from PostgreSQL; left unless the coordinator wants it under those
+limits.
+
+**Measured** (plain dist, lane C, 1M rows, user instructions; each step against the one
+before on `c26fdc9f8d`: n23 `cand/a362-19`'s code, k24 with the kernels, r24 with the
+merge's read too; alternated twice). Kernels: the 100,000 groups 2.533 -> 2.246 G (-11.4%),
+`ORDER BY a % 1000, c DESC` 5.135 -> 4.858 G (-5.4%), the same under `LIMIT 10` 3.312 ->
+3.031 G (-8.5%), the window query 9.801 -> 9.539 G (-2.7%); the other cells within +0.3%;
+TPC-H SF1's 22 65.869 -> 65.865 G. The merge's read: `ORDER BY a` 2.470 -> 2.388 G (-3.3%),
+the text sort -2.4%, two keys -1.7%, `count(DISTINCT text)` -1.7%, the window -1.8%, a
+bounded sort on tape -2.1%; sorts in memory and groupings level; the 22 65.873 -> 65.860 G.
+Every result equal, every TPC-H hash equal in both pairs. Against round 31's table: the int
+sort 1.23x PostgreSQL (2.388 against 1.948; pgrust 3.059), two keys 1.73x (4.776 against
+2.755), the 100,000 groups 3.72x pgrust (2.246 against 0.604), the window 2.18x PostgreSQL.
+
+**Checks.** Golden `a362_row_kernels` recorded from 18.6: projections, grouping keys and
+sort keys of integer and numeric arithmetic over int2 / int4 / int8 / numeric columns and
+their mixes, the results' types, NULLs, and seven statements whose rows raise division by
+zero or an out-of-range error; groupings on the row path (an aggregate that isn't made
+in parts, a hash table that spills, with its EXPLAIN ANALYZE line) and projections with a
+column passed through beside the arithmetic. The sort goldens (`a362_sort_scan`, `a362_bounded_sort`,
+`a132_sort_spill`) cover the merge. Checked quick-check on `4967103e18`: all ok (458 tests in 12 binaries, the
+same under `verify-checked`, regress 51148/51150 with none newly differing, isolation
+1647/1648, pg_dump 14609); the code commits have that tree but for the golden's two files,
+which grew after it (below), and the `a362_` goldens pass on them. `crash-binary.py` on r24:
+ok. Mutants, each failing a golden: a kernel's refusal taken as NULL; a grouping's keys
+taking each other's kernels; a projection's output taking its neighbour's kernel; a merge's
+source handing out its rows read ahead last first; a source losing the second row it reads
+ahead. The second and third passed the golden's first version, whose groupings were all
+aggregated in parts and whose projections moved no column, so neither reached the code the
+mutants changed: the statements above were added for them.
+
+`cand/a362-19`'s mutants, run after its hand-in: six fail `a362_bounded_sort` (no heap as
+memory runs out, tuples not counted as aset chunks, leaked tuples taken as freed, the rows
+put on tape in reverse, a freed datum giving nothing back, never going to tape). The
+seventh, workers dropping rows before the sort's heap is in use, passed the first version
+of the workers' test, whose bounds were too large for any chunk to drop a row;
+`cand/a362-19t` replaced the test (twenty 4 kB tuples at 64 kB), which the mutant fails.
+
+**Left.** The 100,000 groups: 3.72x pgrust, the rows' read 1.0 G and the hash table with its
+spill model the rest. The int sort: a vector a row out of the merge (the reader takes rows
+one at a time), and the run sorts. Two keys: PostgreSQL's quicksort for 1,000 key pairs of
+1,000 rows each.
+
+## A Sort under a LIMIT as tuplesort runs it: the heap, the tape or a quicksort by its memory (`cand/a362-19`, agent 362)
+
+`cand/a362-19`: one code commit (`b031b50745` on origin's `5cede999e9`) and this section; BENCH "A Sort under a LIMIT as tuplesort
+runs it" has the numbers. Round 31 found that a bounded sort (a Sort under a LIMIT:
+tuplesort_set_bound) whose bound doesn't fit work_mem gave other rows than PostgreSQL 18.6
+when keys repeat: PostgreSQL sorts every row on tape then (`external merge`), the engine kept
+its bounded heap (`top-N heapsort`). The coordinator asked for 18.6's rows and its Sort Method
+lines.
+
+**What tuplesort does** (puttuple_common; checked on the 18.6 image, the thresholds below at
+work_mem = 64 kB). A bounded sort starts like any other, its tuples in memory (TSS_INITIAL),
+their bytes counted. After each tuple:
+1. more than twice the bound of tuples came, or more than the bound and memory ran out
+   (LACKMEM): make_bounded_heap, and from there only the tuples that may still be among the
+   first `bound` are kept ("top-N heapsort");
+2. else, memory ran out or the tuple array is full and can't grow: the tuples go to tape and
+   the bound is never looked at again ("external merge": every row sorted, the LIMIT takes
+   the first);
+3. the input ends before either: a quicksort of every row.
+So a sort goes to tape when memory runs out at the bound's worth of tuples or fewer. The
+tuples of a bounded sort are aset.c chunks (TUPLESORT_ALLOWBOUNDED: they are freed one by
+one), a power of two with an 8-byte header, where an unbounded sort's are a bump context's:
+a tuple of two integers counts 40 bytes, not 24, and 1,024 of them with the 1,024-slot array
+fill 64 kB. `LIMIT 1023` there takes the heap as memory runs out at the 1,024th tuple;
+`LIMIT 1024` goes to tape. A sort of one column (tuplesort_begin_datum) counts nothing for a
+datum, so only the array can fill: it doubles to 2,048 slots, grows once more to 2,730 and
+no further, the heap is made for bounds up to 1,364 (2,729 tuples) and the sort goes to tape
+from 1,365.
+
+**What changed.**
+- `workmem::SortMem::put_bounded` is puttuple_common's TSS_INITIAL for a bounded sort (None:
+  the heap now; else `put`'s answer), `SortMem::array` the array's bytes, `put`'s tail moved
+  into `dump_run`.
+- `nodes::sort_input_bounded` counts each row's tuple while the sort is in its initial state
+  (`ExtSort::bounded_sizes`, the sort tuple as the unbounded sort sizes it: the columns
+  PostgreSQL's tuple has, the keys that aren't columns after them; `ExtSort::bounded` makes
+  the sizes aset chunks) and takes the outcome from `put_bounded`:
+  the heap (`pgsort::Bounded::heapify`, then the loop as it was); the tape (the rows so far
+  are put into an `ExtSort` with the keys evaluated for them, `put_extended`, never evaluated
+  twice; its own count reaches the same tuple and writes its first run there; the rest of the
+  input follows, and the Sort node gives the merge's rows as a full sort does); or the
+  quicksort (as before). After the heap is made rows are not sized, except under EXPLAIN
+  ANALYZE.
+- `exec::TopWish`: the wish a bounded sort sends a parallel scan below (`Node::topk_below`:
+  workers drop rows the sort's heap would discard) now carries the sort's word that its heap
+  is in use. A sort on tape or a quicksort takes every row, so workers drop none before it
+  (`parscan::Top::on`). The word is given from the start when the sort's tuples are of fixed
+  widths and twice the bound and one of the largest with their array take half of work_mem or
+  less (`workmem::bounded_heap_sure`: every doubling of the array is granted then and memory
+  can't run out before the heap is made), so integer and float top-k sorts prune as before;
+  otherwise (a varlena in the tuple: a vector search returning rows) it is given when the
+  heap is made, after at most twice the bound and one rows.
+  In `exec/parscan.rs` (agents 356 and 360 were told the lines): `Decode::topk`'s type, a
+  field and one condition in `Top`, two lines of `run_rows_in` reading `d.topk`.
+
+**EXPLAIN ANALYZE's memory of a bounded sort is tuplesort's count now**, which it wasn't for
+most inputs (found while checking the thresholds; `extsort::bounded_stats` is gone):
+- the tuple array as it had grown when the heap was made (`SortMem::array`), the tuples
+  kept, and the tuples make_bounded_heap replaced at the heap's top: it overwrites them
+  without freeing them, so they stay counted (`pgsort::Gone::Leaked`). None for rising keys,
+  every tuple past the bound for falling ones: `LIMIT 400` over two integers is 40 kB, 56 kB
+  or 51 kB by the input's order, where the engine said 40 kB for all.
+- a text key added nothing (the engine added the key's bytes again); a key that isn't a
+  column is a column of the sort's tuple (it counted the input's columns only);
+- one column passed by value: the array alone, 25 kB (the engine counted tuples);
+- one column passed by reference: nothing is counted for a datum coming and its chunk is
+  given back when it is freed, so the count ends below nothing, tuplesort_updatemax records
+  nothing and PostgreSQL prints `Sort Method: still in progress  Memory: 0kB`. The engine
+  prints that too.
+- a quicksort of a bounded sort: `SortMem::used`, the same count.
+
+**Checks.** Golden `a362_bounded_sort` recorded from 18.6: 45 EXPLAIN ANALYZE plans, every
+Sort Method / Memory / Disk line equal (the heap by the count and by memory, the tape, the
+quicksort, both datum sorts, text and resjunk keys, three input orders, 64 kB and the default
+work_mem with a bound of 120,000), and the rows of equal keys in each outcome's order.
+`a362_sort_scan` has its LIMIT / OFFSET statements with bounds that don't fit again. Unit
+tests: `a_bounded_sorts_first_tuples` (the thresholds above), `a_sure_heap_is_made`,
+`a_heap_made_early_keeps_the_same_rows` (a heap made as memory runs out holds what the heap
+made at twice the bound holds; every item kept, freed or leaked once).
+`parallel_scan::parallel_scans_of_modelled_heaps`: a vector search's sort whose bound doesn't
+fit, with workers: the serial run's rows, no row dropped. Checked quick-check on
+`cba9493939`, the code commit's tree before its message took the numbers: all ok (458 tests in
+12 binaries, the same under `verify-checked`, regress 51148/51150 with none newly differing,
+isolation 1647/1648, pg_dump 14609).
+
+**Measured** (BENCH; plain dist of `c26fdc9f8d` b22 against the change on it n23, alternated
+twice). Sorts under a LIMIT over 1M rows: +0.3% to +0.9% (0.768 -> 0.774 G for `ORDER BY a
+LIMIT 10`): the first rows sized, a worker's question before it drops a row. A bound of
+100,000 two-integer tuples at 4 MB: 4.303 -> 4.164 G and PostgreSQL's row where the engine
+gave another (`external merge  Disk: 17672kB`). Sorts without a bound level (+0.0% to +0.1%;
+`count(DISTINCT text)` +0.3%). TPC-H SF1's 22 65.923 -> 65.857 G, every hash equal. pgbench
+select-only level (35,279 / 36,067 -> 35,473 / 35,275 instructions a read at 5.8 foreign
+cores). On the golden's script the base build prints 39 of 45 Sort Method lines other than
+PostgreSQL's and 100 other result lines; the change none.
+
+**Left.** A window's sort row wider than PostgreSQL's (agent 361, round 31's note). An
+Incremental Sort's bounded sorts (`pgsort::IncrSort`) were not looked at.
+
 ## Sorts and aggregations over a scan, round 31: fixed-width sort keys as numbers, the rows from the scan's chunks; a scouting pass outside TPC-H (`cand/a362-18`, agent 362)
 
 `cand/a362-18`: two code commits and this section on origin's `9448fc735c`; BENCH "Sorts and
@@ -31258,6 +31444,12 @@ format 4's alone), format 5 not.
 check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALYZE +8.2%, the rest as
 `cand/a356-9` below. The default stays off.
 
+**`cand/a356-14`** (plain dist, **r40** on `1303d649ef`; VACUUM and ANALYZE over column blocks): with
+the table in column blocks, format 4 against format 5 is VACUUM **-8.2%** (was +4.1%) and ANALYZE
++0.8% (was +6.3%); format 4 unchanged. **Still worse with format 5:** ANALYZE +0.8% on a table in
+column blocks, the rows the tables above list, and the load, OLTP and TPC-B-like to be measured again
+on the shipped build. The default stays off.
+
 **`cand/a356-13`** (plain dist, **r35** on `07ca513eca`; the encoder, -2.3% / -4.4% a block): the
 TPC-H SF1 load with format 5 -0.55%, format 5's DELETE -0.35% with the rewrite writing columns;
 nothing else in the table moves. The default stays off.
@@ -31384,6 +31576,80 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Storage format 5: VACUUM decodes indexed columns straight from column blocks; ANALYZE's sampled rows made once (`cand/a356-14`, agent 356)
+
+Measured on origin's `1303d649ef`; handed in rebased onto `88862ea1a1`, whose commits since touch
+none of its files (the patch applied as it was). Builds, plain dist: **h19** that head, **r40** this candidate on
+it (`c6f5b43084`). BENCH "Storage format 5, cand/a356-14" has every cell. This is the coordinator's
+item 4, the read side of whole-row consumers of a table in column blocks. That is a table a
+compaction re-encoded, or, while origin's bulk DELETE rewrite still writes columns, the bulk
+script's table after its DELETE.
+
+**Where it was** (all threads on the server's CPUs, `instructions:upp`, format 4 against format 5
+on r35, statement thread):
+- **VACUUM, +3.7%.** `Ddl::measure_rows_with` made the rows of the indexed columns from the column
+  blocks (`LazyRows::make_cols` and `rows_into`, about +850 samples) and decoded those bytes again
+  (`decode_table_row_need`).
+- **ANALYZE, +7.1% over ten ANALYZEs.** The scan itself is cheaper with columns
+  (`Cursor::run_into_cols` +2,797 against format 4's `run_rows_to` -3,640). But `stored_row` made each
+  sampled row from an empty `Vec`, grown a value at a time, with another `Vec` for its end. That was
+  about +900 samples of allocation churn (realloc, `mi_free`, `RawVec` growth).
+
+**What changed** (format 5's paths; format 4's code as it was):
+- **VACUUM.** A row its block sized below the TOAST threshold stays unmade.
+  - Its indexed columns are decoded from the block: `exec::scan::decode_table_row_need_block` over
+    `ColDir::decode_need`. That has `row::decode_row_need`'s contract: the columns marked are
+    decoded by `ColDir::decoded`, the others are NULL, and none is read after the last one marked.
+  - Its xmin is read from the block (`ColDir::xmin_of`), and only its key from the batch.
+  - `NEED_BLOCK_ROWS` counts these rows. Debug builds make every row whole, because the sizing's
+    check decodes it.
+  - The loop is compiled once for each value of `fast` (a local macro). In format 4's instance every
+    format 5 branch folds away, so its code is what it was. A single loop for both had made format
+    4's VACUUM +1.0%, and the same without the jump padding (`NOJCC=1` pair, +1.02%), so it was real
+    work, about 17 instructions a row.
+- **ANALYZE.** `Block::row_vec` (out of line) makes a sampled row in a buffer the thread keeps,
+  then copies it out once, at its length.
+- **A column block's row taken alone** (a lookup's, the keyed scan's, an index fetch's) goes
+  through `Block::row_into`, without the `Vec` its end was pushed onto.
+- **Inlining kept as it was.** `ColDir::row_one` stays inlined in `rows_into`
+  (`#[inline(always)]`), and `col_lens` keeps its one caller. A first form had a length pass for
+  `row_vec` that took `col_lens`' closures out of `rows_into`, and q17 with format 5 was +0.77%.
+
+**Measured.**
+- Gate (r40 against h19, two alternating pairs):
+  - Format 5: VACUUM -11.93 / -11.95%, ANALYZE -5.16 / -5.21%, the 22 +0.01 / -0.07%, the other
+    bulk steps within their spread.
+  - Switch off: within the spread. VACUUM -0.18 / 0.00%, ANALYZE 0.00 / 0.00%. q10 +5.04% in one
+    pair was h19's run that pair: 4.063 G against its 4.265 in the other.
+- Format 4 against format 5 on r40: VACUUM -8.2% with format 5 (was +4.1%), ANALYZE +0.8% (was
+  +6.3%).
+- q17 with format 5 (three alternating exact counts, an earlier form of the same code): -0.27%.
+
+**Tests.**
+- `colblock::tests::sections_give_their_rows_back` checks `decode_need` against
+  `row::decode_row_need` on every layout (NULLs, numerics of two scales, text, dates, booleans,
+  intervals, TID headers), for masks of all columns, some, none and more than the row's, and
+  `xmin_of`.
+- `parallel_scan::probe_keys_read_from_an_index` asserts, with `ROLL_COLBLOCKS=1`, that VACUUM
+  decoded rows from the columns (`NEED_BLOCK_ROWS`). A first form panicked there: an unmade row's
+  bytes were read from the batch.
+
+**Checks** on `c6f5b43084` (this code):
+- Quick-check (`QC_CHECKED=1`) with the switch off: 523 tests in 29 binaries, verify-checked,
+  regress, isolation, pg_dump, crash seeds 1-3 x 2.
+- Quick-check with the switch on (the diagnostic commit: 2,671 of 7,966 blocks written as column
+  blocks in regress): the same.
+- With the switch on, `disk_full`, the full-disk power cut with column blocks and the L0 merge's:
+  pass.
+- `tools/crash-binary.py` on r40 with `ROLL_COLBLOCKS=1`: seeds 1-5, `--power drop` seeds 1-5 and
+  `--kinds rewrite` seeds 1-5: pass.
+- The storage unit tests and `parallel_scan`, switch off and on, and clippy (nothing new in the
+  files changed): pass.
+
+**Also**: `ROLL_MEMTABLE_BYTES` isn't read anywhere anymore. The quick-check harness this work used
+set it, and doesn't now; HANDOFF's older entries that name it record how those runs were made. The
+repo's `tools/quick-check.sh` never set it.
 
 ## Storage format 5: the column encoder reads a string's one-byte length and a numeric's bytes without a copy call (`cand/a356-13`, agent 356)
 

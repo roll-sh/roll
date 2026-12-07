@@ -76,13 +76,13 @@ SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT id, t FROM a362_sf 
 SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT id FROM a362_ss ORDER BY d DESC, b) s;
 SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT id, k FROM a362_su ORDER BY b DESC, k NULLS FIRST) s;
 SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT id FROM a362_sf ORDER BY t) s;
--- (LIMIT / OFFSET here with a bound work_mem holds: a bounded sort whose bound doesn't fit
--- is merged from runs by PostgreSQL and not yet by the engine; HANDOFF, "Sorts and
--- aggregations over a scan, round 31".)
+-- (LIMIT / OFFSET: a bound work_mem holds, under the heap; and bounds it doesn't, which
+-- PostgreSQL sorts on tape, the rows of equal keys in its merge's order.)
 SELECT k, id FROM a362_sf ORDER BY k LIMIT 12 OFFSET 100;
-SELECT id, k FROM a362_sf ORDER BY k LIMIT 30 OFFSET 70;
+SELECT k, id FROM a362_sf ORDER BY k LIMIT 12 OFFSET 2000;
+SELECT id, k FROM a362_sf ORDER BY k LIMIT 30 OFFSET 700;
 SELECT k, id FROM a362_su ORDER BY k DESC OFFSET 29990;
-SELECT id, d, b FROM a362_ss ORDER BY d DESC, b LIMIT 8 OFFSET 96;
+SELECT id, d, b FROM a362_ss ORDER BY d DESC, b LIMIT 8 OFFSET 5996;
 RESET work_mem;
 -- past the heap model, workers off (PostgreSQL's serial plan): merged from runs at the
 -- default work_mem, sorted in memory with more
@@ -91,6 +91,7 @@ EXPLAIN (COSTS OFF) SELECT id FROM a362_sb ORDER BY k;
 SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT id FROM a362_sb ORDER BY k) s;
 SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT id FROM a362_sb ORDER BY k % 7, c DESC) s;
 SELECT k, id FROM a362_sb ORDER BY k LIMIT 10 OFFSET 2000;
+SELECT k, id FROM a362_sb ORDER BY k LIMIT 10 OFFSET 210000;
 SELECT k, id FROM a362_sb ORDER BY k DESC OFFSET 419992;
 SELECT k % 7 AS m, count(*), sum(c), md5(string_agg(id::text, ',')) FROM a362_sb GROUP BY 1 ORDER BY 1;
 SET work_mem = '64MB';
@@ -101,6 +102,7 @@ RESET work_mem;
 UPDATE a362_sb SET k = k + 1 WHERE id % 10 = 3;
 SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT id FROM a362_sb ORDER BY k) s;
 SELECT k, id FROM a362_sb ORDER BY k LIMIT 10 OFFSET 2000;
+SELECT k, id FROM a362_sb ORDER BY k LIMIT 10 OFFSET 210000;
 SELECT k, id FROM a362_sb ORDER BY k DESC OFFSET 419992;
 SELECT k % 7 AS m, count(*), sum(c), md5(string_agg(id::text, ',')) FROM a362_sb GROUP BY 1 ORDER BY 1;
 SELECT pg_stat_force_next_flush();

@@ -1667,9 +1667,12 @@ pub(crate) fn window_unsafe(p: &Plan) -> Option<Vec<bool>> {
         | Plan::Limit { input, .. }
         | Plan::Context { input, .. } => window_unsafe(input),
         Plan::Window { input, calls } => {
+            // (As `window_pushable`: a key compared under a collation of its own, the
+            // binder's `collated_key` of a nondeterministic one, is no such column: a clause
+            // comparing it otherwise could tell apart rows the partition holds together.)
             let key = |e: &Expr, j: usize| {
                 let mut e = e;
-                while let Expr::Relabel(x, _) | Expr::Collate(x, ..) = e {
+                while let Expr::Relabel(x, _) = e {
                     e = x;
                 }
                 matches!(e, Expr::Col(k, _) if *k == j)

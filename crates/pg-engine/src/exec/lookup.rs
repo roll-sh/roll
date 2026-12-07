@@ -688,7 +688,7 @@ impl Lookup {
                 // (Left to the kernel: the row made, then as `add` takes it.)
                 None => {
                     buf.clear();
-                    blk.rows_into(&[row], self.reads.as_deref(), buf, &mut Vec::with_capacity(1));
+                    blk.row_into(row, self.reads.as_deref(), buf);
                     return self.add(l, buf, out);
                 }
             }

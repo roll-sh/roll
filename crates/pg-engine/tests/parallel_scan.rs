@@ -515,7 +515,14 @@ fn probe_keys_read_from_an_index_inner() {
     // The table's files written again (VACUUM: in a store writing column blocks, storage
     // format 5, as column blocks, whose rows of other keys a scan passes over by their key
     // columns, `Scan::pass_keys`): the same rows, and every row counted as read still.
+    let need0 = pg_engine::exec::scan::NEED_BLOCK_ROWS.load(Relaxed);
     s.query("VACUUM bigk").unwrap();
+    if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
+        // (VACUUM's measure of a table in column blocks: the rows' indexed columns decoded from
+        // the blocks, `decode_table_row_need_block`, no row made; debug builds make them all.)
+        let decoded = pg_engine::exec::scan::NEED_BLOCK_ROWS.load(Relaxed) - need0;
+        assert!(cfg!(debug_assertions) || decoded > 0, "VACUUM's rows decoded from the columns: {decoded}");
+    }
     let blocks = || pg_engine::exec::parscan::KEYED_BLOCK_PASSED.load(Relaxed);
     let col_rows = || pg_engine::exec::parscan::COL_ROWS.load(Relaxed);
     let passed_cols = || pg_engine::exec::parscan::PASSED_COL_ROWS.load(Relaxed);
@@ -1036,6 +1043,31 @@ fn parallel_scans_of_modelled_heaps_inner() {
     }
     assert!(serial[0].len() > 100 && serial[3].len() == 12, "{:?} {:?}", serial[0].len(), serial[3]);
     assert!(serial[9][0].starts_with("ERROR: different vector dimensions 4 and 3"), "{:?}", serial[9]);
+    // A bound that doesn't fit work_mem: the sort goes to tape, as PostgreSQL's, which takes
+    // every row, so the workers drop none for it (its rows of equal keys come in the
+    // merge's order, the serial run's). The first: twenty tuples of 4 kB, ten of which fill
+    // 64 kB, so the sort is on tape before its heap could be made, and a bound small enough
+    // for a worker's chunk to have dropped rows had the sort's heap been in use (the same
+    // statement with a short string drops them: the heap is made at the 41st row).
+    s.query("SET work_mem = '64kB'").unwrap();
+    let skipped = pg_engine::exec::parscan::topk_skipped();
+    assert_eq!(out(&mut s, "SELECT id, left(s, 8) FROM vt ORDER BY v <-> '[3,1,4,1]' LIMIT 20").len(), 20);
+    assert!(pg_engine::exec::parscan::topk_skipped() > skipped, "the heap in use: workers drop rows");
+    for q in [
+        "SELECT id, repeat(s, 40) FROM vt ORDER BY v <-> '[3,1,4,1]' LIMIT 20",
+        "SELECT id, s FROM vt ORDER BY v <-> '[3,1,4,1]' LIMIT 600",
+        "SELECT id, g FROM vt ORDER BY v <=> '[1,1,0,2]' DESC LIMIT 300 OFFSET 2000",
+    ] {
+        s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+        let want = out(&mut s, q);
+        assert!(want.len() >= 20 && !want[0].starts_with("ERROR"), "{q}: {:?}", want.first().map(|r| &r[..r.len().min(80)]));
+        s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+        let (started, skipped) = (pg_engine::exec::parscan::started(), pg_engine::exec::parscan::topk_skipped());
+        assert_eq!(out(&mut s, q), want, "{q}");
+        assert!(pg_engine::exec::parscan::started() > started, "workers ran: {q}");
+        assert_eq!(pg_engine::exec::parscan::topk_skipped(), skipped, "a sort on tape takes every row: {q}");
+    }
+    s.query("RESET work_mem").unwrap();
     // After an update the heap isn't in key order: serial scans, in the model's order.
     s.query("UPDATE vt SET g = g + 1 WHERE id % 1000 = 0").unwrap();
     let started = pg_engine::exec::parscan::started();

@@ -5512,6 +5512,123 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## Sorts and groupings, round 32: arithmetic keys by kernels on the row path, a merge's sources read a few rows at a call (2026-12-06, agent 362)
+
+HANDOFF "Sorts and groupings, round 32" has what it means. Lane C, plain dist builds on
+`c26fdc9f8d`, the bulk script's 1M rows, G user instructions a statement, each pair
+alternated twice in one hold (both passes within 0.007 G): **n23** `cand/a362-19`'s code,
+**k24** with arithmetic by kernels on the row path, **r24** with the merge's sources reading
+a few rows at a call too.
+
+| statement | n23 | k24 | | r24 | |
+|---|---|---|---|---|---|
+| the 100,000 groups (`GROUP BY a % 100000`) | 2.533 | 2.246 | -11.4% | 2.246 | +0.0% |
+| `SELECT id ... ORDER BY a % 1000, c DESC OFFSET 999999` | 5.135 | 4.858 | -5.4% | 4.776 | -1.7% |
+| the same `LIMIT 10` | 3.312 | 3.031 | -8.5% | 3.031 | +0.0% |
+| the window query (`PARTITION BY a % 1000 ORDER BY c`) | 9.801 | 9.539 | -2.7% | 9.372 | -1.8% |
+| `SELECT a ... ORDER BY a OFFSET 999999` | 2.466 | 2.470 | +0.2% | 2.388 | -3.3% |
+| `SELECT b ... ORDER BY b OFFSET 999999` | 3.784 | 3.787 | +0.1% | 3.696 | -2.4% |
+| `count(DISTINCT b)` | 5.356 | 5.360 | +0.1% | 5.270 | -1.7% |
+| `SELECT id, a ... ORDER BY a LIMIT 10 OFFSET 99990` (on tape) | 4.164 | 4.178 | +0.3% | 4.091 | -2.1% |
+| `SELECT id, a ... ORDER BY a LIMIT 10 OFFSET 19990` | 3.319 | 3.327 | +0.3% | 3.326 | +0.1% |
+| `SELECT b, id ... ORDER BY b LIMIT 10 OFFSET 19990` | 3.223 | 3.232 | +0.3% | 3.232 | -0.0% |
+| `SELECT a ... ORDER BY a LIMIT 10` | 0.774 | 0.774 | +0.0% | 0.774 | +0.0% |
+| `SELECT * ... ORDER BY c DESC, id LIMIT 10` | 2.471 | 2.472 | +0.0% | 2.472 | +0.0% |
+
+Results equal in every cell of both pairs. TPC-H SF1's 22 (a warm-up pass, each query in its
+own window): n23 65.869 -> k24 65.865 G (q13 -0.6%, q20 -0.6%), k24 65.873 -> r24 65.860 G;
+every result hash equal in both.
+
+Against PostgreSQL 18.6 and pgrust (round 31's scouting numbers): the int sort 2.388 against
+1.948 and 3.059 (1.23x PostgreSQL), two keys 4.776 against 2.755 and 3.491 (1.73x), the
+100,000 groups 2.246 against 1.410 and 0.604 (3.72x pgrust), the window 9.372 against 4.307
+and 4.628 (2.18x), `count(DISTINCT b)` 5.270 against 5.146 and 2.895 (1.82x pgrust).
+
+## A Sort under a LIMIT as tuplesort runs it: the heap, the tape or a quicksort by its memory (2026-12-06, agent 362)
+
+HANDOFF "A Sort under a LIMIT as tuplesort runs it" has what it means. The golden
+`a362_bounded_sort` holds these plans' EXPLAIN ANALYZE lines as PostgreSQL 18.6 prints them.
+
+### Sort Method of the golden's 45 plans (`bs`: 30,000 rows of `(id, k, f, t)`, `k` of 40 values; `bsa` / `bsd`: 12,000 rows, `k` rising / falling; `bst`: 5,000 rows, `t` of 10 characters, `u` of 100; `bsb`: 300,000 rows; "top-N": top-N heapsort Memory, "tape": external merge Disk)
+
+| work_mem | statement | PostgreSQL 18.6, and the engine now | the engine before |
+|---|---|---|---|
+| 4 MB | `SELECT k, id FROM bsa ORDER BY k LIMIT 100` | top-N 28kB | the same |
+| 4 MB | `SELECT k, id FROM bsd ORDER BY k LIMIT 100` | top-N 32kB | top-N 28kB |
+| 4 MB | `SELECT k, id FROM bs ORDER BY k LIMIT 100` | top-N 31kB | top-N 28kB |
+| 4 MB | `SELECT k, id FROM bsa ORDER BY k LIMIT 400` | top-N 40kB | the same |
+| 4 MB | `SELECT k, id FROM bsd ORDER BY k LIMIT 400` | top-N 56kB | top-N 40kB |
+| 4 MB | `SELECT k, id FROM bs ORDER BY k LIMIT 400` | top-N 51kB | top-N 40kB |
+| 4 MB | `SELECT k, id FROM bsa ORDER BY k LIMIT 1000` | top-N 88kB | the same |
+| 4 MB | `SELECT k, id FROM bsd ORDER BY k LIMIT 1000` | top-N 127kB | top-N 88kB |
+| 4 MB | `SELECT k, id FROM bs ORDER BY k LIMIT 1000` | top-N 115kB | top-N 88kB |
+| 4 MB | `SELECT k, id FROM bsa ORDER BY k LIMIT 5000` | top-N 580kB | the same |
+| 4 MB | `SELECT k, id FROM bsd ORDER BY k LIMIT 5000` | top-N 775kB | top-N 580kB |
+| 4 MB | `SELECT k, id FROM bs ORDER BY k LIMIT 5000` | top-N 713kB | top-N 580kB |
+| 4 MB | `SELECT k, id FROM (… id <= 800) g ORDER BY k LIMIT 400` | quicksort 56kB | the same |
+| 4 MB | `SELECT k, id FROM (… id <= 801) g ORDER BY k LIMIT 400` | top-N 51kB | top-N 40kB |
+| 4 MB | `SELECT k, id FROM (… id <= 0) g ORDER BY k LIMIT 400` | quicksort 25kB | the same |
+| 4 MB | `SELECT id FROM bst ORDER BY id LIMIT 100` | top-N 25kB | top-N 28kB |
+| 4 MB | `SELECT t FROM bst ORDER BY t LIMIT 100` | still in progress 0kB | top-N 31kB |
+| 4 MB | `SELECT u FROM bst ORDER BY u DESC LIMIT 100` | still in progress 0kB | top-N 49kB |
+| 4 MB | `SELECT t FROM (… id <= 150) g ORDER BY t LIMIT 100` | quicksort 25kB | quicksort 34kB |
+| 4 MB | `SELECT t FROM (… id <= 250) g ORDER BY t DESC LIMIT 100` | top-N 23kB | top-N 31kB |
+| 4 MB | `SELECT t, id FROM bst ORDER BY t LIMIT 400` | top-N 40kB | top-N 50kB |
+| 4 MB | `SELECT id, u FROM bst ORDER BY u LIMIT 400` | top-N 78kB | top-N 121kB |
+| 4 MB | `SELECT id, t FROM bst ORDER BY t COLLATE "C" LIMIT 400` | top-N 53kB | top-N 62kB |
+| 4 MB | `SELECT id, t FROM bst ORDER BY lower(t) LIMIT 400` | top-N 53kB | top-N 62kB |
+| 4 MB | `SELECT id FROM bst ORDER BY id % 7, t LIMIT 400` | top-N 70kB | top-N 53kB |
+| 64 kB | `SELECT k, id FROM bs ORDER BY k LIMIT 400` | top-N 51kB | top-N 40kB |
+| 64 kB | `SELECT k, id FROM bs ORDER BY k LIMIT 511` | top-N 58kB | top-N 44kB |
+| 64 kB | `SELECT k, id FROM bs ORDER BY k LIMIT 512` | top-N 58kB | top-N 69kB |
+| 64 kB | `SELECT k, id FROM bs ORDER BY k LIMIT 1000` | top-N 64kB | top-N 88kB |
+| 64 kB | `SELECT k, id FROM bs ORDER BY k LIMIT 1023` | top-N 65kB | top-N 88kB |
+| 64 kB | `SELECT k, id FROM bs ORDER BY k LIMIT 1024` | tape 576kB | top-N 137kB |
+| 64 kB | `SELECT k, id FROM bs ORDER BY k LIMIT 2012` | tape 576kB | top-N 175kB |
+| 64 kB | `SELECT k FROM bs ORDER BY k LIMIT 1023` | top-N 49kB | top-N 88kB |
+| 64 kB | `SELECT k FROM bs ORDER BY k LIMIT 1024` | top-N 64kB | top-N 137kB |
+| 64 kB | `SELECT k FROM bs ORDER BY k LIMIT 1364` | top-N 64kB | top-N 150kB |
+| 64 kB | `SELECT k FROM bs ORDER BY k LIMIT 1365` | tape 392kB | top-N 150kB |
+| 64 kB | `SELECT k FROM bs ORDER BY k LIMIT 4000` | tape 392kB | top-N 349kB |
+| 64 kB | `SELECT t, id FROM bs ORDER BY t LIMIT 400` | top-N 53kB | top-N 46kB |
+| 64 kB | `SELECT * FROM bs ORDER BY f, k LIMIT 400` | top-N 65kB | top-N 62kB |
+| 64 kB | `SELECT t, id FROM bs ORDER BY t LIMIT 500` | top-N 53kB | top-N 52kB |
+| 64 kB | `SELECT * FROM bs ORDER BY f, k LIMIT 500` | tape 1560kB | top-N 71kB |
+| 64 kB | `SELECT t, id FROM bs ORDER BY t LIMIT 600` | tape 1256kB | top-N 81kB |
+| 64 kB | `SELECT * FROM bs ORDER BY f, k LIMIT 600` | tape 1560kB | top-N 105kB |
+| 4 MB | `SELECT k, id FROM bsb ORDER BY k LIMIT 10 OFFSET 60000` | tape 5304kB | top-N 5417kB |
+| 4 MB | `SELECT k, id FROM bsb ORDER BY k LIMIT 10 OFFSET 120000` | tape 5304kB | top-N 10832kB |
+
+39 of the 45 lines were other than PostgreSQL's, and 100 lines of the script's results (the
+rows of equal keys where the sort goes to tape); none are now.
+
+### What it costs (plain dist of `c26fdc9f8d` b22, the change on it n23 `9a2c3d41b1`; b22 n23 b22 n23 in one hold, lane C; 1M rows, G user instructions, both passes within 0.006 G)
+
+| statement | b22 | n23 | |
+|---|---|---|---|
+| `SELECT a FROM bulk ORDER BY a LIMIT 10` | 0.768 | 0.774 | +0.8% |
+| `SELECT * FROM bulk ORDER BY c DESC, id LIMIT 10` | 2.460 | 2.471 | +0.5% |
+| `SELECT id FROM bulk ORDER BY a % 1000, c DESC LIMIT 10` | 3.301 | 3.312 | +0.3% |
+| `SELECT id, a FROM bulk ORDER BY a LIMIT 10 OFFSET 19990` | 3.300 | 3.320 | +0.6% |
+| `SELECT b, id FROM bulk ORDER BY b LIMIT 10 OFFSET 19990` | 3.195 | 3.223 | +0.9% |
+| `SELECT id, a FROM bulk ORDER BY a LIMIT 10 OFFSET 99990` | 4.303 | 4.164 | -3.3%, and PostgreSQL's row (`472321, 9999`; b22 gave `772321, 9999`): 100,000 tuples don't fit 4 MB, `external merge  Disk: 17672kB` |
+| `SELECT a FROM bulk ORDER BY a OFFSET 999999` (no bound) | 2.462 | 2.466 | +0.1% |
+| `SELECT b FROM bulk ORDER BY b OFFSET 999999` | 3.781 | 3.784 | +0.1% |
+| `SELECT id FROM bulk ORDER BY a % 1000, c DESC OFFSET 999999` | 5.133 | 5.135 | +0.0% |
+| `count(DISTINCT b)` | 5.342 | 5.356 | +0.3% |
+| the 100,000 groups | 2.536 | 2.533 | -0.1% |
+| the window query | 9.807 | 9.799 | -0.1% |
+
+The sorts under a LIMIT pay for the count: each of the first rows (twice the bound and one at
+most) is sized as PostgreSQL sizes its tuple, and a worker asks whether the heap is in use
+before it drops a row. A first version split `ExtSort::put` in two and cost the unbounded
+sorts 0.4 - 1.0% (its key loop inlined into the Sort node); `put` keeps its body.
+
+TPC-H SF1, the 22 (a warm-up pass, each query in its own window): 65.923 -> 65.857 G (-0.10%),
+every result hash equal; the largest q13 -1.14%, q11 +0.60%, q09 -0.30%. pgbench select-only,
+8 clients, scale 32, state b, instructions a read, b22 n23 b22 n23: 35,279, 35,473, 36,067,
+35,275 (5.8 foreign cores on the lane).
+
 ## Sorts and aggregations over a scan, round 31: fixed-width sort keys as numbers, the rows from the scan's chunks; a scouting pass outside TPC-H (2026-12-05, agent 362)
 
 HANDOFF "Sorts and aggregations over a scan, round 31" has what it means. Lane C, a server on
@@ -7184,6 +7301,123 @@ Exact counts with format 5 (three runs each, alternating, G): q11 r31 1.6362, 1.
 17,618; `roll-flush` 20,906 / 27,051. In `roll-flush`: `encode_in` 0 / 3,562, `rows_into` 0 /
 1,290, its header closure 0 / 262, `put_ints` 0 / 296, `encode_lens` 0 / 285, `add_from` 2,601 /
 2,872, LZ4 `compress_internal` 4,460 / 3,456.
+
+## Storage format 5, cand/a356-14: VACUUM and ANALYZE over column blocks (2026-12-06, agent 356)
+
+HANDOFF "Storage format 5: VACUUM decodes indexed columns straight from column blocks ...". Plain dist
+on `1303d649ef`: **h19** that head, **r40** the candidate (`c6f5b43084`). Lanes and windows as
+cand/a356-4's. The bulk script's VACUUM and ANALYZE run on its table in column blocks: origin's bulk
+DELETE rewrite still writes columns.
+
+**Switch off, r40 against h19** (two alternating pairs):
+
+```
+bulk (G instructions; pair 1, pair 2)   foreign max per round: {'1': 4.0, '2': 4.02}
+  copy_in                6.2902/6.2903 +0.00%   6.2900/6.2900 -0.00%
+  create_index           2.9187/2.9236 +0.17%   2.9477/2.9198 -0.95%
+  create_unique_index    1.6201/1.6223 +0.14%   1.6223/1.6223 -0.00%
+  copy_out               2.0516/2.0516 +0.00%   2.0516/2.0516 +0.00%
+  insert_select          4.2762/4.2761 -0.00%   4.2762/4.2762 -0.00%
+  update_half            10.0346/10.0342 -0.00%   10.0458/10.0462 +0.00%
+  delete_quarter         3.6192/3.6192 -0.00%   3.6193/3.6191 -0.01%
+  vacuum                 1.3076/1.3053 -0.18%   1.3053/1.3053 +0.00%
+  analyze                0.4044/0.4044 +0.00%   0.4044/0.4044 -0.00%
+  count_after            0.2796/0.2795 -0.02%   0.2796/0.2796 -0.00%
+  seq_count              0.1337/0.1337 +0.01%   0.1337/0.1337 +0.00%
+  seq_sum                0.2568/0.2567 -0.03%   0.2567/0.2567 +0.00%
+  count_star             0.1337/0.1336 -0.05%   0.1335/0.1336 +0.06%
+  sum_a                  0.2566/0.2566 +0.02%   0.2566/0.2566 +0.00%
+  truncate               0.0038/0.0039 +1.52%   0.0039/0.0039 +0.08%
+  drop_table             0.0024/0.0052 +115.08%   0.0024/0.0052 +116.01%
+tpch (G instructions per query)
+  q01 6.0595/6.0595 -0.00%   6.0595/6.0597 +0.00%
+  q02 1.5265/1.5276 +0.07%   1.5261/1.5276 +0.10%
+  q03 3.2380/3.2360 -0.06%   3.2380/3.2360 -0.06%
+  q04 0.9209/0.9209 +0.01%   0.9210/0.9209 -0.01%
+  q05 1.7836/1.7825 -0.06%   1.7830/1.7833 +0.02%
+  q06 2.6939/2.6939 +0.00%   2.6939/2.6940 +0.01%
+  q07 2.2227/2.2227 -0.00%   2.2227/2.2230 +0.01%
+  q08 1.0269/1.0274 +0.05%   1.0267/1.0267 +0.01%
+  q09 6.9003/6.9050 +0.07%   6.9009/6.9058 +0.07%
+  q10 4.2650/4.2681 +0.07%   4.0627/4.2673 +5.04%
+  q11 0.4827/0.4838 +0.24%   0.4822/0.4867 +0.92%
+  q12 5.7101/5.7058 -0.07%   5.7062/5.7055 -0.01%
+  q13 3.5159/3.5517 +1.02%   3.5396/3.5551 +0.44%
+  q14 0.9654/0.9661 +0.07%   0.9658/0.9658 +0.00%
+  q15 1.0488/1.0489 +0.01%   1.0490/1.0490 -0.00%
+  q16 1.9598/1.9600 +0.01%   1.9598/1.9597 -0.00%
+  q17 1.3202/1.3205 +0.02%   1.3203/1.3204 +0.00%
+  q18 13.8782/13.8795 +0.01%   13.8761/13.8789 +0.02%
+  q19 0.3620/0.3621 +0.02%   0.3621/0.3621 +0.01%
+  q20 0.5402/0.5403 +0.02%   0.5402/0.5403 +0.01%
+  q21 4.6910/4.6909 -0.00%   4.6859/4.6907 +0.10%
+  q22 0.4453/0.4450 -0.08%   0.4450/0.4450 +0.00%
+rg 490339/490643 +0.06% (foreign 1.83/2.53) 490869/490874 +0.00% (foreign 3.16/3.13)
+rk 3801020/3668195 -3.49% (foreign 0.84/0.82) 3811775/3805494 -0.16% (foreign 2.87/3.13)
+pt 41994/42030 +0.09% (foreign 1.42/2.16) 42199/42249 +0.12% (foreign 1.97/2.66)
+```
+
+**Format 5, r40 against h19** (two alternating pairs):
+
+```
+tpch format 5 h19 r40
+  q01 3.9831/3.9833 +0.01%   3.9831/3.9832 +0.00%
+  q02 1.4262/1.4330 +0.47%   1.4257/1.4250 -0.05%
+  q03 3.0513/3.0492 -0.07%   3.0521/3.0499 -0.07%
+  q04 0.8873/0.8871 -0.02%   0.8879/0.8871 -0.08%
+  q05 1.8047/1.8036 -0.06%   1.8048/1.8036 -0.07%
+  q06 2.4213/2.4210 -0.01%   2.4210/2.4210 +0.00%
+  q07 2.0406/2.0397 -0.04%   2.0402/2.0398 -0.02%
+  q08 0.9995/0.9990 -0.04%   0.9993/0.9991 -0.02%
+  q09 6.6427/6.6404 -0.04%   6.6433/6.6417 -0.02%
+  q10 3.2967/3.2893 -0.22%   3.2915/3.2943 +0.08%
+  q11 0.4466/0.4401 -1.46%   0.4406/0.4408 +0.05%
+  q12 3.6104/3.6175 +0.20%   3.6241/3.6177 -0.18%
+  q13 3.5147/3.5190 +0.12%   3.5370/3.5156 -0.61%
+  q14 1.1549/1.1524 -0.21%   1.1535/1.1525 -0.08%
+  q15 0.9831/0.9849 +0.18%   0.9827/0.9827 -0.01%
+  q16 1.9682/1.9690 +0.04%   1.9681/1.9687 +0.03%
+  q17 0.5853/0.5836 -0.29%   0.5852/0.5839 -0.23%
+  q18 13.7534/13.7588 +0.04%   13.7574/13.7525 -0.04%
+  q19 0.3339/0.3337 -0.05%   0.3337/0.3337 -0.00%
+  q20 0.5213/0.5210 -0.06%   0.5208/0.5209 +0.01%
+  q21 4.2422/4.2484 +0.14%   4.2510/4.2494 -0.04%
+  q22 0.4286/0.4279 -0.17%   0.4286/0.4283 -0.07%
+  the 22 58.096/58.102 +0.01%   58.132/58.091 -0.07%
+bulk format 5
+  copy_in              6.2900/6.2900 -0.00%   6.2902/6.2900 -0.00%
+  create_index         2.8931/2.9463 +1.84%   2.9116/2.9303 +0.64%
+  create_unique_index  1.6216/1.6223 +0.05%   1.6223/1.6223 -0.00%
+  copy_out             2.0516/2.0516 -0.00%   2.0516/2.0516 -0.00%
+  insert_select        4.2862/4.2860 -0.00%   4.2863/4.2862 -0.00%
+  update_half          10.0323/10.0356 +0.03%   10.0369/10.0698 +0.33%
+  delete_quarter       4.3438/4.3440 +0.01%   4.3437/4.3440 +0.01%
+  vacuum               1.3602/1.1979 -11.93%   1.3603/1.1977 -11.95%
+  analyze              0.4297/0.4076 -5.16%   0.4298/0.4074 -5.21%
+  count_after          0.2155/0.2156 +0.05%   0.2155/0.2155 -0.01%
+  seq_count            0.1281/0.1281 -0.00%   0.1281/0.1281 -0.03%
+  seq_sum              0.2086/0.2086 +0.00%   0.2086/0.2086 +0.01%
+  count_star           0.1279/0.1279 -0.00%   0.1280/0.1280 +0.01%
+  sum_a                0.2084/0.2084 +0.01%   0.2084/0.2084 +0.01%
+  truncate             0.0034/0.0039 +16.15%   0.0039/0.0038 -2.87%
+  drop_table           0.0060/0.0024 -59.52%   0.0060/0.0060 +0.25%
+```
+
+**On the way** (the same base, `9448fc735c`; bulk script with format 5, G):
+- First form (r37): VACUUM -13.4%, ANALYZE -3.9%, but q17 with format 5 +0.77% and format 4's
+  VACUUM +1.10%. `ColDir::col_lens`' closures had left `rows_into` (+337 samples out of line against
+  -365 in it) and `row_one` had gone out of line (+70).
+- r38, with those back in line: q17 -0.24% (exact counts, three alternating), ANALYZE -5.4%, but
+  format 4's VACUUM still +1.03% (1.3068 -> 1.3203 G, every run). With the no-padding pair
+  (`NOJCC=1`, h18n / r38n) it was the same, +1.02% (1.2769 -> 1.2900 G): real work, not placement.
+- r39, with the measure loop compiled once for each value of `fast`: format 4's VACUUM -0.06%
+  (1.3067 -> 1.3060 G), and a sampled row's `Block::row_vec` out of line for format 4's ANALYZE
+  (+0.19% before it, +0.16% without the jump padding too).
+
+**ANALYZE ten times in one step** (`an10`; all threads on the server's CPUs, `instructions:upp`, r35,
+samples of the statement's thread): format 4 19,690, format 5 21,080. `Cursor::run_into_cols` +2,797
+against format 4's `run_rows_to` -3,640; `ColDir::value` +392, `rows_into` +175; the allocations about
++900 (`_mi_heap_realloc_zero` +245, `mi_free` +148, `RawVec` growth +232, `mi_heap_umalloc` +95).
 
 ## Storage format 5, cand/a356-13: the encoder's strings and numerics without a copy call (2026-12-05, agent 356)
 

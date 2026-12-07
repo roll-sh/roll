@@ -58,7 +58,9 @@ pub fn open(plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<BoxNode> {
     let mut need = ctx.need.take();
     // (Under EXPLAIN ANALYZE a join or a window is told what its parent reads all the
     // same: the Sorts below count their tuples by it.)
-    if need.is_none() && matches!(**plan, Plan::Join { .. } | Plan::Project { .. } | Plan::Filter { .. } | Plan::Window { .. }) {
+    if need.is_none()
+        && matches!(**plan, Plan::Join { .. } | Plan::Project { .. } | Plan::Filter { .. } | Plan::Window { .. } | Plan::Barrier { .. })
+    {
         need = ctx.logical_need.take();
     }
     let mut node = crate::stack::guard(|| open_node(plan, need.as_deref(), ctx))?;
@@ -75,7 +77,10 @@ pub fn open(plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<BoxNode> {
 pub fn open_need(plan: &Arc<Plan>, need: Option<Vec<bool>>, ctx: &ExecCtx) -> Result<BoxNode> {
     if !ctx.instrumented() {
         ctx.need.set(need.map(Rc::from));
-    } else if matches!(**plan, Plan::Sort { .. } | Plan::Join { .. } | Plan::Project { .. } | Plan::Filter { .. } | Plan::Window { .. }) {
+    } else if matches!(
+        **plan,
+        Plan::Sort { .. } | Plan::Join { .. } | Plan::Project { .. } | Plan::Filter { .. } | Plan::Window { .. } | Plan::Barrier { .. }
+    ) {
         ctx.logical_need.set(need.map(Rc::from));
     }
     open(plan, ctx)
@@ -471,7 +476,8 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             narrow: None,
             target: None,
         }),
-        Plan::Barrier { input, .. } => return open(input, ctx),
+        // (Its row is its input's: what is read of it is read of that.)
+        Plan::Barrier { input, .. } => return open_need(input, need.map(<[bool]>::to_vec), ctx),
         Plan::Context {
             input,
             frame,
@@ -625,6 +631,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                 plain: None,
                 whole: false,
                 run: None,
+                kernels: None,
             })
         }
         Plan::ProjectSet { input, exprs, srfs } => Box::new(ProjectSetNode {
@@ -2799,7 +2806,7 @@ struct ProjectNode {
     computed: Option<(usize, Vec<Option<usize>>)>,
     tried: bool,
     /// A bounded sort above's wish (`topk_below`), for the scan when the key is computed there.
-    topk: Option<super::TopK>,
+    topk: Option<super::TopWish>,
     /// Per expression, the input column it is when no other expression reads that column:
     /// moved out of the input row rather than copied (`NOT_MOVED`: evaluated). None: every
     /// expression is evaluated (decided at the first row, `project_moves`).
@@ -2819,6 +2826,8 @@ struct ProjectNode {
     /// The scan's rows a batch at a call (`Node::next_run`) once it reads its chunks so, in
     /// reverse: taken from the end.
     run: Option<Vec<Row>>,
+    /// The arithmetic among `exprs` as kernels (`arith_kernels`), made at the first row.
+    kernels: Option<Box<[Option<super::kernel::K>]>>,
 }
 
 /// Before `input`'s first row, for a reader of all its rows in their order (a sort, an
@@ -2885,12 +2894,42 @@ fn projected_item(p: &mut ProjectNode, ctx: &ExecCtx) -> Result<Option<super::pi
         Some(Item::Part(x)) => Some(Item::Part(x)),
         Some(Item::Row(r, l)) => Some(Item::Row(
             match &p.moves {
-                Some(m) => project_moving(&p.exprs, m, r, ctx)?,
+                Some(m) => project_moving(&p.exprs, m, p.kernels.as_deref(), r, ctx)?,
                 None => eval_all(&p.exprs, &r, ctx)?,
             },
             l,
         )),
     })
+}
+
+/// The arithmetic among `exprs` as kernels (`kernel::K::Int`, `K::Num`: integer + − × % and
+/// numeric + − × computed as numbers), for a node that evaluates its expressions a row at a
+/// time (a projection's outputs, a grouping's keys, a sort's keys that aren't columns);
+/// None: there is none. `eval` of `a % 1000` made a value of each operand, checked the
+/// call's strictness and called the function through its definition, about 600
+/// instructions; the kernel reads the column's number and makes the result.
+pub(super) fn arith_kernels<'a>(exprs: impl Iterator<Item = &'a Expr>) -> Option<Box<[Option<super::kernel::K>]>> {
+    use super::kernel::K;
+    let ks: Box<[Option<K>]> = exprs
+        .map(|e| match e {
+            Expr::Call(..) => super::kernel::compile(e).filter(|k| matches!(k, K::Int { .. } | K::Num { .. })),
+            _ => None,
+        })
+        .collect();
+    ks.iter().any(Option::is_some).then_some(ks)
+}
+
+/// `eval` of `e` over `row`: by its kernel `k` (`arith_kernels`) where it has one and the
+/// kernel computes the value (it leaves a zero divisor, an overflow and whatever else isn't
+/// plain numbers to `eval`, which reports it).
+#[inline]
+pub(super) fn eval_with(k: Option<&super::kernel::K>, e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
+    if let Some(k) = k
+        && let Some(v) = k.run(row)
+    {
+        return Ok(v);
+    }
+    eval(e, row, ctx)
 }
 
 /// `ProjectNode::moves` of `exprs`: None when no column can move.
@@ -2920,7 +2959,7 @@ fn project_moves(exprs: &[Expr]) -> Option<Box<[u32]>> {
 /// The projection of `r` with `moves`: the evaluated expressions first, in order (they read
 /// the row whole), then the moved columns taken out of it.
 #[inline(never)]
-fn project_moving(exprs: &[Expr], moves: &[u32], mut r: Row, ctx: &ExecCtx) -> Result<Row> {
+fn project_moving(exprs: &[Expr], moves: &[u32], kernels: Option<&[Option<super::kernel::K>]>, mut r: Row, ctx: &ExecCtx) -> Result<Row> {
     // Bound retained slot storage when a narrow result comes from a wide input.
     if r.capacity() <= moves.len().saturating_mul(3) && moves.iter().enumerate().all(|(i, &m)| {
         m != NOT_MOVED && (m as usize) < r.len() && (i == 0 || moves[i - 1] < m)
@@ -2934,11 +2973,11 @@ fn project_moving(exprs: &[Expr], moves: &[u32], mut r: Row, ctx: &ExecCtx) -> R
         return Ok(r);
     }
     let mut out = Vec::with_capacity(exprs.len());
-    for (e, &m) in exprs.iter().zip(moves) {
+    for (i, (e, &m)) in exprs.iter().zip(moves).enumerate() {
         out.push(match e {
             // (An output nothing reads, `open_node`'s NULL: no call to `eval`.)
             Expr::Const(Value::Null, _) => Value::Null,
-            _ if m == NOT_MOVED || m as usize >= r.len() => eval(e, &r, ctx)?,
+            _ if m == NOT_MOVED || m as usize >= r.len() => eval_with(kernels.and_then(|k| k[i].as_ref()), e, &r, ctx)?,
             _ => Value::Null,
         });
     }
@@ -2988,7 +3027,7 @@ mod projection_tests {
                 let want: Vec<_> = moves.iter().map(|&i| values[i as usize].clone()).collect();
                 let row = Vec::from(values);
                 let (ptr, cap) = (row.as_ptr(), row.capacity());
-                let out = project_moving(&exprs, &moves, row, ctx).unwrap();
+                let out = project_moving(&exprs, &moves, None, row, ctx).unwrap();
                 assert_eq!(out, want);
                 if cap <= moves.len().saturating_mul(3) {
                     assert_eq!((out.as_ptr(), out.capacity()), (ptr, cap));
@@ -3001,7 +3040,7 @@ mod projection_tests {
             let (kept, discarded) = (Arc::downgrade(&keep), Arc::downgrade(&discard));
             let mut row = vec![Value::Text(discard), Value::Null, Value::Text(keep)];
             row.resize(128, Value::Null);
-            let out = project_moving(&[col(1), col(2)], &[1, 2], row, ctx).unwrap();
+            let out = project_moving(&[col(1), col(2)], &[1, 2], None, row, ctx).unwrap();
             assert_eq!(out, vec![Value::Null, Value::text("keep")]);
             assert_eq!(out.capacity(), 2, "wide input storage is not retained");
             assert!(discarded.upgrade().is_none(), "unselected values dropped before returning");
@@ -3059,7 +3098,7 @@ mod projection_tests {
                 let row = vec![Value::text("zero"), Value::Null, Value::text("two")];
                 let moves = project_moves(&exprs).unwrap();
                 let want = eval_all(&exprs, &row, ctx);
-                let got = project_moving(&exprs, &moves, row, ctx);
+                let got = project_moving(&exprs, &moves, None, row, ctx);
                 match (got, want) {
                     (Ok(g), Ok(w)) => assert_eq!(g, w),
                     (Err(g), Err(w)) => assert_eq!((g.code, &g.message), (w.code, &w.message)),
@@ -3087,7 +3126,7 @@ mod projection_tests {
             let mut p = ProjectNode {
                 input: Box::new(Items([Item::Part(part), Item::Row(row, 2)].into())),
                 exprs: vec![col(0), col(2)], moves: Some(vec![0, 2].into_boxed_slice()),
-                computed: None, tried: true, topk: None, piped: true, passed: false, plain: None, whole: false, run: None,
+                computed: None, tried: true, topk: None, piped: true, passed: false, plain: None, whole: false, run: None, kernels: None,
             };
             match projected_item(&mut p, ctx).unwrap().unwrap() {
                 Item::Part(part) => {
@@ -3184,7 +3223,7 @@ impl ProjectNode {
         }
         // Large bounds build worker heaps without discarding rows. Their shallow slots
         // alone must fit work_mem before enabling numeric column computation.
-        let numeric = self.topk.is_some_and(|t| super::parscan::topk_slots_fit(t.k, super::workmem::work_mem(ctx) as usize))
+        let numeric = self.topk.as_ref().is_some_and(|w| super::parscan::topk_slots_fit(w.t.k, super::workmem::work_mem(ctx) as usize))
             && self.exprs.iter().all(direct_numeric_col);
         let mut kernels = Vec::new();
         let places: Vec<Option<usize>> = self
@@ -3224,7 +3263,7 @@ impl ProjectNode {
             })
             .collect();
         // (The sort's key among the computed values.)
-        let topk = self.topk.and_then(|t| Some(super::TopK { col: (*places.get(t.col)?)?, ..t }));
+        let topk = self.topk.as_ref().and_then(|w| Some(super::TopWish { t: super::TopK { col: (*places.get(w.t.col)?)?, ..w.t }, heap: w.heap.clone() }));
         if let Some(base) = self.input.compute_in_workers(super::Computed { extra: kernels, drop, raw, topk, any_order: false, proj: None, whole: false }, ctx)? {
             self.computed = Some((base, places));
         }
@@ -3381,10 +3420,11 @@ impl Node for ProjectNode {
     }
 
     fn restart(&mut self, ctx: &ExecCtx) -> Result<()> {
-        let ProjectNode { input, exprs, computed, tried, topk, moves, piped, passed, plain, whole, run } = self;
+        let ProjectNode { input, exprs, computed, tried, topk, moves, piped, passed, plain, whole, run, kernels } = self;
         if let Some(p) = plain.take() {
             *exprs = p;
         }
+        *kernels = None;
         *whole = false;
         *run = None;
         *computed = None;
@@ -3399,6 +3439,9 @@ impl Node for ProjectNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         if !self.tried {
             self.compute_below(ctx)?;
+            // (Of the expressions as they are evaluated from here: over the rows the input
+            // makes for them.)
+            self.kernels = arith_kernels(self.exprs.iter());
         }
         let r = match &mut self.run {
             None => self.input.next(ctx)?,
@@ -3433,9 +3476,16 @@ impl Node for ProjectNode {
             return Ok(Some(out));
         }
         if let Some(m) = &self.moves {
-            return project_moving(&self.exprs, m, r, ctx).map(Some);
+            return project_moving(&self.exprs, m, self.kernels.as_deref(), r, ctx).map(Some);
         }
-        Ok(Some(eval_all(&self.exprs, &r, ctx)?))
+        let Some(ks) = &self.kernels else {
+            return Ok(Some(eval_all(&self.exprs, &r, ctx)?));
+        };
+        let mut out = Vec::with_capacity(self.exprs.len());
+        for (e, k) in self.exprs.iter().zip(ks.iter()) {
+            out.push(eval_with(k.as_ref(), e, &r, ctx)?);
+        }
+        Ok(Some(out))
     }
 
     /// (Only when the projection is the input's columns as they are.)
@@ -3505,8 +3555,8 @@ impl Node for ProjectNode {
         projected_item(self, ctx)
     }
 
-    fn topk_below(&mut self, t: super::TopK) -> bool {
-        if self.tried || (t.keep_ties && !self.exprs.iter().all(direct_numeric_col)) {
+    fn topk_below(&mut self, t: super::TopWish) -> bool {
+        if self.tried || (t.t.keep_ties && !self.exprs.iter().all(direct_numeric_col)) {
             return false;
         }
         self.topk = Some(t);
@@ -3917,12 +3967,73 @@ pub fn sort_rows_bounded(
     Ok(sorted.into_iter().map(|(_, r)| r).collect())
 }
 
-/// `sort_rows_bounded` of the input's rows (`bound` > 0), read a row at a time into
-/// tuplesort's bounded sort (`pgsort::Bounded`), so that only the rows that may still be
-/// among the first `bound` are kept: the same rows in the same order.
-/// (Also the rows read, those a parallel scan's heap skipped included.)
-fn sort_input_bounded(input: &mut BoxNode, keys: &[SortKey], bound: usize, ctx: &ExecCtx) -> Result<(Vec<Row>, usize)> {
-    let mut f = |a: &(Vec<Value>, Row), b: &(Vec<Value>, Row)| -> Result<Ordering> {
+/// The most bytes (t_len) a sort's tuple of these columns can have, when every one is of a
+/// fixed width (None: a varlena among them): the header with a null bitmap, each column
+/// read above at its width with a full alignment's padding, and the keys that aren't
+/// columns (the tuple's resjunk columns) the same way. Not the exact length: an upper bound.
+fn bounded_tuple_max(types: &[crate::types::DataType], mask: Option<&[bool]>, keys: &[SortKey]) -> Option<i64> {
+    let fixed = |t: &crate::types::DataType| {
+        let l = crate::catalog::relsize::typlen(t) as i64;
+        (l > 0).then_some(l + 7)
+    };
+    let mut data = 0i64;
+    for (i, t) in types.iter().enumerate() {
+        if mask.is_none_or(|m| m.get(i).copied().unwrap_or(false)) {
+            data += fixed(t)?;
+        }
+    }
+    let mut natts = types.len() as i64;
+    for k in keys.iter().filter(|k| !matches!(k.expr, Expr::Col(..))) {
+        data += fixed(&k.expr.ty())?;
+        natts += 1;
+    }
+    Some(24 + (natts / 8 + 1 + 7) / 8 * 8 + 8 + data)
+}
+
+/// What a bounded sort of its input came to (`sort_input_bounded`).
+enum BoundedSort {
+    /// Sorted in memory (its first `bound` rows; a quicksort of them all or the bounded
+    /// heap), with tuplesort_get_stats's method and kilobytes.
+    Mem(Vec<Row>, (super::extsort::SortMethod, u64)),
+    /// Its tuples went to tape before a bounded heap could be made: a sort of them all,
+    /// every row put, to `finish`; and how its rows are held narrowed.
+    Tape(Box<super::extsort::ExtSort>, Option<(Narrow, Vec<SortKey>)>),
+}
+
+/// A bounded tuplesort (`bound` > 0: a LIMIT above) of the input's rows, read a row at a
+/// time, as tuplesort.c's puttuple_common runs it. While every tuple is in memory
+/// (TSS_INITIAL) its memory is counted as PostgreSQL counts it (`SortMem::put_bounded`,
+/// `ExtSort::bounded_sizes`), and that decides what the sort becomes:
+/// - the bounded heap (`pgsort::Bounded`), once more than twice the bound came, or more than
+///   the bound when memory ran out: only the rows that may still be among the first `bound`
+///   are kept from there, and `heap` is set, which lets a parallel scan's workers below
+///   drop rows that heap would discard (`TopWish`);
+/// - a sort on tape of all the rows, when memory ran out (or the tuple array could grow no
+///   more) at the bound's worth of tuples or fewer: the bound doesn't fit work_mem, and
+///   PostgreSQL's rows of equal keys then come in its merge's order;
+/// - a quicksort of all the rows, when the input ended first.
+///
+/// EXPLAIN ANALYZE's memory is tuplesort's count at the end: the tuple array as it had
+/// grown, the tuples kept, and those make_bounded_heap replaced at the heap's top without
+/// freeing them (`pgsort::Gone::Leaked`); a sort of one by-reference column's datums, which
+/// counts nothing for a datum coming and its chunk for one freed, ends below nothing, and
+/// PostgreSQL then shows "still in progress" and 0 kB.
+#[allow(clippy::too_many_arguments)]
+fn sort_input_bounded(
+    input: &mut BoxNode,
+    keys: &[SortKey],
+    types: &[crate::types::DataType],
+    mask: Option<&Vec<bool>>,
+    need: Option<&[bool]>,
+    bound: usize,
+    heap: &std::sync::atomic::AtomicBool,
+    ctx: &ExecCtx,
+) -> Result<BoundedSort> {
+    use super::extsort::SortMethod;
+    use super::pgsort::Gone;
+    // (A row's keys, the row, and what tuplesort gives back when it frees its tuple.)
+    type Item = (Vec<Value>, Row, u32);
+    let mut f = |a: &Item, b: &Item| -> Result<Ordering> {
         for (i, k) in keys.iter().enumerate() {
             match compare_values(&a.0[i], &b.0[i], k, ctx)? {
                 Ordering::Equal => {}
@@ -3935,26 +4046,129 @@ fn sort_input_bounded(input: &mut BoxNode, keys: &[SortKey], bound: usize, ctx: 
     let mut sort = super::pgsort::Bounded::new(bound);
     // (The key vector of a row discarded at once serves the next.)
     let mut spare = Vec::with_capacity(keys.len());
-    let mut n = 0;
-    while let Some(r) = input.next(ctx)? {
+    // The sort as it would go to tape, for its tuples' sizes; how it would hold its rows
+    // narrowed; and TSS_INITIAL's count. Made at the first row.
+    let mut probe: Option<(super::extsort::ExtSort, Option<(Narrow, Vec<SortKey>)>, super::workmem::SortMem)> = None;
+    let mut initial = true;
+    // (Tuples sized after the heap is made only for EXPLAIN ANALYZE's memory.)
+    let counted = ctx.instr.borrow().is_some();
+    let (mut array, mut leaked, mut freed) = (0i64, 0i64, 0i64);
+    let mut tape = false;
+    while let Some(mut r) = input.next(ctx)? {
         ctx.check()?;
-        n += 1;
         let mut key: Vec<Value> = std::mem::take(&mut spare);
         key.clear();
-        for k in keys {
-            key.push(eval(&k.expr, &r, ctx)?);
+        let mut chunk = 0u32;
+        let mut charge = 0i64;
+        if initial || counted {
+            let (sizer, ..) = probe.get_or_insert_with(|| {
+                let narrow = narrow_sort(need, r.len(), keys);
+                let s = super::extsort::ExtSort::new(keys, types.to_vec(), mask.cloned(), narrow.as_ref(), false, ctx).bounded();
+                (s, narrow, super::workmem::SortMem::new(super::workmem::work_mem(ctx)))
+            });
+            // (The keys that aren't columns are evaluated once: after the row for its size,
+            // and from there into its key.)
+            let len = r.len();
+            sizer.extend(&mut r, ctx)?;
+            let mut at = len;
+            for (i, k) in keys.iter().enumerate() {
+                key.push(if sizer.is_appended(i) {
+                    at += 1;
+                    r[at - 1].clone()
+                } else {
+                    eval(&k.expr, &r, ctx)?
+                });
+            }
+            let (c, free) = sizer.bounded_sizes(&r, ctx);
+            r.truncate(len);
+            charge = c;
+            chunk = free.clamp(0, u32::MAX as i64) as u32;
+        } else {
+            for k in keys {
+                key.push(eval(&k.expr, &r, ctx)?);
+            }
         }
-        if let Some((k, _)) = sort.put((key, r), &mut cmp) {
+        if initial {
+            let Some((.., mem)) = &mut probe else { unreachable!("the probe is made at the first row") };
+            let put = mem.put_bounded(charge, bound);
+            sort.push_initial((key, r, chunk));
+            match put {
+                Some(false) => {}
+                Some(true) => {
+                    tape = true;
+                    break;
+                }
+                None => {
+                    initial = false;
+                    array = mem.array();
+                    sort.heapify(&mut cmp, &mut |t, g| match g {
+                        Gone::Leaked => leaked += t.2 as i64,
+                        Gone::Freed => freed += t.2 as i64,
+                    });
+                    heap.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            continue;
+        }
+        let back = match counted {
+            true => sort.put_seen((key, r, chunk), &mut cmp, &mut |t, _| freed += t.2 as i64),
+            false => sort.put((key, r, chunk), &mut cmp),
+        };
+        if let Some((k, _, c)) = back {
+            freed += c as i64;
             spare = k;
         }
     }
-    let skipped = input.take_skipped();
-    sort.skip(skipped);
+    if tape {
+        let Some((mut s, narrow, _)) = probe else { unreachable!("the probe is made at the first row") };
+        if let Some(e) = cmp.err {
+            return Err(e);
+        }
+        // The rows so far, each with the keys evaluated for it, as the sort on tape takes
+        // them: its own count reaches the same tuple and writes its first run there.
+        let n = narrow.as_ref().map(|(n, _)| n);
+        for (key, mut row, _) in sort.into_initial() {
+            for (i, v) in key.into_iter().enumerate() {
+                if s.is_appended(i) {
+                    row.push(v);
+                }
+            }
+            s.put_extended(row, n, ctx)?;
+        }
+        while let Some(r) = input.next(ctx)? {
+            ctx.check()?;
+            s.put(r, n, ctx)?;
+        }
+        return Ok(BoundedSort::Tape(Box::new(s), narrow));
+    }
+    // (Rows a parallel scan's workers dropped: the heap was in use, and would have
+    // discarded them.)
+    sort.skip(input.take_skipped());
+    let heaped = sort.is_heap();
     let sorted = sort.finish(&mut cmp);
     if let Some(e) = cmp.err {
         return Err(e);
     }
-    Ok((sorted.into_iter().map(|(_, r)| r).collect(), n + skipped))
+    let stats = match (&probe, heaped) {
+        // (No row: the tuple array as it starts.)
+        (None, _) => (SortMethod::Quicksort, super::workmem::SortMem::new(super::workmem::work_mem(ctx)).used()),
+        (Some((.., mem)), false) => (SortMethod::Quicksort, mem.used()),
+        (Some((s, ..)), true) => {
+            let used = match s.is_datum() {
+                true => array - freed,
+                false => array + leaked + sorted.iter().map(|t| t.2 as i64).sum::<i64>(),
+            };
+            // (tuplesort_updatemax records a count only when it is above the last one,
+            // nothing at first: a count that ended at or below nothing leaves the sort
+            // "still in progress", 0 kB.)
+            match used > 0 {
+                true => (SortMethod::TopN, used),
+                false => (SortMethod::None, 0),
+            }
+        }
+    };
+    let stats = (stats.0, (stats.1.max(0) as u64).div_ceil(1024));
+    Ok(BoundedSort::Mem(sorted.into_iter().map(|(_, r, _)| r).collect(), stats))
 }
 
 /// An Incremental Sort: a Sort whose input is sorted on its first `presorted` keys
@@ -4605,19 +4819,39 @@ impl Node for SortNode {
                         // A numeric multikey sort can prune by its first key only when
                         // ties still reach the full sort for the remaining comparisons.
                         let keep_ties = self.keys.len() > 1;
+                        // (Set once this sort's bounded heap is in use, or from the start
+                        // when it is sure to be for any input of more than twice the bound,
+                        // its tuples being of fixed widths: otherwise the sort may go to
+                        // tape, which takes every row.)
+                        let sure = bounded_tuple_max(&self.types, self.mask.as_deref(), &self.keys)
+                            .is_some_and(|len| super::workmem::bounded_heap_sure(super::workmem::work_mem(ctx), b, len));
+                        let heap = Arc::new(std::sync::atomic::AtomicBool::new(sure));
                         if let Some(k) = self.keys.first()
                             && k.using.is_none()
                             && let Expr::Col(col, _) = k.expr
                             && (!keep_ties || self.keys.iter().all(|k| k.using.is_none() && direct_numeric_col(&k.expr)))
                         {
-                            input.topk_below(super::TopK { col, desc: k.desc, nulls_first: k.nulls_first, k: b, keep_ties });
+                            let t = super::TopK { col, desc: k.desc, nulls_first: k.nulls_first, k: b, keep_ties };
+                            input.topk_below(super::TopWish { t, heap: heap.clone() });
                         }
-                        let (rows, n) = sort_input_bounded(&mut input, &self.keys, b, ctx)?;
-                        if let Some(instr) = ctx.instr.borrow().as_ref() {
-                            let st = super::extsort::bounded_stats(&rows, n, b, &self.keys, &self.types, ctx);
-                            instr.update(self.key, |s| s.sort = Some(st));
+                        match sort_input_bounded(&mut input, &self.keys, &self.types, self.mask.as_ref(), self.need.as_deref(), b, &heap, ctx)? {
+                            BoundedSort::Mem(rows, st) => {
+                                if let Some(instr) = ctx.instr.borrow().as_ref() {
+                                    instr.update(self.key, |s| s.sort = Some(st));
+                                }
+                                rows
+                            }
+                            // (The bound didn't fit work_mem: the full sort's runs and merge.)
+                            BoundedSort::Tape(sort, narrow) => {
+                                self.narrow = narrow;
+                                let (out, method, kb) = sort.finish(ctx)?;
+                                if let Some(instr) = ctx.instr.borrow().as_ref() {
+                                    instr.update(self.key, |s| s.sort = Some((method, kb)));
+                                }
+                                self.out = out;
+                                return self.next_out(ctx);
+                            }
                         }
-                        rows
                     }
                     None => {
                         // tuplesort: in memory while work_mem holds the rows, else runs on

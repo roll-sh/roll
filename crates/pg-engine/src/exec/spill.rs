@@ -429,6 +429,33 @@ impl RowReader {
         Ok(Some((w, row)))
     }
 
+    /// The next rows `put_sized_row` wrote, onto `out`: one as `read_sized_row` reads it,
+    /// then those that lie whole in the bytes read from the file already, up to `max` rows
+    /// and `bytes` of encoded rows (a merge's source: its rows decoded a few at a call,
+    /// each found by its lengths where it lies, where a row at a call asked three times
+    /// for the buffer's next bytes). Nothing put: the rows are at their end.
+    pub fn read_sized_rows(&mut self, out: &mut std::collections::VecDeque<(u32, Vec<Value>)>, max: usize, bytes: usize) -> Result<()> {
+        let Some(first) = self.read_sized_row()? else { return Ok(()) };
+        out.push_back(first);
+        let mut taken = 0;
+        while out.len() < max && taken < bytes {
+            let b = &self.buf[self.at..];
+            if b.len() < 8 {
+                break;
+            }
+            let w = u32::from_le_bytes(b[..4].try_into().unwrap());
+            let len = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
+            if b.len() - 8 < len {
+                break;
+            }
+            let row = crate::storage::row::decode_row(&b[8..8 + len])?;
+            self.at += 8 + len;
+            taken += 8 + len;
+            out.push_back((w, row));
+        }
+        Ok(())
+    }
+
     pub fn read_row(&mut self) -> Result<Option<Vec<Value>>> {
         let Some(len) = self.take(4)?.map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else {
             return Ok(None);

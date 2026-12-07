@@ -106,6 +106,26 @@ pub fn decode_table_row_need(t: &Table, bytes: &[u8], need: &[bool]) -> Result<R
     Ok(row)
 }
 
+/// `decode_table_row_need` of row `r` of column block `blk`, decoded from its columns
+/// (`ColDir::decoded`, what `decode_value` makes of the bytes `rows_into` writes) with no row
+/// made: VACUUM's measure of a table with column blocks (storage format 5).
+#[inline(never)]
+pub fn decode_table_row_need_block(t: &Table, blk: &crate::storage::sst::Block, r: usize, need: &[bool], scratch: &mut Vec<u8>) -> Result<Row> {
+    let dir = blk.col_dir().expect("a column block");
+    let mut row = dir.decode_need(&blk.data()[..], r, need, scratch)?;
+    if row.len() < t.columns.len() {
+        for c in &t.columns[row.len()..] {
+            row.push(c.missing.clone().unwrap_or(Value::Null));
+        }
+    }
+    row.truncate(t.columns.len());
+    Ok(row)
+}
+
+/// Rows VACUUM's measure decoded from their column blocks (`decode_table_row_need_block`), for
+/// tests.
+pub static NEED_BLOCK_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Encode a table row for storage, written by transaction `xid`.
 pub fn encode_table_row(row: &[Value], xid: u64) -> Vec<u8> {
     encode_table_row_at(row, xid, None)
@@ -7603,7 +7623,7 @@ impl ScanNode {
         let d = &blk.data()[..];
         buf.clear();
         if cols.iter().any(|&c| c >= dir.ncols) || super::sizing::tracked(self.plan.table.oid) {
-            blk.rows_into(&[row], None, buf, &mut Vec::with_capacity(1));
+            blk.row_into(row, None, buf);
             return self.pick(key, buf, cols, f, ctx);
         }
         self.count_row(ctx);
@@ -7612,7 +7632,7 @@ impl ScanNode {
         #[cfg(debug_assertions)]
         if let Some(flt) = &self.plan.filter {
             let mut bytes = Vec::new();
-            blk.rows_into(&[row], None, &mut bytes, &mut Vec::with_capacity(1));
+            blk.row_into(row, None, &mut bytes);
             let whole = self.full_row(key, &bytes, ctx)?;
             assert!(eval_bool(flt, &whole, ctx).unwrap_or(true), "a row outside its index range");
         }
