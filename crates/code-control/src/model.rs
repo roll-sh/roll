@@ -763,7 +763,8 @@ pub struct PreviewVisualReview {
     pub reason: Option<String>,
     /// Each of the project's flows replayed at its head (docs/previews.md, "Flows"): `passed`,
     /// `failed` (its checkpoint then waits in `pages`, `failed` set), `broken_on_main` (main's
-    /// same steps fail the same way: holds nothing) or `stopped` (by roll, before a value to give).
+    /// same steps fail the same way: holds nothing), `stopped` (by roll, before a value to give)
+    /// or `flaky` (failed on timing, passed when replayed once more: holds nothing).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flows: Vec<PreviewFlowResult>,
 }
@@ -778,6 +779,10 @@ pub struct PreviewFlowResult {
     pub step: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// Its first try failed on timing and it was replayed once more: how that try failed
+    /// ("step 3: its 20 s were up"). Flaky, or failed on both tries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retried: Option<String>,
 }
 
 /// A visual review's entry (`pages[].path`) for the stories the change touched that the run

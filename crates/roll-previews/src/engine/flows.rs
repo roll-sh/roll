@@ -117,7 +117,72 @@ impl Engine {
     /// `<name>@flows` on them, shut in as a replay's run is), else on the preview's own service and
     /// data, saying why. The run and the copies go after, whatever happened. An error (a copy the
     /// product failed to make) is the screenshot run's: tried again, never run on the real data.
+    /// The flows that failed on timing are replayed once more ([`Engine::flows_again`]).
     pub(super) async fn flows_shot(&self, r: &Row, first: &crate::Service, opts: crate::ports::ShotOptions) -> anyhow::Result<FlowsShot> {
+        let mut taken = self.flows_try(r, first, &opts).await?;
+        if let Some(why) = &taken.own_data {
+            self.store.log(&r.id, &format!("its flows ran on the preview's own data, and what they wrote stays: {why}"))?;
+        } else if let Some(others) = self.store.services(&r.id)?.iter().skip(1).map(|s| s.name.clone()).reduce(|a, b| format!("{a}, {b}")) {
+            self.store.log(&r.id, &format!("its flows ran on a copy of {}'s data; what they wrote through {others} stays (those serve the preview's own)", first.name))?;
+        }
+        if let Some(shot) = taken.shot.as_mut() {
+            self.flows_again(r, first, &opts, taken.on_copy, shot).await;
+        }
+        Ok(taken)
+    }
+
+    /// The flows of `shot` (a flows' run) that failed on timing, replayed once more in a second
+    /// flows' run on fresh copies, with the same limits (docs/previews.md, "A flow that fails only
+    /// on timing is replayed once more"): the flows before the last of them too, in order, so each
+    /// starts from the data it did in the first run (its digest); only the timed-out flows take the
+    /// second run's checkpoints, each saying how its first try failed (`retried`). Never on the
+    /// preview's own data (a second try would write into it again), and never a third try: a
+    /// second run that can't be made leaves the first try's failures standing.
+    async fn flows_again(&self, r: &Row, first: &crate::Service, opts: &crate::ports::ShotOptions, on_copy: bool, shot: &mut crate::ports::Shot) {
+        let timed_out = crate::flows::timed_out(&opts.flows, &shot.pages);
+        let Some(last) = timed_out.iter().filter_map(|(f, _)| opts.flows.iter().position(|g| g.name == f.name)).max() else { return };
+        let names = timed_out.iter().map(|(f, _)| f.name.as_str()).collect::<Vec<_>>().join(", ");
+        if !on_copy {
+            let _ = self.store.log(&r.id, &format!("its flows {names} failed on timing and weren't tried again: they ran on the preview's own data, which a second try would write into again"));
+            return;
+        }
+        let flows = opts.flows[..=last].to_vec();
+        let again = crate::ports::ShotOptions { pages: flows.iter().flat_map(FlowRun::pages).collect(), flows, ..opts.clone() };
+        let second = match self.flows_try(r, first, &again).await {
+            Ok(FlowsShot { shot: Some(second), on_copy: true, .. }) => second,
+            Ok(_) => {
+                let _ = self.store.log(&r.id, &format!("its flows {names} failed on timing and couldn't be tried again: the second run took nothing"));
+                return;
+            }
+            Err(e) => {
+                let _ = self.store.log(&r.id, &format!("its flows {names} failed on timing and couldn't be tried again: {e:#}"));
+                return;
+            }
+        };
+        for (f, failure) in &timed_out {
+            let pages = f.pages();
+            // The second try's checkpoints, each saying how the first failed; one it brought
+            // nothing of fails its flow as any untaken checkpoint does (never the first try's).
+            shot.pages.retain(|p| !pages.contains(&p.path));
+            shot.pages.extend(second.pages.iter().filter(|p| pages.contains(&p.path)).cloned().map(|mut p| {
+                p.report.retried = Some(failure.clone());
+                p
+            }));
+            let now = crate::flows::LastRun::failure(&shot.pages, f);
+            let said = match now {
+                None => "it passed (flaky)".to_string(),
+                Some(again) => format!("it failed again at {}", again.said()),
+            };
+            let _ = self.store.log(&r.id, &format!("replayed its flow {} once more on fresh copies, after its first try failed on timing at {}: {said}", f.name, failure.said()));
+        }
+        // What the second run served is looked through for the preview's secrets too.
+        shot.bodies.extend(second.bodies);
+        shot.container_ms += second.container_ms;
+    }
+
+    /// One flows' run ([`Engine::flows_shot`]): on fresh copies where it can, else on the
+    /// preview's own data; the run and the copies gone after.
+    async fn flows_try(&self, r: &Row, first: &crate::Service, opts: &crate::ports::ShotOptions) -> anyhow::Result<FlowsShot> {
         let run = format!("{}@{}", first.name, crate::FLOWS_RUN);
         let mut made: Vec<Copy> = Vec::new();
         let onto = self.flows_onto_copies(r, first, &run, &mut made).await;
@@ -128,7 +193,7 @@ impl Engine {
         };
         let shot = match onto {
             Err(e) => Err(e),
-            Ok(_) => self.apps.screenshot(&r.id, service, &opts).await,
+            Ok(_) => self.apps.screenshot(&r.id, service, opts).await,
         };
         if on_copy {
             self.main_runs.lock().remove(&(r.id.clone(), run.clone()));
@@ -141,13 +206,7 @@ impl Engine {
                 warn!(preview = %r.id, error = %e, "previews: deleting the copy the flows ran on");
             }
         }
-        let shot = shot?;
-        if let Some(why) = &own_data {
-            self.store.log(&r.id, &format!("its flows ran on the preview's own data, and what they wrote stays: {why}"))?;
-        } else if let Some(others) = self.store.services(&r.id)?.iter().skip(1).map(|s| s.name.clone()).reduce(|a, b| format!("{a}, {b}")) {
-            self.store.log(&r.id, &format!("its flows ran on a copy of {}'s data; what they wrote through {others} stays (those serve the preview's own)", first.name))?;
-        }
-        Ok(FlowsShot { shot, on_copy, own_data })
+        Ok(FlowsShot { shot: shot?, on_copy, own_data })
     }
 
     /// `first` set to run as `run` on fresh copies of every one of the preview's branches (made

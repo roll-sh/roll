@@ -9,14 +9,18 @@ use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The shop: "Place order" posts an order (counted) and says it was placed, at `/orders`.
+/// The shop: "Place order" posts an order (counted) and says it was placed, at `/orders`; "Check
+/// stock" asks `/stock`, which answers after 8 s, and says what it answered.
 const SHOP: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Shop</title></head><body>
-<h1>Shop</h1><button id="order">Place order</button><p id="done"></p><p data-testid="error" style="display:none">Out of stock</p>
+<h1>Shop</h1><button id="order">Place order</button><button id="stock">Check stock</button><p id="done"></p><p data-testid="error" style="display:none">Out of stock</p>
 <script>
 document.getElementById("order").onclick = async () => {
   const n = await (await fetch("/order", { method: "POST" })).text();
   document.getElementById("done").textContent = "Order " + n + " placed";
   history.pushState({}, "", "/orders");
+};
+document.getElementById("stock").onclick = async () => {
+  document.getElementById("done").textContent = await (await fetch("/stock")).text();
 };
 </script></body></html>"#;
 
@@ -40,13 +44,22 @@ async fn replay(flows: &[(&str, Vec<FlowStep>)]) -> (Vec<serde_json::Value>, usi
 async fn replay_pages(flows: &[(&str, Vec<FlowStep>)], pages: Option<Vec<String>>) -> (Vec<serde_json::Value>, usize) {
     let orders = Arc::new(AtomicUsize::new(0));
     let placed = orders.clone();
-    let app = axum::Router::new().route("/", axum::routing::get(|| async { axum::response::Html(SHOP) })).route(
-        "/order",
-        axum::routing::post(move || {
-            let placed = placed.clone();
-            async move { (placed.fetch_add(1, Ordering::SeqCst) + 1).to_string() }
-        }),
-    );
+    let app = axum::Router::new()
+        .route("/", axum::routing::get(|| async { axum::response::Html(SHOP) }))
+        .route(
+            "/stock",
+            axum::routing::get(|| async {
+                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                "In stock"
+            }),
+        )
+        .route(
+            "/order",
+            axum::routing::post(move || {
+                let placed = placed.clone();
+                async move { (placed.fetch_add(1, Ordering::SeqCst) + 1).to_string() }
+            }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
@@ -148,4 +161,22 @@ async fn a_page_that_breaks_doesnt_drop_the_flows_after_it() {
     assert_eq!(failed(&pages, "flow:after.1"), (None, None), "the flow after it runs");
     assert_eq!(failed(&pages, "flow:after.2"), (None, None));
     assert_eq!(orders, 1);
+}
+
+/// A wait that runs out while the page is still loading (here an assertion, while the click's
+/// request is still unanswered) is a timing failure, which roll tries once more; one that runs out
+/// on a page at rest (an element that isn't there) is a step that can't run, never tried again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_that_runs_out_while_the_page_loads_is_timing() {
+    if !browser_or_skip() {
+        return;
+    }
+    let gone = vec![Click("#gone".into()), Shot];
+    let slow = vec![Click("#stock".into()), Text("In stock".into()), Shot];
+    let (pages, _) = replay(&[("gone", gone), ("slow", slow)]).await;
+    let timing = |page: &str| pages.iter().find(|p| p["path"] == page).map(|p| p["timing"] == true);
+    assert_eq!(failed(&pages, "flow:gone.1"), (Some(1), Some("click #gone: nothing matched".to_string())));
+    assert_eq!(timing("flow:gone.1"), Some(false), "a page at rest: {pages:?}");
+    assert_eq!(failed(&pages, "flow:slow.1"), (Some(2), Some("text \"In stock\" isn't on the page".to_string())));
+    assert_eq!(timing("flow:slow.1"), Some(true), "its request still out: {pages:?}");
 }
