@@ -2515,7 +2515,8 @@ impl DockerBuilder {
 /// The images a build's metadata file (`buildx --metadata-file`) says BuildKit built on: each
 /// material of its provenance that's a Docker image (`pkg:docker/<name>@<tag>?platform=…`,
 /// BuildKit's package URL of the reference), as `<name>:<tag>` and the digest it resolved to.
-/// Nothing for a material named by digest (its digest is its name) or not understood.
+/// Nothing for a material named by digest (its digest is its name: `FROM node:22@sha256:…`, whose
+/// purl keeps the tag and puts the digest in a `digest=` qualifier) or not understood.
 fn resolved_images(metadata: &[u8]) -> Vec<(String, String)> {
     let Ok(m) = serde_json::from_slice::<serde_json::Value>(metadata) else { return Vec::new() };
     let decode = |s: &str| percent_encoding::percent_decode_str(s).decode_utf8().ok().map(|s| s.into_owned());
@@ -2524,7 +2525,11 @@ fn resolved_images(metadata: &[u8]) -> Vec<(String, String)> {
         .iter()
         .filter_map(|x| {
             let purl = x["uri"].as_str()?.strip_prefix("pkg:docker/")?;
-            let purl = purl.split(['?', '#']).next()?;
+            let (purl, qualifiers) = purl.split_once('?').unwrap_or((purl, ""));
+            if qualifiers.split(['&', '#']).any(|q| q.starts_with("digest=")) {
+                return None;
+            }
+            let purl = purl.split('#').next()?;
             let (name, version) = purl.rsplit_once('@')?;
             let (name, tag) = (decode(name)?, decode(version)?);
             let hex = x["digest"]["sha256"].as_str()?;
@@ -2720,7 +2725,10 @@ mod tests {
     #[test]
     fn a_builds_base_digests_come_from_its_provenance_materials() {
         let hex = "be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb";
+        let old = "0".repeat(64);
         let m = serde_json::json!({ "buildx.build.provenance": { "materials": [
+            // `FROM node:22-slim@sha256:<old>` beside an unpinned `FROM node:22-slim`: never the tag's.
+            { "uri": format!("pkg:docker/node@22-slim?digest=sha256%3A{old}&platform=linux%2Famd64"), "digest": { "sha256": old } },
             { "uri": "pkg:docker/node@22-slim?platform=linux%2Famd64", "digest": { "sha256": hex } },
             { "uri": "pkg:docker/ghcr.io/acme/base@1.2?platform=linux%2Famd64", "digest": { "sha256": hex } },
             { "uri": "pkg:docker/localhost%3A5000/x@1", "digest": { "sha256": hex } },

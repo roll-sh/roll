@@ -3062,12 +3062,16 @@ what was exchanged from them (each one's secrets gone, `why` on each), and close
 approval of theirs (each card saying an admin cut its person off). Workload tokens aren't touched:
 they end on their own within minutes. Then, outside the write, the hooks rolld registers
 (`Access::on_person_revoked`) end the rest: their sessions on every device (roll accounts' sign out
-everywhere; `sessions: false` keeps them) and their own sign-ins to the MCP gateway's upstreams
-(each a `drop` by the admin, the authorization server told, as offboarding does). Each revoked
-grant gets an audit row naming who and why.
+everywhere; `sessions: false` keeps them), their own sign-ins to the MCP gateway's upstreams
+(each a `drop` by the admin, the authorization server told, as offboarding does), and their roll
+code owner is cut off as a disabled person's is (`Code::suspend_owner`): its tokens are deleted,
+then each of its agent machines is revoked, so its link closes and its `rlm_` token and per-command
+`rlg_` grants stop (the daemon and its data stay on the person's computer; docs/code/agents.md,
+"Machines"). Each revoked grant gets an audit row naming who and why.
 
 It answers `{user, ended: {tokens, connections, machine_clients, approvals, sessions?,
-upstream_sign_ins?}, revoked: Grant[]}`, and it's idempotent: a second call revokes nothing more
+upstream_sign_ins?, code_tokens?, machine_links?}, revoked: Grant[]}` (each `?` is there when this
+node runs what it counts), and it's idempotent: a second call revokes nothing more
 and answers 200 with zeros. A hook that fails answers 502 `incomplete`, naming what didn't end,
 after everything else did; calling again finishes it. Their account stays on, so they can sign in
 again and make new tokens: disable them (docs/accounts.md, "Offboarding") to keep them out. People
@@ -3386,7 +3390,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `PUT /v1/access/tokens/{id}/sponsor` | access admin: an admin only | `{sponsor: "usr_…"}`, a person who can sign in → the grant; 409 for a person's own; resumes one suspended for its sponsor's offboarding ("Sponsors") |
 | `POST /v1/access/tokens/{id}/confirm` | access admin: its sponsor or an admin; never a token | its access review: the clock starts again, and a missed review's suspension ends → the grant ("Access reviews") |
 | `POST /v1/access/tokens/revoke` | operator | `{ids, why}`: every listed token revoked at once, all or none (404 for an unknown id), `why` on each → `{revoked: Grant[]}` |
-| `POST /v1/access/people/{user}/revoke` | operator | `{why, sessions?: true}`: cut a person off ("Cutting a person off") → `{user, ended: {tokens, connections, machine_clients, approvals, sessions?, upstream_sign_ins?}, revoked: Grant[]}`; idempotent; 502 `incomplete` when a hook failed (call again) |
+| `POST /v1/access/people/{user}/revoke` | operator | `{why, sessions?: true}`: cut a person off ("Cutting a person off") → `{user, ended: {tokens, connections, machine_clients, approvals, sessions?, upstream_sign_ins?, code_tokens?, machine_links?}, revoked: Grant[]}`; idempotent; 502 `incomplete` when a hook failed (call again) |
 | `POST /v1/access/requests` | the token itself | `{product, action, resource?, environment?, path?, index?, for, reason}`: ask for one more rule for a while ("Access requests"); `202` the pending approval |
 | `DELETE /v1/access/tokens/{id}/temporary/{approval}` | operator | take back what an approval allowed it for a while, and the approval if its request hasn't used it |
 | `POST /v1/access/simulate` | access admin | `{token, rules}`, `{policy: {never?, agents_ask?, flow_guard?, unusual?}, replace?}` (lists added to the policy's unless `replace`) or `{upstream: {id, tool, action?, constraints?}}`, with `days?` (1-90, 7) and `max?` (1-20,000, 5,000) → `{days, since, rows: [{audit_id, at, grant, user?, route, product, resource, action, was, would_be, rule_was, rule_would_be}], totals: {replayed, changed, gained, lost, may, skipped}, capped, lists?}`: the last days' requests replayed against a proposed change; read-only, no values ("What would change") |
