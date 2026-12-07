@@ -1798,17 +1798,19 @@ jsdom (`vitest.config.mts` projects `node` and `dom`, setup in `src/test/`).
 
 | Area | Tests |
 | --- | --- |
-| bots' client (docs/code/bots.md §10.6): the routes of the contract, a roll without bots read as none and anything else a failure, a bot written as its owner's repos and everyone else do | `src/lib/bots-api.test.ts` |
+| bots' client (docs/code/bots.md §10.6): the routes of the contract (bots, sessions, settings, the pool, a lead's plans and their approval, schedules, the digest), a roll without bots read as none and anything else a failure, a bot written as its owner's repos and everyone else do | `src/lib/bots-api.test.ts` |
 | a bot's display state decided in order (a request, a hold, a tool running, a turn under way, a failure, done), steps of an older turn no activity for the active one; which credential paid, where it ran and why; step verbs present while running and past once done, a finished turn folded into its count and time; the clock; who answers a request; mentions found outside code, quotes, links and email addresses; a profile counted from activity | `src/lib/bot-state.test.ts` |
 | summoning a bot in a conversation: bots listed above people and put in from the keyboard; its question answered in one press by the person it asks | `src/components/bots/bots-conversation.test.tsx` |
 | a bot's profile at `/{owner}/@{handle}` resolves ahead of a repo of the same name | `src/router.test.tsx` ("gives a bot's profile its own page") |
-| Needs you: a request answered in one press or by its number key on the focused card; a failed answer keeps its card and says why; the session's composer queues on Enter and interrupts on ⌘Enter | `src/components/bots/bots-app.test.tsx` |
+| Needs you: a request answered in one press or by its number key on the focused card, or in words alone; a failed answer keeps its card and says why; the session's composer sends on Enter, which steers the bot at its next step | `src/components/bots/bots-app.test.tsx` |
+| Needs you follows the stream: an answered request leaves at once and a new one is read in, without waiting for the poll | `src/lib/bots-inbox.test.tsx` |
+| a request takes words alone, except where whose plan pays must be chosen | `src/lib/bot-state.test.ts` ("answering a request") |
 | a session's work log: runs of reads, edits and searches folded into one sentence with commands on their own; what a stopped turn kept (what it pushed stays, unpushed edits don't) | `src/lib/bot-worklog.test.ts` |
 | which credential a bot runs on at each settings level (owner, bot, member), an asker without a plan offered the org's key when it set one | `src/lib/bot-credential.test.ts` |
-| a lead's goal: each part a column past what it follows, one lane per bot, blockers as edges; the team summed up busiest first, saying only what's there | `src/lib/bot-goal.test.ts` |
-| asking a bot from ⌘K: its bots listed by `@` or name, the line asking the chosen one, Enter starting a chat and opening its session | `src/components/palette-ask.test.tsx` |
-| a bot's schedules: one made and switched off | `src/components/bots/bots-app.test.tsx` ("a bot's schedules") |
-| the bots client's mention list falls back to the owner's bots where the server has none | `src/lib/bots-api.test.ts` ("offers the owner's bots to mention where the server has no mention list") |
+| a lead's goal: each part a column past what it follows, one lane per bot, blockers as edges; the team summed up busiest first, saying only what's there; a part done only when roll counts it (landed, green, reviewed), not when its bot finished | `src/lib/bot-goal.test.ts` |
+| asking a bot from ⌘K: its bots listed by `@` or name, the line asking the chosen one, Enter starting a chat and opening its session; a line naming a bot asks that bot with what follows its handle, never roll; Escape back to the list, the line kept when the bot can't be asked | `src/components/palette-ask.test.tsx` |
+| a bot's schedules: one made (weekdays by default) and switched off; one run now, linking the chat it started | `src/components/bots/bots-app.test.tsx` ("a bot's schedules") |
+| the bots client asks the repo's mention list, and reads a roll without bots as none | `src/lib/bots-api.test.ts` ("asks the repo's mention list, and reads a roll without bots as none") |
 | a turn held on its budget says why and offers raising it | `src/components/bots/bots-conversation.test.tsx` |
 | New bot makes the bot, then runs a test chat on it | `src/components/bots/new-bot.test.tsx` |
 | automations: every `automation*.json` fixture decodes strictly and keeps every field, built-in step configs decode as their kind's, every trigger sampled; the client calls the routes; the stream's automation, automation_removed, automation_run and notice events | `src/lib/automations-api.test.ts`, `src/lib/agents-api.test.ts` |
