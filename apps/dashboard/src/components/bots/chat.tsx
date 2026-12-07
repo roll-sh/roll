@@ -12,8 +12,7 @@ import { DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } 
 import { Busy, StepRow, TurnWhy } from "./session-parts";
 
 /**
- * A chat with a bot, as the bot's Chat tab and New bot's test chat show it (docs/code/bots.md
- * §10.2.3, §10.2.5): the person's message, then the bot's work as it happens (its last steps,
+ * A chat with a bot, as its teammate panel shows it (docs/code/bots.md §10.2 B): the person's message, then the bot's work as it happens (its last steps,
  * shimmering while they run) and its answer streaming in with a caret, the way the AI thinking
  * UI does it (AGENTS.md): the mark thinks while it works and plays success when the answer is in.
  */
@@ -166,6 +165,7 @@ export function Composer({
   disabled = false,
   label,
   autoFocus = false,
+  fill,
 }: {
   running: boolean;
   onSend: (text: string) => Promise<void> | void;
@@ -175,12 +175,22 @@ export function Composer({
   disabled?: boolean;
   label: string;
   autoFocus?: boolean;
+  /** Text a suggestion puts in it (a new `at` each time), focused with the caret at its end. */
+  fill?: { text: string; at: number } | null;
 }) {
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const area = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (!fill) return;
+    setText(fill.text);
+    const a = area.current;
+    if (!a) return;
+    a.focus({ preventScroll: true });
+    requestAnimationFrame(() => a.setSelectionRange(fill.text.length, fill.text.length));
+  }, [fill]);
   useEffect(() => {
     const a = area.current;
     if (!a) return;
@@ -195,7 +205,7 @@ export function Composer({
     try {
       await onSend(message);
       setText("");
-      setNote(running ? "Sent. It reads this when it's done with the step it's on." : null);
+      setNote(running ? "Sent. It reads it after this step." : null);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {

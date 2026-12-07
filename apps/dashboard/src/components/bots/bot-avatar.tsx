@@ -3,6 +3,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { Avatar, DisplayState } from "@/lib/bots-api";
 import type { Activity } from "@/lib/bot-activity";
 import { botFace, type Expression } from "@/lib/bot-face";
+import { colorVars, seedOf, useBotColor } from "@/lib/bot-color";
 import { Head, type HeadSpec } from "@/lib/bot-head";
 import { hexPath } from "@/lib/bot-hex";
 import { type Behaviour, behaviourOf, frameOf, restPose, rigOf, temperament } from "@/lib/bot-motion";
@@ -24,7 +25,7 @@ const LIDS: Partial<Record<Behaviour, Expression>> = { blocked: "low", failed: "
 const sizedBy = (className?: string) => !!className && /(^|\s)([\w-]+:)*(size|w|h)-/.test(className);
 
 /** A name for the face: the same bot is the same face everywhere it appears. */
-export const botSeed = (owner: string, handle: string) => `bot:${owner.toLowerCase()}/${handle.toLowerCase()}`;
+export const botSeed = (owner: string, handle: string) => seedOf(owner, handle);
 
 /**
  * The head's motion: a `Head` on the page's one ticker, made after the first paint (the rest
@@ -55,9 +56,10 @@ function useHead(root: React.RefObject<HTMLSpanElement | null>, spec: HeadSpec, 
 
 /**
  * A bot's picture (docs/code/bots.md §10.1). A person is a round field of dots and an org a
- * rounded square of them; a bot is a **face in a hexagon**: two eyes and a small mouth
- * (`botFace`), on a lit head or a dark one, so it reads as a bot at 16 px and from the corner of
- * an eye. An uploaded image is clipped to the same hexagon, and is the face.
+ * rounded square of them; a bot is a **face in a hexagon** in its own colour (`useBotColor`: the
+ * one picked, else one its neighbours don't have), its features (`botFace`: eyes, a top mark,
+ * brows, a mouth) in that colour's ink, so it reads as a bot at 16 px and as *this* bot at 28. An
+ * uploaded image is clipped to the same hexagon, and is the face.
  *
  * It's a teammate at the next desk: the head (the hexagon and everything in it) moves as one body,
  * with depth, and what it does says what the bot is doing. Thinking, it tilts its head and looks
@@ -109,7 +111,9 @@ export function BotAvatar({
   const s = size;
   const root = useRef<HTMLSpanElement>(null);
   const image = avatar?.kind === "image" ? avatar.url : null;
-  const seed = avatar?.kind === "generated" && avatar.seed ? `bot:${avatar.seed}` : botSeed(owner, handle);
+  const seed = seedOf(owner, handle, avatar);
+  const color = useBotColor(owner, handle, avatar);
+  const tint = colorVars(color);
   const behaviour = behaviourOf({ state, activity, asleep, waiting });
   const face = useMemo(() => (image ? null : botFace(seed, s)), [image, seed, s]);
   const rig = useMemo(() => rigOf(face, s), [face, s]);
@@ -134,8 +138,6 @@ export function BotAvatar({
   const gap = s >= 64 ? 3 : 2;
   const busy = state && !waiting ? STATES[state].busy : false;
   const px = (n: number) => (n * s).toFixed(2);
-  // A lit head carries dark features; a dark head, lit ones.
-  const ink = face?.lit ? "fill-bg" : "fill-fg";
   let mouthDot = 0;
   // Generous: the image moves inside its hexagon as the head turns, so it's drawn a little larger.
   const bleed = 0.07 * s;
@@ -148,7 +150,7 @@ export function BotAvatar({
       className={`relative block shrink-0 ${className ?? ""}`}
       style={sizedBy(className) ? undefined : { width: s, height: s }}
     >
-      <svg viewBox={`0 0 ${s} ${s}`} className={`block size-full overflow-visible transition-opacity duration-300 ease-out ${asleep ? "opacity-60" : waiting ? "opacity-45" : ""}`}>
+      <svg viewBox={`0 0 ${s} ${s}`} className={`block size-full overflow-visible transition-opacity duration-300 ease-out ${asleep ? "opacity-60" : waiting ? "opacity-45" : state === "failed" ? "opacity-75" : ""}`}>
         <g data-part="head" transform={frame.head || undefined}>
           {image ? (
             <>
@@ -168,24 +170,33 @@ export function BotAvatar({
           ) : (
             face && (
               <>
-                <path
-                  data-part="shell"
-                  transform={frame.shell || undefined}
-                  d={hexPath(s, -0.5)}
-                  className={face.lit ? "fill-fg" : "fill-panel-2 stroke-line-2"}
-                  strokeWidth={face.lit ? 0 : 1}
-                  vectorEffect="non-scaling-stroke"
-                  data-head={face.lit ? "lit" : "dark"}
-                />
-                <g data-part="features" transform={frame.features || undefined} className={ink}>
+                <defs>
+                  <clipPath id={`hex${id}`}>
+                    <path d={hexPath(s, -0.5)} />
+                  </clipPath>
+                </defs>
+                <path data-part="shell" transform={frame.shell || undefined} d={hexPath(s, -0.5)} fill={tint.fill} data-color={color} />
+                {/* One shade in its own hue under the face, so the head has a little volume. */}
+                <g data-part="shell" transform={frame.shell || undefined} clipPath={`url(#hex${id})`}>
+                  <rect x={0} y={s * 0.7} width={s} height={s * 0.35} fill={tint.ink} opacity={0.08} />
+                </g>
+                <g data-part="features" transform={frame.features || undefined} fill={tint.ink}>
+                  {face.notch && <path d={face.notch} transform={`scale(${s})`} />}
+                  {face.marks.map((m, i) => (
+                    <rect key={`m${i}`} x={px(m.x)} y={px(m.y)} width={px(m.w)} height={px(m.h)} rx={px(m.r)} />
+                  ))}
+                  {face.brows.map((m, i) => (
+                    <rect key={`b${i}`} x={px(m.x)} y={px(m.y)} width={px(m.w)} height={px(m.h)} rx={px(m.r)} transform={m.rot ? `rotate(${m.rot} ${px(m.x + m.w / 2)} ${px(m.y + m.h / 2)})` : undefined} />
+                  ))}
                   {face.dots.map((d, i) => {
-                    const m = d.part === "mouth" && !face.mouth ? mouthDot++ : -1;
-                    return (
-                      <circle key={i} data-part={m >= 0 ? "mouth" : undefined} transform={(m >= 0 && frame.mouth[m]) || undefined} cx={px(d.x)} cy={px(d.y)} r={px(d.r)} opacity={d.opacity} />
-                    );
+                    const m = d.part === "mouth" ? mouthDot++ : -1;
+                    return <circle key={i} data-part={m >= 0 ? "mouth" : undefined} transform={(m >= 0 && frame.mouth[m]) || undefined} cx={px(d.x)} cy={px(d.y)} r={px(d.r)} opacity={d.opacity} />;
                   })}
-                  {face.mouth && (
-                    <rect data-part="mouth" transform={frame.mouth[0] || undefined} x={px(face.mouth.x)} y={px(face.mouth.y)} width={px(face.mouth.w)} height={px(face.mouth.h)} rx={px(face.mouth.r)} />
+                  {face.mouth && <rect data-part="mouth" transform={frame.mouth[0] || undefined} x={px(face.mouth.x)} y={px(face.mouth.y)} width={px(face.mouth.w)} height={px(face.mouth.h)} rx={px(face.mouth.r)} />}
+                  {face.smile && (
+                    <g data-part="mouth" transform={frame.mouth[0] || undefined}>
+                      <path d={face.smile.d} transform={`scale(${s})`} fill="none" stroke={tint.ink} strokeWidth={face.smile.w} strokeLinecap="round" />
+                    </g>
                   )}
                   <g data-part="eyes" transform={frame.eyes || undefined} data-eyes={LIDS[behaviour] ?? "rest"}>
                     {face.eyes.map((e, i) => (

@@ -2009,11 +2009,32 @@ A person is round and an org is a rounded square (`components/repo/avatar.tsx`, 
 `rounded-[24%]` for orgs), both a field of dots. **A bot is a face in a hexagon** (pointy at the
 top and bottom, vertical sides), drawn by `BotAvatar`, so "that's a bot" never rests on the
 outline alone:
-- The generated face (`lib/bot-face.ts` `botFace`) is two eyes and, from 28px, a small mouth,
-  with a forehead light or cheeks on some at larger sizes. The seed (the bot, or its shuffled
-  `avatar.seed`) picks a lit head with dark features or a dark head with lit ones, the eyes'
-  shape and spacing, and the mouth. Two eyes read as a face at 16px.
+- The generated face (`lib/bot-face.ts` `botFace`) is drawn from the seed (the bot, or its chosen
+  `avatar.seed`), in a fixed order so a face never changes when a part is added:
+  - eyes: round, tall, wide, square, dots, slits, a visor, or a single eye; their spacing and height,
+  - a mouth (from 28px): a dash, a short or wide one, dots, a level meter, a smile, an "o", or none,
+  - on the top edge (strong marks from 20px, quiet ones from 40px): a notch, a seam, bolts, a bar,
+    a dot or dots, a band,
+  - brows (from 36px): flat, tilted or high; cheeks (from 40px).
+  Two features always read as a face at 16px. It stays a calm face in a hexagon: no mascot, no
+  expression beyond what the state gives it.
 - An uploaded image is clipped to the same hexagon, and is the face: it moves with the head.
+
+**Colour.** A bot's head has a colour (`avatar.color`, one of `blue`, `sky`, `teal`, `green`,
+`lime`, `yellow`, `red`, `pink`, `violet`, `slate`; never orange), so two bots side by side never
+look alike:
+- The colours are one family: tokens `--bot-<name>` (the fill) and `--bot-<name>-ink` (the
+  features) in `globals.css`, one lightness for all of them (as the languages'), redefined for
+  light mode, so the features keep their contrast on every one. The fill is flat, with one shade
+  of the same hue low in the hexagon.
+- `null` leaves it to the dashboard (`lib/bot-color.ts`): a bot gets the first colour its owner's
+  bots don't already have, in the order they were made, starting from its seed's, so neighbours
+  in a list differ; anyone else's bot gets its seed's colour.
+- It says which bot, nothing else. Outward it's used sparingly: the head itself, a faint tint
+  behind its sidebar row on hover and while its panel is open, and a hint in the panel's header.
+  Never text, a button or a state. The ring around the head stays the accent, muted or danger,
+  with a gap so it reads on a blue or red head; a failed head also shuts its eyes and dims, so a
+  red bot is never read as failed.
 
 **The living head.** A bot looks like a teammate at the next desk who is visibly doing
 something, readable from the corner of an eye at sidebar size. The head (the hexagon and
@@ -2040,7 +2061,8 @@ percent or two of the size). Small amplitudes, never a mascot.
   the side it tilts to, how much it tilts, nods and sways, so a list never moves in unison.
 - Sizes: below 20px only the eyes move (travel and lids) and the state is the dot; from 20px
   the head moves and blinks; glances from 24px; the slow breathing of a still state from 40px;
-  at rest from 64px. Under 32px the features and eyes travel a little further, so it reads.
+  at rest from 64px. Under 32px the head moves twice as far, the features and eyes half again as
+  far, and the blink is longer, so a working bot reads as busy at 28px (still no overshoot).
 - Reduced motion: nothing moves, and the pose still says the state (tilted and looking up for
   Thinking, eyes down for editing, facing out and tilted for Needs you, head down and lids half
   shut for On hold, shut for Failed and asleep). The server draws the same rest pose, so the
@@ -2072,15 +2094,17 @@ below Projects; the phone's drawer has it too)
   (`BotAvatar` with its state and `activity`, "writing" while the answer streams, asleep when
   off or paused), the name, and one quiet line of what it's doing: "Reading src/lib.rs",
   "Running `cargo test`", "Asks: Keep going with the rest?", "On hold · 0:29", "Paused";
-  nothing when idle. A clock while it works. No "bot" chip inside the section.
+  nothing when idle. A clock while it works. No "bot" chip inside the section. Its colour tints
+  the row faintly on hover (7%) and while its panel is open (11%).
 - The row model is `teamRow` (`lib/bots-team.ts`, pure): a question waiting on the viewer
   first, then working, on hold, idle, off (stopped or paused); by name within each. A row that
   changes place slides there (220 ms, FLIP); its line crossfades (150 ms).
 - The header's count is only what waits on the viewer; **Needs you** sits at the top while there
-  is any and folds away (200 ms) when the last one is answered. **+** is new bot.
+  is any and folds away (200 ms) when the last one is answered. **+** opens New bot (screen 3).
 - The first six rows show; **Show all N** opens the rest in place.
-- Hovering a row (300 ms; focus at once; not on touch) shows a `pop` card: what it's on and who
-  asked, the plan around its current item ("2 of 4 done"), and **Stop**.
+- Hovering a row (300 ms; focus at once; not on touch) shows a `pop` card: its head, its name,
+  what it's doing (else its role), what it's on, the plan around its current item, and **Stop**
+  while it works. Nothing else.
 - A row is a link to the bot's expanded address; a plain click opens the panel instead.
 - It follows the bots live through the owners' one stream each (`useTeamFollow`, held at the
   document's root so a page change never drops them), reading again only while a stream is down;
@@ -2096,11 +2120,37 @@ below Projects; the phone's drawer has it too)
 - It belongs to the document, not a page: it stays open on the same bot while the viewer moves
   around (Home, a project, a repo or pull request page for someone signed in), and the tab
   remembers it across a reload.
-- Inside: the head at 52px following the pointer, the name, "bot", the line and clock (the
-  row's), the runs on chip, On/Paused, and **Stop** while it works. Then its panes: **Now** (the
-  live session, its plan, work log and request card, or a chat; the composer steers while it
-  works and starts a chat when it's idle), Sessions, Instructions, Memory, Settings and Audit.
-  The same components as the expanded page, never a second chat or session view.
+- **It's a chat.** The header is one line: the head (32px, following the pointer), the name, and
+  a quiet state line only when there's something to say (what it's doing and its clock, or why it
+  can't run). Three icon buttons: **Earlier chats**, **…** and ×. Nothing else: no handle, no
+  runs-on chip, no switches or tabs. A faint wash of its colour sits behind the header.
+- The body is the chat (`Chat` in `teammate.tsx`, built on `components/bots/chat.tsx`):
+  - empty: the head larger (80px), looking at you, "Hi, I'm Rev." for a bot made in the last
+    quarter of an hour, else "Ask Rev anything", and three or four suggestions that fill the
+    composer (`suggestions`: a lead's first is "Plan a feature"),
+  - working: its plan and live steps; a request: its card (`RequestChoices`, the one card
+    everywhere); a session on a pull request or an issue: a line naming it, with **New chat**,
+  - the composer, with at most one hint line ("Sent. It reads it after this step.").
+- **Can't run** (`lib/bot-blocker.ts`, pure): the state line says why in one plain sentence, with
+  the one thing that fixes it in the accent: "Paused." **Resume** · "Stopped. It takes no work
+  until it's turned back on." **Turn back on** · "Nothing is set up to run it yet." **Set up a
+  computer** · "Its computer, studio, is offline." **Change** · "Claude isn't signed in on
+  studio." · on hold: the reason, counting down. A bot that can run says nothing there.
+- **Earlier chats** slides a list over the chat (240 ms, the drawer curve): **New chat** first,
+  then its sessions newest first (glyph, title, one line, when). Picking one shows it as the chat.
+- **…** (`pop`): Pause or Resume, Settings, Open full view, then Delete.
+- **Settings** slides one sheet over the chat with a back arrow (`components/bots/bot-settings.tsx`):
+  groups folded to one line each with their current value, one open at a time:
+  - **Look**: name, face (a row of faces and a shuffle), colour (`components/bots/look.tsx`),
+  - **What it does**: its role and instructions, and what it remembers,
+  - **Model**: where it runs, provider, model and effort, and who pays in plain words (the
+    credential picker, §10.3, inside),
+  - **Access**: its repos and levels, "It never does more than the person who asks it can.",
+  - **Schedules**, **Activity** (the audit log),
+  - **Advanced**: budget, who sees it, teammates, can lead, emergency stop, delete.
+  `?settings=<group>` on the expanded address opens one (a turn held on its budget links to
+  Advanced). Machinery shows only when it's the person's problem.
+- The same components as the expanded page, never a second chat or session view.
 - **Needs you** opens it on the requests (the same list as `/app/bots/inbox`); an asking row
   opens straight to its card. Answering anywhere (the panel, a session, a pull request) takes the
   request out of Needs you and the count at once.
@@ -2139,29 +2189,39 @@ below Projects; the phone's drawer has it too)
   with `--viz-*` by kind, as person profiles are.
 - A members-only bot is 404 to others.
 
-**3. New bot** (`/app/bots/new`, a page in the dashboard frame, from the section's **+**)
-- A single column of sections: Who (owner select) · Name (handle with a live availability
-  check, display name, role) · Avatar (generated, or upload) · Home (machine list with online
-  dots, or "A private sandbox") · Model (provider, model and effort from the home's
-  `ProviderInfo`, the `components/agents/model-picker.tsx` picker) · How it pays (§10.3) ·
-  Instructions (a textarea with a 16 KiB counter) · Repos (a multiselect with read/write).
-- **Make @rev**. After that the page shows "Setting up its home…" with the sign-in card when
-  it's needed (`components/agents/sign-in.tsx`), then **Say hello**, which runs the test chat.
+**3. New bot** (a dialog, `components/bots/new-bot.tsx`, mounted on demand by `new-bot-open.tsx`;
+from the section's **+**, its empty state, ⌘K's "New bot", and `/app/bots/new`, which opens it
+over Home)
+- A `pop` dialog about 440px wide, centred, growing from what opened it (200 ms; Escape closes,
+  focus stays inside). One decision at a time:
+  - the face, large (112px) and alive, looking at the pointer, changing as the person chooses,
+  - **Name**, focused; the handle follows it silently, shown small as `@rev` and editable on a
+    click, made unique when it's taken (`rev-2`, …),
+  - **Face**: a row of seven faces in the chosen colour and a shuffle for more,
+  - **Colour**: the ten swatches, starting on one the owner's bots don't have yet,
+  - **What should it do?** (optional): one line, or a preset: Reviewer, Fixer, Writer, Lead
+    (Lead can lead),
+  - **Create** (Enter).
+  "in rollhq ▾" beside the handle only when the person can make a bot in more than one place; it
+  starts on the org the sidebar is on.
+- Everything else is defaulted (`lib/bot-defaults.ts`, pure): the owner's first online computer
+  with a signed-in provider, else any online computer, else a sandbox; that provider's default
+  model at medium effort (a preset's own effort when it has one); who pays: Inherit; who sees
+  it: everyone for an org's bot, its members for a member's own bot; access: every repo of the
+  owner's the maker can reach, at the maker's own level (a Reviewer reads). A bot never acts past
+  its asker's rights and its changes wait for a person, so this widens nothing.
+- Create closes the dialog, the row arrives in the sidebar, and the panel opens on the new bot,
+  which greets. A bot nothing can run yet is still made: its panel says the one thing to do.
+  No second screen, no test chat.
 
-**4. A bot, expanded** (`/app/bots/$owner/$handle`, the pane by `?tab=`; a session at
-`…/sessions/$id`; a lead's goal at `…/goals/$work`)
-- The panel's panes filling the window: Now · Sessions · Instructions · Memory · Settings ·
-  Audit, with **Shrink** and **Profile** in the top bar and "Bots / @rev" as the crumb.
-- **Settings**: what it is, where it runs and how it pays, its budget, and Pause / Emergency
-  stop / Remove.
-- **Instructions**: an editor and revisions on the right; each revision opens as a diff.
-- **Memory**: a list of entries with:
-  - a "private" tag where it applies,
-  - provenance ("from a session on !214, 3 Dec" or "added by @ana"),
-  - edit and delete.
-
-  Filtered by repo. Empty: "Nothing yet. @rev remembers what it learns while working here."
-- **How it pays**: the credential picker (§10.3), plus `teammates` for a personal bot.
+**4. A bot, expanded** (`/app/bots/$owner/$handle`, `?settings=<group>` opening a settings group;
+a session at `…/sessions/$id`; a lead's goal at `…/goals/$work`)
+- The panel filling the window: the chat first, its settings in a column beside it where there's
+  room (from 1024px; below, the sheet over the chat), **Shrink** in the top bar and "Bots / @rev"
+  as the crumb.
+- **Instructions** (in What it does): an editor and revisions; each revision opens as a diff.
+- **What it remembers**: a list of entries with a "private" tag where it applies, provenance
+  ("from a session on !214, 3 Dec" or "added by @ana"), edit and delete.
 
 **5. A tracking comment** (on a change or an issue; `components/bots/tracking-comment.tsx`)
 - The head: the avatar at 20px, `@rev`, the "bot" chip, the state glyph and word, a mono
@@ -2199,19 +2259,17 @@ sidebar's Bots section)
   bot's avatar, state glyph, change and checks.
 - The lead's living status comment stays below.
 
-**9. Settings → Bots** (owner page → Settings, `components/owner/settings-bots.tsx`)
-- How bots pay:
-  - `default_credential` as radio rows: the org's pool / each asker's own plan / an API key or
-    endpoint, with the plan-credits note (§6.5),
-  - "When no one is waiting" (`unattended`),
-  - "Offer askers without a plan" (`asker_fallback`).
-- Members' bots (`personal_bots`). Approval (`second_person`). Digest (hour, time zone).
-  Emergency stop.
+**9. Bots' settings for an owner** (`/app/bots/settings?owner=…`, `components/bots/owner-settings.tsx`)
+- Tabs: **Paying**, **Pool** and **You** (orgs), **Seats** (org admins), **Activity** (admins).
+- Paying puts the common case first: **What bots run on** (`default_credential` as radio rows:
+  Automatic, the org's pool, each asker's plan, a key or endpoint, with the plan-credits note,
+  §6.5), open. Then one-line folds with their current value: "When no one asked" (`unattended`),
+  "Someone with no plan" (`asker_fallback`), "Rules" (`personal_bots`, `second_person`), "What it
+  comes to" (the preview). The emergency stop is last.
 - **You**: your plan for bots (a home and its providers) and your accounts in the pool.
-- **Pool**: screen 10. **Seats**: screen 11. **Audit**.
-- Each setting's help line says who can change it.
+- Non-admins read it, with one line saying who changes it.
 
-**10. The pool** (Settings → Bots → Pool)
+**10. The pool** (Bots' settings → Pool)
 - No pool: "Your bots can run on your members' own subscriptions, gathered in a proxy on your
   own sandbox. **Create pool**". Below it, the host choice and the plain line (§6.3).
 - **Admin view**: the pool's row (host, state, live turns `3 / 8`, version), Routing (strategy
@@ -2223,7 +2281,7 @@ sidebar's Bots section)
 - Adding an account follows the sign-in steps in §6.3. The pasted-address field says "Paste the
   address your browser landed on. roll seals it so only the pool can read it."
 
-**11. Seats** (Settings → Bots → Seats; org admins)
+**11. Seats** (Bots' settings → Seats; org admins)
 - A table: member · turns asked · on their own plan · on the pool · minutes · pool accounts
   (health dots).
 - The month is a select. Nothing in it opens a conversation.
@@ -2235,7 +2293,7 @@ sidebar's Bots section)
 
 **13. The command palette** (`components/palette-ask.tsx`)
 - `@` lists the viewer's bots; the line asks the one picked, which starts a chat and opens it in
-  the teammate panel.
+  the teammate panel. "New bot" opens the dialog (screen 3).
 
 **14. A bot session in the agents surface**
 - It opens in the existing conversation sheet (transcript, work log, composer, request cards,
@@ -2270,9 +2328,12 @@ These are radio rows, each with one line of explanation:
 | Usage bars and health | 300 ms width | ease-out | set |
 | Mono counters (Needs you, live turns) | 200 ms roll | ease-out | set |
 
-The test chat follows the "thinking" UI rules: the mark goes `thinking`, steps shimmer, the
-answer streams with `.caret`, and the mark plays `success` (`useMarkState().play`). No other
-bot screen drives the mark.
+| New bot dialog | 200 ms scale from its trigger (`DialogSheet`) | ease-out | fade only |
+| Earlier chats, Settings over the chat | 240 ms slide and fade | the drawer curve | instant |
+| A settings group opening | height (`Collapse`) | ease-out | instant |
+
+A chat follows the "thinking" UI rules: steps shimmer, the answer streams with `.caret`. No bot
+screen drives the mark.
 
 ### 10.5 New files
 
@@ -2285,8 +2346,11 @@ bot screen drives the mark.
   `state-glyph.tsx`, `runs-on.tsx`, `ack-row.tsx`, `tracking-comment.tsx`, `bot-card.tsx`,
   `credential-picker.tsx`, `goal-view.tsx`, `needs-you.tsx`, `memory-list.tsx`, `pool.tsx`,
   `mention-list.tsx`, `comments.tsx`, `sidebar-bots.tsx`, `teammate-host.tsx`,
-  `teammate-panel.tsx`, `teammate.tsx`, `expanded.tsx`.
-- `apps/dashboard/src/components/owner/settings-bots.tsx`.
+  `teammate-panel.tsx`, `teammate.tsx`, `expanded.tsx`, `bot-settings.tsx`, `look.tsx`,
+  `new-bot.tsx`, `new-bot-open.tsx`, `owner-settings.tsx`.
+- `apps/dashboard/src/lib/bot-face.ts`, `bot-color.ts` (colours and the neighbour rule),
+  `bot-defaults.ts` (what a new bot gets), `bot-blocker.ts` (why it can't run), `bot-motion.ts`
+  and `bot-head.ts`.
 - Routes:
   - `routes/$owner/@{$handle}.tsx` (TanStack's prefixed parameter; a static prefix outranks the
     bare `$repo`, which is to be confirmed when the route tree is generated),
@@ -2313,7 +2377,9 @@ export type Home =
   | { kind: "machine"; id: string; label: string }
   | { kind: "sandbox"; id: string | null; size: string; label: string };
 export type HomeInput = { kind: "machine"; id: string } | { kind: "sandbox"; size?: string };
-export type Avatar = { kind: "generated"; seed?: string | null } | { kind: "image"; url: string };
+export type Avatar = { kind: "generated"; seed?: string | null; color?: AvatarColor | null } | { kind: "image"; url: string };
+/** A face's colour, picked by its maker; null: drawn from the bot's name. Never orange. */
+export type AvatarColor = "blue" | "sky" | "teal" | "green" | "lime" | "yellow" | "red" | "pink" | "violet" | "slate";
 
 export interface BotBudget { monthly_usd: number | null; session_usd: number | null; turn_minutes: number; goal_children: number }
 export interface BotAccess { repo: string; level: "read" | "write" } // repo: "owner/name"

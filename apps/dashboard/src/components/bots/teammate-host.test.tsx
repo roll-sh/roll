@@ -64,20 +64,19 @@ describe("the teammate panel", () => {
   });
 
   it("reads the addresses links from pull requests, Slack and mail use as the panel expanded", () => {
-    expect(panelViewOf("/app/bots/acme/rev")).toEqual({ kind: "bot", owner: "acme", handle: "rev", tab: "now" });
-    expect(panelViewOf("/app/bots/acme/rev?tab=memory")).toEqual({ kind: "bot", owner: "acme", handle: "rev", tab: "memory" });
-    expect(panelViewOf("/app/bots/acme/rev/sessions/bss_1")).toEqual({ kind: "bot", owner: "acme", handle: "rev", tab: "now", session: "bss_1" });
+    expect(panelViewOf("/app/bots/acme/rev")).toEqual({ kind: "bot", owner: "acme", handle: "rev" });
+    expect(panelViewOf("/app/bots/acme/rev/sessions/bss_1")).toEqual({ kind: "bot", owner: "acme", handle: "rev", session: "bss_1" });
     expect(panelViewOf("/app/bots/inbox")).toEqual({ kind: "inbox" });
     // A lead's goal, new bot and settings need the window; someone else's bot's profile stays a page.
     expect(panelViewOf("/app/bots/new")).toBeNull();
     expect(panelViewOf("/app/bots/settings")).toBeNull();
     expect(panelViewOf("/app/bots/acme/lead/goals/12")).toBeNull();
     expect(panelViewOf("/acme/@rev", () => false)).toBeNull();
-    expect(panelViewOf("/acme/@rev", () => true)).toEqual({ kind: "bot", owner: "acme", handle: "rev", tab: "now" });
+    expect(panelViewOf("/acme/@rev", () => true)).toEqual({ kind: "bot", owner: "acme", handle: "rev" });
   });
 
   it("opens a deep link to a session as the panel expanded, and docks again on the way back", async () => {
-    resetTeammatePanel({ open: true, view: { kind: "bot", owner: "acme", handle: "rev", tab: "now" } });
+    resetTeammatePanel({ open: true, view: { kind: "bot", owner: "acme", handle: "rev" } });
     const router = app("/app/bots/acme/rev/sessions/bss_1");
     expect(await screen.findByRole("heading", { name: "Rev's session, expanded" })).toBeInTheDocument();
     expect(screen.queryByRole("complementary", { name: "Teammate" })).not.toBeInTheDocument();

@@ -91,7 +91,7 @@ describe("the composer while a bot works", () => {
     const box = screen.getByRole("textbox", { name: "Message @rev" });
     await userEvent.type(box, "also check the docs{Enter}");
     expect(onSend).toHaveBeenCalledWith("also check the docs");
-    expect(await screen.findByText(/reads this when it's done with the step/)).toBeInTheDocument();
+    expect(await screen.findByText(/reads it after this step/)).toBeInTheDocument();
     await userEvent.type(box, "wrong branch{Meta>}{Enter}{/Meta}");
     expect(onSend).toHaveBeenLastCalledWith("wrong branch");
     expect(onSend).toHaveBeenCalledTimes(2);

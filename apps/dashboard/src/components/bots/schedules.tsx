@@ -38,9 +38,10 @@ function nextText(at: number, now: number): string {
  * and change them. The when is the automations' schedule field (`ScheduleField`), so a bot's
  * schedule and an automation's read and parse the same. A roll without bots has no section.
  */
-export function Schedules({ bot: b, manage }: { bot: BotRow; manage: boolean }) {
+export function Schedules({ bot: b, manage, bare = false }: { bot: BotRow; manage: boolean; bare?: boolean }) {
   const list = useLoad(() => viewerBots.schedules(b.owner, b.handle), [b.owner, b.handle], 60_000);
-  if (list.status === "absent") return null;
+  if (list.status === "absent") return bare ? <p className="text-[13px] text-muted">Schedules aren&apos;t on this roll yet.</p> : null;
+  if (bare) return <ScheduleList bot={b} list={list} manage={manage} />;
   return (
     <Section id="schedules" title="Schedules" lead={`Things @${b.handle} is asked on a schedule. Each run is a chat of its own that no one waits on: it runs on the owner's setting for unattended work, within the rights of whoever set it up.`}>
       <ScheduleList bot={b} list={list} manage={manage} />
@@ -68,7 +69,7 @@ function ScheduleList({ bot: b, list, manage }: { bot: BotRow; list: ReturnType<
       ) : (
         !adding && (
           <p className="rounded-xl border border-dashed border-line px-4 py-4 text-[13px] leading-relaxed text-muted">
-            {manage ? `Nothing scheduled. Ask @${b.handle} something every morning or every Monday, and it runs on its own, each time in a chat you can open.` : "Nothing scheduled. An admin can ask it something on a schedule."}
+            {manage ? "Nothing yet. Ask it something every morning or every Monday; each run is a chat you can open." : "Nothing yet. An admin can set one up."}
           </p>
         )
       )}

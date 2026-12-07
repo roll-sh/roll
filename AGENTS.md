@@ -34,7 +34,10 @@ Monorepo for roll, serverless infrastructure. Use pnpm for the web side (`apps/*
 - **Exception: colour that says something** (at the user's request). A language has its own
   colour wherever it's named (`apps/dashboard/src/lib/language-colors.ts`: one lightness for all of
   them, `--lang-l`), and a person's profile (`components/owner/profile*.tsx`) colours its kinds of
-  contribution, tokens and models with the chart tokens (`--viz-*`; landings are the accent). Still
+  contribution, tokens and models with the chart tokens (`--viz-*`; landings are the accent). A bot
+  has its own colour (`avatar.color`, one of ten `--bot-*` tokens in globals.css, one lightness like
+  the languages'): its head's fill and a faint tint behind its sidebar row and panel header, never
+  text, a button or a state; the ring around its head stays the accent, muted or danger. Still
   no orange, and never colour as decoration.
 - Type is Geist Sans for UI and Geist Mono for ids, code and numbers.
   - Headlines use tight tracking (`-0.04em` to `-0.05em`) and weight 600.
@@ -218,7 +221,11 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     sidebar's Bots section and the teammate panel beside every page (`lib/bots-panel.ts`,
     `lib/bots-team.ts`; docs/code/bots.md §10.2), its head moving with what it's doing
     (`lib/bot-motion.ts`; still under reduced motion): a link to a bot opens the panel;
-    `/app/bots/…` are the panel expanded, the addresses links from outside use.
+    `/app/bots/…` are the panel expanded, the addresses links from outside use. Keep it simple (the
+    user's request): the panel is a chat first, everything else behind its history and "…" (one
+    settings sheet of folded groups); a bot is made in a small popup from a name, a face and a
+    colour, every other choice defaulted (`lib/bot-defaults.ts`). Never a row of tabs or a page of
+    fields, and no machinery on the surface unless it's why the bot can't run (`lib/bot-blocker.ts`).
   - roll's own reviewer is `crates/code-review` (providers, prompts, modes, pricing; no routes),
     `crates/code-index` (symbols, references and trigram search per repo, following the default
     branch) and `crates/code-control/src/ai/` (jobs, metering, routes).

@@ -17,6 +17,7 @@ import { useUnreachableSince } from "@/lib/reach";
 import { ROLL_API } from "@/lib/roll-api";
 import { ConfirmHost } from "./confirm-dialog";
 import { NewProjectHost } from "./workspace/new-project-open";
+import { NewBotHost } from "./bots/new-bot-open";
 import { PaletteAsk } from "./palette-ask";
 import { Sidebar } from "./workspace/sidebar";
 
@@ -165,6 +166,7 @@ export function AppShell({
         )}
 
         <NewProjectHost />
+        <NewBotHost />
         <ConfirmHost />
         <ReauthDialog />
         <GoKeys />

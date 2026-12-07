@@ -30,12 +30,15 @@ export type Home =
   | { kind: "sandbox"; id: string | null; size: string; label: string };
 /** A sandbox with no size takes the server's first. */
 export type HomeInput = { kind: "machine"; id: string } | { kind: "sandbox"; size?: string };
+/** The colours a bot's head may have (§10.1): the server keeps the name, `globals.css` the tokens. No orange. */
+export const BOT_COLORS = ["blue", "sky", "teal", "green", "lime", "yellow", "red", "pink", "violet", "slate"] as const;
+export type BotColor = (typeof BOT_COLORS)[number];
 /**
- * A generated face, seeded by `seed` (New bot's Shuffle: up to 64 of a-z, A-Z, 0-9, - and _), or by
- * the bot's owner and handle when it's null (§10.1). The server makes no `image` (there's no
- * upload); a face reads one if it ever comes.
+ * A generated face, seeded by `seed` (the face picked when it was made: up to 64 of a-z, A-Z, 0-9,
+ * - and _), or by the bot's owner and handle when it's null, in `color` (null: the dashboard draws
+ * one, §10.1). The server makes no `image` (there's no upload); a face reads one if it ever comes.
  */
-export type Avatar = { kind: "generated"; seed?: string | null } | { kind: "image"; url: string };
+export type Avatar = { kind: "generated"; seed?: string | null; color?: BotColor | null } | { kind: "image"; url: string };
 
 export interface BotBudget {
   /** On a key, null is $50 a month (`KEY_MONTHLY_USD`); plans cost nothing per turn. */

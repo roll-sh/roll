@@ -13,6 +13,7 @@ import { AskPanel, type AskTo } from "./ask";
 import { BotAvatar } from "./bots/bot-avatar";
 import { signOutHere } from "./workspace/account";
 import { openNewProject } from "./workspace/new-project-open";
+import { openNewBot } from "./bots/new-bot-open";
 
 /**
  * ⌘K: go to a page, a project's page or a resource by name, or do one of the shell's actions
@@ -46,6 +47,7 @@ export function PaletteAsk({ onClose }: { onClose: () => void }) {
   };
   const act: Record<JumpAction, () => void> = {
     "new-project": openNewProject,
+    "new-bot": () => openNewBot(),
     "agent-settings": () => showAgents({ kind: "settings", target: "owner" }),
     "sign-out": () => void signOutHere(session.status === "signed_in").then(() => navigate({ href: "/signin" })),
   };
@@ -62,7 +64,7 @@ export function PaletteAsk({ onClose }: { onClose: () => void }) {
         send: async (text) => {
           const session = await askBot(asking.owner, asking.handle, text);
           onClose();
-          openTeammate({ kind: "bot", owner: asking.owner, handle: asking.handle, tab: "now", session });
+          openTeammate({ kind: "bot", owner: asking.owner, handle: asking.handle, session });
         },
         clear: () => (setAsking(null), setDraft("")),
         draft,

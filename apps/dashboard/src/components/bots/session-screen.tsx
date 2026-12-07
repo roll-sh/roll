@@ -121,7 +121,7 @@ export function SessionScreen({ owner, handle, id }: { owner: string; handle: st
       </AppShell>
     );
   return (
-    <AppShell crumb={crumb} actions={<ShrinkButton view={{ kind: "bot", owner, handle, tab: "now", session: id }} />} wide>
+    <AppShell crumb={crumb} actions={<ShrinkButton view={{ kind: "bot", owner, handle, session: id }} />} wide>
       {s.status === "loading" || who.status === "loading" ? (
         <Rows n={5} />
       ) : s.status === "absent" ? (

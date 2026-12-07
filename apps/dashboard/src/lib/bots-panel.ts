@@ -12,13 +12,15 @@
 
 import { createContext, useEffect, useSyncExternalStore } from "react";
 
-/** A bot's panes, the panel's and its expanded page's. "now" is what it's doing (its live session, or a chat). */
-export type PanelTab = "now" | "sessions" | "instructions" | "memory" | "settings" | "audit";
-export const PANEL_TABS: readonly PanelTab[] = ["now", "sessions", "instructions", "memory", "settings", "audit"];
+/**
+ * What the panel shows of a bot over its chat: nothing (the chat), its earlier chats, or its
+ * settings sliding over the chat. The chat is what it's doing now, or `session` when one was picked.
+ */
+export type PanelPane = "chat" | "history" | "settings";
 
 export type PanelView =
-  /** One bot: a pane, or one of its sessions in the Now pane. */
-  | { kind: "bot"; owner: string; handle: string; tab?: PanelTab; session?: string }
+  /** One bot: its chat (one of its sessions when picked), with history or settings over it. */
+  | { kind: "bot"; owner: string; handle: string; session?: string; pane?: PanelPane }
   /** Needs you: every request waiting on the viewer. */
   | { kind: "inbox" };
 
@@ -76,25 +78,25 @@ export function closeTeammate() {
   if (state.open) set({ open: false });
 }
 
-/** Show `tab` (and no particular session) on the bot the panel shows. */
-export function setPanelTab(tab: PanelTab) {
-  if (state.view?.kind === "bot") set({ view: { ...state.view, tab, session: undefined } });
+/** Slide history or settings over the shown bot's chat ("chat": back to it). */
+export function setPanelPane(pane: PanelPane) {
+  if (state.view?.kind === "bot") set({ view: { ...state.view, pane } });
 }
 
-/** Show one of the shown bot's sessions in its Now pane (`undefined`: back to what it's doing now). */
+/** Show one of the shown bot's sessions as its chat (`undefined`: a new chat, or what it's doing now). */
 export function setPanelSession(session: string | undefined) {
-  if (state.view?.kind === "bot") set({ view: { ...state.view, tab: "now", session } });
+  if (state.view?.kind === "bot") set({ view: { ...state.view, pane: "chat", session } });
 }
 
 const e = encodeURIComponent;
-export const botAppHref = (owner: string, handle: string, tab?: PanelTab) => `/app/bots/${e(owner)}/${e(handle)}${tab && tab !== "now" ? `?tab=${tab}` : ""}`;
+export const botAppHref = (owner: string, handle: string) => `/app/bots/${e(owner)}/${e(handle)}`;
 export const sessionHref = (owner: string, handle: string, id: string) => `${botAppHref(owner, handle)}/sessions/${e(id)}`;
 export const INBOX_HREF = "/app/bots/inbox";
 
 /** The panel's view as a page: its expanded address. */
 export function panelHref(view: PanelView): string {
   if (view.kind === "inbox") return INBOX_HREF;
-  return view.session ? sessionHref(view.owner, view.handle, view.session) : botAppHref(view.owner, view.handle, view.tab);
+  return view.session ? sessionHref(view.owner, view.handle, view.session) : botAppHref(view.owner, view.handle);
 }
 
 const PAGE = /^\/app\/bots\/([^/?#]+)\/([^/?#]+)\/?(?:sessions\/([^/?#]+))?\/?$/;
@@ -106,7 +108,7 @@ const PROFILE = /^\/([^/?#@]+)\/@([^/?#]+)\/?$/;
  * opens the panel only on a bot the viewer works with (`knows`); anyone else's stays a page.
  */
 export function panelViewOf(href: string, knows: (owner: string, handle: string) => boolean = knownBot): PanelView | null {
-  const [path, query = ""] = href.split("#")[0].split("?");
+  const [path] = href.split("#")[0].split("?");
   if (path === INBOX_HREF || path === `${INBOX_HREF}/`) return { kind: "inbox" };
   const m = PAGE.exec(path);
   if (m) {
@@ -114,15 +116,13 @@ export function panelViewOf(href: string, knows: (owner: string, handle: string)
     if (["inbox", "new", "settings"].includes(o)) return null;
     const owner = decodeURIComponent(o);
     const handle = decodeURIComponent(h);
-    if (session) return { kind: "bot", owner, handle, tab: "now", session: decodeURIComponent(session) };
-    const tab = new URLSearchParams(query).get("tab") as PanelTab | null;
-    return { kind: "bot", owner, handle, tab: tab && PANEL_TABS.includes(tab) ? tab : "now" };
+    return session ? { kind: "bot", owner, handle, session: decodeURIComponent(session) } : { kind: "bot", owner, handle };
   }
   const p = PROFILE.exec(path);
   if (p) {
     const owner = decodeURIComponent(p[1]);
     const handle = decodeURIComponent(p[2]);
-    return knows(owner, handle) ? { kind: "bot", owner, handle, tab: "now" } : null;
+    return knows(owner, handle) ? { kind: "bot", owner, handle } : null;
   }
   return null;
 }
@@ -219,5 +219,5 @@ export function sameView(a: PanelView | null, b: PanelView | null): boolean {
   if (a.kind !== b.kind) return false;
   if (a.kind === "inbox") return true;
   const c = b as typeof a;
-  return a.owner.toLowerCase() === c.owner.toLowerCase() && a.handle.toLowerCase() === c.handle.toLowerCase() && (a.tab ?? "now") === (c.tab ?? "now") && a.session === c.session;
+  return a.owner.toLowerCase() === c.owner.toLowerCase() && a.handle.toLowerCase() === c.handle.toLowerCase() && (a.pane ?? "chat") === (c.pane ?? "chat") && a.session === c.session;
 }

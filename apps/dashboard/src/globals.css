@@ -266,6 +266,61 @@
   }
 }
 
+/*
+ * A bot's colour (lib/bot-color.ts, docs/code/bots.md §10.1): the head's fill and the ink of its
+ * face, one family like the languages' (one lightness and chroma, yellow a step lighter and red a
+ * step darker so each reads as itself; red sits at hue 20, well off orange). The ink keeps 6:1 or
+ * more on its fill in both modes. A bot's colour is identity, never state: the ring around a head
+ * stays the accent, muted or danger, with a gap between them.
+ */
+:root {
+  --bot-blue: oklch(0.76 0.12 255);
+  --bot-blue-ink: oklch(0.25 0.054 255);
+  --bot-sky: oklch(0.78 0.1 225);
+  --bot-sky-ink: oklch(0.25 0.045 225);
+  --bot-teal: oklch(0.76 0.095 188);
+  --bot-teal-ink: oklch(0.25 0.043 188);
+  --bot-green: oklch(0.76 0.13 152);
+  --bot-green-ink: oklch(0.25 0.059 152);
+  --bot-lime: oklch(0.79 0.15 128);
+  --bot-lime-ink: oklch(0.25 0.068 128);
+  --bot-yellow: oklch(0.84 0.145 100);
+  --bot-yellow-ink: oklch(0.25 0.065 100);
+  --bot-red: oklch(0.71 0.16 20);
+  --bot-red-ink: oklch(0.25 0.072 20);
+  --bot-pink: oklch(0.76 0.13 345);
+  --bot-pink-ink: oklch(0.25 0.059 345);
+  --bot-violet: oklch(0.76 0.13 298);
+  --bot-violet-ink: oklch(0.25 0.059 298);
+  --bot-slate: oklch(0.76 0.025 255);
+  --bot-slate-ink: oklch(0.25 0.011 255);
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bot-blue: oklch(0.72 0.12 255);
+    --bot-blue-ink: oklch(0.24 0.054 255);
+    --bot-sky: oklch(0.74 0.1 225);
+    --bot-sky-ink: oklch(0.24 0.045 225);
+    --bot-teal: oklch(0.72 0.095 188);
+    --bot-teal-ink: oklch(0.24 0.043 188);
+    --bot-green: oklch(0.72 0.13 152);
+    --bot-green-ink: oklch(0.24 0.059 152);
+    --bot-lime: oklch(0.75 0.15 128);
+    --bot-lime-ink: oklch(0.24 0.068 128);
+    --bot-yellow: oklch(0.83 0.15 100);
+    --bot-yellow-ink: oklch(0.24 0.065 100);
+    --bot-red: oklch(0.67 0.16 20);
+    --bot-red-ink: oklch(0.24 0.072 20);
+    --bot-pink: oklch(0.72 0.13 345);
+    --bot-pink-ink: oklch(0.24 0.059 345);
+    --bot-violet: oklch(0.72 0.13 298);
+    --bot-violet-ink: oklch(0.24 0.059 298);
+    --bot-slate: oklch(0.72 0.025 255);
+    --bot-slate-ink: oklch(0.24 0.011 255);
+  }
+}
+
 /* A star someone gave (components/repo/star.tsx): yellow, as stars are; never the orange side of it. */
 :root {
   --star: oklch(0.84 0.15 96);

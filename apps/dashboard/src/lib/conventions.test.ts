@@ -143,7 +143,10 @@ it("a strip or table that scrolls sideways fades where it runs off", () => {
 
 // Dialogs every page can open, whose code only the opening needs: the shell holds a small host
 // that loads them on first open or when the page is idle (components/on-demand.ts).
-const ON_DEMAND = [{ module: "workspace/new-project", host: "workspace/new-project-open.tsx" }];
+const ON_DEMAND = [
+  { module: "workspace/new-project", host: "workspace/new-project-open.tsx" },
+  { module: "bots/new-bot", host: "bots/new-bot-open.tsx" },
+];
 
 it("a dialog every page can open loads when it opens, not with the page", () => {
   // Each static import, resolved to a path under components/ (`@/components/x`, `./x`, `../x`).

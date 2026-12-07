@@ -107,7 +107,7 @@ export interface Pose {
   talk: number;
 }
 
-export const NEUTRAL: Pose = { tilt: 0, x: 0, y: 0, lean: 0, turn: 0, pitch: 0, eyeX: 0, eyeY: 0, open: 1, mouth: 0, talk: 0 };
+export const NEUTRAL: Readonly<Pose> = Object.freeze({ tilt: 0, x: 0, y: 0, lean: 0, turn: 0, pitch: 0, eyeX: 0, eyeY: 0, open: 1, mouth: 0, talk: 0 });
 export const CHANNELS = ["tilt", "x", "y", "lean", "turn", "pitch", "eyeX", "eyeY", "open", "mouth"] as const;
 
 const TAU = Math.PI * 2;
@@ -150,7 +150,8 @@ export function restPose(b: Behaviour, tm: Temperament): Pose {
     case "asleep":
       return { ...NEUTRAL, tilt: side * 3, y: 0.014, pitch: 0.35, eyeY: 0.2, open: 0 };
     default:
-      return NEUTRAL;
+      // A copy: the loops add to what this returns.
+      return { ...NEUTRAL };
   }
 }
 
@@ -185,7 +186,7 @@ export function loopPose(b: Behaviour, t: number, tm: Temperament, size: number)
   const k = keeps(size);
   switch (b) {
     case "thinking": {
-      p.tilt += 1.4 * tm.sway * wave(t, 2.4);
+      p.tilt += 1.8 * tm.sway * wave(t, 2.4);
       p.x += 0.004 * tm.sway * wave(t, 2.4, 0.25);
       p.turn += 0.06 * wave(t, 2.4, 0.1);
       // Now and then it looks elsewhere: the other side, a moment, and back.
@@ -207,9 +208,9 @@ export function loopPose(b: Behaviour, t: number, tm: Temperament, size: number)
       const along = u < 0.8 ? -0.65 + 1.3 * (0.25 * (u / 0.8) + 0.75 * smooth(u / 0.8)) : 0.65 - 1.3 * smooth((u - 0.8) / 0.2);
       p.eyeX = along;
       p.eyeY = -0.25 + row * 0.18;
-      p.turn = along * 0.22;
-      p.pitch += row * 0.04;
-      p.tilt += along * 0.8;
+      p.turn = along * 0.3;
+      p.pitch += row * 0.05;
+      p.tilt += along * 1.1;
       return p;
     }
     case "searching": {
@@ -225,16 +226,17 @@ export function loopPose(b: Behaviour, t: number, tm: Temperament, size: number)
     case "editing": {
       // Small steady nods over the keys; the eyes drift along the line it's typing.
       const tap = Math.max(0, Math.sin((TAU * t) / 0.62)) ** 2;
-      p.y += 0.006 * tm.nod * tap;
-      p.pitch += 0.1 * tap;
+      p.y += 0.01 * tm.nod * tap;
+      p.pitch += 0.18 * tap;
       p.eyeX = 0.35 * wave(t, 3.6);
       p.turn = 0.06 * wave(t, 3.6);
       return p;
     }
     case "running": {
       // Leaning in, watching, still but for a small wait-bob.
-      p.y += 0.004 * tm.nod * wave(t, 1.8);
-      p.lean += 0.004 * wave(t, 1.8, 0.25);
+      p.y += 0.007 * tm.nod * wave(t, 1.8);
+      p.lean += 0.006 * wave(t, 1.8, 0.25);
+      p.eyeX = 0.25 * wave(t, 3.6);
       return p;
     }
     case "writing": {
@@ -249,8 +251,8 @@ export function loopPose(b: Behaviour, t: number, tm: Temperament, size: number)
     }
     case "busy": {
       // The plain busy pose: the eyes go side to side, the head a little with them.
-      p.eyeX = 0.6 * wave(t, 2.4);
-      p.turn = 0.14 * wave(t, 2.4);
+      p.eyeX = 0.75 * wave(t, 2.4);
+      p.turn = 0.2 * wave(t, 2.4);
       p.tilt = side * 0.8 * tm.sway * wave(t, 4.8);
       return p;
     }
@@ -322,10 +324,10 @@ export function gesturePose(g: Gesture, s: number, tm: Temperament): Partial<Pos
 
 /** A blink's closing, 0–1, `s` seconds into it: down quickly, up a little slower. */
 export function blinkAt(s: number): number {
-  if (s < 0 || s > 0.2) return 0;
-  return s < 0.07 ? smooth(s / 0.07) : s < 0.09 ? 1 : 1 - smooth((s - 0.09) / 0.11);
+  if (s < 0 || s > 0.24) return 0;
+  return s < 0.08 ? smooth(s / 0.08) : s < 0.11 ? 1 : 1 - smooth((s - 0.11) / 0.13);
 }
-export const BLINK_SECONDS = 0.2;
+export const BLINK_SECONDS = 0.24;
 
 /** Which behaviours blink, glance, and turn toward the pointer. */
 export const blinks = (b: Behaviour) => b !== "failed" && b !== "asleep" && b !== "stopped" && b !== "waiting" && b !== "blocked";
@@ -392,7 +394,9 @@ export function rigOf(face: BotFace | null, size: number): Rig {
     shutX: (Math.max(e.w, 0.15) * 1.04) / e.w,
     mouth: face.mouth
       ? { kind: "dash", at: [{ cx: (face.mouth.x + face.mouth.w / 2) * size, cy: (face.mouth.y + face.mouth.h / 2) * size }] }
-      : mouthDots.length
+      : face.smile
+        ? { kind: "dash", at: [{ cx: 0.5 * size, cy: face.smile.y * size }] }
+        : mouthDots.length
         ? { kind: mouthDots.length > 3 ? "levels" : "dots", at: mouthDots.map((d) => ({ cx: d.x * size, cy: d.y * size })) }
         : null,
   };
@@ -427,7 +431,11 @@ export function frameOf(p: Pose, rig: Rig): Frame {
   const s = rig.size;
   const c = s / 2;
   const neck = s * 0.82;
-  const amp = s < 32 ? 1.3 : s < 64 ? 1.12 : 1;
+  // Small heads move their eyes and features further (and nod further), so a busy bot is
+  // unmistakably busy at sidebar size; from 64 px the shares are as they are.
+  const amp = s < 32 ? 1.8 : s < 64 ? 1.15 : 1;
+  const famp = s < 32 ? 1.55 : s < 64 ? 1.12 : 1;
+  const hamp = s < 32 ? 2 : s < 64 ? 1.3 : 1;
   const k = keeps(s);
   const open = clamp(p.open, 0, 1);
   const sy = Math.max(rig.shutY, open);
@@ -458,14 +466,14 @@ export function frameOf(p: Pose, rig: Rig): Frame {
   return {
     head: k.head
       ? join(
-          move(p.x * s, p.y * s),
+          move(p.x * hamp * s, p.y * hamp * s),
           Math.abs(shellTilt) < 0.02 ? "" : `rotate(${shellTilt.toFixed(2)} ${n(c)} ${n(c)})`,
           about(c, neck, 1 + lean, 1 + lean),
         )
       : "",
     shell: k.head ? join(move(p.turn * 0.014 * s, p.pitch * 0.01 * s), about(c, c, 1 - Math.abs(p.turn) * 0.035, 1 - Math.abs(p.pitch) * 0.025)) : "",
     features: k.head
-      ? join(move(p.turn * 0.05 * amp * s, p.pitch * 0.04 * amp * s), Math.abs(faceTilt) < 0.02 ? "" : `rotate(${faceTilt.toFixed(2)} ${n(c)} ${n(s * 0.56)})`)
+      ? join(move(p.turn * 0.05 * famp * s, p.pitch * 0.04 * famp * s), Math.abs(faceTilt) < 0.02 ? "" : `rotate(${faceTilt.toFixed(2)} ${n(c)} ${n(s * 0.56)})`)
       : "",
     eyes,
     eye: rig.eyes.map((e) => about(e.cx, e.cy, sx, sy)),

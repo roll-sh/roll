@@ -21,7 +21,7 @@ export interface Place extends JumpRow {
   href: string;
 }
 /** What the shell does on Enter: the palette carries it out (app-shell.tsx). */
-export type JumpAction = "new-project" | "agent-settings" | "sign-out";
+export type JumpAction = "new-project" | "new-bot" | "agent-settings" | "sign-out";
 export interface Act extends JumpRow {
   action: JumpAction;
 }
@@ -44,7 +44,7 @@ export function botJumps(bots: BotJump["bot"][], waiting: number): Jump[] {
     bot: b,
   }));
   out.push(
-    { id: "page:/app/bots/new", label: "New bot", hint: "Bots", href: "/app/bots/new" },
+    { id: "action:new-bot", label: "New bot", hint: "Bots", action: "new-bot" },
     { id: "page:/app/bots/inbox", label: waiting ? `Needs you (${waiting})` : "Needs you", hint: "Bots", href: "/app/bots/inbox" },
     { id: "page:/app/bots/settings", label: "Bots' settings", hint: "Bots", href: "/app/bots/settings" },
   );

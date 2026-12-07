@@ -5,11 +5,11 @@ import { createPortal } from "react-dom";
 import { useInbox } from "@/lib/bots-inbox";
 import { botAppHref, INBOX_HREF, openTeammate, sameView, useTeammatePanel, type PanelView } from "@/lib/bots-panel";
 import { putTeamSession, teamRows, useTeam, type TeamRow } from "@/lib/bots-team";
-import { activeTurn, planOf, planProgress, subjectLine } from "@/lib/bot-state";
+import { planOf, planProgress, subjectLine } from "@/lib/bot-state";
 import { useViewer } from "@/lib/viewer";
-import { Link } from "@/components/link";
+import { openNewBot } from "./new-bot-open";
 import { BotAvatar } from "./bot-avatar";
-import { BotChip } from "./bot-chip";
+import { colorVars, useBotColor } from "@/lib/bot-color";
 import { Clock, Countdown } from "./clock";
 
 /** How many rows show before "Show all". */
@@ -55,9 +55,9 @@ export function SidebarBots() {
               </span>
             )}
           </span>
-          <Link href="/app/bots/new" aria-label="New bot" title="New bot" className="grid size-5 place-items-center rounded-md text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg">
+          <button type="button" onClick={() => openNewBot()} aria-label="New bot" title="New bot" className="grid size-5 place-items-center rounded-md text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
             <Plus className="size-3.5" />
-          </Link>
+          </button>
         </div>
         {/* Folds away (200 ms) when the last request is answered, so the rows under it glide up rather than jump. */}
         <div className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${asks > 0 ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"}`} inert={asks === 0}>
@@ -77,9 +77,9 @@ export function SidebarBots() {
           </div>
         </div>
         {ready && !rows.length ? (
-          <Link href="/app/bots/new" className="block rounded-lg border border-dashed border-line-2 px-2 py-2 text-left text-[12px] text-muted transition-colors hover:border-line-3 hover:text-fg">
+          <button type="button" onClick={() => openNewBot()} className="block w-full rounded-lg border border-dashed border-line-2 px-2 py-2 text-left text-[12px] text-muted transition-colors hover:border-line-3 hover:text-fg">
             Make your first bot
-          </Link>
+          </button>
         ) : (
           <Rows rows={first} current={current} />
         )}
@@ -148,7 +148,7 @@ function Rows({ rows, current }: { rows: TeamRow[]; current: PanelView | null })
  * A link that opens the panel: a click opens it beside the page (the address stays the page's),
  * and the address is the panel's expanded form, for a new tab, a copy or a middle click.
  */
-function PanelLink({ view, href, current, className, children, label, onClick, ...rest }: { view: PanelView; href: string; current: boolean; className: string; children: ReactNode; label?: string; ref?: React.Ref<HTMLAnchorElement> } & Omit<React.AnchorHTMLAttributes<HTMLAnchorElement>, "href" | "className">) {
+function PanelLink({ view, href, current, className, children, label, onClick, tint, style, ...rest }: { view: PanelView; href: string; current: boolean; className: string; children: ReactNode; label?: string; tint?: string; ref?: React.Ref<HTMLAnchorElement> } & Omit<React.AnchorHTMLAttributes<HTMLAnchorElement>, "href" | "className">) {
   const open = (e: MouseEvent<HTMLAnchorElement>) => {
     onClick?.(e);
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
@@ -162,7 +162,17 @@ function PanelLink({ view, href, current, className, children, label, onClick, .
       onClick={open}
       aria-label={label}
       aria-current={current ? "true" : undefined}
-      className={`${className} outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-accent/60 ${current ? "bg-fg/[0.06] text-fg inset-shadow-highlight" : "text-fg/90 hover:bg-fg/[0.035]"}`}
+      style={tint ? { ...style, ["--tint" as string]: tint } : style}
+      className={`${className} outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-accent/60 ${
+        // A bot's row takes a faint tint of its colour where it's hovered and where it's open.
+        tint
+          ? current
+            ? "bg-[color-mix(in_oklab,var(--tint)_11%,transparent)] text-fg inset-shadow-highlight"
+            : "text-fg/90 hover:bg-[color-mix(in_oklab,var(--tint)_7%,transparent)]"
+          : current
+            ? "bg-fg/[0.06] text-fg inset-shadow-highlight"
+            : "text-fg/90 hover:bg-fg/[0.035]"
+      }`}
     >
       {children}
     </a>
@@ -173,8 +183,9 @@ function BotRowView({ row: r, current }: { row: TeamRow; current: boolean }) {
   const b = r.bot;
   const ref = useRef<HTMLAnchorElement>(null);
   const card = useHoverCard(ref);
-  const view: PanelView = { kind: "bot", owner: b.owner, handle: b.handle, tab: "now", ...(r.ask ? { session: r.ask.request.session } : {}) };
+  const view: PanelView = { kind: "bot", owner: b.owner, handle: b.handle, ...(r.ask ? { session: r.ask.request.session } : {}) };
   const label = `${b.display_name}${r.line ? `: ${r.line}${r.arg ? ` ${r.arg}` : ""}` : ""}`;
+  const color = useBotColor(b.owner, b.handle, b.avatar);
   return (
     <>
       <PanelLink
@@ -183,6 +194,7 @@ function BotRowView({ row: r, current }: { row: TeamRow; current: boolean }) {
         href={botAppHref(b.owner, b.handle)}
         current={current}
         label={label}
+        tint={colorVars(color).fill}
         className="flex h-[42px] items-center gap-2.5 rounded-lg px-2"
         {...card.trigger}
       >
@@ -244,20 +256,16 @@ function useHoverCard(anchor: React.RefObject<HTMLElement | null>) {
   };
 }
 
-/**
- * What a bot's on, floating beside its row (`pop`): who it is and whose, what it's working on and
- * who asked, the plan with the item it's on, and Stop while it works.
- */
+/** What a bot's on, floating beside its row (`pop`): what it's doing and where, the plan around the item it's on, and Stop while it works. */
 function HoverCard({ row: r, anchor, onPointerEnter, onPointerLeave }: { row: TeamRow; anchor: HTMLElement; onPointerEnter: () => void; onPointerLeave: () => void }) {
   const b = r.bot;
   const s = r.session;
   const at = anchor.getBoundingClientRect();
-  const top = Math.max(8, Math.min(at.top - 6, window.innerHeight - 280));
+  const top = Math.max(8, Math.min(at.top - 6, window.innerHeight - 240));
   const plan = s ? planOf(s) : [];
   const p = planProgress(plan);
-  const from = Math.max(0, (p.current ?? p.done) - 2);
-  const shownPlan = plan.slice(from, from + 5);
-  const turn = s ? activeTurn(s.turns) : null;
+  const from = Math.max(0, (p.current ?? p.done) - 1);
+  const shownPlan = plan.slice(from, from + 3);
   const [stopping, setStopping] = useState(false);
   const stop = async () => {
     if (!s) return;
@@ -269,40 +277,29 @@ function HoverCard({ row: r, anchor, onPointerEnter, onPointerLeave }: { row: Te
       setStopping(false);
     }
   };
-  const whose = b.personal ? (b.owner_user ? `@${b.owner_user}'s` : "Personal") : b.owner;
   return (
     <div
       data-agents
       role="dialog"
-      aria-label={`@${b.handle}`}
+      aria-label={b.display_name}
       onPointerEnter={onPointerEnter}
       onPointerLeave={onPointerLeave}
-      className="pop pop-in fixed z-[70] w-[300px] rounded-xl p-3 text-[12.5px] text-fg"
+      className="pop pop-in fixed z-[70] w-[280px] rounded-xl p-3 text-[12.5px] text-fg"
       style={{ left: at.right + 10, top, transformOrigin: "left top", ["--pop-from" as string]: "0px" }}
     >
-      <div className="flex items-start gap-2.5">
-        <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={32} state={r.state} activity={r.activity} asleep={r.asleep} />
+      <div className="flex items-center gap-2.5">
+        <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={28} state={r.state} activity={r.activity} asleep={r.asleep} />
         <div className="min-w-0 flex-1">
-          <p className="flex items-center gap-1.5">
-            <span className="truncate font-medium">{b.display_name}</span>
-            <BotChip />
-          </p>
-          <p className="truncate font-mono text-[11px] text-subtle">
-            @{b.handle} · {whose}
+          <p className="truncate font-medium">{b.display_name}</p>
+          <p className={`truncate text-[12px] ${r.kind === "asks" ? "text-accent" : "text-muted"}`}>
+            {r.line ?? (b.role || "Free")}
+            {r.arg && <span className={r.code ? "font-mono text-[11px] text-subtle" : "text-subtle"}> {r.arg}</span>}
           </p>
         </div>
       </div>
-      {s ? (
+      {s && (
         <div className="mt-2.5 space-y-2 border-t border-line pt-2.5">
-          <p className="text-[12px] text-muted">
-            <span className="text-fg/90">{subjectLine(s.subject)}</span>
-            {turn?.asked_by && <span className="text-subtle"> · asked by @{turn.asked_by}</span>}
-          </p>
-          {r.line && (
-            <p className={`truncate text-[12px] ${r.kind === "asks" ? "text-accent" : "text-muted"}`}>
-              {r.line} {r.arg && <span className={r.code ? "font-mono text-[11px] text-subtle" : "text-subtle"}>{r.arg}</span>}
-            </p>
-          )}
+          <p className="truncate text-[12px] text-subtle">{subjectLine(s.subject)}</p>
           {shownPlan.length > 0 && (
             <ol className="space-y-0.5">
               {shownPlan.map((it, i) => (
@@ -311,7 +308,6 @@ function HoverCard({ row: r, anchor, onPointerEnter, onPointerLeave }: { row: Te
                   <span className="min-w-0 truncate">{it.text}</span>
                 </li>
               ))}
-              {p.total > 0 && <li className="pl-3.5 font-mono text-[10.5px] text-subtle tabular-nums">{p.done} of {p.total} done</li>}
             </ol>
           )}
           {r.kind === "working" && s.open && (
@@ -326,8 +322,6 @@ function HoverCard({ row: r, anchor, onPointerEnter, onPointerLeave }: { row: Te
             </button>
           )}
         </div>
-      ) : (
-        <p className="mt-2.5 border-t border-line pt-2.5 text-[12px] text-muted">{r.line ?? b.role}</p>
       )}
     </div>
   );

@@ -1,70 +1,92 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { BotRow, OwnerBotSettings } from "@/lib/bots-api";
-import { session, turn } from "@/test/bots";
+import type { BotRow, BotCreate } from "@/lib/bots-api";
 
-const bots = vi.hoisted(() => ({ handleFree: vi.fn(), create: vi.fn(), startSession: vi.fn(), session: vi.fn(), message: vi.fn() }));
+const bots = vi.hoisted(() => ({ handleFree: vi.fn(), create: vi.fn() }));
 vi.mock("@/lib/bots-api", async (orig) => ({ ...(await orig()), viewerBots: bots }));
-vi.mock("@/components/app-shell", () => ({ AppShell: ({ children }: { children: ReactNode }) => children }));
-vi.mock("@/lib/org-scope", async (orig) => ({ ...(await orig()), useOrgs: () => ({ orgs: [], status: "ready" }) }));
-vi.mock("./app-ui", async (orig) => ({ ...(await orig()), useWho: () => ({ status: "in", handle: "ada" }) }));
+vi.mock("@/lib/org-scope", async (orig) => ({ ...(await orig()), useOrgs: () => ({ orgs: [], status: "ready", scope: "personal" }) }));
+vi.mock("@/lib/viewer", async (orig) => ({ ...(await orig()), useViewer: () => ({ status: "signed_in", handle: "ada" }) }));
+const ctx = {
+  owner: "ada",
+  org: false,
+  settings: null,
+  pool: null,
+  options: {
+    homes: [{ home: { kind: "sandbox", size: "small" }, label: "A private sandbox", online: true, providers: [{ id: "claude", name: "Claude", auth: "ready", models: [{ id: "opus", name: "Opus", default: true, efforts: ["low", "medium", "high"] }] }] }],
+    endpoints: [],
+    repos: [{ repo: "ada/web", level: "write" }],
+    manage: true,
+  },
+};
+vi.mock("./owner-context", async (orig) => ({ ...(await orig()), readOwnerContext: () => Promise.resolve(ctx) }));
 
-const settings: OwnerBotSettings = {
-  default_credential: "auto",
-  default_endpoint: null,
-  unattended: "auto",
-  unattended_endpoint: null,
-  asker_fallback: null,
-  personal_bots: true,
-  second_person: false,
-  estop: false,
-  estop_by: null,
-  estop_at: null,
-  digest_hour: 9,
-  tz: "UTC",
-  effective_default: "owner_plan",
-  updated_by: null,
-  updated_at: null,
-} as unknown as OwnerBotSettings;
-vi.mock("./owner-context", async (orig) => ({
-  ...(await orig()),
-  useOwnerContext: () => ({
-    owner: "ada",
-    org: false,
-    settings,
-    pool: null,
-    options: { homes: [{ home: { kind: "sandbox", size: "small" }, label: "A private sandbox", online: true, providers: [] }], endpoints: [], repos: [{ repo: "ada/web", level: "write" }], manage: true },
-  }),
-}));
+const { NewBotDialog } = await import("./new-bot");
+const { setNewBotOpen } = await import("./new-bot-open");
+const { teammatePanel, closeTeammate } = await import("@/lib/bots-panel");
+const { resetTeam, useTeam } = await import("@/lib/bots-team");
 
-const { NewBot } = await import("./new-bot");
+const made = (b: BotCreate) => ({ id: `bot_${b.handle}`, owner: "ada", handle: b.handle, display_name: b.display_name, avatar: b.avatar }) as unknown as BotRow;
+
+function Team() {
+  return <p data-testid="team">{useTeam().bots.map((b) => b.handle).join(",")}</p>;
+}
 
 beforeEach(() => {
   for (const f of Object.values(bots)) f.mockReset();
-  bots.handleFree.mockResolvedValue(true);
+  bots.handleFree.mockImplementation((_o: string, h: string) => Promise.resolve(h !== "rev"));
+  bots.create.mockImplementation((_o: string, b: BotCreate) => Promise.resolve(made(b)));
+  resetTeam({ status: "ready", owners: ["ada"], bots: [], sessions: {} });
+  closeTeammate();
+  setNewBotOpen({ owner: "ada" });
 });
 
 describe("making a bot", () => {
-  it("makes it first, then tries it in a test chat on the made bot", async () => {
-    const made = { id: "bot_rev", owner: "ada", handle: "rev", display_name: "Rev", avatar: { kind: "generated", seed: null } } as BotRow;
-    bots.create.mockResolvedValue(made);
-    bots.startSession.mockResolvedValue(session({ owner: "ada", subject: { kind: "test", id: "bss_9", repo: "ada/web", number: null, title: "Test chat" } as never, turns: [turn({ state: "done", message: "hello", reply: "Hi." })] }));
-    render(<NewBot owner="ada" />);
+  it("makes one from only a name, everything else defaulted, and opens its panel", async () => {
+    render(
+      <>
+        <NewBotDialog />
+        <Team />
+      </>,
+    );
+    await userEvent.type(await screen.findByRole("textbox", { name: "Name" }), "Rev{Enter}");
 
-    // Before it's made there's nothing to try.
-    await userEvent.type(await screen.findByRole("textbox", { name: "Name" }), "Rev");
-    expect(screen.getByText(/once it's made/)).toBeInTheDocument();
-    expect(screen.queryByRole("textbox", { name: "Message @rev" })).toBeNull();
+    // @rev is taken: the handle is made unique without asking.
+    await vi.waitFor(() => expect(bots.create).toHaveBeenCalled());
+    expect(bots.create).toHaveBeenCalledWith(
+      "ada",
+      expect.objectContaining({
+        handle: "rev-2",
+        display_name: "Rev",
+        provider: "claude",
+        model: "opus",
+        effort: "medium",
+        credential: "inherit",
+        home: { kind: "sandbox", size: "small" },
+        visibility: "public",
+        can_lead: false,
+        access: [{ repo: "ada/web", level: "write" }],
+      }),
+    );
+    await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(teammatePanel.get()).toMatchObject({ open: true, view: { kind: "bot", owner: "ada", handle: "rev-2" } });
+    expect(screen.getByTestId("team")).toHaveTextContent("rev-2");
+  });
 
-    await userEvent.click(screen.getByRole("button", { name: "Make bot" }));
-    expect(bots.create).toHaveBeenCalledWith("ada", expect.objectContaining({ handle: "rev", display_name: "Rev" }));
-    expect(await screen.findByRole("heading", { name: "Rev is made" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Open @rev/ })).toHaveAttribute("href", "/app/bots/ada/rev");
+  it("saves the face, colour and preset chosen", async () => {
+    render(<NewBotDialog />);
+    await userEvent.type(await screen.findByRole("textbox", { name: "Name" }), "Ivy");
+    const faces = within(screen.getByRole("radiogroup", { name: "Face" })).getAllByRole("radio");
+    await userEvent.click(faces[3]);
+    await userEvent.click(within(screen.getByRole("radiogroup", { name: "Colour" })).getByRole("radio", { name: "Violet" }));
+    await userEvent.click(screen.getByRole("button", { name: "Reviewer" }));
+    await userEvent.click(screen.getByRole("button", { name: "Create" }));
 
-    await userEvent.type(screen.getByRole("textbox", { name: "Message @rev" }), "hello{Enter}");
-    expect(bots.startSession).toHaveBeenCalledWith("ada", "rev", { subject: { kind: "test" }, message: "hello", key: expect.any(String) });
-    expect(await screen.findByText("Hi.")).toBeInTheDocument();
+    await vi.waitFor(() => expect(bots.create).toHaveBeenCalled());
+    const sent = bots.create.mock.calls[0][1] as BotCreate;
+    expect(sent.avatar).toEqual({ kind: "generated", seed: faces[3].getAttribute("value"), color: "violet" });
+    expect(faces[3].getAttribute("value")).toBeTruthy();
+    expect(sent.role).toMatch(/review/i);
+    expect(sent.access).toEqual([{ repo: "ada/web", level: "read" }]);
   });
 });

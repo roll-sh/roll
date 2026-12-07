@@ -18,6 +18,7 @@ import { activityOf, type Activity } from "./bot-activity";
 import { newer, useBotStream, usePollWhenDown } from "./bots-live";
 import { useInbox } from "./bots-inbox";
 import { setKnownBots } from "./bots-panel";
+import { assignColors } from "./bot-color";
 
 export interface TeamState {
   status: "idle" | "loading" | "ready" | "absent" | "error";
@@ -34,6 +35,8 @@ let state: TeamState = EMPTY;
 const listeners = new Set<() => void>();
 function set(next: Partial<TeamState>) {
   state = { ...state, ...next };
+  // Colours for the bots that have none of their own, so neighbours never match by chance.
+  if (next.bots) assignColors(state.bots);
   listeners.forEach((l) => l());
 }
 const subscribe = (l: () => void) => {
@@ -133,6 +136,17 @@ export function applyTeamEvent(ev: BotLiveEvent) {
 export function putTeamBot(b: BotRow) {
   if (!state.bots.some((x) => x.id === b.id)) return;
   set({ bots: state.bots.map((x) => (x.id === b.id ? { ...x, ...b } : x)) });
+}
+
+/** A bot just made here: in the team at once (its owner's stream says so a moment later). */
+export function addTeamBot(b: BotRow) {
+  if (state.bots.some((x) => x.id === b.id)) return putTeamBot(b);
+  if (state.status === "ready") set({ bots: [...state.bots, b] });
+}
+
+/** A bot just removed here: out of the team at once. */
+export function dropTeamBot(id: string) {
+  if (state.bots.some((x) => x.id === id)) set({ bots: state.bots.filter((x) => x.id !== id) });
 }
 
 /** Put a session in at once (it was read or answered), as an event would. */

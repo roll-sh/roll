@@ -1,6 +1,6 @@
 import { useNavigate } from "@tanstack/react-router";
 import { OctagonX, Users } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { AppShell } from "@/components/app-shell";
 import { Select } from "@/components/agents/ui/select";
 import { Link } from "@/components/link";
@@ -11,7 +11,7 @@ import { providerName } from "@/lib/bot-state";
 import { useOrgs } from "@/lib/org-scope";
 import { ago } from "@/lib/time";
 import { ChoiceList, errorText, Failed, field, FirstRun, H1, LEAD, NoBotsHere, Rows, SavedNote, Section, sheet, solid, Tabs, Tag, useLoad, useWho, type ChoiceOption } from "./app-ui";
-import { AuditLog } from "./bot-settings";
+import { AuditLog, Group } from "./bot-settings";
 import { BotsCrumb } from "./expanded";
 import { useNow } from "./clock";
 import { EndpointSelect, MEANS, Preview } from "./credential-picker";
@@ -43,10 +43,10 @@ export function OwnerSettings({ owner: asked, tab }: { owner: string | undefined
   const ctx = useLoad(who.status === "in" && owner && orgStatus !== "loading" ? () => readOwnerContext(owner, org, version > 0) : null, [owner, org, who.status, orgStatus, version]);
   const admin = ctx.data?.options?.manage ?? me?.admin ?? false;
   const tabs: { id: OwnerTab; label: string }[] = [
-    { id: "pay", label: "How bots pay" },
+    { id: "pay", label: "Paying" },
     ...(org ? [{ id: "pool" as const, label: "Pool" }, { id: "you" as const, label: "You" }] : []),
     ...(org && admin ? [{ id: "seats" as const, label: "Seats" }] : []),
-    ...(admin ? [{ id: "audit" as const, label: "Audit log" }] : []),
+    ...(admin ? [{ id: "audit" as const, label: "Activity" }] : []),
   ];
   const current = tabs.some((t) => t.id === tab) ? tab : "pay";
   const refresh = () => setVersion((v) => v + 1);
@@ -63,8 +63,8 @@ export function OwnerSettings({ owner: asked, tab }: { owner: string | undefined
       <div className="mx-auto max-w-3xl space-y-6">
         <header className="flex flex-wrap items-end justify-between gap-4">
           <div className="min-w-0">
-            <h1 className={H1}>Bots&apos; settings</h1>
-            <p className={`${LEAD} mt-1.5 max-w-[60ch]`}>{org ? `What ${me?.label ?? owner}'s bots run on and who pays for it. A bot can override the default in its own settings.` : "What your own bots run on. A bot can override this in its own settings."}</p>
+            <h1 className={H1}>Bots</h1>
+            <p className={`${LEAD} mt-1.5 max-w-[60ch]`}>{org ? `What ${me?.label ?? owner}'s bots run on, and who pays.` : "What your own bots run on."}</p>
           </div>
           {owners.length > 1 && (
             <Select
@@ -143,9 +143,21 @@ function HowBotsPay({ owner, org, admin, settings, pool, options, onSaved }: { o
     },
   ];
 
+  const unattended: ChoiceOption<OwnerBotSettings["unattended"]>[] = [
+    { value: "auto", label: "Automatic", badge: <Tag>Recommended</Tag>, means: org ? "The pool when the org has one, else the default key, else it waits until someone asks." : "The default key if there is one, else it waits until you ask." },
+    ...(org ? [{ value: "pool" as const, label: "The org's pool", means: "Runs on the pool. When every account is limited, the pool's own rule decides.", disabled: !pool, why: "This org has no pool yet." }] : []),
+    { value: "endpoint", label: "A key or endpoint", means: "Every unattended turn costs money on the key.", more: <EndpointSelect value={v.unattended_endpoint} onChange={(id) => set({ unattended_endpoint: id })} options={options} /> },
+  ];
+  const [open, setOpen] = useState<string | null>(null);
+  const fold = (id: string, title: string, value: ReactNode, children: ReactNode) => (
+    <Group id={id} title={title} value={value} open={open === id} onToggle={() => setOpen((o) => (o === id ? null : id))} wide>
+      {children}
+    </Group>
+  );
+
   return (
     <form
-      className="space-y-10"
+      className="space-y-8"
       onSubmit={async (e) => {
         e.preventDefault();
         setBusy(true);
@@ -185,53 +197,53 @@ function HowBotsPay({ owner, org, admin, settings, pool, options, onSaved }: { o
             : "Until an admin makes a pool or adds a key, a bot runs only for people who set up their own plan for bots, so it can run for you once you have."}
         </FirstRun>
       )}
-      <EmergencyStop owner={owner} org={org} admin={admin} settings={saved} onChanged={(s) => setSaved(s)} now={now} />
       {!admin && <p className="rounded-lg border border-line bg-fg/[0.02] px-3.5 py-2.5 text-[12.5px] text-muted">Only {org ? "the org's admins" : "you"} change these. You can read them.</p>}
-      <fieldset disabled={!admin} className="space-y-10">
-        <Section title="Default" lead="What a bot set to Inherit runs on when someone asks it.">
+      <fieldset disabled={!admin} className="space-y-8">
+        <Section title="What bots run on" lead="When someone asks a bot that's left on Inherit.">
           <ChoiceList name="default-credential" label="What bots run on by default" value={v.default_credential} onChange={(d) => set({ default_credential: d, default_endpoint: d === "endpoint" ? (v.default_endpoint ?? options?.endpoints[0]?.id ?? null) : v.default_endpoint })} options={defaults} />
         </Section>
-        <Section title="When no one is waiting" lead="Schedules, checks that failed, a lead's sweep. These never run on a person's plan.">
-          <ChoiceList
-            name="unattended"
-            label="What unattended work runs on"
-            value={v.unattended}
-            onChange={(u) => set({ unattended: u, unattended_endpoint: u === "endpoint" ? (v.unattended_endpoint ?? v.default_endpoint ?? options?.endpoints[0]?.id ?? null) : v.unattended_endpoint })}
-            options={[
-              { value: "auto", label: "Automatic", badge: <Tag>Recommended</Tag>, means: org ? "The pool when the org has one, else the default key, else it waits until someone asks." : "The default key if there is one, else it waits until you ask." },
-              ...(org ? [{ value: "pool" as const, label: "The org's pool", means: "Runs on the pool. When every account is limited, the pool's own rule decides.", disabled: !pool, why: "This org has no pool yet." }] : []),
-              { value: "endpoint", label: "A key or endpoint", means: "Every unattended turn costs money on the key.", more: <EndpointSelect value={v.unattended_endpoint} onChange={(id) => set({ unattended_endpoint: id })} options={options} /> },
-            ]}
-          />
-        </Section>
-        {org && (
-          <Section title="An asker with no plan" lead="Set to Each asker's plan, a turn from someone who hasn't set up a plan for bots doesn't run.">
-            <div className="space-y-2">
-              <Select
-                label="A key offered to them"
-                value={v.asker_fallback ?? ""}
-                onChange={(id) => set({ asker_fallback: id || null })}
-                options={[{ value: "", label: "Offer nothing", hint: "They set up their plan in You first" }, ...(options?.endpoints ?? []).map((e) => ({ value: e.id, label: `Offer key '${e.name}'`, hint: e.kind }))]}
-                className="max-w-sm"
-              />
-              <p className="text-[12px] text-subtle">They&apos;re offered it once, and it&apos;s only used if they pick it.</p>
-            </div>
-          </Section>
-        )}
-        <Section title="What it comes to" lead="A bot set to Inherit, as these settings stand. Each line says which setting decided.">
-          <Preview bot={{ ...INHERITING, personal: false }} ctx={{ org, settings: draft, pool, options, home: null, settingsHref: settingsHref(owner) }} />
-        </Section>
-        {org && (
-          <Section title="Rules" lead="For every bot in this org.">
-            <div className={`${sheet} divide-y divide-line`}>
-              <Toggle label="Members' own bots" means="Members' personal bots may work in this org's repositories, with what each member may do there." checked={v.personal_bots} onChange={(b) => set({ personal_bots: b })} />
-              <Toggle label="A second person" means="A bot's change lands only after a writer other than whoever asked for it approves it." checked={v.second_person} onChange={(b) => set({ second_person: b })} />
-            </div>
-          </Section>
-        )}
+        <div className="divide-y divide-line border-y border-line">
+          {fold(
+            "unattended",
+            "When no one asked",
+            choiceLabel(unattended, v.unattended),
+            <>
+              <p className="mb-3 text-[12.5px] text-muted">Schedules, failed checks, a lead planning. These never use a person&apos;s plan.</p>
+              <ChoiceList name="unattended" label="What unattended work runs on" value={v.unattended} onChange={(u) => set({ unattended: u, unattended_endpoint: u === "endpoint" ? (v.unattended_endpoint ?? v.default_endpoint ?? options?.endpoints[0]?.id ?? null) : v.unattended_endpoint })} options={unattended} />
+            </>,
+          )}
+          {org &&
+            fold(
+              "fallback",
+              "Someone with no plan",
+              v.asker_fallback ? `Offered '${options?.endpoints.find((e) => e.id === v.asker_fallback)?.name ?? "a key"}'` : "Offered nothing",
+              <div className="space-y-2">
+                <p className="text-[12.5px] text-muted">When bots run on each asker&apos;s plan, someone who hasn&apos;t set one up can be offered a key instead, once.</p>
+                <Select
+                  label="A key offered to them"
+                  value={v.asker_fallback ?? ""}
+                  onChange={(id) => set({ asker_fallback: id || null })}
+                  options={[{ value: "", label: "Offer nothing", hint: "They set up their plan in You first" }, ...(options?.endpoints ?? []).map((e) => ({ value: e.id, label: `Offer key '${e.name}'`, hint: e.kind }))]}
+                  className="max-w-sm"
+                />
+              </div>,
+            )}
+          {org &&
+            fold(
+              "rules",
+              "Rules",
+              [v.personal_bots ? "Members' own bots allowed" : "No members' own bots", v.second_person ? "a second person approves" : null].filter(Boolean).join(" · "),
+              <div className={`${sheet} divide-y divide-line`}>
+                <Toggle label="Members' own bots" means="Members' personal bots may work in this org's repositories, with what each member may do there." checked={v.personal_bots} onChange={(b) => set({ personal_bots: b })} />
+                <Toggle label="A second person" means="A bot's change lands only after a writer other than whoever asked for it approves it." checked={v.second_person} onChange={(b) => set({ second_person: b })} />
+              </div>,
+            )}
+          {fold("preview", "What it comes to", "Each case, and which setting decides it", <Preview bot={{ ...INHERITING, personal: false }} ctx={{ org, settings: draft, pool, options, home: null, settingsHref: settingsHref(owner) }} />)}
+        </div>
         {/* No digest hour here: roll keeps `digest_hour` but sends no digest message (there's no
             feed for it), so offering its hour would promise one. The day is read on Needs you. */}
       </fieldset>
+      <EmergencyStop owner={owner} org={org} admin={admin} settings={saved} onChanged={(s) => setSaved(s)} now={now} />
       {admin && (
         <div className={`sticky bottom-4 z-10 flex items-center justify-between gap-3 rounded-xl border border-line-2 bg-sheet/95 px-4 py-2.5 shadow-pop backdrop-blur transition-[opacity,translate] duration-200 ease-out ${dirty || error ? "translate-y-0 opacity-100" : "pointer-events-none translate-y-2 opacity-0"}`}>
           <span className={`text-[12.5px] ${error ? "text-danger" : "text-muted"}`}>{error ?? "Unsaved changes. Turns that start after you save use them."}</span>
@@ -252,6 +264,8 @@ function HowBotsPay({ owner, org, admin, settings, pool, options, onSaved }: { o
     </form>
   );
 }
+
+const choiceLabel = <T extends string>(options: ChoiceOption<T>[], value: T) => options.find((o) => o.value === value)?.label ?? "";
 
 function Toggle({ label, means, checked, onChange }: { label: string; means: string; checked: boolean; onChange: (b: boolean) => void }) {
   return (

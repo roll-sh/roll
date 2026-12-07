@@ -477,7 +477,7 @@ export function budgetOf(b: { budget: { monthly_usd: number | null }; usd_month?
 }
 
 /** Where a bot's budget is set: its page's Settings. */
-export const budgetHref = (owner: string, handle: string) => `/app/bots/${encodeURIComponent(owner)}/${encodeURIComponent(handle)}?tab=settings#budget`;
+export const budgetHref = (owner: string, handle: string) => `/app/bots/${encodeURIComponent(owner)}/${encodeURIComponent(handle)}?settings=advanced`;
 
 
 /**

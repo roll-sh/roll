@@ -1,15 +1,18 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { BotPage } from "@/components/bots/bot-page";
-import type { BotPageTab } from "@/lib/bots-tabs";
 import { pageHead } from "@/lib/head";
 
-/** A bot's teammate panel expanded to the window: what it's doing now, its sessions, instructions, memory, settings, audit (docs/code/bots.md §10.2). */
+// The settings groups a link may open (`?settings=advanced`); bot-settings.tsx has the same list.
+const GROUPS = ["look", "work", "model", "access", "schedules", "activity", "advanced"] as const;
+type Group = (typeof GROUPS)[number];
+
+/** A bot's teammate panel expanded to the window: its chat, with its settings beside it (docs/code/bots.md §10.2). */
 export const Route = createFileRoute("/app/bots/$owner/$handle/")({
-  validateSearch: (s: Record<string, unknown>): { tab?: BotPageTab } => ({ tab: (["now", "sessions", "instructions", "memory", "settings", "audit"] satisfies BotPageTab[]).includes(s.tab as BotPageTab) ? (s.tab as BotPageTab) : undefined }),
+  validateSearch: (s: Record<string, unknown>): { settings?: Group } => (GROUPS.includes(s.settings as Group) ? { settings: s.settings as Group } : {}),
   head: ({ params }) => pageHead({ title: `@${params.handle}` }),
   component: function BotRoute() {
     const { owner, handle } = Route.useParams();
-    const { tab } = Route.useSearch();
-    return <BotPage owner={owner} handle={handle} tab={tab ?? "now"} />;
+    const { settings } = Route.useSearch();
+    return <BotPage owner={owner} handle={handle} settings={settings} />;
   },
 });

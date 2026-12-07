@@ -1,41 +1,283 @@
 import { closeTeammate, isExpandedPage } from "@/lib/bots-panel";
 import { useNavigate } from "@tanstack/react-router";
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { ChevronRight, OctagonX } from "lucide-react";
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { Collapse } from "@/components/agents/animated-height";
+import { Select } from "@/components/agents/ui/select";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Switch } from "@/components/ui";
-import { viewerBots, type AuditEntry, type BotAccess, type BotCredential, type BotRow, type Teammates } from "@/lib/bots-api";
-import { KEY_MONTHLY_USD } from "@/lib/bot-state";
+import { viewerBots, type AuditEntry, type BotAccess, type BotCredential, type BotRow, type HomeInput, type Teammates } from "@/lib/bots-api";
+import { botColor, faceSeeds, type BotColor } from "@/lib/bot-color";
+import { KEY_MONTHLY_USD, modelName, providerName, runsOn } from "@/lib/bot-state";
 import { cronText } from "@/lib/automations-ui";
+import { dropTeamBot } from "@/lib/bots-team";
 import { ago, formatDateTime } from "@/lib/time";
-import { BudgetAlert, errorText, Failed, field, ghost, Rows, SavedNote, Section, sheet, solid, useLoad } from "./app-ui";
+import { BudgetAlert, errorText, Failed, field, ghost, Rows, SavedNote, sheet, solid, useLoad } from "./app-ui";
 import { BotCredentialPicker } from "./credential-picker";
-import { LevelToggle } from "./new-bot";
-import type { OwnerContext } from "./owner-context";
+import { ColorRow, colorName, FaceRow } from "./look";
+import { MemoryList } from "./memory-list";
+import { InstructionsEditor } from "./instructions-editor";
+import { predict, type OwnerContext } from "./owner-context";
 import { useNow } from "./clock";
 import { Schedules } from "./schedules";
 
+export const SETTINGS_GROUPS = ["look", "work", "model", "access", "schedules", "activity", "advanced"] as const;
+export type SettingsGroup = (typeof SETTINGS_GROUPS)[number];
+
 /**
- * A bot's settings (docs/code/bots.md §10.2.4): what its turns run on (the picker, §10.3), what it
- * may touch, its schedules and what it may spend, each saved on its own;
- * then removing it.
+ * A bot's settings as one calm sheet (docs/code/bots.md §10.2): plain headings, each group folded
+ * to one line that says its current value, one open at a time. Look (name, face, colour), What it
+ * does (role, instructions, memory), Model (what runs it, where, and who pays), Access, Schedules,
+ * Activity (the audit log), then Advanced (budget, who sees it, leading, the emergency stop,
+ * removing it). The teammate panel slides it over the chat; the expanded page has it beside.
  */
-export function BotSettings({ bot: b, ctx, viewer, onChanged }: { bot: BotRow; ctx: OwnerContext | null; viewer: string | null; onChanged: (b: BotRow) => void }) {
+export function BotSettings({ bot: b, ctx, viewer, onChanged, open: first = null }: { bot: BotRow; ctx: OwnerContext | null; viewer: string | null; onChanged: (b: BotRow) => void; open?: SettingsGroup | null }) {
+  const [open, setOpen] = useState<SettingsGroup | null>(first);
+  useEffect(() => setOpen(first), [first]);
   const patch = async (body: Parameters<typeof viewerBots.patch>[2]) => onChanged({ ...b, ...(await viewerBots.patch(b.owner, b.handle, body)) });
+  const toggle = (g: SettingsGroup) => setOpen((o) => (o === g ? null : g));
+  const access = useLoad(() => viewerBots.access(b.owner, b.handle), [b.owner, b.handle]);
+  const decision = predict(b, ctx, viewer);
+  const limit = b.budget.monthly_usd ?? KEY_MONTHLY_USD;
+  const g = (id: SettingsGroup, title: string, value: ReactNode, children: ReactNode) => (
+    <Group id={id} title={title} value={value} open={open === id} onToggle={() => toggle(id)}>
+      {children}
+    </Group>
+  );
   return (
-    <div className="space-y-12">
-      <Section id="runs-on" title="What its turns run on" lead="Which plan or key pays for its work. Each choice says what it means; the lines under them say what a turn would run on now.">
-        {ctx ? <RunsOnForm bot={b} ctx={ctx} onSave={patch} /> : <Rows n={3} />}
-      </Section>
-      <Section id="access" title="What it may touch" lead="Repositories it can read, and those it can push its own branches to. Never more than the person who grants it can.">
-        <AccessForm bot={b} repos={ctx?.options?.repos ?? null} />
-      </Section>
-      <Schedules bot={b} manage={!!ctx?.options?.manage} />
-      <Section id="budget" title="What it may spend" lead="Keys cost money per turn; plans don't. With no monthly budget set, a bot on a key may spend $50 a month. When it's spent, work on a key waits until the 1st or until the budget is raised.">
-        <BudgetForm bot={b} onSave={(budget) => patch({ budget })} />
-      </Section>
-      <Section title="Remove it" lead={`Its sessions end, its memory and instructions go, and @${b.handle} is free to use again. What it pushed stays.`}>
-        <Remove bot={b} viewer={viewer} />
-      </Section>
+    <div className="divide-y divide-line">
+      {g("look", "Look", `${b.display_name} · ${colorName(botColor(b.owner, b.handle, b.avatar))}`, <LookForm bot={b} onSave={patch} />)}
+      {g(
+        "work",
+        "What it does",
+        b.role || "Nothing said yet",
+        <div className="space-y-6">
+          <RoleForm bot={b} onSave={(role) => patch({ role })} />
+          <InstructionsEditor owner={b.owner} handle={b.handle} onSaved={(rev) => onChanged({ ...b, instructions_rev: rev })} />
+          <div>
+            <h3 className="mb-2 text-[12.5px] font-medium text-muted">What it remembers</h3>
+            <MemoryList owner={b.owner} handle={b.handle} />
+          </div>
+        </div>,
+      )}
+      {g(
+        "model",
+        "Model",
+        `${modelName(b.model, b.provider)}${b.effort ? `, ${b.effort}` : ""} · on ${b.home.label}`,
+        <div className="space-y-6">
+          <ModelForm bot={b} ctx={ctx} onSave={patch} />
+          <WhoPays line={decision?.kind === "run" ? upper(runsOn(decision.credential, null).replace(/^runs on /, "")) + " pays for its work now." : "Nothing pays for it yet."}>
+            {ctx ? <RunsOnForm bot={b} ctx={ctx} onSave={patch} /> : <Rows n={3} />}
+          </WhoPays>
+        </div>,
+      )}
+      {g("access", "Access", access.status === "ready" ? accessLine(access.data) : "…", <AccessForm bot={b} repos={ctx?.options?.repos ?? null} cur={access} />)}
+      {g("schedules", "Schedules", "Ask it something on a schedule", <Schedules bot={b} manage={!!ctx?.options?.manage} bare />)}
+      {g("activity", "Activity", "Who changed what, and when", <AuditLog owner={b.owner} handle={b.handle} />)}
+      {g(
+        "advanced",
+        "Advanced",
+        b.budget.monthly_usd != null || (b.usd_month ?? 0) > 0 ? `$${(b.usd_month ?? 0).toFixed(2)} of $${limit} this month` : "Budget, who sees it, stopping it",
+        <AdvancedForm bot={b} ctx={ctx} viewer={viewer} onSave={patch} onChanged={onChanged} />,
+      )}
+    </div>
+  );
+}
+
+const upper = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) : s);
+
+function accessLine(rows: BotAccess[]): string {
+  if (!rows.length) return "No repositories yet";
+  const w = rows.filter((r) => r.level === "write").length;
+  const n = `${rows.length} ${rows.length === 1 ? "repository" : "repositories"}`;
+  return w === rows.length ? `Works in ${n}` : w ? `${n}, writes to ${w}` : `Reads ${n}`;
+}
+
+/** Who pays, in one sentence; the choices only when the person asks to change it. */
+function WhoPays({ line, children }: { line: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div>
+      <h3 className="text-[12.5px] font-medium text-muted">Who pays</h3>
+      <p className="mt-0.5 text-[12.5px] text-subtle">
+        {line}{" "}
+        <button type="button" aria-expanded={open} onClick={() => setOpen((o) => !o)} className="text-accent outline-none hover:underline focus-visible:underline">
+          {open ? "Done" : "Change"}
+        </button>
+      </p>
+      <Collapse open={open}>
+        <div className="pt-3">{children}</div>
+      </Collapse>
+    </div>
+  );
+}
+
+/** One group: its heading and current value in a row that opens it (the height eases). Bots' settings use it too. */
+export function Group({ id, title, value, open, onToggle, children, wide = false }: { id: string; title: string; value: ReactNode; open: boolean; onToggle: () => void; children: ReactNode; wide?: boolean }) {
+  return (
+    <section id={`bot-${id}`} className="scroll-mt-4">
+      <button type="button" aria-expanded={open} onClick={onToggle} className="group flex w-full items-center gap-3 py-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-accent/60 rounded-md">
+        <span className={`${wide ? "w-36 sm:w-48" : "w-28"} shrink-0 text-[13px] font-medium`}>{title}</span>
+        <span className={`min-w-0 flex-1 truncate text-[12.5px] text-muted transition-opacity duration-150 ${open ? "opacity-0" : ""}`}>{value}</span>
+        <ChevronRight aria-hidden className={`size-4 shrink-0 text-subtle transition-transform duration-200 group-hover:text-fg motion-reduce:transition-none ${open ? "rotate-90" : ""}`} />
+      </button>
+      <Collapse open={open}>
+        <div className="pt-1 pb-5">{children}</div>
+      </Collapse>
+    </section>
+  );
+}
+
+function LookForm({ bot: b, onSave }: { bot: BotRow; onSave: (p: Parameters<typeof viewerBots.patch>[2]) => Promise<void> }) {
+  const own = b.avatar.kind === "generated" ? (b.avatar.seed ?? null) : null;
+  const [name, setName] = useState(b.display_name);
+  const [seed, setSeed] = useState<string | null>(own);
+  const [seeds, setSeeds] = useState<(string | null)[]>(() => [own, ...faceSeeds(7)]);
+  const [color, setColor] = useState<BotColor>(() => botColor(b.owner, b.handle, b.avatar));
+  const s = useSave();
+  const was = botColor(b.owner, b.handle, b.avatar);
+  const dirty = name.trim() !== b.display_name || seed !== own || color !== was || (b.avatar.kind === "generated" && !b.avatar.color);
+  return (
+    <form onSubmit={s.run(() => onSave({ display_name: name.trim() || b.display_name, avatar: { kind: "generated", seed, color } }))} className="space-y-4">
+      <label className="block space-y-1">
+        <span className="block text-[11.5px] text-subtle">Name</span>
+        <input value={name} maxLength={60} onChange={(e) => setName(e.target.value)} className={`${field} max-w-xs`} />
+      </label>
+      <div className="space-y-1.5">
+        <span className="block text-[11.5px] text-subtle">Face</span>
+        <FaceRow owner={b.owner} handle={b.handle} seeds={seeds} value={seed} color={color} onPick={setSeed} onShuffle={() => setSeeds([seed, ...faceSeeds(7)])} size={32} />
+      </div>
+      <div className="space-y-1.5">
+        <span className="block text-[11.5px] text-subtle">Colour</span>
+        <ColorRow value={color} onPick={setColor} />
+      </div>
+      <SaveRow dirty={dirty} {...s} />
+    </form>
+  );
+}
+
+function RoleForm({ bot: b, onSave }: { bot: BotRow; onSave: (role: string) => Promise<void> }) {
+  const [role, setRole] = useState(b.role);
+  const s = useSave();
+  return (
+    <form onSubmit={s.run(() => onSave(role.trim()))} className="space-y-2">
+      <label className="block space-y-1">
+        <span className="block text-[11.5px] text-subtle">In one line</span>
+        <input value={role} maxLength={120} onChange={(e) => setRole(e.target.value)} placeholder="Reviews pull requests" className={field} />
+      </label>
+      {role.trim() !== b.role && <SaveRow dirty {...s} />}
+    </form>
+  );
+}
+
+/** What runs it and where: a computer or a sandbox, then the provider, model and effort that home has. */
+function ModelForm({ bot: b, ctx, onSave }: { bot: BotRow; ctx: OwnerContext | null; onSave: (p: Parameters<typeof viewerBots.patch>[2]) => Promise<void> }) {
+  const homes = useMemo(() => ctx?.options?.homes ?? [], [ctx]);
+  const at = homes.findIndex((h) => (b.home.kind === "machine" ? h.home.kind === "machine" && h.home.id === b.home.id : h.home.kind === "sandbox"));
+  const [ix, setIx] = useState(Math.max(0, at));
+  // The homes arrive after the first paint: start on the bot's own once they do.
+  useEffect(() => {
+    if (at >= 0) setIx(at);
+  }, [at]);
+  const home = homes[ix] ?? null;
+  const providers = home?.providers.length ? home.providers : [{ id: b.provider, name: providerName(b.provider), auth: "unknown" as const, models: [] }];
+  const [provider, setProvider] = useState(b.provider);
+  const prov = providers.find((p) => p.id === provider) ?? providers[0];
+  const [model, setModel] = useState<string | null>(b.model);
+  const mdl = prov.models.find((m) => m.id === model) ?? null;
+  const [effort, setEffort] = useState(b.effort ?? "medium");
+  const s = useSave();
+  useEffect(() => {
+    if (prov.models.length && !prov.models.some((m) => m.id === model)) setModel(prov.models.find((m) => m.default)?.id ?? prov.models[0].id);
+  }, [prov, model]);
+  if (!ctx) return <Rows n={2} />;
+  const homeInput: HomeInput | null = home ? home.home : null;
+  // A bot left on its provider's default model is on that model.
+  const was = b.model ?? prov.models.find((m) => m.default)?.id ?? null;
+  const dirty = ix !== Math.max(0, at) || prov.id !== b.provider || (mdl?.id ?? model) !== was || effort !== (b.effort ?? "medium");
+  const efforts = mdl?.efforts.length ? mdl.efforts : ["low", "medium", "high"];
+  return (
+    <form onSubmit={s.run(() => onSave({ ...(ix !== at && homeInput ? { home: homeInput } : {}), provider: prov.id, model: mdl?.id ?? model, effort }))} className="space-y-3">
+      {homes.length > 0 && (
+        <label className="block space-y-1">
+          <span className="block text-[11.5px] text-subtle">Runs on</span>
+          <Select label="Runs on" value={String(ix)} onChange={(v) => setIx(Number(v))} className="w-full max-w-xs" options={homes.map((h, i) => ({ value: String(i), label: h.label, hint: h.home.kind === "sandbox" ? "a sandbox" : h.online ? undefined : "offline", disabled: !h.online && i !== at }))} />
+        </label>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <Select label="Provider" value={prov.id} onChange={setProvider} className="w-36" options={providers.map((p) => ({ value: p.id, label: p.name, hint: p.auth === "missing" ? "not signed in" : undefined, disabled: p.auth === "missing" }))} />
+        {prov.models.length > 0 && <Select label="Model" value={mdl?.id ?? null} onChange={setModel} className="w-44" options={prov.models.map((m) => ({ value: m.id, label: m.name }))} />}
+        <Select label="Effort" value={effort} onChange={setEffort} className="w-28" options={efforts.map((x) => ({ value: x, label: upper(x) }))} />
+      </div>
+      <SaveRow dirty={dirty} {...s} />
+    </form>
+  );
+}
+
+function AdvancedForm({ bot: b, ctx, viewer, onSave, onChanged }: { bot: BotRow; ctx: OwnerContext | null; viewer: string | null; onSave: (p: Parameters<typeof viewerBots.patch>[2]) => Promise<void>; onChanged: (b: BotRow) => void }) {
+  const admin = !!ctx?.options?.manage;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const act = async (f: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await f();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="space-y-7">
+      <div>
+        <h3 className="mb-2 text-[12.5px] font-medium text-muted">Budget</h3>
+        <BudgetForm bot={b} onSave={(budget) => onSave({ budget })} />
+      </div>
+      {ctx?.org && !b.personal && (
+        <Line title="Who sees it" hint={b.visibility === "public" ? "Anyone can see its profile and its public work." : `Only ${b.owner}'s members.`}>
+          <Switch checked={b.visibility === "public"} disabled={busy || !admin} onChange={(on) => void act(() => onSave({ visibility: on ? "public" : "members" }))} aria-label="Anyone can see it" />
+        </Line>
+      )}
+      <Line title="Can lead" hint="Plans a goal into issues and hands them to other bots.">
+        <Switch checked={b.can_lead} disabled={busy || !admin} onChange={(on) => void act(() => onSave({ can_lead: on }))} aria-label="Can lead" />
+      </Line>
+      <Line title="Emergency stop" hint={b.estop ? "On. It takes no work until it's turned off." : "Ends its work at once and takes no more."}>
+        {b.estop ? (
+          <button type="button" disabled={busy || !admin} onClick={() => void act(async () => onChanged({ ...b, ...(await viewerBots.estop(b.owner, b.handle, false)) }))} className={ghost}>
+            Turn off
+          </button>
+        ) : (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={async () => {
+              if (await confirmAction(`Stop ${b.display_name} now?`, { action: "Stop now", danger: true, keep: "Keep it running" })) void act(async () => onChanged({ ...b, ...(await viewerBots.estop(b.owner, b.handle, true)) }));
+            }}
+            className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-danger/40 px-2.5 text-[12.5px] text-danger transition-colors duration-150 hover:bg-danger/[0.08] disabled:opacity-40"
+          >
+            <OctagonX className="size-3.5" />
+            Stop
+          </button>
+        )}
+      </Line>
+      <Line title="Delete" hint="Its chats and memory go. What it pushed stays.">
+        <RemoveButton bot={b} viewer={viewer} />
+      </Line>
+      {error && <p className="text-[12px] text-danger">{error}</p>}
+    </div>
+  );
+}
+
+function Line({ title, hint, children }: { title: string; hint: string; children: ReactNode }) {
+  return (
+    <div className="flex items-center gap-4">
+      <div className="min-w-0 flex-1">
+        <p className="text-[13px]">{title}</p>
+        <p className="text-[12px] text-subtle">{hint}</p>
+      </div>
+      {children}
     </div>
   );
 }
@@ -83,8 +325,7 @@ function RunsOnForm({ bot: b, ctx, onSave }: { bot: BotRow; ctx: OwnerContext; o
   );
 }
 
-function AccessForm({ bot: b, repos }: { bot: BotRow; repos: { repo: string; level: "read" | "write" }[] | null }) {
-  const cur = useLoad(() => viewerBots.access(b.owner, b.handle), [b.owner, b.handle]);
+function AccessForm({ bot: b, repos, cur }: { bot: BotRow; repos: { repo: string; level: "read" | "write" }[] | null; cur: ReturnType<typeof useLoad<BotAccess[]>> }) {
   const [rows, setRows] = useState<BotAccess[] | null>(null);
   const s = useSave();
   useEffect(() => {
@@ -97,6 +338,7 @@ function AccessForm({ bot: b, repos }: { bot: BotRow; repos: { repo: string; lev
   const dirty = JSON.stringify([...rows].sort((a, c) => a.repo.localeCompare(c.repo))) !== JSON.stringify([...cur.data].sort((a, c) => a.repo.localeCompare(c.repo)));
   return (
     <form onSubmit={s.run(async () => cur.set(await viewerBots.setAccess(b.owner, b.handle, rows)))} className="space-y-3">
+      <p className="text-[12.5px] text-subtle">It never does more than the person who asks it can.</p>
       <ul className={`${sheet} divide-y divide-line overflow-hidden`}>
         {all.map((repo) => {
           const row = rows.find((r) => r.repo === repo);
@@ -189,22 +431,21 @@ function Money({ label, value, onChange, hint, placeholder = "none" }: { label: 
   );
 }
 
-function Remove({ bot: b }: { bot: BotRow; viewer: string | null }) {
+function RemoveButton({ bot: b }: { bot: BotRow; viewer: string | null }) {
   const navigate = useNavigate();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   return (
-    <div className="flex flex-wrap items-center gap-3">
+    <span className="flex shrink-0 flex-col items-end gap-1">
       <button
         type="button"
         disabled={busy}
         onClick={async () => {
-          if (!(await confirmAction(`Remove @${b.handle}? Its sessions end and its memory goes. What it pushed stays.`, { action: "Remove", danger: true }))) return;
+          if (!(await removeBot(b))) return;
           setBusy(true);
           try {
             await viewerBots.remove(b.owner, b.handle);
-            // It's gone from the sidebar with the next read; the panel (or its page) closes.
-            closeTeammate();
+            gone(b);
             if (isExpandedPage(window.location.pathname)) void navigate({ href: "/app" });
           } catch (e) {
             setError(errorText(e));
@@ -213,10 +454,41 @@ function Remove({ bot: b }: { bot: BotRow; viewer: string | null }) {
         }}
         className="inline-flex h-7 items-center rounded-lg border border-danger/40 px-2.5 text-[12.5px] text-danger transition-colors duration-150 hover:bg-danger/[0.08] disabled:opacity-40"
       >
-        Remove @{b.handle}
+        Delete
       </button>
       {error && <span className="text-[12px] text-danger">{error}</span>}
-    </div>
+    </span>
+  );
+}
+
+/** Asks first. */
+export const removeBot = (b: BotRow) => confirmAction(`Delete ${b.display_name}? Its chats and memory go. What it pushed stays.`, { action: "Delete", danger: true });
+
+/** It's gone: out of the sidebar, and the panel closes. */
+export function gone(b: BotRow) {
+  dropTeamBot(b.id);
+  closeTeammate();
+}
+
+/** Read or write on one repo; write only where the person can write. */
+export function LevelToggle({ value, max, onChange, disabled, label }: { value: "read" | "write"; max: "read" | "write"; onChange: (v: "read" | "write") => void; disabled?: boolean; label: string }) {
+  return (
+    <span role="radiogroup" aria-label={label} className={`flex shrink-0 rounded-lg border border-line p-0.5 ${disabled ? "opacity-40" : ""}`}>
+      {(["read", "write"] as const).map((l) => (
+        <button
+          key={l}
+          type="button"
+          role="radio"
+          aria-checked={value === l}
+          disabled={disabled || (l === "write" && max !== "write")}
+          title={l === "write" && max !== "write" ? "You can only read this repository, so it can only read it too." : undefined}
+          onClick={() => onChange(l)}
+          className={`relative rounded-md px-2 py-0.5 text-[12px] transition-colors duration-150 pointer-coarse:after:absolute pointer-coarse:after:-inset-y-2 pointer-coarse:after:inset-x-0 pointer-coarse:after:content-[''] disabled:cursor-not-allowed ${value === l ? "bg-fg/[0.08] text-fg" : "text-subtle hover:text-fg"}`}
+        >
+          {l === "read" ? "Read" : "Write"}
+        </button>
+      ))}
+    </span>
   );
 }
 

@@ -1,4 +1,2 @@
-/** A bot's panes in the address of its expanded page (`?tab=`; Now when there's none). A route checks them against its own list: its search check imports no module. Mirrors `PanelTab` (bots-panel.ts). */
-export type BotPageTab = "now" | "sessions" | "instructions" | "memory" | "settings" | "audit";
-
+/** The owner's bots settings' sections in the address (`?tab=`). A route checks them against its own list: its search check imports no module. */
 export type OwnerTab = "pay" | "pool" | "you" | "seats" | "audit";
