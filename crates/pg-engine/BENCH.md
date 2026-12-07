@@ -2062,6 +2062,31 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## The heap model takes the statement's fillfactor (2026-12-07, agent 351)
+
+HANDOFF "The heap model takes the statement's fillfactor" has what changed and the two gaps found
+beside it. A correctness change. Plain dist builds:
+- **b33**: `782bf8095c`.
+- **n66**: the commit on it.
+
+| | b33 | n66 |
+|---|---:|---:|
+| TPC-B-like, 32 clients, 480,000 seeded, exact connection instructions a transaction | 272,971 / 274,240 | 268,031 / 274,697 |
+| end state, failed transactions | equal, 0 | equal, 0 |
+| bulk script: UPDATE half (B/N/N/B) | 9.757 / 9.759 | 9.757 / 9.757 |
+| bulk script: ctids, xmins, upd/hot/newpage, sizes, disk use, row check | equal | equal |
+| TPC-H's 22 once (two runs an arm) | 11.3865 / 11.3967 | 11.3986 / 11.3952 |
+
+OLTP (one client, 40,000 operations, user instructions an operation over the server's cgroup):
+
+| Case | b33 | n66 |
+|---|---:|---:|
+| point_select | 71,459 / 65,161 | 62,930 / 65,263 |
+| range_scan_100 | 269,552 / 268,419 | 267,891 / 268,009 |
+| secondary_lookup | 223,812 / 226,664 | 225,259 / 225,229 |
+| insert | 88,016 / 82,120 | 84,918 / 83,613 |
+| update_indexed | 80,236 / 80,773 | 80,724 / 79,983 |
+
 ## Short write transactions: the kill pass's HOT chains walked by reference (2026-12-07, agent 351)
 
 HANDOFF "Short write transactions: the kill pass's HOT chains walked by reference, two size-model

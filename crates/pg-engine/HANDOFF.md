@@ -10633,6 +10633,104 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## The heap model takes the statement's fillfactor: ALTER TABLE ... SET / RESET (fillfactor) as in 18.6 (agent 351)
+
+`cand/a351-27`: one code commit on origin's `782bf8095c` and this section. BENCH "The heap model
+takes the statement's fillfactor" has the runs.
+
+**What was wrong.**
+- The heap model took its fillfactor when it was made (`Heap::new(heap_fillfactor(t))`) and kept
+  it, for both placement (`save_free`, RelationGetTargetPageFreeSpace) and pruning
+  (heap_page_prune_opt's free-space test).
+- So an ALTER TABLE ... SET or RESET (fillfactor) changed nothing in it, and rows went where the
+  old fillfactor put them.
+- PostgreSQL reads the relation's options as each statement opened it: its own transaction's
+  ALTER at once, another session's once committed, a rolled-back one never.
+- Found by the fillfactor test asked for under cand/a351-26.
+
+**Built** (`catalog/heapsim.rs`, `exec/sizing.rs`): placement and pruning take the acting
+statement's fillfactor (`sizing::heap_fillfactor` of its table, kept per thread by the options'
+text).
+- **Inserts:** `InsertMode::fillfactor`. `CopyLoad::register` sets a load's; the single-insert
+  sites set the statement's table's. `update_cid` and `index_insert` (the unique checks' fetches
+  prune) take an `ff`.
+- **Reads that prune:** `scanned_pages`, `fetched` and `Fetcher` take it from the statement's
+  catalog (`fillfactor_in`).
+- **The prune hints readers check without the lock** (`PruneHints`) now carry a page's prune xid,
+  full bit and free bytes. Each reader weighs them against its own fillfactor (`may_prune`'s
+  `ff`); the writer's fillfactor used to decide for everyone.
+- **What's left in the model:** `Heap::fillfactor` is only the layout of a model restored or
+  rewritten (`append`). A TOAST table's is 100.
+
+**Tests** (PostgreSQL 18.6, the image the harness uses):
+- **Golden `a351_fillfactor`.** UPDATEs whose new versions move and an INSERT between SET
+  (fillfactor = 30) and RESET inside a transaction, then a rolled-back SET's rows. Every ctid
+  (digests by class) is as 18.6 puts it; before, they differed from the first statement after the
+  SET.
+- **`models_kept::fillfactor_of_an_uncommitted_alter_is_its_own`.** One session's 300 rows while
+  another's SET (fillfactor = 10) is uncommitted, and the other's view of them. Digests are from
+  the same statements in two psql sessions on 18.6.
+
+**Results** (plain dist, b33 = `782bf8095c`, n66 = the commit on it). Placement under the default
+fillfactor is the same, and the cost is level:
+- **TPC-B-like, 32 clients, 480,000 seeded** (B/N/N/B): the connection threads' exact
+  instructions a transaction are b33 272,971 and 274,240, n66 268,031 and 274,697, level. End
+  states are equal and no transaction failed.
+- **The bulk script** (B/N/N/B): every step level (UPDATE half 9.757 / 9.759 → 9.757 / 9.757).
+  Equal: the ctids after the COPY and the UPDATE, xmins, upd/hot/newpage, disk use, relation sizes
+  and the row check.
+- **TPC-H SF 0.1:** the 22 once level (b33 11.3865 / 11.3967, n66 11.3986 / 11.3952), hashes
+  equal.
+- **OLTP:** every case inside each arm's spread.
+- **crash-binary** against n66: seeds 1-3, `--power drop` 1-3 and `--power keep --set
+  synchronous_commit=off` 1-3, all ok.
+
+Verification:
+- Debug: heapsim and the size model's lib tests (30), `big_tables bulk_delete`, `models_kept` (8),
+  golden (`a351_fillfactor` recorded from 18.6, three runs).
+- `tools/quick-check.sh` with `QC_CHECKED=1` on `ec3d746fa2`: all ok.
+  - 448 tests in 10 binaries, and the same under verify-checked;
+  - regress 51,148 / 51,150 units, 0 newly differing; isolation 1,647 / 1,648; pg_dump 14,609
+    passed.
+
+**Found, not fixed (two separate items, each with 18.6's own output).**
+
+1. **The session's insertion target after a committed ALTER.**
+   - What 18.6 does: an ALTER's relcache invalidation unpins the relation's SMgrRelation, which is
+     destroyed at the end of the transaction that got it. With it goes `smgr_targblock`, the page
+     the session inserts on next. The next INSERT, or an UPDATE's moved version, then asks the
+     free space map afresh.
+   - Inside the ALTER's own transaction the target survives, which is why the golden's
+     in-transaction statements already match.
+   - Roll keeps `Heap::targets` through any DDL.
+   - Seen, with the full golden kept in `~/.cache/a351/golden-fillfactor/a351_fillfactor.186.full.*`:
+     - after `ALTER TABLE a351f SET (fillfactor = 60)` (committed), `INSERT ... 2101..2200` puts
+       2101 at (38,9) and 2200 at (44,21) on 18.6, and at (37,10) and (43,23) in roll;
+     - the moved UPDATE versions of `id % 50 = 4` after it differ too (their class digest
+       `e159522a…` on 18.6, `7f594058…` in roll).
+   - It applies to any DDL that invalidates the relation's relcache, not only fillfactor.
+   - Next candidate: the session targets of a relation forgotten at the end of a transaction in
+     which it got a relcache invalidation, with a golden of several DDL kinds.
+2. **The next rows after a rolled-back transaction's.**
+   - Session A: `BEGIN; ALTER TABLE cc SET (fillfactor = 10)`; 50 rows; then session B 300 rows;
+     A 50 more; `ROLLBACK`; B 300 more.
+   - On 18.6, B's second 300 rows fill pages 4..11, including the pages A's aborted rows took
+     (room at fillfactor 100): count 600, digest `fd308bec837b53d2d025e7d4008f048a`, last page 11.
+   - Roll puts them past page 19 (last page 19, digest `380f8d15…`).
+   - This is how the model treats the pages and free space an aborted transaction's rows leave,
+     or B's target. It needs a PostgreSQL study before a fix.
+
+**Also (cand/a351-26):** its settle `keep` shrink was added after its measured pair, so the
+shrink's own cost wasn't paired. It runs only when more than half of a page's whole versions
+settle at once.
+
+**Lines replaced** (for the push guard):
+- in `exec/sizing.rs`, four lines of agent 352's `f60899c8c1` (2026-12-06, the unique check's
+  prune: `index_insert`'s `prune_opt` call and its signature);
+- two lines of `ce34c0a85e` (2026-12-05: `Fetcher`'s struct and constructor, now with `ff`).
+
+Every other replaced line is from 2026-11-23 or older.
+
 ## Short write transactions: the kill pass's HOT chains walked by reference, two size-model trims (agent 351)
 
 `cand/a351-26`: two code commits on origin's `bcd60a5805` and this section, measured on
