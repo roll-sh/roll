@@ -76,7 +76,8 @@ it("shows where a flow failed, and adds a check after a step", async () => {
   vi.mocked(previewsApi.updateFlow).mockResolvedValue({ flow: { ...failed, version: 2 } });
   render(<Flows projectId="prj_1" />);
   const row = await screen.findByRole("button", { name: /checkout/ });
-  expect(row).toHaveTextContent("failed at step 1: click #add: nothing matched");
+  expect(row).toHaveTextContent("failed at step 1");
+  expect(screen.getByText("click #add: nothing matched")).toBeVisible();
   await userEvent.click(row);
   expect(await screen.findByRole("note")).toHaveTextContent("Its last run failed here (step 1): click #add: nothing matched");
   await userEvent.click(screen.getByRole("button", { name: "Add a check after click #add" }));

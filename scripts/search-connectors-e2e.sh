@@ -12,7 +12,7 @@ docker_() { if docker info >/dev/null 2>&1; then docker "$@"; else sg docker -c 
 
 tag="roll-search-connectors-$$"
 pg="$tag-pg" s3="$tag-s3"
-cleanup() { docker_ rm -f "$pg" "$s3" >/dev/null 2>&1 || true; }
+cleanup() { docker_ rm -fv "$pg" "$s3" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
 docker_ run -d --name "$pg" -m 1g -p 127.0.0.1::5432 \

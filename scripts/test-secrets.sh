@@ -93,7 +93,7 @@ if [[ $docker == 1 ]]; then
     # A fresh database each run: every test makes its own schema, and nothing is left behind.
     pg=roll-secrets-test-pg-$$
     bao=roll-secrets-test-openbao-$$
-    trap 'docker rm -f "$pg" "$bao" >/dev/null 2>&1 || true' EXIT
+    trap 'docker rm -fv "$pg" "$bao" >/dev/null 2>&1 || true' EXIT
     docker run -d --rm --name "$pg" --shm-size=1g -p 127.0.0.1::5432 -e POSTGRES_USER=roll -e POSTGRES_PASSWORD=roll -e POSTGRES_DB=roll \
       "$POSTGRES_IMAGE" -c max_connections=3000 -c fsync=off -c synchronous_commit=off -c full_page_writes=off >/dev/null
     port=$(docker port "$pg" 5432/tcp | head -1 | sed 's/.*://')
@@ -133,7 +133,7 @@ if [[ $docker == 1 ]]; then
     if ! grep -q '^test vault::tests::a_real_openbao.* ok$' <<< "$out" || grep -q 'skipped: no ROLL_TEST_VAULT_ADDR' <<< "$out"; then
       echo "$out" >&2; echo "secrets: the Vault Transit test didn't run on OpenBao" >&2; exit 1
     fi
-    docker rm -f "$bao" >/dev/null
+    docker rm -fv "$bao" >/dev/null
     echo "secrets: Vault Transit on OpenBao: green"
     echo "$docker_hash" > "$TARGET/.test-secrets-docker.hash"
   else

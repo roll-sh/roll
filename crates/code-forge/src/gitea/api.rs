@@ -207,6 +207,7 @@ impl PullRequest {
             draft,
             url: self.html_url,
             author: self.user.map(|u| u.login).filter(|l| !l.is_empty()),
+            author_name: None,
             fork,
             outside: agit,
             head_clone_url,

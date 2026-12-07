@@ -147,9 +147,9 @@ cleanup() {
   if [[ -n $roll_pid ]]; then kill "$roll_pid" 2>/dev/null || true; wait "$roll_pid" 2>/dev/null || true; fi
   if [[ -n $container ]]; then
     docker logs "$container" > "$RUN/out/reference.log" 2>&1 || true
-    docker rm -f "$container" >/dev/null 2>&1 || true
+    docker rm -fv "$container" >/dev/null 2>&1 || true
   fi
-  [[ -n ${runner_name:-} ]] && docker rm -f "$runner_name" >/dev/null 2>&1 || true
+  [[ -n ${runner_name:-} ]] && docker rm -fv "$runner_name" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT INT TERM
 
@@ -174,7 +174,7 @@ if [[ -n $reference ]]; then
     echo "nosql-conformance: $n reference containers running; waiting"; sleep 15
   done
   wait_memory
-  docker rm -f "$container" >/dev/null 2>&1 || true
+  docker rm -fv "$container" >/dev/null 2>&1 || true
   if [[ $reference == scylla ]]; then
     # Seastar subtracts its own reserve from the cgroup limit, so --memory 1G needs a 3g cap.
     # Fewer AIO control blocks (as test/cqlpy/run.py) so it starts next to other ScyllaDB processes.

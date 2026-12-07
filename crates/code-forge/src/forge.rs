@@ -247,12 +247,16 @@ pub struct Me {
     /// As drafts name an author (GitLab's and Gitea's username, Bitbucket's `{uuid}`, Azure's
     /// unique name).
     pub name: String,
-    /// The host's stable id for the account where drafts carry one too ([`crate::CommentDraft::author_id`]):
-    /// a username can change hands, this can't.
+    /// The host's stable id for the account: a username can change hands, this can't. Replacing a
+    /// connection's token compares it. Authors are told by it only where drafts carry it too
+    /// ([`crate::CommentDraft::author_id`]); Azure's don't, so its authors are told by name.
     pub id: Option<String>,
     /// Which product answers, where one kind of host is several (`gitea` or `forgejo`); `None`
     /// where it's one product, or the host didn't say.
     pub product: Option<String>,
+    /// The account is a bot the host made for this one token (a GitLab project or group access
+    /// token's): any other token is another account, so a new token never replaces it in place.
+    pub bot: bool,
 }
 
 /// What a host made of roll's verdict ([`Forge::set_verdict`]).

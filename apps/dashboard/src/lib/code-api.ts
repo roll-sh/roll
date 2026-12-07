@@ -210,6 +210,11 @@ export interface Origin {
   host: HostKind;
   number: number;
   url: string | null;
+  /**
+   * A change's: who opened its merge request, as the host shows the account. An account on that
+   * host, never a roll user's; absent until the host names them, and when roll opened it.
+   */
+  author?: string;
 }
 
 export interface RepoImport {

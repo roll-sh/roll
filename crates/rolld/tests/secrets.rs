@@ -54,7 +54,7 @@ impl Drop for Rolld {
             if let Ok(out) = Command::new("docker").args(["ps", "-aq", "--filter", &label]).output() {
                 let ids: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(String::from).collect();
                 if !ids.is_empty() {
-                    let _ = Command::new("docker").args(["rm", "-f"]).args(&ids).output();
+                    let _ = Command::new("docker").args(["rm", "-fv"]).args(&ids).output();
                 }
             }
             // Its projects' networks too: each holds a subnet of the host's.
@@ -2467,7 +2467,7 @@ mod public_certs {
 
     impl Drop for Started {
         fn drop(&mut self) {
-            let _ = docker(&["rm", "-f", &self.ca, &self.dns]);
+            let _ = docker(&["rm", "-fv", &self.ca, &self.dns]);
             let _ = docker(&["network", "rm", &self.network]);
         }
     }

@@ -23,6 +23,7 @@ import type { ThreadActions } from "./thread";
 import { repoCrumb, RepoGate, useRepo } from "./frame";
 import {
   BlockerList,
+  ChangeAuthor,
   ChangeStateBadge,
   ChangeStateIcon,
   CheckIcon,
@@ -105,7 +106,7 @@ export function ChangesTab({ repo, tick }: { repo: Repo; tick: number }) {
                     {changeOrigin(c) && <OriginBadge origin={changeOrigin(c)!} />}
                   </p>
                   <p className="truncate font-mono text-[11px] text-subtle">
-                    #{c.number} · {c.author} · {shortId(c.head)} · rev {c.revision}
+                    #{c.number} · <ChangeAuthor change={c} /> · {shortId(c.head)} · rev {c.revision}
                     {c.draft && " · draft"}
                     {c.state === "queued" && c.queue?.position != null && <span className="text-accent"> · queue #{c.queue.position}</span>}
                     {c.review && c.state !== "landed" && c.state !== "closed" && c.review.state !== "pending" && (
@@ -420,7 +421,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                 {c.queue && (c.state === "queued" || c.queue.state === "ejected") && <QueuePill queue={c.queue} />}
                 {c.draft && <span className="rounded-full border border-line px-2 py-0.5 text-[12px] text-subtle">draft</span>}
                 <span>
-                  <span className="font-medium text-fg">{c.author}</span>{" "}
+                  <ChangeAuthor change={c} className="font-medium text-fg" />{" "}
                   {c.state === "landed" ? "landed this on" : c.state === "closed" ? "wanted to land this on" : "wants to land this on"}{" "}
                   <span className="rounded-md border border-line-2 bg-raised px-1.5 py-0.5 font-mono text-[11.5px] text-fg">{r.default_branch}</span>
                 </span>

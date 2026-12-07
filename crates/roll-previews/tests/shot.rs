@@ -79,7 +79,7 @@ async fn replay_pages(flows: &[(&str, Vec<FlowStep>)], pages: Option<Vec<String>
         .kill_on_drop(true)
         .output();
     let ran = tokio::time::timeout(std::time::Duration::from_secs(300), run).await;
-    let _ = std::process::Command::new("docker").args(["rm", "-f", &name]).output();
+    let _ = std::process::Command::new("docker").args(["rm", "-fv", &name]).output();
     server.abort();
     let ran = ran.expect("the browser's run took over 300 s").unwrap();
     assert!(ran.status.success(), "shot.js failed: {}", String::from_utf8_lossy(&ran.stderr));

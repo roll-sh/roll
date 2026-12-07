@@ -329,7 +329,7 @@ impl SandboxBackend for Docker {
         }
         let file = EnvFile::write(&env)?;
         let aside = format!("{name}-old");
-        let _ = docker(&["rm", "-f", check_name(&aside)?], TIMEOUT).await;
+        let _ = docker(&["rm", "-fv", check_name(&aside)?], TIMEOUT).await;
         docker(&["rename", name, &aside], TIMEOUT).await.map_err(fail)?;
         let args = self.run_args(spec, &file.0.to_string_lossy()).await;
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -337,7 +337,7 @@ impl SandboxBackend for Docker {
             let _ = docker(&["rename", &aside, name], TIMEOUT).await;
             return Err(BackendError::Transient(e));
         }
-        if let Err(e) = docker(&["rm", "-f", &aside], TIMEOUT).await {
+        if let Err(e) = docker(&["rm", "-fv", &aside], TIMEOUT).await {
             tracing::warn!(container = %aside, error = %e, "removing a sandbox's old container");
         }
         Ok(true)

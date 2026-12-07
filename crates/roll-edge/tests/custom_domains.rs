@@ -46,7 +46,7 @@ struct Cleanup;
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        let _ = docker(&["rm", "-f", CA]);
+        let _ = docker(&["rm", "-fv", CA]);
     }
 }
 
@@ -141,7 +141,7 @@ async fn an_active_custom_domain_gets_a_certificate_over_http01() {
         docker(&["pull", "-q", PEBBLE]).unwrap();
     }
     let _cleanup = Cleanup;
-    let _ = docker(&["rm", "-f", CA]);
+    let _ = docker(&["rm", "-fv", CA]);
     let scratch = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("edge-http01-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
     std::fs::create_dir_all(&scratch).unwrap();
