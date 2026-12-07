@@ -33,6 +33,11 @@ fn browser_or_skip() -> bool {
 /// `flows` (name → steps, each from `/`) replayed by `shot.js` as a flows' run takes them, every
 /// checkpoint a page: what it said of each page (`pages.json`), and how many orders were placed.
 async fn replay(flows: &[(&str, Vec<FlowStep>)]) -> (Vec<serde_json::Value>, usize) {
+    replay_pages(flows, None).await
+}
+
+/// [`replay`], asked for `pages` (else every checkpoint, in order).
+async fn replay_pages(flows: &[(&str, Vec<FlowStep>)], pages: Option<Vec<String>>) -> (Vec<serde_json::Value>, usize) {
     let orders = Arc::new(AtomicUsize::new(0));
     let placed = orders.clone();
     let app = axum::Router::new().route("/", axum::routing::get(|| async { axum::response::Html(SHOP) })).route(
@@ -46,7 +51,7 @@ async fn replay(flows: &[(&str, Vec<FlowStep>)]) -> (Vec<serde_json::Value>, usi
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let runs: Vec<roll_previews::flows::FlowRun> = flows.iter().map(|(name, steps)| roll_previews::flows::FlowRun::of(name, "/", steps)).collect();
-    let pages: Vec<String> = runs.iter().flat_map(|f| f.pages()).collect();
+    let pages: Vec<String> = pages.unwrap_or_else(|| runs.iter().flat_map(|f| f.pages()).collect());
     let given: serde_json::Map<String, serde_json::Value> = runs.iter().map(|f| (f.name.clone(), json!({ "page": f.page, "steps": f.steps, "stop": f.stop }))).collect();
     let out = tempfile::tempdir().unwrap();
     let uid = String::from_utf8(std::process::Command::new("id").args(["-u"]).output().unwrap().stdout).unwrap();
@@ -60,10 +65,10 @@ async fn replay(flows: &[(&str, Vec<FlowStep>)]) -> (Vec<serde_json::Value>, usi
         .env("ROLL_SHOT_JS", include_str!("../src/shot.js"))
         .kill_on_drop(true)
         .output();
-    let ran = tokio::time::timeout(std::time::Duration::from_secs(150), run).await;
+    let ran = tokio::time::timeout(std::time::Duration::from_secs(300), run).await;
     let _ = std::process::Command::new("docker").args(["rm", "-f", &name]).output();
     server.abort();
-    let ran = ran.expect("the browser's run took over 150 s").unwrap();
+    let ran = ran.expect("the browser's run took over 300 s").unwrap();
     assert!(ran.status.success(), "shot.js failed: {}", String::from_utf8_lossy(&ran.stderr));
     let said = std::fs::read_to_string(out.path().join("s.png.pages.json")).unwrap();
     (serde_json::from_str(&said).unwrap(), orders.load(Ordering::SeqCst))
@@ -105,4 +110,42 @@ async fn an_assertion_that_doesnt_hold_fails_the_flow_at_its_step() {
     assert_eq!(failed(&pages, "flow:sold-out.2"), at_text);
     assert_eq!(failed(&pages, "flow:sold-out.3"), at_text, "taken where it stopped");
     assert_eq!(failed(&pages, "flow:missing.1"), (Some(1), Some("click #gone: nothing matched".to_string())));
+}
+
+/// A project at its flow limits (5 flows of 3 checkpoints) has every checkpoint taken in its flows'
+/// run: 15 pages, past the 10 a screenshot run's other pages are cut at.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flows_run_takes_every_checkpoint_at_the_limits() {
+    if !browser_or_skip() {
+        return;
+    }
+    use roll_previews::flows::{MAX_CHECKPOINTS, MAX_FLOWS};
+    let names: Vec<String> = (1..=MAX_FLOWS).map(|n| format!("f{n}")).collect();
+    let flows: Vec<(&str, Vec<FlowStep>)> = names.iter().map(|n| (n.as_str(), vec![Present("#order".into()), Shot, Shot, Shot])).collect();
+    let (pages, _) = replay(&flows).await;
+    assert_eq!(pages.len(), MAX_FLOWS * MAX_CHECKPOINTS, "{pages:?}");
+    for n in &names {
+        for k in 1..=MAX_CHECKPOINTS {
+            assert_eq!(failed(&pages, &format!("flow:{n}.{k}")), (None, None));
+        }
+    }
+}
+
+/// A page the browser refuses mid-run (here a width past what it emulates) is said as broken, and
+/// the run goes on: the flows after it are replayed and pass, never dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_that_breaks_doesnt_drop_the_flows_after_it() {
+    if !browser_or_skip() {
+        return;
+    }
+    let before = vec![Present("#order".into()), Shot];
+    let after = vec![Click("#order".into()), Shot, Text("Order 1 placed".into()), Shot];
+    let asked = ["flow:before.1", "@99999999", "flow:after.1", "flow:after.2"].map(String::from).to_vec();
+    let (pages, orders) = replay_pages(&[("before", before), ("after", after)], Some(asked)).await;
+    assert_eq!(failed(&pages, "flow:before.1"), (None, None));
+    let broke = pages.iter().find(|p| p["path"] == "@99999999").unwrap_or_else(|| panic!("the broken page is said: {pages:?}"));
+    assert!(broke["step"].as_str().is_some_and(|s| s.starts_with("the page broke while it was taken")), "{broke}");
+    assert_eq!(failed(&pages, "flow:after.1"), (None, None), "the flow after it runs");
+    assert_eq!(failed(&pages, "flow:after.2"), (None, None));
+    assert_eq!(orders, 1);
 }

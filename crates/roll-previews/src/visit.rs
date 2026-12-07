@@ -1181,6 +1181,43 @@ mod tests {
         assert!(ids(&rest) == [rage.as_str(), pay.as_str()] && rest["next"].is_null(), "{rest}");
     }
 
+    /// A project's sessions list reads a bounded part of the project for a page, never every
+    /// session it keeps: a search whose match is past what one page reads ends that page early,
+    /// and its `next` reaches the match.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_projects_sessions_search_reads_a_bounded_part_a_page() {
+        let p = pair();
+        ada_on_team(&p, true).await;
+        let project = p.store.row(&p.id).unwrap().project_id;
+        let now = p.store.now_ms().unwrap();
+        let keep = |preview: &str, path: &str, ago: i64| {
+            let log = crate::recording::LogSummary { errors: vec!["TypeError: boom".into()], requests: 0 };
+            let k = crate::store::NewSession { preview, project: &project, user: "usr_ada", handle: "ada", service: "web", path, why: &["error"], ms: 4000, log: &log };
+            let id = p.store.keep_session(&k, r#"{"v":1}"#).unwrap().unwrap();
+            p.store.kept_at(preview, &id, now - ago);
+            id
+        };
+        let needle = keep(&p.id, "/needle", 100_000);
+        // Newer than it, more than a page reads: other previews' (nobody here reads them).
+        let scanned = crate::engine::SESSIONS_SCANNED;
+        for i in 0..scanned + 20 {
+            keep(&format!("pv_elsewhere{}", i / crate::recording::SESSIONS_KEPT), "/haystack", 1_000 + i as i64);
+        }
+        let list = |query: String| {
+            let app = p.app.clone();
+            let project = project.clone();
+            async move {
+                let (status, _, body) = call(&app, as_person(Request::get(format!("/v1/previews/projects/{project}/sessions{query}")).body(axum::body::Body::empty()).unwrap(), "ada")).await;
+                assert_eq!(status, 200, "{body}");
+                serde_json::from_str::<serde_json::Value>(&body).unwrap()
+            }
+        };
+        let first = list("?q=needle".into()).await;
+        assert!(first["sessions"].as_array().unwrap().is_empty() && first["next"].is_string(), "the first page stops where it got to: {first}");
+        let rest = list(format!("?q=needle&after={}", first["next"].as_str().unwrap())).await;
+        assert!(rest["sessions"][0]["id"] == needle.as_str() && rest["next"].is_null(), "{rest}");
+    }
+
     /// A note's session replay: the page's recording comes in with the note from the page's own
     /// origin only, bounded; it's kept sealed, masked again by roll whatever the recorder did (a
     /// typed value is never in it, nor a script or a handler); only the note's author attaches

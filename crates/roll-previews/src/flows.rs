@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 pub const MAX_FLOWS: usize = 5;
 pub const MAX_FLOW_STEPS: usize = 30;
 pub const MAX_CHECKPOINTS: usize = 3;
+/// The pages a flows' run takes: every checkpoint of a project's flows at their limits, so none
+/// is ever cut (a screenshot run's other pages are 10, `settings::MAX_PAGES`).
+pub const MAX_FLOW_PAGES: usize = MAX_FLOWS * MAX_CHECKPOINTS;
 /// The furthest a `scroll` step goes, and the longest `wait`.
 const MAX_SCROLL: u32 = 100_000;
 const MAX_WAIT: u32 = 5000;
@@ -199,6 +202,15 @@ pub struct Flow {
 }
 
 impl Flow {
+    /// The values given to its typed steps: masked wherever a preview's words are kept, as
+    /// `github.login`'s are (the app's code can print what it's sent).
+    pub fn given(&self) -> impl Iterator<Item = String> + '_ {
+        self.steps.iter().filter_map(|s| match s {
+            FlowStep::Type(_, Some(v)) => Some(v.clone()),
+            _ => None,
+        })
+    }
+
     /// Whether it runs on a preview of `repo` whose first service is `service`: the repo and
     /// service its recording came from.
     pub fn runs_on(&self, repo: &str, service: &str) -> bool {
@@ -382,16 +394,43 @@ impl FlowRun {
     }
 
     pub fn of(name: &str, page: &str, steps: &[FlowStep]) -> FlowRun {
+        FlowRun::replayed(name, page, steps, true)
+    }
+
+    /// As [`FlowRun::of`], for a preview that isn't given the flows' values (`given`: false, a
+    /// fork's: its code would get what's typed, as `github.login` signs a fork's run in with
+    /// nothing): it stops before a typed step with a value too.
+    pub fn replayed(name: &str, page: &str, steps: &[FlowStep], given: bool) -> FlowRun {
         let checkpoints = steps.iter().filter(|s| **s == FlowStep::Shot).count().min(MAX_CHECKPOINTS);
         let mut run = FlowRun { name: name.to_string(), page: page.to_string(), steps: Vec::new(), stop: None, checkpoints };
         for s in steps.iter().filter(|s| s.ok()) {
-            if let FlowStep::Type(sel, None) = s {
-                run.stop = Some(format!("type {sel}: its value wasn't kept; give one in the flow"));
+            match s {
+                FlowStep::Type(sel, None) => run.stop = Some(format!("type {sel}: its value wasn't kept; give one in the flow")),
+                FlowStep::Type(sel, Some(_)) if !given => run.stop = Some(format!("type {sel}: a fork's preview isn't given the flow's values")),
+                _ => {}
+            }
+            if run.stop.is_some() {
                 break;
             }
             run.steps.push(s.clone());
         }
         run
+    }
+
+    /// Where its `k`th checkpoint is in its steps as listed (1 on, checkpoints counted): the step a
+    /// checkpoint that wasn't taken fails at.
+    pub fn checkpoint_step(&self, k: usize) -> u32 {
+        let mut shots = 0;
+        for (i, s) in self.steps.iter().enumerate() {
+            if *s == FlowStep::Shot {
+                shots += 1;
+                if shots == k {
+                    return i as u32 + 1;
+                }
+            }
+        }
+        // Past where it stops (a value to give): its stop.
+        self.steps.len() as u32 + 1
     }
 }
 

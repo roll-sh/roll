@@ -3555,7 +3555,10 @@ service's: "Notes on every preview", below).
     why (`error`, `request`, `rage`, `sample`), a preview or a branch, and time (`since`,
     `until`); `q` searches the page and the errors' words (any case). The errors' words for the
     list are kept sealed beside the recording (`log`, bound to its row), so searching never opens
-    a recording.
+    a recording. A page reads at most 500 of the project's sessions (`SESSIONS_SCANNED`, 100 a
+    read, newest first) and opens a summary only to search it or to list its session: a search
+    that finds fewer than the page's in them ends the page there, with a `next` that goes on
+    from the last one read, so a page costs the same however many the project keeps.
     - **Access unchanged.** Each preview is asked as its notes are (the gate's decision for a
       person's role, a token's grant: the project's notes' `reads`), and only those previews'
       sessions and people are read; roll-access's row is a list whose items are their
@@ -3571,7 +3574,8 @@ service's: "Notes on every preview", below).
   `a_guests_or_link_visitors_session_is_never_kept`, `sessions_off_keep_nothing`,
   `sessions_hold_their_caps_and_their_days`, `only_note_readers_list_or_watch_sessions`,
   `a_kept_session_carries_its_errors_and_requests_cleaned_and_capped`,
-  `a_projects_sessions_list_only_what_the_caller_reads_and_filters`
+  `a_projects_sessions_list_only_what_the_caller_reads_and_filters`,
+  `a_projects_sessions_search_reads_a_bounded_part_a_page`
   (`visit::tests`, `store::tests`, `rolld/tests/auth.rs`), `preview-sessions.test.tsx`.
 - **Flows: recorded sessions as regression tests** (Meticulous): a team member's session replay,
   kept without a note or with one, becomes a flow in one click ("Make a flow from this" under the
@@ -3605,7 +3609,13 @@ service's: "Notes on every preview", below).
       saying `type #email: its value wasn't kept; give one in the flow`. The team fills it in the
       flow's editor with a value that isn't a secret (`{"type": [selector, "ada@example.com"]}`),
       kept sealed with the deployment key (bound to the project, the flow, the step and its field;
-      with no key, none is kept). Whoever reads the project's previews lists the flow with the
+      with no key, none is kept). The app's code can print what it's sent, so a given value is
+      masked (`***`, 6 characters or more) wherever the preview's words are kept, its logs and its
+      checkpoints' page text among them, as `github.login`'s typed values are. A fork's preview is
+      never given one, even at a head a writer approved (its code would get it, as `github.login`
+      signs a fork's run in with nothing): its replay stops before the step, saying `type #email: a
+      fork's preview isn't given the flow's values`, and that checkpoint is compared only with
+      main's taken the same way (the digest). Whoever reads the project's previews lists the flow with the
       value only said to be given (`{"type": [selector, {"set": true}]}`); its editors, the
       project's admins, read it with the flow itself (`GET …/flows/{flow}`). A password field
       ends the flow there for good, named or not (the recorder says one it can't name, with an
@@ -3660,7 +3670,11 @@ service's: "Notes on every preview", below).
     it at their next push. Main's preview keeps which flows it was last asked to replay, as the
     run starts: a run that fails is tried once more, as any screenshot is, and then waits for the
     flows or the head to change instead of starting a browser at every converge. A checkpoint is
-    one of the flows' run's 10 pages, and the ones past them are said as pages are (`skipped`).
+    one of the flows' run's pages, which takes every checkpoint: 15 at most (5 flows of 3), a
+    budget of its own beside the screenshot run's 10 (`runtime::pages_budget`; `shot.js` takes as
+    many), so a project at its limits has none cut. A checkpoint its run brings nothing back of
+    (a page that broke without a word, a report that couldn't be read) is no pass: it fails its
+    flow at that checkpoint's step, `its checkpoint wasn't taken`, and holds as any failure does.
   - **Compared only with the same steps.** Each checkpoint's picture keeps a digest of what it
     shows: the flow's page and its steps up to that checkpoint (its earlier checkpoints among
     them: the one replay took every step before it, assertions too, and why it stopped, where it
@@ -3679,8 +3693,13 @@ service's: "Notes on every preview", below).
     stayed in the data a person was using. So a screenshot run's flows run on a copy.
     - **When.** Once a screenshot run, before its flows: a copy-on-write copy of every one of the
       preview's branches (`Brancher::snapshot`, as a restore point and an earlier push's copy are
-      made), named `<preview's branch>-f`, so one a crash left behind is found by that name and
-      deleted before the next is made, and the teardown deletes one too. The first service runs
+      made), named `<preview's branch>-f`, so one a crash or a failed delete left behind is found by
+      that name where its product makes it (a branch of the project for Postgres; of the
+      preview's own branch for Redis, NoSQL, buckets and search: `Brancher::find_snapshot`) and
+      deleted before the next is made, and the teardown deletes one too (before the preview's
+      branches: roll storage won't delete a bucket that has a branch). Never the preview's own
+      branch or its parent, whatever a product answers; a search copy found that way has its data
+      keys revoked by their name, as it has no record of them. The first service runs
       again on them as `<service>@flows` (the revision the preview serves, the copies' variables
       in place of its branches', a host of its own no visitor reaches) and the flows' checkpoints
       are taken there, in a browser run of their own (`PAGES_ONLY`: its first page is loaded and
@@ -3747,7 +3766,11 @@ service's: "Notes on every preview", below).
   - **Bounds.** 5 flows a project, 30 steps a flow, 3 checkpoints. A replay waits for each step's
     element up to 5 s (the page may still be loading what the click asked for) and has 20 s for
     all of its steps, the whole flow's. The first step that fails ends it, and fails the flow
-    there (below). A flow stays on the preview's own origin: before each step, a page that has
+    there (below). A page that breaks while it's taken (a call the browser refuses, a renderer
+    that crashed, or one that answered nothing for 90 s: its script is stopped) is said as broken
+    and the run goes on to the next page; a flow's checkpoint fails its flow there, on a blank
+    picture where the page gives none, and its later checkpoints are taken where it stopped. A
+    flow stays on the preview's own origin: before each step, a page that has
     left it (a link to another host, a redirect) ends the replay there, failing at that step,
     and nothing is clicked or typed on it. A checkpoint is checked too, after its picture: a page
     another origin serves then (a click that navigated away just before it) is replaced by a
@@ -3776,7 +3799,8 @@ service's: "Notes on every preview", below).
       fail at another step or for another reason, or main hasn't replayed them) puts its failing
       checkpoint in `visual_review.pages` with `failed`, whatever its picture, and the review is
       `changed` until someone accepts that page (not the change's author, as for any page) or a
-      push fixes it. `roll/visual` fails ("Flow checkout failed at step 1: click #add: nothing
+      push fixes it. An acceptance carries to a later head only where that head's checkpoint
+      didn't fail: a push that still fails there asks someone again, however alike its picture. `roll/visual` fails ("Flow checkout failed at step 1: click #add: nothing
       matched: fix it, or accept it in roll"), the comment says it, and with `required` roll
       code's landing waits ("its flow checkout failed at step 1: click #add: nothing matched,
       where main's doesn't: fix it, or someone else accepts it on its preview"). A rule of its own
@@ -3819,9 +3843,13 @@ service's: "Notes on every preview", below).
   `a_typed_step_without_its_value_is_never_replayed`, `a_forks_preview_runs_no_flow_before_approval`,
   `a_flow_edited_after_a_change_branched_is_no_false_diff`,
   `a_flow_edit_rescreenshots_only_main_and_a_failed_run_waits`,
-  `a_failed_flow_holds_the_change_unless_main_fails_the_same_way` (`tests/engine.rs`),
+  `a_failed_flow_holds_the_change_unless_main_fails_the_same_way`,
+  `a_project_at_its_flow_limits_gets_every_checkpoint_taken`,
+  `a_flows_given_value_is_masked_in_its_page_and_logs` (`tests/engine.rs`),
   `a_flow_with_several_checkpoints_replays_once`,
-  `an_assertion_that_doesnt_hold_fails_the_flow_at_its_step` (`tests/shot.rs`: the real `shot.js`
+  `an_assertion_that_doesnt_hold_fails_the_flow_at_its_step`,
+  `a_flows_run_takes_every_checkpoint_at_the_limits`,
+  `a_page_that_breaks_doesnt_drop_the_flows_after_it` (`tests/shot.rs`: the real `shot.js`
   in Playwright's image, skipped without it), `assertions_go_anywhere_and_stay_bounded`,
   `an_unnamed_password_field_ends_the_flow`, `a_listed_flow_says_a_given_value_is_set_without_it`
   (`flows::tests`), `flow_routes_are_the_project_admins` (`roll-access`'s catalogue),
@@ -3829,8 +3857,8 @@ service's: "Notes on every preview", below).
   blocker), `preview-flows.test.tsx`; on a copy of its data:
   `a_flows_writes_never_reach_the_data_the_next_run_starts_from`,
   `data_a_person_wrote_isnt_lost_to_a_flows_run`,
-  `a_branch_that_cant_be_copied_runs_flows_on_the_previews_own_data_and_says_so`
-  (`tests/engine.rs`), `preview-flows.test.tsx` (`says when a flow ran on the preview's own
+  `a_branch_that_cant_be_copied_runs_flows_on_the_previews_own_data_and_says_so`,
+  `a_leftover_flows_copy_is_found_where_its_product_made_it` (`tests/engine.rs`), `preview-flows.test.tsx` (`says when a flow ran on the preview's own
   data`). The checkpoint's origin check (`shot.js`) was checked by hand in
   headless Chromium.
 - The open notes reach the pull request (Vercel's comments): the preview's own comment, updated
