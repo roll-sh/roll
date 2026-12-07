@@ -1082,6 +1082,11 @@ impl Secrets {
     /// route's. Keys that aren't there any more are skipped, so a retry is safe. `Ok(n)`: how many
     /// went (0: none was there, or the environment or project is gone). `Err(kept)`: none went,
     /// and why, in roll secrets' words (never a value). `retire_now`: [`Op::Delete`]'s.
+    /// No `Workspace::trusts` check: it acts for nothing, only as `by` at their rights now (after a
+    /// transfer the project no longer stands for the service, which is the case it exists for). So
+    /// the caller picks only keys that are still its own to pick (roll apps: the folder's own
+    /// `no-inherit` keys still linked to the resource it recorded), never names alone: a key someone
+    /// made since under the same name isn't the maker's choice to delete.
     #[allow(clippy::too_many_arguments)]
     pub fn delete_keys_as_maker(&self, project: &str, env: &str, path: &str, keys: &[String], by: &str, why: &str, retire_now: bool) -> Result<std::result::Result<usize, Kept>> {
         let path = names::path(path)?;
