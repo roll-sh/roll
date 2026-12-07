@@ -26263,6 +26263,120 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A subquery with window functions is a query level of its own; a dropped subquery scan's charge (agent 361)
+
+The coordinator's third item after "A plain run finds the tree EXPLAIN shows without an EXPLAIN build of its
+own", left in "A window function nothing reads is not computed": a window subquery's own ORDER BY, LIMIT or
+DISTINCT showed above its Subquery Scan where PostgreSQL has them inside it. cand/a361-16.
+
+**What it was.** PostgreSQL never pulls a subquery with window functions up into the query (is_simple_subquery:
+hasWindowFuncs); it plans it apart and scans it (a Subquery Scan, dropped by setrefs when trivial). roll pulled
+it up and marked its windows with the subquery's name (`WindowCall::subquery`), so EXPLAIN knew whose windows
+they were, not where the subquery ended: the scan was shown right over the windows' projection, under the
+subquery's own Sort, Limit or Unique, and with the windows dropped (the section before) no scan was shown.
+
+**What changed.**
+
+- `binder/select.rs`: a FROM subquery with window functions (`optimize::window_unsafe` finds them under its
+  projection, sort, LIMIT, DISTINCT and filters) is bound as a subquery planned apart, `Plan::Barrier`, as the
+  ones PostgreSQL keeps for an ORDER BY, LIMIT, grouping or volatile outputs already were. Its windows aren't
+  marked. Its whole row stays a Var of it.
+- `binder/optimize.rs`: a clause goes into such a level only by the columns every window partitions by
+  (check_output_expressions, targetIsInAllPartitionLists: `window_unsafe`, in the Barrier arm of the pushdown),
+  and `push_into_level` puts it below the windows. A key compared under a collation of its own (the binder's
+  `collated_key` of a nondeterministic one) is no such column, as `window_pushable` has it for the windows
+  still pulled up.
+- `explain.rs`: `shown_subqueries` counts a window's PARTITION BY or ORDER BY key that the select list lacks
+  as a resjunk column of the subquery (`window_junk`); a grouping on a computed key above the subquery makes
+  its scan compute that (shown always); an aggregate with DISTINCT or ORDER BY reads it through a Sort (a
+  small target list); a projection over a filtered subquery that isn't its columns in order is the scan's
+  own target list. `run_conditions` reaches the windows through the Barrier (the WindowAgg under the Subquery
+  Scan); the Filter arm puts what is left of the filter on the scan, and drops a scan only the filter kept
+  once every clause became a run condition (`unfiltered_scan`).
+- The executor passes what is read of a subquery planned apart on to its input (`exec/nodes.rs`, below):
+  without it the window's Sort below such a subquery held every column again (`Disk: 664kB` for 392, and
+  rows of equal keys numbered otherwise: the result difference "A window's Sort holds PostgreSQL's tuple"
+  fixed, back through the boundary).
+
+**What the suites caught on the way**, each a pushdown or scan rule the old marks had right and the first
+versions of this change had wrong; each is pinned:
+
+| caught by | what | pinned by |
+|---|---|---|
+| golden `collate_icu` (a wrong result, a count of 1 for 2) | `x = 'abc' COLLATE case_sensitive` pushed below a window partitioned under a case-insensitive collation | `collate_icu.sql` (its two `pushdown_ci` window statements) |
+| regress `subselect:249`, `:250` (a wrong count) | `a *= ROW(1.0)::t_rec` pushed below a window partitioned by `a`: another operator family than the partition's equality | `a361_window_level.sql` (the `a361v_p` statements: plan and result), regress `subselect` |
+| regress `window:289` | the Subquery Scan dropped where the outer select list leaves out a column only the run condition read | `a361_window_level.sql` (`SELECT id, e FROM (...) s WHERE r < 3`), regress `window` |
+| golden `a7_partial_joins` (in the candidate before) | the scan charged for a semi join's IN subquery | `a7_partial_joins.sql` |
+
+**A dropped subquery scan's charge** (not windows only). A subquery planned apart that carries a resjunk
+column (an ORDER BY key its select list lacks; a window's key) and is read through its physical target list
+(under an aggregate, as a join's outer side) is charged cpu_tuple_cost a row though setrefs drops its
+Subquery Scan: cost_subqueryscan decides by trivial_pathtarget, before createplan gives the scan the physical
+list. roll charged nothing there (the Barrier arm's junk case). `SELECT sum(id) FROM (SELECT id FROM t ORDER
+BY e) s` is `Aggregate  (cost=21.84..21.85)`, PostgreSQL's; was 18.84. Four plain ORDER BY subqueries
+measured (`~/.cache/a361/sq2.sql`): all four differed, none does.
+
+**A point select skips drop_unused_outputs** (`paths.rs`). The section before added 87 user instructions to a
+prepared point select, +0.19% (the pass's code grew): 46,242 to 46,254 an execute on origin `88862ea1a1`,
+46,329 to 46,347 on cand/a361-15's code, five of six runs each, on a quiet machine. The method, for the next
+point-select round: `~/.cache/a361/pinstr1.sh` with `PI_SET=pt`, that is `perf stat -e instructions:u -p` the
+server over `pi-pt.sql` (4,000 EXECUTEs of the prepared `SELECT b FROM a361_a WHERE id = $1`, 20,000 rows, one
+session) after one pass of the same file, the count divided by 4,000; it needs a quiet machine (the server's
+thread does more a statement when its client is slow). A lone scan under the statement's own select list, all
+of it read, has nothing to drop: the pass isn't run for it. **Not measured**: the machine was under
+load for the whole measurement, and the single-session count that showed the 87 instructions (46,242 an
+execute when quiet) reads 56 to 63 thousand on both binaries then (BENCH); the two are level within that
+spread. The skip changes no plan: the pass finds nothing to drop on such a plan.
+
+**exec/nodes.rs** (agent 360's): three edits. The Barrier arm of `open_node` opens its input with the mask it
+was given (`open_need`, 1 line and a comment); `Plan::Barrier` joins the nodes that take the mask under
+EXPLAIN ANALYZE in `open` and `open_need` (the two `matches!` lists). By line in the hand-in.
+
+**Measured** (BENCH "A subquery with window functions is a query level of its own: the plain dist pair"; plain
+dist builds, b22 = origin `90f1ed55ee`, n23 = this on it; user instructions only, the machine under load
+throughout). The window statement with its window read: 209.88 -> 211.60 M a statement (+0.8%: its subquery
+is planned as a level of its own each time; PostgreSQL 122.49). The unread-window statement, the cast join,
+the grouped LIMIT statements, the planning statements: level. TPC-H SF1, two passes an arm: hashes equal, the
+582 plan lines unchanged, the 22 65.531 -> 65.540 G (+0.01%). Point select: no clean reading (above).
+
+Probes against PostgreSQL 18.6: the golden's 19 statements identical; `w1.sql` (12 plans of window subqueries,
+with costs): PostgreSQL's shape in all 12 (5 differed in shape), 9 differ by widths only; `sq2.sql` (4 plain
+ORDER BY subqueries with costs): none differs (all 4 did); `w3.sql`, `c4.sql`, the grouping probes and the 104
+EXPLAINs of the join search: as before.
+
+**Tests.** `tests/sql/a361_window_level.sql`, recorded from PostgreSQL 18.6: 15 plans (the subquery's ORDER BY,
+LIMIT and DISTINCT inside its scan; run conditions with the scan dropped, kept for a resjunk key, kept for a
+column only the run condition read, and with a filter left; a clause pushed below the windows, kept above
+them, split between the two, kept above for its operator family; the scan under a computed group key and
+under a DISTINCT aggregate's sort; a join), 8 results, and 4 plans with costs of plain ORDER BY subqueries read
+through their physical target list.
+
+**Gates.** quick-check with `QC_CHECKED=1` on the code commit (`80f4be6387`, on origin `90f1ed55ee`): all ok
+(478 tests in 13 binaries, the same on the checked build, regress 51148/51150 with 0 newly differing,
+isolation 1647/1648, pg_dump 14609; clippy with nothing new in the changed files). The first quick-check of
+this change failed its regress step with the three units of the table above; the whole golden suite failed
+`collate_icu` before that. Both pass now (769 golden files). The plain dist pair above. `crash-binary` on
+n23: ok (seed 150774710, 7 rounds of kills, 176 s). On n23: the golden's statements and the probes as on the
+verify build. All of that on `80f4be6387`; the commit here is that one rebased onto origin `d95e035e81`
+(no conflict), and on it the build and the whole golden suite again, nothing else.
+
+**Left.**
+
+- Widths and VERBOSE target lists of a window subquery (`~/.cache/a361/w1.sql`: 9 of 12 plans differ by widths
+  only; `w2.sql`: the WindowAgg's and its Sort's Output lists, a computed partition key's cost on the scan and
+  in the WindowAgg's target, the WindowAgg's startup with a partition key): PostgreSQL's subquery target list
+  has the windows' keys as junk columns and NULLs for unread columns; roll's projection has neither.
+- The scan's charge where a plain column of the subquery is left unread, or its columns are read in another
+  order than the subquery's (measured in the section before): roll's masks of what is read don't tell a semi
+  join's own condition apart.
+- A sorted grouping on the subquery's plain columns (a GroupAggregate over a Sort): PostgreSQL's Sort asks for
+  a small target list, so the scan shows when it has a junk column or an unread one; roll's Sort there is the
+  grouping's own, made after the subquery's scan was decided.
+- Windows still marked, not planned apart: a CTE's inlined body, a view's, a SQL function's inlined body, an
+  INSERT ... SELECT's (`mark_subquery_windows`' other callers); a UNION ALL arm with windows
+  (`own_query_level` is unchanged).
+- The window statement's own cost (2.1 times PostgreSQL's), the small figures, planning time: not started.
+
 ## A window function nothing reads is not computed; a window subquery's Subquery Scan names its columns (agent 361)
 
 The coordinator's items after "A plain run finds the tree EXPLAIN shows without an EXPLAIN build of its own":

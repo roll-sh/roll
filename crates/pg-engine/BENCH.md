@@ -3560,6 +3560,76 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A subquery with window functions is a query level of its own: the plain dist pair (2026-12-07, agent 361)
+
+HANDOFF "A subquery with window functions is a query level of its own; a dropped subquery scan's charge" has
+what changed. Plain dist builds (`tools/dist.sh`): **b22** = origin `90f1ed55ee`, **n23** = cand/a361-16's
+code on it (`80f4be6387`). PostgreSQL 18.6 is `a361-pg` with the same tables and statistics. The machine was
+under other threads' load for the whole measurement (load average 34 to 90): every figure here is user
+instructions; nothing counts for throughput.
+
+### User instructions a statement (M; `pinstr.sh`, 10 or 40 runs after a warm-up pass)
+
+| statement | b22 | n23 | change | PostgreSQL 18.6 |
+|---|---|---|---|---|
+| `SELECT sum(r) FROM (SELECT id, row_number() OVER (PARTITION BY a % 1000 ORDER BY c) AS r FROM a361w) t` (30,000 rows) | 209.88 | 211.60 | +0.8% | 122.49 |
+| `SELECT id FROM (SELECT id, count(*) OVER (PARTITION BY a % 1000) c FROM a361w) s` (the window unread) | 86.12 | 85.96 | | 44.02 |
+| the cast join of "A window's Sort holds PostgreSQL's tuple, stacked casts dropped" | 36.79 | 36.79 | | 14.12 |
+| `SELECT n.g, sum(n.f) FROM a360_n n JOIN a360_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g LIMIT 3` | 6.91 | 6.91 | | 2.10 |
+| `SELECT d, a, count(*) FROM a361_b GROUP BY d, a LIMIT 5`, work_mem 64 kB | 1.00 | 1.01 | | 0.56 |
+
+The window statement is 1.7 M dearer a statement (it is planned and run again each time here): its subquery
+is a level planned apart now, which is the same cost for any row count. Planning (M an EXPLAIN, b22 / n23):
+four 1.75 / 1.75, chain9 7.76 / 7.76.
+
+### TPC-H SF1, the 22 (lane C, two passes each, b22 / n23 / n23 / b22; hashes equal in every pass)
+
+EXPLAIN of the 22 with costs shown, b22 against n23 on one copy of the data: all 582 lines the same.
+
+| | b22 -> n23, G user instructions | passes |
+|---|---|---|
+| q01 | 6.0599 -> 6.0599 (+0.00%) | 2 / 2 |
+| q02 | 1.5369 -> 1.5359 (-0.07%) | 2 / 2 |
+| q03 | 3.2320 -> 3.2316 (-0.01%) | 2 / 2 |
+| q04 | 0.9215 -> 0.9215 (-0.00%) | 2 / 2 |
+| q05 | 1.7836 -> 1.7829 (-0.04%) | 2 / 2 |
+| q06 | 2.6919 -> 2.6919 (+0.00%) | 2 / 2 |
+| q07 | 2.2116 -> 2.2124 (+0.03%) | 2 / 2 |
+| q08 | 1.0112 -> 1.0115 (+0.03%) | 2 / 2 |
+| q09 | 6.8858 -> 6.8874 (+0.02%) | 2 / 2 |
+| q10 | 4.2491 -> 4.2533 (+0.10%) | 2 / 2 |
+| q11 | 0.4789 -> 0.4796 (+0.14%) | 2 / 2 |
+| q12 | 5.7057 -> 5.7064 (+0.01%) | 2 / 2 |
+| q13 | 3.5257 -> 3.5380 (+0.35%) | 2 / 2 |
+| q14 | 0.9676 -> 0.9673 (-0.03%) | 2 / 2 |
+| q15 | 1.0572 -> 1.0572 (-0.00%) | 2 / 2 |
+| q16 | 1.9612 -> 1.9613 (+0.01%) | 2 / 2 |
+| q17 | 1.3202 -> 1.3199 (-0.02%) | 2 / 2 |
+| q18 | 13.8891 -> 13.8799 (-0.07%) | 2 / 2 |
+| q19 | 0.3621 -> 0.3620 (-0.04%) | 2 / 2 |
+| q20 | 0.5386 -> 0.5387 (+0.02%) | 2 / 2 |
+| q21 | 4.6957 -> 4.6965 (+0.02%) | 2 / 2 |
+| q22 | 0.4455 -> 0.4454 (-0.02%) | 2 / 2 |
+| sum | 65.531 -> 65.540 (+0.01%) | |
+
+Foreign cores on the servers' CPUs per pass: b22 3.38, n23 3.30, n23 3.36, b22 3.45 (over the 1.0 limit). Peak
+anon + shmem (MB): 1610.1, 1611.0, 1601.9, 1607.3. No query has a window function or a subquery planned apart;
+q10's two passes an arm are 4.2513 / 4.2469 and 4.2526 / 4.2539 G (its passes were 8 M apart on one binary in
+the pairs before), q13's 3.5329 / 3.5185 and 3.5600 / 3.5159 G (its usual two levels).
+
+### Point select (user instructions a read)
+
+No clean reading could be taken. `oltp.sh` S8 on lane A, two pairs, every cell over the foreign-load limit:
+b22 33,133 (1.56 foreign) then n23 37,182 (1.88); n23 40,360 (2.78) then b22 39,547 (2.74). The
+single-session count of cand/a361-15 (`pinstr1.sh`: 4,000 prepared EXECUTEs of a primary-key select; 46,242
+instructions an execute on a quiet machine) reads 56 to 63 thousand on both binaries under this load: the
+server's own thread does more a statement when its client is slow. Run on lane A's CPUs instead
+(`bench/ptlane.sh`, server and client pinned, 5.4 to 7.6 foreign cores), four rounds an arm of five or six
+windows: b22 means 60,921 / 60,726 / 61,362 / 60,991, n23 58,911 / 58,765 / 61,102 / 61,150 for the prepared
+select; 47,161 / 46,961 / 47,315 / 47,292 against 45,381 / 46,473 / 47,723 / 47,109 for the simple-protocol
+one. Level within the windows' spread (5%): neither the 87 instructions cand/a361-15 added nor their return
+through this candidate's early-out (HANDOFF) can be read off these.
+
 ## A window function nothing reads is not computed: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "A window function nothing reads is not computed; a window subquery's Subquery Scan names its columns"
