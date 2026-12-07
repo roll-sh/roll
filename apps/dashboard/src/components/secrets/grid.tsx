@@ -121,7 +121,7 @@ export function OverviewGrid() {
                 ))}
                 <th className="w-24 px-2 py-1.5 text-right font-medium">
                   {previews.length > 0 && (
-                    <span title="Preview environments inherit from their base and aren't columns here" className="font-normal text-faint">
+                    <span title="Preview environments inherit from their base and aren't columns here" className="font-normal text-subtle">
                       +{grid.data.previews} previews
                     </span>
                   )}

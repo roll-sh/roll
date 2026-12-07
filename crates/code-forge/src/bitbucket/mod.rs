@@ -304,7 +304,7 @@ impl Forge for Client {
         let me: model::Account = self.get(self.url(&["user"])).await?;
         let name = me.id().filter(|id| !id.is_empty()).ok_or_else(|| ForgeError::Invalid("Bitbucket's /user has no uuid".into()))?;
         // The uuid is both: drafts name authors by it.
-        Ok(crate::forge::Me { id: Some(name.clone()), name, product: None })
+        Ok(crate::forge::Me { id: Some(name.clone()), name, product: None, bot: false })
     }
 
     /// `user` is a Bitbucket account's `{uuid}` (what drafts carry as `author`) or its Atlassian

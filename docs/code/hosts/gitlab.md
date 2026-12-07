@@ -67,6 +67,14 @@ by default), allow the token's role to push to it: Settings → Repository → P
 git uses the token over HTTPS with the username `oauth2`. roll stores the token sealed with
 `ROLL_SECRET_KEY` and never shows it again.
 
+When a project or group access token expires or leaks, **rotate** it (the project's or group's
+*Settings → Access tokens*, *Rotate*, or the rotate API) and give roll the rotated token
+(*Replace token* on the connection, `roll code hosts token`). Rotating keeps the token's bot user,
+so roll still recognises its own comments and approvals. A newly created access token has a new bot
+user of its own, which roll refuses as the connection's token: it can't tell the old bot's comments
+and approvals from a person's any more, and couldn't take the old bot's approvals back. Add a new
+token like that as a new connection, and reconnect the repositories through it.
+
 ### Self-managed GitLab
 
 - Give roll the address you open GitLab at, including a relative URL root
