@@ -23,6 +23,9 @@ v = c.resolve_sealed("production", "app:web", key)
 
 stop = RollSecrets::Stop.new                       # stop.set ends the watch
 Thread.new { c.watch("production", stop: stop) { |v| reload(v.values) } }
+# Each dynamic credential's lease is renewed at two thirds of the life it has left (a failed renewal
+# tried again well before it ends); revoke_on_stop: true revokes the leases a change replaced, then
+# the last ones when stop is set (docs/secrets.md, "Renewing leases").
 # A change that doesn't resolve (a link down for a moment) keeps the running values and is read
 # again after a backoff until it resolves.
 

@@ -198,10 +198,11 @@ first.
   or issued and the kept values stay for another TTL; after a change only the changed keys come
   back. An older rolld without the route gets a conditional read (a 304 while unchanged).
 - **A folder holding a dynamic credential** (a Postgres login per lease, AWS keys) is never kept
-  past its lease. The values answer doesn't say when a lease ends, so the extension renews each
-  lease once, right after the read, to learn it. It then keeps the folder until a fifth of the
-  first lease's life (at least a minute) is left, and never past the TTL. A lease that can't be
-  renewed leaves the folder unkept. A lease that ends while the sandbox is frozen isn't renewed:
+  past its lease. The values answer says when each lease ends (`lease_ends`), so a cold start
+  costs no renewal; the extension keeps the folder until a fifth of the first lease's life (at
+  least a minute) is left, and never past the TTL. Against a rolld before `lease_ends`, it renews
+  each lease once, right after the read, to learn when it ends; a lease that can't be renewed then
+  leaves the folder unkept. A lease that ends while the sandbox is frozen isn't renewed:
   the next read gets a new lease. Requests for a folder that arrive while it's being read share
   that read, so a dynamic folder asked for twice at once issues one credential.
 - **A folder with a key that doesn't resolve** is never kept.
@@ -233,7 +234,7 @@ each lease by its id. A lease it couldn't revoke ends at its TTL as before.
 
 The tests use the standard library, with a fake Extensions API, a fake rolld and a fake STS.
 They cover register → prefetch → INVOKE → SHUTDOWN (its leases revoked), the token check, the TTL
-and its 304, dynamic credentials within their lease, one read for concurrent requests, and SigV4 against AWS's example. Run them with:
+and its 304, dynamic credentials within their lease (its end from the answer with no renewal; a renewal against an older rolld), one read for concurrent requests, and SigV4 against AWS's example. Run them with:
 
 ```sh
 make test     # gofmt, go vet, go test -race

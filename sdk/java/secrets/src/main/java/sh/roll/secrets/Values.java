@@ -16,6 +16,7 @@ public final class Values {
     private final Map<String, String> values;
     private final List<Problem> problems;
     private final List<String> leases;
+    private final Map<String, Long> leaseEnds;
     private final List<String> dynamic;
     private final List<String> linked;
     private final List<Linked> links;
@@ -30,6 +31,7 @@ public final class Values {
         if (lists != null) {
             this.problems = lists.problems;
             this.leases = lists.leases;
+            this.leaseEnds = lists.leaseEnds;
             this.dynamic = lists.dynamic;
             this.linked = lists.linked;
             this.links = lists.links;
@@ -40,6 +42,16 @@ public final class Values {
         } else {
             this.problems = Json.objects(o, "problems").stream().map(Problem::of).collect(Collectors.toUnmodifiableList());
             this.leases = List.copyOf(Json.strings(o, "leases"));
+            Map<String, Long> ends = new LinkedHashMap<>();
+            Map<String, Object> rawEnds = Json.obj(o, "lease_ends");
+            if (rawEnds != null) {
+                rawEnds.forEach((k, x) -> {
+                    if (x instanceof Number n) {
+                        ends.put(k, n.longValue());
+                    }
+                });
+            }
+            this.leaseEnds = Collections.unmodifiableMap(ends);
             this.dynamic = List.copyOf(Json.strings(o, "dynamic"));
             this.linked = List.copyOf(Json.strings(o, "linked"));
             this.links = Json.objects(o, "links").stream().map(Linked::of).collect(Collectors.toUnmodifiableList());
@@ -91,6 +103,14 @@ public final class Values {
     /** The leases of the dynamic credentials issued for this answer. */
     public List<String> leases() {
         return leases;
+    }
+
+    /**
+     * When each of {@link #leases()} ends (Unix ms), as the lease list's {@code expires_at}; empty
+     * from a server before it.
+     */
+    public Map<String, Long> leaseEnds() {
+        return leaseEnds;
     }
 
     /** Keys that hold a dynamic credential. */

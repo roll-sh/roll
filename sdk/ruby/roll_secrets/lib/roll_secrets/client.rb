@@ -215,20 +215,28 @@ module RollSecrets
     end
 
     # Yields the values now, then again whenever they change, renewing the latest values' dynamic
-    # leases every +renew_every+ seconds meanwhile (as +roll run --watch+ does), until +stop+ (a
-    # RollSecrets::Stop) is set. It long-polls the digest, so a change arrives within a second or
+    # leases meanwhile (as +roll run --watch+ does: each at two thirds of the life it has left, a
+    # failed renewal tried again with a backoff well before the lease ends; every +renew_every+
+    # seconds for a lease whose end the answer doesn't say, a server before +lease_ends+), until
+    # +stop+ (a RollSecrets::Stop) is set. With +revoke_on_stop+, the leases a change replaced are
+    # revoked once the block has taken the new values, and the current ones when +stop+ is set,
+    # before +watch+ returns (otherwise each ends with its TTL). It long-polls the digest, so a change arrives within a second or
     # two; a server that answers at once is asked again every +every+ seconds. Values that don't
     # resolve never reach the block: what's running keeps the previous ones, and they're read again
     # after a backoff until they resolve. Errors go to
     # +on_error+ and the watch goes on; a read that failed is tried again after a wait
     # (Client.watch_backoff), and the watch never stops by itself.
-    def watch(env, path: "", consumer: nil, every: 5.0, renew_every: 600.0, on_error: nil, stop: nil, &on_change)
+    def watch(env, path: "", consumer: nil, every: 5.0, renew_every: 600.0, on_error: nil, stop: nil, revoke_on_stop: false, &on_change)
       raise ArgumentError, "watch takes a block" unless on_change
       stop ||= Stop.new
       fail_with = on_error || ->(_e) {}
       last = nil
-      leases = []
-      renewed = monotonic
+      # The latest values' leases: each one's end (ms), when it's next renewed (monotonic s) and
+      # failures in a row. And those handed to the block and not revoked (+revoke_on_stop+).
+      due = {}
+      handed = []
+      every_ms = (renew_every * 1000).to_i
+      now_ms = -> { (Time.now.to_f * 1000).to_i }
       # The digest moved, so a kept answer is the old one: only what changed since the values this
       # watch holds (+…/resolve+ has no delta route, so a consumer resolves the folder).
       answer = Held.empty
@@ -239,7 +247,8 @@ module RollSecrets
         begin
           asked = monotonic
           # A long poll never outlasts the next renewal.
-          wait = last ? (renew_every - (asked - renewed)).clamp(1.0, LONG_POLL.to_f) : 0
+          soonest = due.values.map { |d| d[1] }.min
+          wait = last ? ((soonest || (asked + LONG_POLL)) - asked).clamp(1.0, LONG_POLL.to_f) : 0
           v = nil
           begin
             now = digest(env, path: path, since: last, wait: wait)
@@ -265,7 +274,14 @@ module RollSecrets
             last = now
             # The next poll is a long one, held until the next change.
             again = true
-            leases = v.leases
+            due = v.leases.each_with_object({}) do |lease, out|
+              if due.key?(lease)
+                out[lease] = due[lease]
+              elsif (first = Leases.renew_in(v.lease_ends[lease], now_ms.call, every_ms))
+                out[lease] = [v.lease_ends[lease], monotonic + first / 1000.0, 0]
+              end
+            end
+            handed |= v.leases if revoke_on_stop
             begin
               on_change.call(v)
             rescue StandardError
@@ -275,17 +291,55 @@ module RollSecrets
               end
               raise
             end
+            # Taken: the leases it replaced are no longer in use.
+            (handed - v.leases).each do |lease|
+              handed.delete(lease)
+              revoke(lease)
+            rescue StandardError => e
+              fail_with.call(e)
+            end
           end
         rescue StandardError => e # the watch goes on, as documented
           fail_with.call(e)
         end
-        break if !again && stop.wait(pause)
-        next unless monotonic - renewed >= renew_every
-        renewed = monotonic
-        leases.each do |lease|
-          renew(lease)
+        # Never past the next renewal.
+        soonest = due.values.map { |d| d[1] }.min
+        pause = [pause, [soonest - monotonic, 0.0].max].min if soonest
+        break if !again && pause.positive? && stop.wait(pause)
+
+        renew_due(due, every_ms, now_ms, fail_with) unless stop.set?
+      end
+      handed.each do |lease|
+        revoke(lease)
+      rescue StandardError
+        nil # stopped: nothing more is called back
+      end
+      nil
+    end
+
+    # Renews each of a watch's leases that's due, and schedules it again from what the answer says
+    # (+due+: lease => [end, at, failures]). :nodoc:
+    def renew_due(due, every_ms, now_ms, fail_with)
+      due.keys.each do |lease|
+        d = due[lease]
+        next if d[1] > monotonic
+
+        begin
+          ends = renew(lease)["expires_at"]
+          d[0] = ends if ends.is_a?(Integer)
+          d[2] = 0
+          wait = Leases.renew_in(d[0], now_ms.call, every_ms)
         rescue StandardError => e
           fail_with.call(e)
+          d[2] += 1
+          status = e.is_a?(SecretsError) ? e.status : 0
+          after = e.is_a?(SecretsError) && e.retry_after ? [e.retry_after, 3600].min * 1000 : nil
+          wait = Leases.retryable?(status) ? Leases.retry_in(d[2], d[0], now_ms.call, after, rand) : nil
+        end
+        if wait
+          d[1] = monotonic + wait / 1000.0
+        else
+          due.delete(lease)
         end
       end
     end
