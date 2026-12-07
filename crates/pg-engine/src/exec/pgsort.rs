@@ -477,6 +477,11 @@ pub struct Exact<'a, T> {
     /// tuplesort's runs and their merge sort them, and its file's kB (0: it stayed in
     /// memory after all). None: an error, which the node keeps.
     pub tape: &'a mut dyn FnMut(Vec<T>, usize) -> Option<(Vec<T>, u64)>,
+    /// Whether a sort's first so many tuples are sure to fit its memory whatever they are
+    /// (the node's tuples are of fixed widths: `workmem::bounded_heap_sure`); None where
+    /// they aren't, or the sorts' memory is shown. Such a sort takes its course by the count
+    /// alone and none of its tuples is sized.
+    pub sure: Option<&'a dyn Fn(usize) -> bool>,
 }
 
 /// DEFAULT_MIN_GROUP_SIZE and DEFAULT_MAX_FULL_SORT_GROUP_SIZE.
@@ -606,6 +611,12 @@ impl<T: Clone, const CHECK: bool> IncrSort<T, CHECK> {
             }
             return incr_group_sort(rows, b, c, st, g);
         };
+        // (Memory can't run out before the count decides, at twice the bound and one tuple
+        // or the sort's last: the heap by the count or the quicksort, as `incr_group_sort`.)
+        let decided = b.map_or(rows.len(), |b| rows.len().min(b.saturating_mul(2).saturating_add(1)));
+        if x.sure.is_some_and(|fits| fits(decided)) {
+            return incr_group_sort(rows, b, c, st, g);
+        }
         st.groups[g] += 1;
         let m = self.mem.begin(g);
         // (Some(the tuples put when the heap is made), or None: the tape.)

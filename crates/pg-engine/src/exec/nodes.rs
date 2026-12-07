@@ -4190,6 +4190,10 @@ struct IncrSortNode {
     /// their memory: the sorts by their counts alone are those then. Decided at the first
     /// batch.
     exact: Option<bool>,
+    /// The most bytes one of its tuples can be where they are of fixed widths
+    /// (`bounded_tuple_max`), found with `exact`: a sort of so few of them that they fit
+    /// whatever they are runs by its count (`pgsort::Exact::sure`).
+    tuple_max: Option<i64>,
     /// The most disk a full sort and a prefix group's sort of a node with a bound took so
     /// far (kB): tuplesort_get_stats of every later sort of that tuplesort is its.
     disk: [u64; 2],
@@ -4295,21 +4299,31 @@ impl IncrSortNode {
         let exact = match (self.exact, bound, &self.tup) {
             (Some(e), ..) => e,
             (None, Some(b), Some((types, mask))) => {
-                let sure = bounded_tuple_max(types, mask.as_deref(), keys)
+                self.tuple_max = bounded_tuple_max(types, mask.as_deref(), keys);
+                let sure = self
+                    .tuple_max
                     .is_some_and(|l| super::workmem::bounded_heap_sure(super::workmem::work_mem(ctx), b.max(MAX_FULL_SORT_ROWS), l));
                 *self.exact.insert(ctx.instrumented() || !sure)
             }
             _ => *self.exact.insert(false),
         };
-        // (Sized as the sort tuple a Sort of these keys holds: `ExtSort::bounded_sizes`.)
-        let sizer = match (exact, &self.tup) {
-            (true, Some((types, mask))) => {
-                Some(super::extsort::ExtSort::new(keys, types.clone(), mask.clone(), None, false, ctx).bounded())
-            }
-            _ => None,
-        };
+        let allowed = if exact { super::workmem::work_mem(ctx) } else { 0 };
+        // (A sort of fixed-width tuples that fit whatever they are, when nothing shows its
+        // memory: as many as `n` with their array in half of work_mem.)
+        let tuple_max = self.tuple_max.filter(|_| exact && !ctx.instrumented());
+        let fits = move |n: usize| tuple_max.is_some_and(|l| super::workmem::bounded_heap_sure(allowed, n / 2, l));
+        // (Sized as the sort tuple a Sort of these keys holds, `ExtSort::bounded_sizes`: made
+        // for the first sort that sizes its tuples.)
+        let sizer = std::cell::OnceCell::new();
+        let tup = &self.tup;
         let sizes = |t: &(Vec<Value>, Row)| -> (i64, i64) {
-            let Some(s) = &sizer else { return (0, 0) };
+            let s = sizer.get_or_init(|| match (exact, tup) {
+                (true, Some((types, mask))) => {
+                    Some(super::extsort::ExtSort::new(keys, types.clone(), mask.clone(), None, false, ctx).bounded())
+                }
+                _ => None,
+            });
+            let Some(s) = s else { return (0, 0) };
             if !(0..keys.len()).any(|i| s.is_appended(i)) {
                 return s.bounded_sizes(&t.1, ctx);
             }
@@ -4356,9 +4370,9 @@ impl IncrSortNode {
             }
         };
         if exact {
-            self.sorter.mem.allowed = super::workmem::work_mem(ctx);
+            self.sorter.mem.allowed = allowed;
         }
-        let mut ex = super::pgsort::Exact { sizes: &sizes, tape: &mut tape };
+        let mut ex = super::pgsort::Exact { sizes: &sizes, tape: &mut tape, sure: tuple_max.is_some().then_some(&fits) };
         let batch = self.sorter.next_batch(&mut keyed, &mut cf, &mut cs, &mut same, &mut stats, len, exact.then_some(&mut ex));
         if let Some(e) = read_err.or(err).or(cf.err).or(cs.err).or(tape_err) {
             return Err(e);
@@ -4756,6 +4770,7 @@ pub(super) fn incremental_sort(input: BoxNode, keys: Vec<SortKey>, presorted: us
         spill: None,
         tup: None,
         exact: None,
+        tuple_max: None,
         disk: [0; 2],
     })
 }
@@ -4869,6 +4884,7 @@ impl SortNode {
             spill,
             tup,
             exact: None,
+            tuple_max: None,
             disk: [0; 2],
         })
     }
