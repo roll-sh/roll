@@ -1186,7 +1186,8 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
             // (qual_is_pushdown_safe: an operator of another btree family than the
             // grouping's equality — record_image_ops, text_pattern_ops — can tell apart
             // rows the subquery's DISTINCT or GROUP BY merged.)
-            let grouped = !secure && grouping_level(&input);
+            // (So can it tell apart rows a window's partition holds together.)
+            let grouped = !secure && (grouping_level(&input) || window_unsafe(&input).is_some());
             // (Nor a clause comparing a column the level groups under a nondeterministic
             // collation other than by that collation: it can tell apart rows the grouping
             // merged.)

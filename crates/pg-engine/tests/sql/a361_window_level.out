@@ -79,6 +79,17 @@ Subquery Scan on s
               ->  Seq Scan on a361v
 -- EXPLAIN
 
+> EXPLAIN (COSTS OFF) SELECT id, e FROM (SELECT id, e, row_number() OVER (PARTITION BY e ORDER BY id) r FROM a361v) s WHERE r < 3
+QUERY PLAN:text
+Subquery Scan on s
+  ->  WindowAgg
+        Window: w1 AS (PARTITION BY a361v.e ORDER BY a361v.id ROWS UNBOUNDED PRECEDING)
+        Run Condition: (row_number() OVER w1 < 3)
+        ->  Sort
+              Sort Key: a361v.e, a361v.id
+              ->  Seq Scan on a361v
+-- EXPLAIN
+
 > EXPLAIN (COSTS OFF) SELECT * FROM (SELECT id, e, count(*) OVER (PARTITION BY e) n FROM a361v) s WHERE e = 3
 QUERY PLAN:text
 WindowAgg
@@ -192,6 +203,43 @@ id:int4 | e:int4 | n:int8
 1 | 100
 2 | 100
 -- SELECT 3
+
+> CREATE TYPE a361v_rec AS (x numeric)
+-- CREATE TYPE
+
+> CREATE TABLE a361v_p (id int, a a361v_rec)
+-- CREATE TABLE
+
+> INSERT INTO a361v_p VALUES (1, ROW(1.00)), (2, ROW(1.0)), (3, ROW(2.0))
+-- INSERT 0 3
+
+> EXPLAIN (COSTS OFF) SELECT * FROM (SELECT id, a, count(*) OVER (PARTITION BY a) AS cnt FROM a361v_p) s WHERE a *= ROW(1.0)::a361v_rec
+QUERY PLAN:text
+Subquery Scan on s
+  Filter: (s.a *= '(1.0)'::a361v_rec)
+  ->  WindowAgg
+        Window: w1 AS (PARTITION BY a361v_p.a)
+        ->  Sort
+              Sort Key: a361v_p.a
+              ->  Seq Scan on a361v_p
+-- EXPLAIN
+
+> SELECT * FROM (SELECT id, a, count(*) OVER (PARTITION BY a) AS cnt FROM a361v_p) s WHERE a *= ROW(1.0)::a361v_rec
+id:int4 | a:user | cnt:int8
+2 | (1.0) | 2
+-- SELECT 1
+
+> SELECT * FROM (SELECT id, a, count(*) OVER (PARTITION BY a) AS cnt FROM a361v_p) s WHERE a = ROW(1.0)::a361v_rec ORDER BY id
+id:int4 | a:user | cnt:int8
+1 | (1.00) | 2
+2 | (1.0) | 2
+-- SELECT 2
+
+> DROP TABLE a361v_p
+-- DROP TABLE
+
+> DROP TYPE a361v_rec
+-- DROP TYPE
 
 > EXPLAIN SELECT sum(id) FROM (SELECT id FROM a361v ORDER BY e) s
 QUERY PLAN:text

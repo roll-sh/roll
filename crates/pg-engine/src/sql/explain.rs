@@ -2436,6 +2436,10 @@ fn shown_subqueries(root: &Plan, needed: &HashMap<usize, Vec<bool>>) -> HashMap<
                 let w = super::binder::plan_width(input);
                 let identity = exprs.len() == w && exprs.iter().enumerate().all(|(i, e)| matches!(e, Expr::Col(j, _) if *j == i));
                 out.insert(addr(input), demand || !identity);
+                // (Noted by the filter's own node: `Builder::unfiltered_scan`.)
+                if !identity {
+                    out.insert(addr(filter), true);
+                }
                 go(input, demand || !identity, needed, out);
             }
             Plan::Filter { input, .. } if barrier(input) => {
@@ -6827,7 +6831,10 @@ impl Builder<'_, '_> {
                     let apart = matches!(&**input, Plan::Barrier { secure: false, .. });
                     match rest {
                         Some(r) => self.fold_filter(c, &r, key, apart),
-                        None if apart => self.unfiltered_scan(input, c),
+                        None if apart => {
+                            let own_list = self.shown.get(&key) == Some(&true);
+                            self.unfiltered_scan(input, c, own_list)
+                        }
                         // (Every clause a run condition: the subquery's scan stays when it
                         // projects.)
                         // (Under a node that takes the scan's physical target list it is
@@ -13990,13 +13997,15 @@ impl Builder<'_, '_> {
     /// `c`, the scan of the subquery planned apart `barrier` under a filter whose clauses all
     /// became run conditions of its windows: without its Subquery Scan when only the filter
     /// kept that (`shown_subqueries`: no resjunk column, no column left unread under a node
-    /// that wants an exact target list).
-    fn unfiltered_scan(&self, barrier: &Arc<Plan>, mut c: Built) -> Built {
+    /// that wants an exact target list; `own_list`: the projection over the filter isn't the
+    /// subquery's columns as they are, so the scan computes it, a column read only by the
+    /// run condition being no part of it).
+    fn unfiltered_scan(&self, barrier: &Arc<Plan>, mut c: Built, own_list: bool) -> Built {
         let Plan::Barrier { input, sorted, cols, .. } = &**barrier else { return c };
         let demand = self.shown.get(&addr(barrier)).copied().unwrap_or(false);
         let partial = self.needed.get(&addr(barrier)).is_some_and(|m| m.iter().take(cols.len()).any(|x| !x));
         let own_target = barrier_junk(input, *sorted).is_some() || window_junk(input) || partial;
-        if !(demand && own_target) && c.node.node_type == "Subquery Scan" && c.node.children.len() == 1 {
+        if !(own_list || demand && own_target) && c.node.node_type == "Subquery Scan" && c.node.children.len() == 1 {
             let scan = std::mem::take(&mut c.node);
             let relationship = scan.relationship;
             let mut level = scan.children.into_iter().next().expect("checked");
