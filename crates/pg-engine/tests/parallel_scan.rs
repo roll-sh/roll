@@ -619,6 +619,73 @@ fn walked_ranges() -> u64 {
 }
 
 #[test]
+fn dense_fetches_match_a_scan() {
+    on_session_thread(dense_fetches_match_a_scan_inner);
+}
+
+/// pgbench's range read (`SELECT abalance FROM pgbench_accounts WHERE aid BETWEEN ...`): a
+/// primary key added after the rows, read by an index scan that fetches its entries' rows a
+/// dense run at a time (`ScanNode::fetch_dense_ref`; in a store writing column blocks
+/// `fetch_dense_cols`, the rows matched to the entries by their keys' values and left unmade).
+/// Its rows are a sequential scan's, in ranges across blocks, with in one range: a gap of rows
+/// deleted and compacted away, rows updated since (their new versions in the memtable, over the
+/// block's), a row deleted since (its deletion in the memtable).
+fn dense_fetches_match_a_scan_inner() {
+    use pg_engine::exec::scan::DENSE_COL_ROWS;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(
+        "CREATE TABLE acc (aid int NOT NULL, bid int, abalance int, filler char(84)); \
+         INSERT INTO acc SELECT i, (i - 1) / 1000 + 1, i % 977, '' FROM generate_series(1, 20000) i; \
+         ALTER TABLE acc ADD PRIMARY KEY (aid); \
+         DELETE FROM acc WHERE aid BETWEEN 5040 AND 5047 OR aid = 5100",
+    )
+    .unwrap();
+    s.query("VACUUM ANALYZE acc").unwrap();
+    last_level_only(&s);
+    s.query("UPDATE acc SET abalance = -aid WHERE aid IN (5060, 5061, 12345); DELETE FROM acc WHERE aid = 5070").unwrap();
+    let ranges = [(5001, 5100), (5001, 6000), (4990, 5200), (5065, 5075), (12000, 12999), (1, 1000), (19500, 20100)];
+    let read = |s: &mut Session, index: bool| -> Vec<Vec<String>> {
+        let set = match index {
+            true => "SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_indexscan = on",
+            false => "SET enable_seqscan = on; SET enable_bitmapscan = off; SET enable_indexscan = off",
+        };
+        s.query(set).unwrap();
+        let mut got = Vec::new();
+        for (a, b) in ranges {
+            for q in [
+                format!("SELECT abalance FROM acc WHERE aid BETWEEN {a} AND {b}"),
+                format!("SELECT aid, abalance FROM acc WHERE aid BETWEEN {a} AND {b} ORDER BY aid"),
+            ] {
+                if index {
+                    let plan = out(s, &format!("EXPLAIN (COSTS OFF) {q}")).join(" ");
+                    assert!(plan.contains("Index Scan using acc_pkey"), "{q}: {plan}");
+                }
+                let mut rows = out(s, &q);
+                // (The first form has no order: a sequential scan's need not be the key's.)
+                if !q.contains("ORDER BY") {
+                    rows.sort();
+                }
+                got.push(rows);
+            }
+        }
+        got
+    };
+    let scanned = read(&mut s, false);
+    let d0 = DENSE_COL_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+    let fetched = read(&mut s, true);
+    for (i, (a, b)) in scanned.iter().zip(&fetched).enumerate() {
+        assert_eq!(a, b, "range {:?}, form {}", ranges[i / 2], i % 2);
+    }
+    assert_eq!(scanned[1].len(), 100 - 9 - 1, "the range with the gap and the deletion");
+    if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
+        let d = DENSE_COL_ROWS.load(std::sync::atomic::Ordering::Relaxed) - d0;
+        assert!(d > 3_000, "entries matched to rows of column blocks: {d}");
+    }
+}
+
+#[test]
 fn split_keys_cover_in_order() {
     use pg_engine::exec::parscan::split_keys;
     let lo = vec![0, 0, 0, 7, 1, 2, 3];
