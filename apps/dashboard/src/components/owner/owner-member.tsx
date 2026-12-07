@@ -128,6 +128,7 @@ export function OwnerSettings({ owner, repos, info, org }: { owner: Owner; repos
           {[
             ["profile", "Profile"],
             ...(org ? ORG_SECTIONS.filter(([id]) => (id !== "danger" || org.role == null || org.role === "owner") && (id !== "tokens" || managesOrg(org.role))) : []),
+            ["ci-runners", "CI runners"],
             ["review-apps", "Review apps"],
             ["billing", "Review spend"],
             ["ci-usage", "CI run time"],

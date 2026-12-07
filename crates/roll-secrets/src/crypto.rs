@@ -244,21 +244,36 @@ impl Keyring {
         format!("v1:{}", STANDARD.encode(seal_raw(&self.current, &dek_aad(project), raw)))
     }
 
-    /// Open a stored data key. The second value is the data key resealed with the current key,
-    /// when it only opened with the previous one (store it). One the next key sealed (a node
-    /// already moved to it) stays as it is.
+    /// A project's key ring sealed to store: `v2:`, every data key it holds (the current one first)
+    /// and its fingerprint key, under its own associated data. A node from before rotation
+    /// (which opens `v1:` only) refuses it rather than sealing anything under a key it doesn't know.
+    pub(crate) fn seal_ring(&self, project: &str, dek: &Dek) -> String {
+        format!("v2:{}", STANDARD.encode(seal_raw(&self.current, &ring_aad(project), &dek.ring_bytes())))
+    }
+
+    /// Open a stored data key (a project's first key, `v1:`, or its key ring, `v2:`). The second
+    /// value is the same sealed with the current key, when it only opened with the previous one
+    /// (store it). One the next key sealed (a node already moved to it) stays as it is.
     pub fn open_dek(&self, project: &str, sealed: &str) -> Result<(Dek, Option<String>), CryptoError> {
-        let raw = sealed.strip_prefix("v1:").and_then(|s| STANDARD.decode(s).ok()).ok_or(CryptoError::Dek)?;
-        let aad = dek_aad(project);
+        let (ring, body) = match (sealed.strip_prefix("v1:"), sealed.strip_prefix("v2:")) {
+            (Some(b), _) => (false, b),
+            (_, Some(b)) => (true, b),
+            _ => return Err(CryptoError::Dek),
+        };
+        let raw = STANDARD.decode(body).map_err(|_| CryptoError::Dek)?;
+        let aad = if ring { ring_aad(project) } else { dek_aad(project) };
+        let read = |k: &[u8]| if ring { Dek::from_ring(k) } else { Ok(Dek::from_raw(k)) };
         if let Ok(k) = open_raw(&self.current, &aad, &raw) {
-            return Ok((Dek::from_raw(&k), None));
+            return Ok((read(&k)?, None));
         }
         if let Some(k) = self.next.as_ref().and_then(|n| open_raw(n, &aad, &raw).ok()) {
-            return Ok((Dek::from_raw(&k), None));
+            return Ok((read(&k)?, None));
         }
         let prev = self.previous.as_ref().ok_or(CryptoError::Dek)?;
         let k = open_raw(prev, &aad, &raw).map_err(|_| CryptoError::Dek)?;
-        Ok((Dek::from_raw(&k), Some(self.seal_dek(project, &k))))
+        let dek = read(&k)?;
+        let resealed = if ring { self.seal_ring(project, &dek) } else { self.seal_dek(project, &k) };
+        Ok((dek, Some(resealed)))
     }
 }
 
@@ -287,10 +302,46 @@ fn dek_aad(project: &str) -> String {
     format!("roll-secrets:dek:{project}")
 }
 
-/// A project's data key, with the fingerprint key derived from it.
+fn ring_aad(project: &str) -> String {
+    format!("roll-secrets:dek:v2:{project}")
+}
+
+/// What starts a value sealed by a data key other than the project's first: these two bytes, then
+/// the key's id (4 bytes, big-endian), then the nonce, ciphertext and tag. The first key's (id 0)
+/// carry no id, as every value did before data keys rotated, so a node from before then reads
+/// what nodes after it write until a project's first rotation.
+const KEY_TAG: [u8; 2] = [0xd4, 0x6b];
+const TAG_LEN: usize = 6;
+
+/// The data key id a sealed value names, if it names one.
+fn tagged(sealed: &[u8]) -> Option<u32> {
+    (sealed.len() >= TAG_LEN + 12 + 16 && sealed[..2] == KEY_TAG).then(|| u32::from_be_bytes(sealed[2..TAG_LEN].try_into().expect("4 bytes")))
+}
+
+/// One of a project's data keys.
+#[derive(Clone)]
+struct DataKey {
+    id: u32,
+    raw: Zeroizing<[u8; 32]>,
+    cipher: prim::Aead,
+}
+
+impl DataKey {
+    fn new(id: u32, raw: &[u8]) -> DataKey {
+        let mut k = Zeroizing::new([0u8; 32]);
+        k.copy_from_slice(raw);
+        DataKey { id, cipher: cipher(raw), raw: k }
+    }
+}
+
+/// A project's data keys (docs/secrets.md, "Rotating a project's data key"): the current one, which
+/// seals, and older ones kept only until nothing is sealed under them, which open. The
+/// fingerprint key was derived from the project's first data key and stays the same through
+/// rotations, so fingerprints compare across them (it opens nothing).
 #[derive(Clone)]
 pub struct Dek {
-    cipher: prim::Aead,
+    /// The current key first.
+    keys: Vec<DataKey>,
     fp_key: Zeroizing<[u8; 32]>,
 }
 
@@ -300,20 +351,126 @@ impl std::fmt::Debug for Dek {
     }
 }
 
+/// What [`Dek::rekey`] found a sealed value to be.
+pub(crate) enum Rekeyed {
+    /// Sealed by the current key already.
+    Current,
+    /// Sealed again by the current key, to store in its place.
+    New(Vec<u8>),
+}
+
 impl Dek {
+    /// A project's first data key (`v1:`), id 0.
     fn from_raw(raw: &[u8]) -> Dek {
         let mut fp_key = Zeroizing::new([0u8; 32]);
         prim::hkdf(None, raw, b"roll-secrets:fp:v1", fp_key.as_mut());
-        Dek { cipher: cipher(raw), fp_key }
+        Dek { keys: vec![DataKey::new(0, raw)], fp_key }
+    }
+
+    /// A key ring's bytes: the fingerprint key, how many keys, then each key's id and bytes, the
+    /// current one first.
+    fn ring_bytes(&self) -> Zeroizing<Vec<u8>> {
+        let mut out = Zeroizing::new(Vec::with_capacity(33 + self.keys.len() * 36));
+        out.extend_from_slice(self.fp_key.as_ref());
+        out.push(self.keys.len() as u8);
+        for k in &self.keys {
+            out.extend_from_slice(&k.id.to_be_bytes());
+            out.extend_from_slice(k.raw.as_ref());
+        }
+        out
+    }
+
+    fn from_ring(b: &[u8]) -> Result<Dek, CryptoError> {
+        let n = *b.get(32).ok_or(CryptoError::Dek)? as usize;
+        if n == 0 || b.len() != 33 + n * 36 {
+            return Err(CryptoError::Dek);
+        }
+        let mut fp_key = Zeroizing::new([0u8; 32]);
+        fp_key.copy_from_slice(&b[..32]);
+        let keys = b[33..].as_chunks::<36>().0.iter().map(|c| DataKey::new(u32::from_be_bytes(c[..4].try_into().expect("4 bytes")), &c[4..])).collect();
+        Ok(Dek { keys, fp_key })
+    }
+
+    /// The current key's id (0: the project's first key).
+    pub fn current_id(&self) -> u32 {
+        self.keys[0].id
+    }
+
+    /// The ids of the older keys still held.
+    pub fn old_ids(&self) -> Vec<u32> {
+        self.keys[1..].iter().map(|k| k.id).collect()
+    }
+
+    /// A ring with a fresh current key (the next id), every key held now kept to open with.
+    pub(crate) fn rotated(&self) -> Dek {
+        let mut raw = Zeroizing::new([0u8; 32]);
+        prim::random(raw.as_mut());
+        let id = self.keys.iter().map(|k| k.id).max().unwrap_or(0) + 1;
+        let mut keys = vec![DataKey::new(id, raw.as_ref())];
+        keys.extend(self.keys.iter().cloned());
+        Dek { keys, fp_key: self.fp_key.clone() }
+    }
+
+    /// The ring with its current key only: the older ones destroyed.
+    pub(crate) fn current_only(&self) -> Dek {
+        Dek { keys: vec![self.keys[0].clone()], fp_key: self.fp_key.clone() }
     }
 
     pub fn seal(&self, aad: &str, value: &Value) -> Vec<u8> {
-        seal_raw(&self.cipher, aad, value.expose().as_bytes())
+        self.seal_bytes(aad, value.expose().as_bytes())
+    }
+
+    fn seal_bytes(&self, aad: &str, msg: &[u8]) -> Vec<u8> {
+        let k = &self.keys[0];
+        let ct = seal_raw(&k.cipher, aad, msg);
+        if k.id == 0 {
+            return ct;
+        }
+        let mut out = Vec::with_capacity(TAG_LEN + ct.len());
+        out.extend_from_slice(&KEY_TAG);
+        out.extend_from_slice(&k.id.to_be_bytes());
+        out.extend(ct);
+        out
     }
 
     pub fn open(&self, aad: &str, sealed: &[u8]) -> Result<Value, CryptoError> {
-        let pt = open_raw(&self.cipher, aad, sealed)?;
+        let pt = self.open_bytes(aad, sealed)?;
         String::from_utf8(pt.to_vec()).map(Value::new).map_err(|_| CryptoError::Open)
+    }
+
+    /// With the key its id names; else as the first key sealed it (no id), while the ring holds
+    /// that key. A first key's value whose nonce happens to start like an id still opens.
+    fn open_bytes(&self, aad: &str, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+        if let Some(k) = tagged(sealed).and_then(|id| self.keys.iter().find(|k| k.id == id))
+            && let Ok(pt) = open_raw(&k.cipher, aad, &sealed[TAG_LEN..])
+        {
+            return Ok(pt);
+        }
+        match self.keys.iter().find(|k| k.id == 0) {
+            Some(k) => open_raw(&k.cipher, aad, sealed),
+            None => Err(CryptoError::Open),
+        }
+    }
+
+    /// Whether the current key's id is in front of `sealed` (nothing opened: a count's guess, which
+    /// [`Dek::rekey`] checks).
+    pub(crate) fn is_current(&self, sealed: &[u8]) -> bool {
+        let id = self.keys[0].id;
+        if id == 0 { tagged(sealed).is_none() || self.keys.len() == 1 } else { tagged(sealed) == Some(id) }
+    }
+
+    /// `sealed` (bound to `aad`) under the current key: as it is when the current key sealed it,
+    /// else opened with the key that did and sealed again. An error when nothing held opens it.
+    pub(crate) fn rekey(&self, aad: &str, sealed: &[u8]) -> Result<Rekeyed, CryptoError> {
+        let k = &self.keys[0];
+        if tagged(sealed) == Some(k.id) && open_raw(&k.cipher, aad, &sealed[TAG_LEN..]).is_ok() {
+            return Ok(Rekeyed::Current);
+        }
+        if k.id == 0 && self.keys.len() == 1 {
+            return Ok(Rekeyed::Current);
+        }
+        let pt = self.open_bytes(aad, sealed)?;
+        Ok(Rekeyed::New(self.seal_bytes(aad, &pt)))
     }
 
     /// The first 8 bytes of HMAC-SHA256(fingerprint key, value), as hex: equal values have equal
@@ -617,6 +774,31 @@ mod tests {
         assert_eq!(dek.fingerprint("x"), dek2.fingerprint("x"));
         assert_ne!(dek.fingerprint("x"), dek.fingerprint("y"));
         assert_eq!(format!("{:?}", Value::new("hunter2")), "Value(<redacted>)");
+    }
+
+    #[test]
+    fn a_rotated_ring_opens_what_older_keys_sealed_until_they_are_destroyed() {
+        let keys = Keyring::new(&"a".repeat(32), None).unwrap();
+        let (first, _) = keys.new_dek("prj_a");
+        let aad = value_aad("prj_a", "sec_1", 1);
+        let old = first.seal(&aad, &Value::new("fake-old"));
+        let stored = keys.seal_ring("prj_a", &first.rotated());
+        assert!(keys.open_dek("prj_b", &stored).is_err(), "bound to its project");
+        let (ring, _) = keys.open_dek("prj_a", &stored).unwrap();
+        assert_eq!((ring.current_id(), ring.old_ids()), (1, vec![0]));
+        assert_eq!(ring.open(&aad, &old).unwrap().expose(), "fake-old");
+        assert!(first.open(&aad, &ring.seal(&aad, &Value::new("fake-new"))).is_err(), "the first key alone doesn't open the new one's");
+        assert_eq!(ring.fingerprint("x"), first.fingerprint("x"), "fingerprints compare across rotations");
+        let Rekeyed::New(moved) = ring.rekey(&aad, &old).unwrap() else { panic!("the first key sealed it") };
+        assert!(matches!(ring.rekey(&aad, &moved).unwrap(), Rekeyed::Current));
+        assert!(ring.rekey(&value_aad("prj_a", "sec_1", 2), &old).is_err(), "still bound to its row");
+        let only = ring.current_only();
+        assert_eq!(only.open(&aad, &moved).unwrap().expose(), "fake-old");
+        assert!(only.open(&aad, &old).is_err(), "the first key destroyed");
+        // A deployment key rotation reseals the ring as a ring.
+        let next = Keyring::new(&"b".repeat(32), Some(&"a".repeat(32))).unwrap();
+        let (again, resealed) = next.open_dek("prj_a", &stored).unwrap();
+        assert!(resealed.unwrap().starts_with("v2:") && again.open(&aad, &old).is_ok());
     }
 
     #[test]

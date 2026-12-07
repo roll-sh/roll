@@ -3941,6 +3941,8 @@ fn page_shots<'a>(asked: &[&String], said: &str, pngs: impl Iterator<Item = &'a 
         #[serde(default)]
         step_at: Option<u32>,
         #[serde(default)]
+        timing: bool,
+        #[serde(default)]
         step_ms: Option<f64>,
     }
     let said: Vec<Said> = serde_json::from_str(said.trim()).unwrap_or_default();
@@ -3958,7 +3960,10 @@ fn page_shots<'a>(asked: &[&String], said: &str, pngs: impl Iterator<Item = &'a 
                 unstable: s.unstable,
                 // A state's step that found nothing (the page's own words in it: one bounded line).
                 step: s.step.map(|t| t.chars().filter(|c| !c.is_control()).take(200).collect()),
+                // Its failure was timing (as the browser saw the page): only with one.
+                timing: s.timing && step_at.is_some(),
                 step_at,
+                retried: None,
                 // The page's own number: one that could be a time (a minute at most).
                 step_ms: s.step_ms.filter(|m| m.is_finite() && (0.0..=60_000.0).contains(m)).map(|m| m.round() as u32),
                 play: None,

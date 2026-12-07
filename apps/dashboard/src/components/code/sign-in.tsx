@@ -1,9 +1,10 @@
 import { KeyRound, LogOut, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import type { CodeInfo } from "@/lib/code-api";
 import { codeInfoWith, codeShell } from "@/lib/code-shell";
 import { getToken, markOperator, onSignInRequest, setToken, subscribeToken } from "@/lib/code-token";
 import { btn, input, primary } from "../ui";
+import { useModal } from "../use-modal";
 
 type Caller = CodeInfo["auth"]["caller"];
 
@@ -80,13 +81,11 @@ function SignInDialog({ current, onClose, onSignedIn }: { current: Caller | null
   const [error, setError] = useState<string | null>(current?.kind === "invalid" ? "The saved token isn't valid on this server." : null);
   const [busy, setBusy] = useState(false);
   const field = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    field.current?.focus();
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  const panel = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  // A modal dialog: focus kept inside, Escape closes it, focus back to what opened it.
+  useModal(panel, onClose);
+  useEffect(() => field.current?.focus(), []);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -114,14 +113,19 @@ function SignInDialog({ current, onClose, onSignedIn }: { current: Caller | null
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 px-4 pt-[18vh] backdrop-blur-sm"
+      ref={panel}
+      tabIndex={-1}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      className="fixed inset-0 z-50 flex items-start justify-center bg-(--scrim) px-4 pt-[18vh] outline-none backdrop-blur-sm"
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
       <form onSubmit={submit} className="rise relative w-full max-w-md rounded-xl border border-line bg-panel p-5">
         <button type="button" onClick={onClose} aria-label="Close" className="absolute top-4 right-4 text-subtle hover:text-fg">
           <X className="size-4" />
         </button>
-        <h2 className="text-[15px] font-semibold tracking-[-0.02em]">Sign in to roll</h2>
+        <h2 id={titleId} className="text-[15px] font-semibold tracking-[-0.02em]">Sign in to roll</h2>
         <p className="mt-1.5 text-[13px] leading-relaxed text-muted">
           Paste the operator token (<span className="font-mono text-[12px]">ROLL_ADMIN_TOKEN</span>, every product) or a roll code owner
           token (<span className="font-mono text-[12px]">rlc_…</span>). It stays in this browser.

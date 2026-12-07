@@ -125,7 +125,7 @@ struct SourceFolder {
 }
 
 pub async fn read(req: &Request) -> anyhow::Result<Plan> {
-    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none()).build()?;
+    let http = crate::http().timeout(std::time::Duration::from_secs(30)).build()?;
     let src = match req.vendor {
         Vendor::Doppler => Source::doppler(http)?,
         Vendor::Infisical => Source::infisical(http)?,

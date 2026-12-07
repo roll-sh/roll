@@ -3,6 +3,7 @@
  * of a workspace project per change, with a branch of every data resource. Change both together.
  */
 
+import { apiPath } from "./api-path";
 import { withSession } from "./code-token";
 import type { NoteRecording, ReplayData } from "./preview-recording";
 
@@ -882,7 +883,7 @@ export async function notePicture(id: string, note: string, n: number): Promise<
 /** A kept session's replay (`GET …/sessions/{session}`), or `null` when it's gone (past the
  * project's days, or the rule turned off). Untrusted, for the sandboxed player only. */
 export async function sessionRecording(id: string, session: string): Promise<SessionRecording | null> {
-  const res = await fetch(`${ROLL_API}${one(id)}/sessions/${encodeURIComponent(session)}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  const res = await fetch(`${ROLL_API}${apiPath(`${one(id)}/sessions/${encodeURIComponent(session)}`)}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
   onApiStatus(res.status);
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`.trim());
@@ -896,7 +897,7 @@ export async function sessionPicture(id: string, session: string, n: number): Pr
 }
 
 async function replayPicture(url: string): Promise<string | null> {
-  const res = await fetch(url, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  const res = await fetch(`${ROLL_API}${apiPath(url.slice(ROLL_API.length))}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
   onApiStatus(res.status);
   const type = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
   if (!res.ok || !PICTURE_TYPES.includes(type)) return null;
@@ -909,7 +910,9 @@ async function replayPicture(url: string): Promise<string | null> {
 /** A team member's visit kept without a note (`GET …/sessions`, the project's `sessions` rule):
  * who, the page, what the page said went wrong (`error`, `request`, `rage`; none: a sample), how
  * long it runs (ms), its size, and when it was kept. `outside`: a fork's preview's (its path is
- * the fork's code's words). */
+ * the fork's code's words). `link`: where roll's dashboard opens its player (`?session=…&of=…`,
+ * and `&at=` a moment; a path alone where rolld doesn't know the dashboard's URL), which only
+ * those who read the preview's notes can follow. */
 export interface PreviewSession {
   id: string;
   by: string;
@@ -919,12 +922,13 @@ export interface PreviewSession {
   ms: number;
   size: number;
   at: number;
+  link?: string;
   outside?: boolean;
 }
 
 /** A kept session as a project's list shows it (`GET …/projects/{project}/sessions`): the session,
- * the preview it's on, and what its timeline holds (its first error's words, how many errors and
- * failed or slow requests). */
+ * the preview it's on, and what its timeline holds (its first error's words, how many errors,
+ * requests and console lines; its `link` opens at its first error). */
 export interface ProjectSession extends PreviewSession {
   preview: string;
   title: string;
@@ -935,12 +939,44 @@ export interface ProjectSession extends PreviewSession {
   error?: string;
   errors: number;
   requests: number;
+  console?: number;
+}
+
+/** What a person did in a session, as a project's list filters by it (`did`, `then`): clicked an
+ * element (its selector), visited a page (its path, exactly), met an uncaught error, or had a
+ * request answered `n` or more. */
+export type SessionStep = { kind: "click"; sel: string } | { kind: "visit"; path: string } | { kind: "error" } | { kind: "status"; n: number };
+
+/** A step as the API's `did`/`then` say it (`click:#pay`, `visit:/checkout`, `error`, `status:500`). */
+export function stepParam(s: SessionStep): string {
+  switch (s.kind) {
+    case "click":
+      return `click:${s.sel}`;
+    case "visit":
+      return `visit:${s.path}`;
+    case "error":
+      return "error";
+    case "status":
+      return `status:${s.n}`;
+  }
+}
+
+/** A kept session's link (`link`, from the API) at another moment (`at`, on its recording's clock),
+ * whole: the dashboard's own origin where the API gave a path. */
+export function sessionLink(link: string, at: number | null, origin: string): string {
+  const url = new URL(link, origin);
+  if (at === null) url.searchParams.delete("at");
+  else url.searchParams.set("at", String(Math.max(0, Math.round(at))));
+  return url.toString();
 }
 
 /** What a project's list of kept sessions is filtered by: a person (their handle), a page (its
  * path, exactly), why it was kept, a preview or branch, kept after `since` and up to `until` (ms),
- * and words in its page or errors (`q`). */
+ * words in its page, errors or requests' paths (`q`), and what its person did (`did`, and `then`
+ * after it: `stepParam`). */
 export type SessionFilter = {
+  did?: string;
+  then?: string;
   by?: string;
   path?: string;
   why?: "error" | "request" | "rage" | "sample";
@@ -976,13 +1012,16 @@ export interface FlowFailure {
 
 /** A flow's result on a change's preview (`visual_review.flows`): `failed` where main's same
  * steps didn't fail the same way (its checkpoint then under review), `broken_on_main` where they
- * did (it holds nothing), `stopped` by roll before a value to give. */
+ * did (it holds nothing), `stopped` by roll before a value to give, `flaky` where it failed on
+ * timing and passed when replayed once more (it holds nothing). `retried`: how its first try
+ * failed, when it was replayed once more. */
 export interface FlowResult {
   name: string;
-  state: "passed" | "failed" | "broken_on_main" | "stopped";
+  state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky";
   failed?: FlowFailure | null;
   page?: string | null;
   stop?: string | null;
+  retried?: FlowFailure | null;
 }
 
 /** A project's flow (`GET …/projects/{project}/flows`): steps a team member took, from a
@@ -1004,8 +1043,20 @@ export interface PreviewFlow {
   to_give: number;
   /** `on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the
    * preview's own data instead, where what it wrote stays (neither on a run from before copies). */
-  /** `failed`: the step it failed at and why (none: it passed, or stopped before a value to give). */
-  last_run: { preview: string; head: string; at: number; failed?: FlowFailure | null; checkpoints: { page: string; step?: string }[]; on_copy?: boolean; own_data?: string } | null;
+  /** `failed`: the step it failed at and why (none: it passed, or stopped before a value to give).
+   * `retried`: its first try failed so on timing and it was replayed once more (without `failed`,
+   * it passed then: flaky). `recent`: its last 20 runs' outcomes, oldest first. */
+  last_run: {
+    preview: string;
+    head: string;
+    at: number;
+    failed?: FlowFailure | null;
+    checkpoints: { page: string; step?: string }[];
+    on_copy?: boolean;
+    own_data?: string;
+    retried?: FlowFailure | null;
+    recent?: ("passed" | "failed" | "stopped" | "flaky")[];
+  } | null;
 }
 
 /** A make, change or delete of a project's flow. */

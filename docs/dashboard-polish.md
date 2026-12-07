@@ -542,12 +542,9 @@ Ranked by what a person notices first. The top item is in progress.
 1. **Other threads' dashboard work as it lands**: previews' flaky flows (#2120) put a second try's
    first failure in the row's right-hand slot (the ragged wrap #2117 took out) and say "…were up on
    timing" and the same reason twice when a retry failed the same way: a line of its own, and one
-   reason. apps' template password rotation (#2125): "0 redeployed" when nothing links it, and no
-   word for why Rotate is off without an active deployment. The CI runner on people's own machines
-   (#2082). On the e2e's kept rolld: `pv-restart.sh`, then `review-1206/flows-real.py` (turn
-   `github.baseline` back on first).
-   Sweep, axe and drive each; CI's harness is `review-1206/ci.mjs` on a change with `roll.toml`
-   checks.
+   reason. The CI runner on people's own machines (#2082). On the e2e's kept rolld: `pv-restart.sh`,
+   then `review-1206/flows-real.py` (turn `github.baseline` back on first); keyboard sweeps are
+   `review-1206/focus-real.mjs` and `focus-return.mjs`.
 2. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
@@ -958,6 +955,14 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   (`focus-return.mjs`): the ⌘K palette closes from its own Escape, and Base UI only gives focus back
   when it closed the dialog itself, so focus fell to the page's body; every `DialogSheet` now gives
   it back to what opened it, however it closed (#2128).
+- Every overlay with a scrim is a modal dialog now. Five were hand-rolled with no role, no name and
+  no focus handling, so Tab walked the page behind the scrim and closing them left focus nowhere:
+  tasks' and storage's detail drawer (#2131), the phone's navigation (Escape didn't close it either),
+  a repo's Go to file and its `?` keys sheet (#2132), and roll code's token sign-in (#2140). They
+  share `components/use-modal.ts`: focus in and kept there (past an `inert` closed menu), Escape
+  closes, focus back to what opened it; no Base UI on those pages. Their scrims are `--scrim`.
+- apps' template password rotation (#2125): Rotate is off before a deploy and now says why, and
+  "0 redeployed" is "nothing links it yet" (#2143).
 - Read and nothing to change: roll CI's follow-up (an outside reporter's link http(s) only, why a
   log is incomplete), access's checkup saying when its scan looked (#2084), and the cut-off naming
   code tokens and machine links (#2093).

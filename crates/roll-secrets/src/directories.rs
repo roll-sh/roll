@@ -197,7 +197,7 @@ fn parts(dn: String, password: Value, names: Option<AccountNames>) -> BTreeMap<S
 /// Its managed accounts take turns (turns.rs), named `dn` in a credential's handle.
 const TURNS: crate::turns::Turns = crate::turns::Turns { table: "directories", kind: KIND, key: "dn" };
 
-fn aad(project: &str, id: &str) -> String {
+pub(crate) fn aad(project: &str, id: &str) -> String {
     format!("roll-secrets:directory:{project}:{id}:bind_password")
 }
 

@@ -1096,10 +1096,14 @@ function TemplatePassword({ service, env, runner }: { service: Service; env: Env
           Rotate password
         </SureButton>
       </div>
+      {!env.active && <p className="text-[11.5px] text-subtle">Once it&apos;s deployed: there&apos;s no running server to change it in yet.</p>}
       {done && (
         <p className="text-[11.5px] text-subtle">
-          Links get <span className="font-mono">{done.user}</span>&apos;s new password: {done.deployments.length} redeployed{done.live ? "" : ", still going"}
-          {done.waiting.length > 0 && <>; not redeployed: {done.waiting.join("; ")}</>}.
+          Links get <span className="font-mono">{done.user}</span>&apos;s new password
+          {done.deployments.length === 0 && done.waiting.length === 0
+            ? ": nothing links it yet, so nothing redeployed"
+            : `: ${done.deployments.length} ${done.deployments.length === 1 ? "service" : "services"} redeployed${done.live ? "" : ", still deploying"}`}
+          {done.waiting.length > 0 && <>; not redeployed, so on the old password until their next deploy: {done.waiting.join("; ")}</>}.
         </p>
       )}
     </div>

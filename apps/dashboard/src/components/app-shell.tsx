@@ -6,6 +6,7 @@ import { AgentsControl } from "./agents/agents-control";
 import { AskPanel } from "./ask";
 import { ShellDialogSheet as DialogSheet } from "./lazy-dialogs";
 import { useModal } from "./use-modal";
+import { InShell } from "./shell-context";
 import { ContentBoundary } from "./error-page";
 import { GoKeys } from "./go-keys";
 import { NavProgress } from "./loading";
@@ -75,6 +76,7 @@ export function AppShell({
   const sidebar = <Sidebar onSearch={() => setPaletteOpen(true)} />;
 
   return (
+    <InShell.Provider value={true}>
     <LucideProvider strokeWidth={1.5}>
       <div data-agents className={`flex w-full ${bleed ? "h-svh overflow-hidden" : "min-h-svh"}`}>
         {/* The first stop for a keyboard: past the sidebar and the top bar, to the page. */}
@@ -152,6 +154,7 @@ export function AppShell({
         </DialogSheet>
       </div>
     </LucideProvider>
+    </InShell.Provider>
   );
 }
 
