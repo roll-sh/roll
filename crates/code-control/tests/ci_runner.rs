@@ -606,6 +606,8 @@ async fn a_stalled_tree_answer_holds_up_no_other_owner_and_a_tree_goes_at_most_t
         c.tree_answers = 3;
         c.tree_answers_per_owner = 1;
         c.tree_answer_deadline = Duration::from_secs(2);
+        // Nothing renews here while the stalled answer waits out its deadline.
+        c.lease = Duration::from_secs(30);
     })
     .await;
     let token = register(&w, "box").await;
