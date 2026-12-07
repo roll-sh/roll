@@ -15,10 +15,17 @@
 //! borrowed data; a job that panics is reported by the caller's result channel closing.
 //! Every job names its [`Kind`], and the time it spent queued is counted by kind ([`waits`]):
 //! one clock read at each end and a few relaxed atomic adds, no lock.
+//!
+//! Searches go first: a [`Kind::Search`] job waits only for other searches, never behind queued
+//! bulk work, and a worker helping a fan-out of another kind ([`for_each_index`]: `_bulk`'s
+//! document preparation, a refresh's shards) stops claiming its indices while a search waits,
+//! leaving them to the fan-out's caller and its other helpers. Without that, a 4-shard search
+//! on a node indexing at full speed waited 31 ms on average for a worker and ran 76% of its
+//! shards one after another on its own thread (docs/benchmarks/search.md, "The scale runs").
 
 use std::collections::VecDeque;
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::atomic::Ordering::Relaxed;
 use std::thread::Thread;
 use std::time::{Duration, Instant};
@@ -143,6 +150,8 @@ struct Pool {
     state: Mutex<State>,
     max: usize,
     idle: Duration,
+    /// `State::searches.len()`, read without the lock by fan-out helpers between indices.
+    searches_queued: AtomicUsize,
 }
 
 struct Queued {
@@ -156,7 +165,8 @@ struct Queued {
 #[derive(Default)]
 struct State {
     /// Jobs with the CPU sink of the request that queued them ([`crate::cpu`]), their kind and
-    /// when they were queued.
+    /// when they were queued: searches, which workers take first, and everything else.
+    searches: VecDeque<Queued>,
     queue: VecDeque<Queued>,
     threads: usize,
     /// Parked workers, most recently idle last: work goes to the top of the stack. A worker
@@ -262,8 +272,12 @@ pub fn for_each_index(kind: Kind, n: usize, helpers: usize, f: &(dyn Fn(usize) +
 /// indices another thread has claimed and is running, never for one still queued, and a
 /// claimed index only waits on work nested inside it, so every wait ends.
 pub fn help_each_index(kind: Kind, n: usize, helpers: usize, f: &(dyn Fn(usize) + Sync)) {
+    help_on(pool(), kind, n, helpers, f);
+}
+
+fn help_on(pool: &'static Pool, kind: Kind, n: usize, helpers: usize, f: &(dyn Fn(usize) + Sync)) {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
     if n == 0 {
         return;
     }
@@ -278,15 +292,22 @@ pub fn help_each_index(kind: Kind, n: usize, helpers: usize, f: &(dyn Fn(usize) 
         next: AtomicUsize,
         done: Mutex<(usize, Option<Box<dyn std::any::Any + Send>>)>,
         caller: Thread,
+        /// The pool its helpers run on: one of a fan-out that isn't a search stops claiming
+        /// indices while a search is queued there.
+        pool: &'static Pool,
     }
     // SAFETY: `f` is `Sync`, and it is only called while `for_each_index` waits (see below).
     unsafe impl Send for Shared {}
     unsafe impl Sync for Shared {}
     impl Shared {
-        /// Claims and runs indices until none is left; returns how many it ran.
-        fn drain(&self) -> usize {
+        /// Claims and runs indices until none is left (or, with `yields`, until a search is
+        /// queued: the caller claims whatever is left); returns how many it ran.
+        fn drain(&self, yields: bool) -> usize {
             let mut ran = 0;
             loop {
+                if yields && self.pool.searches_queued.load(Relaxed) > 0 {
+                    return ran;
+                }
                 let i = self.next.fetch_add(1, Ordering::AcqRel);
                 if i >= self.n {
                     return ran;
@@ -309,14 +330,16 @@ pub fn help_each_index(kind: Kind, n: usize, helpers: usize, f: &(dyn Fn(usize) 
     }
     // SAFETY: only the lifetime is erased; see `Shared::f`.
     let f: *const (dyn Fn(usize) + Sync + 'static) = unsafe { std::mem::transmute(f as *const (dyn Fn(usize) + Sync)) };
-    let shared = Arc::new(Shared { f, n, next: AtomicUsize::new(0), done: Mutex::new((0, None)), caller: std::thread::current() });
+    let shared = Arc::new(Shared { f, n, next: AtomicUsize::new(0), done: Mutex::new((0, None)), caller: std::thread::current(), pool });
+    let yields = kind != Kind::Search;
     for _ in 0..helpers.min(n - 1) {
         let s = shared.clone();
-        execute(kind, Box::new(move || {
-            s.drain();
-        }));
+        pool.execute(kind, Box::new(move || {
+            s.drain(yields);
+        }), None);
     }
-    let mine = shared.drain();
+    // The caller never yields: it runs whatever no helper took.
+    let mine = shared.drain(false);
     let c = Counters::of(kind);
     c.calls.fetch_add(1, Relaxed);
     c.indices.fetch_add(n as u64, Relaxed);
@@ -342,7 +365,27 @@ pub fn threads() -> usize {
 
 impl Pool {
     fn new(max: usize, idle: Duration) -> Pool {
-        Pool { state: Mutex::new(State::default()), max, idle }
+        Pool { state: Mutex::new(State::default()), max, idle, searches_queued: AtomicUsize::new(0) }
+    }
+
+    fn push(&self, st: &mut State, q: Queued) {
+        if q.kind == Kind::Search {
+            st.searches.push_back(q);
+            self.searches_queued.store(st.searches.len(), Relaxed);
+        } else {
+            st.queue.push_back(q);
+        }
+    }
+
+    /// The next job: the oldest search, else the oldest other job.
+    fn pop(&self, st: &mut State) -> Option<Queued> {
+        match st.searches.pop_front() {
+            Some(q) => {
+                self.searches_queued.store(st.searches.len(), Relaxed);
+                Some(q)
+            }
+            None => st.queue.pop_front(),
+        }
     }
 
     fn execute(&'static self, kind: Kind, job: Job, hold: Hold) {
@@ -350,7 +393,7 @@ impl Pool {
         let sink = crate::cpu::current();
         let at = Instant::now();
         let mut st = self.state.lock();
-        st.queue.push_back(Queued { job, hold, sink, kind, at });
+        self.push(&mut st, Queued { job, hold, sink, kind, at });
         if let Some((_, t)) = st.idle.pop() {
             drop(st);
             t.unpark();
@@ -368,7 +411,7 @@ impl Pool {
                 let mut st = self.state.lock();
                 st.threads -= 1;
                 if st.threads == 0
-                    && let Some(q) = st.queue.pop_front()
+                    && let Some(q) = self.pop(&mut st)
                 {
                     drop(st);
                     Counters::of(q.kind).waited(q.at.elapsed());
@@ -384,7 +427,7 @@ impl Pool {
         let mut st = self.state.lock();
         let mut hold: Hold = None;
         loop {
-            if let Some(Queued { job, hold: h, sink, kind, at }) = st.queue.pop_front() {
+            if let Some(Queued { job, hold: h, sink, kind, at }) = self.pop(&mut st) {
                 drop(st);
                 Counters::of(kind).waited(at.elapsed());
                 // The previous job's hold goes once this worker has its next job.
@@ -527,6 +570,45 @@ mod tests {
         execute_held(Kind::Other, Box::new(move || tx.send(in_worker()).unwrap()), Box::new(held));
         assert!(rx.recv().unwrap());
         assert!(rx.recv().is_err());
+    }
+
+    /// A search queued while the only worker helps a long `_bulk` preparation starts after one
+    /// more of the bulk's indices, before the bulk is done and ahead of bulk work queued before
+    /// it (#1888's leftover: searches no longer wait behind bulk work on the pool).
+    #[test]
+    fn a_search_queued_behind_bulk_work_starts_first() {
+        use std::sync::atomic::AtomicBool;
+        let p = private(1, Duration::from_secs(30));
+        let helping = Arc::new(AtomicBool::new(false));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let bulk = {
+            let (helping, ran) = (helping.clone(), ran.clone());
+            std::thread::spawn(move || {
+                // About a second on the caller alone, half that with the worker helping.
+                help_on(p, Kind::BulkPrep, 1000, 1, &|_| {
+                    if in_worker() {
+                        helping.store(true, Ordering::Relaxed);
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                    ran.fetch_add(1, Ordering::Relaxed);
+                });
+            })
+        };
+        while !helping.load(Ordering::Relaxed) {
+            std::thread::yield_now();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = tx.clone();
+        p.execute(Kind::BulkPrep, Box::new(move || t.send(("bulk", 0)).unwrap()), None);
+        let r = ran.clone();
+        p.execute(Kind::Search, Box::new(move || tx.send(("search", r.load(Ordering::Relaxed))).unwrap()), None);
+        let (first, ran_before) = rx.recv().unwrap();
+        assert_eq!(first, "search");
+        // The worker left the bulk's indices to its caller: most were still to run.
+        assert!(ran_before < 500, "the search started after {ran_before} of the bulk's 1000 indices");
+        assert_eq!(rx.recv().unwrap().0, "bulk");
+        bulk.join().unwrap();
+        assert_eq!(ran.load(Ordering::Relaxed), 1000);
     }
 
     /// Borrowed state, every index exactly once, across threads, back to back.
