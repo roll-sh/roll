@@ -1247,7 +1247,7 @@ impl Apps {
         let project = o.get("project").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("project is a workspace project id".into()))?.to_string();
         let name = o.get("name").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("name is required".into()))?.to_string();
         check_name("a service name", &name)?;
-        // A template (MySQL, MongoDB) fills in the image, run settings and variables the request leaves out.
+        // A template (MySQL, MongoDB, RabbitMQ) fills in the image, run settings and variables the request leaves out.
         let template = match o.get("template") {
             None | Some(Value::Null) => None,
             Some(Value::String(t)) => Some(template::Template::parse(t)?),
@@ -5546,7 +5546,7 @@ impl Apps {
         // Checked at each read: a service moved to another project stops being reachable.
         anyhow::ensure!(target.project == service.project && target.id != service.id, "no service {ref} in this project");
         anyhow::ensure!(target.run.kind == RunType::Web, "{} isn't a web service: only a web service has URLs", target.name);
-        // A database made from a template (MySQL, MongoDB): its credentials in this environment, read now,
+        // A database or broker made from a template (MySQL, MongoDB, RabbitMQ): its credentials in this environment, read now,
         // as its own deploy reads them (from its folder once they moved).
         if let Some(t) = target.template.as_deref().and_then(|t| template::Template::parse(t).ok()) {
             anyhow::ensure!(row.is_some(), "{} has no {env} environment", target.name);

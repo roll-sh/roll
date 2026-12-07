@@ -304,12 +304,13 @@ pub enum AppsCmd {
     /// https://github.com/owner/name`; a private one with `--git-username` and its token on stdin),
     /// an image (`--image`) or a template (`--template mysql`: MySQL 8.4 on a volume, private,
     /// its passwords generated and sealed, linked for `DATABASE_URL`; `--template mongodb`:
-    /// MongoDB 8 the same way, linked for `MONGODB_URL`).
+    /// MongoDB 8 the same way, linked for `MONGODB_URL`; `--template rabbitmq`: RabbitMQ 4 the
+    /// same way, linked for `AMQP_URL`).
     Create {
         name: String,
         #[arg(long, short = 'p')]
         project: String,
-        /// A database roll runs as a service: `mysql` or `mongodb`.
+        /// A database or broker roll runs as a service: `mysql`, `mongodb` or `rabbitmq`.
         #[arg(long, conflicts_with_all = ["repo", "git", "image", "kind", "schedule", "timezone"])]
         template: Option<String>,
         #[arg(long, conflicts_with_all = ["image", "git"])]
@@ -3646,7 +3647,7 @@ async fn up_all(api: &Api, json_out: bool, dir: &Path, u: &Up) -> anyhow::Result
                 let source = entry_source(a);
                 let made_links: Vec<Value> = db_links(a).iter().map(|l| json!({ "kind": f.databases[l].kind, "ref": dbs[&(f.databases[l].kind.clone(), l.clone())] })).collect();
                 let mut body = json!({ "project": project, "name": n, "source": source, "links": made_links });
-                // A template (MySQL, MongoDB) fills in its run settings and generated, sealed variables.
+                // A template (MySQL, MongoDB, RabbitMQ) fills in its run settings and generated, sealed variables.
                 if let Some(t) = &a.template {
                     body["template"] = json!(t);
                 }
@@ -4089,6 +4090,10 @@ fn print_service(v: &Value) {
     if v["template"] == "mongodb" {
         let n = s(&v["name"]);
         println!("  MongoDB, private: {n}.<env>.internal:27017 (`roll apps link service {n} -s <app>` gives an app MONGODB_URL)");
+    }
+    if v["template"] == "rabbitmq" {
+        let n = s(&v["name"]);
+        println!("  RabbitMQ, private: {n}.<env>.internal:5672 (`roll apps link service {n} -s <app>` gives an app AMQP_URL; `roll apps proxy -s {n} --port 15672` opens its management UI)");
     }
     for e in v["environments"].as_array().into_iter().flatten() {
         let latest = match e["latest"]["status"].as_str() {

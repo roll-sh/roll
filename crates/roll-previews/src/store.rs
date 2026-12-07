@@ -3258,7 +3258,8 @@ impl Store {
     /// After a screenshot: each page accepted at the head just before is accepted at this one when
     /// it looks exactly as it did there (Chromatic carries accepted baselines forward), so a push
     /// that changes nothing visible isn't reviewed again, and one that changes a page asks only
-    /// about that page. `true` when an acceptance moved.
+    /// about that page. A flow's checkpoint whose replay failed at this head is never carried: its
+    /// failure needs someone at this head. `true` when an acceptance moved.
     /// `threshold`: the project's `github.visual_threshold`; a page that changed less is as it was.
     pub fn carry_acceptance(&self, id: &str, threshold: f64) -> Result<bool> {
         let as_was = move |bp: Option<i64>| bp.is_some_and(|bp| bp as f64 / 100.0 <= threshold);
@@ -3273,8 +3274,14 @@ impl Store {
             if as_was(desktop) && (phone.is_none() || as_was(phone)) {
                 same.push(String::new());
             }
-            let pages: Vec<(String, Option<String>, Option<i64>)> = c.query("SELECT path, prev_head, change_bp FROM page_shots WHERE preview_id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            same.extend(pages.into_iter().filter(|(_, h, bp)| h.as_deref() == Some(prev.as_str()) && as_was(*bp)).map(|(p, _, _)| p));
+            // (path, the head before, change, report)
+            type Page = (String, Option<String>, Option<i64>, Option<String>);
+            let pages: Vec<Page> =
+                c.query("SELECT path, prev_head, change_bp, report FROM page_shots WHERE preview_id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            // Never onto a flow's checkpoint whose replay failed at this head: that failure is
+            // under review whatever its picture, until someone accepts it here.
+            let failed = |report: &Option<String>| report.as_deref().and_then(|r| serde_json::from_str::<crate::PageReport>(r).ok()).is_some_and(|r| crate::flows::FlowFailure::of(&r).is_some());
+            same.extend(pages.into_iter().filter(|(path, h, bp, report)| h.as_deref() == Some(prev.as_str()) && as_was(*bp) && !(crate::flows::flow_entry(path).is_some() && failed(report))).map(|(p, ..)| p));
             let mut moved = false;
             for path in same {
                 moved |= c.execute("UPDATE visual_page_accepts SET head = ? WHERE preview_id = ? AND path = ? AND head = ?", [head.as_str(), id, path.as_str(), prev.as_str()])? > 0;
@@ -4803,17 +4810,17 @@ impl Store {
     }
 
     /// A project's kept sessions that pass `f`, newest first (by time, then id), without their
-    /// recordings: every preview's, for the caller to keep those it reads. Bounded by the
-    /// sessions' own caps ([`crate::recording::PROJECT_SESSION_BYTES`] a project).
-    pub fn project_sessions(&self, project: &str, f: &SessionFilter) -> Result<Vec<ProjectSessionRow>> {
+    /// recordings, `limit` of them from `f.after` on: every preview's, for the caller to keep those
+    /// it reads.
+    pub fn project_sessions(&self, project: &str, f: &SessionFilter, limit: usize) -> Result<Vec<ProjectSessionRow>> {
         let (after_at, after_id) = f.after.clone().unwrap_or((i64::MAX, String::new()));
         let why_like = format!("%,{},%", f.why);
         Ok(self.db.read(|c| {
             c.query(
                 "SELECT preview_id, id, handle, service, path, why, ms, size, at, log FROM sessions WHERE project_id = ?1 AND at > ?2 AND at <= ?3 \
                  AND (?4 = '' OR handle = ?4) AND (?5 = '' OR path = ?5) AND (?6 = '' OR (?6 = 'sample' AND why = '') OR (',' || why || ',') LIKE ?7) \
-                 AND (at < ?8 OR (at = ?8 AND id < ?9)) ORDER BY at DESC, id DESC",
-                params![project, f.since, f.until.unwrap_or(i64::MAX), f.by, f.path, f.why, why_like, after_at, after_id],
+                 AND (at < ?8 OR (at = ?8 AND id < ?9)) ORDER BY at DESC, id DESC LIMIT ?10",
+                params![project, f.since, f.until.unwrap_or(i64::MAX), f.by, f.path, f.why, why_like, after_at, after_id, limit as i64],
                 |r| {
                     let why: String = r.get(5)?;
                     let session = crate::Session { id: r.get(1)?, by: r.get(2)?, service: r.get(3)?, path: r.get(4)?, why: why.split(',').filter(|w| !w.is_empty()).map(str::to_string).collect(), ms: r.get(6)?, size: r.get(7)?, at: r.get(8)? };
