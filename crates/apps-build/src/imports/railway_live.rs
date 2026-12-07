@@ -50,7 +50,7 @@ fn railway_own(name: &str) -> Option<String> {
 }
 
 /// The database a Railway service is, by the image it runs (Railway's database templates are
-/// services of an image with a volume): `postgres`, `redis`, `mysql` or `mongo`. Only an image
+/// services of an image with a volume): `postgres`, `redis`, `mysql`, `mongo` or `rabbitmq`. Only an image
 /// named as the database itself counts (`postgres-ssl`, not `postgrest` or `postgres-exporter`):
 /// a database taken for a service still runs, a service taken for a database wouldn't be imported.
 pub fn railway_database(image: &str) -> Option<&'static str> {
@@ -61,6 +61,7 @@ pub fn railway_database(image: &str) -> Option<&'static str> {
         "redis" | "redis-stack" | "redis-stack-server" | "valkey" => "redis",
         "mysql" | "mariadb" => "mysql",
         "mongo" | "mongodb" | "mongodb-community-server" => "mongo",
+        "rabbitmq" => "rabbitmq",
         _ => return None,
     })
 }
@@ -81,8 +82,20 @@ fn link_var(kind: &str, var: &str) -> Option<&'static str> {
         ("mongodb", "MONGOPORT") => "MONGODB_PORT",
         ("mongodb", "MONGOUSER" | "MONGO_INITDB_ROOT_USERNAME") => "MONGODB_USER",
         ("mongodb", "MONGOPASSWORD" | "MONGO_INITDB_ROOT_PASSWORD") => "MONGODB_PASSWORD",
+        ("rabbitmq", "RABBITMQ_URL" | "RABBITMQ_PRIVATE_URL" | "AMQP_URL" | "AMQP_PRIVATE_URL") => "AMQP_URL",
+        ("rabbitmq", "RABBITMQ_HOST" | "RABBITMQHOST") => "RABBITMQ_HOST",
+        ("rabbitmq", "RABBITMQ_PORT" | "RABBITMQPORT") => "RABBITMQ_PORT",
+        ("rabbitmq", "RABBITMQ_USER" | "RABBITMQ_DEFAULT_USER") => "RABBITMQ_USER",
+        ("rabbitmq", "RABBITMQ_PASSWORD" | "RABBITMQ_PASS" | "RABBITMQ_DEFAULT_PASS") => "RABBITMQ_PASSWORD",
+        ("rabbitmq", "RABBITMQ_VHOST" | "RABBITMQ_DEFAULT_VHOST") => "RABBITMQ_VHOST",
         _ => return None,
     })
+}
+
+/// Whether a Railway database of `kind` (as roll calls it) is a template's service here, not a
+/// roll database.
+fn is_template(kind: &str) -> bool {
+    matches!(kind, "mongodb" | "rabbitmq")
 }
 
 /// A roll database of `kind` as a note says it, the URL its link sets, and everything it sets.
@@ -90,6 +103,7 @@ fn kind_words(kind: &str) -> (&'static str, &'static str, &'static str) {
     match kind {
         "postgres" => ("Postgres", "DATABASE_URL", "DATABASE_URL and PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE"),
         "redis" => ("Redis", "REDIS_URL", "REDIS_URL"),
+        "rabbitmq" => ("RabbitMQ", "AMQP_URL", "AMQP_URL and RABBITMQ_HOST, RABBITMQ_PORT, RABBITMQ_USER, RABBITMQ_PASSWORD, RABBITMQ_VHOST"),
         _ => ("MongoDB", "MONGODB_URL", "MONGODB_URL and MONGODB_HOST, MONGODB_PORT, MONGODB_USER, MONGODB_PASSWORD, MONGODB_DATABASE"),
     }
 }
@@ -126,7 +140,7 @@ pub struct RailwayVolume<'a> {
 pub struct RailwayDatabase<'a> {
     /// Its name as Railway shows it, which references name it by.
     pub name: &'a str,
-    /// `postgres`, `redis`, `mysql` or `mongo`.
+    /// `postgres`, `redis`, `mysql`, `mongo` or `rabbitmq`.
     pub kind: &'a str,
 }
 
@@ -181,8 +195,8 @@ struct Resolved {
 
 /// Where a reference's namespaces lead.
 struct Names<'a> {
-    /// A Railway database that's a roll database here (or a MongoDB template service): its roll
-    /// name and kind (`postgres`, `redis`, `mongodb`).
+    /// A Railway database that's a roll database here (or a MongoDB or RabbitMQ template service):
+    /// its roll name and kind (`postgres`, `redis`, `mongodb`, `rabbitmq`).
     dbs: BTreeMap<&'a str, (String, &'static str)>,
     /// A Railway database roll has none for (MySQL), by what it is.
     unmoved: BTreeMap<&'a str, &'static str>,
@@ -241,7 +255,8 @@ impl Names<'_> {
 /// health check or another service's reference a web service; else a worker), its start and
 /// pre-deploy commands, its image or its root directory and Dockerfile, its health path, replicas
 /// and restart policy, its volume, and the Postgres and Redis services its variables read as
-/// roll's databases, linked, and a MongoDB service as the `mongodb` template's service, linked.
+/// roll's databases, linked, and a MongoDB (RabbitMQ) service as the `mongodb` (`rabbitmq`)
+/// template's service, linked.
 /// Everything else is a note: the build command, each domain (with the command that adds one),
 /// MySQL services, and the variables that are a link's to
 /// set, Railway's own, or read something roll has nothing for. A reference roll has a
@@ -274,6 +289,7 @@ pub fn railway_project_to_toml(r: &RailwayLive<'_>) -> Result<RailwayImport, Pro
             "postgres" => ("postgres", "move its rows with pg_dump and pg_restore"),
             "redis" => ("redis", "its keys don't move"),
             "mongo" => ("mongodb", "move its documents with mongodump and mongorestore"),
+            "rabbitmq" => ("rabbitmq", "load its definitions with rabbitmqctl import_definitions; messages don't move, so drain its queues first"),
             _ => {
                 known.unmoved.insert(d.name, "MySQL");
                 out.notes.push(format!("{shown}: a MySQL database on Railway. It isn't declared and its data doesn't move: keep it where it is, or declare an app with template = \"mysql\" and set the variables that read it"));
@@ -282,7 +298,7 @@ pub fn railway_project_to_toml(r: &RailwayLive<'_>) -> Result<RailwayImport, Pro
         };
         let (what, sets, _) = kind_words(kind);
         if !r.services.iter().any(|s| s.vars.iter().any(|v| v.connects == Some(d.name) || v.refs.iter().any(|f| f.namespace == Some(d.name)))) {
-            let declare = if kind == "mongodb" { "an [apps.<name>] with template = \"mongodb\"".to_string() } else { format!("a [databases.<name>] with kind = \"{kind}\"") };
+            let declare = if is_template(kind) { format!("an [apps.<name>] with template = \"{kind}\"") } else { format!("a [databases.<name>] with kind = \"{kind}\"") };
             out.notes.push(format!("{shown}: a {what} database of the Railway environment that none of these services' variables read: not declared ({declare} declares one)"));
             continue;
         }
@@ -293,17 +309,21 @@ pub fn railway_project_to_toml(r: &RailwayLive<'_>) -> Result<RailwayImport, Pro
         let taken = |n: &String, out: &Out| names.contains(n) || out.databases.contains_key(n) || out.apps.contains_key(n);
         if taken(&n, &out) {
             // A service has its name: a link would name either.
-            n = format!("{}-{}", n.chars().take(29).collect::<String>().trim_end_matches('-'), if kind == "redis" { "kv" } else { "db" });
+            n = format!("{}-{}", n.chars().take(29).collect::<String>().trim_end_matches('-'), match kind {
+                "redis" => "kv",
+                "rabbitmq" => "mq",
+                _ => "db",
+            });
             if taken(&n, &out) {
                 return Err(err(format!("{shown}: the {what} database's name is taken in roll.toml, and so is {n}: rename it on Railway")));
             }
         }
-        let made = if kind == "mongodb" {
-            out.app(&n)?.insert("template".into(), Value::String("mongodb".into()));
-            "service of the mongodb template (private, on a volume)"
+        let made = if is_template(kind) {
+            out.app(&n)?.insert("template".into(), Value::String(kind.into()));
+            format!("service of the {kind} template (private, on a volume)")
         } else {
             out.database(&n, kind);
-            "database"
+            "database".to_string()
         };
         out.notes.push(format!("{shown}: a roll {what} {made}{}; its link sets {sets}. It's new and empty: {moves}", if n == shown { String::new() } else { format!(", {n}") }));
         known.dbs.insert(d.name, (n, kind));
