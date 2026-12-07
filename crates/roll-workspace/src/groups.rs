@@ -451,6 +451,7 @@ impl Workspace {
             let g = load(c, id)?.ok_or_else(|| no_group(id))?;
             let lost = held_by(c, id)?;
             record_loss(c, now, "group.delete", "", actor, Loss { group: id, lost: &lost, who: Who::Everyone }, json!({ "name": g.name, "source": g.source }))?;
+            crate::orgs::drop_group_links(c, now, actor, id)?;
             for m in &lost {
                 let data = json!({ "group": id, "name": g.name, "role": m.role, "environments": m.environments, "reason": "group_deleted" });
                 events::emit(c, &m.project, now, Event::GroupRoleRemoved, id, &actor.id, data)?;
@@ -484,7 +485,7 @@ impl Workspace {
                 return Err(limit(&format!("a person is in at most {GROUPS_PER_PERSON_MAX} groups")));
             }
             record(c, now, "group.member_add", "", actor, Some(user), json!({ "group": id }))?;
-            Ok(())
+            crate::orgs::follow_group(c, now, actor, id, &[user.to_string()])
         })?;
         self.run_events();
         Ok(())
@@ -684,7 +685,12 @@ impl Workspace {
             let g = Self::scim_load(c, conn, id)?;
             let mut total = Counts::default();
             let mut removed: Vec<String> = vec![];
+            // Everyone an operation named: their org memberships follow the group once it's settled.
+            let mut touched: Vec<String> = vec![];
             for op in ops {
+                if let GroupOp::AddMembers(list) | GroupOp::RemoveMembers(list) | GroupOp::ReplaceMembers(list) = op {
+                    touched.extend(list.iter().cloned());
+                }
                 match op {
                     GroupOp::AddMembers(list) => {
                         let n = add_members(c, now, id, &actor, list)?;
@@ -696,6 +702,7 @@ impl Workspace {
                         let keep: HashSet<&String> = list.iter().collect();
                         let now_in: Vec<String> = c.query("SELECT user_id FROM group_members WHERE group_id = ?", [id], |r| r.get(0))?;
                         let gone: Vec<String> = now_in.into_iter().filter(|u| !keep.contains(u)).collect();
+                        touched.extend(gone.iter().cloned());
                         removed.extend(take_out(c, id, &gone)?);
                         let n = add_members(c, now, id, &actor, list)?;
                         total.added += n.added;
@@ -731,6 +738,9 @@ impl Workspace {
             }
             let lost = held_by(c, id)?;
             record_loss(c, now, "group.update", "", &actor, Loss { group: id, lost: &lost, who: Who::These(&removed) }, json!({ "added": total.added, "removed": total.removed, "skipped": total.skipped }))?;
+            touched.sort();
+            touched.dedup();
+            crate::orgs::follow_group(c, now, &actor, id, &touched)?;
             Ok::<_, Error>(total)
         })?;
         self.run_events();
@@ -941,7 +951,8 @@ pub(crate) fn remove_members(c: &Conn<'_>, now: i64, group: &str, actor: &Actor,
     }
     let lost = held_by(c, group)?;
     let subject = (removed.len() == 1).then(|| removed[0].clone());
-    record_loss(c, now, "group.member_remove", "", actor, Loss { group, lost: &lost, who: Who::These(&removed) }, json!({ "user": subject, "removed": removed.len() }))
+    record_loss(c, now, "group.member_remove", "", actor, Loss { group, lost: &lost, who: Who::These(&removed) }, json!({ "user": subject, "removed": removed.len() }))?;
+    crate::orgs::follow_group(c, now, actor, group, &removed)
 }
 
 fn project_group_rows(c: &Conn<'_>, filter: &str, p: impl code_sql::Params) -> Result<Vec<GroupRole>> {
