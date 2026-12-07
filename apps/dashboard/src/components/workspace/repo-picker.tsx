@@ -1,6 +1,6 @@
 import { ArrowLeft, Check, ChevronRight, ExternalLink, Link2, Lock, Plus, Search } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { walkArrows } from "@/components/ui";
+import { walkArrows } from "@/components/menu-keys";
 import { codeApi, validOwnerName, validRepoName, type GithubRepo, type HostConnection, type HostKind, type Owner, type Repo } from "@/lib/code-api";
 import { connectionName, HOST_ORDER, HOSTS, hostName, remoteHost } from "@/lib/hosts";
 import { pickKey, type RepoPick } from "@/lib/project-repos";

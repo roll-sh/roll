@@ -5,7 +5,7 @@ import { useSession } from "@/lib/accounts-session";
 import { managesOrg } from "@/lib/orgs-api";
 import { scopedOrg, setScope, useOrgs, type Scope } from "@/lib/org-scope";
 import { Portrait } from "../repo/avatar";
-import { useDismiss, walkArrows } from "../ui";
+import { useDismiss, walkArrows } from "../menu-keys";
 
 const row = "flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-[12.5px] transition-colors hover:bg-fg/[0.05]";
 

@@ -3,7 +3,8 @@ import { Check, ChevronDown, GitBranch, Search, Tag } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { codeApi, type Ref } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
-import { Connecting, useDismiss } from "../ui";
+import { Connecting } from "../ui";
+import { useDismiss } from "../menu-keys";
 
 type Kind = "branches" | "tags";
 

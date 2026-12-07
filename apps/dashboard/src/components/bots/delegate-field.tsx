@@ -2,7 +2,7 @@ import { Plus, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link } from "@/components/link";
 import { Portrait } from "@/components/repo/avatar";
-import { useDismiss } from "@/components/ui";
+import { useDismiss } from "@/components/menu-keys";
 import { botHref, viewerBots, type MentionOption, type SessionSummary, type WorkPerson } from "@/lib/bots-api";
 import { LiveBotAvatar } from "./live-avatar";
 import { BotChip } from "./bot-chip";

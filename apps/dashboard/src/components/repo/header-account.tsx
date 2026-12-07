@@ -8,7 +8,7 @@ import { getToken, setToken } from "@/lib/code-token";
 import type { Org } from "@/lib/orgs-api";
 import { useViewer, type Viewer } from "@/lib/viewer";
 import { ACTION_GO, ACTION_QUIET } from "../header-actions";
-import { useDismiss, walkArrows } from "../ui";
+import { useDismiss, walkArrows } from "../menu-keys";
 import { Portrait } from "./avatar";
 
 const FOCUS = "outline-none focus-visible:ring-2 focus-visible:ring-accent/70";

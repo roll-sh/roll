@@ -358,6 +358,13 @@ it("nothing every page or Home loads imports the motion library, Base UI or a wh
   expect(found, "Load it with the code that needs it (`onDemand`, `lazy`, `import()`), or import the shell's part (`access-approvals.ts`, `apps-services.ts`, `storage-buckets.ts`…), not where the shell can reach it statically.").toEqual([]);
 });
 
+// Every page's first load (the entry) holds the route skeletons' modules and the public header:
+// components/ui.tsx (its icons, \`DotField\`, the clipboard) comes with a page's own chunk instead.
+it("nothing in every page's first load imports components/ui.tsx", () => {
+  const found = reaching(["components/repo/public-header.tsx", "components/loading.tsx", "components/error-page.tsx", "components/not-found.tsx"], (_spec, file) => file === "components/ui.tsx");
+  expect(found, "Import the small module the part lives in (menu-keys.ts, loading.tsx), not components/ui.tsx.").toEqual([]);
+});
+
 // The project canvas shows no menu or dialog before a click: its sheets, the deploy review and a
 // card's More menu load with its other on-demand parts (project-page.tsx's `ON_DEMAND`).
 it("the project canvas's first load has no Base UI", () => {

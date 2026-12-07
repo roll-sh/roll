@@ -5,7 +5,7 @@ import { Link } from "@/components/link";
 import { Contributions } from "@/components/owner/profile-calendar";
 import { Portrait } from "@/components/repo/avatar";
 import { PAGE } from "@/components/repo/public-header";
-import { useDismiss } from "@/components/ui";
+import { useDismiss } from "@/components/menu-keys";
 import { mentionOf, subjectHref, subjectTitle, type PublicActivity, type PublicBot } from "@/lib/bots-api";
 import type { BotPage } from "@/lib/bots-read";
 import { copyPlain } from "@/lib/clipboard";

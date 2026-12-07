@@ -10,7 +10,7 @@ import { seedColor } from "@/lib/agents-identity";
 import { showAgents } from "@/lib/agents-surface";
 import { tint } from "../agents/identity";
 import { chooseOwner, useShownOwner } from "../agents/use-connection";
-import { useDismiss, walkArrows } from "@/components/ui";
+import { useDismiss, walkArrows } from "@/components/menu-keys";
 
 const item = "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-[12.5px] transition-colors hover:bg-fg/[0.05]";
 

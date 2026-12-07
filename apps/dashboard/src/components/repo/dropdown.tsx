@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState, type ReactNode } from "react";
-import { useDismiss } from "../ui";
+import { useDismiss } from "../menu-keys";
 
 /**
  * A button and the floating panel it opens under itself (Clone, New change): scales in from the

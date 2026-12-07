@@ -6,7 +6,7 @@ import { tip } from "@/components/hover";
 import { LanguageDot, RepoLink } from "@/components/owner/profile-activity";
 import { Sparkline } from "@/components/repo/meta";
 import { StarMark } from "@/components/repo/star";
-import { useDismiss } from "@/components/ui";
+import { useDismiss } from "@/components/menu-keys";
 import { codeApi, type Repo } from "@/lib/code-api";
 import { mainLanguage } from "@/lib/owner-page";
 import { plural } from "@/lib/profile";
