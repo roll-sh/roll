@@ -149,7 +149,7 @@ pub(crate) struct Shared {
     /// The runner's id, once welcomed.
     pub runner: std::sync::OnceLock<String>,
     /// The key this process made when it started (never written anywhere): an attempt's values
-    /// come sealed to its public half, which `hello` carries.
+    /// come sealed to its public half, which each claim carries.
     pub seal: (zeroize::Zeroizing<[u8; 32]>, String),
     /// The lock on this runner's state in `--state`, held while the process runs.
     pub lock: std::sync::Mutex<Option<std::fs::File>>,
@@ -240,7 +240,7 @@ async fn open(cfg: &Config) -> Result<Ws, LinkEnd> {
     }
 }
 
-async fn hello(cfg: &Config, seal_key: &str) -> RunnerHello {
+async fn hello(cfg: &Config) -> RunnerHello {
     let (cpus, memory_mb, docker, docker_error) = match cfg.engine {
         Engine::Fake => (4.0, 8192, Some("fake".to_string()), None),
         Engine::Docker => match container::machine().await {
@@ -258,7 +258,6 @@ async fn hello(cfg: &Config, seal_key: &str) -> RunnerHello {
         memory_mb,
         docker,
         docker_error,
-        seal_key: seal_key.to_string(),
     }
 }
 
@@ -269,7 +268,7 @@ fn text(f: &RunnerFrame) -> Message {
 /// One connection: whether roll welcomed it, or why it ended.
 async fn link(shared: &Arc<Shared>) -> Result<bool, LinkEnd> {
     let mut ws = open(&shared.cfg).await?;
-    let h = hello(&shared.cfg, &shared.seal.1).await;
+    let h = hello(&shared.cfg).await;
     ws.send(text(&RunnerFrame::Hello(h))).await.map_err(|e| LinkEnd::Retry(e.to_string()))?;
     let welcome = tokio::time::timeout(WELCOME_WAIT, next(&mut ws)).await.map_err(|_| LinkEnd::Retry("no welcome".into()))?;
     let runner = match welcome {

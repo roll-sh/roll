@@ -64,20 +64,19 @@ pub(crate) async fn serve(code: Arc<Code>, runner: RunnerRow, mut socket: WebSoc
         _ => return close(socket, CLOSE_PROTOCOL, "the first frame must be hello").await,
     };
     let slots = i64::from(hello.slots).clamp(1, store::MAX_LEASES);
-    if hello.seal_key.len() > 64 {
-        return close(socket, CLOSE_PROTOCOL, "that isn't a seal key").await;
-    }
     let mut info = serde_json::to_value(&hello).unwrap_or_default();
     // Its machine as shown, bounded: what it said is the runner's own text.
     if let Some(o) = info.as_object_mut() {
-        o.remove("seal_key");
         for v in o.values_mut() {
             if let Some(t) = v.as_str() {
                 *v = serde_json::Value::String(t.chars().take(200).collect());
             }
         }
     }
-    if store::seen(code.db.sql(), &runner.id, Some((&info, slots, &hello.seal_key)), code_sql::now_ms() + ONLINE).is_err() {
+    // This link is the runner's one link now, on whichever node: an older link of it, here or on
+    // another node, sees another id at its next ping and closes (4409).
+    let link_id = crate::new_id("lnk");
+    if store::seen(code.db.sql(), &runner.id, Some((&info, slots, &link_id)), code_sql::now_ms() + ONLINE).is_err() {
         return close(socket, 1011, "roll couldn't record the runner").await;
     }
     let owner = crate::agents::store::owner_name(code.db.sql(), &runner.owner_id).ok().flatten().unwrap_or_default();
@@ -89,7 +88,7 @@ pub(crate) async fn serve(code: Arc<Code>, runner: RunnerRow, mut socket: WebSoc
     }
     let welcome = LinkFrame::Welcome { runner: runner.id.clone(), name: runner.name.clone(), owner, lease_ms: code.config.ci_runners.lease.as_millis() as u64 };
     if socket.send(text(&welcome)).await.is_err() {
-        return end(&code, &runner, n);
+        return end(&code, &runner, n, &link_id);
     }
     let mut offered: HashSet<(String, i64)> = HashSet::new();
     let mut free = slots;
@@ -111,7 +110,7 @@ pub(crate) async fn serve(code: Arc<Code>, runner: RunnerRow, mut socket: WebSoc
                     }
                     frames += 1;
                     if frames > MAX_FRAMES {
-                        end(&code, &runner, n);
+                        end(&code, &runner, n, &link_id);
                         return close(socket, CLOSE_FLOOD, "too many frames: this link sends more than a runner needs").await;
                     }
                     match f {
@@ -139,10 +138,18 @@ pub(crate) async fn serve(code: Arc<Code>, runner: RunnerRow, mut socket: WebSoc
                 if heard.elapsed() > SILENCE {
                     break;
                 }
-                // Revoked on another node: its token finds nothing any more.
-                if !matches!(store::runner(code.db.sql(), &runner.owner_id, &runner.id), Ok(Some(_))) {
-                    end(&code, &runner, n);
-                    return close(socket, CLOSE_REVOKED, "this runner was revoked").await;
+                // Revoked on another node: its token finds nothing any more. Replaced by a newer
+                // link on another node: the stored link is that one.
+                match store::runner(code.db.sql(), &runner.owner_id, &runner.id) {
+                    Ok(None) => {
+                        end(&code, &runner, n, &link_id);
+                        return close(socket, CLOSE_REVOKED, "this runner was revoked").await;
+                    }
+                    Ok(Some(r)) if r.link_id.as_deref() != Some(link_id.as_str()) => {
+                        end(&code, &runner, n, &link_id);
+                        return close(socket, CLOSE_REPLACED, "another link of this runner replaced this one").await;
+                    }
+                    _ => {}
                 }
                 if socket.send(text(&LinkFrame::Ping)).await.is_err() {
                     break;
@@ -152,7 +159,7 @@ pub(crate) async fn serve(code: Arc<Code>, runner: RunnerRow, mut socket: WebSoc
             _ = wake => if !offer(&code, &runner, &mut socket, &mut offered, free).await { break },
         }
     }
-    end(&code, &runner, n);
+    end(&code, &runner, n, &link_id);
 }
 
 /// Offer the runner the jobs waiting for it it hasn't been offered: false when the socket failed.
@@ -186,10 +193,11 @@ async fn offer(code: &Code, runner: &RunnerRow, socket: &mut WebSocket, offered:
     true
 }
 
-fn end(code: &Code, runner: &RunnerRow, n: u64) {
+fn end(code: &Code, runner: &RunnerRow, n: u64, link_id: &str) {
     let mut links = code.ci_runners.links.lock();
     if links.get(&runner.id).is_some_and(|(m, _)| *m == n) {
         links.remove(&runner.id);
-        let _ = store::seen(code.db.sql(), &runner.id, None, 0);
     }
+    // Offline only while this link is still the runner's: a newer one elsewhere stays online.
+    let _ = store::offline(code.db.sql(), &runner.id, link_id);
 }

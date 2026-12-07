@@ -33,8 +33,13 @@ pub struct RunnerHello {
     pub docker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docker_error: Option<String>,
-    /// The public half (X25519, base64url) of the key this process made when it started, in
-    /// memory only: an attempt's secret values come sealed to it ([`Start::sealed_env`]).
+}
+
+/// `POST …/claim`'s body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Claim {
+    /// The public half (X25519, base64url) of the key the claiming process made when it started,
+    /// in memory only: this attempt's secret values come sealed to it ([`Start::sealed_env`]).
     pub seal_key: String,
 }
 
@@ -92,8 +97,8 @@ pub struct Start {
     /// The job's environment: its `roll.toml` env and roll's `CI`/`ROLL_*`. No secret value.
     pub env: Vec<(String, String)>,
     /// The values of the secrets environment the repo lets this runner receive, as a JSON list of
-    /// `[name, value]` pairs sealed to the runner's `seal_key` with [`Start::seal_context`]: only
-    /// the process that said `hello` with that key opens them.
+    /// `[name, value]` pairs sealed to the claim's `seal_key` with [`Start::seal_context`]: only
+    /// the process that claimed the attempt opens them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_env: Option<crate::SealedSecret>,
     pub cpus: f64,

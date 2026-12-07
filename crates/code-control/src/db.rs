@@ -587,7 +587,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     // Databases from before runs could go to an owner's own runner: the record names it.
     ("ci_runs", "runner", "TEXT"),
     ("ci_runs", "runner_name", "TEXT"),
-    ("ci_runners", "seal_key", "TEXT"),
+    ("ci_runners", "link_id", "TEXT"),
     // Host connections from before roll noticed a refused token and a token could be replaced.
     ("host_connections", "refused_at", "INTEGER"),
     ("host_connections", "replaced_at", "INTEGER"),

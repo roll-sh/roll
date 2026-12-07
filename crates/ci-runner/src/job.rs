@@ -38,7 +38,9 @@ enum Halt {
 
 pub(crate) async fn run(shared: &Arc<Shared>, offer: Offer) {
     let said = |s: String| (shared.on)(Event::Job { repo: offer.repo.clone(), check: offer.check.clone(), job: offer.job.clone(), said: s });
-    let claim = shared.http.post(url(shared, &offer.job, offer.attempt, "claim")).bearer_auth(&shared.cfg.token).json(&serde_json::json!({})).send().await;
+    // This process's key goes with the claim: the attempt's values come sealed to it.
+    let body = agent_proto::ci::Claim { seal_key: shared.seal.1.clone() };
+    let claim = shared.http.post(url(shared, &offer.job, offer.attempt, "claim")).bearer_auth(&shared.cfg.token).json(&body).send().await;
     // Not claimed: its slot is free again, and the offer may come again (another attempt, or the
     // same one once roll has room for this runner).
     let unclaimed = || async {

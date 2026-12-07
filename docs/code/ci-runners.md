@@ -34,9 +34,12 @@ check to a runner when its repository enabled one.
    machine sees a command line in `ps`).
 
    **One process per runner.** A second `roll ci runner up` with the same token takes the link
-   over and the first one stops for good (it says so); two with the same token and `--state`
-   refuse to share it (`<state>/<runner id>.lock`). Several runners may share a `--state`: each
-   keeps its jobs under its own id.
+   over and the first one stops for good (it says so), whichever roll nodes their links reach:
+   on the same node at once, on another node at the older link's next ping (within 20 s). Jobs
+   either process already claimed still finish (each attempt's values are sealed to the process
+   that claimed it); those of the one that stops are torn down and run again. Two with the same
+   token and `--state` refuse to share it (`<state>/<runner id>.lock`). Several runners may share
+   a `--state`: each keeps its jobs under its own id.
 
 3. **Enable it for a repository** (the repository's managers):
 
@@ -131,11 +134,11 @@ A runner is untrusted by roll: roll checks every claim it makes against its own 
   attempt is about to start, never earlier, and only for a secrets environment the repository's
   managers let this runner receive (`--env`; **none by default**). They travel **sealed** to the
   runner's process: it makes an X25519 key pair when it starts, keeps it in memory only, and
-  sends the public half in its `hello`; roll seals the attempt's values to it (`roll-seal-v1`,
-  the box roll code agents use for endpoint keys, bound to that job and attempt). A proxy that
-  ends TLS in front of roll, or a log of the claim's answer, holds no value. (A proxy that can
-  rewrite the `hello` can also read the runner's token: run the runner against roll over TLS
-  you trust.) A protected environment
+  sends the public half with each claim; roll seals that attempt's values to the key in the claim
+  it answers (`roll-seal-v1`, the box roll code agents use for endpoint keys, bound to that job
+  and attempt). A proxy that ends TLS in front of roll, or a log of the claim's answer, holds no
+  value. (A proxy that can rewrite a claim can also read the runner's token: run the runner
+  against roll over TLS you trust.) A protected environment
   never reaches a check, a runner's included. On the machine they reach the job's container as
   Docker `--env NAME` values from the `docker` CLI's own environment, never on a command line (a
   value whose name the `docker` CLI reads itself, such as `HTTP_PROXY`, goes through a private
@@ -228,14 +231,16 @@ A runner can make roll do only so much, whatever it sends: past a limit roll ans
 | Runners per owner | 100 |
 | Jobs a runner holds at once | its `--slots`, 16 at most |
 | A lease | 30 s, renewed every 10 s |
-| Links of one runner | one (a newer one replaces it); opened at most every 2 s per node (429) |
+| Links of one runner | one: a newer one replaces it, on its node at once and on another node at the older link's next ping (20 s); opened at most every 2 s per node (429). A revoke stops the token at once; its links close at once on the node that revoked it, within one ping on others |
 | A link's frames | 64 KiB each, 120 a minute (past it the link closes, 4429) |
 | A runner's presence written | at most every 15 s |
 | Waiting jobs offered per look | 32, looked for every 5 s or when one is queued on that node |
-| A runner's job calls (claims, renewals, output, ends, trees) | 20 a second per node, 200 at once (429) |
+| A runner's job calls (claims, output, ends, trees) | 20 a second per node, 200 at once (429) |
+| A runner's renewals | a budget of their own: 5 a second per node, 20 at once (429), so busy jobs' output never starves a lease |
 | A runner's output | 4 MiB a second per node, 16 MiB at once (429); 1 MiB per call |
 | A job's output sent by a runner | 64 MiB (the log keeps 16 MiB) |
-| A job's tree | fetched at most twice per attempt (once, and once more after a failed transfer); packed to a file with the work tree leased only while it's packed, then streamed; 4 packed at once per node (503 past it); 2 GiB, 1,000,000 entries (code-git's limits) |
+| A job's tree | fetched at most twice per attempt (once, and once more after a failed transfer); nothing is spent before the attempt's grant is checked; packed to a file with the work tree leased only while it's packed (2 packs at once per node, each holding its permit until it's done whatever the caller does), then streamed from that file; 2 GiB, 1,000,000 entries (code-git's limits) |
+| Tree answers held at once (a packed file, then its stream) | 4 per node, 2 per owner (503 past either); each ends, its file deleted, when it's read, abandoned, or 10 minutes after it began (a stalled reader's answer ends in an error). **Disk:** at most 4 × 2 GiB = 8 GiB of packed trees per node, of which one owner (however many runners it registers) holds at most 2 × 2 GiB = 4 GiB |
 | What a runner says about why a job couldn't run | 4 KiB read, masked, 500 characters kept on the run, never in the job's row |
 | Secrets environments a runner may receive per repository | 20 |
 

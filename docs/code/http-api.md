@@ -549,14 +549,15 @@ GET  /v1/code/ci/connect           WebSocket: RunnerFrame up (hello, pong, room)
                                    ping, notice); without an upgrade → {runner, name, owner}. 401 without a live
                                    runner token. Close codes: 4400 protocol, 4401 revoked, 4409 replaced by a newer link (that runner
                                    process stops), 4429 too many frames (120 a minute)
-POST /v1/code/ci/jobs/{job}/{attempt}/claim → Start
+POST /v1/code/ci/jobs/{job}/{attempt}/claim {seal_key} → Start
                                    takes `attempt` of a waiting job, fenced in one write (the job waits at attempt − 1,
                                    the runner is enabled for its repo, holds fewer leases than its slots, 16 at most);
                                    the answer holds the attempt's grant, its env (no secret value) and `sealed_env`: the
                                    values of a secrets environment the repo lets this runner receive, read now, sealed to
-                                   the `seal_key` of the runner's hello (agent_proto::seal, context
-                                   `roll-ci-job:{job}:{attempt}`). 409 when it isn't waiting for that attempt or another
-                                   runner took it; 503 when it couldn't start in time
+                                   the claim's `seal_key` (the claiming process's public key, X25519 base64url;
+                                   agent_proto::seal, context `roll-ci-job:{job}:{attempt}`). 400 without a seal_key;
+                                   409 when it isn't waiting for that attempt or another runner took it; 503 when it
+                                   couldn't start in time
 POST /v1/code/ci/jobs/{job}/{attempt}/renew → {cancel: bool, lease_ms}
                                    every lease_ms / 3; 409 once the attempt isn't live (lost, ended, another's)
 POST /v1/code/ci/jobs/{job}/{attempt}/output?seq=N  (raw bytes, at most 1 MiB) → {cancel, lease_ms}
@@ -568,12 +569,15 @@ POST /v1/code/ci/jobs/{job}/{attempt}/ended {end, prepare_ms, run_ms} → {taken
                                    attempt that isn't live (its lease lapsed, it was cancelled)
 GET  /v1/code/ci/jobs/{job}/{attempt}/tree → application/gzip (a roll_fetch bundle, no env), streamed
                                    only with the attempt's grant (Bearer rlg_…), while it runs, before its deadline, at
-                                   most twice per attempt; 401 otherwise (the runner's own token included); 503 while the
-                                   node packs as many trees as it may (nothing spent: try again)
+                                   most twice per attempt; 401 otherwise (the runner's own token included; nothing is spent
+                                   for a grant that doesn't open it); 503 while the node holds as many tree answers as it
+                                   may (4), or the owner does (2), or packs as many as it may (2): nothing spent, try again.
+                                   An answer ends 10 minutes after it began, in an error if it wasn't read to its end
 
 Every call above but the link's upgrade spends the runner's budget on the node (20 calls a second,
-200 at once; output also 4 MiB a second): past it, 429 with Retry-After. A runner's links open at
-most every 2 s per node (429 otherwise).
+200 at once; output also 4 MiB a second; renewals a budget of their own, 5 a second, 20 at once):
+past it, 429 with Retry-After. A runner's links open at most every 2 s per node (429 otherwise); a
+newer link replaces an older one on another node at the older one's next ping (4409).
 ```
 
 ## Reviews

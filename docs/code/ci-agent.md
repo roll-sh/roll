@@ -788,11 +788,17 @@ What P1 does differently from the text above, and why:
   layers and the grant" above): the next step. The runner's Docker keeps pulled images.
 - **The probe result** isn't in `hello`: with no warm state there's no overlay to probe.
 - **Secrets travel sealed**, as the design's agents model has it: the runner's process makes an
-  X25519 key pair in memory when it starts and sends the public half in `hello`; `start` carries
-  the values sealed to it (`agent_proto::seal`, bound to the job and attempt), never in the clear.
-- **The tree** is fetched at most twice per attempt (a compare-and-swap on the job's row in the
-  statement that checks the grant), packed to a file with the work tree leased only while it's
-  packed, streamed from that file, and at most `tree_builds` (4) are packed at once per node.
+  X25519 key pair in memory when it starts and sends the public half with each claim; `start`
+  carries the values sealed to the key in the claim it answers (`agent_proto::seal`, bound to the
+  job and attempt), never in the clear, so two processes with one token each open only their own.
+- **The tree** is fetched at most twice per attempt (a compare-and-swap on the job's row, after
+  a read-only check of the grant: nothing is spent for a grant that doesn't open it), packed to a
+  file with the work tree leased only while it's packed (2 packs per node, the permit held by the
+  pack itself), streamed from that file, with at most 4 answers per node and 2 per owner held at
+  once, each ended after 10 minutes: at most 8 GiB of packed trees per node, 4 GiB per owner.
+- **Which runners a job may go to** is a relation (`ci_runner_job_runners`), written with the job
+  in a write that checks the repo is still its owner's and each runner still enabled; a disable
+  or revoke removes the runner from waiting jobs in its own write, and a job left with none ends.
 - **A runner's default-branch passes** live in `ci_runner_main`, never in `ci_history`, which a
   node of an older release reads as roll's own: a cluster upgrades node by node with runners on.
 - **What a runner can make roll do** is bounded per runner and node: one link (a newer replaces

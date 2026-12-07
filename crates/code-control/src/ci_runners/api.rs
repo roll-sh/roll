@@ -250,7 +250,12 @@ fn budget(code: &Code, runner: &str, calls: f64, bytes: f64) -> std::result::Res
 /// it (otherwise it doesn't exist, as far as the runner knows).
 fn job_of(code: &Code, runner: &RunnerRow, job: &str, attempt: &str) -> Result<(store::JobRow, i64)> {
     let attempt: i64 = attempt.parse().ok().filter(|a| *a > 0).ok_or_else(|| Error::NotFound(format!("job {job}")))?;
-    let j = store::job(code.db.sql(), job)?.filter(|j| j.owner_id == runner.owner_id && j.runners.contains(&runner.id)).ok_or_else(|| Error::NotFound(format!("job {job}")))?;
+    let j = store::job(code.db.sql(), job)?.filter(|j| j.owner_id == runner.owner_id).ok_or_else(|| Error::NotFound(format!("job {job}")))?;
+    // The relation decides whether it may go to this runner; one taken over before (a runner
+    // disabled since) still answers for the attempt it holds.
+    if j.runner_id.as_deref() != Some(runner.id.as_str()) && !store::may_take(code.db.sql(), &j.id, &runner.id)? {
+        return Err(Error::NotFound(format!("job {job}")));
+    }
     Ok((j, attempt))
 }
 
@@ -268,7 +273,12 @@ async fn claim(State(code): S, Path((job, attempt)): Path<(String, String)>, hea
         return Ok(*r);
     }
     let (j, attempt) = job_of(&code, &runner, &job, &attempt)?;
-    let _: Value = small_body(req).await?;
+    // The claiming process's own key: this attempt's values are sealed to it, whatever another
+    // process with the same token said elsewhere.
+    let body: agent_proto::ci::Claim = small_body(req).await?;
+    if body.seal_key.is_empty() || body.seal_key.len() > 64 {
+        return Err(Error::Invalid("seal_key is the claiming process's public key (base64url, 32 bytes)".into()));
+    }
     // The run waits on this node (on a cluster, the repo's owner): without it, nobody will read
     // what the runner sends, so the job is given up.
     let Some(waiter) = code.ci_runners.waiter(&j.id) else {
@@ -281,7 +291,7 @@ async fn claim(State(code): S, Path((job, attempt)): Path<(String, String)>, hea
         Claimed::Declined(why) => return Err(Error::Conflict(why.into())),
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
-    if waiter.send(Event::Claimed { runner: runner.clone(), attempt, reply: tx }).await.is_err() {
+    if waiter.send(Event::Claimed { runner: runner.clone(), attempt, seal_key: body.seal_key, reply: tx }).await.is_err() {
         let _ = store::unclaim(code.db.sql(), &j.id, attempt, &runner.id);
         return Err(Error::Conflict("this job isn't waiting any more".into()));
     }
@@ -299,11 +309,12 @@ fn renewed(code: &Code, cancel: bool) -> Response {
     Json(Renewed { cancel, lease_ms: code.config.ci_runners.lease.as_millis() as u64 }).into_response()
 }
 
-/// Keep an attempt's lease. `cancel` says to stop it.
+/// Keep an attempt's lease. `cancel` says to stop it. Renewals have a budget of their own: a
+/// runner's busy jobs' output never starves another job's lease.
 async fn renew(State(code): S, Path((job, attempt)): Path<(String, String)>, headers: HeaderMap) -> Result<Response> {
     let runner = runner_of(&code, &headers)?;
-    if let Err(r) = budget(&code, &runner.id, 1.0, 0.0) {
-        return Ok(*r);
+    if let Err(wait) = code.ci_runners.spend_renewal(&code.config.ci_runners, &runner.id) {
+        return Ok(slow_down(wait, "this runner renews too often: wait"));
     }
     let (j, attempt) = job_of(&code, &runner, &job, &attempt)?;
     let until = code_sql::now_ms() + code.config.ci_runners.lease.as_millis() as i64;
@@ -385,25 +396,39 @@ async fn ended(State(code): S, Path((job, attempt)): Path<(String, String)>, hea
     }
 }
 
-/// The attempt's tree, as `roll_fetch` packs it: only with the attempt's own grant, while it
-/// runs, before its deadline, and at most [`store::MAX_TREE_FETCHES`] times (taken in the same
-/// write that checks the grant). At most [`super::RunnerConfig::tree_builds`] are packed on a node
-/// at once (503 past it, before anything is taken). The work tree is leased only while it's
-/// packed, into a file of its own; the answer is streamed from that file, so memory stays
-/// bounded whatever the tree's size, and a slow reader holds no lease.
+/// The attempt's tree, as `roll_fetch` packs it, in this order (nothing is spent before the
+/// grant is known good):
+///
+/// 1. the attempt's grant, read only: running, before its deadline, fetches left (401 otherwise);
+/// 2. its runner's budget (429);
+/// 3. a place for the answer, on the node and among its owner's (503: a slow or stalled reader
+///    of one owner never holds up another's beyond the owner's few places);
+/// 4. a permit to pack (503), held by the pack itself for as long as it runs, whatever the caller
+///    does: the work tree is leased only while it's packed, into a file of its own;
+/// 5. the fetch itself ([`store::MAX_TREE_FETCHES`] per attempt, taken in the write that checks
+///    the grant again).
+///
+/// The answer streams from the file with bounded memory, and ends (its file and place given back)
+/// when it's read, abandoned, or past [`super::RunnerConfig::tree_answer_deadline`].
 async fn tree(State(code): S, Path((job, attempt)): Path<(String, String)>, headers: HeaderMap) -> Result<Response> {
     let grant = bearer(&headers).filter(|t| t.starts_with("rlg_")).ok_or(Error::Unauthorized)?;
     let attempt: i64 = attempt.parse().map_err(|_| Error::Unauthorized)?;
-    let Ok(permit) = code.ci_runners.trees(&code.config.ci_runners).try_acquire_owned() else {
-        return Ok(slow_down_503());
-    };
-    // The holder's budget first: a fetch refused for it isn't one of the attempt's.
-    if let Some(r) = store::job(code.db.sql(), &job)?.and_then(|j| j.runner_id)
-        && let Err(resp) = budget(&code, &r, 1.0, 0.0)
+    let grant_hash = hash_token(grant);
+    let cfg = code.config.ci_runners;
+    let j = store::tree_grant(code.db.sql(), &job, attempt, &grant_hash)?.ok_or(Error::Unauthorized)?;
+    if let Some(r) = j.runner_id.as_deref()
+        && let Err(resp) = budget(&code, r, 1.0, 0.0)
     {
         return Ok(*resp);
     }
-    let j = store::take_tree(code.db.sql(), &job, attempt, &hash_token(grant))?.ok_or(Error::Unauthorized)?;
+    let Some(slot) = code.ci_runners.answer(&cfg, &j.owner_id) else {
+        return Ok(slow_down_503());
+    };
+    let Ok(permit) = code.ci_runners.trees(&cfg).try_acquire_owned() else {
+        return Ok(slow_down_503());
+    };
+    let j = store::take_tree(code.db.sql(), &job, attempt, &grant_hash)?.ok_or(Error::Unauthorized)?;
+    let deadline = tokio::time::Instant::now() + cfg.tree_answer_deadline;
     let cs = code.store.resolve_or_404(&j.repo_id, &j.changeset)?;
     let dir = code.config.home.join("code").join("ci-trees");
     // What a previous process left mid-answer goes, once per process, before anything is made.
@@ -413,30 +438,72 @@ async fn tree(State(code): S, Path((job, attempt)): Path<(String, String)>, head
     });
     tokio::fs::create_dir_all(&dir).await.map_err(|e| Error::Internal(e.into()))?;
     let checkout = code.checkout(&j.repo_id, &cs).await.map_err(Error::Internal)?;
-    let file = tokio::task::spawn_blocking(move || -> anyhow::Result<tempfile::NamedTempFile> {
+    // The pack owns its permit and the lease: a caller that goes away mid-pack frees neither until
+    // the pack is done, so packs on the node never pass `tree_builds`.
+    let packing = tokio::task::spawn_blocking(move || -> anyhow::Result<tempfile::NamedTempFile> {
+        let _permit = permit;
         let mut f = tempfile::Builder::new().prefix("tree-").tempfile_in(&dir)?;
         roll_fetch::pack(std::io::BufWriter::new(f.as_file_mut()), &Default::default(), Some(checkout.path()), roll_fetch::Limits::default())?;
         drop(checkout);
         Ok(f)
-    })
-    .await
-    .map_err(|e| Error::Internal(e.into()))?
-    .map_err(Error::Internal)?;
+    });
+    let file = match tokio::time::timeout_at(deadline, packing).await {
+        Ok(Ok(Ok(f))) => f,
+        Ok(Ok(Err(e))) => return Err(Error::Internal(e)),
+        Ok(Err(e)) => return Err(Error::Internal(e.into())),
+        Err(_) => return Err(Error::Unavailable("packing the tree took past its deadline".into())),
+    };
     let reader = tokio::fs::File::open(file.path()).await.map_err(|e| Error::Internal(e.into()))?;
-    // The file (removed when dropped) and the permit live as long as the answer's stream.
-    let body = futures::stream::unfold((reader, file, permit), |(mut r, f, p)| async move {
+    // The answer's file, open reader and place, held only by the stream; at its deadline a watch
+    // takes them, however slowly (or not at all) the body is read.
+    // (the answer, whether its deadline took it)
+    let answer = Arc::new(tokio::sync::Mutex::new((Some(Answer { reader, _file: file, _slot: slot }), false)));
+    let watch = Arc::downgrade(&answer);
+    tokio::spawn(async move {
+        tokio::time::sleep_until(deadline).await;
+        if let Some(a) = watch.upgrade() {
+            let mut held = a.lock().await;
+            if held.0.take().is_some() {
+                held.1 = true;
+            }
+        }
+    });
+    let body = futures::stream::unfold(answer, |answer| async move {
         use tokio::io::AsyncReadExt;
+        let mut guard = answer.lock().await;
+        let held = &mut *guard;
+        // Past its deadline: the body ends in an error, never as if the tree were whole.
+        if std::mem::take(&mut held.1) {
+            drop(guard);
+            return Some((Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the tree's answer passed its deadline")), answer));
+        }
+        let a = held.0.as_mut()?;
         let mut buf = vec![0u8; 64 << 10];
-        match r.read(&mut buf).await {
-            Ok(0) => None,
+        match a.reader.read(&mut buf).await {
+            Ok(0) => {
+                held.0.take();
+                None
+            }
             Ok(n) => {
                 buf.truncate(n);
-                Some((Ok::<_, std::io::Error>(bytes::Bytes::from(buf)), (r, f, p)))
+                drop(guard);
+                Some((Ok::<_, std::io::Error>(bytes::Bytes::from(buf)), answer))
             }
-            Err(e) => Some((Err(e), (r, f, p))),
+            Err(e) => {
+                held.0.take();
+                drop(guard);
+                Some((Err(e), answer))
+            }
         }
     });
     Ok(([(header::CONTENT_TYPE, "application/gzip")], axum::body::Body::from_stream(body)).into_response())
+}
+
+/// A tree answer while it's streamed: dropped, its file goes and its place is given back.
+struct Answer {
+    reader: tokio::fs::File,
+    _file: tempfile::NamedTempFile,
+    _slot: super::AnswerSlot,
 }
 
 fn slow_down_503() -> Response {

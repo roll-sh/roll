@@ -167,26 +167,29 @@ type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<t
 
 /// The runner's link: hello, then the welcome.
 async fn link(w: &World, token: &str) -> Ws {
-    link_keyed(w, token).await.0
+    let (mut ws, _) = tokio_tungstenite::connect_async(connect_request(w, token)).await.unwrap();
+    let hello = json!({ "type": "hello", "protocol": 1, "version": "test", "os": "linux", "arch": "x86_64", "slots": 2, "cpus": 4.0, "memory_mb": 8192 });
+    ws.send(Message::text(hello.to_string())).await.unwrap();
+    match ws.next().await {
+        Some(Ok(Message::Text(t))) => assert!(t.contains("\"welcome\""), "{t}"),
+        other => panic!("no welcome: {other:?}"),
+    }
+    ws
+}
+
+/// A claim's body: a fresh process key's public half (what the attempt's values are sealed to).
+fn claim_body() -> Vec<u8> {
+    claim_with(&agent_proto::seal::key_pair().1)
+}
+
+fn claim_with(public: &str) -> Vec<u8> {
+    json!({ "seal_key": public }).to_string().into_bytes()
 }
 
 fn connect_request(w: &World, token: &str) -> tokio_tungstenite::tungstenite::http::Request<()> {
     let mut req = format!("{}/v1/code/ci/connect", w.url.replace("http://", "ws://")).into_client_request().unwrap();
     req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
     req
-}
-
-/// [`link`], with the secret half of the key its hello sent (what its values are sealed to).
-async fn link_keyed(w: &World, token: &str) -> (Ws, zeroize::Zeroizing<[u8; 32]>) {
-    let (secret, public) = agent_proto::seal::key_pair();
-    let (mut ws, _) = tokio_tungstenite::connect_async(connect_request(w, token)).await.unwrap();
-    let hello = json!({ "type": "hello", "protocol": 1, "version": "test", "os": "linux", "arch": "x86_64", "slots": 2, "cpus": 4.0, "memory_mb": 8192, "seal_key": public });
-    ws.send(Message::text(hello.to_string())).await.unwrap();
-    match ws.next().await {
-        Some(Ok(Message::Text(t))) => assert!(t.contains("\"welcome\""), "{t}"),
-        other => panic!("no welcome: {other:?}"),
-    }
-    (ws, secret)
 }
 
 /// The next offer on the link within `secs` (pings answered), if any.
@@ -224,7 +227,11 @@ async fn ended(w: &World, token: &str, job: &str, attempt: u64, code: i32) -> (S
 
 /// A change's head checked as the service checks it, in the background: its checks as they ended.
 fn check_change(w: &World, via: &Arc<Via>, files: Value, trusted: bool) -> tokio::task::JoinHandle<Vec<Check>> {
-    let (code, repo, via) = (w.app.code.clone(), w.repo.clone(), via.clone());
+    check_change_in(w, &w.repo, via, files, trusted)
+}
+
+fn check_change_in(w: &World, repo: &RepoRow, via: &Arc<Via>, files: Value, trusted: bool) -> tokio::task::JoinHandle<Vec<Check>> {
+    let (code, repo, via) = (w.app.code.clone(), repo.clone(), via.clone());
     tokio::spawn(async move {
         let c = code.create_change_as(&repo, &Caller::Admin, &json!({ "title": "c", "message": "c", "files": files }), None, trusted).await.unwrap();
         let cs = code.store.resolve_or_404(&repo.id, &c.head).unwrap();
@@ -240,8 +247,13 @@ fn the(checks: &[Check]) -> &Check {
 
 /// Runs a job the runner was offered to its end: claim, the tree with the grant, output, end.
 async fn run_offered(w: &World, token: &str, offer: &Value, output: &str, code: i32) -> Value {
+    run_offered_with(w, token, offer, output, code, &agent_proto::seal::key_pair().1).await
+}
+
+/// [`run_offered`], claiming with the process key whose public half is `public`.
+async fn run_offered_with(w: &World, token: &str, offer: &Value, output: &str, code: i32, public: &str) -> Value {
     let (job, attempt) = (offer["job"].as_str().unwrap(), offer["attempt"].as_u64().unwrap());
-    let (s, start) = call(w, token, &job_url(job, attempt, "claim"), b"{}".to_vec()).await;
+    let (s, start) = call(w, token, &job_url(job, attempt, "claim"), claim_with(public)).await;
     assert_eq!(s, StatusCode::OK, "{start}");
     let grant = start["grant"].as_str().unwrap();
     // The tree opens only with the attempt's grant, never the runner's own token.
@@ -313,7 +325,7 @@ async fn a_runner_not_enabled_for_a_repo_and_an_untrusted_head_get_nothing() {
     assert!(offer(&mut ws_other, 2).await.is_none(), "a runner the repo didn't enable is offered nothing");
     // Its claim of the job finds no such job.
     let (job, attempt) = (o["job"].as_str().unwrap(), o["attempt"].as_u64().unwrap());
-    assert_eq!(call(&w, &other, &job_url(job, attempt, "claim"), b"{}".to_vec()).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&w, &other, &job_url(job, attempt, "claim"), claim_body()).await.0, StatusCode::NOT_FOUND);
     run_offered(&w, &token, &o, "ok\n", 0).await;
     assert_eq!(the(&checks.await.unwrap()).status, CheckStatus::Success);
     // Code from outside the repo never goes to a runner: roll's own runner runs it.
@@ -334,7 +346,7 @@ async fn a_lost_lease_is_rolls_failure_retried_and_the_late_end_is_refused() {
     let checks = check_change(&w, &via, json!({ "src/lib": { "content": "two" } }), true);
     let o = offer(&mut ws, 10).await.unwrap();
     let (job, attempt) = (o["job"].as_str().unwrap().to_string(), o["attempt"].as_u64().unwrap());
-    let (s, _) = call(&w, &token, &job_url(&job, attempt, "claim"), b"{}".to_vec()).await;
+    let (s, _) = call(&w, &token, &job_url(&job, attempt, "claim"), claim_body()).await;
     assert_eq!(s, StatusCode::OK);
     // It never renews: the lease (1.5 s here) lapses, and the run is roll's failure.
     let checks = checks.await.unwrap();
@@ -388,15 +400,13 @@ async fn secrets_go_only_to_a_runner_allowed_their_environment_and_are_masked() 
     assert!(k.summary.as_deref().unwrap().contains("may receive the secrets environment staging"), "{k:?}");
     assert_eq!(secrets.reads.load(Ordering::SeqCst), 0, "nothing was read");
     assert!(offer(&mut ws, 2).await.is_none(), "nothing was offered");
-    // Allowed staging: its values go in that attempt's start, sealed to the key of the process
-    // that said hello (never in the clear), and the log masks them.
-    drop(ws);
-    tokio::time::sleep(code_control::ci_runners::RECONNECT_EVERY).await;
-    let (mut ws, key) = link_keyed(&w, &token).await;
+    // Allowed staging: its values go in that attempt's start, sealed to the key the claiming
+    // process sent with its claim (never in the clear), and the log masks them.
     enable(&w, "box", json!(["staging"])).await;
     let checks = check_change(&w, &via, json!({ "src/lib": { "content": "three" } }), true);
     let o = offer(&mut ws, 10).await.unwrap();
-    let start = run_offered(&w, &token, &o, "token is s3cret-staging-value\n", 0).await;
+    let (key, public) = agent_proto::seal::key_pair();
+    let start = run_offered_with(&w, &token, &o, "token is s3cret-staging-value\n", 0, &public).await;
     assert!(!start.to_string().contains("s3cret"), "a value in the clear: {start}");
     let sealed: agent_proto::SealedSecret = serde_json::from_value(start["sealed_env"].clone()).unwrap();
     let context = agent_proto::ci::Start::seal_context(o["job"].as_str().unwrap(), o["attempt"].as_u64().unwrap() as u32);
@@ -411,7 +421,7 @@ async fn secrets_go_only_to_a_runner_allowed_their_environment_and_are_masked() 
     let checks = check_change(&w, &via, json!({ "src/lib": { "content": "four" } }), true);
     let o = offer(&mut ws, 10).await.unwrap();
     let (job, attempt) = (o["job"].as_str().unwrap().to_string(), o["attempt"].as_u64().unwrap());
-    assert_eq!(call(&w, &token, &job_url(&job, attempt, "claim"), b"{}".to_vec()).await.0, StatusCode::OK);
+    assert_eq!(call(&w, &token, &job_url(&job, attempt, "claim"), claim_body()).await.0, StatusCode::OK);
     let body = json!({ "end": { "kind": "couldnt", "whose": "runner", "why": "disk full near s3cret-staging-value" }, "prepare_ms": 1, "run_ms": 0 });
     assert_eq!(call(&w, &token, &job_url(&job, attempt, "ended"), body.to_string().into_bytes()).await.0, StatusCode::OK);
     let k = the(&checks.await.unwrap()).clone();
@@ -459,6 +469,17 @@ async fn a_runners_passes_stand_only_for_its_own_runs_and_go_when_it_is_disabled
     run_offered(&w, &token, &o, "ok\n", 0).await;
     assert_eq!(the(&checks.await.unwrap()).decision.as_ref().unwrap().kind, DecisionKind::Run, "box's pass doesn't stand with the fallback on");
     w.app.req("PATCH", "/v1/code/repos/acme/web/ci/runners", Some(json!({ "fallback": false })), None).await;
+    enable(&w, "other", json!([])).await;
+    // A job waiting for them when they're disabled ends at once (it never waits out its hour).
+    let waiting = check_change(&w, &via, json!({ "src/lib": { "content": "waits" } }), true);
+    assert!(offer(&mut ws, 10).await.is_some());
+    for name in ["box", "other"] {
+        let (s, _) = w.app.req("DELETE", &format!("/v1/code/repos/acme/web/ci/runners/{name}"), None, None).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+    }
+    let k = the(&tokio::time::timeout(Duration::from_secs(10), waiting).await.expect("the waiting check ends").unwrap()).clone();
+    assert!(k.decision.as_ref().unwrap().errored, "{k:?}");
+    enable(&w, "box", json!([])).await;
     enable(&w, "other", json!([])).await;
     // Disabled (both): their passes are void, and roll's own runner runs it.
     for name in ["box", "other"] {
@@ -551,37 +572,89 @@ async fn a_repo_moved_to_another_owner_keeps_nothing_of_the_old_owners_runner() 
     assert!(offer(&mut ws, 2).await.is_none(), "box is offered nothing of beta's");
     let left: i64 = w.app.code.db.sql().query_row("SELECT COUNT(*) FROM ci_runner_results", (), |r| r.get(0)).unwrap();
     assert_eq!(left, 0);
+    // A job queued with the route read just before the move (acme's, for box) isn't written.
+    let box_id = w.app.code.db.sql().query_row("SELECT id FROM ci_runners WHERE name = 'box'", (), |r| r.get::<_, String>(0)).unwrap();
+    let stale = code_control::ci_runners::store::JobRow {
+        id: "cij_stale".into(),
+        repo_id: w.repo.id.clone(),
+        owner_id: w.repo.owner_id.clone(),
+        run: 0,
+        check: "test".into(),
+        changeset: "cs_0".into(),
+        environment: None,
+        runners: vec![box_id],
+        image: "busybox".into(),
+        cpus: 1.0,
+        memory_mb: 512,
+        attempt: 0,
+        runner_id: None,
+        lease_until: None,
+        state: "waiting".into(),
+        grant_hash: None,
+        deadline: i64::MAX / 2,
+        end: None,
+    };
+    assert_eq!(code_control::ci_runners::store::insert_job(w.app.code.db.sql(), &stale).unwrap(), None);
+    assert!(offer(&mut ws, 2).await.is_none());
 }
 
 #[tokio::test]
-async fn a_tree_is_fetched_at_most_twice_and_few_are_packed_at_once() {
-    let w = world_with("[checks.a]\nimage = \"busybox\"\nrun = \"a\"\n[checks.b]\nimage = \"busybox\"\nrun = \"b\"\n", |c| c.tree_builds = 1).await;
+async fn a_stalled_tree_answer_holds_up_no_other_owner_and_a_tree_goes_at_most_twice() {
+    let two = "[checks.a]\nimage = \"busybox\"\nrun = \"a\"\n[checks.b]\nimage = \"busybox\"\nrun = \"b\"\n";
+    let w = world_with(two, |c| {
+        c.tree_builds = 1;
+        c.tree_answers = 3;
+        c.tree_answers_per_owner = 1;
+        c.tree_answer_deadline = Duration::from_secs(2);
+    })
+    .await;
     let token = register(&w, "box").await;
     enable(&w, "box", json!([])).await;
     let mut ws = link(&w, &token).await;
     let via = Arc::new(Via::default());
     let _checks = check_change(&w, &via, json!({ "src/lib": { "content": "two" } }), true);
     let (o1, o2) = (offer(&mut ws, 10).await.unwrap(), offer(&mut ws, 10).await.unwrap());
-    let grant = |o: &Value| {
-        let (w, token, o) = (&w, &token, o.clone());
+    // Another owner, its runner and its job on the same node.
+    w.app.repo("beta", "api").await;
+    let beta = w.app.code.find_repo("beta", "api").unwrap();
+    land(&w.app.code, &beta, json!({ "roll.toml": { "content": "[checks.c]\nimage = \"busybox\"\nrun = \"c\"\n" } })).await;
+    let (s, v) = w.app.req("POST", "/v1/code/owners/beta/ci/runners", Some(json!({ "name": "bee" })), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let bee = v["token"].as_str().unwrap().to_string();
+    assert_eq!(w.app.req("PUT", "/v1/code/repos/beta/api/ci/runners/bee", Some(json!({})), None).await.0, StatusCode::OK);
+    let mut ws_bee = link(&w, &bee).await;
+    let _beta_checks = check_change_in(&w, &beta, &via, json!({ "x": { "content": "x" } }), true);
+    let o3 = offer(&mut ws_bee, 10).await.unwrap();
+    let grant = |token: &str, o: &Value| {
+        let (w, token, o) = (&w, token.to_string(), o.clone());
         async move {
             let (job, attempt) = (o["job"].as_str().unwrap().to_string(), o["attempt"].as_u64().unwrap());
-            let (s, start) = call(w, token, &job_url(&job, attempt, "claim"), b"{}".to_vec()).await;
+            let (s, start) = call(w, &token, &job_url(&job, attempt, "claim"), claim_body()).await;
             assert_eq!(s, StatusCode::OK, "{start}");
             (job_url(&job, attempt, "tree"), start["grant"].as_str().unwrap().to_string())
         }
     };
-    let (t1, g1) = grant(&o1).await;
-    let (t2, g2) = grant(&o2).await;
+    let (t1, g1) = grant(&token, &o1).await;
+    let (t2, g2) = grant(&token, &o2).await;
+    let (t3, g3) = grant(&bee, &o3).await;
     let get = |path: &str, grant: &str| Request::builder().method("GET").uri(path).header("authorization", format!("Bearer {grant}")).body(Body::empty()).unwrap();
-    // One tree is being sent (its answer not read yet): another waits its turn (503).
-    let first = w.app.send(get(&t1, &g1)).await;
-    assert_eq!(first.status(), StatusCode::OK);
-    let busy = w.app.send(get(&t2, &g2)).await;
-    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let bytes = axum::body::to_bytes(first.into_body(), 64 << 20).await.unwrap();
-    assert_eq!(&bytes[..2], &[0x1f, 0x8b]);
-    // The 503 spent nothing: the second tree still has both its fetches.
+    // A wrong grant spends nothing: no place, no permit, no fetch.
+    for _ in 0..10 {
+        assert_eq!(w.app.send(get(&t1, "rlg_junk")).await.status(), StatusCode::UNAUTHORIZED);
+    }
+    // One of acme's answers is being read slowly (not at all, here): acme's next waits (503)…
+    let stalled = w.app.send(get(&t1, &g1)).await;
+    assert_eq!(stalled.status(), StatusCode::OK);
+    assert_eq!(w.app.send(get(&t2, &g2)).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    // …but another owner's isn't held up.
+    let r = w.app.send(get(&t3, &g3)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(&axum::body::to_bytes(r.into_body(), 64 << 20).await.unwrap()[..2], &[0x1f, 0x8b]);
+    // Past its deadline the stalled answer ends (in an error, never as a whole tree) and its place
+    // is acme's again.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(axum::body::to_bytes(stalled.into_body(), 64 << 20).await.is_err(), "a stalled answer past its deadline ends in an error");
+    // The 503 spent nothing: the second tree still has both its fetches; a third is refused.
     for _ in 0..2 {
         let r = w.app.send(get(&t2, &g2)).await;
         assert_eq!(r.status(), StatusCode::OK);
@@ -600,14 +673,17 @@ async fn a_runner_that_floods_roll_is_slowed_and_cut_off() {
         Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS),
         other => panic!("a second link at once: {:?}", other.map(|_| ())),
     }
-    // Job calls past its budget (here 1 a second, 10 at once) are answered 429.
+    // Job calls past its budget (here 1 a second, 10 at once) are answered 429…
     let mut slowed = 0;
     for _ in 0..20 {
-        if call(&w, &token, &job_url("cij_none", 1, "renew"), b"{}".to_vec()).await.0 == StatusCode::TOO_MANY_REQUESTS {
+        if call(&w, &token, &job_url("cij_none", 1, "ended"), b"{}".to_vec()).await.0 == StatusCode::TOO_MANY_REQUESTS {
             slowed += 1;
         }
     }
     assert!(slowed >= 9, "{slowed} of 20 refused");
+    // …while its renewals, a budget of their own, still go through (busy jobs' output can't
+    // starve another job's lease).
+    assert_eq!(call(&w, &token, &job_url("cij_none", 1, "renew"), b"{}".to_vec()).await.0, StatusCode::NOT_FOUND);
     // A link sending far more frames than a runner needs is closed.
     for _ in 0..=code_control::ci_runners::link::MAX_FRAMES {
         if ws.send(Message::text(json!({ "type": "pong" }).to_string())).await.is_err() {
@@ -638,7 +714,7 @@ async fn a_stopped_runs_output_up_to_the_stop_is_kept() {
     let checks = check_change(&w, &via, json!({ "src/lib": { "content": "two" } }), true);
     let o = offer(&mut ws, 10).await.unwrap();
     let (job, attempt) = (o["job"].as_str().unwrap().to_string(), o["attempt"].as_u64().unwrap());
-    assert_eq!(call(&w, &token, &job_url(&job, attempt, "claim"), b"{}".to_vec()).await.0, StatusCode::OK);
+    assert_eq!(call(&w, &token, &job_url(&job, attempt, "claim"), claim_body()).await.0, StatusCode::OK);
     assert_eq!(call(&w, &token, &format!("{}?seq=1", job_url(&job, attempt, "output")), b"before the stop\n".to_vec()).await.0, StatusCode::OK);
     // A person cancels the change's run while it goes.
     let runs = w.app.code.db.ci_runs(&w.repo.id, &code_control::ci::RunFilter { limit: 10, ..Default::default() }).unwrap();
@@ -669,4 +745,45 @@ async fn a_stopped_runs_output_up_to_the_stop_is_kept() {
     let text = log_text(&w, &k).await;
     assert!(text.contains("before the stop") && text.contains("killed after this"), "{text}");
     assert_eq!(run_record(&w, &k).await["log"]["incomplete"], false);
+}
+
+#[tokio::test]
+async fn one_token_on_two_processes_each_gets_its_own_sealed_values_and_the_newer_link_wins() {
+    let toml = "[checks.a]\nimage = \"busybox\"\nrun = \"a\"\nsecrets = \"staging\"\n[checks.b]\nimage = \"busybox\"\nrun = \"b\"\nsecrets = \"staging\"\n";
+    let w = world(toml).await;
+    let via = Arc::new(Via { here: AtomicUsize::new(0), secrets: Some(Arc::new(Secrets::default())) });
+    let token = register(&w, "box").await;
+    enable(&w, "box", json!(["staging"])).await;
+    let mut ws_a = link(&w, &token).await;
+    let checks = check_change(&w, &via, json!({ "src/lib": { "content": "two" } }), true);
+    let (o1, o2) = (offer(&mut ws_a, 10).await.unwrap(), offer(&mut ws_a, 10).await.unwrap());
+    // Two processes with the same token claim one job each, each with its own key.
+    let (key_a, public_a) = agent_proto::seal::key_pair();
+    let (key_b, public_b) = agent_proto::seal::key_pair();
+    let start_a = run_offered_with(&w, &token, &o1, "a\n", 0, &public_a).await;
+    let start_b = run_offered_with(&w, &token, &o2, "b\n", 0, &public_b).await;
+    let opens = |start: &Value, o: &Value, key: &[u8; 32]| {
+        let sealed: agent_proto::SealedSecret = serde_json::from_value(start["sealed_env"].clone()).unwrap();
+        let context = agent_proto::ci::Start::seal_context(o["job"].as_str().unwrap(), o["attempt"].as_u64().unwrap() as u32);
+        agent_proto::seal::open_with(key, &context, &sealed).is_ok()
+    };
+    assert!(opens(&start_a, &o1, &key_a) && opens(&start_b, &o2, &key_b), "each opens its own");
+    assert!(!opens(&start_a, &o1, &key_b) && !opens(&start_b, &o2, &key_a), "neither opens the other's");
+    let checks = checks.await.unwrap();
+    assert!(checks.iter().all(|k| k.status == CheckStatus::Success), "{checks:?}");
+    // The newer process's link replaces the older one's (which stops), wherever each is held.
+    tokio::time::sleep(code_control::ci_runners::RECONNECT_EVERY).await;
+    let _ws_b = link(&w, &token).await;
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws_a.next().await {
+                Some(Ok(Message::Close(c))) => return c.map(|c| u16::from(c.code)),
+                Some(Ok(_)) => continue,
+                _ => return None,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(closed, Some(4409));
 }

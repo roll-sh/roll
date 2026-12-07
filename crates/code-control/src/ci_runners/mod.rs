@@ -53,12 +53,22 @@ pub struct RunnerConfig {
     pub claim_wait: Duration,
     /// Without it, how long it waits before roll gives up on it as its own failure (an hour).
     pub wait: Duration,
-    /// Trees packed for runners at once on a node (each streamed, with bounded memory): past it a
-    /// fetch is answered 503 and tried again.
+    /// Trees packed for runners at once on a node (packing only: the permit lives as long as the
+    /// pack, whatever the caller does). Past it a fetch is answered 503 and tried again.
     pub tree_builds: usize,
-    /// One runner's job calls (claims, renewals, output, ends, trees) a second on a node, with a
-    /// burst of ten times as many.
+    /// Tree answers (a packed file, then its stream) held at once on a node, and by one owner's
+    /// runners: each holds a file of up to 2 GiB until it's read or its deadline passes.
+    pub tree_answers: usize,
+    pub tree_answers_per_owner: usize,
+    /// How long one tree answer may take, packing and streaming: past it the body ends and its
+    /// file goes, however slowly it's read.
+    pub tree_answer_deadline: Duration,
+    /// One runner's job calls (claims, output, ends, trees) a second on a node, with a burst of
+    /// ten times as many.
     pub calls_per_sec: u32,
+    /// Its renewals a second, a budget of their own (a burst of four times as many): busy jobs'
+    /// output never starves another job's lease.
+    pub renews_per_sec: u32,
     /// The output one runner may send a node a second (bytes), with a burst of four times it.
     pub output_per_sec: u64,
 }
@@ -69,8 +79,12 @@ impl Default for RunnerConfig {
             lease: Duration::from_secs(30),
             claim_wait: Duration::from_secs(60),
             wait: Duration::from_secs(3600),
-            tree_builds: 4,
+            tree_builds: 2,
+            tree_answers: 4,
+            tree_answers_per_owner: 2,
+            tree_answer_deadline: Duration::from_secs(600),
             calls_per_sec: 20,
+            renews_per_sec: 5,
             output_per_sec: 4 << 20,
         }
     }
@@ -84,7 +98,35 @@ pub const RECONNECT_EVERY: Duration = Duration::from_secs(2);
 struct Budget {
     calls: f64,
     bytes: f64,
+    renews: f64,
     at: std::time::Instant,
+}
+
+/// Tree answers held on this node: in all, and per owner.
+#[derive(Default)]
+pub(crate) struct Answers {
+    total: usize,
+    by_owner: HashMap<String, usize>,
+}
+
+/// One tree answer's place ([`Runners::answer`]): given back when it's dropped (the answer read,
+/// abandoned, or past its deadline).
+pub(crate) struct AnswerSlot {
+    answers: Arc<Mutex<Answers>>,
+    owner: String,
+}
+
+impl Drop for AnswerSlot {
+    fn drop(&mut self) {
+        let mut a = self.answers.lock();
+        a.total = a.total.saturating_sub(1);
+        if let Some(n) = a.by_owner.get_mut(&self.owner) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                a.by_owner.remove(&self.owner);
+            }
+        }
+    }
 }
 
 /// The most a job may take to prepare on its runner (the tree, the image), beyond its timeout.
@@ -97,7 +139,9 @@ const STOP_DRAIN: Duration = Duration::from_secs(15);
 
 /// What the link and the job calls hand a run waiting on this node.
 pub(crate) enum Event {
-    Claimed { runner: store::RunnerRow, attempt: i64, reply: oneshot::Sender<Result<Start, Error>> },
+    /// `seal_key`: the public key the claiming process sent with its claim (what this attempt's
+    /// values are sealed to).
+    Claimed { runner: store::RunnerRow, attempt: i64, seal_key: String, reply: oneshot::Sender<Result<Start, Error>> },
     Output { attempt: i64, seq: u64, data: bytes::Bytes, reply: oneshot::Sender<Result<(), Error>> },
     Renewed { attempt: i64 },
     Ended { attempt: i64, ended: Ended },
@@ -121,6 +165,8 @@ pub struct Runners {
     connects: Mutex<HashMap<String, std::time::Instant>>,
     /// Tree builds going on here ([`RunnerConfig::tree_builds`] at most).
     trees: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
+    /// Tree answers held here ([`RunnerConfig::tree_answers`], per owner too).
+    answers: Arc<Mutex<Answers>>,
 }
 
 impl Runners {
@@ -131,25 +177,49 @@ impl Runners {
     /// Spend `calls` job calls and `bytes` of output of `runner`'s budget: how long to wait first
     /// when it doesn't have them (the call is refused, 429).
     pub(crate) fn spend(&self, cfg: &RunnerConfig, runner: &str, calls: f64, bytes: f64) -> Result<(), Duration> {
+        self.spend_all(cfg, runner, calls, bytes, 0.0)
+    }
+
+    /// A renewal, from the runner's budget of renewals (never the calls' or output's).
+    pub(crate) fn spend_renewal(&self, cfg: &RunnerConfig, runner: &str) -> Result<(), Duration> {
+        self.spend_all(cfg, runner, 0.0, 0.0, 1.0)
+    }
+
+    fn spend_all(&self, cfg: &RunnerConfig, runner: &str, calls: f64, bytes: f64, renews: f64) -> Result<(), Duration> {
         let (rate, burst) = (f64::from(cfg.calls_per_sec.max(1)), f64::from(cfg.calls_per_sec.max(1)) * 10.0);
         let (brate, bburst) = (cfg.output_per_sec.max(1) as f64, cfg.output_per_sec.max(1) as f64 * 4.0);
+        let (rrate, rburst) = (f64::from(cfg.renews_per_sec.max(1)), f64::from(cfg.renews_per_sec.max(1)) * 4.0);
         let mut all = self.budgets.lock();
         if all.len() > 100_000 {
             all.clear();
         }
         let now = std::time::Instant::now();
-        let b = all.entry(runner.to_string()).or_insert(Budget { calls: burst, bytes: bburst, at: now });
+        let b = all.entry(runner.to_string()).or_insert(Budget { calls: burst, bytes: bburst, renews: rburst, at: now });
         let dt = now.saturating_duration_since(b.at).as_secs_f64();
         b.at = now;
         b.calls = (b.calls + dt * rate).min(burst);
         b.bytes = (b.bytes + dt * brate).min(bburst);
-        if b.calls < calls || b.bytes < bytes {
-            let wait = ((calls - b.calls).max(0.0) / rate).max((bytes - b.bytes).max(0.0) / brate);
+        b.renews = (b.renews + dt * rrate).min(rburst);
+        if b.calls < calls || b.bytes < bytes || b.renews < renews {
+            let wait = ((calls - b.calls).max(0.0) / rate).max((bytes - b.bytes).max(0.0) / brate).max((renews - b.renews).max(0.0) / rrate);
             return Err(Duration::from_secs_f64(wait.clamp(0.1, 60.0)));
         }
         b.calls -= calls;
         b.bytes -= bytes;
+        b.renews -= renews;
         Ok(())
+    }
+
+    /// A place for one tree answer of `owner`'s, when the node and that owner have one free.
+    pub(crate) fn answer(&self, cfg: &RunnerConfig, owner: &str) -> Option<AnswerSlot> {
+        let mut a = self.answers.lock();
+        let mine = a.by_owner.get(owner).copied().unwrap_or(0);
+        if a.total >= cfg.tree_answers.max(1) || mine >= cfg.tree_answers_per_owner.max(1) {
+            return None;
+        }
+        a.total += 1;
+        *a.by_owner.entry(owner.to_string()).or_insert(0) += 1;
+        Some(AnswerSlot { answers: self.answers.clone(), owner: owner.to_string() })
     }
 
     /// Whether a link of `runner` may open here now ([`RECONNECT_EVERY`]).
@@ -335,8 +405,16 @@ impl Code {
         let (tx, rx) = mpsc::channel(16);
         self.ci_runners.waiters.lock().insert(id.clone(), tx);
         let guard = Giveup { code: self, id: id.clone(), armed: true };
-        if let Err(e) = store::insert_job(self.db.sql(), &row) {
-            return Dispatched::Couldnt { cause: Cause::Roll, about: None, why: format!("queueing it for a runner: {e}"), runner: None };
+        // Written only if, in that same write, the repo is still its owner's and each runner still
+        // enabled there (a transfer or a disable since the route was read is never offered).
+        let mut row = row;
+        match store::insert_job(self.db.sql(), &row) {
+            Ok(Some(runners)) => row.runners = runners,
+            Ok(None) => {
+                let why = format!("{} moved to another owner, or its runners were disabled, while its job was queued", job.repo.full_name());
+                return Dispatched::Couldnt { cause: Cause::Roll, about: None, why, runner: None };
+            }
+            Err(e) => return Dispatched::Couldnt { cause: Cause::Roll, about: None, why: format!("queueing it for a runner: {e}"), runner: None },
         }
         self.ci_runners.wake.notify_waiters();
         let r = self.ci_runner_job(&job, &row, rx, fallback, log, out, secrets).await;
@@ -364,7 +442,7 @@ impl Code {
                 _ = tokio::time::sleep(Duration::from_secs(1)) => None,
             };
             match ev {
-                Some(Event::Claimed { runner, attempt, reply }) => match self.ci_runner_start(job, row, &runner, attempt, log, secrets).await {
+                Some(Event::Claimed { runner, attempt, seal_key, reply }) => match self.ci_runner_start(job, row, &runner, attempt, &seal_key, log, secrets).await {
                     Ok((start, masks)) => {
                         let _ = reply.send(Ok(start));
                         break (runner, attempt, masks);
@@ -373,8 +451,13 @@ impl Code {
                         let _ = store::unclaim(self.db.sql(), &row.id, attempt, &runner.id);
                         let _ = reply.send(Err(Error::Conflict(why)));
                     }
+                    // Its claim was given up while it started (too slow): another attempt may hold
+                    // the job now, so nothing of that one is touched; the run waits on.
+                    Err(Startless::Superseded) => {
+                        let _ = reply.send(Err(Error::Conflict("this attempt was given up before it started".into())));
+                    }
                     Err(Startless::Couldnt(cause, about, why)) => {
-                        let _ = store::cancel(self.db.sql(), &row.id);
+                        let _ = store::give_up(self.db.sql(), &row.id, attempt, &runner.id);
                         let _ = reply.send(Err(Error::Conflict("the job can't start".into())));
                         return Dispatched::Couldnt { cause, about, why, runner: Some(RanOn { id: runner.id, name: runner.name }) };
                     }
@@ -532,7 +615,8 @@ impl Code {
     /// A claimed attempt starts: the runner may still receive the check's environment, its values
     /// are read (for this attempt only), the log is armed with them, and the attempt gets its
     /// grant.
-    async fn ci_runner_start(&self, job: &RunnerJob<'_>, row: &JobRow, runner: &store::RunnerRow, attempt: i64, log: &RunLog, secrets: Option<&Arc<dyn SecretEnv>>) -> Result<(Start, Vec<String>), Startless> {
+    #[allow(clippy::too_many_arguments)]
+    async fn ci_runner_start(&self, job: &RunnerJob<'_>, row: &JobRow, runner: &store::RunnerRow, attempt: i64, seal_key: &str, log: &RunLog, secrets: Option<&Arc<dyn SecretEnv>>) -> Result<(Start, Vec<String>), Startless> {
         let enabled = store::enabled(self.db.sql(), &row.repo_id).map_err(|e| Startless::Couldnt(Cause::Roll, None, format!("reading the repo's runners: {e}")))?;
         let Some(e) = enabled.iter().find(|e| e.runner.id == runner.id) else { return Err(Startless::Declined("the runner isn't enabled for the repo any more".into())) };
         let env = job.env.clone();
@@ -572,32 +656,31 @@ impl Code {
         if let Some(why) = crate::ci::logs::too_many_to_mask(&masks) {
             return Err(Startless::Couldnt(Cause::Spec, Some(About::Secrets), why));
         }
-        // The values go sealed to the key the runner's process made (its hello): a proxy or a log
-        // of this answer holds nothing.
+        // The values go sealed to the key the claiming process sent with this claim: a proxy or a
+        // log of this answer holds nothing, and only that process opens them.
         let sealed_env = if values.is_empty() {
             None
         } else {
-            let Some(key) = runner.seal_key.as_deref() else {
-                return Err(Startless::Couldnt(Cause::Roll, None, format!("runner {} sent no seal key for its values: update roll on it", runner.name)));
-            };
             let plain = zeroize::Zeroizing::new(serde_json::to_string(&values).unwrap_or_default());
-            match agent_proto::seal::seal_with(key, &Start::seal_context(&row.id, attempt as u32), &plain) {
+            match agent_proto::seal::seal_with(seal_key, &Start::seal_context(&row.id, attempt as u32), &plain) {
                 Ok(s) => Some(s),
-                Err(e) => return Err(Startless::Couldnt(Cause::Roll, None, format!("sealing the values to runner {}: {e}", runner.name))),
+                Err(e) => return Err(Startless::Declined(format!("the claim's seal key: {e}"))),
             }
         };
         drop(values);
-        // Armed before the runner can send anything: output taken from here on is masked.
-        log.mask(&masks);
         let grant = format!("rlg_{}", crate::chatops::random_hex(24));
         let lease = self.config.ci_runners.lease;
         let until = code_sql::now_ms() + lease.as_millis() as i64;
         let deadline = code_sql::now_ms() + (job.timeout + PREPARE).as_millis() as i64;
         match store::start(self.db.sql(), &row.id, attempt, &runner.id, &crate::hash_token(&grant), until, deadline) {
             Ok(true) => {}
-            Ok(false) => return Err(Startless::Couldnt(Cause::Roll, None, format!("runner {}'s attempt was lost before it started", runner.name))),
+            // Fenced: this attempt isn't the job's claimed one any more.
+            Ok(false) => return Err(Startless::Superseded),
             Err(e) => return Err(Startless::Couldnt(Cause::Roll, None, format!("starting its attempt: {e}"))),
         }
+        // Armed once its attempt started, before the runner can send anything: output taken from
+        // here on is masked (and a superseded start never armed it).
+        log.mask(&masks);
         let start = Start {
             job: row.id.clone(),
             attempt: attempt as u32,
@@ -621,6 +704,8 @@ impl Code {
 enum Startless {
     /// Not for this runner after all: the job waits for another claim.
     Declined(String),
+    /// Its claim was given up while it started: another attempt may hold the job now.
+    Superseded,
     /// The run can't happen.
     Couldnt(Cause, Option<About>, String),
 }
