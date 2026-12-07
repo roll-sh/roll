@@ -141,7 +141,7 @@ pub struct Cipher {
     pub context: Option<String>,
 }
 
-fn version_aad(project: &str, id: &str, v: u32) -> String {
+pub(crate) fn version_aad(project: &str, id: &str, v: u32) -> String {
     format!("roll-secrets:transit:{project}:{id}:{v}")
 }
 

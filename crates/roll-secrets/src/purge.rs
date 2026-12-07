@@ -7,11 +7,11 @@
 //! stale one carries none (requests.rs, `drop_values`). A project's `history_days` purges what's
 //! older than that, never a secret's current version.
 //!
-//! It isn't crypto-shredding: the project's data key, which opened the dropped ciphertext, still
-//! exists. A copy of the database from before the purge (a backup, a snapshot, point-in-time
-//! recovery) still holds the ciphertext and the data key sealed by the deployment key: whoever
-//! has both that copy and the deployment key that sealed its data key can read the value, until
-//! that deployment key is destroyed (docs/secrets.md, "Purge and retention").
+//! It isn't crypto-shredding: a copy of the database from before the purge (a backup, a snapshot,
+//! point-in-time recovery) still holds the ciphertext and the data key that sealed it, sealed by
+//! the deployment key. Rotating the project's data key (data_keys.rs) doesn't reach the copy,
+//! which holds the older key too: only destroying the deployment key that sealed the copy's data
+//! key, or the customer's KMS key that wrapped it, does (docs/secrets.md, "Purge and retention").
 
 use crate::access::{Action, Caller, Scope};
 use crate::{Error, Result, Secrets, audit, envs, names, requests};

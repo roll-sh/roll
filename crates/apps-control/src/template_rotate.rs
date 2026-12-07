@@ -379,8 +379,8 @@ impl Apps {
     /// (a new service's first deploy; a volume restored from before it) or given its password
     /// again, so the variables and the server agree. A service made before it had one gets one,
     /// and links get it from their next deploy. Not on the first start itself (an init script):
-    /// the image's init phase listens on 127.0.0.1 only, which a longer one makes roll's start
-    /// check refuse.
+    /// the image's init phase listens on 127.0.0.1 only, and one longer than the start check's
+    /// grace for that (10 s) fails the start.
     pub(crate) async fn mongodb_app_user(self: &Arc<Self>, service: &str, env: &str) {
         let k = key(service, env);
         // A rotation in progress owns the users.
