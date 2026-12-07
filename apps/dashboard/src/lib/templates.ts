@@ -37,7 +37,7 @@ export const TEMPLATES: Template[] = [
   { id: "listmonk", name: "Listmonk", blurb: "Newsletters and mailing lists", with: "Postgres", rollToml: listmonk },
   { id: "mysql", name: "MySQL", blurb: "MySQL 8.4, private to the project", with: "a volume, backed up daily", rollToml: mysql, database: true },
   { id: "mongodb", name: "MongoDB", blurb: "MongoDB 8, private to the project", with: "a volume, backed up daily", rollToml: mongodb, database: true },
-  { id: "rabbitmq", name: "RabbitMQ", blurb: "RabbitMQ 4 message broker, private to the project", with: "a volume, backed up daily", rollToml: rabbitmq, database: true },
+  { id: "rabbitmq", name: "RabbitMQ", blurb: "Your own RabbitMQ 4 broker, private to the project", with: "a volume, backed up daily", rollToml: rabbitmq, database: true },
 ];
 
 export const template = (id: string | undefined): Template | undefined => TEMPLATES.find((t) => t.id === id);
