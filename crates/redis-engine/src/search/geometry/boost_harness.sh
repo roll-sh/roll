@@ -8,7 +8,7 @@
 #   crates/redis-engine/src/search/geometry/boost_harness.sh [workdir]   # default /tmp/roll-boost-harness
 #   ROLL_GEO_HARNESS="docker exec -i roll-boost-harness /w/harness" ROLL_GEO_HSEEDS=1-1000 \
 #     cargo test --release -p redis-engine --lib geometry::harnessdiff -- --ignored --nocapture
-#   docker rm -f roll-boost-harness; rm -rf /tmp/roll-boost-harness                # cleanup
+#   docker rm -fv roll-boost-harness; rm -rf /tmp/roll-boost-harness                # cleanup
 #
 # Line protocol on stdin, one reply line per command:
 #   C F|S            coordinate system (FLAT cartesian, SPHERICAL geographic<degree>)
@@ -278,7 +278,7 @@ int main() {
   std::cout.flush();
 }
 CPP
-docker rm -f "$NAME" >/dev/null 2>&1 || true
+docker rm -fv "$NAME" >/dev/null 2>&1 || true
 docker run -d --name "$NAME" -v "$W:/w" alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2 sleep infinity >/dev/null
 docker exec "$NAME" sh -c 'apk add --no-cache clang21 g++ musl-dev >/dev/null && cd /w &&
   clang++ -std=c++20 -O3 -fno-strict-aliasing -march=armv8-a+lse -mtune=neoverse-n1 -I boost_1_88_0 -o harness harness.cpp'

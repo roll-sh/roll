@@ -683,6 +683,7 @@ function SqlConsole({ branch }: { branch: Branch }) {
         <textarea
           ref={ref}
           value={sql}
+          aria-label="SQL"
           spellCheck={false}
           onChange={(e) => setSql(e.target.value)}
           onKeyDown={(e) => {

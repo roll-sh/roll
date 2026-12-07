@@ -54,6 +54,9 @@ module RollSecrets
       @no_delta = false
       @project_lock = Mutex.new
       @relogin = nil
+      # One kept connection per thread (see session).
+      @sessions = {}
+      @sessions_lock = Mutex.new
     end
 
     # Names the API and the project, never the token.
@@ -215,7 +218,8 @@ module RollSecrets
     # leases every +renew_every+ seconds meanwhile (as +roll run --watch+ does), until +stop+ (a
     # RollSecrets::Stop) is set. It long-polls the digest, so a change arrives within a second or
     # two; a server that answers at once is asked again every +every+ seconds. Values that don't
-    # resolve never reach the block: what's running keeps the previous ones. Errors go to
+    # resolve never reach the block: what's running keeps the previous ones, and they're read again
+    # after a backoff until they resolve. Errors go to
     # +on_error+ and the watch goes on; a read that failed is tried again after a wait
     # (Client.watch_backoff), and the watch never stops by itself.
     def watch(env, path: "", consumer: nil, every: 5.0, renew_every: 600.0, on_error: nil, stop: nil, &on_change)
@@ -240,7 +244,12 @@ module RollSecrets
           begin
             now = digest(env, path: path, since: last, wait: wait)
             break if stop.set? # stopped while the poll was held: nothing more is called back
-            v = consumer ? resolve(env, consumer, path: path) : delta_values(env, path, answer) if now != last
+            if now != last
+              v = consumer ? resolve(env, consumer, path: path) : delta_values(env, path, answer)
+              # A read that failed: +last+ stays, so it's read again after the backoff, whether or
+              # not the digest moves again (it may not when a link recovers), as +roll run --watch+.
+              raise SecretsError.new("#{env} doesn't resolve: " + v.problems.map { |p| "#{p.key}: #{p.problem}" }.join("; "), 409, "unresolved") unless v.problems.empty?
+            end
           rescue StandardError => e
             # Never at once after a failed read: the digest still differs, so that would loop.
             failures += 1
@@ -256,13 +265,6 @@ module RollSecrets
             last = now
             # The next poll is a long one, held until the next change.
             again = true
-            unless v.problems.empty?
-              if before.nil? # nothing running yet: try again after +every+
-                last = nil
-                again = false
-              end
-              raise SecretsError.new("#{env} doesn't resolve: " + v.problems.map { |p| "#{p.key}: #{p.problem}" }.join("; "), 409, "unresolved")
-            end
             leases = v.leases
             begin
               on_change.call(v)
@@ -528,31 +530,76 @@ module RollSecrets
     end
 
     # [status, body, ETag, reason, a 429's Retry-After in seconds]: a success's body read up to ANSWER_LIMIT (more is an error), an
-    # error's up to ERROR_LIMIT (the rest isn't read).
+    # error's up to ERROR_LIMIT (the rest isn't read). Sent on this thread's kept connection; one
+    # whose answer wasn't read whole, or that failed, is closed (the next request opens another).
     def request_once(method, url, headers, data, wait: 0)
       uri = URI(url)
       req = Net::HTTPGenericRequest.new(method, !data.nil?, true, uri.request_uri, headers)
       req.body = data if data
-      Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: @timeout, read_timeout: @timeout + wait, write_timeout: @timeout) do |http|
-        http.request(req) do |res|
-          status = res.code.to_i
-          limit = status.between?(200, 299) ? ANSWER_LIMIT : ERROR_LIMIT
-          text = String.new
-          catch(:full) do
-            res.read_body do |chunk|
-              room = limit - text.bytesize
-              if chunk.bytesize > room
-                raise SecretsError.new("the answer is larger than #{ANSWER_LIMIT >> 20} MiB", 502) if limit == ANSWER_LIMIT
-                text << chunk.byteslice(0, room)
-                throw :full
-              end
-              text << chunk
+      http = session(uri)
+      http.read_timeout = @timeout + wait
+      whole = false
+      answer = nil
+      http.request(req) do |res|
+        status = res.code.to_i
+        limit = status.between?(200, 299) ? ANSWER_LIMIT : ERROR_LIMIT
+        text = String.new
+        whole = true
+        catch(:full) do
+          res.read_body do |chunk|
+            room = limit - text.bytesize
+            if chunk.bytesize > room
+              whole = false
+              raise SecretsError.new("the answer is larger than #{ANSWER_LIMIT >> 20} MiB", 502) if limit == ANSWER_LIMIT
+              text << chunk.byteslice(0, room)
+              throw :full
             end
+            text << chunk
           end
-          after = res["Retry-After"].to_s.strip if status == 429
-          return [status, text.force_encoding(Encoding::UTF_8), res["ETag"], res.message, after&.match?(/\A\d{1,9}\z/) ? after.to_i : nil]
+        end
+        after = res["Retry-After"].to_s.strip if status == 429
+        answer = [status, text.force_encoding(Encoding::UTF_8), res["ETag"], res.message, after&.match?(/\A\d{1,9}\z/) ? after.to_i : nil]
+      end
+      answer
+    ensure
+      drop_session(http) if http && !whole
+    end
+
+    # This thread's connection to +uri+'s origin, kept between requests (no handshake each time):
+    # Net::HTTP opens a new one when the server closed it, through the proxy the environment names
+    # (+https_proxy+, +no_proxy+), and follows no redirect. Retries are this client's own (reads
+    # only), never Net::HTTP's. Threads that ended leave theirs, closed, when another opens one.
+    # :nodoc:
+    def session(uri)
+      origin = [uri.scheme, uri.host, uri.port]
+      @sessions_lock.synchronize do
+        kept = @sessions[Thread.current]
+        return kept[1] if kept && kept[0] == origin && kept[1].started?
+        @sessions.delete_if do |t, (_, h)|
+          next false if t.alive? && t != Thread.current
+          finish(h)
+          true
         end
       end
+      http = Net::HTTP.new(uri.host, uri.port)
+      http.use_ssl = uri.scheme == "https"
+      http.open_timeout = @timeout
+      http.write_timeout = @timeout
+      http.max_retries = 0
+      http.start
+      @sessions_lock.synchronize { @sessions[Thread.current] = [origin, http] }
+      http
+    end
+
+    def drop_session(http) # :nodoc:
+      @sessions_lock.synchronize { @sessions.delete(Thread.current) if @sessions[Thread.current]&.last.equal?(http) }
+      finish(http)
+    end
+
+    def finish(http) # :nodoc:
+      http.finish if http.started?
+    rescue IOError
+      nil
     end
 
     REDIRECTS = [301, 302, 303, 307, 308].freeze

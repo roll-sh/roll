@@ -90,7 +90,10 @@ func (o *operator) read(ctx context.Context, rs *rollSecret, l login, c *secrets
 	o.mu.Unlock()
 	// Passes run one at a time, so nothing else uses r meanwhile.
 	r.c.Token = c.Token
-	return r.c.Values(ctx, rs.Spec.Environment, rs.Spec.Path)
+	// Never a dynamic credential: each read would issue one, whose lease ends at its TTL without
+	// moving the digest, and a Secret's copy (in pods' env, until they restart) would go stale with
+	// nothing saying so. Those keys are left out, named in the status and a Warning event.
+	return r.c.Values(ctx, rs.Spec.Environment, rs.Spec.Path, secrets.WithoutDynamic())
 }
 
 // What a RollSecret's watch long-polls: its environment and folder, as its login reads them,
@@ -468,6 +471,11 @@ func (o *operator) sync(ctx context.Context, rs *rollSecret) (rollStatus, error)
 	// earlier error, or a key rewritten with the same value), and never a new one (nothing read it).
 	// Targets a change didn't restart yet are tried again on each pass, until they are.
 	done := rollStatus{Digest: digest, SyncedAt: o.now().UTC().Format(time.RFC3339), Keys: len(data), ObservedGeneration: rs.Metadata.Generation}
+	if len(v.Dynamic) > 0 {
+		left := slices.Clone(v.Dynamic)
+		slices.Sort(left)
+		done.DynamicKeys = strings.Join(left, ",")
+	}
 	targets := pending(rs.Spec.RolloutRestart, rs.Status.PendingRestarts)
 	if existing != nil && !sameData(existing.Data, data) {
 		targets = rs.Spec.RolloutRestart
@@ -554,6 +562,11 @@ func (o *operator) restartOne(ctx context.Context, ns, rollSecret string, t rest
 	return nil
 }
 
+// dynamicLeftOut says why keys (comma-separated) aren't in the Secret.
+func dynamicLeftOut(keys string) string {
+	return "not in the Secret: " + strings.ReplaceAll(keys, ",", ", ") + " (dynamic credentials: each read issues one, and it ends with its lease, which a Secret can't follow; read them in the pod, with the Secrets Store CSI provider's parameters.dynamic: \"true\" or a roll secrets client)"
+}
+
 // warn records a Warning event on rs (`kubectl describe rollsecret` shows it): once for each new
 // failure, not on every pass it lasts. An event that can't be written is only logged.
 func (o *operator) warn(ctx context.Context, rs *rollSecret, reason, message string) {
@@ -625,6 +638,9 @@ func (o *operator) pass(ctx context.Context) error {
 			if st.Error != rs.Status.Error {
 				o.warn(ctx, rs, st.Conditions[0].Reason, st.Error)
 			}
+		}
+		if st.DynamicKeys != "" && st.DynamicKeys != rs.Status.DynamicKeys {
+			o.warn(ctx, rs, "DynamicKeysLeftOut", dynamicLeftOut(st.DynamicKeys))
 		}
 		path := "/apis/" + group + "/" + version + "/namespaces/" + url.PathEscape(rs.Metadata.Namespace) + "/rollsecrets/" + url.PathEscape(rs.Metadata.Name) + "/status"
 		if err := o.kube.call(ctx, http.MethodPatch, path, "application/merge-patch+json", map[string]any{"status": st}, nil); err != nil {

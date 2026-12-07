@@ -105,6 +105,24 @@ func TestNoAnswerIsAnErrorAndAReadIsTriedAgain(t *testing.T) {
 		}
 		bad.Close()
 	}
+	// A body that stops short of its Content-Length is the client's *Error (`io`), and a read is
+	// tried again.
+	var cuts int
+	cut := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		cuts++
+		mu.Unlock()
+		w.Header().Set("Content-Length", "100")
+		_, _ = w.Write([]byte(`{"values":`))
+	}))
+	defer cut.Close()
+	_, err = (&Client{API: cut.URL, Token: "rlt_fake", Project: "prj_a"}).Values(context.Background(), "staging", "")
+	mu.Lock()
+	tries := cuts
+	mu.Unlock()
+	if !errors.As(err, &e) || e.Code != "io" || e.Message != "roll secrets: the answer was cut off" || tries != 3 {
+		t.Fatalf("a body cut short: %#v after %d tries", err, tries)
+	}
 }
 
 func TestABoxSealedByRollOpensOnlyForItsContext(t *testing.T) {
@@ -712,5 +730,56 @@ func TestAWatchWaitsAfterAFailedRead(t *testing.T) {
 	defer mu.Unlock()
 	if waited := reads[len(reads)-1].Sub(refused); waited < 950*time.Millisecond {
 		t.Fatalf("read again after %v", waited)
+	}
+}
+
+// A change whose read doesn't resolve (a link briefly down) is read again after a backoff until it
+// does, though the digest doesn't move again, as `roll run --watch` does.
+func TestAWatchReadsAChangeThatDidntResolveAgain(t *testing.T) {
+	var mu sync.Mutex
+	digest, broken := "d1", false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/digest"):
+			_ = json.NewEncoder(w).Encode(map[string]string{"digest": digest})
+		case strings.HasSuffix(r.URL.Path, "/values/delta"):
+			if broken {
+				broken = false
+				_ = json.NewEncoder(w).Encode(map[string]any{"delta": false, "digest": digest, "values": map[string]string{}, "problems": []any{map[string]string{"key": "DB_PASSWORD", "problem": "the link didn't answer"}}, "leases": []string{}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"delta": false, "digest": digest, "values": map[string]string{"DB_PASSWORD": "fake-" + digest}, "problems": []any{}, "leases": []string{}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c := &Client{API: srv.URL, Token: "rlt_test", Project: "prj_1"}
+	seen := make(chan string, 4)
+	errs := make(chan error, 4)
+	go func() {
+		_ = c.Watch(ctx, "staging", Watch{Every: 50 * time.Millisecond, OnChange: func(v *Values) error { seen <- v.Values["DB_PASSWORD"]; return nil }, OnError: func(err error) { errs <- err }})
+	}()
+	if got := <-seen; got != "fake-d1" {
+		t.Fatalf("first %q", got)
+	}
+	mu.Lock()
+	digest, broken = "d2", true
+	mu.Unlock()
+	var e *Error
+	if err := <-errs; !errors.As(err, &e) || e.Code != "unresolved" {
+		t.Fatalf("%#v", err)
+	}
+	select {
+	case got := <-seen:
+		if got != "fake-d2" {
+			t.Fatalf("after the backoff %q", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("the change was never read again")
 	}
 }

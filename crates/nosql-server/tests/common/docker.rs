@@ -259,7 +259,7 @@ pub fn run_suite(image: &str, env: &[(String, String)], restart: Option<&Contain
             }
             std::thread::sleep(Duration::from_millis(500));
         }
-        let _ = docker(&["rm", "-f", &watchdog_name]);
+        let _ = docker(&["rm", "-fv", &watchdog_name]);
     });
     let mut checks = BTreeMap::new();
     let mut output = String::new();
