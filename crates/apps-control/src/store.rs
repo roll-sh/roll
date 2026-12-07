@@ -145,7 +145,9 @@ CREATE TABLE IF NOT EXISTS link_keys (
 ) WITHOUT ROWID;
 -- A moved service's link keys roll secrets didn't delete from a project it left (`project`'s
 -- folder of `env`): `names` (JSON), tried again at its next move or delete
--- (`Apps::leave_link_keys`).
+-- (`Apps::leave_link_keys`), and by the prune sweep when `maker` (who offered or made the move, as
+-- roll secrets records a maker) is known, at `next_at`, `why` the last refusal. Kept past the
+-- service's purge: a row goes only once its keys are gone.
 CREATE TABLE IF NOT EXISTS left_link_keys (
     service TEXT NOT NULL,
     project TEXT NOT NULL,
@@ -1311,7 +1313,7 @@ pub struct ServiceRow {
     pub build: Build,
     pub run: Run,
     pub created_at: i64,
-    /// The template it was made from (`mysql`, `mongodb`), kept for its life: it stays private, and a link
+    /// The template it was made from (`mysql`, `mongodb`, `rabbitmq`), kept for its life: it stays private, and a link
     /// to it reads its credentials ([`crate::template::Template`]).
     pub template: Option<String>,
 }
@@ -1477,13 +1479,15 @@ fn json<T: serde::de::DeserializeOwned>(s: &str) -> code_sql::Result<T> {
 }
 
 /// A service leaving project `from`: the link keys roll apps still records in its folders there
-/// (the move deleted the rest first, `Apps::leave_link_keys`) are kept as left behind in `from`,
-/// for its next move or delete to try again, and are no longer this project's. How many links'.
-fn leave_link_keys(c: &code_sql::Conn<'_>, id: &str, from: &str, now: i64) -> Result<usize> {
+/// (a same-owner move deleted the rest first, `Apps::leave_link_keys`; a transfer deletes them
+/// right after, `Apps::leave_moved_link_keys`) are kept as left behind in `from`, to be deleted as
+/// `maker` (who made or offered the move) or tried again by its next move or delete, and are no
+/// longer this project's. How many links'.
+fn leave_link_keys(c: &code_sql::Conn<'_>, id: &str, from: &str, now: i64, maker: Option<&str>) -> Result<usize> {
     c.execute(
-        "INSERT INTO left_link_keys (service, project, env, kind, ref, names, at) SELECT service, ?, env, kind, ref, names, ? FROM link_keys WHERE service = ? AND names <> '[]' \
-         ON CONFLICT (service, project, env, kind, ref) DO UPDATE SET names = excluded.names, at = excluded.at",
-        params![from, now, id],
+        "INSERT INTO left_link_keys (service, project, env, kind, ref, names, at, maker, next_at) SELECT service, ?, env, kind, ref, names, ?, ?, ? FROM link_keys WHERE service = ? AND names <> '[]' \
+         ON CONFLICT (service, project, env, kind, ref) DO UPDATE SET names = excluded.names, at = excluded.at, maker = excluded.maker, why = NULL, next_at = excluded.next_at",
+        params![from, now, maker, now + LEFT_KEYS_RETRY_MS, id],
     )?;
     let left: i64 = c.query_row("SELECT COUNT(DISTINCT kind || ':' || ref) FROM link_keys WHERE service = ? AND names <> '[]'", [id], |r| r.get(0))?;
     c.execute("DELETE FROM link_keys WHERE service = ?", [id])?;
@@ -1548,7 +1552,42 @@ fn close_alerts_of(c: &code_sql::Conn<'_>, service: &str, at: i64) -> code_sql::
     Ok(())
 }
 
-const TRANSFER_COLS: &str = "id, service, service_name, from_project, to_project, by_actor, created_at, expires_at, state, decided_by, decided_at, settled_at, stopped_at, revoked_at";
+/// How long left link keys wait before the prune sweep tries them again.
+pub const LEFT_KEYS_RETRY_MS: i64 = 3_600_000;
+
+/// The link keys a move left in one environment's folder of a project the service left
+/// (`left_link_keys`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LeftKeys {
+    pub service: String,
+    pub project: String,
+    pub env: String,
+    pub names: LinkNames,
+    /// Who they're deleted as, at their rights then: who offered or made the move, as roll
+    /// secrets records a maker. None: a move before roll apps kept who.
+    pub maker: Option<String>,
+}
+
+const LEFT_COLS: &str = "service, project, env, kind, ref, names, maker";
+type LeftRow = (String, String, String, String, String, String, Option<String>);
+
+fn left_row(r: &code_sql::Row<'_>) -> code_sql::Result<LeftRow> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+}
+
+/// Rows by service, project and environment, oldest first: the newest move's maker wins.
+fn group_left(rows: Vec<LeftRow>) -> Vec<LeftKeys> {
+    let mut out: BTreeMap<(String, String, String), LeftKeys> = BTreeMap::new();
+    for (service, project, env, kind, r, names, maker) in rows {
+        let Ok(kind) = LinkKind::parse(&kind) else { continue };
+        let left = out.entry((service.clone(), project.clone(), env.clone())).or_insert_with(|| LeftKeys { service, project, env, names: LinkNames::new(), maker: None });
+        left.names.insert((kind, r), serde_json::from_str(&names).unwrap_or_default());
+        left.maker = maker.or(left.maker.take());
+    }
+    out.into_values().collect()
+}
+
+const TRANSFER_COLS: &str = "id, service, service_name, from_project, to_project, by_actor, created_at, expires_at, state, decided_by, decided_at, settled_at, stopped_at, revoked_at, offered_by";
 
 /// A transfer as kept, a pending one past its expiry read as `expired` (`now`: the database's clock).
 fn transfer_row(r: &code_sql::Row<'_>, now: i64) -> code_sql::Result<Transfer> {
@@ -1570,6 +1609,7 @@ fn transfer_row(r: &code_sql::Row<'_>, now: i64) -> code_sql::Result<Transfer> {
         settling: state_is_accepted && r.get::<_, Option<i64>>(11)?.is_none(),
         stopped: r.get::<_, Option<i64>>(12)?.is_some(),
         revoked: r.get::<_, Option<i64>>(13)?.is_some(),
+        offered_by: r.get(14)?,
         offered: None,
     })
 }
@@ -1584,6 +1624,11 @@ pub struct Transfer {
     pub to_project: String,
     /// Who offered it.
     pub by: Option<String>,
+    /// Who offered it, as roll secrets records a maker (`operator`, `usr_…`, `token:<id>`): the
+    /// service's link keys leave its old project's folders as them, at their rights then
+    /// ([`crate::Apps::leave_moved_link_keys`]). Only from what rolld's gate put on the offer.
+    #[serde(skip)]
+    pub offered_by: Option<String>,
     pub created_at: i64,
     pub expires_at: i64,
     /// `pending`, `accepted`, `cancelled` or `expired`.
@@ -1616,6 +1661,8 @@ pub struct Offered {
 pub struct Accept<'a> {
     pub id: &'a str,
     pub by: Option<&'a str>,
+    /// Who offered it, as roll secrets records a maker ([`Transfer::offered_by`]).
+    pub offered_by: Option<&'a str>,
     pub service: &'a str,
     pub from: &'a str,
     pub to: &'a str,
@@ -1899,10 +1946,16 @@ impl Store {
         // Who deleted it (`operator`, `usr_…`, `token:<id>`): its purge deletes its roll secrets
         // folders as them, at their rights then.
         db.add_column("services", "deleted_by", "TEXT")?;
+        // Who offered a transfer, and who a move's left link keys are deleted as (each as roll
+        // secrets records a maker), why they stayed last, and when the prune sweep tries again.
+        db.add_column("service_transfers", "offered_by", "TEXT")?;
+        db.add_column("left_link_keys", "maker", "TEXT")?;
+        db.add_column("left_link_keys", "why", "TEXT")?;
+        db.add_column("left_link_keys", "next_at", "INTEGER NOT NULL DEFAULT 0")?;
         // Whether other builders' files name its commands when its build doesn't say
         // (`build.read_builder_files`): a service made before they were read keeps its build.
         db.add_column("services", "builder_files", "INTEGER NOT NULL DEFAULT 0")?;
-        // The template a service was made from (`mysql`, `mongodb`).
+        // The template a service was made from (`mysql`, `mongodb`, `rabbitmq`).
         db.add_column("services", "template", "TEXT")?;
         db.add_column("runs", "instance", "TEXT")?;
         db.add_column("domains", "warned_at", "INTEGER")?;
@@ -2395,7 +2448,7 @@ impl Store {
     /// A service moved to project `to` in one write: what it used so far stays project `from`'s
     /// (as when it's deleted: the month's spend never moves with it), and a service of `to`
     /// already named `name` is a conflict.
-    pub fn move_service(&self, id: &str, from: &str, to: &str, name: &str) -> Result<()> {
+    pub fn move_service(&self, id: &str, from: &str, to: &str, name: &str, maker: Option<&str>) -> Result<()> {
         let now = self.now()?;
         self.write(|c| {
             // Links either way, again here: one made since they were read holds it too.
@@ -2403,7 +2456,7 @@ impl Store {
             if linked {
                 return Err(Error::Refused(Code::MoveBlocked, "a link was made to or from it meanwhile: remove it first".into()));
             }
-            leave_link_keys(c, id, from, now)?;
+            leave_link_keys(c, id, from, now, maker)?;
             move_in(c, id, from, to, name)?;
             // An incident its checks opened ends on the old project's status page, with the move,
             // and its open alerts close there.
@@ -2423,8 +2476,8 @@ impl Store {
                 return Err(Error::Refused(Code::AlreadyOffered, format!("it's already offered ({other}): cancel that first")));
             }
             c.execute(
-                "INSERT INTO service_transfers (id, service, service_name, from_project, to_project, by_actor, created_at, expires_at, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')",
-                params![t.id, t.service, t.service_name, t.from_project, t.to_project, t.by, t.created_at, t.expires_at],
+                "INSERT INTO service_transfers (id, service, service_name, from_project, to_project, by_actor, created_at, expires_at, state, offered_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+                params![t.id, t.service, t.service_name, t.from_project, t.to_project, t.by, t.created_at, t.expires_at, t.offered_by],
             )?;
             Ok(())
         })
@@ -2473,7 +2526,7 @@ impl Store {
     /// owner's. Its answer is kept for a repeated accept ([`Store::transfer_result`]), and the
     /// transfer stays unsettled until [`Store::settle_transfer`].
     pub fn accept_transfer(&self, a: &Accept<'_>) -> Result<Accepted> {
-        let Accept { id, by, service, from, to, name, secrets } = *a;
+        let Accept { id, by, offered_by, service, from, to, name, secrets } = *a;
         let now = self.now()?;
         self.write(|c| {
             let n = c.execute(
@@ -2568,7 +2621,7 @@ impl Store {
             // Its links' keys in those folders are recorded as left there, and deleted from there
             // right after this write (`Apps::leave_moved_link_keys`); what roll secrets refuses
             // stays recorded, and is said then ([`Store::transfer_keys_left`]).
-            leave_link_keys(c, service, from, now)?;
+            leave_link_keys(c, service, from, now, offered_by)?;
             let mut left_out: Vec<String> = references.iter().map(|(e, n)| format!("{e} variable {n} (a roll:// reference)")).collect();
             let mut named_left = left_out.clone();
             if !secrets.is_empty() {
@@ -2716,7 +2769,7 @@ impl Store {
         self.write(|c| {
             let result: Option<String> = c.query_row("SELECT result FROM service_transfers WHERE id = ?", [id], |r| r.get(0)).optional()?.flatten();
             let mut answer: serde_json::Value = result.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_else(|| serde_json::json!({ "id": service, "transfer": id }));
-            let said = format!("its links' keys in its old project's roll secrets folders ({}: roll secrets didn't delete them as you; whoever may write that project deletes them there)", counted(links, "link"));
+            let said = format!("its links' keys in its old project's roll secrets folders ({}: roll secrets didn't delete them as whoever offered it, nor as you; roll apps tries again as them, and whoever may write that project can delete them there)", counted(links, "link"));
             match answer["left_out"].as_array_mut() {
                 Some(l) => l.push(said.into()),
                 None => answer["left_out"] = serde_json::json!([said]),
@@ -2795,7 +2848,7 @@ impl Store {
             c.execute("DELETE FROM deploy_git WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM state WHERE key LIKE ?", [format!("%:{id}/%")])?;
             c.execute("DELETE FROM status_days WHERE key LIKE ?", [format!("%:{id}/%")])?;
-            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_bind_tries", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "env_stores", "move_refusals", "link_keys", "left_link_keys", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks"] {
+            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_bind_tries", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "env_stores", "move_refusals", "link_keys", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ?"), [id])?;
             }
             match c.execute("DELETE FROM services WHERE id = ?", [id])? {
@@ -4793,21 +4846,44 @@ impl Store {
 
     /// A link's [`LinkKeys`] in `env` kept; nothing to keep (no name, no request, no refusal)
     /// deletes them.
-    /// The link keys a move left in the folders of projects the service left, by project and
+    /// The link keys moves left in the folders of projects the service left, by project and
     /// environment: what its next move or delete tries to delete again.
-    pub fn left_link_keys(&self, service: &str) -> Result<BTreeMap<(String, String), LinkNames>> {
-        let rows: Vec<(String, String, String, String, String)> = self.db.query("SELECT project, env, kind, ref, names FROM left_link_keys WHERE service = ?", [service], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
-        let mut out: BTreeMap<(String, String), LinkNames> = BTreeMap::new();
-        for (project, env, kind, r, names) in rows {
-            let Ok(kind) = LinkKind::parse(&kind) else { continue };
-            out.entry((project, env)).or_default().insert((kind, r), serde_json::from_str(&names).unwrap_or_default());
-        }
-        Ok(out)
+    pub fn left_link_keys(&self, service: &str) -> Result<Vec<LeftKeys>> {
+        let rows: Vec<LeftRow> = self.db.query(&format!("SELECT {LEFT_COLS} FROM left_link_keys WHERE service = ? ORDER BY at"), [service], left_row)?;
+        Ok(group_left(rows))
+    }
+
+    /// Up to `limit` environments' left link keys whose maker is known and whose retry is due,
+    /// each claimed in the same write until [`LEFT_KEYS_RETRY_MS`] from now (so one node tries
+    /// it): the prune sweep's retry, the service purged or not.
+    pub fn claim_left_link_keys(&self, limit: usize) -> Result<Vec<LeftKeys>> {
+        let now = self.now()?;
+        self.write(|c| {
+            let due: Vec<(String, String, String)> = c.query(
+                "SELECT DISTINCT service, project, env FROM left_link_keys WHERE maker IS NOT NULL AND next_at <= ? ORDER BY service, project, env LIMIT ?",
+                params![now, limit as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let mut rows = Vec::new();
+            for (service, project, env) in &due {
+                c.execute("UPDATE left_link_keys SET next_at = ? WHERE service = ? AND project = ? AND env = ?", params![now + LEFT_KEYS_RETRY_MS, service, project, env])?;
+                rows.extend(c.query(&format!("SELECT {LEFT_COLS} FROM left_link_keys WHERE service = ? AND project = ? AND env = ? ORDER BY at"), params![service, project, env], left_row)?);
+            }
+            Ok(group_left(rows))
+        })
     }
 
     /// The link keys left in `project`'s folder of `env` are gone (deleted, or not there any more).
     pub fn drop_left_link_keys(&self, service: &str, project: &str, env: &str) -> Result<()> {
         self.execute("DELETE FROM left_link_keys WHERE service = ? AND project = ? AND env = ?", [service, project, env])?;
+        Ok(())
+    }
+
+    /// The link keys left in `project`'s folder of `env` stayed again, `why` (no value): tried
+    /// again by the prune sweep after [`LEFT_KEYS_RETRY_MS`].
+    pub fn keep_left_link_keys(&self, service: &str, project: &str, env: &str, why: &str) -> Result<()> {
+        let now = self.now()?;
+        self.execute("UPDATE left_link_keys SET why = ?, next_at = ? WHERE service = ? AND project = ? AND env = ?", params![why, now + LEFT_KEYS_RETRY_MS, service, project, env])?;
         Ok(())
     }
 
@@ -8335,6 +8411,25 @@ mod tests {
         assert_eq!(s.publish_stale_audits(i64::MAX).unwrap().len(), 1);
         assert_eq!(entries(&s), ["audit.signing.set", "audit.environment"], "a change that never finished still has its entry");
         assert!(s.publish_stale_audits(i64::MAX).unwrap().is_empty(), "once");
+    }
+
+    /// A move's left link keys outlive the service's purge (their record goes only once they're
+    /// deleted), as the move's maker, and the prune sweep claims each environment's once an hour.
+    #[test]
+    fn left_link_keys_outlive_the_purge_and_are_claimed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
+        s.execute("INSERT INTO services (id, project, name, source, build, run, created_at) VALUES ('svc_a', 'prj_new', 'api', '{}', '{}', '{}', 0)", params![]).unwrap();
+        s.put_link_keys("svc_a", "production", LinkKind::Bucket, "assets", &LinkKeys { names: vec!["AWS_ACCESS_KEY_ID".into()], ..Default::default() }).unwrap();
+        s.write(|c| leave_link_keys(c, "svc_a", "prj_old", 0, Some("usr_ada"))).unwrap();
+        s.delete_service("svc_a").unwrap();
+        let left = s.left_link_keys("svc_a").unwrap();
+        assert!(matches!(&left[..], [l] if l.project == "prj_old" && l.maker.as_deref() == Some("usr_ada") && l.names.len() == 1), "{left:?}");
+        assert_eq!(s.claim_left_link_keys(50).unwrap(), left, "due: tried as its maker");
+        assert!(s.claim_left_link_keys(50).unwrap().is_empty(), "claimed for an hour: no other node tries it meanwhile");
+        s.drop_left_link_keys("svc_a", "prj_old", "production").unwrap();
+        assert!(s.left_link_keys("svc_a").unwrap().is_empty());
     }
 
     /// Two notifiers (a handover) never queue an event twice for a target, the one whose

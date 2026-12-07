@@ -1,5 +1,5 @@
-//! Services made from a template (docs/apps/README.md, "MySQL" and "MongoDB"; Railway's templates,
-//! Render's private services): a database roll has no product for, run as an image service of
+//! Services made from a template (docs/apps/README.md, "MySQL", "MongoDB" and "RabbitMQ"; Railway's
+//! templates, Render's private services): a database or broker roll has no product for, run as an image service of
 //! the project. `POST …/services {template}` fills in the image, run settings and generated
 //! variables; the service keeps its template's name, which is what makes it private for good
 //! and what a link to it reads ([`Template::link_vars`]).
@@ -14,6 +14,9 @@ pub enum Template {
     Mysql,
     /// MongoDB 8 on a volume, on the project's network only (`<name>.<env>.internal:27017`).
     Mongodb,
+    /// RabbitMQ 4 on a volume, on the project's network only (`<name>.<env>.internal:5672`, and
+    /// its management UI and HTTP API on 15672, never public).
+    Rabbitmq,
 }
 
 /// The volume's mount: the official image's data directory.
@@ -21,12 +24,17 @@ const MYSQL_DATA: &str = "/var/lib/mysql";
 /// A consistent dump, written beside the data files before each volume backup.
 pub const MYSQL_DUMP: &str = "/var/lib/mysql/roll-dump.sql";
 const MONGODB_DATA: &str = "/data/db";
+/// RabbitMQ's data directory and its `$HOME`: the node's database, its message stores, and the
+/// Erlang cookie it makes on its first start (`.erlang.cookie`, which `rabbitmqctl` in the
+/// instance reads; the image links root's to it).
+const RABBITMQ_DATA: &str = "/var/lib/rabbitmq";
 
 impl Template {
     pub fn parse(name: &str) -> Result<Template> {
         match name {
             "mysql" => Ok(Template::Mysql),
             "mongodb" => Ok(Template::Mongodb),
+            "rabbitmq" => Ok(Template::Rabbitmq),
             _ => Err(Error::BadRequest(format!("template is one of {}", apps_build::templates::TEMPLATES.join(", ")))),
         }
     }
@@ -35,6 +43,7 @@ impl Template {
         match self {
             Template::Mysql => "mysql",
             Template::Mongodb => "mongodb",
+            Template::Rabbitmq => "rabbitmq",
         }
     }
 
@@ -43,6 +52,7 @@ impl Template {
         match self {
             Template::Mysql => 3306,
             Template::Mongodb => 27017,
+            Template::Rabbitmq => 5672,
         }
     }
 
@@ -51,7 +61,7 @@ impl Template {
         apps_build::templates::image(self.name()).expect("a template has an image")
     }
 
-    /// Its run settings, under whatever the request gives. A database speaks TCP on the private
+    /// Its run settings, under whatever the request gives. A database (or broker) speaks TCP on the private
     /// network only, never sleeps (a database woken by its first query makes that query wait
     /// for its start, and a frozen server drops its clients' pings), and keeps its data on a
     /// volume backed up daily (the newest seven kept), one writer at a time.
@@ -59,6 +69,7 @@ impl Template {
         let data = match self {
             Template::Mysql => MYSQL_DATA,
             Template::Mongodb => MONGODB_DATA,
+            Template::Rabbitmq => RABBITMQ_DATA,
         };
         json!({
             "port": self.port(),
@@ -70,8 +81,8 @@ impl Template {
             "memory_mb": 1024,
             // The first start initializes the data directory before it listens.
             "health_timeout_s": 300,
-            // A clean shutdown flushes InnoDB's (WiredTiger's) writes, so the next start has
-            // nothing to recover.
+            // A clean shutdown flushes InnoDB's (WiredTiger's, RabbitMQ's message stores') writes,
+            // so the next start has nothing to recover.
             "drain_s": 60,
             "volume": { "mount": data, "size_gb": 10, "backups": { "every_hours": 24, "keep": 7 } },
         })
@@ -93,6 +104,17 @@ impl Template {
                 ("MONGO_INITDB_ROOT_PASSWORD", crate::model::random(32)),
                 ("MONGO_INITDB_DATABASE", "app".into()),
             ],
+            // The server makes this user, an administrator with every permission on the vhost,
+            // on its first start (no `guest`). Its node's data is kept under its node name,
+            // which is otherwise the host name, a new one each deploy: `rabbit@localhost` keeps
+            // the volume's queues and definitions the node's. The Erlang cookie isn't one of
+            // them: the server makes it on the volume (`RABBITMQ_ERLANG_COOKIE` is deprecated).
+            Template::Rabbitmq => vec![
+                ("RABBITMQ_DEFAULT_USER", "app".into()),
+                ("RABBITMQ_DEFAULT_PASS", crate::model::random(32)),
+                ("RABBITMQ_DEFAULT_VHOST", "/".into()),
+                ("RABBITMQ_NODENAME", "rabbit@localhost".into()),
+            ],
         }
     }
 
@@ -102,6 +124,7 @@ impl Template {
         let what = match self {
             Template::Mysql => "MySQL",
             Template::Mongodb => "MongoDB",
+            Template::Rabbitmq => "RabbitMQ",
         };
         match run.public {
             true => Err(Error::BadRequest(format!("{name} is a {what} service: it stays on the project's private network (run.public is false); `roll apps proxy` reaches it from your machine"))),
@@ -111,7 +134,7 @@ impl Template {
 
     /// What a service that links this one gets in `env`, read from its variables there at each
     /// deploy (so a password set anew is in the next deploy): a URL and the parts of it
-    /// (MySQL's `DATABASE_URL`, MongoDB's `MONGODB_URL`).
+    /// (MySQL's `DATABASE_URL`, MongoDB's `MONGODB_URL`, RabbitMQ's `AMQP_URL`).
     pub fn link_vars(self, host: &str, port: u16, own: &BTreeMap<String, String>) -> anyhow::Result<Vec<(String, String)>> {
         let get = |k: &str| own.get(k).filter(|v| !v.is_empty()).ok_or_else(|| anyhow::anyhow!("{k} isn't set on it"));
         // Everything but RFC 3986's unreserved characters, as drivers decode a URL's parts.
@@ -142,6 +165,19 @@ impl Template {
                     ("MONGODB_DATABASE".into(), db.to_string()),
                 ])
             }
+            // The vhost is the URL's path, percent-encoded as the AMQP URI spec says (`/` is `%2F`).
+            Template::Rabbitmq => {
+                let (user, password) = (get("RABBITMQ_DEFAULT_USER")?, get("RABBITMQ_DEFAULT_PASS")?);
+                let vhost = own.get("RABBITMQ_DEFAULT_VHOST").filter(|v| !v.is_empty()).map_or("/", String::as_str);
+                Ok(vec![
+                    ("AMQP_URL".into(), format!("amqp://{}:{}@{host}:{port}/{}", enc(user), enc(password), enc(vhost))),
+                    ("RABBITMQ_HOST".into(), host.to_string()),
+                    ("RABBITMQ_PORT".into(), port.to_string()),
+                    ("RABBITMQ_USER".into(), user.clone()),
+                    ("RABBITMQ_PASSWORD".into(), password.clone()),
+                    ("RABBITMQ_VHOST".into(), vhost.to_string()),
+                ])
+            }
         }
     }
 
@@ -153,6 +189,10 @@ impl Template {
     /// as the database's files take (else it fails saying so, before writing anything); a failed
     /// one leaves no partial file, and the last good one stays until a new one is whole.
     /// It's in the data directory because the volume is the backup: mongod's dbpath is the volume.
+    /// RabbitMQ's is its definitions (users and their password hashes, vhosts, permissions,
+    /// queues, exchanges, bindings and policies; not messages) from `rabbitmqctl`, which signs
+    /// in with the Erlang cookie, so no password is in it at all; readable by root only, and
+    /// made only when the volume has room for twice the last one and a MiB.
     pub fn before_backup(self) -> &'static str {
         match self {
             Template::Mysql => concat!(
@@ -165,6 +205,12 @@ impl Template {
                 "if [ \"$free\" -lt \"$need\" ]; then echo \"no room for the dump: $free KiB free on the volume, and the database's files take $need KiB; grow the volume\" >&2; exit 28; fi; ",
                 "printf '%s\\n' \"$MONGO_INITDB_ROOT_PASSWORD\" | mongodump --quiet --gzip --username \"$MONGO_INITDB_ROOT_USERNAME\" --authenticationDatabase admin ",
                 "--archive=\"$f.tmp\" && mv \"$f.tmp\" \"$f\" && rm -f \"$d/roll-dump.archive\" || { r=$?; rm -f \"$f.tmp\"; exit $r; }",
+            ),
+            Template::Rabbitmq => concat!(
+                "umask 077; d=/var/lib/rabbitmq; f=\"$d/roll-definitions.json\"; rm -f \"$f.tmp\"; ",
+                "last=$(du -k \"$f\" 2>/dev/null | cut -f1); need=$(( ${last:-0} * 2 + 1024 )); free=$(df -Pk \"$d\" | awk 'NR == 2 { print $4 }'); ",
+                "if [ \"$free\" -lt \"$need\" ]; then echo \"no room for the definitions: $free KiB free on the volume, and they need $need KiB; grow the volume\" >&2; exit 28; fi; ",
+                "rabbitmqctl --quiet export_definitions \"$f.tmp\" >/dev/null && mv \"$f.tmp\" \"$f\" || { r=$?; rm -f \"$f.tmp\"; exit $r; }",
             ),
         }
     }
@@ -192,5 +238,13 @@ mod tests {
         let v: BTreeMap<String, String> = Template::Mongodb.link_vars("db.production.internal", 27017, &own).unwrap().into_iter().collect();
         assert_eq!(v["MONGODB_URL"], "mongodb://root:p%40ss%2Fw%3Ard@db.production.internal:27017/app?authSource=admin");
         assert_eq!((v["MONGODB_PORT"].as_str(), v["MONGODB_PASSWORD"].as_str()), ("27017", "p@ss/w:rd"));
+    }
+
+    #[test]
+    fn a_rabbitmq_link_is_an_amqp_url_with_its_vhost_encoded() {
+        let own: BTreeMap<String, String> = [("RABBITMQ_DEFAULT_USER", "app"), ("RABBITMQ_DEFAULT_PASS", "p@ss/w:rd"), ("RABBITMQ_DEFAULT_VHOST", "/")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let v: BTreeMap<String, String> = Template::Rabbitmq.link_vars("mq.production.internal", 5672, &own).unwrap().into_iter().collect();
+        assert_eq!(v["AMQP_URL"], "amqp://app:p%40ss%2Fw%3Ard@mq.production.internal:5672/%2F");
+        assert_eq!((v["RABBITMQ_VHOST"].as_str(), v["RABBITMQ_PASSWORD"].as_str()), ("/", "p@ss/w:rd"));
     }
 }

@@ -85,7 +85,7 @@ impl Apps {
     }
 
     /// A template's consistent copy written beside its files before they're backed up (MySQL's and MongoDB's
-    /// dumps: files copied while the server writes can disagree), from a running instance. One that
+    /// dumps: files copied while the server writes can disagree; RabbitMQ's definitions), from a running instance. One that
     /// fails is said in the environment's log, and the files are backed up all the same.
     async fn dump_before_backup(self: &Arc<Self>, service: &str, env: &str) {
         let sid = service.to_string();
@@ -96,6 +96,7 @@ impl Apps {
             return;
         };
         match self.deps.runtime.exec_output(&inst.name, t.before_backup(), std::time::Duration::from_secs(1800), 4096).await {
+            Ok(o) if o.code == Some(0) && t == crate::template::Template::Rabbitmq => log.line("definitions exported beside its files for the backup"),
             Ok(o) if o.code == Some(0) => log.line("database dumped beside its files for the backup"),
             Ok(o) => {
                 let why: String = String::from_utf8_lossy(&o.stderr).trim().chars().take(300).collect();

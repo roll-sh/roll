@@ -2956,12 +2956,26 @@ impl Store {
                 },
             })
             .collect();
+        // A flow's checkpoint: how main's replay of the same steps went there, at the merge base,
+        // else at main's latest run (a flow edited since the change branched is replayed by main
+        // at once: whether it fails there too is what says a failure isn't the change's).
+        let latest = if at.is_some() && ours.pages.keys().any(|p| crate::flows::flow_entry(p).is_some() && unlike(p).is_some()) { self.latest_shots(base)? } else { None };
+        let flow_main = |path: &str| -> Option<Option<crate::flows::FlowFailure>> {
+            let now = report(&ours.page_reports, path)?.flow?;
+            [Some(&theirs), latest.as_ref()].into_iter().flatten().find_map(|main| {
+                let r = report(&main.page_reports, path).filter(|r| r.flow.as_deref() == Some(now.as_str()) && main.pages.contains_key(path))?;
+                Some(crate::flows::FlowFailure::of(&r))
+            })
+        };
         // Each other page's checks against main's page at the same path.
         let page_against: Vec<(String, Option<String>)> = ours
             .pages
             .keys()
             .map(|path| {
-                let against = report(&ours.page_reports, path).zip(report(&theirs.page_reports, path)).filter(|_| unlike(path).is_none()).map(|(a, b)| a.against(&b));
+                let mut against = report(&ours.page_reports, path).zip(report(&theirs.page_reports, path)).filter(|_| unlike(path).is_none()).map(|(a, b)| a.against(&b));
+                if let Some(main) = flow_main(path) {
+                    against.get_or_insert_with(Default::default).flow_main = Some(main);
+                }
                 (path.clone(), against.and_then(|a| serde_json::to_string(&a).ok()))
             })
             .collect();
@@ -3157,6 +3171,7 @@ impl Store {
                 against,
                 unstable: report.unstable,
                 step: report.step,
+                step_at: report.step_at,
                 step_ms: report.step_ms,
                 play: report.play,
                 play_error: report.play_error,
@@ -3299,14 +3314,28 @@ impl Store {
                 let unstable = if path.is_empty() { first_unstable } else { pages.iter().any(|p| p.path == *path && p.unstable) };
                 // Its group, when another page under review shares it.
                 let group = sig_of(path).filter(|g| changed.iter().filter(|(q, _)| sig_of(q).as_ref() == Some(g)).count() > 1);
-                crate::PageReview { path: path.clone(), percent: *percent, by: a.as_ref().map(|(by, _)| by.clone()), at: a.map(|(_, at)| at), unstable, group, refused: refusal(path) }
+                crate::PageReview { path: path.clone(), percent: *percent, by: a.as_ref().map(|(by, _)| by.clone()), at: a.map(|(_, at)| at), unstable, group, refused: refusal(path), failed: None }
             })
             .collect();
+        // A flow that failed where main's same steps didn't: its checkpoint is under review for
+        // that, whatever its picture (a failure on main too is main's, and holds nothing).
+        let flows = crate::flows::results(pages);
+        for f in flows.iter().filter(|f| f.state == crate::flows::FlowState::Failed) {
+            let Some(path) = &f.page else { continue };
+            match reviews.iter_mut().find(|p| p.path == *path) {
+                Some(p) => p.failed = f.failed.clone(),
+                None => {
+                    let a = accepted(path);
+                    let percent = pages.iter().find(|p| p.path == *path).and_then(|p| p.base_percent).unwrap_or(0.0);
+                    reviews.push(crate::PageReview { path: path.clone(), percent, by: a.as_ref().map(|(by, _)| by.clone()), at: a.map(|(_, at)| at), unstable: false, group: None, refused: refusal(path), failed: f.failed.clone() });
+                }
+            }
+        }
         // The stories the change touched that this head's run didn't take: unseen, so under
         // review as one more entry (never carried to another head: each run leaves its own).
         if untaken > 0 {
             let a = accepted(crate::UNTAKEN_STORIES);
-            reviews.push(crate::PageReview { path: crate::UNTAKEN_STORIES.into(), percent: 0.0, by: a.as_ref().map(|(by, _)| by.clone()), at: a.map(|(_, at)| at), unstable: false, group: None, refused: refusal(crate::UNTAKEN_STORIES) });
+            reviews.push(crate::PageReview { path: crate::UNTAKEN_STORIES.into(), percent: 0.0, by: a.as_ref().map(|(by, _)| by.clone()), at: a.map(|(_, at)| at), unstable: false, group: None, refused: refusal(crate::UNTAKEN_STORIES), failed: None });
         }
         let percent = changed.iter().map(|(_, p)| *p).fold(0.0_f64, f64::max);
         // One page refused is the change's: it fails, whoever accepted the rest.
@@ -3327,7 +3356,7 @@ impl Store {
             None => (last.and_then(|p| p.by.clone()), last.and_then(|p| p.at)),
         };
         let reason = refused.map(|r| r.reason);
-        Ok(Some(crate::VisualReview { state, branch: base.branch.clone(), percent, by, at, required: rule == crate::settings::VisualReviewRule::Required, head: shot.unwrap_or_default(), pages: reviews, untaken, reason }))
+        Ok(Some(crate::VisualReview { state, branch: base.branch.clone(), percent, by, at, required: rule == crate::settings::VisualReviewRule::Required, head: shot.unwrap_or_default(), pages: reviews, untaken, reason, flows }))
     }
 
     /// Another page's screenshot (`previous`: the one before it).

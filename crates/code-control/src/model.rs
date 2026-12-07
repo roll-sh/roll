@@ -765,6 +765,23 @@ pub struct PreviewVisualReview {
     /// Refused: why (one line).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Each of the project's flows replayed at its head (docs/previews.md, "Flows"): `passed`,
+    /// `failed` (its checkpoint then waits in `pages`, `failed` set), `broken_on_main` (main's
+    /// same steps fail the same way: holds nothing) or `stopped` (by roll, before a value to give).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flows: Vec<PreviewFlowResult>,
+}
+
+/// A flow's result on a change's preview.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PreviewFlowResult {
+    pub name: String,
+    pub state: String,
+    /// Failed or broken on main: the step (1 on) and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// A visual review's entry (`pages[].path`) for the stories the change touched that the run
@@ -784,9 +801,21 @@ pub struct PreviewPageReview {
     /// It moves by itself (two captures a second apart differ): the difference may be only that.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unstable: bool,
+    /// A flow's checkpoint under review because its flow failed there where main's didn't:
+    /// "step 4: click #pay: nothing matched".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
 }
 
 impl PreviewVisualReview {
+    /// A failed flow's checkpoint nobody accepted: its flow's name and what it says.
+    pub fn flow_failed(&self) -> Option<(&str, &str)> {
+        self.pages.iter().filter(|p| p.by.is_none()).find_map(|p| {
+            let name = p.path.strip_prefix("flow:")?.rsplit_once('.')?.0;
+            Some((name, p.failed.as_deref()?))
+        })
+    }
+
     /// How many stories the change touched weren't taken, when nobody accepted them as not taken.
     pub fn untaken_waiting(&self) -> Option<u32> {
         (self.untaken > 0 && self.pages.iter().any(|p| p.path == UNTAKEN_STORIES && p.by.is_none())).then_some(self.untaken)
