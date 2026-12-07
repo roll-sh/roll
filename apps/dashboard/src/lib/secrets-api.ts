@@ -11,7 +11,7 @@ import type { Action, SecretType, Environment, NewEnvironment, Overview, Folder,
 import type { Grant, TokenPage } from "./access-api";
 import { withSession } from "./code-token";
 import { grantFor, tokenOf } from "./secrets-tokens";
-import { apiHeaders, onApiStatus, ROLL_API } from "./roll-api";
+import { apiHeaders, onApiStatus, apiUrl } from "./roll-api";
 import { startEarly } from "./prefetch";
 import { earlyKey, req, SecretsError, send } from "./secrets-call";
 
@@ -42,7 +42,7 @@ export function qs(q: Record<string, string | number | boolean | undefined | nul
 
 /** A route that answers a file (an export): its text, or the API's error. */
 async function text(url: string): Promise<string> {
-  const res = await fetch(`${ROLL_API}${url}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  const res = await fetch(apiUrl(url), withSession({ headers: apiHeaders(), cache: "no-store" }));
   onApiStatus(res.status);
   const body = await res.text();
   if (!res.ok) {

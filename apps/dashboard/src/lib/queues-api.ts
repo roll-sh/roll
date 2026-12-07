@@ -4,7 +4,7 @@ import { withSession } from "./code-token";
 import { startEarly, viaEarly } from "./prefetch";
 import { reaching } from "./reach";
 import { ago as since } from "./time";
-import { apiHeaders, onApiStatus, ROLL_API } from "./roll-api";
+import { apiHeaders, onApiStatus, apiUrl, ROLL_API } from "./roll-api";
 
 export { ROLL_API, formatBytes, formatUsd } from "./roll-api";
 
@@ -340,7 +340,7 @@ async function send<T>(method: string, path: string, body?: unknown, quiet = fal
   let res: Response;
   try {
     res = await reaching(fetch(
-      `${ROLL_API}${path}`,
+      apiUrl(path),
       withSession({
         method,
         headers: apiHeaders(body),

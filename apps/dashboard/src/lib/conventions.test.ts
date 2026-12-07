@@ -131,6 +131,12 @@ it("a focus outline over `outline-none` names its style, so it shows", () => {
   expect(found, "Tailwind 4's `outline-none` sets the outline's style to none, so a focus `outline-2` alone draws nothing: add `focus-visible:outline-solid` (or use `outline-hidden`).").toEqual([]);
 });
 
+it("requests to roll's API check their path (apiUrl), so an id from an address can't walk it", () => {
+  const raw = /\b(?:fetch|open)\(\s*(?:"[A-Z]+",\s*)?`\$\{ROLL_API\}/;
+  const found = [...sources(srcRoot)].flatMap((p) => readFileSync(p, "utf8").split("\n").flatMap((l, i) => (raw.test(l) ? [`${relative(srcRoot, p)}:${i + 1}`] : [])));
+  expect(found, "Build the URL with `apiUrl(path)` from lib/roll-api (it refuses a `.`/`..` segment), not `${ROLL_API}${…}`.").toEqual([]);
+});
+
 it("hovers and selections use the foreground colour, which shows in light mode too", () => {
   const found = files.flatMap((f) => (f.src.match(/\bbg-white\/\[[^\]]+\]/g) ?? []).map((m) => `${f.rel}: ${m}`));
   expect(found, "`bg-white/[…]` is white on white in light mode: use `bg-fg/[…]` (the same alpha reads the same in dark).").toEqual([]);
