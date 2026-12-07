@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link } from "@/components/link";
 import { useNavigate } from "@tanstack/react-router";
 import { codeApi, type CiUsage, type Run, type RunList, type UsageAmounts } from "@/lib/code-api";
-import { decisionWords, formatMs, formatNanos, isLive, noRates, outcomeWords, runDuration, runFor, STAGE_LABEL, STAGES, STATUSES, type Tone } from "@/lib/ci-runs";
+import { decisionWords, formatMs, formatNanos, isLive, outcomeWords, runDuration, runFor, STAGE_LABEL, STAGES, STATUSES, type Tone } from "@/lib/ci-runs";
 import { monthKey, monthLabel, recentMonths } from "@/lib/ai-review";
 import { ago, formatDateTime } from "@/lib/time";
 import { Connecting, input, Panel } from "../ui";
@@ -228,21 +228,16 @@ export function CiUsagePanel({ owner }: { owner: string }) {
   const [month, setMonth] = useState(() => monthKey(new Date()));
   const [usage, setUsage] = useState<CiUsage | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [unrated, setUnrated] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
     setUsage(null);
     codeApi.ownerCiUsage(owner, month).then(
-      async (u) => {
+      (u) => {
         if (!alive) return;
         setUsage(u);
         setError(null);
-        // Runs that cost the owner nothing: look at a few recent ones to say why, plainly.
-        const free = u.repos.filter((r) => r.free_runs > 0).slice(0, 3);
-        const found = await Promise.all(free.map((r) => codeApi.ciRuns(r.repo, { limit: 20 }).then((l) => l.runs.some(noRates), () => false)));
-        if (alive) setUnrated(found.some(Boolean));
       },
       (e) => alive && setError(e instanceof Error ? e.message : String(e)),
     );
@@ -278,7 +273,7 @@ export function CiUsagePanel({ owner }: { owner: string }) {
                 Runs are charged for their preparing and running time at their size, at the runner&apos;s provider&apos;s rates plus roll&apos;s{" "}
                 {usage.markup_percent}% markup: never the wait for room or the image pull. Skipped, reused and deferred checks are free.
               </p>
-              {unrated && (
+              {usage.totals.free.no_rates > 0 && (
                 <p className="rounded-lg border border-line bg-bg px-3 py-2 text-muted">
                   This server&apos;s runner has <span className="text-fg">no rates set</span> (<span className="font-mono">ROLL_CODE_RUNNER_RATES</span>), so its runs cost
                   nothing: roll doesn&apos;t guess what the operator&apos;s hardware costs. Each run&apos;s page says why it was free.

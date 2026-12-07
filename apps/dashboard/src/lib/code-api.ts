@@ -567,7 +567,11 @@ export interface RunCost extends Money {
   charged_to: "owner" | "roll" | "none";
   /** Why the owner pays nothing, when they don't. */
   free: string | null;
+  free_kind: FreeKind | null;
 }
+
+/** Why a run cost its owner nothing. */
+export type FreeKind = "no_rates" | "roll" | "probe" | "unrunnable" | "stopped" | "not_run" | "lost";
 
 /** One CI decision or run of a check on a head. A fork's (`outside`) summary and log are its author's
  * text: render them as text, never markup. */
@@ -609,8 +613,9 @@ export interface Run {
   node: string | null;
   size: { cpus: number; memory_mb: number } | null;
   timings: { queued_ms: number | null; preparing_ms: number | null; running_ms: number | null; first_output_ms: number | null } | null;
-  /** `incomplete`: object storage refused the log's end. */
-  log: { bytes: number; cut: boolean; incomplete: boolean; live: boolean };
+  /** `incomplete`: the log stops short of the job's output (the runner couldn't read all of it, or
+   * object storage refused its end); `short_why` says why, as the log's last line does. */
+  log: { bytes: number; cut: boolean; incomplete: boolean; short_why: string | null; live: boolean };
   /** Null until it ended. */
   cost: RunCost | null;
   created_at: number;
@@ -677,6 +682,8 @@ export interface UsageAmounts extends Money {
   not_run: number;
   /** Ran or tried at no charge to the owner: roll's failures, probes. */
   free_runs: number;
+  /** `free_runs` by why; `unrecorded`: counted before roll kept why. */
+  free: { no_rates: number; roll: number; probe: number; unrunnable: number; stopped: number; unrecorded: number };
   preparing_ms: number;
   running_ms: number;
   billed_ms: number;

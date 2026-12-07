@@ -186,6 +186,8 @@ pub enum End {
     OutOfMemory,
     /// Its process was still running in its container at the timeout.
     TimedOut,
+    /// A person stopped the run (its log's [`code_control::ci::RunLog::stopping`]) while it ran.
+    Stopped,
     /// Its process never started, or its container went away while it ran.
     Couldnt(Couldnt),
 }

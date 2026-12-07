@@ -154,6 +154,11 @@ pub trait Isolation: Send + Sync {
     /// process, only when that process started (else an error, never a code). A caller that
     /// gives up (a timeout) drops this and calls [`Isolation::remove`].
     async fn attach(&self, name: &str, tail: Arc<Mutex<Tail>>) -> anyhow::Result<i32>;
+    /// Stop a running job ([`Isolation::attach`] going on) so that its attach returns soon with
+    /// what it printed up to then: whether it will. Where it can't, the caller drops the attach.
+    async fn stop(&self, _name: &str) -> bool {
+        false
+    }
     /// Start a prepared preview whose app listens on `port`: where this node reaches it.
     async fn start(&self, name: &str, port: u16) -> anyhow::Result<SocketAddr>;
     async fn running(&self, name: &str) -> bool;
