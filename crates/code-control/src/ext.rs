@@ -131,6 +131,15 @@ pub struct Ran {
     pub warmth: Option<Warmth>,
     /// How its job ended, when it ran: its exit code, or why there is none.
     pub end: Option<JobEnd>,
+    /// The owner's own runner it ran on (docs/code/ci-runners.md); `None`: roll's own.
+    pub runner: Option<RanOn>,
+}
+
+/// A customer's runner a run went to: its id (what passes are kept under) and its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RanOn {
+    pub id: String,
+    pub name: String,
 }
 
 /// How a job that started ended ([`RunOutcome::Ran`]).
@@ -183,14 +192,14 @@ pub enum About {
 
 impl From<Check> for Ran {
     fn from(check: Check) -> Ran {
-        Ran { check, timings: None, outcome: RunOutcome::Ran, warmth: None, end: None }
+        Ran { check, timings: None, outcome: RunOutcome::Ran, warmth: None, end: None, runner: None }
     }
 }
 
 impl Ran {
     /// A failure because the check couldn't run.
     pub fn couldnt_run(check: Check, cause: Cause, about: Option<About>) -> Ran {
-        Ran { check, timings: None, outcome: RunOutcome::CouldntRun { cause, about }, warmth: None, end: None }
+        Ran { check, timings: None, outcome: RunOutcome::CouldntRun { cause, about }, warmth: None, end: None, runner: None }
     }
 }
 
