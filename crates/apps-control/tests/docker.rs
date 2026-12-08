@@ -1084,6 +1084,53 @@ async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &s
     w.apps.shutdown().await;
 }
 
+/// A preview of a service that links a MySQL template gets a MySQL of its own on real Docker
+/// (README, "Templates in previews"): the preview's worker queries `db.pv-1.internal` with
+/// passwords that aren't production's, on a fresh volume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_preview_reaches_its_own_mysql_on_docker() {
+    use apps_control::runtime::docker::{docker, docker_within};
+    let Some(w) = docker_world().await else { return };
+    let image = apps_build::templates::MYSQL_IMAGE;
+    docker_within(&["pull", "-q", image], Some(Duration::from_secs(900))).await.unwrap();
+    let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" })), "application/json", None).await;
+    assert_eq!(st, StatusCode::CREATED, "{db}");
+    let id = db["id"].as_str().unwrap().to_string();
+    let start = r#"until MYSQL_PWD="$MYSQL_PASSWORD" mysql -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" -N -e "CREATE TABLE IF NOT EXISTS t (v INT); INSERT INTO t VALUES (42); SELECT CONCAT('answer=', SUM(v)) FROM t" "$MYSQL_DATABASE"; do sleep 1; done; echo "host=$MYSQL_HOST"; exec sleep 3600"#;
+    let (st, client) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "client", "source": {"kind": "image", "image": image}, "run": {"type": "worker", "start": start, "memory_mb": 256, "cpu": 0.5}, "links": [{"kind": "service", "ref": id}] })), "application/json", None).await;
+    assert_eq!(st, StatusCode::CREATED, "{client}");
+    let cid = client["id"].as_str().unwrap().to_string();
+    // roll previews' two calls: the environment, then a deploy into it.
+    let t = Instant::now();
+    let pv = format!("/v1/apps/services/{cid}/environments/pv-1");
+    let (st, e) = call(&w.api, "PUT", &pv, Some(json!({"ephemeral": true})), "application/json", None).await;
+    assert_eq!(st, StatusCode::OK, "{e}");
+    let (st, d) = call(&w.api, "POST", &format!("{pv}/deploys"), Some(json!({})), "application/json", None).await;
+    assert!(st.is_success(), "{d}");
+    let mut out = String::new();
+    for _ in 0..3000 {
+        out = call(&w.api, "GET", &format!("{pv}/logs?tail=200"), None, "application/json", None).await.1.as_array().into_iter().flatten().map(|l| l["text"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>().join("\n");
+        if out.contains("host=") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(out.contains("answer=42") && out.contains("host=db.pv-1.internal"), "the preview's own database: {out}");
+    eprintln!("MEASURED a preview's own MySQL: its worker's query answered {} ms after the preview was made", t.elapsed().as_millis());
+    let values = |env: &str| {
+        let (api, path) = (w.api.clone(), format!("/v1/apps/services/{cid}/environments/{env}/variables/values"));
+        async move { call(&api, "GET", &path, None, "application/json", None).await.1["MYSQL_PASSWORD"].clone() }
+    };
+    assert_ne!(values("pv-1").await, values("production").await, "its own password");
+    for s in [&cid, &id] {
+        assert_eq!(delete_for_good(&w.api, s).await.0, StatusCode::NO_CONTENT);
+    }
+    for env in ["production", "pv-1"] {
+        let _ = docker(&["network", "rm", &apps_control::network_name(&w.project, env)]).await;
+    }
+    w.apps.shutdown().await;
+}
+
 /// A small busybox site run as a container (a start command keeps it from being served as files): its id and host.
 async fn deploy_container(w: &World, name: &str) -> (String, String) {
     let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": name, "source": {"kind": "upload"}, "build": {"start": "httpd -f -p $PORT -h /site"}, "run": {"memory_mb": 256, "cpu": 0.5} })), "application/json", None).await;

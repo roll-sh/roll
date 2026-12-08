@@ -2067,6 +2067,8 @@ public contract so they need no private hook:
   removed, domains released, variables deleted, deployments kept in history as `removed`.
 - Preview environments scale to zero like any other, so an open pull request costs nothing
   until someone opens its URL.
+- A preview of a service that links a MySQL, MongoDB or RabbitMQ template gets a database of its
+  own ("Templates in previews").
 
 roll previews' feedback button works on a preview environment of roll apps too, when roll
 previews turns it on for the project (`feedback` on the environment): a visitor who came in
@@ -6910,6 +6912,9 @@ the pass every 10 s on the service's owner that does it, from a record the resto
 restart still does it; one that fails is said once in the environment's log and tried again,
 waiting twice as long each time.
 
+A template's preview ("Templates in previews") is never backed up: neither on the schedule, by hand
+(409), before a restore into it, nor when it's deleted. It goes with the preview.
+
 ## MySQL
 
 roll has no MySQL product: MySQL is a **template**, an image service of the project that roll
@@ -6952,7 +6957,8 @@ canvas) gives `web` these variables:
 They have no prefix unless the link asks for one (for two databases). The link reads `db`'s
 variables in the same environment at each deploy, so it's always what `db` has now. A staging
 environment of `web` gets `db`'s staging environment. When `db` has none, the variables are left
-out and the deploy's log says so: they never fall back to production's. Previews get none.
+out and the deploy's log says so: they never fall back to production's. A preview gets a
+database of its own ("Templates in previews").
 
 **Rotating the password** (RDS's and Atlas' in-place rotation, Render's credentials). The image
 applies `MYSQL_*` only to an empty data directory, so a new `MYSQL_PASSWORD` alone would change
@@ -7211,6 +7217,56 @@ covers the service, its sealed password, the refusals, the link, and the link af
 variables move into the folder. `docker.rs::the_rabbitmq_template_answers_a_linked_service_on_docker`
 (`pnpm test:apps --docker`) starts it for real: a linked worker publishes a message and gets it
 back through `AMQP_URL`, and a backup's export.
+
+## Templates in previews
+
+A preview of a service that links a MySQL, MongoDB or RabbitMQ template gets a database of its own
+(Railway's PR environments duplicate database templates; Render's preview environments make the
+blueprint's private services). So a preview of Ghost, Payload or a Celery worker starts with a
+database, never production's:
+
+- **Made with the preview.** When roll previews makes a `pv-<id>` environment of a service
+  (`PUT …/environments/pv-<id> {ephemeral: true}`), each template service it links gets an
+  environment of the same name, ephemeral too, and a first deploy of the template's image. The
+  linked service's `DATABASE_URL` (`MONGODB_URL`, `AMQP_URL`) names `db.pv-<id>.internal`, on the
+  preview's own network (its closed one when the preview's egress is closed). A template the
+  project's previews already cover (roll previews makes `pv-<id>` of every service in its
+  catalog, templates too) gets the same treatment from that PUT. An environment of that name that
+  isn't a preview is left as it is.
+- **Its own passwords.** An empty volume, and the template's variables made for it: 32 random
+  characters each, sealed in roll apps' rows. Never the base's: `variables_from` leaves sealed
+  variables out, and roll secrets' preview environment holds none of them.
+- **Asleep with the preview.** Its `min_instances` is 0, so it sleeps when nothing uses it and a
+  private caller wakes it ("A private caller wakes a sleeping service"); putting a preview's
+  service to sleep (`POST …/pv-<id>/sleep`, roll previews' sleep) puts the template previews it
+  links to sleep too.
+- **Deleted with it.** Once no `pv-<id>` environment of the project links it (the preview closed,
+  or the linking service deleted, moved to another project or unlinked), the pass every 10 s on
+  the template's owner deletes the one it made: instances, volume, variables. One roll previews
+  made itself is roll previews' to delete. It's never backed up ("Volume backups").
+- **Seeded only when asked.** It starts empty. `roll apps backups -s db -e pv-<id> --from
+  production --restore latest` (`POST …/pv-<id>/volume/backups/latest/restore {from:
+  "production"}`) puts the base's newest backup on it: the data files and the dump taken before it
+  (`roll-dump.sql`, `roll-dump.archive.gz`, `roll-definitions.json`), with a restore's checks: reveal
+  on the base for a scoped token, the volume untouched when the backup doesn't come back whole,
+  and the server's users then set to the preview's own passwords (the converge record, "Volume
+  backups"). A preview of code from outside the repo (roll previews' `access.untrusted` on any of
+  its services) is never seeded from another environment (403): its code would read that data.
+- **Capped.** Each runs a database of its own (up to 1 CPU and 1 GiB while awake, and its volume
+  on the node's disk), so a project has at most 5 open at once (`ROLL_APPS_TEMPLATE_PREVIEWS`, 0
+  for none). A preview past it is refused before anything is made: 409 `limit_reached`, saying
+  how many are open and the cap. Close a preview first.
+
+roll previews (`crates/rolld/src/previews/services.rs`) needs no change: its `PUT` and deploy of
+each service's `pv-<id>` environment make the template previews, and its `DELETE` of them closes
+them. Its own branch credentials (`data: "branch"`'s, roll Postgres and Redis) are another path,
+untouched.
+
+Tests: `api.rs::a_preview_gets_a_database_of_its_own_from_a_template_it_links` (fake runtime)
+covers the preview's variables, its own sealed passwords, no backups, an untrusted preview refused
+a seed and a trusted one seeded from production's latest backup, sleeping with the preview, the
+cap, and the delete once the preview goes. `docker.rs::a_preview_reaches_its_own_mysql_on_docker`
+(`pnpm test:apps --docker`): a preview's worker queries `db.pv-1.internal` with its own password.
 
 ## Log drains
 
