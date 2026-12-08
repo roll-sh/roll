@@ -2023,8 +2023,12 @@ on the watchdog's machine, are folded in):
   section has the one-line fix; roll can't tell which it hid itself).
 
 Landed 2026-12-08: searches first on the search pool (#1888's leftover; benchmarks, "Searches
-first on the pool"): a 4-shard search's shards no longer wait behind `_bulk`'s work there, and the
-pool's queue time is counted by kind (`search-dev --stats-file`).
+first on the pool"): with `_bulk` at full speed a 4-shard search's helper jobs waited 11–17 ms
+behind its work there, now 4–5 ms, and the probe's p90 fell from 59–72 to 42 ms; with 8 more
+searchers they run 28% more searches a second and indexing stays within the host's spread. Bulk
+preparation didn't get a pool of its own: held to one thread per core in total, it would cap
+indexing when nobody searches. The pool's queue time is counted by kind (`search-dev
+--stats-file`).
 
 Landed 2026-12-07: a large merge no longer stops small ones (an eighth of the merge memory kept
 for small merges, natural merges planned to fit the rest; at 34,000 docs/s, 13–41 segments where
