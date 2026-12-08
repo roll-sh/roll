@@ -2062,6 +2062,31 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## A session's insertion target after DDL (2026-12-08, agent 351)
+
+HANDOFF "A session's insertion target forgotten when its table's relcache entry is rebuilt" has
+PostgreSQL 18.6's rule and what changed. A correctness change. Plain dist builds:
+- **b34**: `99bfd432a8`.
+- **n67**: the commit on it.
+
+| | b34 | n67 |
+|---|---:|---:|
+| TPC-B-like, 32 clients, 480,000 seeded, exact connection instructions a transaction | 270,688 / 265,985 | 267,415 / 265,442 |
+| end state, failed transactions | equal, 0 | equal, 0 |
+| bulk script: UPDATE half (B/N/N/B) | 9.757 / 9.757 | 9.757 / 9.758 |
+| bulk script: ctids, xmins, upd/hot/newpage, sizes, row check | equal | equal |
+| TPC-H's 22 once (two runs an arm) | 11.4071 / 11.3972 | 11.3950 / 11.3989 |
+
+OLTP (one client, 40,000 operations, user instructions an operation over the server's cgroup):
+
+| Case | b34 | n67 |
+|---|---:|---:|
+| point_select | 62,491 / 69,830 | 69,277 / 63,498 |
+| range_scan_100 | 270,834 / 276,053 | 274,089 / 272,204 |
+| secondary_lookup | 227,533 / 228,472 | 228,176 / 227,959 |
+| insert | 80,621 / 81,698 | 81,488 / 81,813 |
+| update_indexed | 81,807 / 81,126 | 81,378 / 81,749 |
+
 ## The heap model takes the statement's fillfactor (2026-12-07, agent 351)
 
 HANDOFF "The heap model takes the statement's fillfactor" has what changed and the two gaps found

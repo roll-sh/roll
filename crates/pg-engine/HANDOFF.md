@@ -10638,6 +10638,98 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## A session's insertion target forgotten when its table's relcache entry is rebuilt (agent 351)
+
+`cand/a351-28`: one code commit on origin's `b5e5fa4cad` and this section. It was measured on
+`99bfd432a8`. The rebase was clean: the commits between add `TxnScan::fill_values`, not this
+path. It is gap 1 of HANDOFF
+"The heap model takes the statement's fillfactor". BENCH "A session's insertion target after DDL"
+has the runs.
+
+**PostgreSQL 18.6's rule.** It was studied with two psql sessions on the harness's 18.6 image. The
+table had pages 3, 8 and 12 emptied and vacuumed, and the free space map's search moves past each
+page it hands out. So the next wide row shows whether the session kept its target (page 3 again)
+or searched afresh (8, then 12).
+- A backend remembers the page it last inserted into (`smgr_targblock`) and tries it first.
+- A change of the table's relcache entry makes the changing session forget it at the change's
+  command end, and again when its transaction ends. Inside the transaction the next row went to 8,
+  after its COMMIT to 12. A ROLLBACK forgets it too.
+- Every other session forgets it once the change commits. While it is uncommitted they keep it.
+  Another session with a transaction open since before the commit forgets it at its next row.
+- Changes that count: SET / RESET options, GRANT, CREATE INDEX, ANALYZE, ADD COLUMN, SET STATISTICS,
+  CREATE TRIGGER, RENAME COLUMN.
+- Changes that don't: COMMENT, plain VACUUM, a read.
+
+**What roll did.** It forgot every session's target at once, and only on three changes:
+- an index build;
+- a key relayout;
+- VACUUM's statistics update, which PostgreSQL leaves alone.
+
+So an INSERT or a moved UPDATE after a committed SET / GRANT / ANALYZE / ADD COLUMN went on the old
+page, and after VACUUM on a new one.
+
+**Built:**
+- **`catalog::relcache_changes(old, new)`**: the tables whose relcache entry a catalog change
+  invalidates. That is their definition, indexes, triggers, policies, extended statistics,
+  privileges, or ANALYZE's relstats. It diffs the persistent maps without visiting shared chunks.
+  Plain VACUUM's in-place catalog updates (`set_catalog_inplace`) don't come this way.
+- **`TxnState::set_catalog`**:
+  - this session forgets its targets for those tables now (`Heap::forget_target`,
+    `sizing::forget_own_target`), and the transaction lists them (`relcache`);
+  - at commit every session forgets them (`sizing::invalidated`);
+  - at an abort or a ROLLBACK TO SAVEPOINT, this session does.
+- **The three clear-everything calls are gone.** VACUUM's truncation still clears every session's
+  target, as smgrtruncate does in every backend.
+
+**Tests** (PostgreSQL 18.6):
+- **Golden `a351_insert_target`**: the eleven changes above plus a read, each committed. SET,
+  CREATE INDEX and GRANT also run inside a transaction that commits, and inside one that rolls
+  back. It records the next wide rows' pages.
+- **Golden `a351_fillfactor`**: the statements after a committed SET (fillfactor = 60), which
+  cand/a351-27 left out for this gap, are back.
+- **`models_kept::insertion_target_forgotten_when_another_sessions_ddl_commits`**: another
+  session's committed ALTER and CREATE INDEX, and its uncommitted ALTER (the target kept until the
+  commit), with the pages two psql sessions give on 18.6.
+  - The other session runs on a thread of its own: a session's target is its thread's, as each
+    connection has one.
+
+**Results** (plain dist, b34 = `99bfd432a8`, n67 = the commit on it). A correctness change, at
+level cost:
+- **TPC-B-like, 32 clients, 480,000 seeded** (B/N/N/B): the connection threads' exact
+  instructions a transaction are b34 270,688 and 265,985, n67 267,415 and 265,442, level. End
+  states are equal and no transaction failed.
+- **The bulk script** (B/N/N/B): every step level.
+  - Equal: the ctids after the COPY and the UPDATE, xmins, upd/hot/newpage, relation sizes and
+    the row check.
+  - Disk use varies by 4 KB run to run on both arms (compressed SSTs a few bytes apart).
+- **TPC-H SF 0.1:** the 22 once level (b34 11.4071 / 11.3972, n67 11.3950 / 11.3989), hashes
+  equal.
+- **OLTP:** every case inside each arm's spread.
+- **crash-binary** against n67: seeds 1-3, `--power drop` 1-3 and `--power keep --set
+  synchronous_commit=off` 1-3, all ok.
+
+Verification:
+- **Debug:**
+  - every golden file through golden, golden_wire and golden_shuffled (VACUUM no longer drops
+    targets, so any ctid that moved would show there);
+  - `heap_order_scan`, `crash_ctids`, `pk_clustered`, `models_kept` (9);
+  - `big_tables` (32), heapsim and the size model's lib tests (30).
+- **One thing not checked against base:** `big_tables::insert_select_from_stored_rows`
+  overflowed the default 2 MB test-thread stack in this debug build, and passes with
+  `RUST_MIN_STACK=16777216`. It is an INSERT … SELECT, which this change doesn't touch.
+- **`tools/quick-check.sh` with `QC_CHECKED=1` was not completed.** Two runs were stopped under
+  the 50 GB rule (free disk was 18-50 GB most of 12-08). The first got past its build and clippy;
+  clippy's one finding (a no-op `drop` in the new test) is fixed. The batch train's stages are
+  its quick-check, by the coordinator's call, so a regress, isolation or dump failure in it is
+  this candidate's.
+
+**Still open: gap 2.** After another session's transaction rolls back, where the next rows go
+(HANDOFF "The heap model takes the statement's fillfactor", item 2). The aborted rows' pages and
+their free space, studied next.
+
+**Lines replaced** (for the push guard): none added by a recent commit. The lines in
+`exec/sizing.rs`, `catalog/heapsim.rs` and `session/ddl/{table,vacuum}.rs` are from 2026-10-20.
+
 ## The heap model takes the statement's fillfactor: ALTER TABLE ... SET / RESET (fillfactor) as in 18.6 (agent 351)
 
 `cand/a351-27`: one code commit on origin's `782bf8095c` and this section. BENCH "The heap model
