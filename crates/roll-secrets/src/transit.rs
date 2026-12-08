@@ -981,7 +981,7 @@ impl Secrets {
 
 /// A period as people say it: 30 days, 24 hours, 90 minutes.
 fn period_words(s: u64) -> String {
-    let (n, unit) = if s % 86_400 == 0 { (s / 86_400, "day") } else if s % 3600 == 0 { (s / 3600, "hour") } else if s % 60 == 0 { (s / 60, "minute") } else { (s, "second") };
+    let (n, unit) = if s.is_multiple_of(86_400) { (s / 86_400, "day") } else if s.is_multiple_of(3600) { (s / 3600, "hour") } else if s.is_multiple_of(60) { (s / 60, "minute") } else { (s, "second") };
     crate::write::plural(n as usize, unit)
 }
 
