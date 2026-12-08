@@ -71,14 +71,28 @@ struct Busy {
 /// A template's volume restored, its server still to be set to the variables
 /// ([`Apps::template_converge`]): the environment the backup came from, and failed tries.
 const CONVERGE: &str = "template-converge:";
+/// Failed tries after which a converge stops (it's in the environment's log): the source's
+/// administrator password it holds goes with it.
+const CONVERGE_TRIES: u32 = 8;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Converge {
+    /// Its own: two restores from one source are two records.
+    #[serde(default)]
+    id: String,
     from: String,
+    /// Another environment's backup: that environment's administrator and password when the
+    /// restorer was checked, sealed ([`source_aad`]); never resolved again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
     #[serde(default)]
     tries: u32,
     #[serde(default)]
     next: i64,
+}
+
+fn source_aad(service: &str, env: &str, id: &str) -> String {
+    format!("template-converge:{service}/{env}:{id}")
 }
 
 fn key(service: &str, env: &str) -> String {
@@ -302,8 +316,9 @@ impl Apps {
             Ok(o) if o.code == Some(0) => Ok(()),
             Ok(o) => {
                 let mut why = String::from_utf8_lossy(&o.stderr).into_owned();
+                // Each as given and as MySQL's commands quote it (a quote or backslash doubled).
                 for secret in secrets.iter().filter(|s| !s.is_empty()) {
-                    why = why.replace(secret, "…");
+                    why = why.replace(&crate::template::sql_quoted(secret), "…").replace(secret, "…");
                 }
                 let why: String = why.trim().chars().take(300).collect();
                 Err(format!("{}: {why}", o.code.map_or("timed out".to_string(), |c| format!("exit {c}"))))
@@ -506,9 +521,34 @@ impl Apps {
     /// set to the variables ([`Template::converge`]) once an instance runs on the restored files,
     /// by [`Apps::revoke_pass`]. Kept in the store, so a restart still does it. Called while the
     /// environment is held asleep: any instance running after is the restored server's.
-    pub(crate) async fn template_restored(self: &Arc<Self>, service: &str, env: &str, from: &str) -> Result<()> {
-        let (k, v) = (format!("{CONVERGE}{service}/{env}"), serde_json::to_string(&Converge { from: from.to_string(), tries: 0, next: 0 }).expect("serializes"));
-        self.db(move |s| s.set_state(&k, &v)).await
+    ///
+    /// Another environment's backup: its administrator's user and password are read by
+    /// [`Apps::template_restore_record`] before the volume is touched, by the restore whose caller
+    /// was checked for reveal there, and kept sealed in the record. A shell in this environment
+    /// never makes roll read the source's values again.
+    pub(crate) async fn template_restored(self: &Arc<Self>, service: &str, env: &str, record: String) -> Result<()> {
+        let k = format!("{CONVERGE}{service}/{env}");
+        self.db(move |s| s.set_state(&k, &record)).await
+    }
+
+    /// The converge record [`Apps::template_restored`] stores, made before a restore touches the
+    /// volume: a source whose values can't be read fails the restore with the volume as it was.
+    pub(crate) async fn template_restore_record(self: &Arc<Self>, service: &str, env: &str, from: &str) -> Result<String> {
+        let id = crate::model::new_id("cvg");
+        let source = match from == env {
+            true => None,
+            false => {
+                let (svc, src) = self.service_env(service, from).await?;
+                let t = svc.template.as_deref().and_then(|t| Template::parse(t).ok()).ok_or_else(|| Error::Internal(format!("{service} isn't a template")))?;
+                let (theirs, ..) = self.own_values(&svc, Some(&src)).await.map_err(|e| Error::Internal(format!("{from}'s variables: {e:#}")))?;
+                let (admin_var, root_var) = t.admin();
+                let g = |k: &str| theirs.get(k).cloned().unwrap_or_default();
+                let pair = zeroize::Zeroizing::new(serde_json::to_string(&(admin_var.map_or("root".to_string(), g), g(root_var))).expect("serializes"));
+                let aad = source_aad(service, env, &id);
+                Some(self.db(move |s| Ok(s.seal_value(&aad, &pair))).await?)
+            }
+        };
+        Ok(serde_json::to_string(&Converge { id, from: from.to_string(), source, tries: 0, next: 0 }).expect("serializes"))
     }
 
     async fn template_converge_pass(self: &Arc<Self>, now: i64) {
@@ -519,13 +559,18 @@ impl Apps {
             if !self.owns(service) || c.next > now {
                 continue;
             }
-            match self.template_converge(service, env, &c.from).await {
+            match self.template_converge(service, env, &c).await {
                 Ok(false) => {}
                 Ok(true) => {
                     let _ = self.db(move |s| s.take_state_if(&k, &v)).await;
                 }
                 Err(Error::NotFound(_)) => {
                     let _ = self.db(move |s| s.take_state(&k)).await;
+                }
+                Err(e) if c.tries + 1 >= CONVERGE_TRIES => {
+                    self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System).line(format!("after the volume's restore, the server's users still couldn't be set to the variables after {CONVERGE_TRIES} tries: {e}; roll stopped trying, and no longer keeps {}'s administrator password for it: restore again, or set them in a shell", c.from));
+                    tracing::warn!(service, env, error = %e, "apps: a restored template's users weren't set to its variables; given up");
+                    let _ = self.db(move |s| s.take_state_if(&k, &v)).await;
                 }
                 Err(e) => {
                     let tries = c.tries + 1;
@@ -534,7 +579,7 @@ impl Apps {
                     }
                     tracing::warn!(service, env, error = %e, "apps: a restored template's users weren't set to its variables; tried again");
                     let value = serde_json::to_string(&Converge { tries, next: now + backoff(tries), ..c }).expect("serializes");
-                    let _ = self.db(move |s| s.take_state_if(&k, &v).and_then(|_| s.claim_state(&k, &value))).await;
+                    let _ = self.db(move |s| s.swap_state(&k, &v, &value)).await;
                 }
             }
         }
@@ -544,7 +589,8 @@ impl Apps {
     /// while there's nothing to run it in yet, or the users are claimed. A rotation whose old
     /// password still waits keeps it beside (MySQL) or keeps its old user (MongoDB, RabbitMQ: its
     /// revoke drops it later).
-    async fn template_converge(self: &Arc<Self>, service: &str, env: &str, from: &str) -> Result<bool> {
+    async fn template_converge(self: &Arc<Self>, service: &str, env: &str, c: &Converge) -> Result<bool> {
+        let from = c.from.as_str();
         let (svc, row) = self.service_env(service, env).await?;
         let Some(t) = svc.template.as_deref().and_then(|t| Template::parse(t).ok()) else { return Ok(true) };
         let Some(inst) = self.running_instance(service, env) else { return Ok(false) };
@@ -560,7 +606,15 @@ impl Apps {
             // A rotation between the server and the store, or another change: after it.
             (Some(_), None) => return Ok(false),
         };
-        let done = self.converge_in(&svc, &row, t, &inst, from, pending.as_ref()).await;
+        let source = match &c.source {
+            Some(sealed) => {
+                let (aad, sealed) = (source_aad(service, env, &c.id), sealed.clone());
+                let pair = zeroize::Zeroizing::new(self.db(move |s| s.open_value(&aad, &sealed)).await?);
+                Some(serde_json::from_str::<(String, String)>(&pair).map_err(|_| Error::Internal("a converge's source doesn't read".into()))?)
+            }
+            None => None,
+        };
+        let done = self.converge_in(&svc, &row, t, &inst, source, pending.as_ref()).await;
         if let Some(c) = claim {
             self.unclaim_users(service, env, c).await;
         }
@@ -570,25 +624,16 @@ impl Apps {
         Ok(true)
     }
 
-    async fn converge_in(self: &Arc<Self>, svc: &crate::store::ServiceRow, row: &crate::store::EnvRow, t: Template, inst: &str, from: &str, pending: Option<&Pending>) -> Result<()> {
+    async fn converge_in(self: &Arc<Self>, svc: &crate::store::ServiceRow, row: &crate::store::EnvRow, t: Template, inst: &str, source: Option<(String, String)>, pending: Option<&Pending>) -> Result<()> {
         let internal = |e: anyhow::Error| Error::Internal(format!("{}'s variables: {e:#}", svc.name));
         let (own, ..) = self.own_values(svc, Some(row)).await.map_err(internal)?;
         let get = |k: &str| own.get(k).filter(|v| !v.is_empty()).cloned();
         let (admin_var, root_var) = t.admin();
         let root_user = admin_var.map_or(Some("root".to_string()), get).ok_or_else(|| Error::Conflict(format!("{} isn't set on {}", admin_var.unwrap_or_default(), svc.name)))?;
         let root = get(root_var).ok_or_else(|| Error::Conflict(format!("{root_var} isn't set on {}", svc.name)))?;
-        // The backup's environment's administrator, to sign in with when the files are its.
-        let (source_user, source_root) = match from == row.name {
-            true => (String::new(), String::new()),
-            false => match self.service_env(&svc.id, from).await {
-                Ok((_, src)) => {
-                    let (theirs, ..) = self.own_values(svc, Some(&src)).await.map_err(internal)?;
-                    let g = |k: &str| theirs.get(k).cloned().unwrap_or_default();
-                    (admin_var.map_or("root".to_string(), g), g(root_var))
-                }
-                Err(_) => (String::new(), String::new()),
-            },
-        };
+        // The backup's environment's administrator, to sign in with when the files are its (kept
+        // from the restore).
+        let (source_user, source_root) = source.unwrap_or_default();
         let (user_var, password_var) = t.link_user();
         let (mut user, mut password) = (get(user_var).unwrap_or_default(), get(password_var).unwrap_or_default());
         if user.is_empty() || password.is_empty() || user == root_user || (!user.is_empty() && !Template::user_ok(&user)) {

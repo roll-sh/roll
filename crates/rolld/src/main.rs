@@ -817,13 +817,37 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                 tokio::task::spawn_blocking(move || c.end_owner_tokens(&owner)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
             })
         });
-        let (a, c) = (accounts.clone(), code);
+        let (a, c) = (accounts.clone(), code.clone());
         access.on_person_revoked("machine_links", move |user, _by| {
             let (a, c) = (a.clone(), c.clone());
             Box::pin(async move {
                 let Some(owner) = owner_of(a, user).await? else { return Ok(0) };
                 c.end_owner_machines(&owner).await.map_err(|e| e.to_string())
             })
+        });
+        // …and the chat identities they linked (Slack, Discord) press nothing as them any more
+        // (roll apps' Put live and Roll back among them).
+        access.on_person_revoked("chat_links", move |user, by| {
+            let c = code.clone();
+            Box::pin(async move { tokio::task::spawn_blocking(move || c.end_chat_links(&user, &by)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string()) })
+        });
+    }
+    // …their SSH keys go (roll apps' SSH listener signs in with them: a stolen laptop's key would
+    // still open a shell in production)…
+    {
+        let accounts = accounts.clone();
+        access.on_person_revoked("ssh_keys", move |user, by| {
+            let a = accounts.clone();
+            Box::pin(async move { tokio::task::spawn_blocking(move || a.ssh_keys_cut_off(&user, &by)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string()) })
+        });
+    }
+    // …and what they hold open in roll apps ends: shells, commands, tunnels and SSH connections,
+    // here at once and on every other node within `cut_off::PASS_S`.
+    if let Some(a) = &apps {
+        let apps = a.apps.clone();
+        access.on_person_revoked("apps_sessions", move |user, _by| {
+            let apps = apps.clone();
+            Box::pin(async move { apps.cut_off(&user).await.map_err(|e| e.to_string()) })
         });
     }
     // SCIM's groups are the workspace's (docs/members-v1-1.md): a person's grant reads their
