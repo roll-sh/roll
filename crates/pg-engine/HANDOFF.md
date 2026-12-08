@@ -10638,6 +10638,44 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Gap 2 was the test's: two sessions on one thread share an insertion target (agent 351)
+
+`cand/a351-28b` (with cand/a351-28, the coordinator's call: one hand-in): one test commit and this section. No engine code.
+
+**What gap 2 was.** HANDOFF "The heap model takes the statement's fillfactor", item 2: after
+session A's transaction (`SET (fillfactor = 10)`, 100 rows) rolled back, session B's next 300
+rows went past page 19 in roll. On 18.6 they fill pages 4..11, including those A's aborted rows
+took.
+
+**It was the test.**
+- `models_kept` drove both sessions from the test's one thread. A session's insertion target
+  (`Heap::targets`, smgr_targblock) is keyed by its thread, as each connection runs on one, so the
+  two sessions shared a target.
+- The same two-session sequence over the wire, one psql per session (`~/.cache/a351/probes/gap2.py`
+  through the harness's server, capped), gives 18.6's pages at every step on both builds:
+  - b34 = `99bfd432a8`, before cand/a351-28;
+  - n67, with it.
+- Both variants agree: with the ALTER, and plain inserts rolled back.
+- So it was never an engine gap, and the item is withdrawn.
+
+**Changed** (`tests/models_kept.rs`):
+- `Other` is a session on a thread of its own, taking its statements over a channel.
+- `fillfactor_of_an_uncommitted_alter_is_its_own` uses it for session A and checks the rows after
+  A's rollback again, with 18.6's digests:
+  - B's 300 rows: count 600, digest `fd308bec…`, last page 11;
+  - A's next 300: count 900, digest `3d293d67…`, last page 19.
+- `insertion_target_forgotten_when_another_sessions_ddl_commits` (cand/a351-28) uses it in place of
+  its own channel code.
+
+**Left (from cand/a351-28).** In the debug build, `big_tables::insert_select_from_stored_rows`
+overflowed the default 2 MB test-thread stack. It passes with `RUST_MIN_STACK=16777216`.
+- It's debug-only and unchecked on base: base has no debug build here, and making one was not
+  worth a build.
+- It's an INSERT … SELECT, which cand/a351-28 doesn't touch.
+- The train runs the verify profile.
+
+Verification (debug): `models_kept` 9/9, the two-session tests among them.
+
 ## A session's insertion target forgotten when its table's relcache entry is rebuilt (agent 351)
 
 `cand/a351-28`: one code commit on origin's `b5e5fa4cad` and this section. It was measured on
