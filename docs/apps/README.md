@@ -6045,6 +6045,11 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
   domains) has none. It's looked up again before each session a connection opens and every
   minute while it lasts: a key removed (or its person gone) ends the connections it signed in,
   and whatever runs in them, as do two of those minutes' lookups in a row that fail. Public keys only: no passwords, no keyboard-interactive, no certificates.
+- **A person cut off** (docs/permissions.md, "Cutting a person off") loses every SSH key on
+  their account, and what they opened before it ends: their SSH connections, commands and shells
+  (`…/exec`, `…/shell`, the dashboard's terminal) and tunnels, at once on the node that cut them
+  off and within 30 seconds on every other (the cut-off is a row in apps' store that each node
+  reads while something of a person's is open on it).
 - **The host key** is one Ed25519 key made once in apps' store, sealed with `ROLL_SECRET_KEY`
   (one write wins, so every node serves the same key). `GET /v1/apps/ssh` (read, for anyone
   with a grant: nothing in it is a secret) answers the listener's host, port, key, fingerprint and `known_hosts` line; the
