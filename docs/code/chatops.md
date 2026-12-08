@@ -131,7 +131,10 @@ hands a press to the hook the host set (`Code::on_product_press`).
   grant, `GrantKind::Session`, is the person). The owner who
   manages the install can't name who a chat user is: whoever could might press as someone else.
   A person sees and removes their links on the same page (`GET`, `DELETE /v1/code/chat/links`);
-  removing the install, or taking the member off it, ends their presses too.
+  removing the install, or taking the member off it, ends their presses too, and so does an
+  admin cutting the person off (docs/permissions.md, "Cutting a person off"): rolld's
+  `chat_links` hook unlinks every chat user of theirs (`Code::end_chat_links`), each recorded as
+  a `chat.unlink` by the admin.
 - **A link is a standing credential**: whoever uses that chat user acts as the account until it's
   unlinked. So making one takes what making a roll token does, and tells the account:
   - a session that proved who it is in the last two hours (sudo mode, docs/accounts.md): 403

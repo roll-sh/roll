@@ -162,7 +162,7 @@ export interface AgentSees {
 }
 
 /** What cutting a person off ended (`POST /v1/access/people/{user}/revoke`). `sessions`,
- *  `upstream_sign_ins`, `code_tokens`, `machine_links`, `ssh_keys` and `apps_sessions` are there
+ *  `upstream_sign_ins`, `code_tokens`, `machine_links`, `chat_links`, `ssh_keys` and `apps_sessions` are there
  *  when this server ended them. */
 export interface PersonRevoked {
   user: string;
@@ -177,6 +177,8 @@ export interface PersonRevoked {
     code_tokens?: number;
     /** Agent machines whose link closed (their `rlm_` token revoked). */
     machine_links?: number;
+    /** Slack and Discord identities they linked, unlinked. */
+    chat_links?: number;
     /** SSH keys removed from their account (roll apps' SSH listener). */
     ssh_keys?: number;
     /** roll apps shells, commands, tunnels and SSH connections ended on this server. */
