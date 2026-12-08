@@ -2376,7 +2376,7 @@ async fn open_session(State(apps): S, Path((id, env)): Path<(String, String)>, e
     if console.is_some() {
         apps.audit("console.opened", &id, &env, actor(&ext), json!({ "command": o.command.is_some(), "cpu": o.cpu, "memory_mb": o.memory_mb })).await;
     }
-    let sh = apps.open_session(&id, &env, o.instance.as_deref(), console, o.cols.unwrap_or(80).clamp(10, 1000), o.rows.unwrap_or(24).clamp(2, 500), opener(&ext).as_deref()).await?;
+    let sh = apps.open_session(&id, &env, o.instance.as_deref(), console, (o.cols.unwrap_or(80).clamp(10, 1000), o.rows.unwrap_or(24).clamp(2, 500)), opener(&ext).as_deref()).await?;
     Ok((StatusCode::CREATED, Json(json!({ "id": sh }))).into_response())
 }
 

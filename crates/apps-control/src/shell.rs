@@ -513,7 +513,7 @@ impl Session {
 }
 
 impl Apps {
-    pub async fn open_session(self: &Arc<Self>, service: &str, env: &str, instance: Option<&str>, console: Option<ConsoleAsk>, cols: u16, rows: u16, person: Option<&str>) -> Result<String> {
+    pub async fn open_session(self: &Arc<Self>, service: &str, env: &str, instance: Option<&str>, console: Option<ConsoleAsk>, (cols, rows): (u16, u16), person: Option<&str>) -> Result<String> {
         let open = self.sessions.lock().values().filter(|s| s.service == service && s.env == env).count();
         let ws = self.ws_shells.lock().get(&crate::env_key(service, env)).map_or(0, |c| c.load(Ordering::SeqCst));
         if open + ws >= MAX_SESSIONS {
