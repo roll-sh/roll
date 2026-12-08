@@ -1958,7 +1958,10 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   `roll://<env>/services/<service id>/<NAME>`. Its value is read as any reveal is. A reference
   to another service's `/services/<id>` folder is a 400, at set and at deploy, so that folder is
   each service's own. A protected environment's secrets change only through an approved request:
-  the move says so and changes nothing. Listings and the staleness check never read a reference's
+  the move says so and changes nothing. The deployments kept from before the move still hold the
+  plain value in their snapshot of the variables (sealed under the deployment key, not the
+  project's data key), and a rollback to one brings it back as a plain variable: rotate the
+  secret after moving it when the point was to get the value out of roll apps. Listings and the staleness check never read a reference's
   value (no read audited as the service for a page view): a deploy does, and it's judged stale
   by its text and the environment's secrets digest.
   `api.rs::a_roll_reference_variable_reads_its_environments_secret`,
