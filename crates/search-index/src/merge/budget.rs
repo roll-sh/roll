@@ -32,7 +32,7 @@
 //! of BP's phase and the writer's (BP frees its forward index before writing starts), plus 16
 //! bytes a document of doc maps. BP's phase is its forward index, whose RAM budget is the
 //! reservation so it can't hold more ([`bp_budget`]: 4 bytes a posting it is expected to keep,
-//! at most 768 MiB), and about 28 bytes a document; the writer's is its
+//! at most 768 MiB), and 40 bytes a document; the writer's is its
 //! spill streams that grow side by side (64 MiB each, never more than the data) and, for vector
 //! fields, the HNSW graph.
 //!
@@ -519,8 +519,11 @@ pub fn hnsw_bytes(vectors: u64, m: u16) -> usize {
 ///
 /// BP runs, and frees its forward index, before the writer starts, so the merge holds the
 /// larger of the two phases:
-/// - BP: its forward index (at most `bp_ram`), and per document its unit and offset arrays and
-///   the bias scratch (about 28 bytes);
+/// - BP: its forward index's term ids (at most `bp_ram`), and per document its offsets (8
+///   bytes), unit starts and order (4 each), the bias scratch of the first partition (12) and of
+///   the threads' first partitions below it (up to 12 more): 40 bytes. `search_codec`'s
+///   `merge_bench` measured 4 bytes a kept posting plus 46 a document, the reordering's doc map
+///   (8) included, on 2.5M and 7.3M access-log documents;
 /// - the writer: each spill stream holds at most `spill` and never more than the data it writes
 ///   (`bytes` in all), and the HNSW graphs;
 ///
@@ -528,7 +531,7 @@ pub fn hnsw_bytes(vectors: u64, m: u16) -> usize {
 pub fn merge_bytes(docs: u64, bytes: u64, bp_ram: Option<usize>, spill: usize, hnsw: usize) -> usize {
     let docs = usize::try_from(docs).unwrap_or(usize::MAX);
     let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-    let bp = bp_ram.map_or(0, |ram| ram.saturating_add(docs.saturating_mul(28)));
+    let bp = bp_ram.map_or(0, |ram| ram.saturating_add(docs.saturating_mul(40)));
     let writer = SPILL_STREAMS.saturating_mul(spill).min(bytes).saturating_add(hnsw);
     bp.max(writer).saturating_add(docs.saturating_mul(16))
 }
@@ -968,7 +971,7 @@ mod tests {
         // BP and the writer run one after the other: the larger counts, with the doc maps.
         // A BP-sized one: the forward index, its arrays, the streams and the doc maps.
         let docs = 1u64 << 18;
-        assert_eq!(merge_bytes(docs, 10 << 30, Some(512 << 20), 64 << 20, 7), (512 << 20) + 44 * (1 << 18));
+        assert_eq!(merge_bytes(docs, 10 << 30, Some(512 << 20), 64 << 20, 7), (512 << 20) + 56 * (1 << 18));
         assert_eq!(merge_bytes(docs, 10 << 30, Some(1 << 20), 64 << 20, 7), ((5 * 64) << 20) + 7 + 16 * (1 << 18));
     }
 }
