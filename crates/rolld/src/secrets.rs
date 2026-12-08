@@ -325,7 +325,7 @@ impl Api {
 /// `error`). A product that's off on this node (`ROLL_PRODUCTS`) has no routes in [`Api`]'s
 /// router, which answers an empty 404, and a node's answer for a product that's off names the
 /// product ([`crate::products::Products::off_routes`]). Neither says anything about the resource.
-fn product_gone(status: axum::http::StatusCode, v: &Json) -> bool {
+pub(crate) fn product_gone(status: axum::http::StatusCode, v: &Json) -> bool {
     status == axum::http::StatusCode::NOT_FOUND && v["error"].is_string() && v.get("product").is_none()
 }
 

@@ -1442,7 +1442,11 @@ impl Resources for RollResources {
                 Some(token) => {
                     let (base, _, http) = &self.api;
                     let resp = http.delete(format!("{}{path}", base.trim_end_matches('/'))).bearer_auth(token).send().await?;
-                    anyhow::ensure!(resp.status().is_success() || resp.status() == reqwest::StatusCode::NOT_FOUND, "tasks tenant {}: deleting its key answered {}", r#ref, resp.status());
+                    let status = axum::http::StatusCode::from_u16(resp.status().as_u16()).unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+                    // A 404 is the key gone only when tasks itself says so: tasks off on this node
+                    // answers one too (`{"product": "tasks"}`), and the key still works then.
+                    let gone = status == axum::http::StatusCode::NOT_FOUND && crate::secrets::product_gone(status, &resp.json().await.unwrap_or_default());
+                    anyhow::ensure!(status.is_success() || gone, "tasks tenant {}: deleting its key answered {status}", r#ref);
                     Ok(())
                 }
                 None => self.tasks_call(axum::http::Method::DELETE, path, None).await.map(|_| ()),
