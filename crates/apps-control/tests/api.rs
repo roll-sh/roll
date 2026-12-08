@@ -3462,14 +3462,6 @@ async fn a_volume_is_backed_up_and_restored() {
     // staging's volume, what staging had backed up first under its own name.
     let staging_volume = apps_control::volume_name(&id, "staging");
     w.fake.put_volume(&staging_volume, b"stale");
-    // Not for a token that may delete staging's files but not reveal production's: the restore
-    // would hand it production's data (and its root password, to set the users).
-    let scope: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "apps", "resources": "*", "actions": {"read": "allow", "write": "allow", "delete": "allow"}}])).unwrap();
-    let mut req = Request::builder().method("POST").uri(format!("{staging}/volume/backups/{}/restore", b["id"].as_str().unwrap())).header("content-type", "application/json").body(Body::from(json!({"from": "production"}).to_string())).unwrap();
-    req.extensions_mut().insert(roll_auth::Grant { id: "tok_r".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false, consented: false });
-    req.extensions_mut().insert(roll_auth::Operator);
-    assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
-    assert_eq!(w.fake.volume(&staging_volume).as_deref(), Some(&b"stale"[..]), "untouched");
     let (st, r) = call(&w.api, "POST", &format!("{staging}/volume/backups/{}/restore", b["id"].as_str().unwrap()), Some(json!({"from": "production"}))).await;
     assert_eq!(st, StatusCode::OK, "{r}");
     assert_eq!(w.fake.volume(&staging_volume).as_deref(), Some(&b"the first state"[..]));
@@ -13052,8 +13044,9 @@ async fn a_forks_preview_pages_load_only_from_the_preview() {
 /// never with its command. Signing in: a key tried after a refused one counts no failure, keys
 /// probed one by one end the connection at the seventh, a key removed ends the connection it
 /// signed in, and a balancer's connections need a PROXY v2 header whose client is the address
-/// used. A client's signal reaches the command, a closed session hangs its command up, and one
-/// person takes at most 4 of an environment's shell places.
+/// used. A security key signs in only with a touch. A client's signal reaches the command, a
+/// closed session hangs its command up, one person takes at most 4 of an environment's shell
+/// places, and a person cut off has what they opened before it end, on every node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     use russh::ChannelMsg;
@@ -13092,6 +13085,7 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     }
     /// A signer for keys offered and never signed with (a probe).
     struct NoSign;
+    #[derive(Debug)]
     struct Unsigned;
     impl From<russh::SendError> for Unsigned {
         fn from(_: russh::SendError) -> Self {
@@ -13102,6 +13096,29 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
         type Error = Unsigned;
         async fn auth_sign(&mut self, _: &russh::keys::agent::AgentIdentity, _: Option<HashAlg>, _: Vec<u8>) -> Result<Vec<u8>, Unsigned> {
             Err(Unsigned)
+        }
+    }
+    /// A software security key: it signs as PROTOCOL.u2f says, `SHA-256(application) ‖ flags ‖
+    /// counter ‖ SHA-256(data)`, with these flags (0x01: touched).
+    struct SoftSk(russh::keys::ssh_key::private::Ed25519Keypair, u8);
+    impl russh::Signer for SoftSk {
+        type Error = Unsigned;
+        async fn auth_sign(&mut self, _: &russh::keys::agent::AgentIdentity, _: Option<HashAlg>, mut data: Vec<u8>) -> Result<Vec<u8>, Unsigned> {
+            use russh::keys::signature::Signer as _;
+            use sha2::Digest as _;
+            let string = |out: &mut Vec<u8>, b: &[u8]| {
+                out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+                out.extend_from_slice(b);
+            };
+            let trailer = [[self.1].as_slice(), &7u32.to_be_bytes()].concat();
+            let signed = [sha2::Sha256::digest(b"ssh:").as_slice(), &trailer, &sha2::Sha256::digest(&data)].concat();
+            let sig: russh::keys::ssh_key::Signature = self.0.try_sign(&signed).map_err(|_| Unsigned)?;
+            let mut blob = Vec::new();
+            string(&mut blob, b"sk-ssh-ed25519@openssh.com");
+            string(&mut blob, sig.as_bytes());
+            blob.extend_from_slice(&trailer);
+            string(&mut data, &blob);
+            Ok(data)
         }
     }
     struct Client;
@@ -13256,12 +13273,20 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
         }
     }
     assert_eq!(refused, 6, "six refused offers, then the connection ended");
-    // A security key on her account is refused when offered: russh doesn't show the listener
-    // whether it was touched, so the listener takes none.
-    let sk = russh::keys::PublicKey::from(russh::keys::ssh_key::public::SkEd25519::new(*ada.public_key().key_data().ed25519().unwrap(), "ssh:"));
+    // A security key on her account signs in when it was touched for the signature, and not when
+    // it wasn't.
+    let pair = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[9; 32]);
+    let sk = russh::keys::PublicKey::from(russh::keys::ssh_key::public::SkEd25519::new(pair.public, "ssh:"));
     keys.0.lock().insert(sk.fingerprint(HashAlg::Sha256).to_string(), "usr_ada".into());
-    let mut h = russh::client::connect(Arc::new(russh::client::Config::default()), addr, Client).await.unwrap();
-    assert!(matches!(h.authenticate_publickey_with(slug.clone(), sk, None, &mut NoSign).await, Ok(r) if !r.success()), "a security key is refused before it signs");
+    for (flags, touched) in [(0x00, false), (0x04, false), (0x01, true)] {
+        let mut h = russh::client::connect(Arc::new(russh::client::Config::default()), addr, Client).await.unwrap();
+        let r = h.authenticate_publickey_with(slug.clone(), sk.clone(), None, &mut SoftSk(pair.clone(), flags)).await;
+        assert!(matches!(r, Ok(ref r) if r.success() == touched), "flags {flags:#04x}: {r:?}");
+        if touched {
+            assert_eq!(run(&h, "echo touched", None).await.2, Some(0));
+        }
+        let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+    }
 
     // A key removed from her account mid-connection: the next session is refused and the
     // connection ends.
@@ -13323,6 +13348,41 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     for ch in held {
         ch.close().await.unwrap();
     }
+
+    // Ada cut off (docs/permissions.md, "Cutting a person off"): the command she has running and
+    // her connections end at once. One she opens after it works (the gate let her in as she is
+    // now), and ends when another node records a cut-off and this one reads it.
+    let ch = h.channel_open_session().await.unwrap();
+    ch.exec(true, "sleep 300").await.unwrap();
+    let (mut rx, _tx) = ch.split();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(w.apps.cut_off("usr_ada").await.unwrap() >= 2, "her connection and her command");
+    while let Some(m) = tokio::time::timeout(Duration::from_secs(10), rx.wait()).await.expect("her command ran on") {
+        if matches!(m, ChannelMsg::Close) {
+            break;
+        }
+    }
+    let closed = |h: &russh::client::Handle<Client>| h.is_closed();
+    for _ in 0..100 {
+        if closed(&h) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(closed(&h), "her connection ended");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let (h, _) = connect(ada.clone(), slug.clone()).await;
+    assert_eq!(run(&h, "echo back again", None).await.2, Some(0));
+    let at = code_sql::now_ms();
+    w.apps.db(move |s| s.cut_off("usr_ada", at)).await.unwrap();
+    w.apps.cut_offs_pass().await;
+    for _ in 0..100 {
+        if closed(&h) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(closed(&h), "a cut-off another node recorded ends it here too");
 
     // Behind a balancer: its connections start with a PROXY v2 header, or are refused, and its
     // client's address is the one every rule sees.

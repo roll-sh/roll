@@ -1676,6 +1676,15 @@ fn token(ext: &Extensions) -> Option<&roll_auth::Grant> {
     roll_auth::Grant::on(ext).filter(|g| g.kind != roll_auth::GrantKind::Session)
 }
 
+/// The person who opens a stream (a shell, an exec, a tunnel): a signed-in user, or the person
+/// whose own token it is. What they hold open ends when they're cut off ([`crate::cut_off`]).
+fn opener(ext: &Extensions) -> Option<String> {
+    match token(ext) {
+        Some(g) => g.user.as_deref().filter(|u| u.starts_with("usr_")).map(str::to_string),
+        None => ext.get::<roll_auth::SignedIn>().map(|u| u.user.clone()),
+    }
+}
+
 /// The person behind a request: a signed-in user, a user's own token (it acts as them), or the
 /// operator (its token or session). What an approval is checked against.
 fn person(ext: &Extensions) -> Option<String> {
@@ -1743,7 +1752,10 @@ async fn backup_volume(State(apps): S, Path((id, env)): Path<(String, String)>, 
 }
 
 async fn restore_volume(State(apps): S, Path((id, env, bid)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
-    // `from`: another environment's backup (seeding staging from production).
+    // `from`: another environment's backup (seeding staging from production). It hands this
+    // environment all of that one's data, so it needs reveal there: rolld's gate decides that
+    // (the catalogue's `copies_from(Body("from"))`), with any approval a person gave, before the
+    // request reaches the service's owner.
     let o = body(&b)?;
     if let Some(o) = o.as_object() {
         crate::only_fields(o, &["from"])?;
@@ -1753,7 +1765,7 @@ async fn restore_volume(State(apps): S, Path((id, env, bid)): Path<(String, Stri
         Some(Value::String(f)) => Some(f.clone()),
         Some(_) => return Err(Error::BadRequest("from is another environment's name".into())),
     };
-    let b = apps.restore_volume(&id, &env, &bid, from.as_deref(), |on| may(&ext, on, roll_auth::scope::Action::Reveal)).await?;
+    let b = apps.restore_volume(&id, &env, &bid, from.as_deref()).await?;
     apps.audit("volume.restored", &id, &env, actor(&ext), json!({ "backup": b.id, "from": from })).await;
     ok(b)
 }
@@ -2225,6 +2237,7 @@ struct ShellQuery {
 async fn shell(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<ShellQuery>, ext: Extensions, ws: axum::extract::ws::WebSocketUpgrade) -> R {
     let gone = apps.open_stream(&id).await?;
     // A shell reads every variable: roll secrets' reveal rule, as for their values.
+    let asked = crate::cut_off::asked_at();
     apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
     let slot = apps.shell_slot(&id, &env)?;
     let target = if q.console == Some(true) {
@@ -2241,7 +2254,13 @@ async fn shell(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q)
     let (cols, rows) = (q.cols.unwrap_or(80).clamp(10, 1000), q.rows.unwrap_or(24).clamp(2, 500));
     // Keys and resizes are small: nothing near axum's 64 MiB default is held for a peer.
     let ws = ws.max_message_size(1 << 20).max_frame_size(1 << 20);
-    Ok(ws.on_upgrade(move |socket| apps.bridge_shell(socket, target, slot, (cols, rows), gone)).into_response())
+    let (end, hold) = apps.person_end(opener(&ext).as_deref(), gone, asked);
+    Ok(ws
+        .on_upgrade(move |socket| async move {
+            apps.bridge_shell(socket, target, slot, (cols, rows), end).await;
+            drop(hold);
+        })
+        .into_response())
 }
 
 /// `GET /v1/apps/ssh`: where the SSH listener is and its host key, for a person's
@@ -2262,6 +2281,7 @@ struct ExecQuery {
 /// `audit.exec.opened` when it starts and `audit.exec.session` once it ends (never its command,
 /// which can hold a credential).
 async fn exec(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<ExecQuery>, ext: Extensions, ws: axum::extract::ws::WebSocketUpgrade) -> R {
+    let asked = crate::cut_off::asked_at();
     let gone = apps.open_stream(&id).await?;
     apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
     let slot = apps.shell_slot(&id, &env)?;
@@ -2271,13 +2291,14 @@ async fn exec(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q):
     let (who, ip, started) = (actor(&ext), ext.get::<roll_auth::ClientIp>().map(|c| c.0.to_string()), code_sql::now_ms());
     // Its stdin comes in pieces: nothing near axum's 64 MiB default is held for a peer.
     let ws = ws.max_message_size(1 << 20).max_frame_size(1 << 20);
+    let (gone, hold) = apps.person_end(opener(&ext).as_deref(), gone, asked);
     Ok(ws
         .on_upgrade(move |socket| async move {
             let instance = target.instance.clone();
             // Opened now, ended below: a session cut short (the node going) still left a trail.
             apps.audit("exec.opened", &id, &env, who.clone(), json!({ "instance": instance, "ip": ip, "started_at": started })).await;
             let end = apps.clone().bridge_exec(socket, target, gone).await;
-            drop((slot, mine));
+            drop((slot, mine, hold));
             let detail = json!({ "instance": instance, "tty": end.tty, "command": end.command, "ip": ip, "started_at": started, "ended_at": code_sql::now_ms(), "bytes_in": end.bytes_in, "bytes_out": end.bytes_out, "exit": end.exit });
             apps.audit("exec.session", &id, &env, who, detail).await;
         })
@@ -2319,12 +2340,19 @@ async fn tunnel(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q
     if q.port == Some(0) {
         return Err(Error::BadRequest("port is 1–65535".into()));
     }
+    let asked = crate::cut_off::asked_at();
     let gone = apps.open_stream(&id).await?;
     let slot = apps.tunnel_slot(&id, &env)?;
     let lease = apps.tunnel_target(&id, &env).await?;
     apps.audit("tunnel.opened", &id, &env, actor(&ext), json!({ "port": q.port })).await;
     let ws = ws.max_message_size(1 << 20).max_frame_size(1 << 20);
-    Ok(ws.on_upgrade(move |socket| apps.bridge_tunnel(socket, lease, slot, q.port, gone)).into_response())
+    let (end, hold) = apps.person_end(opener(&ext).as_deref(), gone, asked);
+    Ok(ws
+        .on_upgrade(move |socket| async move {
+            apps.bridge_tunnel(socket, lease, slot, q.port, end).await;
+            drop(hold);
+        })
+        .into_response())
 }
 
 #[derive(Deserialize)]
@@ -2343,6 +2371,7 @@ struct OpenSession {
 
 /// `POST …/shell/sessions`: a shell over HTTP (the dashboard's terminal); see `crate::shell`.
 async fn open_session(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
+    let asked = crate::cut_off::asked_at();
     // Closed with the service's other streams when it goes to another owner (`end_streams_of`).
     apps.open_stream(&id).await?;
     apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
@@ -2354,7 +2383,7 @@ async fn open_session(State(apps): S, Path((id, env)): Path<(String, String)>, e
     if console.is_some() {
         apps.audit("console.opened", &id, &env, actor(&ext), json!({ "command": o.command.is_some(), "cpu": o.cpu, "memory_mb": o.memory_mb })).await;
     }
-    let sh = apps.open_session(&id, &env, o.instance.as_deref(), console, o.cols.unwrap_or(80).clamp(10, 1000), o.rows.unwrap_or(24).clamp(2, 500)).await?;
+    let sh = apps.open_session(&id, &env, o.instance.as_deref(), console, (o.cols.unwrap_or(80).clamp(10, 1000), o.rows.unwrap_or(24).clamp(2, 500)), opener(&ext).as_deref().map(|p| (p, asked))).await?;
     Ok((StatusCode::CREATED, Json(json!({ "id": sh }))).into_response())
 }
 

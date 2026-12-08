@@ -2500,11 +2500,19 @@ async fn ssh(api: &Api, env: &str, query: &str) -> anyhow::Result<()> {
             }
         }
     });
-    let _raw = term::Raw::enter();
+    // A SIGTERM or SIGHUP (the terminal closed) ends it with the terminal put back first: raw
+    // mode outlives a process that dies in it.
+    let mut signals = crate::mask::Signals::new()?;
+    let raw = term::Raw::enter();
     let mut winch = term::Resizes::new()?;
     let mut stdout = tokio::io::stdout();
+    let mut ended = None;
     loop {
         tokio::select! {
+            sig = signals.ending() => {
+                ended = Some(sig);
+                break;
+            }
             k = keys.recv() => match k {
                 Some(b) => tx.send(Message::Binary(b.into())).await?,
                 None => break,
@@ -2529,6 +2537,10 @@ async fn ssh(api: &Api, env: &str, query: &str) -> anyhow::Result<()> {
         }
     }
     let _ = tx.close().await;
+    drop(raw);
+    if let Some(sig) = ended {
+        crate::mask::die_by(sig);
+    }
     Ok(())
 }
 

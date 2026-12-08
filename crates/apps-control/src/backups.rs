@@ -138,18 +138,20 @@ impl Apps {
     ///
     /// Another environment's backup hands this one all of that environment's data (a template's,
     /// its users and, to set them, its administrator's password), so the caller must be allowed
-    /// to reveal that environment's values too (`may_reveal`, rolld's gate's answer for it).
-    pub async fn restore_volume(self: &Arc<Self>, service: &str, env: &str, id: &str, from: Option<&str>, may_reveal: impl Fn(&roll_auth::scope::Resource) -> bool) -> Result<Backup> {
+    /// to reveal that environment's values too: rolld's gate decides it, from the route's `from`.
+    pub async fn restore_volume(self: &Arc<Self>, service: &str, env: &str, id: &str, from: Option<&str>) -> Result<Backup> {
         let (volume, _) = self.volume_of(service, env).await?;
         let objects = self.backup_store()?.clone();
         // Another environment's: one of the service's that exists (its backups, its volume or not).
         let source = from.unwrap_or(env).to_string();
         if source != env {
             let (sid, f, e) = (service.to_string(), source.clone(), env.to_string());
-            let (svc, src, here) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &f)?, s.environment(&sid, &e)?))).await?;
-            if !may_reveal(&crate::gate_resource(&svc.project, Some(service), &src.name, src.ephemeral)) {
-                return Err(Error::Forbidden(format!("restoring {source}'s backup into {env} hands it {source}'s data: it needs reveal on {source}")));
-            }
+            let (svc, here) = self
+                .db(move |s| {
+                    s.environment(&sid, &f)?;
+                    Ok((s.service(&sid)?, s.environment(&sid, &e)?))
+                })
+                .await?;
             // A preview of code from outside the repo (a fork's) never gets another environment's
             // data: its code would read it.
             if here.ephemeral && self.preview_untrusted(&svc.project, env).await? {
@@ -181,6 +183,18 @@ impl Apps {
                 Ok(())
             }
             .await;
+            // A template's converge record (another environment's administrator read and sealed),
+            // before anything touches the volume: a source that can't be read leaves it as it was.
+            let record = match (&fetched, template) {
+                (Ok(()), true) => match this.template_restore_record(&service, &env, &source).await {
+                    Ok(r) => Some(r),
+                    Err(e) => {
+                        let _ = tokio::fs::remove_file(&path).await;
+                        return Err(Error::Conflict(format!("reading {source}'s administrator for the restored server (the volume is untouched): {e}")));
+                    }
+                },
+                _ => None,
+            };
             let restored = match fetched {
                 Ok(()) => {
                     // What's there now, first: a restore can be undone by restoring that (not a
@@ -197,9 +211,9 @@ impl Apps {
                     // A template's server holds its users and passwords in its files: set to the
                     // variables once it runs on the restored ones (recorded while it's held, so
                     // whatever runs after is the restored server).
-                    match written {
-                        Ok(()) if template => this.template_restored(&service, &env, &source).await,
-                        w => w,
+                    match (written, record) {
+                        (Ok(()), Some(record)) => this.template_restored(&service, &env, record).await,
+                        (w, _) => w,
                     }
                 }
                 Err(e) => Err(Error::Internal(format!("reading the backup (the volume is untouched): {e:#}"))),

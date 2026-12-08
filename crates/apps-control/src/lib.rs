@@ -48,6 +48,7 @@ pub mod scale;
 pub mod registry;
 pub mod config;
 pub mod cron;
+pub mod cut_off;
 mod cycle;
 pub mod data_copy;
 pub mod data_rollback;
@@ -780,6 +781,8 @@ pub struct Apps {
     /// What ends a service's open streams (log follows, its change events, shells, tunnels) when
     /// it goes to another owner ([`Apps::streams_of`], [`Apps::end_streams_of`]).
     streams: Mutex<HashMap<String, CancellationToken>>,
+    /// What people hold open here, ended when they're cut off ([`cut_off`]).
+    held: Arc<cut_off::Held>,
     /// One at a time per service: a transfer's accept and what follows it, and an environment's
     /// resume ([`Apps::transfer_lock`]).
     transfer_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -1189,6 +1192,7 @@ impl Apps {
             exec_people: Mutex::new(HashMap::new()),
             tunnels: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
+            held: Default::default(),
             transfer_locks: Mutex::new(HashMap::new()),
             services_moved: Default::default(),
             notify_client: net::client(cfg_allow, Duration::from_secs(10)),

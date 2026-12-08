@@ -1027,6 +1027,12 @@ CREATE TABLE IF NOT EXISTS service_transfers (
 CREATE INDEX IF NOT EXISTS service_transfers_service ON service_transfers (service, created_at);
 CREATE INDEX IF NOT EXISTS service_transfers_to ON service_transfers (to_project, created_at);
 CREATE INDEX IF NOT EXISTS service_transfers_from ON service_transfers (from_project, created_at);
+-- People an admin cut off (docs/permissions.md, Cutting a person off), and when: every node
+-- ends their shells, commands, tunnels and SSH connections opened before it (`cut_off.rs`).
+CREATE TABLE IF NOT EXISTS cut_offs (
+    person TEXT PRIMARY KEY,
+    at INTEGER NOT NULL
+) WITHOUT ROWID;
 ";
 
 /// Variable values at rest: AES-256-GCM under a key derived from the deployment key (or the
@@ -8087,6 +8093,20 @@ impl Store {
     }
 
     /// Set `key` only when it isn't set: whether this call set it (one wins, on any node).
+    /// `key` set to `new` only while it's still `old`, in one statement: whether it was.
+    pub fn swap_state(&self, key: &str, old: &str, new: &str) -> Result<bool> {
+        Ok(self.write(|c| c.execute("UPDATE state SET value = ? WHERE key = ? AND value = ?", [new, key, old]))? == 1)
+    }
+
+    /// A value sealed for a state row (`aad` names what it's for), and opened again.
+    pub(crate) fn seal_value(&self, aad: &str, value: &str) -> String {
+        self.sealer.seal(aad, value)
+    }
+
+    pub(crate) fn open_value(&self, aad: &str, sealed: &str) -> Result<String> {
+        self.sealer.open(aad, sealed)
+    }
+
     pub fn claim_state(&self, key: &str, value: &str) -> Result<bool> {
         Ok(self.write(|c| c.execute("INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING", [key, value]))? == 1)
     }
@@ -8141,6 +8161,25 @@ impl Store {
         let mut seed = zeroize::Zeroizing::new([0u8; 32]);
         hex::decode_to_slice(hex_seed.as_bytes(), &mut seed[..]).map_err(|_| Error::Internal("the SSH host key doesn't read".into()))?;
         Ok(seed)
+    }
+
+    /// `person` was cut off at `at` (a later cut-off moves it on).
+    pub fn cut_off(&self, person: &str, at: i64) -> Result<()> {
+        self.write(|c| {
+            c.execute("INSERT INTO cut_offs (person, at) VALUES (?, ?) ON CONFLICT (person) DO UPDATE SET at = excluded.at WHERE excluded.at > cut_offs.at", params![person, at])?;
+            Ok(())
+        })
+    }
+
+    /// The people cut off at `since` or later, and when. Older ones go (nothing apps holds open
+    /// lasts a day).
+    pub fn cut_offs_since(&self, since: i64) -> Result<Vec<(String, i64)>> {
+        Ok(self.db.query("SELECT person, at FROM cut_offs WHERE at >= ?", [since], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    }
+
+    pub fn prune_cut_offs(&self, before: i64) -> Result<()> {
+        self.execute("DELETE FROM cut_offs WHERE at < ?", [before])?;
+        Ok(())
     }
 
     /// `key` removed: whether it was there (one caller gets true, on any node).
