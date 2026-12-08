@@ -606,8 +606,12 @@ gzip, bulk preparation, bulk apply, refresh): workers take urgent jobs (search, 
 after every `pool::OTHER_EVERY` (4) urgent ones while others wait; a helper of a fan-out that isn't urgent runs one
 waiting urgent job between its indices, then goes back to its fan-out; a fan-out that ends takes its never-started
 helpers back out of the queue. Work that isn't urgent reaches the pool only as a fan-out's helpers, whose caller runs
-whatever they don't. `pool::count_waits()` (`search-dev --stats-file`) turns on `pool::waits()`, each kind's queue
-time.
+whatever they don't. A served job without a CPU sink (a response's gzip) is charged to nobody, never to the helper's
+request. The order is by kind, process-wide: tenants share both queues in arrival order, so under one tenant's
+search load another tenant's explicit refresh of several shards (`_refresh`, `refresh=true`, `wait_for`) can run its
+shards one after another on its own thread; scheduled refreshes don't use the pool. `ROLL_PERF_POOL_FIFO` puts every
+job in one queue in arrival order (the pool before searches went first, plus the take-back), to compare against.
+`pool::count_waits()` (`search-dev --stats-file`) turns on `pool::waits()`, each kind's queue time.
 `search::pool::for_each_index(kind, n, helpers, f)` runs inline inside a pool worker;
 `search::pool::help_each_index(kind, n, helpers, f)` splits there too (threads wait only for indices another thread claimed,
 so nesting can't deadlock). `Searcher::search_concurrent` uses it when called on a worker: a shard of a parallel

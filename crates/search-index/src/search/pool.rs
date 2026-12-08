@@ -49,7 +49,9 @@ use parking_lot::Mutex;
 /// How long a worker waits for work before it exits.
 pub const IDLE: Duration = Duration::from_secs(2);
 
-/// While other jobs wait, a worker takes one of them after this many urgent ones.
+/// While other jobs wait, a worker takes one of them after this many urgent ones. 1 measured the
+/// same: what moves work from `_bulk` to searches is helpers serving them, not this ratio
+/// (docs/benchmarks/search.md, "Searches first on the pool").
 pub const OTHER_EVERY: u32 = 4;
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
@@ -108,18 +110,6 @@ fn counting() -> bool {
 /// `ROLL_PERF_POOL_FIFO`: one queue in arrival order, nothing urgent, to compare against. That is
 /// the pool before searches went first, except that fan-outs still take back their unstarted
 /// helpers.
-/// `ROLL_PERF_POOL_OTHER_EVERY=<n>` replaces [`OTHER_EVERY`], and `ROLL_PERF_POOL_NO_SERVE` stops
-/// helpers from running waiting urgent jobs, to measure the rule's settings on one binary.
-fn other_every() -> u32 {
-    static N: OnceLock<u32> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("ROLL_PERF_POOL_OTHER_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(OTHER_EVERY))
-}
-
-fn no_serve() -> bool {
-    static F: OnceLock<bool> = OnceLock::new();
-    *F.get_or_init(|| std::env::var_os("ROLL_PERF_POOL_NO_SERVE").is_some())
-}
-
 fn fifo() -> bool {
     static F: OnceLock<bool> = OnceLock::new();
     *F.get_or_init(|| std::env::var_os("ROLL_PERF_POOL_FIFO").is_some())
@@ -415,7 +405,7 @@ fn help_on(pool: &'static Pool, kind: Kind, n: usize, helpers: usize, f: &(dyn F
         caller: std::thread::current(),
         pool,
         started: AtomicUsize::new(0),
-        serves: !kind.urgent() && !no_serve(),
+        serves: !kind.urgent(),
     });
     // Unique while `shared` lives, which outlasts every use below.
     let id = Arc::as_ptr(&shared) as usize;
@@ -473,7 +463,7 @@ impl Pool {
     fn pop(&self, st: &mut State) -> Option<Queued> {
         if st.other.is_empty() {
             st.streak = 0;
-        } else if st.urgent.is_empty() || st.streak >= other_every() {
+        } else if st.urgent.is_empty() || st.streak >= OTHER_EVERY {
             st.streak = 0;
             return st.other.pop_front();
         } else {
