@@ -714,10 +714,9 @@ instance). Only public keys come to roll.
   have been made with a touch: a signature without the user-presence flag is 400
   `bad_signature` ("wasn't touched"), as `ssh-keygen -Y verify` refuses it. The challenge's
   command names `~/.ssh/id_ed25519_sk` or `id_ecdsa_sk`.
-- roll apps' SSH listener doesn't sign security keys in yet: russh (0.65) verifies their
-  signatures but doesn't hand its handler the signature's flags, so the listener couldn't refuse
-  one made without a touch. It refuses their algorithms (`KEY_ALGORITHMS` in
-  `apps-control/src/ssh.rs`) until russh passes the flags on.
+- roll apps' SSH listener signs security keys in only with a touch, too: a signature without the
+  user-presence flag is a failed sign-in, as sshd's is (`apps-control/src/ssh.rs`; russh is
+  vendored with the field that hands it the flags, `vendor/russh/ROLL.md`).
 - The listener finds a key by its SHA-256 fingerprint (as `ssh-keygen -lf` prints it) on every
   connection and asks for its person as they are now: a person who can't sign in any more
   (disabled, deleted, outside the allowed domains) has no key. What they may reach is decided by
