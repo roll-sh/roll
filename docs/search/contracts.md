@@ -600,10 +600,14 @@ Unlike Elasticsearch, a delete adds no tombstone document to a segment (`docs.de
 A flush commit is a consistent cut (segments and live docs captured with no write in flight):
 it never holds the delete of an update without its new doc. `force_merge(Some(n), _)` merges only the segments present
 at the call and their merge results (Lucene's `segmentsToMerge`), so it returns under steady indexing.
-`search::pool::execute_held(kind, job, hold)`: `hold` drops once the worker that ran `job` is parked again.
-Every pool job names its `pool::Kind` (search, bulk preparation, bulk apply, refresh, other): workers take queued
-`Kind::Search` jobs first, a helper of a fan-out of another kind stops claiming indices while a search is queued
-(the fan-out's caller runs the rest), and `pool::waits()` counts each kind's queue time.
+`search::pool::execute_held(job, hold)`: `hold` drops once the worker that ran `job` is parked again (or on its next
+job). `execute`/`execute_held` queue a search's work only. Every fan-out names its `pool::Kind` (search, response
+gzip, bulk preparation, bulk apply, refresh): workers take urgent jobs (search, response) first, but one other job
+after every `pool::OTHER_EVERY` (4) urgent ones while others wait; a helper of a fan-out that isn't urgent runs one
+waiting urgent job between its indices, then goes back to its fan-out; a fan-out that ends takes its never-started
+helpers back out of the queue. Work that isn't urgent reaches the pool only as a fan-out's helpers, whose caller runs
+whatever they don't. `pool::count_waits()` (`search-dev --stats-file`) turns on `pool::waits()`, each kind's queue
+time.
 `search::pool::for_each_index(kind, n, helpers, f)` runs inline inside a pool worker;
 `search::pool::help_each_index(kind, n, helpers, f)` splits there too (threads wait only for indices another thread claimed,
 so nesting can't deadlock). `Searcher::search_concurrent` uses it when called on a worker: a shard of a parallel

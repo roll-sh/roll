@@ -474,7 +474,8 @@ impl Pool {
     /// Takes a fan-out's never-started helpers out of the queue.
     fn forget(&self, fanout: usize) {
         let mut gone = Vec::new();
-        let mut st = self.state.lock();
+        let mut guard = self.state.lock();
+        let st = &mut *guard;
         for queue in [&mut st.urgent, &mut st.other] {
             if queue.iter().any(|q| q.fanout == fanout) {
                 let (keep, theirs): (VecDeque<Queued>, VecDeque<Queued>) = std::mem::take(queue).into_iter().partition(|q| q.fanout != fanout);
@@ -483,7 +484,7 @@ impl Pool {
             }
         }
         self.urgent_queued.store(st.urgent.len(), Relaxed);
-        drop(st);
+        drop(guard);
         // Their closures and CPU sinks go outside the lock.
         drop(gone);
     }
