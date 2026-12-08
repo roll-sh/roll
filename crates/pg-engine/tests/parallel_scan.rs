@@ -524,7 +524,6 @@ fn probe_keys_read_from_an_index_inner() {
         assert!(cfg!(debug_assertions) || decoded > 0, "VACUUM's rows decoded from the columns: {decoded}");
     }
     let blocks = || pg_engine::exec::parscan::KEYED_BLOCK_PASSED.load(Relaxed);
-    let col_rows = || pg_engine::exec::parscan::COL_ROWS.load(Relaxed);
     let passed_cols = || pg_engine::exec::parscan::PASSED_COL_ROWS.load(Relaxed);
     let (b0, pc0, st0) = (blocks(), passed_cols(), keyed_stats(&mut s));
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
@@ -539,17 +538,18 @@ fn probe_keys_read_from_an_index_inner() {
     let (z, a, b) = (n(&st0), n(&st1), n(&st2));
     let workers = worker_scans(&mut s, KEYED_QUERIES, "bigk");
     assert_eq!((b[0] - a[0], b[1] - a[1]), (a[0] - z[0] + workers, a[1] - z[1]), "after VACUUM: {st0} {st1} {st2}");
-    // A scan no batch kernel reads, its rows sent on as they are (a hash join's build side, as
-    // TPC-H q14's part): in a store writing column blocks, each decoded from the blocks'
-    // columns (`run_rows_cols`), never made.
+    // A scan no batch kernel reads, its rows of some columns sent on in flat batches (a hash
+    // join's build side, as TPC-H q14's part): in a store writing column blocks, those columns
+    // taken from the blocks' columns (`run_rows_proj_cols`), no row made.
     const BUILT: &str = "SELECT count(*), sum(a.id::bigint), sum(b.u::bigint), max(b.s) FROM bigk a JOIN bigk b ON a.id = b.id";
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
     let serial_built = out(&mut s, BUILT);
     s.query("SET max_parallel_workers_per_gather = 2").unwrap();
-    let c1 = col_rows();
+    let proj_cols = || pg_engine::exec::parscan::PROJ_COL_ROWS.load(Relaxed);
+    let c1 = proj_cols();
     assert_eq!(out(&mut s, BUILT), serial_built, "{BUILT}");
     if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
-        assert!(col_rows() > c1 + 400_000, "rows decoded from the blocks' columns: {}", col_rows() - c1);
+        assert!(proj_cols() > c1 + 400_000, "rows taken from the blocks' columns: {}", proj_cols() - c1);
     }
     if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
         assert!(blocks() > b0 + 3 * 300_000, "rows passed over by key columns: {}", blocks() - b0);
@@ -629,106 +629,150 @@ fn dense_fetches_match_a_scan() {
 /// `fetch_dense_cols`, the rows matched to the entries by their keys' values and left unmade).
 /// Its rows are a sequential scan's, in ranges across blocks, with in one range: a gap of rows
 /// deleted and compacted away, rows updated since (their new versions in the memtable, over the
-/// block's), a row deleted since (its deletion in the memtable).
+/// block's), a row deleted since (its deletion in the memtable). The same through other
+/// indexes of the table: a unique one whose entries a run of one key isn't looked for in
+/// (`distinct_entries`), with rows updated not in place (an indexed column changed: its entries
+/// of one key at two versions); a deferrable unique constraint's and a nullable unique index's,
+/// which are looked through for runs of one key; and one of many rows a key.
 fn dense_fetches_match_a_scan_inner() {
     use pg_engine::exec::scan::DENSE_COL_ROWS;
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
     let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
     s.query(
-        "CREATE TABLE acc (aid int NOT NULL, bid int, abalance int, filler char(84)); \
-         INSERT INTO acc SELECT i, (i - 1) / 1000 + 1, i % 977, '' FROM generate_series(1, 20000) i; \
+        "CREATE TABLE acc (aid int NOT NULL, bid int, abalance int, filler char(84), u int NOT NULL, dd int NOT NULL, nn int, note text); \
+         INSERT INTO acc SELECT i, (i - 1) / 1000 + 1, i % 977, '', i + 100000, i + 200000, CASE WHEN i % 50 = 0 THEN NULL ELSE i + 300000 END \
+           FROM generate_series(1, 20000) i; \
          ALTER TABLE acc ADD PRIMARY KEY (aid); \
+         CREATE UNIQUE INDEX acc_u ON acc (u); \
+         ALTER TABLE acc ADD CONSTRAINT acc_dd UNIQUE (dd) DEFERRABLE; \
+         CREATE UNIQUE INDEX acc_nn ON acc (nn); \
+         CREATE INDEX acc_bid ON acc (bid); \
          DELETE FROM acc WHERE aid BETWEEN 5040 AND 5047 OR aid = 5100",
     )
     .unwrap();
     s.query("VACUUM ANALYZE acc").unwrap();
     last_level_only(&s);
-    s.query("UPDATE acc SET abalance = -aid WHERE aid IN (5060, 5061, 12345); DELETE FROM acc WHERE aid = 5070").unwrap();
+    // (bid changed: not in place, every index given a new entry of the row's key.)
+    s.query("UPDATE acc SET abalance = -aid, bid = bid + 30 WHERE aid IN (5060, 5061, 12345); DELETE FROM acc WHERE aid = 5070").unwrap();
     let ranges = [(5001, 5100), (5001, 6000), (4990, 5200), (5065, 5075), (12000, 12999), (1, 1000), (19500, 20100)];
-    let read = |s: &mut Session, index: bool| -> Vec<Vec<String>> {
+    // (Each index, the offset of its column's values from aid's.)
+    let ixs = [("aid", 0, "acc_pkey"), ("u", 100000, "acc_u"), ("dd", 200000, "acc_dd"), ("nn", 300000, "acc_nn")];
+    let read = |s: &mut Session, index: bool| -> Vec<(String, Vec<String>)> {
         let set = match index {
             true => "SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_indexscan = on",
             false => "SET enable_seqscan = on; SET enable_bitmapscan = off; SET enable_indexscan = off",
         };
         s.query(set).unwrap();
-        let mut got = Vec::new();
-        for (a, b) in ranges {
-            for q in [
-                format!("SELECT abalance FROM acc WHERE aid BETWEEN {a} AND {b}"),
-                format!("SELECT aid, abalance FROM acc WHERE aid BETWEEN {a} AND {b} ORDER BY aid"),
-            ] {
-                if index {
-                    let plan = out(s, &format!("EXPLAIN (COSTS OFF) {q}")).join(" ");
-                    assert!(plan.contains("Index Scan using acc_pkey"), "{q}: {plan}");
-                }
-                let mut rows = out(s, &q);
-                // (The first form has no order: a sequential scan's need not be the key's.)
-                if !q.contains("ORDER BY") {
-                    rows.sort();
-                }
-                got.push(rows);
+        let mut qs = Vec::new();
+        for (c, off, ix) in ixs {
+            for (a, b) in ranges {
+                let (a, b) = (a + off, b + off);
+                qs.push((format!("SELECT abalance FROM acc WHERE {c} BETWEEN {a} AND {b}"), ix));
+                qs.push((format!("SELECT aid, abalance FROM acc WHERE {c} BETWEEN {a} AND {b} ORDER BY {c}"), ix));
             }
+        }
+        for (a, b) in [(5, 6), (13, 13), (36, 36)] {
+            qs.push((format!("SELECT aid, abalance FROM acc WHERE bid BETWEEN {a} AND {b}"), "acc_bid"));
+        }
+        let mut got = Vec::new();
+        for (q, ix) in qs {
+            if index {
+                let plan = out(s, &format!("EXPLAIN (COSTS OFF) {q}")).join(" ");
+                assert!(plan.contains(&format!("Index Scan using {ix} ")), "{q}: {plan}");
+            }
+            let mut rows = out(s, &q);
+            // (A form without ORDER BY has no order: a sequential scan's need not be the key's.)
+            if !q.contains("ORDER BY") {
+                rows.sort();
+            }
+            got.push((q, rows));
         }
         got
     };
     let scanned = read(&mut s, false);
     let d0 = DENSE_COL_ROWS.load(std::sync::atomic::Ordering::Relaxed);
     let fetched = read(&mut s, true);
-    for (i, (a, b)) in scanned.iter().zip(&fetched).enumerate() {
-        assert_eq!(a, b, "range {:?}, form {}", ranges[i / 2], i % 2);
+    for ((q, a), (_, b)) in scanned.iter().zip(&fetched) {
+        assert_eq!(a, b, "{q}");
     }
-    assert_eq!(scanned[1].len(), 100 - 9 - 1, "the range with the gap and the deletion");
+    assert_eq!(scanned[1].1.len(), 100 - 9 - 1, "the range with the gap and the deletion");
+    assert_eq!(scanned[scanned.len() - 1].1.len(), 2, "the rows updated into bid 36");
     if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
         let d = DENSE_COL_ROWS.load(std::sync::atomic::Ordering::Relaxed) - d0;
-        assert!(d > 3_000, "entries matched to rows of column blocks: {d}");
+        assert!(d > 12_000, "entries matched to rows of column blocks: {d}");
     }
+    // A prepared statement executed again after the table's values may be compressed
+    // (`sizing::tracked`, asked once an execution): its rows with such a value, in a column
+    // block, are put back, not sent as stored.
+    s.query("PREPARE notes(int) AS SELECT aid, note FROM acc WHERE aid BETWEEN $1 AND $1 + 99").unwrap();
+    let before = out(&mut s, "EXECUTE notes(9001)");
+    assert_eq!(before.len(), 100);
+    s.query("UPDATE acc SET note = repeat('abcdef', 20000) WHERE aid = 9050").unwrap();
+    last_level_only(&s);
+    let after = out(&mut s, "EXECUTE notes(9001)");
+    assert_eq!(after.len(), 100);
+    let long = "abcdef".repeat(20000);
+    assert_eq!(after.iter().filter(|r| r.contains(&long)).count(), 1, "the compressed value put back");
 }
 
 #[test]
-fn wide_rows_read_in_place_match_serial() {
-    on_session_thread(wide_rows_read_in_place_match_serial_inner);
+fn flat_batches_of_column_blocks_match_serial() {
+    on_session_thread(flat_batches_of_column_blocks_match_serial_inner);
 }
 
-/// A wide table's rows read in place by the workers (`parscan::LazyBuf::read`) where a scan
-/// reads few of its columns: only those are found in the row, the ones between stepped over
-/// a run at a time. The rows and values are the serial scan's: through a partial aggregate
-/// (`partial_row`), a grouped one and a filter (`run_rows_in`), with a column added after
-/// rows were stored (rows of two stored widths, the older ones' value the column's default)
-/// and long strings in a column the scans read. (Values stored out of line never reach the
-/// workers: a table that may hold them is read serially, `sizing::reads_tracked`.)
-fn wide_rows_read_in_place_match_serial_inner() {
+/// A parallel scan that sends some columns of its rows in flat batches (`Msg::Flat`: a hash
+/// join's build side, a sort's rows, an aggregation reading them whole through
+/// `ParScan::next_flat`), over a table whose rows a compaction put in column blocks in a store
+/// writing them (`run_rows_proj_cols`), with a column added after rows were stored (its value
+/// the default where a block's rows lack it): the serial scan's rows and values, in memory and
+/// with the aggregation spilling (agent 362's `a362_agg_batches`' statements).
+fn flat_batches_of_column_blocks_match_serial_inner() {
+    use std::sync::atomic::Ordering::Relaxed;
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
     let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
-    // (c1 the row's number; then integers and strings alternately, as 362's wide_scan.)
-    let cols: Vec<String> = (2..=30)
-        .map(|i| if i % 2 == 1 { format!("g % {} AS c{i}", i * 7 + 3) } else { format!("'v' || (g % {}) AS c{i}", i * 13 + 5) })
-        .collect();
-    s.query(&format!("CREATE TABLE w AS SELECT g AS c1, {} FROM generate_series(1, 70000) g", cols.join(", "))).unwrap();
-    s.query("ALTER TABLE w ADD COLUMN extra int DEFAULT 7").unwrap();
-    s.query(&format!("INSERT INTO w SELECT g AS c1, {}, g % 11 FROM generate_series(70001, 80000) g", cols.join(", "))).unwrap();
-    s.query("UPDATE w SET c10 = repeat(md5(c1::text), 20) WHERE c1 % 9973 = 0").unwrap();
-    s.query("VACUUM ANALYZE w").unwrap();
-    const WIDE_QUERIES: &[&str] = &[
-        "SELECT sum(c17), count(c28), max(c2), sum(extra), count(*) FROM w",
-        "SELECT max(length(c10)), sum(c27), min(c30) FROM w",
-        "SELECT c4, count(*), max(c29), sum(extra) FROM w GROUP BY c4 ORDER BY c4",
-        "SELECT c1, c3, c26, extra FROM w WHERE c5 % 7 = 1 AND c28 LIKE 'v1%' ORDER BY c1",
-        "SELECT c1, length(c10), extra FROM w WHERE c25 = 3 OR c1 % 9973 = 0 ORDER BY c1",
+    s.query(
+        "CREATE TABLE fb (id int, k int, f float8, d date, t text, pad text); \
+         INSERT INTO fb SELECT i, CASE WHEN i % 41 = 0 THEN NULL ELSE (i * 7919) % 5000 END, \
+           CASE WHEN i % 61 = 0 THEN 1e15::float8 / i ELSE (i % 13) / 8.0 END, \
+           DATE '2021-03-01' + (i % 9), 't' || (i % 11), repeat('p', 30) FROM generate_series(1, 80000) i",
+    )
+    .unwrap();
+    last_level_only(&s);
+    s.query("ALTER TABLE fb ADD COLUMN e int DEFAULT 5").unwrap();
+    s.query("INSERT INTO fb SELECT i, i % 5000, i / 3.0, DATE '2021-04-01', 'n' || (i % 7), 'q', i % 17 FROM generate_series(80001, 84000) i").unwrap();
+    s.query("ANALYZE fb").unwrap();
+    s.query("SET enable_sort = off").unwrap();
+    const FLAT_QUERIES: &[&str] = &[
+        "SELECT count(*), sum(a.f), sum(b.e), max(b.t) FROM fb a JOIN fb b ON a.id = b.id",
+        "SELECT k % 7 AS m, count(*), sum(f), sum(id / 7.0::float8), sum(e), md5(string_agg(id::text, ',')) FROM fb GROUP BY 1",
+        "SELECT k % 5 AS m, d, count(*), md5(string_agg(t || id || e, ',')) FROM fb GROUP BY 1, 2",
+        "SELECT sum(f), md5(string_agg(t, '')), max(d), count(k), sum(e) FROM fb",
+        "SELECT k, count(*), md5(string_agg(id::text, ',')) FROM fb GROUP BY k LIMIT 8",
+        "SET work_mem = '64kB'",
+        "SELECT k, count(*), sum(f), sum(e) FROM fb GROUP BY k LIMIT 12",
+        "SELECT count(*), sum(c), sum(s) FROM (SELECT k, count(*) AS c, sum(id) AS s FROM fb GROUP BY k) g",
+        "SELECT k % 1000 AS m, id % 3 AS l, count(*), md5(string_agg(id::text, ',')) FROM fb GROUP BY 1, 2 LIMIT 10",
+        "RESET work_mem",
+        "RESET enable_sort",
+        "SELECT id, t, e FROM fb ORDER BY f DESC, id LIMIT 30",
     ];
-    let run = |s: &mut Session| -> Vec<Vec<String>> { WIDE_QUERIES.iter().map(|q| out(s, q)).collect() };
+    let run = |s: &mut Session| -> Vec<Vec<String>> { FLAT_QUERIES.iter().map(|q| out(s, q)).collect() };
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
     let serial = run(&mut s);
-    s.query("SET max_parallel_workers_per_gather = 2").unwrap();
-    let before = pg_engine::exec::parscan::started();
+    s.query("SET enable_sort = off; SET max_parallel_workers_per_gather = 2").unwrap();
+    let (before, p0) = (pg_engine::exec::parscan::started(), pg_engine::exec::parscan::PROJ_COL_ROWS.load(Relaxed));
     let parallel = run(&mut s);
     assert!(pg_engine::exec::parscan::started() > before, "the scans ran in parallel");
-    for ((q, a), b) in WIDE_QUERIES.iter().zip(&serial).zip(&parallel) {
+    for ((q, a), b) in FLAT_QUERIES.iter().zip(&serial).zip(&parallel) {
         assert_eq!(a, b, "{q}");
     }
-    assert!(serial[1][0].contains("640"), "the long strings read: {:?}", serial[1]);
-    assert!(serial[3].len() > 100 && serial[4].iter().any(|r| r.contains("640")), "{} {:?}", serial[3].len(), serial[4].len());
+    assert!(serial[0][0].starts_with("[Int8(84000)"), "every row joined: {:?}", serial[0]);
+    if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
+        let p = pg_engine::exec::parscan::PROJ_COL_ROWS.load(Relaxed) - p0;
+        assert!(p > 80_000, "rows taken from the blocks' columns into flat batches: {p}");
+    }
 }
 
 #[test]

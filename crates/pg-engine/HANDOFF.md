@@ -8373,6 +8373,11 @@ on a database that is not freshly compacted" has the seven states and what they 
   and waits instead of starting a job while less than `HEAVY_MIN_FREE_GB` (30) is free. The disk
   is shared with other projects: delete a finished worktree's `target/` and your `/tmp` and
   `~/.cache` data when you're done.
+- **Line tables in a dist build:** `RUSTFLAGS=-Cdebuginfo=line-tables-only` alone leaves none.
+  Cargo strips debug info from a profile without `debug` (`strip = "debuginfo"` by default since
+  Rust 1.77), so the binary has no `.debug_line`. Set `CARGO_PROFILE_DIST_DEBUG=line-tables-only`
+  and check with `readelf -S <binary> | grep debug_line` before profiling. A flag with a space,
+  passed through an unquoted shell variable, splits too (`-C debuginfo=...`: use `-Cdebuginfo=...`).
 - Stop any engine you start after each run; never kill processes, drop databases or delete
   files you didn't create. Never `pkill -f` by pattern: other agents run the same commands.
 - **Ports are shared.** Before starting a server or container on a port, check that nothing
@@ -26453,6 +26458,89 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## Small figures: a plain parallel aggregate's startup, an equivalence class's first member (agent 361)
+
+The "small figures" left over the sections since "The grouped LIMIT statements": costs and names that
+differed from PostgreSQL 18.6 by a digit or a column name, each traced to the rule it comes from.
+cand/a361-19, two commits, each with its golden.
+
+**1. A plain parallel aggregate's final cost is in its startup** (`explain/parallel.rs`). cost_agg charges an
+AGG_PLAIN node's final cost, the one group's, before its row: startup = the input's total + the transitions
++ the final cost, total = startup + cpu_tuple_cost. roll had a Partial Aggregate's serialization and a
+Finalize Aggregate's final functions in the total only, so with aggregates whose serialization or final
+function costs more than the rounding hides (numeric sum and avg, var_pop, stddev) the startup showed 0.01
+low: `SELECT avg(f), var_pop(f), avg(id), sum(v)` over 20,000 rows is `Finalize Aggregate
+(cost=295.87..295.88)`, was 295.86..295.88. The totals were right. Golden `a361_agg_startup`: 7 parallel
+plain aggregates with costs, of which 4 differed.
+
+**2. An equivalence class's first member, as its equality was written** (`explain.rs`, `paths/joinpath.rs`).
+Two rules of PostgreSQL's read the order a class lists its members in, which is the order the query wrote
+the equality in (process_equivalence). Both show over a join whose clause is `m.g = n.g`:
+
+- cost_incremental_sort estimates the presorted keys' groups from each key's class's first member
+  (estimate_num_groups of linitial's em_expr), whichever member the sort names. `ORDER BY n.g, m.name` over
+  that join with a filter on `m` is `Incremental Sort (cost=15.89..1065.89)`, sized by m.g's distinct values
+  (what the filter leaves of them), and 9.38..1023.02 when the clause is written `n.g = m.g`; roll gave the
+  second for both, and the same for a DISTINCT's Incremental Sort under its Unique (the "DISTINCT of two
+  keys" figure of the sections before). A join node now keeps, per key of its order, the column its class
+  lists first where the nested loop's inner index condition is an equality written there
+  (`ExNode::order_first`, from `JoinMeta::ec_written`), and the three Incremental Sorts that estimate the
+  groups of presorted keys read it: the ORDER BY's, and the DISTINCT's over the plan and over a kept sorted
+  tree. The trees kept beside a join group's plan (`par_alt`, `ord_alt`, `ord_alt_start`) get the equalities
+  as written over their own join row (`joinpath.rs`), which only the plan had.
+- prepare_sort_from_pathkeys sorts on the first target list entry found in the key's class, so a Sort names
+  that one: `SELECT n.g, m.name ... ON m.g = n.g ORDER BY m.g, n.id` shows `Sort Key: n.g, n.id`; roll showed
+  `m.g`. A join node keeps its written column equalities of one type by name (`ExNode::eq_names`), and the
+  ORDER BY's Sort and Incremental Sort show each key by the first entry of their input's target list that is
+  in its class (`class_keys`; `level_eqs` collects the equalities through the joins of the query level and
+  the sorts and hashes under them). Not across types (the class's member is then the column cast, `nk.s =
+  (tx.i)::text`: golden `a25_name_text_merge`, which a first version changed and the whole golden suite
+  caught), nor for an outer join's ON clause or an equality of an expression.
+
+Golden `a361_class_keys`: 6 costed ORDER BYs and 3 costed DISTINCTs over the join written both ways and in
+the WHERE clause; 9 plans of how the key is named (both select-list orders, DESC, NULLS FIRST, a key that
+isn't selected, a LEFT JOIN, `m.g = n.g + 1`, a three-table chain) and a result.
+
+**Lines of my own earlier commits this rewrites** (for push.sh's guard), all in commit 2's `explain.rs`: 2
+lines of `d39c10c3b3` (cand/a361-12: the `pre_cols` of the DISTINCT's Incremental Sort over a kept sorted
+tree, now reading `order_first`) and 2 of `3240286347` (cand/a361-11: the nested loop's `order_eq` push,
+inside the new block that also sets `order_first`). The rest it changes is from 2026-10-20 to 2026-11-22
+(the first import, agents 285's `546ed360df`, `04e4029fa2`). No edit to `exec/`.
+
+**Measured.** Plain dist pair **b31** = origin `99bfd432a8` / **n32** = `550b060675` (the two commits
+on it), user instructions (BENCH "Small figures: the plain dist pair"): nothing moves, as expected of changes
+to EXPLAIN's costs and names. TPC-H SF1, the 22: 65.518 -> 65.505 G (-0.02%), hashes equal in every pass, no
+query beyond +-0.18% (q13's own spread). Agent 362's join 8,587.2 / 8,587.2 M serial, 7,300.0 / 7,294.0 and
+7,494.4 / 7,491.0 with 2 workers at 4 MB / 1 MB. Prepared point select 25,776 / 25,775 over four passes of
+each (one n32 pass at the method's other level, 25,820); parsed and planned each time 43,444 / 43,455.
+
+EXPLAIN of the 22 with costs, b31 against n32: 3 of 582 lines differ, all the first rule: q14's Gather and
+Partial Aggregate start at 115910.49 and 114910.49 (were .48), q19's Finalize Aggregate at 31757.68 (was .67).
+
+**Probes.** The 60 statements of grouped and DISTINCT joins of "A plain run executes the join tree EXPLAIN
+shows" (`~/.cache/a361/fo1`-`fo8`, plans with costs, EXPLAIN ANALYZE and results) on fresh copies of the
+tables against PostgreSQL 18.6: 7 lines differed before (the Finalize Aggregate's startup, the DISTINCT's
+Unique and Incremental Sort, and 4 lines of one kind); on n32 4 lines differ, all of the kind left below.
+
+**Gates.** quick-check with `QC_CHECKED=1` on `550b060675` itself (the pushed code head's commits, on origin
+`99bfd432a8`): all ok (179 tests in 10 binaries, the same on the checked build, regress 51148/51150 with 0
+newly differing, isolation 1647/1648, pg_dump 14609; clippy with nothing new in the changed files). The whole
+golden suite (773 files) on the same code. Commit 1's golden at commit 1. The plain dist pair above.
+`crash-binary` on n32: ok (seed 73944527, 7 rounds of kills, 51 s).
+
+**Left.**
+
+- An inner index scan's rows a loop under EXPLAIN ANALYZE where a LIMIT stops the join: `actual rows=206.75
+  loops=4` for PostgreSQL's 155.25 (the 4 lines of the 60 probe statements). PostgreSQL's nested loop stops
+  inside the fourth outer row's inner scan; roll's inner scan has read that row's matches whole. An
+  executor counter (`exec/nodes.rs`'s join), not the planner: routed to agents 352 / 360 by the coordinator.
+- A Sort's `Memory:` under a GroupAggregate with a computed key (`Sort Method: quicksort  Memory: 1935kB`,
+  roll 1641kB, in the statement of the next item; and the earlier `Disk: 624kB` for 632): the key's place in
+  the sort tuple. A Sort above a WindowAgg, 1296 kB for 1368.
+- Widths and VERBOSE target lists of window subqueries; planning time for chains.
+- `class_keys` is applied by the ORDER BY's sorts. A merge join's or a grouping's own Sort names its key by
+  its own rule (the merge clause's side; the group clause's expression) and is unchanged.
+
 ## A cursor's query and a writing statement's are planned and counted serial; the plain run's partial-path tree, measured and held (agent 361)
 
 From agent 360's question about agent 362's join (`SELECT count(*), sum(y.a::bigint) FROM bulk x JOIN bulk y ON
@@ -30282,6 +30370,115 @@ part's processes each run once were not measured on PostgreSQL and are not count
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
 
+## Sorts and groupings, round 35: an aggregation reads a sequential scan's rows a batch at a time, of the columns it reads (`cand/a362-27`, agent 362)
+
+`cand/a362-27`: two code commits and this section; BENCH "Sorts and groupings, round 35" has
+the tables. Lever 1 of round 33's list: of the 100,000-group query's 2.24 G, the scan
+making each row a vector of the table's width was 0.98 G and the rows' allocation and drops
+0.22 G.
+
+**What changed.** An aggregation that reads every row of its input in order asked a
+sequential scan below to read its chunks on the executor's thread (`Computed::whole`), and
+got each row as a vector of the table's width through `next`. Now, over a plain sequential
+scan (no filter, no index, no limit: `AggNode::narrow_input` looks at the plan first), it
+asks for the columns its keys and aggregates read (`Computed::proj`, the request a hash
+join's inner side makes) and takes each batch whole: its rows' values side by side in one
+vector (`Node::next_flat`). The keys and aggregates are computed over slices of the batch,
+by copies of the node's expressions that read rows of just those columns (`agg::NarrowIn`:
+made once a node, kept for its later runs). No vector is made, moved or freed a row.
+- `exec/parscan.rs`: `ParScan::flat` (the scan's reader sends `Msg::Flat` batches and
+  nothing else: `makes_flat`) and `ParScan::next_flat`, `next_piece`'s receive loop handing
+  such a batch out whole with the rows read for it. `run_rows_proj`, `Msg::Flat`, `rows_of`
+  and `next_piece` are as they were (agents 356 and 360 read the lines).
+- `exec/scan.rs`: `ScanNode::has_flat` and `next_flat`: the batch counted where `next_par`
+  counts its rows (the rows read once a batch; the trailing rows, `count_ios_vis` and the
+  pages pruned at the scan's end). No field in `ScanNode` (agent 352 read the lines).
+- `exec/mod.rs`: `Node::has_flat` (false) and `Node::next_flat` (an error) for every
+  other node.
+- `exec/agg.rs`: a row's turn (its key, its group found or made or the row spilled, the
+  aggregates fed) is a macro, `turn!`, expanded in two loops: the one that was there, its
+  rows vectors from `next`, a spilled batch or a scan's parts; and the first pass over a
+  scan's batches.
+- `exec/hashspill.rs`: `HashSpill::spill` takes a row of some columns with the columns it
+  holds, and writes it as before: at the table's width, the columns the aggregation doesn't
+  read NULL. The spilled tuples' sizes, the partitions and so the groups' order are what
+  they were.
+
+**What stays PostgreSQL's.** The rows come in the scan's order and each is looked up, added
+or spilled as before, so the hash table's model, the moment it starts spilling, the
+partitions and the groups' order don't change. The scan's statistics count the same rows
+(one scan, every row read). EXPLAIN ANALYZE takes the old path: its rows a node at a time
+are what it counts.
+
+**Three things measured on the way** (BENCH has the numbers).
+1. The row kept in a variable outside the loop: its drop became a call, +27 instructions a
+   row for every aggregation over a join or a window (+0.14% on the 22).
+2. One loop for both kinds of rows: the rows from `next` still paid 12 instructions each for
+   the choice. Two loops: level.
+3. The columns and the expressions over them made at every run: TPC-H q20's correlated
+   aggregate runs 8,332 times, +3.5% of the query; a 100-row range read through an index
+   paid 300 instructions a query. Now made once a node, and only over a plain sequential
+   scan.
+
+**Checks.** Golden `a362_agg_batches`, recorded from PostgreSQL 18.6, every grouping a
+HashAggregate with its plan shown: float sums and `string_agg` over the rows in the scan's
+order (a sum of 1e15 / i among eighths shows the order in its last digits), keys of an
+expression, a FILTER, NULL keys, the groups in the hash table's order in memory and spilled
+at 64 kB, the same after rows are updated, deleted, vacuumed and put in the freed space, and
+the scan in `pg_stat_user_tables` (one scan, 30,000 rows read). PostgreSQL, the base build
+and the candidate agree on its 103 lines. Goldens `a362_row_kernels` (a spilling
+HashAggregate's keys by kernels) and `a362_sort_scan` unchanged. Checked quick-check on
+`7d0abbe338` (the second code commit on origin `99bfd432a8`), compiled in its own run (865
+s): all ok (463 tests in 12 binaries, the same list under `verify-checked`, regress
+51148/51150 with none newly differing, isolation 1647/1648, pg_dump 14609). Replayed onto
+`b83a346ff4` without conflicts; of the files it touches origin had changed `parscan.rs` (a
+reader's `keyless` fills, for an aggregation in parts whose scan has no `proj`: not this
+path, which always has one) and `nodes.rs` (the hash join's spare row). The replayed tip was
+not quick-checked again; the golden, its one statement changed after the quick-check (below),
+was recorded and passed on it. Mutants, each failing
+the golden on the replayed tip: the first row of every batch passed over; a batch's rows not
+counted as read; a spilled row's values put in the wrong column; the aggregates reading the
+batch's rows by the table's columns; the keys doing so. The second passed the golden as first
+written: its statistics statement was a `count(*)` over the grouping, whose aggregate nothing
+reads, so it isn't computed and the rows went another way. The statement now returns the
+groups.
+
+**Two things PostgreSQL does differently that are not this change's** (found writing the
+golden; the base build gives the same output; both reported).
+1. `SELECT k % 7, count(*), sum(f), md5(string_agg(id::text, ',')) FROM t GROUP BY 1 ORDER BY
+   1` over 30,000 rows: PostgreSQL plans GroupAggregate over Sort, and EXPLAIN here shows the
+   same, but the executor aggregates by hashing in the scan's order, so the float sums' last
+   digits and every `string_agg` differ. The sorted path wins in the planner only by saving
+   the Sort the ORDER BY needs, and the executor's own estimate of the Agg node
+   (`pghash::agg_estimate`) doesn't see the ORDER BY above it. Without `count(*)`, or with
+   `enable_hashagg = off`, they agree. With agent 361 (the planner's chosen path should drive
+   the executor). The golden has no ORDER BY over a grouping for this reason.
+2. EXPLAIN ANALYZE of a HashAggregate with `string_agg`: `Memory Usage: 393kB` on 18.6, 57kB
+   here (the aggregates' growing states aren't counted); and where the pre-sort runs, the
+   Sort's `Memory: 1935kB` against 1641kB. Agent 362's next item.
+
+**Measured** (BENCH; plain dist b36 = origin `782bf8095c`, n36 = the change on it): the
+100,000 groups 2.105 -> 1.431 G (-32.0%; PostgreSQL 1.410, pgrust 0.604: 2.37x, 3.49x after
+round 33). The window query, a 1M-row join under an aggregate, groups by a text column and
+the sorts level; TPC-H SF1's 22 65.498 -> 65.488 G with every hash equal (q13 -0.45%, none
+above +0.12%); range reads of 100 and 1,000 rows and point selects (`l0probe.sh`, agent
+352's cells) inside the base's two passes.
+
+**A batch's width is checked** (`cand/a362-28`, one code commit after this section's). The
+aggregation reads a batch by expressions made over the columns it asked for; a batch of any
+other width would be read at the wrong places and give wrong values with no error.
+`agg::flat_batch_fits` makes it an internal error as each batch is taken. No scan sends one
+today: the check is there before a second maker of these batches comes (a column-block form
+of `run_rows_proj`, agent 356's step 2c). Unit test `a_batch_of_another_width_is_an_error`.
+Gate: compile check, the unit test, goldens `a362_agg_batches`, `a362_row_kernels` and
+`a362_sort_scan`, and the quick-check's build, clippy and tests (465 in 12 binaries) on the
+commit before its replay onto `a17f156bfc`; no pair (a comparison a batch, 2,048 rows).
+
+**Left.** Levers 3 and 4 of round 33's list (a single integer key looked up by its number on
+this path, the aggregates' feeders made once). An aggregation over a filtered scan, or one
+whose scan gives parts, takes the paths it took. The hash build may read the batches the
+same way (agent 360 said they may take it up).
+
 ## Sorts and groupings, round 34: an external sort's final merge by the packed keys alone, one integer key packed at once (`cand/a362-26`, agent 362)
 
 `cand/a362-26`: one code commit and this section; BENCH "Sorts and groupings, round 34" has
@@ -32910,6 +33107,14 @@ format 4's alone), format 5 not.
 check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALYZE +8.2%, the rest as
 `cand/a356-9` below. The default stays off.
 
+**`cand/a356-17`** (plain dist, **r42** on `b083147586`; a unique index's entries not compared, the
+lazy rows' run kept): range reads through an index with format 5, 1,000 rows -12.4%, 100 rows
+-6.6% (keyed reads with no waits). Against format 4 they are now level in pgbench's cells (r1000
++0.5 / +0.3%, r100 -3.3 / +1.3%) and lower with no waits (-14.4%, -7.1%). The flip table's
+select-only +7.5% was the socket polling: one row by key is -1.2% with format 5. Left of the flip
+table's rows: the bulk DELETE, q14 (Step 2c: the hash join's build side has no flat column-block
+path), q05, the load, TPC-B-like. The default stays off.
+
 **`cand/a356-16`** (plain dist, **r41** on `7f063d2714`; a dense fetch's rows matched by their keys'
 values): range reads through an index with format 5, 1,000 rows -6.4%, 100 rows -3.0% (keyed reads
 with no waits); against format 4 in pgbench's cells, r1000 +22.1% -> +13.2% and r100 +12.7% ->
@@ -33071,6 +33276,98 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Storage format 5: a unique index's entries not compared in each_picked_cols; the lazy rows' run kept (`cand/a356-17`, agent 356)
+
+Measured on origin's `b083147586`; handed in rebased onto `b83a346ff4`. Of the commits since, only
+agent 352's `dc814c9ce2` touches one of its files (`storage/batch.rs`: `FillRows::fill_values` and
+`RowBatch::push_value`, away from `LazyRows`). Builds, plain dist: **h22** that head, **r42** this
+candidate (`bef8c6d5de`). BENCH "Storage format 5, cand/a356-17" has every cell. This is Step 2a, the rest of
+format 5's cost on range reads through an index after cand/a356-16.
+
+**Where it was** (a profile of cand/a356-16's code built with line tables, the 1,000-row read,
+format 4 against format 5 on one binary; about 1.9 of 11.5 units a read):
+- **`entry_prefix` and its `memcmp`, about 0.6.** `next_secondary_cols`, format 5's copy of
+  `next_secondary_ref`, compared every entry's key prefix with the next one's, to find runs of
+  one key in heap order. `next_secondary_ref` doesn't compare entries known to be of distinct keys
+  at the snapshot (`distinct_entries`: a valid unique btree on NOT NULL columns, not deferrable,
+  as `pgbench_accounts_pkey` is). The copy never had that.
+- **`LazyRows::row_from`, about 0.7.** It was out of line, and called twice a row: in the fetch's
+  match and in `each_picked_cols`.
+- `pick_col` checked `sizing::tracked` and the columns' bound for every row.
+
+**What changed** (format 5's functions; format 4's code as it was):
+- `next_secondary_cols` takes `next_secondary_ref`'s `distinct` shortcut as it is. It also takes
+  the line after a batch's fetch, `self.epos = 0`.
+  - Without the shortcut that line wasn't needed: a batch's last entry always read the next batch
+    as a run's would.
+  - With the shortcut and without that line, the next batch was skipped: 116 rows missing in a
+    1,000-row range. The test below found it.
+- `LazyRows::row_from` (`#[inline(always)]`) answers a row in the run found last from the
+  `RowCursor` alone: the run's rows, its first block row and its block, held while the runs are
+  the ones it was found in. The search is `row_from_runs`, out of line.
+  - The cursor holds `LazyRows::generation`, bumped wherever the runs are taken apart or replaced
+    (`clear`, `adopt`, `make`).
+  - Runs only added or extended keep a cached run right: a row past it is searched again.
+- `pick_col`'s checks that don't depend on the block are made once an execution
+  (`ScanNode::col_plain`): the columns' bound, and `sizing::tracked`. A prepared statement asks
+  again at each execution.
+
+**Measured** (r42 against h22, two alternating pairs):
+- **The no-wait keyed reads.**
+  - Switch on: 1,000 rows **-12.41 / -12.45%**, 100 rows **-6.05 / -7.17%**, one row level.
+  - Switch off: level, within +-0.12%.
+- **Format 4 against format 5**, on r42.
+  - The no-wait harness: format 5 is lower, 1,000 rows -14.4%, 100 rows -7.1%, one row -1.2%.
+  - pgbench's cells: r1000 +0.5 / +0.3%, r100 -3.3 / +1.3%. They were +22.1% / +12.7% on
+    cand/a356-16's base, and +27.2% / +14.8% in the flip table on the shipped build.
+- **The single-row lookup is not a format 5 cost.**
+  - The flip table's select-only +7.5% was the connection threads' socket polling.
+  - With no waits, one row reads -1.0% with format 5 on h21 and -1.2% on r42.
+  - On the line-table build, select-only's samples a read were level (0.22 against 0.215).
+- **The 22, the bulk script and the TPC-H-data reads, switch off and on:** level. Format 5's q16
+  read +0.95 / +0.74% in the pairs and is level in three alternating exact counts.
+
+**Tests.** `parallel_scan::dense_fetches_match_a_scan` reads its table through more indexes, each
+against a sequential scan:
+- the primary key (`distinct`);
+- a unique index on a NOT NULL column (`distinct`), with rows updated not in place: an indexed
+  column changed, so its entries of one key are at two versions;
+- a deferrable unique constraint's and a nullable unique index's, which are compared for runs;
+- a non-unique index, of 1,000 rows a key.
+
+Ranges cross batches. A prepared statement is executed again after a compressed value went into
+a column block, and must return it put back. With `ROLL_COLBLOCKS=1` the test asserts the entries
+were matched to rows of column blocks.
+
+**Checks** on `bef8c6d5de` (this code):
+- The new test, the storage unit tests and all of `parallel_scan`, switch off and on, and clippy:
+  pass.
+- Quick-check (`QC_CHECKED=1`) with the switch off: 516 tests in 26 binaries, verify-checked,
+  regress, isolation, pg_dump (14,609), crash seeds 1-3 x 2. Pass.
+- Quick-check with the switch on (the diagnostic commit: 2,671 column blocks written in regress):
+  the same, pass, on its third run.
+  - The first run hung in `crash_bulk`'s two kill tests, and its regress run's engine didn't
+    restart ("roll-engine did not start"). Both happened about 20:00, while the machine's disk
+    was under pressure.
+  - Run alone, `crash_bulk` passed six times out of six (13-24 s).
+  - The second run's regress step found its engine binary busy ("Text file busy"). Nothing held
+    it afterwards.
+- With the switch on: `disk_full`, the full-disk power cut with column blocks and the L0 merge's.
+  Pass.
+- `tools/crash-binary.py` on r42 with `ROLL_COLBLOCKS=1`: seeds 1-5, `--power drop` seeds 1-5 and
+  `--kinds rewrite` seeds 1-5. Pass.
+
+**Found on the way: Step 2c, q14** (the same line-table build, `-c 4000003`, 40 runs).
+- q14 is +21% with format 5 (9,329 -> 11,311 samples). The lineitem rows' keyed fetch costs the
+  same in both formats.
+- The difference is the hash join's build side, the parallel scan of `part`:
+  - format 5's `run_rows_cols` makes whole `Value` rows (`from_utf8`, allocations, `Value` drops),
+    which `Narrow::shrink` then narrows: 2,765 + 694 samples;
+  - format 4's `run_rows_proj` sends the columns flat (`Msg::Flat`): 1,540 samples.
+- `run_rows_proj` takes only readers without column blocks. A column-block form of it (the
+  projected columns decoded straight into the flat batch) is the next step. It's agent 362's area
+  (`parscan.rs`).
 
 ## Storage format 5: a dense fetch's rows matched to its index entries by their keys' values (`cand/a356-16`, agent 356)
 

@@ -303,6 +303,20 @@ pub trait Node {
         Ok(None)
     }
 
+    /// Whether this node's rows come as batches (`next_flat`): a scan that said, by the
+    /// length `compute_in_workers` returned, that it makes its rows of `Computed::proj`'s
+    /// columns alone, with nothing left to do to a row on this thread.
+    fn has_flat(&self) -> bool {
+        false
+    }
+
+    /// The next batch of this node's rows, their values side by side in one vector, and the
+    /// rows' width; None: the end. Asked only of a node with `has_flat`, and then for every
+    /// row from the first: no row of it is made a vector.
+    fn next_flat(&mut self, _ctx: &ExecCtx) -> Result<Option<(Vec<Value>, usize)>> {
+        Err(crate::error::internal("a node without batches was asked for one"))
+    }
+
     /// A bounded sort above reads this node's rows (before its first) and wants only those
     /// that may be among its first `k` by column `col` (`TopK`): a parallel scan's workers
     /// computing that column may drop rows its bounded heap would discard as they come

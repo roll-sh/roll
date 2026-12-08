@@ -4314,6 +4314,9 @@ impl ScanNode {
                 self.one = self.next_raw(ctx)?;
                 return Ok(self.one.is_some());
             }
+            // (The new batch's entries from its first: with distinct entries the last one of a
+            // batch no longer reads the next batch as a run's would, `self.epos = i` below.)
+            self.epos = 0;
         }
         let j = self.epos;
         self.epos += 1;
@@ -4327,19 +4330,24 @@ impl ScanNode {
         // (The entries after it with its key: in this batch, and when it ends them, the
         // next batches'.)
         let (n, mut i) = (self.erow.len(), self.epos);
+        // (Entries known to be of distinct keys at the snapshot: none compared, as
+        // `next_secondary_ref` has it.)
+        let distinct = self.distinct && !self.one_run && ctx.snapshot().is_some();
         let same = |s: &Self, i: usize, j: usize| s.one_run || entry_prefix(&s.erb, i) == entry_prefix(&s.erb, j);
         let mut more = Vec::new();
-        loop {
-            while i < n && self.erow[i] == NO_ROW {
+        if !distinct {
+            loop {
+                while i < n && self.erow[i] == NO_ROW {
+                    i += 1;
+                }
+                if i == n || !same(self, i, j) {
+                    break;
+                }
+                more.push(i);
                 i += 1;
             }
-            if i == n || !same(self, i, j) {
-                break;
-            }
-            more.push(i);
-            i += 1;
         }
-        let continues = i == n && (self.iter.is_some() || self.cur_range < self.ranges.len());
+        let continues = !distinct && i == n && (self.iter.is_some() || self.cur_range < self.ranges.len());
         if more.is_empty() && !continues {
             self.rb.set_pos(self.erow[j] as usize);
             if let Some(k) = &mut self.kills {
@@ -6444,10 +6452,10 @@ impl ScanNode {
     /// table's rows (not an index's entries, not a list of keys), with no filter (its kernel
     /// reads the table's columns by their places), each value one of `cols`, none read
     /// from the stored bytes or dropped, no bounded sort, every one of `cols` among the
-    /// columns the scan decodes (their out-of-line values are fetched); not of column blocks
-    /// (storage format 5), whose rows are made from their columns whole
-    /// (`parscan::run_rows_cols`).
-    fn projects(&self, cols: &[u32], c: &super::Computed, ctx: &ExecCtx) -> bool {
+    /// columns the scan decodes (their out-of-line values are fetched); of column blocks too
+    /// (storage format 5): their columns go into the flat batch from the blocks
+    /// (`parscan::run_rows_proj_cols`), the made rows as `run_rows_proj` has them.
+    fn projects(&self, cols: &[u32], c: &super::Computed) -> bool {
         let p = &self.plan;
         !self.secondary
             && self.keys.is_none()
@@ -6460,7 +6468,6 @@ impl ScanNode {
             && cols.last().is_some_and(|&l| (l as usize) < p.table.columns.len())
             && self.need.as_deref().is_none_or(|n| cols.iter().all(|&c| n.get(c as usize).copied().unwrap_or(false)))
             && c.extra.iter().all(|k| matches!(k, super::kernel::K::Col(i) if cols.binary_search(&(*i as u32)).is_ok()))
-            && !ctx.sess.db.store.colblocks()
     }
 
     /// A parallel scan's next row (with its level) or part.
@@ -6994,7 +7001,7 @@ impl Node for ScanNode {
         // (The rows of `c.proj`'s columns alone where the workers only decode them and each
         // value is one of those columns, read from the row so made.)
         let proj = c.proj.take();
-        c.proj = proj.filter(|cols| self.projects(cols, &c, ctx));
+        c.proj = proj.filter(|cols| self.projects(cols, &c));
         if let Some(cols) = &c.proj {
             for k in &mut c.extra {
                 if let super::kernel::K::Col(i) = k {
@@ -7016,6 +7023,34 @@ impl Node for ScanNode {
 
     fn take_skipped(&mut self) -> usize {
         self.par.as_mut().map_or(0, |p| std::mem::take(&mut p.skipped))
+    }
+
+    fn has_flat(&self) -> bool {
+        self.par.as_ref().is_some_and(|p| p.flat()) && self.plan.filter.is_none() && self.plan.limit.is_none()
+    }
+
+    /// (A parallel scan's batch whole, counted where `next_par` counts its rows: the rows
+    /// read once a batch, the scan's end as there.)
+    fn next_flat(&mut self, ctx: &ExecCtx) -> Result<Option<(Vec<Value>, usize)>> {
+        ctx.check()?;
+        let Some(par) = self.par.as_mut() else {
+            return Err(crate::error::internal("a scan without batches was asked for one"));
+        };
+        match par.next_flat()? {
+            Some((vals, width, read)) => {
+                self.count_read(read as i64, ctx);
+                self.emitted += vals.len() / width;
+                Ok(Some((vals, width)))
+            }
+            None => {
+                let n = par.trailing() as i64;
+                self.count_read(n, ctx);
+                self.count_ios_vis(ctx);
+                // (A modelled heap's pages, as the serial scan's end prunes them.)
+                self.prune_to(self.nblocks, ctx);
+                Ok(None)
+            }
+        }
     }
 
     fn next_item(&mut self, ctx: &ExecCtx) -> Result<Option<super::pipe::Item>> {
@@ -7567,6 +7602,7 @@ impl ScanNode {
     fn each_picked_point_cols(&mut self, cols: &[u32], f: &mut dyn FnMut(super::Stored<'_>) -> Result<bool>, ctx: &ExecCtx) -> Result<()> {
         use crate::storage::point::Found;
         let (mut buf, picked) = (Vec::new(), (0..cols.len() as u32).collect::<Vec<u32>>());
+        let plain = self.col_plain(cols);
         let mut rows = self.cols_unsent(cols);
         loop {
             ctx.check()?;
@@ -7574,7 +7610,7 @@ impl ScanNode {
                 match found {
                     Found::Bytes(v) => self.one = Some((k, v)),
                     Found::Col(blk, row) => {
-                        self.pick_col(&k, &blk, row, cols, &picked, &mut buf, &mut rows, f, ctx)?;
+                        self.pick_col(&k, &blk, row, cols, &picked, plain, &mut buf, &mut rows, f, ctx)?;
                         debug_assert!(self.emitted <= 1, "a second visible row of a unique key");
                         if !cfg!(debug_assertions) {
                             self.end_point_range();
@@ -7609,6 +7645,7 @@ impl ScanNode {
     fn each_picked_cols(&mut self, cols: &[u32], f: &mut dyn FnMut(super::Stored<'_>) -> Result<bool>, ctx: &ExecCtx) -> Result<()> {
         let mut lz = crate::storage::batch::LazyRows::default();
         let (mut buf, picked) = (Vec::new(), (0..cols.len() as u32).collect::<Vec<u32>>());
+        let plain = self.col_plain(cols);
         // (Whether the rows go as rows decoded from their blocks: a column the wire writer
         // doesn't send from stored values, or the consumer turned a row's down.)
         let mut rows = self.cols_unsent(cols);
@@ -7623,7 +7660,7 @@ impl ScanNode {
             let r = match &one {
                 Some((k, v)) => self.pick(k, v, cols, f, ctx),
                 None => match lz.row_from(rb.pos(), &mut at) {
-                    Some((blk, row)) => self.pick_col(rb.key(rb.pos()), blk, row, cols, &picked, &mut buf, &mut rows, f, ctx),
+                    Some((blk, row)) => self.pick_col(rb.key(rb.pos()), blk, row, cols, &picked, plain, &mut buf, &mut rows, f, ctx),
                     None => {
                         let (key, bytes) = rb.peek().expect("a row handed out");
                         self.pick(key, bytes, cols, f, ctx)
@@ -7639,6 +7676,14 @@ impl ScanNode {
     /// stored value in text format (`server::put_data_row_stored`: booleans, strings,
     /// integers, OIDs), so a column block's rows had better go decoded from the start (a
     /// guess either way costs only an offer turned down).
+    /// `pick_col`'s checks that don't depend on the block, made once per execution (a prepared
+    /// statement's each execution asks again): how many of a row's columns `cols` reach (a block
+    /// of fewer, rows stored before a column was added, has its rows made), and whether the
+    /// table's values may be compressed or out of line (`sizing::tracked`: they are put back).
+    fn col_plain(&self, cols: &[u32]) -> (u32, bool) {
+        (cols.iter().map(|&c| c + 1).max().unwrap_or(0), super::sizing::tracked(self.plan.table.oid))
+    }
+
     fn cols_unsent(&self, cols: &[u32]) -> bool {
         use crate::types::DataType as T;
         let t = &self.plan.table.columns;
@@ -7659,6 +7704,7 @@ impl ScanNode {
         row: u32,
         cols: &[u32],
         picked: &[u32],
+        (width, tracked): (u32, bool),
         buf: &mut Vec<u8>,
         rows: &mut bool,
         f: &mut dyn FnMut(super::Stored<'_>) -> Result<bool>,
@@ -7667,7 +7713,7 @@ impl ScanNode {
         let dir = blk.col_dir().expect("a column block");
         let d = &blk.data()[..];
         buf.clear();
-        if cols.iter().any(|&c| c >= dir.ncols) || super::sizing::tracked(self.plan.table.oid) {
+        if width > dir.ncols || tracked {
             blk.row_into(row, None, buf);
             return self.pick(key, buf, cols, f, ctx);
         }

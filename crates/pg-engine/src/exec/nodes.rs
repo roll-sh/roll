@@ -4572,6 +4572,12 @@ impl Narrow {
         (width - cols.len() >= min.max(1)).then_some(Narrow { cols, width })
     }
 
+    /// For rows of the columns `need` marks alone, however few it leaves out.
+    pub(super) fn keeping(need: &[bool]) -> Narrow {
+        let cols: Box<[u32]> = (0..need.len()).filter(|&i| need[i]).map(|i| i as u32).collect();
+        Narrow { cols, width: need.len() }
+    }
+
     /// The columns a narrowed row keeps.
     pub(super) fn kept(&self) -> usize {
         self.cols.len()
@@ -5425,7 +5431,7 @@ impl<K: DistinctKey> HashedDistinct<K> {
         let (keys, firsts) = (&self.keys, &self.firsts);
         if self.table.find(h, |&g| if keyed { keys[g][..] == *kv } else { firsts[g][..] == *kv }).is_none() {
             let pg = self.order.hash(kv);
-            self.spill.as_mut().expect("spilling").spill(pg, &r, ctx)?;
+            self.spill.as_mut().expect("spilling").spill(pg, &r, None, ctx)?;
         }
         Ok(())
     }
