@@ -23,7 +23,7 @@
 //! one waiting urgent job between its indices, then goes back to its fan-out. A fan-out that
 //! ends takes its never-started helpers out of the queue. Without this, a 4-shard search on a
 //! node indexing at full speed waited 11–17 ms on average for a worker behind `_bulk`'s
-//! helpers, and ran 79–87% of its shards one after another on its own thread
+//! helpers in arrival order, and ran 79–83% of its shards one after another on its own thread
 //! (docs/benchmarks/search.md, "Searches first on the pool"). [`execute`] queues urgent work
 //! only: a job of another kind that someone waits on could wait as long as searches keep every
 //! worker busy.
@@ -704,7 +704,7 @@ mod tests {
             started_tx.send(()).unwrap();
             let _ = go_rx.recv();
         }), None, 0);
-        started_rx.recv().unwrap();
+        started_rx.recv_timeout(Duration::from_secs(60)).expect("the worker never started");
         go_tx
     }
 
@@ -729,7 +729,7 @@ mod tests {
         }
         drop(go);
         for _ in 0..11 {
-            rx.recv().unwrap();
+            rx.recv_timeout(Duration::from_secs(60)).expect("a job never ran");
         }
         let at = order.lock().iter().position(|&n| n == "refresh").unwrap();
         assert_eq!(at, OTHER_EVERY as usize, "{:?}", order.lock());
@@ -763,13 +763,17 @@ mod tests {
         let p = private(1, Duration::from_secs(30));
         let worker = Arc::new(AtomicUsize::new(0));
         let back = Arc::new(AtomicBool::new(false));
+        // Set once the caller stopped waiting for the helper, so its later indices fail at once.
+        let gave_up = Arc::new(AtomicBool::new(false));
         let (in_tx, in_rx) = std::sync::mpsc::sync_channel::<()>(0);
         let (go_tx, go_rx) = std::sync::mpsc::sync_channel::<()>(0);
         let bulk = {
-            let (worker, back) = (worker.clone(), back.clone());
+            let (worker, back, gave_up) = (worker.clone(), back.clone(), gave_up.clone());
             let (in_tx, go_rx) = (Mutex::new(in_tx), Mutex::new(go_rx));
             std::thread::spawn(move || {
-                help_on(p, Kind::BulkPrep, 1000, 1, &|_| {
+                // Three indices: the helper's first (held until the search is queued), the
+                // caller's (held until the helper claims a second), and that second.
+                help_on(p, Kind::BulkPrep, 3, 1, &|_| {
                     if in_worker() {
                         match worker.fetch_add(1, Ordering::Relaxed) {
                             0 => {
@@ -781,23 +785,27 @@ mod tests {
                         }
                     } else {
                         let t = Instant::now();
-                        while !back.load(Ordering::Relaxed) {
-                            assert!(t.elapsed() < Duration::from_secs(60), "the helper never came back to its fan-out");
+                        while !back.load(Ordering::Relaxed) && !gave_up.load(Ordering::Relaxed) {
+                            if t.elapsed() >= Duration::from_secs(60) {
+                                gave_up.store(true, Ordering::Relaxed);
+                            }
                             std::thread::yield_now();
                         }
+                        assert!(back.load(Ordering::Relaxed), "the helper never came back to its fan-out");
                     }
                 });
             })
         };
-        in_rx.recv().unwrap();
+        in_rx.recv_timeout(Duration::from_secs(60)).expect("no helper started");
         let (tx, rx) = std::sync::mpsc::channel();
         let t = tx.clone();
         p.execute(Kind::Refresh, Box::new(move || t.send(("refresh", 0)).unwrap()), None, 0);
         let w = worker.clone();
         p.execute(Kind::Search, Box::new(move || tx.send(("search", w.load(Ordering::Relaxed))).unwrap()), None, 0);
         go_tx.send(()).unwrap();
-        assert_eq!(rx.recv().unwrap(), ("search", 1));
-        assert_eq!(rx.recv().unwrap().0, "refresh");
+        let wait = Duration::from_secs(60);
+        assert_eq!(rx.recv_timeout(wait).expect("the search never ran"), ("search", 1));
+        assert_eq!(rx.recv_timeout(wait).expect("the refresh never ran").0, "refresh");
         bulk.join().unwrap();
         assert!(back.load(Ordering::Relaxed));
     }

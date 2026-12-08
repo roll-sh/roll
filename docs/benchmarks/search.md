@@ -593,10 +593,11 @@ gzip. With `search-dev --stats-file` the pool counts each job's time in the queu
 (`pool::waits`), plus how many of a fan-out's indices its calling thread ran itself because no
 worker had started them. Off, the counters cost one relaxed load a job.
 
-**What it found.** On `main`'s single first-in-first-out queue, a 4-shard top-10 search's helper
-jobs waited 11–17 ms on average while `_bulk` ran at full speed, behind bulk preparation's and bulk
-apply's helpers, and the search's own thread ran 79–84% of the shards itself (25% when its 3
-helpers start at once). So the slices didn't only share the CPU: they queued behind bulk work and
+**What it found.** With one queue in arrival order (as on `main`, measured with
+`ROLL_PERF_POOL_FIFO`: `main` has no counters), a 4-shard top-10 search's helper jobs waited 11–17
+ms on average while `_bulk` ran at full speed, behind bulk preparation's and bulk apply's helpers,
+and the search's own thread ran 79–83% of the shards itself (25% when its 3 helpers start at
+once). So the slices didn't only share the CPU: they queued behind bulk work and
 the shards ran one after another. A 1-shard top-10 search queues no job: it runs on its own thread.
 
 **The fix** (`pool.rs`):
@@ -653,19 +654,22 @@ of the fix (`7763a87a45`, `274d27b2…`) with switches for the rule, interleaved
 | FIFO | 9.5 | 84% | 68.5 | 336 [287–351] | 85,800 [83,584–102,061] | 49.5, 33% | 244, 108 |
 
 - **The wait is a third or less.** A search job waits 3.7–5.0 ms on average against 9.5–14.2 ms in
-  arrival order, the spreads apart in every arm. The search's own thread runs 45–60% of the shards
-  instead of 80–87%. With the probe alone its p90 fell from 72 (`main`) and 59 (FIFO) to 42 ms,
+  arrival order, the spreads apart in every arm. The search's own thread runs 42–48% of the shards
+  instead of 79–83% with the probe alone, and 58–64% instead of 81–89% beside 8–16 searchers. With the probe alone its p90 fell from 72 (`main`) and 59 (FIFO) to 42 ms,
   and its p50 from 29–31 to 22 ms.
-- **Indexing next to many searches: within this host's spread.** Helpers that serve searches move
-  CPU from bulk preparation to the searches: with 8 searchers, bulk preparation's helpers wait 64
-  ms against 50 and its caller runs 49% of the preparation against 33%. Searchers then run 28%
-  more searches a second (313 against 244) with a 28% lower p99 (78 against 108 ms). Docs/s stayed
-  within the runs' spread: 94,016 [88,459–96,512] against FIFO's 85,800 [83,584–102,061] in the
-  quieter window, 70,739 [55,819–80,330] against 94,053 [70,403–95,816] (and `main`'s 71,862
-  [69,429–96,317]) in the busier one; over both windows the fix's six runs have a median of about
-  84,000 against FIFO's 90,000. The ratio (1-in-1) changed nothing measurable; not serving gave
-  part of bulk preparation back without more docs/s, and halved the searches' gain, so the default
-  stays 1-in-4 with serving.
+- **Indexing next to many searches gives up CPU to them.** With 8–16 searchers keeping the node
+  busy, serving moves CPU from bulk preparation to searches (its helpers wait 63–87 ms against
+  42–59, and its caller runs 42–51% of the preparation against 32–33%): at the same server CPU,
+  5–17% fewer docs/s for 14–29% more searches a second and a 24–28% lower searchers' p99 (CPU from
+  the stats file's per-cluster `cpu_us`, runs paired by load). A search costs the same CPU as
+  before (fit over all 21 runs: about 40 µs a document, 6.6 ms a search, every run within ±9%, no
+  arm apart), so the fix wastes none, and searchers arriving at a fixed rate shouldn't cost
+  indexing throughput (an inference; no run measured it). Without concurrent searchers docs/s is
+  unchanged. The raw docs/s rows above also carry host noise: the fix's lowest run got 3.8 of the
+  8 CPUs where FIFO's got 5.4, and FIFO ran last in every round of the tuning window. The ratio
+  (1-in-1) changed nothing measurable; not serving gave part of bulk preparation back at the same
+  exchange rate (no more docs/s per CPU) and halved the searches' gain, so the default stays 1-in-4
+  with serving. Elasticsearch splits the CPU the same way, with separate search and write pools.
 - **The tail.** The probe's p99 is no worse than `main`'s in any arm (248 against 306, 133 against
   268). The p99 of 150 probes is two samples, and runs of one build spread 77–345 ms.
 - **Many searches, nothing writing** (16 searchers, 1M documents, 2 runs each): 3,187 against
@@ -676,8 +680,10 @@ of the fix (`7763a87a45`, `274d27b2…`) with switches for the rule, interleaved
   the wait included), refresh helpers waiting 0.28 ms, `t2`'s searchers p99 27.1 against 26.7 ms.
   Each tenant's pools are sized for one processor there, so the search pool stays short.
 - **Large gzipped pages** (`t2` searching 1,000 hits a page with gzip while `t1` indexes at full
-  speed, 1 run each): the response gzip's jobs wait 0.36 ms, about as long as searches (0.57). `t1`'s
-  metered CPU was 74.9 s against 76.8 s on `main`: it isn't charged for `t2`'s compression.
+  speed, 1 run each): the response gzip's jobs wait 0.36 ms, about as long as searches (0.57). That
+  a bulk helper serving `t2`'s gzip doesn't charge it to `t1` is
+  `a_served_job_without_a_sink_is_not_charged_to_the_fanout`'s; the run is consistent with it (`t1`'s
+  metered CPU 74.9 s against 76.8 s on `main`).
 - **Quiet searches, counters off** (1M documents, 300 probes each, 5 runs a build): a 4-shard
   top-10 at p50 2.0–2.9 ms on `main` and 2.1–2.9 ms with the fix, a `size: 0` 1.8–2.6 and 2.1–2.5
   ms. One run with the counters on answered in 2.8 and 2.4 ms: their cost (two clock reads and a

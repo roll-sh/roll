@@ -2024,8 +2024,9 @@ on the watchdog's machine, are folded in):
 
 Landed 2026-12-08: searches first on the search pool (#1888's leftover; benchmarks, "Searches
 first on the pool"): with `_bulk` at full speed a 4-shard search's helper jobs waited 11–17 ms
-behind its work there, now 4–5 ms, and the probe's p90 fell from 59–72 to 42 ms; with 8 more
-searchers they run 28% more searches a second and indexing stays within the host's spread. Bulk
+behind its work there in arrival order (`ROLL_PERF_POOL_FIFO`), now 3.7–5.0 ms, and the probe's
+p90 fell from 59–72 to 42 ms; with 8–16 searchers keeping the node busy they run 14–29% more
+searches a second, and indexing gives up 5–17% of its docs/s to them at the same CPU. Bulk
 preparation didn't get a pool of its own: held to one thread per core in total, it would cap
 indexing when nobody searches. The pool's queue time is counted by kind (`search-dev
 --stats-file`).
