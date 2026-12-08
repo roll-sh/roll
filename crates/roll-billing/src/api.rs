@@ -152,7 +152,7 @@ async fn plans(State(b): S) -> R {
             "per": "730-hour month, billed per second",
             "shared": rates(p.shared),
             "vm": rates(p.vm),
-            "premium": [{ "up_to_memory_gb": 32, "factor": "1.00" }, { "up_to_memory_gb": 64, "factor": "1.05" }, { "up_to_memory_gb": 128, "factor": "1.10" }],
+            "premium": [{ "up_to_memory_gb": 32, "factor": "1.00" }, { "up_to_memory_gb": 64, "factor": "1.05" }],
             "minimum_per_start_minutes": 10,
             "minimum_from_memory_gb": 64,
         },

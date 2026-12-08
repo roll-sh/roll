@@ -217,7 +217,7 @@ impl Default for Plans {
                 true,
                 disk(
                     256,
-                    quotas(750, 10_000, 100, 20_000, (8, 32), Some((32, 128)), 2_048),
+                    quotas(750, 10_000, 100, 20_000, (8, 32), Some((16, 64)), 2_048),
                 ),
             ),
             // Per contract: the operator sets its price, included usage and quotas per account. Its
