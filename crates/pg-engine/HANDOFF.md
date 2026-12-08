@@ -26458,6 +26458,89 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## Small figures: a plain parallel aggregate's startup, an equivalence class's first member (agent 361)
+
+The "small figures" left over the sections since "The grouped LIMIT statements": costs and names that
+differed from PostgreSQL 18.6 by a digit or a column name, each traced to the rule it comes from.
+cand/a361-19, two commits, each with its golden.
+
+**1. A plain parallel aggregate's final cost is in its startup** (`explain/parallel.rs`). cost_agg charges an
+AGG_PLAIN node's final cost, the one group's, before its row: startup = the input's total + the transitions
++ the final cost, total = startup + cpu_tuple_cost. roll had a Partial Aggregate's serialization and a
+Finalize Aggregate's final functions in the total only, so with aggregates whose serialization or final
+function costs more than the rounding hides (numeric sum and avg, var_pop, stddev) the startup showed 0.01
+low: `SELECT avg(f), var_pop(f), avg(id), sum(v)` over 20,000 rows is `Finalize Aggregate
+(cost=295.87..295.88)`, was 295.86..295.88. The totals were right. Golden `a361_agg_startup`: 7 parallel
+plain aggregates with costs, of which 4 differed.
+
+**2. An equivalence class's first member, as its equality was written** (`explain.rs`, `paths/joinpath.rs`).
+Two rules of PostgreSQL's read the order a class lists its members in, which is the order the query wrote
+the equality in (process_equivalence). Both show over a join whose clause is `m.g = n.g`:
+
+- cost_incremental_sort estimates the presorted keys' groups from each key's class's first member
+  (estimate_num_groups of linitial's em_expr), whichever member the sort names. `ORDER BY n.g, m.name` over
+  that join with a filter on `m` is `Incremental Sort (cost=15.89..1065.89)`, sized by m.g's distinct values
+  (what the filter leaves of them), and 9.38..1023.02 when the clause is written `n.g = m.g`; roll gave the
+  second for both, and the same for a DISTINCT's Incremental Sort under its Unique (the "DISTINCT of two
+  keys" figure of the sections before). A join node now keeps, per key of its order, the column its class
+  lists first where the nested loop's inner index condition is an equality written there
+  (`ExNode::order_first`, from `JoinMeta::ec_written`), and the three Incremental Sorts that estimate the
+  groups of presorted keys read it: the ORDER BY's, and the DISTINCT's over the plan and over a kept sorted
+  tree. The trees kept beside a join group's plan (`par_alt`, `ord_alt`, `ord_alt_start`) get the equalities
+  as written over their own join row (`joinpath.rs`), which only the plan had.
+- prepare_sort_from_pathkeys sorts on the first target list entry found in the key's class, so a Sort names
+  that one: `SELECT n.g, m.name ... ON m.g = n.g ORDER BY m.g, n.id` shows `Sort Key: n.g, n.id`; roll showed
+  `m.g`. A join node keeps its written column equalities of one type by name (`ExNode::eq_names`), and the
+  ORDER BY's Sort and Incremental Sort show each key by the first entry of their input's target list that is
+  in its class (`class_keys`; `level_eqs` collects the equalities through the joins of the query level and
+  the sorts and hashes under them). Not across types (the class's member is then the column cast, `nk.s =
+  (tx.i)::text`: golden `a25_name_text_merge`, which a first version changed and the whole golden suite
+  caught), nor for an outer join's ON clause or an equality of an expression.
+
+Golden `a361_class_keys`: 6 costed ORDER BYs and 3 costed DISTINCTs over the join written both ways and in
+the WHERE clause; 9 plans of how the key is named (both select-list orders, DESC, NULLS FIRST, a key that
+isn't selected, a LEFT JOIN, `m.g = n.g + 1`, a three-table chain) and a result.
+
+**Lines of my own earlier commits this rewrites** (for push.sh's guard), all in commit 2's `explain.rs`: 2
+lines of `d39c10c3b3` (cand/a361-12: the `pre_cols` of the DISTINCT's Incremental Sort over a kept sorted
+tree, now reading `order_first`) and 2 of `3240286347` (cand/a361-11: the nested loop's `order_eq` push,
+inside the new block that also sets `order_first`). The rest it changes is from 2026-10-20 to 2026-11-22
+(the first import, agents 285's `546ed360df`, `04e4029fa2`). No edit to `exec/`.
+
+**Measured.** Plain dist pair **b31** = origin `99bfd432a8` / **n32** = `550b060675` (the two commits
+on it), user instructions (BENCH "Small figures: the plain dist pair"): nothing moves, as expected of changes
+to EXPLAIN's costs and names. TPC-H SF1, the 22: 65.518 -> 65.505 G (-0.02%), hashes equal in every pass, no
+query beyond +-0.18% (q13's own spread). Agent 362's join 8,587.2 / 8,587.2 M serial, 7,300.0 / 7,294.0 and
+7,494.4 / 7,491.0 with 2 workers at 4 MB / 1 MB. Prepared point select 25,776 / 25,775 over four passes of
+each (one n32 pass at the method's other level, 25,820); parsed and planned each time 43,444 / 43,455.
+
+EXPLAIN of the 22 with costs, b31 against n32: 3 of 582 lines differ, all the first rule: q14's Gather and
+Partial Aggregate start at 115910.49 and 114910.49 (were .48), q19's Finalize Aggregate at 31757.68 (was .67).
+
+**Probes.** The 60 statements of grouped and DISTINCT joins of "A plain run executes the join tree EXPLAIN
+shows" (`~/.cache/a361/fo1`-`fo8`, plans with costs, EXPLAIN ANALYZE and results) on fresh copies of the
+tables against PostgreSQL 18.6: 7 lines differed before (the Finalize Aggregate's startup, the DISTINCT's
+Unique and Incremental Sort, and 4 lines of one kind); on n32 4 lines differ, all of the kind left below.
+
+**Gates.** quick-check with `QC_CHECKED=1` on `550b060675` itself (the pushed code head's commits, on origin
+`99bfd432a8`): all ok (179 tests in 10 binaries, the same on the checked build, regress 51148/51150 with 0
+newly differing, isolation 1647/1648, pg_dump 14609; clippy with nothing new in the changed files). The whole
+golden suite (773 files) on the same code. Commit 1's golden at commit 1. The plain dist pair above.
+`crash-binary` on n32: ok (seed 73944527, 7 rounds of kills, 51 s).
+
+**Left.**
+
+- An inner index scan's rows a loop under EXPLAIN ANALYZE where a LIMIT stops the join: `actual rows=206.75
+  loops=4` for PostgreSQL's 155.25 (the 4 lines of the 60 probe statements). PostgreSQL's nested loop stops
+  inside the fourth outer row's inner scan; roll's inner scan has read that row's matches whole. An
+  executor counter (`exec/nodes.rs`'s join), not the planner: routed to agents 352 / 360 by the coordinator.
+- A Sort's `Memory:` under a GroupAggregate with a computed key (`Sort Method: quicksort  Memory: 1935kB`,
+  roll 1641kB, in the statement of the next item; and the earlier `Disk: 624kB` for 632): the key's place in
+  the sort tuple. A Sort above a WindowAgg, 1296 kB for 1368.
+- Widths and VERBOSE target lists of window subqueries; planning time for chains.
+- `class_keys` is applied by the ORDER BY's sorts. A merge join's or a grouping's own Sort names its key by
+  its own rule (the merge clause's side; the group clause's expression) and is unchanged.
+
 ## A cursor's query and a writing statement's are planned and counted serial; the plain run's partial-path tree, measured and held (agent 361)
 
 From agent 360's question about agent 362's join (`SELECT count(*), sum(y.a::bigint) FROM bulk x JOIN bulk y ON
