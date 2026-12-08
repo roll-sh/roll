@@ -10993,6 +10993,39 @@ impl Planner<'_, '_> {
                         .expect("an equality over the planned row")
                 })
                 .collect();
+            // (The trees kept beside the plan return its row through a projection of their
+            // own: the same equalities over each one's join row. EXPLAIN reads a sort's
+            // presorted groups off the class's first member as written, whichever tree
+            // the sort is over.)
+            let written = meta.ec_written.clone();
+            for alt in [&mut meta.par_alt.0, &mut meta.ord_alt.0, &mut meta.ord_alt_start.0] {
+                if let Some(Plan::Project { input, exprs }) = alt.as_mut().and_then(Arc::get_mut)
+                    && let Some(Plan::Join { meta: am, .. }) = Arc::get_mut(input)
+                {
+                    am.ec_written = written
+                        .iter()
+                        .filter_map(|e| {
+                            let mut ok = true;
+                            let e = e
+                                .clone()
+                                .transform(&mut |x| {
+                                    Ok(match x {
+                                        Expr::Col(m, t) => match exprs.get(m) {
+                                            Some(Expr::Col(i, _)) => Expr::Col(*i, t),
+                                            _ => {
+                                                ok = false;
+                                                Expr::Col(m, t)
+                                            }
+                                        },
+                                        x => x,
+                                    })
+                                })
+                                .ok()?;
+                            ok.then_some(e)
+                        })
+                        .collect();
+                }
+            }
         }
         // Back to the group's column order.
         let w = layout.len();

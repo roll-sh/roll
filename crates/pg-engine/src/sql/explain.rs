@@ -518,6 +518,14 @@ struct ExNode {
     order: Vec<String>,
     /// Per `order` key, other names for it (an inner merge join's other side's key).
     order_eq: Vec<Vec<String>>,
+    /// Per `order` key, the column its equivalence class lists first, where a join below
+    /// made the class of an equality written here (`JoinMeta::ec_written`):
+    /// cost_incremental_sort estimates a presorted key's groups from its class's first
+    /// member, whichever member the sort names.
+    order_first: Vec<Option<ColInfo>>,
+    /// A join's equalities as written that make equivalence classes (`JoinMeta::ec_written`,
+    /// column with column), by the columns' names.
+    eq_names: Vec<(String, String)>,
     /// A sorted DISTINCT's Unique: the columns it is sorted on, in order.
     unique_keys: Option<Vec<usize>>,
     /// A full partitionwise aggregation: its HAVING is checked in each partition.
@@ -4596,6 +4604,20 @@ fn uncollated(k: &str) -> String {
     k.strip_suffix(" COLLATE \"C\"").unwrap_or(k).to_string()
 }
 
+/// The equalities of the joins under `n`, at its query level (`ExNode::eq_names`).
+fn level_eqs(n: &ExNode, out: &mut Vec<(String, String)>) {
+    out.extend(n.eq_names.iter().cloned());
+    if matches!(
+        n.node_type,
+        "Nested Loop" | "Hash Join" | "Merge Join" | "Hash" | "Sort" | "Incremental Sort" | "Materialize" | "Memoize"
+            | "Gather" | "Gather Merge" | "Result"
+    ) {
+        for c in &n.children {
+            level_eqs(c, out);
+        }
+    }
+}
+
 fn presorted_name(k: &str) -> String {
     let mut s = k;
     for sfx in [" NULLS FIRST", " NULLS LAST"] {
@@ -4951,6 +4973,42 @@ impl Builder<'_, '_> {
         } else {
             n.plain.clone()
         }
+    }
+
+    /// A sort's keys as shown: a column by the first entry of its input's target list
+    /// (`exported`) that is in its equivalence class, where the joins under `input` wrote
+    /// the class's equalities (prepare_sort_from_pathkeys takes the first tlist item found
+    /// in the pathkey's class: `SELECT n.g ... ON m.g = n.g ORDER BY m.g` sorts on n.g).
+    fn class_keys(&self, list: &[String], input: &ExNode, exported: &[Name]) -> Vec<String> {
+        let mut eqs = Vec::new();
+        level_eqs(input, &mut eqs);
+        if eqs.is_empty() {
+            return list.to_vec();
+        }
+        list.iter()
+            .map(|k| {
+                let base = presorted_name(k);
+                let mut class = vec![base.clone()];
+                let mut grew = true;
+                while grew {
+                    grew = false;
+                    for (a, b) in &eqs {
+                        let (ia, ib) = (class.contains(a), class.contains(b));
+                        if ia != ib {
+                            class.push(if ia { b.clone() } else { a.clone() });
+                            grew = true;
+                        }
+                    }
+                }
+                if class.len() == 1 || !k.starts_with(base.as_str()) {
+                    return k.clone();
+                }
+                match exported.iter().map(|x| self.pick(x, Cx::Upper)).find(|x| class.contains(x)) {
+                    Some(first) if first != base => format!("{first}{}", &k[base.len()..]),
+                    _ => k.clone(),
+                }
+            })
+            .collect()
     }
 
     /// `e` over columns `cols`, deparsed bare and qualified.
@@ -8423,18 +8481,19 @@ impl Builder<'_, '_> {
                 }
                 if common > 0 && inc_ok {
                     let mut n = ExNode::new("Incremental Sort");
-                    n.details.push(Detail::List("Sort Key", list.clone()));
-                    n.details.push(Detail::List(
-                        "Presorted Key",
-                        list[..common].iter().map(|k| presorted_name(k)).collect(),
-                    ));
+                    let shown = self.class_keys(&list, &c.node, &c.exported);
+                    let presorted: Vec<String> = shown[..common].iter().map(|k| presorted_name(k)).collect();
+                    n.details.push(Detail::List("Sort Key", shown));
+                    n.details.push(Detail::List("Presorted Key", presorted));
                     n.details.push(Detail::IncSortInfo);
                     // (A COLLATE over a column is a RelabelType: examine_variable sees the
                     // column.)
                     let pre: Vec<ColInfo> = keys[..common]
                         .iter()
-                        .map(|k| match crate::sql::paths::uncollated(&k.expr) {
-                            Expr::Col(j, _) => c.node.cols.get(*j).cloned().unwrap_or_default(),
+                        .enumerate()
+                        .map(|(oi, k)| match (c.node.order_first.get(oi), crate::sql::paths::uncollated(&k.expr)) {
+                            (Some(Some(first)), _) => first.clone(),
+                            (_, Expr::Col(j, _)) => c.node.cols.get(*j).cloned().unwrap_or_default(),
                             _ => ColInfo::default(),
                         })
                         .collect();
@@ -8460,7 +8519,7 @@ impl Builder<'_, '_> {
                     return Built::passthrough(with_alts(n, extra), c.exported);
                 }
                 let mut n = ExNode::new("Sort");
-                n.details.push(Detail::List("Sort Key", list.clone()));
+                n.details.push(Detail::List("Sort Key", self.class_keys(&list, &c.node, &c.exported)));
                 n.details.push(Detail::SortInfo);
                 self.sort_costs(&mut n, &c.node);
                 // (Under enable_sort = off, the sort the plan needs anyway.)
@@ -9041,8 +9100,14 @@ impl Builder<'_, '_> {
                             } else if !pre.is_empty() && inc {
                                 let pre_cols: Vec<ColInfo> = pre
                                     .iter()
-                                    .filter_map(|k| named.iter().find(|x| x.1 == presorted_name(k)).map(|x| x.0))
-                                    .filter_map(|i| a.cols.get(i).cloned())
+                                    .enumerate()
+                                    .filter_map(|(oi, k)| match a.order_first.get(oi) {
+                                        Some(Some(first)) => Some(first.clone()),
+                                        _ => named
+                                            .iter()
+                                            .find(|x| x.1 == presorted_name(k))
+                                            .and_then(|x| a.cols.get(x.0).cloned()),
+                                    })
                                     .collect();
                                 let ng = if pre_cols.len() < pre.len() || pre_cols.iter().any(|x| x.var.is_none()) {
                                     a.rows.clamp(1.0, costs::DEFAULT_NUM_DISTINCT)
@@ -9153,8 +9218,11 @@ impl Builder<'_, '_> {
                             sn.counted_at = input_node.key.map(|k| k + 1);
                             let pre_cols: Vec<ColInfo> = ord[..common]
                                 .iter()
-                                .filter_map(|k| named.iter().find(|x| x.1 == *k).map(|x| x.0))
-                                .filter_map(|i| input_node.cols.get(i).cloned())
+                                .enumerate()
+                                .filter_map(|(oi, k)| match input_node.order_first.get(oi) {
+                                    Some(Some(first)) => Some(first.clone()),
+                                    _ => named.iter().find(|x| x.1 == *k).and_then(|x| input_node.cols.get(x.0).cloned()),
+                                })
                                 .collect();
                             let ng = if pre_cols.len() < common || pre_cols.iter().any(|x| x.var.is_none()) {
                                 input_node.rows.clamp(1.0, costs::DEFAULT_NUM_DISTINCT)
@@ -17905,12 +17973,36 @@ impl Builder<'_, '_> {
             r.node = mn;
         }
         n.subplans.append(&mut self.pending);
+        // (The equalities written here that make equivalence classes, by their columns'
+        // names: `class_keys`.)
+        if kind == JoinKind::Inner {
+            let nl = l.exported.len();
+            for w in &meta.ec_written {
+                if let Expr::Call(d, args, _) = w
+                    && d.name == "="
+                    && args.len() == 2
+                    && let (Expr::Col(p, pt), Expr::Col(q, qt)) = (&args[0], &args[1])
+                    // (Of one type: across types the class's member is the column cast,
+                    // `nk.s = (tx.i)::text`, and tx.i a key of its own.)
+                    && pt.without_typmod() == qt.without_typmod()
+                {
+                    let nm = |i: usize| {
+                        if i < nl { l.exported.get(i) } else { r.exported.get(i - nl) }.map(|x| self.pick(x, Cx::Upper))
+                    };
+                    if let (Some(a), Some(b)) = (nm(*p), nm(*q)) {
+                        n.eq_names.push((a, b));
+                    }
+                }
+            }
+        }
         // The rows' order: a nested loop's or merge join's outer side's (an inner merge
         // join's keys are equal on both sides: either names it).
         if method != JoinMethod::Hash && !matches!(kind, JoinKind::Full) && (kind != JoinKind::Right || swapped) {
             n.order = l.node.order.clone();
             n.order_eq = l.node.order_eq.clone();
             n.order_eq.resize(n.order.len(), Vec::new());
+            n.order_first = l.node.order_first.clone();
+            n.order_first.resize(n.order.len(), None);
             if method == JoinMethod::Merge && kind == JoinKind::Inner {
                 for (i, o) in n.order.iter().enumerate() {
                     for (a, b) in &merge_names {
@@ -17935,12 +18027,33 @@ impl Builder<'_, '_> {
                     }
                     let a = self.show(pe, &l.exported, Cx::Upper);
                     let b = self.show(&Expr::Col(j, pe.ty()), &r.exported, Cx::Upper);
+                    // (Which of the two the equality names first, as written: the class's
+                    // first member.)
+                    let Expr::Col(pi, _) = pe else { continue };
+                    let nl = l.exported.len();
+                    let written = |x: usize, y: usize| {
+                        meta.ec_written.iter().any(|w| {
+                            matches!(w, Expr::Call(d, args, _) if d.name == "=" && args.len() == 2
+                                && matches!((&args[0], &args[1]), (Expr::Col(p, _), Expr::Col(q, _)) if *p == x && *q == y))
+                        })
+                    };
+                    let first = if written(*pi, nl + j) {
+                        l.node.cols.get(*pi).cloned()
+                    } else if written(nl + j, *pi) {
+                        r.node.cols.get(j).cloned()
+                    } else {
+                        None
+                    };
                     for (i, o) in n.order.iter().enumerate() {
                         if let Some(rest) = o.strip_prefix(a.as_str())
                             && (rest.is_empty() || rest.starts_with(' '))
-                            && !n.order_eq[i].iter().any(|x| x.strip_suffix(rest) == Some(b.as_str()))
                         {
-                            n.order_eq[i].push(format!("{b}{rest}"));
+                            if !n.order_eq[i].iter().any(|x| x.strip_suffix(rest) == Some(b.as_str())) {
+                                n.order_eq[i].push(format!("{b}{rest}"));
+                            }
+                            if n.order_first[i].is_none() && first.as_ref().is_some_and(|f| f.var.is_some()) {
+                                n.order_first[i] = first.clone();
+                            }
                         }
                     }
                 }
@@ -23020,6 +23133,7 @@ fn limit_over(mut c: ExNode, count: f64, off: f64) -> ExNode {
     // pathkeys.)
     n.order = c.order.clone();
     n.order_eq = c.order_eq.clone();
+    n.order_first = c.order_first.clone();
     n.children.push(c.child("Outer"));
     n
 }
