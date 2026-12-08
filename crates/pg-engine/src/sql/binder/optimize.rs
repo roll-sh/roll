@@ -1920,29 +1920,6 @@ fn ec_constants(
             None
         }
     };
-    // The equi-join pairs, the right side in the right input's columns: (left, right, the
-    // hash key's index or else the condition's conjunct's, the class's nondeterministic
-    // collation).
-    let mut pairs: Vec<(Expr, Expr, Result<usize, usize>, Option<String>)> = Vec::new();
-    if let Some((hl, hr)) = hash.as_ref() {
-        for (i, (a, b)) in hl.iter().zip(hr).enumerate() {
-            pairs.push((a.clone(), b.clone(), Ok(i), None));
-        }
-    }
-    // (Whether a join clause names its right side's column first.)
-    let mut right_first = Vec::new();
-    for (i, c) in cond.iter().enumerate() {
-        let pair = ec_pair(c, nleft)
-            .map(|(a, b)| (a, b, None))
-            .or_else(|| nondet_pair(c, nleft).map(|(a, b)| (a, b, nondet(c))));
-        if let Some((a, b, coll)) = pair {
-            right_first.push((
-                pairs.len(),
-                matches!(c, Expr::Call(_, args, _) if args[0].same_as(&b)),
-            ));
-            pairs.push((a, b.shift_cols(-(nleft as isize)), Err(i), coll));
-        }
-    }
     // (Into an outer join's nullable side not an outer query's value: in Postgres a
     // sublink reading it was pulled up into a join before equivalence classes form.)
     let outer_join = !(to_right && to_left);
@@ -1973,6 +1950,35 @@ fn ec_constants(
     };
     let lconst = consts(lpush, lhave, to_right);
     let rconst = consts(rpush, rhave, to_left);
+    // (No side equates anything with a constant: nothing below derives or drops anything,
+    // and the join's pairs aren't made. A FROM list's WHERE passes here once a join level
+    // on its way down; a constant is at one or two of them.)
+    if lconst.is_empty() && rconst.is_empty() {
+        return Vec::new();
+    }
+    // The equi-join pairs, the right side in the right input's columns: (left, right, the
+    // hash key's index or else the condition's conjunct's, the class's nondeterministic
+    // collation).
+    let mut pairs: Vec<(Expr, Expr, Result<usize, usize>, Option<String>)> = Vec::new();
+    if let Some((hl, hr)) = hash.as_ref() {
+        for (i, (a, b)) in hl.iter().zip(hr).enumerate() {
+            pairs.push((a.clone(), b.clone(), Ok(i), None));
+        }
+    }
+    // (Whether a join clause names its right side's column first.)
+    let mut right_first = Vec::new();
+    for (i, c) in cond.iter().enumerate() {
+        let pair = ec_pair(c, nleft)
+            .map(|(a, b)| (a, b, None))
+            .or_else(|| nondet_pair(c, nleft).map(|(a, b)| (a, b, nondet(c))));
+        if let Some((a, b, coll)) = pair {
+            right_first.push((
+                pairs.len(),
+                matches!(c, Expr::Call(_, args, _) if args[0].same_as(&b)),
+            ));
+            pairs.push((a, b.shift_cols(-(nleft as isize)), Err(i), coll));
+        }
+    }
     let mut drop_hash = Vec::new();
     let mut drop_cond = false;
     let derive = |clause: &Expr, from: &Expr, to: &Expr| -> Expr {
@@ -3107,9 +3113,13 @@ fn ec_clause(e: &Expr) -> bool {
                 | T::Unknown
         )
     };
-    sortable(&args[0].ty())
-        && sortable(&args[1].ty())
-        && !(args[0].columns().is_empty() && args[1].columns().is_empty())
+    // (Some column read: asked without the lists of them, `Expr::columns`.)
+    let reads_column = |x: &Expr| {
+        let mut any = false;
+        x.walk(&mut |y| any |= matches!(y, Expr::Col(..)));
+        any
+    };
+    sortable(&args[0].ty()) && sortable(&args[1].ty()) && (reads_column(&args[0]) || reads_column(&args[1]))
 }
 
 /// Restriction clauses in the order a scan checks them (order_qual_clauses): cheapest
