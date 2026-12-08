@@ -5,7 +5,7 @@ import { secretsApi } from "@/lib/secrets-api";
 import { toFix } from "@/lib/secrets-health";
 import type { Search } from "@/lib/search";
 import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
-import { CARD_H, CARD_W, CREATABLE, freeSpot, GAP_X, KIND_BLURB, KIND_LABEL, mcpUpstream, missing, resourceKey, service as serviceView, spotAt, spotNear, suggestName, trafficLines, type ResourceView } from "@/lib/workspace-resources";
+import { CARD_H, CARD_W, CREATABLE, freeSpot, GAP_X, KIND_BLURB, KIND_LABEL, mcpUpstream, missing, resourceKey, service as serviceView, spotAt, spotNear, suggestName, trafficLines, untangle, type ResourceView } from "@/lib/workspace-resources";
 import { saveSecretsSpot, secretsSpot, type SecretsSpot } from "@/lib/workspace-secrets-card";
 import { manages } from "@/lib/workspace-members";
 import { useWorkspace, workspace, type WorkspaceState } from "@/lib/workspace-store";
@@ -186,16 +186,18 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
 
   useEffect(() => setSelected(null), [project.id]);
 
-  const resourceCards: Card[] = useMemo(
-    () => [
-      ...project.resources.map((r): Card => {
+  const resourceCards: Card[] = useMemo(() => {
+    // In the order they were added: a card that covers an earlier one is drawn in the next free cell.
+    const placed = [...project.resources].sort((a, b) => (a.added_at ?? 0) - (b.added_at ?? 0));
+    const at = untangle(placed.map((r) => ({ x: r.x, y: r.y })));
+    return [
+      ...placed.map((r, i): Card => {
         const key = resourceKey(r);
-        return { type: "placed", key, x: r.x, y: r.y, view: ws.inventory.get(key) ?? missing(r, ws.refused), addedAt: r.added_at };
+        return { type: "placed", key, x: at[i].x, y: at[i].y, view: ws.inventory.get(key) ?? missing(r, ws.refused), addedAt: r.added_at };
       }),
       ...staged.map((s): Card => ({ type: "staged", key: s.id, x: s.x, y: s.y, staged: s })),
-    ],
-    [project.resources, staged, ws.inventory, ws.status],
-  );
+    ];
+  }, [project.resources, staged, ws.inventory, ws.refused, ws.status]);
 
   // The project's secrets, a card among them: once it holds one, once anything else is here, or
   // once it was put here. An empty project's canvas stays the list of what it could run.
