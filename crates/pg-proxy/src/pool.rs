@@ -31,8 +31,6 @@ pub struct Limits {
     /// Named statements per client, and the bytes of their text.
     pub statements: usize,
     pub statement_bytes: usize,
-    /// What a backend runs before it's pooled again.
-    pub reset: Reset,
 }
 
 impl Default for Limits {
@@ -45,30 +43,6 @@ impl Default for Limits {
             idle_in_transaction: Duration::from_secs(60),
             statements: 1_000,
             statement_bytes: 4 << 20,
-            reset: Reset::DiscardAll,
-        }
-    }
-}
-
-/// The reset on release.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reset {
-    /// `DISCARD ALL` (decided, 2026-12-08).
-    DiscardAll,
-    /// What `DISCARD ALL` does but `DEALLOCATE ALL`: the proxy's statements stay prepared. Only
-    /// measured against it ("Decided", 2).
-    KeepStatements,
-}
-
-impl Reset {
-    pub(crate) fn sql(self) -> &'static str {
-        match self {
-            Reset::DiscardAll => "DISCARD ALL",
-            // DISCARD ALL's own steps (discard.c), less DEALLOCATE ALL; one implicit transaction,
-            // which DISCARD ALL itself refuses. Every name is the catalog's.
-            Reset::KeepStatements => {
-                "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; SELECT pg_catalog.pg_advisory_unlock_all(); DISCARD PLANS; DISCARD TEMP; DISCARD SEQUENCES"
-            }
         }
     }
 }
@@ -265,14 +239,19 @@ pub struct Pooler {
     state: Mutex<State>,
     /// The proxy's own: a missing role's mock salt.
     pub(crate) mock_secret: [u8; 32],
+    /// Refused logins logged in the current minute, and how many more weren't.
+    refused: Mutex<(Instant, u32, u64)>,
 }
+
+/// Refused pooled logins logged a minute, at most.
+const REFUSED_LOGGED: u32 = 20;
 
 impl Pooler {
     /// A pooler, with its reaper of idle backends running (it needs a Tokio runtime).
     pub fn new(limits: Limits, hooks: impl Hooks) -> Arc<Pooler> {
         let mut mock_secret = [0u8; 32];
         getrandom::fill(&mut mock_secret).expect("os randomness");
-        let pooler = Arc::new(Pooler { limits, hooks: Box::new(hooks), state: Mutex::default(), mock_secret });
+        let pooler = Arc::new(Pooler { limits, hooks: Box::new(hooks), state: Mutex::default(), mock_secret, refused: Mutex::new((Instant::now(), 0, 0)) });
         let weak = Arc::downgrade(&pooler);
         let every = (pooler.limits.idle / 4).clamp(Duration::from_millis(100), Duration::from_secs(5));
         tokio::spawn(async move {
@@ -284,6 +263,24 @@ impl Pooler {
             }
         });
         pooler
+    }
+
+    /// A pooled login refused (`code`): logged with ids only, at most [`REFUSED_LOGGED`] a minute,
+    /// as the compute logs a direct one's; the rest are counted and said when the minute turns.
+    pub(crate) fn refused_login(&self, endpoint: &str, role: &str, peer: Option<SocketAddr>, code: &str) {
+        let mut r = self.refused.lock().unwrap();
+        if r.0.elapsed() >= Duration::from_secs(60) {
+            if r.2 > 0 {
+                tracing::info!(unlogged = r.2, "more pooled logins were refused in the last minute");
+            }
+            *r = (Instant::now(), 0, 0);
+        }
+        if r.1 < REFUSED_LOGGED {
+            r.1 += 1;
+            tracing::info!(endpoint, role, peer = ?peer.map(|p| p.ip()), code, "a pooled login was refused");
+        } else {
+            r.2 += 1;
+        }
     }
 
     /// Close the backends idle longer than the limit.

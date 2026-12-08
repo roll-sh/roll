@@ -82,6 +82,9 @@ pub(crate) struct Held {
     /// Copies the client ended on it, and copy-ins it started.
     copy_ends: u64,
     copies: u64,
+    /// A command that can leave session state behind ran on it (its tag said so): its release
+    /// checks all of it, not just advisory locks.
+    pub hinted: bool,
     /// How many bytes of its inbox the next whole message needs.
     pub need: usize,
 }
@@ -154,7 +157,7 @@ impl Relay {
     /// A backend for the client: the client's settings set on it first, and anything it reports
     /// that the client was told otherwise, told.
     pub fn attach(&mut self, st: BackendState) {
-        let mut h = Held { st, bout: BytesMut::new(), pending: VecDeque::new(), unsynced: false, unnamed_here: false, pass: 0, swallow: false, status: b'I', need: 0, copy_ends: 0, copies: 0 };
+        let mut h = Held { st, bout: BytesMut::new(), pending: VecDeque::new(), unsynced: false, unnamed_here: false, pass: 0, swallow: false, status: b'I', need: 0, copy_ends: 0, copies: 0, hinted: false };
         for (k, v) in &h.st.params {
             if !CARRIED.contains(&k.as_str()) && self.seen.get(k) != Some(v) {
                 self.cout.extend_from_slice(&parameter_status(k, v));
@@ -167,6 +170,19 @@ impl Relay {
             h.pending.push_back(Item::Setup);
         }
         self.held = Some(h);
+    }
+
+    /// Whether to read more from the client: while what it sent fits, and what's waiting to be
+    /// written either way is under [`AHEAD`] (a client that doesn't read holds nothing more).
+    pub fn wants_client(&self) -> bool {
+        self.cin.len() < self.read_cap() && self.cout.len() < AHEAD && self.held.as_ref().is_none_or(|h| h.bout.len() < AHEAD)
+    }
+
+    /// Whether the backend held owes the client an answer (a `Sync` or `Query` not yet answered,
+    /// outside a copy-in): otherwise a held backend waits on the client, which the proxy's own
+    /// idle-in-transaction limit bounds.
+    pub fn backend_owes(&self) -> bool {
+        self.held.as_ref().is_some_and(|h| h.copies <= h.copy_ends && h.pending.iter().any(|i| !matches!(i, Item::Parse(_))))
     }
 
     /// Whether the backend can go back to its pool: idle, everything the client sent answered
@@ -219,6 +235,10 @@ impl Relay {
             let step = match tag {
                 b'X' => return Err(Close(None)),
                 b'H' | b'S' => {
+                    // Neither has a body: a length that says otherwise is no Postgres client's.
+                    if len != 0 {
+                        return Err(fatal("08P01", "invalid message length"));
+                    }
                     if !self.whole(len) {
                         return Ok(Flow::More);
                     }
@@ -242,7 +262,9 @@ impl Relay {
                 // Copy data outside a copy: Postgres ignores it too.
                 b'd' | b'c' | b'f' => {
                     if let Some(h) = self.held.as_mut() {
-                        if tag != b'd' {
+                        // Only one that ends a copy-in the backend started counts: a stray one
+                        // outside a copy is ignored by Postgres too.
+                        if tag != b'd' && h.copies > h.copy_ends {
                             h.copy_ends += 1;
                         }
                         self.forward(len);
@@ -342,6 +364,10 @@ impl Relay {
         let name = Bytes::copy_from_slice(&self.cin[5..][names[0].clone()]);
         let body_len = len - name.len() - 1;
         if name.is_empty() {
+            // Whole before a backend is asked for: one that arrives in pieces holds none meanwhile.
+            if body_len <= self.max_stmt_bytes && !self.whole(len) {
+                return Ok(Some(Flow::More));
+            }
             let Some(h) = self.held.as_mut() else { return Ok(Some(Flow::NeedBackend)) };
             if body_len > self.max_stmt_bytes {
                 self.unnamed = Unnamed::TooBig;
@@ -351,10 +377,6 @@ impl Relay {
                 self.forward(len);
                 return Ok(None);
             }
-            if !self.whole(len) {
-                return Ok(Some(Flow::More));
-            }
-            let h = self.held.as_mut().unwrap();
             let m = self.cin.split_to(5 + len);
             let body = Bytes::copy_from_slice(&m[6..]);
             self.unnamed = Unnamed::Some(body.clone());
@@ -372,13 +394,13 @@ impl Relay {
                 "too many prepared statements on the pooled URL: a connection keeps at most {} named statements and {} bytes of their text (close some, or use the direct URL)",
                 self.max_stmts, self.max_stmt_bytes
             );
-            return self.refuse(len, "53400", &text);
-        }
-        if self.held.is_none() {
-            return Ok(Some(Flow::NeedBackend));
+            return self.refuse(len, "54000", &text);
         }
         if !self.whole(len) {
             return Ok(Some(Flow::More));
+        }
+        if self.held.is_none() {
+            return Ok(Some(Flow::NeedBackend));
         }
         let m = self.cin.split_to(5 + len);
         let body = Bytes::copy_from_slice(&m[5 + name.len() + 1..]);
@@ -639,6 +661,11 @@ impl Relay {
                     if tag_text.starts_with(b"DEALLOCATE") || tag_text == b"DISCARD ALL" {
                         h.st.stmts.clear();
                     }
+                    // SET (SET ROLE too), RESET, a cursor, PREPARE, CREATE TABLE (a temporary one),
+                    // SELECT INTO and CREATE TABLE AS (`SELECT n`, as any SELECT: not a hint).
+                    if [&b"SET"[..], b"RESET", b"DECLARE CURSOR", b"PREPARE", b"CREATE TABLE"].contains(&tag_text) {
+                        h.hinted = true;
+                    }
                 }
                 _ => {}
             }
@@ -762,15 +789,57 @@ mod tests {
     }
 
     #[test]
+    fn a_client_that_doesnt_read_is_read_no_further() {
+        // Queries piling up for a backend that takes none: reading stops near AHEAD.
+        let mut r = relay();
+        r.attach(BackendState::default());
+        let q = query("SELECT 1");
+        while r.wants_client() {
+            r.cin.extend_from_slice(&q);
+            r.client().unwrap();
+        }
+        assert!(r.held.as_ref().unwrap().bout.len() < AHEAD + q.len());
+        // Syncs answered with no backend, never read back: the same.
+        let mut r = relay();
+        while r.wants_client() {
+            r.cin.extend_from_slice(&sync());
+            r.client().unwrap();
+        }
+        assert!(r.cout.len() < AHEAD + 6);
+        // A Sync that claims a body is refused, not buffered.
+        let mut r = relay();
+        r.cin.extend_from_slice(&msg(b'S', &[b"x"]));
+        assert!(r.client().is_err());
+    }
+
+    #[test]
+    fn a_parse_in_pieces_asks_for_no_backend_until_its_whole() {
+        let mut r = relay();
+        let p = parse("s0", "SELECT 1");
+        feed(&mut r, &[BytesMut::from(&p[..p.len() - 3])]);
+        assert_eq!(r.client().unwrap(), Flow::More);
+        r.cin.extend_from_slice(&p[p.len() - 3..]);
+        assert_eq!(r.client().unwrap(), Flow::NeedBackend);
+    }
+
+    #[test]
     fn a_sync_sent_into_a_copy_in_is_not_waited_for() {
         let mut r = relay();
         r.attach(BackendState::default());
-        // tokio-postgres' COPY: Bind, Execute, Sync, then the data, CopyDone and Sync.
-        feed(&mut r, &[bind(""), msg(b'E', &[b"\0", &0i32.to_be_bytes()]), sync(), msg(b'd', &[b"1\n"]), msg(b'c', &[]), sync()]);
+        // tokio-postgres' COPY: Bind, Execute, Sync; then, once the copy-in starts, the data,
+        // CopyDone and Sync.
+        feed(&mut r, &[bind(""), msg(b'E', &[b"\0", &0i32.to_be_bytes()]), sync()]);
+        backend_says(&mut r, &[msg(b'2', &[]), msg(b'G', &[&[0u8][..], &0i16.to_be_bytes()])]);
+        assert!(!r.backend_owes(), "in a copy-in the backend waits on the client");
+        feed(&mut r, &[msg(b'd', &[b"1\n"]), msg(b'c', &[]), sync()]);
         r.held.as_mut().unwrap().bout.clear();
-        backend_says(&mut r, &[msg(b'2', &[]), msg(b'G', &[&[0u8][..], &0i16.to_be_bytes()]), msg(b'C', &[b"COPY 1\0"]), ready(b'I')]);
+        backend_says(&mut r, &[msg(b'C', &[b"COPY 1\0"]), ready(b'I')]);
         assert!(r.releasable(), "one ReadyForQuery answers the copy");
+        // A stray CopyDone outside any copy isn't counted: the next query is still owed.
+        feed(&mut r, &[msg(b'c', &[]), query("SELECT 1")]);
+        assert!(r.backend_owes());
     }
+
 
     #[test]
     fn statements_are_renamed_and_prepared_again_on_another_backend() {
@@ -830,7 +899,7 @@ mod tests {
         assert_eq!(feed(&mut r, &[parse("d", "SELECT 4"), bind("d"), sync()]), Flow::More);
         let out = split(std::mem::take(&mut r.cout));
         assert_eq!(out.iter().map(|m| m.0).collect::<Vec<_>>(), [b'E', b'Z']);
-        assert!(String::from_utf8_lossy(&out[0].1).contains("53400"));
+        assert!(String::from_utf8_lossy(&out[0].1).contains("54000"));
         // Close needs no backend; then there's room again.
         feed(&mut r, &[msg(b'C', &[b"Sa\0"]), sync()]);
         assert_eq!(split(std::mem::take(&mut r.cout)).iter().map(|m| m.0).collect::<Vec<_>>(), [b'3', b'Z']);

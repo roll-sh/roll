@@ -11,7 +11,7 @@ use pg_control::history::Target;
 use pg_control::store::{Branch, Endpoint, EndpointState, LocalState, Project};
 use pg_control::{Config, Control, SqlAs, api, reconciler};
 use pg_proxy::decoy::learn::{self, Probe, probes, shape};
-use pg_proxy::pool::{Limits, Reset};
+use pg_proxy::pool::Limits;
 use pg_proxy::{Proxy, ProxyConfig};
 use pg_storage::{Lsn, StorageConfig};
 use serde_json::{Value, json};
@@ -2135,26 +2135,9 @@ async fn pooled_url_shares_backends() {
     let ep = db.ep.id.clone();
     let backends = format!("SELECT count(*) FROM pg_stat_activity WHERE usename = '{role}'");
 
-    // Directly, 300 clients are more than the compute takes (a small one may even restart).
-    let mut direct = Vec::new();
-    let mut refused = 0;
-    for _ in 0..300 {
-        match h.connect_as(&role, &pw, &ep).await {
-            Ok(c) => direct.push(c),
-            // Refused with 53300, or (past what the compute's front takes) closed.
-            Err(e) => {
-                assert!(code(&e) == "53300" || e.is_closed(), "{e:?}");
-                refused += 1;
-            }
-        }
-    }
-    assert!(refused > 0, "300 direct clients all got in");
-    drop(direct);
-    wait_for("direct connections to close", Duration::from_secs(20), || async { h.control.connections(&ep) == 0 }).await;
+    // 300 clients, more than the compute's 200 connections, run their transactions on at most two
+    // backends. (Opening 300 directly instead runs a small test compute out of memory.)
     let su = Arc::new(h.connect(&db, &ep).await);
-    wait_for("direct sessions to end", Duration::from_secs(20), || async { count(&su, &backends).await == 0 }).await;
-
-    // Pooled, all 300 run their transactions on at most two backends.
     let first = h.pooled(&role, &pw, &ep).await.unwrap();
     first.batch_execute("CREATE TABLE hits (n int)").await.unwrap();
     let most = Arc::new(std::sync::atomic::AtomicI64::new(0));
@@ -2288,13 +2271,13 @@ async fn pooled_prepared_statements_follow_the_client() {
         kept.push(c.prepare(&format!("SELECT {i}")).await.unwrap());
     }
     let err = c.prepare("SELECT 1000").await.unwrap_err();
-    assert_eq!(code(&err), "53400", "{err:?}");
+    assert_eq!(code(&err), "54000", "{err:?}");
     assert_eq!(c.query_one(&kept[7], &[]).await.unwrap().get::<_, i32>(0), 7, "the connection goes on");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pooled_backend_held_until_idle() {
-    let h = pooled_harness!(small(1));
+    let h = pooled_harness!(Limits { idle_in_transaction: Duration::from_secs(4), ..small(1) });
     let db = h.project(None).await;
     let (role, pw) = app_role(&h, &db).await;
     let ep = db.ep.id.clone();
@@ -2334,6 +2317,14 @@ async fn pooled_backend_held_until_idle() {
     let err = tokio::time::timeout(Duration::from_secs(10), b_counts()).await.unwrap().unwrap().unwrap_err();
     assert_eq!(code(&err), "53300", "{err:?}");
     a.batch_execute("ROLLBACK").await.unwrap();
+
+    // Idle in a transaction past the proxy's own limit (4 s here), whatever the client set, A is
+    // ended and the backend goes to the next client.
+    a.batch_execute("SET idle_in_transaction_session_timeout = 0; BEGIN").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(a.query_one("SELECT 1", &[]).await.is_err(), "A was ended");
+    let c = h.pooled(&role, &pw, &ep).await.unwrap();
+    assert_eq!(count(&c, "SELECT count(*) FROM held").await, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2346,7 +2337,8 @@ async fn pooled_session_state_is_reset() {
     su.batch_execute(&format!("CREATE ROLE pooled_other; GRANT pooled_other TO \"{role}\"; CREATE SCHEMA elsewhere AUTHORIZATION \"{role}\"")).await.unwrap();
     let (a, b) = (h.pooled(&role, &pw, &ep).await.unwrap(), h.pooled(&role, &pw, &ep).await.unwrap());
 
-    // A leaves session state behind; B, on the same backend, sees none of it.
+    // A leaves session state behind: B, on the same backend, sees none of it, and A's next
+    // message is refused, naming what it lost, rather than run without it.
     let pid_a: i32 = a.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
     a.batch_execute(
         "SET search_path = elsewhere; SET app.tenant_id = '7'; CREATE TEMP TABLE tmp_a (n int); SELECT pg_advisory_lock(42); \
@@ -2357,7 +2349,7 @@ async fn pooled_session_state_is_reset() {
     let row = b
         .query_one(
             "SELECT pg_backend_pid(), current_setting('search_path'), coalesce(current_setting('app.tenant_id', true), ''), current_user::text, \
-             to_regclass('pg_temp.tmp_a') IS NULL, (SELECT count(*) FROM pg_cursors WHERE name = 'c'), pg_try_advisory_lock(42)",
+             to_regclass('pg_temp.tmp_a') IS NULL, (SELECT count(*) FROM pg_cursors WHERE name = 'c')",
             &[],
         )
         .await
@@ -2368,11 +2360,18 @@ async fn pooled_session_state_is_reset() {
     assert_eq!(row.get::<_, String>(3), role);
     assert!(row.get::<_, bool>(4), "A's temporary table is gone");
     assert_eq!(row.get::<_, i64>(5), 0, "A's cursor is closed");
-    assert!(row.get::<_, bool>(6), "A's advisory lock is free");
-    b.batch_execute("SELECT pg_advisory_unlock(42)").await.unwrap();
+    assert_eq!(count(&su, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'").await, 0, "A's advisory lock is free");
+    let err = a.query_one("SELECT 1", &[]).await.err().map(|e| e.as_db_error().map(|d| (d.code().code().to_string(), d.message().to_string())));
+    let (c, m) = err.flatten().expect("A's next query is refused");
+    assert_eq!(c, "0A000");
+    for named in ["SET search_path", "SET ROLE", "session advisory locks", "temporary tables", "WITH HOLD cursors", "DATABASE_URL"] {
+        assert!(m.contains(named), "{named} in {m}");
+    }
 
-    // A reported setting follows A to its next backend.
-    a.batch_execute("SET TimeZone = 'Asia/Tokyo'").await.unwrap();
+    // Inside a transaction, SET LOCAL and transaction locks keep the connection; a reported
+    // setting follows it to its next backend.
+    let a = h.pooled(&role, &pw, &ep).await.unwrap();
+    a.batch_execute("BEGIN; SET LOCAL search_path = elsewhere; SELECT pg_advisory_xact_lock(7); COMMIT; SET TimeZone = 'Asia/Tokyo'").await.unwrap();
     b.query_one("SELECT 1", &[]).await.unwrap();
     assert_eq!(a.query_one("SELECT current_setting('TimeZone')", &[]).await.unwrap().get::<_, String>(0), "Asia/Tokyo");
     assert_eq!(b.query_one("SELECT current_setting('TimeZone')", &[]).await.unwrap().get::<_, String>(0), su.query_one("SHOW TimeZone", &[]).await.unwrap().get::<_, String>(0));
@@ -2480,15 +2479,42 @@ async fn pooled_url_logins() {
         let (x, y) = tokio::join!(new.query_one("SELECT p FROM whose", &[]), cb.query_one("SELECT p FROM whose", &[]));
         assert_eq!((x.unwrap().get::<_, String>(0), y.unwrap().get::<_, String>(0)), ("a".to_string(), "b".to_string()));
     }
+
+    // A login whose exchange straddles a rotation counts from before it (as a direct session's
+    // backend_start does): ending the sessions that logged in before the rotation ends it.
+    use pg_proxy::protocol::{Inbox, encode_startup, error_fields, message};
+    use postgres_protocol::authentication::sasl::{ChannelBinding, ScramSha256};
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", h.proxy_port)).await.unwrap();
+    let params = [("user", ra.as_str()), ("database", "main"), ("options", &format!("endpoint={ep}-pooler"))].map(|(k, v)| (k.to_string(), v.to_string()));
+    s.write_all(&encode_startup(196608, &params)).await.unwrap();
+    let mut inbox = Inbox::default();
+    assert_eq!(inbox.next(&mut s, 1 << 16).await.unwrap().0, b'R');
+    let mut scram = ScramSha256::new(pa2.as_bytes(), ChannelBinding::unsupported());
+    let first = [&b"SCRAM-SHA-256\0"[..], &(scram.message().len() as i32).to_be_bytes(), scram.message()].concat();
+    s.write_all(&message(b'p', &first)).await.unwrap();
+    let (_, challenge) = inbox.next(&mut s, 1 << 16).await.unwrap();
+    scram.update(&challenge[4..]).unwrap();
+    let (_, _, at) = h.control.rotate_app_role(&a.project.id, &a.branch.id).await.unwrap();
+    s.write_all(&message(b'p', scram.message())).await.unwrap();
+    loop {
+        let (tag, body) = inbox.next(&mut s, 1 << 16).await.unwrap();
+        assert_ne!(tag, b'E', "{:?}", error_fields(&body));
+        if tag == b'Z' {
+            break;
+        }
+    }
+    assert!(h.control.end_app_sessions(&a.project.id, &a.branch.id, None, at).await.unwrap() >= 1);
+    let (tag, body) = tokio::time::timeout(Duration::from_secs(5), inbox.next(&mut s, 1 << 16)).await.unwrap().unwrap();
+    assert_eq!((tag, error_fields(&body).0.as_str()), (b'E', "57P01"));
 }
 
-/// `DISCARD ALL` on release against the same reset without `DEALLOCATE ALL`, on prepared
-/// statements (docs/postgres/pooled-url.md, "Decided", 2): a few seconds each way, three times.
+/// The pooled URL's throughput on prepared statements, one transaction each (docs/postgres/
+/// pooled-url.md, "Built (phase 2)"): a few seconds, three times.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "a measurement: ROLL_E2E=1 cargo test -p pg-control --test e2e pooled_reset_benchmark -- --ignored --nocapture"]
-async fn pooled_reset_benchmark() {
-    for reset in [Reset::DiscardAll, Reset::KeepStatements] {
-        let h = pooled_harness!(Limits { pool_size: 4, reset, ..Limits::default() });
+#[ignore = "a measurement: ROLL_E2E=1 cargo test -p pg-control --test e2e pooled_throughput -- --ignored --nocapture"]
+async fn pooled_throughput() {
+    {
+        let h = pooled_harness!(Limits { pool_size: 4, ..Limits::default() });
         let db = h.project(None).await;
         let (role, pw) = app_role(&h, &db).await;
         let mut clients = Vec::new();
@@ -2522,7 +2548,7 @@ async fn pooled_reset_benchmark() {
             for t in tasks {
                 total += t.await.unwrap();
             }
-            eprintln!("pooled reset {reset:?}, run {run}: {} transactions/s", total / 3);
+            eprintln!("pooled, run {run}: {} transactions/s", total / 3);
         }
     }
 }

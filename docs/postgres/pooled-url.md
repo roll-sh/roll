@@ -192,25 +192,28 @@ whole life. It is logged in as that role, to that database, on that endpoint's c
 A backend swap loses session state. For each kind, there are three possible answers:
 **supported** (the proxy carries it over), **refused** (the proxy stops it, with a clear error),
 or **unsupported** (documented: it works inside a transaction, and `DISCARD ALL` clears it
-afterwards). Refusing something requires the proxy to see it without parsing SQL, so most of
-these are unsupported.
+afterwards). Silent loss isn't one of them (the pg-engine coordinator's review of #2174): what a
+transaction leaves behind is **refused**. Before each reset the proxy asks the backend what
+session state is left (one catalog query as the client's own role, every name `pg_catalog`'s),
+and if there is any, the client's next message is answered with `FATAL 0A000` naming what it
+lost and pointing at `DATABASE_URL`. Its next transaction waits for that answer, so nothing ever
+runs without the state it set. ("Built (phase 2)" has the cost and the two gaps.)
 
 | State | Answer | Why |
 |---|---|---|
-| Protocol-level named prepared statements (`Parse` with a name) | **supported** | tracked per client and prepared again on whatever backend the client gets (below) |
-| SQL-level `PREPARE` / `EXECUTE` | unsupported | seeing it would mean parsing SQL; `DISCARD ALL` deallocates it after the transaction |
-| `SET` / `RESET` of a setting | unsupported, except the reported ones below | the backend reports `SET` and `SET LOCAL` with the same `CommandComplete` tag, so the proxy can't tell them apart; `SET LOCAL` and `set_config(…, true)` work inside a transaction, and `ALTER ROLE … SET` / `ALTER DATABASE … SET` apply to every backend at login |
-| The reported settings: `application_name`, `client_encoding`, `DateStyle`, `IntervalStyle`, `TimeZone`, `standard_conforming_strings` | **supported** | the backend sends a `ParameterStatus` when one changes, so the proxy keeps the client's value and sets it on each backend the client gets; JDBC and others send several of these at startup |
-| `SET ROLE`, `SET SESSION AUTHORIZATION` | unsupported | reset on release; `SET LOCAL ROLE` works inside a transaction; the backend's login role is the pool's own role, so no client can reach another role through it |
-| `SET search_path` | unsupported | reset on release; use `ALTER ROLE <role> SET search_path`, which every backend gets at login, or schema-qualified names; `SET LOCAL search_path` works inside a transaction |
-| Session advisory locks (`pg_advisory_lock`) | unsupported | released on release, never leaked to the next client; `pg_advisory_xact_lock` works; this is why migrations keep the direct URL |
-| Temporary tables | unsupported | dropped on release; `CREATE TEMP TABLE … ON COMMIT DROP` inside a transaction works |
-| `WITH HOLD` cursors | unsupported | closed on release; cursors without `WITH HOLD` live inside their transaction anyway |
+| Protocol-level named prepared statements (`Parse` with a name) | **supported** | tracked per client (name → text and parameter types) and prepared again, lazily, on whatever backend the client gets (below) |
+| The reported settings: `application_name`, `client_encoding`, `DateStyle`, `IntervalStyle`, `TimeZone`, `standard_conforming_strings` | **supported** | the backend sends a `ParameterStatus` when one changes, so the proxy keeps the client's value and sets it on each backend the client gets, and tells the client what that backend then reports; JDBC and others send several of these at startup |
+| Session-level `SET` / `set_config(…, false)` of any other setting, `SET ROLE` | **refused** after the transaction | `SET LOCAL`, `set_config(…, true)` and `SET LOCAL ROLE` work inside a transaction; `ALTER ROLE … SET` / `ALTER DATABASE … SET` apply to every backend at login |
+| Session advisory locks (`pg_advisory_lock`) | **refused** after the transaction | `pg_advisory_xact_lock` works; this is why migrations keep the direct URL |
+| Temporary tables | **refused** after the transaction | `CREATE TEMP TABLE … ON COMMIT DROP` inside a transaction works |
+| `WITH HOLD` cursors | **refused** after the transaction | cursors without `WITH HOLD` live inside their transaction anyway |
+| SQL-level `PREPARE` | **refused** after the transaction | protocol-level statements are supported |
 | `LISTEN` | **refused** | its notifications would silently stop arriving; the proxy sees the backend's `LISTEN` tag and closes the client with `0A000 LISTEN isn't supported on the pooled URL: use DATABASE_URL` |
 | `options=-c …` at startup, or startup parameters outside the reported set | **refused** at login | a backend is shared by clients with different startup settings; the error names `ALTER ROLE … SET` and the direct URL |
 | Replication connections (`replication=…`) | **refused** at login | not a pooled kind of connection |
+| Custom settings no extension defines (`app.tenant_id`) | unsupported | Postgres lists them in no view a session can read, so they're reset unannounced; row-level security policies that read one with `current_setting(…, true)` fail closed; use `SET LOCAL` or `set_config(…, true)` |
 
-The reported settings are the one exception to "`SET` doesn't survive a swap". They are reported
+The reported settings are the one exception to "`SET` doesn't outlive its transaction". They are reported
 by the backend itself, so the proxy follows them without parsing anything. PgBouncer does the
 same for this set ("Open questions", 3).
 
@@ -233,7 +236,7 @@ same for this set ("Open questions", 3).
 - `DISCARD ALL` empties the backend's set. A `DEALLOCATE` tag from the client's own SQL also
   empties it, so the next use prepares the statement again.
 - Limits: each client may hold at most 1,000 named statements and 4 MiB of query text. A `Parse`
-  past either limit gets `53400 configuration_limit_exceeded`. Message bodies are read up to the
+  past either limit gets `54000 program_limit_exceeded`. Message bodies are read up to the
   length the frame says, bounded by the bytes actually received, as `read_message` does today.
   No allocation is sized from a count a client sent.
 
@@ -395,9 +398,11 @@ existing route, so `roll-access/src/catalog.rs` doesn't change.
   every role with `rolsuper` or `rolreplication`. So no pooled backend is ever a superuser
   session, and a superuser's `ClientKey` is never held in memory.
 - The only statements the proxy itself sends on a pooled backend are `DISCARD ALL`, the
-  client's own `Parse` sent again, and `SET` of the reported settings with the client's values,
-  quoted as literals. None of them names a function or a relation, so the database owner's
-  `search_path` can't redirect them. They run as the client's own role.
+  client's own `Parse` sent again, `SET` of the reported settings with the client's values,
+  quoted as literals, and the session-state check before the reset (section 5). The check names
+  only `pg_catalog`'s views and functions, qualified; the others name none, so the database
+  owner's `search_path` can't redirect them. They run as the client's own role, so a client can
+  at most deceive the check about its own session.
 - The auth read (`role_secret`) is roll's own SQL as the superuser. It goes through
   pg-control's internal session, with only the catalog's names and no triggers. It returns no
   more than the five columns of one role.
@@ -473,7 +478,7 @@ wait) so the swaps happen.
    - A statement prepared in one transaction runs in the next, on another backend.
    - `Close`, then preparing the same name again, works.
    - SQL `DEALLOCATE ALL` in the middle doesn't break the next `Bind`.
-   - The 1,001st named statement gets `53400`.
+   - The 1,001st named statement gets `54000`.
 3. `pooled_backend_held_until_idle`:
    - With `pool_size` 1, client A runs `BEGIN; INSERT` (`T`), and client B waits.
    - A's failing statement (`E`) keeps the backend until A's `ROLLBACK`.
@@ -548,51 +553,101 @@ roll apps' README item stays waiting until phase 3 lands.
 
 ## Built (phase 2)
 
-The code: `crates/pg-proxy/src/{scram,pool,relay,pooled}.rs`; pg-control's `Control::role_secret`
-and `end_app_sessions`; rolld's `ROLL_PG_POOLER`. Where it differs from the design above, for the
-pg-engine coordinator's review of what clients see:
+The code: `crates/pg-proxy/src/{scram,pool,relay,pooled}.rs`; pg-control's `Control::role_secret`,
+`end_app_sessions` and `roles::app_verifier`; rolld's `ROLL_PG_POOLER`. Where it differs from the
+design above, for the pg-engine coordinator's review of what clients see (its answers on #2174
+are folded in):
 
 - **Protocol 3.2 is spoken to clients**, with a 32-byte cancel key (section 6's first line);
   backends are opened with 3.0. A client asking for more than 3.2, or for `_pq_.` options, gets
   `NegotiateProtocolVersion` with 3.2 and the options declined.
-- **A client's `Parse` is always forwarded** under a new name of the proxy's own (`_roll_p<n>`,
-  never reused on a backend), rather than answered with the proxy's own `ParseComplete` when the
-  backend has the same statement: after `DISCARD ALL` a backend has only the current holder's
-  statements, so the shortcut would rarely apply, and a reply of the proxy's own in the middle of
-  a pipeline would have to be ordered against the backend's. A `Close` of a statement is sent as a
-  `Close` of a portal no client names, which answers `CloseComplete` in order and leaves the
-  statement for other clients.
+- **Cancel**: a `CancelRequest` with a client's key goes to the backend that client holds at that
+  moment, with that backend's own key; when it holds none, it's dropped, as Postgres drops an
+  unknown key. It never reaches a backend another client holds: the target is read and the
+  backend marked under the lock that hands it back, and a backend that was sent a cancel is
+  closed, never pooled.
+- **Statements are prepared again transparently**: a client's `Bind` or `Describe` of a statement
+  it prepared on another backend sends that statement's `Parse` first, in the same pipeline, and
+  swallows its `ParseComplete`. A client's `Parse` is always forwarded under a new name of the
+  proxy's own (`_roll_p<n>`, never reused on a backend), never answered by the proxy: after
+  `DISCARD ALL` a backend has only the current holder's statements. A `Close` of a statement is
+  sent as a `Close` of a portal no client names, which answers `CloseComplete` in order and
+  leaves the statement for other clients.
 - **The client's unnamed statement is carried too**: a driver that prepares unnamed and binds in a
   later `Sync` (pgx's describe-exec) gets it prepared again on its next backend. A simple query
   drops it, as Postgres does.
-- **Answers the proxy gives itself** (a named statement past the limit, a duplicate name, an unknown
-  statement, `Close` or `Sync` with no backend held) are an `ERROR`, then messages are dropped to
-  the next `Sync`, as Postgres does, when the client holds no backend. Holding one (inside a
-  transaction or mid-pipeline), the backend would have to fail the transaction too, which the proxy
-  can't make it do: the client is closed with that `FATAL` code instead.
+- **Answers the proxy gives itself** (a named statement past the limit, `54000`; a duplicate
+  name; an unknown statement; `Close` or `Sync` with no backend held) are an `ERROR`, then
+  messages are dropped to the next `Sync`, as Postgres does, when the client holds no backend.
+  Holding one (inside a transaction or mid-pipeline), the backend would have to fail the
+  transaction too, which the proxy can't make it do: the client gets a `FATAL` `ErrorResponse`
+  with that code, then the connection closes.
+- **Session state is refused, not replayed** (section 5). The check costs the compute CPU on
+  every release, so it's in two sizes. After a transaction whose command tags could leave state
+  (`SET`, `RESET`, `DECLARE CURSOR`, `PREPARE`, `CREATE TABLE`) it reads everything
+  (`pg_settings` with `source = 'session'` but the carried settings, `current_user <>
+  session_user`, the session's advisory locks, temporary tables, `WITH HOLD` cursors and SQL
+  prepared statements: about 2.8 ms on a 0.25 CU compute). After any other it reads only the
+  session's advisory locks (`pg_locks`, about 0.4 ms), since a function call takes those with no
+  tag to show it. The two gaps, both reset unannounced: a custom setting no extension defines,
+  and a setting or temporary table made by a function call (`set_config(…, false)`,
+  `CREATE TABLE … AS`) in a transaction with no hinting tag. `pooled_throughput` (8 clients,
+  `pool_size` 4, prepared statements, one transaction each, 0.25 CU, host load about 30):
+  without any check 650 transactions/s; with a trivial check in its place 500 (the round trip
+  and the client waiting for the verdict); with the advisory-lock check 250. The check and the
+  reset go one after the other, each answered before the next is sent: sent together they come
+  back in two small writes, which Docker's proxy in front of a compute held for a delayed ACK
+  (92 transactions/s).
+- **`RESET` of a carried setting goes to the pool's default**, not to the client's startup value:
+  the client's startup settings are `SET` on each backend, so `RESET TimeZone`, `RESET ALL` or
+  `DISCARD ALL` lands on the backend's own default, which is then carried forward. Directly, a
+  startup value is what `RESET` goes back to.
 - **At login** a client is told the pool's `ParameterStatus` values when its startup settings match
   them (tokio-postgres' and libpq's usually do), with no backend; otherwise a backend sets them
   and reports them, so a bad value is the login's error as directly. Every reported setting the
-  client was told and a later backend says otherwise is told again (`is_superuser` and
-  `session_authorization` after a `SET ROLE` that the reset undid, for one).
+  client was told and a later backend says otherwise is told again.
 - **Startup parameters**: `extra_float_digits` of 1 or more is taken (every such value prints the
   same), and `replication` with a false value; anything else outside the reported settings is
   refused with `0A000`.
-- **Rotation**: `end_app_sessions` leaves the pooled backends' processes to the pool (it passes
-  their pids) and ends the pooled clients that logged in in the window. An idle backend that died
-  anyway is noticed when it's next handed out (it said something, or closed) and replaced.
-- **The superuser and `rolsuper`/`rolreplication` roles** are refused with `28000` only after a
-  valid proof, so the refusal says nothing to someone without the password; a wrong one is
-  `28P01` as for any role.
-- **E2e test 6** tells two projects' backends apart by a row each project's role wrote, not by
-  `system_identifier` (`pg_control_system()` isn't the app role's to call).
-- **The reset stays `DISCARD ALL`** ("Decided", 2), measured against the same reset without
-  `DEALLOCATE ALL` (`Reset::KeepStatements`: `CLOSE ALL`, `SET SESSION AUTHORIZATION DEFAULT`,
-  `RESET ALL`, `UNLISTEN *`, `pg_advisory_unlock_all()`, `DISCARD PLANS`, `DISCARD TEMP`,
-  `DISCARD SEQUENCES`) by `pooled_reset_benchmark` in `crates/pg-control/tests/e2e.rs`: 8 pooled
-  clients, `pool_size` 4, a 0.25 CU compute, each client running three prepared statements in
-  turn, one transaction each, 3 s a run, on the shared dev server (1-minute load about 27 from
-  other work), 2026-12-08:
+- **Limits the proxy holds itself**, whatever a client sets:
+  - A held backend that owes the client nothing (no `Sync` or `Query` outstanding, or a copy-in
+    waiting for data) and sees no bytes either way for `idle_in_transaction` (60 s) ends the
+    client with `25P03`, as PgBouncer's `idle_transaction_timeout` does. It covers a client that
+    sets `idle_in_transaction_session_timeout = 0`, one that sends `Parse`/`Bind` and never
+    `Sync`, and one that stops mid-copy. A query running longer is the backend owing an answer,
+    and isn't cut.
+  - The proxy reads no more from a client while 256 KiB wait to be written either way: a client
+    that doesn't read its results holds no more of rolld's memory than that.
+  - `Sync` and `Flush` have no body: a length that says otherwise is `08P01`. A `Parse` is read
+    whole before a backend is asked for, so one arriving slowly holds none.
+- **Logins**: the time a pooled login counts from (for `end_app_sessions`) is taken before its
+  verifier is read, as a direct session's `backend_start` is, so an exchange that straddles a
+  rotation is ended with the old sessions. A role that doesn't exist, can't log in, has expired or
+  has no SCRAM verifier gets the same `28P01` as a wrong password; the superuser and `rolsuper` or
+  `rolreplication` roles get `28000`, only after a valid proof. Refused logins are logged with the
+  endpoint, role, peer address and code, at most 20 a minute (the rest counted). Verifier reads
+  are 4 at a time per endpoint, only for endpoints that exist, and a login waits 30 s at most for
+  one.
+- **Known differences, accepted for now:**
+  - The proxy's mock salt for a role that doesn't exist (or can't log in) differs from the one
+    Postgres gives on the direct URL, and changes when rolld restarts: comparing the two URLs'
+    salts tells whether a role exists. Role names are low-value.
+  - The pool opens backends with the newest login's key. After a rotation, until a client logs in
+    with the new password, a backend can't be opened (`08006`), so old clients that need a new
+    backend fail at the rotation rather than at `end_app_sessions`.
+  - An error mid-pipeline before a `Query` with no `Sync` leaves a backend the reset can't reach
+    (Postgres ignores the reset until a `Sync`): it's closed after 10 s, never pooled.
+- **Rotation and the deterministic salt**: a branch's role's verifier is salted with a keyed hash of
+  the deployment's secret (`internal_token`), the role and the password (`roles::app_verifier`),
+  so the role made again with the same password (a restore, a reset, each deploy) keeps the
+  verifier the pool's keys were made from. Rotating the deployment's secret goes: rotate the
+  secret, then `ensure_app_role` on each branch (it gives the role the newly salted verifier for
+  the same password), then pooled clients reconnect (a pool's key from the old salt can't open
+  backends: each client's next login makes the new one). Rotating a branch's password is
+  `rotate_app_role`, then `end_app_sessions`, as before.
+- **Reset**: `DISCARD ALL` was kept ("Decided", 2), measured against the same reset without
+  `DEALLOCATE ALL` (8 pooled clients, `pool_size` 4, a 0.25 CU compute, three prepared statements
+  in turn, one transaction each, 3 s a run, host load about 27, 2026-12-08):
 
   | Reset | Run 1 | Run 2 | Run 3 | Median |
   |---|---|---|---|---|
@@ -600,8 +655,11 @@ pg-engine coordinator's review of what clients see:
   | without `DEALLOCATE ALL` | 476 | 505 | 554 | 505 transactions/s |
 
   Keeping the statements was 23% slower, not 20% faster: its reset is eight statements where
-  `DISCARD ALL` is one, and preparing a statement again costs less than that. The numbers are
-  noisy (other threads' load), but the order held in every run.
+  `DISCARD ALL` is one. The other reset was removed after the measurement (it also left the
+  proxy's statements reachable by a later client's SQL).
+- **E2e test 1** shows 300 pooled clients on two backends but no longer opens 300 direct ones: a
+  0.25 CU test compute runs out of memory before it refuses them. **Test 6** tells two projects'
+  backends apart by a row each project's role wrote (`pg_control_system()` isn't the app role's).
 
 ## Decided (2026-12-08)
 

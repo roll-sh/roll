@@ -129,9 +129,10 @@ pub fn pooled(endpoint: &str) -> (&str, bool) {
 }
 
 /// A message's type and body length (without its own four), once its header has arrived.
+/// A length under 4 (or `i32::MIN`) comes back negative: never a panic, the caller refuses it.
 pub fn header(buf: &[u8]) -> Option<(u8, i32)> {
     let h = buf.get(..5)?;
-    Some((h[0], i32::from_be_bytes([h[1], h[2], h[3], h[4]]) - 4))
+    Some((h[0], i32::from_be_bytes([h[1], h[2], h[3], h[4]]).checked_sub(4).unwrap_or(-1)))
 }
 
 /// Read whole messages off a peer: each at most `max` bytes, and nothing kept that hasn't
@@ -309,6 +310,9 @@ mod tests {
         let mut inbox = Inbox::default();
         assert!(inbox.next(&mut &bytes[..], 1024).await.is_err());
         assert!(inbox.buf.capacity() < 1 << 20);
+        // The most negative length is an error, not an overflow.
+        let mut low = Inbox::default();
+        assert!(low.next(&mut &[b'R', 0x80, 0, 0, 0][..], 1024).await.is_err());
         let mut two = query("SELECT 1");
         two.extend_from_slice(&ready(b'I'));
         let mut inbox = Inbox::default();

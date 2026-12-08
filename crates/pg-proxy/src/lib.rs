@@ -207,7 +207,7 @@ impl<R: Router> Proxy<R> {
             return Ok(());
         }
         if let Some(pooler) = pooler.filter(|_| pooled) {
-            return self.serve_pooled(pooler, client, endpoint, version, params).await;
+            return self.serve_pooled(pooler, client, endpoint, version, params, peer).await;
         }
 
         let asked = Instant::now();

@@ -73,6 +73,8 @@ pub struct Control {
 
 /// How many pooled logins read a role's verifier at once on one endpoint.
 const AUTH_READS: usize = 4;
+/// How long a pooled login waits for one of those reads.
+const AUTH_READ_WAIT: Duration = Duration::from_secs(30);
 
 /// Pooled backends count as the compute's connections ([`Control::connections`]).
 struct PoolHooks(std::sync::Weak<Control>);
@@ -1157,8 +1159,13 @@ impl Control {
     /// trigger), never through the proxy and never cached. The name goes in as hex, so nothing a
     /// client sends is ever SQL. `None`: no such role.
     pub async fn role_secret(self: &Arc<Self>, endpoint: &str, role: &str) -> Result<Option<pg_proxy::pool::RoleSecret>> {
+        // Only a real endpoint gets a place in line, and the wait for one is bounded.
+        self.endpoint_or_404(endpoint)?;
         let permits = self.auth_reads.lock().unwrap().entry(endpoint.to_string()).or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(AUTH_READS))).clone();
-        let _permit = permits.acquire_owned().await.map_err(|e| ControlError::Internal(e.into()))?;
+        let _permit = tokio::time::timeout(AUTH_READ_WAIT, permits.acquire_owned())
+            .await
+            .map_err(|_| ControlError::Conflict("too many logins at once on the pooled URL; try again".into()))?
+            .map_err(|e| ControlError::Internal(e.into()))?;
         let sql = format!(
             "{}SELECT rolpassword, rolcanlogin, coalesce(rolvaliduntil < pg_catalog.now(), false), rolsuper OR rolreplication \
              FROM pg_catalog.pg_authid WHERE rolname = pg_catalog.convert_from(pg_catalog.decode('{}', 'hex'), 'UTF8')",
@@ -1530,7 +1537,7 @@ impl Router for ProxyRouter {
     async fn role_secret(&self, endpoint: &str, role: &str) -> std::result::Result<Option<pg_proxy::pool::RoleSecret>, RouteError> {
         self.0.role_secret(endpoint, role).await.map_err(|e| match e {
             ControlError::NotFound(_) => RouteError::NotFound(format!("endpoint {endpoint} does not exist")),
-            e => RouteError::Unavailable(format!("endpoint {endpoint} could not start: {e}")),
+            e => RouteError::Unavailable(format!("endpoint {endpoint} is unavailable: {e}")),
         })
     }
 }
