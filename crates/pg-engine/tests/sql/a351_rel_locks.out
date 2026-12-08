@@ -1,0 +1,320 @@
+> CREATE TABLE a351l_a (id int, v int)
+-- CREATE TABLE
+
+> CREATE TABLE a351l_b (id int, v int)
+-- CREATE TABLE
+
+> INSERT INTO a351l_a VALUES (1, 0)
+-- INSERT 0 1
+
+> INSERT INTO a351l_b VALUES (1, 0)
+-- INSERT 0 1
+
+> CREATE VIEW a351l_locks AS
+>   SELECT relation::regclass::text AS rel, mode, granted FROM pg_locks
+>   WHERE locktype = 'relation' AND pid = pg_backend_pid()
+>     AND relation IN ('a351l_a'::regclass, 'a351l_b'::regclass)
+-- CREATE VIEW
+
+> BEGIN
+-- BEGIN
+
+> SAVEPOINT s1
+-- SAVEPOINT
+
+> SELECT v FROM a351l_a
+v:int4
+0
+-- SELECT 1
+
+> SELECT * FROM a351l_locks ORDER BY 1, 2
+rel:text | mode:text | granted:bool
+a351l_a | AccessShareLock | t
+-- SELECT 1
+
+> ROLLBACK TO s1
+-- ROLLBACK
+
+> SELECT * FROM a351l_locks ORDER BY 1, 2
+rel:text | mode:text | granted:bool
+-- SELECT 0
+
+> SELECT v FROM a351l_a
+v:int4
+0
+-- SELECT 1
+
+> SELECT * FROM a351l_locks ORDER BY 1, 2
+rel:text | mode:text | granted:bool
+a351l_a | AccessShareLock | t
+-- SELECT 1
+
+> SAVEPOINT s2
+-- SAVEPOINT
+
+> UPDATE a351l_a SET v = v + 1
+-- UPDATE 1
+
+> SELECT v FROM a351l_a
+v:int4
+1
+-- SELECT 1
+
+> SELECT * FROM a351l_locks ORDER BY 1, 2
+rel:text | mode:text | granted:bool
+a351l_a | AccessShareLock | t
+a351l_a | RowExclusiveLock | t
+-- SELECT 2
+
+> ROLLBACK TO s2
+-- ROLLBACK
+
+> SELECT * FROM a351l_locks ORDER BY 1, 2
+rel:text | mode:text | granted:bool
+a351l_a | AccessShareLock | t
+-- SELECT 1
+
+> UPDATE a351l_a SET v = v + 1
+-- UPDATE 1
+
+> SELECT * FROM a351l_locks ORDER BY 1, 2
+rel:text | mode:text | granted:bool
+a351l_a | AccessShareLock | t
+a351l_a | RowExclusiveLock | t
+-- SELECT 2
+
+> SAVEPOINT s3
+-- SAVEPOINT
+
+> SELECT v FROM a351l_b
+v:int4
+0
+-- SELECT 1
+
+> SELECT 1 / 0
+ERROR 22012: division by zero
+
+> ROLLBACK TO s3
+-- ROLLBACK
+
+> SELECT * FROM a351l_locks ORDER BY 1, 2
+rel:text | mode:text | granted:bool
+a351l_a | AccessShareLock | t
+a351l_a | RowExclusiveLock | t
+-- SELECT 2
+
+> SELECT v FROM a351l_b
+v:int4
+0
+-- SELECT 1
+
+> SELECT * FROM a351l_locks ORDER BY 1, 2
+rel:text | mode:text | granted:bool
+a351l_a | AccessShareLock | t
+a351l_a | RowExclusiveLock | t
+a351l_b | AccessShareLock | t
+-- SELECT 3
+
+> SAVEPOINT s4
+-- SAVEPOINT
+
+> UPDATE a351l_b SET v = v + 1
+-- UPDATE 1
+
+> RELEASE s4
+-- RELEASE
+
+> SELECT * FROM a351l_locks ORDER BY 1, 2
+rel:text | mode:text | granted:bool
+a351l_a | AccessShareLock | t
+a351l_a | RowExclusiveLock | t
+a351l_b | AccessShareLock | t
+a351l_b | RowExclusiveLock | t
+-- SELECT 4
+
+> UPDATE a351l_b SET v = v + 1
+-- UPDATE 1
+
+> SELECT * FROM a351l_locks ORDER BY 1, 2
+rel:text | mode:text | granted:bool
+a351l_a | AccessShareLock | t
+a351l_a | RowExclusiveLock | t
+a351l_b | AccessShareLock | t
+a351l_b | RowExclusiveLock | t
+-- SELECT 4
+
+> COMMIT
+-- COMMIT
+
+> SELECT * FROM a351l_locks ORDER BY 1, 2
+rel:text | mode:text | granted:bool
+-- SELECT 0
+
+> BEGIN
+-- BEGIN
+
+> SELECT v FROM a351l_a
+v:int4
+1
+-- SELECT 1
+
+> SELECT * FROM a351l_locks ORDER BY 1, 2
+rel:text | mode:text | granted:bool
+a351l_a | AccessShareLock | t
+-- SELECT 1
+
+> COMMIT
+-- COMMIT
+
+> BEGIN
+-- BEGIN
+
+> SELECT v FROM a351l_a
+v:int4
+1
+-- SELECT 1
+
+> UPDATE a351l_a SET v = v + 1
+-- UPDATE 1
+
+> SELECT * FROM a351l_locks ORDER BY 1, 2
+rel:text | mode:text | granted:bool
+a351l_a | AccessShareLock | t
+a351l_a | RowExclusiveLock | t
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT v FROM a351l_b
+v:int4
+2
+-- SELECT 1
+
+> SELECT 1 / 0
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT * FROM a351l_locks ORDER BY 1, 2
+rel:text | mode:text | granted:bool
+-- SELECT 0
+
+> BEGIN
+-- BEGIN
+
+> SELECT v FROM a351l_b
+v:int4
+2
+-- SELECT 1
+
+> SELECT * FROM a351l_locks ORDER BY 1, 2
+rel:text | mode:text | granted:bool
+a351l_b | AccessShareLock | t
+-- SELECT 1
+
+> COMMIT
+-- COMMIT
+
+> CREATE FUNCTION a351l_f() RETURNS text LANGUAGE plpgsql AS $$
+> DECLARE
+>   r text := '';
+> BEGIN
+>   BEGIN
+>     PERFORM v FROM a351l_b;
+>     r := r || (SELECT count(*) FROM a351l_locks WHERE rel = 'a351l_b')::text;
+>     PERFORM 1 / 0;
+>   EXCEPTION WHEN division_by_zero THEN
+>     r := r || '/' || (SELECT count(*) FROM a351l_locks WHERE rel = 'a351l_b')::text;
+>   END;
+>   PERFORM v FROM a351l_b;
+>   RETURN r || '/' || (SELECT count(*) FROM a351l_locks WHERE rel = 'a351l_b')::text;
+> END
+> $$
+-- CREATE FUNCTION
+
+> BEGIN
+-- BEGIN
+
+> SELECT a351l_f()
+a351l_f:text
+1/0/1
+-- SELECT 1
+
+> SELECT a351l_f()
+a351l_f:text
+1/1/1
+-- SELECT 1
+
+> COMMIT
+-- COMMIT
+
+> BEGIN
+-- BEGIN
+
+> SELECT v FROM a351l_b
+v:int4
+2
+-- SELECT 1
+
+> UPDATE a351l_a SET v = v + 1
+-- UPDATE 1
+
+> SELECT * FROM a351l_locks ORDER BY 1, 2
+rel:text | mode:text | granted:bool
+a351l_a | RowExclusiveLock | t
+a351l_b | AccessShareLock | t
+-- SELECT 2
+
+> PREPARE TRANSACTION 'a351l_p'
+-- PREPARE TRANSACTION
+
+> SELECT * FROM a351l_locks ORDER BY 1, 2
+rel:text | mode:text | granted:bool
+-- SELECT 0
+
+> BEGIN
+-- BEGIN
+
+> SELECT v FROM a351l_b
+v:int4
+2
+-- SELECT 1
+
+> SELECT * FROM a351l_locks ORDER BY 1, 2
+rel:text | mode:text | granted:bool
+a351l_b | AccessShareLock | t
+-- SELECT 1
+
+> COMMIT
+-- COMMIT
+
+> SELECT relation::regclass::text AS rel, mode, granted FROM pg_locks
+>   WHERE locktype = 'relation' AND pid IS NULL AND relation IN ('a351l_a'::regclass, 'a351l_b'::regclass)
+>   ORDER BY 1, 2
+rel:text | mode:text | granted:bool
+a351l_a | RowExclusiveLock | t
+a351l_b | AccessShareLock | t
+-- SELECT 2
+
+> COMMIT PREPARED 'a351l_p'
+-- COMMIT PREPARED
+
+> SELECT v FROM a351l_a
+v:int4
+2
+-- SELECT 1
+
+> DROP FUNCTION a351l_f()
+-- DROP FUNCTION
+
+> DROP VIEW a351l_locks
+-- DROP VIEW
+
+> DROP TABLE a351l_a, a351l_b
+-- DROP TABLE
+

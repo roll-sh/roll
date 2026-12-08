@@ -10638,6 +10638,63 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Relation locks found without hashing, measured and dropped; pg_locks after each release kept as a golden (agent 351)
+
+`cand/a351-31`: the golden `a351_rel_locks` and this section, on `cand/a351-28b`. No engine code.
+BENCH "Relation locks found without hashing" has the runs.
+
+**What was tried.** TPC-B's session layer spends about 7.6k instructions a transaction (32
+clients, LBR) in `perms::lock_some` and 5.0k in `TxnState::release_locks`.
+- The lever (`123d094d95`, branch `a351-30-locks`) made `TxnState::locks_held` a `HeldLocks`
+  type. Its only mutators are insert, remove, clear and drain, and each removal empties a short
+  list of the (relation, mode) locks the transaction holds. `lock_relation` checked that list
+  before making and hashing the key.
+- `lock_some` also returned at once when every lock it was asked for was on the list, below
+  `refresh_from`.
+
+**Why it gained nothing.**
+- Most of a TPC-B transaction's relation-lock calls take a lock not yet held. The executor's pass
+  (`check`) adds the indexes that the statement's named pass did not take, so the "all held"
+  return almost never fired.
+- The repeats it did catch were few:
+  - `contains_key` fell 1.95k → 0.85k a transaction;
+  - lock's own work fell 2.3k → 1.45k.
+- The new code cost more than that:
+  - `lock_relation` came out of line (1.3k self: the scan and the note);
+  - `HeldLocks::insert` came out of line (1.0k);
+  - `lock_some` self rose 1.0k → 1.4k;
+  - `ExecCtx::catalog` rose 0.4k → 0.7k.
+- `lock_some` went 7.6k → 8.65k.
+
+**Where the cost is.** Each new lock, and the release at commit:
+- the fast-path acquire in lock's own work;
+- `accept_catalog`, 0.85-1.1k;
+- the map insert;
+- `release_locks`, 4.3-5.0k: 1.05k of it is the insertion sort of SmallVec keys, and 0.5k is the
+  key hashes.
+
+The release side is the approved next lock item, after the ExecCtx and activity levers.
+
+**Kept: golden `a351_rel_locks`** (PostgreSQL 18.6, max_prepared_transactions 2). It records a
+session's relation locks in pg_locks after each way a lock is released, and the next statement
+taking the lock again:
+- ROLLBACK TO, and a lock held from before the savepoint;
+- a subtransaction's error, then RELEASE;
+- COMMIT, and an error ending the transaction;
+- a PL/pgSQL exception block inside one statement (called twice);
+- PREPARE TRANSACTION, with the prepared transaction's own locks.
+
+Base matches it. With the lever's list left unemptied on removal (debug check off), it failed at
+the first ROLLBACK TO. No other test covered pg_locks after these releases.
+
+Verification:
+- The golden through golden, golden_wire and golden_shuffled on this candidate's code (no engine
+  code: cand/a351-28b's): 3 of 3.
+- Recorded from 18.6, and matched under the lever too (`123d094d95`).
+- No Rust file changed, so clippy finds nothing new. The train runs the rest.
+
+**Lines replaced** (for the push guard): none; lines are only added.
+
 ## Gap 2 was the test's: two sessions on one thread share an insertion target (agent 351)
 
 `cand/a351-28b` (with cand/a351-28, the coordinator's call: one hand-in): one test commit and this section. No engine code.

@@ -2062,6 +2062,34 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Relation locks found without hashing (2026-12-08, agent 351)
+
+HANDOFF "Relation locks found without hashing, measured and dropped" has the change and why. Plain
+dist builds, lane A, machine load 36-41:
+- **b35**: `b5e5fa4cad`.
+- **n68**: `123d094d95` on it.
+
+Exact connection-thread instructions a transaction, B/N/N/B:
+
+| | b35 | n68 | n68 | b35 | means |
+|---|---:|---:|---:|---:|---|
+| TPC-B-like, 32 clients, 480,000 seeded | 270,070 | 274,474 | 271,158 | 275,303 | b35 272,687, n68 272,816 |
+| TPC-B-like, 1 client, 40,000 | 362,569 | 362,359 | 358,645 | 359,782 | b35 361,176, n68 360,502 |
+
+Level: each arm's own runs differ by 2.8-5.2k. One n68 run at 32 clients ran at 2,271 tps (the
+others 3,598-4,985).
+
+LBR, a transaction (32 clients, 160,000; b34 = `99bfd432a8` for the base, n68):
+
+| | b34 | n68 |
+|---|---:|---:|
+| `perms::lock_some` | 7,600 | 8,650 |
+| `TxnState::lock` under it | 6,075 | 5,175 |
+| its `locks_held` lookup | 1,950 | 850 |
+| `lock_relation`'s own work (out of line) | inlined | 1,325 |
+| the held map's insert | 750 | 1,025 (`HeldLocks::insert`, out of line) |
+| `TxnState::release_locks` | 5,000 | 4,300 |
+
 ## A session's insertion target after DDL (2026-12-08, agent 351)
 
 HANDOFF "A session's insertion target forgotten when its table's relcache entry is rebuilt" has
