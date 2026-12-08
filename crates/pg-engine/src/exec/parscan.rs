@@ -2910,53 +2910,62 @@ impl LazyBuf {
         let data = super::scan::row_data(bytes)?;
         let mut pos = 0;
         let n = get_varint(data, &mut pos)? as usize;
-        match &self.wanted {
-            None => {
-                for (i, off) in self.offs.iter_mut().enumerate() {
-                    if i < n {
-                        *off = pos as u32;
-                        skip(data, &mut pos)?;
-                    } else {
-                        *off = u32::MAX;
-                    }
-                }
-                for c in &mut self.cells {
-                    c.take();
-                }
-                for c in &mut self.nums {
-                    c.take();
+        if self.wanted.is_some() {
+            self.find_wanted(d, data, pos, n)?;
+        } else {
+            for (i, off) in self.offs.iter_mut().enumerate() {
+                if i < n {
+                    *off = pos as u32;
+                    skip(data, &mut pos)?;
+                } else {
+                    *off = u32::MAX;
                 }
             }
-            Some(w) => {
-                // (The columns read, each stepped to over the run before it; the last one
-                // stepped over too, so a row cut short in it fails here, as the whole walk's.)
-                let (mut at, mut stored) = (0, false);
-                for &i in w {
-                    let i = i as usize;
-                    self.cells[i].take();
-                    self.nums[i].take();
-                    if i < n {
-                        crate::storage::cols::skip_cols(data, &mut pos, i - at)?;
-                        self.offs[i] = pos as u32;
-                        (at, stored) = (i, true);
-                    } else {
-                        self.offs[i] = u32::MAX;
-                    }
-                }
-                if stored {
-                    crate::storage::cols::skip_cols(data, &mut pos, 1)?;
-                }
-                if d.with_key {
-                    self.cells[d.missing.len()].take();
-                }
-                debug_assert!(
-                    self.cells[..d.missing.len()].iter().enumerate().all(|(i, c)| w.binary_search(&(i as u32)).is_ok() || c.get().is_none_or(|v| matches!(v, Some(Value::Null)))),
-                    "a cell of a column the scan doesn't read holds a value"
-                );
+            for c in &mut self.cells {
+                c.take();
+            }
+            for c in &mut self.nums {
+                c.take();
             }
         }
         let ext = crate::storage::toast::has_external(bytes);
         Ok(Lazy { d, key, data, ext, buf: self })
+    }
+}
+
+impl LazyBuf {
+    /// `read`'s walk of a scan that reads some of the columns (`wanted`): each read column
+    /// stepped to over the run before it (`cols::skip_cols`), its offset noted and its cells
+    /// cleared; the last one stepped over too, so a row cut short in it fails here, as the whole
+    /// walk's. Out of `read`, whose walk of every column stays as it was.
+    #[inline(never)]
+    fn find_wanted(&mut self, d: &Decode, data: &[u8], mut pos: usize, n: usize) -> Result<()> {
+        let LazyBuf { wanted, offs, cells, nums, .. } = self;
+        let w = wanted.as_deref().expect("columns wanted");
+        let (mut at, mut stored) = (0, false);
+        for &i in w {
+            let i = i as usize;
+            cells[i].take();
+            nums[i].take();
+            if i < n {
+                crate::storage::cols::skip_cols(data, &mut pos, i - at)?;
+                offs[i] = pos as u32;
+                (at, stored) = (i, true);
+            } else {
+                offs[i] = u32::MAX;
+            }
+        }
+        if stored {
+            crate::storage::cols::skip_cols(data, &mut pos, 1)?;
+        }
+        if d.with_key {
+            cells[d.missing.len()].take();
+        }
+        debug_assert!(
+            cells[..d.missing.len()].iter().enumerate().all(|(i, c)| w.binary_search(&(i as u32)).is_ok() || c.get().is_none_or(|v| matches!(v, Some(Value::Null)))),
+            "a cell of a column the scan doesn't read holds a value"
+        );
+        Ok(())
     }
 }
 

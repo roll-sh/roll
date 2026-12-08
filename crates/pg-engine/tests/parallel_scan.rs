@@ -694,8 +694,9 @@ fn wide_rows_read_in_place_match_serial() {
 /// reads few of its columns: only those are found in the row, the ones between stepped over
 /// a run at a time. The rows and values are the serial scan's: through a partial aggregate
 /// (`partial_row`), a grouped one and a filter (`run_rows_in`), with a column added after
-/// rows were stored (rows of two stored widths, the older ones' value the column's default),
-/// and values stored out of line in a column the scans read.
+/// rows were stored (rows of two stored widths, the older ones' value the column's default)
+/// and long strings in a column the scans read. (Values stored out of line never reach the
+/// workers: a table that may hold them is read serially, `sizing::reads_tracked`.)
 fn wide_rows_read_in_place_match_serial_inner() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
@@ -707,7 +708,7 @@ fn wide_rows_read_in_place_match_serial_inner() {
     s.query(&format!("CREATE TABLE w AS SELECT g AS c1, {} FROM generate_series(1, 70000) g", cols.join(", "))).unwrap();
     s.query("ALTER TABLE w ADD COLUMN extra int DEFAULT 7").unwrap();
     s.query(&format!("INSERT INTO w SELECT g AS c1, {}, g % 11 FROM generate_series(70001, 80000) g", cols.join(", "))).unwrap();
-    s.query("UPDATE w SET c10 = repeat(md5(c1::text), 400) WHERE c1 % 9973 = 0").unwrap();
+    s.query("UPDATE w SET c10 = repeat(md5(c1::text), 20) WHERE c1 % 9973 = 0").unwrap();
     s.query("VACUUM ANALYZE w").unwrap();
     const WIDE_QUERIES: &[&str] = &[
         "SELECT sum(c17), count(c28), max(c2), sum(extra), count(*) FROM w",
@@ -726,8 +727,8 @@ fn wide_rows_read_in_place_match_serial_inner() {
     for ((q, a), b) in WIDE_QUERIES.iter().zip(&serial).zip(&parallel) {
         assert_eq!(a, b, "{q}");
     }
-    assert!(serial[1][0].contains("12800"), "the values stored out of line read: {:?}", serial[1]);
-    assert!(serial[3].len() > 100 && serial[4].iter().any(|r| r.contains("12800")), "{} {:?}", serial[3].len(), serial[4].len());
+    assert!(serial[1][0].contains("640"), "the long strings read: {:?}", serial[1]);
+    assert!(serial[3].len() > 100 && serial[4].iter().any(|r| r.contains("640")), "{} {:?}", serial[3].len(), serial[4].len());
 }
 
 #[test]
