@@ -190,7 +190,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     () => [
       ...project.resources.map((r): Card => {
         const key = resourceKey(r);
-        return { type: "placed", key, x: r.x, y: r.y, view: ws.inventory.get(key) ?? missing(r), addedAt: r.added_at };
+        return { type: "placed", key, x: r.x, y: r.y, view: ws.inventory.get(key) ?? missing(r, ws.refused), addedAt: r.added_at };
       }),
       ...staged.map((s): Card => ({ type: "staged", key: s.id, x: s.x, y: s.y, staged: s })),
     ],
