@@ -8,7 +8,10 @@
 //! - Web API calls ([`Client`]) answer HTTP 200 with `{ok: false, error}` on failure, and 429
 //!   with `Retry-After` when rate limited.
 //! - Messages are Block Kit ([`blocks`]); mrkdwn text escapes `&`, `<` and `>` ([`escape`]).
+//! - The app is an agent (Rollie, docs/code/chatops.md "Rollie"): its sessions' status, streamed
+//!   answers and suggested prompts are [`agent`].
 
+pub mod agent;
 pub mod blocks;
 mod client;
 mod events;
@@ -20,9 +23,9 @@ pub use client::{
     UserGroup,
 };
 pub use events::{
-    ActionHit, BlockActions, Envelope, Event, Interaction, MessageEvent, Reaction, Selected,
-    SlashCommand, ViewSubmission, escape, parse_command, parse_envelope, parse_interaction,
-    strip_mention,
+    ActionHit, BlockActions, Envelope, Event, HomeOpened, Interaction, MessageEvent, Reaction,
+    Selected, SessionStopped, SlashCommand, TitleChanged, ViewSubmission, escape, parse_command,
+    parse_envelope, parse_interaction, strip_mention,
 };
 pub use verify::{sign, verify};
 
@@ -30,9 +33,13 @@ pub const DEFAULT_API_BASE: &str = "https://slack.com/api";
 pub const DEFAULT_AUTHORIZE_URL: &str = "https://slack.com/oauth/v2/authorize";
 
 /// The bot scopes roll asks for: hear mentions and thread replies, post and update its
-/// messages, take `/roll`, react, DM people and resolve their names, and list channels, people
-/// and user groups for the dashboard's pickers. A workspace installed before a scope was added
+/// messages, take `/roll`, react, DM people and resolve their names, list channels, people
+/// and user groups for the dashboard's pickers, and be an agent (`assistant:write`: the top
+/// bar's entry point, suggested prompts). A workspace installed before a scope was added
 /// keeps its old grant until it's installed again (its lookups say "Reconnect Slack").
+///
+/// The app's manifest (docs/code/chatops.md, "The manifest") asks for exactly these; a test
+/// fails when the two drift.
 pub const BOT_SCOPES: &[&str] = &[
     "app_mentions:read",
     "channels:history",
@@ -48,6 +55,22 @@ pub const BOT_SCOPES: &[&str] = &[
     "channels:read",
     "groups:read",
     "usergroups:read",
+    "assistant:write",
+];
+
+/// The bot events the app subscribes to (the manifest's `bot_events`, kept in step by the same
+/// test). `app_context_changed` isn't one: see docs/code/chatops.md, "Rollie".
+pub const BOT_EVENTS: &[&str] = &[
+    "app_mention",
+    "message.channels",
+    "message.groups",
+    "message.im",
+    "reaction_added",
+    "app_uninstalled",
+    "tokens_revoked",
+    "app_home_opened",
+    "agent_session_stopped",
+    "agent_session_title_changed",
 ];
 
 /// A Slack app. `api_base` and `authorize_url` point at a test server.
@@ -157,6 +180,33 @@ mod tests {
             !debug.contains("cs-secret") && !debug.contains("ss-secret"),
             "{debug}"
         );
+    }
+
+    /// The list under `key:` in the manifest's YAML (`- item` lines, comments dropped).
+    fn manifest_list(manifest: &str, key: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for l in manifest.lines().skip_while(|l| l.trim() != key).skip(1) {
+            let Some(item) = l.trim().strip_prefix("- ") else {
+                break;
+            };
+            out.push(item.split('#').next().unwrap_or_default().trim().to_string());
+        }
+        out
+    }
+
+    #[test]
+    fn the_manifest_asks_for_what_roll_uses() {
+        let doc = include_str!("../../../../docs/code/chatops.md");
+        let manifest = doc
+            .split("```yaml\n")
+            .find(|b| b.starts_with("# Rollie's manifest"))
+            .and_then(|b| b.split("```").next())
+            .expect("docs/code/chatops.md has Rollie's manifest");
+        assert_eq!(manifest_list(manifest, "bot:"), BOT_SCOPES, "the manifest's bot scopes are BOT_SCOPES");
+        assert_eq!(manifest_list(manifest, "bot_events:"), BOT_EVENTS, "the manifest's bot events are BOT_EVENTS");
+        for url in ["/v1/code/chat/slack/events", "/v1/code/chat/slack/commands", "/v1/code/chat/slack/interactions", "/v1/code/chat/slack/oauth"] {
+            assert!(manifest.contains(&format!("https://api.roll.sh{url}")), "{url}");
+        }
     }
 
     #[test]

@@ -185,6 +185,143 @@ names no bot stays the `mention` trigger's.
   tried again like any. It's the bot's summary (or why it stopped), what it changed and left, and
   the session's page; model output, so escaped for the platform and mentioning nobody.
 
+## Rollie: talking to your bots in Slack
+
+roll's public Slack app is **Rollie**, and it's a Slack agent: it sits in Slack's agent entry point
+(the top bar and the split view), and its Messages tab is where a person talks to their roll bots
+and watches them think (`chatops/agent.rs`, the wire in `code_chat::slack::agent`).
+
+- **A message there** (the DM with Rollie: `message.im`, each top-level message a conversation of
+  its own, its replies the same conversation) is a message in the person's chat with a bot, through
+  the API as them, exactly as in "Asking a bot" above: only the install's members, only once their
+  chat identity is linked (a member roll doesn't know gets the link), and who may talk to which bot
+  is the bots API's. A new conversation is with the bot its message names first (`@rev`,
+  `@owner/rev`), else the one the person talked to last here, else the first `GET …/bots` lists for
+  them; it stays bound to that bot's chat (`chat_bot_threads`). One that names nothing and finds no
+  bot says how to make one.
+- **Status.** As soon as the message is recorded the conversation is `processing`
+  (`agents.sessions.setStatus`); `suspended` while a request waits on the person; `active` when the
+  turn ends however it ends (done, failed, stopped, refused, held), and when nothing ran (a refusal,
+  no bot). Workspaces without Slack's agent features refuse the call: that's only logged.
+- **Following the turn** is a chat action of its own (`slack.agent_follow`, keyed by the turn,
+  queued with the message and again by the write that ends the turn): durable, claimed by one node,
+  run again every second and a half while the turn works (every fifteen while it's held), each
+  look a fresh claim (`Handled::Again`, which doesn't count as an attempt). It streams the run's
+  words and its steps (`chat.startStream`, `chat.appendStream`; steps are `task_update` chunks)
+  and stops the stream with the turn's status. A message is ended and a new one started before it
+  would hold 12,000 characters or reach Slack's ten minutes; a stream Slack ended (or the person
+  stopped) carries on in a new one. Where Slack refuses streams the answer is posted and edited
+  instead (`chat.postMessage`, `chat.update`). What went out is recorded after each call
+  (`chat_agent_turns`), so a follower another node picks up after a restart goes on where it was;
+  a crash between Slack's answer and that record can repeat one piece.
+- **The end** is the report (its summary unless the bot already wrote it, what it changed and
+  left) and a link to the chat in roll, in the same message.
+- **Never left spinning.** A follower that gives up (six failed tries, or ten minutes past the
+  turn's end) queues `slack.agent_idle`, which only sets `active`; past that, Slack's own hour ends
+  `processing`. The follower sets `processing` again every 45 minutes of a long turn.
+- **Requests** (an approval, a question) are cards with a button per option and "Answer in words"
+  (a modal), posted once each in the conversation; a press answers as the person who pressed,
+  through the API (`POST …/bots/requests/{id}/answer`), and the card says who answered (by their
+  Slack name, mentioning nobody). One answered in roll is marked answered too.
+- **Stop** (`agent_session_stopped`) is `POST …/bots/{handle}/chat/stop` as the person who
+  pressed it; the conversation is `active` at once.
+- **Titles.** roll names a new conversation `@rev · <its first words>`
+  (`agents.sessions.rename`). Once the person renames it (`agent_session_title_changed` with a
+  title roll didn't set) roll leaves it alone.
+- **Suggested prompts** are dynamic: opening the Messages tab
+  (`app_home_opened`, tab `messages`) lists up to four of the bots the person can talk to
+  (`assistant.threads.setSuggestedPrompts`, at most every ten minutes a person). That's why the
+  manifest has no static `suggested_prompts`: Slack refuses dynamic ones when it does.
+- **Context.** `app_context_changed` isn't used: it names no person or conversation, and the
+  bots can't read Slack, so there's nothing safe to do with the channel someone is looking at.
+- **Model output** is escaped for Slack's markdown: `&`, `<` and `>` as entities (no mention, no
+  broadcast, no hidden link) and a markdown link's target shown as written.
+- **Unknown events** (any type roll doesn't handle, or a known one in a shape it can't read) are
+  acknowledged with 200 and dropped, so Slack never retries them.
+
+### Rollie's manifest
+
+The app is made from this manifest (api.slack.com/apps → Create New App → From a manifest). The
+scopes and events are `code_chat::slack::BOT_SCOPES` and `BOT_EVENTS`, and a test fails when they
+drift.
+
+```yaml
+# Rollie's manifest
+display_information:
+  name: Rollie
+  description: Talk to your roll bots in Slack.
+  long_description: Rollie brings your roll bots into Slack. Ask one in Rollie's messages, follow it as it works, answer what it asks and stop it, or drive roll's agents with /roll, mentions and reactions in your channels. roll keeps the code rolling.
+  background_color: "#000000"
+features:
+  app_home:
+    home_tab_enabled: false
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+  bot_user:
+    display_name: Rollie
+    always_online: true
+  agent_view:
+    agent_description: Ask your roll bots anything. They work in your repos and answer here.
+  slash_commands:
+    - command: /roll
+      url: https://api.roll.sh/v1/code/chat/slack/commands
+      description: Ask roll's agents
+      usage_hint: fix the flaky login test
+      should_escape: false
+oauth_config:
+  redirect_urls:
+    - https://api.roll.sh/v1/code/chat/slack/oauth
+  scopes:
+    bot:
+      - app_mentions:read
+      - channels:history
+      - groups:history
+      - im:history
+      - mpim:history
+      - chat:write
+      - commands
+      - reactions:read
+      - reactions:write
+      - im:write
+      - users:read
+      - channels:read
+      - groups:read
+      - usergroups:read
+      - assistant:write
+settings:
+  event_subscriptions:
+    request_url: https://api.roll.sh/v1/code/chat/slack/events
+    bot_events:
+      - app_mention
+      - message.channels
+      - message.groups
+      - message.im
+      - reaction_added
+      - app_uninstalled
+      - tokens_revoked
+      - app_home_opened
+      - agent_session_stopped
+      - agent_session_title_changed
+  interactivity:
+    is_enabled: true
+    request_url: https://api.roll.sh/v1/code/chat/slack/interactions
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false
+```
+
+### Public distribution
+
+1. In the app's settings, **Manage Distribution**: check every item of "Share Your App with Other
+   Workspaces" (the redirect URL above is HTTPS, nothing is hard-coded), remove any, then
+   **Activate Public Distribution**.
+2. Put the app's Client ID, Client Secret and Signing Secret where roll reads them
+   (`ROLL_SLACK_*` below; on roll's cloud, the `SlackClientId` parameter and the
+   `roll-cloud/slack` secret of `deploy/cloud/aws/roll-cloud.yaml`).
+3. People install it from roll (Integrations → Slack), which sends them through Slack's OAuth to
+   `https://api.roll.sh/v1/code/chat/slack/oauth`. Listing it in the Slack Marketplace is a
+   separate review and isn't needed to install it.
+
 ## Triggers
 
 | Source | Events | Data | Config |
@@ -255,8 +392,8 @@ click (`apps/dashboard/src/lib/automation-templates.ts`).
 | `ROLL_CODE_PUBLIC_URL` | The API's public URL, from which the OAuth redirects are made (`…/v1/code/chat/{slack,discord}/oauth`). |
 | `ROLL_GITHUB_*` | The GitHub App (docs/code/github-app.md). |
 
-The Slack app's settings use these URLs: Event Subscriptions `…/v1/code/chat/slack/events` (bot
-events `app_mention`, `message.channels`, `message.groups`, `message.im`, `reaction_added`,
-`app_uninstalled`, `tokens_revoked`), the slash command `/roll` → `…/v1/code/chat/slack/commands`,
-and Interactivity → `…/v1/code/chat/slack/interactions`. Discord's Interactions Endpoint URL is
+The Slack app's settings are Rollie's manifest above: Event Subscriptions
+`…/v1/code/chat/slack/events` (the bot events in `BOT_EVENTS`), the slash command `/roll` →
+`…/v1/code/chat/slack/commands`, and Interactivity → `…/v1/code/chat/slack/interactions`.
+Discord's Interactions Endpoint URL is
 `…/v1/code/chat/discord/interactions`.
