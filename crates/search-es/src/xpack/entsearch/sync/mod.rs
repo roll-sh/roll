@@ -203,7 +203,8 @@ pub fn next_due(cluster: &Cluster, st: &crate::meta::ClusterState, syncs: Option
         if !syncs_here(cluster, st, id, c) {
             continue;
         }
-        // A stream connector's schedule never wakes a sleeping cluster (`stream`, "Cost").
+        // A stream connector's schedule alone never wakes a sleeping cluster: roll's control plane
+        // wakes it when the topic has records past its cursor (`stream`, "Waking").
         if syncs.is_none() && str_of(c, "service_type") == stream::SERVICE {
             continue;
         }

@@ -24,7 +24,11 @@ env, err := c.Export(ctx, "production", "", "dotenv", secrets.Unresolved())
 key, _ := secrets.GenerateKey()
 v, err = c.ResolveSealed(ctx, "production", "", "app:web", key)
 
-// Reload when the environment changes; dynamic credentials' leases are renewed meanwhile.
+// Reload when the environment changes; each dynamic credential's lease is renewed at two thirds
+// of the life it has left (a failed renewal tried again well before it ends), and with
+// RevokeOnStop the leases a change replaced, then the last ones when ctx ends, are revoked
+// (docs/secrets.md, "Renewing leases").
+err = c.Watch(ctx, "production", secrets.Watch{OnChange: func(v *secrets.Values) error { return reload(v.Values) }, RevokeOnStop: true})
 // A TOTP key's one-time code (docs/secrets.md, "TOTP keys"), or one from a seed already resolved.
 otp, err := c.TOTP(ctx, "production", "", "REGISTRY_TOTP")   // otp.Code, otp.ExpiresAt
 otp, err = secrets.TOTPAt(v.Values["REGISTRY_TOTP"], time.Now())

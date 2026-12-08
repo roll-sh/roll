@@ -19,6 +19,7 @@ import { ActiveElevations, ElevationOfferNote } from "./elevation-notes";
 import { liveThreads, SidebarAgents, threadsOf, useAgents } from "./agents";
 import { openNewProject } from "./new-project-open";
 import { ProjectIcon } from "./project-icon";
+import { SidebarBots } from "../bots/sidebar-bots";
 
 const row =
   "flex items-center gap-2.5 rounded-lg border px-2 py-1.5 transition-colors duration-150 motion-reduce:transition-none";
@@ -26,11 +27,12 @@ const row =
 /**
  * The dashboard's sidebar: the nav (Agents is a row in it), the projects (their icons, what their
  * agents are doing, this month's spend; a project's repositories are on its canvas, so code has
- * no row of its own), the agents live right now, and the month's spend across
- * everything. Agents open over the page beside it, so the sidebar stays in reach; while they're
+ * no row of its own), the bots as teammates (each one's living head and what it's doing; a bot
+ * opens in the teammate panel beside the page), the agents live right now, and the month's spend
+ * across everything. Agents open over the page beside it, so the sidebar stays in reach; while they're
  * open theirs is the nav's current row, not the page's under them.
  */
-export function Sidebar({ onSearch }: { onSearch: () => void }) {
+export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void }) {
   const ws = useWorkspace();
   const pathname = useLocation({ select: (l) => l.pathname });
   const { open: agentsOpen } = useAgentsSurface();
@@ -54,7 +56,7 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
       </div>
 
       <button
-        onClick={onSearch}
+        onClick={(e) => onSearch(e.currentTarget)}
         className="mb-4 flex h-7 items-center gap-2 rounded-lg border border-line bg-fg/[0.015] px-2 text-[12px] text-subtle transition-colors hover:border-line-2 hover:text-muted"
       >
         <Search className="size-3.5" />
@@ -68,6 +70,7 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
       <AgentsLink open={agentsOpen} />
 
       <Projects pathname={pathname} covered={agentsOpen} />
+      <SidebarBots />
       <SidebarAgents />
 
       {billing.status === "ready" ? (

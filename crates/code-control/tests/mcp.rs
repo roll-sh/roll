@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 const MCP: &str = "/v1/code/mcp";
 
 /// The tools docs/code/mcp.md lists.
-const TOOLS: [&str; 83] = [
+const TOOLS: [&str; 111] = [
     "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "create_change", "revise_change", "land", "get_change",
     "list_changes", "claim_work", "heartbeat_work", "release_work", "complete_work", "list_work", "create_work", "comment", "review", "queue_status",
     "request_ai_review", "list_agent_machines", "list_agent_threads", "create_agent_thread", "send_agent_message", "respond_agent_request",
@@ -25,17 +25,22 @@ const TOOLS: [&str; 83] = [
     "stop_preview", "retry_agent_automation_run", "enable_agent_automation", "disable_agent_automation", "delete_agent_automation", "get_agent_automation_catalog",
     "test_agent_automation",
     "list_agent_sandboxes", "stop_agent_sandbox", "get_agent_sandbox_usage",
+    "comment_change", "comment_work", "list_bots", "bot_session", "ask_bot", "bot_chat", "chat_bot", "message_bot", "stop_bot_session", "report",
+    "remember", "delegate_work", "set_work_blockers", "update_work_plan", "mentionable", "message_teammate", "teammate_replies", "make_bot", "change_bot",
+    "delete_bot", "set_bot_access", "set_bot_instructions", "pause_bot", "resume_bot", "list_routines", "make_routine", "change_routine", "remove_routine",
     "get_change_runs", "list_ci_runs", "get_ci_run", "read_ci_log", "cancel_ci_run", "rerun_ci_check", "get_ci_usage", "list_ci_runners",
 ];
 /// The agents tools (not repo-scoped: `agent_tools_drive_a_machine_like_their_routes`,
-/// `agent_tools_work_in_roll_code_like_their_routes` and `automation_tools_map_onto_their_routes`).
-const AGENT_TOOLS: usize = 25;
+/// `agent_tools_work_in_roll_code_like_their_routes`, `automation_tools_map_onto_their_routes` and
+/// `bot_tools_map_onto_their_routes`).
+const AGENT_TOOLS: usize = 47;
 /// The ones that only read (`readOnlyHint`).
-const READ_ONLY: [&str; 38] = [
+const READ_ONLY: [&str; 44] = [
     "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "get_change", "list_changes", "list_work", "queue_status", "list_refs",
     "get_commit_statuses", "get_work", "get_ai_review_pricing", "get_review_usage", "list_ai_reviews", "get_reviewer", "get_review_rules",
     "list_review_learnings", "get_repo_audit", "get_agent_automation_catalog", "list_agent_sandboxes", "get_agent_sandbox_usage",
     "list_agent_machines", "list_agent_threads", "list_agent_automations", "list_agent_automation_runs", "get_agent_automation_run",
+    "list_bots", "bot_session", "bot_chat", "mentionable", "teammate_replies", "list_routines",
     "get_change_runs", "list_ci_runs", "get_ci_run", "read_ci_log", "get_ci_usage", "list_ci_runners",
 ];
 
@@ -150,10 +155,12 @@ async fn transport_sessions_and_protocol() {
         // A model provider or a branch's remote is outside roll; a repo's own reads and writes aren't.
         let open = ["request_ai_review", "create_agent_thread", "publish_agent_thread", "retry_agent_automation_run"].contains(&t["name"].as_str().unwrap());
         // What can't be undone asks a person first: a closed change, a preview's data, an automation.
-        let destructive = ["close_change", "stop_preview", "delete_agent_automation"].contains(&t["name"].as_str().unwrap());
+        let destructive = ["close_change", "stop_preview", "delete_agent_automation", "delete_bot"].contains(&t["name"].as_str().unwrap());
         assert_eq!(t["annotations"]["destructiveHint"], destructive, "{}", t["name"]);
-        // A read, or only PUTs and DELETEs: retrying it is safe.
-        let idempotent = read_only || ["dequeue_change", "stop_preview", "release_agent_work", "delete_agent_automation"].contains(&t["name"].as_str().unwrap());
+        // A read, or only PUTs and DELETEs: retrying it is safe (a plan's `base_rev` answers the
+        // second one `stale_rev`, changing nothing).
+        let idempotent = read_only
+            || ["dequeue_change", "stop_preview", "release_agent_work", "delete_agent_automation", "set_work_blockers", "update_work_plan", "delete_bot", "set_bot_access", "set_bot_instructions", "remove_routine"].contains(&t["name"].as_str().unwrap());
         assert_eq!(t["annotations"]["idempotentHint"], idempotent, "{}", t["name"]);
         if open || ["read_file", "land", "comment"].contains(&t["name"].as_str().unwrap()) {
             assert_eq!(t["annotations"]["openWorldHint"], open, "{}", t["name"]);
@@ -1174,7 +1181,13 @@ async fn every_tool_is_authorized_like_its_route() {
                 ("apply_suggestion", json!({ "thread": th }), post(format!("/v1/code/threads/{th}/apply"), json!({})), false),
                 ("request_review", json!({ "change": ch, "reviewer": "agent:bot" }), post(format!("/v1/code/changes/{ch}/review-requests"), json!({ "reviewer": "agent:bot" })), false),
                 ("get_work", json!({ "work": wi }), get(format!("/v1/code/work/{wi}")), true),
+                ("comment_change", json!({ "change": ch, "body": "c" }), post(format!("/v1/code/changes/{ch}/comments"), json!({ "body": "c" })), false),
+                ("comment_work", json!({ "work": wi, "body": "c" }), post(format!("/v1/code/work/{wi}/comments"), json!({ "body": "c" })), false),
                 ("update_work", json!({ "work": wi, "title": "x" }), ("PATCH", format!("/v1/code/work/{wi}"), Some(json!({ "title": "x" }))), false),
+                ("delegate_work", json!({ "work": wi, "bot": "rev" }), ("PATCH", format!("/v1/code/work/{wi}"), Some(json!({ "delegate": "rev" }))), false),
+                ("set_work_blockers", json!({ "work": wi, "blocked_by": [] }), ("PUT", format!("/v1/code/work/{wi}/blockers"), Some(json!({ "blocked_by": [] }))), false),
+                ("update_work_plan", json!({ "work": wi, "text": "p", "base_rev": 0 }), ("PUT", format!("/v1/code/work/{wi}/plan"), Some(json!({ "text": "p", "base_rev": 0 }))), false),
+                ("mentionable", json!({ "repo": f.repo }), get(format!("{p}/mentionable")), true),
                 ("get_change_runs", json!({ "change": ch }), get(format!("/v1/code/changes/{ch}/runs")), true),
                 ("list_ci_runs", json!({ "repo": f.repo }), get(format!("{p}/ci/runs")), true),
                 // Who may is decided before the run is looked for.
@@ -1190,7 +1203,7 @@ async fn every_tool_is_authorized_like_its_route() {
                 assert_eq!(res["isError"], !status.is_success(), "{ctx}");
                 // What the routes allow: reads of public repos, and on a public repo another
                 // owner may comment (not approve, not write). Private repos don't exist.
-                let comments = tool == "comment" || (tool == "review" && args["verdict"] == "comment");
+                let comments = matches!(tool, "comment" | "comment_change" | "comment_work") || (tool == "review" && args["verdict"] == "comment");
                 let expected = match (*vis, reads, who) {
                     ("private", ..) => StatusCode::NOT_FOUND,
                     (_, true, _) => StatusCode::OK,
@@ -1235,6 +1248,86 @@ async fn every_tool_is_authorized_like_its_route() {
         assert_eq!(c.tool("read_file", json!({ "repo": "acme/priv", "path": "a.txt" })).await["content"], "a\n", "{who}");
         assert_eq!(c.tool("create_work", json!({ "repo": "acme/priv", "title": format!("by {who}") })).await["title"], format!("by {who}"));
     }
+}
+
+/// The bot tools (docs/code/bots.md §9.3) map onto their routes: a bot comments on a change and
+/// an issue through comment_change and comment_work (a mention in it acks as the route's does),
+/// lists its owner's bots and reads a session; another owner's token reads none of them.
+#[tokio::test]
+async fn bot_tools_map_onto_their_routes() {
+    let a = app(Some("root"));
+    let root = Some("root");
+    a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), root).await;
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "api" })), root).await;
+    a.req("POST", "/v1/code/repos/acme/api/land", Some(json!({ "message": "m", "files": { "a.txt": { "content": "a\n" } } })), root).await;
+    let (_, ch) = a.req("POST", "/v1/code/repos/acme/api/changes", Some(json!({ "title": "t", "message": "t", "files": { "a.txt": { "content": "b\n" } } })), root).await;
+    let (_, wi) = a.req("POST", "/v1/code/repos/acme/api/work", Some(json!({ "title": "w" })), root).await;
+    a.bot("acme", "bot", &["acme/api"], root).await;
+    let (_, t) = a.req("POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": "agent:bot" })), root).await;
+    let mut c = Client::new(&a, t["token"].as_str());
+    c.initialize("2025-11-25").await;
+    let posted = c.tool("comment_change", json!({ "change": ch["id"], "body": "looking", "key": "k1" })).await;
+    assert_eq!((posted["author"]["kind"].as_str(), posted["author"]["handle"].as_str(), posted["body"].as_str()), (Some("bot"), Some("bot"), Some("looking")), "{posted}");
+    assert_eq!(c.tool("comment_change", json!({ "change": ch["id"], "body": "looking", "key": "k1" })).await["id"], posted["id"], "the same key, the same comment");
+    let on_work = c.tool("comment_work", json!({ "work": format!("acme/api#{}", wi["number"]), "body": "on it" })).await;
+    assert_eq!(on_work["subject"], json!({ "kind": "work", "id": wi["id"], "repo": "acme/api" }));
+    let bots = c.tool("list_bots", json!({ "owner": "acme" })).await;
+    assert_eq!(bots["items"].as_array().unwrap().iter().map(|b| b["handle"].clone()).collect::<Vec<_>>(), [json!("bot")], "{bots}");
+    // A person's mention of their own bot leaves a session to read.
+    a.code.create_user_owner("ada", "Ada").unwrap().unwrap();
+    let (_, mine) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": "ada", "name": "app", "visibility": "private" })), root).await;
+    assert_eq!(mine["full_name"], "ada/app", "{mine}");
+    a.bot("ada", "rev", &["ada/app"], root).await;
+    let (_, at) = a.req("POST", "/v1/code/owners/ada/tokens", Some(json!({ "name": "laptop" })), root).await;
+    let (_, item) = a.req("POST", "/v1/code/repos/ada/app/work", Some(json!({ "title": "flaky" })), root).await;
+    let mut person = Client::new(&a, at["token"].as_str());
+    person.initialize("2025-11-25").await;
+    let asked = person.tool("comment_work", json!({ "work": item["id"], "body": "@rev please look" })).await;
+    assert_eq!(asked["acks"][0]["handle"], "rev", "{asked}");
+    let sessions = a.req("GET", &format!("/v1/code/work/{}/bot-sessions", item["id"].as_str().unwrap()), None, root).await.1;
+    let session = sessions[0]["id"].as_str().unwrap().to_string();
+    let read = person.tool("bot_session", json!({ "owner": "ada", "bot": "rev", "session": session })).await;
+    assert_eq!(read["turns"][0]["origin"].as_str(), Some("mention"), "{read}");
+    // message_bot, stop_bot_session, chat_bot, bot_chat and report are their routes.
+    let more = person.tool("message_bot", json!({ "owner": "ada", "bot": "rev", "session": session, "message": "and the docs", "key": "m1" })).await;
+    assert_eq!(more["session"].as_str(), Some(session.as_str()), "{more}");
+    let stopped = person.tool("stop_bot_session", json!({ "owner": "ada", "bot": "rev", "session": session })).await;
+    assert_eq!((stopped["open"].as_bool(), stopped["ended"].as_str()), (Some(false), Some("stopped")), "{stopped}");
+    let again = person.tool("ask_bot", json!({ "owner": "ada", "bot": "rev", "subject": { "kind": "work", "id": item["id"] }, "message": "once more", "key": "w2" })).await;
+    assert_eq!((again["subject"]["kind"].as_str(), again["open"].as_bool()), (Some("work"), Some(true)), "{again}");
+    let said = person.tool("chat_bot", json!({ "owner": "ada", "bot": "rev", "message": "hi", "key": "c1" })).await;
+    assert_eq!(said["origin"].as_str(), Some("chat"), "{said}");
+    let chat = person.tool("bot_chat", json!({ "owner": "ada", "bot": "rev", "limit": 5 })).await;
+    assert_eq!((chat["id"].clone(), chat["turns"][0]["id"].clone()), (said["session"].clone(), said["id"].clone()), "{chat}");
+    let refused = person.tool_err("report", json!({ "owner": "ada", "bot": "rev", "session": chat["id"], "status": "done", "summary": "x" })).await;
+    assert!(refused.contains("Only a bot's turn reports"), "{refused}");
+    let kept = person.tool("remember", json!({ "owner": "ada", "bot": "rev", "text": "ada likes small commits", "repo": "ada/app" })).await;
+    assert_eq!((kept["repo"].as_str(), kept["private"].as_bool(), kept["source"]["kind"].as_str()), (Some("ada/app"), Some(true), Some("person")), "{kept}");
+    // Making and changing bots and routines are their routes.
+    let made = person.tool("make_bot", json!({ "owner": "ada", "handle": "scribe", "role": "Writes the docs" })).await;
+    assert_eq!((made["handle"].as_str(), made["role"].as_str()), (Some("scribe"), Some("Writes the docs")), "{made}");
+    let changed = person.tool("change_bot", json!({ "owner": "ada", "bot": "scribe", "display_name": "Docs" })).await;
+    assert_eq!(changed["display_name"].as_str(), Some("Docs"), "{changed}");
+    let told = person.tool("set_bot_instructions", json!({ "owner": "ada", "bot": "scribe", "text": "Short sentences.", "base_rev": made["instructions_rev"] })).await;
+    assert_eq!(told["text"].as_str(), Some("Short sentences."), "{told}");
+    let reach = person.tool("set_bot_access", json!({ "owner": "ada", "bot": "scribe", "access": [{ "repo": "ada/app", "level": "read" }] })).await;
+    assert_eq!(reach["items"], json!([{ "repo": "ada/app", "level": "read" }]));
+    assert_eq!(person.tool("pause_bot", json!({ "owner": "ada", "bot": "scribe" })).await["state"].as_str(), Some("paused"));
+    assert_eq!(person.tool("resume_bot", json!({ "owner": "ada", "bot": "scribe" })).await["state"].as_str(), Some("active"));
+    let routine = person.tool("make_routine", json!({ "owner": "ada", "bot": "rev", "message": "Look at the open changes.", "cron": "0 9 * * 1", "only_if": "open_changes" })).await;
+    assert_eq!((routine["only_if"].as_str(), routine["once"].as_bool()), (Some("open_changes"), Some(false)), "{routine}");
+    let id = routine["id"].as_str().unwrap();
+    assert_eq!(person.tool("list_routines", json!({ "owner": "ada", "bot": "rev" })).await["items"][0]["id"].as_str(), Some(id));
+    let off = person.tool("change_routine", json!({ "owner": "ada", "bot": "rev", "id": id, "enabled": false })).await;
+    assert_eq!(off["enabled"].as_bool(), Some(false), "{off}");
+    person.tool("remove_routine", json!({ "owner": "ada", "bot": "rev", "id": id })).await;
+    assert_eq!(person.tool("list_routines", json!({ "owner": "ada", "bot": "rev" })).await["items"], json!([]));
+    person.tool("delete_bot", json!({ "owner": "ada", "bot": "scribe" })).await;
+    assert!(person.tool_err("message_teammate", json!({ "owner": "ada", "bot": "rev", "to": "scribe", "message": "hi" })).await.contains("turn"), "only a bot's turn sends");
+    // acme's bot isn't one of ada's: the routes' 404s.
+    let mut acme_bot = c;
+    assert!(acme_bot.tool_err("bot_session", json!({ "owner": "ada", "bot": "rev", "session": session })).await.starts_with("not found"));
+    assert!(acme_bot.tool_err("list_bots", json!({ "owner": "ada" })).await.starts_with("not found"));
 }
 
 /// Sessions live in control.db, so behind a load balancer without stickiness a session started
@@ -1316,6 +1409,9 @@ async fn agent_tools_drive_a_machine_like_their_routes() {
     let mut tokens = Vec::new();
     for (owner, name) in [("acme", "agent:bot"), ("eve", "t")] {
         a.req("POST", "/v1/code/owners", Some(json!({ "name": owner, "kind": "org" })), root).await;
+        if let Some(handle) = name.strip_prefix("agent:") {
+            a.bot(owner, handle, &[], root).await;
+        }
         let (_, t) = a.req("POST", &format!("/v1/code/owners/{owner}/tokens"), Some(json!({ "name": name })), root).await;
         tokens.push(t["token"].as_str().unwrap().to_string());
     }
@@ -1425,9 +1521,10 @@ async fn agent_tools_work_in_roll_code_like_their_routes() {
     let a = app(Some("root"));
     let root = Some("root");
     a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), root).await;
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "api" })), root).await;
+    a.bot("acme", "bot", &["acme/api"], root).await;
     let (_, t) = a.req("POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": "agent:bot" })), root).await;
     let token = t["token"].as_str().unwrap().to_string();
-    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "api" })), root).await;
     let (_, item) = a.req("POST", "/v1/code/repos/acme/api/work", Some(json!({ "title": "Fix it" })), root).await;
     let (_, m) = a.req("POST", "/v1/code/agents/acme/machines", Some(json!({ "name": "box" })), root).await;
     let minted = m["token"].as_str().unwrap().to_string();
@@ -1441,7 +1538,7 @@ async fn agent_tools_work_in_roll_code_like_their_routes() {
             entity: entity(json!({
                 "kind": "thread", "id": "thr_a", "project": "prj_1", "title": "fix it", "provider": "codex", "model": null,
                 "runtime_mode": "full_access", "interaction_mode": "default", "cwd": "/x-t", "status": "idle",
-                "worktree": { "path": "/x-t", "branch": "roll/fix-it", "base": "abc" },
+                "worktree": { "path": "/x-t", "branch": "bot/bot/fix-it", "base": "abc" },
                 "run_count": 1, "pending_requests": 0, "created_at": 1, "updated_at": 1
             })),
         },
@@ -1453,7 +1550,7 @@ async fn agent_tools_work_in_roll_code_like_their_routes() {
             if let RelayFrame::Command { id, command, grant, .. } = f {
                 let command = *command;
                 let result = match &command {
-                    Command::ThreadPublish { .. } => Reply::Published(Published { branch: "roll/fix-it".into(), commit: "abc".into(), change: None, url: None, landing: None }),
+                    Command::ThreadPublish { .. } => Reply::Published(Published { branch: "bot/bot/fix-it".into(), commit: "abc".into(), change: None, url: None, landing: None }),
                     _ => Reply::Created { id: "prj_new".into() },
                 };
                 let _ = seen_tx.send((command, grant));
@@ -1464,8 +1561,9 @@ async fn agent_tools_work_in_roll_code_like_their_routes() {
 
     let mut c = Client::new(&a, Some(&token));
     c.initialize("2025-11-25").await;
+    // A bot publishes only its own `bot/<handle>/…` branches (docs/code/bots.md §4.2).
     let published = c.tool("publish_agent_thread", json!({ "owner": "acme", "machine": "box", "thread": "thr_a", "message": "Fix it" })).await;
-    assert_eq!((published["type"].as_str(), published["branch"].as_str()), (Some("published"), Some("roll/fix-it")), "{published}");
+    assert_eq!((published["type"].as_str(), published["branch"].as_str()), (Some("published"), Some("bot/bot/fix-it")), "{published}");
     let (cmd, grant) = seen.recv().await.unwrap();
     assert!(matches!(cmd, Command::ThreadPublish { ref message, land: false, .. } if message == "Fix it"), "{cmd:?}");
     let grant = grant.expect("a grant");
@@ -1508,6 +1606,7 @@ async fn automation_tools_map_onto_their_routes() {
     let a = app(Some("root"));
     let root = Some("root");
     a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), root).await;
+    a.bot("acme", "bot", &[], root).await;
     let mut tokens = Vec::new();
     for name in ["me", "agent:bot"] {
         let (_, t) = a.req("POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": name })), root).await;
@@ -1574,6 +1673,7 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare",
         "get_change", "list_changes", "revise_change", "update_change", "close_change", "start_preview", "enqueue_change", "set_change_lane", "queue_status",
         "list_work", "get_work", "claim_work", "heartbeat_work", "update_work", "complete_work", "release_work", "claim_agent_work",
+        "delegate_work", "set_work_blockers",
         "resolve_thread", "reopen_thread", "request_review", "get_commit_statuses",
         // A learning from before an outsider's reply stopped becoming one.
         "list_review_learnings",
@@ -1630,6 +1730,32 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         ("list_agent_sandboxes", "the owner's agents"),
         ("stop_agent_sandbox", "the owner's agents"),
         ("get_agent_sandbox_usage", "the owner's agents"),
+        ("comment_change", "the caller's own comment, as posted"),
+        ("comment_work", "the caller's own comment, as posted"),
+        ("list_bots", "the owner's bots, as its admins set them up"),
+        ("mentionable", "names: people's and bots' own, set by them or their admins"),
+        ("bot_session", "turns start only from a writer's words (docs/code/bots.md §7.2)"),
+        ("ask_bot", "the caller's own words, and only a writer's start a turn (docs/code/bots.md §7.2)"),
+        ("message_bot", "the caller's own words, and only a writer's start a turn (docs/code/bots.md §7.2)"),
+        ("bot_chat", "the caller's own chat: their words and the bot's answers to them"),
+        ("chat_bot", "the caller's own words, in their own chat"),
+        ("stop_bot_session", "the session as it ends"),
+        ("report", "nothing: the bot's own report goes in"),
+        ("remember", "the note as kept, from the bot or its admins"),
+        ("update_work_plan", "the plan as its goal's lead or a writer wrote it"),
+        ("message_teammate", "the bot's own message, sent for its person"),
+        ("teammate_replies", "other bots' answers, to turns that started only from a writer's words (docs/code/bots.md §7.2)"),
+        ("make_bot", "the bot as made, by its admins or for one"),
+        ("change_bot", "the bot as its admins set it up"),
+        ("delete_bot", "nothing, or the approval it asks"),
+        ("set_bot_access", "what the bot may reach, or the approval it asks"),
+        ("set_bot_instructions", "the instructions as its admins wrote them"),
+        ("pause_bot", "the bot's state"),
+        ("resume_bot", "the bot's state"),
+        ("list_routines", "routines as the people who manage the bot set them up"),
+        ("make_routine", "the routine as made"),
+        ("change_routine", "the routine as changed"),
+        ("remove_routine", "nothing"),
     ];
     let mut tools: Vec<&str> = code_control::mcp::ROUTES.iter().map(|r| r.0).collect();
     tools.dedup();
@@ -1676,6 +1802,7 @@ async fn ci_tools_map_onto_their_routes() {
     let job = code_control::ci::Job { repo: &r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&change), base: None, only: None, probe: false, changes: &[change.number], rerun: None };
     a.code.ci_check(&job, &FailsTwoLines, &|| true, &|_| {}).await.unwrap();
     a.code.set_runner(std::sync::Arc::new(FailsTwoLines));
+    a.bot("acme", "bot", &["acme/web"], root).await;
     let mut tokens = Vec::new();
     for name in ["me", "agent:bot"] {
         let (_, t) = a.req("POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": name })), root).await;

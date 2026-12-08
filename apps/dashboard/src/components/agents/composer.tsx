@@ -863,7 +863,7 @@ export function Composer({
                 disabled={busy || !machineOnline || !hasText}
                 aria-label="Update queued message"
                 title="Update queued message"
-                className="grid size-8 shrink-0 place-items-center rounded-full bg-accent text-white shadow-xs transition-[transform,background-color,opacity] duration-150 enabled:hover:scale-105 enabled:active:scale-[0.97] disabled:bg-fg/[0.12] disabled:text-subtle motion-reduce:transition-none"
+                className="grid size-8 shrink-0 place-items-center rounded-full bg-accent text-white shadow-xs transition-[scale,background-color,opacity] duration-150 enabled:hover:scale-105 enabled:active:scale-[0.97] disabled:bg-fg/[0.12] disabled:text-subtle motion-reduce:transition-none"
               >
                 <Check className="size-4" />
               </button>
@@ -925,7 +925,7 @@ export function Composer({
                       ? "Send the queued messages"
                       : undefined
                 }
-                className="grid size-8 shrink-0 place-items-center rounded-full bg-accent text-white shadow-xs transition-[transform,background-color,opacity] duration-150 enabled:hover:scale-105 enabled:active:scale-[0.97] disabled:bg-fg/[0.12] disabled:text-subtle motion-reduce:transition-none"
+                className="grid size-8 shrink-0 place-items-center rounded-full bg-accent text-white shadow-xs transition-[scale,background-color,opacity] duration-150 enabled:hover:scale-105 enabled:active:scale-[0.97] disabled:bg-fg/[0.12] disabled:text-subtle motion-reduce:transition-none"
               >
                 {busy ? (
                   <span className="size-3.5 animate-spin rounded-full border-2 border-current border-t-transparent motion-reduce:animate-none" aria-hidden />

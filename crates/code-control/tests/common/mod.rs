@@ -23,11 +23,13 @@ pub fn app(admin_token: Option<&str>) -> App {
 }
 
 /// roll's accounts as linking asks them: a session that proved who it is lately (every one but
-/// `ses_old`), and what the accounts were mailed.
+/// `ses_old`), what the accounts were mailed, and the people who can sign in.
 #[derive(Default)]
 pub struct People {
     /// (the account, the subject, the text)
     pub mailed: parking_lot::Mutex<Vec<(String, String, String)>>,
+    /// The accounts (`usr_…`) that can sign in, with their roll code owner (`own_…`).
+    pub owners: parking_lot::Mutex<std::collections::BTreeMap<String, String>>,
 }
 
 impl roll_auth::Sessions for People {
@@ -43,6 +45,11 @@ impl roll_auth::Sessions for People {
     fn tell<'a>(&'a self, user: &'a str, subject: &'a str, text: &'a str) -> roll_auth::BoxFuture<'a, Result<(), String>> {
         self.mailed.lock().push((user.into(), subject.into(), text.into()));
         Box::pin(async { Ok(()) })
+    }
+    fn person<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::SignedIn>, String>> {
+        let owner = self.owners.lock().get(user).cloned();
+        let handle = user.trim_start_matches("usr_").to_string();
+        Box::pin(async move { Ok(owner.map(|o| roll_auth::SignedIn { user: user.into(), handle, admin: false, code_owner: Some(o), session: String::new() })) })
     }
 }
 
@@ -120,6 +127,16 @@ impl App {
         let (s, _) = self.req("POST", "/v1/code/owners", Some(json!({ "name": owner, "kind": "org" })), None).await;
         assert!(s.is_success() || s == StatusCode::CONFLICT);
         self.ok("POST", "/v1/code/repos", Some(json!({ "owner": owner, "name": name }))).await
+    }
+
+    /// A bot of `owner` named `handle` (docs/code/bots.md), made by `token` (who manages the
+    /// owner): an `agent:<handle>` token needs one. It may write `repos` (`owner/name`). A bot
+    /// made before (a world opened again) is left as it is.
+    pub async fn bot(&self, owner: &str, handle: &str, repos: &[&str], token: Option<&str>) {
+        let access: Vec<Value> = repos.iter().map(|r| json!({ "repo": r, "level": "write" })).collect();
+        let body = json!({ "handle": handle, "provider": "claude", "home": { "kind": "sandbox" }, "instructions": "", "access": access });
+        let (s, v) = self.req("POST", &format!("/v1/code/agents/{owner}/bots"), Some(body), token).await;
+        assert!(s == StatusCode::CREATED || v["code"] == "handle_taken", "making bot {owner}/{handle}: {s} {v}");
     }
 
     /// Bind the router on a port (for the git CLI); returns `http://127.0.0.1:port`.

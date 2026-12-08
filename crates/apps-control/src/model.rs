@@ -45,6 +45,12 @@ pub enum Source {
 
 impl Source {
     pub fn check(&self) -> Result<()> {
+        self.check_for(None)
+    }
+
+    /// [`Source::check`], with roll's own registry's host (roll packages), which roll vouches
+    /// for and resolves in process: never refused as a private one.
+    pub fn check_for(&self, roll_registry: Option<&str>) -> Result<()> {
         match self {
             Source::Repo { repo, root } => {
                 let ok = repo.split_once('/').is_some_and(|(o, n)| !o.is_empty() && !n.is_empty() && !n.contains('/')) && repo.len() <= 200;
@@ -65,6 +71,7 @@ impl Source {
                 // private network (it would speak plain HTTP to loopback, and say what answered).
                 if let Some(host) = registry_host(image)
                     && private_host(host)
+                    && roll_registry.is_none_or(|r| registry_key(r) != registry_key(host))
                 {
                     return Err(Error::BadRequest(format!("source.image: {host} isn't a public registry")));
                 }

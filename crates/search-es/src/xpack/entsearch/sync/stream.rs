@@ -30,11 +30,15 @@
 //!   dead-lettered by its partition and offset (`RollStreams::oversized`) and the pipe goes on. A
 //!   job stops, completed, once it has caught up, read [`JOB_RECORDS`] records (or the node's
 //!   `max_docs_per_sync`) or run [`JOB_SLICE`], and the next job goes on from its cursor.
-//! - **Cost.** Its schedule never wakes a sleeping cluster ([`super::next_due`]), and a running
-//!   sync never counts as the cluster's use: past the cluster's idle timeout it stops after its page
-//!   ([`super::Syncs::yield_streams`]) and the cluster sleeps. A job that found nothing new leaves no
-//!   job record and runs no refresh. A link that keeps failing is tried again later and later
-//!   (one job record a streak: [`super::backoff_streak`]).
+//! - **Cost.** Its schedule never wakes a sleeping cluster by itself ([`super::next_due`]), and a
+//!   running sync never counts as the cluster's use: past the cluster's idle timeout it stops after
+//!   its page ([`super::Syncs::yield_streams`]) and the cluster sleeps. A job that found nothing new
+//!   leaves no job record and runs no refresh. A link that keeps failing is tried again later and
+//!   later (one job record a streak: [`super::backoff_streak`]).
+//! - **Waking.** As the cluster unloads, roll's control plane keeps each linked connector's
+//!   [`Wake`] (its link, cursor and schedule) in its catalog; when the schedule fires its job-wake
+//!   sweep asks roll streams where the topic's partitions end, opening none, and wakes the cluster
+//!   only when [`has_news`] says a read from the cursor would get records.
 
 use super::{Sink, Stop, capped, enc};
 use crate::json::{Map, Value};
@@ -198,6 +202,82 @@ pub fn forget_links(st: &mut crate::meta::ClusterState, now_ms: i64) -> crate::e
 /// Connector `id`'s link, if roll's control plane made one.
 pub fn link_of(st: &crate::meta::ClusterState, id: &str) -> Option<Link> {
     st.metadata.xpack.get(super::RECORDS, id)?.get(LINK).and_then(Link::parse)
+}
+
+/// A sleeping cluster's linked connector, as its control plane keeps it to know when to wake it.
+#[derive(Clone, Debug)]
+pub struct Wake {
+    pub connector: String,
+    pub link: Link,
+    /// The stream's own cursor (`p.o,…`); `None` before its first read.
+    pub cursor: Option<String>,
+    pub start: Start,
+    /// Its schedules' Quartz crons: when it looks again ([`next_look`]).
+    pub crons: Vec<String>,
+    /// When its schedule fires next (Unix ms; `0`: at once).
+    pub due: i64,
+}
+
+/// The cluster's linked `roll_stream` connectors that a schedule runs, each still configured to
+/// read what it was linked to: what a wake can be for.
+pub fn wakes(cluster: &crate::cluster::Cluster, st: &crate::meta::ClusterState) -> Vec<Wake> {
+    let mut out = Vec::new();
+    for (id, c) in st.metadata.xpack.iter(super::CONNECTORS) {
+        if super::str_of(c, "service_type") != SERVICE || !super::syncs_here(cluster, st, id, c) {
+            continue;
+        }
+        let Some(link) = link_of(st, id) else { continue };
+        let value = |k: &str| c.pointer(&["configuration", k, "value"]).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty());
+        if value("stream") != Some(link.stream.as_str()) || value("topic") != Some(link.topic.as_str()) {
+            continue;
+        }
+        let schedules = super::schedules(c);
+        let due = schedules
+            .iter()
+            .filter_map(|(kind, cron)| match super::anchor(st, id, kind) {
+                None => Some(0),
+                Some(a) => super::next_fire(cron, a),
+            })
+            .min();
+        let Some(due) = due else { continue };
+        out.push(Wake {
+            connector: id.clone(),
+            link,
+            cursor: c.pointer(&["sync_cursor", "cursor"]).and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_string),
+            start: if value("start") == Some("latest") { Start::Latest } else { Start::Earliest },
+            crons: schedules.into_iter().map(|(_, cron)| cron).collect(),
+            due,
+        });
+    }
+    out
+}
+
+/// When a connector with schedules `crons` looks next after `after` (Unix ms).
+pub fn next_look(crons: &[String], after: i64) -> Option<i64> {
+    crons.iter().filter_map(|c| super::next_fire(c, after)).min()
+}
+
+/// A cursor's offsets by partition (`p.o,…`; anything else in it is skipped).
+pub fn positions(cursor: Option<&str>) -> std::collections::BTreeMap<i32, i64> {
+    cursor.iter().flat_map(|c| c.split(',')).filter_map(|x| x.split_once('.')).filter_map(|(p, o)| Some((p.parse().ok()?, o.parse().ok()?))).collect()
+}
+
+/// Whether a read from `cursor` would get records of a topic whose partitions stand at `ends`
+/// (partition, log start, end): some partition ends past where the read starts it. That is the
+/// cursor's offset, but never before the log start retention left; a partition the cursor doesn't
+/// name from its log start; and with no cursor yet, where `start` says. A cursor past a
+/// partition's end (a topic made again) or behind what retention dropped never counts by itself,
+/// so a wake whose sync reads nothing isn't asked for again.
+pub fn has_news(cursor: Option<&str>, start: Start, ends: &[(i32, i64, i64)]) -> bool {
+    let at = positions(cursor);
+    ends.iter().any(|&(p, log_start, end)| {
+        let from = match at.get(&p) {
+            Some(&o) => o.max(log_start),
+            None if cursor.is_none() && start == Start::Latest => end,
+            None => log_start,
+        };
+        end > from
+    })
 }
 
 /// What a page's records become.
@@ -541,4 +621,24 @@ async fn commit(sink: &mut Sink<'_>, cid: &str, cursor: &str) -> Result<(), Stop
         .map_err(|e| Stop::Failed(format!("the connector's cursor can't be saved: {}", e.reason())))?;
     sink.beat = Instant::now();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Start, has_news};
+
+    #[test]
+    fn news_is_only_what_a_read_from_the_cursor_gets() {
+        // Behind the end: news.
+        assert!(has_news(Some("0.3,1.5"), Start::Earliest, &[(0, 0, 3), (1, 0, 6)]));
+        assert!(!has_news(Some("0.3,1.5"), Start::Earliest, &[(0, 0, 3), (1, 0, 5)]));
+        // Past the end (a topic made again under the name) or behind what retention dropped: none.
+        assert!(!has_news(Some("0.90"), Start::Earliest, &[(0, 0, 5)]));
+        assert!(!has_news(Some("0.2"), Start::Earliest, &[(0, 7, 7)]));
+        // A partition the cursor doesn't name (the topic grew) reads from its start.
+        assert!(has_news(Some("0.3"), Start::Earliest, &[(0, 0, 3), (1, 0, 1)]));
+        // No cursor yet: from the start, or from the end for `latest`.
+        assert!(has_news(None, Start::Earliest, &[(0, 0, 1)]));
+        assert!(!has_news(None, Start::Latest, &[(0, 0, 1)]));
+    }
 }

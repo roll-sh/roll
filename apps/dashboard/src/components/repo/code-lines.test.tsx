@@ -77,11 +77,39 @@ describe("CodeLines: the blame gutter", () => {
     ]);
     expect(links[1]).toHaveAttribute("title", "Tune gamma\ngrace · cs_bbbbbbbbbbbb");
     // Runs alternate bands and get a divider (but not above the first line).
-    expect(cells.map((td) => td.classList.contains("bg-panel-2/50"))).toEqual([false, false, true, false, false, true]);
-    expect(cells.map((td) => td.classList.contains("border-t"))).toEqual([false, false, true, true, false, true]);
+    expect(cells.map((td) => td.hasAttribute("data-band"))).toEqual([false, false, true, false, false, true]);
+    expect(cells.map((td) => td.hasAttribute("data-run"))).toEqual([false, false, true, true, false, true]);
     // The code itself is unchanged.
     expect(within(lineCell(3)).getByText("gamma")).toBeInTheDocument();
     expect(screen.queryByText(/History is long|binary files/)).toBeNull();
   });
 
+});
+
+describe("CodeLines: selecting lines", () => {
+  it("puts the range in the address, copies its lines from the bar, and clears on Escape", async () => {
+    const u = userEvent.setup();
+    render(<CodeLines tokens={null} text={TEXT} permalink="/acme/web/blob/cs_1/src/app.ts" />);
+    expect(screen.queryByRole("toolbar", { name: "Selected lines" })).toBeNull();
+    const number = (n: number) => lineCell(n).querySelector("td[data-n]")!;
+
+    await u.click(number(2));
+    expect(window.location.hash).toBe("#L2");
+    await u.keyboard("{Shift>}");
+    await u.click(number(4));
+    await u.keyboard("{/Shift}");
+    expect(window.location.hash).toBe("#L2-L4");
+    expect([1, 2, 3, 4, 5].map((n) => lineCell(n).hasAttribute("data-selected"))).toEqual([false, true, true, true, false]);
+
+    const bar = screen.getByRole("toolbar", { name: "Selected lines" });
+    expect(within(bar).getByText("Lines 2–4")).toBeInTheDocument();
+    await u.click(within(bar).getByRole("button", { name: "Copy lines" }));
+    expect(await navigator.clipboard.readText()).toBe("beta\ngamma\ndelta");
+    await u.click(within(bar).getByRole("button", { name: "Copy permalink" }));
+    expect(await navigator.clipboard.readText()).toBe(`${window.location.origin}/acme/web/blob/cs_1/src/app.ts#L2-L4`);
+
+    await u.keyboard("{Escape}");
+    expect(window.location.hash).toBe("");
+    expect(screen.queryByRole("toolbar", { name: "Selected lines" })).toBeNull();
+  });
 });

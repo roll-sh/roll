@@ -1,40 +1,53 @@
-import { ChevronRight, File, FileSymlink, Folder, FolderGit2, PanelLeftClose, PanelLeftOpen } from "lucide-react";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useNavigate, useRouterState } from "@tanstack/react-router";
+import { ChevronRight, Search, X } from "lucide-react";
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { Link } from "@/components/link";
 import { codeApi, type TreeEntry } from "@/lib/code-api";
+import { Connecting } from "../ui";
+import { byKindThenName, EntryIcon } from "./entry-icon";
+import { Highlighted, loadPaths, matchPaths, type AllPaths } from "./finder";
 import { blobHref, treeHref } from "./paths";
 
-/** Directories read so far, by `repo@rev:path`: going from file to file never asks twice. */
-const listed = new Map<string, Promise<TreeEntry[]>>();
+/** Directories read so far, by `repo@rev:path`: going from file to file never asks twice, and a tree drawn again has them at once. */
+const reading = new Map<string, Promise<TreeEntry[]>>();
+const listed = new Map<string, TreeEntry[]>();
 function list(repo: string, rev: string, path: string) {
   const key = `${repo}@${rev}:${path}`;
-  let p = listed.get(key);
+  let p = reading.get(key);
   if (!p) {
     p = codeApi.tree(repo, rev, path).then(
-      (t) => [...t.entries].sort((a, b) => Number(b.kind === "dir") - Number(a.kind === "dir") || a.name.localeCompare(b.name, "en", { numeric: true })),
+      (t) => {
+        const entries = [...t.entries].sort(byKindThenName);
+        listed.set(key, entries);
+        return entries;
+      },
       (e) => {
-        listed.delete(key);
+        reading.delete(key);
         throw e;
       },
     );
-    listed.set(key, p);
+    reading.set(key, p);
   }
   return p;
 }
 
-// Whether the tree is open: this browser's choice, kept (a convenience, so a failed read is "open").
+/** Which folders are open and how far the tree is scrolled, by `repo@rev`: a file page and a folder page draw the same tree. */
+const unfolded = new Map<string, Set<string>>();
+const scrolled = new Map<string, number>();
+
+// Whether the tree is shown: this browser's choice, kept (a convenience, so a failed read is "shown").
 const KEY = "roll.repo.tree";
 const changed = new Set<() => void>();
-function readOpen() {
+function readShown() {
   try {
     return localStorage.getItem(KEY) !== "0";
   } catch {
     return true;
   }
 }
-function setOpen(open: boolean) {
+export function showTree(shown: boolean) {
   try {
-    localStorage.setItem(KEY, open ? "1" : "0");
+    localStorage.setItem(KEY, shown ? "1" : "0");
   } catch {
     // Storage off: the choice lasts this page.
   }
@@ -44,6 +57,7 @@ const subscribe = (f: () => void) => {
   changed.add(f);
   return () => changed.delete(f);
 };
+export const useTreeShown = () => useSyncExternalStore(subscribe, readShown, () => true);
 
 /** The ancestors of `path` (and it, for a directory): what opens to show where you are. */
 const ancestors = (path: string, dir: boolean) => {
@@ -52,56 +66,241 @@ const ancestors = (path: string, dir: boolean) => {
   return Array.from({ length: n }, (_, i) => parts.slice(0, i + 1).join("/"));
 };
 
+interface TreeState {
+  repo: string;
+  rev: string;
+  /** The entry the page shows, or the one a click is on its way to. */
+  current: string;
+  /** Clicked and still loading: somewhere other than the page. */
+  going: string | null;
+  go: (path: string) => void;
+  open: Set<string>;
+  toggle: (path: string, to?: boolean) => void;
+}
+const Tree = createContext<TreeState | null>(null);
+
 /**
- * The repository's files beside a file or a directory on wide screens, as GitHub has it: open
- * to where you are, every directory read when it's first opened, the current entry marked. It
- * folds away to a button (kept per browser); phones never see it (the breadcrumbs do its job).
+ * The repository's files, beside a file or a folder: open to where you are, each folder read when
+ * it's first opened, the current entry marked the moment it's clicked. The field on top filters
+ * every path at this revision (Enter opens the best match). The arrows walk it: up and down from
+ * row to row, right to open a folder, left to fold it or go to its parent. What's open and how far
+ * it's scrolled survive the page changing under it. `action` is its corner button (hide, or close).
  */
-export function FileTree({ repo, rev, path, dir }: { repo: string; rev: string; path: string; dir: boolean }) {
-  const open = useSyncExternalStore(subscribe, readOpen, () => true);
-  if (!open) {
-    return (
-      <div className="hidden shrink-0 xl:block">
-        <button
-          type="button"
-          onClick={() => setOpen(true)}
-          aria-label="Show the file tree"
-          title="Show the file tree"
-          className="sticky top-24 grid size-9 place-items-center rounded-lg border border-line bg-panel text-subtle transition-colors hover:border-line-2 hover:text-fg"
-        >
-          <PanelLeftOpen className="size-4" />
-        </button>
-      </div>
-    );
+export function TreePanel({
+  repo,
+  rev,
+  path,
+  dir,
+  action,
+  inset = false,
+  className = "",
+}: {
+  repo: string;
+  rev: string;
+  path: string;
+  dir: boolean;
+  action?: ReactNode;
+  /** Down the window's left edge: its rows start where the header's logo does. */
+  inset?: boolean;
+  className?: string;
+}) {
+  const navigate = useNavigate();
+  const key = `${repo}@${rev}`;
+  const [, redraw] = useReducer((n: number) => n + 1, 0);
+  let open = unfolded.get(key);
+  if (!open) unfolded.set(key, (open = new Set()));
+  // Arriving somewhere opens the folders it's in, once: they fold again when asked to.
+  const arrived = useRef("");
+  if (arrived.current !== `${key}:${path}`) {
+    arrived.current = `${key}:${path}`;
+    for (const a of ancestors(path, dir)) open.add(a);
   }
+  const [going, setGoing] = useState<string | null>(null);
+  // A click marks its row at once; the mark is the page's again when the navigation ends, wherever it ended.
+  const pending = useRouterState({ select: (s) => s.status === "pending" });
+  useEffect(() => {
+    if (!pending) setGoing(null);
+  }, [pending, key, path]);
+  const [q, setQ] = useState("");
+  const best = useRef<string | null>(null);
+  const field = useRef<HTMLInputElement>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (scroller.current) scroller.current.scrollTop = scrolled.get(key) ?? 0;
+  }, [key]);
+
+  const folders = open;
+  const state = useMemo<TreeState>(
+    () => ({
+      repo,
+      rev,
+      current: going ?? path,
+      going: going === path ? null : going,
+      go: setGoing,
+      open: folders,
+      toggle: (p, to) => {
+        if (to ?? !folders.has(p)) folders.add(p);
+        else folders.delete(p);
+        redraw();
+      },
+    }),
+    [repo, rev, path, going, folders],
+  );
+
+  const keys = (e: KeyboardEvent<HTMLDivElement>) => {
+    const stops = [...e.currentTarget.querySelectorAll<HTMLElement>("[data-stop]")];
+    const at = stops.indexOf(document.activeElement as HTMLElement);
+    if (at < 0) return;
+    const el = stops[at];
+    const folder = el.dataset.dir;
+    const own = el.dataset.path;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      stops[Math.min(stops.length - 1, Math.max(0, at + (e.key === "ArrowDown" ? 1 : -1)))]?.focus();
+    } else if (e.key === "ArrowRight" && folder != null && !folders.has(folder)) {
+      e.preventDefault();
+      state.toggle(folder, true);
+    } else if (e.key === "ArrowLeft" && own != null) {
+      if (folder != null && folders.has(folder)) {
+        e.preventDefault();
+        state.toggle(folder, false);
+      } else if (own.includes("/")) {
+        e.preventDefault();
+        stops.find((s) => s.dataset.path === own.slice(0, own.lastIndexOf("/")))?.focus();
+      }
+    } else if (e.key === "Enter" && el === field.current && best.current) {
+      e.preventDefault();
+      setGoing(best.current);
+      navigate({ href: blobHref(repo, rev, best.current) });
+    } else if (e.key === "Escape" && el === field.current && q) {
+      e.preventDefault();
+      e.stopPropagation();
+      setQ("");
+    }
+  };
+
   return (
-    <aside aria-label="Files" className="hidden w-72 shrink-0 xl:block">
-      <div className="sticky top-24 flex max-h-[calc(100svh-7rem)] flex-col overflow-hidden rounded-xl border border-line bg-panel">
-        <div className="flex h-10 shrink-0 items-center gap-2 border-b border-line pr-1.5 pl-3.5 text-[12.5px]">
-          <span className="font-medium">Files</span>
-          <button
-            type="button"
-            onClick={() => setOpen(false)}
-            aria-label="Hide the file tree"
-            title="Hide the file tree"
-            className="ml-auto grid size-7 place-items-center rounded-md text-subtle transition-colors hover:bg-fg/[0.05] hover:text-fg"
-          >
-            <PanelLeftClose className="size-4" />
-          </button>
+    <Tree.Provider value={state}>
+      <div className={`flex min-h-0 flex-col overflow-hidden ${className}`} onKeyDown={keys}>
+        <div className={`flex h-12 shrink-0 items-center gap-1 border-b border-line pr-2 ${inset ? "pl-3 sm:pl-5 lg:pl-11" : "pl-3"}`}>
+          <label className="flex min-w-0 flex-1 items-center gap-2">
+            <Search className="size-3.5 shrink-0 text-subtle" />
+            <input
+              ref={field}
+              data-stop
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              placeholder="Filter files"
+              aria-label="Filter files"
+              spellCheck={false}
+              autoComplete="off"
+              className="h-8 min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-subtle"
+            />
+          </label>
+          {q && (
+            <button
+              type="button"
+              onClick={() => {
+                setQ("");
+                field.current?.focus();
+              }}
+              aria-label="Clear the filter"
+              className="grid size-7 shrink-0 place-items-center rounded-md text-subtle transition-colors hover:bg-fg/[0.06] hover:text-fg"
+            >
+              <X className="size-3.5" />
+            </button>
+          )}
+          {action}
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto py-1.5 [scrollbar-width:thin]">
-          <Level repo={repo} rev={rev} dir="" depth={0} current={path} openAt={ancestors(path, dir)} />
+        <div
+          ref={scroller}
+          onScroll={(e) => !q && scrolled.set(key, e.currentTarget.scrollTop)}
+          className={`min-h-0 flex-1 overflow-y-auto overscroll-contain py-2 pr-3 [scrollbar-width:thin] ${inset ? "pl-1.5 sm:pl-3.5 lg:pl-[2.375rem]" : "pl-1.5"}`}
+        >
+          {q.trim() ? <Matches q={q} best={best} /> : <Level dir="" />}
         </div>
       </div>
-    </aside>
+    </Tree.Provider>
   );
 }
 
-function Level({ repo, rev, dir, depth, current, openAt }: { repo: string; rev: string; dir: string; depth: number; current: string; openAt: string[] }) {
-  const [entries, setEntries] = useState<TreeEntry[] | null>(null);
+/** What the filter finds, among every path at this revision: the name, then where it is. */
+function Matches({ q, best }: { q: string; best: RefObject<string | null> }) {
+  const t = useContext(Tree)!;
+  const [all, setAll] = useState<AllPaths | null>(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     let alive = true;
+    loadPaths(t.repo, t.rev).then(
+      (p) => alive && setAll(p),
+      () => alive && setFailed(true),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [t.repo, t.rev]);
+  const results = useMemo(() => (all ? matchPaths(all.paths, q, 80) : []), [all, q]);
+  useEffect(() => {
+    best.current = results[0]?.path ?? null;
+    return () => {
+      best.current = null;
+    };
+  }, [results, best]);
+
+  if (failed) return <p className="px-2 py-2 text-[12.5px] text-subtle">Couldn&apos;t read the files.</p>;
+  if (!all)
+    return (
+      <div className="px-2 py-2">
+        <Connecting shape="lines" rows={3} label="Reading the tree…" />
+      </div>
+    );
+  if (results.length === 0) return <p className="px-2 py-2 text-[12.5px] text-subtle">No file matches “{q.trim()}”.</p>;
+  return (
+    <ul>
+      {results.map((r) => {
+        const slash = r.path.lastIndexOf("/");
+        const name = r.path.slice(slash + 1);
+        const here = r.path === t.current;
+        return (
+          <li key={r.path}>
+            <Link
+              data-stop
+              href={blobHref(t.repo, t.rev, r.path)}
+              onClick={() => t.go(r.path)}
+              aria-current={here ? "page" : undefined}
+              title={r.path}
+              className={`flex items-center gap-2 rounded-md px-2 py-1 outline-none transition-colors duration-100 focus-visible:bg-fg/[0.06] ${
+                here ? "bg-fg/[0.08]" : "hover:bg-fg/[0.05]"
+              }`}
+            >
+              <EntryIcon kind="file" name={name} />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[12.5px] text-muted">
+                  <Highlighted text={name} hits={r.hits.filter((h) => h > slash).map((h) => h - slash - 1)} />
+                </span>
+                {slash > 0 && (
+                  <span className="block truncate font-mono text-[10.5px] text-subtle">
+                    <Highlighted text={r.path.slice(0, slash)} hits={r.hits.filter((h) => h < slash)} />
+                  </span>
+                )}
+              </span>
+            </Link>
+          </li>
+        );
+      })}
+      {all.truncated && <li className="px-2 pt-2 pb-1 text-[11px] text-subtle">Large tree: matches from its first part.</li>}
+    </ul>
+  );
+}
+
+function Level({ dir }: { dir: string }) {
+  const { repo, rev } = useContext(Tree)!;
+  const key = `${repo}@${rev}:${dir}`;
+  const [entries, setEntries] = useState<TreeEntry[] | null>(() => listed.get(key) ?? null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    setFailed(false);
     list(repo, rev, dir).then(
       (e) => alive && setEntries(e),
       () => alive && setFailed(true),
@@ -110,41 +309,54 @@ function Level({ repo, rev, dir, depth, current, openAt }: { repo: string; rev: 
       alive = false;
     };
   }, [repo, rev, dir]);
-  const pad = { paddingLeft: 10 + depth * 14 };
-  if (failed) return <p className="py-1 text-[12px] text-subtle" style={pad}>Couldn&apos;t read this folder.</p>;
+  if (failed) return <p className="px-2 py-1 text-[12px] text-subtle">Couldn&apos;t read this folder.</p>;
   if (!entries)
     return (
-      <div className="space-y-1.5 py-1" style={pad} aria-hidden>
+      <div className="space-y-2 px-2 py-1.5" aria-hidden>
         {[60, 45, 70].map((w) => (
-          <div key={w} className="h-3 rounded bg-panel-2" style={{ width: `${w}%` }} />
+          <div key={w} className="h-3 rounded bg-fg/[0.06]" style={{ width: `${w}%` }} />
         ))}
       </div>
     );
+  if (entries.length === 0) return <p className="px-2 py-1 text-[12px] text-subtle">Empty.</p>;
   return (
     <ul>
       {entries.map((e) => (
-        <Row key={e.path} repo={repo} rev={rev} entry={e} depth={depth} current={current} openAt={openAt} />
+        <Row key={e.path} entry={e} />
       ))}
     </ul>
   );
 }
 
-function Row({ repo, rev, entry: e, depth, current, openAt }: { repo: string; rev: string; entry: TreeEntry; depth: number; current: string; openAt: string[] }) {
+function Row({ entry: e }: { entry: TreeEntry }) {
+  const t = useContext(Tree)!;
   const isDir = e.kind === "dir";
-  const [expanded, setExpanded] = useState(() => isDir && openAt.includes(e.path));
-  const here = e.path === current;
+  const expanded = isDir && t.open.has(e.path);
+  const here = e.path === t.current;
+  const loading = here && t.going === e.path;
   const ref = useRef<HTMLAnchorElement>(null);
   useEffect(() => {
     if (here) ref.current?.scrollIntoView({ block: "nearest" });
   }, [here]);
-  const Icon = isDir ? Folder : e.kind === "symlink" ? FileSymlink : e.kind === "submodule" ? FolderGit2 : File;
+  const href = isDir ? treeHref(t.repo, t.rev, e.path) : e.kind === "submodule" ? null : blobHref(t.repo, t.rev, e.path);
+  const body = (
+    <>
+      <EntryIcon kind={e.kind} name={e.name} open={expanded} />
+      <span className={`truncate ${loading ? "shimmer" : ""}`}>{e.name}</span>
+    </>
+  );
   return (
     <li>
-      <div className={`group flex h-7 items-center rounded-md mx-1.5 transition-colors ${here ? "bg-fg/[0.08] text-fg" : "text-muted hover:bg-fg/[0.04] hover:text-fg"}`} style={{ paddingLeft: 4 + depth * 14 }}>
+      <div
+        className={`flex h-7 items-center rounded-lg pl-0.5 transition-colors duration-100 ${
+          here ? "bg-fg/[0.08] text-fg" : "text-muted hover:bg-fg/[0.05] hover:text-fg has-focus-visible:bg-fg/[0.05] has-focus-visible:text-fg"
+        }`}
+      >
         {isDir ? (
           <button
             type="button"
-            onClick={() => setExpanded((x) => !x)}
+            tabIndex={-1}
+            onClick={() => t.toggle(e.path)}
             aria-label={expanded ? `Fold ${e.name}` : `Open ${e.name}`}
             aria-expanded={expanded}
             className="grid size-5 shrink-0 place-items-center text-subtle hover:text-fg"
@@ -154,19 +366,34 @@ function Row({ repo, rev, entry: e, depth, current, openAt }: { repo: string; re
         ) : (
           <span className="size-5 shrink-0" />
         )}
-        <Link
-          ref={ref}
-          href={isDir ? treeHref(repo, rev, e.path) : blobHref(repo, rev, e.path)}
-          onClick={() => isDir && setExpanded(true)}
-          aria-current={here ? "page" : undefined}
-          title={e.path}
-          className="flex min-w-0 flex-1 items-center gap-1.5 py-1 pr-2 text-[12.5px]"
-        >
-          <Icon className={`size-4 shrink-0 ${isDir ? "text-muted" : "text-subtle"}`} {...(isDir ? { fill: "currentColor", fillOpacity: 0.12 } : {})} />
-          <span className="truncate">{e.name}</span>
-        </Link>
+        {href ? (
+          <Link
+            ref={ref}
+            data-stop
+            data-path={e.path}
+            data-dir={isDir ? e.path : undefined}
+            href={href}
+            onClick={() => {
+              t.go(e.path);
+              if (isDir) t.toggle(e.path, true);
+            }}
+            aria-current={here ? "page" : undefined}
+            title={e.path}
+            className="flex h-full min-w-0 flex-1 items-center gap-1.5 pr-2 text-[12.5px] outline-none"
+          >
+            {body}
+          </Link>
+        ) : (
+          <span title={e.path} className="flex min-w-0 flex-1 items-center gap-1.5 pr-2 text-[12.5px]">
+            {body}
+          </span>
+        )}
       </div>
-      {isDir && expanded && <Level repo={repo} rev={rev} dir={e.path} depth={depth + 1} current={current} openAt={openAt} />}
+      {expanded && (
+        <div className="ml-[12px] border-l border-line pl-[3px]">
+          <Level dir={e.path} />
+        </div>
+      )}
     </li>
   );
 }

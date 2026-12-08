@@ -33,6 +33,8 @@ pub struct Owner {
     pub url: Option<String>,
     pub created_at: i64,
     pub repos_count: u64,
+    /// The owner shows its agents' usage on its profile (`GET /owners/{owner}/profile`).
+    pub show_usage: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +89,8 @@ pub struct RepoRow {
     pub id: String,
     pub owner_id: String,
     pub owner: String,
+    /// Its owner's kind, from the owner's row.
+    pub owner_kind: OwnerKind,
     pub name: String,
     pub description: Option<String>,
     pub visibility: Visibility,
@@ -154,6 +158,8 @@ pub struct RepoStats {
 pub struct Repo {
     pub id: String,
     pub owner: String,
+    /// Whether its owner is a person or an org.
+    pub owner_kind: OwnerKind,
     pub name: String,
     pub full_name: String,
     pub description: Option<String>,
@@ -178,6 +184,12 @@ pub struct Repo {
     pub languages: std::collections::BTreeMap<String, u64>,
     pub readme: Option<String>,
     pub stats: RepoStats,
+    /// How many people starred it.
+    pub stars_count: u64,
+    /// Whether the person asking starred it (false for anyone who isn't a person).
+    pub viewer_starred: bool,
+    /// What it's filed under, sorted.
+    pub topics: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1389,9 +1401,45 @@ pub struct WorkItem {
     pub outside: bool,
     pub claimed_by: Option<String>,
     pub lease_until: Option<i64>,
+    /// The person who answers for it (roll bots, docs/code/bots.md §5.3).
+    pub assignee: Option<WorkPerson>,
+    /// The bot that does it, under the assignee.
+    pub delegate: Option<WorkPerson>,
+    /// `assignee` as stored: the person's owner (`own_…`).
+    #[serde(skip)]
+    pub assignee_id: Option<String>,
+    /// `delegate` as stored: the bot's id.
+    #[serde(skip)]
+    pub delegate_id: Option<String>,
     pub changes: Vec<String>,
+    /// The same changes named (number, title, state), for a page to show them.
+    pub linked: Vec<LinkedChange>,
+    /// The goal it's part of (roll bots, docs/code/bots.md §5.7).
+    pub parent_id: Option<String>,
+    /// Its acceptance criteria: `[{id, text, check}]`.
+    pub acceptance: serde_json::Value,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// A change an issue links (`WorkItem.linked`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LinkedChange {
+    pub id: String,
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+}
+
+/// Who answers for an issue, or does it (`WorkItem.assignee`, `.delegate`): a person by their
+/// owner name, a bot by its id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WorkPerson {
+    pub kind: &'static str,
+    pub id: String,
+    /// What follows the @: a person's name, a bot's handle (`owner/handle` from another owner).
+    pub name: String,
+    pub display_name: String,
 }
 
 /// Where a change or work item came from: a merge request or an issue on the repo's host.

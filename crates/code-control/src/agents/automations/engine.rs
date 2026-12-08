@@ -91,9 +91,9 @@ pub(crate) fn runs(db: &code_sql::Db, owner_id: &str, automation: Option<&str>, 
         Some(b) => db.query_row("SELECT created_at, id FROM automation_runs WHERE id = ? AND owner_id = ?", [b, owner_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?,
         None => None,
     };
-    let mut sql = format!("SELECT {RUN_COLS} FROM automation_runs WHERE owner_id = ?");
+    let mut sql = format!("SELECT {RUN_COLS} FROM automation_runs WHERE owner_id = ? AND automation_id NOT IN ({HIDDEN})");
     use code_sql::Value::{Int, Text};
-    let mut args: Vec<code_sql::Value> = vec![Text(owner_id.to_string())];
+    let mut args: Vec<code_sql::Value> = vec![Text(owner_id.to_string()), Text(owner_id.to_string())];
     if let Some(a) = automation {
         sql.push_str(" AND automation_id = ?");
         args.push(Text(a.to_string()));
@@ -114,11 +114,24 @@ pub(crate) fn runs(db: &code_sql::Db, owner_id: &str, automation: Option<&str>, 
 /// Runs changed after `cursor` (a stream catching up).
 pub(crate) fn runs_after(db: &code_sql::Db, owner_id: &str, cursor: u64, limit: i64) -> code_sql::Result<Vec<AutomationRun>> {
     Ok(db
-        .query(&format!("SELECT {RUN_COLS} FROM automation_runs WHERE owner_id = ? AND cursor > ? ORDER BY cursor LIMIT ?"), params![owner_id, cursor as i64, limit], run_row)?
+        .query(
+            &format!("SELECT {RUN_COLS} FROM automation_runs WHERE owner_id = ? AND cursor > ? AND automation_id NOT IN ({HIDDEN}) ORDER BY cursor LIMIT ?"),
+            params![owner_id, cursor as i64, owner_id, limit],
+            run_row,
+        )?
         .into_iter()
         .flatten()
         .map(|r| r.run)
         .collect())
+}
+
+/// The owner's hidden automations (`source = 'bot'`: one per bot, one per scheduled ask): their
+/// runs are the bots' turns, shown as sessions, never in the automations lists or stream.
+const HIDDEN: &str = "SELECT id FROM automations WHERE owner_id = ? AND source = 'bot'";
+
+/// Whether a run shows in the automations stream (a bot's turns don't).
+fn shown(r: &AutomationRun) -> bool {
+    !crate::bots::hidden_automation(r.automation.as_str())
 }
 
 pub(crate) fn event_of(db: &code_sql::Db, id: &str) -> code_sql::Result<Option<AutomationEvent>> {
@@ -404,9 +417,27 @@ impl Code {
         self.cluster().is_none_or(|c| c.owns(&format!("{}{owner_id}", crate::cluster::AGENTS_KEY)))
     }
 
+    /// Keep the engine from starting, whatever asks, until [`Code::release_automations`]. A host
+    /// that plugs things in after [`Code::open`] (the orgs a person reaches, the gate, secrets)
+    /// calls this first: a held bot turn looked at before then reads its asker's rights as none
+    /// and is refused for good.
+    pub fn defer_automations(&self) {
+        self.automations.deferred.store(true, Ordering::SeqCst);
+    }
+
+    /// Everything's plugged in: start the engine ([`Code::defer_automations`]).
+    pub fn release_automations(&self) {
+        self.automations.deferred.store(false, Ordering::SeqCst);
+        self.start_automations();
+    }
+
     /// Start the engine on this node (idempotent; needs a Tokio runtime). Runs, schedules and
     /// events left by a previous process are picked up at its first round.
+    /// Until [`Code::release_automations`] when [`Code::defer_automations`] was called.
     pub fn start_automations(&self) {
+        if self.automations.deferred.load(Ordering::SeqCst) {
+            return;
+        }
         if tokio::runtime::Handle::try_current().is_err() || self.automations.started.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -445,6 +476,10 @@ impl Code {
                 elsewhere.push(o);
                 continue;
             }
+            self.bot_inbox_round(&o).await;
+            if let Err(e) = self.sweep_goals(&o, false).await {
+                tracing::warn!(owner = %o, error = %e, "bots: sweeping goals");
+            }
             if let Err(e) = self.fire_schedules(&o).await {
                 tracing::warn!(owner = %o, error = %e, "automations: firing schedules");
             }
@@ -468,9 +503,10 @@ impl Code {
     fn automation_owners(&self) -> crate::Result<Vec<String>> {
         let now = ms_now();
         Ok(self.db.sql().query(
-            "SELECT owner_id FROM automations WHERE next_at IS NOT NULL AND next_at <= ? AND enabled = 1 AND deleted_at IS NULL \
+            &format!("SELECT owner_id FROM automations WHERE next_at IS NOT NULL AND next_at <= ? AND enabled = 1 AND deleted_at IS NULL \
              UNION SELECT owner_id FROM automation_events WHERE state = 'new' \
-             UNION SELECT owner_id FROM automation_runs WHERE next_at IS NOT NULL AND next_at <= ? AND (claimed_until IS NULL OR claimed_until < ?)",
+             UNION SELECT owner_id FROM automation_runs WHERE next_at IS NOT NULL AND next_at <= ? AND (claimed_until IS NULL OR claimed_until < ?) \
+             UNION {} UNION {}", crate::bots::inbox::INBOX_DUE, crate::bots::goals::goals_due(now / 1000)),
             params![now, now, now],
             |r| r.get(0),
         )?)
@@ -485,6 +521,7 @@ impl Code {
                 &format!(
                     "SELECT (EXISTS (SELECT 1 FROM automations WHERE owner_id = ?1 AND next_at IS NOT NULL AND enabled = 1 AND deleted_at IS NULL)) \
                      OR (EXISTS (SELECT 1 FROM automation_events WHERE owner_id = ?1 AND state = 'new')) \
+                     OR (EXISTS (SELECT 1 FROM bot_inbox i WHERE i.owner_id = ?1 AND i.id > COALESCE((SELECT c.last_id FROM bot_inbox_cursor c WHERE c.owner_id = ?1), 0))) \
                      OR (EXISTS (SELECT 1 FROM automation_runs WHERE owner_id = ?1 AND (status IN {ACTIVE} OR next_at IS NOT NULL)))"
                 ),
                 [owner_id],
@@ -578,7 +615,9 @@ impl Code {
                 Ok(out)
             })?;
             for r in made {
-                let _ = hub.events.send(Arc::new(StreamEvent::AutomationRun { cursor: r.cursor, run: Box::new(r) }));
+                if shown(&r) {
+                    let _ = hub.events.send(Arc::new(StreamEvent::AutomationRun { cursor: r.cursor, run: Box::new(r) }));
+                }
             }
         }
         Ok(())
@@ -642,7 +681,9 @@ impl Code {
         let _order = hub.order.lock().await;
         let Some(runs) = self.db.sql().write(|c| save_on(c, r, Some((claim, hold))))? else { return Ok(false) };
         for run in runs {
-            let _ = hub.events.send(Arc::new(StreamEvent::AutomationRun { cursor: run.cursor, run: Box::new(run) }));
+            if shown(&run) {
+                let _ = hub.events.send(Arc::new(StreamEvent::AutomationRun { cursor: run.cursor, run: Box::new(run) }));
+            }
         }
         Ok(true)
     }
@@ -907,7 +948,9 @@ impl Code {
         let Some(runs) = runs else { return Ok(None) };
         let first = runs.first().cloned();
         for run in runs {
-            let _ = hub.events.send(Arc::new(StreamEvent::AutomationRun { cursor: run.cursor, run: Box::new(run) }));
+            if shown(&run) {
+                let _ = hub.events.send(Arc::new(StreamEvent::AutomationRun { cursor: run.cursor, run: Box::new(run) }));
+            }
         }
         self.automations.wake.notify_one();
         Ok(first)
@@ -961,7 +1004,9 @@ impl Code {
         };
         let first = runs.first().cloned();
         for run in runs {
-            let _ = hub.events.send(Arc::new(StreamEvent::AutomationRun { cursor: run.cursor, run: Box::new(run) }));
+            if shown(&run) {
+                let _ = hub.events.send(Arc::new(StreamEvent::AutomationRun { cursor: run.cursor, run: Box::new(run) }));
+            }
         }
         self.automations.wake.notify_one();
         Ok(first)

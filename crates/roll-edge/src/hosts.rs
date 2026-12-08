@@ -39,6 +39,9 @@ pub enum Host {
     Search(String),
     /// `tasks.<region>.roll.sh`
     Tasks,
+    /// `oci.<region>.roll.sh`: roll packages' data host (`ROLL_PACKAGES_DATA_URL`), DNS-only so big
+    /// uploads and blob reads skip Cloudflare's body limits. It serves `/v2/…` only.
+    Oci,
     /// `origin.<region>.roll.sh`: the region's NLB itself.
     Origin,
     /// `s3.<region>.roll.site` (path style), `<bucket>.s3.<region>.roll.site` (virtual host).
@@ -128,6 +131,7 @@ impl Hostnames {
             let Some(sub) = region(sub) else { return Host::Unknown };
             return match sub.as_str() {
                 "tasks" => Host::Tasks,
+                "oci" => Host::Oci,
                 "origin" => Host::Origin,
                 sub => match sub.split_once('.') {
                     Some((id, product)) => match (label(id), product) {
@@ -171,7 +175,7 @@ impl Hostnames {
     /// except bucket names with dots in them (as on S3, those use path style over HTTPS).
     pub fn cert_sets(&self) -> Vec<CertSet> {
         let d = &self.domain;
-        let mut product = vec![d.clone(), format!("api.{d}"), format!("git.{d}"), self.product_domain("tasks")];
+        let mut product = vec![d.clone(), format!("api.{d}"), format!("git.{d}"), self.product_domain("tasks"), self.product_domain("oci")];
         product.extend(TENANT_PRODUCTS.iter().map(|p| format!("*.{}", self.product_domain(p))));
         let s3 = self.s3_domain();
         let site = vec![format!("*.{}", self.site_domain), s3.clone(), format!("*.{s3}"), format!("*.up.{}", self.site_domain)];
@@ -189,6 +193,12 @@ pub fn is_git_path(path: &str) -> bool {
     let mut parts = path.trim_start_matches('/').splitn(3, '/');
     let (Some(owner), Some(repo)) = (parts.next(), parts.next()) else { return false };
     !owner.is_empty() && repo.len() > 4 && repo.to_ascii_lowercase().ends_with(".git")
+}
+
+/// Whether a path is roll packages' registry (`/v2`, `/v2/…`): on the dashboard's host it goes to
+/// rolld's router unprefixed, as git's paths do.
+pub fn is_registry_path(path: &str) -> bool {
+    path == "/v2" || path.starts_with("/v2/")
 }
 
 #[cfg(test)]
@@ -211,6 +221,8 @@ mod tests {
             ("q1.mq.us-east-1.roll.sh", Host::Mq("q1".into())),
             ("shop.search.us-east-1.roll.sh", Host::Search("shop".into())),
             ("tasks.us-east-1.roll.sh", Host::Tasks),
+            ("oci.us-east-1.roll.sh", Host::Oci),
+            ("oci.roll.sh", Host::Unknown),
             ("origin.us-east-1.roll.sh", Host::Origin),
             ("s3.us-east-1.roll.site", Host::S3 { bucket: None }),
             ("my.bucket.s3.us-east-1.roll.site", Host::S3 { bucket: Some("my.bucket".into()) }),
@@ -233,12 +245,15 @@ mod tests {
             assert_eq!(h.classify(host), want, "{host}");
         }
         let names = h.all_cert_names();
-        for n in ["roll.sh", "api.roll.sh", "git.roll.sh", "tasks.us-east-1.roll.sh", "*.pg.us-east-1.roll.sh", "*.nosql.us-east-1.roll.sh", "*.mq.us-east-1.roll.sh", "*.search.us-east-1.roll.sh", "*.roll.site", "s3.us-east-1.roll.site", "*.s3.us-east-1.roll.site"] {
+        for n in ["roll.sh", "api.roll.sh", "git.roll.sh", "tasks.us-east-1.roll.sh", "oci.us-east-1.roll.sh", "*.pg.us-east-1.roll.sh", "*.nosql.us-east-1.roll.sh", "*.mq.us-east-1.roll.sh", "*.search.us-east-1.roll.sh", "*.roll.site", "s3.us-east-1.roll.site", "*.s3.us-east-1.roll.site"] {
             assert!(names.contains(&n.to_string()), "{n}");
         }
         assert_eq!(h.tenant("kafka", "k1"), "k1.kafka.us-east-1.roll.sh");
 
         assert!(is_git_path("/o/r.git/info/refs") && is_git_path("/o/r.git") && is_git_path("/o/R.GIT/git-upload-pack"));
         assert!(!is_git_path("/o/r") && !is_git_path("/app") && !is_git_path("/o/.git") && !is_git_path("//r.git"));
+
+        assert!(is_registry_path("/v2") && is_registry_path("/v2/") && is_registry_path("/v2/acme/api/manifests/latest") && is_registry_path("/v2/token"));
+        assert!(!is_registry_path("/v20") && !is_registry_path("/v2x/a") && !is_registry_path("/acme/v2") && !is_registry_path("/app/v2/"));
     }
 }

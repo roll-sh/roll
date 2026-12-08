@@ -440,7 +440,7 @@ export function FileDiffView({
   const outdated = placement?.outdated ?? [];
 
   return (
-    <div id={`diff-${file.path}`} className="min-w-0 scroll-mt-20 overflow-hidden rounded-lg border border-line">
+    <div id={`diff-${file.path}`} className="min-w-0 scroll-mt-32 overflow-hidden rounded-lg border border-line">
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}

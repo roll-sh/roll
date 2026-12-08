@@ -48,6 +48,8 @@ export interface OrgMember {
   added_at: number;
   /** Their account can't sign in now. */
   inactive?: boolean;
+  /** Whether they show their membership on the org's page to everyone (their own choice; off at first). */
+  public?: boolean;
   /** They're a member themselves (invited, or the org's maker), not only through `via`. */
   direct?: boolean;
   /** The linked groups that make them a member, highest role first: their identity provider keeps them in. */
@@ -117,6 +119,8 @@ export const orgsApi = {
   setRole: (o: string, user: string, role: OrgRole) => call<OrgMember>("PATCH", `${org(o)}/members/${encodeURIComponent(user)}`, { role }),
   removeMember: (o: string, user: string) => call<null>("DELETE", `${org(o)}/members/${encodeURIComponent(user)}`),
   leave: (o: string) => call<null>("DELETE", `${org(o)}/members/me`),
+  /** Whether the caller's own membership shows on the org's page to everyone. */
+  setPublic: (o: string, shown: boolean) => call<OrgMember>("PATCH", `${org(o)}/members/me`, { public: shown }),
   /** By handle or email; the link (with its token) is in the answer once. */
   invite: (o: string, who: { handle: string } | { email: string }, role: OrgRole) =>
     call<OrgInvite & { url: string }>("POST", `${org(o)}/invites`, { ...who, role }),

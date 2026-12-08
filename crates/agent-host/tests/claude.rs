@@ -52,6 +52,7 @@ fn main() {
         ("rollback_resumes_at_the_kept_turn", rollback_resumes_at_the_kept_turn),
         ("forks_natively_at_a_turn", forks_natively_at_a_turn),
         ("launch_flags_follow_the_session_config", launch_flags_follow_the_session_config),
+        ("an_isolated_session_takes_only_the_users_config", an_isolated_session_takes_only_the_users_config),
         ("auto_compact_window_and_cache_lifetime", auto_compact_window_and_cache_lifetime),
         ("info_reports_version_login_and_models", info_reports_version_login_and_models),
     ];
@@ -618,6 +619,30 @@ fn launch_flags_follow_the_session_config() {
     });
 }
 
+/// A bot's session (docs/code/bots.md §7.1): the user's settings only and roll's MCP servers
+/// only, so the checkout can't add hooks, settings or servers. Without it, the project's own.
+fn an_isolated_session_takes_only_the_users_config() {
+    block_on(async {
+        let mut o = opts(RuntimeMode::AutoEdit);
+        o.isolated = true;
+        o.mcp = vec![McpServer { name: "roll".into(), url: "http://localhost:9/v1/code/mcp".into(), headers: vec![] }];
+        let mut r = Replay::start("recorded/basic", o).await;
+        r.send_text("Reply with exactly: ok").await;
+        r.turn().await;
+        r.close().await;
+        let args = &r.launches()[0];
+        assert!(has_flags(args, &["--setting-sources", "user"]), "{args:?}");
+        assert!(args.iter().any(|a| a == "--strict-mcp-config"), "{args:?}");
+        let mut r = Replay::start("recorded/basic", opts(RuntimeMode::AutoEdit)).await;
+        r.send_text("Reply with exactly: ok").await;
+        r.turn().await;
+        r.close().await;
+        let args = &r.launches()[0];
+        assert!(has_flags(args, &["--setting-sources", "user,project,local"]), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--strict-mcp-config"), "{args:?}");
+    });
+}
+
 fn info_reports_version_login_and_models() {
     block_on(async {
         let claude = Claude::new(ProviderConfig {
@@ -693,6 +718,7 @@ struct Opts {
     exit_now: bool,
     /// The machine's "Auto-compact after" (`ProviderConfig::auto_compact_window`).
     auto_compact_window: Option<u64>,
+    isolated: bool,
 }
 
 impl Opts {
@@ -772,6 +798,8 @@ impl Replay {
             env: o.env,
             mcp: o.mcp,
             instructions: o.instructions,
+            isolated: o.isolated,
+            provider: None,
         };
         let (session, rx) = claude.start(cfg.clone()).await.unwrap();
         Self { claude, cfg, session, rx, events: Vec::new(), prompts, argv, deltas: false, refs: false, context: false, _dir: dir, cwd }
@@ -1023,6 +1051,7 @@ fn render(e: &ProviderEvent) -> String {
             let windows: Vec<String> = l.windows.iter().map(|w| format!("{}={}%", w.id, w.used_percent)).collect();
             format!("limits {}", windows.join(" "))
         }
+        ProviderEvent::PlanLimit { resets_at } => format!("plan limit, resets {}", resets_at.map_or_else(|| "?".into(), |r| r.to_string())),
         ProviderEvent::TurnEnded(TurnEnd::Completed) => "turn completed".into(),
         ProviderEvent::TurnEnded(TurnEnd::Interrupted) => "turn interrupted".into(),
         ProviderEvent::TurnEnded(TurnEnd::Failed(m)) => format!("turn failed: {m}"),

@@ -1,0 +1,4 @@
+# The OCI distribution-spec conformance suite's tests known not to pass against roll packages,
+# one per line as the suite's junit report names it, ` # ` and why. `pnpm test:oci-conformance`
+# (crates/rolld/tests/packages.rs, oci_conformance) fails on a test failing that isn't listed, and
+# on one listed that passes: after fixing something, take its line out.
