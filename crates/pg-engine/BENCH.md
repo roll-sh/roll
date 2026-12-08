@@ -8285,6 +8285,43 @@ Exact counts with format 5 (three runs each, alternating, G): q11 r31 1.6362, 1.
 1,290, its header closure 0 / 262, `put_ints` 0 / 296, `encode_lens` 0 / 285, `add_from` 2,601 /
 2,872, LZ4 `compress_internal` 4,460 / 3,456.
 
+## Storage format 5, cand/a356-17: distinct entries not compared, the lazy rows' run kept (2026-12-08, agent 356)
+
+HANDOFF "Storage format 5: a unique index's entries not compared in each_picked_cols; the lazy
+rows' run kept". Plain dist on `b083147586`: **h22** that head, **r42** the candidate
+(`bef8c6d5de`). Harnesses as cand/a356-16's.
+
+**The keyed reads without waits** (`kb.sh`; the median of each arm's three runs, two
+alternating pairs):
+
+| read (instructions / statement) | switch | pair 1: h22 -> r42 | pair 2: h22 -> r42 |
+|---|---|---|---|
+| 1,000 rows by primary key range | on | 2,070,392 -> 1,813,407 **-12.41%** | 2,073,495 -> 1,815,447 **-12.45%** |
+| 100 rows by primary key range | on | 386,226 -> 362,850 **-6.05%** | 390,908 -> 362,897 **-7.17%** |
+| one row by primary key | on | 52,082 -> 52,024 -0.11% | 54,743 -> 52,062 -4.90% |
+| 1,000 rows by primary key range | off | 2,116,382 -> 2,118,434 +0.10% | 2,118,584 -> 2,118,606 +0.00% |
+| 100 rows by primary key range | off | 390,337 -> 390,517 +0.05% | 390,264 -> 390,418 +0.04% |
+| one row by primary key | off | 52,707 -> 52,703 -0.01% | 52,654 -> 52,715 +0.12% |
+
+Pair 2's one-row read with the switch on is the order effect cand/a356-16 notes: the first arm of
+a pair runs higher. On r42, format 5 against format 4: 1,000 rows -14.4%, 100 rows -7.1%, one row
+-1.2%.
+
+**pgbench's cells** (8 clients, with the socket polling; foreign load 0.2-3.0 cores):
+- Switch on: r1000 1,987,826 -> 1,743,081 (-12.3%) and 2,005,429 -> 1,724,193 (-14.0%); r100
+  290,412 -> 275,593 (-5.1%) and 315,096 -> 281,682 (-10.6%).
+- Switch off: within their spread (r1000 +1.4 / -3.9%, r100 +2.3 / +2.1%, S8 -3.3 / -1.0%).
+- **Format 4 against format 5** on r42: r1000 +0.5 / +0.3% (+22.1% on h21, +27.2% on the shipped
+  pm5), r100 -3.3 / +1.3%.
+
+**Unchanged** (gate2, two alternating pairs):
+- Switch off: the 22 -0.04 / +0.01%; the bulk steps within their spread (`create_index` -0.26 /
+  -2.42% and `analyze` -1.05 / +1.03% swing with the order); TPC-H-data reads +0.20 / -0.02%,
+  -0.11 / +0.01%, +0.01 / +0.22%.
+- Switch on: the 22 -0.04 / +0.01%, the bulk steps within +-1.1% (`analyze` -1.05 / +1.04%).
+- q16 with format 5 read +0.95 / +0.74% in the pairs. Three alternating exact counts
+  (`tpch/cnt2.sh`): h22 5.9047 / 5.9031 / 5.9025 G, r42 5.9028 / 5.8975 / 5.9035 G, level.
+
 ## Storage format 5, cand/a356-16: a dense fetch's rows matched by their keys' values (2026-12-07, agent 356)
 
 HANDOFF "Storage format 5: a dense fetch's rows matched to its index entries by their keys' values".

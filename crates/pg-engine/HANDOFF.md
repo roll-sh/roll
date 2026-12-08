@@ -8373,6 +8373,11 @@ on a database that is not freshly compacted" has the seven states and what they 
   and waits instead of starting a job while less than `HEAVY_MIN_FREE_GB` (30) is free. The disk
   is shared with other projects: delete a finished worktree's `target/` and your `/tmp` and
   `~/.cache` data when you're done.
+- **Line tables in a dist build:** `RUSTFLAGS=-Cdebuginfo=line-tables-only` alone leaves none.
+  Cargo strips debug info from a profile without `debug` (`strip = "debuginfo"` by default since
+  Rust 1.77), so the binary has no `.debug_line`. Set `CARGO_PROFILE_DIST_DEBUG=line-tables-only`
+  and check with `readelf -S <binary> | grep debug_line` before profiling. A flag with a space,
+  passed through an unquoted shell variable, splits too (`-C debuginfo=...`: use `-Cdebuginfo=...`).
 - Stop any engine you start after each run; never kill processes, drop databases or delete
   files you didn't create. Never `pkill -f` by pattern: other agents run the same commands.
 - **Ports are shared.** Before starting a server or container on a port, check that nothing
@@ -32910,6 +32915,14 @@ format 4's alone), format 5 not.
 check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALYZE +8.2%, the rest as
 `cand/a356-9` below. The default stays off.
 
+**`cand/a356-17`** (plain dist, **r42** on `b083147586`; a unique index's entries not compared, the
+lazy rows' run kept): range reads through an index with format 5, 1,000 rows -12.4%, 100 rows
+-6.6% (keyed reads with no waits). Against format 4 they are now level in pgbench's cells (r1000
++0.5 / +0.3%, r100 -3.3 / +1.3%) and lower with no waits (-14.4%, -7.1%). The flip table's
+select-only +7.5% was the socket polling: one row by key is -1.2% with format 5. Left of the flip
+table's rows: the bulk DELETE, q14 (Step 2c: the hash join's build side has no flat column-block
+path), q05, the load, TPC-B-like. The default stays off.
+
 **`cand/a356-16`** (plain dist, **r41** on `7f063d2714`; a dense fetch's rows matched by their keys'
 values): range reads through an index with format 5, 1,000 rows -6.4%, 100 rows -3.0% (keyed reads
 with no waits); against format 4 in pgbench's cells, r1000 +22.1% -> +13.2% and r100 +12.7% ->
@@ -33071,6 +33084,98 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Storage format 5: a unique index's entries not compared in each_picked_cols; the lazy rows' run kept (`cand/a356-17`, agent 356)
+
+Measured on origin's `b083147586`; handed in rebased onto `b83a346ff4`. Of the commits since, only
+agent 352's `dc814c9ce2` touches one of its files (`storage/batch.rs`: `FillRows::fill_values` and
+`RowBatch::push_value`, away from `LazyRows`). Builds, plain dist: **h22** that head, **r42** this
+candidate (`bef8c6d5de`). BENCH "Storage format 5, cand/a356-17" has every cell. This is Step 2a, the rest of
+format 5's cost on range reads through an index after cand/a356-16.
+
+**Where it was** (a profile of cand/a356-16's code built with line tables, the 1,000-row read,
+format 4 against format 5 on one binary; about 1.9 of 11.5 units a read):
+- **`entry_prefix` and its `memcmp`, about 0.6.** `next_secondary_cols`, format 5's copy of
+  `next_secondary_ref`, compared every entry's key prefix with the next one's, to find runs of
+  one key in heap order. `next_secondary_ref` doesn't compare entries known to be of distinct keys
+  at the snapshot (`distinct_entries`: a valid unique btree on NOT NULL columns, not deferrable,
+  as `pgbench_accounts_pkey` is). The copy never had that.
+- **`LazyRows::row_from`, about 0.7.** It was out of line, and called twice a row: in the fetch's
+  match and in `each_picked_cols`.
+- `pick_col` checked `sizing::tracked` and the columns' bound for every row.
+
+**What changed** (format 5's functions; format 4's code as it was):
+- `next_secondary_cols` takes `next_secondary_ref`'s `distinct` shortcut as it is. It also takes
+  the line after a batch's fetch, `self.epos = 0`.
+  - Without the shortcut that line wasn't needed: a batch's last entry always read the next batch
+    as a run's would.
+  - With the shortcut and without that line, the next batch was skipped: 116 rows missing in a
+    1,000-row range. The test below found it.
+- `LazyRows::row_from` (`#[inline(always)]`) answers a row in the run found last from the
+  `RowCursor` alone: the run's rows, its first block row and its block, held while the runs are
+  the ones it was found in. The search is `row_from_runs`, out of line.
+  - The cursor holds `LazyRows::generation`, bumped wherever the runs are taken apart or replaced
+    (`clear`, `adopt`, `make`).
+  - Runs only added or extended keep a cached run right: a row past it is searched again.
+- `pick_col`'s checks that don't depend on the block are made once an execution
+  (`ScanNode::col_plain`): the columns' bound, and `sizing::tracked`. A prepared statement asks
+  again at each execution.
+
+**Measured** (r42 against h22, two alternating pairs):
+- **The no-wait keyed reads.**
+  - Switch on: 1,000 rows **-12.41 / -12.45%**, 100 rows **-6.05 / -7.17%**, one row level.
+  - Switch off: level, within +-0.12%.
+- **Format 4 against format 5**, on r42.
+  - The no-wait harness: format 5 is lower, 1,000 rows -14.4%, 100 rows -7.1%, one row -1.2%.
+  - pgbench's cells: r1000 +0.5 / +0.3%, r100 -3.3 / +1.3%. They were +22.1% / +12.7% on
+    cand/a356-16's base, and +27.2% / +14.8% in the flip table on the shipped build.
+- **The single-row lookup is not a format 5 cost.**
+  - The flip table's select-only +7.5% was the connection threads' socket polling.
+  - With no waits, one row reads -1.0% with format 5 on h21 and -1.2% on r42.
+  - On the line-table build, select-only's samples a read were level (0.22 against 0.215).
+- **The 22, the bulk script and the TPC-H-data reads, switch off and on:** level. Format 5's q16
+  read +0.95 / +0.74% in the pairs and is level in three alternating exact counts.
+
+**Tests.** `parallel_scan::dense_fetches_match_a_scan` reads its table through more indexes, each
+against a sequential scan:
+- the primary key (`distinct`);
+- a unique index on a NOT NULL column (`distinct`), with rows updated not in place: an indexed
+  column changed, so its entries of one key are at two versions;
+- a deferrable unique constraint's and a nullable unique index's, which are compared for runs;
+- a non-unique index, of 1,000 rows a key.
+
+Ranges cross batches. A prepared statement is executed again after a compressed value went into
+a column block, and must return it put back. With `ROLL_COLBLOCKS=1` the test asserts the entries
+were matched to rows of column blocks.
+
+**Checks** on `bef8c6d5de` (this code):
+- The new test, the storage unit tests and all of `parallel_scan`, switch off and on, and clippy:
+  pass.
+- Quick-check (`QC_CHECKED=1`) with the switch off: 516 tests in 26 binaries, verify-checked,
+  regress, isolation, pg_dump (14,609), crash seeds 1-3 x 2. Pass.
+- Quick-check with the switch on (the diagnostic commit: 2,671 column blocks written in regress):
+  the same, pass, on its third run.
+  - The first run hung in `crash_bulk`'s two kill tests, and its regress run's engine didn't
+    restart ("roll-engine did not start"). Both happened about 20:00, while the machine's disk
+    was under pressure.
+  - Run alone, `crash_bulk` passed six times out of six (13-24 s).
+  - The second run's regress step found its engine binary busy ("Text file busy"). Nothing held
+    it afterwards.
+- With the switch on: `disk_full`, the full-disk power cut with column blocks and the L0 merge's.
+  Pass.
+- `tools/crash-binary.py` on r42 with `ROLL_COLBLOCKS=1`: seeds 1-5, `--power drop` seeds 1-5 and
+  `--kinds rewrite` seeds 1-5. Pass.
+
+**Found on the way: Step 2c, q14** (the same line-table build, `-c 4000003`, 40 runs).
+- q14 is +21% with format 5 (9,329 -> 11,311 samples). The lineitem rows' keyed fetch costs the
+  same in both formats.
+- The difference is the hash join's build side, the parallel scan of `part`:
+  - format 5's `run_rows_cols` makes whole `Value` rows (`from_utf8`, allocations, `Value` drops),
+    which `Narrow::shrink` then narrows: 2,765 + 694 samples;
+  - format 4's `run_rows_proj` sends the columns flat (`Msg::Flat`): 1,540 samples.
+- `run_rows_proj` takes only readers without column blocks. A column-block form of it (the
+  projected columns decoded straight into the flat batch) is the next step. It's agent 362's area
+  (`parscan.rs`).
 
 ## Storage format 5: a dense fetch's rows matched to its index entries by their keys' values (`cand/a356-16`, agent 356)
 
