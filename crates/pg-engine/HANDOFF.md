@@ -26657,6 +26657,110 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A grouping under an ORDER BY runs in the form its plan has (agent 361)
+
+Found by agent 362: `SELECT k % 7 AS m, count(*), sum(f), md5(string_agg(id::text, ',')) FROM a362_ab GROUP BY
+1 ORDER BY 1` (30,000 rows). PostgreSQL 18.6 and roll's EXPLAIN both show a GroupAggregate over a Sort and no
+Sort above; roll's run hashed the rows in the table's order and sorted the groups after, so the float sum's
+last digits differed in 6 of 8 groups and every string_agg. cand/a361-20.
+
+**What it was.** Which form a grouping runs in was read off the grouping's own node estimated alone
+(`pghash::agg_estimate`: `explain::estimate` of the `Plan::Agg`), its cheapest: here the hashed one. The plan
+is another where the ORDER BY above reads the order a sorted grouping makes its groups in: PostgreSQL then
+takes the grouping's sorted path and drops the Sort above (create_ordered_paths), which costs less than a
+Sort over the hashed one. EXPLAIN's builder makes that choice in its Sort arm; the grouping's node alone
+never sees the ORDER BY. A LIMIT right over a grouping had the same gap and its own answer since "A
+grouping or DISTINCT over a scan runs as its plan reads it" (`note_limit_grouping`). So had the ORDER BY
+right over the grouping, half of it: `sort_elided` knew the Sort isn't in PostgreSQL's plan, the grouping
+below still hashed, and a Sort ran over it after all.
+
+**What changed.** Before a Sort is opened (or a LIMIT over one), the grouping below it is noted with that
+node; its estimate, when something asks for it, is read off that node's plan:
+
+- `exec/pghash.rs` `note_order_grouping(top, from, ctx)`: walks down from `from` through projections, a
+  HAVING's filter, LIMITs, subqueries planned apart and their own Sorts to a grouping with keys (anything
+  else: nothing to do) and notes it with `top` and the nodes between (`ABOVE`, kept for the plan as
+  `sort_elided`'s and `presorted_keys`' answers are). It builds nothing.
+- `estimate_above`, asked by `agg_estimate` when the statement has no estimate of the grouping yet and by
+  `note_limit_grouping` for a LIMIT right over the grouping: `explain::grouping_below`'s answer for the noted
+  node, kept in `ctx.agg_estimates`. A level that shows no grouping of the chain is remembered for the plan.
+- `explain.rs` `grouping_below(top, chain, ctx)`: one build of the level from `top`, and the grouping's node
+  read off it (the first Aggregate or Group down its single children; a form the builder took from the
+  grouping's other paths carries the key of the chain's node it was taken at). It is the node `estimate` of
+  the grouping alone returns wherever the ORDER BY changes nothing, a parallel plan's Finalize node too, so
+  the one build stands in for the other.
+- `exec/nodes.rs` (agent 360's, with its OK): 3 lines in `open_node`, by line in the hand-in. The Sort arm
+  calls `note_order_grouping(plan, input, ctx)` before `sort_elided`; the LIMIT arm's `match &**q` gets
+  `Plan::Sort { .. } => note_order_grouping(plan, q, ctx)`.
+
+An execution builds what it built before: the Sort's level in place of the grouping's own node, when and
+only when the grouping's estimate is asked for.
+
+**A parallel plan's grouping** takes the form its plan shows under the ORDER BY as well: the order its
+groups come out in. The sort of its input stays the serial form's (`agg_estimate_of`'s `estimate_serial`),
+as before. No golden's order changed with it.
+
+**Two versions dropped on the way**, both measured (BENCH): the first built the level when the Sort was
+opened and threw it away for a parallel plan, whose grouping then built its own estimate as before (one
+build wasted an execution, two under a LIMIT: the 22 +0.16%, q08 +1.5%, q10 +0.6%); the second kept that
+build for parallel plans too but still built at the Sort, where a grouping with only DISTINCT aggregates
+never asks for its estimate (q16 +0.2%).
+
+**Not for a key under a nondeterministic collation** (a guard in `note_order_grouping`, 13 lines). The whole
+golden suite caught it: `a2_grouping_misc`'s `SELECT x, count(*) FROM a2_g3ci GROUP BY x HAVING x IN ('abc',
+'def') ORDER BY 1` is a GroupAggregate over a Sort in PostgreSQL and passed only because roll hashed it in
+the table's order. Run sorted, as the plan says, it showed `ABC` for `abc`: the sorted form's sort of its
+input is made with keys that carry no collation (`exec/agg.rs` builds them as `SortKey { .., using: None }`,
+which `nodes::compare_values` compares by `cmp_total`, the bytes), so rows such a collation finds equal are
+ordered by their bytes where PostgreSQL's sort leaves them as they came. That is the sort's own bug, there
+before this change with `enable_hashagg = off` (`SELECT x, count(*), string_agg(x, ',') FROM t GROUP BY x
+ORDER BY x` over 'abc', 'ABC', 'def', 'ghi' under a `colStrength=secondary` collation: `abc | 2 | abc,ABC`;
+roll `ABC | 2 | ABC,abc`; `~/.cache/a361/a2y.sql`), and agent 362's to fix (nine sites through one helper,
+after cand/a362-28). Until then a grouping with such a key runs as its node alone says, as before.
+
+**Measured.** Plain dist pair **n32** = `550b060675` (cand/a361-19's code, origin `99bfd432a8`) / **n35**
+= `0bac031139` (this change on it), user instructions (BENCH "A grouping under an ORDER BY: the plain dist
+pairs"). TPC-H SF1, the 22: 65.510 -> 65.540 G (+0.05%), hashes equal in every pass, all 582 EXPLAIN lines
+equal. No query moves beyond its own spread: q03 -0.00%, q05 +0.02%, q08 +0.02%, q10 +0.03%, q16 -0.04% (the
+queries the dropped versions moved); q18 +0.13% and q13 +0.34% are those two queries' upper levels, which the
+baseline reads too (q18: 13.880 G in six of n32's eight passes, 13.897 and 13.903 in two; n35 13.903 and
+13.905). Agent 362's join and both point selects: the same (25,867 / 25,867 prepared, 43,099 / 43,099 parsed
+and planned each time; the join 8,592.9 / 8,592.9 M serial).
+
+No query of the 22 changes its result, and none its cost, so none runs in another form than before as far as
+those two can tell: by plan shape the ones it could have been are q07, q08, q09 and q22 (the ORDER BY's Sort
+elided over a GroupAggregate) and q01, q04 and q12 (over a Finalize GroupAggregate above a Gather Merge);
+their groupings' nodes estimated alone are sorted already.
+
+**Tests.** `tests/sql/a361_ordered_grouping.sql`, recorded from PostgreSQL 18.6, each a plan and its result
+on agent 362's table: its statement; the ORDER BY right over the grouping; several order-dependent
+aggregates with a HAVING and a descending order; through an `OFFSET 0` subquery; under a LIMIT; a column as
+the key; two keys; `count(DISTINCT ...)` beside them; ordered by another column (the grouping stays hashed
+under a Sort); no ORDER BY (hashed); SELECT DISTINCT under an ORDER BY; and the first again with hashed
+grouping off. Before the change 25 result lines of it differed, no plan. `a2_grouping_misc` pins the guard.
+
+**Gates.** The train is this candidate's quick-check (the coordinator's decision: disk; a quick-check from an
+empty target dir writes about 25 GB and was stopped twice under the 50 GB rule). Run here on the code handed
+in (`0bac031139`, on `550b060675`): the whole golden suite (774 files; twice more on the two versions before);
+the plain dist pair above; `crash-binary` on n35: ok (seed 1909780877, 7 rounds of kills, 168 s). Of the
+quick-check that was stopped, on the first version: build, clippy with nothing new in the changed files, and
+its tests (484 in 13 binaries) passed; the checked stage, regress, isolation and pg_dump did not run.
+
+**Left.**
+
+- The guard above: once `exec/agg.rs`'s sorts compare under the key's collation (agent 362), drop the `if
+  groups.iter().any(loose) { return; }` block of `pghash::note_order_grouping`; `a2_grouping_misc` then
+  passes through the sorted form.
+- A grouping whose form another node above chooses: a window's or a merge join's sort over a subquery's
+  grouping, a grouping over a grouped subquery read in order. Not looked for; the same call from that
+  node's arm would cover it.
+- Which form each grouping of the 22 runs in is inferred from results and instruction counts, not traced: a
+  line under `ROLL_DUMP_PLAN` where the noted form differs from the node's own would say it directly.
+- A SELECT DISTINCT under an ORDER BY runs as before (`distinct_order`); its rows are the same in either
+  form.
+- The Sort's `Memory:` under the GroupAggregate with a computed key (1935 kB in PostgreSQL, 1641 kB): the
+  key's place in the sort tuple, as listed in the section before.
+
 ## Small figures: a plain parallel aggregate's startup, an equivalence class's first member (agent 361)
 
 The "small figures" left over the sections since "The grouped LIMIT statements": costs and names that

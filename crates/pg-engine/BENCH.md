@@ -3666,6 +3666,118 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A grouping under an ORDER BY: the plain dist pairs (2026-12-08, agent 361)
+
+HANDOFF "A grouping under an ORDER BY runs in the form its plan has" has what changed. Plain dist builds
+(`tools/dist.sh`): **n32** = `550b060675` (cand/a361-19's code on origin `99bfd432a8`), **n35** = `0bac031139`
+(cand/a361-20's code on it), and the two versions dropped before it, **n33** = `07903e26fc` and **n34** =
+`27bfca7e28`. Foreign load on the lanes 0.9 to 3 cores: user instructions only. The baseline's passes are
+pooled over the three sessions (8 of n32 in the last table, 6 and 4 in the earlier ones).
+
+### cand/a361-20: TPC-H SF1, the 22 (lane C; hashes equal in every pass; all 582 EXPLAIN lines equal)
+
+| | n32 -> n35, G user instructions | passes |
+|---|---|---|
+| q01 | 6.0598 -> 6.0599 (+0.00%) | 8 / 2 |
+| q02 | 1.5358 -> 1.5335 (-0.15%) | 8 / 2 |
+| q03 | 3.2291 -> 3.2291 (-0.00%) | 8 / 2 |
+| q04 | 0.9215 -> 0.9216 (+0.01%) | 8 / 2 |
+| q05 | 1.7830 -> 1.7834 (+0.02%) | 8 / 2 |
+| q06 | 2.6919 -> 2.6920 (+0.00%) | 8 / 2 |
+| q07 | 2.2120 -> 2.2123 (+0.01%) | 8 / 2 |
+| q08 | 1.0093 -> 1.0094 (+0.02%) | 8 / 2 |
+| q09 | 6.8864 -> 6.8870 (+0.01%) | 8 / 2 |
+| q10 | 4.2429 -> 4.2440 (+0.03%) | 8 / 2 |
+| q11 | 0.4797 -> 0.4810 (+0.28%) | 8 / 2 |
+| q12 | 5.7077 -> 5.7077 (+0.00%) | 8 / 2 |
+| q13 | 3.5154 -> 3.5276 (+0.34%) | 8 / 2 |
+| q14 | 0.9689 -> 0.9689 (-0.00%) | 8 / 2 |
+| q15 | 1.0575 -> 1.0573 (-0.02%) | 8 / 2 |
+| q16 | 1.9598 -> 1.9590 (-0.04%) | 8 / 2 |
+| q17 | 1.3202 -> 1.3195 (-0.05%) | 8 / 2 |
+| q18 | 13.8857 -> 13.9041 (+0.13%) | 8 / 2 |
+| q19 | 0.3620 -> 0.3620 (-0.00%) | 8 / 2 |
+| q20 | 0.5387 -> 0.5390 (+0.05%) | 8 / 2 |
+| q21 | 4.6969 -> 4.6969 (+0.00%) | 8 / 2 |
+| q22 | 0.4455 -> 0.4455 (-0.01%) | 8 / 2 |
+| sum | 65.510 -> 65.540 (+0.05%) | |
+hashes: equal in every pass
+
+q18 and q13 read at two levels on one binary: q18's eight n32 passes are 13.8823, 13.8794, 13.8819, 13.8810,
+13.9029, 13.8969, 13.8802, 13.8811 G and n35's two 13.9029 and 13.9054; q13's n32 passes span 3.5031 to
+3.5443. q11: n32 0.4784 to 0.4820, n35 0.4807 and 0.4813.
+
+Agent 362's join (`bench/joinlane.sh`, M a run, n32 / n35): serial 4 MB 8,592.9 / 8,592.9; 2 workers 4 MB
+7,294.9 to 7,298.8 / 7,296.7 to 7,298.0; 2 workers 1 MB 7,490.7 to 7,491.9 / 7,490.3 to 7,491.2. Point select,
+pipelined (instructions a statement): prepared 25,866 to 25,867 / 25,866 to 25,871; parsed and planned each
+time 43,096 to 43,117 / 43,097 to 43,123.
+
+### Dropped, first version (n33): the level built when the Sort opens, thrown away for a parallel plan
+
+| | n32 -> n33, G user instructions | passes |
+|---|---|---|
+| q01 | 6.0598 -> 6.0607 (+0.02%) | 4 / 2 |
+| q02 | 1.5341 -> 1.5341 (-0.00%) | 4 / 2 |
+| q03 | 3.2290 -> 3.2387 (+0.30%) | 4 / 2 |
+| q04 | 0.9215 -> 0.9234 (+0.20%) | 4 / 2 |
+| q05 | 1.7828 -> 1.7924 (+0.53%) | 4 / 2 |
+| q06 | 2.6920 -> 2.6918 (-0.00%) | 4 / 2 |
+| q07 | 2.2120 -> 2.2191 (+0.32%) | 4 / 2 |
+| q08 | 1.0093 -> 1.0246 (+1.52%) | 4 / 2 |
+| q09 | 6.8869 -> 6.8913 (+0.06%) | 4 / 2 |
+| q10 | 4.2414 -> 4.2669 (+0.60%) | 4 / 2 |
+| q11 | 0.4791 -> 0.4817 (+0.55%) | 4 / 2 |
+| q12 | 5.7086 -> 5.7093 (+0.01%) | 4 / 2 |
+| q13 | 3.5228 -> 3.5233 (+0.01%) | 4 / 2 |
+| q14 | 0.9691 -> 0.9695 (+0.05%) | 4 / 2 |
+| q15 | 1.0577 -> 1.0573 (-0.04%) | 4 / 2 |
+| q16 | 1.9604 -> 1.9643 (+0.20%) | 4 / 2 |
+| q17 | 1.3203 -> 1.3196 (-0.05%) | 4 / 2 |
+| q18 | 13.8811 -> 13.8995 (+0.13%) | 4 / 2 |
+| q19 | 0.3620 -> 0.3621 (+0.03%) | 4 / 2 |
+| q20 | 0.5387 -> 0.5386 (-0.02%) | 4 / 2 |
+| q21 | 4.6958 -> 4.6984 (+0.05%) | 4 / 2 |
+| q22 | 0.4455 -> 0.4470 (+0.34%) | 4 / 2 |
+| sum | 65.510 -> 65.613 (+0.16%) | |
+hashes: equal in every pass
+
+The moves are EXPLAIN builds, a fixed few M a query: a parallel plan's level was built and discarded and the
+grouping's own estimate built after it as before (q08 +15 M, q05 +10 M), twice under a LIMIT (q10 +25 M,
+q03 +10 M).
+
+### Dropped, second version (n34): that build kept for parallel plans, still made when the Sort opens
+
+| | n32 -> n34, G user instructions | passes |
+|---|---|---|
+| q01 | 6.0598 -> 6.0598 (-0.00%) | 6 / 2 |
+| q02 | 1.5361 -> 1.5338 (-0.15%) | 6 / 2 |
+| q03 | 3.2291 -> 3.2294 (+0.01%) | 6 / 2 |
+| q04 | 0.9215 -> 0.9216 (+0.01%) | 6 / 2 |
+| q05 | 1.7829 -> 1.7833 (+0.03%) | 6 / 2 |
+| q06 | 2.6920 -> 2.6920 (+0.00%) | 6 / 2 |
+| q07 | 2.2121 -> 2.2123 (+0.01%) | 6 / 2 |
+| q08 | 1.0092 -> 1.0091 (-0.02%) | 6 / 2 |
+| q09 | 6.8864 -> 6.8866 (+0.00%) | 6 / 2 |
+| q10 | 4.2429 -> 4.2462 (+0.08%) | 6 / 2 |
+| q11 | 0.4798 -> 0.4819 (+0.43%) | 6 / 2 |
+| q12 | 5.7080 -> 5.7105 (+0.04%) | 6 / 2 |
+| q13 | 3.5181 -> 3.5248 (+0.19%) | 6 / 2 |
+| q14 | 0.9690 -> 0.9688 (-0.03%) | 6 / 2 |
+| q15 | 1.0576 -> 1.0574 (-0.02%) | 6 / 2 |
+| q16 | 1.9600 -> 1.9648 (+0.25%) | 6 / 2 |
+| q17 | 1.3204 -> 1.3198 (-0.04%) | 6 / 2 |
+| q18 | 13.8874 -> 13.8798 (-0.05%) | 6 / 2 |
+| q19 | 0.3620 -> 0.3620 (+0.02%) | 6 / 2 |
+| q20 | 0.5387 -> 0.5386 (-0.02%) | 6 / 2 |
+| q21 | 4.6968 -> 4.6972 (+0.01%) | 6 / 2 |
+| q22 | 0.4455 -> 0.4456 (+0.02%) | 6 / 2 |
+| sum | 65.516 -> 65.525 (+0.01%) | |
+hashes: equal in every pass
+
+q16 (+4 M in both versions: its two n34 passes 1.9661 and 1.9636 against n32's 1.9573 to 1.9613) is a grouping
+of `count(DISTINCT ...)` alone, which never asks for its estimate: a build where there was none. cand/a361-20
+builds the level only when the estimate is asked for.
+
 ## Small figures: the plain dist pair (2026-12-08, agent 361)
 
 HANDOFF "Small figures: a plain parallel aggregate's startup, an equivalence class's first member" has what
