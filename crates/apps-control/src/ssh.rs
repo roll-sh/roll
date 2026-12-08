@@ -3,10 +3,10 @@
 //! signed in with an SSH key on their roll account.
 //!
 //! - **Who.** Public keys only, looked up in roll accounts by fingerprint on every connection
-//!   ([`crate::integrations::SshKeys`]). A connection that ends without signing in after a key or
-//!   username was refused counts once against the address in the accounts' durable throttle
-//!   (a client offering its agent's keys in turn until one fits never does); past it every key is
-//!   refused.
+//!   ([`crate::integrations::SshKeys`]); a security key's signature only if it was touched. A
+//!   connection that ends without signing in after a key or username was refused counts once
+//!   against the address in the accounts' durable throttle (a client offering its agent's keys in
+//!   turn until one fits never does); past it every key is refused.
 //! - **Where.** The username names the environment: its hostname's label (`<slug>`), or
 //!   `svc_….<env>`; `.<instance>` picks one of its running instances, else it's the one a shell
 //!   would get (a web service woken and held). A name that matches nothing reads exactly as one
@@ -98,18 +98,32 @@ const NODE_SPILL: usize = 512 << 20;
 const PERSON_SPILL: usize = 64 << 20;
 static SPILLED: AtomicUsize = AtomicUsize::new(0);
 
-/// The signature algorithms taken (and advertised in `server-sig-algs`): never `ssh-rsa`'s SHA-1,
-/// and not security keys' (`sk-…@openssh.com`, which accounts take): russh verifies their
-/// signatures but doesn't hand [`russh::server::VerifiedPublicKey`] the signature's flags, so a
-/// signature made without a touch couldn't be refused here.
+/// The signature algorithms taken (and advertised in `server-sig-algs`): never `ssh-rsa`'s SHA-1.
+/// Security keys' (`sk-…@openssh.com`, as accounts take them) only with a touch ([`touched`]).
 const KEY_ALGORITHMS: &[russh::keys::Algorithm] = &[
     russh::keys::Algorithm::Ed25519,
+    russh::keys::Algorithm::SkEd25519,
+    russh::keys::Algorithm::SkEcdsaSha2NistP256,
     russh::keys::Algorithm::Ecdsa { curve: russh::keys::EcdsaCurve::NistP256 },
     russh::keys::Algorithm::Ecdsa { curve: russh::keys::EcdsaCurve::NistP384 },
     russh::keys::Algorithm::Ecdsa { curve: russh::keys::EcdsaCurve::NistP521 },
     russh::keys::Algorithm::Rsa { hash: Some(russh::keys::HashAlg::Sha512) },
     russh::keys::Algorithm::Rsa { hash: Some(russh::keys::HashAlg::Sha256) },
 ];
+
+/// Whether a verified signature may sign in: a security key's only if the key was touched for it
+/// (PROTOCOL.u2f's user-presence flag), as sshd and accounts' `sshsig.rs` refuse one without.
+/// Its application string (`ssh:` by default) is in what the key signed (russh's ssh-key
+/// verifies `SHA-256(application) ‖ flags ‖ counter ‖ SHA-256(data)`, as `sshsig.rs` does) and in
+/// its fingerprint, which is how the account's key is found: a key made for another application
+/// is another key.
+fn touched(key: &russh::server::VerifiedPublicKey<'_>) -> bool {
+    use russh::keys::Algorithm::{SkEcdsaSha2NistP256, SkEd25519};
+    match key.algorithm {
+        SkEd25519 | SkEcdsaSha2NistP256 => key.security_key.is_some_and(|sk| sk.flags & russh::server::SecurityKeySignature::USER_PRESENT != 0),
+        _ => true,
+    }
+}
 
 /// The key exchanges taken: russh's defaults without group exchange (the client picks the
 /// group's size, and the server does the work) and groups 17 and 18 (8192 bits: costly to make
@@ -671,8 +685,9 @@ impl russh::server::Handler for Conn {
     }
 
     async fn auth_publickey(&mut self, user: &str, key: russh::server::VerifiedPublicKey<'_>) -> std::result::Result<Auth, Self::Error> {
-        // A signature in an algorithm not offered here (`ssh-rsa`'s SHA-1) is refused whatever key.
-        if !KEY_ALGORITHMS.contains(key.algorithm) {
+        // A signature in an algorithm not offered here (`ssh-rsa`'s SHA-1) is refused whatever key,
+        // and so is a security key's made without a touch: a failed sign-in, as sshd counts it.
+        if !KEY_ALGORITHMS.contains(key.algorithm) || !touched(&key) {
             self.refused += 1;
             return self.refuse_or(false);
         }

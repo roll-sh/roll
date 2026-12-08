@@ -12966,9 +12966,9 @@ async fn a_forks_preview_pages_load_only_from_the_preview() {
 /// never with its command. Signing in: a key tried after a refused one counts no failure, keys
 /// probed one by one end the connection at the seventh, a key removed ends the connection it
 /// signed in, and a balancer's connections need a PROXY v2 header whose client is the address
-/// used. A client's signal reaches the command, a closed session hangs its command up, one
-/// person takes at most 4 of an environment's shell places, and a person cut off has what they
-/// opened before it end, on every node.
+/// used. A security key signs in only with a touch. A client's signal reaches the command, a
+/// closed session hangs its command up, one person takes at most 4 of an environment's shell
+/// places, and a person cut off has what they opened before it end, on every node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     use russh::ChannelMsg;
@@ -13007,6 +13007,7 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     }
     /// A signer for keys offered and never signed with (a probe).
     struct NoSign;
+    #[derive(Debug)]
     struct Unsigned;
     impl From<russh::SendError> for Unsigned {
         fn from(_: russh::SendError) -> Self {
@@ -13017,6 +13018,29 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
         type Error = Unsigned;
         async fn auth_sign(&mut self, _: &russh::keys::agent::AgentIdentity, _: Option<HashAlg>, _: Vec<u8>) -> Result<Vec<u8>, Unsigned> {
             Err(Unsigned)
+        }
+    }
+    /// A software security key: it signs as PROTOCOL.u2f says, `SHA-256(application) ‖ flags ‖
+    /// counter ‖ SHA-256(data)`, with these flags (0x01: touched).
+    struct SoftSk(russh::keys::ssh_key::private::Ed25519Keypair, u8);
+    impl russh::Signer for SoftSk {
+        type Error = Unsigned;
+        async fn auth_sign(&mut self, _: &russh::keys::agent::AgentIdentity, _: Option<HashAlg>, mut data: Vec<u8>) -> Result<Vec<u8>, Unsigned> {
+            use russh::keys::signature::Signer as _;
+            use sha2::Digest as _;
+            let string = |out: &mut Vec<u8>, b: &[u8]| {
+                out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+                out.extend_from_slice(b);
+            };
+            let trailer = [[self.1].as_slice(), &7u32.to_be_bytes()].concat();
+            let signed = [sha2::Sha256::digest(b"ssh:").as_slice(), &trailer, &sha2::Sha256::digest(&data)].concat();
+            let sig: russh::keys::ssh_key::Signature = self.0.try_sign(&signed).map_err(|_| Unsigned)?;
+            let mut blob = Vec::new();
+            string(&mut blob, b"sk-ssh-ed25519@openssh.com");
+            string(&mut blob, sig.as_bytes());
+            blob.extend_from_slice(&trailer);
+            string(&mut data, &blob);
+            Ok(data)
         }
     }
     struct Client;
@@ -13171,12 +13195,20 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
         }
     }
     assert_eq!(refused, 6, "six refused offers, then the connection ended");
-    // A security key on her account is refused when offered: russh doesn't show the listener
-    // whether it was touched, so the listener takes none.
-    let sk = russh::keys::PublicKey::from(russh::keys::ssh_key::public::SkEd25519::new(*ada.public_key().key_data().ed25519().unwrap(), "ssh:"));
+    // A security key on her account signs in when it was touched for the signature, and not when
+    // it wasn't.
+    let pair = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[9; 32]);
+    let sk = russh::keys::PublicKey::from(russh::keys::ssh_key::public::SkEd25519::new(pair.public, "ssh:"));
     keys.0.lock().insert(sk.fingerprint(HashAlg::Sha256).to_string(), "usr_ada".into());
-    let mut h = russh::client::connect(Arc::new(russh::client::Config::default()), addr, Client).await.unwrap();
-    assert!(matches!(h.authenticate_publickey_with(slug.clone(), sk, None, &mut NoSign).await, Ok(r) if !r.success()), "a security key is refused before it signs");
+    for (flags, touched) in [(0x00, false), (0x04, false), (0x01, true)] {
+        let mut h = russh::client::connect(Arc::new(russh::client::Config::default()), addr, Client).await.unwrap();
+        let r = h.authenticate_publickey_with(slug.clone(), sk.clone(), None, &mut SoftSk(pair.clone(), flags)).await;
+        assert!(matches!(r, Ok(ref r) if r.success() == touched), "flags {flags:#04x}: {r:?}");
+        if touched {
+            assert_eq!(run(&h, "echo touched", None).await.2, Some(0));
+        }
+        let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+    }
 
     // A key removed from her account mid-connection: the next session is refused and the
     // connection ends.
