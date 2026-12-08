@@ -2898,6 +2898,19 @@ pub fn cmp_rows(a: &[Value], b: &[Value]) -> Ordering {
     a.len().cmp(&b.len())
 }
 
+/// A scan's batch (`Node::next_flat`: `len` values, `width` a row) is of the `asked` columns
+/// the aggregation's expressions were made over (`NarrowIn`). The scan said so before its
+/// first row; a batch of any other width, the table's say, would be read at the wrong places
+/// and give wrong values with no error, so it is one here.
+fn flat_batch_fits(len: usize, width: usize, asked: usize) -> Result<()> {
+    match width == asked && width != 0 && len.is_multiple_of(width) {
+        true => Ok(()),
+        false => Err(crate::error::internal(format!(
+            "a scan's batch of {len} values, {width} a row, isn't of the {asked} columns the aggregation asked for"
+        ))),
+    }
+}
+
 // ── the grouping node ──
 
 /// An aggregation's input made of the columns it reads alone (a sequential scan's rows from
@@ -3809,6 +3822,7 @@ impl AggNode {
                                 Some((vals, width)) => (fvals, fwidth, fat) = (vals, width, 0),
                                 None => break,
                             }
+                            flat_batch_fits(fvals.len(), fwidth, n.cols.len())?;
                             if fvals.is_empty() {
                                 continue;
                             }
@@ -5305,5 +5319,26 @@ impl IntGroups {
         self.dense.clear();
         self.map.clear();
         self.n = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::flat_batch_fits;
+
+    /// A batch is read only when it is of the columns asked, whole rows of them.
+    #[test]
+    fn a_batch_of_another_width_is_an_error() {
+        assert!(flat_batch_fits(0, 2, 2).is_ok());
+        assert!(flat_batch_fits(2048, 2, 2).is_ok());
+        assert!(flat_batch_fits(3, 3, 3).is_ok());
+        // (The table's width, where two columns were asked for.)
+        assert!(flat_batch_fits(4096, 4, 2).is_err());
+        // (Fewer columns than asked, a row cut short, no width.)
+        assert!(flat_batch_fits(1024, 1, 2).is_err());
+        assert!(flat_batch_fits(5, 2, 2).is_err());
+        assert!(flat_batch_fits(0, 0, 0).is_err());
+        let e = flat_batch_fits(4096, 4, 2).unwrap_err();
+        assert_eq!(e.code, crate::error::code::INTERNAL_ERROR);
     }
 }
