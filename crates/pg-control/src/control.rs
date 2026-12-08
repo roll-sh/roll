@@ -71,10 +71,12 @@ pub struct Control {
     auth_reads: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
 }
 
-/// How many pooled logins read a role's verifier at once on one endpoint.
-const AUTH_READS: usize = 4;
-/// How long a pooled login waits for one of those reads.
-const AUTH_READ_WAIT: Duration = Duration::from_secs(30);
+/// How many pooled logins read a role's verifier at once on one endpoint: each read is a session
+/// of roll's own (a connect and the take-back first), so a burst of logins (an app's instances
+/// starting) queues here.
+const AUTH_READS: usize = 8;
+/// How long a pooled login waits for one of those reads: Postgres' `authentication_timeout`.
+const AUTH_READ_WAIT: Duration = Duration::from_secs(60);
 
 /// Pooled backends count as the compute's connections ([`Control::connections`]).
 struct PoolHooks(std::sync::Weak<Control>);

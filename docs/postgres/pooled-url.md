@@ -626,8 +626,10 @@ are folded in):
   has no SCRAM verifier gets the same `28P01` as a wrong password; the superuser and `rolsuper` or
   `rolreplication` roles get `28000`, only after a valid proof. Refused logins are logged with the
   endpoint, role, peer address and code, at most 20 a minute (the rest counted). Verifier reads
-  are 4 at a time per endpoint, only for endpoints that exist, and a login waits 30 s at most for
-  one.
+  are 8 at a time per endpoint, only for endpoints that exist, and a login waits 60 s at most for
+  one (Postgres' `authentication_timeout`). Each read is a session of roll's own on the compute
+  (a connect and the take-back), tens of milliseconds under load: 300 logins at once take seconds.
+  Keeping one such session per endpoint for these reads would make them cheap; it isn't built.
 - **Known differences, accepted for now:**
   - The proxy's mock salt for a role that doesn't exist (or can't log in) differs from the one
     Postgres gives on the direct URL, and changes when rolld restarts: comparing the two URLs'
