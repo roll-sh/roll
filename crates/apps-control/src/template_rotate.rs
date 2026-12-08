@@ -522,10 +522,18 @@ impl Apps {
     /// by [`Apps::revoke_pass`]. Kept in the store, so a restart still does it. Called while the
     /// environment is held asleep: any instance running after is the restored server's.
     ///
-    /// Another environment's backup: its administrator's user and password are read now, by the
-    /// restore whose caller was checked for reveal there, and kept sealed in the record. A shell
-    /// in this environment never makes roll read the source's values again.
-    pub(crate) async fn template_restored(self: &Arc<Self>, service: &str, env: &str, from: &str) -> Result<()> {
+    /// Another environment's backup: its administrator's user and password are read by
+    /// [`Apps::template_restore_record`] before the volume is touched, by the restore whose caller
+    /// was checked for reveal there, and kept sealed in the record. A shell in this environment
+    /// never makes roll read the source's values again.
+    pub(crate) async fn template_restored(self: &Arc<Self>, service: &str, env: &str, record: String) -> Result<()> {
+        let k = format!("{CONVERGE}{service}/{env}");
+        self.db(move |s| s.set_state(&k, &record)).await
+    }
+
+    /// The converge record [`Apps::template_restored`] stores, made before a restore touches the
+    /// volume: a source whose values can't be read fails the restore with the volume as it was.
+    pub(crate) async fn template_restore_record(self: &Arc<Self>, service: &str, env: &str, from: &str) -> Result<String> {
         let id = crate::model::new_id("cvg");
         let source = match from == env {
             true => None,
@@ -540,8 +548,7 @@ impl Apps {
                 Some(self.db(move |s| Ok(s.seal_value(&aad, &pair))).await?)
             }
         };
-        let (k, v) = (format!("{CONVERGE}{service}/{env}"), serde_json::to_string(&Converge { id, from: from.to_string(), source, tries: 0, next: 0 }).expect("serializes"));
-        self.db(move |s| s.set_state(&k, &v)).await
+        Ok(serde_json::to_string(&Converge { id, from: from.to_string(), source, tries: 0, next: 0 }).expect("serializes"))
     }
 
     async fn template_converge_pass(self: &Arc<Self>, now: i64) {

@@ -697,7 +697,8 @@ instance). Only public keys come to roll.
 - An admin cutting a person off (docs/permissions.md, "Cutting a person off") removes every key
   of theirs and their waiting challenges (`Accounts::ssh_keys_cut_off`, rolld's `ssh_keys`
   hook), with an `ssh_key.removed` row in their security log naming the admin and the count.
-  They add keys again once they sign in again.
+  They can add keys again from a session that's still theirs (a cut-off with `sessions: false`
+  leaves their sessions) or once they sign in again.
 - Keys added before the proof existed stay, with `verified: false`, and the listener still
   accepts them, deprecated: from **2027-03-01** it signs in with verified keys only
   (`ssh_keys::UNVERIFIED_UNTIL_MS`, checked on every connection). The

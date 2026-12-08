@@ -6929,8 +6929,12 @@ the pass every 10 s on the service's owner that does it, from a record the resto
 restart still does it; one that fails is said once in the environment's log and tried again,
 waiting twice as long each time, 8 times at most (then the log says to restore again or set them
 in a shell). Another environment's backup needs reveal there, and its administrator's user and
-password are read once, by that checked restore, and kept sealed in the record until it's done:
-nothing a shell in this environment does makes roll read the other environment's values again.
+password are read once, by that checked restore and before the volume is touched (a source that
+can't be read fails the restore with the volume as it was), and kept sealed in the record until
+it's done: nothing a shell in this environment does makes roll read the other environment's values
+again. While the converge runs, its own process holds that password as an environment value, which
+an administrator's shell in this environment could read; set the source's password again after
+seeding from it if that matters.
 
 ## MySQL
 

@@ -2237,6 +2237,7 @@ struct ShellQuery {
 async fn shell(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<ShellQuery>, ext: Extensions, ws: axum::extract::ws::WebSocketUpgrade) -> R {
     let gone = apps.open_stream(&id).await?;
     // A shell reads every variable: roll secrets' reveal rule, as for their values.
+    let asked = crate::cut_off::asked_at();
     apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
     let slot = apps.shell_slot(&id, &env)?;
     let target = if q.console == Some(true) {
@@ -2253,7 +2254,7 @@ async fn shell(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q)
     let (cols, rows) = (q.cols.unwrap_or(80).clamp(10, 1000), q.rows.unwrap_or(24).clamp(2, 500));
     // Keys and resizes are small: nothing near axum's 64 MiB default is held for a peer.
     let ws = ws.max_message_size(1 << 20).max_frame_size(1 << 20);
-    let (end, hold) = apps.person_end(opener(&ext).as_deref(), gone);
+    let (end, hold) = apps.person_end(opener(&ext).as_deref(), gone, asked);
     Ok(ws
         .on_upgrade(move |socket| async move {
             apps.bridge_shell(socket, target, slot, (cols, rows), end).await;
@@ -2280,6 +2281,7 @@ struct ExecQuery {
 /// `audit.exec.opened` when it starts and `audit.exec.session` once it ends (never its command,
 /// which can hold a credential).
 async fn exec(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<ExecQuery>, ext: Extensions, ws: axum::extract::ws::WebSocketUpgrade) -> R {
+    let asked = crate::cut_off::asked_at();
     let gone = apps.open_stream(&id).await?;
     apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
     let slot = apps.shell_slot(&id, &env)?;
@@ -2289,7 +2291,7 @@ async fn exec(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q):
     let (who, ip, started) = (actor(&ext), ext.get::<roll_auth::ClientIp>().map(|c| c.0.to_string()), code_sql::now_ms());
     // Its stdin comes in pieces: nothing near axum's 64 MiB default is held for a peer.
     let ws = ws.max_message_size(1 << 20).max_frame_size(1 << 20);
-    let (gone, hold) = apps.person_end(opener(&ext).as_deref(), gone);
+    let (gone, hold) = apps.person_end(opener(&ext).as_deref(), gone, asked);
     Ok(ws
         .on_upgrade(move |socket| async move {
             let instance = target.instance.clone();
@@ -2338,12 +2340,13 @@ async fn tunnel(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q
     if q.port == Some(0) {
         return Err(Error::BadRequest("port is 1–65535".into()));
     }
+    let asked = crate::cut_off::asked_at();
     let gone = apps.open_stream(&id).await?;
     let slot = apps.tunnel_slot(&id, &env)?;
     let lease = apps.tunnel_target(&id, &env).await?;
     apps.audit("tunnel.opened", &id, &env, actor(&ext), json!({ "port": q.port })).await;
     let ws = ws.max_message_size(1 << 20).max_frame_size(1 << 20);
-    let (end, hold) = apps.person_end(opener(&ext).as_deref(), gone);
+    let (end, hold) = apps.person_end(opener(&ext).as_deref(), gone, asked);
     Ok(ws
         .on_upgrade(move |socket| async move {
             apps.bridge_tunnel(socket, lease, slot, q.port, end).await;
@@ -2368,6 +2371,7 @@ struct OpenSession {
 
 /// `POST …/shell/sessions`: a shell over HTTP (the dashboard's terminal); see `crate::shell`.
 async fn open_session(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
+    let asked = crate::cut_off::asked_at();
     // Closed with the service's other streams when it goes to another owner (`end_streams_of`).
     apps.open_stream(&id).await?;
     apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
@@ -2379,7 +2383,7 @@ async fn open_session(State(apps): S, Path((id, env)): Path<(String, String)>, e
     if console.is_some() {
         apps.audit("console.opened", &id, &env, actor(&ext), json!({ "command": o.command.is_some(), "cpu": o.cpu, "memory_mb": o.memory_mb })).await;
     }
-    let sh = apps.open_session(&id, &env, o.instance.as_deref(), console, (o.cols.unwrap_or(80).clamp(10, 1000), o.rows.unwrap_or(24).clamp(2, 500)), opener(&ext).as_deref()).await?;
+    let sh = apps.open_session(&id, &env, o.instance.as_deref(), console, (o.cols.unwrap_or(80).clamp(10, 1000), o.rows.unwrap_or(24).clamp(2, 500)), opener(&ext).as_deref().map(|p| (p, asked))).await?;
     Ok((StatusCode::CREATED, Json(json!({ "id": sh }))).into_response())
 }
 

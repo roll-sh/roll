@@ -163,6 +163,18 @@ impl Apps {
                 Ok(())
             }
             .await;
+            // A template's converge record (another environment's administrator read and sealed),
+            // before anything touches the volume: a source that can't be read leaves it as it was.
+            let record = match (&fetched, template) {
+                (Ok(()), true) => match this.template_restore_record(&service, &env, &source).await {
+                    Ok(r) => Some(r),
+                    Err(e) => {
+                        let _ = tokio::fs::remove_file(&path).await;
+                        return Err(Error::Conflict(format!("reading {source}'s administrator for the restored server (the volume is untouched): {e}")));
+                    }
+                },
+                _ => None,
+            };
             let restored = match fetched {
                 Ok(()) => {
                     // What's there now, first: a restore can be undone by restoring that.
@@ -178,9 +190,9 @@ impl Apps {
                     // A template's server holds its users and passwords in its files: set to the
                     // variables once it runs on the restored ones (recorded while it's held, so
                     // whatever runs after is the restored server).
-                    match written {
-                        Ok(()) if template => this.template_restored(&service, &env, &source).await,
-                        w => w,
+                    match (written, record) {
+                        (Ok(()), Some(record)) => this.template_restored(&service, &env, record).await,
+                        (w, _) => w,
                     }
                 }
                 Err(e) => Err(Error::Internal(format!("reading the backup (the volume is untouched): {e:#}"))),

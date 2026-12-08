@@ -513,7 +513,7 @@ impl Session {
 }
 
 impl Apps {
-    pub async fn open_session(self: &Arc<Self>, service: &str, env: &str, instance: Option<&str>, console: Option<ConsoleAsk>, (cols, rows): (u16, u16), person: Option<&str>) -> Result<String> {
+    pub async fn open_session(self: &Arc<Self>, service: &str, env: &str, instance: Option<&str>, console: Option<ConsoleAsk>, (cols, rows): (u16, u16), person: Option<(&str, i64)>) -> Result<String> {
         let open = self.sessions.lock().values().filter(|s| s.service == service && s.env == env).count();
         let ws = self.ws_shells.lock().get(&crate::env_key(service, env)).map_or(0, |c| c.load(Ordering::SeqCst));
         if open + ws >= MAX_SESSIONS {
@@ -536,7 +536,7 @@ impl Apps {
             screen: screen.clone(),
             scrollback: parking_lot::Mutex::new(std::collections::VecDeque::new()),
             last_used: parking_lot::Mutex::new(std::time::Instant::now()),
-            _person: person.map(|p| self.hold_person(p, code_sql::now_ms(), closed.clone())),
+            _person: person.map(|(p, asked)| self.hold_person(p, asked, closed.clone())),
             closed,
             _target: target,
         });
