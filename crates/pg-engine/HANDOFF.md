@@ -30464,6 +30464,16 @@ the sorts level; TPC-H SF1's 22 65.498 -> 65.488 G with every hash equal (q13 -0
 above +0.12%); range reads of 100 and 1,000 rows and point selects (`l0probe.sh`, agent
 352's cells) inside the base's two passes.
 
+**A batch's width is checked** (`cand/a362-28`, one code commit after this section's). The
+aggregation reads a batch by expressions made over the columns it asked for; a batch of any
+other width would be read at the wrong places and give wrong values with no error.
+`agg::flat_batch_fits` makes it an internal error as each batch is taken. No scan sends one
+today: the check is there before a second maker of these batches comes (a column-block form
+of `run_rows_proj`, agent 356's step 2c). Unit test `a_batch_of_another_width_is_an_error`.
+Gate: compile check, the unit test, goldens `a362_agg_batches`, `a362_row_kernels` and
+`a362_sort_scan`, and the quick-check's build, clippy and tests (465 in 12 binaries) on the
+commit before its replay onto `a17f156bfc`; no pair (a comparison a batch, 2,048 rows).
+
 **Left.** Levers 3 and 4 of round 33's list (a single integer key looked up by its number on
 this path, the aggregates' feeders made once). An aggregation over a filtered scan, or one
 whose scan gives parts, takes the paths it took. The hash build may read the batches the
