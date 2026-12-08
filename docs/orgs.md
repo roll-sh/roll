@@ -177,11 +177,16 @@ before the org is written; if the workspace write fails, the code owner is remov
   covered by the caller's.
 - `DELETE /v1/orgs/{org}/members/{user}`: admin (an owner needs an owner).
 - `DELETE /v1/orgs/{org}/members/me`: any member leaving.
+- `PATCH /v1/orgs/{org}/members/me {public}`: any member, for themselves only: whether the org
+  shows on their public profile (`GET /v1/code/owners/{owner}/profile`, `orgs`) and they're named
+  on the org's own page (the same route for the org's owner, `people`). It's off until they turn
+  it on, and nobody sets it for them: an admin can't, and the operator isn't a member. The org's
+  page tells everyone how many members it has, and names the private ones only to its members.
 - 409 `last_owner` when it would leave no owner who can sign in.
 
 Each is one workspace write with its audit row (`member_events`: `org.create`, `org.update`,
 `org.rename`, `org.delete`, `org.invite`, `org.invite_revoke`, `org.accept`, `org.decline`,
-`org.role`, `org.remove`, `org.leave`, `org.join`, `org.join_skipped`, `org.group_link`,
+`org.role`, `org.visibility`, `org.remove`, `org.leave`, `org.join`, `org.join_skipped`, `org.group_link`,
 `org.group_unlink`, `project.transfer`), written to roll's audit log by roll-access. A removal or
 leave also records `org.lost` naming the org's projects, which ends the person's secrets leases and
 shares there and revokes their tokens confined to one they no longer reach, exactly as a group
@@ -269,6 +274,7 @@ is `apps/dashboard/src/lib/orgs-api.ts`: change it and this section together.
 ```
 OrgRole = "owner" | "admin" | "member"
 OrgMember = {org, user, handle, email? /* admins only */, role: OrgRole, added_by, added_at, inactive?: true,
+             public: boolean /* they show this membership on their public profile */,
              direct: boolean /* invited or the maker, not only through via */, via?: {group, name, role}[]}
 OrgGroup = {org, group /* grp_… */, name, source /* scim:… */, role: "member" | "admin", members, added_by, added_at}
 OrgInvite = {id /* oin_… */, org, org_name, handle: string | null, email: string | null, role: OrgRole,
@@ -285,6 +291,7 @@ OrgInvite = {id /* oin_… */, org, org_name, handle: string | null, email: stri
 | `GET /v1/orgs/{org}/members` | `read` | `OrgMember[]` |
 | `PATCH /v1/orgs/{org}/members/{user} {role}` | `admin` | `OrgMember`: their own role, a linked group may keep them higher; 403 past your role; 409 `last_owner` |
 | `DELETE /v1/orgs/{org}/members/{user}` | `admin` | 204; 403 `managed` while a linked group keeps them; 409 `last_owner` |
+| `PATCH /v1/orgs/{org}/members/me {public: boolean}` | `read` | `OrgMember`: the caller's own, shown on their public profile or not; 400 for the operator |
 | `DELETE /v1/orgs/{org}/members/me` | `read` | 204: leave; 403 `managed` while a linked group keeps them; 409 `last_owner` |
 | `GET /v1/orgs/{org}/invites` | `admin` | `OrgInvite[]` |
 | `POST /v1/orgs/{org}/invites {handle | email, role}` | `admin` | 201 `OrgInvite & {url}` |
@@ -332,7 +339,8 @@ orgs(id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
      code_owner TEXT, base_repo TEXT NOT NULL DEFAULT 'read', base_project TEXT NOT NULL DEFAULT 'viewer',
      created_by TEXT NOT NULL, created_at INTEGER NOT NULL);
 org_names(name TEXT PRIMARY KEY, org_id TEXT NOT NULL);       -- old names, for redirects
-org_members(org_id, user_id, role, added_by, added_at, direct, PRIMARY KEY (org_id, user_id));
+org_members(org_id, user_id, role, added_by, added_at, public INTEGER NOT NULL DEFAULT 0, direct,
+            PRIMARY KEY (org_id, user_id));
   -- direct: NULL when it's role (invited, or the maker), 'none' when only linked groups hold them
 org_groups(org_id, group_id, role, added_by, added_at, PRIMARY KEY (org_id, group_id));
 org_invites(id, org_id, token_hash UNIQUE, user_id, email, role, state, created_by, created_at,

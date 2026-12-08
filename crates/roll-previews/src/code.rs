@@ -326,6 +326,8 @@ impl CodeSource {
                             state: serde_json::to_value(f.state).ok().and_then(|s| s.as_str().map(str::to_string)).unwrap_or_default(),
                             step: f.failed.as_ref().map(|x| x.step),
                             why: f.failed.as_ref().map(|x| x.why.clone()).or_else(|| f.stop.clone()),
+                            retried: f.retried.as_ref().map(crate::flows::FlowFailure::said),
+                            steady_on_main: f.steady_on_main,
                         })
                         .collect(),
                 }),

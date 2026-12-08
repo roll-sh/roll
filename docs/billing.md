@@ -63,7 +63,7 @@ A plan's limits on roll's machines (pushed to machines on every plan change and 
 | free | 1 | 2 | 2 / 20 | 2 vCPU / 4 GB | none | 8 GB | 0 |
 | pro | 25 | 100 | 10 / 500 | 4 / 16 GB | 4 / 8 GB | 64 GB | 32 GB |
 | team | 150 | 1,000 | 30 / 3,000 | 8 / 32 GB | 16 / 64 GB | 256 GB | 512 GB |
-| scale | 750 | 10,000 | 100 / 20,000 | 8 / 32 GB | 32 / 128 GB | 256 GB | 2 TB |
+| scale | 750 | 10,000 | 100 / 20,000 | 8 / 32 GB | 16 / 64 GB | 256 GB | 2 TB |
 
 Free's idle machines sleep after five minutes. Enterprise's limits are the operator's, per account;
 until they're set, only its largest disk is held (256 GB).
@@ -80,8 +80,11 @@ The defaults live in `crates/roll-billing/src/plans.rs`. `ROLL_BILLING_PLANS` na
 #### Big VMs
 
 A VM of 64 GB or more needs **a paid invoice** (any `invoice.paid` with an amount) or the operator's
-approval (`big_vms: true`). Until then the account's largest VM is held to 32 GB: team's 16/64 and
-scale's 32/128 are pushed as 16/32 and 32/32.
+approval (`big_vms: true`). Until then the account's largest VM is held to 32 GB: team's and
+scale's 16/64 are pushed as 16/32.
+
+16 vCPU / 64 GB is machines' largest VM on any plan, enterprise too: a third of a 48-thread host's
+threads, so it can be placed beside others and moved.
 
 ### Machine prices
 
@@ -93,7 +96,7 @@ Per 730-hour month, billed per millisecond:
 | VM | $1.24 | $2.20 | $0.09 |
 
 - **Size premium** on vCPU and memory (not disk), by the machine's memory: ×1.00 up to 32 GB, ×1.05
-  up to 64 GB, ×1.10 up to 128 GB.
+  up to 64 GB.
 - **Asleep or stopped** pays for its disk alone.
 - **Reserved** pays the full list rate (compute and disk) for every millisecond it's reserved,
   whatever its state: a whole month, prorated in the first and last months. No discount.
@@ -101,7 +104,7 @@ Per 730-hour month, billed per millisecond:
   intervals a move splits one run into count as one start. Reserved VMs are exempt.
 
 Examples: a shared 2/4 with 8 GB of disk is $5.00 a month; a VM 2/4/8 is $12.00; a VM 16 vCPU /
-64 GB / 128 GB is $180.192; a VM 32 / 128 / 256 is $376.448. Asleep, the shared 2/4/8 is $0.72.
+64 GB / 128 GB is $180.192; a VM 16 / 64 / 256 is $191.712. Asleep, the shared 2/4/8 is $0.72.
 
 `GET /v1/billing/plans` answers all of this.
 
@@ -229,6 +232,16 @@ machines"), wired end to end:
 
 Tests: `crates/code-control/tests/sandboxes.rs` (a fake workspace, real billing on SQLite, a mock
 machines service).
+
+### roll packages
+
+roll packages (docs/packages/README.md, "Metering") is the first product to push its usage with
+`Billing::record` rather than a `Feed`: per owner and day, after the day ends, stored GB-hours
+(`packages:stored:<owner_id>:<day>`, at roll storage's $0.023 / GB-month) and egress
+(`packages:egress:<owner_id>:<day>`, at $0.09 / GB; roll apps' pulls are internal and free). The
+account is the owner's (`org_…` or `usr_…`); an owner the operator made for roll itself has none,
+and nothing is recorded. `check_spend` comes before each new upload session or cross-repository
+mount (`403 DENIED`, `spend_cap_reached`); pulls are never refused for spend.
 
 ### Products that plug in next
 

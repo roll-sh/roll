@@ -782,6 +782,20 @@ impl Broker {
         }
     }
 
+    /// A partition's log start and end (one past the last offset a `read_committed` reader can
+    /// read), without opening it: the open log's when it's open, else the catalog's (its
+    /// `log_start`, and one past the last chunk object storage has: a partition closes only once
+    /// it's fully uploaded). On the fleet only the stream's owner's are current.
+    pub fn offsets(&self, topic: &Topic, p: &Partition) -> anyhow::Result<(i64, i64)> {
+        if let Some(log) = p.loaded() {
+            let st = log.stats();
+            return Ok((st.log_start, st.last_stable));
+        }
+        let start = self.store.log_start(&topic.id, p.index)?;
+        let end = self.store.uploaded_end(&topic.id, p.index)?.unwrap_or(start);
+        Ok((start, end.max(start)))
+    }
+
     /// Open a partition's log (recovering it on first use).
     pub fn log(&self, topic: &Topic, p: &Partition) -> Result<Arc<Log>> {
         p.last_used_ms.store(now_ms(), Ordering::Relaxed);

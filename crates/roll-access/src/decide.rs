@@ -199,6 +199,54 @@ impl Access {
         self.decide_held(&held, req, at, &with).await
     }
 
+    /// A stored grant by id as the gate would hand it to a product on a request now: its standing,
+    /// lineage and temporary rules as [`Access::decide_as_gate`] holds them (a person's token with
+    /// its person: `(grant, Some(user), admin)`). `None`: it works for nothing now. For a product
+    /// that keeps a short-lived handle of its own on a grant (roll packages' registry tokens) and
+    /// re-asks on every use; never cached. `read_only`: narrowed to reading, as a read-only
+    /// secret's grant is ([`Access::grant_of_secret`]).
+    pub async fn grant_now(self: &Arc<Self>, id: &str, read_only: bool) -> Result<Option<(roll_auth::Grant, Option<String>, bool)>> {
+        let policy = self.policy_now();
+        let with = With { policy: &policy, quotas: false, unusual: false, rules_of: None };
+        let mut held = match self.held(Subject::Grant(id.to_string()), code_sql::now_ms(), &with).await? {
+            Ok(h) => h,
+            Err(_) => return Ok(None),
+        };
+        if read_only {
+            held.scope.0.iter_mut().for_each(|r| r.actions.retain(|a, e| *a == Action::Read && *e == roll_auth::scope::Effect::Allow));
+            held.scope.0.retain(|r| !r.actions.is_empty());
+            held.ask_otherwise = false;
+        }
+        let Some((g, _)) = &held.named else { return Ok(None) };
+        let grant = roll_auth::Grant {
+            id: g.id.as_str().into(),
+            name: g.name.as_str().into(),
+            kind: g.kind(),
+            scope: Arc::new(held.scope.clone()),
+            user: held.user.as_deref().map(Into::into),
+            ask_otherwise: held.ask_otherwise,
+            consented: g.consented,
+        };
+        Ok(Some((grant, held.user.clone(), held.admin)))
+    }
+
+    /// A roll token's secret presented where the gate doesn't read one (a registry client's Basic
+    /// password, roll packages' `docker login`): its grant's id and whether the secret is
+    /// read-only, when the gate would honour it on a request now. Never a refresh token, a
+    /// secret bound to a DPoP key or to roll's MCP server, or one whose checksum is wrong (no
+    /// lookup). The grant itself is then [`Access::grant_now`].
+    pub async fn grant_of_secret(self: &Arc<Self>, secret: &str) -> Result<Option<(String, bool)>> {
+        if !roll_auth::is_grant_token(secret) || secret.starts_with(crate::store::REFRESH_PREFIX) || !crate::checksum_ok(secret) {
+            return Ok(None);
+        }
+        let s = secret.to_string();
+        let Some(g) = blocking(self, move |a| a.store.by_secret(&s)).await? else { return Ok(None) };
+        if g.dpop_jkt.is_some() || g.mcp_only || self.standing(&g, code_sql::now_ms()) != crate::Standing::Honoured {
+            return Ok(None);
+        }
+        Ok(Some((g.id.clone(), g.read_only)))
+    }
+
     /// [`Access::decide_as_gate`] for a subject resolved already.
     pub(crate) async fn decide_held(self: &Arc<Self>, held: &Held, req: GateRequest<'_>, at: i64, with: &With<'_>) -> Result<Decision> {
         let loc = match self.locate(&req, held.person).await? {

@@ -1456,13 +1456,23 @@ pub struct AppsNode {
 
 /// The variable-sealing key: the deployment key (`Args::deployment_key`, with a rotation's
 /// previous and next keys), else, only on a node with no deployment key, a key of its own made
-/// once.
+/// once. A node given the deployment key since (a key service's before roll-keyring, which apps
+/// didn't read) still opens what its own key sealed, with it after the deployment's; values are
+/// sealed with the deployment key when they're next written.
 fn sealer(home: &Path, keys: Option<&roll_keyring::DeploymentKeys>) -> anyhow::Result<Sealer> {
-    if let Some(keys) = keys {
-        return Sealer::with_keys(keys);
-    }
     let path = home.join("apps").join("key");
-    if let Ok(k) = std::fs::read_to_string(&path) {
+    let former = match std::fs::read_to_string(&path) {
+        Ok(k) => Some(k),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => anyhow::bail!("reading roll apps' key {}: {e}", path.display()),
+    };
+    if let Some(keys) = keys {
+        let sealer = Sealer::with_keys(keys)?;
+        let Some(k) = former else { return Ok(sealer) };
+        tracing::info!(key = %path.display(), "apps: opening what the node's own key sealed too (before it had the deployment key); values are sealed with the deployment key when next written");
+        return sealer.also_opening(&k).map_err(|e| anyhow::anyhow!("roll apps' key {}: {e}", path.display()));
+    }
+    if let Some(k) = former {
         return Sealer::new(&k);
     }
     std::fs::create_dir_all(path.parent().expect("a parent"))?;

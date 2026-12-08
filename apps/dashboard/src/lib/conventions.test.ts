@@ -131,6 +131,12 @@ it("a focus outline over `outline-none` names its style, so it shows", () => {
   expect(found, "Tailwind 4's `outline-none` sets the outline's style to none, so a focus `outline-2` alone draws nothing: add `focus-visible:outline-solid` (or use `outline-hidden`).").toEqual([]);
 });
 
+it("requests to roll's API check their path (apiUrl), so an id from an address can't walk it", () => {
+  const raw = /\b(?:fetch|open)\(\s*(?:"[A-Z]+",\s*)?`\$\{ROLL_API\}/;
+  const found = [...sources(srcRoot)].flatMap((p) => readFileSync(p, "utf8").split("\n").flatMap((l, i) => (raw.test(l) ? [`${relative(srcRoot, p)}:${i + 1}`] : [])));
+  expect(found, "Build the URL with `apiUrl(path)` from lib/roll-api (it refuses a `.`/`..` segment), not `${ROLL_API}${…}`.").toEqual([]);
+});
+
 it("hovers and selections use the foreground colour, which shows in light mode too", () => {
   const found = files.flatMap((f) => (f.src.match(/\bbg-white\/\[[^\]]+\]/g) ?? []).map((m) => `${f.rel}: ${m}`));
   expect(found, "`bg-white/[…]` is white on white in light mode: use `bg-fg/[…]` (the same alpha reads the same in dark).").toEqual([]);
@@ -148,7 +154,10 @@ it("a strip or table that scrolls sideways fades where it runs off", () => {
 
 // Dialogs every page can open, whose code only the opening needs: the shell holds a small host
 // that loads them on first open or when the page is idle (components/on-demand.ts).
-const ON_DEMAND = [{ module: "workspace/new-project", host: "workspace/new-project-open.tsx" }];
+const ON_DEMAND = [
+  { module: "workspace/new-project", host: "workspace/new-project-open.tsx" },
+  { module: "bots/new-bot", host: "bots/new-bot-open.tsx" },
+];
 
 it("a dialog every page can open loads when it opens, not with the page", () => {
   // Each static import, resolved to a path under components/ (`@/components/x`, `./x`, `../x`).
@@ -347,6 +356,13 @@ it("nothing every page or Home loads imports the motion library, Base UI or a wh
     (spec, file) => spec === "motion/react" || spec === "motion" || spec === "framer-motion" || spec.startsWith("@base-ui/") || (file !== null && SHELL_PARTS_ONLY.includes(file)),
   );
   expect(found, "Load it with the code that needs it (`onDemand`, `lazy`, `import()`), or import the shell's part (`access-approvals.ts`, `apps-services.ts`, `storage-buckets.ts`…), not where the shell can reach it statically.").toEqual([]);
+});
+
+// Every page's first load (the entry) holds the route skeletons' modules and the public header:
+// components/ui.tsx (its icons, \`DotField\`, the clipboard) comes with a page's own chunk instead.
+it("nothing in every page's first load imports components/ui.tsx", () => {
+  const found = reaching(["components/repo/public-header.tsx", "components/loading.tsx", "components/error-page.tsx", "components/not-found.tsx"], (_spec, file) => file === "components/ui.tsx");
+  expect(found, "Import the small module the part lives in (menu-keys.ts, loading.tsx), not components/ui.tsx.").toEqual([]);
 });
 
 // The project canvas shows no menu or dialog before a click: its sheets, the deploy review and a

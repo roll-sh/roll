@@ -8,6 +8,7 @@
 //! branch updates that branch and opens or revises its change.
 
 use crate::model::{Lane, LandPolicy, RepoRow};
+use crate::profile::{Contribution, Credit};
 use crate::service::{LandOutcome, short_ref};
 use crate::{Caller, Code, Error, cs_id};
 use async_trait::async_trait;
@@ -215,6 +216,32 @@ impl GitBackend for GitAdapter {
                 }
             }
         }
+        // A bot pushes only its own branches, or the change it was asked on (docs/code/bots.md
+        // §4.2); what it pushes is noted for the `bot_authored` blocker (§4.3). A machine's grant
+        // for a bot's turn names its one ref already (`agents::code::grant_for` checked it).
+        let mut bot_id = None;
+        if let Some(c) = req.credentials.as_ref().filter(|c| !c.vouched) {
+            if c.password.starts_with(crate::agents::GRANT_PREFIX) {
+                bot_id = crate::agents::grant(&self.code, &c.password).map_err(internal)?.and_then(|g| g.bot_id);
+            } else if let Ok(caller) = self.code.caller(Some(&c.password))
+                && let Some(b) = caller.bot()
+            {
+                bot_id = Some(b.bot.id.clone());
+                let allowed = |u: &code_git::RefUpdate| !u.is_delete() && b.may_push(&self.code, &r, &u.name);
+                if req.updates.iter().any(|u| !allowed(u)) {
+                    let why = crate::bots::authority::bot_ref_refusal(&b.bot.handle);
+                    if req.atomic {
+                        out.refs = req.updates.iter().map(|u| rejected(&u.name, if allowed(u) { "atomic push failed".into() } else { why.clone() })).collect();
+                        return Ok(out);
+                    }
+                    out.refs.extend(req.updates.iter().filter(|u| !allowed(u)).map(|u| rejected(&u.name, why.clone())));
+                    req.updates.retain(|u| allowed(u));
+                    if req.updates.is_empty() {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
         if !req.objects.is_empty() {
             let objects = req.objects.into_iter().map(|o| (kind_to_store(o.kind), o.data)).collect();
             if let Err(e) = self.code.store.import_git(&r.id, objects).await {
@@ -233,8 +260,9 @@ impl GitBackend for GitAdapter {
                 }
             }
         }
+        let credit = self.credit(req.credentials.as_ref());
         for u in &req.updates {
-            let result = self.apply(&r, u, req.pusher.as_deref(), &mut out.messages).await;
+            let result = self.apply(&r, u, req.pusher.as_deref(), credit.as_ref(), &mut out.messages).await;
             self.code.emit(
                 &r.id,
                 "push",
@@ -247,6 +275,13 @@ impl GitBackend for GitAdapter {
                     "reason": result.as_ref().err(),
                 }),
             );
+            if let Some(b) = bot_id.as_deref()
+                && result.is_ok()
+                && !u.is_delete()
+                && let Ok(Some(cs)) = self.changeset_of(&r, &u.new)
+            {
+                self.code.record_bot_write(&r.id, &crate::cs_id(&cs), b);
+            }
             let status = match result {
                 Ok(()) => ok(&u.name),
                 Err(reason) => rejected(&u.name, reason),
@@ -261,8 +296,8 @@ impl GitAdapter {
     /// A push to a queue repo's default branch: it becomes a change in the merge queue. The ref
     /// isn't updated (the queue lands it once it's tested), so git reports the push as rejected,
     /// with where it went.
-    async fn enqueue_push(&self, r: &RepoRow, cs: ChangesetId, pusher: Option<&str>, messages: &mut Vec<String>) -> Result<(), String> {
-        let queued = self.code.land_via_queue(r, &Caller::Admin, cs, Lane::Normal, pusher).await.map_err(|e| match e {
+    async fn enqueue_push(&self, r: &RepoRow, cs: ChangesetId, pusher: Option<&str>, credit: Option<&Credit>, messages: &mut Vec<String>) -> Result<(), String> {
+        let queued = self.code.land_via_queue(r, &Caller::Admin, cs, Lane::Normal, pusher, credit).await.map_err(|e| match e {
             Error::Blocked(b) => format!("can't be queued: {}", b.iter().map(|b| b.message.as_str()).collect::<Vec<_>>().join("; ")),
             e => e.to_string(),
         })?;
@@ -313,7 +348,21 @@ impl GitAdapter {
         Ok(())
     }
 
-    async fn apply(&self, r: &RepoRow, u: &RefUpdate, pusher: Option<&str>, messages: &mut Vec<String>) -> Result<(), String> {
+    /// Whose profile a push counts on: the person whose token pushed (theirs, or one rolld's gate
+    /// signed them in with), or the person an agent's token or a machine's grant belongs to.
+    fn credit(&self, credentials: Option<&Credentials>) -> Option<Credit> {
+        let c = credentials?;
+        if c.password.starts_with(crate::agents::GRANT_PREFIX) {
+            let g = crate::agents::grant(&self.code, &c.password).ok()??;
+            return self.code.credit_of(&g.owner_id, true);
+        }
+        if c.vouched {
+            return crate::profile::GIT_PERSON.try_with(Clone::clone).ok().flatten();
+        }
+        self.code.caller(Some(&c.password)).ok().and_then(|caller| self.code.credit(&caller))
+    }
+
+    async fn apply(&self, r: &RepoRow, u: &RefUpdate, pusher: Option<&str>, credit: Option<&Credit>, messages: &mut Vec<String>) -> Result<(), String> {
         self.precheck(r, u)?;
         let default = code_store::full_ref(&r.default_branch);
         let store = &self.code.store;
@@ -321,13 +370,14 @@ impl GitAdapter {
         if let Some(target) = target {
             let cs = self.changeset_of(r, &u.new)?.ok_or("missing objects")?;
             if r.land_policy == LandPolicy::Queue && target == r.default_branch {
-                return self.enqueue_push(r, cs, pusher, messages).await;
+                return self.enqueue_push(r, cs, pusher, credit, messages).await;
             }
             if target == r.default_branch {
                 self.review_gate(r, &cs, messages).await?;
             }
             return match self.code.land(r, Some(&target), cs, None).await.map_err(|e| e.to_string())? {
                 LandOutcome::Landed(l) => {
+                    self.code.landed_by(credit, r, &l);
                     if l.already {
                         messages.push(format!("{} is already on {target}", &u.new.to_hex()[..12]));
                     } else if !l.fast_forward {
@@ -401,7 +451,12 @@ impl GitAdapter {
                     "body": info.message.split_once('\n').map(|(_, b)| b.trim()).unwrap_or(""),
                     "changeset": head,
                 });
-                self.code.create_change(r, &Caller::Admin, &input, Some(&branch)).await.map_err(|e| e.to_string())?
+                let c = self.code.create_change(r, &Caller::Admin, &input, Some(&branch)).await.map_err(|e| e.to_string())?;
+                // A pushed branch opens its change as the pusher.
+                if let Some(credit) = credit {
+                    self.code.credited(credit, &r.id, Contribution::Change, 1);
+                }
+                c
             }
         };
         messages.push(format!("change #{} ({}): {}/changes/{}", change.number, change.state.as_str(), self.code.web_url(r), change.number));

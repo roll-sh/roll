@@ -1,0 +1,547 @@
+//! A bot's scheduled asks (docs/code/bots.md §11, "a schedule"; `ScheduledAsk` in `bots-api.ts`):
+//! what it's asked, on a cron line in a time zone. Each is a hidden automation of the bot's owner
+//! (`aut_<bsc_…>`, `source = 'bot'`: never listed or streamed) on the engine's own `schedule`
+//! trigger, with one step, `bot.ask`, which only roll may use. The engine fires it (one write per
+//! slot, a missed slot once), and `bot.ask` writes one unattended turn (origin `schedule`) into its
+//! maker's chat with the bot (§2.1): no one waits for it, so it runs on the owner's setting for unattended
+//! work (§3.4, 3), never an asker's plan, and pacing, budgets and caps count it like any turn.
+//!
+//! The person who made a schedule is its turns' principal: each run checks, at their rights now,
+//! that they still manage the bot (AGENTS.md: what a person made acts later only at their rights
+//! now), and its turn acts within those rights. When they don't, the schedule turns itself off and
+//! says why (`note`).
+
+use super::api::{admin_owner, bot_or_404, member_owner, session_display, turns_json};
+use super::sessions::{ChatAsk, chat_repo, chat_send};
+use super::{BOT_SOURCE, BotRow, audit, bot_by_id};
+use crate::agents::automations::registry::{OwnerRef, StepKind, StepOutcome};
+use crate::agents::automations::schedule::Schedule;
+use crate::agents::automations::StepContext;
+use crate::api::Body;
+use crate::db::now;
+use crate::model::Owner;
+use crate::{Caller, Code, Error, Result, new_id};
+use agent_proto::automation::{Retry, StepInfo, Trigger};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::routing::{get, patch, post};
+use axum::{Json, Router};
+use code_sql::{Conn, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+
+type S = State<Arc<Code>>;
+
+/// The step a schedule's run takes: open the bot's session.
+pub const ASK: &str = "bot.ask";
+/// Most scheduled asks one bot has.
+const MAX_PER_BOT: i64 = 20;
+/// Most scheduled asks one person has on one bot (inside [`MAX_PER_BOT`]).
+pub const MAX_PER_PERSON: i64 = 5;
+/// The checks a routine makes before it asks the bot (no model runs when they fail): the bot's
+/// repo's default branch moved since its last run, or the repo has open changes.
+pub const CONDITIONS: [&str; 2] = ["default_branch_moved", "open_changes"];
+/// The closest two of a schedule's runs may be: each run is a turn of its own, so a schedule
+/// every minute would be a turn a minute no cap stops.
+const MIN_GAP_S: i64 = 15 * 60;
+/// The longest a scheduled ask is.
+const MAX_MESSAGE: usize = 16 << 10;
+
+pub(crate) fn routes() -> Router<Arc<Code>> {
+    Router::new()
+        .route("/v1/code/agents/{owner}/bots/{handle}/schedules", get(list).post(create))
+        .route("/v1/code/agents/{owner}/bots/{handle}/schedules/{id}", patch(edit).delete(remove))
+        .route("/v1/code/agents/{owner}/bots/{handle}/schedules/{id}/run", post(run_now))
+}
+
+/// A schedule's hidden automation.
+fn automation_of(id: &str) -> String {
+    format!("aut_{id}")
+}
+
+/// A schedule as it's kept: its row and its automation's trigger, switch and next firing.
+struct Row {
+    id: String,
+    bot_id: String,
+    message: String,
+    made_by: String,
+    note: Option<String>,
+    last_at: Option<i64>,
+    last_session: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+    cron: String,
+    timezone: String,
+    enabled: bool,
+    /// ms.
+    next_at: Option<i64>,
+    /// It runs once, at its time, then turns itself off.
+    once: bool,
+    /// [`CONDITIONS`]: what's checked before the bot is asked.
+    only_if: Option<String>,
+}
+
+const SELECT: &str = "SELECT s.id, s.bot_id, s.message, s.made_by, s.note, s.last_at, s.last_session, s.created_at, s.updated_at, a.spec, a.enabled, a.next_at, s.once, s.only_if \
+     FROM bot_schedules s JOIN automations a ON a.id = 'aut_' || s.id";
+
+fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
+    let spec: Value = serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default();
+    Ok(Row {
+        id: r.get(0)?,
+        bot_id: r.get(1)?,
+        message: r.get(2)?,
+        made_by: r.get(3)?,
+        note: r.get(4)?,
+        last_at: r.get(5)?,
+        last_session: r.get(6)?,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+        cron: spec["trigger"]["cron"].as_str().unwrap_or_default().to_string(),
+        timezone: spec["trigger"]["timezone"].as_str().unwrap_or("UTC").to_string(),
+        enabled: r.get::<_, i64>(10)? != 0,
+        next_at: r.get(11)?,
+        once: r.get::<_, i64>(12)? != 0,
+        only_if: r.get(13)?,
+    })
+}
+
+fn one(db: &code_sql::Db, id: &str) -> code_sql::Result<Option<Row>> {
+    db.query_row(&format!("{SELECT} WHERE s.id = ?"), [id], row).optional()
+}
+
+/// `ScheduledAsk`.
+fn schedule_json(code: &Code, s: &Row) -> Result<Value> {
+    let last = match (&s.last_at, &s.last_session) {
+        (Some(at), Some(session)) => json!({ "at": at, "session": session, "display": session_display(code, session)? }),
+        _ => Value::Null,
+    };
+    Ok(json!({
+        "id": s.id, "bot": s.bot_id, "message": s.message, "cron": s.cron, "timezone": s.timezone, "enabled": s.enabled,
+        "next_run_at": s.next_at.filter(|_| s.enabled).map(|ms| ms.div_euclid(1000)), "last": last, "note": s.note,
+        "created_by": code.owner_name_of(&s.made_by), "created_at": s.created_at, "updated_at": s.updated_at, "once": s.once, "only_if": s.only_if,
+    }))
+}
+
+/// The hidden automation's spec: the cron line, and the one step.
+fn spec(handle: &str, cron: &str, timezone: &str) -> Value {
+    json!({
+        "name": format!("@{handle} on a schedule"),
+        "trigger": { "type": "schedule", "cron": cron, "timezone": timezone },
+        "steps": [{ "id": "ask", "kind": ASK }],
+        "concurrency": "skip",
+    })
+}
+
+/// A cron line and time zone checked as the engine reads them, and never closer than
+/// [`MIN_GAP_S`] between runs: the next firing after now (ms).
+fn when(cron: &str, timezone: &str) -> Result<i64> {
+    let t = Trigger::Schedule { cron: cron.to_string(), timezone: timezone.to_string() };
+    let s = Schedule::of(&t).map_err(Error::Invalid)?.ok_or_else(|| Error::Invalid("cron is required".into()))?;
+    let start = crate::db::now_ms();
+    let first = s.next_after(start, start).ok_or_else(|| Error::Invalid(format!("cron {cron:?} never runs")))?;
+    let mut at = first;
+    for _ in 0..24 {
+        let Some(next) = s.next_after(at, start) else { break };
+        if next - at < MIN_GAP_S * 1000 {
+            return Err(Error::Coded(400, "too_often", format!("A scheduled ask runs at most every {} minutes: {cron:?} runs more often.", MIN_GAP_S / 60)));
+        }
+        at = next;
+    }
+    Ok(first)
+}
+
+fn message_of(v: Option<&Value>) -> Result<Option<String>> {
+    match v {
+        None => Ok(None),
+        Some(Value::String(m)) if !m.trim().is_empty() && m.len() <= MAX_MESSAGE => Ok(Some(m.trim().to_string())),
+        Some(_) => Err(Error::Invalid(format!("message is what the bot is asked: 1 character to {} KiB", MAX_MESSAGE >> 10))),
+    }
+}
+
+fn str_of(v: Option<&Value>, what: &str) -> Result<Option<String>> {
+    match v {
+        None => Ok(None),
+        Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= 200 => Ok(Some(s.trim().to_string())),
+        Some(_) => Err(Error::Invalid(format!("{what} is a string"))),
+    }
+}
+
+fn bool_of(v: Option<&Value>, what: &str) -> Result<Option<bool>> {
+    match v {
+        None => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(Error::Invalid(format!("{what} is true or false"))),
+    }
+}
+
+/// A once-routine's time (`at`, Unix seconds, at least a minute away): the cron line that fires
+/// on that minute in UTC (its turn turns the routine off after it runs).
+fn once_cron(at: i64) -> Result<String> {
+    if at < now() + 60 {
+        return Err(Error::Invalid("at is a time at least a minute from now (Unix seconds)".into()));
+    }
+    let t = chrono::DateTime::from_timestamp(at, 0).ok_or_else(|| Error::Invalid("at is a time (Unix seconds)".into()))?;
+    use chrono::{Datelike, Timelike};
+    Ok(format!("{} {} {} {} *", t.minute(), t.hour(), t.day(), t.month()))
+}
+
+fn only_if_of(v: Option<&Value>) -> Result<Option<Option<String>>> {
+    match v {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(c)) if CONDITIONS.contains(&c.as_str()) => Ok(Some(Some(c.clone()))),
+        Some(_) => Err(Error::Invalid(format!("only_if is one of {} or null", CONDITIONS.join(", ")))),
+    }
+}
+
+/// The bot's admins, or a bot's turn for its person (§4.4: they manage the bot's owner and wait on
+/// it); the bot.
+fn manager(code: &Code, caller: &Caller, owner: &str, handle: &str) -> Result<(Owner, BotRow, Option<super::manage::Acting>)> {
+    if caller.bot().is_none() {
+        let o = admin_owner(code, caller, owner)?;
+        let b = bot_or_404(code, &o, handle)?;
+        return Ok((o, b, None));
+    }
+    let b = bot_or_404(code, &member_owner(code, caller, owner)?, handle)?;
+    let (o, a) = super::manage::gate(code, caller, owner, super::manage::Change::State(&b))?;
+    Ok((o, b, a))
+}
+
+/// Who made a schedule: a person (a bot's turn makes it for its person), never a bot.
+fn maker(code: &Code, caller: &Caller, acting: Option<&super::manage::Acting>) -> Result<String> {
+    if let Some(a) = acting {
+        return Ok(a.turn.principal.clone());
+    }
+    match caller {
+        Caller::Owner { id, bot: None, .. } if code.db.owner_by_id(id)?.is_some_and(|o| o.kind == crate::model::OwnerKind::User) => Ok(id.clone()),
+        Caller::Owner { bot: None, .. } | Caller::Admin => {
+            Err(Error::Forbidden("a scheduled ask runs within its maker's rights: make it as a person, signed in or with your own token".into()))
+        }
+        _ => Err(Error::Forbidden("a bot schedules nothing".into())),
+    }
+}
+
+/// The schedule `id` of the bot `owner/handle`, for its admins (404 when it's another bot's).
+fn admin_schedule(code: &Code, caller: &Caller, owner: &str, handle: &str, id: &str) -> Result<(Owner, BotRow, Row, Option<super::manage::Acting>)> {
+    let (o, b, a) = manager(code, caller, owner, handle)?;
+    let s = one(code.db.sql(), id)?.filter(|s| s.bot_id == b.id).ok_or_else(|| Error::NotFound(format!("schedule {id}")))?;
+    // A bot changes only its person's own routines.
+    if a.as_ref().is_some_and(|a| a.turn.principal != s.made_by) {
+        return Err(Error::NotFound(format!("schedule {id}")));
+    }
+    Ok((o, b, s, a))
+}
+
+/// A routine's words for a receipt.
+fn routine_text(verb: &str, message: &str) -> String {
+    format!("{verb}: {}", super::turn::first_line(message, 80))
+}
+
+/// `GET …/bots/{handle}/schedules` → `ScheduledAsk[]`, oldest first.
+async fn list(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>) -> Result<Json<Vec<Value>>> {
+    let o = member_owner(&code, &caller, &owner)?;
+    let b = bot_or_404(&code, &o, &handle)?;
+    let rows = code.db.sql().query(&format!("{SELECT} WHERE s.bot_id = ? ORDER BY s.created_at, s.id"), [b.id.as_str()], row)?;
+    Ok(Json(rows.iter().map(|s| schedule_json(&code, s)).collect::<Result<_>>()?))
+}
+
+/// `POST …/bots/{handle}/schedules` (`ScheduledAskInput` → `ScheduledAsk`).
+async fn create(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
+    let (o, bot, acting) = manager(&code, &caller, &owner, &handle)?;
+    let by = maker(&code, &caller, acting.as_ref())?;
+    let message = message_of(b.get("message"))?.ok_or_else(|| Error::Invalid("message is required".into()))?;
+    let at = b.get("at").filter(|v| !v.is_null()).map(|v| v.as_i64().ok_or_else(|| Error::Invalid("at is a time (Unix seconds)".into()))).transpose()?;
+    let once = at.is_some();
+    let (cron, timezone) = match at {
+        Some(at) => (once_cron(at)?, "UTC".to_string()),
+        None => (
+            str_of(b.get("cron"), "cron")?.ok_or_else(|| Error::Invalid("cron (when it repeats) or at (once) is required".into()))?,
+            str_of(b.get("timezone"), "timezone")?.unwrap_or_else(|| "UTC".into()),
+        ),
+    };
+    let only_if = only_if_of(b.get("only_if"))?.flatten();
+    let enabled = bool_of(b.get("enabled"), "enabled")?.unwrap_or(true);
+    let next = when(&cron, &timezone)?;
+    let id = new_id("bsc");
+    let actor = code.bot_actor(&caller);
+    code.db.sql().write(|c| -> Result<()> {
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM bot_schedules WHERE bot_id = ?", [bot.id.as_str()], |r| r.get(0))?;
+        if n >= MAX_PER_BOT {
+            return Err(Error::Coded(409, "too_many", format!("@{} has {MAX_PER_BOT} scheduled asks, the most it may.", bot.handle)));
+        }
+        let mine: i64 = c.query_row("SELECT COUNT(*) FROM bot_schedules WHERE bot_id = ? AND made_by = ?", params![bot.id, by], |r| r.get(0))?;
+        if mine >= MAX_PER_PERSON {
+            return Err(Error::Coded(409, "too_many", format!("@{} has {MAX_PER_PERSON} routines of @{}'s, the most one person has on one bot.", bot.handle, code.owner_name_of(&by))));
+        }
+        let t = now();
+        c.execute(
+            "INSERT INTO bot_schedules (id, bot_id, message, made_by, created_at, updated_at, once, only_if) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params![id, bot.id, message, by, t, t, once as i64, only_if],
+        )?;
+        if let Some(a) = &acting {
+            super::manage::receipt(c, a, "routine.created", &id, &routine_text(if once { "Made a one-off routine" } else { "Made a routine" }, &message), &json!({}))?;
+        }
+        let ms = crate::db::now_ms();
+        c.execute(
+            "INSERT INTO automations (id, owner_id, spec, enabled, source, revision, cursor, created_at, updated_at, created_by, next_at) VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?, 'roll', ?)",
+            params![automation_of(&id), bot.owner_id, spec(&bot.handle, &cron, &timezone).to_string(), enabled as i64, BOT_SOURCE, ms, ms, enabled.then_some(next)],
+        )?;
+        audit(c, &o.id, Some(&bot.id), &actor, "schedule.add", &json!({ "schedule": id, "cron": cron, "timezone": timezone }))?;
+        Ok(())
+    })?;
+    code.wake_automations(&bot.owner_id);
+    if let Some(a) = &acting {
+        code.push_bot_session(&a.turn.session);
+    }
+    let s = one(code.db.sql(), &id)?.ok_or_else(|| Error::NotFound(format!("schedule {id}")))?;
+    Ok((StatusCode::CREATED, Json(schedule_json(&code, &s)?)))
+}
+
+/// `PATCH …/schedules/{id}` (`Partial<ScheduledAskInput>` → `ScheduledAsk`). Turning it on again
+/// clears its note; whoever edits it becomes its maker (its runs act within their rights).
+async fn edit(State(code): S, caller: Caller, Path((owner, handle, id)): Path<(String, String, String)>, Body(b): Body) -> Result<Json<Value>> {
+    let (o, bot, s, acting) = admin_schedule(&code, &caller, &owner, &handle, &id)?;
+    let by = maker(&code, &caller, acting.as_ref())?;
+    let message = message_of(b.get("message"))?.unwrap_or(s.message.clone());
+    let at = b.get("at").filter(|v| !v.is_null()).map(|v| v.as_i64().ok_or_else(|| Error::Invalid("at is a time (Unix seconds)".into()))).transpose()?;
+    let once = at.is_some() || (s.once && b.get("cron").is_none());
+    let (cron, timezone) = match at {
+        Some(at) => (once_cron(at)?, "UTC".to_string()),
+        None => (str_of(b.get("cron"), "cron")?.unwrap_or(s.cron.clone()), str_of(b.get("timezone"), "timezone")?.unwrap_or(s.timezone.clone())),
+    };
+    let only_if = only_if_of(b.get("only_if"))?.unwrap_or(s.only_if.clone());
+    let enabled = bool_of(b.get("enabled"), "enabled")?.unwrap_or(s.enabled);
+    let next = when(&cron, &timezone)?;
+    let actor = code.bot_actor(&caller);
+    let undo = json!({ "message": s.message, "cron": s.cron, "timezone": s.timezone, "enabled": s.enabled, "only_if": s.only_if, "once": s.once });
+    code.db.sql().write(|c| -> code_sql::Result<()> {
+        let t = now();
+        c.execute(
+            "UPDATE bot_schedules SET message = ?, made_by = ?, once = ?, only_if = ?, note = CASE WHEN ? THEN NULL ELSE note END, updated_at = ? WHERE id = ?",
+            params![message, by, once as i64, only_if, enabled, t, s.id],
+        )?;
+        if let Some(a) = &acting {
+            let verb = if !enabled && s.enabled { "Paused a routine" } else { "Changed a routine" };
+            super::manage::receipt(c, a, "routine.updated", &s.id, &routine_text(verb, &message), &undo)?;
+        }
+        c.execute(
+            "UPDATE automations SET spec = ?, enabled = ?, next_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
+            params![spec(&bot.handle, &cron, &timezone).to_string(), enabled as i64, enabled.then_some(next), crate::db::now_ms(), automation_of(&s.id)],
+        )?;
+        audit(c, &o.id, Some(&bot.id), &actor, "schedule.edit", &json!({ "schedule": s.id, "cron": cron, "timezone": timezone, "enabled": enabled }))
+    })?;
+    code.wake_automations(&bot.owner_id);
+    if let Some(a) = &acting {
+        code.push_bot_session(&a.turn.session);
+    }
+    let s = one(code.db.sql(), &id)?.ok_or_else(|| Error::NotFound(format!("schedule {id}")))?;
+    Ok(Json(schedule_json(&code, &s)?))
+}
+
+/// Inside a write: a schedule and its automation gone (its runs cancelled).
+pub(crate) fn drop_on(c: &Conn<'_>, owner_id: &str, id: &str) -> code_sql::Result<()> {
+    let a = automation_of(id);
+    crate::agents::automations::engine::cancel_runs_of(c, owner_id, &a, "the scheduled ask was deleted")?;
+    c.execute("UPDATE automations SET deleted_at = ?, next_at = NULL, enabled = 0 WHERE id = ?", params![crate::db::now_ms(), a])?;
+    c.execute("DELETE FROM bot_schedules WHERE id = ?", [id])?;
+    Ok(())
+}
+
+/// `DELETE …/schedules/{id}` → 204. Sessions it started stay.
+async fn remove(State(code): S, caller: Caller, Path((owner, handle, id)): Path<(String, String, String)>) -> Result<StatusCode> {
+    let (o, bot, s, acting) = admin_schedule(&code, &caller, &owner, &handle, &id)?;
+    let actor = code.bot_actor(&caller);
+    code.db.sql().write(|c| -> code_sql::Result<()> {
+        drop_on(c, &bot.owner_id, &s.id)?;
+        if let Some(a) = &acting {
+            super::manage::receipt(c, a, "routine.removed", &s.id, &routine_text("Removed a routine", &s.message), &json!({}))?;
+        }
+        audit(c, &o.id, Some(&bot.id), &actor, "schedule.remove", &json!({ "schedule": s.id }))
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn key_of(b: &Value) -> Result<String> {
+    match b.get("key") {
+        Some(Value::String(k)) if !k.is_empty() && k.len() <= 200 => Ok(k.clone()),
+        _ => Err(Error::Invalid("key is required: a string of at most 200 characters (the same key returns the same session)".into())),
+    }
+}
+
+/// `POST …/schedules/{id}/run` (`{key}` → `Turn`): Run now, as the schedule runs (its maker's
+/// rights, unattended): the turn it queued in its maker's chat. The same key answers the same turn.
+async fn run_now(State(code): S, caller: Caller, Path((owner, handle, id)): Path<(String, String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
+    let (_, _, s, _) = admin_schedule(&code, &caller, &owner, &handle, &id)?;
+    let key = key_of(&b)?;
+    let sent = match code.ask_on_schedule(&s.id, &format!("schedule:{}:now:{key}", s.id))? {
+        Asked::Turn(sent) => sent,
+        Asked::Off(why) | Asked::Skipped(why) => return Err(Error::Coded(409, "schedule_off", why)),
+    };
+    let v = turns_json(&code, &sent.session, Some(&sent.turn))?.into_iter().next().ok_or_else(|| Error::NotFound(format!("turn {}", sent.turn)))?;
+    Ok((if sent.new { StatusCode::CREATED } else { StatusCode::OK }, Json(v)))
+}
+
+/// What a schedule's run did.
+pub(crate) enum Asked {
+    /// The turn it queued in its maker's chat (or queued before, for the same key).
+    Turn(super::sessions::Sent),
+    /// It's off, or it turned itself off: why.
+    Off(String),
+    /// Its check before the model said there's nothing to do (`only_if`): why.
+    Skipped(String),
+}
+
+impl Code {
+    /// Ask the schedule's bot (`key`: the firing or the Run now): one unattended turn in its
+    /// maker's chat with the bot, within their rights now.
+    pub(crate) fn ask_on_schedule(&self, id: &str, key: &str) -> Result<Asked> {
+        let sql = self.db.sql();
+        if let Some((turn, session)) = sql.query_row("SELECT id, session_id FROM bot_turns WHERE key = ?", [key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? {
+            return Ok(Asked::Turn(super::sessions::Sent { session, turn, new: false }));
+        }
+        let Some(s) = one(sql, id)? else { return Ok(Asked::Off("the scheduled ask was deleted".into())) };
+        let Some(bot) = bot_by_id(sql, &s.bot_id)? else { return Ok(Asked::Off("its bot was deleted".into())) };
+        let maker = self.person_caller(&s.made_by)?;
+        let name = self.owner_name_of(&s.made_by);
+        let off = match &maker {
+            Some(m) if Code::manages(m, &bot.owner_id) => None,
+            _ => Some(format!("Off: @{name}, who set it up, can no longer change @{}. {} can turn it on again, as themselves.", bot.handle, self.fixer(&bot.owner_id, true))),
+        };
+        let repo = match off {
+            Some(why) => Err(why),
+            None => chat_repo(self, &bot, &s.made_by).map_err(|e| format!("Off: {e}")),
+        };
+        let repo = match repo {
+            Ok(r) => r,
+            Err(why) => {
+                self.db.sql().write(|c| -> code_sql::Result<()> {
+                    c.execute("UPDATE bot_schedules SET note = ?, updated_at = ? WHERE id = ?", params![why, now(), s.id])?;
+                    c.execute("UPDATE automations SET enabled = 0, next_at = NULL WHERE id = ?", [automation_of(&s.id)])?;
+                    audit(c, &bot.owner_id, Some(&bot.id), super::OPERATOR, "schedule.off", &json!({ "schedule": s.id, "made_by": name }))
+                })?;
+                return Ok(Asked::Off(why));
+            }
+        };
+        // Its check before the model (a firing's, not a Run now's): nothing to do is no turn.
+        if !key.contains(":now:")
+            && let Some(why) = self.nothing_to_do(&s, &repo)?
+        {
+            // A one-off has had its one firing: it turns itself off, saying why it asked nothing.
+            self.db.sql().write(|c| -> code_sql::Result<()> {
+                c.execute("UPDATE bot_schedules SET note = ?, updated_at = ? WHERE id = ?", params![why, now(), s.id])?;
+                if s.once {
+                    c.execute("UPDATE automations SET enabled = 0, next_at = NULL WHERE id = ?", [automation_of(&s.id)])?;
+                }
+                Ok(())
+            })?;
+            return Ok(Asked::Skipped(why));
+        }
+        let ask = ChatAsk {
+            bot: &bot,
+            person: &s.made_by,
+            asked_by: None,
+            principal: &s.made_by,
+            attended: false,
+            origin: "schedule",
+            message: &s.message,
+            model: bot.model.clone(),
+            key,
+        };
+        let sent = chat_send(self, &ask)?;
+        if sent.new {
+            self.db.sql().execute("UPDATE bot_schedules SET last_at = ?, last_session = ?, note = NULL WHERE id = ?", params![now(), sent.session, s.id])?;
+            // A one-off has run: it turns itself off, saying so (no second scheduler: its cron line
+            // names its minute, and this is its only firing).
+            if s.once && !key.contains(":now:") {
+                self.db.sql().write(|c| -> code_sql::Result<()> {
+                    c.execute("UPDATE bot_schedules SET note = 'Ran once.', updated_at = ? WHERE id = ?", params![now(), s.id])?;
+                    c.execute("UPDATE automations SET enabled = 0, next_at = NULL WHERE id = ?", [automation_of(&s.id)])?;
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(Asked::Turn(sent))
+    }
+
+    /// A routine's check before the model (`only_if`): why there's nothing to do, or `None` to ask.
+    fn nothing_to_do(&self, s: &Row, repo: &crate::model::RepoRow) -> Result<Option<String>> {
+        match s.only_if.as_deref() {
+            Some("default_branch_moved") => {
+                let head = self.head(repo)?.map(|h| h.to_string()).unwrap_or_default();
+                let seen: Option<String> = self.db.sql().query_row("SELECT seen_head FROM bot_schedules WHERE id = ?", [s.id.as_str()], |r| r.get(0))?;
+                if seen.as_deref() == Some(head.as_str()) {
+                    return Ok(Some(format!("Skipped: {}'s {} hasn't moved since the last run.", repo.full_name(), repo.default_branch)));
+                }
+                self.db.sql().execute("UPDATE bot_schedules SET seen_head = ? WHERE id = ?", params![head, s.id])?;
+                Ok(None)
+            }
+            Some("open_changes") => {
+                let open: i64 = self.db.sql().query_row("SELECT COUNT(*) FROM changes WHERE repo_id = ? AND state = 'open'", [repo.id.as_str()], |r| r.get(0))?;
+                Ok((open == 0).then(|| format!("Skipped: {} has no open changes.", repo.full_name())))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+// ── the step ──
+
+pub(crate) struct Ask;
+
+#[async_trait::async_trait]
+impl StepKind for Ask {
+    fn info(&self) -> StepInfo {
+        super::turn::step_info(ASK, "Ask a bot on its schedule", "roll's own: open the scheduled ask's session", &["session"])
+    }
+
+    fn check(&self, _owner: &OwnerRef, _config: &Value) -> std::result::Result<(), String> {
+        Err(super::turn::ROLLS_OWN.into())
+    }
+
+    fn default_retry(&self) -> Retry {
+        Retry { attempts: 5, backoff_s: 30 }
+    }
+
+    fn default_timeout(&self) -> Duration {
+        Duration::from_secs(15 * 60)
+    }
+
+    async fn run(&self, ctx: &mut StepContext) -> StepOutcome {
+        let Some(id) = ctx.automation().as_str().strip_prefix("aut_").map(str::to_string) else { return StepOutcome::Fail("not a scheduled ask".into()) };
+        let key = format!("schedule:{id}:{}", ctx.context()["event"]["id"].as_str().unwrap_or_default());
+        match ctx.code.ask_on_schedule(&id, &key) {
+            Ok(Asked::Turn(sent)) => StepOutcome::Done(json!({ "session": sent.session, "turn": sent.turn })),
+            Ok(Asked::Off(why)) => StepOutcome::Done(json!({ "off": why })),
+            Ok(Asked::Skipped(why)) => StepOutcome::Done(json!({ "skipped": why })),
+            Err(e) => StepOutcome::Retry(e.to_string()),
+        }
+    }
+}
+
+/// Undo a bot's routine change (§4.4): a routine it made goes; one it changed is as it was.
+pub(crate) fn undo(code: &Code, kind: &str, id: &str, undo: &Value) -> Result<()> {
+    let Some(s) = one(code.db.sql(), id)? else { return Err(Error::Coded(409, "undone", "That routine is gone already.".into())) };
+    let Some(bot) = bot_by_id(code.db.sql(), &s.bot_id)? else { return Ok(()) };
+    if kind == "routine.created" {
+        code.db.sql().write(|c| drop_on(c, &bot.owner_id, &s.id))?;
+        return Ok(());
+    }
+    let cron = undo["cron"].as_str().unwrap_or(&s.cron).to_string();
+    let timezone = undo["timezone"].as_str().unwrap_or(&s.timezone).to_string();
+    let enabled = undo["enabled"].as_bool().unwrap_or(s.enabled);
+    let next = when(&cron, &timezone).ok();
+    code.db.sql().write(|c| -> code_sql::Result<()> {
+        c.execute(
+            "UPDATE bot_schedules SET message = ?, once = ?, only_if = ?, updated_at = ? WHERE id = ?",
+            params![undo["message"].as_str().unwrap_or(&s.message), undo["once"].as_bool().unwrap_or(s.once) as i64, undo["only_if"].as_str(), now(), s.id],
+        )?;
+        c.execute(
+            "UPDATE automations SET spec = ?, enabled = ?, next_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
+            params![spec(&bot.handle, &cron, &timezone).to_string(), enabled as i64, next.filter(|_| enabled), crate::db::now_ms(), automation_of(&s.id)],
+        )?;
+        Ok(())
+    })?;
+    code.wake_automations(&bot.owner_id);
+    Ok(())
+}

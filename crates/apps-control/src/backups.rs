@@ -5,7 +5,9 @@
 //! environment's own, or another environment's of the service (seeding staging from production). A backup streams from a throwaway container that mounts the volume read-only (no
 //! network), so it's what's on disk at that moment: an app mid-write may leave a file half
 //! written, as any snapshot of a running disk. A restore holds the environment asleep, empties
-//! the volume, writes the backup's files and lets the next request wake it.
+//! the volume, writes the backup's files and lets the next request wake it. A template's server
+//! (MySQL, MongoDB, RabbitMQ) is then set to the environment's variables: its users and passwords
+//! came back with its files.
 
 use crate::{Apps, Error, Result, volume_name};
 use serde::Serialize;
@@ -130,18 +132,27 @@ impl Apps {
     /// then the environment is held asleep (requests get a 503 a moment; rollouts and cron runs
     /// wait), and the runtime swaps the volume's files for the backup's only once it extracted
     /// whole. On its own task, so a client that goes away can't leave it half done or held.
-    pub async fn restore_volume(self: &Arc<Self>, service: &str, env: &str, id: &str, from: Option<&str>) -> Result<Backup> {
+    ///
+    /// Another environment's backup hands this one all of that environment's data (a template's,
+    /// its users and, to set them, its administrator's password), so the caller must be allowed
+    /// to reveal that environment's values too (`may_reveal`, rolld's gate's answer for it).
+    pub async fn restore_volume(self: &Arc<Self>, service: &str, env: &str, id: &str, from: Option<&str>, may_reveal: impl Fn(&roll_auth::scope::Resource) -> bool) -> Result<Backup> {
         let (volume, _) = self.volume_of(service, env).await?;
         let objects = self.backup_store()?.clone();
         // Another environment's: one of the service's that exists (its backups, its volume or not).
         let source = from.unwrap_or(env).to_string();
         if source != env {
             let (sid, f) = (service.to_string(), source.clone());
-            self.db(move |s| s.environment(&sid, &f)).await?;
+            let (svc, src) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &f)?))).await?;
+            if !may_reveal(&crate::gate_resource(&svc.project, Some(service), &src.name, src.ephemeral)) {
+                return Err(Error::Forbidden(format!("restoring {source}'s backup into {env} hands it {source}'s data: it needs reveal on {source}")));
+            }
         }
         let Some(b) = self.stored_backups(service, &source).await?.into_iter().find(|b| b.id == id) else {
             return Err(Error::NotFound(format!("no backup {id} of {service} in {source}")));
         };
+        let sid = service.to_string();
+        let template = self.db(move |s| s.service(&sid)).await?.template.is_some();
         let (this, service, env) = (self.clone(), service.to_string(), env.to_string());
         tokio::spawn(async move {
             let key = format!("{}{}.tar", prefix(&service, &source), b.id);
@@ -163,9 +174,16 @@ impl Apps {
                         return Err(Error::Internal(format!("backing up what's there before the restore (the volume is untouched): {e}")));
                     }
                     let _held = this.live(&service, &env).hold_asleep().await;
-                    match tokio::fs::File::open(&path).await {
+                    let written = match tokio::fs::File::open(&path).await {
                         Ok(f) => this.deps.runtime.write_volume(&volume, Box::new(f)).await.map_err(|e| Error::Internal(format!("writing the volume (it's as it was): {e:#}"))),
                         Err(e) => Err(Error::Internal(e.to_string())),
+                    };
+                    // A template's server holds its users and passwords in its files: set to the
+                    // variables once it runs on the restored ones (recorded while it's held, so
+                    // whatever runs after is the restored server).
+                    match written {
+                        Ok(()) if template => this.template_restored(&service, &env, &source).await,
+                        w => w,
                     }
                 }
                 Err(e) => Err(Error::Internal(format!("reading the backup (the volume is untouched): {e:#}"))),

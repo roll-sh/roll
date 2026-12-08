@@ -116,6 +116,33 @@ fn code_event(kind: &str) -> EventInfo {
             &["ref", "pusher", "accepted"],
             json!({ "ref": "refs/heads/main", "before": "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "after": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", "pusher": "ada", "accepted": true, "reason": null }),
         ),
+        // `bots::comments`: a comment on a change or an issue (docs/code/bots.md §9.1).
+        "comment" => (
+            &["action", "comment.body", "subject.kind"],
+            json!({ "action": "created", "comment": { "id": "cmt_0123456789abcd", "subject": { "kind": "change", "id": change_id, "repo": "acme/app" },
+                "author": { "kind": "person", "user": "ada", "name": "Ada" }, "body": "@rev the retry test is flaky", "tracking": false,
+                "acks": [{ "bot": "bot_0123456789abcd", "handle": "rev", "at": 1_762_000_000 }], "created_at": 1_762_000_000, "edited_at": null },
+                "subject": { "kind": "change", "id": change_id, "repo": "acme/app" } }),
+        ),
+        // `bots::events`: a bot's session and turns, and its requests (docs/code/bots.md §9.1).
+        "bot" => (
+            &["action", "bot.handle", "session.subject.kind", "turn.state", "turn.origin"],
+            json!({ "action": "turn.finished",
+                "bot": { "id": "bot_0123456789abcd", "owner": "acme", "handle": "rev", "display_name": "Rev", "role": "Reviews changes", "personal": false, "display": "done" },
+                "session": { "id": "bss_0123456789abcd", "bot": "bot_0123456789abcd", "handle": "rev", "owner": "acme",
+                    "subject": { "kind": "change", "id": change_id, "repo": "acme/app", "number": 12, "title": "Fix the flaky queue test" }, "open": true, "ended": null, "display": "done" },
+                "turn": { "id": "btn_0123456789abcd", "seq": 1, "origin": "mention", "asked_by": "ada", "state": "done", "message": "@rev the retry test is flaky",
+                    "report": { "status": "done", "summary": "Waited on the event instead of a timer.", "left": [] } } }),
+        ),
+        "bot_request" => (
+            &["action", "bot.handle", "request.kind", "request.state", "request.for_user"],
+            json!({ "action": "opened",
+                "bot": { "id": "bot_0123456789abcd", "owner": "acme", "handle": "rev", "display_name": "Rev", "role": "Reviews changes", "personal": false, "display": "needs_you" },
+                "session": { "id": "bss_0123456789abcd", "bot": "bot_0123456789abcd", "handle": "rev", "owner": "acme",
+                    "subject": { "kind": "change", "id": change_id, "repo": "acme/app", "number": 12, "title": "Fix the flaky queue test" }, "open": true, "ended": null, "display": "needs_you" },
+                "request": { "id": "brq_0123456789abcd", "session": "bss_0123456789abcd", "kind": "question", "for_user": "ada", "title": "@rev needs your answer",
+                    "body": "Should the retry wait on the event or poll?", "options": [], "state": "open", "answer": null } }),
+        ),
         _ => (&[], json!({})),
     };
     let mut data = data;

@@ -161,9 +161,9 @@ page's order decides which wins.
 
 ## Cost
 
-- The connector's schedule never wakes a sleeping cluster. It reads while the cluster is loaded:
-  while clients use it, while another job runs, or always (an always-on cluster). A cluster that
-  slept catches up from its position when it next loads.
+- A sleeping cluster is woken only when the topic has records past the connector's position (see
+  [Waking](#waking)). Otherwise the connector reads while the cluster is loaded: while clients use
+  it, while another job runs, or always (an always-on cluster).
 - Its syncs never keep the cluster awake either: they don't count as using it, and once nobody has
   used the cluster for its idle timeout, a running sync stops after its page and the cluster sleeps.
 - A sync that found nothing new leaves no job record and runs no refresh, so an idle topic doesn't
@@ -172,6 +172,38 @@ page's order decides which wins.
   writes, to the cluster's owner. Reading the topic isn't metered to the stream's owner (roll
   streams meter no reads of their HTTP records route); it does count against the stream's egress
   limit.
+
+## Waking
+
+A cluster that sleeps keeps its links. When its schedule next fires, roll asks roll streams where
+each linked topic's partitions end, and wakes the cluster only when one ends past the connector's
+position:
+
+1. As the cluster unloads, roll keeps each linked connector's stream, topic, position and schedule
+   in its catalog.
+2. When the connector's schedule fires (every minute by default; `interval` sets it, but roll looks
+   at most once a minute), roll reads the topic's end offsets as whoever linked it. roll streams answer from the partitions' open logs
+   and their index of what's in object storage, so a closed partition stays closed and costs
+   nothing.
+3. If a partition ends past the position (counting from where retention left the partition's
+   start), the cluster loads, the connector reads what's new, and the cluster sleeps again after its
+   idle timeout. If no partition does, the cluster stays asleep and roll asks again at the next
+   schedule.
+
+- **A wake costs what any load costs.** The loaded time is metered to the cluster's owner, as for a
+  search or a scheduled job.
+- **It never wakes in a loop.** A wake whose sync reads nothing and leaves the position where it
+  was (a topic made again under the same name, whose ends fall short of the old position, or
+  records the stream dropped before they were read) isn't repeated for the same end offsets. Only
+  new records wake the cluster again.
+  A wake whose sync can't move the position at all (the index refuses writes, say) makes roll wait
+  longer before the next one: 1 minute, doubling to an hour, until the position moves.
+- **Someone who can no longer read the stream wakes nothing.** The end offsets are read as the
+  link's maker, so a revoked link leaves the cluster asleep. So does a stream or topic that's gone.
+  roll then looks less and less often (1 minute, doubling to an hour) until it's linked again.
+- **At most one look a minute.** A topic that gets a record a second wakes the cluster at most once
+  a minute, whatever the schedule. Lengthen `interval` to batch more per wake.
+- **A cluster at its spend cap isn't woken.** Its links wait until the cap lifts.
 
 ## Limits
 
@@ -189,4 +221,4 @@ page's order decides which wins.
 | 403 when linking | Your token or your projects don't give read on the stream, or the stream or topic doesn't exist | Check `GET /v1/streams/shop/topics`, then add a `streams` read rule for the stream to the token |
 | The sync fails with "may no longer read the stream" | Whoever linked it lost read on the stream | Link it again as someone who can read it |
 | The sync fails with "wasn't linked through roll's API" | The connector was made with `PUT _connector`, or it's a branch's copy | Make it with `POST …/connectors/roll-stream` |
-| Documents arrive only after a search | The cluster slept, and the schedule doesn't wake it | Make the cluster always-on, or accept catching up on load |
+| Documents arrive a while after they're written | The cluster slept: it's woken at the connector's next schedule, every minute by default | Shorten `interval`, or make the cluster always-on |

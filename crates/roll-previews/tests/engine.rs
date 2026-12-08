@@ -306,7 +306,7 @@ async fn a_required_rule_holds_a_change_whose_preview_goes() {
     assert!(blockers[1].message.starts_with("1 open note on its preview: resolve them there; it has no preview: wait for its preview, take `[skip preview]` out of its title"), "{}", blockers[1].message);
 
     // Only an admin lands over the rules, and nothing else does.
-    let writer = code_control::Caller::Owner { id: repo.owner_id.clone(), name: "acme".into(), token: "t".into(), orgs: Default::default() };
+    let writer = code_control::Caller::Owner { id: repo.owner_id.clone(), name: "acme".into(), token: "t".into(), orgs: Default::default(), bot: None };
     let refused = code.land_change(&repo, &writer, &now, true, code_control::model::Lane::Normal).await.unwrap_err();
     assert!(matches!(refused, code_control::Error::Forbidden(_)), "{refused:?}");
     code.land_change(&repo, &admin, &code.change_or_404(&never.id).unwrap(), true, code_control::model::Lane::Normal).await.expect("an admin lands it over the rules");
@@ -3554,6 +3554,140 @@ async fn a_flows_writes_never_reach_the_data_the_next_run_starts_from() {
     let run = format!("{}@flows", e.engine.store.services(&id).unwrap()[0].name);
     assert!(e.apps.removed.lock().contains(&(id.clone(), run)), "its run stopped");
     assert!(!e.pg.branches.lock().iter().any(|b| b.ends_with("-f")), "its copies are gone: {:?}", e.pg.branches.lock());
+}
+
+/// A change's flow (on copies, under a required visual review) whose first `tries` flows' runs at
+/// its next push say `reports` of its checkpoint: its id, how many flows' runs that push took, and
+/// its result in the change's visual review, once main's checkpoint is there to compare with.
+async fn flow_tried(e: &Env, change_id: &str, head: &str, tries: Vec<Option<roll_previews::PageReport>>) -> (String, usize, roll_previews::flows::FlowResult) {
+    let (id, _, _) = flow_on_runtime(e, change_id).await;
+    let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
+    passes_until(e, "main's checkpoint", || e.engine.store.page_checks(&base.id).unwrap().iter().any(|p| p.path == "flow:checkout.1")).await;
+    let runs = || e.apps.flows.lock().iter().filter(|(p, _)| *p == id).count();
+    let before = runs();
+    let queue = tries.into_iter().map(|r| r.into_iter().map(|r| ("flow:checkout.1".to_string(), r)).collect()).collect();
+    e.apps.flow_reports.lock().insert(id.clone(), queue);
+    e.code.edit(change_id, |c| c.head = head.into());
+    let result = || e.engine.store.preview(&id).unwrap().visual_review.and_then(|v| (v.head == head).then_some(v)).and_then(|v| v.flows.into_iter().find(|f| f.name == "checkout"));
+    passes_until(e, "the change's flow replayed at its push", || shot_at(e, &id, head) && result().is_some()).await;
+    (id.clone(), runs() - before, result().unwrap())
+}
+
+/// A failed step's report: at step 1, saying `why`, on timing or not.
+fn failed_at_1(why: &str, timing: bool) -> roll_previews::PageReport {
+    roll_previews::PageReport { step: Some(why.into()), step_at: Some(1), timing, ..Default::default() }
+}
+
+/// A flow that fails on timing (its 20 s were up on a cold copy) is replayed once more, on fresh
+/// copies; passing then, it's flaky: it holds nothing, and the visual review and its last run say
+/// it was flaky and how its first try failed.
+#[tokio::test]
+async fn a_timing_failure_that_passes_on_its_second_try_is_flaky_and_holds_nothing() {
+    use roll_previews::flows::{FlowFailure, FlowState};
+    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let (id, runs, result) = flow_tried(&e, "chg_fk", "cs_fk2", vec![Some(failed_at_1("its 20 s were up", true)), None]).await;
+    let first = FlowFailure { step: 1, why: "its 20 s were up".into() };
+    assert_eq!(runs, 2, "replayed once more");
+    assert_eq!((result.state, result.retried.as_ref(), result.failed.as_ref()), (FlowState::Flaky, Some(&first), None), "{result:?}");
+    let v = e.engine.store.preview(&id).unwrap().visual_review.unwrap();
+    assert!(!v.pages.iter().any(|p| p.path == "flow:checkout.1") && v.state == VisualState::Unchanged, "nothing holds it: {v:?}");
+    let ran = e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
+    assert_eq!((ran.failed.as_ref(), ran.retried.as_ref(), ran.recent_changes.last()), (None, Some(&first), Some(&FlowState::Flaky)), "{ran:?}");
+    assert!(!e.pg.branches.lock().iter().any(|b| b.ends_with("-f")), "both runs' copies are gone: {:?}", e.pg.branches.lock());
+}
+
+/// On a preview of two services (web, api), a flow whose first try sent a write to another host
+/// than its page's own (here api's, outside the copies) and then failed on timing is never
+/// replayed: a second try would send that write again. It fails, and the activity says why.
+#[tokio::test]
+async fn a_flows_retry_never_sends_a_write_outside_the_copies_twice() {
+    use roll_previews::flows::{FlowFailure, FlowState};
+    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let api = "api-pr1-shop.preview.test".to_string();
+    let first = roll_previews::PageReport { sent_elsewhere: vec![api.clone()], ..failed_at_1("its 20 s were up", true) };
+    let (id, runs, result) = flow_tried(&e, "chg_two", "cs_two2", vec![Some(first), None]).await;
+    assert_eq!(e.engine.store.services(&id).unwrap().len(), 2, "web and api");
+    assert_eq!(runs, 1, "never replayed");
+    assert_eq!((result.state, result.failed.as_ref(), result.retried.as_ref()), (FlowState::Failed, Some(&FlowFailure { step: 1, why: "its 20 s were up".into() }), None), "{result:?}");
+    let said: Vec<String> = e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect();
+    assert!(said.iter().any(|m| m.contains("weren't tried again") && m.contains(&api)), "{said:?}");
+}
+
+/// A flow's history keeps main's runs apart from changes': a change's flake is counted with the
+/// changes', and where main's runs of the same steps never were flaky the change's result says so
+/// (it may have made the flow slower) and still holds nothing. An edit of its steps starts both
+/// again: how often the old steps were flaky says nothing of the new.
+#[tokio::test]
+async fn a_flows_history_keeps_main_apart_from_changes_and_restarts_after_an_edit() {
+    use roll_previews::flows::FlowState::{Flaky, Passed};
+    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let (id, _, _) = flow_on_runtime(&e, "chg_hist").await;
+    let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
+    passes_until(&e, "main's checkpoint", || e.engine.store.page_checks(&base.id).unwrap().iter().any(|p| p.path == "flow:checkout.1")).await;
+    let run = || e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
+    // Main ran it a few times more, never flaky.
+    for _ in 0..roll_previews::flows::STEADY_RUNS {
+        e.engine.store.set_flow_run(&e.project, "checkout", &run(), true).unwrap();
+    }
+    let queue = [Some(failed_at_1("its 20 s were up", true)), None].into_iter().map(|r| r.into_iter().map(|r| ("flow:checkout.1".to_string(), r)).collect()).collect();
+    e.apps.flow_reports.lock().insert(id.clone(), queue);
+    e.code.edit("chg_hist", |c| c.head = "cs_hist2".into());
+    let result = || e.engine.store.preview(&id).unwrap().visual_review.filter(|v| v.head == "cs_hist2").and_then(|v| v.flows.into_iter().find(|f| f.name == "checkout"));
+    passes_until(&e, "the change's flow replayed at its push", || shot_at(&e, &id, "cs_hist2") && result().is_some()).await;
+    let r = result().unwrap();
+    let steady = run().recent.len();
+    assert!(steady > roll_previews::flows::STEADY_RUNS, "{:?}", run());
+    assert_eq!((r.state, r.steady_on_main), (Flaky, Some(steady as u32)), "{r:?}");
+    assert!(run().recent.iter().all(|o| *o == Passed) && run().recent_changes == [Flaky], "main's apart from the change's: {:?}", run());
+    let v = e.engine.store.preview(&id).unwrap().visual_review.unwrap();
+    assert_eq!(v.state, VisualState::Unchanged, "said, never held: {v:?}");
+    // Its steps edited: both start again.
+    let flow = e.engine.store.flows(&e.project).unwrap().remove(0);
+    let mut steps = flow.steps.clone();
+    steps.insert(0, roll_previews::flows::FlowStep::Wait(100));
+    e.engine.update_flow(&e.project, &flow.id, None, Some(&steps), Some(flow.version), "ada").await.unwrap();
+    assert!(run().recent.len() <= 1 && run().recent_changes.is_empty(), "{:?}", run());
+}
+
+/// A step that can't run (an element that isn't there on a page at rest) is never tried again:
+/// the flow fails at its push's one run, and its checkpoint holds the change.
+#[tokio::test]
+async fn a_step_that_cant_run_is_never_tried_again_and_holds() {
+    use roll_previews::flows::{FlowFailure, FlowState};
+    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let (id, runs, result) = flow_tried(&e, "chg_cr", "cs_cr2", vec![Some(failed_at_1("click #add: nothing matched", false)), None]).await;
+    let gone = FlowFailure { step: 1, why: "click #add: nothing matched".into() };
+    assert_eq!(runs, 1, "never replayed again");
+    assert_eq!((result.state, result.failed.as_ref(), result.retried.as_ref()), (FlowState::Failed, Some(&gone), None), "{result:?}");
+    let v = e.engine.store.preview(&id).unwrap().visual_review.unwrap();
+    assert!(v.pages.iter().any(|p| p.path == "flow:checkout.1" && p.failed.as_ref() == Some(&gone)) && v.state == VisualState::Changed, "{v:?}");
+}
+
+/// A timing failure on both tries holds the change as any failure does, saying how each try
+/// failed, unless main's same steps fail at the same step the same way (broken on main).
+#[tokio::test]
+async fn a_timing_failure_that_persists_holds_unless_main_fails_the_same_way() {
+    use roll_previews::flows::{FlowFailure, FlowState};
+    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let slow = failed_at_1("its 20 s were up", true);
+    let (id, runs, result) = flow_tried(&e, "chg_ps", "cs_ps2", vec![Some(slow.clone()), Some(slow.clone())]).await;
+    let up = FlowFailure { step: 1, why: "its 20 s were up".into() };
+    assert_eq!(runs, 2, "tried once more, and no more");
+    assert_eq!((result.state, result.failed.as_ref(), result.retried.as_ref()), (FlowState::Failed, Some(&up), Some(&up)), "{result:?}");
+    let review = || e.engine.store.preview(&id).unwrap().visual_review.unwrap();
+    assert!(review().pages.iter().any(|p| p.path == "flow:checkout.1" && p.failed.as_ref() == Some(&up)) && review().state == VisualState::Changed, "{:?}", review());
+    // Main fails the same way on both of its tries: the flow edited, main replays it at once.
+    *e.apps.page_report.lock() = [("flow:checkout.1".to_string(), slow)].into();
+    let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
+    let flow = e.engine.store.flows(&e.project).unwrap().remove(0);
+    let mut steps = flow.steps.clone();
+    steps.insert(0, roll_previews::flows::FlowStep::Wait(100));
+    e.engine.update_flow(&e.project, &flow.id, None, Some(&steps), Some(flow.version), "ada").await.unwrap();
+    passes_until(&e, "main's replay of the new steps failing", || e.engine.store.page_checks(&base.id).unwrap().into_iter().any(|p| p.path == "flow:checkout.1" && p.retried.is_some() && p.step_at == Some(1))).await;
+    e.code.edit("chg_ps", |c| c.head = "cs_ps3".into());
+    let result = || review().flows.into_iter().find(|f| f.name == "checkout").filter(|_| review().head == "cs_ps3");
+    passes_until(&e, "the change's flow broken on main", || result().is_some_and(|f| f.state == FlowState::BrokenOnMain)).await;
+    assert!(!review().pages.iter().any(|p| p.path == "flow:checkout.1") && review().state == VisualState::Unchanged, "nothing holds it: {:?}", review());
 }
 
 /// What a person writes in the preview while its flows run is still there after: the flows'

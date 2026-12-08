@@ -87,7 +87,7 @@ export function CodeArt() {
   return (
     <Art>
       <T x={16} y={18} tone="faint">
-        changes
+        pull requests
       </T>
       <T x={182} y={74} tone="accent" anchor="middle" size={8.5}>
         testing

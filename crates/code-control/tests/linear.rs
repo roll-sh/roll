@@ -312,6 +312,7 @@ async fn world() -> World {
         }
     };
     let owner = token("me").await;
+    a.bot("acme", "bot", &[], Some(ADMIN)).await;
     let agent = token("agent:bot").await;
     let owner_id = a.code.db.owner("acme").unwrap().unwrap().id;
     World { a, mock, url, owner, agent, owner_id }

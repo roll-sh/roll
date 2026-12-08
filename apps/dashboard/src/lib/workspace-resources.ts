@@ -260,7 +260,7 @@ function search(c: SearchCluster): ResourceView {
 
 export function repo(r: Repo): ResourceView {
   const importing = r.import?.state === "importing";
-  const changes = `${r.stats.open_changes} open ${r.stats.open_changes === 1 ? "change" : "changes"}`;
+  const changes = `${r.stats.open_changes} open ${r.stats.open_changes === 1 ? "pull request" : "pull requests"}`;
   return {
     kind: "repo",
     ref: r.full_name,
@@ -273,8 +273,8 @@ export function repo(r: Repo): ResourceView {
     attached: importing ? `${formatCount(r.import!.commits)}${r.import!.total ? ` of ${formatCount(r.import!.total)}` : ""} commits` : undefined,
     stats: [
       ["branch", r.default_branch],
-      ["changes", String(r.stats.open_changes)],
-      ["work items", String(r.stats.open_work)],
+      ["pull requests", String(r.stats.open_changes)],
+      ["issues", String(r.stats.open_work)],
     ],
     connect: r.clone_url,
     copy: `git clone ${r.clone_url}`,
@@ -283,8 +283,8 @@ export function repo(r: Repo): ResourceView {
       ["default branch", r.default_branch],
       ["source", r.source === "native" ? "roll" : `${r.remote ? hostLabel(r.remote) : hostName(r.source)}, mirrored`],
       ["visibility", r.visibility],
-      ["changes", changes],
-      ["work items", `${r.stats.open_work} open`],
+      ["pull requests", changes],
+      ["issues", `${r.stats.open_work} open`],
     ],
   };
 }
@@ -616,6 +616,32 @@ export function spotAt(taken: Spot[], at: Spot): Spot {
   let y = Math.max(0, Math.round(at.y));
   for (let i = 0; i < 50 && !clearOf(taken, x, y); i++) y += CARD_H + GAP_Y;
   return { x, y };
+}
+
+/**
+ * Where each card is drawn: where it's kept, unless that covers a card before it (`spots` in the
+ * order they were added), then the next free cell of the grid. A resource added through the API,
+ * the CLI or an agent has no spot of its own (0, 0), and ten of them were one card on the canvas.
+ * Cards that share a spot exactly all go to the grid, the first too, so they line up. What's drawn
+ * here isn't saved: dragging a card keeps its spot.
+ */
+export function untangle(spots: readonly Spot[]): Spot[] {
+  const key = (s: Spot) => `${s.x},${s.y}`;
+  const uses = new Map<string, number>();
+  for (const s of spots) uses.set(key(s), (uses.get(key(s)) ?? 0) + 1);
+  const covers = (a: Spot, b: Spot) => Math.abs(a.x - b.x) < CARD_W && Math.abs(a.y - b.y) < CARD_H;
+  // First the cards that keep their spot: placed by someone (no other card on exactly that spot,
+  // which nothing chooses) and clear of every kept card before them.
+  const drawn: (Spot | undefined)[] = [];
+  const kept: Spot[] = [];
+  spots.forEach((s, i) => {
+    if (uses.get(key(s)) === 1 && !kept.some((k) => covers(k, s))) kept.push((drawn[i] = { x: s.x, y: s.y }));
+  });
+  // Then the rest, in order, each in the next free cell of the grid.
+  spots.forEach((_, i) => {
+    if (!drawn[i]) kept.push((drawn[i] = freeSpot(kept)));
+  });
+  return drawn as Spot[];
 }
 
 /**

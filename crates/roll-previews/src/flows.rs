@@ -108,7 +108,25 @@ pub struct LastRun {
     /// (Neither on a run kept before flows ran on copies.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_data: Option<String>,
+    /// Its first try failed on timing, so it was replayed once more: how that try failed. With
+    /// no `failed`, it passed on its second try (flaky).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retried: Option<FlowFailure>,
+    /// Its last [`RECENT_RUNS`] runs' outcomes on main's previews since its steps last changed,
+    /// oldest first: how often it's flaky where nothing changes but the data's copy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<FlowState>,
+    /// The same, of its runs on every other preview (changes' and branches'): each change's
+    /// code is its own, so they're never counted with main's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_changes: Vec<FlowState>,
 }
+
+/// How many of a flow's runs its last run's `recent` and `recent_changes` keep, each.
+pub const RECENT_RUNS: usize = 20;
+/// How many of main's runs of a flow's steps, none of them flaky, make a change's flake on them
+/// worth saying ([`FlowResult::steady_on_main`]).
+pub const STEADY_RUNS: usize = 5;
 
 /// Where a flow's replay failed: its `step`th step (1 on, of its steps as listed, checkpoints
 /// counted), and why (`click #pay: nothing matched`, `text "Order placed" isn't on the page`).
@@ -145,6 +163,9 @@ pub enum FlowState {
     BrokenOnMain,
     /// roll stopped it before a step it can't replay (a typed value to give): nobody's fault.
     Stopped,
+    /// It failed on timing (a wait or its 20 s ran out while the page was still loading), and
+    /// passed when it was replayed once more, on fresh copies: it holds nothing.
+    Flaky,
 }
 
 /// A flow's result on a change's preview (`visual_review.flows[]`).
@@ -161,6 +182,14 @@ pub struct FlowResult {
     /// Stopped: why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<String>,
+    /// Its first try failed on timing and it was replayed once more: how that try failed (flaky,
+    /// or failed on both tries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retried: Option<FlowFailure>,
+    /// Flaky here where main never was: how many of main's runs of its steps there are (at least
+    /// [`STEADY_RUNS`]), none of them flaky. Said (the change may have made it slower), never held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steady_on_main: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -176,8 +205,30 @@ impl LastRun {
     /// Its failure: the first checkpoint's whose replay failed (a step it stopped at that wasn't
     /// roll's stop).
     pub fn failure(pages: &[crate::ports::PageShot], of: &FlowRun) -> Option<FlowFailure> {
-        of.pages().iter().find_map(|page| pages.iter().find(|p| p.path == *page).and_then(|p| FlowFailure::of(&p.report)))
+        failing(pages, of).and_then(|p| FlowFailure::of(&p.report))
     }
+
+    /// How it went, main aside: failed, stopped by roll, passed on its second try, or passed.
+    pub fn outcome(&self) -> FlowState {
+        match (&self.failed, &self.retried) {
+            (Some(_), _) => FlowState::Failed,
+            (None, _) if self.checkpoints.iter().any(|c| c.step.is_some()) => FlowState::Stopped,
+            (None, Some(_)) => FlowState::Flaky,
+            (None, None) => FlowState::Passed,
+        }
+    }
+}
+
+/// `of`'s first checkpoint in `pages` whose replay failed.
+fn failing<'a>(pages: &'a [crate::ports::PageShot], of: &FlowRun) -> Option<&'a crate::ports::PageShot> {
+    of.pages().iter().find_map(|page| pages.iter().find(|p| p.path == *page).filter(|p| FlowFailure::of(&p.report).is_some()))
+}
+
+/// The flows of `ran` (a flows' run, in its order) whose replay failed on timing at its first
+/// failure (`timing`: a wait or its 20 s ran out while the page was still loading), each with how:
+/// what a second run replays once more. A step that can't run never is.
+pub fn timed_out<'a>(ran: &'a [FlowRun], pages: &[crate::ports::PageShot]) -> Vec<(&'a FlowRun, FlowFailure)> {
+    ran.iter().filter_map(|f| failing(pages, f).filter(|p| p.report.timing).and_then(|p| Some((f, FlowFailure::of(&p.report)?)))).collect()
 }
 
 /// A project's flow, as the API answers it.
@@ -437,7 +488,8 @@ impl FlowRun {
 /// Each flow's result on a change's preview, from its checkpoints' pages (`flow:<name>.<n>`, as
 /// [`crate::store::Store::page_checks`] reads them), by name: failed at its first checkpoint whose
 /// replay failed, unless main's replay of the same steps failed there at the same step the same
-/// way (broken on main); stopped where roll stopped it; else passed.
+/// way (broken on main); stopped where roll stopped it; flaky where it passed on a second try
+/// after failing on timing; else passed.
 pub fn results(pages: &[crate::PageCheck]) -> Vec<FlowResult> {
     let mut by: std::collections::BTreeMap<&str, Vec<(usize, &crate::PageCheck)>> = Default::default();
     for p in pages {
@@ -450,13 +502,17 @@ pub fn results(pages: &[crate::PageCheck]) -> Vec<FlowResult> {
             checkpoints.sort_by_key(|(k, _)| *k);
             let failing = checkpoints.iter().find_map(|(_, p)| Some((p, FlowFailure { step: p.step_at?, why: p.step.clone()? })));
             let stopped = checkpoints.iter().find(|(_, p)| p.step.is_some());
+            // Every checkpoint of a flow tried twice says so: the second try's pictures.
+            let retried = checkpoints.iter().find_map(|(_, p)| p.retried.clone());
+            let name = name.to_string();
             match (failing, stopped) {
                 (Some((p, failure)), _) => {
                     let on_main = p.against.as_ref().and_then(|a| a.flow_main.as_ref()).is_some_and(|main| main.as_ref() == Some(&failure));
-                    FlowResult { name: name.to_string(), state: if on_main { FlowState::BrokenOnMain } else { FlowState::Failed }, failed: Some(failure), page: Some(p.path.clone()), stop: None }
+                    FlowResult { name, state: if on_main { FlowState::BrokenOnMain } else { FlowState::Failed }, failed: Some(failure), page: Some(p.path.clone()), stop: None, retried, steady_on_main: None }
                 }
-                (None, Some((_, p))) => FlowResult { name: name.to_string(), state: FlowState::Stopped, failed: None, page: Some(p.path.clone()), stop: p.step.clone() },
-                (None, None) => FlowResult { name: name.to_string(), state: FlowState::Passed, failed: None, page: None, stop: None },
+                (None, Some((_, p))) => FlowResult { name, state: FlowState::Stopped, failed: None, page: Some(p.path.clone()), stop: p.step.clone(), retried, steady_on_main: None },
+                (None, None) if retried.is_some() => FlowResult { name, state: FlowState::Flaky, failed: None, page: None, stop: None, retried, steady_on_main: None },
+                (None, None) => FlowResult { name, state: FlowState::Passed, failed: None, page: None, stop: None, retried: None, steady_on_main: None },
             }
         })
         .collect()

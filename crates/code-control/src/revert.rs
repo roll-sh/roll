@@ -121,7 +121,7 @@ impl Code {
     /// Land a revert the repo's way: directly (`post_merge`) or first in the queue (`queue`).
     pub async fn land_revert(&self, r: &RepoRow, c: &Change) -> Result<Value> {
         match r.land_policy {
-            LandPolicy::Queue => self.enqueue_by(r, c, Lane::Urgent, Some("roll")).await,
+            LandPolicy::Queue => self.enqueue_by(r, c, Lane::Urgent, Some("roll"), None).await,
             LandPolicy::PostMerge => self.land_change(r, &Caller::Admin, c, false, Lane::Urgent).await,
         }
     }

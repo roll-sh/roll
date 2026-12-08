@@ -40,7 +40,8 @@ func (c *clock) add(d time.Duration) {
 
 // roll is a fake rolld: a workload identity's login, a folder's values with their digest (a 304
 // when unchanged), and a folder with a dynamic credential (staging, a new lease lse_<n> on its nth
-// read) whose lease renews to leaseEnd and can be revoked. With delta, production also answers
+// read) whose lease ends at leaseEnd (as the answer says, unless noEnds: a rolld before
+// `lease_ends`), renews to it and can be revoked. With delta, production also answers
 // `…/values/delta` as rolld does (otherwise it's an older rolld). With hold set, a staging read
 // says so on reading and answers once hold is closed.
 type roll struct {
@@ -52,6 +53,7 @@ type roll struct {
 	value    string
 	digest   string
 	leaseEnd time.Time
+	noEnds   bool
 	revoked  []string
 
 	reading chan struct{}
@@ -146,7 +148,11 @@ func fakeRoll(t *testing.T) (*httptest.Server, *roll) {
 		case "/v1/secrets/projects/prj_1/environments/staging/values":
 			st.reads["staging"]++
 			lease := "lse_" + strconv.Itoa(st.reads["staging"])
-			answer(200, map[string]any{"values": map[string]string{"DB_PASSWORD": "fake-dynamic-pw"}, "problems": []any{}, "leases": []string{lease}, "dynamic": []string{"DB_PASSWORD"}, "linked": []string{}})
+			a := map[string]any{"values": map[string]string{"DB_PASSWORD": "fake-dynamic-pw"}, "problems": []any{}, "leases": []string{lease}, "dynamic": []string{"DB_PASSWORD"}, "linked": []string{}}
+			if !st.noEnds {
+				a["lease_ends"] = map[string]int64{lease: st.leaseEnd.UnixMilli()}
+			}
+			answer(200, a)
 		default:
 			id, isLease := strings.CutPrefix(r.URL.Path, "/v1/secrets/projects/prj_1/leases/")
 			switch {
@@ -508,6 +514,14 @@ func TestDynamicCredentialsAreKeptWithinTheirLease(t *testing.T) {
 	if reads() != 1 {
 		t.Fatalf("within the lease, from memory: %d reads", reads())
 	}
+	// The answer said when the lease ends: nothing was renewed to learn it (a cold start's round
+	// trip per lease).
+	st.mu.Lock()
+	renews := st.renews
+	st.mu.Unlock()
+	if renews != 0 {
+		t.Fatalf("renewed %d leases to learn when they end", renews)
+	}
 	clk.add(time.Minute)
 	read()
 	if reads() != 2 {
@@ -522,6 +536,17 @@ func TestDynamicCredentialsAreKeptWithinTheirLease(t *testing.T) {
 	read()
 	if reads() != 4 {
 		t.Fatalf("an ending lease isn't kept: %d reads", reads())
+	}
+	// A rolld before `lease_ends`: a renewal says when the lease ends, and the folder is kept.
+	st.mu.Lock()
+	st.noEnds, st.leaseEnd = true, clk.now().Add(3*time.Minute)
+	st.mu.Unlock()
+	read()
+	read()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.reads["staging"] != 5 || st.renews != 1 {
+		t.Fatalf("without ends: %d reads, %d renewals", st.reads["staging"], st.renews)
 	}
 }
 

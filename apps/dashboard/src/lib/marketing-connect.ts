@@ -319,25 +319,34 @@ redis = "rdb_…"        # the Redis database to branch`,
   // README.md, Code.
   code: [
     {
+      label: "roll",
+      lang: "sh",
+      code: `roll clone acme/web
+
+roll commit -m "Fix typo"               # everything that changed, one commit
+roll push                               # main lands, even from a stale base
+roll push                               # on any other branch: opens a pull request`,
+    },
+    {
       label: "git",
       lang: "sh",
       code: `git clone https://roll.sh/acme/web.git
 
 git push origin main                    # pushing to main lands
 git push origin HEAD:refs/land/main     # lands from a stale base
-git push origin fix-typo                # any other branch opens a change`,
+git push origin fix-typo                # any other branch opens a pull request`,
     },
     {
       label: "No checkout",
       lang: "sh",
-      code: `roll code land acme/web --base main -m "Fix typo" README.md
+      code: `roll land -R acme/web -m "Fix typo" README.md
 
 roll code watch acme/web                # one line per landing`,
     },
     {
       label: "Agents",
       lang: "sh",
-      code: `# claim the next work item; exits 3 when there's none
+      code: `# claim the next issue; exits 3 when there's none
 id=$(roll code work claim acme/web --agent a7)`,
     },
   ],

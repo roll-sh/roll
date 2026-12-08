@@ -156,6 +156,11 @@ pub(super) async fn handle(code: &Arc<Code>, install: &Install, action: &str, ki
                     let press = super::access::Press { approval, approve, user: &b.user_id, channel: &channel };
                     return super::access::pressed(code, client, &token, install, press).await;
                 }
+                // A bot's request in a Rollie conversation: answered as the person who pressed.
+                if let Some(hit) = b.actions.iter().find_map(|a| a.value.as_deref().and_then(super::agent::parse_value)) {
+                    let press = super::agent::Press { user: &b.user_id, user_name: &b.user_name, channel: b.channel_id.as_deref().unwrap_or_default(), ts: b.message_ts.as_deref().unwrap_or_default(), trigger: &b.trigger_id };
+                    return super::agent::pressed(code, client, &token, install, hit, &press).await;
+                }
                 // Another product's card (roll apps' waiting deploys): the product answers it.
                 if let Some(hit) = b.actions.iter().find_map(|a| a.value.as_deref().and_then(super::product::parse)) {
                     let channel = b.channel_id.clone().unwrap_or_default();
@@ -180,6 +185,7 @@ pub(super) async fn handle(code: &Arc<Code>, install: &Install, action: &str, ki
                     .collect();
                 answer(code, client, &token, install, action, card, pick, &picked, &b.user_id, &channel).await
             }
+            Ok(Interaction::ViewSubmission(v)) if v.callback_id == super::agent::ANSWER_MODAL => super::agent::answered_in_words(code, client, &token, install, &v).await,
             Ok(Interaction::ViewSubmission(v)) if v.callback_id == ANSWER_MODAL => {
                 let text: Vec<String> = v.state.iter().filter(|s| s.action_id == "roll.text").flat_map(|s| s.values.clone()).collect();
                 let card = v.private_metadata.clone();
@@ -211,6 +217,14 @@ async fn on_event(code: &Arc<Code>, client: &Client, token: &str, install: &Inst
                 return steer(code, client, token, install, &b, &user, &prompt, &m.channel, &m.ts).await;
             }
             let thread_ts = m.thread_ts.clone().unwrap_or_else(|| m.ts.clone());
+            // A bot's thread, or a bot asked: its session, as the person who wrote it.
+            let to = match m.thread_ts.as_deref().and_then(|t| super::bots::bound(code, &install.id, &m.channel, t)) {
+                Some(s) => Some(BotTo::Session(s)),
+                None => super::bots::asked(code, install, &prompt).map(|(o, h)| BotTo::Bot(o, h)),
+            };
+            if let Some(to) = to {
+                return ask_bot(code, client, token, install, to, &user, &prompt, (&m.channel, &m.ts, &thread_ts)).await;
+            }
             let data = json!({ "team": team, "channel": m.channel, "user": user, "text": m.text, "prompt": prompt, "ts": m.ts, "thread_ts": thread_ts });
             trigger(code, client, token, install, "mention", event_id, data, &m.channel, &user, Some(&m.ts)).await
         }
@@ -223,6 +237,14 @@ async fn on_event(code: &Arc<Code>, client: &Client, token: &str, install: &Inst
             if let Some(b) = bound(code, install, &m.channel, m.thread_ts.as_deref()) {
                 let text = wire::strip_mention(&m.text, &install.bot_user_id);
                 return steer(code, client, token, install, &b, &user, &text, &m.channel, &m.ts).await;
+            }
+            // Rollie's conversations: the DM with the app (its Messages tab and agent container).
+            if super::agent::is_agent(&m) {
+                return super::agent::on_message(code, client, token, install, &m).await;
+            }
+            if let Some((thread, s)) = m.thread_ts.as_deref().and_then(|t| Some((t, super::bots::bound(code, &install.id, &m.channel, t)?))) {
+                let text = wire::strip_mention(&m.text, &install.bot_user_id);
+                return ask_bot(code, client, token, install, BotTo::Session(s), &user, &text, (&m.channel, &m.ts, thread)).await;
             }
             // A mention is the mention event's.
             if m.text.contains(&format!("<@{}", install.bot_user_id)) {
@@ -250,6 +272,9 @@ async fn on_event(code: &Arc<Code>, client: &Client, token: &str, install: &Inst
             });
             trigger(code, client, token, install, "reaction", event_id, data, &r.channel, &r.user, Some(&r.ts)).await
         }
+        Event::AppHomeOpened(h) => super::agent::on_home_opened(code, client, token, install, &h).await,
+        Event::AgentSessionStopped(s) => super::agent::on_stopped(code, client, token, install, &s).await,
+        Event::AgentSessionTitleChanged(t) => super::agent::on_title_changed(code, install, &t),
         Event::Other(t) if t == "app_uninstalled" || t == "tokens_revoked" => match super::delete_install(code, &install.id) {
             Ok(()) => Handled::Done,
             Err(e) => Handled::Retry(e.to_string()),
@@ -302,7 +327,7 @@ async fn note_reply(code: &Arc<Code>, client: &Client, token: &str, install: &In
 
 /// Slack's control characters escaped (its docs: `&`, `<`, `>`): a note's words can't mention a
 /// channel (`<!channel>`) or hide a link (`<https://…|…>`).
-fn slack_escape(s: &str) -> String {
+pub(super) fn slack_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
@@ -351,6 +376,46 @@ async fn trigger(code: &Arc<Code>, client: &Client, token: &str, install: &Insta
             Handled::Done
         }
         Err(e) => Handled::Retry(e.to_string()),
+    }
+}
+
+/// Who a chat message is for: a bot's session (a reply in its thread), or a bot (a mention).
+enum BotTo {
+    Session(String),
+    /// Its owner's name and its handle.
+    Bot(String, String),
+}
+
+/// A bot asked, or a reply in a bot's thread: through the API as the person who wrote it
+/// ([`super::bots`]). A mention in a thread comes as two events: the turn's key (the message's
+/// ts) makes them one.
+#[allow(clippy::too_many_arguments)]
+async fn ask_bot(code: &Arc<Code>, client: &Client, token: &str, install: &Install, to: BotTo, user: &str, text: &str, (channel, ts, thread): (&str, &str, &str)) -> Handled {
+    if text.trim().is_empty() {
+        return Handled::Done;
+    }
+    if !install.allows(user) {
+        let _ = client.post_ephemeral(token, channel, user, "Only people the roll owner allows can ask roll's bots here.").await;
+        return Handled::Done;
+    }
+    let name = client.user_name(token, user).await.unwrap_or_else(|_| user.to_string());
+    let from = super::bots::From { install, channel, thread, user, user_name: &name, key: ts };
+    let asked = match &to {
+        BotTo::Session(s) => super::bots::reply(code, &from, s, text).await,
+        BotTo::Bot(owner, handle) => super::bots::ask(code, &from, (owner, handle), text).await,
+    };
+    match asked {
+        super::bots::Asked::Sent { .. } | super::bots::Asked::Gone => {
+            if super::first_time(code, &format!("slack:bot:{}:{channel}:{ts}", install.id)).unwrap_or(true) {
+                let _ = client.add_reaction(token, channel, ts, "eyes").await;
+            }
+            Handled::Done
+        }
+        super::bots::Asked::Tell(t) => {
+            let _ = client.post_ephemeral(token, channel, user, &t).await;
+            Handled::Done
+        }
+        super::bots::Asked::Retry(why) => Handled::Retry(why),
     }
 }
 

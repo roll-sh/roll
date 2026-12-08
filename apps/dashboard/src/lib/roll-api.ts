@@ -1,5 +1,6 @@
 /** Client for the rolld control-plane API (Postgres: crates/pg-control/src/api.rs; streams: crates/stream-broker/src/http; Redis: redis-api.ts). */
 
+import { apiPath } from "./api-path";
 import { operatorHeaders, requestSignIn, withSession } from "./code-token";
 import { startEarly, viaEarly } from "./prefetch";
 import { withReauth } from "./reauth";
@@ -8,6 +9,9 @@ import { noteRefusal } from "./elevation-offer";
 
 /** The API as browsers reach it (`VITE_ROLL_API`, built in), and the server's default. */
 export const ROLL_API = import.meta.env?.VITE_ROLL_API ?? "http://127.0.0.1:7070";
+
+/** A route of roll's API as a URL, its path checked (`apiPath`: no `.`/`..` segment from an id). */
+export const apiUrl = (path: string) => `${ROLL_API}${apiPath(path)}`;
 
 /** rolld as the server reaches it: `ROLL_API_URL` at runtime, else the public address. Server code only. */
 export const serverApi = () => process.env.ROLL_API_URL ?? ROLL_API;
@@ -76,7 +80,7 @@ export interface Health {
 }
 
 /** A product rolld can run; `GET /v1/info` lists the ones this node runs (`ROLL_PRODUCTS`). */
-export type Product = "postgres" | "redis" | "streams" | "tasks" | "storage" | "nosql" | "queues" | "code" | "apps" | "search";
+export type Product = "postgres" | "redis" | "streams" | "tasks" | "storage" | "nosql" | "queues" | "code" | "apps" | "search" | "packages";
 
 export interface Info {
   version: string;
@@ -187,7 +191,7 @@ async function answerOnce<T>(method: string, path: string, body?: unknown, heade
   let res: Response;
   try {
     res = await reaching(fetch(
-      `${ROLL_API}${path}`,
+      apiUrl(path),
       withSession({
         method,
         headers: headers ? { ...apiHeaders(body), ...headers } : apiHeaders(body),

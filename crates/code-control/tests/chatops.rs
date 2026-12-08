@@ -79,6 +79,7 @@ async fn mock_api(State(m): State<Arc<Mock>>, uri: Uri, headers: axum::http::Hea
         }),
         "chat.postMessage" => json!({ "ok": true, "channel": b["channel"], "ts": ts() }),
         "chat.update" => json!({ "ok": true, "channel": b["channel"], "ts": b["ts"] }),
+        "chat.startStream" => json!({ "ok": true, "channel": b["channel"], "ts": ts() }),
         "conversations.open" => json!({ "ok": true, "channel": { "id": "D1" } }),
         "users.info" => json!({ "ok": true, "user": { "name": "ada", "profile": { "display_name": "Ada", "real_name": "Ada Lovelace" } } }),
         "conversations.history" => json!({ "ok": true, "messages": [{ "ts": "1600000000.000100", "user": "UEVE", "text": "the login page 500s" }] }),
@@ -197,6 +198,7 @@ async fn world() -> World {
         async move { a.req("POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": name })), Some(ADMIN)).await.1["token"].as_str().unwrap().to_string() }
     };
     let owner = mint("me").await;
+    a.bot("acme", "bot", &[], Some(ADMIN)).await;
     let agent = mint("agent:bot").await;
     let owner_id = a.code.db.owner("acme").unwrap().unwrap().id;
     World { a, mock, owner, agent, owner_id, discord }
@@ -334,10 +336,18 @@ async fn slack_requests_are_signed_fresh_and_recorded_once() {
     assert_eq!(actions[0].0, "slack:event:Ev1");
     until("the action", || chatops::actions(&w.a.code)[0].2 != "pending").await;
 
+    // Events roll doesn't handle (a new type, or a known one in a shape it can't read): 200, and
+    // their actions end at once instead of being tried again.
+    for (id, e) in [("Ev3", json!({ "type": "app_context_changed", "context": { "entities": [] } })), ("Ev4", json!({ "type": "message", "text": 7 }))] {
+        let body = json!({ "type": "event_callback", "team_id": "T1", "event_id": id, "event_time": 1, "event": e }).to_string();
+        assert_eq!(send(&w.a, signed("/v1/code/chat/slack/events", &body, "application/json", now_s())).await.0, StatusCode::OK, "{id}");
+    }
+    until("the new events' actions", || chatops::actions(&w.a.code).iter().filter(|a| a.0.as_str() >= "slack:event:Ev3").all(|a| a.2 == "done")).await;
+
     // A workspace nobody connected: acknowledged, nothing recorded.
     let stranger = json!({ "type": "event_callback", "team_id": "T404", "event_id": "Ev9", "event_time": 1, "event": { "type": "app_mention", "user": "U", "channel": "C", "text": "x", "ts": "1.1" } }).to_string();
     assert_eq!(send(&w.a, signed("/v1/code/chat/slack/events", &stranger, "application/json", now_s())).await.0, StatusCode::OK);
-    assert_eq!(chatops::actions(&w.a.code).len(), 1);
+    assert_eq!(chatops::actions(&w.a.code).len(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1160,4 +1170,308 @@ async fn a_products_card_is_pressed_by_a_linked_member() {
     until("the follow-up", || !w.mock.calls_to("/webhooks/app1/tok-d2").is_empty()).await;
     let said = w.mock.calls_to("/webhooks/app1/tok-d2").remove(0);
     assert_eq!((said["content"].as_str(), said["flags"].as_u64()), (Some("approved"), Some(64)), "{said}");
+}
+
+/// ada (`usr_ada`, her code owner the second) writes acme's repos.
+struct Reach(String, String);
+
+impl code_control::OrgReach for Reach {
+    fn orgs(&self, user: &str) -> Result<code_control::Orgs, String> {
+        let access = code_control::OrgAccess { repos: Some(code_control::RepoPermission::Write), manages: false };
+        let acme = std::collections::BTreeMap::from([(self.0.clone(), access)]);
+        Ok(if user == "usr_ada" { code_control::Orgs(Arc::new(acme)) } else { code_control::Orgs::default() })
+    }
+    fn orgs_of_owner(&self, code_owner: &str) -> Result<code_control::Orgs, String> {
+        if code_owner == self.1 { self.orgs("usr_ada") } else { Ok(code_control::Orgs::default()) }
+    }
+    fn people(&self, _: &str, _: bool, _: usize) -> Result<code_control::OrgPeople, String> {
+        Ok(code_control::OrgPeople { count: 0, members: vec![] })
+    }
+}
+
+/// docs/code/chatops.md, "Asking a bot": `@bot …` in Slack opens a chat session with acme's bot as
+/// the member who wrote it (their linked roll account, acme's member), a reply in that thread is
+/// a message to it as whoever wrote the reply, and each turn's report comes back to the thread.
+/// Someone the install doesn't allow, and a member roll can't tie to an account yet, start
+/// nothing.
+#[tokio::test]
+async fn a_slack_mention_of_a_bot_starts_a_turn() {
+    use code_control::chatops::product::ChatAccounts;
+    let w = world().await;
+    let install = w.install("T1").await;
+    let ada = w.a.code.create_user_owner("ada", "Ada").unwrap().unwrap();
+    w.a.code.set_org_reach(Arc::new(Reach(w.owner_id.clone(), ada.clone())));
+    let people = Arc::new(common::People::default());
+    w.a.code.set_chat_accounts(ChatAccounts { sessions: people.clone(), record: Arc::new(|_| {}) });
+    let (s, v) = w.a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "web" })), Some(ADMIN)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (s, v) = w.a.req("PUT", "/v1/code/agents/acme/bots/bot/access", Some(json!([{ "repo": "acme/web", "level": "write" }])), Some(ADMIN)).await;
+    assert!(s.is_success(), "{v}");
+    let said = |id: &str, user: &str, text: &str, thread: Option<&str>, ts: &str| {
+        let kind = if text.contains("<@UBOT>") { "app_mention" } else { "message" };
+        let body = json!({ "type": "event_callback", "team_id": "T1", "event_id": id, "event_time": 1,
+            "event": { "type": kind, "user": user, "channel": "C1", "text": text, "ts": ts, "thread_ts": thread } })
+        .to_string();
+        signed("/v1/code/chat/slack/events", &body, "application/json", now_s())
+    };
+    let told = |user: &str| w.mock.calls_to("chat.postEphemeral").into_iter().filter(|c| c["user"] == user).map(|c| c["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+    let sessions = || w.a.code.db.sql().query("SELECT id FROM bot_sessions", code_sql::params![], |r| r.get::<_, String>(0)).unwrap();
+    let turns = |s: &str| w.a.code.db.sql().query("SELECT asked_by, message FROM bot_turns WHERE session_id = ? ORDER BY seq", [s], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))).unwrap();
+
+    // Someone the install doesn't allow: nothing, and they're told.
+    assert_eq!(send(&w.a, said("Ev1", "UEVE", "<@UBOT> @bot look at the login page", None, "1.1")).await.0, StatusCode::OK);
+    until("the stranger's notice", || !told("UEVE").is_empty()).await;
+    // A member roll doesn't know yet: a link to their account, to them alone, and no session.
+    assert_eq!(send(&w.a, said("Ev2", "UADA", "<@UBOT> @bot look at the login page", None, "1.2")).await.0, StatusCode::OK);
+    until("the member's link", || !told("UADA").is_empty()).await;
+    assert!(told("UADA")[0].contains("chat-link?code="), "{:?}", told("UADA"));
+    assert!(sessions().is_empty());
+
+    // Linked (as the product cards' test does it, by the person signed in): the mention is a
+    // message in ada's chat with the bot, as acme's member, and its report comes back to the thread.
+    w.a.code.db.sql().execute("INSERT INTO chat_people (id, install_id, user_id, account, linked_at) VALUES ('chl_1', ?, 'UADA', 'usr_ada', 0)", [install.as_str()]).unwrap();
+    people.owners.lock().insert("usr_ada".into(), ada.clone());
+    assert_eq!(send(&w.a, said("Ev3", "UADA", "<@UBOT> @bot look at the login page", None, "1.3")).await.0, StatusCode::OK);
+    until("the session", || sessions().len() == 1 || told("UADA").len() > 1 || chatops::actions(&w.a.code).iter().any(|a| a.0.ends_with("Ev3") && a.2 != "pending")).await;
+    assert_eq!(sessions().len(), 1, "{:?} {:?}", told("UADA"), chatops::actions(&w.a.code));
+    let session = sessions().remove(0);
+    let t = turns(&session);
+    assert_eq!((t[0].0.as_deref(), t[0].1.contains("@bot look at the login page")), (Some(ada.as_str()), true), "asked as ada: {t:?}");
+    let reported = || w.mock.calls_to("chat.postMessage").into_iter().filter(|m| m["thread_ts"] == "1.3").collect::<Vec<_>>();
+    for _ in 0..300 {
+        if !reported().is_empty() {
+            break;
+        }
+        chatops::poll_once(&w.a.code).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let report = reported().remove(0);
+    let text = report["text"].as_str().unwrap();
+    assert!(text.starts_with("*@bot*: ") && text.ends_with("/app/bots/acme/bot"), "{text}");
+
+    // A reply in the thread is a message in the chat of whoever wrote it; the same reply
+    // delivered twice (its mention and its message) is one.
+    send(&w.a, said("Ev4", "UADA", "<@UBOT> and the signup page", Some("1.3"), "1.4")).await;
+    send(&w.a, said("Ev5", "UADA", "<@UBOT> and the signup page", Some("1.3"), "1.4")).await;
+    until("the reply's turn", || turns(&session).len() == 2 || told("UADA").len() > 1).await;
+    let t = turns(&session);
+    assert!(t.len() == 2 && t[1].0.as_deref() == Some(ada.as_str()) && t[1].1.contains("signup"), "{t:?} {:?}", told("UADA"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(turns(&session).len(), 2, "one reply, once");
+}
+
+// ── Rollie: Slack's agent conversation ──
+
+/// acme's machine, a fake daemon with Claude, as the bot's home: it starts a bot's run on
+/// `bot.start` (thread `thr_bot1`, its runs numbered), ends one on `run.interrupt`, and sends what
+/// the test hands it. The commands it got, in order.
+struct FakeHome {
+    commands: Arc<Mutex<Vec<agent_proto::Command>>>,
+    out: tokio::sync::mpsc::UnboundedSender<Vec<Value>>,
+}
+
+fn thread_record(status: &str, run: Option<&str>, runs: u32) -> Value {
+    json!({
+        "kind": "thread", "id": "thr_bot1", "project": "prj_web", "title": "bot", "provider": "claude", "model": null,
+        "runtime_mode": "auto_edit", "interaction_mode": "default", "cwd": "/src/web", "status": status,
+        "active_run": run, "run_count": runs, "pending_requests": 0, "created_at": 1, "updated_at": 1
+    })
+}
+
+fn run_record(ordinal: u32, status: &str) -> Value {
+    json!({ "kind": "run", "id": format!("run_{ordinal}"), "thread": "thr_bot1", "ordinal": ordinal, "provider": "claude", "model": null, "status": status, "prompt": "p", "requested_at": 1 })
+}
+
+impl FakeHome {
+    async fn start(w: &World, url: &str) -> FakeHome {
+        use agent_proto::{Command, ProviderId, ProviderInfo};
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let (s, v) = w.a.req("POST", "/v1/code/agents/acme/machines", Some(json!({ "name": "home" })), Some(&w.owner)).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        let (machine, token) = (v["machine"]["id"].as_str().unwrap().to_string(), v["token"].as_str().unwrap().to_string());
+        let mut req = format!("{}/v1/code/agents/connect", url.replace("http://", "ws://")).into_client_request().unwrap();
+        req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let (mut tx, mut rx) = ws.split();
+        let mut info = common::daemon::info();
+        info.seal_key = Some("A".repeat(43));
+        info.providers = vec![ProviderInfo::new(ProviderId("claude".into()), "Claude".into(), Default::default())];
+        tx.send(Message::text(serde_json::to_string(&DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info }).unwrap())).await.unwrap();
+        let commands: Arc<Mutex<Vec<Command>>> = Arc::default();
+        let (out, mut outq) = tokio::sync::mpsc::unbounded_channel::<Vec<Value>>();
+        let project = json!({ "kind": "project", "id": "prj_web", "name": "web", "path": "/src/web", "repo": { "owner": "acme", "repo": "web" }, "created_at": 1, "updated_at": 1 });
+        out.send(vec![project]).unwrap();
+        let (got, again) = (commands.clone(), out.clone());
+        tokio::spawn(async move {
+            let (seq, mut runs) = (AtomicU64::new(10), 0u32);
+            let frame = |es: Vec<Value>| {
+                let items = es.into_iter().map(|e| Stamped { seq: seq.fetch_add(1, Ordering::SeqCst), entity: serde_json::from_value::<Entity>(e).unwrap() }).collect();
+                Message::text(serde_json::to_string(&DaemonFrame::Entities { items }).unwrap())
+            };
+            loop {
+                tokio::select! {
+                    es = outq.recv() => match es {
+                        Some(es) => if tx.send(frame(es)).await.is_err() { return },
+                        None => return,
+                    },
+                    m = rx.next() => {
+                        let Some(Ok(Message::Text(t))) = m else {
+                            if m.is_none() { return }
+                            continue;
+                        };
+                        let reply = match serde_json::from_str::<RelayFrame>(t.as_str()) {
+                            Ok(RelayFrame::Command { id, command, .. }) => {
+                                got.lock().push((*command).clone());
+                                let result = match &*command {
+                                    Command::BotStart { .. } => {
+                                        runs += 1;
+                                        let r = format!("run_{runs}");
+                                        let _ = again.send(vec![thread_record("running", Some(&r), runs), run_record(runs, "running")]);
+                                        Reply::Created { id: "thr_bot1".into() }
+                                    }
+                                    Command::RunInterrupt { .. } => {
+                                        let _ = again.send(vec![run_record(runs, "interrupted"), thread_record("idle", None, runs)]);
+                                        Reply::Ok
+                                    }
+                                    _ => Reply::Ok,
+                                };
+                                DaemonFrame::Reply { id, result }
+                            }
+                            _ => DaemonFrame::Pong,
+                        };
+                        if tx.send(Message::text(serde_json::to_string(&reply).unwrap())).await.is_err() { return }
+                    }
+                }
+            }
+        });
+        for _ in 0..2400 {
+            let (_, v) = w.a.req("GET", "/v1/code/agents/acme/machines", None, Some(&w.owner)).await;
+            if v.as_array().unwrap().iter().any(|m| m["id"] == machine.as_str() && m["online"] == true) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let (s, v) = w.a.req("PATCH", "/v1/code/agents/acme/bots/bot", Some(json!({ "home": { "kind": "machine", "id": machine }, "credential": "owner_plan" })), Some(ADMIN)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        FakeHome { commands, out }
+    }
+
+    /// The `n`th `bot.start`'s turn token (1-based), once it's come.
+    async fn started(&self, n: usize) -> String {
+        let mut token = None;
+        soon(&format!("bot.start #{n}"), || {
+            token = self.commands.lock().iter().filter_map(|c| match c {
+                agent_proto::Command::BotStart { mcp, .. } => Some(mcp.headers["Authorization"].trim_start_matches("Bearer ").to_string()),
+                _ => None,
+            }).nth(n - 1);
+            token.is_some()
+        })
+        .await;
+        token.unwrap()
+    }
+
+    /// The run's words so far (one node of run `run`, its text growing).
+    fn says(&self, run: u32, text: &str) {
+        let node = json!({ "kind": "node", "id": format!("nod_{run}"), "thread": "thr_bot1", "run": format!("run_{run}"), "ordinal": 1, "status": "running", "started_at": 1000, "body": { "type": "message", "text": text } });
+        self.out.send(vec![node]).unwrap();
+    }
+
+    fn finish(&self, run: u32) {
+        self.out.send(vec![run_record(run, "completed"), thread_record("idle", None, run)]).unwrap();
+    }
+}
+
+/// Like `until`, with the patience of a follower that looks every second and a half (and the
+/// action queue's poll, as a node's worker runs it).
+async fn soon<F: FnMut() -> bool>(what: &str, mut f: F) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !f() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// docs/code/chatops.md, "Rollie": a linked member's message in Rollie's conversation (the DM's
+/// thread) is a message in their chat with the bot it names, as them. The conversation is
+/// `processing` at once, named after the bot and the message, the run's words stream into it
+/// (escaped: they mention nobody) and the stream stops with the report and `active`. A title the
+/// person gives it stays theirs; a later message goes on in the same chat, and Slack's stop
+/// button stops that turn as the person, leaving the conversation `active`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rollie_streams_a_bots_answer_and_stops_it() {
+    use code_control::chatops::product::ChatAccounts;
+    let w = world().await;
+    let install = w.install("T1").await;
+    let ada = w.a.code.create_user_owner("ada", "Ada").unwrap().unwrap();
+    w.a.code.set_org_reach(Arc::new(Reach(w.owner_id.clone(), ada.clone())));
+    let people = Arc::new(common::People::default());
+    w.a.code.set_chat_accounts(ChatAccounts { sessions: people.clone(), record: Arc::new(|_| {}) });
+    w.a.code.db.sql().execute("INSERT INTO chat_people (id, install_id, user_id, account, linked_at) VALUES ('chl_1', ?, 'UADA', 'usr_ada', 0)", [install.as_str()]).unwrap();
+    people.owners.lock().insert("usr_ada".into(), ada.clone());
+    let (s, v) = w.a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "web" })), Some(ADMIN)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (s, v) = w.a.req("PUT", "/v1/code/agents/acme/bots/bot/access", Some(json!([{ "repo": "acme/web", "level": "write" }])), Some(ADMIN)).await;
+    assert!(s.is_success(), "{v}");
+    w.a.code.automations.set_tick(Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = FakeHome::start(&w, &url).await;
+    let event = |id: &str, e: Value| {
+        let body = json!({ "type": "event_callback", "team_id": "T1", "event_id": id, "event_time": 1, "event": e }).to_string();
+        signed("/v1/code/chat/slack/events", &body, "application/json", now_s())
+    };
+    let dm = |id: &str, text: &str, ts: &str, thread: Option<&str>| {
+        event(id, json!({ "type": "message", "channel_type": "im", "user": "UADA", "channel": "D1", "text": text, "ts": ts, "thread_ts": thread }))
+    };
+    let statuses = || w.mock.calls_to("agents.sessions.setStatus").into_iter().filter(|c| c["channel_id"] == "D1" && c["thread_ts"] == "2.1").map(|c| c["status"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+    let streamed = || w.mock.calls_to("chat.startStream").into_iter().chain(w.mock.calls_to("chat.appendStream")).flat_map(|c| c["chunks"].as_array().cloned().unwrap_or_default()).filter_map(|c| c["text"].as_str().map(str::to_string)).collect::<String>();
+    let turns = || w.a.code.db.sql().query("SELECT state FROM bot_turns ORDER BY created_at, seq", code_sql::params![], |r| r.get::<_, String>(0)).unwrap();
+
+    assert_eq!(send(&w.a, dm("Ev1", "@bot what does the login page do?", "2.1", None)).await.0, StatusCode::OK);
+    soon("processing", || statuses().first().map(String::as_str) == Some("processing")).await;
+    let token = home.started(1).await;
+    let renamed = w.mock.calls_to("agents.sessions.rename");
+    assert_eq!(renamed.len(), 1, "{renamed:?}");
+    assert_eq!((renamed[0]["thread_ts"].as_str(), renamed[0]["title"].as_str()), (Some("2.1"), Some("@bot · @bot what does the login page do?")));
+    let start = w.mock.calls_to("chat.startStream");
+    assert!(start.is_empty(), "nothing said yet: {start:?}");
+
+    // The run's words, as the mirror shows them grow: streamed into the conversation, escaped.
+    home.says(1, "It checks the session <@UEVE> & ");
+    soon("the stream", || streamed().contains("It checks the session &lt;@UEVE&gt; &amp; ")).await;
+    let start = w.mock.calls_to("chat.startStream");
+    assert_eq!((start.len(), start[0]["channel"].as_str(), start[0]["thread_ts"].as_str()), (1, Some("D1"), Some("2.1")), "{start:?}");
+    home.says(1, "It checks the session <@UEVE> & then redirects.");
+    soon("the rest", || streamed().ends_with("then redirects.")).await;
+    assert_eq!(w.mock.calls_to("chat.startStream").len(), 1, "one message");
+
+    // The bot reports and its run ends: the stream stops with the link to the chat, and the
+    // conversation is ready.
+    let (session,): (String,) = w.a.code.db.sql().query_row("SELECT id FROM bot_sessions", code_sql::params![], |r| Ok((r.get(0)?,))).unwrap();
+    let (s, v) = w.a.req("POST", &format!("/v1/code/agents/acme/bots/bot/sessions/{session}/report"), Some(json!({ "status": "done", "summary": "It checks the session <@UEVE> & then redirects." })), Some(&token)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    home.finish(1);
+    soon("the stream's end", || !w.mock.calls_to("chat.stopStream").is_empty() && statuses().last().map(String::as_str) == Some("active")).await;
+    let stop = w.mock.calls_to("chat.stopStream");
+    assert_eq!(stop[0]["session_status"], "active", "{stop:?}");
+    assert!(streamed().contains("/app/bots/acme/bot"), "{}", streamed());
+    assert_eq!(streamed().matches("then redirects.").count(), 1, "the summary the bot already wrote isn't said twice: {}", streamed());
+    assert_eq!(turns(), ["done"]);
+
+    // Ada names the conversation: roll keeps her title.
+    let titled = json!({ "type": "agent_session_title_changed", "title": "Login", "previous_title": "x", "user": "UADA", "channel": "D1", "thread_ts": "2.1" });
+    assert_eq!(send(&w.a, event("Ev2", titled)).await.0, StatusCode::OK);
+    soon("her title kept", || w.a.code.db.sql().query_row("SELECT kept FROM chat_agent_threads WHERE thread_ts = '2.1'", code_sql::params![], |r| r.get::<_, i64>(0)).unwrap() == 1).await;
+
+    // A reply in the conversation goes on in her chat; Slack's stop button stops it.
+    assert_eq!(send(&w.a, dm("Ev3", "and the signup page?", "2.2", Some("2.1"))).await.0, StatusCode::OK);
+    home.started(2).await;
+    soon("the second turn running", || turns().get(1).is_some_and(|t| t == "running")).await;
+    let before = statuses().len();
+    let stopped = json!({ "type": "agent_session_stopped", "user": "UADA", "channel": "D1", "thread_ts": "2.1", "streaming_message_ts": [], "event_ts": "3.1" });
+    assert_eq!(send(&w.a, event("Ev4", stopped)).await.0, StatusCode::OK);
+    soon("the run interrupted", || home.commands.lock().iter().any(|c| matches!(c, agent_proto::Command::RunInterrupt { .. }))).await;
+    soon("the second turn stopped, the conversation ready", || turns().get(1).is_some_and(|t| t == "stopped") && statuses().len() > before && statuses().last().map(String::as_str) == Some("active")).await;
+    assert_eq!(w.mock.calls_to("agents.sessions.rename").len(), 1, "named once");
 }

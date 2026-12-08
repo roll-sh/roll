@@ -140,7 +140,7 @@ export function applyState(opts: {
 }): { can: boolean; reason: string | null } {
   if (opts.suggestion == null) return { can: false, reason: null };
   if (!opts.writer) return { can: false, reason: "Only writers can apply suggestions." };
-  if (!opts.open) return { can: false, reason: "The change isn't open." };
+  if (!opts.open) return { can: false, reason: "The pull request isn't open." };
   if (opts.thread.outdated) return { can: false, reason: "Its lines changed since; it can't apply cleanly." };
   if (opts.thread.side === "old") return { can: false, reason: "It's on removed lines." };
   return { can: true, reason: null };

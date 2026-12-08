@@ -1087,7 +1087,7 @@ origins (browser search), once they're on main.
 | PUT | `/v1/search/clusters/{id}/remotes/{alias}` | link another cluster of the same owner as remote `alias` (above): `{cluster, skip_unavailable?, access?}` or `{cluster, skip_unavailable?, api_key}` → `{alias, cluster, cluster_id, mode, proxy_address, key_id, minted, skip_unavailable?}`; 404 for a cluster the caller can't link to, missing or not. `admin` on both clusters for roll-access |
 | DELETE | `/v1/search/clusters/{id}/remotes/{alias}` | unlink: the remote's settings and credentials go, a key roll made is revoked (204) |
 | PUT | `/v1/search/clusters/{id}/repositories/{name}` | `PUT _snapshot/{name}` (Elasticsearch's body and query: `verify`), the only way a repository's credential settings can be roll secrets references (`roll://ENV/KEY`): the caller must be able to reveal each (403 if not; 400 for a cluster no project stands for or a key that doesn't exist), and is kept as their maker (architecture.md "Snapshots") → the cluster's answer |
-| POST | `/v1/search/clusters/{id}/connectors/roll-stream` | a roll stream's topic into an index ([guides/roll-streams.md](guides/roll-streams.md)): `{stream, topic, index_name? (`content-<topic>` by default; a managed connector's index starts with `content-`, as in Elasticsearch), id?, name?, start? (earliest\|latest), id_from? (offset\|key), interval? (a Quartz cron, checked first)}` → 201 with the new `roll_stream` connector (as `GET _connector/{id}`), its first sync started. `write` on the cluster at the gate; `read` on the stream decided here by roll-access as the caller's own `GET /v1/streams/{s}/topics/{t}/records` (`Access::acting_may`: a token's rules with their project and the agent rules, a person's session now), and for the caller as the connector's maker. A refusal and a stream or topic that doesn't exist are the same 403, and nothing is made; a later step the cluster refuses takes a connector the request made away again. The caller is kept as the maker, and every page it reads asks roll-access again; a branch never inherits the link |
+| POST | `/v1/search/clusters/{id}/connectors/roll-stream` | a roll stream's topic into an index ([guides/roll-streams.md](guides/roll-streams.md)): `{stream, topic, index_name? (`content-<topic>` by default; a managed connector's index starts with `content-`, as in Elasticsearch), id?, name?, start? (earliest\|latest), id_from? (offset\|key), interval? (a Quartz cron, checked first)}` → 201 with the new `roll_stream` connector (as `GET _connector/{id}`), its first sync started. `write` on the cluster at the gate; `read` on the stream decided here by roll-access (as the caller's own `GET /v1/streams/{s}/topics/{t}/records`, `Access::acting_may`: a token's rules with their project and the agent rules, a person's session now), and for the caller as the connector's maker. A refusal and a stream or topic that doesn't exist are the same 403, and nothing is made; a later step the cluster refuses takes a connector the request made away again. The caller is kept as the maker, and every page it reads asks roll-access again; a branch never inherits the link. A sleeping cluster is woken at the connector's schedule only when the topic has records past its cursor ([Waking](guides/roll-streams.md#waking)); `search_link_stream` is its MCP tool |
 | POST | `/v1/search/clusters/{id}/migrate/inspect` | list another Elasticsearch, OpenSearch, Algolia, Typesense or Meilisearch's indices for a migration ("Migrating into roll" above) |
 | POST | `/v1/search/clusters/{id}/migrate` | copy (or, `dry_run`, plan) picked indices' definitions and start their copy tasks (above) |
 | GET, PUT, DELETE | `/v1/search/clusters/{id}/indices/{index}` | Elasticsearch's `GET`/`PUT`/`DELETE /<index>`: mappings, settings and aliases; create (body: `mappings`, `settings`); delete |
@@ -1979,33 +1979,28 @@ Ranked; the top item is in progress. Updated as work lands (the watchdog reads t
 Working order (2026-12-07; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
 on the watchdog's machine, are folded in):
 - **what the size ceiling's scale runs found** (gap 5; [benchmarks, "The scale runs"](../benchmarks/search.md#the-scale-runs-2026-12-07)):
-  - one merge whose memory reservation fills the node's merge memory (an eighth of the node's
-    budget, 512 MiB in an 8 GiB container) runs alone, and every other merge waits for it.
-    At 34,000 docs/s a shard went from 35 to 305 segments in 55 s, and a top-10 match went from
-    6 to 36 ms. Fix: let small pool merges start beside a large one (cap one merge's share of
-    the limit, BP's budget with it, or keep room for small merges), with a `merge::budget`
-    test: a reservation that fills the limit, and a small merge that still starts;
+  - BP on the largest merges of a small node: since the merge memory keeps room for small
+    merges, a natural merge whose BP phase doesn't fit seven eighths of it is written in merge
+    order (448 MiB with a 4 GiB node budget, about 2M access-log documents; [benchmarks, "Small
+    merges beside a large one"](../benchmarks/search.md#small-merges-beside-a-large-one)).
+    Halve BP's forward index (built in two passes over the postings, 4 bytes a posting instead
+    of 8), or keep it on disk as Lucene's `BPIndexReorderer` does, and measure the largest
+    merges' query speed with and without BP;
   - a cluster on the fleet runs one write at a time, so one tenant alone indexed 47,000 docs/s
     with half the node idle (four tenants together: 24,000 each, fairly shared). Whether a
     cluster's write pool should follow its plan or the node's idle CPU is a pricing and
     fairness call (the user's);
   - the runs on S3 (the cold start at 4–10 GiB, the takeover download) wait for S3 credentials
     on the benchmark host (`ROLL_E2E_S3_BUCKET`); a local MinIO doesn't stand in for them;
-- what roll streams into search (#2063, gap 11) leaves: waking a sleeping cluster when its
-  topic has records past the cursor (plan: at unload the control plane records each stream
-  connector's stream, topic and cursor in the catalog; the job-wake sweep asks roll streams for
-  the topic's end offsets from its chunk index and open logs, opening no partition, and wakes
-  the cluster only past the cursor); an MCP tool (`no-tool.txt` says `no tool yet`); a test of
-  rolld's own wiring and of a takeover on the fleet; grants narrowed to one topic once roll
-  streams names topics as resources; reads metered to the stream's owner;
+- what roll streams into search (#2063, gap 11) leaves: grants narrowed to one topic once roll
+  streams names topics as resources; reads metered to the stream's owner (waking a sleeping
+  cluster, the `search_link_stream` tool and the fleet and rolld tests are built);
 - what a cluster's metrics, slow logs and audit to the outside (#1954, #1972, #2044, gap 14)
   leave: apps' `otlp` drains onto `roll-otlp` (roll apps'); an export to a second collector, or
   metrics and logs to different URLs, which Datadog's agentless intakes need; billing an
   export's CPU and egress (waits for the user's call on background CPU);
-- a roll-cli test that every `roll search` command has a row in [test-coverage.md](test-coverage.md),
-  as `every_code_command_is_in_the_coverage_map` does for `roll code`; then the map's
-  dashboard gaps and a browser-level run of the search pages against a real rolld, as
-  `scripts/agents-e2e.mjs` does for the agents (gap 10);
+- the [test-coverage.md](test-coverage.md) map's dashboard gaps, and a browser-level run of the
+  search pages against a real rolld, as `scripts/agents-e2e.mjs` does for the agents (gap 10);
 - item 37 (Elasticsearch 9.6; [compatibility.md](compatibility.md#version-policy)): when 9.6.0
   ships, compare its suite, then move the target (Kibana 9.6 waits on it), then ES|QL
   federation over S3, slices and the `dense_vector` query;
@@ -2027,11 +2022,15 @@ on the watchdog's machine, are folded in):
   change, and clusters an older roll gave hidden `.kibana*` indices (compatibility.md's OSD
   section has the one-line fix; roll can't tell which it hid itself).
 
-Landed 2026-12-07: the size ceiling's runs with several shards and tenants and #1677's rerun on
-its final version (benchmarks, "The scale runs"; `search-dev --tenants`); searches first on the
-search pool (#1888's leftover: a 4-shard search's shards waited 36–54 ms there behind `_bulk`'s
-work, now about 6 ms; the pool's queue time is counted by kind; benchmarks, "Searches first on
-the pool").
+Landed 2026-12-08: searches first on the search pool (#1888's leftover; benchmarks, "Searches
+first on the pool"): a 4-shard search's shards no longer wait behind `_bulk`'s work there, and the
+pool's queue time is counted by kind (`search-dev --stats-file`).
+
+Landed 2026-12-07: a large merge no longer stops small ones (an eighth of the merge memory kept
+for small merges, natural merges planned to fit the rest; at 34,000 docs/s, 13–41 segments where
+the stall reached 305, benchmarks "Small merges beside a large one"); the size ceiling's runs
+with several shards and tenants and #1677's rerun on its final version (benchmarks, "The scale
+runs"; `search-dev --tenants`).
 
 Landed 2026-12-05 to 07: searches ahead of bulk work (#1888, gap 5: scheduled refreshes on
 threads of their own, `_bulk` off the reactor, writes holding at most half the node's slots; a

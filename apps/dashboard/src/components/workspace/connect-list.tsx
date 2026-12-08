@@ -1,7 +1,7 @@
 import type { Service } from "@/lib/apps-api";
 import type { ResourceKind } from "@/lib/workspace-api";
 import { KIND_BLURB, KIND_LABEL, resourceKey, type ResourceView } from "@/lib/workspace-resources";
-import { walkArrows } from "../ui";
+import { walkArrows } from "../menu-keys";
 import { Group, Option } from "./add-list";
 import { KindTile } from "./kind";
 

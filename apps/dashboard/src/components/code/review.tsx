@@ -1,6 +1,7 @@
 import { CircleCheck, CircleDashed, CircleX, Eye, MessageSquare, Pencil, Trash2, UserPlus } from "lucide-react";
 import { forwardRef, useCallback, useEffect, useState } from "react";
 import { Picker, type PickerOption } from "../agents/ui/picker";
+import { BotChip } from "../bots/bot-chip";
 import {
   codeApi,
   type Change,
@@ -28,7 +29,10 @@ import {
   type PendingReview,
   type Tone,
 } from "@/lib/review";
+import { BotAvatar } from "@/components/bots/bot-avatar";
+import { LiveBotAvatar } from "@/components/bots/live-avatar";
 import { stripAiHeader } from "@/lib/ai-review";
+import { viewerBots } from "@/lib/bots-api";
 import { hostName } from "@/lib/hosts";
 import { noteCropUrl } from "@/lib/previews-api";
 import { noteWords, replyOf } from "@/lib/preview-replies";
@@ -114,10 +118,13 @@ export function ReviewStatusView({
   status,
   requests = [],
   ended,
+  repo,
 }: {
   summary: ReviewSummary | undefined;
   status: ReviewStatus | null;
   requests?: ReviewRequest[];
+  /** The change's repo: its owner's bots among the reviewers show their face and handle. */
+  repo?: string;
   /** The change landed or closed: a review still pending isn't awaited any more. */
   ended?: "landed" | "closed";
 }) {
@@ -193,18 +200,38 @@ export function ReviewStatusView({
         <div>
           <p className="text-[11px] text-subtle">Waiting on</p>
           <ul className="mt-1 space-y-1">
-            {(pending.length ? pending.map((r) => ({ name: requestName(r.reviewer), required: r.required })) : status!.pending.map((r) => ({ name: reviewerName(r), required: true }))).map((r) => (
-              <li key={r.name} className="flex items-center gap-2 text-[12px]">
-                <CircleDashed className="size-3.5 shrink-0 animate-pulse text-accent motion-reduce:animate-none" />
-                <span className="font-mono">{r.name}</span>
-                {r.required && <span className="text-[10px] text-subtle">required</span>}
-              </li>
-            ))}
+            {(pending.length
+              ? pending.map((r) => ({ name: requestName(r.reviewer), required: r.required, bot: botOf(r.reviewer, status) }))
+              : status!.pending.map((r) => ({ name: reviewerName(r), required: true, bot: r.bot ?? null }))
+            ).map((r) =>
+              r.bot && repo ? (
+                <li key={r.name} className="flex items-center gap-2 text-[12px]">
+                  <LiveBotAvatar owner={repo.split("/")[0]} handle={r.bot.handle} size={16} />
+                  <span className="font-medium">@{r.bot.handle}</span>
+                  <BotChip />
+                  {r.required && <span className="text-[10px] text-subtle">required</span>}
+                </li>
+              ) : (
+                <li key={r.name} className="flex items-center gap-2 text-[12px]">
+                  <CircleDashed className="size-3.5 shrink-0 animate-pulse text-accent motion-reduce:animate-none" />
+                  <span className="font-mono">{r.name}</span>
+                  {r.required && <span className="text-[10px] text-subtle">required</span>}
+                </li>
+              ),
+            )}
           </ul>
         </div>
       )}
     </div>
   );
+}
+
+/** A requested reviewer that's one of the repo owner's bots: the status names it (`Reviewer.bot`). */
+function botOf(r: ReviewRequest["reviewer"], status: ReviewStatus | null): { id: string; handle: string } | null {
+  if (typeof r !== "string" && r.bot) return r.bot;
+  const name = typeof r === "string" ? r.replace(/^agent:/, "") : r.kind === "agent" ? r.name : null;
+  if (!name) return null;
+  return status?.pending.find((p) => p.bot && (p.name === name || p.bot.handle === name))?.bot ?? null;
 }
 
 const requestName = (r: ReviewRequest["reviewer"]) =>
@@ -622,7 +649,7 @@ export const ReviewComposer = forwardRef<
   const ok = canSubmit(verdict, pending.body, n) && (writer || verdict === "comment");
   const label = verdict === "approve" ? `Approve rev ${change.revision}` : verdict === "request_changes" ? "Request changes" : "Submit review";
   return (
-    <div id="review-composer" className="scroll-mt-24 space-y-3">
+    <div id="review-composer" className="scroll-mt-36 space-y-3">
       <div className="flex rounded-lg border border-line bg-panel p-0.5" role="radiogroup" aria-label="Verdict">
         {VERDICTS.map((v) => (
           <button
@@ -690,8 +717,8 @@ export const ReviewComposer = forwardRef<
 });
 
 /**
- * Who a review can be asked of without typing: roll, the owner's agents (its `agent:` tokens) and
- * its review apps. Only what the caller may list shows (a writer who doesn't manage the owner sees
+ * Who a review can be asked of without typing: roll, the owner's bots, its other agents (its
+ * `agent:` tokens) and its review apps. Only what the caller may list shows (a writer who doesn't manage the owner sees
  * roll and types the rest).
  */
 function useReviewers(owner: string): PickerOption[] {
@@ -699,11 +726,16 @@ function useReviewers(owner: string): PickerOption[] {
   useEffect(() => {
     let live = true;
     const roll: PickerOption = { id: "roll", label: "roll", hint: "roll's own review", icon: "agent" };
-    Promise.allSettled([codeApi.tokens(owner), codeApi.reviewApps(owner)]).then(([tokens, apps]) => {
+    Promise.allSettled([codeApi.tokens(owner), codeApi.reviewApps(owner), viewerBots.bots(owner)]).then(([tokens, apps, bots]) => {
       if (!live) return;
-      const agents = tokens.status === "fulfilled" ? tokens.value.filter((t) => t.name.startsWith("agent:")).map((t): PickerOption => ({ id: t.name, label: t.name.slice("agent:".length), hint: "agent", icon: "agent", group: "Agents" })) : [];
+      // `agent:<handle>` naming one of the owner's bots asks the bot: it reads as a bot, face and all
+      // (members list them; tokens only the owner's managers). A lead writes no code, so it reviews none.
+      const allBots = (bots.status === "fulfilled" ? bots.value : null) ?? [];
+      const isBot = new Set(allBots.map((b) => `agent:${b.handle}`));
+      const asBots = allBots.filter((b) => !b.can_lead).map((b): PickerOption => ({ id: `agent:${b.handle}`, label: `@${b.handle}`, hint: "bot", icon: <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={16} />, group: "Bots" }));
+      const agents = tokens.status === "fulfilled" ? tokens.value.filter((t) => t.name.startsWith("agent:") && !isBot.has(t.name)).map((t): PickerOption => ({ id: t.name, label: t.name.slice("agent:".length), hint: "agent", icon: "agent", group: "Agents" })) : [];
       const reviewApps = apps.status === "fulfilled" ? apps.value.map((a): PickerOption => ({ id: `app:${a.name}`, label: a.name, hint: "review app", icon: "workflow", group: "Review apps" })) : [];
-      setRows([roll, ...agents, ...reviewApps]);
+      setRows([roll, ...asBots, ...agents, ...reviewApps]);
     });
     return () => {
       live = false;
