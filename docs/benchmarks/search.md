@@ -510,7 +510,7 @@ two paced runs above:
   went up to its own 768 MiB cap. At 1 GiB, the quiet bench found no loss (`text_match` 1.7 ms
   against 2.7–3.8). The share grows with the node: with an 8 GiB node budget it is 896 MiB,
   more than BP's cap. Since then BP's forward index is 4 bytes a posting, and BP fits merges
-  of about 3.6M of these documents there ("BP's forward index at half the cost" below).
+  of about 4.1M of these documents there ("BP's forward index at half the cost" below).
 - **What the kept room doesn't cover.** A merge that can't be fitted (only HNSW graphs and doc
   maps can't) still runs alone among large merges, past the 448 MiB. Small merges still run
   beside it, and their room bounds what they add. BP's fan-out still borrows every free pool
@@ -525,43 +525,74 @@ within the large one plus the room). It fails with #1677's rule put back. Raw ou
 
 #### BP's forward index at half the cost
 
-The follow-up to "Small merges beside a large one": BP's forward index now costs 4 bytes a kept
-posting instead of 8 (plus a quarter of headroom: 10 in the reservation). BP used to build a
-term-major list of postings and transpose it. Now it builds the document-major index directly in
-two passes over the merge's postings. The first pass counts each document's kept postings; the
-second reads the kept terms' postings again and writes each term id into place. It allocates the
-term ids once, at their exact length. The permutation is the same, entry for entry
-(`search_codec::bp::tests::the_two_pass_forward_index_is_the_transposed_one`). Lucene's on-disk
-forward index (`BPIndexReorderer`) wasn't needed: the second pass cost no measurable time.
+The follow-up to "Small merges beside a large one". BP's forward index now costs 4 bytes a kept
+posting in the reservation, instead of 10: 8 for the term-major list and its transposed copy,
+plus a quarter of headroom on the list. BP used to build a term-major list of postings and
+transpose it. Now it builds the document-major index directly in two passes over the merge's
+postings. The first pass counts each document's kept postings. The second reads the kept terms'
+postings again and writes each term id into place. It allocates the term ids once, at their exact
+length. The permutation is the same, entry for entry:
+- `search_codec::bp::tests::the_two_pass_forward_index_is_the_transposed_one`, on a plain source;
+- `…_on_a_merge_with_deletes`, on a `MergeSource` of three inputs, one with deletes, whose
+  dictionary skips terms that BP then drops by their live doc freq.
 
-**BP alone** (`search-codec`'s `merge_bench`, BP only, 3 runs, pinned to 8 CPUs, the same
-segments for both binaries). The segments are the access-log index of the 16 GB run below, 18.4
-kept postings a document. The before binary had its postings hint set as a shard sets it.
-Foreign load during the runs was 37–97:
+**BP alone, first version against `main`.** This used `search-codec`'s `merge_bench`, BP only,
+3 runs, pinned to 8 CPUs. Both binaries read the same segments: the access-log index of the
+16 GB run below, 18.4 kept postings a document. The `main` binary had its postings hint set as a
+shard sets it. Foreign load was 37–97:
 
-| merge | kept postings | BP peak heap, before | after | BP time, before | after |
+| merge | kept postings | BP peak heap, `main` | first version | BP time, `main` | first version |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| its largest segment, 2,468,100 docs | 45.4M | 436.7 MiB (10.09 B a posting) | **281.5 MiB** (6.50) | 3.6–5.5 s | 3.8–5.8 s |
-| all 11 segments, 7,315,000 docs | 134.5M | 1,294 MiB (10.09) | **834 MiB** (6.50) | 22.6–26.2 s | 14.7–22.3 s |
+| 2,468,100 docs | 45.4M | 436.7 MiB (10.09 B a posting) | 281.5 MiB (6.50) | 3.6–5.5 s | 3.8–5.8 s |
+| 7,315,000 docs | 134.5M | 1,294 MiB (10.09) | 834 MiB (6.50) | 22.6–26.2 s | 14.7–22.3 s |
 
-- **What BP holds now: 4 bytes a kept posting plus 46 a document.** That is the term ids, offsets
-  (8 bytes a document), unit starts and order (4 each), the bias scratch of each thread's first
-  partition (12, and up to 12 more below it), and the reordering's doc map (8). It is the same
-  figure on both merges. The reservation now counts 40 bytes a document for BP, plus the 16 of
-  doc maps it always counted, where it used to count 28. The first measurement found a further
-  ~50 MiB on the 2.5M-document merge: the bias scratch doubled past its length as it grew. It is
-  now sized to its partition.
-- **The second pass is free here.** BP's time is its bisection, up to 20 swap iterations over
-  every posting at every level. Decoding the kept postings once more doesn't show at this foreign load.
+The first version held 4 bytes a kept posting plus 46 a document. #2169's review traced the 46:
+- the term ids' offsets, 8 bytes a document;
+- unit starts and order, 4 each;
+- the main thread's bias scratch, 12;
+- 18 more of bias scratch: each thread spawned at the top three levels kept its first partition's
+  scratch for its whole life (N/2 + 2·N/4 + 4·N/8 units at 8 threads).
 
-**What fits.** With a 4 GiB node budget (448 MiB for a large merge) and these documents, BP's
-phase used to fit up to about 2.06M documents (228 bytes a document). Now it fits up to about
-3.6M (130 bytes a document), 1.76 times as many. BP's own 768 MiB cap used to stop at about 80M
-kept postings (4.4M of these documents); it now stops at about 200M (10.9M).
+**BP alone, as merged.** BP now holds 4 bytes a kept posting plus 24 a document. The offsets are
+`u32` (4 bytes). Each thread holds only its own part's bias scratch, 12 bytes a document for all
+threads together. The term ids are freed before the reordering's doc map is built. This used a
+fresh index from the same harness (its two largest segments; all 11), 3 runs, foreign load 20–36:
+
+| merge | kept postings | BP peak heap | beside the term ids | BP time | forward index |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3,502,919 docs | 64.4M | **326.0 MiB** | 24.0 B a doc | 7.6–8.6 s | 2.2–3.3 s |
+| 7,170,000 docs | 131.9M | **667.2 MiB** | 24.0 B a doc | 14.6–15.7 s | 5.7–6.6 s |
+
+- **The reservation counts what BP holds.** `merge_bytes` counts BP's phase as its budget (the
+  term ids) plus 24 bytes a document, plus the 16 bytes a document of doc maps it always counted.
+  It used to count 28. `search-codec`'s `tests/bp_memory.rs` checks the 24 at 1 and at 8 threads.
+- **The forward index** column is `merge_bench`'s `ROLL_BENCH_FORWARD_ONLY`: both passes plus
+  one partition's counts, with no swap iterations. The second pass decodes the same kept
+  postings as the first, so it is at most half of that column: about 1.1–1.6 s of BP's 8 s on
+  3.5M documents. That is the time the smaller index costs. An index kept on disk, as Lucene's
+  `BPIndexReorderer` keeps it, reads it back on every iteration instead.
+
+**What the merges BP now reorders pay.** With a 4 GiB node budget (448 MiB for a large merge),
+every natural merge of about 2.06M to 4.1M of these documents now runs BP. Measured on the
+3.5M-document merge above, BP adds 8.2–10.5 s, and the reordered write takes 43.0 s against
+23.5 s for the plain merge. The merge takes about twice as long, and BP's fan-out borrows the
+node's free pool threads while it runs. That is BP's price, not something this change adds. It
+was measured and accepted for every BP merge in ["When to BP-reorder at merge time"](#when-to-bp-reorder-at-merge-time-2026-11-13-measured-nothing-adopted):
+61.4 against 41.5 µs of settled CPU a document on the ECS log, for a 24× faster
+`@timestamp`-desc sort. This change extends it to the largest merges of a small node.
+
+**What fits.** With a 4 GiB node budget and these documents, BP's phase used to fit up to about
+2.06M documents (228 bytes a document: 18.4 kept postings at 10 bytes, 28 more for BP and 16 of
+doc maps). Now it fits up to about 4.1M (114 bytes a document: 18.4 at 4 bytes, 24 for BP and 16
+of doc maps), twice as many. BP's own 768 MiB cap used to stop at about 80M kept postings (4.4M of
+these documents); it now stops at about 200M (10.9M). A merge whose estimate is past the cap with
+no deleted documents is no longer planned with BP: BP would only read its postings up to the cap
+to find out (it is counted in `merges.bp_skipped` like any merge left out).
 
 **The paced run** of "Small merges beside a large one" (34,000 docs/s to 1 GiB, one shard), from
-`main` (`bbfa93a84b`) and this change, with the merges that were written without BP to fit
-(`_stats`' `merges.bp_skipped`, from the shard's warnings):
+`main` (`bbfa93a84b`) and this change's first version (BP at 46 bytes a document, so up to about
+3.6M documents at 448 MiB), with the merges that were written without BP to fit (`_stats`'
+`merges.bp_skipped`, from the shard's warnings):
 
 | | before, 8 GB | after, 8 GB (1) | after, 8 GB (2) | after, 16 GB |
 | --- | ---: | ---: | ---: | ---: |
@@ -589,18 +620,25 @@ twice, at a foreign load of 26–28. p50 in ms; the two rounds agreed within 0.1
 | `agg_terms_all` | 111–112 | 112–114 | **244** | 254 |
 | `agg_histo_all` | 180 | **172** | 362 | **344–346** |
 
-- **BP pays on the largest merges**: 15–20% on filters and term queries, 4% on a terms
+- **On filters and term queries BP pays on the largest merges**: 15–20%, and 4% on a terms
   aggregation under load. The store is 1.4% smaller (1,079.7 against 1,094.6 MB).
 - **A date histogram over every document is 5% slower with BP.** In merge order, the documents
   are close to time order; BP breaks that up, so `@timestamp`'s doc values are read less in order.
   An index sorted by time doesn't run BP at all.
-- **The force merge took 77 s with BP and 42 s without**: BP's bisection, on the 8 server CPUs,
-  next to other work.
-- `discover_60s` and `agg_recent_5m` match nothing in this bench (the documents are an hour old
-  by then), so their sub-millisecond times say nothing about BP.
+- **Logs' time-relative queries weren't measured here.** `discover_60s` and `agg_recent_5m` match
+  nothing in this bench (the documents are an hour old by then), and the mix has no
+  newest-first sort. The earlier study measured both on the ECS log
+  (["When to BP-reorder at merge time"](#when-to-bp-reorder-at-merge-time-2026-11-13-measured-nothing-adopted)):
+  a range with a `date_histogram` took 2.18 ms with BP and 1.19 without, and a sort on
+  `@timestamp` desc took 1.30 ms with BP and 31.2 without. BP stayed on for that sort.
+- **The force merge took 77 s with BP and 42 s without.** That is BP's bisection and the
+  reordered write, the price measured above, on the 8 server CPUs next to other work.
 
-Raw outputs: `~/.cache/rsearch/t3-26273d15-bp/` on the machine that ran it (`mb-*.log`,
-`size/out/`, `ab/`).
+These ran on the first version, which reorders exactly as the merged one does; only its memory
+differs.
+
+Raw outputs: `~/.cache/rsearch/t3-26273d15-bp/` on the machine that ran it (`mb-*.log`, the
+merged version's `mb-review.log`, `size/out/`, `ab/`).
 
 #### Several shards
 

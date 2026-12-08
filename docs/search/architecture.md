@@ -161,8 +161,9 @@ server.
        writes the term ids straight into each document's row, so it allocates one `u32` a kept
        posting, once, at its exact length. Past the budget, the merge is written in its merge
        order and counted in `_stats`
-       (`merges.bp_skipped`, roll's own, shown once it happens). Capped at 768 MiB; plus 40
-       bytes a document (offsets, unit order, the threads' bias scratch);
+       (`merges.bp_skipped`, roll's own, shown once it happens). Capped at 768 MiB (a merge
+       whose estimate is past it with no deleted documents isn't planned with BP); plus 24 bytes
+       a document (offsets, unit starts and order, and one bias scratch across BP's threads);
      - the writer: up to 64 MiB in each of the five spill streams a segment writer grows side by
        side, never more than the data it writes, and for vector fields the HNSW graph (about
        `8m + 52` bytes a vector);
