@@ -1061,6 +1061,10 @@ impl EnvLive {
         inst.health_fails.store(0, Ordering::SeqCst);
         *inst.cpu_seen.lock() = None;
         let (mut looked, mut hint, mut on_loopback) = (Instant::now(), None, None::<Instant>);
+        // A start the service says is slow (a template's 300 s: its database initializes its data
+        // directory, on 127.0.0.1, before the server proper listens) may be on loopback until its
+        // deadline: stopped part way through that init, the image never runs it again.
+        let loopback_grace = if run.health_timeout_s > crate::model::DEFAULT_HEALTH_TIMEOUT_S { Duration::from_secs(run.health_timeout_s.into()) } else { self.cfg.loopback_grace };
         match (run.kind, addr) {
             (RunType::Web, Some(a)) => loop {
                 // A TCP service is up when its port accepts; a UDP one once it runs (nothing to
@@ -1084,7 +1088,7 @@ impl EnvLive {
                 if looked.elapsed() >= Duration::from_secs(2) {
                     looked = Instant::now();
                     match self.port_hint(&inst.name, run).await {
-                        Some((why, true)) if on_loopback.get_or_insert(looked).elapsed() >= self.cfg.loopback_grace => {
+                        Some((why, true)) if on_loopback.get_or_insert(looked).elapsed() >= loopback_grace => {
                             self.crashed(inst, &why);
                             return Err(WakeError::Failed(why));
                         }

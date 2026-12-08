@@ -18,7 +18,7 @@ import type { RedisDb } from "./redis-api";
 import { redisDatabasesApi } from "./redis-databases";
 import type { SearchCluster } from "./search-api";
 import { clustersApi, formatCount } from "./search-clusters";
-import { api, call, callQuiet, formatBytes, maskUri, streams, type Product, type Project as PgProject, type StreamInfo } from "./roll-api";
+import { ApiError, api, call, callQuiet, formatBytes, maskUri, streams, type Product, type Project as PgProject, type StreamInfo } from "./roll-api";
 import { qapi, type VHost } from "./queues-api";
 import type { Bucket } from "./storage-api";
 import { groupDigits } from "./digits";
@@ -398,8 +398,23 @@ function tenant(id: string): ResourceView {
   };
 }
 
-/** A placed resource its product no longer has (deleted elsewhere). */
-export function missing(p: { kind: ResourceKind; ref: string }): ResourceView {
+/** A placed resource its product no longer has (deleted elsewhere), or, for a kind whose list the
+ *  person was refused (`refused`), one they can't see from here: never shown as deleted, so nobody
+ *  tidies away a card everyone else still uses. */
+export function missing(p: { kind: ResourceKind; ref: string }, refused?: Set<ResourceKind>): ResourceView {
+  if (refused?.has(p.kind)) {
+    return {
+      kind: p.kind,
+      ref: p.ref,
+      name: p.ref.split("/").pop() ?? p.ref,
+      sub: "roll apps is for admins for now",
+      state: "idle",
+      stateLabel: "Admins only",
+      meta: "",
+      stats: [],
+      facts: [],
+    };
+  }
   return {
     kind: p.kind,
     ref: p.ref,
@@ -419,6 +434,8 @@ export interface Inventory {
   views: Map<string, ResourceView>;
   /** The kinds whose product this rolld runs. */
   kinds: Set<ResourceKind>;
+  /** The kinds whose list this person was refused (403): their cards aren't missing. */
+  refused?: Set<ResourceKind>;
 }
 
 /** Every resource of every product this rolld runs. Off products are skipped. */
@@ -431,6 +448,13 @@ export async function loadInventory(): Promise<Inventory> {
   // An MCP server is registered with its own form (the Add list's, for a project's admins), never
   // staged on a canvas: it counts as a kind only where a project has one.
   const kinds = new Set(RESOURCE_KINDS.filter((k) => on(k) && k !== "mcp_upstream"));
+  const refused = new Set<ResourceKind>();
+  // roll apps answers a signed-in person who isn't an admin 403 (docs/apps/README.md): none for
+  // them, not none at all.
+  const refusedAs = (k: ResourceKind) => (e: unknown) => {
+    if (e instanceof ApiError && e.status === 403) refused.add(k);
+    return [];
+  };
   const lists = await Promise.all([
     on("postgres") ? api.projects().then((l) => l.map(pg), () => []) : [],
     on("redis") ? redisDatabasesApi.list().then((l) => l.map(redis), () => []) : [],
@@ -442,11 +466,11 @@ export async function loadInventory(): Promise<Inventory> {
     // Only the operator (or an admin's session) lists tenants: a refusal is "none for you", quietly.
     on("tasks") ? callQuiet<{ tenants: string[] }>("/_roll/tenants").then((t) => t.tenants.map(tenant), () => []) : [],
     on("repo") ? codeShell.repos().then((l) => l.map(repo), () => []) : [],
-    on("service") ? servicesApi.services().then((l) => l.map(service), () => []) : [],
+    on("service") ? servicesApi.services().then((l) => l.map(service), refusedAs("service")) : [],
     // Only a project's upstreams are its resources: the deployment's stay the operator's registry.
     upstreamsApi.upstreams().then((l) => l.filter((u) => u.project).map(mcpUpstream), () => []),
   ]);
-  return { views: new Map(lists.flat().map((v) => [resourceKey(v), v])), kinds };
+  return { views: new Map(lists.flat().map((v) => [resourceKey(v), v])), kinds, refused };
 }
 
 /** A product's resources as rules name them (their ids), with their names: the token builder's picker. */

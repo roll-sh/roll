@@ -286,6 +286,38 @@ async fn post_merge_opens_one_broken_main_item_and_closes_it_on_green() {
     assert_eq!(w.claimed_by.as_deref(), Some("fixer"));
 }
 
+/// roll CI's verdict on a landed head, which roll apps' `wait_for_ci` deploys on
+/// (docs/apps/README.md, "Wait for CI"): pending until its post-merge run decides it, then failed
+/// or passed. Asked by the head's git commit, as roll apps asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_landed_heads_post_merge_verdict_is_what_a_deploy_waits_on() {
+    use code_control::ci::Landed;
+    let a = app(true, TOML).await;
+    a.code.set_runner(a.runner.clone());
+    until("the first post-merge run", 10, || (a.main_runs().len() == 1).then_some(())).await;
+    let verdict = |a: &App| {
+        let cs = a.code.head(&a.repo).unwrap().unwrap();
+        let sha = a.code.store.derive_git(&a.repo.id, &cs).unwrap().0.to_string();
+        let (code, repo) = (a.code.clone(), a.repo.clone());
+        async move { code.landed_ci(&repo, &sha).await.unwrap() }
+    };
+    a.land(json!({ "status": { "content": "fail" }, "delay": { "content": "800" }, "n": { "content": "1" } })).await;
+    assert_eq!(verdict(&a).await, Landed::Pending, "its run hasn't decided it yet");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while verdict(&a).await == Landed::Pending {
+        assert!(Instant::now() < deadline, "the failing run's verdict");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(verdict(&a).await, Landed::Failed("test".into()));
+    a.land(json!({ "status": { "content": "pass" }, "delay": { "content": "0" }, "n": { "content": "2" } })).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while verdict(&a).await == Landed::Pending {
+        assert!(Instant::now() < deadline, "the passing run's verdict");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(verdict(&a).await, Landed::Passed);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_broken_roll_toml_breaks_main_and_no_roll_toml_runs_nothing() {
     let a = app(true, "").await;
