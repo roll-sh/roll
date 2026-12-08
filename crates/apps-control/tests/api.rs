@@ -12974,8 +12974,9 @@ async fn a_forks_preview_pages_load_only_from_the_preview() {
 /// never with its command. Signing in: a key tried after a refused one counts no failure, keys
 /// probed one by one end the connection at the seventh, a key removed ends the connection it
 /// signed in, and a balancer's connections need a PROXY v2 header whose client is the address
-/// used. A client's signal reaches the command, a closed session hangs its command up, and one
-/// person takes at most 4 of an environment's shell places.
+/// used. A client's signal reaches the command, a closed session hangs its command up, one
+/// person takes at most 4 of an environment's shell places, and a person cut off has what they
+/// opened before it end, on every node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     use russh::ChannelMsg;
@@ -13245,6 +13246,41 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     for ch in held {
         ch.close().await.unwrap();
     }
+
+    // Ada cut off (docs/permissions.md, "Cutting a person off"): the command she has running and
+    // her connections end at once. One she opens after it works (the gate let her in as she is
+    // now), and ends when another node records a cut-off and this one reads it.
+    let ch = h.channel_open_session().await.unwrap();
+    ch.exec(true, "sleep 300").await.unwrap();
+    let (mut rx, _tx) = ch.split();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(w.apps.cut_off("usr_ada").await.unwrap() >= 2, "her connection and her command");
+    while let Some(m) = tokio::time::timeout(Duration::from_secs(10), rx.wait()).await.expect("her command ran on") {
+        if matches!(m, ChannelMsg::Close) {
+            break;
+        }
+    }
+    let closed = |h: &russh::client::Handle<Client>| h.is_closed();
+    for _ in 0..100 {
+        if closed(&h) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(closed(&h), "her connection ended");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let (h, _) = connect(ada.clone(), slug.clone()).await;
+    assert_eq!(run(&h, "echo back again", None).await.2, Some(0));
+    let at = code_sql::now_ms();
+    w.apps.db(move |s| s.cut_off("usr_ada", at)).await.unwrap();
+    w.apps.cut_offs_pass().await;
+    for _ in 0..100 {
+        if closed(&h) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(closed(&h), "a cut-off another node recorded ends it here too");
 
     // Behind a balancer: its connections start with a PROXY v2 header, or are refused, and its
     // client's address is the one every rule sees.

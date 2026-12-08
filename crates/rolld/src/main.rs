@@ -821,6 +821,24 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             })
         });
     }
+    // …their SSH keys go (roll apps' SSH listener signs in with them: a stolen laptop's key would
+    // still open a shell in production)…
+    {
+        let accounts = accounts.clone();
+        access.on_person_revoked("ssh_keys", move |user, by| {
+            let a = accounts.clone();
+            Box::pin(async move { tokio::task::spawn_blocking(move || a.ssh_keys_cut_off(&user, &by)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string()) })
+        });
+    }
+    // …and what they hold open in roll apps ends: shells, commands, tunnels and SSH connections,
+    // here at once and on every other node within `cut_off::PASS_S`.
+    if let Some(a) = &apps {
+        let apps = a.apps.clone();
+        access.on_person_revoked("apps_sessions", move |user, _by| {
+            let apps = apps.clone();
+            Box::pin(async move { apps.cut_off(&user).await.map_err(|e| e.to_string()) })
+        });
+    }
     // SCIM's groups are the workspace's (docs/members-v1-1.md): a person's grant reads their
     // group roles in the same query as their memberships.
     accounts.set_directory(std::sync::Arc::new(workspace::Directory(workspace.clone())));

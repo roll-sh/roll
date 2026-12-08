@@ -1676,6 +1676,15 @@ fn token(ext: &Extensions) -> Option<&roll_auth::Grant> {
     roll_auth::Grant::on(ext).filter(|g| g.kind != roll_auth::GrantKind::Session)
 }
 
+/// The person who opens a stream (a shell, an exec, a tunnel): a signed-in user, or the person
+/// whose own token it is. What they hold open ends when they're cut off ([`crate::cut_off`]).
+fn opener(ext: &Extensions) -> Option<String> {
+    match token(ext) {
+        Some(g) => g.user.as_deref().filter(|u| u.starts_with("usr_")).map(str::to_string),
+        None => ext.get::<roll_auth::SignedIn>().map(|u| u.user.clone()),
+    }
+}
+
 /// The person behind a request: a signed-in user, a user's own token (it acts as them), or the
 /// operator (its token or session). What an approval is checked against.
 fn person(ext: &Extensions) -> Option<String> {
@@ -2241,7 +2250,13 @@ async fn shell(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q)
     let (cols, rows) = (q.cols.unwrap_or(80).clamp(10, 1000), q.rows.unwrap_or(24).clamp(2, 500));
     // Keys and resizes are small: nothing near axum's 64 MiB default is held for a peer.
     let ws = ws.max_message_size(1 << 20).max_frame_size(1 << 20);
-    Ok(ws.on_upgrade(move |socket| apps.bridge_shell(socket, target, slot, (cols, rows), gone)).into_response())
+    let (end, hold) = apps.person_end(opener(&ext).as_deref(), gone);
+    Ok(ws
+        .on_upgrade(move |socket| async move {
+            apps.bridge_shell(socket, target, slot, (cols, rows), end).await;
+            drop(hold);
+        })
+        .into_response())
 }
 
 /// `GET /v1/apps/ssh`: where the SSH listener is and its host key, for a person's
@@ -2271,13 +2286,14 @@ async fn exec(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q):
     let (who, ip, started) = (actor(&ext), ext.get::<roll_auth::ClientIp>().map(|c| c.0.to_string()), code_sql::now_ms());
     // Its stdin comes in pieces: nothing near axum's 64 MiB default is held for a peer.
     let ws = ws.max_message_size(1 << 20).max_frame_size(1 << 20);
+    let (gone, hold) = apps.person_end(opener(&ext).as_deref(), gone);
     Ok(ws
         .on_upgrade(move |socket| async move {
             let instance = target.instance.clone();
             // Opened now, ended below: a session cut short (the node going) still left a trail.
             apps.audit("exec.opened", &id, &env, who.clone(), json!({ "instance": instance, "ip": ip, "started_at": started })).await;
             let end = apps.clone().bridge_exec(socket, target, gone).await;
-            drop((slot, mine));
+            drop((slot, mine, hold));
             let detail = json!({ "instance": instance, "tty": end.tty, "command": end.command, "ip": ip, "started_at": started, "ended_at": code_sql::now_ms(), "bytes_in": end.bytes_in, "bytes_out": end.bytes_out, "exit": end.exit });
             apps.audit("exec.session", &id, &env, who, detail).await;
         })
@@ -2324,7 +2340,13 @@ async fn tunnel(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q
     let lease = apps.tunnel_target(&id, &env).await?;
     apps.audit("tunnel.opened", &id, &env, actor(&ext), json!({ "port": q.port })).await;
     let ws = ws.max_message_size(1 << 20).max_frame_size(1 << 20);
-    Ok(ws.on_upgrade(move |socket| apps.bridge_tunnel(socket, lease, slot, q.port, gone)).into_response())
+    let (end, hold) = apps.person_end(opener(&ext).as_deref(), gone);
+    Ok(ws
+        .on_upgrade(move |socket| async move {
+            apps.bridge_tunnel(socket, lease, slot, q.port, end).await;
+            drop(hold);
+        })
+        .into_response())
 }
 
 #[derive(Deserialize)]
@@ -2354,7 +2376,7 @@ async fn open_session(State(apps): S, Path((id, env)): Path<(String, String)>, e
     if console.is_some() {
         apps.audit("console.opened", &id, &env, actor(&ext), json!({ "command": o.command.is_some(), "cpu": o.cpu, "memory_mb": o.memory_mb })).await;
     }
-    let sh = apps.open_session(&id, &env, o.instance.as_deref(), console, o.cols.unwrap_or(80).clamp(10, 1000), o.rows.unwrap_or(24).clamp(2, 500)).await?;
+    let sh = apps.open_session(&id, &env, o.instance.as_deref(), console, o.cols.unwrap_or(80).clamp(10, 1000), o.rows.unwrap_or(24).clamp(2, 500), opener(&ext).as_deref()).await?;
     Ok((StatusCode::CREATED, Json(json!({ "id": sh }))).into_response())
 }
 
