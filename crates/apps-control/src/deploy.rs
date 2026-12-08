@@ -452,6 +452,9 @@ impl Apps {
                 let entry = crate::Audit::service("variables.restored", service, env, actor.clone(), data);
                 self.audited([entry], move |s| s.change_variables_made(&sid, &e, &s2, &u2, &sealed, &makers)).await?;
                 self.settings_changed();
+            } else if !kept.is_empty() {
+                // Nothing restored, but the entry still says which differed and stayed.
+                self.audit("variables.restored", service, env, actor.clone(), json!({ "from": old.id, "set": [], "unset": [], "kept": kept })).await;
             }
         }
         // Its settings as they were (a rollback over a bad start command needs them), but the
