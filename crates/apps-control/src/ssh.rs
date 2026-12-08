@@ -3,10 +3,10 @@
 //! signed in with an SSH key on their roll account.
 //!
 //! - **Who.** Public keys only, looked up in roll accounts by fingerprint on every connection
-//!   ([`crate::integrations::SshKeys`]); a security key's signature only if it was touched. A connection that ends without signing in after a key or
-//!   username was refused counts once against the address in the accounts' durable throttle
-//!   (a client offering its agent's keys in turn until one fits never does); past it every key is
-//!   refused.
+//!   ([`crate::integrations::SshKeys`]); a security key's signature only if it was touched. A
+//!   connection that ends without signing in after a key or username was refused counts once
+//!   against the address in the accounts' durable throttle (a client offering its agent's keys in
+//!   turn until one fits never does); past it every key is refused.
 //! - **Where.** The username names the environment: its hostname's label (`<slug>`), or
 //!   `svc_….<env>`; `.<instance>` picks one of its running instances, else it's the one a shell
 //!   would get (a web service woken and held). A name that matches nothing reads exactly as one
