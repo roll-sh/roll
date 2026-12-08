@@ -10723,6 +10723,18 @@ Verification:
   its quick-check, by the coordinator's call, so a regress, isolation or dump failure in it is
   this candidate's.
 
+**`wire::heap_order_sessions_and_reopen`, changed for cand/a351-28b.** The train found it failing.
+- Session A sent `CREATE TABLE t ...; INSERT INTO t VALUES (0, 'a')` as one query string, which
+  is one transaction. Its target is forgotten when that transaction commits, so A's next row goes
+  to the last page.
+- The test's sequence, run on 18.6 with two psql sessions (`~/.cache/a351/probes/heapord.py`),
+  gives that too:
+  - as one query string (`\;`): A's -1 at (3,27), 999 at (3,28). cand/a351-28 gives the same;
+    base gave (1,59).
+  - as two transactions: A's -1 at (1,59), 999 at (3,27), on 18.6, base and cand/a351-28.
+- The test is about each session keeping its own target, so A now sends the CREATE and the INSERT
+  separately. Its expectations are unchanged.
+
 **Still open: gap 2.** After another session's transaction rolls back, where the next rows go
 (HANDOFF "The heap model takes the statement's fillfactor", item 2). The aborted rows' pages and
 their free space, studied next.

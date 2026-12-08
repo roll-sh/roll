@@ -1461,9 +1461,11 @@ fn heap_order_sessions_and_reopen() {
         {
             let a = s.connect("heapord").await;
             let b = s.connect("heapord").await;
-            a.batch_execute("CREATE TABLE t (id int, pad text); INSERT INTO t VALUES (0, 'a')")
-                .await
-                .unwrap();
+            // (Two transactions: in the CREATE's own one, A's target would be forgotten at its
+            // commit, as the new table's relcache entry is rebuilt, and its -1 would go to the
+            // last page, (3,27), as on PostgreSQL 18.6.)
+            a.batch_execute("CREATE TABLE t (id int, pad text)").await.unwrap();
+            a.batch_execute("INSERT INTO t VALUES (0, 'a')").await.unwrap();
             b.batch_execute(
                 "INSERT INTO t SELECT g, repeat('x', 100) FROM generate_series(1, 200) g",
             )
