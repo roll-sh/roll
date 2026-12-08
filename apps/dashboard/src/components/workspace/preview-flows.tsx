@@ -130,6 +130,11 @@ export function Flows({ projectId }: { projectId: string }) {
                 <span className={`ml-auto text-[11px] ${f.last_run?.failed ? "text-danger" : "text-subtle"}`}>{lastRun(f)}</span>
               </button>
               {f.last_run?.failed && open !== f.id && <span className="mt-0.5 block break-words text-[11px] text-danger">{f.last_run.failed.why}</span>}
+              {!f.last_run?.failed && f.last_run?.retried && (
+                <span className="mt-0.5 block break-words text-[11px] text-muted">
+                  Its first try failed at step {f.last_run.retried.step}: {f.last_run.retried.why}
+                </span>
+              )}
               {f.last_run?.own_data && !ownData && (
                 <span role="note" className="mt-0.5 block text-[11px] text-muted">
                   Ran on the preview&apos;s own data, so what it wrote stays there: {f.last_run.own_data}.
@@ -161,14 +166,8 @@ function lastRun(f: PreviewFlow): string {
   const r = f.last_run;
   if (!r) return "not run yet";
   const stopped = r.checkpoints.find((c) => c.step);
-  // A failed flow's reason is on its own line (#2117); a second try's first failure is said here.
-  const said = r.failed
-    ? `, failed at step ${r.failed.step}`
-    : stopped
-      ? `, stopped at ${stopped.step}`
-      : r.retried
-        ? `, passed on its second try (its first failed at step ${r.retried.step}: ${r.retried.why})`
-        : ", passed";
+  // A failed flow's reason, and a second try's first failure, are on lines of their own under it.
+  const said = r.failed ? `, failed at step ${r.failed.step}` : stopped ? `, stopped at ${stopped.step}` : r.retried ? ", passed on its second try" : ", passed";
   const flaky = r.recent?.filter((o) => o === "flaky").length ?? 0;
   const often = flaky ? ` · flaky in ${flaky} of its last ${plural(r.recent?.length ?? 0, "run")}` : "";
   return `ran ${since(r.at)} at ${r.head.slice(0, 7)}${r.on_copy ? " on a copy of the data" : ""}${said}${often}`;
@@ -355,9 +354,11 @@ export function FlowResults({ flows, branch }: { flows: FlowResultLine[]; branch
         <li key={f.name} className={`break-words ${f.state === "failed" ? "text-danger" : f.state === "passed" ? "text-subtle" : "text-muted"}`}>
           <span className="font-mono">{f.name}</span> flow{" "}
           {f.state === "failed"
-            ? `failed at step ${f.step}: ${f.why}${f.retried ? `, on its second try too (its first failed at ${f.retried})` : ""}`
+            ? f.retried === `step ${f.step}: ${f.why}`
+              ? `failed twice at step ${f.step}: ${f.why}`
+              : `failed at step ${f.step}: ${f.why}${f.retried ? ` (its first try failed at ${f.retried})` : ""}`
             : f.state === "flaky"
-              ? `passed on its second try, so it's flaky and holds nothing: its first failed at ${f.retried} on timing`
+              ? `passed on its second try, so it's flaky and holds nothing (its first try failed on timing at ${f.retried})`
               : f.state === "broken_on_main"
                 ? `is broken on ${branch}: it fails the same way there (step ${f.step}: ${f.why}), so it isn't this change's and holds nothing`
                 : f.state === "stopped"

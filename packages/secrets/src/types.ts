@@ -160,7 +160,7 @@ export type StateRow = { key: string; path: string; version: number; fp: string;
 export type ChangeDetail = Change & { items: Item[]; state?: StateRow[] };
 export type Version = { version: number; seq: number; op: "set" | "delete"; what: string[]; purged: boolean; fp: string | null; comment: string; tags: string[]; link: Link | null; at: number; by: string; expires_at: number | null };
 export type Problem = { key: string; problem: string };
-/** `leases`: ids of dynamic credentials issued. */
+/** `leases`: ids of dynamic credentials issued; `lease_ends`: when each ends (ms), as the lease list's `expires_at` (absent with no leases, and from a server before it). */
 /** `dynamic`: the keys holding a dynamic link's short-lived credential. */
 /** `dynamic`: keys holding a dynamic link's short-lived credential; `linked`: keys whose value comes from any link. */
 /** `withheld`: sensitive keys left out (only roll's runtimes and syncs read them); `sensitive`: those included (a runtime's read), never to be shown. */
@@ -170,7 +170,7 @@ export type Problem = { key: string; problem: string };
 /** `GET …/secrets/{key}/totp`: a TOTP key's code (a credential), valid until `expires_at` (ms: the end of its step). */
 export type Totp = { code: string; expires_at: number; period: number };
 /** Printed, logged or stringified (`console.log`, `util.inspect`, `JSON.stringify`, `String`), a `Values` the client returns names its keys only; read values through `values`. */
-export type Values = { values: Record<string, string>; problems: Problem[]; leases: string[]; dynamic: string[]; linked: string[]; links?: Linked[]; plain?: string[]; withheld?: string[]; sensitive?: string[]; followed?: Followed[]; placeholders?: Placeholder[]; digest?: string };
+export type Values = { values: Record<string, string>; problems: Problem[]; leases: string[]; lease_ends?: Record<string, number>; dynamic: string[]; linked: string[]; links?: Linked[]; plain?: string[]; withheld?: string[]; sensitive?: string[]; followed?: Followed[]; placeholders?: Placeholder[]; digest?: string };
 /** What a watcher holds, for `POST …/values/delta`: its last answer's digest, basis and each key's stamp (`{}`: nothing held). */
 export type HeldValues = { digest?: string; basis?: string; stamps?: Record<string, string> };
 /**
@@ -696,4 +696,4 @@ export type WhoAmI = { principal: string; project?: string | null; scopes?: unkn
 /** A `roll-seal-v1` box (base64url fields): X25519 to the recipient, HKDF-SHA256, AES-256-GCM. */
 export type Sealed = { v: number; epk: string; nonce: string; ct: string };
 /** A resolve sealed to the caller's key: `sealed` opens to the JSON of `Values.values`, with `context` as the associated data. */
-export type SealedValues = { sealed: Sealed; context: string; problems: Problem[]; leases: string[]; dynamic: string[]; linked: string[]; followed?: Followed[] };
+export type SealedValues = { sealed: Sealed; context: string; problems: Problem[]; leases: string[]; lease_ends?: Record<string, number>; dynamic: string[]; linked: string[]; followed?: Followed[] };

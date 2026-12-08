@@ -424,7 +424,7 @@ const searchableBranch = (branch: string | null | undefined) => (branch ? branch
 
 function matchHint(normalizedQuery: string, thread: ThreadSearchSubject, typos: boolean): SearchMatchHint | undefined {
   const candidates: Array<{ readonly label: string; readonly text: string | null | undefined }> = [
-    { label: "Change", text: thread.change ? `#${thread.change.number}${thread.change.repo ? ` ${thread.change.repo}` : ""}` : null },
+    { label: "Pull request", text: thread.change ? `#${thread.change.number}${thread.change.repo ? ` ${thread.change.repo}` : ""}` : null },
     { label: "Branch", text: searchableBranch(thread.branch) },
     { label: "Project", text: thread.projectTitle },
     { label: "Machine", text: thread.machineLabel },

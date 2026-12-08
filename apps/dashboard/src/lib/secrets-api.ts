@@ -11,7 +11,7 @@ import type { Action, SecretType, Environment, NewEnvironment, Overview, Folder,
 import type { Grant, TokenPage } from "./access-api";
 import { withSession } from "./code-token";
 import { grantFor, tokenOf } from "./secrets-tokens";
-import { apiHeaders, onApiStatus, ROLL_API } from "./roll-api";
+import { apiHeaders, onApiStatus, apiUrl } from "./roll-api";
 import { startEarly } from "./prefetch";
 import { earlyKey, req, SecretsError, send } from "./secrets-call";
 
@@ -19,6 +19,15 @@ import { earlyKey, req, SecretsError, send } from "./secrets-call";
 export type * from "@roll/secrets/types";
 
 export const ACTIONS: readonly Action[] = ["read", "reveal", "write", "delete", "admin", "scan"];
+/**
+ * What a folder's `can` (its folders answer) lets the pages offer the caller: actions they may
+ * take, or be asked for at the gate. Not known yet, or a server before `can`: everything, and the
+ * server's refusal says what isn't.
+ */
+export function offered(can: readonly Action[] | undefined): (a: Action) => boolean {
+  const s = new Set(can ?? ACTIONS);
+  return (a) => s.has(a);
+}
 export const KEY_TYPES: readonly KeyType[] = ["url", "int", "port", "bool", "json", "email", "totp"];
 
 export { needsApproval, SecretsError } from "./secrets-call";
@@ -42,7 +51,7 @@ export function qs(q: Record<string, string | number | boolean | undefined | nul
 
 /** A route that answers a file (an export): its text, or the API's error. */
 async function text(url: string): Promise<string> {
-  const res = await fetch(`${ROLL_API}${url}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  const res = await fetch(apiUrl(url), withSession({ headers: apiHeaders(), cache: "no-store" }));
   onApiStatus(res.status);
   const body = await res.text();
   if (!res.ok) {
@@ -109,7 +118,8 @@ export function secretsApi(project: string) {
     /** Back to roll's deployment key alone (the KMS key must still answer). */
     removeKms: () => req<{ key: null }>("DELETE", `${P}/kms`),
 
-    folders: (env: string, path = "/") => req<{ path: string; folders: Folder[] }>("GET", `${E(env)}/folders${qs({ path })}`),
+    /** `can`: what the caller may be offered in the folder (docs/secrets.md's contract); the server still decides every request. */
+    folders: (env: string, path = "/") => req<{ path: string; folders: Folder[]; can: Action[] }>("GET", `${E(env)}/folders${qs({ path })}`),
     createFolder: (env: string, path: string) => req<Folder>("POST", `${E(env)}/folders`, { path }),
     deleteFolder: (env: string, path: string) => req<{ change: Change | null }>("DELETE", `${E(env)}/folders${qs({ path })}`),
     imports: (env: string, path = "/") => req<Import[]>("GET", `${E(env)}/imports${qs({ path })}`),

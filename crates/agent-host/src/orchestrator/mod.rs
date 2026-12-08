@@ -21,6 +21,7 @@ mod endpoints;
 mod gateway;
 mod handoff;
 mod idle;
+mod pool;
 mod instructions;
 mod probes;
 mod projects;
@@ -95,6 +96,8 @@ pub struct Host {
     endpoints: std::sync::Mutex<Vec<crate::endpoints::Live>>,
     /// roll's model gateway, when this machine hosts it (`gateway.rs`).
     gateway: gateway::Hosting,
+    /// An org's pool, when this machine hosts it (`pool.rs`).
+    pool: pool::Pooling,
     /// Whether the gateways this machine's endpoints use answer (their fallback).
     gateway_health: crate::gateway::Health,
     /// Each thread's idle compaction timer (`idle.rs`).
@@ -196,6 +199,38 @@ pub(crate) struct Private {
     /// next publish that reaches roll replaces it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) github_queued: Option<QueuedOnGithub>,
+    /// A roll bot's thread (`bot.start`): roll code's MCP server for its current turn, and
+    /// whether its provider starts without the checkout's own config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bot: Option<BotPrivate>,
+    /// An agent a bot's turn started (docs/code/bots.md, "Agents a bot starts"): it runs as the
+    /// bot does (its isolation and pool), with no MCP server at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bot_child: Option<BotChild>,
+}
+
+/// What an agent a bot started keeps from the bot: how its provider runs, never a token.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct BotChild {
+    pub isolated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<agent_proto::BotPool>,
+}
+
+/// What a bot's thread keeps for its provider sessions (docs/code/bots.md §7.3: the turn's token
+/// lives in the provider's MCP config, in `agent.db` until then).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct BotPrivate {
+    pub mcp: BotMcp,
+    pub isolated: bool,
+    /// The org's pool for this turn (§6.3): its client key stays sealed to this daemon here and
+    /// is opened only as the provider's session starts. `Debug` never prints the box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<agent_proto::BotPool>,
+    /// How many agents the turn may run at once: with any, its session also gets this daemon's
+    /// orchestrator MCP as server `agents`.
+    #[serde(default)]
+    pub agents: u8,
 }
 
 /// A publish queued on GitHub while roll was unreachable (docs/code/agents.md, "When roll is down").
@@ -327,6 +362,7 @@ impl Host {
             seal,
             endpoints: std::sync::Mutex::new(endpoints),
             gateway: gateway::Hosting::default(),
+            pool: pool::Pooling::default(),
             gateway_health: crate::gateway::Health::default(),
             idle_timers: std::sync::Mutex::new(HashMap::new()),
             whole_diff: whole_diff::Pending::default(),
@@ -337,6 +373,7 @@ impl Host {
         host.publish_info().await;
         host.spawn_endpoints_start();
         host.spawn_gateway_start();
+        host.spawn_pool_start();
         host.recover()?;
         host.mcp.start(Arc::downgrade(&host), listener);
         tasks::spawn_worker(Arc::downgrade(&host), task_work);
@@ -621,6 +658,22 @@ impl Host {
                 };
                 self.thread_create(spec, prompt, attachments).await
             }
+            Command::BotStart { project, provider, model, effort, title, prompt, thread, branch, mcp, isolated, pool, lead, agents, private_to } => {
+                let spec = threads::NewThread {
+                    // A lead's turn runs in a directory of its own (`bot_start`); a worker's needs its repo's.
+                    project: project.unwrap_or_else(|| ProjectId(String::new())),
+                    provider,
+                    model,
+                    effort,
+                    options: ModelOptions::new(),
+                    runtime_mode: RuntimeMode::AutoEdit,
+                    interaction_mode: InteractionMode::Default,
+                    worktree: true,
+                    title: Some(title),
+                    orchestrator: false,
+                };
+                self.bot_start(spec, prompt, thread, branch, BotPrivate { mcp, isolated, pool, agents }, lead, private_to).await
+            }
             Command::ThreadConfigure { thread, title, provider, model, effort, options, runtime_mode, interaction_mode } => {
                 self.thread_configure(&thread, title, provider, model, effort, options, runtime_mode, interaction_mode).await
             }
@@ -689,6 +742,19 @@ impl Host {
             Command::GatewayUsage { from, to, by, bucket } => self.gateway_usage(from, to, by, bucket).await,
             Command::GatewayLog { after, before, limit, errors } => self.gateway_log(after, before, limit, errors).await,
             Command::GatewayLogBody { seq } => self.gateway_log_body(seq).await,
+            Command::PoolSetup { settings } => self.pool_setup(settings).await,
+            Command::PoolSettings { settings } => self.pool_settings(settings).await,
+            Command::PoolStatus {} => self.pool_status().await,
+            Command::PoolSigninStart { provider } => self.pool_signin_start(&provider).await,
+            Command::PoolSigninFinish { signin, state, sealed } => self.pool_signin_finish(&signin, &state, &sealed).await,
+            Command::PoolSigninStatus { state } => self.pool_signin_status(&state).await,
+            Command::PoolSigninCancel { state } => self.pool_signin_cancel(&state).await,
+            Command::PoolAccountSet { account, settings } => self.pool_account_set(&account, settings).await,
+            Command::PoolAccountRemove { account } => self.pool_account_remove(&account).await,
+            Command::PoolClient { client, seal_key } => self.pool_client(&client, &seal_key).await,
+            Command::PoolClientRevoke { client } => self.pool_client_revoke(&client).await,
+            Command::PoolCooldownReset {} => self.pool_cooldown_reset().await,
+            Command::PoolRemove {} => self.pool_remove().await,
             Command::RegistryList {} => self.registry_list().await,
             Command::RegistryInstall { agent } => self.registry_install(&agent).await,
             Command::RegistryRemove { agent } => self.registry_remove(&agent).await,

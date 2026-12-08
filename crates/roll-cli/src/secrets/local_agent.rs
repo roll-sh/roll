@@ -82,9 +82,6 @@ const HEADER: &str = "x-roll-token";
 pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// After a failed poll or read, or a server that doesn't hold a long poll: the wait before the next.
 const RETRY: Duration = Duration::from_secs(5);
-/// Dynamic credentials' leases are renewed at least this often while their folder is kept (as
-/// `roll run --watch` renews them).
-const RENEW_EVERY: Duration = super::RENEW_EVERY;
 
 pub async fn run(api: &Api, args: &super::AtArgs, a: LocalAgent) -> anyhow::Result<()> {
     if a.install_service || a.uninstall_service || a.windows_service.is_some() {
@@ -261,6 +258,8 @@ pub(super) struct Read {
     /// Keys set but not given to this caller (sensitive, or an untrusted caller's).
     withheld: Vec<String>,
     leases: Vec<String>,
+    /// When each lease ends (ms), as the answer said (a server before `lease_ends` doesn't).
+    lease_ends: BTreeMap<String, i64>,
     /// The folder's digest, taken by roll just before it read the values.
     digest: String,
 }
@@ -279,6 +278,7 @@ impl Read {
             problems: v["problems"].as_array().into_iter().flatten().map(|p| (p["key"].as_str().unwrap_or_default().to_string(), p["problem"].as_str().unwrap_or_default().to_string())).collect(),
             withheld: strings("withheld"),
             leases: strings("leases"),
+            lease_ends: v["lease_ends"].as_object().into_iter().flatten().filter_map(|(k, x)| Some((k.clone(), x.as_i64()?))).collect(),
             digest: v["digest"].as_str().unwrap_or_default().to_string(),
         }
     }
@@ -399,19 +399,27 @@ impl Store {
         if !read.problems.is_empty() {
             return None;
         }
-        let leases = if read.leases.is_empty() { None } else { Some(self.renew(&read.leases).await?) };
+        let leases = if read.leases.is_empty() {
+            None
+        } else if let Some(ends) = read.leases.iter().map(|id| read.lease_ends.get(id).copied()).collect::<Option<Vec<i64>>>() {
+            // The answer says when each ends: nothing to ask.
+            Self::times(ends.into_iter().min()?)
+        } else {
+            // A server before `lease_ends`: a renewal says when each ends.
+            Some(self.renew(&read.leases).await?)
+        };
         Some(Kept { read: read.clone(), confirmed: Instant::now(), leases })
     }
 
-    /// Renews each lease (its link's TTL from now), which says when it ends: the values answer
-    /// doesn't. Nothing when one can't be renewed or has under a minute left.
+    /// Renews each lease (its link's TTL from now), which says when it ends. Nothing when one can't
+    /// be renewed or has under a minute left.
     async fn renew(&self, leases: &[String]) -> Option<Leases> {
-        let mut life: Option<Duration> = None;
+        let mut soonest: Option<i64> = None;
         for id in leases {
             match self.api.call(Method::POST, &format!("{}/leases/{}/renew", self.project, enc(id)), None).await {
                 Ok(v) => {
-                    let left = Duration::from_millis((v["expires_at"].as_i64().unwrap_or(0) - now_ms()).max(0) as u64);
-                    life = Some(life.map_or(left, |l| l.min(left)));
+                    let end = v["expires_at"].as_i64().unwrap_or(0);
+                    soonest = Some(soonest.map_or(end, |s| s.min(end)));
                 }
                 Err(e) => {
                     eprintln!("{}: renewing lease {id}: {e:#}", self.name);
@@ -419,10 +427,17 @@ impl Store {
                 }
             }
         }
-        let life = life?;
+        Self::times(soonest?)
+    }
+
+    /// How long a folder whose soonest lease ends at `end` (ms) is kept, and when its leases are
+    /// renewed (`leases::renew_in`: two thirds of the life left). Nothing with under a minute left.
+    fn times(end: i64) -> Option<Leases> {
+        let now_ms = now_ms();
+        let life = Duration::from_millis((end - now_ms).max(0) as u64);
         let now = Instant::now();
         let fresh = life.checked_sub((life / 5).max(Duration::from_secs(60)))?;
-        Some(Leases { fresh_until: now + fresh, renew_at: now + (life / 2).min(RENEW_EVERY) })
+        Some(Leases { fresh_until: now + fresh, renew_at: now + Duration::from_millis(super::leases::renew_in(Some(end), now_ms)?) })
     }
 
     /// Follows `f`'s digest while it's kept (one task per folder).

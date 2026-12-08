@@ -157,8 +157,11 @@ export function RepoDetails({
       <div className="rise flex-1 overflow-y-auto border-t border-line p-3 [scrollbar-width:none]">
         {host && (
           <p className="mb-4 text-[11.5px] leading-relaxed text-muted">
-            roll imports its history, lands changes{from.branch ? <> on <span className="font-mono text-fg">{from.branch}</span></> : null} and pushes every landed commit back to {hostCalled}. Its{" "}
-            {host.change}s become changes{host.issues ? " and its issues become work items" : ""}, so your team keeps {hostCalled}.
+            roll imports its history, lands pull requests{from.branch ? <> on <span className="font-mono text-fg">{from.branch}</span></> : null} and pushes every landed commit back to {hostCalled}. Its{" "}
+            {host.change === "pull request"
+              ? `pull requests${host.issues ? " and issues" : ""} come into roll`
+              : `${host.change}s become pull requests${host.issues ? " and its issues come too" : ""}`}
+            , so your team keeps {hostCalled}.
           </p>
         )}
         {pick.type === "git" && (

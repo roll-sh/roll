@@ -20,7 +20,7 @@ export function asSomeone(): boolean {
 
 let browser: CodeApi | null = null;
 /** roll code from the browser, as the viewer; quiet: a 401 here never opens a sign-in prompt. */
-const viewerCode = () => (browser ??= createCodeApi(ROLL_API, getToken));
+export const viewerCode = () => (browser ??= createCodeApi(ROLL_API, getToken));
 
 /** Whether a repo's pages read in the browser: only a repo the world can't read. */
 const inBrowser = (repo: Repo) => repo.visibility !== "public" && typeof document !== "undefined";
@@ -47,11 +47,11 @@ export async function findRepo(owner: string, name: string): Promise<RepoLookup>
   return lookupRepo({ data: { owner, repo: name } });
 }
 
-/** An owner and the repos this viewer can see of theirs; the server's anonymous answer otherwise. */
-export async function findOwner(name: string): Promise<{ owner: (Owner & { repos: Repo[] }) | null; now: number }> {
+/** An owner, the repos this viewer can see of theirs and their latest landings; the server's anonymous answer otherwise. */
+export async function findOwner(name: string): Promise<read.OwnerPage> {
   if (asSomeone()) {
     try {
-      return { owner: await read.orNull(viewerCode().owner(name)), now: read.nowSeconds() };
+      return await read.readOwner(viewerCode(), name);
     } catch (e) {
       if (!(e instanceof ApiError && e.status === 401)) throw e;
     }
@@ -118,6 +118,12 @@ export async function work(repo: Repo) {
   if (inBrowser(repo)) return read.readWork(viewerCode(), repo.full_name);
   const { loadWork } = await import("./repo-server");
   return loadWork({ data: repo.full_name });
+}
+
+export async function workItem(repo: Repo, number: number) {
+  if (inBrowser(repo)) return read.readWorkItem(viewerCode(), repo.full_name, number);
+  const { loadWorkItem } = await import("./repo-server");
+  return loadWorkItem({ data: { repo: repo.full_name, number } });
 }
 
 export async function search(repo: Repo, query: read.Query) {

@@ -213,7 +213,7 @@ export function auditLabel(action: string) {
     case "queue_resume":
       return "resumed the queue";
     case "queue_lane":
-      return "moved a change to another lane";
+      return "moved a pull request to another lane";
     case "approve_run":
       return "approved a run";
     case "review_bypass":

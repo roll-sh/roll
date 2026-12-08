@@ -11,7 +11,7 @@ import type { SessionState, SignInAnswer } from "./accounts-api";
 import { forgetOperatorToken, getToken, notifyTokenChanged, operatorHeaders, setCsrf, setSignedInCheck, withSession } from "./code-token";
 import { writeHint } from "./signed-in-hint";
 import { withReauth } from "./reauth";
-import { ROLL_API } from "./roll-api";
+import { apiUrl } from "./roll-api";
 
 /** An error from the accounts API, with its `code` (`bad_code`, `invite_invalid`, `csrf`…). */
 export class AccountsError extends Error {
@@ -34,7 +34,7 @@ export function accountsCall<T>(method: string, path: string, body?: unknown): P
 async function callOnce<T>(method: string, path: string, body?: unknown): Promise<T> {
   const headers = { ...operatorHeaders(), ...(body === undefined ? {} : { "content-type": "application/json" }) };
   const res = await fetch(
-    `${ROLL_API}/v1/accounts${path}`,
+    apiUrl(`/v1/accounts${path}`),
     withSession({
       method,
       headers: Object.keys(headers).length ? headers : undefined,

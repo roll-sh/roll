@@ -7,7 +7,8 @@ import { connectionName, connectionWhere, HOST_ORDER, HOSTS, hostLabel, remoteHo
 import { realise, type RepoPick } from "@/lib/project-repos";
 import { formatCount } from "@/lib/search-clusters";
 import { RepoDetails } from "../workspace/new-repo";
-import { ago, btn, Connecting, danger, Panel, useCopy, useDismiss, walkArrows } from "../ui";
+import { ago, btn, Connecting, danger, Panel, useCopy } from "../ui";
+import { useDismiss, walkArrows } from "../menu-keys";
 import { HostCredentials, HostRepoList, Problem, ReplaceToken, useConnections, useHostKinds } from "./connect-host";
 import { HostIcon } from "./host-mark";
 

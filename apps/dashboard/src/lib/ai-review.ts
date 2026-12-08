@@ -67,7 +67,7 @@ export function usageKindLabel(r: { kind: string; mode: AiMode | null }): string
   return r.mode ? MODE_LABEL[r.mode] : "review";
 }
 export const MODE_HINT: Record<AiModeSetting, string> = {
-  auto: "roll picks the depth for each change from its risk",
+  auto: "roll picks the depth for each pull request from its risk",
   standard: "Walkthrough and line comments on the diff",
   deep: "Adds codebase context: definitions, callers, related tests",
   max: "Deep, plus a second pass that re-checks every finding",
@@ -357,7 +357,7 @@ export function searchLinkRev(result: Pick<SearchResult, "rev" | "head">) {
  * The note under results when a revision was searched: how many files were searched at that
  * revision directly, and that the rest came from the default branch's index. Null otherwise.
  */
-export function overlayNote(result: Pick<SearchResult, "overlay">, defaultBranch = "main", what = "this change"): string | null {
+export function overlayNote(result: Pick<SearchResult, "overlay">, defaultBranch = "main", what = "this pull request"): string | null {
   const o = result.overlay;
   if (!o) return null;
   if (o.files === 0) return `Nothing in ${what} differs from ${defaultBranch}: results come from ${defaultBranch}'s index.`;

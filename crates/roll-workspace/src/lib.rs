@@ -337,6 +337,8 @@ impl Workspace {
         // A project's elevation policy (docs/members-v1-1.md): moves with it when it's deleted.
         db.add_column("projects", "elevation", "TEXT")?;
         db.add_column("deleted_projects", "elevation", "TEXT")?;
+        // A member's own choice to show an org on their public profile (docs/orgs.md).
+        db.add_column("org_members", "public", "INTEGER NOT NULL DEFAULT 0")?;
         // An org member's own role apart from their linked groups' (docs/orgs.md, "Groups from an
         // identity provider"): NULL is `role` itself, so every membership from before is theirs.
         db.add_column("org_members", "direct", "TEXT")?;

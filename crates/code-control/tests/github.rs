@@ -2713,6 +2713,7 @@ async fn people_connect_github_and_import_their_own_repos() {
         let a = &a;
         async move { a.req("POST", "/v1/code/owners/ada/tokens", Some(json!({ "name": name })), Some(ADMIN)).await.1["token"].as_str().unwrap().to_string() }
     };
+    a.bot("ada", "bot", &[], Some(ADMIN)).await;
     let (ada_token, agent) = (token("laptop").await, token("agent:bot").await);
     let ada = Some(ada_token.as_str());
     let import = json!({ "owner": "ada", "name": "app", "source": { "github": { "installation_id": INSTALLATION, "owner": "acme", "repo": "app" } } });

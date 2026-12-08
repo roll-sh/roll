@@ -36,7 +36,8 @@ type store struct {
 	dyn   map[folder]keptDynamic
 	calls map[folder]*call
 	// leases are the dynamic leases issued to this sandbox, revoked at SHUTDOWN: each one's end
-	// once a renewal said it (zero until then), and when it was issued.
+	// as the answer or a renewal said it (zero from a server before `lease_ends`, until a renewal
+	// says it), and when it was issued.
 	leases map[string]heldLease
 }
 
@@ -119,15 +120,16 @@ func (s *store) read(ctx context.Context, f folder) (*secrets.Values, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.hold(v.Leases)
+	s.hold(v.Leases, v.LeaseEnds)
 	if len(v.Dynamic) > 0 && len(v.Problems) == 0 {
 		s.keepDynamic(ctx, c, f, v)
 	}
 	return v, nil
 }
 
-// hold remembers leases for SHUTDOWN, forgetting those a renewal said have ended.
-func (s *store) hold(ids []string) {
+// hold remembers leases for SHUTDOWN with when each ends (ends, in ms, as the answer said),
+// forgetting those that have ended.
+func (s *store) hold(ids []string, ends map[string]int64) {
 	if len(ids) == 0 {
 		return
 	}
@@ -152,7 +154,11 @@ func (s *store) hold(ids []string) {
 			}
 			delete(s.leases, oldest)
 		}
-		s.leases[id] = heldLease{issued: now}
+		h := heldLease{issued: now}
+		if ms, ok := ends[id]; ok {
+			h.ends = time.UnixMilli(ms)
+		}
+		s.leases[id] = h
 	}
 }
 
@@ -196,9 +202,9 @@ func (s *store) revokeAll(ctx context.Context) {
 }
 
 // keepDynamic keeps a folder with dynamic credentials until a fifth of its first lease's life (at
-// least a minute) is left, within the TTL. The values answer doesn't say when a lease ends, so
-// each lease is renewed once (its link's TTL from now), which does: a lease that can't be renewed
-// leaves the folder unkept, read again on its next request.
+// least a minute) is left, within the TTL. The values answer says when each lease ends; from a
+// server before `lease_ends`, each lease is renewed once (its link's TTL from now), which does: a
+// lease that can't be renewed leaves the folder unkept, read again on its next request.
 func (s *store) keepDynamic(ctx context.Context, c *secrets.Client, f folder, v *secrets.Values) {
 	if s.ttl <= 0 || len(v.Leases) == 0 {
 		return
@@ -206,6 +212,12 @@ func (s *store) keepDynamic(ctx context.Context, c *secrets.Client, f folder, v 
 	now := s.now()
 	var ends time.Time
 	for _, id := range v.Leases {
+		if ms, ok := v.LeaseEnds[id]; ok {
+			if e := time.UnixMilli(ms); ends.IsZero() || e.Before(ends) {
+				ends = e
+			}
+			continue
+		}
 		l, err := c.Renew(ctx, id, 0)
 		if err != nil {
 			log.Printf("%s: not kept: renewing lease %s: %v", f, id, err)

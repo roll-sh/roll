@@ -96,6 +96,12 @@ pub fn reaches(caller: &Caller, action: Action, at: &Scope<'_>, key: &str) -> bo
 /// What a caller may do.
 pub trait Grants: Send + Sync + std::fmt::Debug {
     fn allows(&self, action: Action, at: &Scope<'_>) -> bool;
+    /// Whether `action` at `at` is worth offering the caller: [`Grants::allows`] it, or a rule
+    /// would have rolld's gate put the request to a person (`ask`). Only for what the dashboard
+    /// shows (`can`); every request is still decided by [`Grants::allows`].
+    fn offers(&self, action: Action, at: &Scope<'_>) -> bool {
+        self.allows(action, at)
+    }
     /// The one project the caller is limited to, if any (`whoami`, and the CLI's default).
     fn project(&self) -> Option<&str> {
         None
@@ -248,6 +254,9 @@ pub struct Within(pub GrantGrants, pub GrantGrants);
 impl Grants for Within {
     fn allows(&self, action: Action, at: &Scope<'_>) -> bool {
         self.1.allows(action, at) && self.0.allows(action, at)
+    }
+    fn offers(&self, action: Action, at: &Scope<'_>) -> bool {
+        self.1.offers(action, at) && self.0.offers(action, at)
     }
     fn project(&self) -> Option<&str> {
         self.0.project().or_else(|| self.1.project())
@@ -593,23 +602,34 @@ pub struct Minted {
 #[derive(Debug)]
 pub struct GrantGrants(pub roll_auth::Grant, pub Protected);
 
-impl Grants for GrantGrants {
-    fn allows(&self, action: Action, at: &Scope<'_>) -> bool {
+impl GrantGrants {
+    /// What `action` at `at` is on, as rolld's gate saw it: the project is also its id, so a rule
+    /// naming it by id (`{id: "prj_…"}`, as the builder and Tighten write it) reaches it as one
+    /// naming the project does.
+    fn resource(&self, action: roll_auth::scope::Action, at: &Scope<'_>) -> roll_auth::scope::Resource {
         use roll_auth::scope;
-        let action = scope_action(action);
         // A project-wide read that answers per environment and folder (its environments' names,
         // health, findings, the audit log) answers only what the grant reaches in each: a rule
         // limited to some of them takes part in it, as roll-access's `filters_itself` routes do.
         // One about the project as a whole (`Scope::whole`) needs a rule over all of it.
         // A scanner's check (`scan`) matches per environment and folder the same way.
         let filtered = at.env.is_none() && matches!(action, scope::Action::Read | scope::Action::Scan) && !at.whole;
-        // The resource as rolld's gate saw it: the project is also its id, so a rule naming it by
-        // id (`{id: "prj_…"}`, as the builder and Tighten write it) reaches it as one naming the
-        // project does.
         let protected = at.env.and_then(|e| self.1.get(at.project, e));
-        let r = scope::Resource { product: "secrets".into(), id: Some(at.project.into()), project: Some(at.project.into()), environment: at.env.map(Into::into), protected, path: at.path.map(Into::into), filters_itself: filtered, key: at.key.map(Into::into), filters_keys: at.by_key, ..Default::default() };
+        scope::Resource { product: "secrets".into(), id: Some(at.project.into()), project: Some(at.project.into()), environment: at.env.map(Into::into), protected, path: at.path.map(Into::into), filters_itself: filtered, key: at.key.map(Into::into), filters_keys: at.by_key, ..Default::default() }
+    }
+}
+
+impl Grants for GrantGrants {
+    fn allows(&self, action: Action, at: &Scope<'_>) -> bool {
+        let action = scope_action(action);
         // `ask` pauses a whole request at the gate; inside the product it's a no.
-        self.0.allows(&r, action) == scope::Outcome::Allow
+        self.0.allows(&self.resource(action, at), action) == roll_auth::scope::Outcome::Allow
+    }
+
+    /// An `ask` too: the gate puts the request to a person, so the dashboard still offers it.
+    fn offers(&self, action: Action, at: &Scope<'_>) -> bool {
+        let action = scope_action(action);
+        self.0.allows(&self.resource(action, at), action) != roll_auth::scope::Outcome::Deny
     }
 
     /// One key, as rolld's gate judges a request naming it (the project's id, the key as its index).
@@ -901,6 +921,14 @@ impl Caller {
 
     pub fn allows(&self, action: Action, at: &Scope<'_>) -> bool {
         self.grants.allows(action, at)
+    }
+
+    /// What the caller may be offered in folder `path` of `env` ([`Grants::offers`]): the
+    /// dashboard's `can`, so it shows only actions that won't be refused. A rule limited to some
+    /// keys counts (it reaches those). Never a check: every request is asked again.
+    pub fn can(&self, project: &str, env: &str, path: &str) -> Vec<&'static str> {
+        let at = Scope::at(project, env, path).by_key();
+        [Action::Read, Action::Reveal, Action::Write, Action::Delete, Action::Admin].into_iter().filter(|a| self.grants.offers(*a, &at)).map(Action::as_str).collect()
     }
 
     /// As [`Caller::need`], for encryption key `name` of `project`: a grant limited to that key

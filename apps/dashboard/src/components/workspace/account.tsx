@@ -10,7 +10,7 @@ import { seedColor } from "@/lib/agents-identity";
 import { showAgents } from "@/lib/agents-surface";
 import { tint } from "../agents/identity";
 import { chooseOwner, useShownOwner } from "../agents/use-connection";
-import { useDismiss, walkArrows } from "@/components/ui";
+import { useDismiss, walkArrows } from "@/components/menu-keys";
 
 const item = "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-[12.5px] transition-colors hover:bg-fg/[0.05]";
 
@@ -93,7 +93,7 @@ export function AccountMenu() {
       </button>
 
       <div
-        className={`absolute bottom-[calc(100%+6px)] left-0 z-30 w-full origin-bottom-left rounded-xl border border-line-2 bg-popover p-1 shadow-pop inset-shadow-highlight transition-[opacity,transform] duration-150 ease-out-soft motion-reduce:transition-none ${
+        className={`absolute bottom-[calc(100%+6px)] left-0 z-30 w-full origin-bottom-left rounded-xl border border-line-2 bg-popover p-1 shadow-pop inset-shadow-highlight transition-[opacity,scale] duration-150 ease-out-soft motion-reduce:transition-none ${
           open ? "scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0"
         }`}
         inert={!open}

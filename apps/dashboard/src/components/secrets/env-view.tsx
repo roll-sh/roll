@@ -1,8 +1,8 @@
 import { ArrowLeft, Clock, Copy, CornerDownRight, Dices, Download, Folder, FolderPlus, Globe, History, Import as ImportIcon, Inbox, Link2, Lock, MoreHorizontal, Pencil, Plus, RotateCw, Search, Send, ShieldAlert, SlidersHorizontal, Trash2, Upload, User, Users } from "lucide-react";
 import { copyText } from "@/lib/clipboard";
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { Link } from "@/components/link";
-import { canRotate, needsApproval, SECRET_KEY, TAG, type Batch, type Environment, type ExportFormat, type Import, type KeyInsight, type Op, type Secret, type SecretType } from "@/lib/secrets-api";
+import { canRotate, needsApproval, offered, SECRET_KEY, TAG, type Action, type Batch, type Environment, type ExportFormat, type Import, type KeyInsight, type Op, type Secret, type SecretType } from "@/lib/secrets-api";
 import { decoyUse } from "@/lib/secrets-decoy";
 import { generateValue } from "@/lib/secrets-generate";
 import { childPath, folderName } from "@/lib/secrets-grid";
@@ -23,7 +23,7 @@ import { BulkBar } from "./bulk";
 import { whenOpened } from "../lazy-dialogs";
 import { ApprovalOffer, openRequests, RequestsPanel, type Pending } from "./requests";
 import { secretsHref, useSecrets } from "./secrets-page";
-import { ago, button, Chip, CommentMark, dangerButton, ErrorNote, errorText, ExpiryMark, field, ghost, iconButton, label, LinkChip, PersonalMark, primary, RefMark, Reveal, saveText, TotpCode, sized, SourceMark, Teach, textareaField, until, useLoad, Warnings } from "./ui";
+import { ago, button, Chip, CommentMark, dangerButton, ErrorNote, errorText, ExpiryMark, field, ghost, iconButton, label, LinkChip, offscreenRow, PersonalMark, primary, RefMark, Reveal, saveText, TotpCode, sized, SourceMark, Teach, textareaField, until, useLoad, useRowWindow, Warnings } from "./ui";
 
 // The view's dialogs and the history drawer open on a click: each loads once the page is idle or
 // when it's first opened (components/lazy-dialogs.tsx), not with the page.
@@ -83,6 +83,7 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
   const [note, setNote] = useState<{ text: string; warnings: string[]; seq?: number } | null>(null);
   const filter = useRef<HTMLInputElement>(null);
   useSlashFocus(filter);
+  const canRef = useRef<(a: Action) => boolean>(() => true);
 
   // Opened once: a reload doesn't open it again.
   useEffect(() => {
@@ -95,6 +96,7 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
       const t = e.target as HTMLElement | null;
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || t?.closest("input, textarea, [contenteditable], [role=dialog]")) return;
       if (e.key === "n") {
+        if (!canRef.current("write")) return;
         e.preventDefault();
         setAdding(true);
       } else if (e.key === "h") setDrawer({ kind: "changes" });
@@ -107,20 +109,28 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
   const secrets = list.data ?? [];
   const keys = useMemo(() => new Set(secrets.map((s) => s.key)), [secrets]);
   const refSource = useRefSource(env.slug, keys);
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const isUnread = (s: Secret) => {
-    const k = insightOf.get(s.key);
-    return !!k && unread90(k);
-  };
+  // The filter follows typing at its own pace: the box stays responsive with thousands of keys,
+  // and the list is filtered once per settled query, not on every render.
+  const filterText = useDeferredValue(query);
+  const unreadKeys = useMemo(() => new Set(secrets.filter((s) => { const k = insightOf.get(s.key); return !!k && unread90(k); }).map((s) => s.key)), [secrets, insightOf]);
+  const isUnread = (s: Secret) => unreadKeys.has(s.key);
   const unreadCount = secrets.filter(isUnread).length;
-  // A key's shared row and your override under it show together: either one matching shows both.
-  const hits = new Set(secrets.filter((s) => words.every((w) => s.key.toLowerCase().includes(w) || s.comment.toLowerCase().includes(w) || s.tags.some((t) => t.includes(w)))).map((s) => s.key));
-  const shown = secrets.filter((s) => (!unread || isUnread(s)) && hits.has(s.key));
+  const shown = useMemo(() => {
+    const words = filterText.toLowerCase().split(/\s+/).filter(Boolean);
+    // A key's shared row and your override under it show together: either one matching shows both.
+    const hits = new Set(secrets.filter((s) => words.every((w) => s.key.toLowerCase().includes(w) || s.comment.toLowerCase().includes(w) || s.tags.some((t) => t.includes(w)))).map((s) => s.key));
+    return secrets.filter((s) => (!unread || unreadKeys.has(s.key)) && hits.has(s.key));
+  }, [secrets, filterText, unread, unreadKeys]);
+  // Thousands of rows mount a page at a time; a row the address names is mounted to scroll to.
+  const rows = useRowWindow(shown.length, `${env.slug}\n${path}\n${filterText}\n${unread}`, search.key ? shown.findIndex((s) => s.key === search.key) : -1);
   const childFolders = folders.data?.folders ?? [];
+  // What the caller may do here: only that is offered (the server still decides every request).
+  const can = useMemo(() => offered(folders.data?.can), [folders.data]);
   /** Keys whose shared row the list answers above the caller's override. */
   const overridden = useMemo(() => new Set(secrets.filter((s) => s.overridden).map((s) => s.key)), [secrets]);
   const rowId = (s: Secret) => `${s.key}:${s.type}`;
-  const selectable = shown.filter((s) => s.source.kind === "own");
+  canRef.current = can;
+  const selectable = can("write") || can("delete") ? shown.filter((s) => s.source.kind === "own") : [];
   const picked = secrets.filter((s) => selected.has(rowId(s)));
   useEffect(() => {
     setSelected(new Set());
@@ -175,7 +185,7 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
     }
   };
 
-  const exports = (
+  const exports = can("reveal") && (
     <>
       {(["dotenv", "json", "shell", "yaml", "docker", "kubernetes"] as const).map((f) => (
         <MenuItem key={f} onClick={() => exportAs(f)}>
@@ -206,7 +216,7 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
       </button>
     </>
   );
-  const newFolder = <NewFolder path={path} onCreate={(np) => api.createFolder(env.slug, np).then(() => go({ env: env.slug, path: np }), (e) => setError(errorText(e)))} />;
+  const newFolder = can("write") && <NewFolder path={path} onCreate={(np) => api.createFolder(env.slug, np).then(() => go({ env: env.slug, path: np }), (e) => setError(errorText(e)))} />;
   const unreadChip = insights.data && (unreadCount > 0 || unread) && (
     <Chip on={unread} onClick={() => setUnread((u) => !u)} title="Keys nobody revealed, exported, resolved or synced in 90 days: candidates to clean up">
       Not read in 90 days <span className="font-mono text-[10px] text-subtle">{unreadCount}</span>
@@ -256,12 +266,16 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
                   <span className="grid h-4 min-w-4 place-items-center rounded-full bg-accent/15 px-1 font-mono text-[10px] text-accent">{open.data.length}</span> open
                 </button>
               )}
-              <button className={button} onClick={() => setImporting(true)}>
-                <Upload className="size-3.5" /> Paste .env
-              </button>
-              <button className={button} onClick={() => setLinking(true)}>
-                <Link2 className="size-3.5" /> Link a resource
-              </button>
+              {can("write") && (
+                <button className={button} onClick={() => setImporting(true)}>
+                  <Upload className="size-3.5" /> Paste .env
+                </button>
+              )}
+              {can("admin") && (
+                <button className={button} onClick={() => setLinking(true)}>
+                  <Link2 className="size-3.5" /> Link a resource
+                </button>
+              )}
               <Menu>
                 <MenuTrigger className="grid size-7 shrink-0 place-items-center rounded-md border border-line-2 bg-raised text-muted inset-shadow-highlight transition-colors duration-150 hover:border-line-3 hover:text-fg" aria-label="More for this environment">
                   <MoreHorizontal className="size-3.5" />
@@ -278,33 +292,41 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
                     {!!open.data?.length && <span className="ml-auto font-mono text-[10.5px] text-accent">{open.data.length}</span>}
                   </MenuItem>
                   <MenuSeparator />
-                  <MenuSub>
-                    <MenuSubTrigger>
-                      <Download className="size-3.5" /> Export
-                    </MenuSubTrigger>
-                    <MenuSubPopup className="w-56">{exports}</MenuSubPopup>
-                  </MenuSub>
+                  {exports && (
+                    <MenuSub>
+                      <MenuSubTrigger>
+                        <Download className="size-3.5" /> Export
+                      </MenuSubTrigger>
+                      <MenuSubPopup className="w-56">{exports}</MenuSubPopup>
+                    </MenuSub>
+                  )}
                   <MenuItem onClick={() => setFoldersOpen((o) => !o)}>
                     <Folder className="size-3.5" /> Folders and imports
                   </MenuItem>
-                  <MenuItem onClick={askValue}>
-                    <Inbox className="size-3.5" /> Request a value…
-                  </MenuItem>
-                  <MenuItem onClick={() => setDecoying(true)}>
-                    <ShieldAlert className="size-3.5" /> Add a decoy…
-                  </MenuItem>
+                  {can("write") && (
+                    <MenuItem onClick={askValue}>
+                      <Inbox className="size-3.5" /> Request a value…
+                    </MenuItem>
+                  )}
+                  {can("admin") && (
+                    <MenuItem onClick={() => setDecoying(true)}>
+                      <ShieldAlert className="size-3.5" /> Add a decoy…
+                    </MenuItem>
+                  )}
                 </MenuPopup>
               </Menu>
-              <button
-                className={primary}
-                onClick={() => {
-                  if (tab !== "secrets") go({ env: env.slug, path: p }, true);
-                  setAdding(true);
-                }}
-                title="Add a secret (n)"
-              >
-                <Plus className="size-3.5" /> New secret
-              </button>
+              {can("write") && (
+                <button
+                  className={primary}
+                  onClick={() => {
+                    if (tab !== "secrets") go({ env: env.slug, path: p }, true);
+                    setAdding(true);
+                  }}
+                  title="Add a secret (n)"
+                >
+                  <Plus className="size-3.5" /> New secret
+                </button>
+              )}
             </div>
             {tab === "secrets" && folderLine && (
               <div className="flex flex-wrap items-center gap-2 border-t border-line px-3 py-1.5">
@@ -329,36 +351,46 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
             </p>
           </div>
           <span className="ml-auto flex flex-wrap items-center gap-1.5">
-            <button className={primary} onClick={() => setAdding((a) => !a)} title="Add a secret (n)">
-              <Plus className="size-3.5" /> Add
-            </button>
-            <button className={button} onClick={() => setImporting(true)}>
-              <Upload className="size-3.5" /> Paste .env
-            </button>
-            <button className={button} onClick={() => setLinking(true)}>
-              <Link2 className="size-3.5" /> Link a resource
-            </button>
-            <Menu>
-              <MenuTrigger className={button} aria-label="Export">
-                <Download className="size-3.5" /> Export
-              </MenuTrigger>
-              <MenuPopup align="end" className="w-56">
-                {exports}
-              </MenuPopup>
-            </Menu>
+            {can("write") && (
+              <>
+                <button className={primary} onClick={() => setAdding((a) => !a)} title="Add a secret (n)">
+                  <Plus className="size-3.5" /> Add
+                </button>
+                <button className={button} onClick={() => setImporting(true)}>
+                  <Upload className="size-3.5" /> Paste .env
+                </button>
+              </>
+            )}
+            {can("admin") && (
+              <button className={button} onClick={() => setLinking(true)}>
+                <Link2 className="size-3.5" /> Link a resource
+              </button>
+            )}
+            {exports && (
+              <Menu>
+                <MenuTrigger className={button} aria-label="Export">
+                  <Download className="size-3.5" /> Export
+                </MenuTrigger>
+                <MenuPopup align="end" className="w-56">
+                  {exports}
+                </MenuPopup>
+              </Menu>
+            )}
             <button className={button} onClick={() => setDrawer({ kind: "changes" })} title="History (h)">
               <History className="size-3.5" /> History
             </button>
-            <Menu>
-              <MenuTrigger className={iconButton} aria-label="More for this folder">
-                <MoreHorizontal className="size-3.5" />
-              </MenuTrigger>
-              <MenuPopup align="end" className="w-56">
-                <MenuItem onClick={() => setDecoying(true)}>
-                  <ShieldAlert className="size-3.5" /> Add a decoy…
-                </MenuItem>
-              </MenuPopup>
-            </Menu>
+            {can("admin") && (
+              <Menu>
+                <MenuTrigger className={iconButton} aria-label="More for this folder">
+                  <MoreHorizontal className="size-3.5" />
+                </MenuTrigger>
+                <MenuPopup align="end" className="w-56">
+                  <MenuItem onClick={() => setDecoying(true)}>
+                    <ShieldAlert className="size-3.5" /> Add a decoy…
+                  </MenuItem>
+                </MenuPopup>
+              </Menu>
+            )}
           </span>
         </header>
 
@@ -384,9 +416,11 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
           {tab === "secrets" && (
             <>
               {folderBits}
-              <button onClick={askValue} className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-muted transition-colors hover:bg-fg/[0.05] hover:text-fg" title="Ask someone outside roll to send this folder's values in">
-                <Inbox className="size-3.5" /> Request a value…
-              </button>
+              {can("write") && (
+                <button onClick={askValue} className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-muted transition-colors hover:bg-fg/[0.05] hover:text-fg" title="Ask someone outside roll to send this folder's values in">
+                  <Inbox className="size-3.5" /> Request a value…
+                </button>
+              )}
               {newFolder}
               <span className="ml-auto" />
               {unreadChip}
@@ -471,7 +505,7 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
           <RequestsPanel env={env} focus={search.request} onChanged={() => (open.reload(), refresh())} />
         ) : (
           <div className="px-3 pt-2 pb-8">
-            {adding && (
+            {adding && can("write") && (
               <AddSecret
                 compact={compact}
                 path={path}
@@ -542,7 +576,7 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
                   </label>
                 )}
                 <div role="table" aria-label={`Secrets in ${env.name}`}>
-                  {shown.map((s) => (
+                  {shown.slice(0, rows.limit).map((s) => (
                     <SecretRow
                       quiet={compact}
                       key={`${s.key}:${s.type}`}
@@ -554,8 +588,9 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
                       insight={insightOf.get(s.key)}
                       maxAge={insights.data?.max_age_days ?? env.max_age_days}
                       selected={selected.has(rowId(s))}
-                      onSelect={s.source.kind === "own" ? (on, range) => select(s, on, range) : undefined}
+                      onSelect={s.source.kind === "own" && selectable.length > 0 ? (on, range) => select(s, on, range) : undefined}
                       focus={search.key === s.key}
+                      can={can}
                       onWrite={write}
                       onHistory={() => setDrawer({ kind: "versions", key: s.key, type: s.type })}
                       onShare={() => setSharing({ kind: "secret", env: env.slug, key: s.key, path })}
@@ -567,6 +602,7 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
                       onSource={(src) => (src.kind === "import" ? setImportsOpen({ highlight: { ...(src.project && { project: src.project }), environment: src.environment, path: src.path } }) : go({ env: src.environment, path: p, key: s.key }))}
                     />
                   ))}
+                  {rows.sentinel}
                 </div>
                 {list.data && shown.length === 0 && secrets.length > 0 && <p className="px-2 py-6 text-center text-[12px] text-subtle">{unread && !query ? "Every key here was read in the last 90 days." : `Nothing matches "${query}".`}</p>}
               </div>
@@ -575,7 +611,7 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
         )}
       </div>
 
-      <HistoryDrawer env={env} drawer={drawer} onClose={() => setDrawer(null)} onDrawer={setDrawer} onChanged={refresh} />
+      <HistoryDrawer env={env} drawer={drawer} mayRollBack={can("write") && can("reveal")} onClose={() => setDrawer(null)} onDrawer={setDrawer} onChanged={refresh} />
       <HostsDialog open={binding !== null} onClose={() => setBinding(null)} env={env} path={path} secret={secrets.find((x) => x.key === binding && x.type !== "personal") ?? null} onSaved={refresh} />
       <ReachDialog open={reaching !== null} onClose={() => setReaching(null)} env={env} path={path} keyName={reaching ?? ""} link={secrets.find((x) => x.key === reaching)?.link} />
       <EsoDialog open={pulling} onClose={() => setPulling(false)} env={env} path={path} />
@@ -766,6 +802,7 @@ function SecretRow({
   selected,
   onSelect,
   focus,
+  can,
   onWrite,
   onHistory,
   onShare,
@@ -788,6 +825,8 @@ function SecretRow({
   /** Imported and inherited rows aren't selectable. */
   onSelect?: (on: boolean, range: boolean) => void;
   focus: boolean;
+  /** What the caller may be offered in the folder. */
+  can: (a: Action) => boolean;
   onWrite: WriteFn;
   onHistory: () => void;
   onShare: () => void;
@@ -831,7 +870,7 @@ function SecretRow({
   };
 
   return (
-    <div ref={row} role="row" aria-selected={onSelect ? selected : undefined} className={`group/row ${sub ? "" : "border-t border-line first:border-t-0"} ${selected ? "bg-accent/[0.06]" : focus ? "bg-accent/[0.05]" : ""}`}>
+    <div ref={row} role="row" aria-selected={onSelect ? selected : undefined} className={`group/row ${focus || editing || confirming || rotating ? "" : offscreenRow} ${sub ? "" : "border-t border-line first:border-t-0"} ${selected ? "bg-accent/[0.06]" : focus ? "bg-accent/[0.05]" : ""}`}>
       <div className="grid min-h-9 grid-cols-[minmax(0,1.1fr)_minmax(0,1.6fr)_minmax(0,1fr)_minmax(6.5rem,auto)] items-center gap-3 px-2 py-1 @max-4xl:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_minmax(6.5rem,auto)] @max-xl:grid-cols-[minmax(0,1fr)_minmax(6.5rem,auto)] @max-xl:gap-y-0.5">
         <div role="cell" className="flex min-w-0 items-center gap-1.5">
           <input
@@ -850,9 +889,11 @@ function SecretRow({
               <CornerDownRight className="size-3.5 shrink-0 text-faint" />
               <PersonalMark title="Your personal value: only you see it" />
               <span className="truncate">your value · only you ·</span>
-              <button type="button" onClick={() => setConfirming(true)} className="shrink-0 text-subtle transition-colors hover:text-fg">
-                Remove
-              </button>
+              {can("delete") && (
+                <button type="button" onClick={() => setConfirming(true)} className="shrink-0 text-subtle transition-colors hover:text-fg">
+                  Remove
+                </button>
+              )}
             </span>
           ) : (
             <span className={`max-w-[70%] shrink-0 truncate font-mono text-[12px] ${own ? "text-fg" : "text-muted"}`} title={s.key}>
@@ -899,8 +940,8 @@ function SecretRow({
           ) : (
             <>
               {/* The shared value under your override: its stored text (a reveal of the key would answer yours). */}
-              <Reveal className="flex-1" load={s.overridden ? () => api.versionValue(env.slug, s.key, s.version, path, "shared") : () => api.value(env.slug, s.key, path)} />
-              {totp && <TotpCode load={() => api.totp(env.slug, s.key, path)} />}
+              <Reveal className="flex-1" may={can("reveal")} load={s.overridden ? () => api.versionValue(env.slug, s.key, s.version, path, "shared") : () => api.value(env.slug, s.key, path)} />
+              {totp && can("reveal") && <TotpCode load={() => api.totp(env.slug, s.key, path)} />}
             </>
           )}
         </div>
@@ -953,7 +994,7 @@ function SecretRow({
           ) : (
             <span className="flex items-center gap-0.5 opacity-60 transition-opacity group-hover/row:opacity-100 focus-within:opacity-100">
               {s.comment && <CommentMark text={s.comment} />}
-              {own && (
+              {own && can("write") && (
                 <button className={iconButton} onClick={() => setEditing(editing ? null : "edit")} aria-label={`Edit ${s.key}`} title="Edit">
                   <Pencil className="size-3.5" />
                 </button>
@@ -966,12 +1007,12 @@ function SecretRow({
                   <MoreHorizontal className="size-3.5" />
                 </MenuTrigger>
                 <MenuPopup align="end" className="w-56">
-                  {!personal && !s.overridden && mayOwn && (
+                  {!personal && !s.overridden && mayOwn && can("write") && (
                     <MenuItem onClick={() => setEditing("personal")}>
                       <User className="size-3.5" /> Override for me
                     </MenuItem>
                   )}
-                  {!own && (
+                  {!own && can("write") && (
                     <MenuItem onClick={() => setEditing("own")}>
                       <Pencil className="size-3.5" /> Set here (own value)
                     </MenuItem>
@@ -991,32 +1032,32 @@ function SecretRow({
                       <Copy className="size-3.5" /> Copy reference
                     </MenuItem>
                   )}
-                  {!personal && (
+                  {!personal && can("admin") && (
                     <MenuItem onClick={onReach}>
                       <Users className="size-3.5" /> Who can read it…
                     </MenuItem>
                   )}
-                  {own && !personal && s.link?.mode !== "dynamic" && (
+                  {own && !personal && s.link?.mode !== "dynamic" && can("admin") && (
                     <MenuItem onClick={onBind}>
                       <Globe className="size-3.5" /> {s.hosts ? "Hosts…" : "Bind to hosts…"}
                     </MenuItem>
                   )}
-                  {s.link?.mode !== "dynamic" && (
+                  {s.link?.mode !== "dynamic" && can("reveal") && (
                     <MenuItem onClick={onShare}>
                       <Send className="size-3.5" /> Share once…
                     </MenuItem>
                   )}
-                  {s.link && canRotate(s.link) && own && (
+                  {s.link && canRotate(s.link) && own && can("write") && (
                     <MenuItem onClick={() => setRotating(true)}>
                       <RotateCw className="size-3.5" /> Rotate {s.link.mode === "managed" ? "credential" : "the resource's password"}…
                     </MenuItem>
                   )}
-                  {own && !personal && !s.link && !s.tags.includes("sensitive") && (
+                  {own && !personal && !s.link && !s.tags.includes("sensitive") && can("write") && (
                     <MenuItem onClick={() => void togglePlain()}>
                       <SlidersHorizontal className="size-3.5" /> {s.tags.includes("plain") ? "Mark as secret" : "Mark as config (plain)"}
                     </MenuItem>
                   )}
-                  {own && (
+                  {own && can("delete") && (
                     <MenuItem variant="destructive" onClick={() => setConfirming(true)}>
                       <Trash2 className="size-3.5" /> {personal ? "Remove my override" : "Delete"}
                     </MenuItem>

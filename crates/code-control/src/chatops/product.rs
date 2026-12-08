@@ -274,12 +274,12 @@ impl Code {
 
 /// What an unlinked member is told, alone.
 fn link_text(url: &str) -> String {
-    format!("roll doesn't know which roll account is yours yet. Link it once, signed in to roll (the link works for 15 minutes), then press again: {url}")
+    format!("roll doesn't know which roll account is yours yet. Link it once, signed in to roll (the link works for 15 minutes), then try again: {url}")
 }
 
 /// Who pressed, when they may: the install's member, with a linked account. Else what to tell
 /// them instead.
-fn presser(code: &Code, install: &Install, user: &str, user_name: &str) -> std::result::Result<String, String> {
+pub(super) fn presser(code: &Code, install: &Install, user: &str, user_name: &str) -> std::result::Result<String, String> {
     if !install.allows(user) {
         return Err("Only people the roll owner allows can do this from here.".into());
     }

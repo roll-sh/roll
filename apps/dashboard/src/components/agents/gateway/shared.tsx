@@ -12,7 +12,7 @@ import { cn } from "../ui";
 import { useAgents, useAgentsSnapshot } from "../use-agents";
 
 export const iconBtn = "grid size-7 shrink-0 place-items-center rounded-md text-subtle transition-colors hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40 disabled:hover:bg-transparent";
-export const smallBtn = "flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] shadow-card transition-colors hover:bg-fg/[0.06] active:scale-[0.97] disabled:opacity-50 motion-reduce:active:scale-100";
+export const smallBtn = "flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] shadow-card transition-[color,background-color,border-color,scale] hover:bg-fg/[0.06] active:scale-[0.97] disabled:opacity-50 motion-reduce:active:scale-100";
 export const textBtn = "rounded px-1 text-[12px] text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40";
 export const primaryBtn = "flex h-8 items-center gap-1.5 rounded-lg bg-fg px-3 text-[12.5px] font-medium text-bg shadow-card inset-shadow-highlight transition active:scale-[0.97] hover:opacity-90 disabled:opacity-50 motion-reduce:active:scale-100";
 export const dangerBtn = "h-7 rounded-md bg-danger/10 px-2.5 text-[12px] font-medium text-danger hover:bg-danger/20 disabled:opacity-50";

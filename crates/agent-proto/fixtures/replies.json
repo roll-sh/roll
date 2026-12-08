@@ -295,6 +295,59 @@
     "truncated": true
   },
   {
+    "type": "pool_status",
+    "running": true,
+    "version": "v8.4.2",
+    "url": "http://10.0.0.5:8317",
+    "local_url": "http://127.0.0.1:8317",
+    "accounts": [
+      {
+        "name": "claude-ana.json",
+        "provider": "claude",
+        "health": {
+          "state": "capped",
+          "windows": [
+            {
+              "id": "5h",
+              "used_percent": 62,
+              "resets_at": 1765031400
+            }
+          ],
+          "recovery_stage": "inference_verified",
+          "checked_at": 1765020000
+        },
+        "requests": 120
+      }
+    ],
+    "clients": [
+      "mch_home"
+    ],
+    "error": null
+  },
+  {
+    "type": "pool_signin",
+    "url": "https://claude.ai/oauth/authorize?state=st-1",
+    "state": "st-1"
+  },
+  {
+    "type": "pool_signin_status",
+    "state": "ok",
+    "error": null,
+    "account": "claude-ana.json"
+  },
+  {
+    "type": "pool_client",
+    "client": "mch_home",
+    "sealed": {
+      "v": 1,
+      "epk": "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08",
+      "nonce": "AAECAwQFBgcICQoL",
+      "ct": "bm90IGEgcmVhbCBrZXksIGp1c3QgYSBzaGFwZQ"
+    },
+    "url": null,
+    "local_url": "http://127.0.0.1:8317"
+  },
+  {
     "type": "registry",
     "agents": [
       {

@@ -1,6 +1,7 @@
 //! `roll secrets …` and `roll run` (docs/secrets.md, "Consumption"): a project's secrets and
 //! environment variables, and a command run with them in its environment, without files.
 
+mod leases;
 mod local_agent;
 mod mount;
 mod vm_login;
@@ -7232,7 +7233,7 @@ async fn project_or_create(api: &Api, name: &str, create: bool) -> anyhow::Resul
 
 /// The template filled from the environment, and the leases of the dynamic credentials in it.
 /// `watch`: the answers carry their digests (`digest=1`), for a watch to compare from.
-async fn render_env(c: &Client<'_>, env: &str, file: &str, tpl: &str, watch: bool) -> anyhow::Result<(String, Vec<String>, Digests)> {
+async fn render_env(c: &Client<'_>, env: &str, file: &str, tpl: &str, watch: bool) -> anyhow::Result<(String, Vec<leases::Lease>, Digests)> {
     let v = c.call(Method::GET, &format!("{env}/values?{}{}", c.q(), if watch { "&digest=1" } else { "" }), None).await?;
     let unresolved: std::collections::BTreeMap<String, String> = v["problems"].as_array().into_iter().flatten().map(|p| (s(&p["key"]), s(&p["problem"]))).collect();
     // `roll://…` references are resolved where they stand; `${KEY}` is filled only around them,
@@ -7255,7 +7256,7 @@ async fn render_env(c: &Client<'_>, env: &str, file: &str, tpl: &str, watch: boo
         at = *b;
     }
     text.push_str(&fill(&tpl[at..])?);
-    leases.extend(v["leases"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(|l| format!("{}/leases/{}", c.base(), enc(l)))));
+    leases.extend(leases::of_answer(&v, &format!("{}/leases", c.base())));
     follow.insert(format!("{env}/digest?{}", c.q()), answered(&v));
     Ok((text, leases, follow))
 }
@@ -7287,29 +7288,28 @@ fn replace_private(path: &str, text: &str) -> anyhow::Result<()> {
 }
 
 /// `roll secrets render --watch`: write the file again when the environment's digest changes and
-/// the text with it, then run `exec`; renew dynamic credentials' leases every 10 minutes.
+/// the text with it, then run `exec`; renew dynamic credentials' leases before they end
+/// (`leases::Renewals`).
 #[allow(clippy::too_many_arguments)]
-async fn render_watch(c: &Client<'_>, env: &str, file: &str, tpl: &str, out: &str, mut text: String, mut leases: Vec<String>, follow: Digests, interval: u64, exec: Option<&str>) -> anyhow::Result<()> {
+async fn render_watch(c: &Client<'_>, env: &str, file: &str, tpl: &str, out: &str, mut text: String, leases: Vec<leases::Lease>, follow: Digests, interval: u64, exec: Option<&str>) -> anyhow::Result<()> {
     // The environment's digest, and every one its references read, as the first render's answers
     // gave them (a second render would read and issue everything again).
     let mut last = digests_since(c, &Digests::new(), &follow).await;
     let mut follow: Vec<String> = follow.into_keys().collect();
     let every = std::time::Duration::from_secs(interval.max(1));
-    let mut renew = tokio::time::interval_at(tokio::time::Instant::now() + RENEW_EVERY, RENEW_EVERY);
+    // Each lease at its own project (a reference may read another one's).
+    let mut renewals = leases::Renewals::new(&leases);
     // A change whose read failed: read again at the deadline, backing off.
     let mut retry: Option<(Digests, tokio::time::Instant)> = None;
     let mut backoff = Backoff::new(every);
     loop {
         let at = retry.as_ref().map_or_else(tokio::time::Instant::now, |r| r.1);
+        let due = renewals.next();
         let now = tokio::select! {
             _ = tokio::signal::ctrl_c() => return Ok(()),
-            _ = renew.tick(), if !leases.is_empty() => {
-                // Each lease at its own project (a reference may read another one's).
-                for l in &leases {
-                    if let Err(e) = c.call(Method::POST, &format!("{l}/renew"), None).await {
-                        refused_ends_watch(&e)?;
-                        eprintln!("roll secrets render: couldn't renew lease {l} ({e})");
-                    }
+            _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
+                if let Err(e) = renewals.renew_due(c, "roll secrets render").await {
+                    refused_ends_watch(&e)?;
                 }
                 continue;
             }
@@ -7337,7 +7337,7 @@ async fn render_watch(c: &Client<'_>, env: &str, file: &str, tpl: &str, out: &st
             }
         };
         backoff.reset();
-        leases = next_leases;
+        renewals.replace(&next_leases);
         // As this read's answers gave them; references may have changed.
         last = digests_since(c, &now, &next_follow).await;
         follow = next_follow.into_keys().collect();
@@ -8047,7 +8047,7 @@ fn render(tpl: &str, get: impl Fn(&str) -> Option<String>) -> Result<String, Vec
 /// already sets (unless `--override`). Fails on a problem unless `--allow-unresolved`.
 /// `held`: the folder's last answer under `--watch` (its values, stamps, digest and basis), so a
 /// read after a change asks only for what changed (`…/values/delta`).
-async fn run_env(c: &Client<'_>, at: &At, r: &Run, held: &mut Option<Value>) -> anyhow::Result<(Vec<Var>, Vec<String>, Digests)> {
+async fn run_env(c: &Client<'_>, at: &At, r: &Run, held: &mut Option<Value>) -> anyhow::Result<(Vec<Var>, Vec<leases::Lease>, Digests)> {
     let digest = if r.watch { "&digest=1" } else { "" };
     let codes = if r.totp_codes { "&codes=1" } else { "" };
     let path = format!("{}/values?{}{digest}{codes}", c.env(&at.env), c.q());
@@ -8089,7 +8089,7 @@ async fn run_env(c: &Client<'_>, at: &At, r: &Run, held: &mut Option<Value>) -> 
         bail!("{} of {}:{} didn't resolve (pass --allow-unresolved to run anyway):\n  {}", problems.len(), at.env, at.path, problems.join("\n  "));
     }
     let values: Vec<(String, String)> = v["values"].as_object().into_iter().flatten().map(|(k, val)| (k.clone(), val.as_str().unwrap_or_default().to_string())).collect();
-    let mut leases: Vec<String> = v["leases"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(|l| format!("{}/leases/{}", c.base(), enc(l)))).collect();
+    let mut leases = leases::of_answer(&v, &format!("{}/leases", c.base()));
     let mut follow = Digests::from([(digest_path.clone(), answered(&v))]);
     let withheld: Vec<&str> = v["withheld"].as_array().into_iter().flatten().filter_map(|k| k.as_str()).collect();
     if !withheld.is_empty() {
@@ -8183,7 +8183,7 @@ async fn read_delta(c: &Client<'_>, delta: &str, get: &str, held: &mut Option<Va
 /// `roll run` started from the fallback file (`why`: what rolld didn't answer): the values kept
 /// for `want`, and the env files' references as they resolved then.
 #[allow(clippy::too_many_arguments)]
-fn from_fallback(c: &Client<'_>, r: &Run, file: &std::path::Path, want: &crate::fallback::Header, why: &str, files: &[Vec<(String, String)>], shell: &[(String, crate::secret_refs::Ref)], refs: &[crate::secret_refs::Ref], digest_path: String) -> anyhow::Result<(Vec<Var>, Vec<String>, Digests)> {
+fn from_fallback(c: &Client<'_>, r: &Run, file: &std::path::Path, want: &crate::fallback::Header, why: &str, files: &[Vec<(String, String)>], shell: &[(String, crate::secret_refs::Ref)], refs: &[crate::secret_refs::Ref], digest_path: String) -> anyhow::Result<(Vec<Var>, Vec<leases::Lease>, Digests)> {
     let secret = crate::fallback::secret(c.api.key.as_deref())?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as i64;
     let (values, h) = crate::fallback::read(file, &secret, want, now, crate::fallback::duration_ms(&r.fallback_max_age)?).with_context(|| format!("{why}; and the fallback didn't do"))?;
@@ -8245,7 +8245,7 @@ pub(crate) struct Var {
 /// Resolve `roll://` references: one read per project, environment and folder. Their values,
 /// the leases those hold (each as its renew route, at its own project), and the digests to follow
 /// (`--watch`).
-async fn resolve_refs(c: &Client<'_>, refs: &[crate::secret_refs::Ref], watch: bool) -> anyhow::Result<(std::collections::HashMap<crate::secret_refs::Ref, String>, Vec<String>, Digests)> {
+async fn resolve_refs(c: &Client<'_>, refs: &[crate::secret_refs::Ref], watch: bool) -> anyhow::Result<(std::collections::HashMap<crate::secret_refs::Ref, String>, Vec<leases::Lease>, Digests)> {
     let mut groups: std::collections::BTreeMap<(Option<String>, String, String), Vec<&crate::secret_refs::Ref>> = Default::default();
     for rf in refs {
         groups.entry((rf.project.clone(), rf.env.clone(), rf.path.clone())).or_default().push(rf);
@@ -8272,7 +8272,7 @@ async fn resolve_refs(c: &Client<'_>, refs: &[crate::secret_refs::Ref], watch: b
             values.insert(rf.clone(), value.to_string());
         }
         // A lease is renewed where it was issued: its project's own route.
-        leases.extend(v["leases"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(|l| format!("/v1/secrets/projects/{}/leases/{}", enc(&id), enc(l)))));
+        leases.extend(leases::of_answer(&v, &format!("/v1/secrets/projects/{}/leases", enc(&id))));
         follow.insert(format!("{base}/digest?path={}", enc(&path)), answered(&v));
     }
     Ok((values, leases, follow))
@@ -8384,7 +8384,7 @@ pub async fn run_command(api: &Api, r: Run) -> anyhow::Result<()> {
     if r.watch {
         return watch(&c, &at, &r, env, leases, follow, streams, held).await;
     }
-    unrenewed(&c, &leases, &r.command[0]).await;
+    unrenewed(&c, &leases::routes(&leases), &r.command[0]).await;
     if streams.any() {
         return run_masked(&r, &env, streams).await;
     }
@@ -8542,15 +8542,16 @@ fn roll_credentials_to_drop(r: &Run, env: &[Var]) -> Vec<std::ffi::OsString> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: Vec<String>, follow: Digests, streams: crate::mask::Streams, mut held: Option<Value>) -> anyhow::Result<()> {
+async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: Vec<leases::Lease>, follow: Digests, streams: crate::mask::Streams, mut held: Option<Value>) -> anyhow::Result<()> {
     // The environment's digest, and every referenced one's (an env file's `roll://…`), as the
     // first read's answers gave them (started from a fallback: one that reloads at the first
     // answer).
     let mut last = digests_since(c, &Digests::new(), &follow).await;
     let mut follow: Vec<String> = follow.into_keys().collect();
     let every = std::time::Duration::from_secs(r.interval.max(1));
-    // Dynamic credentials outlive their first lease: renewed every 10 minutes while it runs.
-    let mut renew = tokio::time::interval_at(tokio::time::Instant::now() + RENEW_EVERY, RENEW_EVERY);
+    // Dynamic credentials outlive their first lease: each renewed at two thirds of the life it has
+    // left while the command runs, a failed renewal tried again well before it ends.
+    let mut renewals = leases::Renewals::new(&leases);
     let mut signals = crate::mask::Signals::new()?;
     // A change whose read failed: read again at the deadline, backing off.
     let mut retry: Option<(Digests, tokio::time::Instant)> = None;
@@ -8569,6 +8570,7 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
         }
         loop {
             let deadline = retry.as_ref().map_or_else(tokio::time::Instant::now, |r| r.1);
+            let due = renewals.next();
             let now = tokio::select! {
                 status = run.child.wait() => {
                     let status = status?;
@@ -8583,12 +8585,9 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
                     run.signal(sig);
                     continue;
                 }
-                _ = renew.tick(), if !leases.is_empty() => {
-                    for l in &leases {
-                        if let Err(e) = c.call(Method::POST, &format!("{l}/renew"), None).await {
-                            refused!(&e);
-                            eprintln!("roll run: couldn't renew lease {l} ({e})");
-                        }
+                _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
+                    if let Err(e) = renewals.renew_due(c, "roll run").await {
+                        refused!(&e);
                     }
                     continue;
                 }
@@ -8635,7 +8634,8 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
                     backoff.reset();
                     env = next;
                     // The command that held the old credentials is stopped before they're ended.
-                    let superseded: Vec<String> = leases.drain(..).filter(|l| !next_leases.contains(l)).collect();
+                    let superseded: Vec<leases::Lease> = leases.drain(..).filter(|l| !next_leases.iter().any(|n| n.route == l.route)).collect();
+                    renewals.replace(&next_leases);
                     leases = next_leases;
                     // As this read's answers gave them; references may have changed.
                     last = digests_since(c, &now, &next_follow).await;
@@ -8658,10 +8658,10 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
     }
 }
 
-/// Ends `leases` (each its route, `…/leases/{id}`) now, once nothing uses them: best effort, a
-/// failure said by the lease's route, never the run's.
-async fn revoke_leases(c: &Client<'_>, leases: &[String]) {
-    for l in leases {
+/// Ends `leases` now, once nothing uses them: best effort, a failure said by the lease's route,
+/// never the run's.
+async fn revoke_leases(c: &Client<'_>, leases: &[leases::Lease]) {
+    for leases::Lease { route: l, .. } in leases {
         if let Err(e) = c.call(Method::DELETE, l, None).await {
             eprintln!("roll run: couldn't revoke lease {l} ({e}); it ends with its TTL");
         }
@@ -8690,9 +8690,6 @@ async fn unrenewed(c: &Client<'_>, leases: &[String], command: &str) {
     let which = if named.is_empty() { format!("{} dynamic credential{}", leases.len(), if leases.len() == 1 { "" } else { "s" }) } else { named.join(", ") };
     eprintln!("roll run: {which}: nothing renews a dynamic credential once {command} runs (roll hands over to it), so it stops working when its lease ends. Use --watch to keep it renewed, or link it with a longer ttl");
 }
-
-/// How often `roll run --watch` renews its dynamic credentials' leases.
-const RENEW_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// A watch's waits after failed reads: 1 s doubling up to its interval, each with jitter (between
 /// half and all of it), as the runtime clients' watches back off.

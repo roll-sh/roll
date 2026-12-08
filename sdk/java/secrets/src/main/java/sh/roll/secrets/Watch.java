@@ -1,7 +1,10 @@
 package sh.roll.secrets;
 
 import java.time.Duration;
-import java.util.List;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Supplier;
@@ -21,7 +24,16 @@ public final class Watch implements AutoCloseable {
     private final Object lock = new Object();
     /** The last answer and its stamps, so a change reads only what changed (`…/values/delta`). */
     private final RollSecrets.Held held = new RollSecrets.Held();
+    /** Leases handed to {@code onChange} and not revoked ({@code revokeOnStop}); under {@link #lock}. */
+    private final Set<String> handed = new LinkedHashSet<>();
     private volatile boolean stopped;
+
+    /** A lease of the latest values: its end (ms, null when unknown), when it's next renewed, failures in a row. */
+    private static final class Due {
+        Long end;
+        long at;
+        int failures;
+    }
 
     Watch(RollSecrets client, String env, WatchOptions o) {
         this.client = client;
@@ -67,7 +79,8 @@ public final class Watch implements AutoCloseable {
 
     /**
      * Stops the watch: no request starts once it has begun, the one in flight (a held long poll)
-     * is cancelled, and it waits (5 s at most) for the watch's thread to end.
+     * is cancelled, and it waits (5 s at most) for the watch's thread to end; then, with
+     * {@link WatchOptions#revokeOnStop}, it revokes the leases the watch handed out.
      */
     @Override
     public void close() {
@@ -83,6 +96,20 @@ public final class Watch implements AutoCloseable {
                 thread.join(5_000);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+            }
+        }
+        if (o.revokeOnStop) {
+            Set<String> last;
+            synchronized (lock) {
+                last = new LinkedHashSet<>(handed);
+                handed.clear();
+            }
+            for (String id : last) {
+                try {
+                    client.revoke(id);
+                } catch (RuntimeException e) {
+                    // Stopped: nothing more is called back; the lease ends with its TTL.
+                }
             }
         }
     }
@@ -117,8 +144,7 @@ public final class Watch implements AutoCloseable {
     private void run() {
         CURRENT.set(this);
         String last = null;
-        List<String> leases = List.of();
-        long renewAt = System.nanoTime() + o.renewEvery.toNanos();
+        Map<String, Due> due = new HashMap<>();
         // Rounds that failed in a row: the wait after one grows with them.
         int failures = 0;
         while (!stopped) {
@@ -129,7 +155,9 @@ public final class Watch implements AutoCloseable {
                 boolean changed;
                 Values v = null;
                 try {
-                    now = client.digestSince(env, o.path, last, WAIT);
+                    // A long poll never outlasts the next renewal.
+                    long untilDue = due.values().stream().mapToLong(d -> d.at - System.nanoTime()).min().orElse(WAIT.toNanos());
+                    now = client.digestSince(env, o.path, last, Duration.ofNanos(Math.max(1_000_000_000L, Math.min(WAIT.toNanos(), untilDue))));
                     if (stopped) {
                         return;
                     }
@@ -158,10 +186,28 @@ public final class Watch implements AutoCloseable {
                 if (changed) {
                     String before = last;
                     last = now;
-                    leases = v.leases();
+                    Map<String, Due> kept = due;
+                    due = new HashMap<>();
+                    for (String id : v.leases()) {
+                        Due d = kept.get(id);
+                        Long end = v.leaseEnds().get(id);
+                        Long wait = d == null ? LeaseSchedule.renewIn(end, System.currentTimeMillis(), o.renewEvery.toMillis()) : null;
+                        if (d == null && wait != null) {
+                            d = new Due();
+                            d.end = end;
+                            d.at = System.nanoTime() + wait * 1_000_000;
+                        }
+                        if (d != null) {
+                            due.put(id, d);
+                        }
+                    }
+                    Set<String> replaced = new LinkedHashSet<>();
                     synchronized (lock) {
                         if (stopped) {
                             return;
+                        }
+                        if (o.revokeOnStop) {
+                            handed.addAll(v.leases());
                         }
                         try {
                             o.onChange.accept(v);
@@ -172,6 +218,20 @@ public final class Watch implements AutoCloseable {
                             }
                             throw e;
                         }
+                        // Taken: the leases it replaced are no longer in use.
+                        for (String id : handed) {
+                            if (!v.leases().contains(id)) {
+                                replaced.add(id);
+                            }
+                        }
+                        handed.removeAll(replaced);
+                    }
+                    for (String id : replaced) {
+                        try {
+                            client.revoke(id);
+                        } catch (RuntimeException e) {
+                            fail(e);
+                        }
                     }
                 }
             } catch (RuntimeException e) {
@@ -180,23 +240,52 @@ public final class Watch implements AutoCloseable {
                 }
                 fail(e);
             }
-            if (System.nanoTime() - renewAt >= 0) {
-                renewAt = System.nanoTime() + o.renewEvery.toNanos();
-                for (String l : leases) {
-                    if (stopped) {
-                        return;
-                    }
-                    try {
-                        client.renew(l, 0);
-                    } catch (RuntimeException e) {
-                        fail(e);
-                    }
-                }
+            if (!renewDue(due)) {
+                return;
             }
-            if (next > 0 && !pause(Math.min(next, Math.max(1, (renewAt - System.nanoTime()) / 1_000_000)))) {
+            long untilDue = due.values().stream().mapToLong(d -> (d.at - System.nanoTime()) / 1_000_000).min().orElse(next);
+            if (next > 0 && untilDue > 0 && !pause(Math.min(next, untilDue))) {
                 return;
             }
         }
+    }
+
+    /**
+     * Renews each lease that's due and schedules it again from what the answer says: a renewal
+     * that got no answer, a 429 or a 5xx is tried again after a backoff, well before the lease
+     * ends; any other refusal leaves it to end when it's due. False once the watch was stopped.
+     */
+    private boolean renewDue(Map<String, Due> due) {
+        for (var it = due.entrySet().iterator(); it.hasNext(); ) {
+            var e = it.next();
+            Due d = e.getValue();
+            if (d.at - System.nanoTime() > 0) {
+                continue;
+            }
+            if (stopped) {
+                return false;
+            }
+            Long wait;
+            try {
+                Lease l = client.renew(e.getKey(), 0);
+                if (l.expiresAt() > 0) {
+                    d.end = l.expiresAt();
+                }
+                d.failures = 0;
+                wait = LeaseSchedule.renewIn(d.end, System.currentTimeMillis(), o.renewEvery.toMillis());
+            } catch (RuntimeException x) {
+                fail(x);
+                int status = x instanceof RollSecretsException r ? r.status() : 0;
+                Long after = x instanceof RollSecretsException r && r.retryAfter() != null ? Math.min(r.retryAfter().toSeconds(), 3600) * 1000 : null;
+                wait = LeaseSchedule.retryable(status) ? LeaseSchedule.retryIn(++d.failures, d.end, System.currentTimeMillis(), after, ThreadLocalRandom.current().nextDouble()) : null;
+            }
+            if (wait == null) {
+                it.remove();
+            } else {
+                d.at = System.nanoTime() + wait * 1_000_000;
+            }
+        }
+        return !stopped;
     }
 
     /** Sleeps {@code ms}; false when the watch was stopped meanwhile. */
