@@ -28,6 +28,11 @@
 //! only: a job of another kind that someone waits on could wait as long as searches keep every
 //! worker busy.
 //!
+//! The order is by kind, process-wide: tenants share both queues in arrival order. Under one
+//! tenant's search load, another tenant's explicit refresh of several shards (`_refresh`,
+//! `refresh=true`, `wait_for`) can run its shards one after another on its own thread.
+//! Scheduled refreshes don't use the pool.
+//!
 //! With [`count_waits`] on (`search-dev --stats-file`), each job's time in the queue is counted
 //! by kind ([`waits`]): a clock read at each end and a few relaxed atomic adds. Off, a job pays
 //! one relaxed load.
@@ -100,8 +105,9 @@ fn counting() -> bool {
     COUNTING.load(Relaxed)
 }
 
-/// `ROLL_PERF_POOL_FIFO`: one queue in arrival order, nothing urgent (the pool before searches
-/// went first), to compare against.
+/// `ROLL_PERF_POOL_FIFO`: one queue in arrival order, nothing urgent, to compare against. That is
+/// the pool before searches went first, except that fan-outs still take back their unstarted
+/// helpers.
 fn fifo() -> bool {
     static F: OnceLock<bool> = OnceLock::new();
     *F.get_or_init(|| std::env::var_os("ROLL_PERF_POOL_FIFO").is_some())
@@ -415,9 +421,10 @@ fn help_on(pool: &'static Pool, kind: Kind, n: usize, helpers: usize, f: &(dyn F
         );
     }
     let mine = shared.drain(false);
-    if shared.started.load(Relaxed) < queued {
+    let started = shared.started.load(Relaxed);
+    if started < queued {
         // Helpers that start from now on would find nothing to do: take them back.
-        pool.forget(id);
+        pool.forget(kind, id, queued - started);
     }
     if counting() {
         let c = Counters::of(kind);
@@ -472,28 +479,37 @@ impl Pool {
     /// Runs one waiting urgent job on a fan-out's helper, if no worker took it first.
     fn serve_urgent(&self) {
         let q = self.pop_urgent(&mut self.state.lock());
-        if let Some(q) = q {
+        if let Some(mut q) = q {
+            // It runs inside the helper's charged region: a job without a sink (a response's
+            // gzip, compressed outside any request's region) gets a region of its own, so the
+            // fan-out's request isn't charged for it.
+            static NOBODY: OnceLock<crate::cpu::Sink> = OnceLock::new();
+            q.sink.get_or_insert_with(|| NOBODY.get_or_init(Default::default).clone());
             // The helper goes back to its fan-out: that is its next job.
             drop(run(q));
         }
     }
 
-    /// Takes a fan-out's never-started helpers out of the queue.
-    fn forget(&self, fanout: usize) {
-        let mut gone = Vec::new();
-        let mut guard = self.state.lock();
-        let st = &mut *guard;
-        for queue in [&mut st.urgent, &mut st.other] {
-            if queue.iter().any(|q| q.fanout == fanout) {
-                let (keep, theirs): (VecDeque<Queued>, VecDeque<Queued>) = std::mem::take(queue).into_iter().partition(|q| q.fanout != fanout);
-                *queue = keep;
-                gone.extend(theirs);
+    /// The queue a job of `kind` waits in.
+    fn queue_of(st: &mut State, kind: Kind) -> &mut VecDeque<Queued> {
+        if kind.urgent() && !fifo() { &mut st.urgent } else { &mut st.other }
+    }
+
+    /// Takes up to `left` never-started helpers of a fan-out of `kind` out of the queue (fewer
+    /// when a worker popped one that hasn't counted itself started yet).
+    fn forget(&self, kind: Kind, fanout: usize, mut left: usize) {
+        let mut st = self.state.lock();
+        let queue = Self::queue_of(&mut st, kind);
+        let mut i = 0;
+        while left > 0 && i < queue.len() {
+            if queue[i].fanout == fanout {
+                queue.remove(i);
+                left -= 1;
+            } else {
+                i += 1;
             }
         }
         self.urgent_queued.store(st.urgent.len(), Relaxed);
-        drop(guard);
-        // Their closures and CPU sinks go outside the lock.
-        drop(gone);
     }
 
     fn execute(&'static self, kind: Kind, job: Job, hold: Hold, fanout: usize) {
@@ -502,12 +518,8 @@ impl Pool {
         let at = counting().then(Instant::now);
         let q = Queued { job, hold, sink, kind, at, fanout };
         let mut st = self.state.lock();
-        if kind.urgent() && !fifo() {
-            st.urgent.push_back(q);
-            self.urgent_queued.store(st.urgent.len(), Relaxed);
-        } else {
-            st.other.push_back(q);
-        }
+        Self::queue_of(&mut st, kind).push_back(q);
+        self.urgent_queued.store(st.urgent.len(), Relaxed);
         if let Some((_, t)) = st.idle.pop() {
             drop(st);
             t.unpark();
@@ -682,96 +694,162 @@ mod tests {
         assert!(rx.recv().is_err());
     }
 
-    /// A chain of searches on `p`, each queueing the next before it ends, so a search is always
-    /// queued when the worker looks (a node whose search slots stay full), until `stop`.
-    fn search_chain(p: &'static Pool, stop: Arc<std::sync::atomic::AtomicBool>, ran: Arc<AtomicUsize>) {
-        if stop.load(Ordering::Relaxed) {
-            return;
-        }
+    /// Occupies `p`'s only worker with a search until the returned sender drops.
+    fn occupy(p: &'static Pool) -> std::sync::mpsc::Sender<()> {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         p.execute(Kind::Search, Box::new(move || {
-            std::thread::sleep(Duration::from_micros(200));
-            ran.fetch_add(1, Ordering::Relaxed);
-            search_chain(p, stop, ran)
+            started_tx.send(()).unwrap();
+            let _ = go_rx.recv();
         }), None, 0);
+        started_rx.recv().unwrap();
+        go_tx
     }
 
-    /// A search queued while the only worker helps a long `_bulk` preparation starts within
-    /// one of the bulk's indices, on that helper, ahead of other work queued before it; then
-    /// the helper goes back to the bulk (#1888's leftover).
+    /// While searches keep every worker busy, other work still gets a turn: queued behind ten
+    /// searches, a refresh runs after exactly `OTHER_EVERY` of them.
+    #[test]
+    fn other_work_gets_a_turn_between_searches() {
+        let p = private(1, Duration::from_secs(30));
+        let go = occupy(p);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let push = |kind: Kind, name: &'static str| {
+            let (o, t) = (order.clone(), tx.clone());
+            p.execute(kind, Box::new(move || {
+                o.lock().push(name);
+                t.send(()).unwrap();
+            }), None, 0);
+        };
+        push(Kind::Refresh, "refresh");
+        for _ in 0..10 {
+            push(Kind::Search, "search");
+        }
+        drop(go);
+        for _ in 0..11 {
+            rx.recv().unwrap();
+        }
+        let at = order.lock().iter().position(|&n| n == "refresh").unwrap();
+        assert_eq!(at, OTHER_EVERY as usize, "{:?}", order.lock());
+    }
+
+    /// A fan-out that ends while every worker is busy takes its never-started helpers back out
+    /// of the queue: none pile up behind steady searches.
+    #[test]
+    fn a_fanout_takes_back_its_helpers_that_never_started() {
+        let p = private(1, Duration::from_secs(30));
+        let go = occupy(p);
+        for _ in 0..100 {
+            help_on(p, Kind::BulkPrep, 2, 1, &|_| ());
+            assert_eq!(p.state.lock().other.len(), 0);
+        }
+        for _ in 0..100 {
+            help_on(p, Kind::Search, 2, 1, &|_| ());
+            assert_eq!(p.state.lock().urgent.len(), 0);
+        }
+        assert_eq!(p.urgent_queued.load(Ordering::Relaxed), 0);
+        drop(go);
+    }
+
+    /// A search queued while the only worker helps a `_bulk` preparation starts at the helper's
+    /// next index, on that helper, ahead of other work queued before it; then the helper goes
+    /// back to the bulk (#1888's leftover). The caller's indices wait until the helper claims a
+    /// second one.
     #[test]
     fn a_search_queued_behind_bulk_work_starts_first() {
         use std::sync::atomic::AtomicBool;
         let p = private(1, Duration::from_secs(30));
-        let helping = Arc::new(AtomicBool::new(false));
-        // Indices the worker ran.
         let worker = Arc::new(AtomicUsize::new(0));
+        let back = Arc::new(AtomicBool::new(false));
+        let (in_tx, in_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let (go_tx, go_rx) = std::sync::mpsc::sync_channel::<()>(0);
         let bulk = {
-            let (helping, worker) = (helping.clone(), worker.clone());
+            let (worker, back) = (worker.clone(), back.clone());
+            let (in_tx, go_rx) = (Mutex::new(in_tx), Mutex::new(go_rx));
             std::thread::spawn(move || {
-                // About a second on the caller alone.
                 help_on(p, Kind::BulkPrep, 1000, 1, &|_| {
                     if in_worker() {
-                        helping.store(true, Ordering::Relaxed);
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                    if in_worker() {
-                        worker.fetch_add(1, Ordering::Relaxed);
+                        match worker.fetch_add(1, Ordering::Relaxed) {
+                            0 => {
+                                in_tx.lock().send(()).unwrap();
+                                go_rx.lock().recv().unwrap();
+                            }
+                            1 => back.store(true, Ordering::Relaxed),
+                            _ => {}
+                        }
+                    } else {
+                        let t = Instant::now();
+                        while !back.load(Ordering::Relaxed) {
+                            assert!(t.elapsed() < Duration::from_secs(60), "the helper never came back to its fan-out");
+                            std::thread::yield_now();
+                        }
                     }
                 });
             })
         };
-        while !helping.load(Ordering::Relaxed) {
-            std::thread::yield_now();
-        }
+        in_rx.recv().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let t = tx.clone();
         p.execute(Kind::Refresh, Box::new(move || t.send(("refresh", 0)).unwrap()), None, 0);
-        let before = worker.load(Ordering::Relaxed);
         let w = worker.clone();
         p.execute(Kind::Search, Box::new(move || tx.send(("search", w.load(Ordering::Relaxed))).unwrap()), None, 0);
-        let (first, at_start) = rx.recv().unwrap();
-        assert_eq!(first, "search");
-        // The index it was in, at most.
-        assert!(at_start - before <= 1, "the search waited for {} of the helper's indices", at_start - before);
+        go_tx.send(()).unwrap();
+        assert_eq!(rx.recv().unwrap(), ("search", 1));
         assert_eq!(rx.recv().unwrap().0, "refresh");
         bulk.join().unwrap();
-        assert!(worker.load(Ordering::Relaxed) > at_start, "the helper left the bulk after the search");
+        assert!(back.load(Ordering::Relaxed));
     }
 
-    /// A fan-out that ends while every worker is busy takes its never-started helpers back out of
-    /// the queue: none are left to pile up behind steady searches.
+    /// A job without a CPU sink (a response's gzip chunk: `to_hyper` compresses outside any
+    /// charged region) that a bulk helper serves isn't charged to the bulk's request.
+    #[cfg(unix)]
     #[test]
-    fn a_fanout_takes_back_its_helpers_that_never_started() {
-        use std::sync::atomic::AtomicBool;
+    fn a_served_job_without_a_sink_is_not_charged_to_the_fanout() {
         let p = private(1, Duration::from_secs(30));
-        let stop = Arc::new(AtomicBool::new(false));
-        search_chain(p, stop.clone(), Arc::new(AtomicUsize::new(0)));
-        for _ in 0..100 {
-            help_on(p, Kind::BulkPrep, 2, 1, &|_| std::thread::sleep(Duration::from_micros(500)));
-            assert_eq!(p.state.lock().other.len(), 0);
-        }
-        stop.store(true, Ordering::Relaxed);
-    }
-
-    /// While searches keep every worker busy, other work still gets a turn: one job after every
-    /// `OTHER_EVERY` searches.
-    #[test]
-    fn other_work_gets_a_turn_between_searches() {
-        use std::sync::atomic::AtomicBool;
-        let p = private(1, Duration::from_secs(30));
-        let stop = Arc::new(AtomicBool::new(false));
-        let searches = Arc::new(AtomicUsize::new(0));
-        search_chain(p, stop.clone(), searches.clone());
-        for _ in 0..20 {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let s = searches.clone();
-            let before = s.load(Ordering::Relaxed);
-            p.execute(Kind::Refresh, Box::new(move || tx.send(s.load(Ordering::Relaxed)).unwrap()), None, 0);
-            let at = rx.recv_timeout(Duration::from_secs(60)).expect("the refresh never ran");
-            // The search running when it was queued, then `OTHER_EVERY` more at most.
-            assert!(at - before <= OTHER_EVERY as usize + 1, "{} searches went first", at - before);
-        }
-        stop.store(true, Ordering::Relaxed);
+        let bulk_sink = crate::cpu::Sink::default();
+        let (in_tx, in_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let (go_tx, go_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        // The caller's index waits until the helper holds the other one.
+        let claimed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bulk = {
+            let (sink, claimed) = (bulk_sink.clone(), claimed.clone());
+            let (in_tx, go_rx) = (Mutex::new(in_tx), Mutex::new(go_rx));
+            std::thread::spawn(move || {
+                crate::cpu::charge(Some(sink), || {
+                    help_on(p, Kind::BulkPrep, 2, 1, &|_| {
+                        if in_worker() {
+                            claimed.store(true, Ordering::Relaxed);
+                            in_tx.lock().send(()).unwrap();
+                            go_rx.lock().recv().unwrap();
+                        } else {
+                            let t = Instant::now();
+                            while !claimed.load(Ordering::Relaxed) {
+                                assert!(t.elapsed() < Duration::from_secs(60), "no helper started");
+                                std::thread::yield_now();
+                            }
+                        }
+                    })
+                })
+            })
+        };
+        in_rx.recv().unwrap();
+        // Queued from a thread with no sink, like `to_hyper`'s gzip.
+        assert!(crate::cpu::current().is_none());
+        let (tx, rx) = std::sync::mpsc::channel();
+        p.execute(Kind::Response, Box::new(move || {
+            let start = crate::cpu::thread_cpu();
+            while crate::cpu::thread_cpu() - start < Duration::from_millis(50) {
+                std::hint::black_box(0u64);
+            }
+            tx.send(()).unwrap();
+        }), None, 0);
+        go_tx.send(()).unwrap();
+        rx.recv().unwrap();
+        bulk.join().unwrap();
+        // The worker runs this only after the helper's job (and its charged region) ended.
+        run_held(p, || ());
+        let charged = bulk_sink.load(Ordering::Relaxed);
+        assert!(charged < 25_000_000, "the bulk's request was charged {} ms for another request's job", charged / 1_000_000);
     }
 
     /// Borrowed state, every index exactly once, across threads, back to back.
