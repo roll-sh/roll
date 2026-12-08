@@ -66,17 +66,25 @@ pub struct Control {
     holder: String,
     /// The pooled URL's pools (`Config::pooler`; docs/postgres/pooled-url.md).
     pub pooler: Option<Arc<pg_proxy::pool::Pooler>>,
-    /// Pooled logins' reads of a role's verifier, a few at a time per endpoint: each is a
-    /// session of roll's own on the compute.
-    auth_reads: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    /// Pooled logins' reads of a role's verifier: one session of roll's own per endpoint, kept
+    /// between reads, one read at a time ([`Control::role_secret`]).
+    auth_reads: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<AuthSession>>>>>,
 }
 
-/// How many pooled logins read a role's verifier at once on one endpoint: each read is a session
-/// of roll's own (a connect and the take-back first), so a burst of logins (an app's instances
-/// starting) queues here.
-const AUTH_READS: usize = 8;
-/// How long a pooled login waits for one of those reads: Postgres' `authentication_timeout`.
+/// How long a pooled login waits for its verifier read: Postgres' `authentication_timeout`.
 const AUTH_READ_WAIT: Duration = Duration::from_secs(60);
+
+/// A session of roll's own on an endpoint's compute for pooled logins' verifier reads: opened as
+/// [`SqlAs::Internal`]'s are (the superuser, [`crate::roles::catalog_only`] at connect, the
+/// take-back with [`crate::roles::NO_TRIGGERS`] first), and kept, so a read is one query. Another
+/// address (a restart, a restore) or a broken session opens a new one.
+struct AuthSession {
+    addr: SocketAddr,
+    client: tokio_postgres::Client,
+}
+
+const ROLE_SECRET_SQL: &str = "SELECT rolpassword, rolcanlogin, coalesce(rolvaliduntil < pg_catalog.now(), false), rolsuper OR rolreplication \
+     FROM pg_catalog.pg_authid WHERE rolname = $1";
 
 /// Pooled backends count as the compute's connections ([`Control::connections`]).
 struct PoolHooks(std::sync::Weak<Control>);
@@ -1157,27 +1165,38 @@ impl Control {
     }
 
     /// A role's verifier and login rights on the endpoint's compute, for a pooled login: one read
-    /// of `pg_authid` as roll's own SQL ([`SqlAs::Internal`]: only the catalog's names, no
-    /// trigger), never through the proxy and never cached. The name goes in as hex, so nothing a
-    /// client sends is ever SQL. `None`: no such role.
+    /// of `pg_authid` as roll's own SQL, on the endpoint's [`AuthSession`] (only the catalog's
+    /// names, no trigger), never through the proxy and never cached. The name is a parameter, so
+    /// nothing a client sends is ever SQL. `None`: no such role.
     pub async fn role_secret(self: &Arc<Self>, endpoint: &str, role: &str) -> Result<Option<pg_proxy::pool::RoleSecret>> {
-        // Only a real endpoint gets a place in line, and the wait for one is bounded.
-        self.endpoint_or_404(endpoint)?;
-        let permits = self.auth_reads.lock().unwrap().entry(endpoint.to_string()).or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(AUTH_READS))).clone();
-        let _permit = tokio::time::timeout(AUTH_READ_WAIT, permits.acquire_owned())
+        // Only a real endpoint gets a session, and the wait for it is bounded.
+        let ep = self.endpoint_or_404(endpoint)?;
+        let project = self.project_or_404(&ep.project_id)?;
+        let addr = self.ensure_running(endpoint).await?;
+        let session = self.auth_reads.lock().unwrap().entry(endpoint.to_string()).or_default().clone();
+        let mut held = tokio::time::timeout(AUTH_READ_WAIT, session.lock())
             .await
-            .map_err(|_| ControlError::Conflict("too many logins at once on the pooled URL; try again".into()))?
-            .map_err(|e| ControlError::Internal(e.into()))?;
-        let sql = format!(
-            "{}SELECT rolpassword, rolcanlogin, coalesce(rolvaliduntil < pg_catalog.now(), false), rolsuper OR rolreplication \
-             FROM pg_catalog.pg_authid WHERE rolname = pg_catalog.convert_from(pg_catalog.decode('{}', 'hex'), 'UTF8')",
-            crate::roles::NO_TRIGGERS,
-            hex::encode(role.as_bytes())
-        );
-        let r = self.query_tagged(endpoint, &sql, SqlAs::Internal, "roll-pooler").await?;
-        let Some(row) = r.results.last().and_then(|r| r.rows.first()) else { return Ok(None) };
-        let flag = |i: usize| row.get(i).cloned().flatten().as_deref() == Some("t");
-        Ok(Some(pg_proxy::pool::RoleSecret { password: row.first().cloned().flatten(), can_login: flag(1), expired: flag(2), privileged: flag(3) }))
+            .map_err(|_| ControlError::Conflict("too many logins at once on the pooled URL; try again".into()))?;
+        for attempt in 0..2 {
+            if held.as_ref().is_none_or(|s| s.addr != addr || s.client.is_closed()) {
+                *held = Some(AuthSession { addr, client: auth_session(addr, &project.password, project.pg_version).await? });
+            }
+            let client = &held.as_ref().expect("opened").client;
+            match client.query_opt(ROLE_SECRET_SQL, &[&role]).await {
+                Ok(row) => {
+                    return Ok(row.map(|r| pg_proxy::pool::RoleSecret {
+                        password: r.get(0),
+                        can_login: r.get(1),
+                        expired: r.get(2),
+                        privileged: r.get(3),
+                    }));
+                }
+                // A session the compute dropped (a suspend, a restart): once more on a new one.
+                Err(e) if attempt == 0 && (e.is_closed() || e.as_db_error().is_none()) => *held = None,
+                Err(e) => return Err(ControlError::Internal(anyhow::anyhow!("reading a role for a pooled login: {}", pg_error_text(&e)))),
+            }
+        }
+        unreachable!("the second attempt returns")
     }
 
     pub(crate) fn connection_opened(&self, endpoint: &str) {
@@ -1269,6 +1288,20 @@ async fn close(client: tokio_postgres::Client, connection: JoinHandle<Vec<String
     if let Some(notices) = notices {
         notices.extend(said);
     }
+}
+
+/// [`AuthSession`]'s client: the superuser, the catalog's names only, the take-back first.
+async fn auth_session(addr: SocketAddr, password: &str, pg_version: u32) -> Result<tokio_postgres::Client> {
+    let info = format!(
+        "host={} port={} user={SUPERUSER} password={password} dbname=main connect_timeout=10 application_name=roll-pooler options='{}'",
+        addr.ip(),
+        addr.port(),
+        crate::roles::catalog_only(pg_version)
+    );
+    let (client, connection) = tokio_postgres::connect(&info, tokio_postgres::NoTls).await.map_err(|e| ControlError::Internal(e.into()))?;
+    tokio::spawn(connection);
+    client.batch_execute(crate::roles::TAKE_BACK).await.map_err(|e| ControlError::Internal(anyhow::anyhow!("pinning roll's session: {}", pg_error_text(&e))))?;
+    Ok(client)
 }
 
 /// `sql` as the branch's own role ([`SqlAs::App`], [`SqlAs::AppOwner`]): its login, on the
