@@ -276,7 +276,7 @@ pub enum Code {
     /// The service is offered to another project already.
     AlreadyOffered,
     /// A fixed cap is reached (drains, targets, domains, silences, shells, tunnels, sandboxes,
-    /// jobs at once).
+    /// jobs at once, a project's template previews).
     LimitReached,
     /// The `Idempotency-Key` was used for another deploy.
     IdempotencyKeyReused,

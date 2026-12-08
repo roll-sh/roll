@@ -12,7 +12,7 @@ use crate::store::{EnvRow, NewDeployment, ServiceRow};
 use crate::template::Template;
 use crate::{Apps, Audit, Code, Error, Result};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// `template_preview:<service>/<env>`: a template's preview environment made for the previews of
@@ -77,14 +77,8 @@ impl Apps {
                 if run != s.environment(&sid, &e)?.run {
                     s.set_env_run(&sid, &e, &run)?;
                 }
-                let have = s.variables(&sid, &e)?;
-                if t.server_held().iter().any(|k| have.contains_key(*k)) {
-                    return Ok(false);
-                }
                 let set: BTreeMap<String, String> = t.variables().into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-                let seal: BTreeSet<String> = set.keys().cloned().collect();
-                s.change_variables(&sid, &e, &set, &[], &seal)?;
-                Ok(true)
+                s.seed_variables(&sid, &e, t.server_held(), &set)
             })
             .await?;
         if made {

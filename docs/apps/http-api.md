@@ -46,7 +46,7 @@ come, so treat one you don't know as its status.
 | `move_blocked` | 409 | Something ties the service to its project (links, routes, a private network, sandboxes, preview environments): `error` names them | Remove them, then move or offer it again |
 | `secrets_switch` | 409 | The move would change which project's secrets its environments get | Move it with `secrets: "switch"` once that's meant |
 | `already_offered` | 409 | The service is offered to another project already | Cancel that transfer first |
-| `limit_reached` | 409 | A fixed cap is reached (log drains, notification targets, custom domains, open silences, shells, tunnels, sandboxes, jobs at once): `error` says which | Remove or end one, then ask again |
+| `limit_reached` | 409 | A fixed cap is reached (log drains, notification targets, custom domains, open silences, shells, tunnels, sandboxes, jobs at once, a project's template previews): `error` says which | Remove or end one, then ask again |
 | `idempotency_key_reused` | 409 | The `Idempotency-Key` was used for another deploy | Send a new key |
 
 ## Routes and actions

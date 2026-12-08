@@ -4635,6 +4635,26 @@ impl Store {
         })
     }
 
+    /// `set`, every one sealed, unless `env` has any of `names` already: in one write, so two
+    /// callers at once never make two sets (a template preview's passwords). Whether it set them.
+    pub fn seed_variables(&self, service: &str, env: &str, names: &[&str], set: &BTreeMap<String, String>) -> Result<bool> {
+        let sealed: Vec<(String, String, String)> = set.iter().map(|(k, v)| (k.clone(), self.sealer.seal(&Self::aad(service, env, k), v), reference_of(v))).collect();
+        self.write(|c| {
+            for n in names {
+                if c.query_row("SELECT 1 FROM variables WHERE service = ? AND env = ? AND name = ? AND moved = 0", [service, env, n], |_| Ok(())).optional()?.is_some() {
+                    return Ok(false);
+                }
+            }
+            for (n, s, r) in &sealed {
+                c.execute(
+                    "INSERT INTO variables (service, env, name, sealed, reference, write_only) VALUES (?, ?, ?, ?, ?, 1) ON CONFLICT (service, env, name) DO UPDATE SET sealed = excluded.sealed, reference = excluded.reference, moved = 0, write_only = 1",
+                    [service, env, n, s, r],
+                )?;
+            }
+            Ok(true)
+        })
+    }
+
     /// Where `env`'s variables live ([`EnvStore`]); None: roll apps' own.
     pub fn env_store(&self, service: &str, env: &str) -> Result<Option<EnvStore>> {
         let row = self.db.query_row(

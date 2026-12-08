@@ -6771,7 +6771,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/volume/backups/{bid}/restore": {
       "post": {
-        "description": "Answers `Backup` (the volume as it was; what's there now backed up first under this environment's name; the environment asleep meanwhile). A MySQL, MongoDB or RabbitMQ template's server is then set to this environment's variables once it runs on the restored files (its administrator and link user given their passwords; root signs in with this environment's password, else the backup environment's), by the pass every 10 s, tried again while it fails, and audited as `audit.template.converged`.",
+        "description": "Answers `Backup` (the volume as it was; what's there now backed up first under this environment's name, except a template's preview, never backed up; the environment asleep meanwhile). A MySQL, MongoDB or RabbitMQ template's server is then set to this environment's variables once it runs on the restored files (its administrator and link user given their passwords; root signs in with this environment's password, else the backup environment's), by the pass every 10 s, tried again while it fails, and audited as `audit.template.converged`.",
         "operationId": "postServicesIdEnvironmentsEnvVolumeBackupsBidRestore",
         "parameters": [
           {
@@ -6807,11 +6807,11 @@
               }
             }
           },
-          "description": "`{ from?: string }` (another environment of the service, whose backup `bid` is: seeding staging from production; 404 for one it doesn't have)"
+          "description": "`{ from?: string }` (another environment of the service, whose backup `bid` is: seeding staging from production; 404 for one it doesn't have). `bid` `latest`: its newest. A template's preview (README, \"Templates in previews\") is never seeded from another environment while its preview runs code from outside the repo (403)"
         },
         "responses": {
           "200": {
-            "description": "`Backup` (the volume as it was; what's there now backed up first under this environment's name; the environment asleep meanwhile). A MySQL, MongoDB or RabbitMQ template's server is then set to this environment's variables once it runs on the restored files (its administrator and link user given their passwords; root signs in with this environment's password, else the backup environment's), by the pass every 10 s, tried again while it fails, and audited as `audit.template.converged`"
+            "description": "`Backup` (the volume as it was; what's there now backed up first under this environment's name, except a template's preview, never backed up; the environment asleep meanwhile). A MySQL, MongoDB or RabbitMQ template's server is then set to this environment's variables once it runs on the restored files (its administrator and link user given their passwords; root signs in with this environment's password, else the backup environment's), by the pass every 10 s, tried again while it fails, and audited as `audit.template.converged`"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
