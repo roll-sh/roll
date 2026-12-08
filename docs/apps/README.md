@@ -6035,11 +6035,14 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
   over a nonce roll issued for it (`ssh-keygen -Y sign`, or `roll apps ssh-key-sign <nonce>`), so
   nobody adds someone else's public key as theirs. Keys added before that proof are accepted
   until 2027-03-01 (marked unverified; proving one keeps it). Ed25519, ECDSA and RSA
-  of 2048 bits or more sign in. Security keys (`sk-ssh-ed25519@openssh.com`,
-  `sk-ecdsa-sha2-nistp256@openssh.com`) can be added, proved with a touch, but don't sign in
-  here yet: russh verifies their signatures without handing the listener the user-presence
-  flag, so it couldn't refuse a signature made without a touch, and the listener refuses their
-  algorithms (`KEY_ALGORITHMS`). At most 20 keys, each on one account only (a key on two
+  of 2048 bits or more sign in, and so do security keys (`sk-ssh-ed25519@openssh.com`,
+  `sk-ecdsa-sha2-nistp256@openssh.com`, as GitHub and GitLab take them), proved with a touch
+  when added and signing in only with one: a signature whose user-presence flag (PROTOCOL.u2f's
+  `0x01`) is off is a failed sign-in, as sshd's is. Its application string (`ssh:`) is in what the
+  key signs and in its fingerprint, so a key made for another application is another key. russh
+  doesn't hand a server the signature's flags yet, so roll vendors it with that one field
+  (`vendor/russh/ROLL.md`) until a release does. No key asks for user verification (a PIN)
+  yet: accounts keep no `verify-required` option. At most 20 keys, each on one account only (a key on two
   couldn't say who signed in). The listener finds the key by its SHA-256 fingerprint on every
   connection; a person who can't sign in any more (disabled, deleted, outside the allowed
   domains) has none. It's looked up again before each session a connection opens and every

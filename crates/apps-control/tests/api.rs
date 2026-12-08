@@ -13015,6 +13015,7 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     }
     /// A signer for keys offered and never signed with (a probe).
     struct NoSign;
+    #[derive(Debug)]
     struct Unsigned;
     impl From<russh::SendError> for Unsigned {
         fn from(_: russh::SendError) -> Self {
