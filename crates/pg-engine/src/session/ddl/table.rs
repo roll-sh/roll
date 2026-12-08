@@ -4174,8 +4174,6 @@ impl Ddl<'_, '_> {
             self.cat.put_table(t.clone());
             if t.partkey.is_none() {
                 self.relayout(&t, &t)?;
-                // Its cached insertion target was of the old keys.
-                crate::exec::sizing::invalidated(t.oid, &self.ctx.sess.db);
             }
         }
         self.cat.put_table(t.clone());

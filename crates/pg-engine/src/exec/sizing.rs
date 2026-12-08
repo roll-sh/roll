@@ -5549,10 +5549,22 @@ fn forget_dropped(rf: &mut RelFiles, o: &u32) {
     rf.brin.remove(o);
 }
 
-/// The table's relcache entry was rebuilt: its cached insertion target is forgotten.
+/// The table's relcache entry was rebuilt in every session (a committed change of it:
+/// `catalog::relcache_changes`): each session's cached insertion target is forgotten, as
+/// PostgreSQL's backends drop their SMgrRelation's smgr_targblock when they take the
+/// invalidation.
 pub fn invalidated(table: u32, db: &Database) {
     if let Some(h) = db.relfiles.of(table).write().heaps.get_mut(&table) {
         h.invalidate();
+    }
+}
+
+/// The table's relcache entry was rebuilt in this session alone (its own change, at its
+/// command's end; or its transaction's end, an abort's): this session's insertion target is
+/// forgotten; the others keep theirs until the change commits.
+pub fn forget_own_target(table: u32, db: &Database) {
+    if let Some(h) = db.relfiles.of(table).write().heaps.get_mut(&table) {
+        h.forget_target();
     }
 }
 
@@ -6094,9 +6106,6 @@ pub fn index_built(t: &Table, index: u32, build: bool, prebuilt: Option<(Btree, 
             rf.btrees.insert(index, tree);
         }
         rf.hash_est.insert(index, est);
-        if let Some(h) = rf.heaps.get_mut(&t.oid) {
-            h.invalidate();
-        }
     }
     let indexes = crate::sql::binder::bound_indexes(&Arc::new(t.clone()), ctx)?;
     ensure(t, &indexes, ctx)?;

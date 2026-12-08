@@ -318,3 +318,49 @@ fn fillfactor_of_an_uncommitted_alter_is_its_own() {
     exec(&mut a, "ROLLBACK");
     assert_eq!(rows(&mut b, q), [r#"[Int8(300), Text("930e5adc61ffb025347b4a95f6e18464"), Int4(9)]"#]);
 }
+
+/// Another session's DDL makes this session forget its insertion target (smgr_targblock) once
+/// it commits, not before; as PostgreSQL 18.6 does (the same statements in two psql sessions:
+/// the next wide row goes to page 8 instead of the target, page 3).
+#[test]
+fn insertion_target_forgotten_when_another_sessions_ddl_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    // (A session's insertion target is its thread's, as each connection runs on one of its
+    // own: the other session lives on another thread and takes its statements from here.)
+    let (to_other, rx) = std::sync::mpsc::channel::<String>();
+    let (done, from_other) = std::sync::mpsc::channel::<()>();
+    let other_eng = eng.clone();
+    let other_thread = std::thread::spawn(move || {
+        let mut o = other_eng.connect(2, "postgres", "postgres", "t").unwrap();
+        for sql in rx {
+            exec(&mut o, &sql);
+            done.send(()).unwrap();
+        }
+    });
+    let other = |sql: &str| {
+        to_other.send(sql.to_string()).unwrap();
+        from_other.recv().unwrap();
+    };
+    let page = |s: &mut Session, t: &str, id: i32| rows(s, &format!("SELECT (ctid::text::point)[0]::int FROM {t} WHERE id = {id}"));
+    for (t, ddl) in [("tc", "ALTER TABLE tc SET (fillfactor = 100)"), ("tu", "ALTER TABLE tu SET (fillfactor = 100)"), ("ti", "CREATE INDEX ON ti (id)")] {
+        exec(&mut s, &format!("CREATE TABLE {t} (id int, pad text) WITH (autovacuum_enabled = off); INSERT INTO {t} SELECT i, repeat('a', 100) FROM generate_series(1, 1000) i; DELETE FROM {t} WHERE (ctid::text::point)[0] IN (3, 8, 12); VACUUM {t}"));
+        exec(&mut s, &format!("INSERT INTO {t} VALUES (9000, repeat('z', 1000))"));
+        assert_eq!(page(&mut s, t, 9000), ["[Int4(3)]"], "{t}");
+        if t == "tu" {
+            // (Uncommitted: this session keeps its target; the commit takes it.)
+            other(&format!("BEGIN; {ddl}"));
+            exec(&mut s, &format!("INSERT INTO {t} VALUES (9001, repeat('z', 1000))"));
+            other("COMMIT");
+            exec(&mut s, &format!("INSERT INTO {t} VALUES (9002, repeat('z', 1000))"));
+            assert_eq!([page(&mut s, t, 9001), page(&mut s, t, 9002)], [["[Int4(3)]"], ["[Int4(8)]"]], "{t}");
+        } else {
+            other(ddl);
+            exec(&mut s, &format!("INSERT INTO {t} VALUES (9001, repeat('z', 1000)); INSERT INTO {t} VALUES (9002, repeat('z', 1000))"));
+            assert_eq!([page(&mut s, t, 9001), page(&mut s, t, 9002)], [["[Int4(8)]"], ["[Int4(8)]"]], "{t}");
+        }
+    }
+    drop(to_other);
+    other_thread.join().unwrap();
+}
