@@ -1,7 +1,8 @@
 # A pooled `DATABASE_URL`: transaction-mode pooling in pg-proxy
 
-Status: design only. Nothing here is built. Who builds and owns pg-proxy's pooling is the
-user's decision ("Open questions", 1).
+Status: phase 2 is built, behind rolld's `ROLL_PG_POOLER` (off by default): pg-proxy pools an
+endpoint named `<id>-pooler`, and no connection string names it yet (phase 3). "Built (phase 2)"
+says where the code differs from the design below. roll apps' thread builds it ("Decided", 1).
 
 This is docs/apps/README.md's `## Next` item **A pooled `DATABASE_URL`**. roll apps would put
 `DATABASE_POOLED_URL` beside `DATABASE_URL` on a Postgres link. The pooling itself belongs to
@@ -520,7 +521,7 @@ These are fast, with no Docker, using the message state machine over byte buffer
 ## Phases
 
 1. **This PR:** the design.
-2. **Pooling in pg-proxy**, behind a rolld flag (`ROLL_PG_POOLER`, off by default):
+2. **Pooling in pg-proxy**, behind a rolld flag (`ROLL_PG_POOLER`, off by default). Built:
    - the `-pooler` split;
    - proxy-side SCRAM with `ClientKey` reuse, and `Router::role_secret`;
    - transaction mode, `DISCARD ALL`, prepared statements, reported settings, cancel;
@@ -544,6 +545,63 @@ These are fast, with no Docker, using the message state machine over byte buffer
    - whether `max_connections` and `pool_size` should follow compute size ("Decided", 5).
 
 roll apps' README item stays waiting until phase 3 lands.
+
+## Built (phase 2)
+
+The code: `crates/pg-proxy/src/{scram,pool,relay,pooled}.rs`; pg-control's `Control::role_secret`
+and `end_app_sessions`; rolld's `ROLL_PG_POOLER`. Where it differs from the design above, for the
+pg-engine coordinator's review of what clients see:
+
+- **Protocol 3.2 is spoken to clients**, with a 32-byte cancel key (section 6's first line);
+  backends are opened with 3.0. A client asking for more than 3.2, or for `_pq_.` options, gets
+  `NegotiateProtocolVersion` with 3.2 and the options declined.
+- **A client's `Parse` is always forwarded** under a new name of the proxy's own (`_roll_p<n>`,
+  never reused on a backend), rather than answered with the proxy's own `ParseComplete` when the
+  backend has the same statement: after `DISCARD ALL` a backend has only the current holder's
+  statements, so the shortcut would rarely apply, and a reply of the proxy's own in the middle of
+  a pipeline would have to be ordered against the backend's. A `Close` of a statement is sent as a
+  `Close` of a portal no client names, which answers `CloseComplete` in order and leaves the
+  statement for other clients.
+- **The client's unnamed statement is carried too**: a driver that prepares unnamed and binds in a
+  later `Sync` (pgx's describe-exec) gets it prepared again on its next backend. A simple query
+  drops it, as Postgres does.
+- **Answers the proxy gives itself** (a named statement past the limit, a duplicate name, an unknown
+  statement, `Close` or `Sync` with no backend held) are an `ERROR`, then messages are dropped to
+  the next `Sync`, as Postgres does, when the client holds no backend. Holding one (inside a
+  transaction or mid-pipeline), the backend would have to fail the transaction too, which the proxy
+  can't make it do: the client is closed with that `FATAL` code instead.
+- **At login** a client is told the pool's `ParameterStatus` values when its startup settings match
+  them (tokio-postgres' and libpq's usually do), with no backend; otherwise a backend sets them
+  and reports them, so a bad value is the login's error as directly. Every reported setting the
+  client was told and a later backend says otherwise is told again (`is_superuser` and
+  `session_authorization` after a `SET ROLE` that the reset undid, for one).
+- **Startup parameters**: `extra_float_digits` of 1 or more is taken (every such value prints the
+  same), and `replication` with a false value; anything else outside the reported settings is
+  refused with `0A000`.
+- **Rotation**: `end_app_sessions` leaves the pooled backends' processes to the pool (it passes
+  their pids) and ends the pooled clients that logged in in the window. An idle backend that died
+  anyway is noticed when it's next handed out (it said something, or closed) and replaced.
+- **The superuser and `rolsuper`/`rolreplication` roles** are refused with `28000` only after a
+  valid proof, so the refusal says nothing to someone without the password; a wrong one is
+  `28P01` as for any role.
+- **E2e test 6** tells two projects' backends apart by a row each project's role wrote, not by
+  `system_identifier` (`pg_control_system()` isn't the app role's to call).
+- **The reset stays `DISCARD ALL`** ("Decided", 2), measured against the same reset without
+  `DEALLOCATE ALL` (`Reset::KeepStatements`: `CLOSE ALL`, `SET SESSION AUTHORIZATION DEFAULT`,
+  `RESET ALL`, `UNLISTEN *`, `pg_advisory_unlock_all()`, `DISCARD PLANS`, `DISCARD TEMP`,
+  `DISCARD SEQUENCES`) by `pooled_reset_benchmark` in `crates/pg-control/tests/e2e.rs`: 8 pooled
+  clients, `pool_size` 4, a 0.25 CU compute, each client running three prepared statements in
+  turn, one transaction each, 3 s a run, on the shared dev server (1-minute load about 27 from
+  other work), 2026-12-08:
+
+  | Reset | Run 1 | Run 2 | Run 3 | Median |
+  |---|---|---|---|---|
+  | `DISCARD ALL` | 697 | 659 | 632 | 659 transactions/s |
+  | without `DEALLOCATE ALL` | 476 | 505 | 554 | 505 transactions/s |
+
+  Keeping the statements was 23% slower, not 20% faster: its reset is eight statements where
+  `DISCARD ALL` is one, and preparing a statement again costs less than that. The numbers are
+  noisy (other threads' load), but the order held in every run.
 
 ## Decided (2026-12-08)
 
