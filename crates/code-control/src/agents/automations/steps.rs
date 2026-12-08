@@ -127,7 +127,7 @@ fn quoted(text: &str) -> String {
 }
 
 /// The owner's projects as the relay mirrors them: (machine, project).
-fn projects(code: &Code, owner_id: &str) -> Vec<(String, Project)> {
+pub(crate) fn projects(code: &Code, owner_id: &str) -> Vec<(String, Project)> {
     let rows: Vec<(String, String)> =
         code.db.sql().query("SELECT machine_id, json FROM agent_entities WHERE owner_id = ? AND kind = 'project'", [owner_id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap_or_default();
     rows.into_iter()
@@ -167,7 +167,7 @@ fn thread_of(ctx: &StepContext, configured: Option<&str>) -> Step<(String, Threa
 }
 
 /// A thread's runs, as mirrored, oldest first.
-fn runs_of(code: &Code, machine: &str, thread: &str) -> Vec<agent_proto::Run> {
+pub(crate) fn runs_of(code: &Code, machine: &str, thread: &str) -> Vec<agent_proto::Run> {
     let rows: Vec<String> = code.db.sql().query("SELECT json FROM agent_entities WHERE machine_id = ? AND kind = 'run' AND thread = ?", [machine, thread], |r| r.get(0)).unwrap_or_default();
     let mut runs: Vec<agent_proto::Run> = rows
         .iter()
@@ -181,7 +181,7 @@ fn runs_of(code: &Code, machine: &str, thread: &str) -> Vec<agent_proto::Run> {
 }
 
 /// The agent's last message in a run (bounded).
-fn last_message(code: &Code, machine: &str, thread: &str, run: &str) -> Option<String> {
+pub(crate) fn last_message(code: &Code, machine: &str, thread: &str, run: &str) -> Option<String> {
     let rows: Vec<String> = code
         .db
         .sql()

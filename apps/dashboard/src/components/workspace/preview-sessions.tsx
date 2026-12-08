@@ -363,13 +363,17 @@ export function ProjectSessions({
           </button>
         )}
       </div>
-      {error && <p className="mt-3 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">Sessions didn&apos;t load: {error}</p>}
+      {error && (
+        <p role="alert" className="mt-3 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">
+          Sessions didn&apos;t load: {error}
+        </p>
+      )}
       {!data && !error && (
         <div className="mt-6 text-[12.5px] text-subtle">
           <Connecting shape="lines" rows={2} label="Loading…" />
         </div>
       )}
-      {data && data.sessions.length === 0 && (
+      {data && !error && data.sessions.length === 0 && (
         <p className="mt-4 text-[12.5px] text-subtle">
           {filtered
             ? "No kept session matches."

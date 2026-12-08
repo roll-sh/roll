@@ -57,6 +57,7 @@ export function DialogSheet({
   backdropClassName,
   viewportClassName,
   initialFocus,
+  finalFocus,
   children,
 }: {
   open: boolean;
@@ -77,6 +78,8 @@ export function DialogSheet({
   viewportClassName?: string;
   /** What takes focus when it opens; the default keeps a field that asked for it, else the sheet. */
   initialFocus?: () => HTMLElement | null;
+  /** What takes focus when it has closed; the default is Base UI's (what was focused when it opened). */
+  finalFocus?: () => HTMLElement | null;
   children: ReactNode;
 }) {
   const origin = useRef<{ x: number; y: number } | null>(null);
@@ -127,7 +130,8 @@ export function DialogSheet({
               "outline-none transition-[scale,opacity] duration-200 ease-(--ease-drawer) data-ending-style:scale-98 data-ending-style:opacity-0 data-ending-style:duration-[170ms] data-ending-style:ease-in motion-safe:data-starting-style:scale-98 motion-safe:data-starting-style:opacity-0 motion-reduce:transition-none [-webkit-app-region:no-drag]",
               className,
             )}
-            finalFocus={() => (opener.current?.isConnected ? opener.current : true)}
+            // The caller's choice first; else what had focus as it opened.
+            finalFocus={() => finalFocus?.() ?? (opener.current?.isConnected ? opener.current : true)}
             style={style}
           >
             {children}

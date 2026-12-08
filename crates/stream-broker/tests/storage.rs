@@ -246,8 +246,13 @@ async fn idle_partitions_scale_to_zero_and_wake_on_demand() {
     let mut c = Conn::connect(&tb.addr).await;
     create(&mut c, "idle", &[]).await;
     produce(&mut c, "idle", batch_of(0, 10, None)).await;
-    let part = tb.broker.find_stream("test").unwrap().topic("idle").unwrap().partition(0).unwrap();
+    let topic = tb.broker.find_stream("test").unwrap().topic("idle").unwrap();
+    let part = topic.partition(0).unwrap();
     eventually("unload", || part.loaded().is_none()).await;
+    // Where a closed partition ends comes from the chunk index: asking opens nothing (roll
+    // search's wake sweep asks it of sleeping clusters' topics).
+    assert_eq!(tb.broker.offsets(&topic, &part).unwrap(), (0, 10));
+    assert!(part.loaded().is_none(), "reading its offsets opened it");
     assert_eq!(read_all(&mut c, "idle", 0).await, expected(10));
     assert!(part.loaded().is_some(), "a read opens it again");
     assert_eq!(produce(&mut c, "idle", batch_of(10, 10, None)).await, 10);

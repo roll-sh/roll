@@ -226,6 +226,13 @@ async fn repos_clone_onto_machines_and_new_repos_start_as_projects() {
     // Only the owner's repos, and only ones that exist.
     let (s, v) = w.cmd(json!({ "type": "project.add", "path": "", "clone": { "owner": "acme", "repo": "nope" } })).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    // Another owner's repo, even one the sender reads, doesn't open on acme's machine (a bot's turn
+    // on its asker's own machine is the one exception: `bots.rs`).
+    assert!(w.a.req("POST", "/v1/code/owners", Some(json!({ "name": "other", "kind": "org" })), Some(ADMIN)).await.0.is_success());
+    let (s, v) = w.a.req("POST", "/v1/code/repos", Some(json!({ "owner": "other", "name": "lib", "visibility": "public" })), Some(ADMIN)).await;
+    assert!(s.is_success(), "{v}");
+    let (s, v) = w.cmd(json!({ "type": "project.add", "path": "", "clone": { "owner": "other", "repo": "lib" } })).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
 
     // A new repo, cloned as a project in one step.
     let path = format!("/v1/code/agents/acme/machines/{}/projects", w.machine);
@@ -525,6 +532,7 @@ async fn roll_code_projects_with_auto_pull_follow_their_default_branch() {
     assert!(dir.join("later.txt").exists());
 
     // Agents can't change a project's settings or pull it.
+    w.a.bot("acme", "bot", &[], Some(ADMIN)).await;
     let (s, t) = w.a.req("POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": "agent:bot" })), Some(ADMIN)).await;
     assert_eq!(s, StatusCode::CREATED, "{t}");
     let agent = t["token"].as_str().unwrap();

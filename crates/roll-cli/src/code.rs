@@ -1,8 +1,10 @@
-//! `roll code …`: source control for agents, over the HTTP API (docs/code/http-api.md).
+//! `roll code …`: source control for agents, over the HTTP API (docs/code/http-api.md). The verbs
+//! of a checkout (`roll clone`, `status`, `commit`, `push`, `pull`, `land`, `log`, `show`, `diff`)
+//! and `roll change` are top-level commands: [`checkout`].
 //!
-//! Exit codes agents can branch on: 2 = land conflict, 3 = `work claim` found nothing,
-//! 1 = `name` is unavailable (and every other error, usage errors included: `main` maps clap's
-//! exit 2 to 1 for `roll code`).
+//! Exit codes agents can branch on: 2 = a conflict (landing, or `roll pull`'s rebase), 3 = `work
+//! claim` found nothing, 1 = `name` is unavailable (and every other error, usage errors included:
+//! `main` maps clap's exit 2 to 1 for `roll code` and the verbs).
 
 use crate::login::RollAuth as _;
 use crate::{Api, ago, s};
@@ -14,6 +16,8 @@ use serde_json::{Map, Value, json};
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Component, Path};
 
+mod bots;
+mod checkout;
 pub(crate) mod ci;
 mod runner;
 mod fallback;
@@ -21,6 +25,8 @@ mod host_login;
 mod ops;
 mod review;
 mod reviewer;
+
+pub use checkout::{Verb, is_verb, verb};
 
 #[derive(Subcommand)]
 pub enum Code {
@@ -96,8 +102,6 @@ pub enum Code {
         #[arg(long, short)]
         yes: bool,
     },
-    /// Print the `git clone` URL.
-    CloneUrl { repo: String },
     /// List a directory: `owner/repo[@rev] [path]`.
     Ls {
         repo: String,
@@ -106,29 +110,6 @@ pub enum Code {
     },
     /// Print a file: `owner/repo[@rev] path`.
     Cat { repo: String, path: String },
-    /// First-parent history: `owner/repo[@rev]`.
-    Log {
-        repo: String,
-        /// Only changesets that touch this path.
-        #[arg(long)]
-        path: Option<String>,
-        #[arg(short = 'n', long, default_value_t = 20)]
-        limit: usize,
-    },
-    /// Show a changeset and its diff.
-    Show { repo: String, changeset: String },
-    /// Land files on the default branch in one call: the agent fast path. Exits 2 on conflict.
-    Land {
-        repo: String,
-        #[command(flatten)]
-        edit: EditArgs,
-        /// Ref to land on (default: the repository's default branch).
-        #[arg(long = "ref")]
-        target: Option<String>,
-    },
-    /// Changes (≈ pull requests).
-    #[command(subcommand)]
-    Change(Change),
     /// Report a check on a change: queued, running, success, failure, cancelled or skipped.
     Check {
         /// chg_… or owner/repo#number
@@ -220,6 +201,9 @@ pub enum Code {
     /// Repository webhooks: list, create, update, delete, ping, deliveries, redeliver.
     #[command(subcommand)]
     Webhooks(ops::WebhooksCmd),
+    /// Bots: named AI teammates people mention on changes and issues.
+    #[command(subcommand)]
+    Bot(bots::BotCmd),
     /// Post a commit status for external CI (`roll code status <repo> <rev> success --context ci`),
     /// or show a commit's statuses (`roll code status <repo> <rev>`).
     Status {
@@ -243,8 +227,8 @@ pub enum Code {
         /// chg_… or owner/repo#number
         change: String,
     },
-    /// What `land` and `change create` queued on a repo's host while roll was unreachable (each lands
-    /// through roll, or opens its change, once roll is back).
+    /// What `roll land` and `roll change create` queued on a repo's host while roll was unreachable
+    /// (each lands through roll, or opens its change, once roll is back).
     Queued,
     /// Search a repository's code (default branch).
     Search {
@@ -284,7 +268,7 @@ pub enum Owners {
 #[derive(Args, Default)]
 pub struct EditArgs {
     /// Revision the edits were made against (ref, cs_… or git commit). Conflicts are detected
-    /// against it, so pass what you read.
+    /// against it, so pass what you read. `roll land` without it writes onto the head as it is.
     #[arg(long)]
     base: Option<String>,
     #[arg(long, short)]
@@ -648,8 +632,9 @@ fn files_map(files: &[String], deletes: &[String]) -> anyhow::Result<Map<String,
     Ok(map)
 }
 
-/// The request body for an edit: `{base, message, author?, files}`. `--stdin-json` may supply a
-/// files map, or a whole body whose fields the flags override.
+/// The request body for an edit: `{base?, message, author?, files}`. `--stdin-json` may supply a
+/// files map, or a whole body whose fields the flags override. Without a base the server takes the
+/// head as it is (`roll land`); a change's edits need one ([`change_body`]).
 fn edit_body(e: &EditArgs, stdin: Option<&str>, default_message: Option<&str>) -> anyhow::Result<Map<String, Value>> {
     let mut body = Map::new();
     let mut files = Map::new();
@@ -673,9 +658,6 @@ fn edit_body(e: &EditArgs, stdin: Option<&str>, default_message: Option<&str>) -
     }
     if let Some(b) = &e.base {
         body.insert("base".into(), b.clone().into());
-    }
-    if !body.contains_key("base") {
-        bail!("--base is required: the revision your edits are based on (e.g. main or cs_…)");
     }
     if let Some(m) = e.message.as_deref().or(default_message) {
         body.insert("message".into(), m.into());
@@ -1116,9 +1098,18 @@ fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
 }
 
-/// Print a land result; exits 2 on conflict. Only a 409 with conflicting `paths` is one: a 409
-/// for a change that's already landed or closed is an error (exit 1), not "rebase and retry".
+/// Print a land result; exits 2 on conflict.
 fn land_result(json_out: bool, status: StatusCode, v: &Value) -> anyhow::Result<()> {
+    if land_report(json_out, status, v)? {
+        std::process::exit(2);
+    }
+    Ok(())
+}
+
+/// Print a land result; whether it's a conflict (the caller exits 2). Only a 409 with conflicting
+/// `paths` is one: a 409 for a change that's already landed or closed is an error (exit 1), not
+/// "rebase and retry".
+fn land_report(json_out: bool, status: StatusCode, v: &Value) -> anyhow::Result<bool> {
     let conflict = (status == StatusCode::CONFLICT && v["paths"].is_array()) || v["status"] == "conflict";
     if !conflict && !status.is_success() {
         bail!("{}", err(status, v));
@@ -1149,10 +1140,7 @@ fn land_result(json_out: bool, status: StatusCode, v: &Value) -> anyhow::Result<
             s(&v["generation"])
         );
     }
-    if conflict {
-        std::process::exit(2);
-    }
-    Ok(())
+    Ok(conflict)
 }
 
 pub async fn run(api: &Api, json_out: bool, cmd: Code) -> anyhow::Result<()> {
@@ -1351,11 +1339,6 @@ pub async fn run(api: &Api, json_out: bool, cmd: Code) -> anyhow::Result<()> {
             println!("deleted {}", spec.full());
             return Ok(());
         }
-        Code::CloneUrl { repo } => {
-            let v = c.get(&Spec::parse(&repo)?.path()).await?;
-            println!("{}", s(&v["clone_url"]));
-            return Ok(());
-        }
         Code::Ls { repo, path } => {
             let spec = Spec::parse(&repo)?;
             let rev = spec.rev.clone().unwrap_or_else(|| "HEAD".into());
@@ -1398,68 +1381,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: Code) -> anyhow::Result<()> {
             std::io::stdout().write_all(&data)?;
             return Ok(());
         }
-        Code::Log { repo, path, limit } => {
-            let spec = Spec::parse(&repo)?;
-            let mut q = format!("?limit={limit}");
-            if let Some(r) = &spec.rev {
-                q += &format!("&rev={}", enc(r));
-            }
-            if let Some(p) = &path {
-                q += &format!("&path={}", enc(p));
-            }
-            let v = c.get(&format!("{}/log{q}", spec.path())).await?;
-            if !json_out {
-                for item in v["items"].as_array().into_iter().flatten() {
-                    print_log_line(item);
-                }
-                return Ok(());
-            }
-            v
-        }
-        Code::Show { repo, changeset } => {
-            let spec = Spec::parse(&repo)?;
-            let v = c.get(&format!("{}/changesets/{}", spec.path(), enc(&changeset))).await?;
-            if !json_out {
-                let on = color();
-                println!("{}", paint(on, "1", &format!("changeset {}", s(&v["id"]))));
-                println!("git        {}", s(&v["git_commit"]));
-                let parents: Vec<String> = v["parents"].as_array().into_iter().flatten().map(short).collect();
-                println!("parents    {}", if parents.is_empty() { "-".into() } else { parents.join(" ") });
-                println!("generation {}", s(&v["generation"]));
-                println!("author     {} <{}>  {}", s(&v["author"]["name"]), s(&v["author"]["email"]), when(&v["author"]["time"]));
-                if v["committer"]["name"] != v["author"]["name"] {
-                    println!("committer  {} <{}>", s(&v["committer"]["name"]), s(&v["committer"]["email"]));
-                }
-                println!();
-                for line in s(&v["message"]).lines() {
-                    println!("    {line}");
-                }
-                println!();
-                print_files(&v["files"], true);
-                return Ok(());
-            }
-            v
-        }
-        Code::Land { repo, edit: e, target } => {
-            let spec = Spec::parse(&repo)?;
-            let mut body = edit(&e, None)?;
-            let to_default = target.is_none();
-            if let Some(r) = target {
-                body.insert("ref".into(), r.into());
-            }
-            let (status, v) = match c.send(Method::POST, &format!("{}/land", spec.path()), Some(Value::Object(body.clone()))).await {
-                // A connected repo's land waits on GitHub as a pull request.
-                Err(ref e) if to_default && let Some(down) = fallback::unreachable(e) => {
-                    let title = body.get("message").and_then(Value::as_str).unwrap_or("").lines().next().unwrap_or("").to_string();
-                    return fallback::queue(&c, json_out, &spec, true, &title, &body, down).await;
-                }
-                r => r?,
-            };
-            fallback::learn(&c, &spec).await;
-            return land_result(json_out, status, &v);
-        }
         Code::Queued => return fallback::list(&api.base, json_out),
-        Code::Change(cmd) => return change(&c, json_out, cmd).await,
         Code::Check { change, name, status, url, summary } => {
             const STATES: [&str; 6] = ["queued", "running", "success", "failure", "cancelled", "skipped"];
             if !STATES.contains(&status.as_str()) {
@@ -1514,6 +1436,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: Code) -> anyhow::Result<()> {
         Code::Learnings(cmd) => return reviewer::learnings(&c, json_out, cmd).await,
         Code::Search { repo, query, regex, case, path, limit } => return reviewer::search(&c, json_out, &repo, &query, regex, case, path.as_deref(), limit).await,
         Code::Webhooks(cmd) => return ops::webhooks(&c, json_out, cmd).await,
+        Code::Bot(cmd) => return bots::bot(&c, json_out, cmd).await,
         Code::Status { repo, rev, state, context, url, description } => return ops::status(&c, json_out, &repo, &rev, state, context, url, description).await,
         Code::Blame { repo, path } => return ops::blame(&c, json_out, &repo, &path).await,
         Code::Jobs { change } => return ops::jobs(&c, json_out, &change).await,
@@ -1536,7 +1459,13 @@ pub async fn run(api: &Api, json_out: bool, cmd: Code) -> anyhow::Result<()> {
 fn change_body(changeset: Option<String>, e: &EditArgs, default_message: Option<&str>) -> anyhow::Result<Map<String, Value>> {
     match changeset {
         Some(cs) => Ok(Map::from_iter([("changeset".to_string(), Value::String(cs))])),
-        None => edit(e, default_message),
+        None => {
+            let body = edit(e, default_message)?;
+            if !body.contains_key("base") {
+                bail!("--base is required: the revision your edits are based on (e.g. main or cs_…)");
+            }
+            Ok(body)
+        }
     }
 }
 
@@ -2079,7 +2008,10 @@ mod tests {
         let e = EditArgs { base: Some("main".into()), deletes: vec!["x".into()], ..Default::default() };
         assert_eq!(edit_body(&e, None, Some("title")).unwrap()["message"], "title");
 
-        assert!(edit_body(&EditArgs { message: Some("m".into()), deletes: vec!["x".into()], ..Default::default() }, None, None).is_err());
+        // A change's edits name their base; `roll land` may leave it to the server.
+        let no_base = EditArgs { message: Some("m".into()), deletes: vec!["x".into()], ..Default::default() };
+        assert!(!edit_body(&no_base, None, None).unwrap().contains_key("base"));
+        assert!(change_body(None, &no_base, None).is_err());
         assert!(edit_body(&EditArgs { base: Some("main".into()), deletes: vec!["x".into()], ..Default::default() }, None, None).is_err());
         assert!(edit_body(&EditArgs { base: Some("main".into()), message: Some("m".into()), ..Default::default() }, None, None).is_err());
     }
@@ -2099,15 +2031,6 @@ mod tests {
 
     #[test]
     fn args() {
-        match parse(&["land", "acme/api", "--base", "main", "-m", "msg", "a.rs", "src=b.rs", "--delete", "c.rs"]) {
-            Code::Land { repo, edit, target: None } => {
-                assert_eq!(repo, "acme/api");
-                assert_eq!(edit.files, vec!["a.rs", "src=b.rs"]);
-                assert_eq!(edit.deletes, vec!["c.rs"]);
-                assert_eq!(edit.base.as_deref(), Some("main"));
-            }
-            _ => panic!("land"),
-        }
         match parse(&["work", "claim", "acme/api", "--agent", "claude-1", "--label", "bug", "--lease", "60"]) {
             Code::Work(Work::Claim { agent, labels, lease, .. }) => {
                 assert_eq!((agent.as_str(), labels, lease), ("claude-1", vec!["bug".to_string()], 60));
@@ -2136,14 +2059,6 @@ mod tests {
         assert!(matches!(parse(&["hosts", "token", "acme", "hc_1"]), Code::Hosts { cmd: Some(Hosts::Token { .. }) }));
         assert!(matches!(parse(&["hosts", "list", "acme"]), Code::Hosts { cmd: Some(Hosts::List { .. }) }));
         assert!(T::try_parse_from(["code", "hosts", "add", "acme", "gitlab", "--token", "t"]).is_err(), "never a token on the command line");
-        assert!(T::try_parse_from(["code", "change", "create", "a/b", "-t", "t", "--changeset", "cs_1", "x.rs"]).is_err());
-        assert!(matches!(parse(&["change", "land", "acme/api#3"]), Code::Change(Change::Land { bypass: false, .. })));
-        assert!(matches!(parse(&["change", "land", "acme/api#3", "--bypass"]), Code::Change(Change::Land { bypass: true, .. })));
-        assert!(matches!(parse(&["change", "enqueue", "acme/api#3", "--urgent"]), Code::Change(Change::Enqueue { urgent: true, .. })));
-        assert!(matches!(parse(&["change", "dequeue", "chg_1"]), Code::Change(Change::Dequeue { .. })));
-        assert!(matches!(parse(&["change", "approve", "chg_1"]), Code::Change(Change::Approve { .. })));
-        assert!(matches!(parse(&["change", "draft", "chg_1"]), Code::Change(Change::Draft { .. })));
-        assert!(matches!(parse(&["change", "ready", "chg_1"]), Code::Change(Change::Ready { .. })));
         match parse(&["queue", "acme/api", "--watch"]) {
             Code::Queue { cmd: None, repo: Some(r), watch: true } => assert_eq!(r, "acme/api"),
             _ => panic!("queue show"),

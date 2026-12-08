@@ -7,6 +7,7 @@ use super::store::{self, Filter};
 use crate::api::{Body, Q, stream_key};
 use crate::model::Owner;
 use crate::{Caller, Code, Error, Result, hash_token};
+use code_sql::OptionalExtension;
 use agent_proto::{CommandRequest, ErrorCode, LoginPoll, Mirrored, Reply, State as Snapshot, StreamEvent};
 use axum::Extension;
 use axum::extract::ws::WebSocketUpgrade;
@@ -69,7 +70,7 @@ pub fn routes() -> Router<Arc<Code>> {
 /// Everyone else gets a 404, so they don't learn what's there.
 pub(super) fn readable(code: &Code, caller: &Caller, owner: &str) -> Result<Owner> {
     let o = code.owner_or_404(owner)?;
-    if !Code::owns(caller, &o.id) {
+    if !Code::acts_for(caller, &o.id) {
         return Err(Error::NotFound(format!("owner {owner}")));
     }
     Ok(o)
@@ -80,7 +81,7 @@ pub(super) fn readable(code: &Code, caller: &Caller, owner: &str) -> Result<Owne
 fn drivable(code: &Code, caller: &Caller, owner: &str) -> Result<Owner> {
     let o = code.owner_or_404(owner)?;
     match caller {
-        _ if Code::owns(caller, &o.id) => Ok(o),
+        _ if Code::acts_for(caller, &o.id) => Ok(o),
         Caller::Anonymous => Err(Error::Unauthorized),
         _ => Err(Error::Forbidden(format!("not allowed to drive {owner}'s agents"))),
     }
@@ -350,17 +351,56 @@ struct ThreadsQuery {
     after: Option<u64>,
 }
 
-fn filter(threads: Option<&str>) -> Result<Filter> {
+fn filter(caller: &Caller, threads: Option<&str>) -> Result<Filter> {
     let threads: Vec<String> = threads.unwrap_or("").split(',').map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).collect();
     if threads.len() > MAX_THREADS {
         return Err(Error::Invalid(format!("at most {MAX_THREADS} threads")));
     }
-    Ok(Filter { threads })
+    Ok(Filter { threads, viewer: viewer(caller) })
+}
+
+/// Who reads an owner's agents, for the threads private to one person (a bot's chat and the
+/// agents it starts, docs/code/bots.md, "Agents a bot starts"): the operator sees them all; a
+/// person, only their own; any other token (an org's, a bot's), none.
+pub(crate) fn viewer(caller: &Caller) -> Option<String> {
+    match caller {
+        Caller::Admin => None,
+        Caller::Owner { id, bot: None, .. } => Some(id.clone()),
+        _ => Some(String::new()),
+    }
+}
+
+/// The thread a command acts on: its `thread`, or the thread of the request it answers.
+fn thread_named(code: &Code, owner_id: &str, command: &agent_proto::Command) -> Result<Option<String>> {
+    let v = serde_json::to_value(command).unwrap_or_default();
+    if let Some(t) = v.get("thread").and_then(serde_json::Value::as_str) {
+        return Ok(Some(t.to_string()));
+    }
+    let Some(request) = v.get("request").and_then(serde_json::Value::as_str) else { return Ok(None) };
+    Ok(code
+        .db
+        .sql()
+        .query_row("SELECT thread FROM agent_entities WHERE owner_id = ? AND kind = 'request' AND id = ?", [owner_id, request], |r| r.get::<_, Option<String>>(0))
+        .optional()?
+        .flatten())
+}
+
+/// Refuses a person's command, share or claim on a thread private to someone else, as if it
+/// weren't there.
+pub(crate) fn not_private(code: &Code, caller: &Caller, owner_id: &str, thread: &str) -> Result<()> {
+    let to: Option<String> = code
+        .db
+        .sql()
+        .query_row("SELECT private_to FROM agent_entities WHERE owner_id = ? AND kind = 'thread' AND id = ?", [owner_id, thread], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let f = Filter { threads: Vec::new(), viewer: viewer(caller) };
+    if f.sees(to.as_deref()) { Ok(()) } else { Err(Error::NotFound(format!("thread {thread}"))) }
 }
 
 async fn state(State(code): S, caller: Caller, Path(owner): Path<String>, Q(q): Q<ThreadsQuery>) -> Result<Json<Snapshot>> {
     let o = readable(&code, &caller, &owner)?;
-    let filter = filter(q.threads.as_deref())?;
+    let filter = filter(&caller, q.threads.as_deref())?;
     // Published changes as they are now, before the snapshot takes their threads.
     super::code::follow(&code);
     super::code::follow_owner(&code, &o.id).await;
@@ -396,7 +436,7 @@ fn cursor_of(ev: &StreamEvent) -> Option<u64> {
         | StreamEvent::Automation { cursor, .. }
         | StreamEvent::AutomationRemoved { cursor, .. }
         | StreamEvent::AutomationRun { cursor, .. } => Some(*cursor),
-        StreamEvent::Delta { .. } | StreamEvent::Notice { .. } => None,
+        StreamEvent::Delta { .. } | StreamEvent::Notice { .. } | StreamEvent::BotSession { .. } | StreamEvent::Bot { .. } | StreamEvent::BotRequest { .. } => None,
     }
 }
 
@@ -412,13 +452,16 @@ fn kind_of(ev: &StreamEvent) -> &'static str {
         StreamEvent::AutomationRemoved { .. } => "automation_removed",
         StreamEvent::AutomationRun { .. } => "automation_run",
         StreamEvent::Notice { .. } => "notice",
+        StreamEvent::BotSession { .. } => "bot_session",
+        StreamEvent::Bot { .. } => "bot",
+        StreamEvent::BotRequest { .. } => "bot_request",
     }
 }
 
 impl Stream {
     fn wants(&self, ev: &StreamEvent) -> bool {
         match ev {
-            StreamEvent::Entity(m) => self.filter.wants(&m.entity),
+            StreamEvent::Entity(m) => self.filter.wants(m),
             StreamEvent::Machine { .. }
             | StreamEvent::MachineRemoved { .. }
             | StreamEvent::Canvas { .. }
@@ -426,7 +469,10 @@ impl Stream {
             | StreamEvent::Automation { .. }
             | StreamEvent::AutomationRemoved { .. }
             | StreamEvent::AutomationRun { .. }
-            | StreamEvent::Notice { .. } => true,
+            | StreamEvent::Notice { .. }
+            | StreamEvent::BotSession { .. }
+            | StreamEvent::Bot { .. }
+            | StreamEvent::BotRequest { .. } => true,
             StreamEvent::Delta { delta, .. } => match delta {
                 agent_proto::Delta::Text { thread, .. } | agent_proto::Delta::Output { thread, .. } => self.filter.threads.iter().any(|t| t == thread.as_str()),
                 agent_proto::Delta::Terminal { .. } => true,
@@ -522,7 +568,7 @@ impl Stream {
 /// reconnect with `Last-Event-ID` (or `?after=`) first gets everything after it from the table.
 async fn events(State(code): S, caller: Caller, parts: Parts, Path(owner): Path<String>, Q(q): Q<ThreadsQuery>) -> Result<Response> {
     let o = readable(&code, &caller, &owner)?;
-    let filter = filter(q.threads.as_deref())?;
+    let filter = filter(&caller, q.threads.as_deref())?;
     super::code::follow(&code);
     // Both carry "the newest cursor this client has": resume after the newer of the two (a
     // reconnecting EventSource sends a fresh Last-Event-ID with the URL it first opened). A
@@ -575,6 +621,10 @@ async fn command(
         return Err(Error::Invalid("id must be 1 to 128 characters".into()));
     }
     let m = live_machine(&code, &o, &machine)?;
+    // A thread private to someone else (a bot's chat, its agents) isn't there for this caller.
+    if let Some(thread) = thread_named(&code, &o.id, &req.command)? {
+        not_private(&code, &caller, &o.id, &thread)?;
+    }
     if caller.agent().is_some() {
         let current = match &req.command {
             agent_proto::Command::ThreadConfigure { thread, .. } => {
@@ -604,6 +654,10 @@ async fn command(
             }
         }
         agent_proto::Command::EndpointKey { .. } => return Err(Error::Forbidden("endpoint.key comes from roll's relay only".into())),
+        // A bot's turn carries its token for roll code's MCP: only the bot's own dispatch sends it.
+        agent_proto::Command::BotStart { .. } => return Err(Error::Forbidden("bot.start comes from roll's relay only".into())),
+        // The org's pool is managed only through its routes (docs/code/bots.md §8.2).
+        c if c.is_pool() => return Err(Error::Forbidden("the pool's commands come from roll's relay only".into())),
         agent_proto::Command::GatewayUpstreamKey { .. } => return Err(Error::Forbidden("gateway.upstream_key comes from roll's relay only".into())),
         // The gateway's settings hold no secret; an upstream's key arrives sealed to the host, and
         // a client key leaves it sealed to the machine named by `seal_key` (docs/code/gateway.md).
@@ -694,6 +748,7 @@ async fn take_work(
     Body(b): Body,
 ) -> Result<Response> {
     let o = drivable(&code, &caller, &owner)?;
+    not_private(&code, &caller, &o.id, &thread)?;
     Ok(match super::code::take_work(&code, api.as_ref().map(|e| &e.0), &caller, &fwd, &o, &thread, &b).await? {
         Some(w) => Json(w).into_response(),
         None => StatusCode::NO_CONTENT.into_response(),
@@ -702,6 +757,7 @@ async fn take_work(
 
 async fn drop_work(State(code): S, caller: Caller, Path((owner, thread)): Path<(String, String)>) -> Result<StatusCode> {
     let o = drivable(&code, &caller, &owner)?;
+    not_private(&code, &caller, &o.id, &thread)?;
     super::code::drop_work(&code, &o, &thread).await?;
     Ok(StatusCode::NO_CONTENT)
 }

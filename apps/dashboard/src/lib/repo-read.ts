@@ -5,7 +5,8 @@
  * API's host ever sees that cookie. Each returns `now` so relative times match on both sides.
  */
 
-import { ApiError, isNotFound, type ChangesetSummary, type CodeApi, type RunFilter, type Tree } from "./code-api";
+import { ApiError, isNotFound, type ChangesetSummary, type CodeApi, type Owner, type OwnerProfile, type Repo, type RunFilter, type Tree } from "./code-api";
+import { topRepos } from "./owner-page";
 
 /** The current time in Unix seconds. */
 export const nowSeconds = () => Date.now() / 1000;
@@ -18,6 +19,43 @@ export async function orNull<T>(p: Promise<T>): Promise<T | null> {
     if (isNotFound(e)) return null;
     throw e;
   }
+}
+
+export interface OwnerLanding {
+  /** `owner/name`. */
+  repo: string;
+  id: string;
+  message: string;
+  author: string;
+  at: number;
+}
+
+/** What an owner's page loads. `landings` is an organisation's. */
+export interface OwnerPage {
+  owner: (Owner & { repos: Repo[] }) | null;
+  landings: OwnerLanding[];
+  profile: OwnerProfile | null;
+  now: number;
+}
+
+/**
+ * An owner's page: the owner, the repos this client can read of theirs and their profile
+ * (followers, pins; a person's year of contributions and activity, an organisation's people). An
+ * organisation's also has the newest changesets on the default branches of the repos its Overview
+ * shows (three each), newest first. A repo whose log can't be read is left out of the landings and
+ * a profile that can't be read is null: the page shows what it has, and neither fails it.
+ */
+export async function readOwner(code: CodeApi, name: string): Promise<OwnerPage> {
+  const owner = await orNull(code.owner(name));
+  if (!owner) return { owner, landings: [], profile: null, now: nowSeconds() };
+  const profile = code.ownerProfile(owner.name).catch(() => null);
+  if (owner.kind === "user") return { owner, landings: [], profile: await profile, now: nowSeconds() };
+  const shown = topRepos(owner.repos).filter((r) => r.head);
+  const logs = await Promise.all(shown.map((r) => code.log(r.full_name, { rev: r.default_branch, limit: 3 }).catch(() => null)));
+  const landings = logs
+    .flatMap((log, i) => (log?.items ?? []).map((c) => ({ repo: shown[i].full_name, id: c.id, message: c.message, author: c.author.name, at: c.author.time })))
+    .sort((a, b) => b.at - a.at);
+  return { owner, landings, profile: await profile, now: nowSeconds() };
 }
 
 const README = /^readme(\.(md|markdown|mdx|txt|rst))?$/i;
@@ -59,13 +97,14 @@ export async function readHome(code: CodeApi, repo: string, rev: string) {
   return { dir, landings: log?.items ?? [] };
 }
 
-export type TextInfo = { lines: number; lang: string | null; highlighted: boolean };
+/** `lang` is the highlighter's id; `label` is the language as people write it. */
+export type TextInfo = { lines: number; lang: string | null; label: string | null; highlighted: boolean };
 export type FileView =
   | { kind: "image" }
   | { kind: "binary" }
   | { kind: "large" }
   | { kind: "markdown"; info: TextInfo; doc: Doc | null }
-  | { kind: "code"; info: TextInfo; text: string; tokens: import("./highlight").Token[][] | null };
+  | { kind: "code"; info: TextInfo; text: string; tokens: import("./highlight").Token[][] | null; outline: import("./highlight").FileSymbol[] };
 
 export interface FileData {
   changeset: string | null;
@@ -86,12 +125,13 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
   if (IMAGE.test(path)) return { ...base, view: { kind: "image" } };
   if (binary || size > VIEW_MAX_BYTES) return { ...base, view: { kind: binary ? "binary" : "large" } };
 
-  const { highlight, HIGHLIGHT_MAX_BYTES, languageFor } = await import("./highlight");
+  const { highlightFile, HIGHLIGHT_MAX_BYTES, languageFor, languageName } = await import("./highlight");
   const text = new TextDecoder().decode(blob.bytes);
   const lang = languageFor(path);
-  const info = { lines: text.replace(/\n$/, "").split("\n").length, lang, highlighted: size <= HIGHLIGHT_MAX_BYTES };
+  const info = { lines: text.replace(/\n$/, "").split("\n").length, lang, label: lang && languageName(lang), highlighted: size <= HIGHLIGHT_MAX_BYTES };
   if (MARKDOWN.test(path) && !plain) return { ...base, view: { kind: "markdown", info, doc: await readDoc(code, repo, changeset ?? rev, path) } };
-  return { ...base, view: { kind: "code", info, text, tokens: await highlight(text, lang) } };
+  const lit = await highlightFile(text, lang);
+  return { ...base, view: { kind: "code", info, text, tokens: lit?.tokens ?? null, outline: lit?.outline ?? [] } };
 }
 
 export async function readCommits(code: CodeApi, repo: string, rev: string, path?: string, cursor?: string) {
@@ -142,6 +182,11 @@ export async function readRun(code: CodeApi, repo: string, number: string) {
 
 export async function readWork(code: CodeApi, repo: string) {
   return { items: (await orNull(code.work(repo))) ?? [], now: nowSeconds() };
+}
+
+/** One issue by its number; null where there's none. */
+export async function readWorkItem(code: CodeApi, repo: string, number: number) {
+  return { item: await orNull(code.workItem(repo, number)), now: nowSeconds() };
 }
 
 export type Query = { q: string; regex: boolean; case: boolean; path: string; rev: string };

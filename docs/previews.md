@@ -3816,7 +3816,7 @@ service's: "Notes on every preview", below).
   - **Bounds.** 5 flows a project, 30 steps a flow, 3 checkpoints. A replay waits for each step's
     element up to 5 s (the page may still be loading what the click asked for) and has 20 s for
     all of its steps, the whole flow's. The first step that fails ends it, and fails the flow
-    there (below). A page that breaks while it's taken (a call the browser refuses, a renderer
+    there (below; a failure on timing is tried once more). A page that breaks while it's taken (a call the browser refuses, a renderer
     that crashed, or one that answered nothing for 90 s: its script is stopped) is said as broken
     and the run goes on to the next page; a flow's checkpoint fails its flow there, on a blank
     picture where the page gives none, and its later checkpoints are taken where it stopped. A
@@ -3838,8 +3838,9 @@ service's: "Notes on every preview", below).
     goes no further). roll stopping it before a typed step without its value isn't a failure:
     that checkpoint says only `step`, and the flow is `stopped`.
     - **Each flow's result** on a change's preview is in its visual review
-      (`visual_review.flows[]`: `{name, state, failed?: {step, why}, page?, stop?}`): `passed`,
-      `failed`, `broken_on_main` or `stopped`; and on the flow's last run (`last_run.failed`).
+      (`visual_review.flows[]`: `{name, state, failed?: {step, why}, page?, stop?, retried?:
+      {step, why}}`): `passed`, `failed`, `broken_on_main`, `stopped` or `flaky` (below); and on
+      the flow's last run (`last_run.failed`).
       Main's result for the same steps is the checkpoint's `against.flow_main` (`null`: it
       passed there), read from main's run at the change's merge base, else from main's latest
       run (which replays a flow at once when it's made or edited), whichever replayed the same
@@ -3860,6 +3861,56 @@ service's: "Notes on every preview", below).
     - **Broken on main.** A flow that fails at the same step for the same reason on main's same
       steps is main's, not the change's: `broken_on_main`, said in the sheet, on the change and
       under the checkpoint ("fails the same way on main"), and it holds nothing.
+    - **A flow that fails only on timing is replayed once more** (Playwright's and Cypress's
+      `retries`, Trunk's and BuildPulse's flaky tests). Flows replay the preview's own code on a
+      cold copy of its data (above), so a replay can fail with nothing wrong in the change: a slow
+      first request, an element that comes late, the 20 s spent. Meticulous serves recorded
+      responses, so its replays are deterministic and it needs none of this; roll tells timing
+      apart from a step that can't run, and tries a timing failure once more.
+      - **Timing, or a step that can't run.** A failure is timing (`timing` on its checkpoint's
+        report) when the flow's 20 s ran out, or when a wait ran out (a step's element, an
+        assertion's 5 s) while the page was still loading: a request it sent in the last 10 s
+        still unanswered, or its document not loaded yet. Anything else is a step that can't run
+        and is never tried again: an element that isn't there on a page at rest, an assertion
+        that's false on a page at rest, a page that left the origin, a page that broke while it
+        was taken, a checkpoint the run brought nothing of. The browser decides, where it saw
+        the page (`shot.js`). A page that keeps a request open (polling) reads as loading, so its
+        misses are tried once more, which costs only the second try.
+      - **How.** Once a screenshot run, after its flows' run: the flows that failed on timing are
+        replayed in one more flows' run, on fresh copies of every branch (made and deleted as the
+        first run's are, `<branch>-f` again) by a fresh `<service>@flows`, with the same limits.
+        The flows before the last of them are replayed too, in the same order, so each starts
+        from the data it started from in the first run and in main's (what its digest says);
+        only the flows that failed on timing take the second run's checkpoints, and every other
+        flow keeps its first. Never on the same copy: a flow that placed an order before its 20 s
+        ran out would place a second, and its checkpoint would show two where main's shows one.
+        Never on a warm service, and never with longer limits: the second try starts as cold as
+        the first and main's did, so a change that made the cold start slower, or a flow that now
+        takes 25 s, fails both tries and holds; only chance is forgiven. Not where the flows ran
+        on the preview's own data (roll apps, a branch that can't be copied): a second try would
+        write a second time into what people use, so the failure stands, and the activity says it
+        wasn't tried again and why. Bounded: one more run a screenshot run and never a third try,
+        at most the first run's checkpoints (15) under the same budgets, about 16 s more ("Flows on
+        a copy"), only when a flow failed on timing. A second run that can't be made (a copy that
+        fails, a browser that breaks) leaves the first try's failure standing, said in the
+        activity.
+      - **Flaky.** A flow that failed on timing and passes on its second try is `flaky`: it holds
+        nothing, its checkpoints are the second try's (compared with main's as any are), and its
+        result keeps how the first try failed (`retried: {step, why}`). It's said in the visual
+        review (`visual_review.flows[].state`: in the sheet and the change's preview panel,
+        "passed on its second try; its first failed at step 3: its 20 s were up"), in the
+        activity, and on the flow's last run (`last_run.retried`).
+      - **A timing failure that persists holds**, as any failure does: failed on both tries, it's
+        `failed` at the second try's step and why (`retried` keeps the first's), unless main's
+        same steps fail at the same step the same way (`broken_on_main`, above). Main's result is
+        after its own second try: a flow flaky on main counts as passed there. Holding only where
+        main's same steps passed within the limits was the other way, and it lets a failure
+        through: a change whose page never stops loading at step 2 would pass whenever main is
+        slow at step 9.
+      - **How often.** Each flow keeps its last 20 runs' outcomes (`last_run.recent`: `passed`,
+        `failed`, `flaky` or `stopped`, oldest first), whichever preview ran it, and the flows
+        list says "flaky in 3 of its last 20 runs": a flow that's often flaky wants a wait, or an
+        assertion where it's slow.
 
   - **Whose recordings.** Only a team visitor's: a session (only ever kept for a team visitor), or
     a note's recording that a team visitor's page sent (never a share link's guest's). Never from
@@ -3873,7 +3924,8 @@ service's: "Notes on every preview", below).
     that each change raises. A write that names an older `version` is a 409. Every make, change
     and delete is written to `flow_log` (who, when, which version), which the list answers. A
     flow's last run is on its row: the preview, the head, when, what each checkpoint said, and
-    the data it ran on (`on_copy`, or `own_data`: why it ran on the preview's own).
+    the data it ran on (`on_copy`, or `own_data`: why it ran on the preview's own), how its first
+    try failed where it was tried twice (`retried`), and its last 20 runs' outcomes (`recent`).
     Only people who manage the project's previews make, change or delete flows (roll-access's
     `admin` on the project, as the project's rules are: a project's admins and owners); whoever
     reads the project's previews lists them.
@@ -3887,19 +3939,25 @@ service's: "Notes on every preview", below).
     says "passed" or "failed at step 3: …" in the list, and the editor marks that step. The
     editor adds a check after any step or first ("text is visible", "element is shown",
     "element isn't shown", "URL path is"). The preview's sheet and the change's preview panel list
-    each flow that didn't pass: failed (red), broken on main, or stopped; a failed checkpoint in
-    the review says "failed at step 1" where a page says its percent.
+    each flow that didn't pass: failed (red), broken on main, stopped, or flaky (passed on its
+    second try, with how its first failed); a failed checkpoint in the review says "failed at
+    step 1" where a page says its percent. A flow's last run in the list says when it passed only
+    on its second try, and "flaky in 3 of its last 20 runs" where it was.
   `a_flow_from_a_recording_replays_and_its_checkpoint_is_reviewed`,
   `a_typed_step_without_its_value_is_never_replayed`, `a_forks_preview_runs_no_flow_before_approval`,
   `a_flow_edited_after_a_change_branched_is_no_false_diff`,
   `a_flow_edit_rescreenshots_only_main_and_a_failed_run_waits`,
   `a_failed_flow_holds_the_change_unless_main_fails_the_same_way`,
+  `a_timing_failure_that_passes_on_its_second_try_is_flaky_and_holds_nothing`,
+  `a_step_that_cant_run_is_never_tried_again_and_holds`,
+  `a_timing_failure_that_persists_holds_unless_main_fails_the_same_way`,
   `a_project_at_its_flow_limits_gets_every_checkpoint_taken`,
   `a_flows_given_value_is_masked_in_its_page_and_logs` (`tests/engine.rs`),
   `a_flow_with_several_checkpoints_replays_once`,
   `an_assertion_that_doesnt_hold_fails_the_flow_at_its_step`,
   `a_flows_run_takes_every_checkpoint_at_the_limits`,
-  `a_page_that_breaks_doesnt_drop_the_flows_after_it` (`tests/shot.rs`: the real `shot.js`
+  `a_page_that_breaks_doesnt_drop_the_flows_after_it`,
+  `a_wait_that_runs_out_while_the_page_loads_is_timing` (`tests/shot.rs`: the real `shot.js`
   in Playwright's image, skipped without it), `assertions_go_anywhere_and_stay_bounded`,
   `an_unnamed_password_field_ends_the_flow`, `a_listed_flow_says_a_given_value_is_set_without_it`
   (`flows::tests`), `flow_routes_are_the_project_admins` (`roll-access`'s catalogue),
@@ -4232,7 +4290,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/projects/{project}/hooks` | | `{hooks: [{id, name, branches, created_at, fired_at, made_by}]}` (never their secrets) |
 | `POST /v1/previews/projects/{project}/hooks` | `{name, branches?}` (1–64 characters; globs, `["*"]` by default; at most 20 hooks a project) | 201 `{hook, path}`: `path` is `/v1/previews/hooks/rlb_…`, shown only here (kept as its SHA-256). It's the caller's, as the bypass secret is |
 | `DELETE /v1/previews/projects/{project}/hooks/{hook}` | | 204 |
-| `GET /v1/previews/projects/{project}/flows` | | `{flows: [{id, name, page, steps, recorded, from: {preview, repo?, service?, session?, note?}, by, at, changed_by, changed_at, version, to_give, last_run?: {preview, head, at, failed?: {step, why}, checkpoints: [{page, step?}], on_copy, own_data?}}], log: [{flow, name, what, by, at, version}]}` ("Flows: recorded sessions as regression tests"): the project's flows by name, and the latest 50 makes, changes and deletes (`what`: `made`, `changed` or `deleted`). A typed step's given value is only said to be (`{"type": [selector, {"set": true}]}`). `from.repo` and `from.service`: where it runs (none on a flow made before they were kept: every preview's first service). `to_give`: its typed steps still without a value. `last_run.failed`: the step it failed at (1 on, checkpoints counted) and why, none when it passed or roll stopped it before a value to give. `last_run.on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the preview's own data instead, where what it wrote stays (neither on a run from before flows ran on copies). Read as the project's previews are. MCP: `previews_list_flows` |
+| `GET /v1/previews/projects/{project}/flows` | | `{flows: [{id, name, page, steps, recorded, from: {preview, repo?, service?, session?, note?}, by, at, changed_by, changed_at, version, to_give, last_run?: {preview, head, at, failed?: {step, why}, checkpoints: [{page, step?}], on_copy, own_data?, retried?: {step, why}, recent?: ("passed" | "failed" | "stopped" | "flaky")[]}}], log: [{flow, name, what, by, at, version}]}` ("Flows: recorded sessions as regression tests"): the project's flows by name, and the latest 50 makes, changes and deletes (`what`: `made`, `changed` or `deleted`). A typed step's given value is only said to be (`{"type": [selector, {"set": true}]}`). `from.repo` and `from.service`: where it runs (none on a flow made before they were kept: every preview's first service). `to_give`: its typed steps still without a value. `last_run.failed`: the step it failed at (1 on, checkpoints counted) and why, none when it passed or roll stopped it before a value to give. `last_run.on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the preview's own data instead, where what it wrote stays (neither on a run from before flows ran on copies). `last_run.retried`: its first try failed so on timing and it was replayed once more (without `failed`, it passed then: flaky); `recent`: its last 20 runs' outcomes, oldest first ("A flow that fails only on timing is replayed once more"). Read as the project's previews are. MCP: `previews_list_flows` |
 | `GET /v1/previews/projects/{project}/flows/{flow}` | | `{flow}`: one flow as the list has it, with its typed steps' values, for its editor. 404 for a flow the project hasn't. The project's admins only (roll-access `admin`), as editing it is. No MCP tool: a person's, in the dashboard |
 | `POST /v1/previews/projects/{project}/flows` | `{name, preview, session}` or `{name, preview, note}` (a kept session's `pvs_…` id, or a note with a session replay, on one of the project's previews) | 201 `{flow, said}`: the flow derived from that recording on the server (`said`: what it left out, in words: clicks it couldn't name, a password field it stopped at, steps past 30). 400 for a recording of a fork's preview, a guest's, or another service's than the first, and a name outside `a-z 0-9 -`; 404 for a session or note that isn't the preview's or has no replay; 409 for a name the project has, or a sixth flow. The project's admins only (roll-access `admin`). No MCP tool: a person's step from a replay they watched |
 | `PUT /v1/previews/projects/{project}/flows/{flow}` | `{name?, steps?, version?}` | `{flow}`: renamed, or its steps replaced whole, within what its recording gave (steps taken out, typed values given, waits, checkpoints and assertions (`{"text"}`, `{"present"}`, `{"absent"}`, `{"path"}`, bounded as "What a flow holds" says) added; a click, typing or key on an element the recording didn't name, or an assertion after the last checkpoint, is a 400); its `version` raised. 409 when `version` isn't the flow's. The project's admins only. No MCP tool: a person's edit in the flow's editor |
@@ -4288,7 +4346,7 @@ type Preview = {
   phone_screenshot?: boolean;
   base_change?: { branch: string; percent: number; phone_percent: number | null; head?: string | null; load_ms?: number | null; lcp_ms?: number | null; a11y_added?: number | null; errors_added?: number | null; text?: TextDiff | null; links_added?: number | null; seo_added?: number | null; api?: TextDiff | null; api_breaking?: string[]; api_unread?: boolean; endpoints?: EndpointTime[] /* {path, ms, status, main_ms, shape_changes?: {path, main, now: string | null}[]} */ } | null;
   pages?: PageCheck[];
-  visual_review?: { state: "unchanged" | "changed" | "accepted" | "refused"; reason?: string /* refused: why */; branch: string; percent: number; by: string | null; at: number | null; required: boolean; head: string; pages: { path: string; percent: number; by: string | null; at: number | null; unstable?: boolean; failed?: { step: number; why: string } /* a flow failed at this checkpoint where main's same steps didn't */ }[]; untaken?: number /* stories the change touched its run didn't take: one more page, `stories:untaken` */; flows?: { name: string; state: "passed" | "failed" | "broken_on_main" | "stopped"; failed?: { step: number; why: string }; page?: string; stop?: string }[] } | null;
+  visual_review?: { state: "unchanged" | "changed" | "accepted" | "refused"; reason?: string /* refused: why */; branch: string; percent: number; by: string | null; at: number | null; required: boolean; head: string; pages: { path: string; percent: number; by: string | null; at: number | null; unstable?: boolean; failed?: { step: number; why: string } /* a flow failed at this checkpoint where main's same steps didn't */ }[]; untaken?: number /* stories the change touched its run didn't take: one more page, `stories:untaken` */; flows?: { name: string; state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky"; failed?: { step: number; why: string }; page?: string; stop?: string; retried?: { step: number; why: string } /* its first try failed so on timing: replayed once more */ }[] } | null;
   page_speed?: { now: PageSpeed; before: PageSpeed | null } | null;
   page_health?: { errors: number; first_error: string | null; failed: number; first_failed: string | null } | null;
   page_a11y?: { issues: A11yIssue[]; lang: boolean; title: boolean; seo?: PageSeo | null } | null;

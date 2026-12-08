@@ -3233,8 +3233,8 @@ A tool whose call can wait for a person also takes `approval` (see [Approvals](#
 needs it. A `null` argument is left out, as if it weren't sent (some clients fill every field they
 don't use with one). A tool with fields its route clears (an environment's `egress` or `routes`, a
 domain's redirect, a queue's rate limit) takes `clear`, a list of those fields' names: only a field
-named there is sent as `null`. Tools for products that are off aren't listed. Tools for search, secrets, apps and
-previews are listed once those products are on.
+named there is sent as `null`. Tools for products that are off aren't listed. Tools for search, secrets, apps,
+previews and packages are listed once those products are on.
 
 | tool | what it does | route |
 | --- | --- | --- |
@@ -3481,6 +3481,7 @@ previews are listed once those products are on.
 | `search_list_browser_keys` | A cluster's browser keys that still work: name, indices or application, filter, rate limit, expiry (never the key). | `GET /v1/search/clusters/{cluster}/browser-keys` |
 | `search_browser_key_usage` | One browser key's requests, 429s and other refusals by reason over time (`window` 1h, 24h, 14d), its top users and refused origins. | `GET /v1/search/clusters/{cluster}/browser-keys/{key}/usage` |
 | `search_revoke_browser_key` | Revoke a browser key at once. | `DELETE /v1/search/clusters/{cluster}/browser-keys/{key}` |
+| `search_link_stream` | Index a roll stream's topic through a stream connector: read as the caller on every page (write on the cluster, read on the stream), poison to `<index>-dead-letter`, a sleeping cluster woken when the topic has records past the cursor. | `POST /v1/search/clusters/{cluster}/connectors/roll-stream` |
 | `search_create_inference_endpoint` | An inference endpoint (embeddings, sparse, rerank, completion) whose API key a roll secret holds: read as the caller (reveal), followed on rotation, never in the call or the answer (roll search #1076). | `POST /v1/search/clusters/{cluster}/inference/secrets` |
 | `search_list_inference_secrets` | Inference endpoints keyed by a roll secret, and what each follows (never the value). | `GET /v1/search/clusters/{id}/inference/secrets` |
 | `search_branch_cluster` | A copy-on-write branch of a cluster. | `POST /v1/search/clusters/{cluster}/branches` |
@@ -3859,6 +3860,18 @@ previews are listed once those products are on.
 | `previews_wake` | Start a sleeping preview's services again. | `POST /v1/previews/{id}/wake` |
 | `previews_usage` | What a project's previews used and cost this month. | `GET /v1/previews/projects/{project}/usage` |
 | `previews_delete` | Tear a preview down with its branches. | `DELETE /v1/previews/{id}` |
+| `packages_owner` | An owner's registry: how many packages, the host to push to, the bytes stored (for its managers). | `GET /v1/packages/owners/{owner}` |
+| `packages_list` | An owner's packages the caller can read (`q`, `kind`, `visibility`, `sort`, paged); `deleted=true` lists the trash (managers). | `GET /v1/packages/owners/{owner}/packages` |
+| `packages_get` | A package: kind, visibility, description, tags, versions, pulls, size, retention, the pull command. `name` may hold slashes (`shop/web`). | `GET /v1/packages/owners/{owner}/packages/{name}` |
+| `packages_list_versions` | A package's versions, newest push first (`tagged`, `kind`, paged); an index's children and referrers aren't versions. | `GET /v1/packages/owners/{owner}/packages/{name}/versions` |
+| `packages_get_version` | One manifest: media type, config, layers or children, platforms, annotations, referrers, tags. | `GET /v1/packages/owners/{owner}/packages/{name}/versions/{digest}` |
+| `packages_delete_version` | Delete a manifest and its tags (destructive). | `DELETE /v1/packages/owners/{owner}/packages/{name}/versions/{digest}` |
+| `packages_list_tags` | A package's tags, by name, paged. | `GET /v1/packages/owners/{owner}/packages/{name}/tags` |
+| `packages_untag` | Remove one tag; the version stays. | `DELETE /v1/packages/owners/{owner}/packages/{name}/tags/{tag}` |
+| `packages_pulls` | Pulls a day for the last `days`, and by version. | `GET /v1/packages/owners/{owner}/packages/{name}/pulls` |
+| `packages_set_retention` | Delete untagged versions older than `untagged_days`; clear it to keep every version. | `PUT /v1/packages/owners/{owner}/packages/{name}/retention` |
+| `packages_restore` | Bring a package back from the trash (7 days). | `POST /v1/packages/owners/{owner}/packages/{name}/restore` |
+| `packages_for_repo` | The packages linked to a roll code repo that the caller can read. | `GET /v1/packages/repos/{owner}/{repo}` |
 | `code_…`, `agents_…` | roll code's tools (docs/code/mcp.md), under product names | as there |
 
 ## Next

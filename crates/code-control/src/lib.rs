@@ -5,6 +5,7 @@
 pub mod agents;
 pub mod ai;
 pub mod api;
+pub mod bots;
 pub mod broken;
 pub mod ci;
 pub mod ci_runners;
@@ -15,6 +16,7 @@ pub mod db;
 mod documents;
 pub mod ext;
 pub mod pricing;
+pub mod profile;
 pub mod git;
 pub mod kept;
 pub mod leaks;
@@ -32,13 +34,14 @@ mod render;
 mod revert;
 pub mod review;
 mod service;
+pub mod stars;
 pub mod settings;
 pub mod streams;
 pub mod trackers;
 pub mod webhooks;
 
 pub use ext::{About, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FoundLeak, GrantReach, PreviewBackend, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
-pub use orgs::{OrgAccess, OrgReach, Orgs, RepoPermission};
+pub use orgs::{OrgAccess, OrgPeople, OrgPerson, OrgReach, Orgs, PublicOrg, RepoPermission};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
 
 use axum::Json;
@@ -346,6 +349,10 @@ pub enum Error {
     /// machines quota: 429 or 403), with the limit for the canvas to name and link to billing.
     #[error("{}", .0.describe())]
     PlanLimited(Box<agents::sandbox::PlanLimit>),
+    /// A refusal with a machine-readable `code` beside the message (roll bots' contract,
+    /// docs/code/bots.md §8): the status, the code, the message.
+    #[error("{2}")]
+    Coded(u16, &'static str, String),
     #[error(transparent)]
     Internal(anyhow::Error),
 }
@@ -448,6 +455,10 @@ impl IntoResponse for Error {
                 }
                 return r;
             }
+            Error::Coded(status, code, msg) => {
+                let status = StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_REQUEST);
+                return (status, Json(json!({ "error": msg, "code": code }))).into_response();
+            }
             Error::Internal(e) => {
                 tracing::error!(error = %e, "code request failed");
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "internal error" }))).into_response();
@@ -463,8 +474,10 @@ pub enum Caller {
     Admin,
     /// An owner token: the owner's id and name, and the token's name. A signed-in person's
     /// (`session_caller`) also carries what they reach of their orgs' owners (docs/orgs.md), read
-    /// on the request; an owner token (`rlc_…`) is its owner's alone.
-    Owner { id: String, name: String, token: String, orgs: Orgs },
+    /// on the request; an owner token (`rlc_…`) is its owner's alone. A bot's token
+    /// (`agent:<handle>`, docs/code/bots.md §4.1) carries the bot and its rights, read on the
+    /// request: it owns and manages nothing.
+    Owner { id: String, name: String, token: String, orgs: Orgs, bot: Option<Arc<bots::BotCaller>> },
     /// A review app's token: it reads the repos it's installed on (`repos`; empty: all of its
     /// owner's) and reviews their changes, nothing else.
     App { id: String, owner_id: String, name: String, repos: Arc<Vec<String>> },
@@ -478,6 +491,7 @@ impl Caller {
     /// can't review as anyone else.
     pub fn agent(&self) -> Option<&str> {
         match self {
+            Caller::Owner { bot: Some(b), .. } => Some(b.bot.handle.as_str()),
             Caller::Owner { token, .. } => token.strip_prefix("agent:").map(str::trim).filter(|a| !a.is_empty()),
             _ => None,
         }
@@ -863,19 +877,45 @@ impl Code {
             return Ok(app);
         }
         if !self.config.locked() {
+            // A bot's token is the bot's even here, like an automation's (docs/code/bots.md
+            // §4.1): "everyone is admin" never lifts a bot's limits.
+            if let Some(t) = token
+                && let Some(c) = self.owner_token_caller(t, true)?
+            {
+                return Ok(c);
+            }
             return Ok(Caller::Admin);
         }
         let Some(token) = token else { return Ok(Caller::Anonymous) };
         if self.config.admin_token.as_ref().is_some_and(|admin| constant_eq(token.as_bytes(), admin.as_bytes())) || self.config.operator_token.as_ref().is_some_and(|op| op.matches(token)) {
             return Ok(Caller::Admin);
         }
-        if token.starts_with("rlc_")
-            && let Some((owner_id, token_name)) = self.db.token_owner(&hash_token(token))?
-            && let Some(o) = self.db.owner_by_id(&owner_id)?
-        {
-            return Ok(Caller::Owner { id: o.id, name: o.name, token: token_name, orgs: Orgs::default() });
+        self.owner_token_caller(token, false)?.ok_or(Error::Unauthorized)
+    }
+
+    /// An owner's `rlc_` token as its caller (`None`: no such token; with `bots_only`, also any
+    /// token that isn't a bot's).
+    fn owner_token_caller(&self, token: &str, bots_only: bool) -> Result<Option<Caller>> {
+        if !token.starts_with("rlc_") {
+            return Ok(None);
         }
-        Err(Error::Unauthorized)
+        let Some(t) = self.db.token_owner(&hash_token(token))? else { return Ok(None) };
+        let is_bot = t.bot_id.is_some() || t.name.starts_with("agent:");
+        if bots_only && !is_bot {
+            return Ok(None);
+        }
+        let Some(o) = self.db.owner_by_id(&t.owner_id)? else { return Ok(None) };
+        if t.expires_at.is_some_and(|at| at < db::now()) {
+            return Err(Error::Unauthorized);
+        }
+        // A token named `agent:<handle>` is a bot's (docs/code/bots.md §4.1): one without a
+        // bot is refused, never an agent with the owner's rights.
+        let bot = match (&t.bot_id, is_bot) {
+            (Some(b), _) => Some(self.bot_caller(&o.id, b, t.turn_id.as_deref())?),
+            (None, true) => return Err(bots::bot_deleted()),
+            (None, false) => None,
+        };
+        Ok(Some(Caller::Owner { id: o.id, name: o.name, token: t.name, orgs: Orgs::default(), bot }))
     }
 }
 
@@ -889,7 +929,7 @@ impl Code {
         }
         let Some(id) = &user.code_owner else { return Ok(Caller::Anonymous) };
         Ok(match self.db.owner_by_id(id)? {
-            Some(o) => Caller::Owner { id: o.id, name: o.name, token: SESSION_TOKEN_NAME.into(), orgs: self.orgs_of(&user.user)? },
+            Some(o) => Caller::Owner { id: o.id, name: o.name, token: SESSION_TOKEN_NAME.into(), orgs: self.orgs_of(&user.user)?, bot: None },
             None => Caller::Anonymous,
         })
     }

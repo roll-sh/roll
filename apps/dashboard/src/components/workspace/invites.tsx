@@ -6,7 +6,7 @@ import { orgsApi, type OrgInvite } from "@/lib/orgs-api";
 import { addOrg, loadOrgs } from "@/lib/org-scope";
 import { workspaceApi, type Invite } from "@/lib/workspace-api";
 import { loadWorkspace } from "@/lib/workspace-store";
-import { Monogram } from "../repo/avatar";
+import { Portrait } from "../repo/avatar";
 import { btn, Connecting, EmptyPanel, ErrorNote, panel, primary } from "../ui";
 
 const when = (ms: number) => new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
@@ -166,7 +166,7 @@ export function Invites({ token: linked, orgToken: orgLinked }: { token?: string
             <ul className="divide-y divide-line">
               {orgList.map((i) => (
                 <li key={i.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3 text-[13px]">
-                  <Monogram name={i.org_name} size={24} org />
+                  <Portrait name={i.org_name} size={24} org />
                   <span title={i.org_name} className="min-w-0 flex-1 truncate font-medium">
                     {i.org_name}
                   </span>

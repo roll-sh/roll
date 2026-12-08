@@ -82,7 +82,7 @@ export function BillingUsage({ owner, busy, run }: { owner: string; busy: string
   const capDirty = billing && (capValue !== billing.monthly_cap_usd || onCap !== billing.on_cap);
 
   return (
-    <section id="billing" className="scroll-mt-24">
+    <section id="billing" className="scroll-mt-36">
       <Panel
         title="Billing & usage"
         aside={

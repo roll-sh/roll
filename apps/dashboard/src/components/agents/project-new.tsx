@@ -834,7 +834,7 @@ function NewRepo({ machine, onAdded, onCloneInstead, initialName = "" }: Step & 
           Create and clone
         </button>
       </div>
-      {!demo && <p className="text-[11.5px] text-subtle">An empty roll code repo, cloned onto {machine.name}. Agents publish their work to it as changes.</p>}
+      {!demo && <p className="text-[11.5px] text-subtle">An empty roll code repo, cloned onto {machine.name}. Agents publish their work to it as pull requests.</p>}
       {error && <Problem>{error}</Problem>}
     </form>
   );

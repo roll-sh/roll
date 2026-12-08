@@ -38,6 +38,7 @@ async fn world() -> World {
         }
     };
     let owner = mint("acme", "me").await;
+    a.bot("acme", "bot", &[], Some(ADMIN)).await;
     let agent = mint("acme", "agent:bot").await;
     let url = a.serve().await;
     World { a, url, owner, agent }

@@ -2486,6 +2486,22 @@ export class DemoOwner implements AgentsTransport {
       case "gateway.upstream_key":
       case "endpoint.key":
         return { type: "error", code: "invalid", message: "endpoint.key comes from roll's relay only" };
+      case "bot.start":
+        return { type: "error", code: "invalid", message: "bot.start comes from roll's relay only" };
+      case "pool.setup":
+      case "pool.settings":
+      case "pool.status":
+      case "pool.signin.start":
+      case "pool.signin.finish":
+      case "pool.signin.status":
+      case "pool.signin.cancel":
+      case "pool.account.set":
+      case "pool.account.remove":
+      case "pool.client":
+      case "pool.client.revoke":
+      case "pool.cooldown.reset":
+      case "pool.remove":
+        return { type: "error", code: "invalid", message: "the pool's commands come from roll's relay only" };
       case "endpoint.check": {
         const e = this.machines.get(machine)?.info?.settings?.endpoints?.find((x) => x.id === c.endpoint);
         if (!e) return notFound("endpoint");

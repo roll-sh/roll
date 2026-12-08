@@ -222,10 +222,17 @@ async fn file(a: &App, path: &str) -> Option<String> {
 async fn batches_land_together_in_fifo_order() {
     let runner = Arc::new(QueueRunner::default());
     let a = queue_app("", runner.clone()).await;
+    // The last change is queued by a person: its landing is theirs (the rest are the admin's).
+    let ada = a.code.create_user_owner("ada", "Ada").unwrap().unwrap();
+    let ada = Caller::Owner { id: ada, name: "ada".into(), token: code_control::SESSION_TOKEN_NAME.into(), orgs: Default::default(), bot: None };
+    let repo = a.code.find_repo("acme", "api").unwrap();
     let mut ids = Vec::new();
     for i in 0..5 {
         let c = change(&a, &format!("change {i}"), json!({ format!("f/{i}"): { "content": format!("{i}\n") } })).await;
-        let v = enqueue(&a, &c, "normal").await;
+        let v = match i {
+            4 => a.code.enqueue(&repo, &a.code.change_or_404(&id(&c)).unwrap(), code_control::model::Lane::Normal, &ada).await.unwrap(),
+            _ => enqueue(&a, &c, "normal").await,
+        };
         assert_eq!(v["position"], i + 1);
         assert_eq!(v["change"]["state"], "queued");
         assert!(v["queue_id"].as_str().unwrap().starts_with("qe_"));
@@ -251,6 +258,7 @@ async fn batches_land_together_in_fifo_order() {
         assert_eq!(c["queue"]["state"], "landed");
         assert_eq!(file(&a, &format!("f/{i}")).await.as_deref(), Some(format!("{i}\n").as_str()));
     }
+    assert_eq!(a.ok("GET", "/v1/code/owners/ada/profile", None).await["totals"], json!({ "landings": 1, "agent_landings": 0, "changes": 0, "reviews": 0 }), "a queued change's landing counts for whoever queued it");
     let q = queue(&a).await;
     assert_eq!(q["stats"]["landed_1h"], 5);
     assert_eq!(q["recent"].as_array().unwrap().len(), 5);
@@ -559,18 +567,18 @@ async fn blockers_keep_changes_out_of_the_queue() {
     let c = a.ok("POST", &format!("{P}/changes"), Some(json!({ "title": "wip", "message": "wip", "draft": true, "files": { "w": { "content": "w\n" } } }))).await;
     assert_eq!(c["draft"], true);
     let kinds = |v: &Value| v["blockers"].as_array().unwrap().iter().map(|b| b["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-    let c = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
+    let c = a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await;
     assert_eq!(kinds(&c), ["draft", "checks"]);
     let (s, v) = a.req("POST", &format!("/v1/code/changes/{}/enqueue", id(&c)), None, None).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(kinds(&v), ["draft", "checks"]);
     assert!(v["error"].as_str().unwrap().contains("draft"));
-    let c = a.ok("PATCH", &format!("/v1/code/changes/{}", id(&c)), Some(json!({ "draft": false, "title": "ready now" }))).await;
+    let c = a.ok("PATCH", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), Some(json!({ "draft": false, "title": "ready now" }))).await;
     assert_eq!((c["draft"].clone(), c["title"].clone()), (json!(false), json!("ready now")));
     assert_eq!(kinds(&c), ["checks"]);
     assert!(c["blockers"][0]["message"].as_str().unwrap().contains("ci (not run)"));
     a.ok("POST", &format!("/v1/code/changes/{}/checks", id(&c)), Some(json!({ "name": "ci", "status": "success" }))).await;
-    let c = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
+    let c = a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await;
     assert_eq!(c["blockers"], json!([]));
     // Its preview's project requires a visual review: pages that differ from main wait for
     // someone to accept them, then it's free.
@@ -630,7 +638,7 @@ async fn blockers_keep_changes_out_of_the_queue() {
         }),
     };
     a.code.report_environment(&id(&c), Some(&preview("changed", None))).unwrap();
-    let v = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
+    let v = a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await;
     assert_eq!(kinds(&v), ["visual"]);
     // A flow that failed on its preview where main's didn't says which, and where.
     let mut failed = preview("changed", None);
@@ -642,10 +650,10 @@ async fn blockers_keep_changes_out_of_the_queue() {
     // Its own author's acceptance doesn't count; someone else's does.
     let author = v["author"].as_str().unwrap().to_string();
     a.code.report_environment(&id(&c), Some(&preview("accepted", Some(&author)))).unwrap();
-    let v = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
+    let v = a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await;
     assert_eq!(kinds(&v), ["visual"], "{v}");
     a.code.report_environment(&id(&c), Some(&preview("accepted", Some("someone-else")))).unwrap();
-    let c = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
+    let c = a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await;
     assert_eq!(c["blockers"], json!([]));
     // Pushed again: an acceptance of an earlier head doesn't free this one until it's compared.
     let mut pushed = preview("accepted", Some("someone-else"));
@@ -653,10 +661,10 @@ async fn blockers_keep_changes_out_of_the_queue() {
     e.head = c["head"].as_str().map(Into::into);
     e.visual_review.as_mut().unwrap().head = Some("cs_earlier".into());
     a.code.report_environment(&id(&c), Some(&pushed)).unwrap();
-    assert_eq!(kinds(&a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await), ["visual"], "accepted at an earlier head");
+    assert_eq!(kinds(&a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await), ["visual"], "accepted at an earlier head");
     pushed.environment.as_mut().unwrap().visual_review.as_mut().unwrap().head = c["head"].as_str().map(Into::into);
     a.code.report_environment(&id(&c), Some(&pushed)).unwrap();
-    assert_eq!(a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await["blockers"], json!([]), "accepted at its head");
+    assert_eq!(a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await["blockers"], json!([]), "accepted at its head");
     a.code.report_environment(&id(&c), Some(&preview("accepted", Some("someone-else")))).unwrap();
     // Required regressions against main's preview wait the same way: its author's acceptance
     // doesn't count, someone else's does.
@@ -670,14 +678,14 @@ async fn blockers_keep_changes_out_of_the_queue() {
         p
     };
     a.code.report_environment(&id(&c), Some(&regressed(None))).unwrap();
-    assert_eq!(kinds(&a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await), ["regressions"]);
+    assert_eq!(kinds(&a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await), ["regressions"]);
     // Not compared at its head isn't clean: it waits too.
     a.code.report_environment(&id(&c), Some(&regressed(Some("not compared")))).unwrap();
-    assert_eq!(kinds(&a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await), ["regressions"]);
+    assert_eq!(kinds(&a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await), ["regressions"]);
     a.code.report_environment(&id(&c), Some(&regressed(Some(&author)))).unwrap();
-    assert_eq!(kinds(&a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await), ["regressions"]);
+    assert_eq!(kinds(&a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await), ["regressions"]);
     a.code.report_environment(&id(&c), Some(&regressed(Some("someone-else")))).unwrap();
-    let c = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
+    let c = a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await;
     assert_eq!(c["blockers"], json!([]));
     // Required browser checks (production's, on its preview's head) wait while one fails or runs.
     let checked = |state: &str| {
@@ -690,19 +698,19 @@ async fn blockers_keep_changes_out_of_the_queue() {
     };
     for state in ["failed", "pending"] {
         a.code.report_environment(&id(&c), Some(&checked(state))).unwrap();
-        assert_eq!(kinds(&a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await), ["browser"], "{state}");
+        assert_eq!(kinds(&a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await), ["browser"], "{state}");
     }
     // A new head has none until they're read there: that isn't production having none.
     let mut unread = checked("passed");
     let e = unread.environment.as_mut().unwrap();
     (e.browser_checks, e.browser_checks_read) = (Vec::new(), false);
     a.code.report_environment(&id(&c), Some(&unread)).unwrap();
-    assert_eq!(kinds(&a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await), ["browser"], "not read at its head yet");
+    assert_eq!(kinds(&a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await), ["browser"], "not read at its head yet");
     unread.environment.as_mut().unwrap().browser_checks_read = true;
     a.code.report_environment(&id(&c), Some(&unread)).unwrap();
-    assert_eq!(a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await["blockers"], json!([]), "read, and production has none");
+    assert_eq!(a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await["blockers"], json!([]), "read, and production has none");
     a.code.report_environment(&id(&c), Some(&checked("passed"))).unwrap();
-    let c = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
+    let c = a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await;
     assert_eq!(c["blockers"], json!([]));
     // A required release check waits for the rehearsal at its head, then on main's code on its
     // migrated data.
@@ -716,22 +724,22 @@ async fn blockers_keep_changes_out_of_the_queue() {
     };
     for (ok, broke) in [(None, false), (Some(false), false), (Some(true), true)] {
         a.code.report_environment(&id(&c), Some(&released(ok, broke))).unwrap();
-        assert_eq!(kinds(&a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await), ["release"], "{ok:?} {broke}");
+        assert_eq!(kinds(&a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await), ["release"], "{ok:?} {broke}");
     }
     // Not settled at its head yet (main's code on its data runs before it settles): it waits.
     let mut converging = released(Some(true), false);
     converging.environment.as_mut().unwrap().state = "updating".into();
     a.code.report_environment(&id(&c), Some(&converging)).unwrap();
-    assert_eq!(kinds(&a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await), ["release"], "still converging");
+    assert_eq!(kinds(&a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await), ["release"], "still converging");
     a.code.report_environment(&id(&c), Some(&released(Some(true), false))).unwrap();
-    let c = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
+    let c = a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await;
     assert_eq!(c["blockers"], json!([]));
     enqueue(&a, &c, "normal").await;
     // Marking a queued change draft takes it out.
-    let c = a.ok("PATCH", &format!("/v1/code/changes/{}", id(&c)), Some(json!({ "draft": true }))).await;
+    let c = a.ok("PATCH", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), Some(json!({ "draft": true }))).await;
     assert_eq!(c["state"], "open");
     assert_eq!(queue(&a).await["stats"]["depth"], 0);
-    let (s, _) = a.req("PATCH", &format!("/v1/code/changes/{}", id(&c)), Some(json!({ "draft": "yes" })), None).await;
+    let (s, _) = a.req("PATCH", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), Some(json!({ "draft": "yes" })), None).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 
     // An untrusted change (a fork's pull request) needs a writer to approve its head.
@@ -795,20 +803,20 @@ async fn a_change_that_adds_a_secrets_value_is_blocked_until_it_is_removed() {
     a.code.set_secret_env(Arc::new(FakeSecrets));
     let c = change(&a, "config", json!({ "config.js": { "content": "export const port = 8080;\nconst stripe = \"sk_live_51Hx9Q2\";\n" } })).await;
     let leak = |v: &Value| v["blockers"].as_array().unwrap().iter().find(|b| b["kind"] == "secret_leak").cloned();
-    let c = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
+    let c = a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await;
     assert_eq!(leak(&c).unwrap()["message"], "adds the value of STRIPE_KEY (production): rotate it and remove it from the change");
     assert_eq!((leak(&c).unwrap()["key"].clone(), leak(&c).unwrap()["environments"].clone()), (json!("STRIPE_KEY"), json!(["production"])), "where to fix it");
     let (s, v) = a.req("POST", &format!("/v1/code/changes/{}/enqueue", id(&c)), None, None).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(leak(&v).is_some() && !v.to_string().contains("sk_live_51Hx9Q2"), "{v}");
     let c = a.ok("POST", &format!("/v1/code/changes/{}/revise", id(&c)), Some(json!({ "message": "config", "files": { "config.js": { "content": "const stripe = process.env.STRIPE_KEY;\nconst dsn = process.env.SENTRY_DSN;\n" } } }))).await;
-    let c = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
+    let c = a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await;
     assert_eq!(leak(&c), None);
     // A variable it starts reading that an environment lacks: a notice, never a blocker. Not on a
     // public repo, where anyone could guess names in a diff to learn what roll secrets holds.
     assert_eq!(c["notices"], Value::Null);
     a.ok("PATCH", P, Some(json!({ "visibility": "private" }))).await;
-    let c = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
+    let c = a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await;
     assert_eq!(c["notices"], json!([{ "kind": "secret_missing", "message": "reads SENTRY_DSN, which isn't set in every roll secrets environment", "key": "SENTRY_DSN" }]));
     assert!(!c["blockers"].as_array().unwrap().iter().any(|b| b["kind"] == "secret_missing"));
 
@@ -839,7 +847,7 @@ async fn a_credential_roll_secrets_doesnt_hold_is_a_notice_or_by_roll_toml_a_blo
     let a = queue_app("", Arc::new(QueueRunner::default())).await;
     a.code.set_secret_env(Arc::new(FakeSecrets));
     let c = change(&a, "deploy", files.clone()).await;
-    let c = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
+    let c = a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await;
     // A notice by default, naming kind, file and line; the placeholder isn't one.
     let found = unstored(&c, "notices");
     assert_eq!(found.len(), 1, "{c}");
@@ -850,7 +858,7 @@ async fn a_credential_roll_secrets_doesnt_hold_is_a_notice_or_by_roll_toml_a_blo
     let fp = found[0]["fingerprint"].as_str().unwrap().to_string();
     for allow in ["# fixtures\ndeploy.*\n".to_string(), format!("{fp}\n")] {
         a.ok("POST", &format!("{P}/land"), Some(json!({ "message": "allow", "files": { ".roll/secrets-allow": { "content": allow } }, "bypass": true }))).await;
-        let c = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
+        let c = a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await;
         assert!(unstored(&c, "notices").is_empty(), "{allow}: {c}");
     }
 
@@ -914,7 +922,7 @@ async fn a_credential_that_still_works_ranks_first_and_says_live() {
     // The check runs in the background: the notices say what it found once it answered.
     let mut notices = Value::Null;
     for _ in 0..100 {
-        let v = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
+        let v = a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await;
         notices = v["notices"].clone();
         if notices.as_array().is_some_and(|n| n.iter().filter(|b| b["validity"].is_object()).count() == 3) {
             break;
@@ -936,7 +944,7 @@ async fn a_credential_that_still_works_ranks_first_and_says_live() {
     let c = change(&b, "old", json!({ "old.py": { "content": format!("old = \"{dead}\"\n") } })).await;
     let mut v = Value::Null;
     for _ in 0..100 {
-        v = b.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
+        v = b.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await;
         if v["notices"].as_array().is_some_and(|n| n.iter().any(|b| b["validity"]["result"] == "invalid")) {
             break;
         }
@@ -1041,7 +1049,7 @@ fn in_process_secrets(dir: &Path, owner: &str) -> (Arc<roll_secrets::Secrets>, S
 /// A change that adds an AWS key at deploy.py:2, and its `secret_unstored` notice's fingerprint.
 async fn unstored_change(a: &App, aws: &str) -> (String, String) {
     let c = change(a, "deploy", json!({ "deploy.py": { "content": format!("import os\naws_access_key_id = \"{aws}\"\n") } })).await;
-    let c = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
+    let c = a.ok("GET", &format!("/v1/code/changes/{}", c["id"].as_str().unwrap()), None).await;
     let n = c["notices"].as_array().into_iter().flatten().find(|n| n["kind"] == "secret_unstored").unwrap_or_else(|| panic!("{c}"));
     (id(&c), n["fingerprint"].as_str().unwrap().to_string())
 }
@@ -2508,4 +2516,44 @@ async fn an_outside_report_of_an_older_revision_isnt_read() {
     // What an old node's revise does: the revision moves, `check_reports` isn't touched.
     a.code.db.sql().execute("UPDATE changes SET revision = revision + 1 WHERE id = ?", [c.id.as_str()]).unwrap();
     assert!(a.code.db.checks(&c.id).unwrap().iter().all(|k| k.name != "lint"), "a report of an older revision counts for nothing");
+}
+
+/// docs/code/bots.md §4.3: a change with a changeset a bot wrote holds (`bot_authored`) until a
+/// person with write access approves it at its current revision. The bot can't approve or land it
+/// itself, and a new revision by the bot needs approving again.
+#[tokio::test]
+async fn a_bots_change_needs_a_persons_approval() {
+    let a = app(Some("root"));
+    let root = Some("root");
+    a.code.create_user_owner("ana", "Ana").unwrap().unwrap();
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "ana", "name": "web" })), root).await;
+    a.req("POST", "/v1/code/repos/ana/web/land", Some(json!({ "message": "init", "files": { "a.txt": { "content": "a\n" } } })), root).await;
+    a.bot("ana", "rev", &["ana/web"], root).await;
+    let token = |name: &'static str| {
+        let a = &a;
+        async move { a.req("POST", "/v1/code/owners/ana/tokens", Some(json!({ "name": name })), root).await.1["token"].as_str().unwrap().to_string() }
+    };
+    let (ana, bot) = (token("laptop").await, token("agent:rev").await);
+    let kinds = |v: &Value| v["blockers"].as_array().unwrap().iter().map(|b| b["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let (s, c) = a.req("POST", "/v1/code/repos/ana/web/changes", Some(json!({ "title": "fix", "message": "fix", "files": { "a.txt": { "content": "b\n" } } })), Some(&bot)).await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    let path = format!("/v1/code/changes/{}", c["id"].as_str().unwrap());
+    let c = a.req("GET", &path, None, Some(&ana)).await.1;
+    assert_eq!(kinds(&c), ["bot_authored"], "{c}");
+    assert!(c["blockers"][0]["message"].as_str().unwrap().starts_with("Written by @rev"), "{c}");
+    // The bot neither approves nor lands.
+    let (s, v) = a.req("POST", &format!("{path}/reviews"), Some(json!({ "verdict": "approve" })), Some(&bot)).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("bot_approve")), "{v}");
+    let (s, v) = a.req("POST", &format!("{path}/land"), Some(json!({})), Some(&bot)).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("bot_land")), "{v}");
+    assert_ne!(a.req("POST", &format!("{path}/land"), Some(json!({})), Some(&ana)).await.0, StatusCode::OK, "held until a person approves");
+    // Ana approves: it may land. A new revision by the bot needs her again.
+    assert_eq!(a.req("POST", &format!("{path}/reviews"), Some(json!({ "verdict": "approve" })), Some(&ana)).await.0, StatusCode::CREATED);
+    assert!(kinds(&a.req("GET", &path, None, Some(&ana)).await.1).is_empty());
+    let (s, v) = a.req("POST", &format!("{path}/revise"), Some(json!({ "message": "fix v2", "files": { "a.txt": { "content": "c\n" } } })), Some(&bot)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(kinds(&a.req("GET", &path, None, Some(&ana)).await.1), ["bot_authored"]);
+    assert_eq!(a.req("POST", &format!("{path}/reviews"), Some(json!({ "verdict": "approve" })), Some(&ana)).await.0, StatusCode::CREATED);
+    let (s, v) = a.req("POST", &format!("{path}/land"), Some(json!({})), Some(&ana)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
 }

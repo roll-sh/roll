@@ -354,6 +354,7 @@ impl Host {
             usage: Usage::default(),
             context: None,
             error: None,
+            limit: None,
         };
         let run_id = run.id.clone();
         thread.run_count = ordinal;
@@ -508,7 +509,39 @@ impl Host {
             },
             mcp: vec![self.mcp.session_server(&t.id)],
             instructions: Some(super::instructions::for_thread(t)),
+            isolated: false,
+            provider: None,
         };
+        // A bot's turn: roll code's MCP server with the turn's token instead of this daemon's own
+        // (both are `roll`; a bot delegates through roll code, docs/code/bots.md §6), and none of
+        // the checkout's own config (§7.1).
+        if let Some(bot) = &rt.private.bot {
+            cfg.mcp = vec![crate::provider::McpServer { name: bot.mcp.name.clone(), url: bot.mcp.url.clone(), headers: bot.mcp.headers.clone().into_iter().collect() }];
+            // Agents it may start (docs/code/bots.md, "Agents a bot starts"): this daemon's
+            // orchestrator, as `agents` beside roll code's `roll`.
+            if bot.agents > 0 {
+                let mut agents = self.mcp.session_server(&t.id);
+                agents.name = crate::mcp::BOT_SERVER_NAME.into();
+                cfg.mcp.push(agents);
+            }
+            cfg.isolated = bot.isolated;
+            // On the org's pool: the pool is the provider's endpoint for this session, in place of
+            // the machine's own (whose key must never reach the pool's host).
+            if let Some(pool) = &bot.pool {
+                cfg.provider = Some(self.pool_use(&t.provider, pool)?);
+                cfg.env = Vec::new();
+            }
+        }
+        // An agent a bot started: the bot's isolation and pool, and no MCP server (it can't act in
+        // roll code, and it starts no agents of its own).
+        if let Some(child) = &rt.private.bot_child {
+            cfg.mcp = Vec::new();
+            cfg.isolated = child.isolated;
+            if let Some(pool) = &child.pool {
+                cfg.provider = Some(self.pool_use(&t.provider, pool)?);
+                cfg.env = Vec::new();
+            }
+        }
         // A fork's first session settles how it gets its parent's conversation.
         let settling = cfg.resume.is_none() && matches!(rt.private.transfer, Some(super::Transfer::Pending { .. }));
         if settling && caps.fork {
@@ -799,6 +832,12 @@ impl Host {
             }
             // The account's, not the thread's: it goes on the provider's info.
             ProviderEvent::UsageLimits(limits) => self.usage_limits(&rt.thread.provider, &limits),
+            // The run's: kept if the turn it ends fails (`finish_run`).
+            ProviderEvent::PlanLimit { resets_at } => {
+                if let Some(active) = rt.active.as_mut() {
+                    active.run.limit = Some(agent_proto::RunLimit { resets_at });
+                }
+            }
             ProviderEvent::Exited { error } => {
                 rt.live = None;
                 rt.generation += 1;
@@ -1029,6 +1068,9 @@ impl Host {
         run.status = status;
         run.completed_at = Some(at);
         run.error = error.clone();
+        if status != RunStatus::Failed {
+            run.limit = None;
+        }
         run.usage = active.usage_done;
         if rt.git && rt.private.head.is_some() {
             match self.capture(rt, run.ordinal, Some(run.id.clone())).await {
@@ -1066,6 +1108,11 @@ impl Host {
         self.put(batch)?;
         self.save_private(rt)?;
         rt.idle_since = Some(at);
+        // A bot's turn is over when its run is (docs/code/bots.md, "Agents a bot starts"): the
+        // agents it started stop with it, after this lock is let go.
+        if rt.private.bot.is_some() {
+            self.tasks.stop_later(&rt.thread.id);
+        }
         if next.is_none() {
             self.schedule_idle_compaction(&rt.thread, &active.run);
         }

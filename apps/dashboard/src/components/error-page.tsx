@@ -1,4 +1,5 @@
 import { HorizonMark } from "@roll/brand";
+import { useInShell } from "./shell-context";
 import { useLocation, useRouter, useRouterState, type ErrorComponentProps } from "@tanstack/react-router";
 import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { useMarkActions, useMarkStateValue } from "./mark-state";
@@ -55,7 +56,10 @@ export function ContentBoundary({ children }: { children: ReactNode }) {
  */
 export function InFrame({ crumb, children }: { crumb: string; children: ReactNode }) {
   const dashboard = useLocation({ select: (l) => l.pathname === "/app" || l.pathname.startsWith("/app/") });
+  const inShell = useInShell();
   const alone = <div className="flex min-h-svh flex-1 items-center justify-center bg-bg px-4 py-16">{children}</div>;
+  // Already inside the dashboard's frame (a page under a layout that drew it): only the content area.
+  if (inShell) return <div className="flex flex-1 items-center justify-center px-4 py-16">{children}</div>;
   if (!dashboard)
     return (
       <PublicShell>

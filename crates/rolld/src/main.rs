@@ -29,6 +29,7 @@ mod logs;
 mod nosql;
 mod intercept;
 mod previews;
+mod packages;
 mod products;
 mod queues;
 mod storage;
@@ -153,7 +154,9 @@ struct Args {
     /// http://<public host>:<API port>).
     #[arg(long, env = "ROLL_CODE_PUBLIC_URL")]
     code_public_url: Option<String>,
-    /// Base of roll code clone URLs (default: <public URL>/git; `https://roll.sh` behind the web app).
+    /// Base of roll code clone URLs: `<base>/<owner>/<repo>.git`. Default: the web app's address
+    /// when rolld knows it (`ROLL_WEB_URL`, or `ROLL_DASHBOARD_ORIGIN`'s first origin), since the
+    /// web app serves git there; otherwise <public URL>/git, which every rolld answers.
     #[arg(long, env = "ROLL_CODE_GIT_URL")]
     code_git_url: Option<String>,
     /// Where the web app serves roll code's public pages.
@@ -324,7 +327,8 @@ struct Args {
     #[command(flatten)]
     search: search::SearchArgs,
     /// Products this node runs, comma-separated: postgres, redis, streams, tasks, storage, nosql,
-    /// queues, code, search (default: all). `--no-<product>` and `--<product>-only` narrow it.
+    /// queues, code, apps, search, packages (default: all; packages needs code). `--no-<product>`
+    /// and `--<product>-only` narrow it.
     #[arg(long, env = "ROLL_PRODUCTS", value_enum, value_delimiter = ',')]
     products: Option<Vec<Product>>,
     /// `text`, or `json`: one JSON object per line, with an access line per HTTP request and
@@ -441,6 +445,15 @@ fn web_url_from_dashboard(web_url: &str, web_url_set: bool, dashboard: Option<&s
     dashboard?.split(',').map(str::trim).find(|o| !o.is_empty()).map(|o| o.trim_end_matches('/').to_string())
 }
 
+/// The base of clone URLs when `--code-git-url` isn't given. The web app serves git at
+/// `<web>/<owner>/<repo>.git` (the dashboard's routes; the edge on a deployment), so that's the
+/// base wherever rolld was told where the web app is. Left at its built-in default, `web_url` is
+/// only a guess, and machines clone through this address (agents' grants, `roll preview`): then
+/// it's the API's own `/git`, which is there on every rolld.
+fn default_git_url(web_url: &str, web_url_set: bool, code_public: &str) -> String {
+    if web_url_set || web_url != DEFAULT_WEB_URL { web_url.trim_end_matches('/').to_string() } else { format!("{}/git", code_public.trim_end_matches('/')) }
+}
+
 async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Port-0 listeners get their ports before anything reads the flags (the edge's Kafka move too).
     listen::reserve(&mut args)?;
@@ -454,6 +467,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let listeners = listen::names(&mut args);
     let mut auth = auth::Auth::new(&args)?;
     let on = args.products()?;
+    // roll packages' owners are roll code's (docs/packages/README.md).
+    anyhow::ensure!(!on.on(Product::Packages) || on.on(Product::Code), "ROLL_PRODUCTS names packages without code: roll packages' owners are roll code's; add code, or take packages out");
     info!(products = %on, "starting");
     cluster::cap_system_db(&args.code.cluster, on)?;
     let home = std::path::absolute(&args.home)?;
@@ -682,6 +697,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     mcp_products.push("secrets".into());
     // Scoped tokens, approvals, audit and OAuth (access.rs): the evaluator joins the gate.
     let secrets_envs = access::SecretsEnvs::default();
+    let packages_slot = access::PackagesSlot::default();
     let access = access::open(
         &args,
         &home,
@@ -697,6 +713,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             search: search.as_ref().map(|s| s.control.clone()),
             apps: apps.as_ref().map(|a| a.apps.clone()),
             previews: previews_engine.clone(),
+            packages: packages_slot.clone(),
         },
         workspace.clone(),
     )?;
@@ -813,9 +830,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     workspace.set_owners(std::sync::Arc::new(people.clone()));
     // Orgs (docs/orgs.md): each has a roll code owner of its name, and roll code reads what a
     // person reaches of their orgs on every request.
-    workspace.set_org_owners(std::sync::Arc::new(workspace::OrgOwners { code: code.as_ref().map(|c| c.code.clone()), accounts: people.accounts.clone() }));
+    workspace.set_org_owners(std::sync::Arc::new(workspace::OrgOwners { code: code.as_ref().map(|c| c.code.clone()), accounts: people.accounts.clone(), packages: packages_slot.clone() }));
     if let Some(c) = &code {
-        c.code.set_org_reach(std::sync::Arc::new(workspace::OrgReach(workspace.clone())));
+        c.code.set_org_reach(std::sync::Arc::new(workspace::OrgReach { workspace: workspace.clone(), accounts: people.accounts.clone() }));
         // Sandboxes on roll's machines bill their project's namespace, else their owner's
         // (docs/billing.md), held to its plan by roll billing when it's on; a project that moved
         // into an org moves its sandboxes' machines to the org's account at once.
@@ -878,6 +895,17 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         // Search runs on other nodes of the fleet: this one places and homes no cluster (it can't
         // tell an id from a name) and leaves deleting a project home to some to them.
         search::members_off(&workspace);
+    }
+    // roll packages (docs/packages/README.md): an OCI registry under roll code's owners, its
+    // callers decided through roll code and roll-access on every request.
+    if let (Some(c), true) = (&code, on.on(Product::Packages)) {
+        let deps = packages::Deps { code: c.code.clone(), access: access.clone(), accounts: people.accounts.clone(), workspace: workspace.clone(), billing: billing.clone(), cluster: cluster.clone() };
+        let node = packages::start(&args, &home, &storage, deps).await?;
+        if let Some(a) = &apps {
+            node.connect_apps(a.apps.clone());
+        }
+        let _ = packages_slot.0.set(node.packages.clone());
+        router = router.merge(node.packages.router());
     }
     // Members' handles and addresses, and invite links to the dashboard (docs/members.md).
     workspace.set_people(std::sync::Arc::new(people.clone()));
@@ -1073,6 +1101,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         c.code.relay_through(gated.clone());
         // Searches across repos keep a scoped grant's repos before cutting a page.
         c.code.set_grant_reach(std::sync::Arc::new(access::CodeReach(access.clone())));
+        // Automations (bots' turns among them) start only now: a held turn read before the orgs
+        // were plugged in saw its asker reach nothing and was refused.
+        c.code.release_automations();
     }
     // A press on one of roll apps' cards in chat is a request through the gate as that person.
     if let Some(a) = &apps {
@@ -1398,7 +1429,7 @@ async fn start_code(
     let mut code_config = code_control::Config {
         admin_token: args.code_token.clone().filter(|t| !t.is_empty()),
         operator_token: auth.token(),
-        git_url: args.code_git_url.clone().unwrap_or_else(|| format!("{}/git", code_public.trim_end_matches('/'))),
+        git_url: args.code_git_url.clone().unwrap_or_else(|| default_git_url(&args.web_url, std::env::var_os("ROLL_WEB_URL").is_some_and(|v| !v.is_empty()), &code_public)),
         api_url: code_public,
         web_url: args.web_url.clone(),
         storage: objects.description.clone(),
@@ -1431,6 +1462,8 @@ async fn start_code(
     // Docker on this host, or a Fargate task per run (ROLL_CODE_RUNNER; isolation.rs).
     let isolation = isolation::setup(home, &mut code_config.sandboxes, args.deployment_key()).await?;
     let code = code_control::Code::open(code_config, objects)?;
+    // The engine starts once main has plugged in orgs, the gate and secrets (below, then main).
+    code.defer_automations();
     match (&code.config.database, code.cluster()) {
         (_, Some(c)) => info!(node = %c.node_id(), url = %c.config().advertise_url, backend = c.backend_name(), "roll code: cluster node (data on Postgres)"),
         (Some(_), None) => info!("roll code: one node on Postgres"),
@@ -1451,7 +1484,6 @@ async fn start_code(
         info!(webhook = linear.webhook_secret.is_some(), "roll code: Linear app configured");
     }
     code.configure_linear(linear);
-    code.start_automations();
     match &code.config.review.hosted {
         Some(h) => info!(provider = %h.provider, "roll code: hosted reviewer configured"),
         None => info!("roll code: no hosted reviewer (owners can bring their own key)"),
@@ -1543,6 +1575,16 @@ mod tests {
         assert_eq!(web(DEFAULT_WEB_URL, false, None), None);
         assert_eq!(web(DEFAULT_WEB_URL, true, Some("https://dash.example")), None);
         assert_eq!(web("https://roll.example", false, Some("https://dash.example")), None);
+    }
+
+    /// Clone URLs are the web app's (`<web>/owner/repo.git`) wherever rolld knows where it is, and
+    /// the API's `/git` where `web_url` is only the built-in guess.
+    #[test]
+    fn clone_urls_are_the_web_apps_where_its_address_is_known() {
+        let api = "http://127.0.0.1:7171/";
+        assert_eq!(default_git_url("https://dash.example/", false, api), "https://dash.example");
+        assert_eq!(default_git_url(DEFAULT_WEB_URL, true, api), DEFAULT_WEB_URL);
+        assert_eq!(default_git_url(DEFAULT_WEB_URL, false, api), "http://127.0.0.1:7171/git");
     }
 
     /// Every flag has a unique id (clap's own checks), and the roll code cluster flags reach

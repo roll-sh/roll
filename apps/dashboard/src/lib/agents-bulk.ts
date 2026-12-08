@@ -209,7 +209,7 @@ export function cantPublish(t: Thread, last: Run | undefined, project?: Project)
   // Not a roll code repo: it pushes to `origin`, so it needs one.
   if (project?.git && !project.repo && !project.git.remote) return "Its project has no remote to push to";
   if (isBusy(t.status)) return "It's still running";
-  if (t.change?.status === "landed") return "Its change landed";
+  if (t.change?.status === "landed") return "Its pull request landed";
   if (t.change && t.change.status !== "conflict" && t.change.status !== "failing") return "It's published already";
   const changes = t.diff ?? last?.stat;
   if (!t.change && changes && changes.files === 0) return "It has no changes";

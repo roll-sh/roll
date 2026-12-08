@@ -52,7 +52,7 @@ export function WebhooksPanel({ repo, writer, busy, run }: { repo: Repo; writer:
   };
 
   return (
-    <section id="webhooks" className="scroll-mt-24">
+    <section id="webhooks" className="scroll-mt-36">
       <Sheet
         title="Webhooks"
         aside={
@@ -326,7 +326,7 @@ export function CiStatusesPanel({ repo }: { repo: Repo }) {
     <Sheet title="CI statuses">
       <div className="space-y-4 px-5 py-4">
         <p className="max-w-2xl text-[12px] text-subtle">
-          External CI posts a status for the commit it built; roll turns it into a check named after its context on every open change at
+          External CI posts a status for the commit it built; roll turns it into a check named after its context on every open pull request at
           that commit
           {repo.land_policy === "queue" ? ", which is what the merge queue's required checks wait for" : ""}. Give the job an owner token (
           <span className="font-mono">roll code token create {repo.owner} ci</span>) as <span className="font-mono">ROLL_TOKEN</span>. To

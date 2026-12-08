@@ -93,8 +93,8 @@ async fn tokens_are_listed_and_revoked_everywhere_at_once() {
     assert_eq!(a.req("GET", "/v1/code/repos/acme/api", None, t2["token"].as_str()).await.0, StatusCode::OK);
 }
 
-/// A token named `agent:<name>` is that agent: it works code (land, changes, reviews) but can't
-/// manage its owner (tokens, billing, providers, review apps, webhooks, repo and review
+/// A token named `agent:<name>` is that agent's bot: it works code (changes, reviews) but never
+/// lands or approves (docs/code/bots.md §4.2), can't manage its owner (tokens, billing, providers, review apps, webhooks, repo and review
 /// settings, the queue) and can't review as another agent, so one agent can't mint approvals
 /// from several "agents" or escape its binding by creating itself an unbound token.
 #[tokio::test]
@@ -108,11 +108,16 @@ async fn agent_tokens_work_code_but_cant_manage_or_impersonate() {
         let name = name.to_string();
         async move { a.req("POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": name })), ADMIN).await.1["token"].as_str().unwrap().to_string() }
     };
+    a.bot("acme", "alice", &["acme/api"], ADMIN).await;
+    a.bot("acme", "bob", &["acme/api"], ADMIN).await;
     let alice = tok("agent:alice").await;
     let bob = tok("agent:bob").await;
     let owner = tok("deploy").await;
-    let (s, v) = a.req("POST", "/v1/code/repos/acme/api/land", Some(json!({ "message": "init", "files": { "a.txt": { "content": "a\n" } } })), Some(&alice)).await;
-    assert_eq!(s, StatusCode::OK, "agents land code: {v}");
+    let land = json!({ "message": "init", "files": { "a.txt": { "content": "a\n" } } });
+    let (s, v) = a.req("POST", "/v1/code/repos/acme/api/land", Some(land.clone()), Some(&alice)).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("bot_land")), "bots don't land: {v}");
+    let (s, v) = a.req("POST", "/v1/code/repos/acme/api/land", Some(land), Some(&owner)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
     let (s, v) = a.req("PATCH", "/v1/code/repos/acme/api/review-settings", Some(json!({ "required_approvals": 2 })), Some(&owner)).await;
     assert_eq!(s, StatusCode::OK, "the owner's own token manages: {v}");
 
@@ -141,27 +146,29 @@ async fn agent_tokens_work_code_but_cant_manage_or_impersonate() {
     }
     assert_eq!(a.req("GET", "/v1/code/repos/acme/api", None, Some(&alice)).await.0, StatusCode::OK, "still reads the repo");
 
-    // Reviews: as itself only.
+    // Reviews: as itself only, and never an approval.
     let (s, c) = a.req("POST", "/v1/code/repos/acme/api/changes", Some(json!({ "title": "t", "message": "t", "base": "main", "author": "carol", "files": { "a.txt": { "content": "b\n" } } })), ADMIN).await;
     assert_eq!(s, StatusCode::CREATED, "{c}");
     let reviews = format!("/v1/code/changes/{}/reviews", c["id"].as_str().unwrap());
-    let approve = |token: &str, as_agent: Option<&str>| {
+    let review = |token: &str, as_agent: Option<&str>, verdict: &str| {
         let mut b = Request::builder().method("POST").uri(&reviews).header("authorization", format!("Bearer {token}")).header("content-type", "application/json");
         if let Some(x) = as_agent {
             b = b.header("x-roll-agent", x);
         }
-        b.body(Body::from(json!({ "verdict": "approve", "body": "" }).to_string())).unwrap()
+        b.body(Body::from(json!({ "verdict": verdict, "body": "Please fix." }).to_string())).unwrap()
     };
-    assert_eq!(a.send(approve(&alice, Some("bob"))).await.status(), StatusCode::FORBIDDEN, "alice can't approve as bob");
-    assert_eq!(a.send(approve(&alice, Some("mallory"))).await.status(), StatusCode::FORBIDDEN);
-    assert_eq!(a.send(approve(&alice, Some("alice"))).await.status(), StatusCode::CREATED);
-    assert_eq!(a.send(approve(&bob, None)).await.status(), StatusCode::CREATED);
+    let changes = "request_changes";
+    assert_eq!(a.send(review(&alice, Some("bob"), changes)).await.status(), StatusCode::FORBIDDEN, "alice can't review as bob");
+    assert_eq!(a.send(review(&alice, Some("mallory"), changes)).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(a.send(review(&alice, None, "approve")).await.status(), StatusCode::FORBIDDEN, "bots don't approve");
+    assert_eq!(a.send(review(&alice, Some("alice"), changes)).await.status(), StatusCode::CREATED);
+    assert_eq!(a.send(review(&bob, None, changes)).await.status(), StatusCode::CREATED);
     let (_, list) = a.req("GET", &reviews, None, ADMIN).await;
     let mut who: Vec<String> = list.as_array().unwrap().iter().map(|r| format!("{}:{}", r["reviewer"]["kind"].as_str().unwrap(), r["reviewer"]["name"].as_str().unwrap())).collect();
     who.sort();
     assert_eq!(who, ["agent:alice", "agent:bob"]);
     // An unbound owner token may still say which agent it runs (the owner's own call).
-    let mut req = approve(&owner, Some("carol-bot"));
+    let mut req = review(&owner, Some("carol-bot"), "approve");
     req.headers_mut().insert("x-roll-agent", "carol-bot".parse().unwrap());
     assert_eq!(a.send(req).await.status(), StatusCode::CREATED);
 }

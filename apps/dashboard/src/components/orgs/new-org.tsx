@@ -4,7 +4,7 @@ import { useState } from "react";
 import { orgsApi } from "@/lib/orgs-api";
 import { addOrg } from "@/lib/org-scope";
 import { NameHint, useOwnerName } from "../code/names";
-import { Monogram } from "../repo/avatar";
+import { Portrait } from "../repo/avatar";
 import { ErrorNote } from "../ui";
 import { useSiteHost } from "@/lib/site";
 
@@ -60,7 +60,7 @@ export function NewOrg() {
         <label className="block">
           <span className="mb-1.5 block text-[11.5px] font-medium text-subtle">Name</span>
           <span className="flex items-center gap-2">
-            <Monogram name={name || "org"} size={36} org />
+            <Portrait name={name || "org"} size={36} org />
             <input
               autoFocus
               value={name}

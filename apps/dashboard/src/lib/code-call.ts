@@ -5,6 +5,7 @@
  * whole client.
  */
 
+import { apiPath } from "./api-path";
 import { withSession } from "./code-token";
 import { startEarly, viaEarly } from "./prefetch";
 import { reaching } from "./reach";
@@ -33,7 +34,7 @@ export function codeCall(base: string, token?: string | (() => string | undefine
     const headers: Record<string, string> = auth();
     if (body !== undefined) headers["content-type"] = "application/json";
     return reaching(fetch(
-      `${base}${path}`,
+      `${base}${apiPath(path)}`,
       withSession({
         method,
         headers,

@@ -8,7 +8,7 @@ const cache = { kind: "redis", ref: "db_1", name: "shop-cache", href: "/app/redi
 
 it("⌘K finds a project, its secrets, a resource and a page by the start of any word", () => {
   const targets = jumpTargets([project], new Map([["redis:db_1", cache]]), new Set(["redis"]));
-  const hrefs = (q: string) => findJumps(targets, q).map((j) => ("href" in j ? j.href : `action:${j.action}`));
+  const hrefs = (q: string) => findJumps(targets, q).map((j) => ("href" in j ? j.href : "action" in j ? `action:${j.action}` : j.id));
 
   expect(hrefs("shop")[0]).toBe("/app/projects/prj_1");
   expect(hrefs("shop sec")).toEqual(["/app/projects/prj_1/secrets"]);
@@ -23,7 +23,7 @@ it("⌘K finds a project, its secrets, a resource and a page by the start of any
 
 it("⌘K finds a project's own pages and the shell's actions, and a project's name still shows its cards first", () => {
   const targets = jumpTargets([project], new Map([["redis:db_1", cache]]), new Set(["redis"]));
-  const hrefs = (q: string) => findJumps(targets, q).map((j) => ("href" in j ? j.href : `action:${j.action}`));
+  const hrefs = (q: string) => findJumps(targets, q).map((j) => ("href" in j ? j.href : "action" in j ? `action:${j.action}` : j.id));
 
   expect(hrefs("shop").slice(0, 3)).toEqual(["/app/projects/prj_1", "/app/projects/prj_1/secrets", "/app/redis/db_1"]);
   expect(hrefs("shop logs")).toEqual(["/app/projects/prj_1/logs"]);
@@ -37,7 +37,7 @@ it("⌘K finds a project's own pages and the shell's actions, and a project's na
 it("⌘K finds a project's environments by the names last seen, after the project's cards", () => {
   const envs = { prj_1: [{ slug: "development", name: "Development" }, { slug: "staging", name: "Staging" }, { slug: "production", name: "Production" }] };
   const targets = jumpTargets([project], new Map([["redis:db_1", cache]]), new Set(["redis"]), envs);
-  const hrefs = (q: string) => findJumps(targets, q).map((j) => ("href" in j ? j.href : `action:${j.action}`));
+  const hrefs = (q: string) => findJumps(targets, q).map((j) => ("href" in j ? j.href : "action" in j ? `action:${j.action}` : j.id));
 
   expect(hrefs("production")).toEqual(["/app/projects/prj_1/secrets?env=production"]);
   expect(hrefs("shop stag")).toEqual(["/app/projects/prj_1/secrets?env=staging"]);

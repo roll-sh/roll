@@ -109,7 +109,7 @@ fn ask(code: &Arc<Code>, owner_id: &str) {
             sent.insert(key, (head.clone(), Instant::now()));
         }
         let Ok(Some(m)) = store::machine(code.db.sql(), &machine_id) else { continue };
-        let grant = match mint(code, &m, &r, asked, None) {
+        let grant = match mint(code, &m, &r, asked, None, None) {
             Ok(g) => g,
             Err(e) => {
                 tracing::warn!(repo = %r.id, error = %e, "agents: a grant to pull with");

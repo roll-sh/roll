@@ -17,6 +17,7 @@ end
 
 require_relative "roll_secrets/version"
 require_relative "roll_secrets/values"
+require_relative "roll_secrets/leases"
 require_relative "roll_secrets/seal"
 require_relative "roll_secrets/totp"
 require_relative "roll_secrets/stop"

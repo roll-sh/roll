@@ -25,7 +25,7 @@
 //!   nobody.
 
 use super::runs::StartedBy;
-use super::{Fail, Host, Private, Res, Rt, now, suffix};
+use super::{BotChild, Fail, Host, Private, Res, Rt, now, suffix};
 use crate::provider::TurnInput;
 use agent_proto::*;
 use serde::Serialize;
@@ -44,6 +44,13 @@ const RUNNING_NEXT: &str = "Completion wakes this thread, so end your turn. Do n
 
 /// Lineage walks stop here, whatever the records say.
 const MAX_HOPS: usize = 64;
+
+/// The most agents a roll bot's turn may run at once, whatever roll asks (docs/code/bots.md,
+/// "Agents a bot starts"; the owner's setting is 0 to this).
+pub(crate) const BOT_AGENTS_MAX: u8 = 4;
+
+/// On a bot's running tasks: its turn ends with its run, and so do they.
+const BOT_RUNNING_NEXT: &str = "Wait for it with task_wait (or read it with task_status) before you end your turn: when your turn ends, roll stops every agent you started, and their results wake no one.";
 
 /// A `delegate_task` call, parsed.
 pub(crate) struct Delegation {
@@ -179,6 +186,8 @@ struct State {
     seen: HashMap<ThreadId, RunId>,
     /// Parent thread → its queued wake message.
     wakes: HashMap<ThreadId, Wake>,
+    /// Threads whose tasks stop next ([`Tasks::stop_later`]).
+    stopping: HashSet<ThreadId>,
 }
 
 #[derive(Clone)]
@@ -246,6 +255,13 @@ impl Tasks {
         }
     }
 
+    /// Stops `thread`'s tasks from the worker, outside whatever lock the caller holds (a bot's
+    /// run ended).
+    pub(crate) fn stop_later(&self, thread: &ThreadId) {
+        self.state.lock().unwrap().stopping.insert(thread.clone());
+        let _ = self.work.send(thread.clone());
+    }
+
     fn hold(&self, child: &ThreadId) -> Hold {
         *self.state.lock().unwrap().waiting.entry(child.clone()).or_default() += 1;
         Hold { state: self.state.clone(), work: self.work.clone(), child: child.clone() }
@@ -271,10 +287,21 @@ pub(crate) fn spawn_worker(host: Weak<Host>, mut work: mpsc::UnboundedReceiver<T
             }
             let Some(host) = host.upgrade() else { return };
             for child in batch {
+                if host.tasks.state.lock().unwrap().stopping.remove(&child) {
+                    host.stop_tasks(&child).await;
+                }
                 host.settle(&child).await;
             }
         }
     });
+}
+
+/// A task's view as a bot's turn reads it: what's still running ends with its turn.
+fn for_bot(mut v: TaskView) -> TaskView {
+    if v.next.is_some() {
+        v.next = Some(BOT_RUNNING_NEXT);
+    }
+    v
 }
 
 fn runtime_rank(mode: RuntimeMode) -> u8 {
@@ -321,7 +348,12 @@ fn narrow(
 impl Host {
     pub(crate) async fn capabilities(&self, caller: &ThreadId) -> Result<Value, TaskError> {
         let thread = self.stored_thread(caller)?;
-        let limits = self.delegation();
+        let mut limits = self.delegation();
+        // A bot's turn: as many as roll allows it, one level deep, on its own provider.
+        if let Some(b) = self.store.thread_state::<Private>(caller).ok().flatten().and_then(|p| p.bot) {
+            limits.max_children = limits.max_children.min(b.agents as u32);
+            limits.max_depth = limits.max_depth.min(1);
+        }
         let depth = self.depth(&thread);
         self.probed(None).await;
         let info = self.info.borrow().clone();
@@ -440,6 +472,12 @@ impl Host {
         };
         let parent_run = active.run.id.clone();
         let parent = prt.thread.clone();
+        // A roll bot's turn (docs/code/bots.md, "Agents a bot starts"): as many at once as roll
+        // allows the turn, on the bot's own provider, its plan and its isolation.
+        let bot = prt.private.bot.as_ref().map(|b| (b.agents, BotChild { isolated: b.isolated, pool: b.pool.clone() }));
+        if prt.private.bot_child.is_some() {
+            return Err(TaskError::new("no_agents", "an agent a bot started starts none of its own"));
+        }
         let depth = self.depth(&parent) + 1;
         if depth > limits.max_depth {
             return Err(TaskError::new(
@@ -447,11 +485,20 @@ impl Host {
                 format!("subagents may nest {} deep on this machine; this one would be {depth} deep", limits.max_depth),
             ));
         }
+        let most = match &bot {
+            Some((0, _)) => return Err(TaskError::new("no_agents", "your owner lets your turns start no agents")),
+            Some((n, _)) => (*n as u32).min(limits.max_children),
+            None => limits.max_children,
+        };
         let unfinished = self.children_of(caller)?.iter().filter(|c| c.active_run.is_some() || c.run_count == 0).count();
-        if unfinished >= limits.max_children as usize {
+        if unfinished >= most as usize {
+            let whose = if bot.is_some() { "your turn may run at once" } else { "this machine allows" };
+            return Err(TaskError::new("too_many_tasks", format!("you have {unfinished} unfinished tasks, the most {whose}: wait for one or cancel it")));
+        }
+        if bot.is_some() && d.provider.as_ref().is_some_and(|p| *p != parent.provider) {
             return Err(TaskError::new(
-                "too_many_tasks",
-                format!("you have {unfinished} unfinished tasks, the most this machine allows: wait for one or cancel it"),
+                "provider_unavailable",
+                format!("a bot's agents run on its own provider ({}), the plan its turn runs on", parent.provider.0),
             ));
         }
 
@@ -540,6 +587,8 @@ impl Host {
             updated_at: at,
             archived_at: None,
             inbox: Box::default(),
+            // A bot's private chat: its agents are as private.
+            private_to: parent.private_to.clone(),
         };
         let active = prt.active.as_mut().expect("checked above");
         let node = Node {
@@ -553,7 +602,7 @@ impl Host {
             completed_at: None,
             body: NodeBody::Subagent { agent: provider.0.clone(), prompt: d.task.clone(), child: Some(id.clone()), result: None, progress: None, model: thread.model.clone() },
         };
-        self.store.put_thread_state(&id, &Private::default())?;
+        self.store.put_thread_state(&id, &Private { bot_child: bot.as_ref().map(|(_, c)| c.clone()), ..Private::default() })?;
         self.tasks
             .state
             .lock()
@@ -576,10 +625,11 @@ impl Host {
                 return Err(e.into());
             }
         }
-        match d.wait {
+        let view = match d.wait {
             Some(timeout) => self.wait_task(caller, Some(&parent_run), &id, timeout, hold).await,
             None => self.view(&id).await,
-        }
+        };
+        view.map(|v| if bot.is_some() { for_bot(v) } else { v })
     }
 
     /// The task's view for a tool result; a finished result counts as delivered.
@@ -597,7 +647,13 @@ impl Host {
 
     pub(crate) async fn task_status(&self, caller: &ThreadId, id: &NodeId) -> Result<TaskView, TaskError> {
         let child = self.task_child(caller, id)?;
-        self.view(&child).await
+        let view = self.view(&child).await?;
+        Ok(if self.is_bot(caller) { for_bot(view) } else { view })
+    }
+
+    /// A roll bot's thread: its tasks' results only reach it through the tools.
+    fn is_bot(&self, thread: &ThreadId) -> bool {
+        self.store.thread_state::<Private>(thread).ok().flatten().is_some_and(|p| p.bot.is_some())
     }
 
     pub(crate) async fn task_wait(&self, caller: &ThreadId, id: &NodeId, timeout: Duration) -> Result<TaskView, TaskError> {
@@ -892,7 +948,8 @@ impl Host {
                 false
             }
         };
-        if deliver && let Err(e) = self.deliver(&mut prt, child).await {
+        // A bot's thread isn't woken: a wake would be a run no turn of roll's asked for.
+        if deliver && prt.private.bot.is_none() && let Err(e) = self.deliver(&mut prt, child).await {
             tracing::warn!("waking {} with the result of {child}: {e:#}", link.parent);
         }
     }

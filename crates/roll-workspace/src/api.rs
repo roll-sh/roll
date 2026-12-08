@@ -107,7 +107,7 @@ pub fn router(ws: Arc<Workspace>) -> Router {
         .route("/v1/orgs", get(orgs).post(create_org))
         .route("/v1/orgs/{org}", get(org).patch(update_org).delete(delete_org))
         .route("/v1/orgs/{org}/members", get(org_members))
-        .route("/v1/orgs/{org}/members/me", delete(leave_org))
+        .route("/v1/orgs/{org}/members/me", patch(set_org_public).delete(leave_org))
         .route("/v1/orgs/{org}/members/{user}", patch(set_org_role).delete(remove_org_member))
         .route("/v1/orgs/{org}/invites", get(org_invites).post(org_invite))
         .route("/v1/orgs/{org}/invites/{invite}", delete(revoke_org_invite))
@@ -522,6 +522,12 @@ struct OrgRoleBody {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct OrgPublicBody {
+    public: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OrgInviteBody {
     handle: Option<String>,
     email: Option<String>,
@@ -574,6 +580,14 @@ async fn remove_org_member(State(ws): S, me: Caller, Path((org, user)): Path<(St
     let actor = me.actor();
     blocking(ws, move |ws| ws.remove_org_member(&actor, &org, &user)).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Show or hide the caller's own membership on their public profile: any member, as themselves.
+async fn set_org_public(State(ws): S, me: Caller, Path(org): Path<String>, b: Bytes) -> crate::Result<Response> {
+    let OrgPublicBody { public } = body(&b)?;
+    let Some(user) = me.user().map(str::to_string) else { return Err(Error::BadRequest("only a member shows their membership: the operator isn't one".into())) };
+    let actor = me.actor();
+    Ok(Json(blocking(ws, move |ws| ws.set_org_public(&actor, &org, &user, public)).await?).into_response())
 }
 
 /// Leave an org: any member, as themselves.
