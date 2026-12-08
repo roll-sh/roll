@@ -9,12 +9,18 @@
 //
 // What a person typed is never kept: an input's, a textarea's and an editable region's value is
 // dots, a select's options and anything under [data-roll-mask] too, and a password field's value
-// is never read at all, not for its length. No <script> or <noscript>, no event handler, no
-// javascript: URL, and none of roll's own toolbar (`skip`, its host element).
+// is never kept, not even its length (it's read only to keep it out of a line: below). No
+// <script> or <noscript>, no event handler, no javascript: URL, and none of roll's own toolbar
+// (`skip`, its host element).
 //
 // The page's uncaught errors and rejected promises go in too (`{k: "error"}`: the message, on one
-// line, cut to 200 characters, as a note's are), so a replay's timeline shows them at their
-// moment; at most ERRORS_SEG a segment, one again the same as the last only after a second.
+// line, cut to LINE_MAX characters; roll masks the preview's values in it and cuts it to a note's
+// 200), so a replay's timeline shows them at their moment; at most ERRORS_SEG a segment, one again
+// the same as the last only after a second. Neither these nor the console's lines (below) carry
+// what a person typed: a field's value typed into (the last TYPED_MAX fields; a password field's
+// too, read only to be compared, never kept) and the text in a [data-roll-mask] region (its first
+// MASKED_TEXTS text nodes) are dots wherever a line holds one of 3 characters or more, and an
+// argument that is one of them, however short, is dots too.
 // Where the page's sessions are kept for its team (`logs`), its `console.error` and
 // `console.warn` too (`{k: "console"}`, LogRocket's console tab): those two are wrapped (the
 // page's own call first, as it was; devtools names this file as their caller), their arguments
@@ -735,13 +741,45 @@
     if (sel) push({ k: "key", t: now(), sel, key: e.key });
   };
   const onSize = every(150, () => push({ k: "size", t: now(), w: innerWidth, h: innerHeight }));
+  // What a line must not say (above): the values in the fields typed into, and the masked
+  // regions' text, each as a line says it (on one line), longest first.
+  const LINE_MAX = 2000, TYPED_MAX = 32, MASKED_TEXTS = 200, VALUE_MAX = 4096;
+  const typed = new Set();
+  const oneLine = (s) => String(s).replace(/\s+/g, " ").trim();
+  const unsaid = () => {
+    const out = new Set();
+    for (const el of [...typed]) {
+      if (!el.isConnected) { typed.delete(el); continue; }
+      const v = oneLine((el.localName === "input" || el.localName === "textarea" ? el.value : el.textContent) || "").slice(0, VALUE_MAX);
+      if (v) out.add(v);
+    }
+    let n = 0;
+    for (const r of document.querySelectorAll("[data-roll-mask]")) {
+      const w = document.createTreeWalker(r, NodeFilter.SHOW_TEXT);
+      for (let x = w.nextNode(); x && n < MASKED_TEXTS; x = w.nextNode(), n++) {
+        const v = oneLine(x.nodeValue || "").slice(0, VALUE_MAX);
+        if (v) out.add(v);
+      }
+      if (n >= MASKED_TEXTS) break;
+    }
+    return [...out].sort((a, b) => b.length - a.length);
+  };
+  // A line's words (`args`, each already a word) as one line without any of them.
+  const redacted = (args) => {
+    const values = unsaid();
+    if (!values.length) return oneLine(args.join(" "));
+    const own = new Set(values);
+    let m = oneLine(args.map((a) => (own.has(oneLine(a)) ? mask(oneLine(a)) : a)).join(" "));
+    for (const v of values) if (v.length >= 3 && m.includes(v)) m = m.split(v).join(mask(v));
+    return m;
+  };
   // An uncaught error or a rejected promise, for the replay's timeline.
   const ERRORS_SEG = 20;
   let lastError = null;
   const onError = (e) => {
     const cur = segs[segs.length - 1];
     const r = e.type === "unhandledrejection" ? e.reason : null;
-    const m = String(e.type === "unhandledrejection" ? `Unhandled rejection: ${r instanceof Error ? r.message : r}` : e.message || "").replace(/\s+/g, " ").trim().slice(0, 200);
+    const m = redacted([String(e.type === "unhandledrejection" ? `Unhandled rejection: ${r instanceof Error ? r.message : r}` : e.message || "")]).slice(0, LINE_MAX);
     if (!m || !cur || (cur.errors | 0) >= ERRORS_SEG) return;
     const t = now();
     if (lastError && lastError.m === m && t - lastError.t < 1000) return;
@@ -757,7 +795,7 @@
     const cur = segs[segs.length - 1];
     if (dead || !cur || (cur.console | 0) >= CONSOLE_SEG) return;
     const word = (v) => (typeof v === "string" ? v : v instanceof Error ? `${v.name}: ${v.message}` : v === null || (typeof v !== "object" && typeof v !== "function") ? String(v) : typeof v === "function" ? "ƒ" : Array.isArray(v) ? "[…]" : "{…}");
-    const m = args.map(word).join(" ").replace(/\s+/g, " ").trim().slice(0, 200);
+    const m = redacted(args.map(word)).slice(0, LINE_MAX);
     const t = now();
     if (!m || (lastSaid && lastSaid.m === m && lastSaid.l === l && t - lastSaid.t < 1000)) return;
     lastSaid = { l, m, t };
@@ -780,6 +818,12 @@
   // A field changed: how much is in it now, as dots (a password field says nothing).
   const onInput = (e) => {
     const el = e.target;
+    // A field typed into: what's in it never goes in a line (above), wherever it is.
+    if (!mine(e) && el && el.nodeType === 1 && e.type === "input" && (el.localName === "textarea" || el.isContentEditable || (el.localName === "input" && !["checkbox", "radio", "file"].includes((el.getAttribute("type") || "").trim().toLowerCase())))) {
+      typed.delete(el);
+      typed.add(el);
+      if (typed.size > TYPED_MAX) typed.delete(typed.values().next().value);
+    }
     if (mine(e) || elsewhere(e) || !el || el.nodeType !== 1 || !ids.has(el) || out(el)) return;
     const id = ids.get(el), tag = el.localName, attr = [];
     // That a person typed here (never what), for a flow: once a run of keystrokes.

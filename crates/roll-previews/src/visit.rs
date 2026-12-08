@@ -1307,10 +1307,11 @@ mod tests {
             id
         };
         let needle = keep(&p.id, "/needle", 100_000);
-        // Newer than it, more than a page reads: other previews' (nobody here reads them).
+        // Newer than it, more than a page reads: other previews' of the project, which Ada reads.
         let scanned = crate::engine::SESSIONS_SCANNED;
+        let others = more_previews(&p, (scanned + 20).div_ceil(crate::recording::SESSIONS_KEPT));
         for i in 0..scanned + 20 {
-            keep(&format!("pv_elsewhere{}", i / crate::recording::SESSIONS_KEPT), "/haystack", 1_000 + i as i64);
+            keep(&others[i / crate::recording::SESSIONS_KEPT], "/haystack", 1_000 + i as i64);
         }
         let list = |query: String| {
             let app = p.app.clone();
@@ -1325,6 +1326,82 @@ mod tests {
         assert!(first["sessions"].as_array().unwrap().is_empty() && first["next"].is_string(), "the first page stops where it got to: {first}");
         let rest = list(format!("?q=needle&after={}", first["next"].as_str().unwrap())).await;
         assert!(rest["sessions"][0]["id"] == needle.as_str() && rest["next"].is_null(), "{rest}");
+    }
+
+    /// `n` more previews of `p`'s project (changes 10 on), ready: their ids.
+    fn more_previews(p: &Pair, n: usize) -> Vec<String> {
+        let row = p.store.row(&p.id).unwrap();
+        (0..n)
+            .map(|i| {
+                let new = crate::store::New {
+                    project_id: row.project_id.clone(),
+                    key: format!("pr{}", 10 + i),
+                    project_name: "shop".into(),
+                    repo: "acme/web".into(),
+                    change_id: Some(format!("chg_{}", 10 + i)),
+                    branch: None,
+                    number: Some(10 + i as i64),
+                    title: "t".into(),
+                    github_pr: Some(10 + i as i64),
+                    head: "cs_1".into(),
+                    trusted: true,
+                    state: crate::State::Ready,
+                    expires_at: None,
+                    created_by: "roll".into(),
+                };
+                p.store.create(&new).unwrap().0.id
+            })
+            .collect()
+    }
+
+    /// A grant that reads one of the project's previews lists only that preview's sessions: a page
+    /// of them never holds another's, nor a `next` past what it reads, however many newer sessions
+    /// the project's other previews keep; and asked for one preview (`?preview=`), a quiet one's
+    /// older sessions are found past a busy one's, whoever asks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_grant_on_one_preview_never_pages_through_anothers_sessions() {
+        let p = pair();
+        ada_on_team(&p, true).await;
+        let project = p.store.row(&p.id).unwrap().project_id;
+        let now = p.store.now_ms().unwrap();
+        let keep = |preview: &str, path: &str, ago: i64| {
+            let log = crate::recording::LogSummary { errors: vec!["TypeError: boom".into()], ..Default::default() };
+            let k = crate::store::NewSession { preview, project: &project, user: "usr_ada", handle: "ada", service: "web", path, why: &["error"], ms: 4000, log: &log };
+            let id = p.store.keep_session(&k, r#"{"v":1}"#).unwrap().unwrap();
+            p.store.kept_at(preview, &id, now - ago);
+            id
+        };
+        // The quiet preview's one session, older than more than a page reads of busy ones'.
+        let quiet = keep(&p.id, "/quiet", 100_000);
+        let scanned = crate::engine::SESSIONS_SCANNED;
+        let busy = more_previews(&p, (scanned + 20).div_ceil(crate::recording::SESSIONS_KEPT));
+        for i in 0..scanned + 20 {
+            keep(&busy[i / crate::recording::SESSIONS_KEPT], "/busy", 1_000 + i as i64);
+        }
+        let list = |query: String, only: Option<String>| {
+            let app = p.app.clone();
+            let project = project.clone();
+            async move {
+                let mut req = as_person(Request::get(format!("/v1/previews/projects/{project}/sessions{query}")).body(axum::body::Body::empty()).unwrap(), "ada");
+                if let Some(only) = only {
+                    req.extensions_mut().insert(roll_auth::Reach(Arc::new(move |id: &str, _| id == only)));
+                }
+                let (status, _, body) = call(&app, req).await;
+                assert_eq!(status, 200, "{body}");
+                serde_json::from_str::<serde_json::Value>(&body).unwrap()
+            }
+        };
+        // A grant on the quiet preview: its session at once, nothing else, no page after it, for a
+        // search and a filter alike.
+        for query in ["", "?q=busy", "?by=ada", "?path=/busy", "?why=error"] {
+            let page = list(query.into(), Some(p.id.clone())).await;
+            let ids: Vec<&str> = page["sessions"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
+            let want: Vec<&str> = if query.contains("busy") { vec![] } else { vec![quiet.as_str()] };
+            assert!(ids == want && page["next"].is_null(), "{query}: {page}");
+        }
+        // Ada reads them all: asked for the quiet preview, its session is on the first page.
+        let page = list(format!("?preview={}", p.id), None).await;
+        assert!(page["sessions"][0]["id"] == quiet.as_str() && page["sessions"].as_array().unwrap().len() == 1 && page["next"].is_null(), "{page}");
     }
 
     /// A note's session replay: the page's recording comes in with the note from the page's own

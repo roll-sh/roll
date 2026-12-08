@@ -978,6 +978,17 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   (`lib/roll-api.ts`) for the 26 direct fetches and the upload a codemod rewrote (it parses nested
   template literals), `streamSse` refusing a walking URL once instead of retrying it, and a
   conventions rule against `fetch(`${ROLL_API}…`)` anywhere in `src/` (SECURITY, #2156).
+- The entry every page loads had grown from 438 KiB by source (12-05, cd2aa1c349) to 451: the
+  public header's account menu (#2049, mine) imported two key helpers from `components/ui.tsx`, and
+  with them the whole module, `DotField`, the clipboard and `lib/time`. They're
+  `components/menu-keys.ts` now, `Connecting` lives with its skeletons in `loading.tsx`, and a
+  conventions rule keeps `ui.tsx` out of what the entry reaches: 436 KiB by source, 452 KiB in
+  chunks (149 gzipped, from 156) (#2161). Measured by building both commits and diffing
+  `tools/srctop.cjs` over `--sourcemap` builds.
+- Read: code hosting's CI runner device login (#2151; the page names the login that's actually
+  waiting, not the link's `for=`, and warns a runner gets secret values) and secrets' 75th review
+  (#2147; a revealed value is text the toggle describes, read out by a screen reader). Nothing to
+  change; the e2e rolld runs without secrets, so #2147 wasn't driven.
 - Read and nothing to change: roll CI's follow-up (an outside reporter's link http(s) only, why a
   log is incomplete), access's checkup saying when its scan looked (#2084), and the cut-off naming
   code tokens and machine links (#2093).
