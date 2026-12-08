@@ -239,6 +239,53 @@ pub struct VerifiedPublicKey<'a> {
     /// algorithm named in the request (`ssh-rsa`, `rsa-sha2-256`,
     /// `ssh-ed25519`, ...).
     pub algorithm: &'a ssh_key::Algorithm,
+    // roll: added (vendor/russh/ROLL.md).
+    /// For a security key's signature (`sk-ssh-ed25519@openssh.com`,
+    /// `sk-ecdsa-sha2-nistp256@openssh.com`), its flags and counter.
+    /// They are part of what was verified, but russh doesn't judge them:
+    /// a server that wants the key touched checks
+    /// [`SecurityKeySignature::USER_PRESENT`] (OpenSSH's sshd refuses a
+    /// signature without it unless the key is `no-touch-required`).
+    /// `None` for every other algorithm.
+    pub security_key: Option<SecurityKeySignature>,
+}
+
+// roll: added (vendor/russh/ROLL.md).
+/// The flags and counter a security key signs with (OpenSSH's
+/// PROTOCOL.u2f), from a verified signature.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecurityKeySignature {
+    /// The authenticator's flags: [`Self::USER_PRESENT`],
+    /// [`Self::USER_VERIFIED`], ...
+    pub flags: u8,
+    /// The authenticator's signature counter.
+    pub counter: u32,
+}
+
+impl SecurityKeySignature {
+    /// The key was touched for this signature.
+    pub const USER_PRESENT: u8 = 0x01;
+    /// The authenticator verified its user (a PIN or biometric).
+    pub const USER_VERIFIED: u8 = 0x04;
+
+    /// The flags and counter of `sig`, when it is a security key's: its
+    /// last five bytes, as ssh-key keeps them after the signature proper.
+    pub(crate) fn of(sig: &ssh_key::Signature) -> Option<Self> {
+        if !matches!(
+            sig.algorithm(),
+            ssh_key::Algorithm::SkEd25519 | ssh_key::Algorithm::SkEcdsaSha2NistP256
+        ) {
+            return None;
+        }
+        let bytes = sig.as_bytes();
+        let trailer = bytes.get(bytes.len().checked_sub(5)?..)?;
+        let (&flags, counter) = trailer.split_first()?;
+        Some(Self {
+            flags,
+            counter: u32::from_be_bytes(counter.try_into().ok()?),
+        })
+    }
 }
 
 /// Server handler. Each client will have their own handler.

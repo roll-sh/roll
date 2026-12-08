@@ -1298,6 +1298,8 @@ impl Encrypted {
                                     let key = VerifiedPublicKey {
                                         public_key: key,
                                         algorithm: &algorithm,
+                                        // roll: the flags and counter of a security key's signature.
+                                        security_key: SecurityKeySignature::of(&sig),
                                     };
                                     handler.auth_publickey(user, key).await?
                                 }
