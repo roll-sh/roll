@@ -8073,6 +8073,20 @@ impl Store {
     }
 
     /// Set `key` only when it isn't set: whether this call set it (one wins, on any node).
+    /// `key` set to `new` only while it's still `old`, in one statement: whether it was.
+    pub fn swap_state(&self, key: &str, old: &str, new: &str) -> Result<bool> {
+        Ok(self.write(|c| c.execute("UPDATE state SET value = ? WHERE key = ? AND value = ?", [new, key, old]))? == 1)
+    }
+
+    /// A value sealed for a state row (`aad` names what it's for), and opened again.
+    pub(crate) fn seal_value(&self, aad: &str, value: &str) -> String {
+        self.sealer.seal(aad, value)
+    }
+
+    pub(crate) fn open_value(&self, aad: &str, sealed: &str) -> Result<String> {
+        self.sealer.open(aad, sealed)
+    }
+
     pub fn claim_state(&self, key: &str, value: &str) -> Result<bool> {
         Ok(self.write(|c| c.execute("INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING", [key, value]))? == 1)
     }

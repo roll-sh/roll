@@ -6920,7 +6920,10 @@ environment only, as a rotation's do. A rotation whose old password still waits 
 (MySQL's `RETAIN CURRENT PASSWORD`; the old MongoDB or RabbitMQ user stays until its revoke). It's
 the pass every 10 s on the service's owner that does it, from a record the restore leaves, so a
 restart still does it; one that fails is said once in the environment's log and tried again,
-waiting twice as long each time.
+waiting twice as long each time, 8 times at most (then the log says to restore again or set them
+in a shell). Another environment's backup needs reveal there, and its administrator's user and
+password are read once, by that checked restore, and kept sealed in the record until it's done:
+nothing a shell in this environment does makes roll read the other environment's values again.
 
 ## MySQL
 
