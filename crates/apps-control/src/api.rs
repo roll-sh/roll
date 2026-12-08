@@ -1752,7 +1752,10 @@ async fn backup_volume(State(apps): S, Path((id, env)): Path<(String, String)>, 
 }
 
 async fn restore_volume(State(apps): S, Path((id, env, bid)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
-    // `from`: another environment's backup (seeding staging from production).
+    // `from`: another environment's backup (seeding staging from production). It hands this
+    // environment all of that one's data, so it needs reveal there: rolld's gate decides that
+    // (the catalogue's `copies_from(Body("from"))`), with any approval a person gave, before the
+    // request reaches the service's owner.
     let o = body(&b)?;
     if let Some(o) = o.as_object() {
         crate::only_fields(o, &["from"])?;
@@ -1762,7 +1765,7 @@ async fn restore_volume(State(apps): S, Path((id, env, bid)): Path<(String, Stri
         Some(Value::String(f)) => Some(f.clone()),
         Some(_) => return Err(Error::BadRequest("from is another environment's name".into())),
     };
-    let b = apps.restore_volume(&id, &env, &bid, from.as_deref(), |on| may(&ext, on, roll_auth::scope::Action::Reveal)).await?;
+    let b = apps.restore_volume(&id, &env, &bid, from.as_deref()).await?;
     apps.audit("volume.restored", &id, &env, actor(&ext), json!({ "backup": b.id, "from": from })).await;
     ok(b)
 }
