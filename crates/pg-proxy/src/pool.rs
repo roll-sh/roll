@@ -31,6 +31,8 @@ pub struct Limits {
     /// Named statements per client, and the bytes of their text.
     pub statements: usize,
     pub statement_bytes: usize,
+    /// Statement bytes of all the endpoint's clients together ([`Budget`]).
+    pub endpoint_statement_bytes: usize,
 }
 
 impl Default for Limits {
@@ -42,8 +44,55 @@ impl Default for Limits {
             idle: Duration::from_secs(60),
             idle_in_transaction: Duration::from_secs(60),
             statements: 1_000,
-            statement_bytes: 4 << 20,
+            statement_bytes: 256 << 10,
+            endpoint_statement_bytes: 64 << 20,
         }
+    }
+}
+
+/// An endpoint's statement bytes, its clients' together: what they keep prepared and any message
+/// waited on whole past what's read ahead. Past `limit`, a `Parse` is refused with `54000`.
+pub struct Budget {
+    used: std::sync::atomic::AtomicUsize,
+    limit: usize,
+}
+
+impl Budget {
+    pub fn new(limit: usize) -> Arc<Budget> {
+        Arc::new(Budget { used: Default::default(), limit })
+    }
+
+    /// Take `n` if it fits.
+    pub fn take(&self, n: usize) -> bool {
+        self.change(|u| u.checked_add(n).filter(|t| *t <= self.limit))
+    }
+
+    pub fn give(&self, n: usize) {
+        self.change(|u| Some(u.saturating_sub(n)));
+    }
+
+    /// Whether `n` would fit now.
+    pub fn fits(&self, n: usize) -> bool {
+        self.used.load(std::sync::atomic::Ordering::Relaxed).checked_add(n).is_some_and(|t| t <= self.limit)
+    }
+
+    fn change(&self, f: impl Fn(usize) -> Option<usize>) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut u = self.used.load(Relaxed);
+        loop {
+            let Some(next) = f(u) else { return false };
+            match self.used.compare_exchange_weak(u, next, Relaxed, Relaxed) {
+                Ok(_) => return true,
+                Err(now) => u = now,
+            }
+        }
+    }
+
+    pub(crate) fn refusal(&self) -> String {
+        format!(
+            "the pooled URL's connections to this endpoint hold too much statement text ({} bytes together): close prepared statements, or use the direct URL (DATABASE_URL)",
+            self.limit
+        )
     }
 }
 
@@ -180,9 +229,11 @@ pub(crate) struct Current {
 struct ClientEntry {
     endpoint: String,
     role: String,
-    /// Unix ms when it logged in.
+    /// Unix ms when its login began (before its verifier was read).
     at: i64,
     shared: Arc<Shared>,
+    /// Its pool, once its login is done; `None` while it's still logging in.
+    joined: Option<PoolKey>,
 }
 
 #[derive(Default)]
@@ -195,6 +246,8 @@ struct Ep {
     pools: HashMap<PoolKey, Pool>,
     /// The pooled backends' process ids.
     pids: Vec<i32>,
+    /// Its clients' statement bytes together.
+    budget: Option<Arc<Budget>>,
 }
 
 #[derive(Default)]
@@ -441,33 +494,50 @@ impl Pooler {
         }
     }
 
-    /// A client logged in: counted, its key the pool's, its cancel key known. `None` when the
-    /// endpoint has as many clients as it takes.
-    pub(crate) fn join(&self, endpoint: &str, key: &PoolKey, login: Key, cancel: (i32, Vec<u8>), at: i64) -> Option<(u64, Arc<Shared>)> {
+    /// A pooled login begins (at `at`, before its verifier is read): from now on ending the role's
+    /// sessions ([`Pooler::end_clients`]) reaches it, through the returned `Shared`'s `kill`, even
+    /// in the middle of its SCRAM exchange.
+    pub(crate) fn begin(&self, endpoint: &str, role: &str, at: i64) -> (u64, Arc<Shared>) {
         let mut st = self.state.lock().unwrap();
-        let ep = st.eps.entry(endpoint.to_string()).or_default();
+        let shared = Arc::new(Shared { kill: Notify::new(), current: Mutex::default() });
+        st.next_client += 1;
+        let id = st.next_client;
+        st.clients.insert(id, ClientEntry { endpoint: endpoint.to_string(), role: role.to_string(), at, shared: shared.clone(), joined: None });
+        (id, shared)
+    }
+
+    /// A login done: counted, its key the pool's, its cancel key known. `false` when the endpoint
+    /// has as many clients as it takes.
+    pub(crate) fn join(&self, id: u64, key: &PoolKey, login: Key, cancel: (i32, Vec<u8>)) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let Some(endpoint) = st.clients.get(&id).map(|c| c.endpoint.clone()) else { return false };
+        let ep = st.eps.entry(endpoint).or_default();
         if ep.clients >= self.limits.max_clients {
-            prune(&mut st, endpoint);
-            return None;
+            return false;
         }
         ep.clients += 1;
         let pool = ep.pools.entry(key.clone()).or_default();
         pool.clients += 1;
         pool.key = Some(login);
-        let shared = Arc::new(Shared { kill: Notify::new(), current: Mutex::default() });
-        st.next_client += 1;
-        let id = st.next_client;
-        st.clients.insert(id, ClientEntry { endpoint: endpoint.to_string(), role: key.role.clone(), at, shared: shared.clone() });
-        st.cancels.insert(cancel, shared.clone());
-        Some((id, shared))
+        let c = st.clients.get_mut(&id).expect("begun");
+        c.joined = Some(key.clone());
+        let shared = c.shared.clone();
+        st.cancels.insert(cancel, shared);
+        true
     }
 
-    /// A client gone. The pool's key goes with its last client.
-    pub(crate) fn leave(&self, id: u64, key: &PoolKey, cancel: &(i32, Vec<u8>)) {
+    /// The endpoint's statement budget, shared by its clients.
+    pub(crate) fn budget(&self, endpoint: &str) -> Arc<Budget> {
+        let mut st = self.state.lock().unwrap();
+        st.eps.entry(endpoint.to_string()).or_default().budget.get_or_insert_with(|| Budget::new(self.limits.endpoint_statement_bytes)).clone()
+    }
+
+    /// A client gone (or a login that didn't finish). The pool's key goes with its last client.
+    pub(crate) fn leave(&self, id: u64, cancel: &(i32, Vec<u8>)) {
         let mut st = self.state.lock().unwrap();
         st.cancels.remove(cancel);
         let Some(c) = st.clients.remove(&id) else { return };
-        if let Some(ep) = st.eps.get_mut(&c.endpoint) {
+        if let (Some(key), Some(ep)) = (&c.joined, st.eps.get_mut(&c.endpoint)) {
             ep.clients = ep.clients.saturating_sub(1);
             if let Some(pool) = ep.pools.get_mut(key) {
                 pool.clients = pool.clients.saturating_sub(1);
@@ -495,9 +565,9 @@ impl Pooler {
         Some(target)
     }
 
-    /// End `role`'s pooled clients at `endpoint` that logged in before `before` (and at or after
-    /// `after`, if given; unix ms), with `57P01`, as `pg_terminate_backend` ends a session.
-    /// How many.
+    /// End `role`'s pooled clients at `endpoint` whose login began before `before` (and at or
+    /// after `after`, if given; unix ms), with `57P01`, as `pg_terminate_backend` ends a session:
+    /// those still logging in too. How many.
     pub fn end_clients(&self, endpoint: &str, role: &str, after: Option<i64>, before: i64) -> u64 {
         let st = self.state.lock().unwrap();
         let mut ended = 0;

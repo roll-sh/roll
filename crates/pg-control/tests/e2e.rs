@@ -2481,7 +2481,8 @@ async fn pooled_url_logins() {
     }
 
     // A login whose exchange straddles a rotation counts from before it (as a direct session's
-    // backend_start does): ending the sessions that logged in before the rotation ends it.
+    // backend_start does): ending the sessions that logged in before the rotation ends it, even
+    // while its exchange is still open.
     use pg_proxy::protocol::{Inbox, encode_startup, error_fields, message};
     use postgres_protocol::authentication::sasl::{ChannelBinding, ScramSha256};
     let mut s = tokio::net::TcpStream::connect(("127.0.0.1", h.proxy_port)).await.unwrap();
@@ -2495,17 +2496,10 @@ async fn pooled_url_logins() {
     let (_, challenge) = inbox.next(&mut s, 1 << 16).await.unwrap();
     scram.update(&challenge[4..]).unwrap();
     let (_, _, at) = h.control.rotate_app_role(&a.project.id, &a.branch.id).await.unwrap();
-    s.write_all(&message(b'p', scram.message())).await.unwrap();
-    loop {
-        let (tag, body) = inbox.next(&mut s, 1 << 16).await.unwrap();
-        assert_ne!(tag, b'E', "{:?}", error_fields(&body));
-        if tag == b'Z' {
-            break;
-        }
-    }
-    assert!(h.control.end_app_sessions(&a.project.id, &a.branch.id, None, at).await.unwrap() >= 1);
+    assert!(h.control.end_app_sessions(&a.project.id, &a.branch.id, None, at).await.unwrap() >= 1, "the login in flight is counted");
+    let _ = s.write_all(&message(b'p', scram.message())).await;
     let (tag, body) = tokio::time::timeout(Duration::from_secs(5), inbox.next(&mut s, 1 << 16)).await.unwrap().unwrap();
-    assert_eq!((tag, error_fields(&body).0.as_str()), (b'E', "57P01"));
+    assert_eq!((tag, error_fields(&body).0.as_str()), (b'E', "57P01"), "{:?}", error_fields(&body));
 }
 
 /// The pooled URL's throughput on prepared statements, one transaction each (docs/postgres/

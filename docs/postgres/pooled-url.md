@@ -193,11 +193,13 @@ A backend swap loses session state. For each kind, there are three possible answ
 **supported** (the proxy carries it over), **refused** (the proxy stops it, with a clear error),
 or **unsupported** (documented: it works inside a transaction, and `DISCARD ALL` clears it
 afterwards). Silent loss isn't one of them (the pg-engine coordinator's review of #2174): what a
-transaction leaves behind is **refused**. Before each reset the proxy asks the backend what
+transaction leaves behind is **refused**. After a transaction that could have left some (a
+command tag or its statement text says so), before the reset, the proxy asks the backend what
 session state is left (one catalog query as the client's own role, every name `pg_catalog`'s),
 and if there is any, the client's next message is answered with `FATAL 0A000` naming what it
 lost and pointing at `DATABASE_URL`. Its next transaction waits for that answer, so nothing ever
-runs without the state it set. ("Built (phase 2)" has the cost and the two gaps.)
+runs without the state it set. ("Built (phase 2)" has the trigger, the cost and what it can't
+catch.)
 
 | State | Answer | Why |
 |---|---|---|
@@ -235,7 +237,8 @@ same for this set ("Open questions", 3).
   pipeline, before its `Sync`.
 - `DISCARD ALL` empties the backend's set. A `DEALLOCATE` tag from the client's own SQL also
   empties it, so the next use prepares the statement again.
-- Limits: each client may hold at most 1,000 named statements and 4 MiB of query text. A `Parse`
+- Limits: each client may hold at most 1,000 named statements and 256 KiB of query text, and all
+  of an endpoint's clients 64 MiB together (built in phase 2; the design said 4 MiB a client). A `Parse`
   past either limit gets `54000 program_limit_exceeded`. Message bodies are read up to the
   length the frame says, bounded by the bytes actually received, as `read_message` does today.
   No allocation is sized from a count a client sent.
@@ -367,7 +370,8 @@ The limits, all per endpoint:
 | Wait for a backend | 30 s | rolld flag |
 | Idle backend kept | 60 s | rolld flag |
 | Idle inside a transaction | 60 s | rolld flag |
-| Named statements per client | 1,000 and 4 MiB | rolld flag |
+| Named statements per client | 1,000 and 256 KiB | rolld flag |
+| Statement text, every client together | 64 MiB | rolld flag |
 
 `pool_size` on `PATCH /v1/endpoints/{id}` is a body field on a route that has an MCP tool
 (`postgres_update_endpoint`), so it joins that tool's arguments (`crates/roll-mcp/src/tools.rs`). The `pool` object in the answer is a read of the
@@ -582,22 +586,33 @@ are folded in):
   Holding one (inside a transaction or mid-pipeline), the backend would have to fail the
   transaction too, which the proxy can't make it do: the client gets a `FATAL` `ErrorResponse`
   with that code, then the connection closes.
-- **Session state is refused, not replayed** (section 5). The check costs the compute CPU on
-  every release, so it's in two sizes. After a transaction whose command tags could leave state
-  (`SET`, `RESET`, `DECLARE CURSOR`, `PREPARE`, `CREATE TABLE`) it reads everything
-  (`pg_settings` with `source = 'session'` but the carried settings, `current_user <>
-  session_user`, the session's advisory locks, temporary tables, `WITH HOLD` cursors and SQL
-  prepared statements: about 2.8 ms on a 0.25 CU compute). After any other it reads only the
-  session's advisory locks (`pg_locks`, about 0.4 ms), since a function call takes those with no
-  tag to show it. The two gaps, both reset unannounced: a custom setting no extension defines,
-  and a setting or temporary table made by a function call (`set_config(…, false)`,
-  `CREATE TABLE … AS`) in a transaction with no hinting tag. `pooled_throughput` (8 clients,
-  `pool_size` 4, prepared statements, one transaction each, 0.25 CU, host load about 30):
-  without any check 650 transactions/s; with a trivial check in its place 500 (the round trip
-  and the client waiting for the verdict); with the advisory-lock check 250. The check and the
-  reset go one after the other, each answered before the next is sent: sent together they come
-  back in two small writes, which Docker's proxy in front of a compute held for a delayed ACK
-  (92 transactions/s).
+- **Session state is refused, not replayed** (section 5), checked only where it can come from
+  (the pg-engine coordinator's choice, #2174). The check reads `pg_settings` with
+  `source = 'session'` but the carried settings, `current_user <> session_user`, the session's
+  advisory locks, temporary tables, `WITH HOLD` cursors and SQL prepared statements, every
+  operator and function written `pg_catalog`'s, about 2.8 ms on a 0.25 CU compute. It runs after
+  a transaction that either ran a command whose tag says it can leave state (`SET`, `RESET`,
+  `DECLARE CURSOR`, `PREPARE`, `CREATE TABLE`), or sent statement text (a `Query`, a `Parse`, or a
+  `Bind` of a statement whose text matched) containing, case-insensitively, `advisory_lock`,
+  `advisory_xact`, `set_config`, `temp` or `with hold`: a substring scan in the proxy, no round
+  trip. Every other release is `DISCARD ALL` alone, with no verdict to wait for.
+  - **Not caught, so unsupported on the pooled URL** (the direct URL is the fix): state made
+    inside a server-side function whose text the proxy never sees (a PL/pgSQL function that calls
+    `pg_advisory_lock` or `set_config`), and custom settings no extension defines (`app.tenant_id`),
+    which no view a session can read lists. These are reset unannounced. `DISCARD ALL` releases a
+    session advisory lock at the reset, so the uncaught case only ever loses the client's own
+    lock: another client never inherits it.
+  - **A cancel** that lands as a transaction ends could land on the check itself, so a cancelled
+    backend isn't checked: it's closed. If its transaction was one the check would have read, the
+    client's next message is answered with `0A000` saying the state can't be known.
+  - **Throughput** (`pooled_throughput`: 8 clients, `pool_size` 4, three prepared statements in
+    turn, one transaction each, 3 s a run, a 0.25 CU compute, 2026-12-09, host load about 18):
+    672, 599 and 642 transactions/s (median 642). Its statements hint at nothing, so this is the
+    path most transactions take. For comparison on 2026-12-08 (host load about 30): no check at
+    all 650; the advisory-lock check after every transaction, this round's first answer, 250.
+  - The check and the reset go one after the other, each answered before the next is sent: sent
+    together they come back in two small writes, which Docker's proxy in front of a compute held
+    for a delayed ACK (92 transactions/s).
 - **`RESET` of a carried setting goes to the pool's default**, not to the client's startup value:
   the client's startup settings are `SET` on each backend, so `RESET TimeZone`, `RESET ALL` or
   `DISCARD ALL` lands on the backend's own default, which is then carried forward. Directly, a
@@ -610,19 +625,31 @@ are folded in):
   same), and `replication` with a false value; anything else outside the reported settings is
   refused with `0A000`.
 - **Limits the proxy holds itself**, whatever a client sets:
-  - A held backend that owes the client nothing (no `Sync` or `Query` outstanding, or a copy-in
-    waiting for data) and sees no bytes either way for `idle_in_transaction` (60 s) ends the
-    client with `25P03`, as PgBouncer's `idle_transaction_timeout` does. It covers a client that
-    sets `idle_in_transaction_session_timeout = 0`, one that sends `Parse`/`Bind` and never
-    `Sync`, and one that stops mid-copy. A query running longer is the backend owing an answer,
-    and isn't cut.
-  - The proxy reads no more from a client while 256 KiB wait to be written either way: a client
-    that doesn't read its results holds no more of rolld's memory than that.
+  - A held backend that owes the client nothing ends the client with `25P03` after
+    `idle_in_transaction` (60 s) with no bytes either way, as PgBouncer's
+    `idle_transaction_timeout` does. "Owes nothing": no `Sync`, `Query` or `Execute` it hasn't
+    answered, or a copy-in waiting for data, or the client stopped in the middle of a message. It
+    covers a client that sets `idle_in_transaction_session_timeout = 0`, one that sends
+    `Parse`/`Bind` and never `Sync`, one that stops mid-copy and one that sends half a `Query`. A
+    query running longer, by `Query` or by `Execute` with or without a `Sync`, is the backend owing
+    an answer, and isn't cut.
+  - Memory in rolld. Each read takes at most what its buffer still has room for (16 KiB at a
+    time), whatever spare capacity the buffer has. The proxy reads no more from a client while
+    32 KiB wait to be written either way, or while 32 KiB of its input wait to be handled; a
+    message it must read whole (a `Parse` up to 256 KiB, names up to 128 KiB) may go past that,
+    and every byte past 32 KiB is charged to the endpoint's budget below. A client's kept statement
+    text is at most 256 KiB, and all of an endpoint's clients' kept text and messages waited on
+    whole past 32 KiB share one budget of 64 MiB (`endpoint_statement_bytes`); past it a `Parse`
+    gets `54000`. So one endpoint holds at most about 64 MiB of statement text, plus about 80 KiB
+    for each client with no backend (input and output buffers) and about 180 KiB for each of the
+    100 that hold one (with the backend's): under 1 GiB with all 10,000 clients stalled at once,
+    a few MiB in ordinary use.
   - `Sync` and `Flush` have no body: a length that says otherwise is `08P01`. A `Parse` is read
     whole before a backend is asked for, so one arriving slowly holds none.
-- **Logins**: the time a pooled login counts from (for `end_app_sessions`) is taken before its
-  verifier is read, as a direct session's `backend_start` is, so an exchange that straddles a
-  rotation is ended with the old sessions. A role that doesn't exist, can't log in, has expired or
+- **Logins**: a pooled login is one of the role's sessions from the moment it begins, before its
+  verifier is read, as a direct session is in `pg_stat_activity` from `backend_start`: ending the
+  role's sessions (`end_app_sessions`, after a rotation) ends it there and then, its SCRAM exchange
+  included, with `57P01`. A role that doesn't exist, can't log in, has expired or
   has no SCRAM verifier gets the same `28P01` as a wrong password; the superuser and `rolsuper` or
   `rolreplication` roles get `28000`, only after a valid proof. Refused logins are logged with the
   endpoint, role, peer address and code, at most 20 a minute (the rest counted). Verifier reads
@@ -630,8 +657,9 @@ are folded in):
   `SqlAs::Internal`'s are: `catalog_only` at connect, the take-back with `NO_TRIGGERS` first;
   reopened after a restart or a suspend), one read at a time, with the role's name as a query
   parameter. Only endpoints that exist get one, and a login waits 60 s at most for its read
-  (Postgres' `authentication_timeout`). Opening a session per read instead costs about a second
-  on a small compute under load: 300 logins at once queued past a minute.
+  (Postgres' `authentication_timeout`); a read that finds the session gone asks where the compute
+  is again before it tries once more. Opening a session per read instead costs about a second on
+  a small compute under load: 300 logins at once queued past a minute.
 - **Known differences, accepted for now:**
   - The proxy's mock salt for a role that doesn't exist (or can't log in) differs from the one
     Postgres gives on the direct URL, and changes when rolld restarts: comparing the two URLs'

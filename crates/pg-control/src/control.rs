@@ -1172,12 +1172,13 @@ impl Control {
         // Only a real endpoint gets a session, and the wait for it is bounded.
         let ep = self.endpoint_or_404(endpoint)?;
         let project = self.project_or_404(&ep.project_id)?;
-        let addr = self.ensure_running(endpoint).await?;
         let session = self.auth_reads.lock().unwrap().entry(endpoint.to_string()).or_default().clone();
         let mut held = tokio::time::timeout(AUTH_READ_WAIT, session.lock())
             .await
             .map_err(|_| ControlError::Conflict("too many logins at once on the pooled URL; try again".into()))?;
         for attempt in 0..2 {
+            // Where the compute answers now (again on the retry: a suspend may have come between).
+            let addr = self.ensure_running(endpoint).await?;
             if held.as_ref().is_none_or(|s| s.addr != addr || s.client.is_closed()) {
                 *held = Some(AuthSession { addr, client: auth_session(addr, &project.password, project.pg_version).await? });
             }

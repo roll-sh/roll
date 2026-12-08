@@ -22,6 +22,8 @@ use tracing::{debug, info};
 const AUTH_TIMEOUT: Duration = Duration::from_secs(60);
 /// `PG_MAX_SASL_MESSAGE_LENGTH`.
 const MAX_SASL: usize = 1024;
+/// The most one read takes.
+const READ_CHUNK: usize = 16 * 1024;
 /// The longest message the proxy reads whole from a backend while it logs in or resets.
 const MAX_SETUP_MESSAGE: usize = 64 * 1024;
 /// How long a reset may take before the backend is closed instead.
@@ -35,23 +37,17 @@ type Refusal = BytesMut;
 /// What the client leaves on a backend that `DISCARD ALL` would drop and no later backend has
 /// (decision 5): session-level settings but the carried ones, `SET ROLE`, session advisory locks,
 /// temporary tables, `WITH HOLD` cursors and SQL-level prepared statements. Run as the client's
-/// own role on its own backend, every name the catalog's, when a command tag hinted at any of it
-/// (`Held::hinted`); [`ADVISORY_LOCKS`] otherwise. A custom setting no extension defines
-/// (`app.tenant_id`) is in no view a session can read, so it's reset unannounced; and a setting
-/// set by `set_config(…, false)` or a temporary table made by `CREATE TABLE … AS` is seen only
-/// when a hinting command ran too (docs/postgres/pooled-url.md, "Built (phase 2)").
-const SESSION_STATE: &str = "SELECT pg_catalog.array_to_string(ARRAY(SELECT s.name FROM pg_catalog.pg_settings s WHERE s.source = 'session' \
-     AND s.name <> ALL (ARRAY['application_name', 'client_encoding', 'DateStyle', 'IntervalStyle', 'TimeZone', 'standard_conforming_strings']) ORDER BY 1), ', '), \
-     (SELECT pg_catalog.count(*) FROM pg_catalog.pg_locks l WHERE l.locktype = 'advisory' AND l.pid = pg_catalog.pg_backend_pid()), \
-     (SELECT pg_catalog.count(*) FROM pg_catalog.pg_class c WHERE c.relnamespace = pg_catalog.pg_my_temp_schema()), \
+/// own role on its own backend, every name (operators too) the catalog's, after a transaction a
+/// command tag or the statement text hinted at any of it (`Held::hinted`, `relay::hints`); other
+/// transactions' releases are a plain `DISCARD ALL`. What it can't see is reset unannounced
+/// (docs/postgres/pooled-url.md, "Built (phase 2)").
+const SESSION_STATE: &str = "SELECT pg_catalog.array_to_string(ARRAY(SELECT s.name FROM pg_catalog.pg_settings s WHERE s.source OPERATOR(pg_catalog.=) 'session' \
+     AND s.name OPERATOR(pg_catalog.<>) ALL (ARRAY['application_name', 'client_encoding', 'DateStyle', 'IntervalStyle', 'TimeZone', 'standard_conforming_strings']) ORDER BY 1), ', '), \
+     (SELECT pg_catalog.count(*) FROM pg_catalog.pg_locks l WHERE l.locktype OPERATOR(pg_catalog.=) 'advisory' AND l.pid OPERATOR(pg_catalog.=) pg_catalog.pg_backend_pid()), \
+     (SELECT pg_catalog.count(*) FROM pg_catalog.pg_class c WHERE c.relnamespace OPERATOR(pg_catalog.=) pg_catalog.pg_my_temp_schema()), \
      (SELECT pg_catalog.count(*) FROM pg_catalog.pg_cursors c WHERE c.is_holdable), \
      (SELECT pg_catalog.count(*) FROM pg_catalog.pg_prepared_statements p WHERE p.from_sql), \
-     (current_user <> session_user)::int";
-
-/// [`SESSION_STATE`]'s shape, with only session advisory locks looked for: every release checks
-/// these (taken by a function call, no command tag shows them), a fraction of the whole check.
-const ADVISORY_LOCKS: &str =
-    "SELECT '', (SELECT pg_catalog.count(*) FROM pg_catalog.pg_locks l WHERE l.locktype = 'advisory' AND l.pid = pg_catalog.pg_backend_pid()), 0, 0, 0, 0";
+     (current_user OPERATOR(pg_catalog.<>) session_user)::int";
 
 /// A `DataRow`'s values, as text (a NULL is empty).
 fn data_row(body: &[u8]) -> Vec<String> {
@@ -122,17 +118,16 @@ fn startup_refusal(name: &str) -> String {
     )
 }
 
-/// A pooled client's place in its pool, given back when it goes.
+/// A pooled client's place (from the start of its login), given back when it goes.
 struct Member<'a> {
     pooler: &'a Pooler,
     id: u64,
-    key: &'a PoolKey,
     cancel: (i32, Vec<u8>),
 }
 
 impl Drop for Member<'_> {
     fn drop(&mut self) {
-        self.pooler.leave(self.id, self.key, &self.cancel);
+        self.pooler.leave(self.id, &self.cancel);
     }
 }
 
@@ -241,6 +236,17 @@ impl<R: Router> Proxy<R> {
         // so ending the sessions that logged in before a rotation reaches one whose exchange
         // straddles it (it was checked against the old verifier).
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        // Visible to `end_clients` from now on: a rotation's ending of the old sessions reaches the
+        // login wherever it is, its exchange included.
+        let (id, shared) = pooler.begin(&endpoint, &user, at);
+        // The client's own cancel key: random, 32 bytes in protocol 3.2.
+        let mut cancel_secret = vec![0u8; if minor >= 2 { 32 } else { 4 }];
+        let mut pid_bytes = [0u8; 4];
+        getrandom::fill(&mut cancel_secret).expect("os randomness");
+        getrandom::fill(&mut pid_bytes).expect("os randomness");
+        let cancel = (i32::from_be_bytes(pid_bytes) & i32::MAX, cancel_secret);
+        let _member = Member { pooler: &pooler, id, cancel: cancel.clone() };
+        let ended = || error_response("57P01", "terminating connection due to administrator command");
         // One read of the role's verifier, as the compute has it now.
         let secret = match self.router.role_secret(&endpoint, &user).await {
             Ok(s) => s,
@@ -258,7 +264,15 @@ impl<R: Router> Proxy<R> {
         let verifier = verifier.unwrap_or_else(|| Verifier::mock(&pooler.mock_secret, &user));
         out.extend_from_slice(&auth(10, b"SCRAM-SHA-256\0\0"));
         write_all(&mut client, &out).await?;
-        let login = match tokio::time::timeout(AUTH_TIMEOUT, exchange(&mut client, &verifier)).await {
+        let exchanged = tokio::select! {
+            r = tokio::time::timeout(AUTH_TIMEOUT, exchange(&mut client, &verifier)) => Some(r),
+            _ = shared.kill.notified() => None,
+        };
+        let Some(exchanged) = exchanged else {
+            let _ = write_all(&mut client, &ended()).await;
+            return Ok(());
+        };
+        let login = match exchanged {
             Ok(Ok(Ok(login))) => login,
             Ok(Ok(Err(refusal))) => {
                 let refusal = refusal.unwrap_or_else(|| error_response("28P01", &format!("password authentication failed for user \"{user}\"")));
@@ -277,20 +291,12 @@ impl<R: Router> Proxy<R> {
             return Ok(());
         }
 
-        // The client's own cancel key: random, 32 bytes in protocol 3.2.
-        let mut cancel_secret = vec![0u8; if minor >= 2 { 32 } else { 4 }];
-        let mut pid_bytes = [0u8; 4];
-        getrandom::fill(&mut cancel_secret).expect("os randomness");
-        getrandom::fill(&mut pid_bytes).expect("os randomness");
-        let pid = i32::from_be_bytes(pid_bytes) & i32::MAX;
-        let cancel = (pid, cancel_secret);
-        let Some((id, shared)) = pooler.join(&endpoint, &key, login_key, cancel.clone(), at) else {
+        if !pooler.join(id, &key, login_key, cancel.clone()) {
             write_all(&mut client, &error_response("53300", "too many connections to the pooled URL")).await?;
             return Ok(());
-        };
-        let _member = Member { pooler: &pooler, id, key: &key, cancel: cancel.clone() };
+        }
 
-        let mut relay = Relay::new(pooler.limits.statements, pooler.limits.statement_bytes);
+        let mut relay = Relay::new(pooler.limits.statements, pooler.limits.statement_bytes, pooler.budget(&endpoint));
         // What it's told at login: the pool's, unless it asked for settings a backend must read.
         let cached = pooler.params(&endpoint, &key).filter(|p| asked.iter().all(|(k, v)| p.get(k) == Some(v)));
         let params = match cached {
@@ -506,6 +512,20 @@ impl<R: Router> Proxy<R> {
             return None;
         }
         let (tx, rx) = oneshot::channel();
+        if cancelled {
+            // Closed, never pooled, and not asked: the cancel could land on the check itself. A
+            // transaction that could have left state is told it can't be known.
+            drop(b);
+            let unknown = hinted.then(|| {
+                error_response(
+                    "0A000",
+                    "a cancel ended this connection's last transaction, so the pooled URL can't tell whether it left session state, which it keeps none of \
+                     past a transaction: inside a transaction use SET LOCAL and transaction-level locks, or connect with the direct URL (DATABASE_URL)",
+                )
+            });
+            let _ = tx.send(unknown);
+            return hinted.then_some(rx);
+        }
         let pooler = pooler.clone();
         tokio::spawn(async move {
             let mut b = b;
@@ -515,7 +535,8 @@ impl<R: Router> Proxy<R> {
                 // can hold back for a delayed ACK (40 ms).
                 let mut inbox = Inbox { buf: std::mem::take(&mut b.state.inbox) };
                 let (mut row, mut ok) = (None, true);
-                for sql in [if hinted { SESSION_STATE } else { ADVISORY_LOCKS }, "DISCARD ALL"] {
+                let check = hinted.then_some(SESSION_STATE);
+                for sql in check.into_iter().chain(["DISCARD ALL"]) {
                     b.w.write_all(&query(sql)).await?;
                     loop {
                         let (tag, body) = inbox.next(&mut b.r, MAX_SETUP_MESSAGE).await?;
@@ -542,12 +563,13 @@ impl<R: Router> Proxy<R> {
                 _ => (false, None),
             };
             let _ = tx.send(row.as_deref().and_then(lost_state));
-            if ok && !cancelled {
+            if ok {
                 b.state.stmts.clear();
                 pooler.put_back(b);
             }
         });
-        Some(rx)
+        // An unhinted transaction's release has no verdict to wait for.
+        hinted.then_some(rx)
     }
 
     /// The client's messages, relayed to a backend of its pool a transaction at a time.
@@ -586,11 +608,14 @@ impl<R: Router> Proxy<R> {
             if flow == Flow::NeedBackend && relay.held.is_none() && acquiring.is_none() && verdict.is_none() && doomed.is_none() {
                 acquiring = Some(Box::pin(self.acquire(pooler, endpoint, key)));
             }
-            let read_client = relay.wants_client();
+            let read_client = if relay.wants_client() { relay.read_cap() - relay.cin.len() } else { 0 };
             // A held backend that owes nothing waits on the client: bounded by the proxy itself,
             // whatever the client set `idle_in_transaction_session_timeout` to.
             let waits_on_client = relay.held.is_some() && !relay.backend_owes();
-            let read_backend = relay.cout.len() < crate::relay::AHEAD || relay.held.as_ref().is_some_and(|h| h.need > h.st.inbox.len());
+            let read_backend = match relay.held.as_ref() {
+                Some(h) if relay.cout.len() < crate::relay::AHEAD || h.need > h.st.inbox.len() => crate::relay::AHEAD.max(h.need).saturating_sub(h.st.inbox.len()),
+                _ => 0,
+            };
             let event = tokio::select! {
                 r = client_io(&mut cr, &mut cw, &mut relay.cin, &relay.cout, read_client) => match r {
                     Ok(e) => e,
@@ -667,21 +692,23 @@ impl<R: Router> Proxy<R> {
 }
 
 /// Read from the client (when there's room) or write to it (when there's something to say).
-async fn client_io<S: AsyncRead + AsyncWrite>(r: &mut ReadHalf<S>, w: &mut WriteHalf<S>, cin: &mut BytesMut, cout: &BytesMut, read: bool) -> io::Result<Event> {
+/// Read at most `room` more (0: no read): never more than the buffer may hold, whatever spare
+/// capacity it has.
+async fn client_io<S: AsyncRead + AsyncWrite>(r: &mut ReadHalf<S>, w: &mut WriteHalf<S>, cin: &mut BytesMut, cout: &BytesMut, room: usize) -> io::Result<Event> {
     tokio::select! {
-        n = async { cin.reserve(16 * 1024); r.read_buf(cin).await }, if read => n.map(Event::ClientRead),
+        n = async { cin.reserve(room.min(READ_CHUNK)); (&mut *r).take(room.min(READ_CHUNK) as u64).read_buf(cin).await }, if room > 0 => n.map(Event::ClientRead),
         n = w.write(cout), if !cout.is_empty() => n.map(Event::ClientWrote),
         else => std::future::pending().await,
     }
 }
 
 /// The same with the backend the client holds, if it holds one.
-async fn backend_io(io: Option<&mut Io>, held: Option<&mut crate::relay::Held>, read: bool) -> io::Result<Event> {
+async fn backend_io(io: Option<&mut Io>, held: Option<&mut crate::relay::Held>, room: usize) -> io::Result<Event> {
     let (Some(io), Some(h)) = (io, held) else { return std::future::pending().await };
     let inbox = &mut h.st.inbox;
     let bout = &h.bout;
     tokio::select! {
-        n = async { inbox.reserve(16 * 1024); io.r.read_buf(inbox).await }, if read => n.map(Event::BackendRead),
+        n = async { inbox.reserve(room.min(READ_CHUNK)); (&mut io.r).take(room.min(READ_CHUNK) as u64).read_buf(inbox).await }, if room > 0 => n.map(Event::BackendRead),
         n = io.w.write(bout), if !bout.is_empty() => n.map(Event::BackendWrote),
         else => std::future::pending().await,
     }
