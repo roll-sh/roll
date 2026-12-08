@@ -1980,7 +1980,7 @@ Working order (2026-12-07; the product review's gaps, ~/.local/share/roll-review
 on the watchdog's machine, are folded in):
 - **what the size ceiling's scale runs found** (gap 5; [benchmarks, "The scale runs"](../benchmarks/search.md#the-scale-runs-2026-12-07)):
   - BP on the largest merges of a small node: BP's forward index is now built in two passes
-    over the postings, 4 bytes a posting instead of 8 (PR_NUMBER), so with a 4 GiB node budget
+    over the postings, 4 bytes a posting instead of 8 (#2169), so with a 4 GiB node budget
     BP fits merges of about 3.6M access-log documents in the 448 MiB a large merge may reserve,
     where it fitted about 2M. With BP the largest merge's filters and term queries are 15–20%
     faster, and a date histogram over every document is 5% slower ([benchmarks, "BP's forward
