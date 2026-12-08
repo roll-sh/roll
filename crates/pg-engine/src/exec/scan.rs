@@ -6452,10 +6452,10 @@ impl ScanNode {
     /// table's rows (not an index's entries, not a list of keys), with no filter (its kernel
     /// reads the table's columns by their places), each value one of `cols`, none read
     /// from the stored bytes or dropped, no bounded sort, every one of `cols` among the
-    /// columns the scan decodes (their out-of-line values are fetched); not of column blocks
-    /// (storage format 5), whose rows are made from their columns whole
-    /// (`parscan::run_rows_cols`).
-    fn projects(&self, cols: &[u32], c: &super::Computed, ctx: &ExecCtx) -> bool {
+    /// columns the scan decodes (their out-of-line values are fetched); of column blocks too
+    /// (storage format 5): their columns go into the flat batch from the blocks
+    /// (`parscan::run_rows_proj_cols`), the made rows as `run_rows_proj` has them.
+    fn projects(&self, cols: &[u32], c: &super::Computed) -> bool {
         let p = &self.plan;
         !self.secondary
             && self.keys.is_none()
@@ -6468,7 +6468,6 @@ impl ScanNode {
             && cols.last().is_some_and(|&l| (l as usize) < p.table.columns.len())
             && self.need.as_deref().is_none_or(|n| cols.iter().all(|&c| n.get(c as usize).copied().unwrap_or(false)))
             && c.extra.iter().all(|k| matches!(k, super::kernel::K::Col(i) if cols.binary_search(&(*i as u32)).is_ok()))
-            && !ctx.sess.db.store.colblocks()
     }
 
     /// A parallel scan's next row (with its level) or part.
@@ -7002,7 +7001,7 @@ impl Node for ScanNode {
         // (The rows of `c.proj`'s columns alone where the workers only decode them and each
         // value is one of those columns, read from the row so made.)
         let proj = c.proj.take();
-        c.proj = proj.filter(|cols| self.projects(cols, &c, ctx));
+        c.proj = proj.filter(|cols| self.projects(cols, &c));
         if let Some(cols) = &c.proj {
             for k in &mut c.extra {
                 if let super::kernel::K::Col(i) = k {

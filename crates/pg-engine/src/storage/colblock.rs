@@ -1232,6 +1232,25 @@ impl ColDir {
         &d[a..b]
     }
 
+    /// Row `r`'s value of column `c` as a text's bytes, where it is a text stored as such (a
+    /// string of tag TEXT, in place or by its dictionary) and not NULL. None: another kind or a
+    /// NULL (`decoded` makes it).
+    #[inline(always)]
+    pub fn text_bytes<'a>(&self, d: &'a [u8], c: usize, r: usize) -> Option<&'a [u8]> {
+        let col = &self.cols[c];
+        if is_null(d, col.nulls, r) {
+            return None;
+        }
+        match col.kind {
+            Kind::Str { tag: tag::TEXT, .. } => {
+                let (a, b) = self.str_span(d, c, r);
+                Some(&d[a..b])
+            }
+            Kind::Dict { tag: tag::TEXT, .. } => Some(self.dict(d, c, d[col.at as usize + r])),
+            _ => None,
+        }
+    }
+
     /// `Kind::Str`'s row `r`: its bytes' (start, end) in `d`.
     #[inline(always)]
     pub fn str_span(&self, d: &[u8], c: usize, r: usize) -> (usize, usize) {
