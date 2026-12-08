@@ -717,6 +717,52 @@ fn dense_fetches_match_a_scan_inner() {
 }
 
 #[test]
+fn wide_rows_read_in_place_match_serial() {
+    on_session_thread(wide_rows_read_in_place_match_serial_inner);
+}
+
+/// A wide table's rows read in place by the workers (`parscan::LazyBuf::read`) where a scan
+/// reads few of its columns: only those are found in the row, the ones between stepped over
+/// a run at a time. The rows and values are the serial scan's: through a partial aggregate
+/// (`partial_row`), a grouped one and a filter (`run_rows_in`), with a column added after
+/// rows were stored (rows of two stored widths, the older ones' value the column's default)
+/// and long strings in a column the scans read. (Values stored out of line never reach the
+/// workers: a table that may hold them is read serially, `sizing::reads_tracked`.)
+fn wide_rows_read_in_place_match_serial_inner() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    // (c1 the row's number; then integers and strings alternately, as 362's wide_scan.)
+    let cols: Vec<String> = (2..=30)
+        .map(|i| if i % 2 == 1 { format!("g % {} AS c{i}", i * 7 + 3) } else { format!("'v' || (g % {}) AS c{i}", i * 13 + 5) })
+        .collect();
+    s.query(&format!("CREATE TABLE w AS SELECT g AS c1, {} FROM generate_series(1, 70000) g", cols.join(", "))).unwrap();
+    s.query("ALTER TABLE w ADD COLUMN extra int DEFAULT 7").unwrap();
+    s.query(&format!("INSERT INTO w SELECT g AS c1, {}, g % 11 FROM generate_series(70001, 80000) g", cols.join(", "))).unwrap();
+    s.query("UPDATE w SET c10 = repeat(md5(c1::text), 20) WHERE c1 % 9973 = 0").unwrap();
+    s.query("VACUUM ANALYZE w").unwrap();
+    const WIDE_QUERIES: &[&str] = &[
+        "SELECT sum(c17), count(c28), max(c2), sum(extra), count(*) FROM w",
+        "SELECT max(length(c10)), sum(c27), min(c30) FROM w",
+        "SELECT c4, count(*), max(c29), sum(extra) FROM w GROUP BY c4 ORDER BY c4",
+        "SELECT c1, c3, c26, extra FROM w WHERE c5 % 7 = 1 AND c28 LIKE 'v1%' ORDER BY c1",
+        "SELECT c1, length(c10), extra FROM w WHERE c25 = 3 OR c1 % 9973 = 0 ORDER BY c1",
+    ];
+    let run = |s: &mut Session| -> Vec<Vec<String>> { WIDE_QUERIES.iter().map(|q| out(s, q)).collect() };
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    let serial = run(&mut s);
+    s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+    let before = pg_engine::exec::parscan::started();
+    let parallel = run(&mut s);
+    assert!(pg_engine::exec::parscan::started() > before, "the scans ran in parallel");
+    for ((q, a), b) in WIDE_QUERIES.iter().zip(&serial).zip(&parallel) {
+        assert_eq!(a, b, "{q}");
+    }
+    assert!(serial[1][0].contains("640"), "the long strings read: {:?}", serial[1]);
+    assert!(serial[3].len() > 100 && serial[4].iter().any(|r| r.contains("640")), "{} {:?}", serial[3].len(), serial[4].len());
+}
+
+#[test]
 fn split_keys_cover_in_order() {
     use pg_engine::exec::parscan::split_keys;
     let lo = vec![0, 0, 0, 7, 1, 2, 3];
