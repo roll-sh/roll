@@ -238,9 +238,6 @@ impl Drop for Waiting {
     }
 }
 
-/// How long `spin_read` pauses between two looks at its socket.
-const SPIN_BACKOFF_NS: u64 = 1_000;
-
 /// The client's next bytes if they come within `set_wait_spin`'s time while cores are free
 /// (None: they didn't, or no spin is set, or no core is free).
 fn spin_read(s: &TcpStream, buf: &mut [u8]) -> Option<std::io::Result<usize>> {
@@ -267,23 +264,10 @@ fn spin_read(s: &TcpStream, buf: &mut [u8]) -> Option<std::io::Result<usize>> {
             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted => {}
             _ => break Some(Err(e)),
         }
-        let at = start.elapsed().as_nanos() as u64;
-        if at >= ns {
+        if start.elapsed().as_nanos() as u64 >= ns {
             break None;
         }
-        // (A pause before the next look, not a `recv` at once: each is a syscall, a third of a
-        // 1-client select-only server's cycles when it was called back to back, 33-42 of them
-        // a transaction. A message that lands in the pause is read at its end, at most
-        // `SPIN_BACKOFF_NS` later.)
-        let until = (at + SPIN_BACKOFF_NS).min(ns);
-        loop {
-            for _ in 0..8 {
-                std::hint::spin_loop();
-            }
-            if start.elapsed().as_nanos() as u64 >= until {
-                break;
-            }
-        }
+        std::hint::spin_loop();
     };
     SPINNING.fetch_sub(1, Ordering::Relaxed);
     r

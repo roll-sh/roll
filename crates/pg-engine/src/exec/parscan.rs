@@ -2850,6 +2850,12 @@ pub(super) struct LazyBuf {
     nums: Vec<std::cell::OnceCell<Option<Option<(i128, u32)>>>>,
     /// The columns walked: up to the last one the scan reads.
     upto: usize,
+    /// The columns below `upto` the scan reads, ascending, when it doesn't read all of them:
+    /// only their offsets are noted and their cells cleared a row, the columns between them
+    /// stepped over a run at a time (`cols::skip_cols`). None: every one (today's walk).
+    /// (A column the scan doesn't read is never looked up by its offset, and its cell can
+    /// only ever hold NULL, its value in every row: `Lazy::decode`.)
+    wanted: Option<Vec<u32>>,
     /// Room a row made here gets for the values computed after its columns and the scan's
     /// stages' (`pipe::spare`).
     spare: usize,
@@ -2866,7 +2872,9 @@ impl LazyBuf {
             Some(n) => n.iter().take(ncols).rposition(|b| *b).map_or(0, |i| i + 1),
             None => ncols,
         };
+        let wanted = d.need.as_ref().filter(|n| n.iter().take(upto).any(|b| !*b)).map(|n| (0..upto as u32).filter(|&i| n[i as usize]).collect());
         LazyBuf {
+            wanted,
             offs: vec![u32::MAX; upto],
             cells: (0..ncols + d.with_key as usize).map(|_| Default::default()).collect(),
             nums: (0..upto).map(|_| Default::default()).collect(),
@@ -2902,19 +2910,50 @@ impl LazyBuf {
         let data = super::scan::row_data(bytes)?;
         let mut pos = 0;
         let n = get_varint(data, &mut pos)? as usize;
-        for (i, off) in self.offs.iter_mut().enumerate() {
-            if i < n {
-                *off = pos as u32;
-                skip(data, &mut pos)?;
-            } else {
-                *off = u32::MAX;
+        match &self.wanted {
+            None => {
+                for (i, off) in self.offs.iter_mut().enumerate() {
+                    if i < n {
+                        *off = pos as u32;
+                        skip(data, &mut pos)?;
+                    } else {
+                        *off = u32::MAX;
+                    }
+                }
+                for c in &mut self.cells {
+                    c.take();
+                }
+                for c in &mut self.nums {
+                    c.take();
+                }
             }
-        }
-        for c in &mut self.cells {
-            c.take();
-        }
-        for c in &mut self.nums {
-            c.take();
+            Some(w) => {
+                // (The columns read, each stepped to over the run before it; the last one
+                // stepped over too, so a row cut short in it fails here, as the whole walk's.)
+                let (mut at, mut stored) = (0, false);
+                for &i in w {
+                    let i = i as usize;
+                    self.cells[i].take();
+                    self.nums[i].take();
+                    if i < n {
+                        crate::storage::cols::skip_cols(data, &mut pos, i - at)?;
+                        self.offs[i] = pos as u32;
+                        (at, stored) = (i, true);
+                    } else {
+                        self.offs[i] = u32::MAX;
+                    }
+                }
+                if stored {
+                    crate::storage::cols::skip_cols(data, &mut pos, 1)?;
+                }
+                if d.with_key {
+                    self.cells[d.missing.len()].take();
+                }
+                debug_assert!(
+                    self.cells[..d.missing.len()].iter().enumerate().all(|(i, c)| w.binary_search(&(i as u32)).is_ok() || c.get().is_none_or(|v| matches!(v, Some(Value::Null)))),
+                    "a cell of a column the scan doesn't read holds a value"
+                );
+            }
         }
         let ext = crate::storage::toast::has_external(bytes);
         Ok(Lazy { d, key, data, ext, buf: self })
