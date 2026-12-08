@@ -470,11 +470,33 @@ impl Sources for CodeSources {
         .await
     }
 
+    /// Outside CI's commit statuses, and roll CI's own checks on the landed head (its post-merge
+    /// run): a failure in either fails it, then either pending holds it.
     async fn ci(&self, repo: &str, sha: &str) -> anyhow::Result<apps_control::integrations::Ci> {
         use apps_control::integrations::Ci;
-        let (this, repo, sha) = (self.clone(), repo.to_string(), sha.to_string());
+        use code_control::ci::Landed;
+        let r = {
+            let (this, repo) = (self.clone(), repo.to_string());
+            blocking(move || this.repo(&repo)).await?
+        };
+        let ours = self.0.landed_ci(&r, sha).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let theirs = self.statuses(r, sha.to_string()).await?;
+        Ok(match (ours, theirs) {
+            (Landed::Failed(which), _) => Ci::Failed(which),
+            (_, f @ Ci::Failed(_)) => f,
+            (Landed::Pending, _) | (_, Ci::Pending) => Ci::Pending,
+            (Landed::Passed, _) => Ci::Passed,
+            (Landed::None, theirs) => theirs,
+        })
+    }
+}
+
+impl CodeSources {
+    /// What outside CI's commit statuses say of `sha`.
+    async fn statuses(&self, r: code_control::model::RepoRow, sha: String) -> anyhow::Result<apps_control::integrations::Ci> {
+        use apps_control::integrations::Ci;
+        let this = self.clone();
         blocking(move || {
-            let r = this.repo(&repo)?;
             let v = this.0.get_statuses(&r, &sha).map_err(|e| anyhow::anyhow!("{e}"))?;
             // Deploy statuses aren't checks of the code: roll apps' own, and roll previews'
             // (`roll/preview`, about a preview environment: pending while it waits for a slot,

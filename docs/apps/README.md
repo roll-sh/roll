@@ -2618,9 +2618,13 @@ linking to the environment, as Railway's and Vercel's GitHub deployments do. An 
 Deployment, on any host: roll previews sets it on every `pv-` environment it makes, so a pull
 request hears one voice (its `roll/preview` status and comment), as Vercel's does. An environment with
 `wait_for_ci` (the Environment panel, `roll apps env --wait-for-ci true`) deploys a push only
-once its commit's checks pass (Railway's "Wait for CI", Render's "after CI checks pass"): the
-statuses other than roll's deploy statuses (roll apps' own `roll/apps/…`, and roll previews'
-`roll/preview`, which is about a preview environment, not the code). With none, it deploys at
+once its commit's checks pass (Railway's "Wait for CI", Render's "after CI checks pass"). On a
+roll code repository those are roll CI's own checks on the landed head, its post-merge run
+(`Code::landed_ci`: pending until the run decides each check the default branch's `roll.toml`
+declares, a check roll itself couldn't run pending while it's tried again), and the commit
+statuses outside CI posts other than roll's deploy statuses (roll apps' own `roll/apps/…`, and
+roll previews' `roll/preview`, which is about a preview environment, not the code). A failure in
+either fails it. With no runner on the server, no declared checks and no statuses, it deploys at
 once. One that's pending waits (a
 newer push takes its place, as it would supersede the deploy; `Environment.waiting_for_ci` names
 it), is settled by the landing follower every couple of seconds, and is dropped after an hour. A
