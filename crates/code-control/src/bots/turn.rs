@@ -370,6 +370,30 @@ fn live_of_run(code: &Code, machine: &str, thread: &str, run: &str, members: boo
     json!({ "step": step, "plan": plan_of(&nodes), "agents": agents_of(code, machine, &nodes) })
 }
 
+/// One thing a run said or did, in the order it happened (Slack's agent conversation streams
+/// them, docs/code/chatops.md "Rollie"): what it wrote, by message, and each step's title and how
+/// it's going.
+pub(crate) enum Said {
+    Text { node: String, text: String },
+    Step { node: String, title: String, status: NodeStatus },
+}
+
+/// What the run `run` of `thread` on `machine` has said so far, from the mirror.
+pub(crate) fn said(code: &Code, machine: &str, thread: &str, run: &str) -> Vec<Said> {
+    nodes_of(code, machine, thread, run)
+        .into_iter()
+        .filter_map(|n| {
+            let node = n.id.as_str().to_string();
+            match n.body {
+                NodeBody::Message { text } => Some(Said::Text { node, text }),
+                NodeBody::Tool(t) => Some(Said::Step { node, title: first_line(&t.title, 120), status: n.status }),
+                NodeBody::Subagent { agent, .. } => Some(Said::Step { node, title: first_line(&format!("{agent} (an agent)"), 120), status: n.status }),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// The most agents a finished turn keeps (`Turn.agents`).
 pub const KEPT_AGENTS: usize = 16;
 

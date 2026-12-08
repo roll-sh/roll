@@ -13,6 +13,8 @@
 //!   write that ends the turn, so it goes out once, from whichever node's worker claims it, and is
 //!   tried again when the platform fails.
 //! - The bot's words are model output: escaped for the platform, never mentioning anyone.
+//! - In Slack's agent conversations (Rollie, [`super::agent`]) the same chat is followed live
+//!   instead: the turn's report goes out with its streamed answer, not as a message of its own.
 
 use super::{Handled, Install, Platform};
 use crate::Code;
@@ -70,8 +72,10 @@ pub(super) fn bound(code: &Code, install: &str, channel: &str, thread_ts: &str) 
 
 /// What asking from chat came to.
 pub(super) enum Asked {
-    /// Opened, or a message sent: an acknowledgement.
-    Done,
+    /// A message in the person's chat: its turn (a new one, or the one it steered).
+    Sent { session: String, turn: String },
+    /// The thread's session is gone: nothing to do.
+    Gone,
     /// Said to the person alone (why not, or how to link their account).
     Tell(String),
     /// Try again later.
@@ -125,7 +129,7 @@ fn bind(code: &Arc<Code>, from: &From<'_>, session: &str, turn: &str) -> Asked {
             if ended {
                 send_reports(code, turn);
             }
-            Asked::Done
+            Asked::Sent { session: session.to_string(), turn: turn.to_string() }
         }
         Err(e) => Asked::Retry(e.to_string()),
     }
@@ -137,14 +141,7 @@ pub(super) async fn reply(code: &Arc<Code>, from: &From<'_>, session: &str, text
         Ok(p) => p,
         Err(tell) => return Asked::Tell(tell),
     };
-    let Ok(Some((owner, handle))) = code.db.sql().query_row(
-        "SELECT o.name, b.handle FROM bot_sessions s JOIN bots b ON b.id = s.bot_id JOIN owners o ON o.id = b.owner_id WHERE s.id = ?",
-        [session],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-    )
-    .optional() else {
-        return Asked::Done;
-    };
+    let Some((owner, handle)) = session_bot(code, session) else { return Asked::Gone };
     let body = json!({ "message": text, "key": format!("{}:{}", from.install.platform.as_str(), from.key) });
     let (status, v) = code.as_person(&person, Method::POST, &format!("/v1/code/agents/{owner}/bots/{handle}/chat"), Some(body)).await;
     match (v["session"].as_str().filter(|_| status.is_success()), v["id"].as_str()) {
@@ -153,7 +150,21 @@ pub(super) async fn reply(code: &Arc<Code>, from: &From<'_>, session: &str, text
     }
 }
 
-fn refused(status: StatusCode, v: &Value, what: &str) -> Asked {
+/// The bot a session is with: its owner's name and its handle.
+pub(super) fn session_bot(code: &Code, session: &str) -> Option<(String, String)> {
+    code.db
+        .sql()
+        .query_row(
+            "SELECT o.name, b.handle FROM bot_sessions s JOIN bots b ON b.id = s.bot_id JOIN owners o ON o.id = b.owner_id WHERE s.id = ?",
+            [session],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+}
+
+pub(super) fn refused(status: StatusCode, v: &Value, what: &str) -> Asked {
     let why = v["error"].as_str().unwrap_or("it gave no reason");
     if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
         return Asked::Retry(format!("{what}: {status} {why}"));
@@ -162,16 +173,22 @@ fn refused(status: StatusCode, v: &Value, what: &str) -> Asked {
 }
 
 /// In the write that ends a turn: its report, queued for the Slack or Discord thread it was asked
-/// from (`bot_turns.chat_thread`).
+/// from (`bot_turns.chat_thread`). A Slack agent conversation's turn is followed instead (its
+/// follower, made now if the turn had none, ends it with the report).
 pub(crate) fn queue_report(c: &Conn<'_>, turn: &str) -> code_sql::Result<()> {
-    let bound: Option<(String, String, String, String)> = c
+    let bound: Option<(String, String, String, String, bool)> = c
         .query_row(
-            "SELECT t.install_id, i.platform, t.channel, t.thread_ts FROM bot_turns bt JOIN chat_bot_threads t ON t.id = bt.chat_thread JOIN chat_installs i ON i.id = t.install_id WHERE bt.id = ?",
+            "SELECT t.install_id, i.platform, t.channel, t.thread_ts, \
+             EXISTS (SELECT 1 FROM chat_agent_threads a WHERE a.install_id = t.install_id AND a.channel = t.channel AND a.thread_ts = t.thread_ts) \
+             FROM bot_turns bt JOIN chat_bot_threads t ON t.id = bt.chat_thread JOIN chat_installs i ON i.id = t.install_id WHERE bt.id = ?",
             [turn],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((install, platform, channel, thread)) = bound else { return Ok(()) };
+    let Some((install, platform, channel, thread, agent)) = bound else { return Ok(()) };
+    if agent {
+        return super::agent::queue_follow(c, &install, turn);
+    }
     let now = code_sql::now_ms();
     let payload = json!({ "turn": turn, "channel": channel, "thread": thread }).to_string();
     c.execute(
@@ -186,9 +203,30 @@ type Markup = (fn(&str) -> String, fn(&str) -> String);
 /// A turn's state, reason, report, bot handle and owner name.
 type ReportRow = (String, Option<String>, Option<String>, String, String);
 
-/// What a turn's report says in chat, as `bold` and `escape` write it for the platform: who, the
-/// bot's summary (or why it didn't get there), what it changed, what it left, and the bot's page.
-fn report_text(code: &Code, turn: &str, (bold, escape): Markup, max: usize) -> Option<String> {
+/// A turn's report, in parts, as plain text (each platform escapes it).
+pub(super) struct Report {
+    pub handle: String,
+    /// The bot's summary, or why it didn't get there.
+    pub summary: String,
+    /// The branch it changed, its commits, and whether they're pushed.
+    pub changed: Option<(String, u64, bool)>,
+    /// What it left for someone else.
+    pub left: Vec<String>,
+    /// The bot's page (a thread's turns are its person's chat with the bot: it opens on it).
+    pub url: String,
+}
+
+impl Report {
+    /// "Changed `branch`: 2 commits, pushed.", with `escape` the platform's.
+    pub fn changed_line(&self, escape: fn(&str) -> String) -> Option<String> {
+        let (branch, n, pushed) = self.changed.as_ref()?;
+        let pushed = if *pushed { "pushed" } else { "not pushed" };
+        Some(format!("Changed `{}`: {n} commit{}, {pushed}.", escape(branch), if *n == 1 { "" } else { "s" }))
+    }
+}
+
+/// A turn's report, read back.
+pub(super) fn report(code: &Code, turn: &str) -> Option<Report> {
     let row: Option<ReportRow> = code
         .db
         .sql()
@@ -203,22 +241,23 @@ fn report_text(code: &Code, turn: &str, (bold, escape): Markup, max: usize) -> O
         .flatten();
     let (state, reason, report, handle, owner) = row?;
     let report: Value = report.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or(Value::Null);
-    let mut lines = Vec::new();
-    match report["summary"].as_str().filter(|s| !s.trim().is_empty()) {
-        Some(s) => lines.push(escape(s.trim())),
-        None => lines.push(escape(reason.as_deref().unwrap_or(match state.as_str() {
-            "done" => "Done.",
-            _ => "It stopped without a report.",
-        }))),
-    }
-    if let Some(branch) = report["changed"]["branch"].as_str() {
-        let n = report["changed"]["commits"].as_u64().unwrap_or(0);
-        let pushed = if report["changed"]["pushed"].as_bool() == Some(true) { "pushed" } else { "not pushed" };
-        lines.push(format!("Changed `{}`: {n} commit{}, {pushed}.", escape(branch), if n == 1 { "" } else { "s" }));
-    }
-    for l in report["left"].as_array().into_iter().flatten().filter_map(Value::as_str).take(10) {
-        lines.push(format!("• Left: {}", escape(l)));
-    }
+    let summary = match report["summary"].as_str().filter(|s| !s.trim().is_empty()) {
+        Some(s) => s.trim().to_string(),
+        None => reason.unwrap_or_else(|| (if state == "done" { "Done." } else { "It stopped without a report." }).to_string()),
+    };
+    let changed = report["changed"]["branch"].as_str().map(|b| (b.to_string(), report["changed"]["commits"].as_u64().unwrap_or(0), report["changed"]["pushed"].as_bool() == Some(true)));
+    let left = report["left"].as_array().into_iter().flatten().filter_map(Value::as_str).take(10).map(str::to_string).collect();
+    let url = format!("{}/app/bots/{owner}/{handle}", code.config.web_url.trim_end_matches('/'));
+    Some(Report { handle, summary, changed, left, url })
+}
+
+/// What a turn's report says in chat, as `bold` and `escape` write it for the platform: who, the
+/// bot's summary (or why it didn't get there), what it changed, what it left, and the bot's page.
+fn report_text(code: &Code, turn: &str, (bold, escape): Markup, max: usize) -> Option<String> {
+    let r = report(code, turn)?;
+    let mut lines = vec![escape(&r.summary)];
+    lines.extend(r.changed_line(escape));
+    lines.extend(r.left.iter().map(|l| format!("• Left: {}", escape(l))));
     let mut text = lines.join("\n");
     if text.len() > max {
         let mut cut = max;
@@ -228,9 +267,7 @@ fn report_text(code: &Code, turn: &str, (bold, escape): Markup, max: usize) -> O
         text.truncate(cut);
         text.push('…');
     }
-    // A thread's turns are its person's chat with the bot: the bot's page opens on it.
-    let url = format!("{}/app/bots/{owner}/{handle}", code.config.web_url.trim_end_matches('/'));
-    Some(format!("{}: {text}\n{url}", bold(&format!("@{handle}"))))
+    Some(format!("{}: {text}\n{}", bold(&format!("@{}", r.handle)), r.url))
 }
 
 /// A report, posted: `<platform>.bot_report`.
@@ -328,11 +365,20 @@ impl Code {
     }
 }
 
-/// Send a turn's queued chat report now (the worker would at its next pass).
+/// Send a turn's queued chat report now (the worker would at its next pass), or wake its agent
+/// conversation's follower when it's due.
 pub(crate) fn send_reports(code: &Code, turn: &str) {
     let Some(code) = code.me.upgrade() else { return };
-    let due: Option<(String, i64)> = code.db.sql().query_row("SELECT id, next_at FROM chat_actions WHERE key = ? AND state = 'pending'", [format!("bot-report:{turn}")], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten();
-    if let Some((id, next_at)) = due {
-        super::spawn_action(&code, id, next_at);
+    for key in [format!("bot-report:{turn}"), super::agent::follow_key(turn)] {
+        let due: Option<(String, i64)> = code
+            .db
+            .sql()
+            .query_row("SELECT id, next_at FROM chat_actions WHERE key = ? AND state = 'pending' AND next_at <= ?", params![key, code_sql::now_ms()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .ok()
+            .flatten();
+        if let Some((id, next_at)) = due {
+            super::spawn_action(&code, id, next_at);
+        }
     }
 }
