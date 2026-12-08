@@ -1448,15 +1448,18 @@ search and indexing slow logs, in the dashboard's Performance tab and through
 - **Pushed out** (`search-control` `exports.rs`, the guide's "Push over OTLP"): a cluster's
   export sends its finished minutes (from the minute ring, as OTLP delta sums and histograms),
   its slow log rows (by row id) and its audit objects (by a watermark on their keys' time range,
-  and by line within one) to a collector over OTLP/HTTP. Each stream's read position is a row of
-  `search_export_streams`, claimed in a catalog write on the database's clock before a batch is
+  and by line within one) over OTLP/HTTP to each of its targets (at most 4 collectors, each a
+  base URL or one signal's URL used as is, with its own sealed headers; `search_export_targets`;
+  an export from before targets is moved to the `default` one at start). Each target's stream's
+  read position is a row of `search_export_target_streams`, so one collector failing holds only
+  its own batches, claimed in a catalog write on the database's clock before a batch is
   sent and moved only while the claim is still the sender's, so two nodes never send one batch
   and a restart or a takeover carries on from the last batch taken. Delivery is at least once: a
   node that stops between the send and its record sends the batch again once the 120 s claim
   lapses. It skips what's gone before it's sent: slow log entries past the newest 500, minutes
   past the ring's 24 hours, audit objects past the audit log's retention, and what came while a
   stream was off. Delivery runs on the cluster's owner after each metering pass, in a worker the
-  pass doesn't await, at most 45 s per cluster a pass; it reads the catalog and object storage
+  pass doesn't await, at most 45 s per target a pass; it reads the catalog and object storage
   only, so a sleeping cluster stays asleep. A refused batch, or one that can't be built, is held
   and retried threefold from `alert_retry`, or as a 429's or 503's `Retry-After` asks (a 413
   halves the batch first, down to one record); only the cluster's admin moves a stream past

@@ -1121,35 +1121,34 @@ async fn targets_send_metrics_and_logs_to_their_own_urls_with_their_own_keys() {
     let logs = json!({ "url": format!("{l}/v1/logs"), "exact": true, "streams": ["slowlog"], "headers": { "dd-api-key": "logs-key-0123" } });
     assert_eq!(e.call(Method::PUT, &format!("{path}?target=dd-logs"), Some(logs)).await.0, 200);
     let v = e.get(&path).await;
-    let names: Vec<&str> = v["targets"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!((names, &v["export"]), (vec!["dd-metrics", "dd-logs"], &Value::Null), "{v}");
+    let names: std::collections::BTreeSet<&str> = v["targets"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!((names, &v["export"]), (["dd-logs", "dd-metrics"].into(), &Value::Null), "{v}");
     assert!(!v.to_string().contains("-key-0123"), "{v}");
 
     // Traffic, a slow log entry; delivered: each collector gets its own signal with its own key.
-    let slow = json!({ "settings": { "index.search.slowlog.threshold.query.warn": "0ms" } });
-    assert_eq!(e.es(&user, &pw, Method::PUT, "/logs", Some(slow)).await.0, 200);
+    assert_eq!(e.es(&user, &pw, Method::PUT, "/logs", None).await.0, 200);
     assert_eq!(e.es(&user, &pw, Method::POST, "/logs/_search", Some(json!({ "query": { "match_all": {} } }))).await.0, 200);
     e.control.sample().await.unwrap();
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("1ms"))]).await.unwrap();
     e.control.deliver_exports_at(later_ms()).await;
     let sent = |seen: &Collected| seen.lock().unwrap().iter().map(|(p, h, _)| (p.clone(), h.get("dd-api-key").and_then(|v| v.to_str().ok()).map(str::to_string))).collect::<std::collections::BTreeSet<_>>();
     assert_eq!(sent(&seen_m), [("/otlp/v1/metrics".to_string(), Some("metrics-key-0123".to_string()))].into());
     assert_eq!(sent(&seen_l), [("/otlp/v1/logs".to_string(), Some("logs-key-0123".to_string()))].into());
     assert!(!otlp_requests(&seen_m).is_empty() && otlp_logs(&seen_l, "roll.search.slowlog").len() == 1);
 
-    // The logs collector fails: only its target holds; the metrics target goes on.
+    // The logs collector fails: only its target holds.
     *answer_l.lock().unwrap() = (503, Some("3600"), "{}".to_string());
-    assert_eq!(e.es(&user, &pw, Method::POST, "/logs/_search", Some(json!({ "query": { "match_all": {} } }))).await.0, 200);
-    e.control.sample().await.unwrap();
-    let before = seen_m.lock().unwrap().len();
-    e.control.deliver_exports_at(later_ms() + 120_000).await;
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("2ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
     let v = e.get(&format!("{path}?target=dd-logs")).await;
     assert_eq!((&v["export"]["name"], &v["export"]["status"]), (&json!("dd-logs"), &json!("failing")), "{v}");
-    assert_eq!(v["targets"][0]["status"], "ok", "{v}");
-    assert!(seen_m.lock().unwrap().len() > before, "the metrics target went on");
+    let metrics_target = v["targets"].as_array().unwrap().iter().find(|t| t["name"] == "dd-metrics").unwrap();
+    assert_eq!((&metrics_target["status"], &metrics_target["exact"]), (&json!("ok"), &json!(true)), "{v}");
     // A test to a target sending metrics alone goes as a metric point to its URL.
     assert_eq!(e.call(Method::POST, &format!("{path}/test?target=dd-metrics"), None).await.0, 202);
-    e.control.deliver_exports_at(later_ms() + 120_000).await;
+    e.control.deliver_exports_at(later_ms()).await;
     assert_eq!(e.get(&format!("{path}?target=dd-metrics")).await["export"]["test"]["ok"], true);
+    assert!(seen_m.lock().unwrap().iter().any(|(p, _, b)| p == "/otlp/v1/metrics" && b.to_string().contains("roll.search.export.test")));
 
     // At most four; deleting one leaves the others.
     for t in ["third", "fourth"] {

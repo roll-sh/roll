@@ -147,9 +147,10 @@ How to read them:
 ## Push over OTLP: metrics, slow logs and the audit log
 
 A cluster can also push to an OpenTelemetry collector: its metrics once a minute, and its slow
-log and security audit log as they're written, over OTLP/HTTP (JSON). Set it once per cluster with
+log and security audit log as they're written, over OTLP/HTTP (JSON). Set it per cluster with
 the collector's base URL, the one you'd give `OTEL_EXPORTER_OTLP_ENDPOINT`: roll adds
-`/v1/metrics` and `/v1/logs`.
+`/v1/metrics` and `/v1/logs`. A cluster can push to up to four collectors, and send metrics and
+logs to URLs of their own ([More than one collector](#more-than-one-collector)).
 
 In the dashboard: open the cluster's **Performance** tab (in **Operate**). Under **Export**, select
 **Set up push**, then:
@@ -191,6 +192,30 @@ curl -X PUT https://api.roll.sh/v1/search/clusters/srch_…/export \
   change the path.
 - **Streams** (`streams`) are `metrics`, `slowlog` and `audit`, all three by default. A stream
   you turn on starts from that moment.
+
+### More than one collector
+
+A cluster can push to up to four collectors. Each is a *target* with a name (`a-z`, `0-9` and
+`-`), its own URL, headers and streams, and its own place in each stream: one collector that
+fails holds only its own batches, and the others go on. The calls above act on the target named
+`default`; name another with `?target=<name>` on each call (`--target <name>` with the CLI). In
+the dashboard, select **Add a collector**.
+
+```sh
+printf 'Authorization: Bearer %s\n' "$SECOND_KEY" | roll search export set srch_… --target backup --url https://otlp.backup.example.com --header-file -
+roll search export get srch_…   # every target
+```
+
+`GET …/export` answers `targets`, every target with its streams' state, and `export`, the one
+`?target=` names. A fifth target is refused (409); remove one first
+(`DELETE …/export?target=<name>`, `roll search export delete srch_… --target <name>`).
+
+Some intakes take metrics and logs at URLs of their own, each with its headers. Set each as a
+target whose URL is used as is (`"exact": true`, `--exact`, or **Use the URL as is** in the
+dashboard), as `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` and `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` would
+be: roll adds nothing to the path. Such a URL takes one signal, so its streams are `metrics`
+alone, or `slowlog` and/or `audit`. A test to a target that sends metrics alone goes as one
+metric point (`roll.search.export.test`) instead of a log record.
 
 What arrives:
 
@@ -254,8 +279,10 @@ curl -X POST https://api.roll.sh/v1/search/clusters/srch_…/export/streams/slow
 The answer, and the cluster's audit log, say how many records were skipped and up to where.
 roll never skips a batch on its own.
 
-To stop the export, select **Remove** under **Export**, or run `roll search export delete srch_…`
-(`DELETE …/export`). Each stream's place goes with it: an export set again starts from then.
+To stop pushing to a collector, select **Remove** on it under **Export**, or run
+`roll search export delete srch_…` (`DELETE …/export`; `--target <name>` and `?target=<name>`
+for another target than `default`). Each of its streams' places goes with it: a target set again
+starts from then. The other targets go on.
 
 The export keeps its place in each stream in roll's catalog, so a restart or a move of the cluster
 to another node carries on from the last batch the collector took. Delivery is at least once: a
@@ -269,8 +296,8 @@ two minutes later, so a collector may see a batch twice. What the export can mis
   the export's place;
 - a stream turned off and on again starts from then.
 
-A pass gives each cluster about 45 seconds (plus the send under way when they run out), so a
-slow collector only delays its own cluster, and the stream that goes first changes every minute,
+A pass gives each target about 45 seconds (plus the send under way when they run out), so a
+slow collector only delays its own target, and the stream that goes first changes every minute,
 so one stream's backlog doesn't hold the others back.
 A cluster that isn't awake has its audit log looked at every 10 minutes.
 
@@ -352,10 +379,29 @@ cluster as above. Sending both counts the same requests twice.
 
 ### Datadog
 
-Datadog's OTLP intakes use one URL for logs and another for metrics, and an export has one base
-URL. So receive in the Datadog Agent (7.x, `otlp_config.receiver.protocols.http.endpoint:
-0.0.0.0:4318` in `datadog.yaml`, behind a TLS proxy) or in an OpenTelemetry Collector with the
-`datadog` exporter, and point the export there. Datadog takes the delta metrics as they are. To
-send the logs straight to Datadog's agentless OTLP logs intake instead, set `"streams": ["slowlog",
-"audit"]` with your site's OTLP logs URL and your API key as the `dd-api-key` header (Datadog's
-docs give the URL for each site), and keep the scrape for metrics.
+Datadog's agentless OTLP intakes take logs at one URL and metrics at another, so send them as two
+targets, each with its URL used as is and your API key as the `dd-api-key` header. Datadog's
+docs give both URLs for each site, and which other headers each intake asks for: add those to
+the target they're for. Datadog takes the delta metrics as they are.
+
+```sh
+printf 'dd-api-key: %s\n' "$DD_API_KEY" | roll search export set srch_… --target datadog-logs --exact \
+  --url <your site's OTLP logs URL> --streams slowlog,audit --header-file -
+printf 'dd-api-key: %s\n' "$DD_API_KEY" | roll search export set srch_… --target datadog-metrics --exact \
+  --url <your site's OTLP metrics URL> --streams metrics --header-file -
+roll search export test srch_… --target datadog-logs
+roll search export test srch_… --target datadog-metrics
+```
+
+Or over the API, one call per target:
+
+```sh
+curl -X PUT 'https://api.roll.sh/v1/search/clusters/srch_…/export?target=datadog-logs' \
+  -H "Authorization: Bearer rlt_…" -H "Content-Type: application/json" \
+  -d '{"url": "<your site'"'"'s OTLP logs URL>", "exact": true, "streams": ["slowlog", "audit"], "headers": {"dd-api-key": "<API key>"}}'
+```
+
+Leave the metrics target out if you already scrape the cluster with Datadog's OpenMetrics check:
+both count the same requests. Or receive everything in the Datadog Agent (7.x,
+`otlp_config.receiver.protocols.http.endpoint: 0.0.0.0:4318` in `datadog.yaml`, behind a TLS
+proxy) or in an OpenTelemetry Collector with the `datadog` exporter, and point one target there.
