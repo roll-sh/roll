@@ -2900,6 +2900,17 @@ pub fn cmp_rows(a: &[Value], b: &[Value]) -> Ordering {
 
 // ── the grouping node ──
 
+/// An aggregation's input made of the columns it reads alone (a sequential scan's rows from
+/// its chunks, `Computed::proj`): the grouping keys and the aggregates over such rows.
+struct NarrowIn {
+    /// The columns, ascending.
+    cols: Box<[u32]>,
+    groups: Vec<crate::sql::expr::Expr>,
+    aggs: Vec<AggCall>,
+    /// `arith_kernels` of `groups`.
+    kernels: Option<Box<[Option<super::kernel::K>]>>,
+}
+
 pub struct AggNode {
     input: Option<BoxNode>,
     groups: Vec<crate::sql::expr::Expr>,
@@ -2922,6 +2933,12 @@ pub struct AggNode {
     key_kernels: std::cell::OnceCell<Option<Box<[Option<super::kernel::K>]>>>,
     /// Whether its input was offered to `nodes::whole_scan` (once: the node it gave stays).
     whole_tried: std::cell::Cell<bool>,
+    /// The columns its keys and aggregates read (None: not known, some expression reads
+    /// the row whole), and those expressions over rows of just these (`NarrowIn`), each
+    /// made once and kept for the next runs: a correlated SubPlan's aggregate runs
+    /// thousands of times (TPC-H q20: 8,332; made anew each run, +3.5% of the query).
+    read_cols: std::cell::OnceCell<Option<Box<[u32]>>>,
+    narrow_in: std::cell::OnceCell<Option<std::rc::Rc<NarrowIn>>>,
     /// The plan the node's input and expressions are of when they aren't `plan`'s: the same
     /// Aggregate over a projection of the outputs it reads alone (`nodes::narrow_agg`). `plan`
     /// stays for the estimates (its input's width, as PostgreSQL's planner has it).
@@ -2948,6 +2965,8 @@ impl AggNode {
             no_parts: std::cell::Cell::new(false),
             key_kernels: std::cell::OnceCell::new(),
             whole_tried: std::cell::Cell::new(false),
+            read_cols: std::cell::OnceCell::new(),
+            narrow_in: std::cell::OnceCell::new(),
             narrow: None,
         }
     }
@@ -3140,6 +3159,83 @@ impl AggNode {
     /// The planner's estimate of the groups.
     fn estimated_groups(&self, ctx: &ExecCtx) -> f64 {
         self.plan.as_ref().map_or(0.0, |p| super::pghash::agg_estimate(p, ctx).rows)
+    }
+
+    /// Before the input's first row, for an aggregation that reads every row in the input's
+    /// order: a sequential scan reads its chunks on this thread (`nodes::read_in_chunks`),
+    /// and where it can make its rows of the columns read alone (`Computed::proj`) the keys
+    /// and aggregates are computed over such rows (Some). The scan's rows of every column
+    /// cost a vector of the table's width each (decoded into, moved through `next`, freed):
+    /// of the 100,000-group query's 2.24 G, 0.8 G.
+    fn narrow_input(&self, input: &mut BoxNode, ctx: &ExecCtx) -> Result<Option<(std::rc::Rc<NarrowIn>, bool)>> {
+        input.whole_in_order(ctx);
+        // (Only over a plain sequential scan, the one input that makes such rows: asked of
+        // anything else, an index scan's range of 100 rows, the columns below were found
+        // and the question put for nothing, 300 instructions a run.)
+        use crate::sql::plan::{Access, Plan};
+        let seq = matches!(
+            self.narrow.as_deref().or(self.plan.as_deref()),
+            Some(Plan::Agg { input: p, .. })
+                if matches!(&**p, Plan::Scan(s) if s.index.is_none() && s.filter.is_none() && s.limit.is_none() && matches!(s.access, Access::Seq | Access::Unplanned))
+        );
+        if !seq || ctx.instrumented() {
+            input.compute_in_workers(super::Computed { whole: true, ..Default::default() }, ctx)?;
+            return Ok(None);
+        }
+        let exprs = || {
+            self.groups.iter().chain(self.aggs.iter().flat_map(|a| {
+                a.args.iter().chain(&a.direct).chain(a.filter.iter()).chain(a.order_by.iter().map(|k| &k.expr))
+            }))
+        };
+        let cols = self.read_cols.get_or_init(|| {
+            let mut need = Vec::new();
+            for x in exprs() {
+                if !super::need::mark(x, &mut need) {
+                    return None;
+                }
+            }
+            let cols: Box<[u32]> = (0..need.len()).filter(|&i| need[i]).map(|i| i as u32).collect();
+            (!cols.is_empty()).then_some(cols)
+        });
+        let Some(cols) = cols.as_ref() else {
+            input.compute_in_workers(super::Computed { whole: true, ..Default::default() }, ctx)?;
+            return Ok(None);
+        };
+        let c = super::Computed { proj: Some(cols.clone()), whole: true, ..Default::default() };
+        // (That many columns: those, or every column of the table when they are all of it,
+        // which the expressions over the rows of those columns read as well.)
+        match input.compute_in_workers(c, ctx)? {
+            Some(w) if w == cols.len() => {}
+            _ => return Ok(None),
+        }
+        let set = self.narrow_in.get_or_init(|| {
+            let width = cols.last().map_or(0, |&c| c as usize + 1);
+            let mut need = vec![false; width];
+            for &c in cols.iter() {
+                need[c as usize] = true;
+            }
+            let n = super::nodes::Narrow::keeping(&need);
+            let groups = self.groups.iter().map(|g| n.expr(g)).collect::<Option<Vec<_>>>()?;
+            let aggs = self
+                .aggs
+                .iter()
+                .map(|a| {
+                    let mut a = a.clone();
+                    for x in a.args.iter_mut().chain(a.direct.iter_mut()).chain(a.filter.iter_mut()).chain(a.order_by.iter_mut().map(|k| &mut k.expr)) {
+                        *x = n.expr(x)?;
+                    }
+                    Some(a)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let kernels = super::nodes::arith_kernels(groups.iter());
+            Some(std::rc::Rc::new(NarrowIn { cols: cols.clone(), groups, aggs, kernels }))
+        });
+        match set {
+            Some(set) => Ok(Some((set.clone(), input.has_flat()))),
+            // (The scan makes its rows of those columns, and some expression can't be read
+            // over them: can't be, each column an expression reads is among them.)
+            None => Err(crate::error::internal("an aggregation's expressions over the columns they read")),
+        }
     }
 
     /// nodeAgg's spilling for this HashAggregate: its memory counted from the start, the
@@ -3540,6 +3636,7 @@ impl AggNode {
                 && trims_only
                 && !may_spill
                 && self.partial_run(&mut input, &colls, hash_order, false, ctx)?;
+            let mut narrow: Option<(std::rc::Rc<NarrowIn>, bool)> = None;
             if parts {
                 spill = None;
             } else {
@@ -3549,10 +3646,10 @@ impl AggNode {
                     input = super::nodes::whole_scan(self.plan.as_deref(), input, ctx);
                 }
                 input.read_whole(ctx);
-                // (And in the input's order, row by row: a sequential scan's from its chunks.
-                // At the table's width: made of the columns read alone and widened again here,
-                // the 100,000-group query below took 2.61 G against 2.54 G.)
-                super::nodes::read_in_chunks(&mut input, ctx)?;
+                // (And in the input's order: a sequential scan's from its chunks, its rows of
+                // the columns read alone where it makes them so, a batch at a time where it
+                // has them, the keys and aggregates computed over such rows: `NarrowIn`.)
+                narrow = self.narrow_input(&mut input, ctx)?;
             }
             // (A batch of spilled rows being aggregated.)
             let mut batch: Option<super::hashspill::Batch> = None;
@@ -3621,6 +3718,115 @@ impl AggNode {
             // by customer in orders' order, paid a key comparison a row for nothing, +1%.)
             let mut last: Option<usize> = None;
             let (mut last_on, mut last_tried, mut last_hit) = (true, 0u32, 0u32);
+            // (A row's turn: its key, its group found or made or the row spilled, the
+            // aggregates fed. `$row` with the keys `$exprs`, their kernels and the aggregates
+            // `$aggs` over rows of its shape; `$cols`: the columns it holds, when not all.)
+            macro_rules! turn {
+                ($row:expr, $exprs:expr, $kernels:expr, $aggs:expr, $cols:expr) => {{
+                    ctx.check()?;
+                    key.clear();
+                    match $kernels {
+                        None => {
+                            for g in $exprs {
+                                key.push(eval(g, $row, ctx)?);
+                            }
+                        }
+                        Some(ks) => {
+                            for (g, k) in $exprs.iter().zip(ks.iter()) {
+                                key.push(super::nodes::eval_with(k.as_ref(), g, $row, ctx)?);
+                            }
+                        }
+                    }
+                    let again = match last_on {
+                        true => last.filter(|&g| !key.is_empty() && groups[g].0 == key),
+                        false => None,
+                    };
+                    if last_on {
+                        last_tried += 1;
+                        last_hit += again.is_some() as u32;
+                        if last_tried == LAST_TRIED {
+                            last_on = last_hit >= LAST_TRIED / 8;
+                        }
+                    }
+                    let hkey = if nondet && again.is_none() { Some(group_key(&key, &colls)) } else { None };
+                    let h = if again.is_none() { index.hash(hkey.as_ref().unwrap_or(&key)) } else { 0 };
+                    let found = match again {
+                        Some(g) => Some(g),
+                        None => find_group!(h, hkey.as_ref().unwrap_or(&key)),
+                    };
+                    let gi = match found {
+                        Some(i) => i,
+                        None if spill.as_ref().is_some_and(|s| s.spilling) => {
+                            // Spill mode: the row goes to its partition.
+                            let hk = hkey.as_ref().unwrap_or(&key);
+                            let pg = if red.iter().any(|r| *r) {
+                                let hk: Vec<Value> = hk.iter().zip(&red).filter(|(_, r)| !**r).map(|(v, _)| v.clone()).collect();
+                                hashed.hash(&hk)
+                            } else {
+                                hashed.hash(hk)
+                            };
+                            spill.as_mut().unwrap().spill(pg, $row, $cols, ctx)?;
+                            continue;
+                        }
+                        None => {
+                            let key = key.clone();
+                            let hkey = hkey.unwrap_or_default();
+                            new_group!(h, key, hkey)
+                        }
+                    };
+                    // (In spill mode nodeAgg only looks a group up, SH_LOOKUP: the table
+                    // doesn't grow.)
+                    if hash_order && !(found.is_some() && spill.as_ref().is_some_and(|s| s.spilling)) {
+                        hashed.lookup(ghash[gi], gi);
+                    }
+                    if found.is_none() && let Some(sp) = &mut spill {
+                        let len = super::workmem::minimal_tuple_len(&groups[gi].0, &group_types, ctx);
+                        sp.new_group(len, hashed.slots());
+                    }
+                    last = Some(gi);
+                    let states = &mut groups[gi].1;
+                    if !held.is_empty() && let Some(sp) = &mut spill {
+                        feed_held($aggs, states, &share, &held, &mut held_len, gi, $row, &mut sp.mem, ctx)?;
+                        continue;
+                    }
+                    for ((a, st), sh) in $aggs.iter().zip(states.iter_mut()).zip(&share) {
+                        if sh.is_none() {
+                            feed(a, st, $row, ctx)?;
+                        }
+                    }
+                }};
+            }
+            // (The first pass over a scan's rows of the columns read alone, a batch at a
+            // time where it has them, `fwidth` values a row: its own loop. In one loop with
+            // the rows below, those paid 12 to 27 instructions each for the choice.)
+            if let Some((n, flat)) = narrow.as_ref().filter(|_| batch.is_none()) {
+                let (mut fvals, mut fwidth, mut fat): (Vec<Value>, usize, usize) = (Vec::new(), 1, 0);
+                loop {
+                    let owned: Row;
+                    let row: &[Value] = if *flat {
+                        if fat >= fvals.len() {
+                            match input.next_flat(ctx)? {
+                                Some((vals, width)) => (fvals, fwidth, fat) = (vals, width, 0),
+                                None => break,
+                            }
+                            if fvals.is_empty() {
+                                continue;
+                            }
+                        }
+                        fat += fwidth;
+                        &fvals[fat - fwidth..fat]
+                    } else {
+                        match input.next(ctx)? {
+                            Some(row) => {
+                                owned = row;
+                                &owned
+                            }
+                            None => break,
+                        }
+                    };
+                    turn!(row, &n.groups, &n.kernels, &n.aggs, Some(&n.cols[..]));
+                }
+            } else {
             loop {
                 let row = match parts {
                     true => match input.next_item(ctx)? {
@@ -3698,77 +3904,8 @@ impl AggNode {
                         },
                     },
                 };
-                ctx.check()?;
-                key.clear();
-                match key_kernels {
-                    None => {
-                        for g in &self.groups {
-                            key.push(eval(g, &row, ctx)?);
-                        }
-                    }
-                    Some(ks) => {
-                        for (g, k) in self.groups.iter().zip(ks.iter()) {
-                            key.push(super::nodes::eval_with(k.as_ref(), g, &row, ctx)?);
-                        }
-                    }
-                }
-                let again = match last_on {
-                    true => last.filter(|&g| !key.is_empty() && groups[g].0 == key),
-                    false => None,
-                };
-                if last_on {
-                    last_tried += 1;
-                    last_hit += again.is_some() as u32;
-                    if last_tried == LAST_TRIED {
-                        last_on = last_hit >= LAST_TRIED / 8;
-                    }
-                }
-                let hkey = if nondet && again.is_none() { Some(group_key(&key, &colls)) } else { None };
-                let h = if again.is_none() { index.hash(hkey.as_ref().unwrap_or(&key)) } else { 0 };
-                let found = match again {
-                    Some(g) => Some(g),
-                    None => find_group!(h, hkey.as_ref().unwrap_or(&key)),
-                };
-                let gi = match found {
-                    Some(i) => i,
-                    None if spill.as_ref().is_some_and(|s| s.spilling) => {
-                        // Spill mode: the row goes to its partition.
-                        let hk = hkey.as_ref().unwrap_or(&key);
-                        let pg = if red.iter().any(|r| *r) {
-                            let hk: Vec<Value> = hk.iter().zip(&red).filter(|(_, r)| !**r).map(|(v, _)| v.clone()).collect();
-                            hashed.hash(&hk)
-                        } else {
-                            hashed.hash(hk)
-                        };
-                        spill.as_mut().unwrap().spill(pg, &row, ctx)?;
-                        continue;
-                    }
-                    None => {
-                        let key = key.clone();
-                        let hkey = hkey.unwrap_or_default();
-                        new_group!(h, key, hkey)
-                    }
-                };
-                // (In spill mode nodeAgg only looks a group up, SH_LOOKUP: the table
-                // doesn't grow.)
-                if hash_order && !(found.is_some() && spill.as_ref().is_some_and(|s| s.spilling)) {
-                    hashed.lookup(ghash[gi], gi);
-                }
-                if found.is_none() && let Some(sp) = &mut spill {
-                    let len = super::workmem::minimal_tuple_len(&groups[gi].0, &group_types, ctx);
-                    sp.new_group(len, hashed.slots());
-                }
-                last = Some(gi);
-                let states = &mut groups[gi].1;
-                if !held.is_empty() && let Some(sp) = &mut spill {
-                    feed_held(&self.aggs, states, &share, &held, &mut held_len, gi, &row, &mut sp.mem, ctx)?;
-                    continue;
-                }
-                for ((a, st), sh) in self.aggs.iter().zip(states.iter_mut()).zip(&share) {
-                    if sh.is_none() {
-                        feed(a, st, &row, ctx)?;
-                    }
-                }
+                turn!(&row, &self.groups, key_kernels, &self.aggs, None);
+            }
             }
             for (i, n) in std::mem::take(&mut counts).into_iter().enumerate() {
                 if n != 0 {
