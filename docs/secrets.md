@@ -1145,7 +1145,15 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   variables) stay sealed with the previous key until they're set again. So keep
   `ROLL_SECRET_KEY_PREVIOUS` set after roll secrets reports `"resealed": all`: drop it only once
   each of those was written again, or when losing what wasn't (people enrol their authenticator
-  again, owners enter their keys again) is the point, as after a leak.
+  again, owners enter their keys again) is the point, as after a leak. roll apps is the exception
+  to "written again": every deployment it keeps holds a sealed copy of its variables as they went
+  live (what a rollback restores), and those are never written again; nor are registry and Git
+  logins, notification targets, link credentials and unsubscribe signatures until someone sets
+  them. Its sealed values carry no key id, so nothing can count what's left. Keep the previous key
+  for as long as roll apps keeps any deployment older than the rotation (its newest 10 per
+  environment, `ROLL_APPS_KEEP_DEPLOYMENTS`) and every one of those other values hasn't been set
+  again: without it, an environment whose variables include one sealed under it fails its
+  listing and its deploys, and every older rollback fails.
 - **A wrong key serves nothing.** A deployment key that opens none of the store's data keys (a
   typo, or a rotation without `ROLL_SECRET_KEY_PREVIOUS`) is refused at start: every roll secrets
   route answers 503 `wrong_key` saying so, and no digest or issuer key is made under it. Restart

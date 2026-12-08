@@ -13,7 +13,8 @@
 //!   the person can't reach.
 //! - **Still theirs.** The key that signed a connection in is looked up again before each
 //!   session opens and every [`RECHECK`] while it lasts: removed (or its person gone), the
-//!   connection ends, whatever runs in it.
+//!   connection ends, whatever runs in it. A person an admin cuts off loses their keys, and every
+//!   connection they signed in before it ends ([`crate::cut_off`]).
 //! - **May they.** Nothing is decided here. Each channel is a WebSocket to `GET …/exec` through the
 //!   host's gated API ([`Apps::set_gated`]) as the person ([`roll_auth::ActAsPerson`], their
 //!   address as [`roll_auth::ClientIp`]): the gate decides it as their session would be, now
@@ -251,7 +252,8 @@ impl Apps {
                 let signed = Arc::new(Mutex::new(None));
                 let keys = apps.ssh_keys();
                 let gate_apps = apps.clone();
-                let conn = Conn { apps, limits, ip, signed: signed.clone(), person: None, dest: None, waiting: HashMap::new(), sessions: 0, refused: 0, offered: Vec::new(), at_limit: false, lookup_failed: false, pre_auth: Some(pre_auth), _place: place };
+                let cut = tokio_util::sync::CancellationToken::new();
+                let conn = Conn { apps, limits, ip, signed: signed.clone(), person: None, dest: None, waiting: HashMap::new(), sessions: 0, refused: 0, offered: Vec::new(), at_limit: false, lookup_failed: false, pre_auth: Some(pre_auth), _place: place, cut: cut.clone(), _hold: None };
                 let running = match tokio::time::timeout(BANNER, russh::server::run_stream(config, socket, conn)).await {
                     Ok(Ok(r)) => r,
                     _ => return,
@@ -296,6 +298,9 @@ impl Apps {
                     }
                     why = removed => {
                         let _ = handle.disconnect(russh::Disconnect::ByApplication, why.into(), "en".into()).await;
+                    }
+                    _ = cut.cancelled() => {
+                        let _ = handle.disconnect(russh::Disconnect::ByApplication, "roll: an admin cut you off: sign in to roll again".into(), "en".into()).await;
                     }
                 }
             });
@@ -583,6 +588,10 @@ struct Conn {
     /// until it signs in.
     pre_auth: Option<Place>,
     _place: Place,
+    /// Cancelled when the person who signed in is cut off ([`crate::cut_off`]), with their hold
+    /// on it once they've signed in.
+    cut: tokio_util::sync::CancellationToken,
+    _hold: Option<crate::cut_off::PersonHold>,
 }
 
 impl Drop for Conn {
@@ -700,6 +709,7 @@ impl russh::server::Handler for Conn {
             return Ok(Auth::reject());
         };
         *self.signed.lock() = Some(Signed { fingerprint, person: person.clone(), dest: dest.clone() });
+        self._hold = Some(self.apps.hold_person(&person, code_sql::now_ms(), self.cut.clone()));
         self.person = Some((person, place));
         self.dest = Some(dest);
         self.pre_auth = None;
