@@ -1,0 +1,870 @@
+//! The pooled URL's message state machine (docs/postgres/pooled-url.md, decisions 3 and 5): what
+//! a client sends and its backend answers, over byte buffers, with no I/O of its own.
+//!
+//! It reads message headers, and the few bodies it must: the names in `Parse`, `Bind`,
+//! `Describe` and `Close` (statements are the proxy's own on each backend), and the backend's
+//! `ReadyForQuery`, `CommandComplete`, `ParameterStatus` and `ParseComplete`. Everything else
+//! passes through as it arrives, a long message a piece at a time: nothing is held that hasn't
+//! arrived, and no allocation is sized from a length a peer sent.
+//!
+//! A backend is handed back once it's idle (`ReadyForQuery` `I`) with every `Sync` and `Query`
+//! the client sent answered and nothing sent since.
+
+use crate::pool::BackendState;
+use crate::protocol::{error_with, header, message, parameter_status, query, ready};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+/// The reported settings that follow a client from backend to backend (decision 5): the backend
+/// reports each change, so the proxy keeps the client's value and sets it on the next backend.
+/// `client_encoding` first: the others are read in it.
+pub const CARRIED: [&str; 6] = ["client_encoding", "application_name", "DateStyle", "IntervalStyle", "TimeZone", "standard_conforming_strings"];
+
+/// The longest name the relay reads in a message (a statement's or a portal's).
+const MAX_NAME: usize = 64 * 1024;
+/// A backend message longer than this passes through in pieces, unread.
+const WHOLE: usize = 64 * 1024;
+/// Postgres' own ceiling on a message (`PQ_LARGE_MESSAGE_LIMIT`).
+const MAX_MESSAGE: usize = 0x3fff_ffff;
+/// How much is read ahead of what's handled.
+pub(crate) const AHEAD: usize = 256 * 1024;
+/// A portal no client names: closing it answers `CloseComplete` and touches nothing, which is
+/// what a client's `Close` of a statement turns into (its statement stays for others).
+const NO_PORTAL: &[u8] = b"_roll_none";
+
+/// What a client sent and is still answered for, in the order the backend answers.
+enum Item {
+    Parse(Parsed),
+    Sync,
+    /// `Query` or `FunctionCall`: answered up to a `ReadyForQuery` of its own.
+    Query,
+    /// The proxy's own `SET`s of the client's settings, answered to no one.
+    Setup,
+}
+
+struct Parsed {
+    /// The proxy's own, answered to no one.
+    swallow: bool,
+    /// The client's name for it, when the client sent it.
+    client: Option<Bytes>,
+    body: Bytes,
+    /// Its name on the backend.
+    name: Bytes,
+}
+
+/// What the client last prepared unnamed (`Parse` with no name): sent again on a new backend.
+#[derive(Clone)]
+enum Unnamed {
+    None,
+    Some(Bytes),
+    /// Too long to keep: it's on the backend it was sent to, and nowhere else.
+    TooBig,
+}
+
+/// The backend a client holds, as the relay sees it.
+pub(crate) struct Held {
+    pub st: BackendState,
+    /// For the backend, not yet written.
+    pub bout: BytesMut,
+    pending: VecDeque<Item>,
+    /// Messages went to it since the last `Sync` or `Query`.
+    unsynced: bool,
+    /// The client's unnamed statement is on it.
+    unnamed_here: bool,
+    /// Bytes of the backend's current message still to pass on (or drop, `swallow`).
+    pass: usize,
+    swallow: bool,
+    /// What its last `ReadyForQuery` said.
+    status: u8,
+    /// How many bytes of its inbox the next whole message needs.
+    pub need: usize,
+}
+
+/// Where client input stands.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Flow {
+    /// Everything that arrived was handled (or waits for more bytes).
+    More,
+    /// The next message needs a backend.
+    NeedBackend,
+}
+
+/// The session ends: what the client is told last, if anything.
+#[derive(Debug)]
+pub(crate) struct Close(pub Option<BytesMut>);
+
+fn fatal(code: &str, text: &str) -> Close {
+    Close(Some(error_with("FATAL", code, text)))
+}
+
+pub(crate) struct Relay {
+    /// The client's named statements: its name → `Parse` body (text and parameter types).
+    stmts: HashMap<Bytes, Bytes>,
+    stmt_bytes: usize,
+    max_stmts: usize,
+    max_stmt_bytes: usize,
+    unnamed: Unnamed,
+    /// The client's [`CARRIED`] settings.
+    pub settings: BTreeMap<String, String>,
+    /// Every reported setting as the client was last told it.
+    pub seen: BTreeMap<String, String>,
+    pub cin: BytesMut,
+    pub cout: BytesMut,
+    /// Bytes of the client's current message still to pass to its backend, or to drop.
+    pass: usize,
+    drop: usize,
+    /// After an error the proxy answered itself: messages are dropped up to the next `Sync`.
+    skip: bool,
+    /// How many bytes of `cin` the next whole message needs.
+    pub need: usize,
+    pub held: Option<Held>,
+}
+
+impl Relay {
+    pub fn new(max_stmts: usize, max_stmt_bytes: usize) -> Relay {
+        Relay {
+            stmts: HashMap::new(),
+            stmt_bytes: 0,
+            max_stmts,
+            max_stmt_bytes,
+            unnamed: Unnamed::None,
+            settings: BTreeMap::new(),
+            seen: BTreeMap::new(),
+            cin: BytesMut::new(),
+            cout: BytesMut::new(),
+            pass: 0,
+            drop: 0,
+            skip: false,
+            need: 0,
+            held: None,
+        }
+    }
+
+    /// How much of the client's input to hold before reading more.
+    pub fn read_cap(&self) -> usize {
+        AHEAD.max(self.need)
+    }
+
+    /// A backend for the client: the client's settings set on it first, and anything it reports
+    /// that the client was told otherwise, told.
+    pub fn attach(&mut self, st: BackendState) {
+        let mut h = Held { st, bout: BytesMut::new(), pending: VecDeque::new(), unsynced: false, unnamed_here: false, pass: 0, swallow: false, status: b'I', need: 0 };
+        for (k, v) in &h.st.params {
+            if !CARRIED.contains(&k.as_str()) && self.seen.get(k) != Some(v) {
+                self.cout.extend_from_slice(&parameter_status(k, v));
+                self.seen.insert(k.clone(), v.clone());
+            }
+        }
+        let sets = set_sql(&self.settings, &h.st.params);
+        if !sets.is_empty() {
+            h.bout.extend_from_slice(&query(&sets));
+            h.pending.push_back(Item::Setup);
+        }
+        self.held = Some(h);
+    }
+
+    /// Whether the backend can go back to its pool: idle, everything the client sent answered
+    /// and written, nothing sent since.
+    pub fn releasable(&self) -> bool {
+        self.held.as_ref().is_some_and(|h| {
+            h.status == b'I' && !h.unsynced && h.pass == 0 && self.pass == 0 && h.bout.is_empty() && !h.pending.iter().any(|i| !matches!(i, Item::Parse(_)))
+        })
+    }
+
+    /// Whether the proxy's own setup on the backend is still being answered.
+    pub fn setting_up(&self) -> bool {
+        self.held.as_ref().is_some_and(|h| h.pending.iter().any(|i| matches!(i, Item::Setup)))
+    }
+
+    pub fn detach(&mut self) -> Option<BackendState> {
+        self.held.take().map(|h| h.st)
+    }
+
+    /// Handle what the client sent.
+    pub fn client(&mut self) -> Result<Flow, Close> {
+        loop {
+            if self.drop > 0 {
+                let n = self.drop.min(self.cin.len());
+                self.cin.advance(n);
+                self.drop -= n;
+                if self.drop > 0 {
+                    return Ok(Flow::More);
+                }
+                continue;
+            }
+            if self.pass > 0 {
+                let n = self.pass.min(self.cin.len());
+                if n == 0 {
+                    return Ok(Flow::More);
+                }
+                let h = self.held.as_mut().expect("a message passes only to a held backend");
+                h.bout.extend_from_slice(&self.cin.split_to(n));
+                self.pass -= n;
+                continue;
+            }
+            self.need = 0;
+            let Some((tag, len)) = header(&self.cin) else { return Ok(Flow::More) };
+            let len = usize::try_from(len).ok().filter(|l| *l <= MAX_MESSAGE).ok_or_else(|| fatal("08P01", "invalid message length"))?;
+            if self.skip && tag != b'S' {
+                self.cin.advance(5);
+                self.drop = len;
+                continue;
+            }
+            let step = match tag {
+                b'X' => return Err(Close(None)),
+                b'H' | b'S' => {
+                    if !self.whole(len) {
+                        return Ok(Flow::More);
+                    }
+                    let m = self.cin.split_to(5 + len);
+                    match (self.held.as_mut(), tag) {
+                        (Some(h), b'H') => h.bout.extend_from_slice(&m),
+                        (Some(h), _) => {
+                            h.bout.extend_from_slice(&m);
+                            h.pending.push_back(Item::Sync);
+                            h.unsynced = false;
+                        }
+                        // No backend means idle: nothing before it went anywhere.
+                        (None, b'S') => {
+                            self.skip = false;
+                            self.cout.extend_from_slice(&ready(b'I'));
+                        }
+                        (None, _) => {}
+                    }
+                    None
+                }
+                // Copy data outside a copy: Postgres ignores it too.
+                b'd' | b'c' | b'f' => {
+                    if self.held.is_some() {
+                        self.forward(len);
+                    } else {
+                        self.cin.advance(5);
+                        self.drop = len;
+                    }
+                    None
+                }
+                b'Q' | b'F' => {
+                    let Some(h) = self.held.as_mut() else { return Ok(Flow::NeedBackend) };
+                    if tag == b'Q' {
+                        // A simple query drops the unnamed statement, as Postgres does.
+                        self.unnamed = Unnamed::None;
+                        h.unnamed_here = false;
+                    }
+                    h.pending.push_back(Item::Query);
+                    h.unsynced = false;
+                    self.forward(len);
+                    None
+                }
+                b'P' => self.parse(len)?,
+                b'B' => self.bind(len)?,
+                b'D' | b'C' => self.describe_or_close(tag, len)?,
+                _ => {
+                    let Some(h) = self.held.as_mut() else {
+                        if tag == b'E' {
+                            return Ok(Flow::NeedBackend);
+                        }
+                        return Err(fatal("08P01", &format!("invalid frontend message type {tag}")));
+                    };
+                    h.unsynced = true;
+                    self.forward(len);
+                    None
+                }
+            };
+            if let Some(flow) = step {
+                return Ok(flow);
+            }
+        }
+    }
+
+    /// Whether the whole message is in; if not, how much is needed.
+    fn whole(&mut self, len: usize) -> bool {
+        if self.cin.len() >= 5 + len {
+            return true;
+        }
+        self.need = 5 + len;
+        false
+    }
+
+    /// Pass the current message on to the backend, as it arrives.
+    fn forward(&mut self, len: usize) {
+        let h = self.held.as_mut().expect("a held backend");
+        h.bout.extend_from_slice(&self.cin.split_to(5));
+        self.pass = len;
+    }
+
+    /// Answer the current message with an error of the proxy's own. With no backend held, it's an
+    /// `ERROR` and messages up to the next `Sync` are dropped, as Postgres does; with one held
+    /// (mid-pipeline, or in a transaction the backend would have to fail too) the session ends.
+    fn refuse(&mut self, len: usize, code: &str, text: &str) -> Result<Option<Flow>, Close> {
+        if self.held.is_some() {
+            return Err(fatal(code, text));
+        }
+        self.cin.advance(5);
+        self.drop = len;
+        self.cout.extend_from_slice(&error_with("ERROR", code, text));
+        self.skip = true;
+        Ok(None)
+    }
+
+    /// The `n` names (each ended by a 0) at the start of the current message's body, once they've
+    /// arrived; `Err` when they can't be read.
+    fn names(&mut self, len: usize, n: usize) -> Result<Option<Vec<std::ops::Range<usize>>>, Close> {
+        let avail = &self.cin[5..self.cin.len().min(5 + len)];
+        let mut out = Vec::with_capacity(n);
+        let mut at = 0;
+        for _ in 0..n {
+            match avail[at..].iter().position(|&b| b == 0) {
+                Some(end) => {
+                    out.push(at..at + end);
+                    at += end + 1;
+                }
+                None if avail.len() >= len || avail.len() >= n * MAX_NAME => return Err(fatal("08P01", "invalid string in message")),
+                None => {
+                    self.need = 5 + len.min(n * MAX_NAME + n);
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    fn parse(&mut self, len: usize) -> Result<Option<Flow>, Close> {
+        let Some(names) = self.names(len, 1)? else { return Ok(Some(Flow::More)) };
+        let name = Bytes::copy_from_slice(&self.cin[5..][names[0].clone()]);
+        let body_len = len - name.len() - 1;
+        if name.is_empty() {
+            let Some(h) = self.held.as_mut() else { return Ok(Some(Flow::NeedBackend)) };
+            if body_len > self.max_stmt_bytes {
+                self.unnamed = Unnamed::TooBig;
+                h.unnamed_here = true;
+                h.pending.push_back(Item::Parse(Parsed { swallow: false, client: None, body: Bytes::new(), name: Bytes::new() }));
+                h.unsynced = true;
+                self.forward(len);
+                return Ok(None);
+            }
+            if !self.whole(len) {
+                return Ok(Some(Flow::More));
+            }
+            let h = self.held.as_mut().unwrap();
+            let m = self.cin.split_to(5 + len);
+            let body = Bytes::copy_from_slice(&m[6..]);
+            self.unnamed = Unnamed::Some(body.clone());
+            h.unnamed_here = true;
+            h.pending.push_back(Item::Parse(Parsed { swallow: false, client: Some(Bytes::new()), body, name: Bytes::new() }));
+            h.unsynced = true;
+            h.bout.extend_from_slice(&m);
+            return Ok(None);
+        }
+        if self.stmts.contains_key(&name) {
+            return self.refuse(len, "42P05", &format!("prepared statement \"{}\" already exists", String::from_utf8_lossy(&name)));
+        }
+        if self.stmts.len() >= self.max_stmts || self.stmt_bytes + body_len > self.max_stmt_bytes {
+            let text = format!(
+                "too many prepared statements on the pooled URL: a connection keeps at most {} named statements and {} bytes of their text (close some, or use the direct URL)",
+                self.max_stmts, self.max_stmt_bytes
+            );
+            return self.refuse(len, "53400", &text);
+        }
+        if self.held.is_none() {
+            return Ok(Some(Flow::NeedBackend));
+        }
+        if !self.whole(len) {
+            return Ok(Some(Flow::More));
+        }
+        let m = self.cin.split_to(5 + len);
+        let body = Bytes::copy_from_slice(&m[5 + name.len() + 1..]);
+        self.stmt_bytes += body.len();
+        self.stmts.insert(name.clone(), body.clone());
+        let h = self.held.as_mut().unwrap();
+        let bname = h.st.fresh_name();
+        h.st.stmts.insert(body.clone(), bname.clone());
+        h.bout.extend_from_slice(&parse_message(&bname, &body));
+        h.pending.push_back(Item::Parse(Parsed { swallow: false, client: Some(name), body, name: bname }));
+        h.unsynced = true;
+        Ok(None)
+    }
+
+    /// The backend's name for the client's statement `name` (the unnamed one too), prepared on it
+    /// first if it isn't yet. `Err(())`: the client has no such statement.
+    fn backend_name(&mut self, name: &[u8]) -> Result<Bytes, ()> {
+        let h = self.held.as_mut().expect("a held backend");
+        if name.is_empty() {
+            if !h.unnamed_here
+                && let Unnamed::Some(body) = &self.unnamed
+            {
+                h.bout.extend_from_slice(&parse_message(b"", body));
+                h.pending.push_back(Item::Parse(Parsed { swallow: true, client: None, body: body.clone(), name: Bytes::new() }));
+                h.unnamed_here = true;
+            }
+            return Ok(Bytes::new());
+        }
+        let body = self.stmts.get(name).ok_or(())?;
+        if let Some(n) = h.st.stmts.get(body) {
+            return Ok(n.clone());
+        }
+        let n = h.st.fresh_name();
+        h.st.stmts.insert(body.clone(), n.clone());
+        h.bout.extend_from_slice(&parse_message(&n, body));
+        h.pending.push_back(Item::Parse(Parsed { swallow: true, client: None, body: body.clone(), name: n.clone() }));
+        Ok(n)
+    }
+
+    /// A name that no backend has, for a statement the client doesn't have: the backend answers
+    /// with Postgres' own error, in the transaction's own order.
+    fn missing(name: &[u8]) -> Bytes {
+        if name.starts_with(b"_roll_") { Bytes::from_static(b"_roll_missing") } else { Bytes::copy_from_slice(name) }
+    }
+
+    fn bind(&mut self, len: usize) -> Result<Option<Flow>, Close> {
+        let Some(names) = self.names(len, 2)? else { return Ok(Some(Flow::More)) };
+        let stmt = &self.cin[5..][names[1].clone()];
+        let known = stmt.is_empty() || self.stmts.contains_key(stmt);
+        if !known && self.held.is_none() {
+            let text = format!("prepared statement \"{}\" does not exist", String::from_utf8_lossy(stmt));
+            return self.refuse(len, "26000", &text);
+        }
+        if self.held.is_none() {
+            return Ok(Some(Flow::NeedBackend));
+        }
+        let stmt = Bytes::copy_from_slice(stmt);
+        let bname = if known { self.backend_name(&stmt).expect("known") } else { Self::missing(&stmt) };
+        let portal = Bytes::copy_from_slice(&self.cin[5..][names[0].clone()]);
+        let prefix = names[1].end + 1;
+        self.cin.advance(5 + prefix);
+        let rest = len - prefix;
+        let h = self.held.as_mut().unwrap();
+        h.unsynced = true;
+        h.bout.put_u8(b'B');
+        h.bout.put_i32((4 + portal.len() + 1 + bname.len() + 1 + rest) as i32);
+        h.bout.put_slice(&portal);
+        h.bout.put_u8(0);
+        h.bout.put_slice(&bname);
+        h.bout.put_u8(0);
+        self.pass = rest;
+        Ok(None)
+    }
+
+    fn describe_or_close(&mut self, tag: u8, len: usize) -> Result<Option<Flow>, Close> {
+        if len > MAX_NAME + 2 {
+            return Err(fatal("08P01", "invalid string in message"));
+        }
+        if !self.whole(len) {
+            return Ok(Some(Flow::More));
+        }
+        let body = &self.cin[5..5 + len];
+        let (kind, name) = (body.first().copied().unwrap_or(0), body.get(1..len.saturating_sub(1)).unwrap_or_default());
+        if len < 2 || body[len - 1] != 0 || name.contains(&0) {
+            return Err(fatal("08P01", "invalid string in message"));
+        }
+        let name = Bytes::copy_from_slice(name);
+        match (tag, kind) {
+            (b'D', b'S') => {
+                let known = name.is_empty() || self.stmts.contains_key(&name);
+                if !known && self.held.is_none() {
+                    return self.refuse(len, "26000", &format!("prepared statement \"{}\" does not exist", String::from_utf8_lossy(&name)));
+                }
+                if self.held.is_none() {
+                    return Ok(Some(Flow::NeedBackend));
+                }
+                let bname = if known { self.backend_name(&name).expect("known") } else { Self::missing(&name) };
+                self.cin.advance(5 + len);
+                let h = self.held.as_mut().unwrap();
+                h.bout.extend_from_slice(&target_message(b'D', b'S', &bname));
+                h.unsynced = true;
+            }
+            (b'C', b'S') => {
+                if name.is_empty() {
+                    self.unnamed = Unnamed::None;
+                } else if let Some(body) = self.stmts.remove(&name) {
+                    self.stmt_bytes -= body.len();
+                }
+                self.cin.advance(5 + len);
+                match self.held.as_mut() {
+                    // The unnamed one is the client's alone; a named one may be another's too.
+                    Some(h) if name.is_empty() => {
+                        h.unnamed_here = false;
+                        h.bout.extend_from_slice(&target_message(b'C', b'S', b""));
+                        h.unsynced = true;
+                    }
+                    Some(h) => {
+                        h.bout.extend_from_slice(&target_message(b'C', b'P', NO_PORTAL));
+                        h.unsynced = true;
+                    }
+                    None => self.cout.extend_from_slice(&message(b'3', &[])),
+                }
+            }
+            (b'C', b'P') if self.held.is_none() => {
+                // Portals live inside a transaction: with no backend there are none.
+                self.cin.advance(5 + len);
+                self.cout.extend_from_slice(&message(b'3', &[]));
+            }
+            _ => {
+                let Some(h) = self.held.as_mut() else { return Ok(Some(Flow::NeedBackend)) };
+                h.unsynced = true;
+                h.bout.extend_from_slice(&self.cin.split_to(5 + len));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Handle what the backend sent.
+    pub fn backend(&mut self) -> Result<(), Close> {
+        let Relay { held, stmts, stmt_bytes, unnamed, settings, seen, cout, .. } = self;
+        let Some(h) = held.as_mut() else { return Ok(()) };
+        loop {
+            if h.pass > 0 {
+                let n = h.pass.min(h.st.inbox.len());
+                if n == 0 {
+                    return Ok(());
+                }
+                let piece = h.st.inbox.split_to(n);
+                if !h.swallow {
+                    cout.extend_from_slice(&piece);
+                }
+                h.pass -= n;
+                continue;
+            }
+            h.need = 0;
+            let Some((tag, len)) = header(&h.st.inbox) else { return Ok(()) };
+            let Some(len) = usize::try_from(len).ok().filter(|l| *l <= MAX_MESSAGE) else {
+                return Err(fatal("08P01", "the database sent a message the proxy can't read"));
+            };
+            let setup = matches!(h.pending.front(), Some(Item::Setup));
+            if len > WHOLE {
+                if matches!(tag, b'Z' | b'1' | b'3' | b'S' | b'C' | b'K') {
+                    return Err(fatal("08P01", "the database sent a message the proxy can't read"));
+                }
+                let head = h.st.inbox.split_to(5);
+                if !setup {
+                    cout.extend_from_slice(&head);
+                }
+                h.swallow = setup;
+                h.pass = len;
+                continue;
+            }
+            if h.st.inbox.len() < 5 + len {
+                h.need = 5 + len;
+                return Ok(());
+            }
+            let m = h.st.inbox.split_to(5 + len);
+            let body = &m[5..];
+            if tag == b'S' {
+                let (k, v) = crate::protocol::parameter(body);
+                h.st.params.insert(k.clone(), v.clone());
+                if setup {
+                    continue;
+                }
+                if CARRIED.contains(&k.as_str()) {
+                    settings.insert(k.clone(), v.clone());
+                }
+                seen.insert(k, v);
+            }
+            if setup {
+                match tag {
+                    b'Z' => {
+                        h.pending.pop_front();
+                        h.status = body.first().copied().unwrap_or(b'I');
+                    }
+                    // The client's own settings, as the backend reported them, failed to set: a
+                    // backend that can't take them can't serve it.
+                    b'E' => {
+                        let (code, text) = crate::protocol::error_fields(body);
+                        return Err(fatal(&code, &text));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            match tag {
+                b'1' => {
+                    if let Some(Item::Parse(p)) = h.pending.front()
+                        && p.swallow
+                    {
+                        h.pending.pop_front();
+                        continue;
+                    }
+                    if matches!(h.pending.front(), Some(Item::Parse(_))) {
+                        h.pending.pop_front();
+                    }
+                }
+                b'Z' => {
+                    while let Some(i) = h.pending.pop_front() {
+                        if matches!(i, Item::Sync | Item::Query) {
+                            break;
+                        }
+                    }
+                    h.status = body.first().copied().unwrap_or(b'I');
+                }
+                b'E' if !matches!(h.pending.front(), Some(Item::Query)) => {
+                    // An extended-protocol error: the backend skips to the next Sync, so what
+                    // was prepared since never was.
+                    while matches!(h.pending.front(), Some(Item::Parse(_) | Item::Query)) {
+                        if let Some(Item::Parse(p)) = h.pending.pop_front() {
+                            if p.client.as_deref() == Some(b"") {
+                                *unnamed = Unnamed::None;
+                            } else if let Some(name) = &p.client
+                                && stmts.get(name) == Some(&p.body)
+                            {
+                                stmts.remove(name);
+                                *stmt_bytes -= p.body.len();
+                            }
+                            if p.name.is_empty() {
+                                h.unnamed_here = false;
+                            } else if h.st.stmts.get(&p.body) == Some(&p.name) {
+                                h.st.stmts.remove(&p.body);
+                            }
+                        }
+                    }
+                }
+                b'C' => {
+                    let tag_text = body.strip_suffix(b"\0").unwrap_or(body);
+                    if tag_text == b"LISTEN" {
+                        return Err(fatal("0A000", "LISTEN isn't supported on the pooled URL: use DATABASE_URL"));
+                    }
+                    if tag_text.starts_with(b"DEALLOCATE") || tag_text == b"DISCARD ALL" {
+                        h.st.stmts.clear();
+                    }
+                }
+                _ => {}
+            }
+            cout.extend_from_slice(&m);
+        }
+    }
+}
+
+/// `Parse` of `body` (text, then parameter types) as `name`.
+fn parse_message(name: &[u8], body: &[u8]) -> BytesMut {
+    let mut m = BytesMut::with_capacity(6 + name.len() + body.len());
+    m.put_u8(b'P');
+    m.put_i32((4 + name.len() + 1 + body.len()) as i32);
+    m.put_slice(name);
+    m.put_u8(0);
+    m.put_slice(body);
+    m
+}
+
+/// `Describe` or `Close` of a statement (`S`) or portal (`P`).
+fn target_message(tag: u8, kind: u8, name: &[u8]) -> BytesMut {
+    let mut body = Vec::with_capacity(name.len() + 2);
+    body.push(kind);
+    body.extend_from_slice(name);
+    body.push(0);
+    message(tag, &body)
+}
+
+/// The `SET`s that give a backend the client's settings, as one simple query.
+fn set_sql(want: &BTreeMap<String, String>, has: &BTreeMap<String, String>) -> String {
+    let mut sql = String::new();
+    for name in CARRIED {
+        if let Some(v) = want.get(name)
+            && has.get(name) != Some(v)
+        {
+            // An E'' literal reads the same whatever standard_conforming_strings is.
+            let lit = v.replace('\\', "\\\\").replace('\'', "''");
+            sql.push_str(&format!("SET {name} TO E'{lit}'; "));
+        }
+    }
+    sql
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(tag: u8, parts: &[&[u8]]) -> BytesMut {
+        message(tag, &parts.concat())
+    }
+
+    fn parse(name: &str, sql: &str) -> BytesMut {
+        msg(b'P', &[name.as_bytes(), b"\0", sql.as_bytes(), b"\0", &0i16.to_be_bytes()])
+    }
+
+    fn bind(stmt: &str) -> BytesMut {
+        msg(b'B', &[b"\0", stmt.as_bytes(), b"\0", &0i16.to_be_bytes(), &0i16.to_be_bytes(), &0i16.to_be_bytes()])
+    }
+
+    fn sync() -> BytesMut {
+        msg(b'S', &[])
+    }
+
+    /// The messages in `buf`: type and body.
+    fn split(mut buf: BytesMut) -> Vec<(u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        while let Some((tag, len)) = header(&buf) {
+            let m = buf.split_to(5 + len as usize);
+            out.push((tag, m[5..].to_vec()));
+        }
+        out
+    }
+
+    fn relay() -> Relay {
+        Relay::new(3, 1 << 20)
+    }
+
+    /// The client's input as one buffer, handled until it needs a backend; then `st` is attached.
+    fn feed(r: &mut Relay, input: &[BytesMut]) -> Flow {
+        for m in input {
+            r.cin.extend_from_slice(m);
+        }
+        r.client().unwrap()
+    }
+
+    fn backend_says(r: &mut Relay, input: &[BytesMut]) {
+        for m in input {
+            r.held.as_mut().unwrap().st.inbox.extend_from_slice(m);
+        }
+        r.backend().unwrap();
+    }
+
+    #[test]
+    fn a_backend_is_released_only_when_idle_and_every_sync_answered() {
+        let mut r = relay();
+        assert_eq!(feed(&mut r, &[query("BEGIN")]), Flow::NeedBackend);
+        r.attach(BackendState::default());
+        assert_eq!(r.client().unwrap(), Flow::More);
+        backend_says(&mut r, &[msg(b'C', &[b"BEGIN\0"]), ready(b'T')]);
+        assert!(!r.releasable(), "in a transaction");
+        feed(&mut r, &[query("SELECT 1/0")]);
+        backend_says(&mut r, &[msg(b'E', &[b"SERROR\0C22012\0\0"]), ready(b'E')]);
+        assert!(!r.releasable(), "in a failed transaction");
+        feed(&mut r, &[query("ROLLBACK")]);
+        backend_says(&mut r, &[msg(b'C', &[b"ROLLBACK\0"]), ready(b'I')]);
+        r.held.as_mut().unwrap().bout.clear();
+        assert!(r.releasable());
+
+        // A pipeline of two Syncs: not released between them.
+        feed(&mut r, &[bind(""), msg(b'E', &[b"\0", &0i32.to_be_bytes()]), sync(), bind(""), msg(b'E', &[b"\0", &0i32.to_be_bytes()]), sync()]);
+        r.held.as_mut().unwrap().bout.clear();
+        backend_says(&mut r, &[msg(b'2', &[]), msg(b'C', &[b"SELECT 1\0"]), ready(b'I')]);
+        assert!(!r.releasable(), "a Sync is still unanswered");
+        backend_says(&mut r, &[msg(b'2', &[]), msg(b'C', &[b"SELECT 1\0"]), ready(b'I')]);
+        assert!(r.releasable());
+
+        // Messages sent since the last Sync hold it too.
+        feed(&mut r, &[bind("")]);
+        r.held.as_mut().unwrap().bout.clear();
+        assert!(!r.releasable());
+    }
+
+    #[test]
+    fn statements_are_renamed_and_prepared_again_on_another_backend() {
+        let mut r = relay();
+        assert_eq!(feed(&mut r, &[parse("s0", "SELECT $1"), sync()]), Flow::NeedBackend);
+        r.attach(BackendState::default());
+        r.client().unwrap();
+        let sent = split(std::mem::take(&mut r.held.as_mut().unwrap().bout));
+        assert_eq!(sent[0].0, b'P');
+        assert!(sent[0].1.starts_with(b"_roll_p1\0SELECT $1\0"), "renamed: {sent:?}");
+        backend_says(&mut r, &[msg(b'1', &[]), ready(b'I')]);
+        assert_eq!(split(std::mem::take(&mut r.cout)).iter().map(|m| m.0).collect::<Vec<_>>(), [b'1', b'Z']);
+        assert!(r.releasable());
+        r.detach();
+
+        // On a new backend, Bind prepares it first, and its ParseComplete isn't the client's.
+        assert_eq!(feed(&mut r, &[bind("s0"), sync()]), Flow::NeedBackend);
+        r.attach(BackendState::default());
+        r.client().unwrap();
+        let sent = split(std::mem::take(&mut r.held.as_mut().unwrap().bout));
+        assert_eq!(sent.iter().map(|m| m.0).collect::<Vec<_>>(), [b'P', b'B', b'S']);
+        assert!(sent[0].1.starts_with(b"_roll_p1\0SELECT $1\0"));
+        assert!(sent[1].1.starts_with(b"\0_roll_p1\0"), "bound by the backend's name");
+        backend_says(&mut r, &[msg(b'1', &[]), msg(b'2', &[]), ready(b'I')]);
+        assert_eq!(split(std::mem::take(&mut r.cout)).iter().map(|m| m.0).collect::<Vec<_>>(), [b'2', b'Z']);
+
+        // Already there: bound as is.
+        feed(&mut r, &[bind("s0"), sync()]);
+        let sent = split(std::mem::take(&mut r.held.as_mut().unwrap().bout));
+        assert_eq!(sent.iter().map(|m| m.0).collect::<Vec<_>>(), [b'B', b'S']);
+        backend_says(&mut r, &[msg(b'2', &[]), ready(b'I')]);
+
+        // After DEALLOCATE ALL in the client's own SQL it's prepared again, by a new name.
+        feed(&mut r, &[query("DEALLOCATE ALL")]);
+        backend_says(&mut r, &[msg(b'C', &[b"DEALLOCATE ALL\0"]), ready(b'I')]);
+        r.held.as_mut().unwrap().bout.clear();
+        r.cout.clear();
+        feed(&mut r, &[bind("s0"), sync()]);
+        let sent = split(std::mem::take(&mut r.held.as_mut().unwrap().bout));
+        assert!(sent[0].1.starts_with(b"_roll_p2\0"), "{sent:?}");
+
+        // A failed injected Parse is the client's error where BindComplete would be.
+        backend_says(&mut r, &[msg(b'E', &[b"SERROR\0C42P01\0\0"]), ready(b'I')]);
+        assert_eq!(split(std::mem::take(&mut r.cout)).iter().map(|m| m.0).collect::<Vec<_>>(), [b'E', b'Z']);
+        assert!(r.held.as_ref().unwrap().st.stmts.is_empty(), "not prepared there after all");
+    }
+
+    #[test]
+    fn closing_and_limits_are_answered_without_a_backend() {
+        let mut r = relay();
+        r.attach(BackendState::default());
+        feed(&mut r, &[parse("a", "SELECT 1"), parse("b", "SELECT 2"), parse("c", "SELECT 3"), sync()]);
+        backend_says(&mut r, &[msg(b'1', &[]), msg(b'1', &[]), msg(b'1', &[]), ready(b'I')]);
+        r.cout.clear();
+        r.detach();
+        // The fourth is past the limit: an error, then everything to the Sync dropped.
+        assert_eq!(feed(&mut r, &[parse("d", "SELECT 4"), bind("d"), sync()]), Flow::More);
+        let out = split(std::mem::take(&mut r.cout));
+        assert_eq!(out.iter().map(|m| m.0).collect::<Vec<_>>(), [b'E', b'Z']);
+        assert!(String::from_utf8_lossy(&out[0].1).contains("53400"));
+        // Close needs no backend; then there's room again.
+        feed(&mut r, &[msg(b'C', &[b"Sa\0"]), sync()]);
+        assert_eq!(split(std::mem::take(&mut r.cout)).iter().map(|m| m.0).collect::<Vec<_>>(), [b'3', b'Z']);
+        assert_eq!(feed(&mut r, &[parse("a", "SELECT 5")]), Flow::NeedBackend);
+        // An unknown statement is Postgres' error.
+        let mut r2 = relay();
+        feed(&mut r2, &[bind("nope"), sync()]);
+        let out = split(std::mem::take(&mut r2.cout));
+        assert!(String::from_utf8_lossy(&out[0].1).contains("26000"));
+    }
+
+    #[test]
+    fn reported_settings_follow_the_client() {
+        let mut r = relay();
+        r.settings.insert("TimeZone".into(), "UTC".into());
+        let mut st = BackendState::default();
+        st.params.insert("TimeZone".into(), "Europe/Budapest".into());
+        st.params.insert("is_superuser".into(), "off".into());
+        feed(&mut r, &[query("SET TimeZone = 'Asia/Tokyo'")]);
+        r.attach(st);
+        r.client().unwrap();
+        let sent = split(std::mem::take(&mut r.held.as_mut().unwrap().bout));
+        assert_eq!(sent[0].1, b"SET TimeZone TO E'UTC'; \0");
+        // The setup's answers are no one's; the client's own are the client's.
+        backend_says(&mut r, &[parameter_status("TimeZone", "UTC"), msg(b'C', &[b"SET\0"]), ready(b'I')]);
+        backend_says(&mut r, &[parameter_status("TimeZone", "Asia/Tokyo"), msg(b'C', &[b"SET\0"]), ready(b'I')]);
+        let out = split(std::mem::take(&mut r.cout));
+        assert_eq!(out.iter().map(|m| m.0).collect::<Vec<_>>(), [b'S', b'S', b'C', b'Z'], "is_superuser told, then the client's SET");
+        assert_eq!(r.settings["TimeZone"], "Asia/Tokyo");
+        assert!(r.releasable());
+        assert_eq!(set_sql(&r.settings, &BTreeMap::new()), "SET TimeZone TO E'Asia/Tokyo'; ");
+        assert_eq!(set_sql(&BTreeMap::from([("application_name".into(), "it's \\".into())]), &BTreeMap::new()), "SET application_name TO E'it''s \\\\'; ");
+    }
+
+    #[test]
+    fn listen_ends_the_client_and_long_messages_stream() {
+        let mut r = relay();
+        feed(&mut r, &[query("LISTEN x")]);
+        r.attach(BackendState::default());
+        r.client().unwrap();
+        r.held.as_mut().unwrap().st.inbox.extend_from_slice(&msg(b'C', &[b"LISTEN\0"]));
+        let Close(Some(last)) = r.backend().unwrap_err() else { panic!() };
+        assert!(String::from_utf8_lossy(&last).contains("0A000"));
+
+        // A query of a megabyte, arriving in pieces, passes in pieces.
+        let mut r = relay();
+        r.attach(BackendState::default());
+        let big = query(&"x".repeat(1 << 20));
+        r.cin.extend_from_slice(&big[..1000]);
+        r.client().unwrap();
+        assert!(r.cin.is_empty() && r.held.as_ref().unwrap().bout.len() == 1000);
+        r.cin.extend_from_slice(&big[1000..]);
+        r.client().unwrap();
+        assert_eq!(r.held.as_ref().unwrap().bout.len(), big.len());
+        // A DataRow of a megabyte streams back the same way.
+        let row = msg(b'D', &[&1i16.to_be_bytes(), &(1i32 << 20).to_be_bytes(), &vec![b'y'; 1 << 20]]);
+        r.held.as_mut().unwrap().st.inbox.extend_from_slice(&row[..70_000]);
+        r.backend().unwrap();
+        r.held.as_mut().unwrap().st.inbox.extend_from_slice(&row[70_000..]);
+        r.backend().unwrap();
+        assert_eq!(r.cout, row);
+    }
+}

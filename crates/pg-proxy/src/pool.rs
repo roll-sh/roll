@@ -1,0 +1,549 @@
+//! The pooled URL's pools (docs/postgres/pooled-url.md): backends logged into a compute as one
+//! role to one database, shared by that role's clients a transaction at a time.
+//!
+//! A backend belongs to one key (endpoint, role, database) for its whole life. Every count here
+//! is kept by [`Slot`]s: one per backend open or opening, given back when it drops, whoever
+//! drops it. Clients waiting for a backend wait in FIFO order per pool and are handed one
+//! directly as it comes back or a slot frees.
+
+use crate::scram::Key;
+use bytes::{Bytes, BytesMut};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::{Notify, oneshot};
+
+/// What the pooled URL allows, per endpoint (docs/postgres/pooled-url.md, section 11).
+#[derive(Clone, Debug)]
+pub struct Limits {
+    /// Pooled backends, every pool of the endpoint together.
+    pub pool_size: usize,
+    /// Pooled client connections.
+    pub max_clients: usize,
+    /// How long a client waits for a backend (a compute's start included).
+    pub wait: Duration,
+    /// How long an idle backend is kept.
+    pub idle: Duration,
+    /// `idle_in_transaction_session_timeout` on every backend.
+    pub idle_in_transaction: Duration,
+    /// Named statements per client, and the bytes of their text.
+    pub statements: usize,
+    pub statement_bytes: usize,
+    /// What a backend runs before it's pooled again.
+    pub reset: Reset,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            pool_size: 100,
+            max_clients: 10_000,
+            wait: Duration::from_secs(30),
+            idle: Duration::from_secs(60),
+            idle_in_transaction: Duration::from_secs(60),
+            statements: 1_000,
+            statement_bytes: 4 << 20,
+            reset: Reset::DiscardAll,
+        }
+    }
+}
+
+/// The reset on release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reset {
+    /// `DISCARD ALL` (decided, 2026-12-08).
+    DiscardAll,
+    /// What `DISCARD ALL` does but `DEALLOCATE ALL`: the proxy's statements stay prepared. Only
+    /// measured against it ("Decided", 2).
+    KeepStatements,
+}
+
+impl Reset {
+    pub(crate) fn sql(self) -> &'static str {
+        match self {
+            Reset::DiscardAll => "DISCARD ALL",
+            // DISCARD ALL's own steps (discard.c), less DEALLOCATE ALL; one implicit transaction,
+            // which DISCARD ALL itself refuses. Every name is the catalog's.
+            Reset::KeepStatements => {
+                "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; SELECT pg_catalog.pg_advisory_unlock_all(); DISCARD PLANS; DISCARD TEMP; DISCARD SEQUENCES"
+            }
+        }
+    }
+}
+
+/// Told when a backend opens or closes: backends count toward a compute's connections, clients
+/// don't (section 9).
+pub trait Hooks: Send + Sync + 'static {
+    fn opened(&self, endpoint: &str);
+    fn closed(&self, endpoint: &str);
+}
+
+/// A pool: one role's backends to one database of one endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PoolKey {
+    pub role: String,
+    pub database: String,
+}
+
+/// What a compute said about a role, from one read of `pg_authid` on each pooled login; never
+/// cached (a rotation, `NOLOGIN`, a drop or a passed `VALID UNTIL` counts at the next login).
+#[derive(Clone)]
+pub struct RoleSecret {
+    /// `rolpassword`: a verifier, never logged.
+    pub password: Option<String>,
+    pub can_login: bool,
+    /// `rolvaliduntil` has passed.
+    pub expired: bool,
+    /// `rolsuper` or `rolreplication`: never on the pooled URL.
+    pub privileged: bool,
+}
+
+impl std::fmt::Debug for RoleSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoleSecret").field("can_login", &self.can_login).field("expired", &self.expired).field("privileged", &self.privileged).finish_non_exhaustive()
+    }
+}
+
+/// What a backend holds that the relay reads and changes: carried between clients with it.
+#[derive(Default)]
+pub(crate) struct BackendState {
+    /// Bytes read from it and not yet handled.
+    pub inbox: BytesMut,
+    /// Its reported settings (`ParameterStatus`), as it last said.
+    pub params: BTreeMap<String, String>,
+    /// Statements the proxy prepared on it: a `Parse` body (text and types) → its name here.
+    pub stmts: HashMap<Bytes, Bytes>,
+    pub next_stmt: u64,
+}
+
+impl BackendState {
+    /// A name of the proxy's own for a statement on this backend (`_roll_p<n>`), never reused.
+    pub fn fresh_name(&mut self) -> Bytes {
+        self.next_stmt += 1;
+        Bytes::from(format!("_roll_p{}", self.next_stmt))
+    }
+}
+
+/// A backend logged in to a compute.
+pub(crate) struct Backend {
+    pub r: OwnedReadHalf,
+    pub w: OwnedWriteHalf,
+    pub state: BackendState,
+    pub addr: SocketAddr,
+    pub pid: i32,
+    pub secret: Vec<u8>,
+    pub idle_since: Instant,
+    pub slot: Slot,
+}
+
+impl Backend {
+    /// Whether an idle backend is still there: it sent nothing (an idle one never does but to
+    /// say it's going) and isn't closed.
+    fn alive(&self) -> bool {
+        self.state.inbox.is_empty() && matches!(self.r.try_read(&mut [0u8; 1]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    }
+}
+
+/// One backend open or opening, counted against its pool and endpoint until it drops.
+pub(crate) struct Slot {
+    pooler: Weak<Pooler>,
+    pub endpoint: Arc<str>,
+    pub key: PoolKey,
+    pid: Option<i32>,
+}
+
+impl Slot {
+    /// Its backend's process id, once logged in (rolld leaves these to the pool when it ends a
+    /// role's sessions).
+    pub fn set_pid(&mut self, pid: i32) {
+        if let Some(p) = self.pooler.upgrade() {
+            p.state.lock().unwrap().eps.entry(self.endpoint.to_string()).or_default().pids.push(pid);
+        }
+        self.pid = Some(pid);
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if let Some(p) = self.pooler.upgrade() {
+            p.freed(self);
+        }
+    }
+}
+
+/// What a waiting client is handed.
+#[allow(clippy::large_enum_variant)] // each moves once, per backend handed out
+pub(crate) enum Grant {
+    Backend(Backend),
+    /// A free slot: the client opens a backend in it.
+    Slot(Slot),
+}
+
+/// What [`Pooler::take`] found.
+#[allow(clippy::large_enum_variant)] // each moves once, per backend handed out
+pub(crate) enum Take {
+    Backend(Backend),
+    Open(Slot),
+    Wait(oneshot::Receiver<Grant>),
+}
+
+/// A pooled client, as others see it: to end it, and to cancel its query.
+pub(crate) struct Shared {
+    pub kill: Notify,
+    pub current: Mutex<Current>,
+}
+
+/// The backend a client holds now, for its cancel requests.
+#[derive(Default)]
+pub(crate) struct Current {
+    pub target: Option<(SocketAddr, i32, Vec<u8>)>,
+    /// A cancel went to it: it's closed on release, never pooled.
+    pub cancelled: bool,
+}
+
+struct ClientEntry {
+    endpoint: String,
+    role: String,
+    /// Unix ms when it logged in.
+    at: i64,
+    shared: Arc<Shared>,
+}
+
+#[derive(Default)]
+struct Ep {
+    /// The compute's address the pools were filled from: another empties them.
+    addr: Option<SocketAddr>,
+    /// Backends open or opening, every pool together.
+    open: usize,
+    clients: usize,
+    pools: HashMap<PoolKey, Pool>,
+    /// The pooled backends' process ids.
+    pids: Vec<i32>,
+}
+
+#[derive(Default)]
+struct Pool {
+    idle: Vec<Backend>,
+    open: usize,
+    waiters: VecDeque<oneshot::Sender<Grant>>,
+    clients: usize,
+    /// The newest login's key: what opens new backends. Gone with the pool's last client.
+    key: Option<Key>,
+    /// What a backend reported at login (`ParameterStatus`), to answer logins that need none.
+    params: Option<BTreeMap<String, String>>,
+}
+
+impl Pool {
+    fn live_waiter(&mut self) -> Option<oneshot::Sender<Grant>> {
+        while let Some(tx) = self.waiters.pop_front() {
+            if !tx.is_closed() {
+                return Some(tx);
+            }
+        }
+        None
+    }
+
+    fn has_waiters(&mut self) -> bool {
+        self.waiters.retain(|tx| !tx.is_closed());
+        !self.waiters.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct State {
+    eps: HashMap<String, Ep>,
+    clients: HashMap<u64, ClientEntry>,
+    cancels: HashMap<(i32, Vec<u8>), Arc<Shared>>,
+    next_client: u64,
+}
+
+pub struct Pooler {
+    pub limits: Limits,
+    hooks: Box<dyn Hooks>,
+    state: Mutex<State>,
+    /// The proxy's own: a missing role's mock salt.
+    pub(crate) mock_secret: [u8; 32],
+}
+
+impl Pooler {
+    /// A pooler, with its reaper of idle backends running (it needs a Tokio runtime).
+    pub fn new(limits: Limits, hooks: impl Hooks) -> Arc<Pooler> {
+        let mut mock_secret = [0u8; 32];
+        getrandom::fill(&mut mock_secret).expect("os randomness");
+        let pooler = Arc::new(Pooler { limits, hooks: Box::new(hooks), state: Mutex::default(), mock_secret });
+        let weak = Arc::downgrade(&pooler);
+        let every = (pooler.limits.idle / 4).clamp(Duration::from_millis(100), Duration::from_secs(5));
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            loop {
+                tick.tick().await;
+                let Some(p) = weak.upgrade() else { return };
+                p.reap();
+            }
+        });
+        pooler
+    }
+
+    /// Close the backends idle longer than the limit.
+    fn reap(&self) {
+        let mut gone = Vec::new();
+        {
+            let mut st = self.state.lock().unwrap();
+            for ep in st.eps.values_mut() {
+                for pool in ep.pools.values_mut() {
+                    let (old, keep): (Vec<_>, Vec<_>) = pool.idle.drain(..).partition(|b| b.idle_since.elapsed() >= self.limits.idle);
+                    pool.idle = keep;
+                    gone.extend(old);
+                }
+            }
+        }
+        drop(gone);
+    }
+
+    /// A client's way to a backend: an idle one, a slot to open one in (an idle one of the
+    /// endpoint's largest pool closed to make room, if need be), or a place in the queue.
+    pub(crate) fn take(self: &Arc<Self>, endpoint: &str, key: &PoolKey) -> Take {
+        let mut gone = Vec::new();
+        let mut opened = false;
+        let take = {
+            let mut st = self.state.lock().unwrap();
+            let ep = st.eps.entry(endpoint.to_string()).or_default();
+            let pool = ep.pools.entry(key.clone()).or_default();
+            let mut found = None;
+            while let Some(b) = pool.idle.pop() {
+                if b.alive() {
+                    found = Some(b);
+                    break;
+                }
+                gone.push(b);
+            }
+            if let Some(b) = found {
+                Take::Backend(b)
+            } else if ep.open < self.limits.pool_size {
+                opened = true;
+                Take::Open(reserve(&Arc::downgrade(self), ep, endpoint, key))
+            } else if let Some(victim) = largest_idle(ep, key) {
+                // Its slot is this pool's now: the endpoint's count doesn't move.
+                let Backend { r, w, mut slot, .. } = victim;
+                ep.pids.retain(|p| Some(*p) != slot.pid);
+                ep.pools.get_mut(&slot.key).unwrap().open -= 1;
+                ep.pools.get_mut(key).unwrap().open += 1;
+                slot.key = key.clone();
+                slot.pid = None;
+                drop((r, w));
+                Take::Open(slot)
+            } else {
+                let (tx, rx) = oneshot::channel();
+                ep.pools.get_mut(key).unwrap().waiters.push_back(tx);
+                Take::Wait(rx)
+            }
+        };
+        if opened {
+            self.hooks.opened(endpoint);
+        }
+        drop(gone);
+        take
+    }
+
+    /// A slot given back (its backend closed, or it never opened): a waiter of the pool first,
+    /// else one of the endpoint's other pools, gets a slot in its place.
+    fn freed(&self, slot: &Slot) {
+        let endpoint = &*slot.endpoint;
+        let grant = {
+            let mut st = self.state.lock().unwrap();
+            let Some(ep) = st.eps.get_mut(endpoint) else { return };
+            ep.open = ep.open.saturating_sub(1);
+            if let Some(pid) = slot.pid {
+                ep.pids.retain(|p| *p != pid);
+            }
+            if let Some(pool) = ep.pools.get_mut(&slot.key) {
+                pool.open = pool.open.saturating_sub(1);
+            }
+            let waiter = std::iter::once(slot.key.clone())
+                .chain(ep.pools.keys().filter(|k| **k != slot.key).cloned().collect::<Vec<_>>())
+                .find_map(|k| ep.pools.get_mut(&k).and_then(Pool::live_waiter).map(|tx| (k, tx)));
+            let grant = waiter.filter(|_| ep.open < self.limits.pool_size).map(|(k, tx)| (reserve(&slot.pooler, ep, endpoint, &k), tx));
+            prune(&mut st, endpoint);
+            grant
+        };
+        self.hooks.closed(endpoint);
+        if let Some((slot, tx)) = grant {
+            self.hooks.opened(endpoint);
+            // A waiter that just left gives it back (its drop frees it again).
+            let _ = tx.send(Grant::Slot(slot));
+        }
+    }
+
+    /// A backend that was reset, back to its pool: to the first waiter of its pool, else idle
+    /// (or closed, when another pool waits for room at the endpoint's cap).
+    pub(crate) fn put_back(&self, mut b: Backend) {
+        loop {
+            let to = {
+                let mut st = self.state.lock().unwrap();
+                let cap = self.limits.pool_size;
+                let Some(ep) = st.eps.get_mut(&*b.slot.endpoint) else { return };
+                if ep.addr != Some(b.addr) {
+                    None
+                } else {
+                    let key = b.slot.key.clone();
+                    match ep.pools.get_mut(&key).and_then(Pool::live_waiter) {
+                        Some(tx) => Some(tx),
+                        None => {
+                            let others_wait = ep.open >= cap && ep.pools.iter_mut().any(|(k, p)| *k != key && p.has_waiters());
+                            if !others_wait {
+                                b.idle_since = Instant::now();
+                                ep.pools.get_mut(&key).unwrap().idle.push(b);
+                                return;
+                            }
+                            None
+                        }
+                    }
+                }
+            };
+            match to {
+                // Closed: its slot goes to whoever waits.
+                None => return,
+                Some(tx) => match tx.send(Grant::Backend(b)) {
+                    Ok(()) => return,
+                    Err(Grant::Backend(back)) => b = back,
+                    Err(Grant::Slot(_)) => unreachable!(),
+                },
+            }
+        }
+    }
+
+    /// The address the endpoint's compute answers on now: another empties its pools' idle
+    /// backends (a restart, a restore); those in use close as they come back.
+    pub(crate) fn saw_addr(&self, endpoint: &str, addr: SocketAddr) {
+        let gone: Vec<Backend> = {
+            let mut st = self.state.lock().unwrap();
+            let ep = st.eps.entry(endpoint.to_string()).or_default();
+            if ep.addr == Some(addr) {
+                return;
+            }
+            ep.addr = Some(addr);
+            ep.pools.values_mut().flat_map(|p| p.idle.drain(..)).collect()
+        };
+        drop(gone);
+    }
+
+    /// The pool's key for opening backends.
+    pub(crate) fn key(&self, endpoint: &str, key: &PoolKey) -> Option<Key> {
+        self.state.lock().unwrap().eps.get(endpoint)?.pools.get(key)?.key.clone()
+    }
+
+    pub(crate) fn params(&self, endpoint: &str, key: &PoolKey) -> Option<BTreeMap<String, String>> {
+        self.state.lock().unwrap().eps.get(endpoint)?.pools.get(key)?.params.clone()
+    }
+
+    pub(crate) fn set_params(&self, endpoint: &str, key: &PoolKey, params: &BTreeMap<String, String>) {
+        if let Some(pool) = self.state.lock().unwrap().eps.get_mut(endpoint).and_then(|e| e.pools.get_mut(key)) {
+            pool.params = Some(params.clone());
+        }
+    }
+
+    /// A client logged in: counted, its key the pool's, its cancel key known. `None` when the
+    /// endpoint has as many clients as it takes.
+    pub(crate) fn join(&self, endpoint: &str, key: &PoolKey, login: Key, cancel: (i32, Vec<u8>), at: i64) -> Option<(u64, Arc<Shared>)> {
+        let mut st = self.state.lock().unwrap();
+        let ep = st.eps.entry(endpoint.to_string()).or_default();
+        if ep.clients >= self.limits.max_clients {
+            prune(&mut st, endpoint);
+            return None;
+        }
+        ep.clients += 1;
+        let pool = ep.pools.entry(key.clone()).or_default();
+        pool.clients += 1;
+        pool.key = Some(login);
+        let shared = Arc::new(Shared { kill: Notify::new(), current: Mutex::default() });
+        st.next_client += 1;
+        let id = st.next_client;
+        st.clients.insert(id, ClientEntry { endpoint: endpoint.to_string(), role: key.role.clone(), at, shared: shared.clone() });
+        st.cancels.insert(cancel, shared.clone());
+        Some((id, shared))
+    }
+
+    /// A client gone. The pool's key goes with its last client.
+    pub(crate) fn leave(&self, id: u64, key: &PoolKey, cancel: &(i32, Vec<u8>)) {
+        let mut st = self.state.lock().unwrap();
+        st.cancels.remove(cancel);
+        let Some(c) = st.clients.remove(&id) else { return };
+        if let Some(ep) = st.eps.get_mut(&c.endpoint) {
+            ep.clients = ep.clients.saturating_sub(1);
+            if let Some(pool) = ep.pools.get_mut(key) {
+                pool.clients = pool.clients.saturating_sub(1);
+                if pool.clients == 0 {
+                    pool.key = None;
+                }
+            }
+        }
+        prune(&mut st, &c.endpoint);
+    }
+
+    /// Whether a client could log in at `endpoint` now (the count is checked again at join).
+    pub(crate) fn room(&self, endpoint: &str) -> bool {
+        self.state.lock().unwrap().eps.get(endpoint).is_none_or(|e| e.clients < self.limits.max_clients)
+    }
+
+    /// Where a pooled cancel request goes: the backend its client holds, marked so it's never
+    /// pooled again. `None`: no such client, or it holds none (dropped, as Postgres drops an
+    /// unknown key).
+    pub fn cancel(&self, pid: i32, key: &[u8]) -> Option<(SocketAddr, i32, Vec<u8>)> {
+        let shared = self.state.lock().unwrap().cancels.get(&(pid, key.to_vec()))?.clone();
+        let mut current = shared.current.lock().unwrap();
+        let target = current.target.clone()?;
+        current.cancelled = true;
+        Some(target)
+    }
+
+    /// End `role`'s pooled clients at `endpoint` that logged in before `before` (and at or after
+    /// `after`, if given; unix ms), with `57P01`, as `pg_terminate_backend` ends a session.
+    /// How many.
+    pub fn end_clients(&self, endpoint: &str, role: &str, after: Option<i64>, before: i64) -> u64 {
+        let st = self.state.lock().unwrap();
+        let mut ended = 0;
+        for c in st.clients.values().filter(|c| c.endpoint == endpoint && c.role == role && c.at < before && after.is_none_or(|a| c.at >= a)) {
+            c.shared.kill.notify_one();
+            ended += 1;
+        }
+        ended
+    }
+
+    /// The process ids of the endpoint's pooled backends: rolld's own ending of a role's
+    /// sessions leaves them to the pool (their clients are ended here instead).
+    pub fn backend_pids(&self, endpoint: &str) -> Vec<i32> {
+        self.state.lock().unwrap().eps.get(endpoint).map(|e| e.pids.clone()).unwrap_or_default()
+    }
+
+    /// Backends open or opening at `endpoint`, and pooled clients.
+    pub fn counts(&self, endpoint: &str) -> (usize, usize) {
+        self.state.lock().unwrap().eps.get(endpoint).map_or((0, 0), |e| (e.open, e.clients))
+    }
+}
+
+/// Count a backend open or opening.
+fn reserve(pooler: &Weak<Pooler>, ep: &mut Ep, endpoint: &str, key: &PoolKey) -> Slot {
+    ep.open += 1;
+    ep.pools.entry(key.clone()).or_default().open += 1;
+    Slot { pooler: pooler.clone(), endpoint: endpoint.into(), key: key.clone(), pid: None }
+}
+
+/// An idle backend of the endpoint's largest other pool, to close for room.
+fn largest_idle(ep: &mut Ep, but: &PoolKey) -> Option<Backend> {
+    let key = ep.pools.iter().filter(|(k, p)| *k != but && !p.idle.is_empty()).max_by_key(|(_, p)| p.open).map(|(k, _)| k.clone())?;
+    let pool = ep.pools.get_mut(&key)?;
+    // The longest idle.
+    Some(pool.idle.remove(0))
+}
+
+/// Forget what's empty.
+fn prune(st: &mut State, endpoint: &str) {
+    let Some(ep) = st.eps.get_mut(endpoint) else { return };
+    ep.pools.retain(|_, p| p.open > 0 || p.clients > 0 || !p.waiters.is_empty());
+    if ep.pools.is_empty() && ep.clients == 0 && ep.open == 0 {
+        // The address stays: it's how a restart is told apart.
+        ep.pids.clear();
+    }
+}
