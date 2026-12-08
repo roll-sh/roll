@@ -316,8 +316,9 @@ impl Apps {
             Ok(o) if o.code == Some(0) => Ok(()),
             Ok(o) => {
                 let mut why = String::from_utf8_lossy(&o.stderr).into_owned();
+                // Each as given and as MySQL's commands quote it (a quote or backslash doubled).
                 for secret in secrets.iter().filter(|s| !s.is_empty()) {
-                    why = why.replace(secret, "…");
+                    why = why.replace(&crate::template::sql_quoted(secret), "…").replace(secret, "…");
                 }
                 let why: String = why.trim().chars().take(300).collect();
                 Err(format!("{}: {why}", o.code.map_or("timed out".to_string(), |c| format!("exit {c}"))))

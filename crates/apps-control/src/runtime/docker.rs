@@ -2590,10 +2590,19 @@ impl DockerBuilder {
     /// A layout of `builder`'s no other build holds, and its hold: the file lock beside it
     /// (`<n>.lock`), which the sweep ([`LAYOUT_IDLE`]) must take before it removes the layout,
     /// then touched.
-    fn layout(&self, root: &std::path::Path, builder: &str) -> (PathBuf, LayoutHold) {
+    /// Off the runtime's threads: the file lock waits while the sweep removes the layout (up to
+    /// a GiB).
+    async fn layout(&self, root: &std::path::Path, builder: &str) -> (PathBuf, LayoutHold) {
         let (dir, mem) = self.free_layout(root, builder);
-        let file = layout_lock(&dir).and_then(|f| f.lock().map(|()| f)).ok();
-        let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::File::open(&dir)?.set_modified(std::time::SystemTime::now()));
+        let d = dir.clone();
+        let file = tokio::task::spawn_blocking(move || {
+            let file = layout_lock(&d).and_then(|f| f.lock().map(|()| f)).ok();
+            let _ = std::fs::create_dir_all(&d).and_then(|_| std::fs::File::open(&d)?.set_modified(std::time::SystemTime::now()));
+            file
+        })
+        .await
+        .ok()
+        .flatten();
         (dir, LayoutHold { _mem: mem, _file: file })
     }
 
@@ -2769,7 +2778,7 @@ impl Builder for DockerBuilder {
         // `--load` (the whole image as a tarball) otherwise, and again for a build whose pull
         // failed.
         let mut layout = match (&job.egress, &self.layouts) {
-            (Some(e), Some(root)) if !loopback_off() && loopback_pulls().await => Some(self.layout(root, &e.builder)),
+            (Some(e), Some(root)) if !loopback_off() && loopback_pulls().await => Some(self.layout(root, &e.builder).await),
             _ => None,
         };
         // One timeout for the build, whether it's sent again with `--load` or not.
