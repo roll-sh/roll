@@ -404,7 +404,7 @@ impl<R: Router> Proxy<R> {
             Ok(Ok(Err((code, text)))) => return Opened::Refused(error_response(&code, &text)),
             Ok(Err(e)) => {
                 debug!(endpoint, error = %e, "a pooled backend's login failed");
-                return Opened::Refused(error_response("08006", &format!("endpoint {endpoint}'s database refused the pool's login")));
+                return Opened::Refused(error_response("08006", &format!("endpoint {endpoint}'s database refused the pool's login: {e}")));
             }
             Err(_) => return Opened::Refused(error_response("57P03", &format!("endpoint {endpoint} took too long to answer"))),
         };

@@ -35,7 +35,10 @@ const NO_PORTAL: &[u8] = b"_roll_none";
 /// What a client sent and is still answered for, in the order the backend answers.
 enum Item {
     Parse(Parsed),
-    Sync,
+    /// With how many copies the client had ended (`CopyDone`, `CopyFail`) when it sent it: a
+    /// `Sync` sent during a copy-in is ignored (libpq and tokio-postgres send one right after a
+    /// COPY's `Execute`), so it's answered by no `ReadyForQuery`.
+    Sync(u64),
     /// `Query` or `FunctionCall`: answered up to a `ReadyForQuery` of its own.
     Query,
     /// The proxy's own `SET`s of the client's settings, answered to no one.
@@ -76,6 +79,9 @@ pub(crate) struct Held {
     swallow: bool,
     /// What its last `ReadyForQuery` said.
     status: u8,
+    /// Copies the client ended on it, and copy-ins it started.
+    copy_ends: u64,
+    copies: u64,
     /// How many bytes of its inbox the next whole message needs.
     pub need: usize,
 }
@@ -148,7 +154,7 @@ impl Relay {
     /// A backend for the client: the client's settings set on it first, and anything it reports
     /// that the client was told otherwise, told.
     pub fn attach(&mut self, st: BackendState) {
-        let mut h = Held { st, bout: BytesMut::new(), pending: VecDeque::new(), unsynced: false, unnamed_here: false, pass: 0, swallow: false, status: b'I', need: 0 };
+        let mut h = Held { st, bout: BytesMut::new(), pending: VecDeque::new(), unsynced: false, unnamed_here: false, pass: 0, swallow: false, status: b'I', need: 0, copy_ends: 0, copies: 0 };
         for (k, v) in &h.st.params {
             if !CARRIED.contains(&k.as_str()) && self.seen.get(k) != Some(v) {
                 self.cout.extend_from_slice(&parameter_status(k, v));
@@ -221,7 +227,7 @@ impl Relay {
                         (Some(h), b'H') => h.bout.extend_from_slice(&m),
                         (Some(h), _) => {
                             h.bout.extend_from_slice(&m);
-                            h.pending.push_back(Item::Sync);
+                            h.pending.push_back(Item::Sync(h.copy_ends));
                             h.unsynced = false;
                         }
                         // No backend means idle: nothing before it went anywhere.
@@ -235,7 +241,10 @@ impl Relay {
                 }
                 // Copy data outside a copy: Postgres ignores it too.
                 b'd' | b'c' | b'f' => {
-                    if self.held.is_some() {
+                    if let Some(h) = self.held.as_mut() {
+                        if tag != b'd' {
+                            h.copy_ends += 1;
+                        }
                         self.forward(len);
                     } else {
                         self.cin.advance(5);
@@ -589,7 +598,7 @@ impl Relay {
                 }
                 b'Z' => {
                     while let Some(i) = h.pending.pop_front() {
-                        if matches!(i, Item::Sync | Item::Query) {
+                        if matches!(i, Item::Sync(_) | Item::Query) {
                             break;
                         }
                     }
@@ -615,6 +624,12 @@ impl Relay {
                             }
                         }
                     }
+                }
+                // A copy-in: the Syncs sent before the copy's end are ignored, as Postgres does.
+                b'G' => {
+                    let k = h.copies;
+                    h.copies += 1;
+                    h.pending.retain(|i| !matches!(i, Item::Sync(e) if *e == k));
                 }
                 b'C' => {
                     let tag_text = body.strip_suffix(b"\0").unwrap_or(body);
@@ -744,6 +759,17 @@ mod tests {
         feed(&mut r, &[bind("")]);
         r.held.as_mut().unwrap().bout.clear();
         assert!(!r.releasable());
+    }
+
+    #[test]
+    fn a_sync_sent_into_a_copy_in_is_not_waited_for() {
+        let mut r = relay();
+        r.attach(BackendState::default());
+        // tokio-postgres' COPY: Bind, Execute, Sync, then the data, CopyDone and Sync.
+        feed(&mut r, &[bind(""), msg(b'E', &[b"\0", &0i32.to_be_bytes()]), sync(), msg(b'd', &[b"1\n"]), msg(b'c', &[]), sync()]);
+        r.held.as_mut().unwrap().bout.clear();
+        backend_says(&mut r, &[msg(b'2', &[]), msg(b'G', &[&[0u8][..], &0i16.to_be_bytes()]), msg(b'C', &[b"COPY 1\0"]), ready(b'I')]);
+        assert!(r.releasable(), "one ReadyForQuery answers the copy");
     }
 
     #[test]

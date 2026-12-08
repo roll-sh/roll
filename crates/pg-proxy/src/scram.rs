@@ -205,6 +205,25 @@ impl Client {
     }
 }
 
+/// The verifier Postgres would store for `password` with `salt`, at its default iterations. Only
+/// for a password SASLprep leaves as it is (printable ASCII): `None` for any other.
+pub fn verifier(password: &str, salt: &[u8; 16]) -> Option<String> {
+    if !password.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return None;
+    }
+    // Hi(): PBKDF2 with HMAC-SHA-256, one block.
+    let mut u = hmac(password.as_bytes(), &[&salt[..], &1u32.to_be_bytes()].concat());
+    let mut salted = u;
+    for _ in 1..ITERATIONS {
+        u = hmac(password.as_bytes(), &u);
+        salted = xor(&salted, &u);
+    }
+    let client_key = Zeroizing::new(hmac(&salted, b"Client Key"));
+    let stored: [u8; 32] = Sha256::digest(&client_key[..]).into();
+    let server = hmac(&salted, b"Server Key");
+    Some(format!("SCRAM-SHA-256${ITERATIONS}:{}${}:{}", B64.encode(salt), B64.encode(stored), B64.encode(server)))
+}
+
 fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut m = HmacSha256::new_from_slice(key).expect("HMAC takes any key length");
     m.update(data);
@@ -266,6 +285,14 @@ mod tests {
         let server = Server::start(first.as_bytes(), &rotated).unwrap();
         assert!(client.proof(server.server_first().as_bytes(), &key).is_err());
         assert!(format!("{key:?}{v:?}").chars().all(|c| !c.is_ascii_digit()), "nothing secret in Debug");
+    }
+
+    #[test]
+    fn a_verifier_with_a_given_salt_is_what_postgres_would_store() {
+        let v = verifier("s3cret-Pass_1", &[7; 16]).unwrap();
+        assert!(login("s3cret-Pass_1", &Verifier::parse(&v).unwrap()).is_some());
+        assert_eq!(verifier("s3cret-Pass_1", &[7; 16]), Some(v));
+        assert_eq!(verifier("with space", &[7; 16]), None);
     }
 
     #[test]
