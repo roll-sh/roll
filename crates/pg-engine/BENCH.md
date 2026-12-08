@@ -6500,6 +6500,56 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## Sorts and groupings, round 35: an aggregation reads a sequential scan's rows a batch at a time (2026-12-08, agent 362)
+
+HANDOFF "Sorts and groupings, round 35" has what it means. Plain dist builds, G user
+instructions a statement, the bulk script's 1M rows, alternated twice in one hold: **b36**
+origin `782bf8095c`, **n36** with the aggregation reading a sequential scan's batches of the
+columns it reads. Lane C at 1.6 foreign cores.
+
+| statement | b36 | n36 | |
+|---|---|---|---|
+| the 100,000 groups (`GROUP BY a % 100000`, count, sum) | 2.1049 | 1.4311 | -32.01% |
+| the window query (an aggregate over the window's 1M rows) | 7.6922 | 7.6922 | +0.00% |
+| a 1M-row join under an aggregate | 7.2716 | 7.2692 | -0.03% |
+| groups by a text column (aggregated in parts) | 0.8815 | 0.8816 | +0.01% |
+| `SELECT a ... ORDER BY a OFFSET 999999` | 2.3880 | 2.3880 | +0.00% |
+| `SELECT id ... ORDER BY a % 1000, c DESC OFFSET 999999` | 4.6582 | 4.6584 | +0.00% |
+| `count(DISTINCT b)` | 5.2709 | 5.2709 | +0.00% |
+
+Results equal in every cell. TPC-H SF1's 22 (a warm-up pass, each query in its own window):
+65.498 -> 65.488 G, every result hash equal; q13 -0.45%, no query above +0.12%.
+
+Range reads and point selects (`tools/bench/l0probe.sh`, lane B at 3.4 foreign cores, user
+instructions a read, two passes an arm):
+
+| phase | read | b36 | n36 |
+|---|---|---|---|
+| none | point | 32,340 / 32,479 | 32,406 / 32,454 |
+| none | range100 | 263,589 / 263,906 | 263,869 / 263,943 |
+| none | range1k | 1,670,131 / 1,670,688 | 1,670,330 / 1,670,432 |
+| l0_30 | point | 33,016 / 33,037 | 33,024 / 33,041 |
+| l0_30 | range100 | 270,530 / 270,699 | 270,502 / 270,647 |
+| l0_30 | range1k | 1,710,679 / 1,710,712 | 1,710,678 / 1,711,042 |
+| l0mem | point | 33,130 / 33,283 | 33,244 / 33,271 |
+| l0mem | range100 | 276,431 / 276,434 | 276,444 / 276,533 |
+| l0mem | range1k | 1,754,813 / 1,755,231 | 1,755,064 / 1,755,158 |
+
+pgbench select-only at 8 clients (lane A, 2.7 foreign cores): 33,692 / 34,172 instructions a
+read on b36, 34,216 / 33,903 on n36.
+
+**The variants before it** (the same cells on `acf4271d63` with round 33's kernels, n27):
+
+| variant | the 100,000 groups | window | join under an aggregate | the 22 | 100-row ranges |
+|---|---|---|---|---|---|
+| n31: the row kept outside the loop | -31.89% | +0.35% | +0.28% | +0.14% | |
+| n33: the row scoped to the loop's body | -32.05% | +0.16% | +0.12% | +0.05% | |
+| n34: a loop of its own for the batches | -32.16% | +0.04% | +0.01% | +0.05% (q20 +3.5%) | +0.05% to +0.09% |
+| n36: the columns and expressions made once a node, only over a plain sequential scan | -32.01% | +0.00% | -0.03% | -0.01% | level |
+
+Against PostgreSQL 18.6 and pgrust (round 31's scouting numbers): the 100,000 groups 1.431
+against 1.410 and 0.604 (2.37x pgrust; 3.49x after round 33, 3.72x after round 32).
+
 ## Sorts and groupings, round 34: an external sort's final merge by the packed keys alone (2026-12-07, agent 362)
 
 HANDOFF "Sorts and groupings, round 34" has what it means. Lane C at 6.4 foreign cores, plain

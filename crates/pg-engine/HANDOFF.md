@@ -30370,6 +30370,105 @@ part's processes each run once were not measured on PostgreSQL and are not count
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
 
+## Sorts and groupings, round 35: an aggregation reads a sequential scan's rows a batch at a time, of the columns it reads (`cand/a362-27`, agent 362)
+
+`cand/a362-27`: two code commits and this section; BENCH "Sorts and groupings, round 35" has
+the tables. Lever 1 of round 33's list: of the 100,000-group query's 2.24 G, the scan
+making each row a vector of the table's width was 0.98 G and the rows' allocation and drops
+0.22 G.
+
+**What changed.** An aggregation that reads every row of its input in order asked a
+sequential scan below to read its chunks on the executor's thread (`Computed::whole`), and
+got each row as a vector of the table's width through `next`. Now, over a plain sequential
+scan (no filter, no index, no limit: `AggNode::narrow_input` looks at the plan first), it
+asks for the columns its keys and aggregates read (`Computed::proj`, the request a hash
+join's inner side makes) and takes each batch whole: its rows' values side by side in one
+vector (`Node::next_flat`). The keys and aggregates are computed over slices of the batch,
+by copies of the node's expressions that read rows of just those columns (`agg::NarrowIn`:
+made once a node, kept for its later runs). No vector is made, moved or freed a row.
+- `exec/parscan.rs`: `ParScan::flat` (the scan's reader sends `Msg::Flat` batches and
+  nothing else: `makes_flat`) and `ParScan::next_flat`, `next_piece`'s receive loop handing
+  such a batch out whole with the rows read for it. `run_rows_proj`, `Msg::Flat`, `rows_of`
+  and `next_piece` are as they were (agents 356 and 360 read the lines).
+- `exec/scan.rs`: `ScanNode::has_flat` and `next_flat`: the batch counted where `next_par`
+  counts its rows (the rows read once a batch; the trailing rows, `count_ios_vis` and the
+  pages pruned at the scan's end). No field in `ScanNode` (agent 352 read the lines).
+- `exec/mod.rs`: `Node::has_flat` (false) and `Node::next_flat` (an error) for every
+  other node.
+- `exec/agg.rs`: a row's turn (its key, its group found or made or the row spilled, the
+  aggregates fed) is a macro, `turn!`, expanded in two loops: the one that was there, its
+  rows vectors from `next`, a spilled batch or a scan's parts; and the first pass over a
+  scan's batches.
+- `exec/hashspill.rs`: `HashSpill::spill` takes a row of some columns with the columns it
+  holds, and writes it as before: at the table's width, the columns the aggregation doesn't
+  read NULL. The spilled tuples' sizes, the partitions and so the groups' order are what
+  they were.
+
+**What stays PostgreSQL's.** The rows come in the scan's order and each is looked up, added
+or spilled as before, so the hash table's model, the moment it starts spilling, the
+partitions and the groups' order don't change. The scan's statistics count the same rows
+(one scan, every row read). EXPLAIN ANALYZE takes the old path: its rows a node at a time
+are what it counts.
+
+**Three things measured on the way** (BENCH has the numbers).
+1. The row kept in a variable outside the loop: its drop became a call, +27 instructions a
+   row for every aggregation over a join or a window (+0.14% on the 22).
+2. One loop for both kinds of rows: the rows from `next` still paid 12 instructions each for
+   the choice. Two loops: level.
+3. The columns and the expressions over them made at every run: TPC-H q20's correlated
+   aggregate runs 8,332 times, +3.5% of the query; a 100-row range read through an index
+   paid 300 instructions a query. Now made once a node, and only over a plain sequential
+   scan.
+
+**Checks.** Golden `a362_agg_batches`, recorded from PostgreSQL 18.6, every grouping a
+HashAggregate with its plan shown: float sums and `string_agg` over the rows in the scan's
+order (a sum of 1e15 / i among eighths shows the order in its last digits), keys of an
+expression, a FILTER, NULL keys, the groups in the hash table's order in memory and spilled
+at 64 kB, the same after rows are updated, deleted, vacuumed and put in the freed space, and
+the scan in `pg_stat_user_tables` (one scan, 30,000 rows read). PostgreSQL, the base build
+and the candidate agree on its 103 lines. Goldens `a362_row_kernels` (a spilling
+HashAggregate's keys by kernels) and `a362_sort_scan` unchanged. Checked quick-check on
+`7d0abbe338` (the second code commit on origin `99bfd432a8`), compiled in its own run (865
+s): all ok (463 tests in 12 binaries, the same list under `verify-checked`, regress
+51148/51150 with none newly differing, isolation 1647/1648, pg_dump 14609). Replayed onto
+`b83a346ff4` without conflicts; of the files it touches origin had changed `parscan.rs` (a
+reader's `keyless` fills, for an aggregation in parts whose scan has no `proj`: not this
+path, which always has one) and `nodes.rs` (the hash join's spare row). The replayed tip was
+not quick-checked again; the golden, its one statement changed after the quick-check (below),
+was recorded and passed on it. Mutants, each failing
+the golden on the replayed tip: the first row of every batch passed over; a batch's rows not
+counted as read; a spilled row's values put in the wrong column; the aggregates reading the
+batch's rows by the table's columns; the keys doing so. The second passed the golden as first
+written: its statistics statement was a `count(*)` over the grouping, whose aggregate nothing
+reads, so it isn't computed and the rows went another way. The statement now returns the
+groups.
+
+**Two things PostgreSQL does differently that are not this change's** (found writing the
+golden; the base build gives the same output; both reported).
+1. `SELECT k % 7, count(*), sum(f), md5(string_agg(id::text, ',')) FROM t GROUP BY 1 ORDER BY
+   1` over 30,000 rows: PostgreSQL plans GroupAggregate over Sort, and EXPLAIN here shows the
+   same, but the executor aggregates by hashing in the scan's order, so the float sums' last
+   digits and every `string_agg` differ. The sorted path wins in the planner only by saving
+   the Sort the ORDER BY needs, and the executor's own estimate of the Agg node
+   (`pghash::agg_estimate`) doesn't see the ORDER BY above it. Without `count(*)`, or with
+   `enable_hashagg = off`, they agree. With agent 361 (the planner's chosen path should drive
+   the executor). The golden has no ORDER BY over a grouping for this reason.
+2. EXPLAIN ANALYZE of a HashAggregate with `string_agg`: `Memory Usage: 393kB` on 18.6, 57kB
+   here (the aggregates' growing states aren't counted); and where the pre-sort runs, the
+   Sort's `Memory: 1935kB` against 1641kB. Agent 362's next item.
+
+**Measured** (BENCH; plain dist b36 = origin `782bf8095c`, n36 = the change on it): the
+100,000 groups 2.105 -> 1.431 G (-32.0%; PostgreSQL 1.410, pgrust 0.604: 2.37x, 3.49x after
+round 33). The window query, a 1M-row join under an aggregate, groups by a text column and
+the sorts level; TPC-H SF1's 22 65.498 -> 65.488 G with every hash equal (q13 -0.45%, none
+above +0.12%); range reads of 100 and 1,000 rows and point selects (`l0probe.sh`, agent
+352's cells) inside the base's two passes.
+
+**Left.** Levers 3 and 4 of round 33's list (a single integer key looked up by its number on
+this path, the aggregates' feeders made once). An aggregation over a filtered scan, or one
+whose scan gives parts, takes the paths it took. The hash build may read the batches the
+same way (agent 360 said they may take it up).
+
 ## Sorts and groupings, round 34: an external sort's final merge by the packed keys alone, one integer key packed at once (`cand/a362-26`, agent 362)
 
 `cand/a362-26`: one code commit and this section; BENCH "Sorts and groupings, round 34" has
