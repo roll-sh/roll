@@ -190,7 +190,7 @@ fn concurrent_search_inside_pool_workers_equals_sequential() {
     // More jobs than workers, each a concurrent search: workers split their own searches.
     let jobs = qs.len() * 8;
     let ok = std::sync::atomic::AtomicUsize::new(0);
-    pool::for_each_index(pool::Kind::Other, jobs, jobs, &|i| {
+    pool::for_each_index(pool::Kind::Search, jobs, jobs, &|i| {
         let qi = i % qs.len();
         let m = TopScoreManager { n: 10, threshold: u64::MAX, after: None, min_score: None };
         let got = par.search_concurrent(&qs[qi], &m, &SearchControl::default()).unwrap();

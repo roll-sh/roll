@@ -11,11 +11,13 @@ env: URL (http://127.0.0.1:59322), WORKERS (8 bulk clients), BULK (5000 document
 indexed and force-merged first: 2,000,000), IDLE_S (10), BUSY_S (30), PROBE_HZ (5), REFRESH
 (`index.refresh_interval`: 1s), EXT_REFRESH_S (0: an extra client refreshes the index every so
 many seconds, as a background refresh would), SHARDS (the index's primary shards: 1; a search
-of several fans out onto the node's search pool, which bulk preparation also uses).
+of several fans out onto the node's search pool, which bulk preparation also uses), SEARCHERS
+(0: more clients searching back to back during the bulk, beside the probe; their latencies and
+`_bulk`'s own `took` are reported).
 
 The documents and the mapping are scripts/bench-search-size.py's access log.
 """
-import http.client, importlib.util, json, multiprocessing as mp, os, random, sys, threading, time
+import http.client, importlib.util, json, multiprocessing as mp, os, random, re, sys, threading, time
 
 sys.dont_write_bytecode = True
 _spec = importlib.util.spec_from_file_location("size", os.path.join(os.path.dirname(os.path.abspath(__file__)), "bench-search-size.py"))
@@ -34,6 +36,7 @@ PROBE_HZ = float(os.environ.get("PROBE_HZ", "5"))
 REFRESH = os.environ.get("REFRESH", "1s")
 EXT_REFRESH_S = float(os.environ.get("EXT_REFRESH_S", "0"))
 SHARDS = int(os.environ.get("SHARDS", "1"))
+SEARCHERS = int(os.environ.get("SEARCHERS", "0"))
 INDEX = "busy"
 QUERY = json.dumps({"query": {"match": {"message": "POST /cart 503"}}, "size": 10})
 
@@ -42,12 +45,13 @@ def req(conn, method, path, body=None, ctype="application/json"):
     return size.req(conn, method, path, body, ctype)
 
 
-def worker(i, go, stop, docs, rate):
+def worker(i, go, stop, docs, rate, tooks):
     r = random.Random(2000 + i)
     conn = http.client.HTTPConnection(HOST, PORT, timeout=600)
     every = BULK * WORKERS / rate if rate else 0
     go.wait()
     due = time.time() + every * i / WORKERS
+    took = []
     while not stop.is_set():
         if every:
             due += every
@@ -56,21 +60,29 @@ def worker(i, go, stop, docs, rate):
         st, resp = req(conn, "POST", f"/{INDEX}/_bulk", body, "application/x-ndjson")
         if st != 200 or b'"errors":true' in resp[:64]:
             raise SystemExit(f"bulk failed: {st} {resp[:300]!r}")
+        t = re.search(rb'"took":(\d+)', resp[:64])
+        if t:
+            took.append(int(t.group(1)))
         with docs.get_lock():
             docs.value += BULK
+    tooks.put(took)
 
 
-def bulk_phase(rate, secs, stop_on_docs=None):
-    """Bulk clients for `secs` (or until `stop_on_docs`); returns (docs, seconds)."""
-    go, stop, docs = mp.Event(), mp.Event(), mp.Value("q", 0)
-    ws = [mp.Process(target=worker, args=(i, go, stop, docs, rate)) for i in range(WORKERS)]
+def bulk_phase(rate, secs, stop_on_docs=None, tooks=None):
+    """Bulk clients for `secs` (or until `stop_on_docs`); returns (docs, seconds), and each
+    `_bulk`'s `took` into `tooks` when given."""
+    go, stop, docs, q = mp.Event(), mp.Event(), mp.Value("q", 0), mp.Queue()
+    ws = [mp.Process(target=worker, args=(i, go, stop, docs, rate, q)) for i in range(WORKERS)]
     [w.start() for w in ws]
     t0 = time.time()
     go.set()
     while time.time() - t0 < secs and (stop_on_docs is None or docs.value < stop_on_docs):
         time.sleep(0.1)
     stop.set()
+    took = [t for _ in ws for t in q.get()]
     [w.join() for w in ws]
+    if tooks is not None:
+        tooks.extend(took)
     return docs.value, time.time() - t0
 
 
@@ -90,6 +102,17 @@ def probe(secs, until=None):
             raise SystemExit(f"search failed: {st} {b[:300]!r}")
         out.append((ms, json.loads(b)["took"]))
     return out
+
+
+def searcher(until, out):
+    """text_match back to back until `until` is set: client ms into `out`."""
+    conn = http.client.HTTPConnection(HOST, PORT, timeout=120)
+    while not until.is_set():
+        t0 = time.time()
+        st, b = req(conn, "POST", f"/{INDEX}/_search?request_cache=false", QUERY)
+        if st != 200:
+            raise SystemExit(f"search failed: {st} {b[:300]!r}")
+        out.append((time.time() - t0) * 1000)
 
 
 def summary(xs):
@@ -134,14 +157,24 @@ def main(out, label):
     probes, done = [], threading.Event()
     pt = threading.Thread(target=lambda: probes.extend(probe(0, done)))
     pt.start()
+    found = [[] for _ in range(SEARCHERS)]
+    st_ = [threading.Thread(target=searcher, args=(done, found[i])) for i in range(SEARCHERS)]
+    [t.start() for t in st_]
     t_busy = time.time()
-    n, s = bulk_phase(RATE, BUSY_S)
+    tooks = []
+    n, s = bulk_phase(RATE, BUSY_S, tooks=tooks)
     done.set()
     pt.join()
+    [t.join() for t in st_]
     stop_ext.set()
     after = stats(conn)
     res["busy"] = {**summary(probes), "docs_s": round(n / s), "t0": t_busy, "t1": t_busy + s, "segs_end": after["segs"],
-                   "refreshes": after["refreshes"] - before["refreshes"], "refresh_ms": after["refresh_ms"] - before["refresh_ms"]}
+                   "refreshes": after["refreshes"] - before["refreshes"], "refresh_ms": after["refresh_ms"] - before["refresh_ms"],
+                   "bulk_took_p50": size.pct(tooks, 50) if tooks else None, "bulk_took_p99": size.pct(tooks, 99) if tooks else None}
+    if SEARCHERS:
+        ms = [x for f in found for x in f]
+        res["busy"]["searchers"] = {"clients": SEARCHERS, "n": len(ms), "per_s": round(len(ms) / s, 1),
+                                    "p50": round(size.pct(ms, 50), 1), "p99": round(size.pct(ms, 99), 1)}
     res["idle_after"] = summary(probe(IDLE_S))
     res["load_end"] = load()
     req(conn, "POST", f"/{INDEX}/_refresh")

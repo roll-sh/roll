@@ -1432,7 +1432,6 @@ fn run_slices<C: Collector + Send + 'static>(
     for (i, (parts, mut c)) in slices.zip(collectors).enumerate() {
         let (w, ctl, tx, hold) = (w.clone(), ctl.clone(), tx.clone(), tx.clone());
         pool::execute_held(
-            pool::Kind::Search,
             Box::new(move || {
                 let r = search_partitions(&parts, w.as_ref(), &mut c, &ctl).map(|_| c);
                 let _ = tx.send((i + 1, r));

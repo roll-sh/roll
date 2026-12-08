@@ -250,6 +250,7 @@ async fn run() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!(addr = %listener.local_addr()?, cluster = args.cluster, persistent = args.data_dir.is_some(), "roll search (dev) listening");
     if let Some(path) = &args.stats_file {
+        search_index::search::pool::count_waits();
         tokio::spawn(write_stats(node.clone(), path.clone()));
     }
     let shutdown = search_server::Shutdown::new();
