@@ -2231,10 +2231,15 @@ impl Shard {
     fn plan(&self, group: Vec<Arc<SegEntry>>, forced: bool) -> Job {
         let docs = docs_of(&group);
         let size: u64 = group.iter().map(|e| e.size).sum();
-        let bp = self.reorders(docs, forced).then(|| crate::merge::budget::bp_budget(bp_postings(&group)));
+        let deletes = group.iter().any(|e| e.del_count() > 0);
+        let bp = self.reorders(docs, forced).then(|| crate::merge::budget::bp_budget(bp_postings(&group), deletes));
         let spill = SpillOptions::default().memory_bytes;
         let plan = match &self.inner.cfg.merge_share {
-            None => MergePlan { bytes: 0, bp, bp_dropped: false, spill },
+            // No node budget: only BP's own cap leaves it out.
+            None => {
+                let dropped = bp.is_some_and(|ram| ram > crate::merge::budget::BP_MAX_BYTES);
+                MergePlan { bytes: 0, bp: bp.filter(|_| !dropped), bp_dropped: dropped, spill }
+            }
             Some(share) => {
                 let mut hnsw = 0usize;
                 for e in &group {

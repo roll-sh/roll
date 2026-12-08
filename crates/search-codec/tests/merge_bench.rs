@@ -10,7 +10,8 @@
 //! writing the reordered segment, and writing the plain merge for comparison. A `search-dev`
 //! data directory keeps its segment files under `cache/seg/`. It also prints the postings BP
 //! keeps and the most heap BP held above what was allocated before it started (the forward
-//! index, its arrays and the doc map). `ROLL_BENCH_BP_ONLY=1` skips the writes.
+//! index, its arrays and the doc map). `ROLL_BENCH_BP_ONLY=1` skips the writes;
+//! `ROLL_BENCH_MAX_ITERS=0` times BP's forward index alone (no swap iterations).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -91,7 +92,8 @@ fn bench_merge_files() {
     let source = || MergeSource::new(readers.iter().map(|r| MergeInput { reader: r.clone(), live: None }).collect(), [7; 16]).unwrap();
     let kept = kept_postings(&source(), &BpOptions::default());
     // No budget in the way: the bench measures what BP holds.
-    let bp_opts = BpOptions { ram_budget_bytes: usize::MAX / 2, ..BpOptions::default() };
+    let max_iters = std::env::var("ROLL_BENCH_MAX_ITERS").ok().and_then(|r| r.parse().ok()).unwrap_or(BpOptions::default().max_iters);
+    let bp_opts = BpOptions { ram_budget_bytes: usize::MAX / 2, max_iters, ..BpOptions::default() };
     let opts = WriteOptions::default();
     let (mut bp, mut remapped, mut plain, mut peaks) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut bytes = (0, 0);
@@ -100,12 +102,13 @@ fn bench_merge_files() {
         let base = LIVE.load(Ordering::Relaxed);
         PEAK.store(base, Ordering::Relaxed);
         let t = Instant::now();
-        let map = bp_reorder(&ms, &bp_opts).unwrap().expect("BP found nothing to reorder");
+        let map = bp_reorder(&ms, &bp_opts).unwrap();
         bp.push(t.elapsed());
         peaks.push(PEAK.load(Ordering::Relaxed) - base);
         if bp_only {
             continue;
         }
+        let map = map.expect("BP found nothing to reorder");
         let t = Instant::now();
         let r = RemappedSource::new(&ms, map, None).unwrap();
         let mut out = Vec::new();
