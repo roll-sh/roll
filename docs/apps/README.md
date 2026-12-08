@@ -535,7 +535,11 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   with a cleared environment (how to reach the daemon, nothing else), so no variable steers a
   process of roll's (`LD_PRELOAD`, `BASH_ENV`, `DOCKER_HOST`). A tree's own Dockerfile also gets
   the build arguments its `ARG` lines declare, minus names that steer a process
-  (`runtime::steers_a_process`), each set for that one `docker` command and never on argv. Docker
+  (`runtime::steers_a_process`), each set for that one `docker` command and never on argv. Every
+  `AWS_` name is one (buildx reads AWS credentials and settings for the layer cache), and so is
+  every `GIT_` name but those git itself never reads (`GIT_SHA`, `GIT_COMMIT`, `GIT_BRANCH`,
+  `GIT_TAG`, …). A declared `ARG` left out gets a line in the build's log naming it and the
+  secret mount that has its value. Docker
   records an `ARG`'s value in the image's history where a `RUN` uses it, so a secret belongs in
   `RUN --mount=type=secret,id=NAME,env=NAME`, which every variable is too. In CodeBuild
   the values are in a Secrets Manager secret of the build's own

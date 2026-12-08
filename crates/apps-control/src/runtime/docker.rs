@@ -2759,7 +2759,10 @@ impl Builder for DockerBuilder {
         // arguments the tree's own Dockerfile declares: each is a BuildKit secret read from a
         // file only rolld can read (a 0700 directory, removed when the build ends).
         let secrets = tempfile::Builder::new().prefix("roll-apps-build-").tempdir().context("a directory for the build's secrets")?;
-        let args = super::build_args(job);
+        let (args, dropped) = super::build_args(job);
+        for k in &dropped {
+            log.line(super::dropped_arg_line(k));
+        }
         let metadata = secrets.path().join("metadata.json");
         // On a project's builder, the image goes into the daemon from a layout of the builder's
         // through a registry on loopback ([`super::layout`]), where the daemon can pull from it;
@@ -2856,9 +2859,10 @@ impl Builder for DockerBuilder {
             if let Some(v) = &job.layers {
                 cmd.env(apps_build::LAYERS_ARG, v).arg("--build-arg").arg(apps_build::LAYERS_ARG);
             }
-            // (Sent again with `--load`, the build is the one just made: all of it cached.)
-            if job.no_cache && !again {
-                cmd.args(["--no-cache", "--pull"]);
+            // (Sent again with `--load`, the build is the one just made: all of it cached, its
+            // bases still pulled.)
+            if job.no_cache {
+                cmd.args(if again { &["--pull"][..] } else { &["--no-cache", "--pull"][..] });
             }
             let mut child = cmd
                 .arg(&job.context)
