@@ -73,6 +73,9 @@ impl Apps {
     /// `POST …/volume/backups`: back the volume up now, then keep the newest `volume.backups.keep`.
     pub async fn backup_volume(self: &Arc<Self>, service: &str, env: &str) -> Result<Backup> {
         let (volume, kept) = self.volume_of(service, env).await?;
+        if self.never_backed_up(service, env).await {
+            return Err(Error::Conflict(format!("{env} is a preview's database: it's never backed up, and goes with the preview")));
+        }
         let objects = self.backup_store()?;
         self.dump_before_backup(service, env).await;
         let at = code_sql::now_ms();
@@ -142,15 +145,27 @@ impl Apps {
         // Another environment's: one of the service's that exists (its backups, its volume or not).
         let source = from.unwrap_or(env).to_string();
         if source != env {
-            let (sid, f) = (service.to_string(), source.clone());
-            let (svc, src) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &f)?))).await?;
+            let (sid, f, e) = (service.to_string(), source.clone(), env.to_string());
+            let (svc, src, here) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &f)?, s.environment(&sid, &e)?))).await?;
             if !may_reveal(&crate::gate_resource(&svc.project, Some(service), &src.name, src.ephemeral)) {
                 return Err(Error::Forbidden(format!("restoring {source}'s backup into {env} hands it {source}'s data: it needs reveal on {source}")));
             }
+            // A preview of code from outside the repo (a fork's) never gets another environment's
+            // data: its code would read it.
+            if here.ephemeral && self.preview_untrusted(&svc.project, env).await? {
+                return Err(Error::Forbidden(format!("{env} runs code from outside the repo: it's never seeded from {source}'s data")));
+            }
         }
-        let Some(b) = self.stored_backups(service, &source).await?.into_iter().find(|b| b.id == id) else {
+        // `latest`: the newest (a preview's database seeded from its base's last backup).
+        let stored = self.stored_backups(service, &source).await?;
+        let found = match id {
+            "latest" => stored.into_iter().next(),
+            _ => stored.into_iter().find(|b| b.id == id),
+        };
+        let Some(b) = found else {
             return Err(Error::NotFound(format!("no backup {id} of {service} in {source}")));
         };
+        let throwaway = self.never_backed_up(service, env).await;
         let sid = service.to_string();
         let template = self.db(move |s| s.service(&sid)).await?.template.is_some();
         let (this, service, env) = (self.clone(), service.to_string(), env.to_string());
@@ -168,8 +183,9 @@ impl Apps {
             .await;
             let restored = match fetched {
                 Ok(()) => {
-                    // What's there now, first: a restore can be undone by restoring that.
-                    if let Err(e) = this.backup_volume(&service, &env).await {
+                    // What's there now, first: a restore can be undone by restoring that (not a
+                    // preview's database, never backed up).
+                    if !throwaway && let Err(e) = this.backup_volume(&service, &env).await {
                         let _ = tokio::fs::remove_file(&path).await;
                         return Err(Error::Internal(format!("backing up what's there before the restore (the volume is untouched): {e}")));
                     }
@@ -281,6 +297,9 @@ impl Apps {
         for l in self.lives().into_iter().filter(|l| self.owns(&l.service)) {
             let Some(tpl) = l.template() else { continue };
             let Some(v) = &tpl.run.volume else { continue };
+            if self.never_backed_up(&l.service, &l.env).await {
+                continue;
+            }
             // Its own schedule (0: by hand only), else once a day.
             let every = v.backups.unwrap_or(crate::model::VolumeBackups::DEFAULT).every_hours;
             if every == 0 {

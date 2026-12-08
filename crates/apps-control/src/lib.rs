@@ -39,6 +39,7 @@ pub mod site_rules;
 pub mod tunnel;
 pub mod tcp;
 pub mod template;
+pub mod template_previews;
 pub mod template_rotate;
 pub mod udp;
 pub mod refs;
@@ -443,6 +444,10 @@ pub struct AppsConfig {
     pub keep_deployments: usize,
     /// And every one that ended within this (draining, skew protection, a quick rollback).
     pub keep_recent: Duration,
+    /// Template previews (a preview's own MySQL, MongoDB or RabbitMQ) open at once per project,
+    /// on this node's budget: each runs a database of its own (up to 1 CPU and 1 GiB while awake,
+    /// and its volume). 0: none.
+    pub template_previews: usize,
 }
 
 impl AppsConfig {
@@ -482,6 +487,7 @@ impl AppsConfig {
             ecr_endpoint: None,
             keep_deployments: 10,
             keep_recent: Duration::from_secs(24 * 3600),
+            template_previews: 5,
         }
     }
 }
@@ -1481,6 +1487,10 @@ impl Apps {
         {
             tracing::warn!(service = %svc.id, env, error = %err, "apps: roll secrets has no environment for it yet");
         }
+        // A template's preview: passwords of its own, never the base's.
+        if new && row.ephemeral {
+            self.template_preview_own(svc, &row).await?;
+        }
         Ok(row)
     }
 
@@ -2395,7 +2405,7 @@ impl Apps {
         // Each environment's volume goes with it (a last backup first, kept a week).
         for e in &envs {
             let had = row.for_env(e).map(|s| s.run.volume.is_some()).unwrap_or(row.run.volume.is_some());
-            self.last_backup(id, &e.name, had).await;
+            self.last_backup(id, &e.name, had && !(e.ephemeral && row.template.is_some())).await;
             self.deps.runtime.remove_volume(&volume_name(id, &e.name)).await;
         }
         for name in self.deps.runtime.list(Some(id)).await {
@@ -3507,6 +3517,22 @@ impl Apps {
                 return Err(Error::Refused(Code::NameTaken, format!("{} is taken", hostname.as_deref().unwrap_or(""))));
             }
         }
+        // A new preview's databases (its template's own, or one for each template it links)
+        // within the project's cap, refused before anything is made.
+        if !existed && ephemeral == Some(true) {
+            let more = match svc.template.is_some() {
+                true => 1,
+                false => {
+                    let mut n = 0;
+                    for (t, _) in self.linked_templates(&svc).await? {
+                        let (tid, e) = (t.id.clone(), env.to_string());
+                        n += usize::from(self.db(move |s| Ok(s.environment(&tid, &e).is_err())).await?);
+                    }
+                    n
+                }
+            };
+            self.template_preview_room(&svc.project, more).await?;
+        }
         self.ensure_environment(&svc, env, branch.as_ref().map(|b| b.as_deref()), ephemeral, &pname).await?;
         if let Some(vars) = copied.filter(|v| !v.is_empty()) {
             let (sid, e) = (service.to_string(), env.to_string());
@@ -3859,6 +3885,13 @@ impl Apps {
             }
             self.settings_changed();
         }
+        // A preview's databases: each template it links gets an environment of its name.
+        let (sid, e) = (service.to_string(), env.to_string());
+        let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await?;
+        let log = self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System);
+        for line in self.template_previews(&svc, &row).await {
+            log.line(line);
+        }
         let mut view = self.environment(service, env).await?;
         view.heartbeat_urls.extend(new_urls);
         Ok(view)
@@ -3989,10 +4022,11 @@ impl Apps {
         for name in self.deps.runtime.list_env(service, env).await {
             self.deps.runtime.remove(&name).await;
         }
-        // Its last backup before the volume goes (kept a week), its instances stopped first.
+        // Its last backup before the volume goes (kept a week), its instances stopped first; a
+        // preview's goes with it, never backed up.
         let sid = service.to_string();
         let had = self.db(move |s| s.service(&sid)).await.is_ok_and(|s| s.run.volume.is_some());
-        self.last_backup(service, env, had).await;
+        self.last_backup(service, env, had && !self.never_backed_up(service, env).await).await;
         self.deps.runtime.remove_volume(&volume_name(service, env)).await;
         let sid = service.to_string();
         if let Ok(svc) = self.db(move |s| s.service(&sid)).await {
@@ -4080,6 +4114,13 @@ impl Apps {
     pub async fn sleep(self: &Arc<Self>, service: &str, env: &str) -> Result<Environment> {
         self.environment(service, env).await?;
         self.live(service, env).sleep().await;
+        // A preview's databases sleep with it.
+        let (sid, e) = (service.to_string(), env.to_string());
+        if let Ok((svc, row)) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await
+            && row.ephemeral
+        {
+            self.sleep_template_previews(&svc, env).await;
+        }
         self.environment(service, env).await
     }
 
