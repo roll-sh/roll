@@ -608,9 +608,12 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
             // (A left join's: the WHERE's conjuncts in their order, for the classes above it.)
             let all_parts = if kind == JoinKind::Left { parts.clone() } else { Vec::new() };
             for p in parts {
+                // (The sides it reads, found once.)
+                let reads = sides(&p, nleft);
+                let no_columns = reads == (false, false);
                 // (A volatile clause goes to the relations it reads, as any other; one that
                 // reads none is checked above.)
-                if p.is_volatile() && p.columns().is_empty() {
+                if no_columns && p.is_volatile() {
                     above.push(p);
                     continue;
                 }
@@ -620,7 +623,7 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
                 // all the same, their subqueries' constants simplified. Of an outer join
                 // too: the top join domain's pseudoconstant gates the whole join, not its
                 // outer side.)
-                if p.columns().is_empty()
+                if no_columns
                     && (!matches!(p, Expr::Const(..)) || matches!(p, Expr::Const(Value::Bool(false) | Value::Null, _)))
                 {
                     if kind == JoinKind::Inner {
@@ -630,7 +633,7 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
                     }
                     continue;
                 }
-                match side(&p, nleft) {
+                match side_of(reads) {
                     Side::Left | Side::None if kind != JoinKind::Right => lpush.push(p),
                     Side::Right if kind != JoinKind::Left && right_pushable(&p, &params) => {
                         rpush.push(p.shift_cols(-(nleft as isize)))
@@ -3181,9 +3184,27 @@ enum Side {
 }
 
 fn side(e: &Expr, nleft: usize) -> Side {
-    let cols = e.columns();
-    let l = cols.iter().any(|c| *c < nleft);
-    let r = cols.iter().any(|c| *c >= nleft);
+    side_of(sides(e, nleft))
+}
+
+/// Whether `e` reads a column of the left side, and one of the right: one walk, no list of
+/// its columns made (a WHERE's every conjunct is asked at every join level it passes on its
+/// way down a FROM list).
+fn sides(e: &Expr, nleft: usize) -> (bool, bool) {
+    let (mut l, mut r) = (false, false);
+    e.walk(&mut |x| {
+        if let Expr::Col(c, _) = x {
+            if *c < nleft {
+                l = true;
+            } else {
+                r = true;
+            }
+        }
+    });
+    (l, r)
+}
+
+fn side_of((l, r): (bool, bool)) -> Side {
     match (l, r) {
         (false, false) => Side::None,
         (true, false) => Side::Left,
