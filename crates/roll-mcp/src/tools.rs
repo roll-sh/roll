@@ -1881,7 +1881,7 @@ static TOOLS: &[Tool] = &[
     t("apps_check_screenshot", "A browser check's failure, as it looked", "The page as it looked when an environment's browser check last failed (its check_states' failure_at says one is kept), as an image you can look at: for when the check's error doesn't show what broke. 404 when none is kept.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/checks/{check}/screenshot", &[SERVICE, ENV, req("check", "The browser check's name")]),
     t("apps_set_error_state", "Resolve, mute or reopen an error", "Triage an error group (its fingerprint from apps_errors): resolved goes quiet until it's seen again, which reopens it as a regression naming the deploy it came back in; muted stays quiet; open reopens it.", "apps", "PATCH", "/v1/apps/services/{service}/environments/{env}/errors/{fingerprint}", &[SERVICE, ENV, req("fingerprint", "The error group's fingerprint"), breq("state", Ty::Choice(&["open", "resolved", "muted"]), "The error's new state")]),
     t("apps_rotate_config", "Rotate the runtime config's address", "Give an environment's runtime config a new read token (a leaked ROLL_CONFIG_URL): the old address reads until a deploy made after the rotation is live, so redeploy to finish it. 409 while the last rotation's old address still reads.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/config/rotate", &[SERVICE, ENV]).destructive(),
-    t("apps_rotate_template", "Rotate a template database's password", "Give a MySQL, MongoDB or RabbitMQ service made from a template a new password for the user its links hand out (a leaked DATABASE_URL, MONGODB_URL or AMQP_URL; RDS's in-place rotation): changed in the running server (MySQL keeps both passwords meanwhile; MongoDB and RabbitMQ make a second user, app and app_2 in turn), stored sealed, and every service that links it in the environment redeployed with it. The old one is revoked once nothing that linked it before runs. 409 while the last rotation's old password still waits, when nothing runs, or when the server refused (nothing changed); 403 when the token may not redeploy a linked service; 202 while a redeploy is still going. A MongoDB service made before it had an app user gets one, and links stop getting root.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/template/rotate", &[SERVICE, ENV]).destructive(),
+    t("apps_rotate_template", "Rotate a template database's password", "Give a MySQL, MongoDB or RabbitMQ service made from a template a new password for the user its links hand out (a leaked DATABASE_URL, MONGODB_URL or AMQP_URL; RDS's in-place rotation): changed in the running server (MySQL keeps both passwords meanwhile; MongoDB and RabbitMQ make a second user and take turns between the two), stored sealed, and every service that links it in the environment redeployed with it. The old one is revoked once nothing that linked it before runs. 409 while the last rotation's old password still waits, when nothing runs, or when the server refused (nothing changed); 403 when the token may not redeploy a linked service; 202 while a redeploy is still going. A MongoDB or RabbitMQ service made before it had an app user gets one, and links stop getting the administrator.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/template/rotate", &[SERVICE, ENV]).destructive(),
     t("apps_traces", "Traces of slow requests", "An environment's recent traces (traces on), newest first, at most 100: each one's root span, service, duration, span count and whether any span failed; min_ms keeps the slow ones. apps_get_trace has one's spans.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/traces", &[SERVICE, ENV, q("minutes", Ty::Int, "How far back (default 60)"), q("min_ms", Ty::Int, "Only traces at least this slow")]),
     t("apps_get_trace", "Get a trace", "One trace by its id (from apps_traces): its spans in start order, from the last week.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/traces/{trace}", &[SERVICE, ENV, req("trace", "Trace id")]),
     t("apps_profiles", "Where the CPU or memory goes", "An environment's merged profile (run.profiling on) over the last minutes (default 60) as a flamegraph: a tree from root of {name, self, total, children}, the largest frames first (1,000 named, the rest folded into other), in CPU nanoseconds or bytes in use, with the deployments it has profiles of. Read it for why a service is slow or growing; deployment compares one.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/profiles", &[SERVICE, ENV, q("type", Ty::Choice(&["cpu", "heap"]), "cpu (default) or heap"), q("minutes", Ty::Int, "How far back, 5-10080 (default 60)"), q("deployment", Ty::Str, "Only this deployment's profiles")]),
@@ -2168,7 +2168,74 @@ static TOOLS: &[Tool] = &[
     t("previews_list_flows", "A project's flows", "The project's flows: steps a team member took on a preview (clicks, typing, keys, scrolls), made from their session's replay and replayed by every screenshot run, each checkpoint a page of the visual review (flow:<name>.<n>). Each with its page, steps (a typed step's value null when nobody gave one: the replay stops there; {set: true} when one was given, which only the project's admins read), who made and changed it, its version and its last run (where each checkpoint stopped); and the latest makes, changes and deletes. Making and editing them is a person's, in the dashboard.", "previews", "GET", "/v1/previews/projects/{project}/flows", &[req("project", "Workspace project")]),
     t("previews_delete_hook", "Delete a deploy hook", "Delete one of a project's preview deploy hooks: its URL stops working.", "previews", "DELETE", "/v1/previews/projects/{project}/hooks/{hook}", &[req("project", "Workspace project"), req("hook", "Hook id")]).destructive(),
     t("previews_delete", "Delete a preview", "Tear a preview down with its branches.", "previews", "DELETE", "/v1/previews/{id}", &[req("id", "Preview id")]),
+    // roll packages (docs/packages/http-api.md): an OCI registry under roll code's owners. Pushing
+    // and pulling are the registry's (docker, helm, oras), never a tool.
+    t("packages_owner", "An owner's packages at a glance", "An owner's registry: how many packages it has, the registry host to push to (`<host>/<owner>/<name>`), and the bytes it stores (for its managers).", "packages", "GET", "/v1/packages/owners/{owner}", &[PKG_OWNER]),
+    t(
+        "packages_list",
+        "List an owner's packages",
+        "The packages of an owner you can read, newest change first: name, kind, visibility, linked repo, latest tags, pulls and size. deleted=true lists the trash instead (managers), which packages_restore brings back within 7 days.",
+        "packages",
+        "GET",
+        "/v1/packages/owners/{owner}/packages",
+        &[
+            PKG_OWNER,
+            q("q", Ty::Str, "Only packages whose name or description holds this"),
+            q("kind", Ty::Choice(&["container", "helm", "wasm", "artifact"]), "Only packages of this kind"),
+            q("visibility", Ty::Choice(&["public", "private"]), "Only public or only private packages"),
+            q("sort", Ty::Choice(&["updated", "name", "pulls"]), "Order: updated (default), name or pulls"),
+            q("deleted", Ty::Bool, "The trash instead (managers only)"),
+            q("limit", Ty::Int, "At most this many (1-200, default 50)"),
+            q("after", Ty::Str, "The X-Roll-Next-After of the previous page"),
+        ],
+    ),
+    t("packages_get", "Get a package", "A package: its kind, visibility (and whether it follows its linked repo's), description, tags, versions, pulls, size, retention, the pull command and what the caller may do.", "packages", "GET", "/v1/packages/owners/{owner}/packages/{name}", &[PKG_OWNER, PKG_NAME]),
+    t(
+        "packages_list_versions",
+        "List a package's versions",
+        "A package's versions (manifests pushed as themselves), newest push first: digest, tags, platforms, size, who pushed it and pulls. An index's children and referrers (signatures, SBOMs) are under their version, never versions.",
+        "packages",
+        "GET",
+        "/v1/packages/owners/{owner}/packages/{name}/versions",
+        &[
+            PKG_OWNER,
+            PKG_NAME,
+            q("tagged", Ty::Bool, "true: only tagged versions; false: only untagged ones"),
+            q("kind", Ty::Choice(&["container", "helm", "wasm", "artifact"]), "Only versions of this kind"),
+            q("limit", Ty::Int, "At most this many (1-200, default 50)"),
+            q("after", Ty::Str, "The X-Roll-Next-After of the previous page"),
+        ],
+    ),
+    t("packages_get_version", "Get a package version", "One manifest of a package (a child of an index too): its media type, config, layers or children, platforms, annotations, referrers, tags and the pull command.", "packages", "GET", "/v1/packages/owners/{owner}/packages/{name}/versions/{digest}", &[PKG_OWNER, PKG_NAME, PKG_DIGEST]),
+    t("packages_delete_version", "Delete a package version", "Delete a manifest and its tags: a pull by its digest or those tags fails from then on. Its layers go once nothing else uses them. Can't be undone.", "packages", "DELETE", "/v1/packages/owners/{owner}/packages/{name}/versions/{digest}", &[PKG_OWNER, PKG_NAME, PKG_DIGEST]).destructive(),
+    t(
+        "packages_list_tags",
+        "List a package's tags",
+        "A package's tags by name: the digest each points at, when it last moved and who moved it.",
+        "packages",
+        "GET",
+        "/v1/packages/owners/{owner}/packages/{name}/tags",
+        &[PKG_OWNER, PKG_NAME, q("limit", Ty::Int, "At most this many (1-200, default 50)"), q("after", Ty::Str, "The last tag of the previous page")],
+    ),
+    t("packages_untag", "Remove a tag", "Remove one tag from a package; the version it pointed at stays (retention may delete it later once it's untagged).", "packages", "DELETE", "/v1/packages/owners/{owner}/packages/{name}/tags/{tag}", &[PKG_OWNER, PKG_NAME, req("tag", "The tag")]),
+    t("packages_pulls", "A package's pulls", "Pulls of a package a day, for the last days, and by version.", "packages", "GET", "/v1/packages/owners/{owner}/packages/{name}/pulls", &[PKG_OWNER, PKG_NAME, q("days", Ty::Int, "Days back (1-365, default 30)")]),
+    t(
+        "packages_set_retention",
+        "Set a package's retention",
+        "Delete untagged versions older than some days (a version a kept one needs, its children and referrers, stays); clear it to keep every version.",
+        "packages",
+        "PUT",
+        "/v1/packages/owners/{owner}/packages/{name}/retention",
+        &[PKG_OWNER, PKG_NAME, bnull("untagged_days", Ty::Int, "Days an untagged version is kept (1-3650); clear it to keep every version")],
+    ),
+    t("packages_restore", "Restore a deleted package", "Bring a package back from the trash (7 days after its delete), with its versions and tags.", "packages", "POST", "/v1/packages/owners/{owner}/packages/{name}/restore", &[PKG_OWNER, PKG_NAME]).undoable(),
+    t("packages_for_repo", "A repo's packages", "The packages linked to a roll code repo that you can read (at most 100).", "packages", "GET", "/v1/packages/repos/{owner}/{repo}", &[req("owner", "The repo's owner"), req("repo", "The repo's name")]),
 ];
+
+/// A package's owner and name (`acme/shop/web` is owner `acme`, name `shop/web`).
+const PKG_OWNER: P = req("owner", "The package's owner: a person's handle or an org's name");
+const PKG_NAME: P = req("name", "The package's name after its owner (`shop/web` for acme/shop/web); slashes are fine");
+const PKG_DIGEST: P = req("digest", "A version's digest (sha256:…)");
 
 /// Read-only tools whose answer is what customers stored or what their code and visitors wrote
 /// (rows, values, objects, documents, messages and payloads, logs and error samples, pages, mail and
@@ -2366,6 +2433,10 @@ mod tests {
                 ("apps_deploy_vulnerabilities", "severity", severity),
                 ("storage_presign", "method", after(between(include_str!("../../s3-control/src/control.rs"), "pub fn presign(", "\n    }\n"), "!= \"")),
                 ("previews_screenshot", "diff", list(between(include_str!("../../roll-previews/src/api.rs"), "Some(d @ (", "))"))),
+                ("packages_list", "kind", list(between(include_str!("../../packages-control/src/api.rs"), "pub const KINDS", "];"))),
+                ("packages_list_versions", "kind", list(between(include_str!("../../packages-control/src/api.rs"), "pub const KINDS", "];"))),
+                ("packages_list", "visibility", list(between(include_str!("../../packages-control/src/api.rs"), "pub const VISIBILITIES", "];"))),
+                ("packages_list", "sort", list(between(include_str!("../../packages-control/src/api.rs"), "pub const SORTS", "];"))),
             ];
             let sets: Vec<(&str, &str, Vec<String>)> = sets.into_iter().chain(more).collect();
             let mut covered = std::collections::BTreeSet::new();
@@ -2802,6 +2873,7 @@ mod tests {
             (include_str!("../../../docs/search/README.md"), ""),
             (include_str!("../../../docs/nosql/contracts.md"), ""),
             (include_str!("../../../docs/storage/architecture.md"), ""),
+            (include_str!("../../../docs/packages/http-api.md"), ""),
         ];
         let norm = |p: &str| p.split('?').next().unwrap_or("").split('/').map(|s| if s.starts_with('{') { "{}" } else { s }).collect::<Vec<_>>().join("/").trim_end_matches('/').to_string();
         let listed: Vec<(String, String, String)> = include_str!("no-field.txt")

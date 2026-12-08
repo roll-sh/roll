@@ -26,7 +26,13 @@ pub struct Products<'a> {
     pub apps: Option<Arc<apps_control::Apps>>,
     pub search: Option<Arc<search_control::Control>>,
     pub previews: Option<Arc<roll_previews::Engine>>,
+    /// roll packages, once it's open (it opens after roll-access).
+    pub packages: PackagesSlot,
 }
+
+/// roll packages, set once it's open.
+#[derive(Clone, Default)]
+pub struct PackagesSlot(pub Arc<std::sync::OnceLock<Arc<packages_control::Packages>>>);
 
 fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Resolvers {
     let mut r = Resolvers { workspace: Some(Arc::new(WorkspaceResolver(workspace))), ..Default::default() };
@@ -86,6 +92,10 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
             r.by_fn(kind, move |id: &str| code.repo_of(kind, id));
         }
     }
+    // A package by its full name (`{owner}` and the decoded `{name}`), lowercase; an unknown one
+    // is no resource (404).
+    let pk = p.packages.0;
+    r.by_fn("package", move |name: &str| pk.get()?.full_name_of(name));
     if let Some(previews) = p.previews {
         // A preview is in its project (it's on no canvas): a member's role there reaches it.
         r.project_fn("previews", move |id: &str| previews.store.row(id).ok().map(|r| r.project_id));

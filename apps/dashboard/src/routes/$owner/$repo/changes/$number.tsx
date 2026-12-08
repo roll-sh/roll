@@ -6,6 +6,7 @@ import { PreviewEnvironmentView } from "@/components/code/preview-environment";
 import { ReviewStatusView, ReviewTimeline } from "@/components/code/review";
 import { SearchForm } from "@/components/code/search";
 import { BlockerList, ChangeAuthor, ChangeStateBadge, changeOrigin, CheckIcon, ChecksSummary, OriginLink, QueuePill } from "@/components/code/shared";
+import { RepoConversation } from "@/components/bots/comments";
 import { Link } from "@/components/link";
 import { KeysTarget } from "@/components/repo/finder";
 import { changeHref, changesetHref } from "@/components/repo/paths";
@@ -31,7 +32,7 @@ export const Route = createFileRoute("/$owner/$repo/changes/$number")({
   },
   head: ({ match, loaderData, params: { number } }) => {
     const c = loaderData?.c;
-    return repoHead(match, c ? `${c.title} · #${c.number}` : `Change ${number}`);
+    return repoHead(match, c ? `${c.title} · #${c.number}` : `Pull request ${number}`);
   },
   component: ChangePage,
   pendingComponent: () => <TableSkeleton />,
@@ -52,7 +53,8 @@ function ChangePage() {
 }
 
 function ChangeView() {
-  const repo = Route.useRouteContext().repo.full_name;
+  const repoRecord = Route.useRouteContext().repo;
+  const repo = repoRecord.full_name;
   const { c, diff, reviews, threads, status, statuses, now } = Route.useLoaderData();
   const checks = checkRows(c.checks, statuses?.statuses);
   return (
@@ -91,7 +93,7 @@ function ChangeView() {
         <div className="rounded-lg border border-danger/40 bg-danger/5 px-4 py-3 text-[13px]">
           <p className="flex items-center gap-2 text-danger">
             <GitMergeConflict className="size-4" /> {c.conflict.paths.length} file{c.conflict.paths.length === 1 ? "" : "s"} changed
-            on the default branch since this change&apos;s base and couldn&apos;t merge cleanly.
+            on the default branch since this pull request&apos;s base and couldn&apos;t merge cleanly.
           </p>
           <ul className="mt-2 space-y-0.5 font-mono text-[12px] text-muted">
             {c.conflict.paths.map((p) => (
@@ -108,6 +110,7 @@ function ChangeView() {
               <p className="text-[14px] leading-relaxed whitespace-pre-wrap text-muted">{c.body}</p>
             </section>
           )}
+          <RepoConversation repo={repoRecord} kind="change" id={c.id} />
           {diff ? (
             <DiffViewer files={diff.files} review={threads ? { threads } : undefined} />
           ) : (
@@ -137,7 +140,7 @@ function Aside({ repo, change: c, status, checks }: { repo: string; change: Chan
         <section>
           <h2 className="text-[13px] font-semibold">Review</h2>
           <div className="mt-2">
-            <ReviewStatusView summary={c.review} status={status} ended={c.state === "landed" || c.state === "closed" ? c.state : undefined} />
+            <ReviewStatusView repo={c.repo} summary={c.review} status={status} ended={c.state === "landed" || c.state === "closed" ? c.state : undefined} />
           </div>
         </section>
       )}
@@ -174,16 +177,16 @@ function Aside({ repo, change: c, status, checks }: { repo: string; change: Chan
       </section>
       {c.state !== "landed" && c.state !== "closed" && (
         <section>
-          <h2 className="text-[13px] font-semibold">Search this change</h2>
+          <h2 className="text-[13px] font-semibold">Search this pull request</h2>
           <div className="mt-2">
-            <SearchForm initial={{}} action={`/${repo}/search`} rev={c.head} placeholder="Search this change…" slashKey={false} />
+            <SearchForm initial={{}} action={`/${repo}/search`} rev={c.head} placeholder="Search this pull request…" slashKey={false} />
           </div>
         </section>
       )}
       <section>
         <h2 className="text-[13px] font-semibold">Preview</h2>
         {!p ? (
-          <p className="mt-2 text-[12px] text-subtle">No preview for this change.</p>
+          <p className="mt-2 text-[12px] text-subtle">No preview for this pull request.</p>
         ) : p.environment ? (
           <div className="mt-2">
             <PreviewEnvironmentView env={p.environment} compact />
@@ -219,7 +222,7 @@ function Aside({ repo, change: c, status, checks }: { repo: string; change: Chan
       </section>
       {c.work_item && (
         <section>
-          <h2 className="text-[13px] font-semibold">Work item</h2>
+          <h2 className="text-[13px] font-semibold">Issue</h2>
           <p className="mt-2 font-mono text-[12px] text-muted">{c.work_item}</p>
         </section>
       )}

@@ -139,7 +139,7 @@ function ideas(inventory: Map<string, ResourceView>): string[] {
   const repo = views.find((v) => v.kind === "repo");
   return [
     ...(failed ? [`Find out why ${failed.name} is failing and fix it`] : []),
-    repo ? `Review the open changes in ${repo.name}` : "Review my open changes",
+    repo ? `Review the open pull requests in ${repo.name}` : "Review my open pull requests",
     "Fix the failing checks",
     "Write tests for what changed today",
   ].slice(0, 3);

@@ -54,14 +54,10 @@ impl Default for Prices {
     }
 }
 
-/// The size premium on vCPU and memory, in percent, by memory: ×1.00 up to 32 GB, ×1.05 up to
-/// 64 GB, ×1.10 above.
+/// The size premium on vCPU and memory, in percent, by memory: ×1.00 up to 32 GB, ×1.05 above
+/// (machines' largest VM is 64 GB).
 pub fn premium_pct(memory_mb: u64) -> i64 {
-    match memory_mb {
-        m if m <= 32 * 1024 => 100,
-        m if m <= 64 * 1024 => 105,
-        _ => 110,
-    }
+    if memory_mb <= 32 * 1024 { 100 } else { 105 }
 }
 
 /// One size of machine.
@@ -487,7 +483,7 @@ mod tests {
         assert_eq!(usd(p.month(s(false, 2, 4, 8), true)), "5.000000000");
         assert_eq!(usd(p.month(s(true, 2, 4, 8), true)), "12.000000000");
         assert_eq!(usd(p.month(s(true, 16, 64, 128), true)), "180.192000000");
-        assert_eq!(usd(p.month(s(true, 32, 128, 256), true)), "376.448000000");
+        assert_eq!(usd(p.month(s(true, 16, 64, 256), true)), "191.712000000");
         assert_eq!(
             usd(p.month(s(false, 2, 4, 8), false)),
             "0.720000000",

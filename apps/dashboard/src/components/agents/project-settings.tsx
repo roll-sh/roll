@@ -78,12 +78,12 @@ const P = {
     description: "After this long without a message or a run, a thread moves to the settled shelf. A new message brings it back.",
     terms: ["auto-settle", "auto settle", "inbox", "shelf", "inactive", "days"],
   },
-  onLand: { id: "project.settle-on-land", title: "Settle when its change lands", section: "Settling and cleanup", description: "A closed change always settles its thread.", terms: ["merged", "pr", "landed"] },
+  onLand: { id: "project.settle-on-land", title: "Settle when its pull request lands", section: "Settling and cleanup", description: "A closed pull request always settles its thread.", terms: ["merged", "pr", "landed"] },
   keepChanges: {
     id: "project.keep-changes",
-    title: "Keep threads with an open change",
+    title: "Keep threads with an open pull request",
     section: "Settling and cleanup",
-    description: "A thread published to roll code doesn't settle for inactivity until its change lands or closes.",
+    description: "A thread published to roll code doesn't settle for inactivity until its pull request lands or closes.",
     terms: ["pull request", "pr", "keep"],
   },
   cleanup: {
@@ -399,7 +399,7 @@ export function ProjectSettingsForm({ project, machine, onDone, onLeave }: { pro
       {project.git?.remote && (
       <SettingsSection title="Pull merged changes" ids={[P.autoPull.id]}>
         <SettingRow
-          s={{ ...P.autoPull, description: `Keeps ${branch} current: when a change lands, roll fast-forwards this checkout, but only while it's on ${branch} with no local changes or commits.` }}
+          s={{ ...P.autoPull, description: `Keeps ${branch} current: when a pull request lands, roll fast-forwards this checkout, but only while it's on ${branch} with no local changes or commits.` }}
           control={
             <>
               <button type="button" disabled={!online || busy !== null} onClick={() => act("pull", () => client.run(machine!.id, { type: "project.pull", project: project.id }, "pulled"))} className={btn}>

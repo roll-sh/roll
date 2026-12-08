@@ -23,6 +23,8 @@
     "test:s3-conformance-localstack": "scripts/test-s3-conformance.sh --backend localstack",
     "test:search": "scripts/test-search.sh",
     "test:secrets": "scripts/test-secrets.sh",
+    "test:packages": "scripts/test-packages.sh",
+    "test:oci-conformance": "scripts/test-oci-conformance.sh",
     "test:mcp-sweep": "scripts/test-mcp-sweep.sh",
     "test:mcp-conformance": "scripts/test-mcp-conformance.sh"
   },

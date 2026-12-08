@@ -209,7 +209,7 @@ export function ProjectPreviews({
           {settings && !settings.enabled && (
             <div className="rise mt-4 flex flex-wrap items-center gap-3 rounded-xl border border-line-2 bg-panel px-3 py-2.5 inset-shadow-highlight">
               <p className="min-w-0 flex-1 text-[12.5px] text-muted">
-                Previews are off for {project.name}. Changes and pull requests get none until they're on; you can still preview a branch.
+                Previews are off for {project.name}. Pull requests get none until they're on; you can still preview a branch.
               </p>
               <button onClick={turnOn} className="h-7 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90">
                 Turn on
@@ -471,7 +471,7 @@ function Row({ preview: p, open, onOpen }: { preview: Preview; open: boolean; on
             </span>
           )}
           {p.baseline && (
-            <span className="shrink-0 rounded border border-line-2 px-1 text-[10.5px] text-muted" title="roll keeps it to compare the project's changes with">
+            <span className="shrink-0 rounded border border-line-2 px-1 text-[10.5px] text-muted" title="roll keeps it to compare the project's pull requests with">
               baseline
             </span>
           )}
@@ -540,11 +540,11 @@ function Empty({ repos, onBranch }: { repos: string[]; onBranch: () => void }) {
       <p className="mt-1 max-w-[440px] text-[12.5px] text-muted">
         {repos.length ? (
           <>
-            A change or pull request in <span className="font-mono text-soft">{repos.join(", ")}</span> gets its own copy of this project: every service at its head and a branch of
+            A pull request in <span className="font-mono text-soft">{repos.join(", ")}</span> gets its own copy of this project: every service at its head and a branch of
             every database, asleep when nobody looks.
           </>
         ) : (
-          "Add a repository to this project: each change or pull request in it gets its own copy of the project, with a branch of every database."
+          "Add a repository to this project: each pull request in it gets its own copy of the project, with a branch of every database."
         )}
       </p>
       {repos.length > 0 && (

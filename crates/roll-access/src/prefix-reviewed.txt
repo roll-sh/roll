@@ -127,6 +127,7 @@ POST /v1/code/owners/{owner}/hosts
 DELETE /v1/code/owners/{owner}/hosts/{id}
 PUT /v1/code/owners/{owner}/hosts/{id}
 GET /v1/code/owners/{owner}/hosts/{id}/repos
+PUT /v1/code/owners/{owner}/pins
 GET /v1/code/owners/{owner}/review-apps
 POST /v1/code/owners/{owner}/review-apps
 DELETE /v1/code/owners/{owner}/review-provider
@@ -151,6 +152,7 @@ GET /v1/code/repos/{owner}/{repo}/learnings
 POST /v1/code/repos/{owner}/{repo}/learnings
 DELETE /v1/code/repos/{owner}/{repo}/learnings/{id}
 GET /v1/code/repos/{owner}/{repo}/log
+GET /v1/code/repos/{owner}/{repo}/mentionable
 GET /v1/code/repos/{owner}/{repo}/paths/{rev}
 GET /v1/code/repos/{owner}/{repo}/queue
 GET /v1/code/repos/{owner}/{repo}/readme/{rev}
@@ -159,6 +161,9 @@ GET /v1/code/repos/{owner}/{repo}/landings
 GET /v1/code/repos/{owner}/{repo}/review-settings
 GET /v1/code/repos/{owner}/{repo}/reviewer
 GET /v1/code/repos/{owner}/{repo}/search
+DELETE /v1/code/repos/{owner}/{repo}/star
+PUT /v1/code/repos/{owner}/{repo}/star
+GET /v1/code/repos/{owner}/{repo}/stargazers
 GET /v1/code/repos/{owner}/{repo}/statuses/{rev}
 POST /v1/code/repos/{owner}/{repo}/statuses/{rev}
 GET /v1/code/repos/{owner}/{repo}/tree/{rev}
@@ -296,3 +301,28 @@ POST /v1/secrets/projects/{project}/syncs/{id}/run
 GET /v1/previews/{id}/traces
 GET /v1/previews/{id}/traces/{trace}
 GET /v1/previews/{id}/routes
+# roll packages' registry (the OCI Distribution API): GET/HEAD read, DELETE delete, the rest write,
+# as the `/v2/` row says; the registry asks `Grant::allows` for the package each path names with
+# the registry's own action (docs/packages/README.md, "roll-access"). Nothing it answers is a
+# credential but `/v2/token`'s, which has its own row.
+DELETE /v2/{*rest}
+GET /v2/{*rest}
+PATCH /v2/{*rest}
+POST /v2/{*rest}
+PUT /v2/{*rest}
+GET /v1/code/changes/{id}/bot-sessions
+GET /v1/code/changes/{id}/comments
+POST /v1/code/changes/{id}/comments
+DELETE /v1/code/changes/{id}/comments/{cid}
+PATCH /v1/code/changes/{id}/comments/{cid}
+GET /v1/code/work/{id}/blockers
+PUT /v1/code/work/{id}/blockers
+GET /v1/code/work/{id}/plan
+PUT /v1/code/work/{id}/plan
+POST /v1/code/work/{id}/plan/approve
+GET /v1/code/work/{id}/goal
+GET /v1/code/work/{id}/bot-sessions
+GET /v1/code/work/{id}/comments
+POST /v1/code/work/{id}/comments
+DELETE /v1/code/work/{id}/comments/{cid}
+PATCH /v1/code/work/{id}/comments/{cid}

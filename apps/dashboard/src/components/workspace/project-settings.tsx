@@ -8,7 +8,7 @@ import { setScope, useOrgs, type Scope } from "@/lib/org-scope";
 import { useSession } from "@/lib/accounts-session";
 import { Dialog } from "../agents/ui/dialog";
 import { Select } from "../agents/ui/select";
-import { Monogram } from "../repo/avatar";
+import { Portrait } from "../repo/avatar";
 import { ProjectApps } from "../apps/project-apps";
 import { IconEditor } from "./project-icon";
 import { confirmAction } from "../confirm-dialog";
@@ -227,7 +227,7 @@ function MoveToOrg({ project }: { project: WorkspaceProject }) {
           label="Organisation"
           value={target.id}
           onChange={setTo}
-          options={into.map((o) => ({ value: o.id, label: o.display_name || o.name, hint: o.display_name && o.display_name !== o.name ? o.name : undefined, icon: <Monogram name={o.name} size={16} org /> }))}
+          options={into.map((o) => ({ value: o.id, label: o.display_name || o.name, hint: o.display_name && o.display_name !== o.name ? o.name : undefined, icon: <Portrait name={o.name} size={16} org /> }))}
           className="h-8 min-w-0 flex-1 text-[12.5px]"
         />
         <button type="button" disabled={busy} onClick={() =>

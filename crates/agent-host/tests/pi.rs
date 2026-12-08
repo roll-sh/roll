@@ -302,6 +302,8 @@ impl Harness {
             env: Vec::new(),
             mcp: Vec::new(),
             instructions: None,
+            isolated: false,
+            provider: None,
         }
     }
 
@@ -433,6 +435,7 @@ fn event_json(e: &ProviderEvent) -> Value {
         ProviderEvent::TurnEnded(TurnEnd::Interrupted) => json!({ "turn_ended": "interrupted" }),
         ProviderEvent::TurnEnded(TurnEnd::Failed(m)) => json!({ "turn_ended": { "failed": m } }),
         ProviderEvent::UsageLimits(l) => json!({ "usage_limits": { "windows": l.windows, "plan": l.plan } }),
+        ProviderEvent::PlanLimit { resets_at } => json!({ "plan_limit": resets_at }),
         ProviderEvent::Exited { error } => json!({ "exited": error }),
     }
 }

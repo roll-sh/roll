@@ -209,7 +209,7 @@ export function FeedbackForm({ preview: p, feedback: f, onPosted }: { preview: P
   if (posted)
     return (
       <p className="rounded-lg border border-line bg-panel px-3 py-2 text-[12px] text-soft">
-        Posted on the {p.change ? "change" : "preview"}
+        Posted on the {p.change ? "pull request" : "preview"}
         {screenLost && ` without your screen's picture (${screenLost})`}
         {p.change && change && (
           <>
@@ -302,7 +302,7 @@ export function FeedbackForm({ preview: p, feedback: f, onPosted }: { preview: P
       <div className="flex items-center justify-end gap-2">
         {error && <span className="mr-auto text-[11.5px] text-danger">{error}</span>}
         <button type="submit" disabled={busy || !note.trim()} className="h-7 rounded-md bg-accent px-2.5 text-[12px] font-medium text-white disabled:opacity-40">
-          {busy ? "Posting…" : "Post on the change"}
+          {busy ? "Posting…" : "Post on the pull request"}
         </button>
       </div>
     </form>

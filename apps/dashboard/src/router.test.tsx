@@ -13,6 +13,8 @@ describe("the route tree", () => {
     expect(route("/acme/web/blob/main/src/a.ts")).toBe("/$owner/$repo/blob/$rev/$");
     expect(router.getMatchedRoutes("/acme/web/blob/main/src/a.ts")[1]).toMatchObject({ rev: "main", _splat: "src/a.ts" });
     expect(route("/acme/web/changes/12")).toBe("/$owner/$repo/changes/$number");
+    expect(route("/acme/web/work")).toBe("/$owner/$repo/work/");
+    expect(route("/acme/web/work/12")).toBe("/$owner/$repo/work/$number");
     expect(route("/app")).toBe("/app/");
     expect(route("/acme/web/queue")).toBe("/$owner/$repo/queue");
     expect(route("/acme/web/settings")).toBe("/$owner/$repo/settings");
@@ -21,6 +23,12 @@ describe("the route tree", () => {
     expect(route("/app/storage/photos")).toBe("/app/storage/$bucket");
     expect(route("/agents/s/shr_1")).toBe("/agents/s/$id/");
     expect(route("/agents/s/shr_1/opengraph-image")).toBe("/agents/s/$id/opengraph-image");
+  });
+
+  it("gives a bot's profile its own page, ahead of a repo of the same name", () => {
+    expect(router.getMatchedRoutes("/acme/@rev")[1]).toMatchObject({ owner: "acme", handle: "rev" });
+    expect(route("/acme/@rev")).toBe("/$owner/@{$handle}/");
+    expect(route("/acme/rev")).toBe("/$owner/$repo/");
   });
 
   it("sends git traffic to the git server routes", () => {

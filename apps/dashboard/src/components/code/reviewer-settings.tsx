@@ -81,7 +81,7 @@ export function ReviewerPanel({ repo, writer, tick, busy, run }: { repo: Repo; w
           <Toggle on={form.enabled} onChange={(v) => set("enabled", v)} disabled={disabled} label="Review changes with roll" hint="Off by default. Fork changes are never reviewed on their own." />
           <Toggle on={form.auto_review} onChange={(v) => set("auto_review", v)} disabled={disabled || !form.enabled} label="Review automatically" hint="On open and every new revision (only what changed)." />
           <Toggle on={form.drafts} onChange={(v) => set("drafts", v)} disabled={disabled || !form.enabled} label="Review drafts" hint="Otherwise roll waits until a change is ready." />
-          <Toggle on={form.required} onChange={(v) => set("required", v)} disabled={disabled || !form.enabled} label="Required" hint="Changes wait for roll's review of their head before landing." />
+          <Toggle on={form.required} onChange={(v) => set("required", v)} disabled={disabled || !form.enabled} label="Required" hint="Pull requests wait for roll's review of their head before landing." />
         </div>
 
         <div className="space-y-2">
@@ -211,7 +211,7 @@ export function ReviewerPanel({ repo, writer, tick, busy, run }: { repo: Repo; w
         </div>
 
         <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Rules every change must follow" hint="One per line; each violation is a finding">
+          <Field label="Rules every pull request must follow" hint="One per line; each violation is a finding">
             <textarea value={form.rules} onChange={(ev) => set("rules", ev.target.value)} disabled={disabled} rows={4} placeholder="Every new HTTP route needs a test in tests/api.rs" className={`${input} block w-full resize-y text-[12px]`} />
           </Field>
           <Field label="Ignore" hint="One glob per line; these files are never reviewed">

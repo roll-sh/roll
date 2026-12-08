@@ -36,6 +36,10 @@ use tokio::task::JoinHandle;
 /// The server name agents see (`mcp__roll__delegate_task`).
 pub const SERVER_NAME: &str = "roll";
 
+/// The name a roll bot's session sees it by (docs/code/bots.md, "Agents a bot starts"): `roll`
+/// is roll code's MCP there.
+pub const BOT_SERVER_NAME: &str = "agents";
+
 /// Protocol versions this server speaks, newest first.
 const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 

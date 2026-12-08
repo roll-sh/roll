@@ -666,6 +666,12 @@ impl Routes for HttpRoutes {
             Host::Api | Host::Preview(_) => Target::Router(self.api.clone()),
             Host::Git => Target::Prefixed("/git", self.api.clone()),
             Host::Dashboard if roll_edge::hosts::is_git_path(uri.path()) => Target::Prefixed("/git", self.api.clone()),
+            // roll packages' registry (docs/packages/README.md, "Hosts"): `roll.sh/<owner>/<name>`
+            // images, served by rolld's router unprefixed.
+            Host::Dashboard if roll_edge::hosts::is_registry_path(uri.path()) => Target::Router(self.api.clone()),
+            // The data host serves the registry only.
+            Host::Oci if roll_edge::hosts::is_registry_path(uri.path()) => Target::Router(self.api.clone()),
+            Host::Oci => Target::NotFound,
             Host::Dashboard => self.dashboard.clone().map_or(Target::NotFound, Target::Proxy),
             Host::Redis(_) => router(&self.redis),
             Host::Kafka(_) => router(&self.kafka),

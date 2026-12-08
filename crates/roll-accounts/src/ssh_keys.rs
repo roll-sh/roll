@@ -263,6 +263,31 @@ impl Accounts {
         }
     }
 
+    /// Every SSH key of `user`'s removed, and their keys' open challenges, when an admin cuts
+    /// them off (docs/permissions.md, "Cutting a person off"; rolld's `ssh_keys` hook): a stolen
+    /// laptop's key signs nobody in any more. `by` and the count go in their security log. How
+    /// many; a second call removes none.
+    pub fn ssh_keys_cut_off(&self, user: &str, by: &str) -> Result<usize> {
+        let n = self.db.write(|c| {
+            c.execute("DELETE FROM ssh_key_challenges WHERE user_id = ?", [user])?;
+            c.execute("DELETE FROM ssh_keys WHERE user_id = ?", [user])
+        })?;
+        if n > 0 {
+            self.record(crate::audit::AccountEvent {
+                actor: by.to_string(),
+                action: "ssh_key.removed".into(),
+                method: "-".into(),
+                target: Some(user.to_string()),
+                ok: true,
+                status: 200,
+                ip: None,
+                user_agent: None,
+                detail: serde_json::json!({ "count": n, "why": "an admin cut this person off" }),
+            });
+        }
+        Ok(n)
+    }
+
     /// Unverified keys stop signing in at `ms` instead of [`UNVERIFIED_UNTIL_MS`] (tests).
     pub fn set_ssh_unverified_until(&self, ms: i64) {
         self.ssh_unverified_until.store(ms, std::sync::atomic::Ordering::Relaxed);

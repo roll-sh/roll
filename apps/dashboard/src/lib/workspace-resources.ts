@@ -18,7 +18,7 @@ import type { RedisDb } from "./redis-api";
 import { redisDatabasesApi } from "./redis-databases";
 import type { SearchCluster } from "./search-api";
 import { clustersApi, formatCount } from "./search-clusters";
-import { api, call, callQuiet, formatBytes, maskUri, streams, type Product, type Project as PgProject, type StreamInfo } from "./roll-api";
+import { ApiError, api, call, callQuiet, formatBytes, maskUri, streams, type Product, type Project as PgProject, type StreamInfo } from "./roll-api";
 import { qapi, type VHost } from "./queues-api";
 import type { Bucket } from "./storage-api";
 import { groupDigits } from "./digits";
@@ -260,7 +260,7 @@ function search(c: SearchCluster): ResourceView {
 
 export function repo(r: Repo): ResourceView {
   const importing = r.import?.state === "importing";
-  const changes = `${r.stats.open_changes} open ${r.stats.open_changes === 1 ? "change" : "changes"}`;
+  const changes = `${r.stats.open_changes} open ${r.stats.open_changes === 1 ? "pull request" : "pull requests"}`;
   return {
     kind: "repo",
     ref: r.full_name,
@@ -273,8 +273,8 @@ export function repo(r: Repo): ResourceView {
     attached: importing ? `${formatCount(r.import!.commits)}${r.import!.total ? ` of ${formatCount(r.import!.total)}` : ""} commits` : undefined,
     stats: [
       ["branch", r.default_branch],
-      ["changes", String(r.stats.open_changes)],
-      ["work items", String(r.stats.open_work)],
+      ["pull requests", String(r.stats.open_changes)],
+      ["issues", String(r.stats.open_work)],
     ],
     connect: r.clone_url,
     copy: `git clone ${r.clone_url}`,
@@ -283,8 +283,8 @@ export function repo(r: Repo): ResourceView {
       ["default branch", r.default_branch],
       ["source", r.source === "native" ? "roll" : `${r.remote ? hostLabel(r.remote) : hostName(r.source)}, mirrored`],
       ["visibility", r.visibility],
-      ["changes", changes],
-      ["work items", `${r.stats.open_work} open`],
+      ["pull requests", changes],
+      ["issues", `${r.stats.open_work} open`],
     ],
   };
 }
@@ -398,8 +398,23 @@ function tenant(id: string): ResourceView {
   };
 }
 
-/** A placed resource its product no longer has (deleted elsewhere). */
-export function missing(p: { kind: ResourceKind; ref: string }): ResourceView {
+/** A placed resource its product no longer has (deleted elsewhere), or, for a kind whose list the
+ *  person was refused (`refused`), one they can't see from here: never shown as deleted, so nobody
+ *  tidies away a card everyone else still uses. */
+export function missing(p: { kind: ResourceKind; ref: string }, refused?: Set<ResourceKind>): ResourceView {
+  if (refused?.has(p.kind)) {
+    return {
+      kind: p.kind,
+      ref: p.ref,
+      name: p.ref.split("/").pop() ?? p.ref,
+      sub: "roll apps is for admins for now",
+      state: "idle",
+      stateLabel: "Admins only",
+      meta: "",
+      stats: [],
+      facts: [],
+    };
+  }
   return {
     kind: p.kind,
     ref: p.ref,
@@ -419,6 +434,8 @@ export interface Inventory {
   views: Map<string, ResourceView>;
   /** The kinds whose product this rolld runs. */
   kinds: Set<ResourceKind>;
+  /** The kinds whose list this person was refused (403): their cards aren't missing. */
+  refused?: Set<ResourceKind>;
 }
 
 /** Every resource of every product this rolld runs. Off products are skipped. */
@@ -431,6 +448,13 @@ export async function loadInventory(): Promise<Inventory> {
   // An MCP server is registered with its own form (the Add list's, for a project's admins), never
   // staged on a canvas: it counts as a kind only where a project has one.
   const kinds = new Set(RESOURCE_KINDS.filter((k) => on(k) && k !== "mcp_upstream"));
+  const refused = new Set<ResourceKind>();
+  // roll apps answers a signed-in person who isn't an admin 403 (docs/apps/README.md): none for
+  // them, not none at all.
+  const refusedAs = (k: ResourceKind) => (e: unknown) => {
+    if (e instanceof ApiError && e.status === 403) refused.add(k);
+    return [];
+  };
   const lists = await Promise.all([
     on("postgres") ? api.projects().then((l) => l.map(pg), () => []) : [],
     on("redis") ? redisDatabasesApi.list().then((l) => l.map(redis), () => []) : [],
@@ -442,11 +466,11 @@ export async function loadInventory(): Promise<Inventory> {
     // Only the operator (or an admin's session) lists tenants: a refusal is "none for you", quietly.
     on("tasks") ? callQuiet<{ tenants: string[] }>("/_roll/tenants").then((t) => t.tenants.map(tenant), () => []) : [],
     on("repo") ? codeShell.repos().then((l) => l.map(repo), () => []) : [],
-    on("service") ? servicesApi.services().then((l) => l.map(service), () => []) : [],
+    on("service") ? servicesApi.services().then((l) => l.map(service), refusedAs("service")) : [],
     // Only a project's upstreams are its resources: the deployment's stay the operator's registry.
     upstreamsApi.upstreams().then((l) => l.filter((u) => u.project).map(mcpUpstream), () => []),
   ]);
-  return { views: new Map(lists.flat().map((v) => [resourceKey(v), v])), kinds };
+  return { views: new Map(lists.flat().map((v) => [resourceKey(v), v])), kinds, refused };
 }
 
 /** A product's resources as rules name them (their ids), with their names: the token builder's picker. */
@@ -616,6 +640,32 @@ export function spotAt(taken: Spot[], at: Spot): Spot {
   let y = Math.max(0, Math.round(at.y));
   for (let i = 0; i < 50 && !clearOf(taken, x, y); i++) y += CARD_H + GAP_Y;
   return { x, y };
+}
+
+/**
+ * Where each card is drawn: where it's kept, unless that covers a card before it (`spots` in the
+ * order they were added), then the next free cell of the grid. A resource added through the API,
+ * the CLI or an agent has no spot of its own (0, 0), and ten of them were one card on the canvas.
+ * Cards that share a spot exactly all go to the grid, the first too, so they line up. What's drawn
+ * here isn't saved: dragging a card keeps its spot.
+ */
+export function untangle(spots: readonly Spot[]): Spot[] {
+  const key = (s: Spot) => `${s.x},${s.y}`;
+  const uses = new Map<string, number>();
+  for (const s of spots) uses.set(key(s), (uses.get(key(s)) ?? 0) + 1);
+  const covers = (a: Spot, b: Spot) => Math.abs(a.x - b.x) < CARD_W && Math.abs(a.y - b.y) < CARD_H;
+  // First the cards that keep their spot: placed by someone (no other card on exactly that spot,
+  // which nothing chooses) and clear of every kept card before them.
+  const drawn: (Spot | undefined)[] = [];
+  const kept: Spot[] = [];
+  spots.forEach((s, i) => {
+    if (uses.get(key(s)) === 1 && !kept.some((k) => covers(k, s))) kept.push((drawn[i] = { x: s.x, y: s.y }));
+  });
+  // Then the rest, in order, each in the next free cell of the grid.
+  spots.forEach((_, i) => {
+    if (!drawn[i]) kept.push((drawn[i] = freeSpot(kept)));
+  });
+  return drawn as Spot[];
 }
 
 /**

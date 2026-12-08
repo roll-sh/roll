@@ -221,6 +221,8 @@ code-forge = { path = "crates/code-forge" }
 code-github = { path = "crates/code-github" }
 code-chat = { path = "crates/code-chat" }
 code-control = { path = "crates/code-control" }
+packages-control = { path = "crates/packages-control" }
+oci-proto = { path = "crates/oci-proto" }
 code-preview = { path = "crates/code-preview" }
 # Isolated work: checks, previews and sandboxes as their own Fargate tasks (docs/cloud/README.md).
 roll-fetch = { path = "crates/roll-fetch" }
@@ -366,6 +368,7 @@ search-test-support = { path = "crates/search-test-support" }
 # kafka-protocol 0.18.0 sizes decode buffers from peer-supplied counts; see vendor/kafka-protocol/ROLL.md.
 [patch.crates-io]
 kafka-protocol = { path = "vendor/kafka-protocol" }
+russh = { path = "vendor/russh" }
 
 # The `Debug` canary's source scan reads every credential-holding crate's sources in tests;
 # unoptimised, it was half a second of the merge gate's secrets job.
