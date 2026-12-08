@@ -531,10 +531,10 @@ plus a quarter of headroom on the list. BP used to build a term-major list of po
 transpose it. Now it builds the document-major index directly in two passes over the merge's
 postings. The first pass counts each document's kept postings. The second reads the kept terms'
 postings again and writes each term id into place. It allocates the term ids once, at their exact
-length. The permutation is the same, entry for entry:
-- `search_codec::bp::tests::the_two_pass_forward_index_is_the_transposed_one`, on a plain source;
-- `…_on_a_merge_with_deletes`, on a `MergeSource` of three inputs, one with deletes, whose
-  dictionary skips terms that BP then drops by their live doc freq.
+length. The permutation is the same, entry for entry
+(`search_codec::bp::tests::the_two_pass_forward_index_is_the_transposed_one`, on a `MergeSource`
+of three inputs, one with deletes, whose dictionary skips terms that BP then drops by their live
+doc freq, with and without parent blocks).
 
 **BP alone, first version against `main`.** This used `search-codec`'s `merge_bench`, BP only,
 3 runs, pinned to 8 CPUs. Both binaries read the same segments: the access-log index of the
@@ -555,7 +555,9 @@ The first version held 4 bytes a kept posting plus 46 a document. #2169's review
 
 **BP alone, as merged.** BP now holds 4 bytes a kept posting plus 24 a document. The offsets are
 `u32` (4 bytes). Each thread holds only its own part's bias scratch, 12 bytes a document for all
-threads together. The term ids are freed before the reordering's doc map is built. This used a
+threads together. The term ids and offsets are freed before the reordering's doc map is built
+(16 bytes a document). The per-thread term arrays (12 bytes a kept term a thread, at most a 170th
+of the term ids at 8 threads) are counted as a 128th of BP's budget. This used a
 fresh index from the same harness (its two largest segments; all 11), 3 runs, foreign load 20–36:
 
 | merge | kept postings | BP peak heap | beside the term ids | BP time | forward index |
@@ -564,8 +566,9 @@ fresh index from the same harness (its two largest segments; all 11), 3 runs, fo
 | 7,170,000 docs | 131.9M | **667.2 MiB** | 24.0 B a doc | 14.6–15.7 s | 5.7–6.6 s |
 
 - **The reservation counts what BP holds.** `merge_bytes` counts BP's phase as its budget (the
-  term ids) plus 24 bytes a document, plus the 16 bytes a document of doc maps it always counted.
-  It used to count 28. `search-codec`'s `tests/bp_memory.rs` checks the 24 at 1 and at 8 threads.
+  term ids) and a 128th of it, plus 24 bytes a document, plus the 16 bytes a document of doc maps
+  it always counted. It used to count 28 a document. `search-codec`'s `merge_bench.rs` has a
+  test, not ignored, that checks the 24 at 1 and at 8 threads.
 - **The forward index** column is `merge_bench`'s `ROLL_BENCH_FORWARD_ONLY`: both passes plus
   one partition's counts, with no swap iterations. The second pass decodes the same kept
   postings as the first, so it is at most half of that column: about 1.1–1.6 s of BP's 8 s on

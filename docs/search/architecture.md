@@ -162,8 +162,9 @@ server.
        posting, once, at its exact length. Past the budget, the merge is written in its merge
        order and counted in `_stats`
        (`merges.bp_skipped`, roll's own, shown once it happens). Capped at 768 MiB (a merge
-       whose estimate is past it with no deleted documents isn't planned with BP); plus 24 bytes
-       a document (offsets, unit starts and order, and one bias scratch across BP's threads);
+       whose estimate is past it with no deleted documents isn't planned with BP); plus a 128th of
+       the budget (each thread's per-term arrays) and 24 bytes a document (offsets, unit starts
+       and order, and one bias scratch across BP's threads);
      - the writer: up to 64 MiB in each of the five spill streams a segment writer grows side by
        side, never more than the data it writes, and for vector fields the HNSW graph (about
        `8m + 52` bytes a vector);

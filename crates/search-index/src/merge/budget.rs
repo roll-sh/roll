@@ -524,15 +524,20 @@ pub fn hnsw_bytes(vectors: u64, m: u16) -> usize {
 ///
 /// BP runs, and frees its forward index, before the writer starts, so the merge holds the
 /// larger of the two phases:
-/// - BP: its forward index's term ids (at most `bp_ram`), and 24 bytes a document. BP's peak is
-///   its bisection, which holds per unit (a document, or a block of nested ones) its offset (4
-///   bytes), its start (4) and its place in the order (4), and the bias scratch: 12 bytes a unit
-///   of the partition being split, and once the top levels split across threads, each thread
-///   holds the scratch of its own part only, 12 bytes a unit for all threads together. Building
-///   the index holds less (the offsets, the starts, and a term's postings while it is read, at
-///   most 12 bytes a document beside the starts; then the term ids beside 12); building the
-///   reordering's doc map after the term ids are freed holds 16. `search_codec`'s
-///   `tests/bp_memory.rs` checks the 24 at 1 and 8 threads;
+/// - BP: its forward index's term ids (at most `bp_ram`), a 128th of that for the per-thread
+///   term arrays, and 24 bytes a document. BP's peak is its bisection, which holds per unit (a
+///   document, or a block of nested ones) its offset (4 bytes), its start (4) and its place in
+///   the order (4), and the bias scratch: 12 bytes a unit of the partition being split, and once
+///   the top levels split across threads, each thread holds the scratch of its own part only,
+///   12 bytes a unit for all threads together. Each of up to 8 threads also holds 12 bytes a
+///   kept term (both halves' doc freqs and the gains), and a kept term has at least 4,096
+///   postings, so they are at most `bp_ram / 170`. The other phases hold less: pass one holds
+///   the offsets and a term's postings while it is read (12 bytes a document beside the starts,
+///   16 with nested documents); pass two the term ids beside the offsets and the rows' ends (12
+///   bytes a document beside them with the starts, 16 nested); and the reordering's doc map is
+///   built after the term ids and offsets are freed (16). `search_codec`'s
+///   `tests/merge_bench.rs::bp_holds_its_term_ids_and_24_bytes_a_document_at_any_thread_count`
+///   checks the 24 at 1 and 8 threads;
 /// - the writer: each spill stream holds at most `spill` and never more than the data it writes
 ///   (`bytes` in all), and the HNSW graphs;
 ///
@@ -540,7 +545,7 @@ pub fn hnsw_bytes(vectors: u64, m: u16) -> usize {
 pub fn merge_bytes(docs: u64, bytes: u64, bp_ram: Option<usize>, spill: usize, hnsw: usize) -> usize {
     let docs = usize::try_from(docs).unwrap_or(usize::MAX);
     let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-    let bp = bp_ram.map_or(0, |ram| ram.saturating_add(docs.saturating_mul(24)));
+    let bp = bp_ram.map_or(0, |ram| ram.saturating_add(ram / 128).saturating_add(docs.saturating_mul(24)));
     let writer = SPILL_STREAMS.saturating_mul(spill).min(bytes).saturating_add(hnsw);
     bp.max(writer).saturating_add(docs.saturating_mul(16))
 }
@@ -986,7 +991,7 @@ mod tests {
         // BP and the writer run one after the other: the larger counts, with the doc maps.
         // A BP-sized one: the forward index, its arrays, the streams and the doc maps.
         let docs = 1u64 << 18;
-        assert_eq!(merge_bytes(docs, 10 << 30, Some(512 << 20), 64 << 20, 7), (512 << 20) + 40 * (1 << 18));
+        assert_eq!(merge_bytes(docs, 10 << 30, Some(512 << 20), 64 << 20, 7), (512 << 20) + (4 << 20) + 40 * (1 << 18));
         assert_eq!(merge_bytes(docs, 10 << 30, Some(1 << 20), 64 << 20, 7), ((5 * 64) << 20) + 7 + 16 * (1 << 18));
     }
 }

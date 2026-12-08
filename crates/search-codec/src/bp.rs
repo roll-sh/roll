@@ -309,7 +309,8 @@ pub fn bp_reorder(src: &dyn SegmentSource, opts: &BpOptions) -> Result<Option<Do
         return Ok(None);
     }
     // The term ids and offsets go before the doc map is built: BP's peak stays the bisection's.
-    let Forward { unit_start, .. } = fwd;
+    let Forward { unit_start, offsets, terms, .. } = fwd;
+    drop((offsets, terms));
     let mut new_to_old = Vec::with_capacity(max_doc as usize);
     for &u in &units {
         new_to_old.extend(unit_start[u as usize]..unit_start[u as usize + 1]);
@@ -642,71 +643,15 @@ mod tests {
         Forward { offsets, terms, num_terms: term_ends.len(), unit_start }
     }
 
-    /// The two-pass forward index is the transposed one, entry for entry, so BP's permutation
-    /// is the same; it needs exactly 4 bytes a kept posting, and one byte less is over budget.
+    /// The two-pass forward index is the transposed one, entry for entry, so BP's permutation is
+    /// the same, and it needs exactly 4 bytes a kept posting. On a `MergeSource`, as the shard
+    /// runs it: its `next_term_min_doc_freq` skips terms by the inputs' dictionary doc freqs
+    /// (deleted docs included) while BP keeps or drops a term by its live doc freq, so pass two
+    /// must see exactly the terms pass one did. Three inputs, deletes in one, a term whose
+    /// dictionary df passes `min_doc_freq` but whose live df doesn't, rare terms the dictionary
+    /// skips, a ratio that drops a term, parent blocks; then every term dropped, and one unit.
     #[test]
     fn the_two_pass_forward_index_is_the_transposed_one() {
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        let mut next = move |n: u64| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state % n
-        };
-        let max_doc = 6000u32;
-        // Two topics, interleaved; some terms too rare to keep, one in every doc.
-        let fields: Vec<Vec<(Vec<u8>, Vec<u32>)>> = (0..2)
-            .map(|f: u64| {
-                (0..40u32)
-                    .map(|t| {
-                        let docs = (0..max_doc)
-                            .filter(|&d| match t {
-                                0 => true,
-                                1..=5 => next(400) == 0,
-                                _ => (d % 2 == t % 2) && next(4 + f) == 0,
-                            })
-                            .collect();
-                        (format!("t{t:02}").into_bytes(), docs)
-                    })
-                    .collect()
-            })
-            .collect();
-        let src = Fixture { max_doc, fields };
-        let mut parents = vec![0u64; (max_doc as usize).div_ceil(64)];
-        for d in 0..max_doc {
-            if next(3) == 0 {
-                parents[(d >> 6) as usize] |= 1 << (d & 63);
-            }
-        }
-        for (parents, ratio) in [(None, 1.0f32), (None, 0.9), (Some(parents), 1.0)] {
-            let opts = BpOptions { min_doc_freq: 64, max_doc_freq_ratio: ratio, parents, threads: 1, ..BpOptions::default() };
-            let want = reference_forward(&src, &opts);
-            let got = build_forward(&src, &opts).unwrap().unwrap();
-            assert!(want.num_terms > 30 && want.num_terms < 80, "{} terms kept", want.num_terms);
-            assert_eq!((&got.offsets, &got.terms, got.num_terms, &got.unit_start), (&want.offsets, &want.terms, want.num_terms, &want.unit_start));
-            // The same permutation: the reference index through the same bisection.
-            let mut units: Vec<u32> = (0..want.num_units() as u32).collect();
-            let ctx = Ctx { fwd: &want, opts: &opts, min_part: opts.min_partition_size, log2: Log2::new() };
-            ctx.bisect(&mut units, &mut Bufs::new(want.num_terms), 0);
-            let new_to_old: Vec<u32> = units.iter().flat_map(|&u| want.unit_start[u as usize]..want.unit_start[u as usize + 1]).collect();
-            let map = bp_reorder(&src, &opts).unwrap().expect("reordering expected");
-            assert_eq!(map, DocMap::from_new_to_old(new_to_old, max_doc).unwrap());
-            // The budget: exactly the term ids.
-            let flag = Arc::new(AtomicBool::new(false));
-            let exact = BpOptions { ram_budget_bytes: 4 * want.terms.len(), over_budget: Some(flag.clone()), ..opts.clone() };
-            assert!(build_forward(&src, &exact).unwrap().is_some() && !flag.load(Ordering::Relaxed));
-            let short = BpOptions { ram_budget_bytes: 4 * want.terms.len() - 1, ..exact };
-            assert!(build_forward(&src, &short).unwrap().is_none() && flag.load(Ordering::Relaxed));
-        }
-    }
-
-    /// The shard runs BP on a `MergeSource`, whose `next_term_min_doc_freq` skips terms by the
-    /// inputs' dictionary doc freqs (deleted docs included) while BP keeps or drops a term by its
-    /// live doc freq: pass two must see exactly the terms pass one did. Three inputs, deletes in
-    /// one, a term whose dictionary df passes `min_doc_freq` but whose live df doesn't, rare
-    /// terms the dictionary skips; then every term dropped, and a single unit.
-    #[test]
-    fn the_two_pass_forward_index_is_the_transposed_one_on_a_merge_with_deletes() {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move |n: u64| {
             state ^= state << 13;
@@ -755,12 +700,32 @@ mod tests {
             .map(|(i, r)| crate::MergeInput { reader: r.clone(), live: (i == 0).then(|| Arc::new(live.clone())) })
             .collect();
         let ms = crate::MergeSource::new(inputs, [3; 16]).unwrap();
-        for ratio in [1.0f32, 0.9] {
-            let opts = BpOptions { min_doc_freq, max_doc_freq_ratio: ratio, threads: 1, ..BpOptions::default() };
+        let max_doc = crate::source::SegmentSource::max_doc(&ms);
+        let mut blocks = vec![0u64; (max_doc as usize).div_ceil(64)];
+        for d in 0..max_doc {
+            if next(3) == 0 {
+                blocks[(d >> 6) as usize] |= 1 << (d & 63);
+            }
+        }
+        for (parents, ratio) in [(None, 1.0f32), (None, 0.9), (Some(blocks), 1.0)] {
+            let opts = BpOptions { min_doc_freq, max_doc_freq_ratio: ratio, parents, threads: 1, ..BpOptions::default() };
             let want = reference_forward(&ms, &opts);
             let got = build_forward(&ms, &opts).unwrap().unwrap();
             assert!(want.num_terms > 10, "{} terms kept", want.num_terms);
             assert_eq!((&got.offsets, &got.terms, got.num_terms, &got.unit_start), (&want.offsets, &want.terms, want.num_terms, &want.unit_start));
+            // The same permutation: the reference index through the same bisection.
+            let mut units: Vec<u32> = (0..want.num_units() as u32).collect();
+            let ctx = Ctx { fwd: &want, opts: &opts, min_part: opts.min_partition_size, log2: Log2::new() };
+            ctx.bisect(&mut units, &mut Bufs::new(want.num_terms), 0);
+            let new_to_old: Vec<u32> = units.iter().flat_map(|&u| want.unit_start[u as usize]..want.unit_start[u as usize + 1]).collect();
+            let map = bp_reorder(&ms, &opts).unwrap().expect("reordering expected");
+            assert_eq!(map, DocMap::from_new_to_old(new_to_old, max_doc).unwrap());
+            // The budget: exactly the term ids.
+            let flag = Arc::new(AtomicBool::new(false));
+            let exact = BpOptions { ram_budget_bytes: 4 * want.terms.len(), over_budget: Some(flag.clone()), ..opts.clone() };
+            assert!(build_forward(&ms, &exact).unwrap().is_some() && !flag.load(Ordering::Relaxed));
+            let short = BpOptions { ram_budget_bytes: 4 * want.terms.len() - 1, ..exact };
+            assert!(build_forward(&ms, &short).unwrap().is_none() && flag.load(Ordering::Relaxed));
         }
         // Every term dropped: an empty forward index, and no reordering.
         let none = BpOptions { min_doc_freq: 1 << 20, threads: 1, ..BpOptions::default() };
@@ -769,7 +734,6 @@ mod tests {
         assert!(f.offsets.iter().all(|&o| o == 0));
         assert!(bp_reorder(&ms, &none).unwrap().is_none());
         // One unit (the last doc is the only parent): built, and nothing to reorder.
-        let max_doc = crate::source::SegmentSource::max_doc(&ms);
         let mut parents = vec![0u64; (max_doc as usize).div_ceil(64)];
         parents[((max_doc - 1) >> 6) as usize] |= 1 << ((max_doc - 1) & 63);
         let one = BpOptions { min_doc_freq, parents: Some(parents), threads: 1, ..BpOptions::default() };
