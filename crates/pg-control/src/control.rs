@@ -228,7 +228,7 @@ impl Control {
         // An ancestor's role came with the branch's copy and owns the tables there: this one takes
         // them. Only a branch's role that is in this data is found; none is a superuser.
         let others: Vec<String> = self.store.branches(&branch.project_id)?.into_iter().filter(|b| b.id != branch.id && b.app_password.is_some()).map(|b| b.id).collect();
-        self.query(&ep.id, &crate::roles::role_sql(&branch.id, &password, &others), SqlAs::Internal).await?;
+        self.query(&ep.id, &crate::roles::role_sql(&branch.id, &password, &others, &self.config.internal_token), SqlAs::Internal).await?;
         if branch.app_password.is_none() {
             self.store.set_app_password(&branch.id, &password)?;
         }
@@ -282,7 +282,7 @@ impl Control {
             "{}DO $roll$ BEGIN EXECUTE format('ALTER ROLE %I PASSWORD %L', {}::text, {}::text); END $roll$; {}",
             crate::roles::NO_TRIGGERS,
             quote(&branch.id),
-            quote(&crate::roles::scram_verifier(to)),
+            quote(&crate::roles::app_verifier(&branch.id, to, &self.config.internal_token)),
             crate::roles::FORGET_PASSWORDS
         );
         self.query(&ep.id, &sql, SqlAs::Internal).await?;
