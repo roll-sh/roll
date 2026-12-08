@@ -1029,7 +1029,7 @@ impl Secrets {
             })?;
             let mut out = vec![];
             for (id, name, certificate, policy, created_at, created_by, csr, chain, unconstrained, generation, cross_signed) in rows {
-                let Ok(policy) = serde_json::from_str(&policy) else { continue };
+                let Ok(policy) = serde_json::from_str::<Policy>(&policy) else { continue };
                 let previous = c.query("SELECT generation, certificate, not_after, cross_signed FROM ca_previous WHERE ca_id = ? AND not_after > ? ORDER BY generation DESC", params![id, now], |r| {
                     Ok(PreviousRoot { generation: r.get::<_, i64>(0)? as u32, certificate: r.get(1)?, not_after: r.get(2)?, cross_signed: r.get(3)? })
                 })?;

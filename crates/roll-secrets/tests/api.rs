@@ -6496,7 +6496,8 @@ async fn a_renewed_root_keeps_its_old_leaves_verifying() {
     let id = ca["id"].as_str().unwrap().to_string();
     let device = rcgen::KeyPair::generate().unwrap();
     let csr = rcgen::CertificateParams::new(vec!["api.svc.internal".to_string()]).unwrap().serialize_request(&device).unwrap().pem().unwrap();
-    let sign = || api.ok(Method::POST, &format!("/cas/{id}/sign"), Some(json!({ "csr": csr, "days": 30 })));
+    let sign_at = format!("/cas/{id}/sign");
+    let sign = || api.ok(Method::POST, &sign_at, Some(json!({ "csr": csr, "days": 30 })));
     let der = |pem: &str| x509_parser::pem::Pem::iter_from_buffer(pem.as_bytes()).map(|p| rustls_pki_types::CertificateDer::from(p.unwrap().contents)).collect::<Vec<_>>();
     // Whether `leaf` verifies for a client that trusts `root` alone, given `through`.
     let verifies = |leaf: &str, root: &str, through: &str| {
@@ -7072,6 +7073,7 @@ async fn an_encryption_key_encrypts_for_apps_and_never_leaves_roll() {
 async fn rsa_and_ecdsa_keys_sign_for_jwt_tooling_across_a_rotation() {
     use base64::Engine;
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    let b64 = |s: &[u8]| STANDARD.encode(s);
     let api = Api::new().await;
     let raw = |sig: &Value| URL_SAFE_NO_PAD.decode(sig.as_str().unwrap().rsplit(':').next().unwrap()).unwrap();
     // The public key from …/public, as an outside verifier holds it (SPKI's key bits).

@@ -687,15 +687,16 @@ impl Secrets {
             return Err(Error::BadRequest(format!("min_decrypt_version is 1–{latest}")));
         }
         let newest_at = key.stored.last().map_or(0, |s| s.at);
+        let id = key.id.clone();
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             let mut said = vec![];
             if let Some(min) = cfg.min_decrypt_version {
-                c.execute("UPDATE transit_keys SET min_decrypt_version = ? WHERE id = ?", params![min, key.id])?;
+                c.execute("UPDATE transit_keys SET min_decrypt_version = ? WHERE id = ?", params![min, id])?;
                 said.push(format!("decrypts from version {min}"));
             }
             if let Some(p) = period {
-                c.execute("UPDATE transit_keys SET auto_rotate_period = ?, next_rotation = ? WHERE id = ?", params![(p > 0).then_some(p as i64), next_rotation(p, newest_at), key.id])?;
+                c.execute("UPDATE transit_keys SET auto_rotate_period = ?, next_rotation = ? WHERE id = ?", params![(p > 0).then_some(p as i64), next_rotation(p, newest_at), id])?;
                 said.push(if p > 0 { format!("rotates every {}", period_words(p)) } else { "rotates only by hand".to_string() });
             }
             audit::record(c, self.keys()?, project, caller, "transit.config", None, None, &[], &format!("encryption key {name} {}", said.join(" and ")), now)
@@ -929,7 +930,7 @@ impl Secrets {
         for (name, period) in names {
             let o = self.transit_open(project, &name)?;
             let imported = o.stored.iter().filter(|s| s.imported).map(|s| s.v).collect();
-            let versions = o.all()?.iter().zip(&o.stored).map(|((v, k), s)| (*v, URL_SAFE_NO_PAD.encode(k.as_ref()), s.at)).collect();
+            let versions = o.all()?.iter().zip(&o.stored).map(|((v, k), s)| (*v, URL_SAFE_NO_PAD.encode(k.as_slice()), s.at)).collect();
             out.push(ArchivedKey { name, min_decrypt_version: o.min, versions, vault: o.vault.iter().map(|(vv, v)| (*v, *vv)).collect(), imported, key_type: o.kind, auto_rotate_period: period.unwrap_or(0).max(0) as u64 });
         }
         Ok(out)
