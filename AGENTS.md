@@ -108,7 +108,7 @@ The product should feel alive: dots react to the cursor and the marks "think". E
   - A TLS config takes its provider from `roll_tls::provider(<the one you'd use>)`, never one made
     in place: a FIPS build (`--features fips` on rolld and roll, docs/secrets.md "A FIPS build")
     swaps it for aws-lc's FIPS module there, and a roll-tls test fails on any other.
-  - `crates/pg-proxy` is the Postgres wire proxy. `crates/pg-control` is the control plane. `rolld` is the daemon and `roll-cli` is the `roll` CLI.
+  - `crates/pg-proxy` is the Postgres wire proxy; its transaction pooling is roll apps' thread's to build (docs/postgres/pooled-url.md, "Decided"). `crates/pg-control` is the control plane. `rolld` is the daemon and `roll-cli` is the `roll` CLI.
   - Run `cargo build`, `cargo test` and `cargo clippy` before you finish.
   - rolld runs the products in `ROLL_PRODUCTS` (`crates/rolld/src/products.rs` decides; the old
     `--no-*`/`--*-only` flags are shorthands). A product's new top-level API prefix goes in
