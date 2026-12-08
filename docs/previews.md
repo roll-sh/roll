@@ -5804,20 +5804,39 @@ given to a fork's preview; and the sessions search unsealing a whole project per
 end-to-end run's `/__roll/pass` hop, reported against a dashboard origin, was the script's own
 first page load (#2102).
 
-1. **Retrying a flaky flow before it holds**: a failure only the change's cold copy hits (its 20 s
-   were up) holds the change today. Meticulous replays recorded responses, so its runs are
-   deterministic; a retry, or a timing failure told apart from a step that can't run, would do.
-2. **More flows, checkpoints and browsers**: 5 flows and 15 checkpoints, Chromium only, the first
+Landed since: a flow whose first failure is timing (an element not there yet while the page's
+requests were still loading) tried once more on the same copies, called flaky with its recent
+runs, and held only when both tries fail (#2120); and a kept session's console and network
+waterfall, sessions filtered by what their person did (`did`, `then`), and a link to a session at
+a moment (#2130).
+
+Ranked again on 2026-12-08, after a twenty-eighth review of #2120 and #2130, and the product
+against the same competitors. Of its six findings, four were real and are fixed (#2163): console and error lines kept what a visitor had typed; a grant on one preview paged
+through the others' sessions (its `next` and counts); a secret was masked after the line's cut, so
+a part of one past the cut was kept; and a flow's flaky history mixed main's runs with changes',
+while a long session's `did` kept only its first actions. Two were wrong as reported, and each
+changed something anyway. A flows run is shut in (its own network, no other service's address),
+so a retry can't write twice into another service's data: the docs said it could, and a write a
+flow sends to another host now refuses the retry. "Timing" was too broad: only the current page's
+requests from the failing step and the two before it count now, so a long poll from the page's
+load doesn't make a missing element timing.
+
+1. **More flows, checkpoints and browsers**: 5 flows and 15 checkpoints, Chromium only, the first
    service only (Meticulous: hundreds of sessions; Chromatic and Percy: several browsers).
-3. **A session's console and its full network waterfall** (PostHog, LogRocket): today its timeline
-   holds errors and failed or slow requests, and search doesn't reach request paths.
-4. **Sessions filtered by what people did** ("clicked #pay", "visited /checkout then errored"),
-   as PostHog's event filters and LogRocket do; today by person, page and why.
-5. **A link to a session at a moment** (LogRocket, PostHog); today only a note can point at one.
-6. **Fonts that weren't inlined and pictures over 256 KiB in replays** still show as the page's
+2. **A flow that flakes on main set aside** (Cypress Cloud's and Buildkite's flaky-test
+   management): a change's flake where main never flaked is said and not held (#2163), but a flow
+   flaky on main itself still runs at every head and can still hold a change when it fails twice.
+3. **Fonts that weren't inlined and pictures over 256 KiB in replays** still show as the page's
    fallback and grey boxes.
-7. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
+4. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
    without a note.
+5. **Searching sessions' console lines** (LogRocket, PostHog): `q` reaches the page, the errors'
+   words and the requests' paths, not what the console said.
+6. **Funnels of more than two steps, and saved filters** (PostHog): `did` and `then` are two steps,
+   and a filter lives only in its address.
+7. **Requests to other hosts and their timing phases in the waterfall** (LogRocket, a browser's
+   network tab): roll sees only what its proxy answered, as one span each, with no DNS, connect or
+   first-byte split.
 
 Blocked on other threads or unowned:
 
