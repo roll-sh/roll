@@ -188,8 +188,8 @@ export const CHATOPS_TEMPLATES: AutomationTemplate[] = [
   },
   {
     id: "slack-preview-ready",
-    title: "Post a change's preview to Slack when it's ready",
-    description: "A message in a channel each time a change's preview is ready at a new push (roll previews), with a link to open it. Waking up or a new screenshot doesn't post again.",
+    title: "Post a pull request's preview to Slack when it's ready",
+    description: "A message in a channel each time a pull request's preview is ready at a new push (roll previews), with a link to open it. Waking up or a new screenshot doesn't post again.",
     trigger: "code",
     steps: ["slack.post"],
     integration: "slack",
@@ -209,7 +209,7 @@ export const CHATOPS_TEMPLATES: AutomationTemplate[] = [
   {
     id: "slack-preview-notes",
     title: "Preview notes as Slack threads",
-    description: "A note left on a change's preview becomes a message in a channel; replies in its thread are the note's replies, and replies on the page show in the thread (roll previews).",
+    description: "A note left on a pull request's preview becomes a message in a channel; replies in its thread are the note's replies, and replies on the page show in the thread (roll previews).",
     trigger: "code",
     steps: ["slack.note"],
     integration: "slack",
@@ -249,7 +249,7 @@ export const TEMPLATES: AutomationTemplate[] = [
             agentStart({
               target: m ? { type: "machine", machine: m.id } : { type: "any_online" },
               project: p ? { type: "id", id: p.id } : null,
-              prompt: '{{ event.data.input.prompt | default:"Look at the open work items and pick one to fix." }}',
+              prompt: '{{ event.data.input.prompt | default:"Look at the open issues and pick one to fix." }}',
             }),
           ),
           step("wait", "agent.wait", { thread: "{{ steps.start.thread }}", until: ["done", "failed", "waiting"], timeout_s: 7200, on_timeout: "continue" }),
@@ -261,7 +261,7 @@ export const TEMPLATES: AutomationTemplate[] = [
   {
     id: "weekday-triage",
     title: "Weekdays 9:00: triage new work",
-    description: "Every weekday morning an agent reads the new work items, labels and prioritises them, and leaves a summary.",
+    description: "Every weekday morning an agent reads the new issues, labels and prioritises them, and leaves a summary.",
     trigger: "schedule",
     steps: ["agent.start", "agent.wait", "notify"],
     build(ctx) {
@@ -269,7 +269,7 @@ export const TEMPLATES: AutomationTemplate[] = [
       const p = pickProject(ctx, m?.id);
       return spec(
         "Morning triage",
-        "Labels and prioritises yesterday's new work items.",
+        "Labels and prioritises yesterday's new issues.",
         { type: "schedule", cron: "0 9 * * 1-5", timezone: localZone() },
         [
           step(
@@ -282,7 +282,7 @@ export const TEMPLATES: AutomationTemplate[] = [
               worktree: false,
               title: "Triage",
               prompt:
-                "Read the work items opened since the last triage. For each: add labels, set a priority, and close duplicates with a link to the original. Finish with a short summary of what needs a person.",
+                "Read the issues opened since the last triage. For each: add labels, set a priority, and close duplicates with a link to the original. Finish with a short summary of what needs a person.",
             }),
           ),
           step("wait", "agent.wait", { thread: "{{ steps.triage.thread }}", until: ["done", "failed"], timeout_s: 3600, on_timeout: "continue" }),
@@ -295,7 +295,7 @@ export const TEMPLATES: AutomationTemplate[] = [
   {
     id: "main-breaks",
     title: "When main breaks: an agent fixes it",
-    description: "A broken-main work item starts an agent in a sandbox that finds the cause, fixes it and queues the fix to land.",
+    description: "A broken-main issue starts an agent in a sandbox that finds the cause, fixes it and queues the fix to land.",
     trigger: "code",
     steps: ["agent.start", "agent.wait", "agent.publish"],
     build(ctx) {
@@ -332,13 +332,13 @@ export const TEMPLATES: AutomationTemplate[] = [
   {
     id: "publish-when-done",
     title: "When a thread finishes: publish and land",
-    description: "Every agent that finishes its work in a worktree publishes it as a change and queues it to land.",
+    description: "Every agent that finishes its work in a worktree publishes it as a pull request and queues it to land.",
     trigger: "agent",
     steps: ["agent.publish", "agent.settle"],
     build: () =>
       spec(
         "Publish finished work",
-        "Done threads become changes in the merge queue.",
+        "Done threads become pull requests in the merge queue.",
         { type: "agent", events: ["thread.done"] },
         [
           step("publish", "agent.publish", { thread: "{{ event.data.thread.id }}", land: true }),
@@ -391,14 +391,14 @@ export const TEMPLATES: AutomationTemplate[] = [
   {
     id: "visual-review-waits",
     title: "Tell me when a visual change waits for a review",
-    description: "A notice when a change's preview looks different from main and nobody has accepted it yet (roll previews' visual review), with a link to its screenshots.",
+    description: "A notice when a pull request's preview looks different from main and nobody has accepted it yet (roll previews' visual review), with a link to its screenshots.",
     trigger: "code",
     steps: ["notify"],
     build: (ctx) => {
       const p = ctx.projects.find((x) => x.repo) ?? ctx.projects[0];
       return spec(
         "Visual changes to review",
-        "A notice for every change whose pages differ from main's.",
+        "A notice for every pull request whose pages differ from main's.",
         { type: "code", events: ["preview"], repos: p?.repo ? [p.repo] : [] },
         [
           step("tell", "notify", {
@@ -415,15 +415,15 @@ export const TEMPLATES: AutomationTemplate[] = [
   },
   {
     id: "preview-regressed",
-    title: "Tell me when a change's preview regresses against main",
-    description: "A notice once a push when a change's preview has routes slower than main's preview or errors main's doesn't have (roll previews), with how many and a link to accept or look at them.",
+    title: "Tell me when a pull request's preview regresses against main",
+    description: "A notice once a push when a pull request's preview has routes slower than main's preview or errors main's doesn't have (roll previews), with how many and a link to accept or look at them.",
     trigger: "code",
     steps: ["notify"],
     build: (ctx) => {
       const p = ctx.projects.find((x) => x.repo) ?? ctx.projects[0];
       return spec(
         "Regressions against main",
-        "A notice once a push when a change's preview regresses against main's.",
+        "A notice once a push when a pull request's preview regresses against main's.",
         { type: "code", events: ["preview"], repos: p?.repo ? [p.repo] : [] },
         [
           step("tell", "notify", {
@@ -440,15 +440,15 @@ export const TEMPLATES: AutomationTemplate[] = [
   },
   {
     id: "preview-failed",
-    title: "Tell me when a change's preview fails",
-    description: "A notice once a push when a change's preview fails (a build, its seed or release, a health check), with what went wrong and a link to the preview.",
+    title: "Tell me when a pull request's preview fails",
+    description: "A notice once a push when a pull request's preview fails (a build, its seed or release, a health check), with what went wrong and a link to the preview.",
     trigger: "code",
     steps: ["notify"],
     build: (ctx) => {
       const p = ctx.projects.find((x) => x.repo) ?? ctx.projects[0];
       return spec(
         "Failed previews",
-        "A notice once a push when a change's preview fails.",
+        "A notice once a push when a pull request's preview fails.",
         { type: "code", events: ["preview"], repos: p?.repo ? [p.repo] : [] },
         [
           step("tell", "notify", {
@@ -491,7 +491,7 @@ export const TEMPLATES: AutomationTemplate[] = [
   {
     id: "preview-note-to-jira",
     title: "Preview notes as Jira issues",
-    description: "A note left on a change's preview becomes an issue in a Jira project (Marker.io's notes to Jira), with the page and element it's about, and roll keeps which issue it is. Set your site, project and a `jira` secret (base64 of email:API token).",
+    description: "A note left on a pull request's preview becomes an issue in a Jira project (Marker.io's notes to Jira), with the page and element it's about, and roll keeps which issue it is. Set your site, project and a `jira` secret (base64 of email:API token).",
     trigger: "code",
     steps: ["webhook", "jira.track"],
     build: (ctx) => {
@@ -545,7 +545,7 @@ export const TEMPLATES: AutomationTemplate[] = [
   {
     id: "preview-note-to-asana",
     title: "Preview notes as Asana tasks",
-    description: "A note left on a change's preview becomes a task in an Asana project, with the page and element it's about. Set your project's id and an `asana` secret (a personal access token).",
+    description: "A note left on a pull request's preview becomes a task in an Asana project, with the page and element it's about. Set your project's id and an `asana` secret (a personal access token).",
     trigger: "code",
     steps: ["webhook"],
     build: (ctx) => {

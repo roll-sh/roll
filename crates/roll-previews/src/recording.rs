@@ -72,7 +72,8 @@ pub const LOG_REQUESTS: usize = crate::runtime::REQUESTS_KEPT;
 pub const LOG_BYTES: usize = 48 << 10;
 pub const SLOW_MS: u64 = 1000;
 /// What a kept session's summary says a person did (its `did`, [`LogSummary`]): at most this many
-/// distinct selectors clicked, pages visited and statuses answered, and request paths for search.
+/// distinct selectors clicked, pages visited and statuses answered (past it, the half done first
+/// and the half done last), and request paths for search.
 pub const DID_CLICKS: usize = 32;
 pub const DID_VISITS: usize = 16;
 pub const DID_STATUSES: usize = 16;
@@ -675,14 +676,16 @@ pub fn clean(bytes: &[u8], origin: Option<&str>, canvas: bool) -> Result<String,
                 *keep = selector_ok(sel) || (*pw != 0 && sel.is_empty());
             }
             Event::Key { sel, key, .. } => *keep = selector_ok(sel) && FLOW_KEYS.contains(&key.as_str()),
-            // A line as a note's error is (the last [`LOG_ERRORS`] of them, below).
+            // A line on one line, as long as the recorder sends one (the last [`LOG_ERRORS`] of
+            // them, below): what keeps it masks the preview's values in it first, then cuts it to
+            // a note's line ([`session_log`], [`for_note`]), so a cut never leaves part of a value.
             Event::Error { m, .. } => {
-                *m = crate::notes::page_line(m);
+                *m = raw_line(m);
                 *keep = !m.is_empty();
             }
             // The same, of a console's error or warning (the last [`LOG_CONSOLE`]).
             Event::Console { l, m, .. } => {
-                *m = crate::notes::page_line(m);
+                *m = raw_line(m);
                 *keep = !m.is_empty() && matches!(l.as_str(), "error" | "warn");
             }
             // A page's path as the recording's own is (the last [`LOG_NAVS`]).
@@ -720,11 +723,32 @@ fn page_path(path: &str) -> String {
     format!("/{}", path.split(['?', '#']).next().unwrap_or("").trim_start_matches('/')).chars().filter(|c| !c.is_whitespace() && !c.is_control()).take(300).collect()
 }
 
+/// The most of a page's error or console line a cleaned recording keeps (the recorder's
+/// `LINE_MAX`): what's masked before it's cut to a note's line.
+pub const LINE_RAW: usize = 2000;
+
+/// A page's line on one line, at most [`LINE_RAW`] characters.
+fn raw_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(LINE_RAW).collect()
+}
+
+/// A page's line as a kept session says it: the preview's values masked in it as it came (up to
+/// [`LINE_RAW`], ten times a note's line: a value the recorder's cut split is past the next one),
+/// then cut to a note's line.
+fn masked_line(m: &str, masks: &[String]) -> String {
+    crate::notes::page_line(&code_control::ci::mask(m, masks))
+}
+
 /// A cleaned recording as a note keeps it: without its console's lines, which only a kept
-/// session masks ([`session_log`]).
+/// session masks ([`session_log`]), its errors a note's lines.
 pub fn for_note(json: &str) -> String {
     let Ok(mut rec) = serde_json::from_str::<Recording>(json) else { return json.to_string() };
     rec.events.retain(|e| !matches!(e, Event::Console { .. }));
+    for e in &mut rec.events {
+        if let Event::Error { m, .. } = e {
+            *m = crate::notes::page_line(m);
+        }
+    }
     serde_json::to_string(&rec).unwrap_or_else(|_| json.to_string())
 }
 
@@ -772,7 +796,7 @@ pub fn session_log(json: &str, masks: Option<&[String]>, lines: &[crate::Request
     };
     for e in &mut rec.events {
         match e {
-            Event::Error { m, .. } | Event::Console { m, .. } => *m = crate::notes::page_line(&code_control::ci::mask(m, masks)),
+            Event::Error { m, .. } | Event::Console { m, .. } => *m = masked_line(m, masks),
             Event::Nav { path, .. } => *path = page_path(&code_control::ci::mask(path, masks)),
             _ => {}
         }
@@ -890,12 +914,19 @@ pub fn did(s: &LogSummary, did: &Step, then: Option<&Step>) -> bool {
 pub fn log_summary(json: &str) -> LogSummary {
     let Ok(rec) = serde_json::from_str::<Recording>(json) else { return LogSummary::default() };
     let mut s = LogSummary::default();
+    // Each distinct thing once, with its first and last time (a recording holds at most so many
+    // events: its 2 MiB bound this), then each kind cut to its most below.
     let mut did: Vec<Did> = Vec::new();
-    let mut note = |k: &str, v: &str, t: u64, most: usize| {
-        if let Some(d) = did.iter_mut().find(|d| d.k == k && d.v == v) {
-            (d.first, d.last) = (d.first.min(t), d.last.max(t));
-        } else if did.iter().filter(|d| d.k == k).count() < most {
-            did.push(Did { k: k.into(), v: v.into(), first: t, last: t });
+    let mut at: HashMap<(String, String), usize> = HashMap::new();
+    let mut most: HashMap<&'static str, usize> = HashMap::new();
+    let mut note = |k: &'static str, v: &str, t: u64, cap: usize| {
+        most.insert(k, cap);
+        match at.get(&(k.to_string(), v.to_string())) {
+            Some(&i) => (did[i].first, did[i].last) = (did[i].first.min(t), did[i].last.max(t)),
+            None => {
+                at.insert((k.to_string(), v.to_string()), did.len());
+                did.push(Did { k: k.into(), v: v.into(), first: t, last: t });
+            }
         }
     };
     let mut navs = false;
@@ -927,6 +958,23 @@ pub fn log_summary(json: &str) -> LogSummary {
     if !navs && let Some(first) = rec.events.first() {
         note("visit", &rec.path, first.t(), DID_VISITS);
         note("visit", &rec.path, rec.at, DID_VISITS);
+    }
+    // Past a kind's most, the half its person did first and the half they did last (a long
+    // session's later clicks are as much its as its first): in the order they were first done.
+    for (k, cap) in most {
+        let of: Vec<usize> = (0..did.len()).filter(|&i| did[i].k == k).collect();
+        if of.len() <= cap {
+            continue;
+        }
+        let mut keep: std::collections::HashSet<usize> = of[..cap / 2].iter().copied().collect();
+        let mut later = of[cap / 2..].to_vec();
+        later.sort_by_key(|&i| std::cmp::Reverse(did[i].last));
+        keep.extend(later.into_iter().take(cap - cap / 2));
+        let mut i = 0;
+        did.retain(|d| {
+            i += 1;
+            d.k != k || keep.contains(&(i - 1))
+        });
     }
     s.did = did;
     s
@@ -1218,5 +1266,41 @@ mod tests {
         let mut want = vec![1, 2, 3];
         want.extend((0..fit as u64).map(|k| 20 + k));
         assert_eq!(kept, want);
+    }
+
+    /// A kept session's error or console line holding one of the preview's values past where a
+    /// note's line is cut (a token after 188 characters of words) has it masked whole before the
+    /// cut: no part of it is left at the line's end.
+    #[test]
+    fn a_value_past_a_lines_cut_leaves_no_part_of_itself() {
+        let jwt = format!("eyJhbGciOiJIUzI1NiJ9.{}.sig", "x7Q".repeat(100));
+        let words = format!("auth failed for {}", "a".repeat(172));
+        let line = format!("{words} {jwt}");
+        let rec = serde_json::json!({ "v": 1, "path": "/", "at": 100, "events": [
+            { "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [] },
+            { "k": "error", "t": 10, "m": line },
+            { "k": "console", "t": 20, "l": "error", "m": line },
+        ] });
+        let json = super::clean(rec.to_string().as_bytes(), None, false).unwrap();
+        let kept: serde_json::Value = serde_json::from_str(&super::session_log(&json, Some(std::slice::from_ref(&jwt)), &[], 0)).unwrap();
+        let lines: Vec<&str> = kept["events"].as_array().unwrap().iter().filter_map(|e| e["m"].as_str()).collect();
+        assert_eq!(lines.len(), 2, "{kept}");
+        for m in lines {
+            assert!(m.chars().count() <= crate::notes::PAGE_LINE_CHARS && m.starts_with(&words), "{m}");
+            assert!(!m.contains("eyJhbGciOi"), "a part of the token is left: {m}");
+        }
+    }
+
+    /// A long session's later clicks are filtered on as its first ones are: past the most a
+    /// summary keeps, it keeps the ones its person did first and the ones they did last.
+    #[test]
+    fn a_long_sessions_last_clicks_are_still_filtered_on() {
+        let mut events = vec![serde_json::json!({ "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [] })];
+        events.extend((0..super::DID_CLICKS + 20).map(|n| serde_json::json!({ "k": "click", "t": 10 + n, "x": 1, "y": 1, "sel": format!("#b{n}") })));
+        let rec = serde_json::json!({ "v": 1, "path": "/", "at": 1000, "events": events });
+        let log = super::log_summary(&super::clean(rec.to_string().as_bytes(), None, false).unwrap());
+        let clicked = |n: usize| super::did(&log, &super::Step::parse(&format!("click:#b{n}")).unwrap(), None);
+        assert_eq!(log.did.iter().filter(|d| d.k == "click").count(), super::DID_CLICKS);
+        assert!(clicked(0) && clicked(super::DID_CLICKS + 19), "its first and its last");
     }
 }

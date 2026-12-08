@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { AlertRow } from "@/components/apps/notifications";
 import { AppShell } from "@/components/app-shell";
 import { LoadFailed } from "@/components/loading";
-import { Connecting } from "@/components/ui";
+import { Connecting } from "@/components/loading";
 import { appsApi, type OpenAlert } from "@/lib/apps-api";
 import { ApiError } from "@/lib/roll-api";
 import { pageHead } from "@/lib/head";

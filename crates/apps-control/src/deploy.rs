@@ -138,7 +138,7 @@ impl Apps {
             // An upload from a git checkout names its commit (for the list; nothing reads it).
             (_, true, _) => (revision.clone(), None, Trigger::Upload),
             (_, false, Some(img)) => {
-                Source::Image { image: img.clone() }.check()?;
+                Source::Image { image: img.clone() }.check_for(self.roll_registry_host().as_deref())?;
                 (None, Some(img), trigger)
             }
             (Source::Upload, false, None) => return Err(Error::BadRequest("this service deploys uploads: run `roll up` in its directory, or redeploy (`POST …/redeploy`) to apply variables and settings".into())),
@@ -429,16 +429,27 @@ impl Apps {
             return Err(Error::Refused(Code::ImageGone, format!("{dep} is older than what's kept to roll back to and its image was cleaned up; deploy its revision again")));
         }
         let did = old.id.clone();
+        // A template's server holds its users and passwords in its data, not in what it's
+        // deployed with: those variables stay as they are now (so a rotation still revoking an
+        // old password has nothing to wait for).
+        let sid = service.to_string();
+        let template = self.db(move |s| s.service(&sid)).await?.template.as_deref().and_then(|t| crate::template::Template::parse(t).ok());
+        let held: &[&str] = template.map_or(&[], |t| t.server_held());
         if !keep_variables && let Some(then) = self.db(move |s| s.snapshot(&did)).await? {
             let (sid, e) = (service.to_string(), env.to_string());
             let now = self.db(move |s| s.variables(&sid, &e)).await?;
-            let set: std::collections::BTreeMap<String, String> = then.vars.iter().filter(|(k, v)| now.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
-            let unset: Vec<String> = now.keys().filter(|k| !then.vars.contains_key(*k)).cloned().collect();
+            let set: std::collections::BTreeMap<String, String> = then.vars.iter().filter(|(k, v)| now.get(*k) != Some(*v) && !held.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let unset: Vec<String> = now.keys().filter(|k| !then.vars.contains_key(*k) && !held.contains(&k.as_str())).cloned().collect();
+            let kept: Vec<&str> = held.iter().copied().filter(|k| then.vars.get(*k) != now.get(*k)).collect();
             if !set.is_empty() || !unset.is_empty() {
                 let makers = self.restored_makers(service, env, &set, &then, who).await?;
                 // Sealed as they were then (and what's sealed since stays so).
                 let (sid, e, s2, u2, sealed) = (service.to_string(), env.to_string(), set.clone(), unset.clone(), then.sealed);
-                let entry = crate::Audit::service("variables.restored", service, env, actor.clone(), json!({ "from": old.id, "set": set.keys().collect::<Vec<_>>(), "unset": unset }));
+                let mut data = json!({ "from": old.id, "set": set.keys().collect::<Vec<_>>(), "unset": unset });
+                if !kept.is_empty() {
+                    data["kept"] = json!(kept);
+                }
+                let entry = crate::Audit::service("variables.restored", service, env, actor.clone(), data);
                 self.audited([entry], move |s| s.change_variables_made(&sid, &e, &s2, &u2, &sealed, &makers)).await?;
                 self.settings_changed();
             }
@@ -1296,9 +1307,10 @@ impl Apps {
                 self.db(move |s| s.set_status(&id, &[DeployStatus::Queued], DeployStatus::Building, None)).await?;
                 let sid = svc.id.clone();
                 self.check_registry(img).await?;
-                // The login goes only to the registry it's for, whatever the image names now.
-                let login = self.pull_login(&sid, img).await?;
-                let pinned = self.deps.runtime.pull(img, log, login.as_ref()).await?;
+                // The login goes only to the registry it's for, whatever the image names now; an
+                // image in roll's own registry is pinned in process first.
+                let (roll_pinned, login) = self.pull_plan(&sid, img).await?;
+                let pinned = self.deps.runtime.pull(roll_pinned.as_deref().unwrap_or(img), log, login.as_ref()).await?;
                 log.line(format!("pinned {pinned}"));
                 // A project that requires signed images: this digest's cosign signature first.
                 self.check_signed(&svc.project, &pinned, login.as_ref(), log).await?;
@@ -1647,10 +1659,10 @@ impl Apps {
             self.intercept_stale.lock().remove(&crate::env_key(&svc.id, &env.name));
             self.apply_intercept_pending(&network);
         }
-        // A MongoDB template's app user, as its variables say (`template_rotate.rs`).
-        if svc.template.as_deref() == Some("mongodb") {
+        // A MongoDB or RabbitMQ template's app user, as its variables say (`template_rotate.rs`).
+        if matches!(svc.template.as_deref(), Some("mongodb" | "rabbitmq")) {
             let (this, sid, e) = (self.clone(), svc.id.clone(), env.name.clone());
-            tokio::spawn(async move { this.mongodb_app_user(&sid, &e).await });
+            tokio::spawn(async move { this.template_app_user(&sid, &e).await });
         }
         Ok(())
     }
@@ -1932,7 +1944,8 @@ impl Apps {
     /// speaks plain HTTP to loopback (`127.0.0.1.nip.io:5000/x` passes [`Source::check`]).
     pub(crate) async fn check_registry(&self, image: &str) -> anyhow::Result<()> {
         let Some(host) = registry_host(image) else { return Ok(()) };
-        if self.cfg.allow_private {
+        // roll's own registry: resolved in process, never a tenant's choice of address.
+        if self.cfg.allow_private || self.roll_registry_of(image).is_some() {
             return Ok(());
         }
         let name = host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(h, _)| h);

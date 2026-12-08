@@ -66,7 +66,7 @@ interface Queue {
 }
 
 const change = (n: number, mine = false): Change => {
-  const [title, by, diff] = mine ? ["Your change", "you", "+1 −1"] : CHANGES[n % CHANGES.length];
+  const [title, by, diff] = mine ? ["Your pull request", "you", "+1 −1"] : CHANGES[n % CHANGES.length];
   return { n, id: `chg_${((Math.imul(n + 17, 2654435761) >>> 0) % 0xffff).toString(16).padStart(4, "0")}`, title, by, diff, bad: !mine && n % 5 === 3, mine };
 };
 
@@ -83,7 +83,7 @@ const START: Queue = {
   main: [change(5), change(4), change(2), change(1), change(0), change(15)],
   landed: 6,
   drops: 1,
-  said: "testing 3 changes together",
+  said: "testing 3 pull requests together",
 };
 
 type Action = { type: "tick" } | { type: "push" };
@@ -136,7 +136,7 @@ function advance(q: Queue, action: Action): Queue {
   };
 }
 
-const count = (n: number) => `${n} change${n === 1 ? "" : "s"}`;
+const count = (n: number) => `${n} pull request${n === 1 ? "" : "s"}`;
 
 /**
  * roll code's merge queue, working: changes arrive from agents and people, the queue takes the
@@ -179,7 +179,7 @@ export function MergeQueue({ className }: { className?: string }) {
                 className="inline-flex items-center gap-1.5 rounded-lg border border-line-2 px-2.5 py-1.5 text-[12px] text-fg transition duration-150 hover:bg-panel-2 active:scale-[0.97]"
               >
                 <GitPullRequestArrow className="size-3.5 text-accent" strokeWidth={1.5} />
-                Push a change
+                Open a pull request
               </button>
             }
           >

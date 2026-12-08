@@ -4,8 +4,8 @@ import { Link } from "@/components/link";
 import { useSession } from "@/lib/accounts-session";
 import { managesOrg } from "@/lib/orgs-api";
 import { scopedOrg, setScope, useOrgs, type Scope } from "@/lib/org-scope";
-import { Monogram } from "../repo/avatar";
-import { useDismiss, walkArrows } from "../ui";
+import { Portrait } from "../repo/avatar";
+import { useDismiss, walkArrows } from "../menu-keys";
 
 const row = "flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-[12.5px] transition-colors hover:bg-fg/[0.05]";
 
@@ -51,7 +51,7 @@ export function OrgSwitcher() {
         aria-label={`Context: ${name}. Switch`}
         className={`flex h-7 w-full min-w-0 items-center gap-2 rounded-md px-1.5 text-left transition-colors hover:bg-fg/[0.04] ${open ? "bg-fg/[0.05]" : ""}`}
       >
-        <Monogram name={org ? org.name : me} size={18} org={!!org} />
+        <Portrait name={org ? org.name : me} size={18} org={!!org} />
         <span title={name} className="min-w-0 flex-1 truncate text-[12.5px] font-medium">
           {name}
         </span>
@@ -62,12 +62,12 @@ export function OrgSwitcher() {
         role="menu"
         aria-label="Switch context"
         inert={!open}
-        className={`absolute top-[calc(100%-4px)] inset-x-0 z-30 origin-top rounded-xl border border-line-2 bg-popover p-1 shadow-pop inset-shadow-highlight transition-[opacity,transform] duration-150 ease-out-soft motion-reduce:transition-none ${
+        className={`absolute top-[calc(100%-4px)] inset-x-0 z-30 origin-top rounded-xl border border-line-2 bg-popover p-1 shadow-pop inset-shadow-highlight transition-[opacity,scale] duration-150 ease-out-soft motion-reduce:transition-none ${
           open ? "scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0"
         }`}
       >
         <button type="button" role="menuitemradio" aria-checked={!org} onClick={() => pick("personal")} className={row}>
-          <Monogram name={me} size={18} />
+          <Portrait name={me} size={18} />
           <span className="min-w-0 flex-1 truncate">{me}</span>
           <span className="text-[10.5px] text-subtle">personal</span>
           <Check className={`size-3.5 text-accent ${org ? "invisible" : ""}`} strokeWidth={1.5} />
@@ -76,7 +76,7 @@ export function OrgSwitcher() {
         <div className="max-h-56 overflow-y-auto [scrollbar-width:none]">
           {s.orgs.map((o) => (
             <button key={o.id} type="button" role="menuitemradio" aria-checked={org?.id === o.id} onClick={() => pick(o.id as Scope)} className={row}>
-              <Monogram name={o.name} size={18} org />
+              <Portrait name={o.name} size={18} org />
               <span title={o.name} className="min-w-0 flex-1 truncate">
                 {o.display_name || o.name}
                 {/* Two orgs can share a display name: their handles tell them apart. */}

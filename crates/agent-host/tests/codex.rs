@@ -175,6 +175,8 @@ fn session_config(cwd: &Path) -> SessionConfig {
         env: Vec::new(),
         mcp: Vec::new(),
         instructions: None,
+        isolated: false,
+        provider: None,
     }
 }
 
@@ -274,6 +276,7 @@ fn event_json(e: &ProviderEvent) -> Value {
         ProviderEvent::TurnEnded(TurnEnd::Failed(m)) => json!({ "turn_ended": { "failed": m } }),
         // `checked_at` is the clock's: left out so goldens stay put.
         ProviderEvent::UsageLimits(l) => json!({ "usage_limits": { "windows": l.windows, "plan": l.plan } }),
+        ProviderEvent::PlanLimit { resets_at } => json!({ "plan_limit": resets_at }),
         ProviderEvent::Exited { error } => json!({ "exited": error }),
     }
 }
@@ -395,6 +398,25 @@ async fn simple() {
     assert_eq!(turn["summary"], "detailed");
     assert_eq!(turn["collaborationMode"], json!({ "mode": "default", "settings": { "model": "gpt-6-luna" } }));
     assert_eq!(turn["input"], json!([{ "type": "text", "text": "Respond with the following text: fixture simple ok", "text_elements": [] }]));
+}
+
+/// A bot's session (docs/code/bots.md §7.1): the checkout isn't trusted, so its `.codex/` config
+/// doesn't load and its `AGENTS.md` isn't read; roll's MCP server is still there.
+#[tokio::test]
+async fn an_isolated_session_runs_without_project_trust() {
+    let mut cwd = None;
+    let mut h = Harness::open_with("simple", |c| {
+        c.isolated = true;
+        c.mcp = vec![agent_host::provider::McpServer { name: "roll".into(), url: "http://localhost:9/v1/code/mcp".into(), headers: vec![] }];
+        cwd = Some(c.cwd.to_string_lossy().into_owned());
+    })
+    .await;
+    assert_eq!(h.turn("Respond with the following text: fixture simple ok").await, TurnEnd::Completed);
+    let (_, log) = h.finish().await;
+    let start = sent(&log, "thread/start")[0];
+    assert_eq!(start["config"]["projects"], json!({ cwd.unwrap(): { "trust_level": "untrusted" } }));
+    assert_eq!(start["config"]["project_doc_max_bytes"], 0);
+    assert_eq!(start["config"]["mcp_servers.roll"]["url"], "http://localhost:9/v1/code/mcp");
 }
 
 #[tokio::test]

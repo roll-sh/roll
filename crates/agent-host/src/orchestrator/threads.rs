@@ -6,7 +6,7 @@
 //! `CheckpointRollbackService.ts` (restore files, mark later runs rolled back, roll the provider
 //! back natively or start it fresh with a summary).
 
-use super::{Fail, Host, NativeRef, Private, QueuedOnGithub, Res, Rt, Transfer, handoff, now, suffix};
+use super::{BotPrivate, Fail, Host, NativeRef, Private, QueuedOnGithub, Res, Rt, Transfer, handoff, now, suffix};
 use crate::git;
 use crate::provider::{ForkAt, ForkFrom, RollbackStyle};
 use agent_proto::*;
@@ -89,6 +89,7 @@ impl Host {
             updated_at: at,
             archived_at: None,
             inbox: Box::default(),
+            private_to: None,
         };
         self.store.put_thread_state(&id, &Private { auto_title, ..Private::default() })?;
         let in_worktree = thread.worktree.is_some();
@@ -104,6 +105,128 @@ impl Host {
             }
         }
         Ok(Reply::Created { id: id.0 })
+    }
+
+    /// A roll bot's turn (`bot.start`): a new thread in a worktree on `branch`, or the next run
+    /// of the session's thread from an earlier turn, its provider restarted so it takes this
+    /// turn's MCP server (and token).
+    /// A bot's turn (`bot.start`): its thread goes on, or a new one starts on `branch` in a worktree
+    /// of the repo's project. A lead's (`lead`) gets no checkout at all: an empty directory of its
+    /// own under the daemon's `leads` project, which is no repository.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn bot_start(&self, spec: NewThread, prompt: String, thread: Option<ThreadId>, branch: String, mut bot: BotPrivate, lead: bool, private_to: Option<String>) -> Res<Reply> {
+        // A lead starts no agents (docs/code/bots.md §7.5): it writes no code, and neither would they.
+        if lead {
+            bot.agents = 0;
+        }
+        bot.agents = bot.agents.min(super::tasks::BOT_AGENTS_MAX);
+        if prompt.trim().is_empty() {
+            return Err(Fail::Invalid("the prompt is empty".into()));
+        }
+        if let Some(pool) = &bot.pool {
+            self.pool_use(&spec.provider, pool)?;
+        }
+        if let Some(id) = thread.filter(|id| self.store.thread_state::<Private>(id).ok().flatten().is_some_and(|p| p.bot.is_some())) {
+            let mut rt = self.lock(&id).await?;
+            if rt.active.is_some() {
+                return Err(Fail::Conflict("the bot's thread is still running".into()));
+            }
+            rt.private.bot = Some(bot);
+            rt.thread.private_to = private_to;
+            rt.thread.provider = spec.provider;
+            rt.thread.model = spec.model;
+            rt.thread.effort = spec.effort;
+            self.save_private(&rt)?;
+            self.close_session(&mut rt).await;
+            self.start_run(&mut rt, crate::provider::TurnInput { text: prompt, attachments: vec![] }).await?;
+            return Ok(Reply::Created { id: id.0 });
+        }
+        self.offered(&spec.provider)?;
+        let id = ThreadId::from_suffix(&suffix());
+        let title = spec.title.unwrap_or_default();
+        let (project, path, worktree) = if lead {
+            let project = self.leads_project().await?;
+            let dir = Path::new(&project.path).join(id.as_str());
+            tokio::fs::create_dir_all(&dir).await.map_err(|e| Fail::Internal(anyhow::anyhow!("making {}: {e}", dir.display())))?;
+            let path = dir.to_str().ok_or_else(|| Fail::Invalid("the data directory is not UTF-8".into()))?.to_string();
+            (project, path, None)
+        } else {
+            let project = self.project(&spec.project)?;
+            if !git::valid_branch(&branch) {
+                return Err(Fail::Invalid(format!("{branch:?} isn't a branch name")));
+            }
+            let repo = Path::new(&project.path);
+            if git::root(repo).await.is_none() || git::head(repo).await?.is_none() {
+                return Err(Fail::Invalid(format!("{} has no commits to work from", project.path)));
+            }
+            let path = self.worktree_path(project.id.as_str(), id.as_str());
+            let base = git::worktree_base(repo).await?.ok_or_else(|| Fail::Invalid("the repository has no commits yet".into()))?;
+            if git::branch_exists(repo, &branch).await? {
+                git::worktree_checkout(repo, &path, &branch).await?;
+            } else {
+                git::worktree_add(repo, &path, &branch, &base).await?;
+            }
+            let path = path.to_str().ok_or_else(|| Fail::Invalid("the data directory is not UTF-8".into()))?.to_string();
+            let worktree = Worktree { path: path.clone(), branch, base, removed_at: None };
+            (project, path, Some(worktree))
+        };
+        let at = now();
+        let thread = Thread {
+            id: id.clone(),
+            project: project.id.clone(),
+            title,
+            provider: spec.provider,
+            model: spec.model,
+            effort: spec.effort,
+            options: spec.options,
+            runtime_mode: spec.runtime_mode,
+            interaction_mode: spec.interaction_mode,
+            cwd: path,
+            worktree,
+            status: ThreadStatus::Idle,
+            lineage: None,
+            orchestrator: false,
+            active_run: None,
+            queued: Vec::new(),
+            run_count: 0,
+            pending_requests: 0,
+            diff: None,
+            plan_ready: false,
+            activity: None,
+            usage: Usage::default(),
+            context: None,
+            error: None,
+            change: None,
+            work: None,
+            created_at: at,
+            updated_at: at,
+            archived_at: None,
+            inbox: Box::default(),
+            private_to: private_to.clone(),
+        };
+        self.store.put_thread_state(&id, &Private { bot: Some(bot), ..Private::default() })?;
+        self.put(vec![Entity::Thread(thread)])?;
+        if !lead {
+            self.setup_worktree(&project.id, &id).await;
+        }
+        let mut rt = self.lock(&id).await?;
+        if let Err(Fail::Internal(e)) = self.start_run(&mut rt, crate::provider::TurnInput { text: prompt, attachments: vec![] }).await {
+            return Err(Fail::Internal(e));
+        }
+        Ok(Reply::Created { id: id.0 })
+    }
+
+    /// The project leads' turns run under: `<home>/leads`, made the first time, never a
+    /// repository (a lead writes no code, docs/code/bots.md §7.5).
+    async fn leads_project(&self) -> Res<Project> {
+        let dir = self.config.home.join("leads");
+        tokio::fs::create_dir_all(&dir).await.map_err(|e| Fail::Internal(anyhow::anyhow!("making {}: {e}", dir.display())))?;
+        let dir = dir.to_str().ok_or_else(|| Fail::Invalid("the data directory is not UTF-8".into()))?.to_string();
+        let id = match self.project_add(dir, Some("Bots' leads".into()), None, None).await? {
+            Reply::Created { id } => ProjectId(id),
+            other => return Err(Fail::Internal(anyhow::anyhow!("adding the leads' project answered {other:?}"))),
+        };
+        self.project(&id)
     }
 
     /// A worktree for a thread on a new `roll/<slug>` branch at `base` (unset: the project's HEAD,
@@ -282,6 +405,8 @@ impl Host {
             updated_at: at_ms,
             archived_at: None,
             inbox: Box::default(),
+            // A fork of a bot's private chat is as private.
+            private_to: s.private_to.clone(),
         };
         // Nothing is forked yet: the fork's first session forks the parent's native conversation
         // when it can, else hands the summary over (T3's lazy fork resolution).
@@ -740,6 +865,7 @@ mod tests {
             usage: Usage::default(),
             context: None,
             error: None,
+            limit: None,
         }
     }
 

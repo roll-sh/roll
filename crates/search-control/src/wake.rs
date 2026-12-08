@@ -250,6 +250,7 @@ impl LifecycleHooks for ControlHooks {
             c.note_loaded(&cluster.name, true).await;
             // Loaded, its scheduler runs its jobs.
             c.note_wake_at(&cluster.name, None).await;
+            c.pause_stream_wakes(&cluster.name).await;
             // A load with `branch_of` marked what the branch inherited (or failed): no later one
             // marks again. Should this fail, the next load finds the marker and leaves it.
             if cluster.config.branch_of.is_some()
@@ -280,6 +281,7 @@ impl LifecycleHooks for ControlHooks {
             let st = cluster.state();
             c.note_wake_at(&cluster.name, search_es::opensearch::jobs::next_due(cluster, &st)).await;
             c.note_suggestions(&cluster.name, &st).await;
+            c.note_stream_wakes(cluster, &st).await;
         }
     }
 }

@@ -17,7 +17,7 @@ const repo = (name: string, o: { visibility?: "public" | "private"; mirror?: boo
 describe("an owner's page", () => {
   it("gives each viewer their tabs, and Overview for a tab they don't have", () => {
     const reader = { member: false, manager: false };
-    expect(ownerTabs({ kind: "user" }, reader)).toEqual(["overview", "repositories"]);
+    expect(ownerTabs({ kind: "user" }, reader)).toEqual(["overview", "repositories", "stars"]);
     expect(ownerTabs({ kind: "org" }, reader)).toEqual(["overview", "repositories"]);
     expect(ownerTabs({ kind: "org" }, { member: true, manager: false })).toEqual(["overview", "repositories", "projects", "people"]);
     const tabs = ownerTabs({ kind: "org" }, { member: true, manager: true });
@@ -42,7 +42,7 @@ describe("an owner's page", () => {
     expect(names({ sort: "name" })).toEqual(["api", "linux", "vault", "web"]);
     expect(names({ sort: "merges", type: "public" })).toEqual(["api", "web", "linux"]);
     // Unknown values fall back to the defaults, which the URL leaves out.
-    expect(readFilter({ type: "forks", sort: "stars" })).toEqual({ q: "", language: "", type: "all", sort: "updated" });
+    expect(readFilter({ type: "forks", sort: "size" })).toEqual({ q: "", language: "", type: "all", sort: "updated" });
     expect(filterQuery(readFilter({ q: " api ", language: "Rust", sort: "name" }))).toBe("?tab=repositories&q=api&language=Rust&sort=name");
   });
 });

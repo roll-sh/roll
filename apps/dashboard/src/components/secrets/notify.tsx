@@ -1,6 +1,6 @@
 import { Bell, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useDismiss } from "@/components/ui";
+import { useDismiss } from "@/components/menu-keys";
 import { createIntegrationsApi, type ChatInstall } from "@/lib/integrations-api";
 import { call } from "@/lib/roll-api";
 import type { Environment, SecretsApi, SecretsNotification } from "@/lib/secrets-api";

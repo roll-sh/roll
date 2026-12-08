@@ -648,7 +648,7 @@ cargo run -p rolld                                             # API + git on :7
 cargo run -p roll-cli -- code owners create acme --org
 cargo run -p roll-cli -- code create acme/web -d "Storefront"
 git push http://127.0.0.1:7070/git/acme/web.git main           # pushing to main lands
-cargo run -p roll-cli -- code land acme/web --base main -m "Fix typo" README.md   # no checkout
+cargo run -p roll-cli -- land -R acme/web -m "Fix typo" README.md                # no checkout
 id=$(cargo run -q -p roll-cli -- code work claim acme/web --agent a7)            # exits 3 when there's no work
 cargo run -p roll-cli -- code watch acme/web                   # one line per landing
 ```

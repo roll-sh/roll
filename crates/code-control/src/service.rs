@@ -123,6 +123,7 @@ impl Code {
             url: None,
             created_at: now(),
             repos_count: 0,
+            show_usage: false,
         };
         if !self.db.insert_owner(&o)? {
             return Err(Error::Conflict(format!("{} is taken", o.name)));
@@ -147,6 +148,8 @@ impl Code {
     pub fn owns(caller: &Caller, owner_id: &str) -> bool {
         match caller {
             Caller::Admin => true,
+            // A bot owns nothing, not even its owner (docs/code/bots.md §4.1).
+            Caller::Owner { bot: Some(_), .. } => false,
             Caller::Owner { id, orgs, .. } => id == owner_id || orgs.get(owner_id).is_some_and(|o| o.manages),
             Caller::App { .. } | Caller::Anonymous => false,
         }
@@ -168,7 +171,7 @@ impl Code {
     /// owner, or an org member with `admin` on its repos, never an agent's token. As an error.
     pub fn check_manage(&self, caller: &Caller, r: &RepoRow) -> Result<()> {
         self.check_write(caller, r)?;
-        if Self::repo_permission(caller, &r.owner_id) != Some(crate::RepoPermission::Admin) {
+        if Self::permission_on(caller, r) != Some(crate::RepoPermission::Admin) {
             return Err(Error::Forbidden(format!("only {}'s admins change {}'s settings", r.owner, r.full_name())));
         }
         match caller.agent() {
@@ -191,18 +194,39 @@ impl Code {
         self.check_manages_owner(caller, &o, "change")?;
         let s = |k: &str| patch.get(k).and_then(Value::as_str).map(|v| v.trim().chars().take(500).collect::<String>());
         let display = s("display_name").filter(|d| !d.is_empty());
-        self.db.update_owner(&o.id, display.as_deref(), s("bio").as_deref(), s("url").as_deref())?;
+        let show_usage = match patch.get("show_usage") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return Err(Error::Invalid("show_usage must be true or false".into())),
+        };
+        self.db.update_owner(&o.id, display.as_deref(), s("bio").as_deref(), s("url").as_deref(), show_usage)?;
         self.owner_or_404(name)
     }
 
     pub fn create_token(&self, caller: &Caller, owner: &str, name: &str) -> Result<Value> {
         let o = self.owner_or_404(owner)?;
         self.check_manages_owner(caller, &o, "create tokens for")?;
-        let token = new_token();
         let name = if name.trim().is_empty() { "token" } else { name.trim() };
+        // A token named `agent:<handle>` is a bot's: the bot must exist (docs/code/bots.md §4.1).
+        let bot = match name.strip_prefix("agent:") {
+            None => None,
+            Some(h) => {
+                let h = h.trim();
+                match crate::bots::bot_by_handle(self.db.sql(), &o.id, h)? {
+                    Some(b) => Some(b),
+                    None => return Err(Error::Coded(400, "no_bot", format!("There's no bot named {h}. Make it first: Bots → New bot."))),
+                }
+            }
+        };
+        let name = match &bot {
+            Some(b) => format!("agent:{}", b.handle),
+            None => name.to_string(),
+        };
+        let name = name.as_str();
+        let token = new_token();
         let id = crate::new_id("tok");
         let prefix: String = token.chars().take(8).collect();
-        self.db.insert_token(&hash_token(&token), &id, &prefix, &o.id, name)?;
+        self.db.insert_token(&hash_token(&token), &id, &prefix, &o.id, name, bot.as_ref().map(|b| b.id.as_str()))?;
         Ok(json!({ "token": token, "id": id, "prefix": prefix, "name": name, "owner": o.name, "created_at": now() }))
     }
 
@@ -270,7 +294,7 @@ impl Code {
         match caller {
             // A review app reads the repos it's installed on (private ones too).
             Caller::App { owner_id, repos, .. } if *owner_id == r.owner_id && (repos.is_empty() || repos.contains(&r.id)) => true,
-            _ => r.visibility == Visibility::Public || Self::repo_permission(caller, &r.owner_id).is_some(),
+            _ => r.visibility == Visibility::Public || Self::permission_on(caller, r).is_some(),
         }
     }
 
@@ -313,7 +337,7 @@ impl Code {
 
     pub fn check_write(&self, caller: &Caller, r: &RepoRow) -> Result<()> {
         match caller {
-            _ if Self::repo_permission(caller, &r.owner_id) >= Some(crate::RepoPermission::Write) => Ok(()),
+            _ if Self::permission_on(caller, r) >= Some(crate::RepoPermission::Write) => Ok(()),
             Caller::Anonymous => Err(Error::Unauthorized),
             _ => Err(Error::Forbidden(format!("no write access to {}", r.full_name()))),
         }
@@ -387,6 +411,7 @@ impl Code {
             id: new_id("repo"),
             owner_id: owner.id.clone(),
             owner: owner.name.clone(),
+            owner_kind: owner.kind,
             name,
             description: s("description").map(|d| d.trim().chars().take(350).collect::<String>()).filter(|d| !d.is_empty()),
             visibility,
@@ -426,6 +451,8 @@ impl Code {
         let mut r = self.writable(caller, owner, name)?;
         self.check_manage(caller, &r)?;
         let s = |k: &str| patch.get(k).and_then(Value::as_str);
+        // Read before anything is written: a bad topic changes nothing.
+        let topics = patch.get("topics").map(crate::stars::topics).transpose()?;
         if let Some(n) = s("name") {
             let n = names::repo(n).map_err(Error::Unprocessable)?;
             if n != r.name {
@@ -462,7 +489,7 @@ impl Code {
         if let Some(b) = s("default_branch") {
             r.default_branch = names::branch(b).map_err(Error::Invalid)?;
         }
-        self.db.update_repo_settings(&r)?;
+        self.db.update_repo(&r, topics.as_deref())?;
         self.repo_by_id(&r.id)
     }
 
@@ -516,7 +543,14 @@ impl Code {
         format!("{}/{}", self.config.web_url.trim_end_matches('/'), r.full_name())
     }
 
-    pub async fn repo_view(&self, r: &RepoRow) -> Result<Repo> {
+    /// `r` as `caller` sees it. A list of repos goes through [`Code::repo_views`], which reads
+    /// their stars and topics once for all of them.
+    pub async fn repo_view(&self, caller: &Caller, r: &RepoRow) -> Result<Repo> {
+        self.repo_with(r, &self.repo_extras(caller, &[r.id.as_str()])?).await
+    }
+
+    pub(crate) async fn repo_with(&self, r: &RepoRow, extras: &crate::stars::Extras) -> Result<Repo> {
+        let (stars_count, viewer_starred, topics) = extras.of(&r.id);
         let head = self.head(r)?;
         let (head_git, generation) = match &head {
             Some(h) => (
@@ -538,6 +572,7 @@ impl Code {
         Ok(Repo {
             id: r.id.clone(),
             owner: r.owner.clone(),
+            owner_kind: r.owner_kind,
             name: r.name.clone(),
             full_name: r.full_name(),
             description: r.description.clone(),
@@ -559,6 +594,9 @@ impl Code {
             languages,
             readme,
             stats,
+            stars_count,
+            viewer_starred,
+            topics,
         })
     }
 
@@ -624,6 +662,7 @@ impl Code {
 
     /// The changeset a write names, or a new one written from files.
     pub async fn write(&self, r: &RepoRow, caller: &Caller, w: &WriteFiles) -> Result<ChangesetId> {
+        Code::refuse_lead_code(caller)?;
         if let Some(id) = &w.changeset {
             return Ok(self.store.resolve_or_404(&r.id, id)?);
         }
@@ -680,6 +719,9 @@ impl Code {
                 NewChangeset { base, other_parents: Vec::new(), author, committer: None, message: message.to_string(), edits },
             )
             .await?;
+        if let Some(b) = caller.bot() {
+            self.record_bot_write(&r.id, &cs_id(&id), &b.bot.id);
+        }
         Ok(id)
     }
 
@@ -714,7 +756,7 @@ impl Code {
         let branch = ref_name.map(str::to_string).unwrap_or_else(|| r.default_branch.clone());
         if r.land_policy == LandPolicy::Queue && branch == r.default_branch {
             if !bypass {
-                return self.land_via_queue(r, caller, cs, Lane::Normal, None).await;
+                return self.land_via_queue(r, caller, cs, Lane::Normal, None, None).await;
             }
             self.audit_bypass(r, caller, None, &cs, &branch)?;
         } else if branch == r.default_branch {
@@ -729,7 +771,10 @@ impl Code {
             }
         }
         match self.land(r, Some(&branch), cs, None).await? {
-            LandOutcome::Landed(l) => Ok(landed_json(&l)),
+            LandOutcome::Landed(l) => {
+                self.landed_by(self.credit(caller).as_ref(), r, &l);
+                Ok(landed_json(&l))
+            }
             LandOutcome::Conflict(c) => Err(Error::LandConflict(conflict_json(&c, &branch))),
         }
     }
@@ -821,6 +866,11 @@ impl Code {
 
     fn emit_work(&self, w: &WorkItem) {
         self.emit(&w.repo_id, "work", serde_json::to_value(w).unwrap_or_default());
+        if matches!(w.state, WorkState::Done | WorkState::Closed)
+            && let Err(e) = self.blocker_finished(&w.id)
+        {
+            tracing::warn!(work = %w.id, error = %e, "bots: waking the issues that waited for this one");
+        }
     }
 
     /// Where a change's head left the default branch: its merge base, so a branch with several
@@ -858,6 +908,7 @@ impl Code {
         trusted: bool,
         start_work: bool,
     ) -> Result<Change> {
+        Code::refuse_lead_code(caller)?;
         let w: WriteFiles = serde_json::from_value(input.clone()).map_err(|e| Error::Invalid(e.to_string()))?;
         let s = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim);
         let title = s("title").filter(|t| !t.is_empty()).map(str::to_string).or_else(|| w.message.as_deref().map(|m| m.lines().next().unwrap_or("").trim().to_string())).filter(|t| !t.is_empty()).ok_or_else(|| Error::Invalid("title is required".into()))?;
@@ -1091,6 +1142,7 @@ impl Code {
         self.emit_change(&self.change_or_404(&c.id)?);
         match self.land(r, None, head, Some(&c.id)).await {
             Ok(LandOutcome::Landed(l)) => {
+                self.landed_by(self.credit(caller).as_ref(), r, &l);
                 self.mark_landed(c, &l)?;
                 Ok(landed_json(&l))
             }
@@ -1187,13 +1239,17 @@ impl Code {
         {
             check.summary = Some(s.chars().take(4000).collect());
         }
-        let Some(mut promised) = self.db.upsert_check(&c.id, head, &check)? else {
+        let Some((mut promised, wake, kept)) = self.db.upsert_check(&c.id, head, &check)? else {
             return Err(Error::Conflict(format!("change {} moved past {}; report the check for its current head", c.number, head.unwrap_or_default())));
         };
         let check = self.db.checks(&c.id)?.into_iter().find(|k| k.name == check.name && k.source == check.source).unwrap_or(check);
         self.emit_kept(&mut promised, &c.repo_id, "check", json!({ "change": c.id, "check": check }));
         let c = self.change_or_404(&c.id)?;
         self.emit_change_kept(&mut promised, &c);
+        crate::bots::comments::emit_comments(self, &mut promised, kept);
+        for o in wake {
+            self.wake_automations(&o);
+        }
         Ok(c)
     }
 

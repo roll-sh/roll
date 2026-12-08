@@ -3,7 +3,6 @@ import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { WaitingApprovals } from "./access/waiting";
 import { AgentsControl } from "./agents/agents-control";
-import { AskPanel } from "./ask";
 import { ShellDialogSheet as DialogSheet } from "./lazy-dialogs";
 import { useModal } from "./use-modal";
 import { InShell } from "./shell-context";
@@ -14,16 +13,14 @@ import { MarkLogo } from "./mark-state";
 import { ReauthDialog } from "./reauth-dialog";
 import { Link } from "@/components/link";
 import { useSession } from "@/lib/accounts-session";
-import { findJumps, jumpTargets, type JumpAction } from "@/lib/jump";
-import { useKnownEnvs } from "@/lib/known-envs";
-import { recentJumps, rememberPlace, useRecentPlaces } from "@/lib/recent-places";
-import { showAgents } from "@/lib/agents-surface";
+import { PanelLinks, ROOM, useDocked, useHostsPanel } from "@/lib/bots-panel";
+import { rememberPlace } from "@/lib/recent-places";
 import { useUnreachableSince } from "@/lib/reach";
-import { useWorkspace } from "@/lib/workspace-store";
 import { ROLL_API } from "@/lib/roll-api";
 import { ConfirmHost } from "./confirm-dialog";
-import { NewProjectHost, openNewProject } from "./workspace/new-project-open";
-import { signOutHere } from "./workspace/account";
+import { NewProjectHost } from "./workspace/new-project-open";
+import { NewBotHost } from "./bots/new-bot-open";
+import { PaletteAsk } from "./palette-ask";
 import { Sidebar } from "./workspace/sidebar";
 
 /**
@@ -51,6 +48,13 @@ export function AppShell({
   children: ReactNode;
 }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
+  // What opened ⌘K, so closing it gives focus back there (its field takes focus before Base UI
+  // notes what had it, which then lands on the page's body).
+  const opener = useRef<HTMLElement | null>(null);
+  const notePaletteOpener = (from?: HTMLElement | null) => {
+    const el = from ?? document.activeElement;
+    opener.current = el instanceof HTMLElement && el !== document.body ? el : null;
+  };
   const [drawer, setDrawer] = useState(false);
   const pathname = useLocation({ select: (l) => l.pathname });
   // ⌘K's Recent (lib/recent-places.ts): every page opened, with its query.
@@ -60,24 +64,44 @@ export function AppShell({
   const column = full ? "" : wide ? "max-w-[1480px]" : "max-w-6xl";
 
   useEffect(() => setDrawer(false), [pathname]);
+  // The teammate panel docks beside the page (components/bots/teammate-host.tsx, at the document's
+  // root so pages come and go under it): the frame makes room for it from 1400 px (where the page keeps
+  // 700 px beside the sidebar; narrower, it floats over the page), and a bot opened
+  // from the phone's drawer closes the drawer.
+  useHostsPanel();
+  const docked = useDocked(pathname);
+  useEffect(() => {
+    if (docked) setDrawer(false);
+  }, [docked]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // The agents take ⌘K for their own palette while they're showing (they call preventDefault).
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && !e.defaultPrevented) {
         e.preventDefault();
-        setPaletteOpen((o) => !o);
+        setPaletteOpen((o) => {
+          if (!o) notePaletteOpener();
+          return !o;
+        });
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const sidebar = <Sidebar onSearch={() => setPaletteOpen(true)} />;
+  const sidebar = (
+    <Sidebar
+      onSearch={(from) => {
+        notePaletteOpener(from);
+        setPaletteOpen(true);
+      }}
+    />
+  );
 
   return (
     <InShell.Provider value={true}>
     <LucideProvider strokeWidth={1.5}>
+      <PanelLinks.Provider value={true}>
       <div data-agents className={`flex w-full ${bleed ? "h-svh overflow-hidden" : "min-h-svh"}`}>
         {/* The first stop for a keyboard: past the sidebar and the top bar, to the page. */}
         <a href="#main" className="sr-only rounded-md bg-panel px-3 py-1.5 text-[12.5px] text-fg shadow-pop focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50">
@@ -130,10 +154,17 @@ export function AppShell({
             )}
           </div>
         </div>
+        {/* Room for the docked teammate panel: it grows with the panel's slide (the same 260 ms), so the page narrows in step. */}
+        <div
+          aria-hidden
+          className={`hidden shrink-0 transition-[width] duration-[260ms] motion-reduce:transition-none min-[1400px]:block ${docked ? "ease-drawer" : "ease-[cubic-bezier(0.4,0,0.2,1)]"}`}
+          style={{ width: docked ? ROOM : 0 }}
+        />
 
         {drawer && <PhoneNav onClose={() => setDrawer(false)}>{sidebar}</PhoneNav>}
 
         <NewProjectHost />
+        <NewBotHost />
         <ConfirmHost />
         <ReauthDialog />
         <GoKeys />
@@ -144,6 +175,7 @@ export function AppShell({
           open={paletteOpen}
           onClose={() => setPaletteOpen(false)}
           label="Ask roll"
+          finalFocus={() => (opener.current?.isConnected ? opener.current : null)}
           viewportClassName="fixed inset-0 z-[125] flex items-start justify-center overflow-y-auto px-4 pt-[18vh]"
           className="relative w-full max-w-xl"
         >
@@ -153,6 +185,7 @@ export function AppShell({
           <PaletteAsk onClose={() => setPaletteOpen(false)} />
         </DialogSheet>
       </div>
+      </PanelLinks.Provider>
     </LucideProvider>
     </InShell.Provider>
   );
@@ -211,30 +244,3 @@ function SecondFactorNotice() {
   );
 }
 
-/** ⌘K: go to a page, a project's page or a resource by name, or do one of the shell's actions (lib/jump.ts), or ask roll. */
-function PaletteAsk({ onClose }: { onClose: () => void }) {
-  const ws = useWorkspace();
-  const session = useSession();
-  const navigate = useNavigate();
-  const envs = useKnownEnvs();
-  const targets = useMemo(() => jumpTargets(ws.projects, ws.inventory, ws.kinds, envs), [ws.projects, ws.inventory, ws.kinds, envs]);
-  const places = useRecentPlaces();
-  const here = useLocation({ select: (l) => l.pathname + (l.searchStr ?? "") });
-  const act: Record<JumpAction, () => void> = {
-    "new-project": openNewProject,
-    "agent-settings": () => showAgents({ kind: "settings", target: "owner" }),
-    "sign-out": () => void signOutHere(session.status === "signed_in").then(() => navigate({ href: "/signin" })),
-  };
-  return (
-    <AskPanel
-      autoFocus
-      jumps={(q) => (q.trim() ? findJumps(targets, q) : recentJumps(targets, places, here))}
-      onEscape={onClose}
-      onJump={(j) => {
-        onClose();
-        if ("href" in j) void navigate({ href: j.href });
-        else act[j.action]();
-      }}
-    />
-  );
-}

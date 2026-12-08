@@ -1087,7 +1087,7 @@ origins (browser search), once they're on main.
 | PUT | `/v1/search/clusters/{id}/remotes/{alias}` | link another cluster of the same owner as remote `alias` (above): `{cluster, skip_unavailable?, access?}` or `{cluster, skip_unavailable?, api_key}` → `{alias, cluster, cluster_id, mode, proxy_address, key_id, minted, skip_unavailable?}`; 404 for a cluster the caller can't link to, missing or not. `admin` on both clusters for roll-access |
 | DELETE | `/v1/search/clusters/{id}/remotes/{alias}` | unlink: the remote's settings and credentials go, a key roll made is revoked (204) |
 | PUT | `/v1/search/clusters/{id}/repositories/{name}` | `PUT _snapshot/{name}` (Elasticsearch's body and query: `verify`), the only way a repository's credential settings can be roll secrets references (`roll://ENV/KEY`): the caller must be able to reveal each (403 if not; 400 for a cluster no project stands for or a key that doesn't exist), and is kept as their maker (architecture.md "Snapshots") → the cluster's answer |
-| POST | `/v1/search/clusters/{id}/connectors/roll-stream` | a roll stream's topic into an index ([guides/roll-streams.md](guides/roll-streams.md)): `{stream, topic, index_name? (`content-<topic>` by default; a managed connector's index starts with `content-`, as in Elasticsearch), id?, name?, start? (earliest\|latest), id_from? (offset\|key), interval? (a Quartz cron, checked first)}` → 201 with the new `roll_stream` connector (as `GET _connector/{id}`), its first sync started. `write` on the cluster at the gate; `read` on the stream decided here by roll-access as the caller's own `GET /v1/streams/{s}/topics/{t}/records` (`Access::acting_may`: a token's rules with their project and the agent rules, a person's session now), and for the caller as the connector's maker. A refusal and a stream or topic that doesn't exist are the same 403, and nothing is made; a later step the cluster refuses takes a connector the request made away again. The caller is kept as the maker, and every page it reads asks roll-access again; a branch never inherits the link |
+| POST | `/v1/search/clusters/{id}/connectors/roll-stream` | a roll stream's topic into an index ([guides/roll-streams.md](guides/roll-streams.md)): `{stream, topic, index_name? (`content-<topic>` by default; a managed connector's index starts with `content-`, as in Elasticsearch), id?, name?, start? (earliest\|latest), id_from? (offset\|key), interval? (a Quartz cron, checked first)}` → 201 with the new `roll_stream` connector (as `GET _connector/{id}`), its first sync started. `write` on the cluster at the gate; `read` on the stream decided here by roll-access (as the caller's own `GET /v1/streams/{s}/topics/{t}/records`, `Access::acting_may`: a token's rules with their project and the agent rules, a person's session now), and for the caller as the connector's maker. A refusal and a stream or topic that doesn't exist are the same 403, and nothing is made; a later step the cluster refuses takes a connector the request made away again. The caller is kept as the maker, and every page it reads asks roll-access again; a branch never inherits the link. A sleeping cluster is woken at the connector's schedule only when the topic has records past its cursor ([Waking](guides/roll-streams.md#waking)); `search_link_stream` is its MCP tool |
 | POST | `/v1/search/clusters/{id}/migrate/inspect` | list another Elasticsearch, OpenSearch, Algolia, Typesense or Meilisearch's indices for a migration ("Migrating into roll" above) |
 | POST | `/v1/search/clusters/{id}/migrate` | copy (or, `dry_run`, plan) picked indices' definitions and start their copy tasks (above) |
 | GET, PUT, DELETE | `/v1/search/clusters/{id}/indices/{index}` | Elasticsearch's `GET`/`PUT`/`DELETE /<index>`: mappings, settings and aliases; create (body: `mappings`, `settings`); delete |
@@ -1995,21 +1995,15 @@ on the watchdog's machine, are folded in):
     preparation a pool of its own if the slices queue behind it (#1888's leftover);
   - the runs on S3 (the cold start at 4–10 GiB, the takeover download) wait for S3 credentials
     on the benchmark host (`ROLL_E2E_S3_BUCKET`); a local MinIO doesn't stand in for them;
-- what roll streams into search (#2063, gap 11) leaves: waking a sleeping cluster when its
-  topic has records past the cursor (plan: at unload the control plane records each stream
-  connector's stream, topic and cursor in the catalog; the job-wake sweep asks roll streams for
-  the topic's end offsets from its chunk index and open logs, opening no partition, and wakes
-  the cluster only past the cursor); an MCP tool (`no-tool.txt` says `no tool yet`); a test of
-  rolld's own wiring and of a takeover on the fleet; grants narrowed to one topic once roll
-  streams names topics as resources; reads metered to the stream's owner;
+- what roll streams into search (#2063, gap 11) leaves: grants narrowed to one topic once roll
+  streams names topics as resources; reads metered to the stream's owner (waking a sleeping
+  cluster, the `search_link_stream` tool and the fleet and rolld tests are built);
 - what a cluster's metrics, slow logs and audit to the outside (#1954, #1972, #2044, gap 14)
   leave: apps' `otlp` drains onto `roll-otlp` (roll apps'); an export to a second collector, or
   metrics and logs to different URLs, which Datadog's agentless intakes need; billing an
   export's CPU and egress (waits for the user's call on background CPU);
-- a roll-cli test that every `roll search` command has a row in [test-coverage.md](test-coverage.md),
-  as `every_code_command_is_in_the_coverage_map` does for `roll code`; then the map's
-  dashboard gaps and a browser-level run of the search pages against a real rolld, as
-  `scripts/agents-e2e.mjs` does for the agents (gap 10);
+- the [test-coverage.md](test-coverage.md) map's dashboard gaps, and a browser-level run of the
+  search pages against a real rolld, as `scripts/agents-e2e.mjs` does for the agents (gap 10);
 - item 37 (Elasticsearch 9.6; [compatibility.md](compatibility.md#version-policy)): when 9.6.0
   ships, compare its suite, then move the target (Kibana 9.6 waits on it), then ES|QL
   federation over S3, slices and the `dense_vector` query;

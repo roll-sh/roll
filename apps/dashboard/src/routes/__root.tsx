@@ -4,6 +4,7 @@ import geistMono from "@fontsource-variable/geist-mono/files/geist-mono-latin-wg
 import geistSans from "@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?url";
 import { RouteBusy } from "@/components/loading";
 import { MarkStateProvider } from "@/components/mark-state";
+import { TeammateHost } from "@/components/bots/teammate-host";
 import { NotFound } from "@/components/not-found";
 import { titled } from "@/lib/head";
 import { anySearch } from "@/lib/search";
@@ -46,6 +47,7 @@ function Document({ children }: { children: ReactNode }) {
         <MarkStateProvider>
           <RouteBusy />
           {children}
+          <TeammateHost />
         </MarkStateProvider>
         <Scripts />
       </body>

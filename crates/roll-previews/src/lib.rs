@@ -1322,6 +1322,11 @@ pub struct PageReport {
     /// first failed. Without `step_at`, the flow passed on its second try (flaky).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retried: Option<crate::flows::FlowFailure>,
+    /// A flow's checkpoint: the hosts besides the page's own origin its page sent a write to
+    /// (POST, PUT, PATCH, DELETE…) while it was taken, as the browser saw them (5 at most). A
+    /// second try would send them again, outside the copies, so the flows aren't tried twice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent_elsewhere: Vec<String>,
     /// Its slowest step's time to the next paint (ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_ms: Option<u32>,

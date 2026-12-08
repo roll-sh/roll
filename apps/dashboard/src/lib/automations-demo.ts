@@ -173,10 +173,10 @@ export class DemoAutomations {
         {
           ...base,
           name: "Morning triage",
-          description: "Labels and prioritises yesterday's new work items.",
+          description: "Labels and prioritises yesterday's new issues.",
           trigger: { type: "schedule", cron: "0 9 * * 1-5", timezone: "Europe/Budapest" },
           steps: [
-            step("triage", "agent.start", agentStart({ target: { type: "project_machine" }, project: roll ? { type: "id", id: roll.id } : null, provider: "codex", model: "gpt-5.5-codex", effort: "medium", runtime_mode: "auto_edit", worktree: false, title: "Triage", prompt: "Read the work items opened since the last triage. Label, prioritise, close duplicates. Summarise what needs a person." })),
+            step("triage", "agent.start", agentStart({ target: { type: "project_machine" }, project: roll ? { type: "id", id: roll.id } : null, provider: "codex", model: "gpt-5.5-codex", effort: "medium", runtime_mode: "auto_edit", worktree: false, title: "Triage", prompt: "Read the issues opened since the last triage. Label, prioritise, close duplicates. Summarise what needs a person." })),
             step("wait", "agent.wait", { thread: "{{ steps.triage.thread }}", until: ["done", "failed"], timeout_s: 3600, on_timeout: "continue" }),
             step("tell", "notify", { title: "Triage is done", body: "{{ steps.wait.message | truncate:280 }}", level: "success", link: null }),
           ],
@@ -190,7 +190,7 @@ export class DemoAutomations {
         {
           ...base,
           name: "Publish finished work",
-          description: "Done threads in a worktree become changes in the merge queue.",
+          description: "Done threads in a worktree become pull requests in the merge queue.",
           trigger: { type: "agent", events: ["thread.done"] },
           filters: [{ field: "event.data.project", op: "equals", value: roll?.id ?? "prj_demo_roll" }],
           steps: [
@@ -208,7 +208,7 @@ export class DemoAutomations {
           description: "An agent in a fresh worktree, started by hand.",
           trigger: { type: "manual" },
           steps: [
-            step("start", "agent.start", agentStart({ target: mbp ? { type: "machine", machine: mbp.id } : { type: "any_online" }, project: roll ? { type: "id", id: roll.id } : null, prompt: '{{ event.data.input.prompt | default:"Pick an open work item and fix it." }}' })),
+            step("start", "agent.start", agentStart({ target: mbp ? { type: "machine", machine: mbp.id } : { type: "any_online" }, project: roll ? { type: "id", id: roll.id } : null, prompt: '{{ event.data.input.prompt | default:"Pick an open issue and fix it." }}' })),
             step("wait", "agent.wait", { thread: "{{ steps.start.thread }}", until: ["done", "failed", "waiting"], timeout_s: 7200, on_timeout: "continue" }),
             step("tell", "notify", { title: "{{ automation.name }}: {{ steps.wait.outcome }}", body: "{{ steps.wait.message | truncate:200 }}", level: "info", link: null }),
           ],
@@ -688,7 +688,7 @@ function demoEventData(a: Automation, summary: string): unknown {
     if (t.events.includes("request.opened")) return { ...data, run: { id: "run_demo_json" }, request: { id: "req_demo_json", status: "pending", body: { type: "approval", action: "command", title: summary, command: summary.replace(/^Request: /, "") } } };
     return { ...data, run: { id: "run_demo_json", status: "completed", error: null } };
   }
-  if (t.type === "manual") return { by: "ada", input: { prompt: "Pick an open work item and fix it." } };
+  if (t.type === "manual") return { by: "ada", input: { prompt: "Pick an open issue and fix it." } };
   if (t.type === "webhook") return { body: { service: "api", log: "error: health check failed" }, headers: { "content-type": "application/json" } };
   return { at: Date.now(), scheduled: Date.now() };
 }
@@ -723,7 +723,7 @@ function demoLog(s: Step, at: number, error?: string) {
       add(0, "Waiting for the thread to be done or fail");
       break;
     case "agent.publish":
-      add(0, "Publishing the worktree as a change");
+      add(0, "Opening a pull request of the worktree");
       add(800, "Queued to land");
       break;
     case "agent.respond":

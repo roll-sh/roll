@@ -88,7 +88,7 @@ CREATE TABLE IF NOT EXISTS commit_statuses (
 "#;
 
 /// Events a webhook can subscribe to (`ping` is always sent on request).
-pub const EVENTS: [&str; 11] = ["landed", "change", "review", "thread", "check", "queue", "work", "preview", "push", "budget", "masking"];
+pub const EVENTS: [&str; 14] = ["landed", "change", "review", "thread", "check", "queue", "work", "preview", "push", "budget", "masking", "comment", "bot", "bot_request"];
 const MAX_HOOKS_PER_REPO: usize = 20;
 const STATES: [&str; 4] = ["pending", "success", "failure", "error"];
 /// Land log rows read at a time.
@@ -569,6 +569,7 @@ impl Code {
                 None => None,
             },
             "review" => self.db.review(subject)?.map(|v| serde_json::to_value(&v).unwrap_or_default()),
+            "bot" | "bot_request" => crate::bots::events::data(self, kind, subject)?,
             _ => None,
         })
     }

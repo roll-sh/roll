@@ -43,7 +43,7 @@ describe("palette search (T3's ranking)", () => {
 
   it("explains a match outside the title: the change, the branch, the project", () => {
     const t = subject("Make claims atomic", { change: { number: 41, repo: "acme/roll" }, branch: "roll/claim-race", projectTitle: "roll" });
-    expect(scoreThreadSearch(q("#41"), t, NOW)?.explain?.()).toMatchObject({ label: "Change" });
+    expect(scoreThreadSearch(q("#41"), t, NOW)?.explain?.()).toMatchObject({ label: "Pull request" });
     expect(scoreThreadSearch(q("roll/claim-race"), t, NOW)?.explain?.()).toMatchObject({ label: "Branch", text: "claim-race" });
     // roll's own worktree prefix alone matches nothing extra.
     expect(scoreThreadSearch(q("roll"), subject("Something else", { branch: "roll/x" }), NOW)).toBeNull();

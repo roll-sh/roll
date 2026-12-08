@@ -9,7 +9,7 @@ import { graceLeft, hasStatement, monthsBefore, planRows } from "@/lib/billing-v
 import { managesOrg, orgsApi, type Org } from "@/lib/orgs-api";
 import { ApiError } from "@/lib/roll-api";
 import { useAction } from "../code/shared";
-import { Monogram } from "../repo/avatar";
+import { Portrait } from "../repo/avatar";
 import { btn, Connecting, EmptyPanel, ErrorNote, LoadError } from "../ui";
 import { Card, SpendBreakdown, SpendCap, ThisMonth } from "./billing-month";
 import { Statements } from "./billing-statements";
@@ -128,7 +128,7 @@ function Ready({
     <Frame
       title="Billing"
       lead={org ? `${name}'s plan, this month's usage and its statements.` : "Your own plan, this month's usage and your statements. Organisations are billed on their own."}
-      who={org ? <Monogram name={org.name} size={36} org /> : null}
+      who={org ? <Portrait name={org.name} size={36} org /> : null}
       aside={org && <Link href={`/${org.name}?tab=settings`} className="text-[12.5px] text-muted hover:text-fg">Organisation settings</Link>}
     >
       <States summary={summary} now={now} manages={manages} onPortal={portal} />
