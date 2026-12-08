@@ -524,7 +524,6 @@ fn probe_keys_read_from_an_index_inner() {
         assert!(cfg!(debug_assertions) || decoded > 0, "VACUUM's rows decoded from the columns: {decoded}");
     }
     let blocks = || pg_engine::exec::parscan::KEYED_BLOCK_PASSED.load(Relaxed);
-    let col_rows = || pg_engine::exec::parscan::COL_ROWS.load(Relaxed);
     let passed_cols = || pg_engine::exec::parscan::PASSED_COL_ROWS.load(Relaxed);
     let (b0, pc0, st0) = (blocks(), passed_cols(), keyed_stats(&mut s));
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
@@ -539,17 +538,18 @@ fn probe_keys_read_from_an_index_inner() {
     let (z, a, b) = (n(&st0), n(&st1), n(&st2));
     let workers = worker_scans(&mut s, KEYED_QUERIES, "bigk");
     assert_eq!((b[0] - a[0], b[1] - a[1]), (a[0] - z[0] + workers, a[1] - z[1]), "after VACUUM: {st0} {st1} {st2}");
-    // A scan no batch kernel reads, its rows sent on as they are (a hash join's build side, as
-    // TPC-H q14's part): in a store writing column blocks, each decoded from the blocks'
-    // columns (`run_rows_cols`), never made.
+    // A scan no batch kernel reads, its rows of some columns sent on in flat batches (a hash
+    // join's build side, as TPC-H q14's part): in a store writing column blocks, those columns
+    // taken from the blocks' columns (`run_rows_proj_cols`), no row made.
     const BUILT: &str = "SELECT count(*), sum(a.id::bigint), sum(b.u::bigint), max(b.s) FROM bigk a JOIN bigk b ON a.id = b.id";
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
     let serial_built = out(&mut s, BUILT);
     s.query("SET max_parallel_workers_per_gather = 2").unwrap();
-    let c1 = col_rows();
+    let proj_cols = || pg_engine::exec::parscan::PROJ_COL_ROWS.load(Relaxed);
+    let c1 = proj_cols();
     assert_eq!(out(&mut s, BUILT), serial_built, "{BUILT}");
     if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
-        assert!(col_rows() > c1 + 400_000, "rows decoded from the blocks' columns: {}", col_rows() - c1);
+        assert!(proj_cols() > c1 + 400_000, "rows taken from the blocks' columns: {}", proj_cols() - c1);
     }
     if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
         assert!(blocks() > b0 + 3 * 300_000, "rows passed over by key columns: {}", blocks() - b0);
@@ -714,6 +714,65 @@ fn dense_fetches_match_a_scan_inner() {
     assert_eq!(after.len(), 100);
     let long = "abcdef".repeat(20000);
     assert_eq!(after.iter().filter(|r| r.contains(&long)).count(), 1, "the compressed value put back");
+}
+
+#[test]
+fn flat_batches_of_column_blocks_match_serial() {
+    on_session_thread(flat_batches_of_column_blocks_match_serial_inner);
+}
+
+/// A parallel scan that sends some columns of its rows in flat batches (`Msg::Flat`: a hash
+/// join's build side, a sort's rows, an aggregation reading them whole through
+/// `ParScan::next_flat`), over a table whose rows a compaction put in column blocks in a store
+/// writing them (`run_rows_proj_cols`), with a column added after rows were stored (its value
+/// the default where a block's rows lack it): the serial scan's rows and values, in memory and
+/// with the aggregation spilling (agent 362's `a362_agg_batches`' statements).
+fn flat_batches_of_column_blocks_match_serial_inner() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(
+        "CREATE TABLE fb (id int, k int, f float8, d date, t text, pad text); \
+         INSERT INTO fb SELECT i, CASE WHEN i % 41 = 0 THEN NULL ELSE (i * 7919) % 5000 END, \
+           CASE WHEN i % 61 = 0 THEN 1e15::float8 / i ELSE (i % 13) / 8.0 END, \
+           DATE '2021-03-01' + (i % 9), 't' || (i % 11), repeat('p', 30) FROM generate_series(1, 80000) i",
+    )
+    .unwrap();
+    last_level_only(&s);
+    s.query("ALTER TABLE fb ADD COLUMN e int DEFAULT 5").unwrap();
+    s.query("INSERT INTO fb SELECT i, i % 5000, i / 3.0, DATE '2021-04-01', 'n' || (i % 7), 'q', i % 17 FROM generate_series(80001, 84000) i").unwrap();
+    s.query("ANALYZE fb").unwrap();
+    s.query("SET enable_sort = off").unwrap();
+    const FLAT_QUERIES: &[&str] = &[
+        "SELECT count(*), sum(a.f), sum(b.e), max(b.t) FROM fb a JOIN fb b ON a.id = b.id",
+        "SELECT k % 7 AS m, count(*), sum(f), sum(id / 7.0::float8), sum(e), md5(string_agg(id::text, ',')) FROM fb GROUP BY 1",
+        "SELECT k % 5 AS m, d, count(*), md5(string_agg(t || id || e, ',')) FROM fb GROUP BY 1, 2",
+        "SELECT sum(f), md5(string_agg(t, '')), max(d), count(k), sum(e) FROM fb",
+        "SELECT k, count(*), md5(string_agg(id::text, ',')) FROM fb GROUP BY k LIMIT 8",
+        "SET work_mem = '64kB'",
+        "SELECT k, count(*), sum(f), sum(e) FROM fb GROUP BY k LIMIT 12",
+        "SELECT count(*), sum(c), sum(s) FROM (SELECT k, count(*) AS c, sum(id) AS s FROM fb GROUP BY k) g",
+        "SELECT k % 1000 AS m, id % 3 AS l, count(*), md5(string_agg(id::text, ',')) FROM fb GROUP BY 1, 2 LIMIT 10",
+        "RESET work_mem",
+        "RESET enable_sort",
+        "SELECT id, t, e FROM fb ORDER BY f DESC, id LIMIT 30",
+    ];
+    let run = |s: &mut Session| -> Vec<Vec<String>> { FLAT_QUERIES.iter().map(|q| out(s, q)).collect() };
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    let serial = run(&mut s);
+    s.query("SET enable_sort = off; SET max_parallel_workers_per_gather = 2").unwrap();
+    let (before, p0) = (pg_engine::exec::parscan::started(), pg_engine::exec::parscan::PROJ_COL_ROWS.load(Relaxed));
+    let parallel = run(&mut s);
+    assert!(pg_engine::exec::parscan::started() > before, "the scans ran in parallel");
+    for ((q, a), b) in FLAT_QUERIES.iter().zip(&serial).zip(&parallel) {
+        assert_eq!(a, b, "{q}");
+    }
+    assert!(serial[0][0].starts_with("[Int8(84000)"), "every row joined: {:?}", serial[0]);
+    if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
+        let p = pg_engine::exec::parscan::PROJ_COL_ROWS.load(Relaxed) - p0;
+        assert!(p > 80_000, "rows taken from the blocks' columns into flat batches: {p}");
+    }
 }
 
 #[test]

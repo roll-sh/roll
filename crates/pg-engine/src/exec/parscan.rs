@@ -2118,6 +2118,42 @@ impl<'c> Reader<'c> {
         })
     }
 
+    /// `next_col_row` for `run_rows_proj_cols` (storage format 5): a column block's row left
+    /// unmade handed to `unmade` as its block and row (None after it), never made; any other
+    /// row's key and bytes.
+    #[inline(always)]
+    fn next_col_proj(&mut self, unmade: &mut impl FnMut(&crate::storage::sst::Block, u32) -> Result<()>) -> Option<Result<(&[u8], Option<&[u8]>)>> {
+        if self.left == 0 {
+            return None;
+        }
+        let Source::Fill(f) = &mut *self.src else { return None };
+        let l = self.lazy.as_deref_mut()?;
+        if self.batch.remaining() == 0 {
+            Self::credit(&mut self.want, &self.passed, None);
+            self.batch.clear();
+            let r = fill_lazy(f, self.batch, l, self.mask.as_deref());
+            if l.placed() {
+                log_gaps(l, &mut self.want);
+            }
+            if let Err(e) = r {
+                return Some(Err(e));
+            }
+            if self.batch.is_empty() {
+                self.done = true;
+                return None;
+            }
+        }
+        let i = self.batch.pos();
+        Self::credit(&mut self.want, &self.passed, Some(i));
+        self.left -= 1;
+        self.batch.advance();
+        let key = self.batch.key(i);
+        Some(match l.row_of(i) {
+            Some((blk, row)) => unmade(blk, row).map(|_| (key, None)),
+            None => Ok((key, Some(self.batch.get(i).1))),
+        })
+    }
+
     fn next_row(&mut self) -> Option<Result<(&[u8], &[u8])>> {
         self.next_row_with::<false>(None, &mut 0, &mut false, &mut None)
     }
@@ -2637,6 +2673,27 @@ impl Decode {
         crate::storage::row::decode_cols_with(data, cols, out, |place, b| strings.get(place, b))?;
         for &c in &cols[out.len() - at..] {
             out.push(self.missing.get(c as usize).cloned().flatten().unwrap_or(Value::Null));
+        }
+        Ok(())
+    }
+
+    /// `proj_into` of a column block's row `row` (storage format 5), from the block's columns:
+    /// the values of `cols` alone, a text's string shared as `proj_into` shares it (`Strings`,
+    /// by its place in `cols`), a column the block's rows were stored without as its `missing`
+    /// value.
+    fn proj_cols_into(&self, cols: &[u32], blk: &crate::storage::sst::Block, row: u32, strings: &mut Strings, scratch: &mut Vec<u8>, out: &mut Vec<Value>) -> Result<()> {
+        let dir = blk.col_dir().expect("a column block");
+        let data = &blk.data()[..];
+        let stored = dir.ncols as usize;
+        for (place, &c) in cols.iter().enumerate() {
+            let c = c as usize;
+            out.push(if c >= stored {
+                self.missing.get(c).cloned().flatten().unwrap_or(Value::Null)
+            } else if let Some(b) = dir.text_bytes(data, c, row as usize) {
+                Value::Text(strings.get(place, b)?)
+            } else {
+                dir.decoded(data, c, row as usize, scratch)?
+            });
         }
         Ok(())
     }
@@ -3285,6 +3342,13 @@ fn run_rows<'d>(
     {
         return run_rows_proj(scan, out, d, cols, &keys, stopped, lazy);
     }
+    // (Storage format 5: the same batches, a column block's rows' values from its columns.)
+    if let Some(cols) = &d.proj
+        && scan.lazy.is_some()
+        && let Some(keys) = proj_keys(d, cols.len())
+    {
+        return run_rows_proj_cols(scan, out, d, cols, &keys, stopped, lazy);
+    }
     // (Storage format 5: a filtered scan of column blocks whose rows the filter is done with in
     // place has its own instance, the rows the batch filter passed decoded from the columns.)
     match scan.lazy.is_some() && d.spec.is_none() && cols_passed_fit(d) {
@@ -3293,9 +3357,9 @@ fn run_rows<'d>(
     }
 }
 
-/// Whether a scan decoding by `d` sends its rows as `Msg::Flat` batches (`run_rows`'s first
-/// case, for a store without column blocks, which `ScanNode::projects` has checked) and
-/// nothing else: no aggregation in parts, no pipeline stage.
+/// Whether a scan decoding by `d` sends its rows as `Msg::Flat` batches (`run_rows`' first
+/// two cases: `run_rows_proj`, and `run_rows_proj_cols` for a reader of column blocks, storage
+/// format 5) and nothing else: no aggregation in parts, no pipeline stage.
 fn makes_flat(d: &Decode) -> bool {
     d.spec.is_none() && d.stages.is_empty() && d.proj.as_ref().is_some_and(|cols| proj_keys(d, cols.len()).is_some())
 }
@@ -3356,6 +3420,73 @@ fn run_rows_proj(scan: &mut Reader<'_>, out: Sender<Msg>, d: &Decode, cols: &[u3
             rows = 0;
         }
     }
+    if rows > 0 && out.send(Msg::Flat(flat, width as u32, std::mem::take(&mut over))).is_err() {
+        return false;
+    }
+    scan.credit_all();
+    over += fill_passed.take() as u32;
+    let _ = out.send(match err {
+        Some(e) => Msg::Err(e),
+        None => Msg::Done(over, 0),
+    });
+    true
+}
+
+/// Rows of column blocks `run_rows_proj_cols` took from their columns (tests check it ran).
+pub static PROJ_COL_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `run_rows_proj` of a reader of column blocks (storage format 5): the same `Msg::Flat`
+/// batches of `cols` and the values at `keys`, a column block's row's values taken from its
+/// columns (`Decode::proj_cols_into`), never made a row; any other row's as `run_rows_proj`
+/// takes them. Never `Msg::Rows`: a reader of whole batches (`ParScan::next_flat`) takes them as
+/// they come.
+#[inline(never)]
+fn run_rows_proj_cols(scan: &mut Reader<'_>, out: Sender<Msg>, d: &Decode, cols: &[u32], keys: &[usize], stopped: &dyn Fn() -> bool, lazy: &mut LazyBuf) -> bool {
+    let width = cols.len() + keys.len();
+    let mut flat: Vec<Value> = Vec::with_capacity(BATCH * width);
+    // (Rows in `flat`, and rows read besides them since the last batch sent.)
+    let (mut rows, mut over, mut n, mut err) = (0usize, 0u32, 0u32, None);
+    let fill_passed = scan.passed();
+    let mask = d.need.as_ref();
+    let (mut scratch, mut unmade) = (Vec::new(), 0u64);
+    loop {
+        let at = flat.len();
+        let got = scan.next_col_proj(&mut |blk, row| {
+            unmade += 1;
+            d.proj_cols_into(cols, blk, row, &mut lazy.strings, &mut scratch, &mut flat)
+        });
+        let Some(r) = got else { break };
+        n = n.wrapping_add(1);
+        if n % 1024 == 1023 && stopped() {
+            return false;
+        }
+        over += fill_passed.take() as u32;
+        let made = r.and_then(|(key, bytes)| match bytes {
+            None => Ok(()),
+            Some(bytes) => match lazy.splice(key, bytes, mask.map(|m| &m[..])) {
+                Ok(b) => d.proj_into(cols, &b, &mut lazy.strings, &mut flat),
+                Err(e) => Err(e),
+            },
+        });
+        if let Err(e) = made {
+            flat.truncate(at);
+            err = Some(e);
+            break;
+        }
+        for &k in keys {
+            let v = flat[at + k].clone();
+            flat.push(v);
+        }
+        rows += 1;
+        if rows >= BATCH {
+            let full = std::mem::replace(&mut flat, Vec::with_capacity(BATCH * width));
+            if out.send(Msg::Flat(full, width as u32, std::mem::take(&mut over))).is_err() {
+                return false;
+            }
+            rows = 0;
+        }
+    }
+    PROJ_COL_ROWS.fetch_add(unmade, std::sync::atomic::Ordering::Relaxed);
     if rows > 0 && out.send(Msg::Flat(flat, width as u32, std::mem::take(&mut over))).is_err() {
         return false;
     }
