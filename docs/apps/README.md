@@ -879,7 +879,10 @@ whole. The environment's log
   printed connection string must not reach a public repo's checks or a chat). While the
   health check waits, the sandbox's listening sockets are read: an app on its port but only on
   loopback fails once it stays so for 10 s ("listen on 0.0.0.0:8080"; MongoDB's image listens
-  on 127.0.0.1 while it makes its root user), one on another port is named when it times
+  on 127.0.0.1 while it makes its root user). A service whose `health_timeout_s` is longer than
+  the default 60 (templates' 300) says its start is slow, and may stay on loopback until that
+  deadline: stopping a database part way through its first init leaves a data directory its image
+  never initializes again. One on another port is named when it times
   out ("listens on 0.0.0.0:3000, not on port 8080: listen on $PORT"), as Render's "no open ports"
   (`api.rs::a_deploy_that_fails_its_health_check_leaves_the_old_one_serving`, `docker.rs::an_app_on_loopback_fails_its_deploy_saying_so`).
 - **What's kept to roll back to**: each environment's newest 10 built deployments
