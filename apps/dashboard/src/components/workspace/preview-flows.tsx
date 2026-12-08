@@ -168,9 +168,12 @@ function lastRun(f: PreviewFlow): string {
   const stopped = r.checkpoints.find((c) => c.step);
   // A failed flow's reason, and a second try's first failure, are on lines of their own under it.
   const said = r.failed ? `, failed at step ${r.failed.step}` : stopped ? `, stopped at ${stopped.step}` : r.retried ? ", passed on its second try" : ", passed";
-  const flaky = r.recent?.filter((o) => o === "flaky").length ?? 0;
-  const often = flaky ? ` · flaky in ${flaky} of its last ${plural(r.recent?.length ?? 0, "run")}` : "";
-  return `ran ${since(r.at)} at ${r.head.slice(0, 7)}${r.on_copy ? " on a copy of the data" : ""}${said}${often}`;
+  // How often it's flaky, on main and on changes apart (each since its steps last changed).
+  const often = (runs: string[] | undefined, where: string) => {
+    const flaky = runs?.filter((o) => o === "flaky").length ?? 0;
+    return flaky ? ` · flaky in ${flaky} of its last ${plural(runs?.length ?? 0, "run")} ${where}` : "";
+  };
+  return `ran ${since(r.at)} at ${r.head.slice(0, 7)}${r.on_copy ? " on a copy of the data" : ""}${said}${often(r.recent, "on main")}${often(r.recent_changes, "on changes")}`;
 }
 
 /** One flow opened: read again with its typed values (the list only says one is set), which only
@@ -337,6 +340,8 @@ export interface FlowResultLine {
   why?: string | null;
   /** How its first try failed on timing, when it was replayed once more ("step 3: its 20 s were up"). */
   retried?: string | null;
+  /** Flaky here where main never was: how many of main's runs of its steps there are, none flaky. */
+  steady_on_main?: number | null;
 }
 
 /**
@@ -358,7 +363,7 @@ export function FlowResults({ flows, branch }: { flows: FlowResultLine[]; branch
               ? `failed twice at step ${f.step}: ${f.why}`
               : `failed at step ${f.step}: ${f.why}${f.retried ? ` (its first try failed at ${f.retried})` : ""}`
             : f.state === "flaky"
-              ? `passed on its second try, so it's flaky and holds nothing (its first try failed on timing at ${f.retried})`
+              ? `passed on its second try, so it's flaky and holds nothing (its first try failed on timing at ${f.retried})${f.steady_on_main ? `; ${branch}'s last ${plural(f.steady_on_main, "run")} of these steps never needed a second, so this change may have made it slower` : ""}`
               : f.state === "broken_on_main"
                 ? `is broken on ${branch}: it fails the same way there (step ${f.step}: ${f.why}), so it isn't this change's and holds nothing`
                 : f.state === "stopped"

@@ -9,7 +9,8 @@
 //!   keyed by block id and action id.
 //!
 //! Event and interaction types roll doesn't act on parse to `Other` so the endpoint still
-//! answers 2xx.
+//! answers 2xx, and so does an event of a known type in a shape roll doesn't expect (Slack adds
+//! fields and event types; a 4xx would only make it send the same thing again).
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -37,7 +38,51 @@ pub enum Event {
     /// and joins (`subtype`) unless they matter.
     Message(MessageEvent),
     ReactionAdded(Reaction),
+    /// Someone opened the app's Home (`tab: "home"`) or its Messages tab, the agent's
+    /// conversations (`tab: "messages"`).
+    AppHomeOpened(HomeOpened),
+    /// The stop button of an agent session: the work under way in it ends.
+    AgentSessionStopped(SessionStopped),
+    /// Someone renamed an agent session (Slack sends it for the app's own renames too).
+    AgentSessionTitleChanged(TitleChanged),
     Other(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct HomeOpened {
+    #[serde(default)]
+    pub user: String,
+    /// The DM with the app.
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub tab: String,
+}
+
+/// An agent session is a thread: `channel` (the DM with the app) and `thread_ts`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct SessionStopped {
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub thread_ts: String,
+    /// The app's streams Slack halted (empty when none was streaming).
+    #[serde(default)]
+    pub streaming_message_ts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct TitleChanged {
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub thread_ts: String,
+    #[serde(default)]
+    pub title: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -91,24 +136,32 @@ pub fn parse_envelope(body: &[u8]) -> Result<Envelope, String> {
             team_id: raw.team_id.ok_or("event_callback without team_id")?,
             event_id: raw.event_id.ok_or("event_callback without event_id")?,
             event_time: raw.event_time.unwrap_or_default(),
-            event: parse_event(raw.event.ok_or("event_callback without event")?)?,
+            event: parse_event(raw.event.ok_or("event_callback without event")?),
         }),
         other => Ok(Envelope::Other(other.to_owned())),
     }
 }
 
-fn parse_event(v: Value) -> Result<Event, String> {
+/// An event, or `Other(type)` when roll doesn't act on its type or can't read its shape.
+fn parse_event(v: Value) -> Event {
     let kind = v
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let message = |v: Value| {
-        serde_json::from_value::<MessageEvent>(v).map_err(|e| format!("slack {kind} event: {e}"))
-    };
-    match kind.as_str() {
-        "app_mention" => Ok(Event::AppMention(message(v)?)),
-        "message" => Ok(Event::Message(message(v)?)),
+    known(&kind, v).unwrap_or(Event::Other(kind))
+}
+
+fn known(kind: &str, v: Value) -> Option<Event> {
+    fn read<T: serde::de::DeserializeOwned>(v: Value) -> Option<T> {
+        serde_json::from_value(v).ok()
+    }
+    match kind {
+        "app_mention" => Some(Event::AppMention(read(v)?)),
+        "message" => Some(Event::Message(read(v)?)),
+        "app_home_opened" => Some(Event::AppHomeOpened(read(v)?)),
+        "agent_session_stopped" => Some(Event::AgentSessionStopped(read(v)?)),
+        "agent_session_title_changed" => Some(Event::AgentSessionTitleChanged(read(v)?)),
         "reaction_added" => {
             #[derive(Deserialize)]
             struct Item {
@@ -124,20 +177,19 @@ fn parse_event(v: Value) -> Result<Event, String> {
                 item_user: Option<String>,
                 item: Item,
             }
-            let raw: Raw =
-                serde_json::from_value(v).map_err(|e| format!("slack reaction_added: {e}"))?;
+            let raw: Raw = read(v)?;
             match (raw.item.kind.as_str(), raw.item.channel, raw.item.ts) {
-                ("message", Some(channel), Some(ts)) => Ok(Event::ReactionAdded(Reaction {
+                ("message", Some(channel), Some(ts)) => Some(Event::ReactionAdded(Reaction {
                     user: raw.user,
                     reaction: raw.reaction,
                     channel,
                     ts,
                     item_user: raw.item_user,
                 })),
-                _ => Ok(Event::Other(kind)),
+                _ => None,
             }
         }
-        _ => Ok(Event::Other(kind)),
+        _ => None,
     }
 }
 
@@ -580,6 +632,59 @@ mod tests {
             panic!()
         };
         assert_eq!(event, Event::Other("reaction_added".into()));
+    }
+
+    #[test]
+    fn agent_events() {
+        let event = |v: Value| match parse_envelope(&callback(v)).unwrap() {
+            Envelope::Callback { event, .. } => event,
+            e => panic!("{e:?}"),
+        };
+        assert_eq!(
+            event(json!({
+                "type": "agent_session_stopped", "user": "U123ABC456", "channel": "D0123ABC456",
+                "thread_ts": "1782234671.392669", "streaming_message_ts": ["1782234987.693923"],
+                "event_ts": "1783536983.783769"
+            })),
+            Event::AgentSessionStopped(SessionStopped {
+                user: "U123ABC456".into(),
+                channel: "D0123ABC456".into(),
+                thread_ts: "1782234671.392669".into(),
+                streaming_message_ts: vec!["1782234987.693923".into()],
+            })
+        );
+        assert_eq!(
+            event(json!({
+                "type": "agent_session_title_changed", "title": "Trip prep", "previous_title": "Scuba",
+                "user": "U1", "channel": "D1", "thread_ts": "1.2", "event_ts": "1.3", "team_id": "T1"
+            })),
+            Event::AgentSessionTitleChanged(TitleChanged {
+                user: "U1".into(),
+                channel: "D1".into(),
+                thread_ts: "1.2".into(),
+                title: "Trip prep".into(),
+            })
+        );
+        assert_eq!(
+            event(json!({
+                "type": "app_home_opened", "user": "U1", "channel": "D1", "tab": "messages", "event_ts": "1.1",
+                "context": { "entities": [{ "type": "slack#/types/channel_id", "value": "C1", "team_id": "T1" }] }
+            })),
+            Event::AppHomeOpened(HomeOpened {
+                user: "U1".into(),
+                channel: "D1".into(),
+                tab: "messages".into(),
+            })
+        );
+        // A type roll doesn't act on, and a known one in a shape it can't read: acknowledged.
+        assert_eq!(
+            event(json!({ "type": "app_context_changed", "context": {} })),
+            Event::Other("app_context_changed".into())
+        );
+        assert_eq!(
+            event(json!({ "type": "message", "text": 7 })),
+            Event::Other("message".into())
+        );
     }
 
     #[test]

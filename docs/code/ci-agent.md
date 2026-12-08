@@ -1060,7 +1060,7 @@ turns them into CI's share). The awake column assumes 8 GB runners and that CI m
 | free | none | 0 | 0: today's path | 20 | 2 |
 | pro | 4 vCPU / 8 GB | 32 GB | 2 | 500 | 100 |
 | team | 16 / 64 GB (16 / 32 until a paid invoice) | 512 GB | 32 | 3,000 | 1,000 |
-| scale | 32 / 128 GB (32 / 32 until a paid invoice) | 2 TB | 128 | 20,000 | 10,000 |
+| scale | 16 / 64 GB (16 / 32 until a paid invoice) | 2 TB | 128 | 20,000 | 10,000 |
 
 So pro is tight. CI's 16 GB of VM memory awake is either two 4 / 8 runners, each holding one
 2 vCPU / 4 GB check under 7.3's sizing rule, or four 2 / 4 runners, each holding two checks of

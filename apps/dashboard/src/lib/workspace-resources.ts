@@ -643,6 +643,32 @@ export function spotAt(taken: Spot[], at: Spot): Spot {
 }
 
 /**
+ * Where each card is drawn: where it's kept, unless that covers a card before it (`spots` in the
+ * order they were added), then the next free cell of the grid. A resource added through the API,
+ * the CLI or an agent has no spot of its own (0, 0), and ten of them were one card on the canvas.
+ * Cards that share a spot exactly all go to the grid, the first too, so they line up. What's drawn
+ * here isn't saved: dragging a card keeps its spot.
+ */
+export function untangle(spots: readonly Spot[]): Spot[] {
+  const key = (s: Spot) => `${s.x},${s.y}`;
+  const uses = new Map<string, number>();
+  for (const s of spots) uses.set(key(s), (uses.get(key(s)) ?? 0) + 1);
+  const covers = (a: Spot, b: Spot) => Math.abs(a.x - b.x) < CARD_W && Math.abs(a.y - b.y) < CARD_H;
+  // First the cards that keep their spot: placed by someone (no other card on exactly that spot,
+  // which nothing chooses) and clear of every kept card before them.
+  const drawn: (Spot | undefined)[] = [];
+  const kept: Spot[] = [];
+  spots.forEach((s, i) => {
+    if (uses.get(key(s)) === 1 && !kept.some((k) => covers(k, s))) kept.push((drawn[i] = { x: s.x, y: s.y }));
+  });
+  // Then the rest, in order, each in the next free cell of the grid.
+  spots.forEach((_, i) => {
+    if (!drawn[i]) kept.push((drawn[i] = freeSpot(kept)));
+  });
+  return drawn as Spot[];
+}
+
+/**
  * Where a card asked for with no spot of its own (the dock, a key) goes: `at` when it's clear, else
  * the clear spot nearest to it that lines up with a card already there (beside, above or below one),
  * so what's added lands in view and in the grid the others keep.

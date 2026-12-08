@@ -545,7 +545,7 @@ impl Client {
         self.send(req).await
     }
 
-    async fn call<T: DeserializeOwned>(
+    pub(super) async fn call<T: DeserializeOwned>(
         &self,
         token: &str,
         method: &str,
