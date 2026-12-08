@@ -22,8 +22,8 @@
 //! [`OTHER_EVERY`] urgent ones while others wait, so no kind waits forever. A helper also runs
 //! one waiting urgent job between its indices, then goes back to its fan-out. A fan-out that
 //! ends takes its never-started helpers out of the queue. Without this, a 4-shard search on a
-//! node indexing at full speed waited 36–54 ms on average for a worker behind `_bulk`'s
-//! helpers, and ran 82–84% of its shards one after another on its own thread
+//! node indexing at full speed waited 11–17 ms on average for a worker behind `_bulk`'s
+//! helpers, and ran 79–87% of its shards one after another on its own thread
 //! (docs/benchmarks/search.md, "Searches first on the pool"). [`execute`] queues urgent work
 //! only: a job of another kind that someone waits on could wait as long as searches keep every
 //! worker busy.
