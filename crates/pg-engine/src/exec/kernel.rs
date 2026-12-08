@@ -122,6 +122,42 @@ impl IntOp {
         };
         fits.then_some(r)
     }
+
+    /// `apply` of operands that are 64-bit integers, in 64 bits: the same outcomes (a sum,
+    /// difference or product past an int8 is past `ret` too; `%` is `apply`'s).
+    #[inline]
+    pub fn apply64(self, x: i64, y: i64, ret: &DataType) -> Option<i64> {
+        let r = match self {
+            IntOp::Add => x.checked_add(y)?,
+            IntOp::Sub => x.checked_sub(y)?,
+            IntOp::Mul => x.checked_mul(y)?,
+            IntOp::Mod => {
+                if y == 0 {
+                    return None;
+                }
+                x.wrapping_rem(y)
+            }
+        };
+        let fits = match ret {
+            DataType::Int2 => i16::try_from(r).is_ok(),
+            DataType::Int4 => i32::try_from(r).is_ok(),
+            DataType::Int8 => true,
+            _ => false,
+        };
+        fits.then_some(r)
+    }
+}
+
+/// An int2, int4 or int8 value in 64 bits (Some(None): NULL; None: another value).
+#[inline]
+fn small_int(v: &Value) -> Option<Option<i64>> {
+    match v {
+        Value::Int4(x) => Some(Some(*x as i64)),
+        Value::Int8(x) => Some(Some(*x)),
+        Value::Int2(x) => Some(Some(*x as i64)),
+        Value::Null => Some(None),
+        _ => None,
+    }
 }
 
 /// An integer `r` (`IntOp::apply`'s, in `ret`'s range) as a value of type `ret`.
@@ -262,6 +298,14 @@ pub trait Cols {
         if v.is_null() { Some(None) } else { small_num(v).map(Some) }
     }
 
+    /// Column `i` as a 64-bit integer where the row has it as an int2, int4 or int8 value
+    /// (Some(None): NULL); None: `num` is to be asked (a row whose columns aren't values,
+    /// another value, an absent column).
+    #[inline]
+    fn int(&self, _i: usize) -> Option<Option<i64>> {
+        None
+    }
+
     /// Column `i` as a string (Some(None): NULL; None: absent, or not a string). A stored
     /// row read in place gives it without making a value.
     fn text(&self, i: usize) -> Option<Option<&str>> {
@@ -278,12 +322,22 @@ impl Cols for [Value] {
     fn col(&self, i: usize) -> Option<&Value> {
         self.get(i)
     }
+
+    #[inline]
+    fn int(&self, i: usize) -> Option<Option<i64>> {
+        small_int(self.get(i)?)
+    }
 }
 
 impl Cols for Vec<Value> {
     #[inline]
     fn col(&self, i: usize) -> Option<&Value> {
         self.get(i)
+    }
+
+    #[inline]
+    fn int(&self, i: usize) -> Option<Option<i64>> {
+        small_int(self.get(i)?)
     }
 }
 
@@ -1186,6 +1240,36 @@ impl K {
         }
     }
 
+    /// An integer expression's value (`K::Int` over integer columns the row has as values,
+    /// integer constants and other such expressions) computed in 64 bits, what `num` gives
+    /// for it without the 128-bit numbers (each a result in memory, their range checks and
+    /// conversions: about 200 instructions for `a % 1000`); Some(None): NULL. None: `num` is
+    /// to be asked, or the operator raises an error.
+    pub fn int<R: Cols + ?Sized>(&self, row: &R) -> Option<Option<i64>> {
+        // (An operand that is a column or a constant read here, not through a call.)
+        #[inline(always)]
+        fn operand<R: Cols + ?Sized>(k: &K, row: &R) -> Option<Option<i64>> {
+            match k {
+                K::Col(i) => row.int(*i),
+                K::Const(v) => small_int(v),
+                k => k.int(row),
+            }
+        }
+        match self {
+            K::Col(i) => row.int(*i),
+            K::Const(v) => small_int(v),
+            K::Int { op, args, ret, .. } => {
+                // (Both operands before a NULL one: the call is strict.)
+                let (a, b) = (operand(&args[0], row)?, operand(&args[1], row)?);
+                let (Some(x), Some(y)) = (a, b) else {
+                    return Some(None);
+                };
+                Some(Some(op.apply64(x, y, ret)?))
+            }
+            _ => None,
+        }
+    }
+
     /// A numeric expression's exact value (`K::Num` over columns, constants and other such
     /// expressions) as an unscaled i128 and its scale, computed as `Numeric`'s add, sub
     /// and mul compute it, without making a value; Some(None): NULL. None: not such an
@@ -1240,6 +1324,9 @@ impl K {
                 f(x, y, &DataType::NUMERIC).ok()?
             }
             K::Int { f, args, ret, .. } => {
+                if let Some(r) = self.int(row) {
+                    return Some(r.map_or(Value::Null, |v| int_value(v as i128, ret)));
+                }
                 if let Some(r) = self.num(row) {
                     return Some(r.map_or(Value::Null, |(v, _)| int_value(v, ret)));
                 }
@@ -1545,5 +1632,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `IntOp::apply64` gives what `apply` gives for 64-bit operands, the errors (None)
+    /// included: at each type's limits, a zero divisor, and the smallest value % -1 (0).
+    #[test]
+    fn an_integer_operator_in_64_bits_is_the_128_bit_one() {
+        use super::IntOp;
+        use crate::types::DataType;
+        let vals = [
+            0i64, 1, -1, 2, -2, 7, 1000, i16::MAX as i64, i16::MIN as i64, i16::MAX as i64 + 1, i16::MIN as i64 - 1,
+            i32::MAX as i64, i32::MIN as i64, i32::MAX as i64 + 1, i32::MIN as i64 - 1, 3_037_000_500, -3_037_000_500,
+            i64::MAX, i64::MIN, i64::MAX - 1, i64::MIN + 1,
+        ];
+        for op in [IntOp::Add, IntOp::Sub, IntOp::Mul, IntOp::Mod] {
+            for ret in [DataType::Int2, DataType::Int4, DataType::Int8, DataType::Text] {
+                for &x in &vals {
+                    for &y in &vals {
+                        let wide = op.apply((x as i128, 0), (y as i128, 0), &ret);
+                        assert_eq!(op.apply64(x, y, &ret).map(|r| r as i128), wide, "{op:?} {x} {y} {ret:?}");
+                    }
+                }
+            }
+        }
+        assert_eq!(IntOp::Mod.apply64(i64::MIN, -1, &DataType::Int8), Some(0));
+        assert_eq!(IntOp::Mod.apply64(i32::MIN as i64, -1, &DataType::Int4), Some(0));
+        assert_eq!(IntOp::Mod.apply64(5, 0, &DataType::Int4), None);
+        assert_eq!(IntOp::Add.apply64(i64::MAX, 1, &DataType::Int8), None);
+        assert_eq!(IntOp::Mul.apply64(i32::MAX as i64, 2, &DataType::Int4), None);
     }
 }

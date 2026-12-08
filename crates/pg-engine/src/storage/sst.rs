@@ -3093,15 +3093,17 @@ impl Block {
     /// is one (user keys are prefix-free: `keys::put_bytes` ends a string with `00 01`, an
     /// integer is 8 bytes). A restart's entry stores its key whole: one whose bytes differ from
     /// those the last row's key stored itself, where it stored them, is another key; one equal
-    /// there is left to the merge, which may find it the same. It ends on the first entry
-    /// `run_rows` leaves to the merge (a deletion, a version past the snapshot, a derived value)
-    /// and after `max` rows, `pos` put there afresh (`at`: a stop a block at most, past the
+    /// there is left to the merge, which may find it the same. An index's derived entries are
+    /// rows like any other here (no value is read; `vf` is their key tail's length: one with an
+    /// empty tail, 0, stops the walk as a deletion does, and the merge decides it).
+    /// It ends on the first entry `run_rows` leaves to the merge (a deletion, a version past the
+    /// snapshot) and after `max` rows, `pos` put there afresh (`at`: a stop a block at most, past the
     /// rows of one), or past the block's end. When it took a row, the last one's user key and
     /// version go into `decided` and `decided_ts`, as `position` leaves a key: its older
     /// versions at the next block's start are passed there.
     #[inline(never)]
     pub(crate) fn run_count(&self, pos: &mut BlockPos, ts: u64, max: usize, decided: &mut Vec<u8>, decided_ts: &mut u64) -> usize {
-        debug_assert!(!self.is_cols() && !self.derived && pos.i < self.len);
+        debug_assert!(!self.is_cols() && pos.i < self.len);
         let hk = pos.key();
         if hk.len() < 8 {
             self.step(pos);
@@ -3140,7 +3142,7 @@ impl Block {
             };
             let seen = fts && own || !fts && !u64::from_be_bytes(b[p + ukn..p + unshared].try_into().unwrap()) <= ts;
             let same_tail = shared == 0 && ukn == klen && b.get(p + toff..p + klen) == Some(tail);
-            if n >= max || us & F_DERIVED != 0 || vf == 0 || !seen || same_tail {
+            if n >= max || vf == 0 || !seen || same_tail {
                 #[cfg(test)]
                 COUNT_SAME_TAIL.fetch_add(same_tail as u64, std::sync::atomic::Ordering::Relaxed);
                 p = at;
@@ -3151,6 +3153,108 @@ impl Block {
             vat = if fts { usize::MAX } else { p + ukn };
             (tail, toff) = (&b[p..p + ukn], shared);
             klen = shared + ukn;
+            n += 1;
+            p += unshared;
+            i += 1;
+        }
+        let _ = p;
+        #[cfg(test)]
+        COUNT_RUN.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        let ver = match vat {
+            usize::MAX => self.ts,
+            at => b[at..at + 8].try_into().unwrap(),
+        };
+        if i >= self.len {
+            if n > 0 {
+                let l = self.last_key().expect("a block's last key");
+                decided.clear();
+                decided.extend_from_slice(&l[..l.len() - 8]);
+                *decided_ts = !u64::from_be_bytes(ver);
+            }
+            pos.i = self.len;
+            return n;
+        }
+        // (Stopped on entry `i`: the entry before it read afresh, its key the last row's.)
+        if i > pos.i + 1 {
+            self.at(i - 1, pos);
+            if n > 0 {
+                let k = pos.key();
+                decided.clear();
+                decided.extend_from_slice(&k[..k.len() - 8]);
+                *decided_ts = !u64::from_be_bytes(ver);
+            }
+        }
+        self.step(pos);
+        n
+    }
+
+    /// `run_count` for a reader that reads the rows' values but no key (`Scan::fill_values`): each
+    /// row counted is pushed as its value alone (`RowBatch::push_value`, by reference into buffer
+    /// `buf`, `buf_index`), no key made. It stops too where `run_rows` leaves an entry to the
+    /// merge for its value: a derived value, and a value stored out of line (`toast::
+    /// has_external`: its reader fetches the rest by the row's key, so that row comes with it).
+    /// (`run_count`'s walk, a copy of its own: the one function for both, its value offset and
+    /// push dead in `run_count`'s instance, still cost an index-only count 3.7% more, its loop's
+    /// registers laid out anew.)
+    #[inline(never)]
+    pub(crate) fn run_values(&self, pos: &mut BlockPos, ts: u64, max: usize, batch: &mut super::batch::RowBatch, buf: u32, decided: &mut Vec<u8>, decided_ts: &mut u64) -> usize {
+        debug_assert!(!self.is_cols() && pos.i < self.len);
+        let hk = pos.key();
+        if hk.len() < 8 {
+            self.step(pos);
+            return 0;
+        }
+        let b = &self.data[..];
+        let (mut p, mut i) = (pos.next as usize, pos.i + 1);
+        // (Where the next entry's value starts.)
+        let mut v = pos.vnext as usize;
+        // (The last row's user key's length, the bytes it stored itself and where in the key
+        // they start: the head's key whole.)
+        let mut klen = hk.len() - 8;
+        let (mut tail, mut toff) = (&hk[..klen], 0);
+        // (Where the last row's version is: `usize::MAX`, the block's.)
+        let mut vat = usize::MAX;
+        let own = self.version() <= ts;
+        let mut n = 0;
+        while i < self.len {
+            let at = p;
+            let (shared, us, vf) = head(b, &mut p);
+            let unshared = us >> 2;
+            if shared >= klen {
+                // (The last row's user key again: an older version, passed.)
+                #[cfg(test)]
+                COUNT_CARRIED.fetch_add((shared > klen) as u64, std::sync::atomic::Ordering::Relaxed);
+                v += vf.saturating_sub(1);
+                p += unshared;
+                i += 1;
+                continue;
+            }
+            let fts = us & F_TS != 0;
+            let ukn = match fts {
+                true => unshared,
+                false if unshared >= 8 => unshared - 8,
+                false => {
+                    p = at;
+                    break;
+                }
+            };
+            let seen = fts && own || !fts && !u64::from_be_bytes(b[p + ukn..p + unshared].try_into().unwrap()) <= ts;
+            let same_tail = shared == 0 && ukn == klen && b.get(p + toff..p + klen) == Some(tail);
+            // (A value the reader can't take alone: derived, or stored out of line.)
+            let own_value = us & F_DERIVED == 0 && vf > 0 && !super::toast::has_external(&b[v..v + vf - 1]);
+            if n >= max || vf == 0 || !seen || same_tail || !own_value {
+                #[cfg(test)]
+                COUNT_SAME_TAIL.fetch_add(same_tail as u64, std::sync::atomic::Ordering::Relaxed);
+                p = at;
+                break;
+            }
+            #[cfg(test)]
+            COUNT_RESTART.fetch_add((shared == 0 && ukn == klen) as u64, std::sync::atomic::Ordering::Relaxed);
+            vat = if fts { usize::MAX } else { p + ukn };
+            (tail, toff) = (&b[p..p + ukn], shared);
+            klen = shared + ukn;
+            batch.push_value(buf, v, vf - 1);
+            v += vf - 1;
             n += 1;
             p += unshared;
             i += 1;

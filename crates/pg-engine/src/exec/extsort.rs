@@ -115,6 +115,8 @@ pub struct ExtSort {
 pub enum Sorted {
     Mem(std::vec::IntoIter<Row>),
     Merge(Box<Merge>),
+    /// A merge whose heap compares packed keys (`Merge::packer`): `Merge::next_packed`.
+    MergePacked(Box<Merge>),
 }
 
 impl Sorted {
@@ -122,6 +124,7 @@ impl Sorted {
         match self {
             Sorted::Mem(it) => Ok(it.next()),
             Sorted::Merge(m) => m.next(ctx),
+            Sorted::MergePacked(m) => m.next_packed(ctx),
         }
     }
 }
@@ -437,7 +440,8 @@ impl ExtSort {
         let keys = self.keys;
         let (m, blocks) = merge_runs(t, keys, width, self.random, mem, ctx)?;
         let kb = (blocks * BLCKSZ) as u64 / 1024;
-        Ok((Sorted::Merge(Box::new(m)), method, kb))
+        let m = Box::new(m);
+        Ok((if m.packer.is_some() { Sorted::MergePacked(m) } else { Sorted::Merge(m) }, method, kb))
     }
 }
 
@@ -729,6 +733,32 @@ impl Merge {
         }
     }
 
+    /// `next` where the heap compares packed keys (`Sorted::MergePacked`): `next_entry`'s
+    /// steps for the row alone. Its source, its tape bytes and the next row's are a merge
+    /// pass's to count, not the final merge's, and went through three returns with the row;
+    /// the keys were taken and put back around the call. Its own function, chosen once a
+    /// sort: inside `next` it cost the sorts whose keys don't pack 12 instructions a row.
+    pub fn next_packed(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        if self.packer.is_some() && !self.heap.is_empty() {
+            let src = self.heap[0].1;
+            // (A row its source read ahead. When those are used up, or the source's run is
+            // at its end, `next` does the step: `read_sized_rows` and `replace_top` keep
+            // their one caller, `next_entry`. Called from here too they were no longer
+            // inlined there, and sorts of text paid 7 to 37 instructions a row for it.)
+            if let Some((w, r)) = self.ahead[src].pop_front() {
+                let tk = self.pack(&r);
+                if self.packer.is_some() {
+                    let mut row = self.replace_top_packed((r, src, w), tk).0;
+                    row.truncate(self.width);
+                    return Ok(Some(row));
+                }
+                // (The row doesn't pack: put back, and by the values from here.)
+                self.ahead[src].push_front((w, r));
+            }
+        }
+        self.next(ctx)
+    }
+
     /// The next row (the input's columns only).
     pub fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         let keys = std::mem::take(&mut self.keys);
@@ -804,6 +834,7 @@ impl Merge {
     }
 
     /// `replace_top` by the entries' packed keys (`packed`, `tk`: `t`'s).
+    #[inline(always)]
     fn replace_top_packed(&mut self, t: (Row, usize, u32), tk: u128) -> (Row, u32) {
         let n = self.heap.len();
         let mut i = 0;
@@ -819,7 +850,8 @@ impl Merge {
                 break;
             }
             self.heap.swap(i, j);
-            self.packed.swap(i, j);
+            // (The old top's number goes with it: `tk` is written where it stops.)
+            self.packed[i] = self.packed[j];
             i = j;
         }
         let old = std::mem::replace(&mut self.heap[i], t);

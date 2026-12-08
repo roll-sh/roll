@@ -842,6 +842,9 @@ pub struct InsertMode {
     pub bistate: Option<Bistate>,
     /// HEAP_INSERT_FROZEN (REFRESH MATERIALIZED VIEW).
     pub frozen: bool,
+    /// The table's fillfactor as the inserting statement sees it (RelationGetTargetPageFreeSpace
+    /// reads the relation's options as the statement opened it).
+    pub fillfactor: usize,
 }
 
 impl InsertMode {
@@ -851,7 +854,14 @@ impl InsertMode {
             use_fsm: true,
             bistate: None,
             frozen: false,
+            fillfactor: 100,
         }
+    }
+
+    /// With the table's fillfactor `ff` (`sizing::heap_fillfactor` of the statement's table).
+    pub fn with_fillfactor(mut self, ff: usize) -> InsertMode {
+        self.fillfactor = ff;
+        self
     }
 
     /// CREATE TABLE AS, a table rewrite: a bulk insert that skips the free space map.
@@ -860,6 +870,7 @@ impl InsertMode {
             use_fsm: false,
             bistate: Some(Bistate::default()),
             frozen: false,
+            fillfactor: 100,
         }
     }
 }
@@ -966,18 +977,55 @@ pub struct PruneHints {
 }
 
 impl PruneHints {
-    /// Whether page `blk` may need pruning for a reader whose horizon is `horizon` (true:
-    /// ask the model). None: these hints were replaced or the heap is gone.
-    pub fn may_prune(&self, blk: u32, horizon: u64) -> Option<bool> {
+    /// Whether page `blk` may need pruning for a reader whose horizon is `horizon`, of the
+    /// table at fillfactor `ff` (true: ask the model). None: these hints were replaced or the
+    /// heap is gone.
+    pub fn may_prune(&self, blk: u32, horizon: u64, ff: usize) -> Option<bool> {
         use std::sync::atomic::Ordering::Acquire;
         if self.retired.load(Acquire) {
             return None;
         }
         Some(self.slots.get(blk as usize).is_none_or(|h| {
             let x = h.load(Acquire);
-            x != 0 && x < horizon
+            if x == 0 {
+                return false;
+            }
+            if x == HINT_ASK {
+                return true;
+            }
+            let xid = x >> HINT_XID_AT;
+            xid < horizon && (x & HINT_FULL != 0 || (x & HINT_FREE) < prune_minfree(ff) as u64)
         }))
     }
+}
+
+/// A page's prune hint (`PruneHints`): 0 when it has no prunable xid; else the xid, whether
+/// the page is full and its free bytes, which each reader weighs against its own fillfactor
+/// (`may_prune`). An xid too wide for the hint asks the model.
+fn hint(prune_xid: u64, full: bool, free: usize) -> u64 {
+    if prune_xid == 0 {
+        return 0;
+    }
+    if prune_xid >= 1 << (64 - HINT_XID_AT) {
+        return HINT_ASK;
+    }
+    prune_xid << HINT_XID_AT | if full { HINT_FULL } else { 0 } | (free as u64).min(HINT_FREE)
+}
+
+const HINT_XID_AT: u32 = 16;
+const HINT_FULL: u64 = 1 << 15;
+const HINT_FREE: u64 = HINT_FULL - 1;
+const HINT_ASK: u64 = u64::MAX;
+
+/// RelationGetTargetPageFreeSpace at fillfactor `ff`.
+pub fn save_free(ff: usize) -> usize {
+    BLCKSZ * (100 - ff.clamp(10, 100)) / 100
+}
+
+/// heap_page_prune_opt's free-space test at fillfactor `ff`: a page with less free than this
+/// is worth pruning.
+pub fn prune_minfree(ff: usize) -> usize {
+    save_free(ff).max(BLCKSZ / 10)
 }
 
 /// What a reader needs of a heap without its shard's lock (`Heap::read_side`), kept by a
@@ -1043,7 +1091,10 @@ pub struct Heap {
     targets: HashMap<u64, u32>,
     fsm: Fsm,
     vm_blocks: u32,
-    /// Heap fillfactor (percent).
+    /// The fillfactor its pages were laid out with when it was made (`restored`, `rewritten`:
+    /// `append`). Placement and pruning take the acting statement's own (`InsertMode::
+    /// fillfactor`, the `ff` arguments): an ALTER TABLE ... SET (fillfactor) is seen by its own
+    /// transaction at once, by the others once it commits, and a rolled-back one by nobody.
     pub fillfactor: usize,
     /// Tuple versions held (normal line pointers).
     versions: usize,
@@ -1218,8 +1269,7 @@ impl Heap {
     fn publish_page(&mut self, blk: u32) {
         use std::sync::atomic::{AtomicU64, Ordering::Release};
         let Some(p) = self.pages.get(blk as usize) else { return };
-        let minfree = self.save_free().max(BLCKSZ / 10);
-        let h = if p.prune_xid != 0 && (p.full || p.heap_free() < minfree) { p.prune_xid } else { 0 };
+        let h = hint(p.prune_xid, p.full, p.heap_free());
         if blk as usize >= self.hints.0.slots.len() {
             let n = (blk as usize + 1).max(self.pages.len()).next_power_of_two().max(64);
             let old = &self.hints.0.slots;
@@ -1401,9 +1451,9 @@ impl Heap {
         self.targets.insert(session_key(), b);
     }
 
-    /// RelationGetTargetPageFreeSpace.
-    fn save_free(&self) -> usize {
-        BLCKSZ * (100 - self.fillfactor.clamp(10, 100)) / 100
+    /// `save_free` of the fillfactor its pages were laid out with (`append`).
+    fn layout_save(&self) -> usize {
+        save_free(self.fillfactor)
     }
 
     /// The current version of the row stored under `key` (one whose insert aborted
@@ -1684,6 +1734,7 @@ impl Heap {
     }
 
     /// RelationGetBufferForTuple: the page a tuple of `len` bytes goes on.
+    #[allow(clippy::too_many_arguments)]
     fn get_buffer(
         &mut self,
         len: usize,
@@ -1691,9 +1742,10 @@ impl Heap {
         use_fsm: bool,
         mut bi: Option<&mut Bistate>,
         num_pages: usize,
+        save: usize,
     ) -> u32 {
         let num_pages = num_pages.max(1);
-        let target_free = Self::target_free(len, self.save_free());
+        let target_free = Self::target_free(len, save);
         let _ = other;
         let mut target = match bi.as_deref() {
             Some(b) if b.current.is_some() => b.current,
@@ -1805,7 +1857,7 @@ impl Heap {
 
     /// heap_insert, by command `cid`.
     pub fn insert(&mut self, key: &[u8], len: usize, xmin: u64, cid: u32, mode: &mut InsertMode) -> Tid {
-        let blk = self.get_buffer(len, None, mode.use_fsm, mode.bistate.as_mut(), 1);
+        let blk = self.get_buffer(len, None, mode.use_fsm, mode.bistate.as_mut(), 1, save_free(mode.fillfactor));
         let xmin = if mode.frozen { 0 } else { xmin };
         let tid = self.put(blk, Tup { cid, ..Self::new_tup(len, xmin) }, mode.frozen);
         self.placed(key, tid);
@@ -1831,7 +1883,7 @@ impl Heap {
             }
             return false;
         }
-        let save = self.save_free();
+        let save = save_free(mode.fillfactor);
         // (The page the row before went on, and whether its hint waits to be published.)
         let mut cur: Option<(u32, bool)> = None;
         let mut big = false;
@@ -1846,7 +1898,7 @@ impl Heap {
                         self.visible_pages.changed();
                         self.publish_page(b);
                     }
-                    self.get_buffer(len, None, mode.use_fsm, mode.bistate.as_mut(), 1)
+                    self.get_buffer(len, None, mode.use_fsm, mode.bistate.as_mut(), 1, save)
                 }
             };
             let tid = self.put_quiet(blk, Tup { cid, ..Self::new_tup(len, xmin) }, false);
@@ -1889,7 +1941,7 @@ impl Heap {
     /// `insert` of a row only its page needs (a model dropped next, whose pages are
     /// estimated from it: `sizing::past_model`): no key kept.
     pub fn insert_unkeyed(&mut self, len: usize, xmin: u64, mode: &mut InsertMode) -> Tid {
-        let blk = self.get_buffer(len, None, mode.use_fsm, mode.bistate.as_mut(), 1);
+        let blk = self.get_buffer(len, None, mode.use_fsm, mode.bistate.as_mut(), 1, save_free(mode.fillfactor));
         let xmin = if mode.frozen { 0 } else { xmin };
         self.put(blk, Self::new_tup(len, xmin), mode.frozen)
     }
@@ -1901,7 +1953,7 @@ impl Heap {
     }
 
     fn multi_place_cid(&mut self, lens: &[usize], xmin: u64, cid: u32, mode: &mut InsertMode) -> Vec<Tid> {
-        let save = self.save_free();
+        let save = save_free(mode.fillfactor);
         let pages_needed = |from: usize| {
             let mut avail = BLCKSZ - PAGE_HEADER - save;
             let mut n = 1;
@@ -1931,6 +1983,7 @@ impl Heap {
                 mode.use_fsm,
                 mode.bistate.as_mut(),
                 npages - used,
+                save,
             );
             empty_start = self.pages[blk as usize].lps.is_empty();
             let mut n = 0;
@@ -2053,7 +2106,8 @@ impl Heap {
 
     /// heap_update: the new version goes on the old one's page if it fits (a HOT update
     /// when `hot` allows: no indexed column changed), else where an insert would go.
-    /// Returns the new version's TID and whether it was HOT.
+    /// Returns the new version's TID and whether it was HOT. (At the fillfactor the model was
+    /// made with; a statement's update goes through `update_cid` with its own.)
     pub fn update(
         &mut self,
         old_key: &[u8],
@@ -2063,7 +2117,7 @@ impl Heap {
         hot: bool,
         v: &Vis,
     ) -> (Tid, bool) {
-        self.update_cid(old_key, new_key, len, (xid, 0), hot, v, &mut |_, t| Replace::plain(t, xid, false))
+        self.update_cid(old_key, new_key, len, (xid, 0), hot, v, self.fillfactor, &mut |_, t| Replace::plain(t, xid, false))
     }
 
     /// `update`, the new version's raw command id `cid`, and the old one's command id and
@@ -2078,17 +2132,18 @@ impl Heap {
         (xid, cid): (u64, u32),
         hot: bool,
         v: &Vis,
+        ff: usize,
         replace: &mut dyn FnMut(Tid, &Tup) -> Replace,
     ) -> (Tid, bool) {
         let Some((krow, (ob, ooff))) = self.locate_row(old_key, v) else {
-            return (self.insert(new_key, len, xid, cid, &mut InsertMode::single()), false);
+            return (self.insert(new_key, len, xid, cid, &mut InsertMode::single().with_fillfactor(ff)), false);
         };
         // (No pruning here: heap_update leaves that to the scans that read the page.)
         let free = self.pages[ob as usize].heap_free();
         let (nb, same) = if maxalign(len) <= free {
             (ob, true)
         } else {
-            let nb = self.get_buffer(len, Some(ob), true, None, 1);
+            let nb = self.get_buffer(len, Some(ob), true, None, 1, save_free(ff));
             (nb, nb == ob)
         };
         let hot = same && hot;
@@ -2182,8 +2237,8 @@ impl Heap {
     /// heap_page_prune_opt: what a scan reading the page does. Returns the dead tuples it
     /// reclaimed, for pgstat_update_heap_dead_tuples: those pruned less the line pointers it
     /// left dead (VACUUM still counts and frees those).
-    pub fn prune_opt(&mut self, blk: u32, v: &Vis) -> u64 {
-        if self.prune_wanted(blk, v) {
+    pub fn prune_opt(&mut self, blk: u32, v: &Vis, ff: usize) -> u64 {
+        if self.prune_wanted(blk, v, ff) {
             return self.prune_page(blk, v, false);
         }
         if let Some(p) = self.pages.get_mut(blk as usize) {
@@ -2222,8 +2277,9 @@ impl Heap {
         }
     }
 
-    /// Whether `prune_opt` would prune page `blk` (heap_page_prune_opt's tests).
-    pub fn prune_wanted(&self, blk: u32, v: &Vis) -> bool {
+    /// Whether `prune_opt` would prune page `blk` (heap_page_prune_opt's tests), for a reader
+    /// of the table at fillfactor `ff`.
+    pub fn prune_wanted(&self, blk: u32, v: &Vis, ff: usize) -> bool {
         let Some(p) = self.pages.get(blk as usize) else {
             return false;
         };
@@ -2234,13 +2290,12 @@ impl Heap {
         if self.pins.contains_key(&blk) {
             return false;
         }
-        let minfree = self.save_free().max(BLCKSZ / 10);
-        p.full || p.heap_free() < minfree
+        p.full || p.heap_free() < prune_minfree(ff)
     }
 
     /// A sequential scan reads (and may prune) every page (`prune_opt`'s count, summed).
-    pub fn prune_all(&mut self, v: &Vis) -> u64 {
-        (0..self.pages.len() as u32).map(|b| self.prune_opt(b, v)).sum()
+    pub fn prune_all(&mut self, v: &Vis, ff: usize) -> u64 {
+        (0..self.pages.len() as u32).map(|b| self.prune_opt(b, v, ff)).sum()
     }
 
     /// heap_page_prune_and_freeze: dead versions lose their storage; a dead HOT chain's
@@ -2828,13 +2883,16 @@ impl Heap {
         // (The chain's versions found first, then asked newest first: every one must be dead,
         // and on an updated row's chain the newest is the live one, so one answer settles it
         // where asking from the root went through each dead version before it.)
-        let mut chain: smallvec::SmallVec<[Tup; 8]> = smallvec::SmallVec::new();
+        // (Whole versions by reference; a small slot's, which has no next version, is the
+        // chain's last: `tail`.)
+        let mut chain: smallvec::SmallVec<[&Tup; 16]> = smallvec::SmallVec::new();
+        let mut tail = None;
         let mut off = tid.1;
         let mut ended = false;
         for _ in 0..=page.lps.len() {
-            match page.lps.get((off as usize).wrapping_sub(1)) {
-                Some(Lp::Redirect(o)) => off = o,
-                Some(Lp::Normal(t)) => {
+            match page.lps.link((off as usize).wrapping_sub(1)) {
+                Some(lps::Link::Redirect(o)) => off = o,
+                Some(lps::Link::Full(t)) => {
                     let last = !t.hot_updated() || t.next == 0;
                     off = t.next;
                     chain.push(t);
@@ -2843,14 +2901,19 @@ impl Heap {
                         break;
                     }
                 }
-                Some(Lp::Dead) | Some(Lp::Unused) | None => {
+                Some(lps::Link::Small(t)) => {
+                    tail = Some(t);
+                    ended = true;
+                    break;
+                }
+                Some(lps::Link::End) | None => {
                     ended = true;
                     break;
                 }
             }
         }
         // (A chain that doesn't end within the page's line pointers: not dead.)
-        ended && chain.iter().rev().all(|t| t.status(v) == Htsv::Dead)
+        ended && tail.is_none_or(|t| t.status(v) == Htsv::Dead) && chain.iter().rev().all(|t| t.status(v) == Htsv::Dead)
     }
 }
 
@@ -3165,7 +3228,7 @@ impl Heap {
 
     /// Put `t` where a rewrite would: on the last page if it fits there, else a new one.
     fn append(&mut self, t: Tup) -> Tid {
-        let need = maxalign(t.len as usize) + self.save_free();
+        let need = maxalign(t.len as usize) + self.layout_save();
         if !self.pages.last().is_some_and(|p| need <= p.heap_free()) {
             self.pages.push(Page::fresh());
         }
@@ -3207,7 +3270,7 @@ impl Heap {
 /// up to the fillfactor, no free space map or visibility map yet.
 pub fn rewritten(fillfactor: usize, rows: Vec<(Vec<u8>, usize)>) -> (Heap, Vec<Tid>) {
     let mut h = Heap::new(fillfactor);
-    let save = h.save_free();
+    let save = h.layout_save();
     let mut tids = Vec::with_capacity(rows.len());
     for (k, len) in rows {
         let fits = h
@@ -3310,7 +3373,7 @@ mod tests {
             hot += h.update(k, k, 120 + i % 5 * 8, x, true, &Vis::new(&xids)).1 as usize;
             xids.finish(x, true);
             if i % 3 == 0 {
-                h.prune_opt(0, &Vis::new(&xids));
+                h.prune_opt(0, &Vis::new(&xids), 100);
             }
             for (k, root) in keys.iter().zip(&roots) {
                 let tid = h.tid_of(k).unwrap();
@@ -3329,7 +3392,7 @@ mod tests {
         let xids = Xids::new(10, |_| {});
         let v = Vis::new(&xids);
         let mut h = Heap::new(90);
-        let mut mode = InsertMode::single();
+        let mut mode = InsertMode::single().with_fillfactor(90);
         let mut x = 11u64;
         let mut keys: Vec<Vec<u8>> = Vec::new();
         let mut watch = None;
@@ -3351,7 +3414,7 @@ mod tests {
                     h.delete(&k, 2, &v);
                 }
                 8 => {
-                    h.prune_opt((x >> 24) as u32 % h.nblocks().max(1), &v);
+                    h.prune_opt((x >> 24) as u32 % h.nblocks().max(1), &v, 90);
                 }
                 _ if i % 500 == 0 => {
                     h.vacuum(&v, 1, false, Skip::AllVisible, false);
@@ -3363,8 +3426,8 @@ mod tests {
                 _ => {}
             }
             for b in 0..h.nblocks() {
-                if h.prune_wanted(b, &v) {
-                    assert_eq!(h.hints.0.may_prune(b, v.horizon), Some(true), "page {b} at {i}");
+                if h.prune_wanted(b, &v, 90) {
+                    assert_eq!(h.hints.0.may_prune(b, v.horizon, 90), Some(true), "page {b} at {i}");
                     // (So a reader without the watch prunes no page one with it would leave.)
                     assert!(!h.page_all_visible(b), "all-visible page {b} prunable at {i}");
                 }
@@ -3399,14 +3462,14 @@ mod tests {
             let key = |k: u32| k.to_be_bytes();
             match op {
                 Op::Insert(k, len) => {
-                    h.insert(&key(k), len, 2, 0, &mut InsertMode::single());
+                    h.insert(&key(k), len, 2, 0, &mut InsertMode::single().with_fillfactor(90));
                 }
                 Op::Update(k, len, hot) => {
                     h.update(&key(k), &key(k), len, 2, hot, v);
                 }
                 Op::Delete(k) => h.delete(&key(k), 2, v),
                 Op::Prune(b) => {
-                    h.prune_opt(b % h.nblocks().max(1), v);
+                    h.prune_opt(b % h.nblocks().max(1), v, 90);
                 }
                 Op::Vacuum => {
                     h.vacuum(v, 1, true, Skip::AllVisible, false);
@@ -3462,8 +3525,8 @@ mod tests {
                         let g = heap.read();
                         let b = n % g.0.nblocks().max(1);
                         let v = Vis::new(xids);
-                        if g.0.prune_wanted(b, &v) {
-                            assert_ne!(hints.may_prune(b, v.horizon), Some(false), "page {b} hinted unprunable");
+                        if g.0.prune_wanted(b, &v, 90) {
+                            assert_ne!(hints.may_prune(b, v.horizon, 90), Some(false), "page {b} hinted unprunable");
                         }
                     }
                 });

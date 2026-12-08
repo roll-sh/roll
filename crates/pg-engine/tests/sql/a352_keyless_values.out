@@ -1,0 +1,91 @@
+> CREATE TABLE a352k_t (id int NOT NULL, a int NOT NULL, b text, c float8) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a352k_t SELECT g, g % 97, CASE WHEN g % 50 = 0 THEN (SELECT string_agg(md5(g::text || i::text), '') FROM generate_series(1, 100) i) ELSE 'b' || g END, (g % 1000) * 0.25 FROM generate_series(1, 60000) g
+-- INSERT 0 60000
+
+> VACUUM (ANALYZE) a352k_t
+-- VACUUM
+
+> SELECT count(*) FILTER (WHERE length(b) > 3000) AS toasted FROM a352k_t
+toasted:int8
+1200
+-- SELECT 1
+
+> SET max_parallel_workers_per_gather = 2
+-- SET
+
+> SET parallel_setup_cost = 0
+-- SET
+
+> SET parallel_tuple_cost = 0
+-- SET
+
+> SET min_parallel_table_scan_size = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*), sum(c) FROM a352k_t
+QUERY PLAN:text
+Finalize Aggregate
+  ->  Gather
+        Workers Planned: 2
+        ->  Partial Aggregate
+              ->  Parallel Seq Scan on a352k_t
+-- EXPLAIN
+
+> SELECT count(*), sum(c) FROM a352k_t
+count:int8 | sum:float8
+60000 | 7492500
+-- SELECT 1
+
+> SELECT sum(a), sum(c), avg(c), count(b), sum(length(b)) FROM a352k_t
+sum:int8 | sum:float8 | avg:float8 | count:int8 | sum:int8
+2878893 | 7492500 | 124.875 | 60000 | 4181913
+-- SELECT 1
+
+> UPDATE a352k_t SET c = c + 0.5, b = b || 'u' WHERE id % 7 = 3
+-- UPDATE 8572
+
+> DELETE FROM a352k_t WHERE id % 11 = 5
+-- DELETE 5455
+
+> SELECT count(*), sum(c) FROM a352k_t
+count:int8 | sum:float8
+54545 | 6814919
+-- SELECT 1
+
+> SELECT sum(a), sum(c), count(b), sum(length(b)) FROM a352k_t
+sum:int8 | sum:float8 | count:int8 | sum:int8
+2617102 | 6814919 | 54545 | 3809821
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM a352k_t WHERE id % 13 = 1
+-- DELETE 4196
+
+> UPDATE a352k_t SET c = c + 1 WHERE id % 17 = 2
+-- UPDATE 2962
+
+> SELECT count(*), sum(c) FROM a352k_t
+count:int8 | sum:float8
+50349 | 6292290
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT count(*), sum(c), sum(length(b)) FROM a352k_t
+count:int8 | sum:float8 | sum:int8
+54545 | 6814919 | 3809821
+-- SELECT 1
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SELECT count(*), sum(c), sum(a), sum(length(b)) FROM a352k_t
+count:int8 | sum:float8 | sum:int8 | sum:int8
+54545 | 6814919 | 2617102 | 3809821
+-- SELECT 1
+

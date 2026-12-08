@@ -29,10 +29,10 @@ SELECT x.k, count(*) FILTER (WHERE x.f > 0.5), string_agg(x.t, ',' ORDER BY x.id
 FROM (SELECT n.t, n.f, m.name, n.d, n.id, n.g % 5 AS k, n.v FROM a360_n n JOIN a360_m m ON m.g = n.g) x
 GROUP BY x.k ORDER BY x.k;
 
--- a GroupAggregate: min / max of text, sums (exact: a float's sum in roll can differ from
--- PostgreSQL's in its last digits, by the rows' order, with this change or without it)
+-- a GroupAggregate: min / max of text, sums (a float's sum: its last digits follow the rows'
+-- order, PostgreSQL's plan's since cand/a361-12 and a352-16)
 SET enable_hashagg = off;
-SELECT x.g, sum(x.f::numeric), min(x.t), max(x.t), avg(x.v)
+SELECT x.g, sum(x.f), min(x.t), max(x.t), avg(x.v)
 FROM (SELECT n.d, n.t, n.f, m.region, n.v, n.g FROM a360_n n JOIN a360_m m ON m.g = n.g WHERE m.region < 3) x
 GROUP BY x.g ORDER BY x.g;
 RESET enable_hashagg;

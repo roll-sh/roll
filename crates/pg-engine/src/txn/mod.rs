@@ -5784,6 +5784,30 @@ impl TxnScan {
         Ok(n)
     }
 
+    /// `fill_batch` for a reader that reads the rows' values but no key: with none of the
+    /// transaction's writes left in the range, no row held and no values put back, the store's
+    /// (`Scan::fill_values`: a row block's rows without their keys); else `fill_batch`.
+    pub fn fill_values(&mut self, batch: &mut crate::storage::batch::RowBatch, max: usize) -> Result<()> {
+        let resolving = self.resolve && self.src.is_some();
+        let o = &mut self.inner;
+        if o.upper_head.is_none() && !o.upper_done {
+            match o.upper.next() {
+                Some(e) => o.upper_head = Some(e?),
+                None => o.upper_done = true,
+            }
+        }
+        if !resolving
+            && o.upper_done
+            && o.upper_head.is_none()
+            && o.lower_head.is_none()
+            && !o.lower_done
+            && let Lower::Store(s) = &mut o.lower
+        {
+            return s.fill_values(batch, max);
+        }
+        self.fill_batch(batch, max)
+    }
+
     /// Whether the store's scan has column blocks among its sources (storage format 5).
     pub fn has_cols(&self) -> bool {
         matches!(&self.inner.lower, Lower::Store(s) if s.has_cols())
@@ -5872,6 +5896,10 @@ impl crate::storage::batch::FillRows for TxnScan {
 
     fn fill_count(&mut self, b: &mut crate::storage::batch::RowBatch, max: usize) -> Result<usize> {
         self.fill_count(b, max)
+    }
+
+    fn fill_values(&mut self, b: &mut crate::storage::batch::RowBatch, max: usize) -> Result<()> {
+        self.fill_values(b, max)
     }
 
     fn lazy(&self) -> bool {

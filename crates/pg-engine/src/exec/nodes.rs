@@ -58,7 +58,9 @@ pub fn open(plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<BoxNode> {
     let mut need = ctx.need.take();
     // (Under EXPLAIN ANALYZE a join or a window is told what its parent reads all the
     // same: the Sorts below count their tuples by it.)
-    if need.is_none() && matches!(**plan, Plan::Join { .. } | Plan::Project { .. } | Plan::Filter { .. } | Plan::Window { .. }) {
+    if need.is_none()
+        && matches!(**plan, Plan::Join { .. } | Plan::Project { .. } | Plan::Filter { .. } | Plan::Window { .. } | Plan::Barrier { .. })
+    {
         need = ctx.logical_need.take();
     }
     let mut node = crate::stack::guard(|| open_node(plan, need.as_deref(), ctx))?;
@@ -75,7 +77,10 @@ pub fn open(plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<BoxNode> {
 pub fn open_need(plan: &Arc<Plan>, need: Option<Vec<bool>>, ctx: &ExecCtx) -> Result<BoxNode> {
     if !ctx.instrumented() {
         ctx.need.set(need.map(Rc::from));
-    } else if matches!(**plan, Plan::Sort { .. } | Plan::Join { .. } | Plan::Project { .. } | Plan::Filter { .. } | Plan::Window { .. }) {
+    } else if matches!(
+        **plan,
+        Plan::Sort { .. } | Plan::Join { .. } | Plan::Project { .. } | Plan::Filter { .. } | Plan::Window { .. } | Plan::Barrier { .. }
+    ) {
         ctx.logical_need.set(need.map(Rc::from));
     }
     open(plan, ctx)
@@ -471,7 +476,8 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             narrow: None,
             target: None,
         }),
-        Plan::Barrier { input, .. } => return open(input, ctx),
+        // (Its row is its input's: what is read of it is read of that.)
+        Plan::Barrier { input, .. } => return open_need(input, need.map(<[bool]>::to_vec), ctx),
         Plan::Context {
             input,
             frame,
@@ -4184,7 +4190,24 @@ struct IncrSortNode {
     /// Its tuples' column types and the columns they have (None: all), to count the sorts'
     /// memory under EXPLAIN ANALYZE (`pgsort::IncrMem`); None: a sort nothing shows.
     tup: Option<(Vec<crate::types::DataType>, Option<Vec<bool>>)>,
+    /// A node with a bound: whether its sorts must be run by their memory as tuplesort runs
+    /// them (`pgsort::Exact`). Not when no sort of it can go to tape or make its heap before
+    /// twice its bound (`bounded_heap_sure` of its fixed-width tuples) and nothing shows
+    /// their memory: the sorts by their counts alone are those then. Decided at the first
+    /// batch.
+    exact: Option<bool>,
+    /// The most bytes one of its tuples can be where they are of fixed widths
+    /// (`bounded_tuple_max`), found with `exact`: a sort of so few of them that they fit
+    /// whatever they are runs by its count (`pgsort::Exact::sure`).
+    tuple_max: Option<i64>,
+    /// The most disk a full sort and a prefix group's sort of a node with a bound took so
+    /// far (kB): tuplesort_get_stats of every later sort of that tuplesort is its.
+    disk: [u64; 2],
 }
+
+/// The most rows a full sort of an Incremental Sort holds (DEFAULT_MAX_FULL_SORT_GROUP_SIZE
+/// and the one that takes it past).
+const MAX_FULL_SORT_ROWS: usize = 65;
 
 /// An Incremental Sort's prefix groups past work_mem (not with a bound): a group is counted
 /// as tuplesort counts its tuples once it has `FIRST` rows, then at checkpoints as it grows
@@ -4277,19 +4300,103 @@ impl IncrSortNode {
             self.sorter.mem.allowed = super::workmem::work_mem(ctx);
         }
         let len = len.as_ref().map(|f| f as &dyn Fn(&(Vec<Value>, Row)) -> i64);
-        let batch = self.sorter.next_batch(&mut keyed, &mut cf, &mut cs, &mut same, &mut stats, len);
-        if let Some(e) = read_err.or(err).or(cf.err).or(cs.err) {
+        // A node with a bound: its sorts as tuplesort runs them, by their tuples' memory.
+        let bound = self.sorter.bound();
+        let exact = match (self.exact, bound, &self.tup) {
+            (Some(e), ..) => e,
+            (None, Some(b), Some((types, mask))) => {
+                self.tuple_max = bounded_tuple_max(types, mask.as_deref(), keys);
+                let sure = self
+                    .tuple_max
+                    .is_some_and(|l| super::workmem::bounded_heap_sure(super::workmem::work_mem(ctx), b.max(MAX_FULL_SORT_ROWS), l));
+                *self.exact.insert(ctx.instrumented() || !sure)
+            }
+            _ => *self.exact.insert(false),
+        };
+        let allowed = if exact { super::workmem::work_mem(ctx) } else { 0 };
+        // (A sort of fixed-width tuples that fit whatever they are, when nothing shows its
+        // memory: as many as `n` with their array in half of work_mem.)
+        let tuple_max = self.tuple_max.filter(|_| exact && !ctx.instrumented());
+        let fits = move |n: usize| tuple_max.is_some_and(|l| super::workmem::bounded_heap_sure(allowed, n / 2, l));
+        // (Sized as the sort tuple a Sort of these keys holds, `ExtSort::bounded_sizes`: made
+        // for the first sort that sizes its tuples.)
+        let sizer = std::cell::OnceCell::new();
+        let tup = &self.tup;
+        let sizes = |t: &(Vec<Value>, Row)| -> (i64, i64) {
+            let s = sizer.get_or_init(|| match (exact, tup) {
+                (true, Some((types, mask))) => {
+                    Some(super::extsort::ExtSort::new(keys, types.clone(), mask.clone(), None, false, ctx).bounded())
+                }
+                _ => None,
+            });
+            let Some(s) = s else { return (0, 0) };
+            if !(0..keys.len()).any(|i| s.is_appended(i)) {
+                return s.bounded_sizes(&t.1, ctx);
+            }
+            let mut row = t.1.clone();
+            for (i, v) in t.0.iter().enumerate() {
+                if s.is_appended(i) {
+                    row.push(v.clone());
+                }
+            }
+            s.bounded_sizes(&row, ctx)
+        };
+        let mut tape_err: Option<crate::error::Error> = None;
+        // A sort gone to tape: an ExtSort of its rows with the keys evaluated for them, read
+        // back whole (a batch is what the node holds anyway).
+        let mut tape = |rows: Vec<(Vec<Value>, Row)>, g: usize| -> Option<(Vec<(Vec<Value>, Row)>, u64)> {
+            let (types, mask) = self.tup.as_ref()?;
+            let r = (|| -> Result<(Vec<(Vec<Value>, Row)>, u64)> {
+                let mut es = super::extsort::ExtSort::new(keys, types.clone(), mask.clone(), None, false, ctx).bounded();
+                for (k, mut r) in rows {
+                    for (i, v) in k.into_iter().enumerate() {
+                        if es.is_appended(i) {
+                            r.push(v);
+                        }
+                    }
+                    es.put_extended(r, None, ctx)?;
+                }
+                let (mut out, method, kb) = es.finish(ctx)?;
+                let mut sorted = Vec::new();
+                while let Some(r) = out.next(ctx)? {
+                    ctx.check()?;
+                    // (A full sort's rows may be moved to a prefix group's sort, which
+                    // compares their keys; a prefix group's are only given out.)
+                    let k = if g == 0 { key_values(keys, &r, ctx)? } else { Vec::new() };
+                    sorted.push((k, r));
+                }
+                Ok((sorted, if method.on_disk() { kb } else { 0 }))
+            })();
+            match r {
+                Ok(x) => Some(x),
+                Err(e) => {
+                    tape_err = Some(e);
+                    None
+                }
+            }
+        };
+        if exact {
+            self.sorter.mem.allowed = allowed;
+        }
+        let mut ex = super::pgsort::Exact { sizes: &sizes, tape: &mut tape, sure: tuple_max.is_some().then_some(&fits) };
+        let batch = self.sorter.next_batch(&mut keyed, &mut cf, &mut cs, &mut same, &mut stats, len, exact.then_some(&mut ex));
+        if let Some(e) = read_err.or(err).or(cf.err).or(cs.err).or(tape_err) {
             return Err(e);
         }
-        // (After a prefix group on disk, tuplesort_get_stats of every later one is its.)
-        let disk_kb = self.spill.as_ref().map_or(0, |s| s.disk_kb);
+        for g in 0..2 {
+            self.disk[g] = self.disk[g].max(stats.disk_max[g]);
+        }
+        // (After a sort on disk, tuplesort_get_stats of every later one of that tuplesort
+        // is its.)
+        let disk = [self.disk[0], self.disk[1].max(self.spill.as_ref().map_or(0, |s| s.disk_kb))];
         ctx.count(self.key, |st| {
-            for g in 0..2 {
+            for (g, &disk_kb) in disk.iter().enumerate() {
                 st.incr.groups[g] += stats.groups[g];
-                if g == 1 && disk_kb > 0 {
+                if disk_kb > 0 {
                     st.incr.methods[g] |= 8;
                     st.incr.disk_groups[g] += stats.groups[g];
                     st.incr.disk_total[g] += disk_kb * stats.groups[g];
+                    st.incr.disk_max[g] = st.incr.disk_max[g].max(disk_kb);
                     continue;
                 }
                 st.incr.methods[g] |= stats.methods[g];
@@ -4668,6 +4775,9 @@ pub(super) fn incremental_sort(input: BoxNode, keys: Vec<SortKey>, presorted: us
         batch: Vec::new().into_iter(),
         spill: None,
         tup: None,
+        exact: None,
+        tuple_max: None,
+        disk: [0; 2],
     })
 }
 
@@ -4779,6 +4889,9 @@ impl SortNode {
             batch: Vec::new().into_iter(),
             spill,
             tup,
+            exact: None,
+            tuple_max: None,
+            disk: [0; 2],
         })
     }
 
@@ -7952,6 +8065,9 @@ struct HashJoinNode {
     outer_tuples: Option<HashTuples>,
     /// `msim` or `outer_tuples` may be set: the probe's per-row work for them.
     rare: bool,
+    /// The vector of the outer row the probe last finished with, while a batch's outer
+    /// rows are read from its file: the next one is decoded into it (`next_outer`).
+    spare: Row,
     /// The planner's estimate of the inner side (rows, width), which sizes PostgreSQL's
     /// table: a planned hash join's table is modelled (`hashjoin`), and batched past
     /// hash_mem.
@@ -8016,6 +8132,10 @@ struct Batching {
     ocols: Option<Vec<bool>>,
     otypes: Vec<crate::types::DataType>,
     oktypes: Vec<crate::types::DataType>,
+    /// The outer rows' tuple length while their columns (`okept`, those of `ocols`) are
+    /// fixed-width values.
+    olen: super::workmem::FixedLen,
+    okept: Vec<usize>,
     cat: Arc<crate::catalog::Catalog>,
     /// The table's rows' keys, while it has one batch (`build_hashed`).
     prekeys: Option<Vec<Vec<Value>>>,
@@ -8163,6 +8283,7 @@ impl HashJoinNode {
             merge_end: None,
             outer_tuples: None,
             rare: meta.method == Some(crate::sql::plan::JoinMethod::Merge),
+            spare: Vec::new(),
             merge_ended: false,
             inner_est: meta.hash_inner.filter(|_| meta.method != Some(crate::sql::plan::JoinMethod::Merge)),
             msim: (meta.method == Some(crate::sql::plan::JoinMethod::Merge)
@@ -8555,13 +8676,22 @@ impl HashJoinNode {
         // (A Parallel Hash's table is shared by the participants: their combined hash_mem
         // when it holds the table whole.)
         let ph = ctx.parallel_hashes.borrow().iter().find(|p| p.inner == Arc::as_ptr(&self.right_plan) as usize).copied();
+        // (A Parallel Hash Join EXPLAIN shows the other way round, hashing this join's outer
+        // side: the rows hashed here are its Parallel Seq Scan's, read by its participants in
+        // no set order too.)
+        let parallel = ph.is_some()
+            || ctx
+                .parallel_hashes
+                .borrow()
+                .iter()
+                .any(|p| p.outer_seq && p.outer == Some(Arc::as_ptr(&self.right_plan) as usize));
         let shared = ph.as_ref().and_then(|p| super::hashjoin::HashTable::new_shared(p, ctx));
         let mut hj = shared.unwrap_or_else(|| super::hashjoin::HashTable::new(est.0, est.1, useskew, ctx));
         // (A table in batches, or a Parallel Hash's, narrowed for any column that goes: each
         // batch's table would keep only the others anyway (`Built::compact`, a copy a row at
         // each batch's load), the batch files hold only those, and a Parallel Hash's scan
         // workers make the narrowed rows. Other builds: when four or more go.)
-        let narrow = self.inner_narrow(if ph.is_some() || hj.batched() { 1 } else { 4 }, ctx);
+        let narrow = self.inner_narrow(if parallel || hj.batched() { 1 } else { 4 }, ctx);
         let cols = self.inner_cols();
         let types = crate::sql::paths::analyzejoins::col_types(&self.right_plan);
         // (The Hash's tuple has the columns of its target list: a narrowed row's all.)
@@ -8605,8 +8735,8 @@ impl HashJoinNode {
             // A Parallel Hash's inner rows: PostgreSQL's participants scan and insert them
             // in no set order, so the scan's workers read them as stored, their keys computed
             // there (after each row's columns).
-            let base = match (&ph, &*inner_plan) {
-                (Some(_), Plan::Scan(_)) if st.is_none() => match self.rkeys.iter().map(super::kernel::compile).collect::<Option<Vec<_>>>() {
+            let base = match &*inner_plan {
+                Plan::Scan(_) if parallel && st.is_none() => match self.rkeys.iter().map(super::kernel::compile).collect::<Option<Vec<_>>>() {
                     // (The rows wanted narrowed, of the columns the table keeps.)
                     Some(extra) => {
                         let proj = narrow.as_ref().map(|(n, ..)| n.cols.clone());
@@ -8733,6 +8863,8 @@ impl HashJoinNode {
             ocols,
             otypes: Vec::new(),
             oktypes: key_types(&self.lkeys),
+            olen: Default::default(),
+            okept: Vec::new(),
             cat,
             prekeys,
             preints,
@@ -8848,8 +8980,10 @@ impl HashJoinNode {
                 (r, h, None)
             } else {
                 let Some(rd) = b.outer.as_mut() else { return Ok(None) };
-                match b.hj.read(rd)? {
-                    Some((h, len, r)) => (r, h, Some(len as i64)),
+                // (Into the vector of the outer row the probe finished, `spare`.)
+                let mut r = std::mem::take(&mut self.spare);
+                match b.hj.read_into(rd, &mut r)? {
+                    Some((h, len)) => (r, h, Some(len as i64)),
                     None => return Ok(None),
                 }
             };
@@ -8870,12 +9004,18 @@ impl HashJoinNode {
             }
             let tlen = match tlen {
                 Some(l) => l,
-                None => {
-                    if b.otypes.is_empty() {
-                        b.otypes = crate::sql::paths::analyzejoins::col_types(&self.left_plan);
+                None => match b.olen.get(&row) {
+                    Some(l) => l,
+                    None => {
+                        if b.otypes.is_empty() {
+                            b.otypes = crate::sql::paths::analyzejoins::col_types(&self.left_plan);
+                            b.okept = (0..row.len()).filter(|&i| b.ocols.as_ref().is_none_or(|c| c.get(i).copied().unwrap_or(false))).collect();
+                        }
+                        let l = super::workmem::minimal_tuple_len_cols(&row, &b.otypes, b.ocols.as_deref(), ctx);
+                        b.olen.learn(&row, &b.okept, l);
+                        l
                     }
-                    super::workmem::minimal_tuple_len_cols(&row, &b.otypes, b.ocols.as_deref(), ctx)
-                }
+                },
             };
             b.hj.save_outer(batch, hash, &row, tlen, ctx)?;
         }
@@ -9208,6 +9348,9 @@ impl HashJoinNode {
                     JoinKind::Anti => return Ok(Some(Item::Row(l, level))),
                     _ => {}
                 }
+            }
+            if self.batching.as_ref().is_some_and(|b| b.outer.is_some()) {
+                self.spare = l;
             }
         }
     }

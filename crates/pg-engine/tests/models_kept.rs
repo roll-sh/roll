@@ -269,3 +269,52 @@ fn kept_sizes_plan_as_the_models_do() {
     assert_eq!(first, before);
     assert_eq!(laid, before);
 }
+
+/// A table's fillfactor as the size model reads it per row (`sizing::heap_fillfactor`, kept
+/// per thread by the options' text): what the options say after each ALTER TABLE ... SET and
+/// RESET, with another table's options read between them.
+#[test]
+fn fillfactor_follows_alter_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("CREATE TABLE ff (id int) WITH (fillfactor = 30)").unwrap();
+    s.query("CREATE TABLE gg (id int) WITH (toast_tuple_target = 200, fillfactor = 70)").unwrap();
+    let oid = |s: &mut Session, t: &str| {
+        let r = rows(s, &format!("SELECT '{t}'::regclass::oid::int8"));
+        // ("[Int8(16384)]")
+        let digits = r[0].split(['(', ')']).nth(1).unwrap();
+        digits.parse::<u32>().unwrap()
+    };
+    let (f, g) = (oid(&mut s, "ff"), oid(&mut s, "gg"));
+    let ff = |s: &Session, t: u32| pg_engine::exec::sizing::heap_fillfactor(s.state.db.catalog().table(t).unwrap());
+    let mut seen = Vec::new();
+    for sql in ["", "ALTER TABLE ff SET (fillfactor = 60)", "ALTER TABLE ff RESET (fillfactor)", "ALTER TABLE ff SET (fillfactor = 30)"] {
+        if !sql.is_empty() {
+            s.query(sql).unwrap();
+        }
+        seen.push((ff(&s, f), ff(&s, g), ff(&s, f)));
+    }
+    assert_eq!(seen, [(30, 70, 30), (60, 70, 60), (100, 70, 100), (30, 70, 30)]);
+}
+
+/// An ALTER TABLE ... SET (fillfactor) another session hasn't committed doesn't move this
+/// session's rows: each insert's pages keep free what its own statement's fillfactor says, as
+/// PostgreSQL 18.6 puts them (digests from the same statements in two psql sessions there).
+#[test]
+fn fillfactor_of_an_uncommitted_alter_is_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut a = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    let mut b = eng.connect(2, "postgres", "postgres", "t").unwrap();
+    let q = "SELECT count(*), md5(string_agg(ctid::text, ',' ORDER BY id)), max((ctid::text::point)[0])::int FROM cc";
+    exec(&mut a, "CREATE TABLE cc (id int, t text) WITH (autovacuum_enabled = off)");
+    exec(&mut a, "BEGIN; ALTER TABLE cc SET (fillfactor = 10); INSERT INTO cc SELECT i, repeat('a', 100) FROM generate_series(1, 50) i");
+    exec(&mut b, "INSERT INTO cc SELECT i, repeat('b', 100) FROM generate_series(1001, 1300) i");
+    assert_eq!(rows(&mut b, q), [r#"[Int8(300), Text("930e5adc61ffb025347b4a95f6e18464"), Int4(9)]"#]);
+    assert_eq!(rows(&mut a, q), [r#"[Int8(350), Text("6813d9df88b2d8a29ab677cad9e102a4"), Int4(9)]"#]);
+    // (After A's ROLLBACK, where the next rows go also depends on the pages its aborted rows
+    // took and on the sessions' insertion targets: not modelled as PostgreSQL has them yet.)
+    exec(&mut a, "ROLLBACK");
+    assert_eq!(rows(&mut b, q), [r#"[Int8(300), Text("930e5adc61ffb025347b4a95f6e18464"), Int4(9)]"#]);
+}

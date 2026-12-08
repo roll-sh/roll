@@ -1,0 +1,137 @@
+> CREATE TABLE a351f (id int PRIMARY KEY, t text) WITH (fillfactor = 100, autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a351f SELECT i, repeat('a', 100) FROM generate_series(1, 2000) i
+-- INSERT 0 2000
+
+> UPDATE a351f SET t = repeat('b', 300) WHERE id % 50 = 1
+-- UPDATE 40
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE a351f SET (fillfactor = 30)
+-- ALTER TABLE
+
+> UPDATE a351f SET t = repeat('c', 300) WHERE id % 50 = 2
+-- UPDATE 40
+
+> INSERT INTO a351f SELECT i, repeat('d', 100) FROM generate_series(2001, 2100) i
+-- INSERT 0 100
+
+> ALTER TABLE a351f RESET (fillfactor)
+-- ALTER TABLE
+
+> UPDATE a351f SET t = repeat('e', 300) WHERE id % 50 = 3
+-- UPDATE 42
+
+> COMMIT
+-- COMMIT
+
+> SELECT md5(string_agg(ctid::text, ',' ORDER BY id)) FROM a351f
+md5:text
+d431b0e66f86fcc58bd1f5ac8d666c08
+-- SELECT 1
+
+> SELECT CASE WHEN id > 2000 THEN -1 ELSE id % 50 END AS k, md5(string_agg(ctid::text, ',' ORDER BY id)) FROM a351f GROUP BY 1 ORDER BY 1
+k:int4 | md5:text
+-1 | 50260b6c401f9fe89f21e0ee12369dd3
+0 | 893f8595b32f2baf8b5e7948233dfa25
+1 | 10b90b43bf15e726d6f444aae7476214
+2 | 6ccfaac8f1d7fdf9c4ca60f4b8f165c9
+3 | 73a0c098fc1a1eb8e05171dea3f7226f
+4 | 786c732881734403fe9686f87f3d58d2
+5 | 4258dd1ce0fc43407de4b85f3539ec77
+6 | 6f77afd56d61aebc6f514058fe944de3
+7 | 166ec8f0641fe260200ac5c6178d1998
+8 | 45487093745147940aa92f61927462ff
+9 | 56b5f73ed5cbf47c969a576fd1f27f55
+10 | 81eca6bc351fade5aab6049999fd3be6
+11 | 2adc1ab25a809ebd06ba401ebfc5c781
+12 | e9dd13d8650792d2af04b7ba4cdf2ca1
+13 | 3bdb7c5cd6cd63ca0fbc4652b557d0ae
+14 | 783453629d3224ac8746292ade8ed522
+15 | 1e3620fa2f75235444a4c7e7b21d96b6
+16 | 01fb916ab4e1d8c1ffb9a0c026cebc5a
+17 | 389de27fa1280a731a5ffe2af39c1571
+18 | 669eae29cd877108f3d1b5e746060401
+19 | c0a8515733c5b9456e85f77b90fe9708
+20 | f66e2d6ea61f031c0a1108b628084b15
+21 | 1a690cff7b6c7561bfa5ac9f96b04a59
+22 | 26e652fe813ea871416707cd515b068b
+23 | c8b261681073fa525f19e1956d84a94d
+24 | 6f03a61004ff255a6df81f112753f4ea
+25 | bd4b38a85d56d2b554fc02dab8b56528
+26 | 56c8cb0ed4285607d7c4e2db101fdbbf
+27 | 8e98adcf6f8e6678813e4e67475c302e
+28 | 0d70db7451ed15d351172c0a42a69fcd
+29 | 576c3b0c0287913debac86e6da0bcdd2
+30 | e4dd3c76b6d34498dd7a647fb23df512
+31 | 2d032f4dbad5128eff0bbd8f4783559b
+32 | f6fff5eedb7f4f717cbdfb0bff1f9b59
+33 | b8e6ed0c207241df63d702ae7632d046
+34 | f32658efb9cb1248b86d55856ec80674
+35 | 2d8b55b36e27f60abbb59f168adc40d6
+36 | 420b48b7c0da0abb8940e92be9e24471
+37 | 39a59470f0eb161a08bf1c7215e94d9f
+38 | 258dca5f9196de3a26a041040b1b064d
+39 | dba0af2a534eb30df80727383931f20b
+40 | 2ab21f56fc8da9c003f5ec8b3a64aaab
+41 | 1d7a8d433461bd9704b2d55c6fb032c8
+42 | 3e59bda8c724f4b3c36e3f82ec2ad4f8
+43 | df0ba30b0f55ab28464e2d7ea311500d
+44 | d68dc3ca66d362f1df17b00b5234f7a9
+45 | 9dc396710658c9584cf8c4137e60008b
+46 | f63801a67e54ad4c33115ad5cd228b74
+47 | b73aebfaccf7c8a1939a138b807123f6
+48 | 0dabb1ad1751dbcbfb60a0f6db929d61
+49 | 30cd8113b4e4a4294e9ad48238c7a506
+-- SELECT 51
+
+> SELECT id, ctid FROM a351f WHERE id % 50 BETWEEN 1 AND 3 AND id <= 103 ORDER BY id
+id:int4 | ctid:27
+1 | (34,29)
+2 | (36,5)
+3 | (48,4)
+51 | (34,30)
+52 | (36,6)
+53 | (48,5)
+101 | (34,31)
+102 | (36,7)
+103 | (48,6)
+-- SELECT 9
+
+> SELECT id, ctid FROM a351f WHERE id IN (2001, 2050, 2100) ORDER BY id
+id:int4 | ctid:27
+2001 | (42,3)
+2050 | (45,4)
+2100 | (48,3)
+-- SELECT 3
+
+> SELECT pg_relation_size('a351f') / 8192 AS pages
+pages:int8
+49
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE a351f SET (fillfactor = 20)
+-- ALTER TABLE
+
+> INSERT INTO a351f SELECT i, repeat('h', 100) FROM generate_series(2201, 2300) i
+-- INSERT 0 100
+
+> SELECT max((ctid::text::point)[0])::int AS last_page, count(*) FROM a351f WHERE id > 2200
+last_page:int4 | count:int8
+58 | 100
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT md5(string_agg(ctid::text, ',' ORDER BY id)), count(*) FROM a351f
+md5:text | count:int8
+d431b0e66f86fcc58bd1f5ac8d666c08 | 2100
+-- SELECT 1
+

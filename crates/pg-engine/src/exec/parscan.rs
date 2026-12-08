@@ -1174,6 +1174,23 @@ fn split_need(d: &Decode, plan: &super::vector::AggPlan, agg: bool) -> Option<Ve
     (upto > kc).then(|| plan.need.iter().enumerate().map(|(c, &n)| n && c <= kc).collect())
 }
 
+/// Whether an index-only scan's rows go the batch way: its plan reads nothing of them (no
+/// filter, stage, key column or computed value, no group key, every aggregate a count(*) with a
+/// count state), so a run is counted, not decoded (`Pre::decode_none`). Its chunk's fill is the
+/// same either way: the entries the snapshot sees, their heap fetches counted as PostgreSQL's
+/// index-only scan counts them (`IndexChunk::fetch_in`, `sizing::IosVis`). The row path made a
+/// row of every entry, its key columns decoded (`Decode::ios_row`), to count it.
+fn ios_counts(d: &Decode, spec: Option<&super::partial::Spec>) -> bool {
+    use super::partial::Partial;
+    d.filter.is_none()
+        && !d.filtered
+        && d.stages.is_empty()
+        && !d.with_key
+        && d.extra.is_empty()
+        && d.topk.is_none()
+        && spec.is_some_and(|s| s.keys.is_empty() && s.words.is_none() && s.aggs.iter().all(|(k, _, st)| k.is_none() && matches!(st, Partial::Count(_))))
+}
+
 /// For an aggregating scan whose only stage is a hash join's probe of an integer key
 /// (`Probe::int_key_col`; an inner or right join, no condition beyond the keys), the outer
 /// columns its joined rows have: those the scan's row has (`need` and not `late`) that the
@@ -1268,7 +1285,7 @@ impl<'a> Pre<'a> {
 
     /// `new`'s kernels (the same for every chunk of the scan: `Decode::vplan` keeps them).
     fn compile(d: &Decode, spec: Option<&super::partial::Spec>, probe: Option<usize>) -> Option<VPlan> {
-        if d.ios.is_some()
+        if (d.ios.is_some() && !ios_counts(d, spec))
             || !d.raw.is_empty()
             || d.topk.is_some()
             || (spec.is_some() && !d.extra.is_empty())
@@ -1676,6 +1693,27 @@ impl<'a> Pre<'a> {
             && p.args.iter().zip(&spec.aggs).all(|(a, (_, _, st))| matches!((a, st), (super::vector::AggArg::Star, Partial::Count(_))))
     }
 
+    /// Whether the scan's rows are read for their values alone, none for its key (`Reader::
+    /// keyless`): no key column, computed value, raw row, bounded sort or projection, no stage,
+    /// probe or probe's keys, not an index-only scan. A row the row path takes reads its key only
+    /// for a value stored out of line (`Lazy`: `toast::value_key`), and such a row comes with its
+    /// key (`sst::Block::run_values`).
+    fn keyless(&self, d: &Decode) -> bool {
+        !d.with_key
+            && d.ios.is_none()
+            && d.stages.is_empty()
+            && d.keyed.is_none()
+            && d.extra.is_empty()
+            && d.raw.is_empty()
+            && d.need_raw.is_none()
+            && d.topk.is_none()
+            && d.ahead.is_none()
+            && d.proj.is_none()
+            && self.probe.is_none()
+            && self.join.is_none()
+            && self.split.is_none()
+    }
+
     /// `live` for the run `decode` decoded (made only where read: `aggregate`, `eval_nums`).
     fn fill_live(&mut self) {
         use super::vector::Tri;
@@ -1816,6 +1854,9 @@ struct Reader<'c> {
     /// Rows the fill passed, not handed, before the rows read so far (`credit`): the chunk's
     /// loop reads it while a row borrows the reader.
     passed: std::rc::Rc<std::cell::Cell<u64>>,
+    /// Its reader reads the rows' values and no key (`Pre::keyless`): fills leave a row block's
+    /// keys unmade (`FillRows::fill_values`).
+    keyless: bool,
 }
 
 impl Drop for Reader<'_> {
@@ -1927,7 +1968,7 @@ impl<'c> Reader<'c> {
             Source::Fill(f) if f.lazy() => Some(Box::default()),
             _ => None,
         };
-        Reader { src, batch, cur: None, left, done: false, skip: Vec::new(), skip_from: 0, lazy, mask: None, want: None, passed: Default::default() }
+        Reader { src, batch, cur: None, left, done: false, skip: Vec::new(), skip_from: 0, lazy, mask: None, want: None, passed: Default::default(), keyless: false }
     }
 
     /// The reader of `d`'s rows: rows of column blocks it leaves unmade are made of the columns
@@ -1972,8 +2013,9 @@ impl<'c> Reader<'c> {
 
     /// The fill of the batch, by the probe's keys when they're known (`want`).
     #[inline(always)]
-    fn fill_one(f: &mut Box<dyn FillRows>, batch: &mut RowBatch, want: &mut Option<Box<KeyWant>>) -> Result<()> {
+    fn fill_one(f: &mut Box<dyn FillRows>, batch: &mut RowBatch, want: &mut Option<Box<KeyWant>>, keyless: bool) -> Result<()> {
         match want {
+            None if keyless => f.fill_values(batch, FILL),
             None => f.fill(batch, FILL),
             Some(w) => f.fill_keyed(batch, FILL, &mut **w),
         }
@@ -1995,7 +2037,7 @@ impl<'c> Reader<'c> {
             Self::credit(&mut self.want, &self.passed, None);
             self.batch.clear();
             let r = match &mut self.lazy {
-                None => Self::fill_one(f, self.batch, &mut self.want),
+                None => Self::fill_one(f, self.batch, &mut self.want, self.keyless),
                 Some(l) => fill_lazy(f, self.batch, l, self.mask.as_deref()),
             };
             if let Err(e) = r {
@@ -2098,7 +2140,7 @@ impl<'c> Reader<'c> {
                     self.batch.clear();
                     self.skip.clear();
                     let r = match &mut self.lazy {
-                        None => Self::fill_one(f, self.batch, &mut self.want),
+                        None => Self::fill_one(f, self.batch, &mut self.want, self.keyless),
                         Some(l) => {
                             let r = fill_lazy(f, self.batch, l, self.mask.as_deref());
                             if l.placed() {
@@ -2194,6 +2236,9 @@ pub struct IndexChunk {
     /// An index-only scan of a modelled heap's index: each entry taken as PostgreSQL's
     /// index-only scan takes it (`sizing::IosVis`: a page not all-visible is a heap fetch).
     pub vis: Option<super::sizing::IosVis>,
+    /// `fill_count` passed the test pause's point for this fill (`pause_index_only_after`):
+    /// its fill's `fetch_in` doesn't stop there again.
+    paused: bool,
 }
 
 /// Where a chunk's entries come from.
@@ -2211,6 +2256,12 @@ const FETCH: usize = 256;
 /// its chunks wait before their first entries until released, to have another session write
 /// after the scan's snapshot and before it reaches any page (`pause_index_only`).
 static IOS_PAUSE_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The fills the armed pause lets go by before it stops one (`pause_index_only_after`).
+static IOS_PAUSE_SKIP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// For tests: index entries an index-only chunk counted without making them (`IndexChunk::
+/// fill_count`).
+#[doc(hidden)]
+pub static ROWS_COUNTED_FROM_INDEX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static IOS_PAUSE: std::sync::Mutex<(Option<std::sync::mpsc::Sender<()>>, bool)> = std::sync::Mutex::new((None, false));
 static IOS_RESUME: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -2219,6 +2270,14 @@ static IOS_RESUME: std::sync::Condvar = std::sync::Condvar::new();
 /// go on.
 #[doc(hidden)]
 pub fn pause_index_only() -> std::sync::mpsc::Receiver<()> {
+    pause_index_only_after(0)
+}
+
+/// `pause_index_only`, the scan's chunks first reading `fills` batches of entries in all (a
+/// count's fills too, `IndexChunk::fill_count`): it stops between two fills.
+#[doc(hidden)]
+pub fn pause_index_only_after(fills: u32) -> std::sync::mpsc::Receiver<()> {
+    IOS_PAUSE_SKIP.store(fills, std::sync::atomic::Ordering::Release);
     let (reached, rx) = std::sync::mpsc::channel();
     *IOS_PAUSE.lock().unwrap_or_else(|e| e.into_inner()) = (Some(reached), false);
     IOS_PAUSE_ARMED.store(true, std::sync::atomic::Ordering::Release);
@@ -2237,6 +2296,10 @@ pub fn resume_index_only() {
 #[cold]
 #[inline(never)]
 fn ios_pause() {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    if IOS_PAUSE_SKIP.try_update(AcqRel, Acquire, |n| n.checked_sub(1)).is_ok() {
+        return;
+    }
     let mut g = IOS_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(reached) = g.0.take() {
         let _ = reached.send(());
@@ -2257,7 +2320,7 @@ impl IndexChunk {
     }
 
     fn with(entries: Entries, fetch: Option<(Arc<crate::storage::Store>, u64)>) -> IndexChunk {
-        IndexChunk { entries, fetch, err: None, done: false, ents: RowBatch::default(), rows: RowBatch::default(), lz: LazyRows::default(), mask: None, vis: None }
+        IndexChunk { entries, fetch, err: None, done: false, ents: RowBatch::default(), rows: RowBatch::default(), lz: LazyRows::default(), mask: None, vis: None, paused: false }
     }
 
     /// The rows of the next `FETCH` entries into `b`, in the entries' order.
@@ -2269,12 +2332,12 @@ impl IndexChunk {
     /// into `b` unmade, noted in `lazy`.
     #[inline(always)]
     fn fetch_in<const L: bool>(&mut self, b: &mut RowBatch, mut lazy: Option<&mut LazyRows>) -> Result<()> {
-        let IndexChunk { entries, fetch, err, done, ents, rows, lz, mask, vis } = self;
+        let IndexChunk { entries, fetch, err, done, ents, rows, lz, mask, vis, paused } = self;
         ents.clear();
         // (Each entry's data key, in the entries' order.)
         let ds: Vec<&[u8]> = match entries {
             Entries::Scan(scan) => {
-                if vis.is_some() && IOS_PAUSE_ARMED.load(std::sync::atomic::Ordering::Relaxed) {
+                if vis.is_some() && IOS_PAUSE_ARMED.load(std::sync::atomic::Ordering::Relaxed) && !std::mem::take(paused) {
                     ios_pause();
                 }
                 while ents.len() < FETCH {
@@ -2394,6 +2457,41 @@ impl IndexChunk {
 }
 
 impl FillRows for IndexChunk {
+    /// An index-only chunk's entries counted, none made (`Reader::next_count`), where no
+    /// entry's data key is needed: no visibility model of the heap, or every page all-visible
+    /// as it watches them, asked at each fill (a page made not all-visible between two fills
+    /// is counted as fetches by its entries' keys from that fill on). The entries are those
+    /// `fill` makes (the index scan's at the snapshot, `TxnScan::fill_count`), counted as rows
+    /// from entries the same. Any other chunk: `fill`, counted.
+    fn fill_count(&mut self, b: &mut RowBatch, max: usize) -> Result<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        // (The test pause's point, as `fetch_in`'s: before the fill's entries, so a write
+        // between two fills is seen by the second's test of the pages.)
+        if self.vis.is_some() && IOS_PAUSE_ARMED.load(Relaxed) && matches!(self.entries, Entries::Scan(_)) {
+            ios_pause();
+            self.paused = true;
+        }
+        if self.fetch.is_none()
+            && self.err.is_none()
+            && !self.done
+            && self.vis.as_ref().is_none_or(super::sizing::IosVis::all_visible)
+            && let Entries::Scan(scan) = &mut self.entries
+        {
+            self.paused = false;
+            let n = scan.fill_count(b, max)?;
+            b.clear();
+            self.done = n == 0;
+            super::scan::ROWS_FROM_INDEX_ENTRIES.fetch_add(n as u64, Relaxed);
+            ROWS_COUNTED_FROM_INDEX.fetch_add(n as u64, Relaxed);
+            return Ok(n);
+        }
+        b.clear();
+        self.fill(b, max)?;
+        let n = b.len();
+        b.clear();
+        Ok(n)
+    }
+
     fn fill(&mut self, b: &mut RowBatch, _max: usize) -> Result<()> {
         // (None pushed means done: entries whose rows are all invisible are passed over.)
         let n = b.len();
@@ -3759,6 +3857,8 @@ fn partial_chunk<'d>(
         true => Pre::new(d, Some(spec)),
         false => None,
     };
+    // (Rows read for their values alone: the fills leave a row block's keys unmade.)
+    scan.keyless = pre.as_ref().is_some_and(|p| p.keyless(d)) && scan.lazy.is_none() && scan.want.is_none();
     let mut pre_off = false;
     // (What each decoded row comes to, `Pre::fates`.)
     let mut fates: Vec<u8> = Vec::new();
@@ -3865,6 +3965,7 @@ fn partial_chunk<'d>(
             pre.repick(&fates);
             if !pre.worth(pa_run, taken) {
                 pre_off = true;
+                scan.keyless = false;
             }
             continue;
         }
