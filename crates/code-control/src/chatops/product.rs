@@ -143,6 +143,8 @@ pub struct ChatLinkEvent {
     /// The chat user: the platform's id.
     pub chat_user: String,
     pub ip: Option<std::net::IpAddr>,
+    /// Who removed it when it wasn't the person: the admin who cut them off.
+    pub by: Option<String>,
 }
 
 /// A chat install, for a product binding something to it.
@@ -248,6 +250,25 @@ impl Code {
                 sent.map(|p| p.id).map_err(|e| PressFailure { transient: e.transient(), message: e.to_string() })
             }
         }
+    }
+
+    /// Every chat identity `account` linked, unlinked, when an admin (`by`) cuts them off
+    /// (docs/permissions.md, "Cutting a person off"; rolld's `chat_links` hook): a chat user still
+    /// signed in on a stolen laptop presses nothing as them any more. How many; a second call
+    /// unlinks none.
+    pub fn end_chat_links(&self, account: &str, by: &str) -> Result<usize> {
+        let rows: Vec<(String, String, String)> = self.db.sql().query("SELECT id, install_id, user_id FROM chat_people WHERE account = ?", [account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let mut n = 0;
+        for (id, install, user) in rows {
+            if self.db.sql().execute("DELETE FROM chat_people WHERE id = ? AND account = ?", params![id, account])? == 0 {
+                continue;
+            }
+            n += 1;
+            if let (Some(accounts), Some(i)) = (self.chat_accounts.get(), install_by_id(self, &install)?) {
+                (accounts.record)(ChatLinkEvent { action: "chat.unlink", account: account.to_string(), link: id, install, platform: i.platform.as_str(), team: i.team_name, chat_user: user, ip: None, by: Some(by.to_string()) });
+            }
+        }
+        Ok(n)
     }
 
     /// The roll account a chat user of an install linked themselves to.
@@ -480,7 +501,7 @@ async fn link(State(code): S, ext: axum::http::Extensions, crate::api::Body(b): 
     };
     // After the write: the audit entry, and mail to the account (and to whoever's it was).
     let ip = ext.get::<roll_auth::ClientIp>().map(|c| c.0);
-    (accounts.record)(ChatLinkEvent { action: "chat.link", account: me.user.clone(), link: id.clone(), install: i.id.clone(), platform: i.platform.as_str(), team: i.team_name.clone(), chat_user: user.clone(), ip });
+    (accounts.record)(ChatLinkEvent { action: "chat.link", account: me.user.clone(), link: id.clone(), install: i.id.clone(), platform: i.platform.as_str(), team: i.team_name.clone(), chat_user: user.clone(), ip, by: None });
     let (place, who) = (format!("{} {} \"{}\"", platform_name(&i), if i.platform == Platform::Slack { "workspace" } else { "server" }, mail_name(&i.team_name)), format!("{} ({user})", mail_name(&name)));
     let page = format!("{}/app/chat-link", code.config.web_url.trim_end_matches('/'));
     let text = format!(
@@ -539,7 +560,7 @@ async fn unlink(State(code): S, Path(id): Path<String>, ext: axum::http::Extensi
     }
     if let (Some(accounts), Some(i)) = (code.chat_accounts.get(), install_by_id(&code, &install)?) {
         let ip = ext.get::<roll_auth::ClientIp>().map(|c| c.0);
-        (accounts.record)(ChatLinkEvent { action: "chat.unlink", account: me.user.clone(), link: id, install, platform: i.platform.as_str(), team: i.team_name, chat_user: user, ip });
+        (accounts.record)(ChatLinkEvent { action: "chat.unlink", account: me.user.clone(), link: id, install, platform: i.platform.as_str(), team: i.team_name, chat_user: user, ip, by: None });
     }
     Ok(StatusCode::NO_CONTENT)
 }

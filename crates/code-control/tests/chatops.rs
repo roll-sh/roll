@@ -1033,7 +1033,8 @@ async fn pickers_look_up_discord_in_the_owners_servers() {
 /// they linked to their roll account themselves, signed in, with the link roll gave them alone.
 /// A link is a standing credential: it takes a session that proved who it is lately, the account
 /// is mailed, it's recorded with the install and chat user, and an account has one chat user an
-/// install. In Discord, what the product says is a follow-up only the person sees.
+/// install. In Discord, what the product says is a follow-up only the person sees. A person cut
+/// off has every chat user of theirs unlinked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_products_card_is_pressed_by_a_linked_member() {
     use code_control::chatops::product::{ChatAccounts, ChatLinkEvent, ProductButton, ProductCard, ProductPress};
@@ -1161,6 +1162,17 @@ async fn a_products_card_is_pressed_by_a_linked_member() {
     until("the follow-up", || !w.mock.calls_to("/webhooks/app1/tok-d2").is_empty()).await;
     let said = w.mock.calls_to("/webhooks/app1/tok-d2").remove(0);
     assert_eq!((said["content"].as_str(), said["flags"].as_u64()), (Some("approved"), Some(64)), "{said}");
+
+    // An admin cuts her off (docs/permissions.md, "Cutting a person off"): both chat users are
+    // unlinked, recorded as the admin's doing, and her next press reaches nothing.
+    assert_eq!(w.a.code.end_chat_links("usr_ada", "usr_root").unwrap(), 2);
+    assert!(recorded.lock().iter().filter(|e| e.action == "chat.unlink").all(|e| e.by.as_deref() == Some("usr_root") && e.account == "usr_ada"));
+    let before = told("UADA").len();
+    assert_eq!(send(&w.a, press("UADA", 3)).await.0, StatusCode::OK);
+    until("the unlinked member's new link", || told("UADA").len() > before).await;
+    assert!(told("UADA").last().unwrap().contains("chat-link?code="), "{:?}", told("UADA"));
+    tokio::time::timeout(Duration::from_millis(300), rx.recv()).await.expect_err("no press after the cut-off");
+    assert_eq!(w.a.code.end_chat_links("usr_ada", "usr_root").unwrap(), 0, "a second call unlinks none");
 }
 
 /// docs/code/chatops.md, "Asking a bot": `@bot …` in Slack opens a chat session with acme's bot as

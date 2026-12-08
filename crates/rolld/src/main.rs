@@ -812,13 +812,19 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                 tokio::task::spawn_blocking(move || c.end_owner_tokens(&owner)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
             })
         });
-        let (a, c) = (accounts.clone(), code);
+        let (a, c) = (accounts.clone(), code.clone());
         access.on_person_revoked("machine_links", move |user, _by| {
             let (a, c) = (a.clone(), c.clone());
             Box::pin(async move {
                 let Some(owner) = owner_of(a, user).await? else { return Ok(0) };
                 c.end_owner_machines(&owner).await.map_err(|e| e.to_string())
             })
+        });
+        // …and the chat identities they linked (Slack, Discord) press nothing as them any more
+        // (roll apps' Put live and Roll back among them).
+        access.on_person_revoked("chat_links", move |user, by| {
+            let c = code.clone();
+            Box::pin(async move { tokio::task::spawn_blocking(move || c.end_chat_links(&user, &by)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string()) })
         });
     }
     // …their SSH keys go (roll apps' SSH listener signs in with them: a stolen laptop's key would
