@@ -2952,6 +2952,10 @@ pub struct AggNode {
     /// thousands of times (TPC-H q20: 8,332; made anew each run, +3.5% of the query).
     read_cols: std::cell::OnceCell<Option<Box<[u32]>>>,
     narrow_in: std::cell::OnceCell<Option<std::rc::Rc<NarrowIn>>>,
+    /// By column of the input: the "less than" a sort on it orders by (`coll_lt`), found
+    /// once and kept for the next runs (`lt_of`). Found at every run, a correlated SubPlan's
+    /// grouping with an ordered aggregate took 1,200 instructions a run more (+2.5%).
+    col_lts: std::cell::RefCell<Vec<(usize, Option<Arc<FuncDef>>)>>,
     /// The plan the node's input and expressions are of when they aren't `plan`'s: the same
     /// Aggregate over a projection of the outputs it reads alone (`nodes::narrow_agg`). `plan`
     /// stays for the estimates (its input's width, as PostgreSQL's planner has it).
@@ -2980,6 +2984,7 @@ impl AggNode {
             whole_tried: std::cell::Cell::new(false),
             read_cols: std::cell::OnceCell::new(),
             narrow_in: std::cell::OnceCell::new(),
+            col_lts: Default::default(),
             narrow: None,
         }
     }
@@ -3044,6 +3049,50 @@ impl AggNode {
         }
     }
 
+    /// The plan of the input the node's expressions read (`narrow`'s, else the plan's).
+    fn below(&self) -> Option<Arc<crate::sql::plan::Plan>> {
+        match self.narrow.as_deref().or(self.plan.as_deref()) {
+            Some(crate::sql::plan::Plan::Agg { input, .. }) => Some(input.clone()),
+            _ => None,
+        }
+    }
+
+    /// `coll_lt` of `e` over the node's input: a column's kept from the first time it is
+    /// asked (a column whose type neither collates nor is an enum has none, unasked).
+    #[inline(never)]
+    fn lt_of(&self, e: &crate::sql::expr::Expr, ctx: &ExecCtx) -> Option<Arc<FuncDef>> {
+        let crate::sql::expr::Expr::Col(j, t) = e else {
+            return coll_lt(e, self.below().as_deref(), ctx);
+        };
+        if !t.collatable() && !matches!(t, T::Enum(..)) {
+            return None;
+        }
+        if let Some((_, lt)) = self.col_lts.borrow().iter().find(|(c, _)| c == j) {
+            return lt.clone();
+        }
+        let lt = coll_lt(e, self.below().as_deref(), ctx);
+        self.col_lts.borrow_mut().push((*j, lt.clone()));
+        lt
+    }
+
+    /// `group_sort_key` of grouping expression `g` of the node.
+    #[inline(never)]
+    fn group_key(&self, g: &crate::sql::expr::Expr, desc: bool, nulls_first: bool, ctx: &ExecCtx) -> SortKey {
+        SortKey { expr: unmarked(g).clone(), desc, nulls_first, using: self.lt_of(g, ctx) }
+    }
+
+    /// Whether `k` is `group_key` of the node's grouping expression `g` (none made).
+    fn is_group_key(&self, k: &SortKey, g: &crate::sql::expr::Expr, desc: bool, nulls_first: bool, ctx: &ExecCtx) -> bool {
+        let name = |f: &Option<Arc<FuncDef>>| f.as_ref().map(|f| (f.name, f.coll.as_ref().map(|c| c.name.clone())));
+        k.expr.same_as(unmarked(g)) && k.desc == desc && k.nulls_first == nulls_first && name(&k.using) == name(&self.lt_of(g, ctx))
+    }
+
+    /// `distinct_keys` of an aggregate's arguments over the node's input.
+    #[inline(never)]
+    fn distinct_keys(&self, args: &[crate::sql::expr::Expr], ctx: &ExecCtx) -> Vec<SortKey> {
+        args.iter().map(|e| SortKey { expr: e.clone(), desc: false, nulls_first: false, using: self.lt_of(e, ctx) }).collect()
+    }
+
     fn group_order(
         &self,
         keys: &[(Vec<Value>, Vec<AggState>)],
@@ -3067,7 +3116,7 @@ impl AggNode {
                     expr: crate::sql::expr::Expr::Col(i, g.ty()),
                     desc: false,
                     nulls_first: false,
-                    using: None,
+                    using: self.lt_of(g, ctx),
                 })
                 .collect();
             // (By the keys' order-preserving bytes where every key encodes (`fastsort`, as a
@@ -3110,7 +3159,7 @@ impl AggNode {
                             expr: crate::sql::expr::Expr::Col(i, self.groups[i].ty()),
                             desc,
                             nulls_first,
-                            using: None,
+                            using: self.lt_of(&self.groups[i], ctx),
                         },
                     )
                 })
@@ -3523,28 +3572,10 @@ impl AggNode {
                     let mut keys: Vec<SortKey> = self
                         .groups
                         .iter()
-                        .map(|g| SortKey {
-                            expr: g.clone(),
-                            desc: false,
-                            nulls_first: false,
-                            using: None,
-                        })
+                        .map(|g| self.group_key(g, false, false, ctx))
                         .collect();
                     if a.distinct {
-                        // (Under the arguments' collations, as the Sort the planner puts
-                        // below orders them: ties a nondeterministic one finds stay in
-                        // input order.)
-                        let colls = sort_collations(&a.args, ctx);
-                        keys.extend(a.args.iter().zip(colls).map(|(e, c)| SortKey {
-                            expr: e.clone(),
-                            desc: false,
-                            nulls_first: false,
-                            using: c.and_then(|c| {
-                                let ty = e.ty();
-                                let lt = crate::sql::func::resolve_binop("<", &ty, &ty).ok()?.def;
-                                Some(Arc::new(crate::sql::func::FuncDef { coll: Some(c), ..(*lt).clone() }))
-                            }),
-                        }));
+                        keys.extend(self.distinct_keys(&a.args, ctx));
                     } else {
                         keys.extend(a.order_by.iter().cloned());
                     }
@@ -3567,12 +3598,7 @@ impl AggNode {
                     sorted
                         .iter()
                         .filter(|(i, _, _)| *i < self.groups.len())
-                        .map(|&(i, desc, nulls_first)| SortKey {
-                            expr: self.groups[i].clone(),
-                            desc,
-                            nulls_first,
-                            using: None,
-                        })
+                        .map(|&(i, desc, nulls_first)| self.group_key(&self.groups[i], desc, nulls_first, ctx))
                         .collect(),
                 )
             });
@@ -4146,7 +4172,7 @@ impl AggNode {
                     expr: crate::sql::expr::Expr::Col(c, self.groups[c].ty()),
                     desc: false,
                     nulls_first: false,
-                    using: None,
+                    using: self.lt_of(&self.groups[c], ctx),
                 })
                 .collect();
             let mut f = |a: &(Row, Vec<Value>), b: &(Row, Vec<Value>)| -> Result<Ordering> {
@@ -4376,7 +4402,7 @@ impl AggNode {
         }
         let keys = sorted
             .iter()
-            .map(|&(g, desc, nulls_first)| Some(SortKey { expr: self.groups.get(g)?.clone(), desc, nulls_first, using: None }))
+            .map(|&(g, desc, nulls_first)| Some(self.group_key(self.groups.get(g)?, desc, nulls_first, ctx)))
             .collect::<Option<Vec<_>>>()?;
         Some((keys, e.incr))
     }
@@ -4533,24 +4559,55 @@ impl AggNode {
     }
 }
 
-/// The keys a DISTINCT aggregate's arguments are sorted on: ascending, each under its
-/// collation when that doesn't sort by bytes (the Sort the planner puts below orders them so:
-/// ties a nondeterministic one finds stay in input order).
-fn distinct_keys(args: &[crate::sql::expr::Expr], ctx: &ExecCtx) -> Vec<SortKey> {
-    let colls = sort_collations(args, ctx);
-    args.iter()
-        .zip(colls)
-        .map(|(e, c)| SortKey {
-            expr: e.clone(),
-            desc: false,
-            nulls_first: false,
-            using: c.and_then(|c| {
-                let ty = e.ty();
-                let lt = crate::sql::func::resolve_binop("<", &ty, &ty).ok()?.def;
-                Some(Arc::new(crate::sql::func::FuncDef { coll: Some(c), ..(*lt).clone() }))
-            }),
-        })
-        .collect()
+/// The key a sort below a grouping sorts grouping expression `g` on: `g` without the
+/// binder's mark of its collation (`Binder::nondeterministic_key`: the sort's tuple holds
+/// the column itself, as PostgreSQL's does; left on, the key was a value computed and put
+/// after the tuple's columns, 4 bytes a tuple more on tape, and the runs ended elsewhere),
+/// ordered under that collation (`coll_lt`). `below`: the grouping's input plan.
+pub(super) fn group_sort_key(
+    g: &crate::sql::expr::Expr,
+    desc: bool,
+    nulls_first: bool,
+    below: Option<&crate::sql::plan::Plan>,
+    ctx: &ExecCtx,
+) -> SortKey {
+    SortKey { expr: unmarked(g).clone(), desc, nulls_first, using: coll_lt(g, below, ctx) }
+}
+
+/// Grouping expression `g` without the binder's mark of its collation.
+fn unmarked(g: &crate::sql::expr::Expr) -> &crate::sql::expr::Expr {
+    match g {
+        crate::sql::expr::Expr::Collate(x, _, -1) => x,
+        g => g,
+    }
+}
+
+/// The "less than" a sort on `e` orders by when `e`'s collation doesn't sort by bytes: the
+/// Sort PostgreSQL puts below a grouping orders its keys under their collations, so the
+/// groups come in that order, a group's rows in the sort's, and a group of values a
+/// nondeterministic collation finds equal shows the first of them so. The collation is the
+/// one the binder marked `e` with (a nondeterministic one, `sort_collations`), or, of a
+/// column of the plan `below` (the grouping's input), that column's as far as the planner
+/// traces it (`optimize::output_collation`: through projections, groupings, joins, a set
+/// operation's first arm, to a table's column). A computed key that isn't marked has none
+/// here. An enum orders by its type's "<" (its labels' places, not their names), as the
+/// binder gives an ORDER BY key of one. None: by the values' own order (`SortKey::using`
+/// unset, the sorts' packed keys).
+pub(super) fn coll_lt(e: &crate::sql::expr::Expr, below: Option<&crate::sql::plan::Plan>, ctx: &ExecCtx) -> Option<Arc<FuncDef>> {
+    use crate::sql::expr::Expr as E;
+    let ty = e.ty();
+    if matches!(ty, T::Enum(..)) {
+        return Some(crate::sql::func::resolve_binop("<", &ty, &ty).ok()?.def);
+    }
+    let c = match e {
+        E::Col(j, _) if ty.collatable() => {
+            let name = crate::sql::binder::optimize::output_collation(below?, *j)?;
+            crate::types::collation::by_name(&ctx.catalog(), &name).filter(|c| !c.bytewise())?
+        }
+        _ => sort_collations(std::slice::from_ref(e), ctx).pop()??,
+    };
+    let lt = crate::sql::func::resolve_binop("<", &ty, &ty).ok()?.def;
+    Some(Arc::new(FuncDef { coll: Some(c), ..(*lt).clone() }))
 }
 
 fn same_key(a: &SortKey, b: &SortKey) -> bool {
@@ -4625,7 +4682,7 @@ impl AggNode {
             return Ok(None);
         }
         let asc: Vec<SortKey> =
-            self.groups.iter().map(|g| SortKey { expr: g.clone(), desc: false, nulls_first: false, using: None }).collect();
+            self.groups.iter().map(|g| self.group_key(g, false, false, ctx)).collect();
         let ascending: Vec<(usize, bool, bool)> = (0..n).map(|i| (i, false, false)).collect();
         // The groups' order out of `run` (`group_order`): the sort's must give it.
         let out_order: Option<&Vec<(usize, bool, bool)>> = match &e {
@@ -4650,7 +4707,7 @@ impl AggNode {
                 .map(|a| {
                     let mut a = a.clone();
                     if a.distinct && a.order_by.is_empty() && a.def.kind == AggKind::Normal {
-                        a.order_by = distinct_keys(&a.args, ctx);
+                        a.order_by = self.distinct_keys(&a.args, ctx);
                     }
                     a
                 })
@@ -4669,7 +4726,7 @@ impl AggNode {
                     .presort
                     .iter()
                     .flatten()
-                    .map(|&(i, desc, nulls_first)| SortKey { expr: self.groups[i].clone(), desc, nulls_first, using: None })
+                    .map(|&(i, desc, nulls_first)| self.group_key(&self.groups[i], desc, nulls_first, ctx))
                     .collect(),
                 _ => return Ok(None),
             };
@@ -4678,9 +4735,7 @@ impl AggNode {
         // (The groups come out in the sort's order: `run`'s, every key that groups sorted.)
         if let Some(order) = out_order {
             let red = self.redundant_keys(ctx);
-            let lead = order.iter().zip(&keys).all(|(&(i, desc, nf), k)| {
-                k.expr.same_as(&self.groups[i]) && k.desc == desc && k.nulls_first == nf && k.using.is_none()
-            });
+            let lead = order.iter().zip(&keys).all(|(&(i, desc, nf), k)| self.is_group_key(k, &self.groups[i], desc, nf, ctx));
             if keys.len() < order.len() || !lead || !(0..n).all(|g| red.get(g).copied().unwrap_or(false) || order.iter().any(|o| o.0 == g)) {
                 return Ok(None);
             }
@@ -4754,9 +4809,9 @@ impl AggNode {
         });
         let presort = self.aggs.iter().find(|a| presortable(a) && (presorted_agg.is_some() || !self.groups.is_empty())).map(|a| {
             let mut keys: Vec<SortKey> =
-                self.groups.iter().map(|g| SortKey { expr: g.clone(), desc: false, nulls_first: false, using: None }).collect();
+                self.groups.iter().map(|g| self.group_key(g, false, false, ctx)).collect();
             if a.distinct {
-                keys.extend(distinct_keys(&a.args, ctx));
+                keys.extend(self.distinct_keys(&a.args, ctx));
             } else {
                 keys.extend(a.order_by.iter().cloned());
             }
@@ -4830,7 +4885,7 @@ impl AggNode {
             {
                 continue;
             }
-            let keys = if a.distinct { distinct_keys(&a.args, ctx) } else { a.order_by.clone() };
+            let keys = if a.distinct { self.distinct_keys(&a.args, ctx) } else { a.order_by.clone() };
             if keys.iter().any(|k| k.expr.is_volatile()) {
                 continue;
             }
