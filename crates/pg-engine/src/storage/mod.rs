@@ -6841,6 +6841,63 @@ mod tests {
         assert!(store.hot.any.load(Ordering::Acquire), "the range is kept");
     }
 
+    /// A hot key's versions a commit trims from the memtable, after range scans passed them
+    /// there (the scans that made the range hot), are freed: crossbeam-skiplist 0.1.3's
+    /// `RefRange` kept a reference on every node it stepped past, and a node removed after it
+    /// was never freed, its value allocated after the store was gone (vendored fix, ROLL.md).
+    #[test]
+    fn trimmed_versions_a_scan_passed_are_freed() {
+        use std::sync::atomic::AtomicI64;
+        static LIVE: AtomicI64 = AtomicI64::new(0);
+        struct Counted(Vec<u8>);
+        impl AsRef<[u8]> for Counted {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                LIVE.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let value = |s: String| {
+            LIVE.fetch_add(1, Ordering::SeqCst);
+            Some(Bytes::from_owner(Counted(s.into_bytes())))
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions { sync: true, memtable_bytes: 256 << 20, ..StoreOptions::default() }).unwrap();
+        let rel = keys::index_prefix(16_385, 0);
+        let end = keys::prefix_end(&rel);
+        let key = |i: u32| [rel.as_slice(), &i.to_be_bytes()].concat();
+        store.commit((0..8).map(|i| (key(i), value(format!("v0-{i}")))).collect(), |_| Ok(())).unwrap();
+        // (Scanned whole again and again, through the memtable: the range kept as chains.)
+        for _ in 0..12 {
+            assert_eq!(store.scan(&rel, &end, store.visible_ts()).count(), 8);
+        }
+        assert!(store.hot.any.load(Ordering::Acquire), "the range is kept");
+        // (No snapshot held: each new version trims the one before, in the memtable too.)
+        for round in 1..4 {
+            store.commit((0..8).map(|i| (key(i), value(format!("v{round}-{i}")))).collect(), |_| Ok(())).unwrap();
+        }
+        let got: Vec<_> = store.scan(&rel, &end, store.visible_ts()).map(|r| r.unwrap().1.to_vec()).collect();
+        assert_eq!(got, (0..8).map(|i| format!("v3-{i}").into_bytes()).collect::<Vec<_>>());
+        store.rotate().unwrap();
+        store.flush_all().unwrap();
+        store.hot.clear();
+        drop(store);
+        let start = std::time::Instant::now();
+        while LIVE.load(Ordering::SeqCst) != 0 {
+            // (Removals elsewhere move the epoch on: what unlinking deferred is freed.)
+            let churn = SkipMap::new();
+            for i in 0..256u32 {
+                churn.insert(i, i);
+                churn.remove(&i);
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "{} values never freed", LIVE.load(Ordering::SeqCst));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// An asynchronous commit is visible as soon as it returns, and the WAL writer makes it
     /// durable within its delay; a synchronous commit after it covers it at once.
     #[test]
