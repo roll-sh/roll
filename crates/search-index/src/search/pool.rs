@@ -100,6 +100,13 @@ fn counting() -> bool {
     COUNTING.load(Relaxed)
 }
 
+/// `ROLL_PERF_POOL_FIFO`: one queue in arrival order, nothing urgent (the pool before searches
+/// went first), to compare against.
+fn fifo() -> bool {
+    static F: OnceLock<bool> = OnceLock::new();
+    *F.get_or_init(|| std::env::var_os("ROLL_PERF_POOL_FIFO").is_some())
+}
+
 /// One kind's counters, on cache lines of its own (workers of different kinds add at once).
 #[repr(align(128))]
 struct Counters {
@@ -495,7 +502,7 @@ impl Pool {
         let at = counting().then(Instant::now);
         let q = Queued { job, hold, sink, kind, at, fanout };
         let mut st = self.state.lock();
-        if kind.urgent() {
+        if kind.urgent() && !fifo() {
             st.urgent.push_back(q);
             self.urgent_queued.store(st.urgent.len(), Relaxed);
         } else {
