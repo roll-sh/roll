@@ -2367,6 +2367,7 @@ export const appsApi = {
   removeHook: (id: string, e: string) => call<void>("DELETE", `${env(id, e)}/hook`),
   backUp: (id: string, e: string) => call<Backup>("POST", `${env(id, e)}/volume/backups`),
   /** `from`: a backup of another environment of the service (seeding staging from production). */
+  /** `b`: a backup's id, or `latest` (a preview's database seeded from its base's newest). */
   restore: (id: string, e: string, b: string, from?: string) => call<Backup>("POST", `${env(id, e)}/volume/backups/${encodeURIComponent(b)}/restore`, from ? { from } : undefined),
   cancel: (id: string, e: string, d: string) => call<Deployment>("POST", `${dep(id, e, d)}/cancel`),
   /** What a person says to a manual rollout waiting for them. */

@@ -1542,6 +1542,10 @@ pub async fn start(
     if let Some(n) = std::env::var("ROLL_APPS_KEEP_DEPLOYMENTS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 0) {
         cfg.keep_deployments = n;
     }
+    // A project's template previews open at once (each a database of its own; 0: none).
+    if let Some(n) = std::env::var("ROLL_APPS_TEMPLATE_PREVIEWS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        cfg.template_previews = n;
+    }
     let edge = crate::edge::Public::of(args);
     cfg.domain = a.domain.clone().unwrap_or_else(|| if edge.is_some() { format!("up.{}", args.edge.site_domain) } else { "apps.localhost".into() });
     if edge.is_some() {
