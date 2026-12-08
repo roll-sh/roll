@@ -22107,6 +22107,35 @@ pub fn grouping_under_limit(limit: &Arc<Plan>, ctx: &ExecCtx) -> Option<PlanEsti
     })
 }
 
+/// The grouping below `top` (a Sort, or a LIMIT over one) as `top`'s plan has it; `chain`: the
+/// plan nodes from `top` down to the grouping (projections, a HAVING, subqueries planned
+/// apart and their LIMITs between). Where the ORDER BY above reads the order a sorted grouping
+/// makes its groups in, the plan takes that form of it and no Sort (create_ordered_paths: the
+/// grouping's path in that order, when a Sort of its cheapest path costs more), which the
+/// grouping's node estimated alone doesn't show: its cheapest form may hash. The node is the
+/// one `estimate` of the grouping alone gives wherever the ORDER BY changes nothing (a
+/// parallel plan's Finalize node too), so this build stands in for that one. None: no
+/// grouping of the chain shown there.
+pub fn grouping_below(top: &Arc<Plan>, chain: &[usize], ctx: &ExecCtx) -> Option<PlanEstimate> {
+    let o = estimate_options();
+    let mut b = estimate_builder(top, ctx, &o);
+    let mut n = b.level(top);
+    loop {
+        if matches!(n.node_type, "Aggregate" | "Group") {
+            // (A form the builder took from the grouping's other paths carries the key of
+            // the node it was taken at, one of the chain's.)
+            return n.key.is_some_and(|k| chain.contains(&k)).then(|| {
+                let w = n.cols.len();
+                plan_estimate(n, w)
+            });
+        }
+        if n.children.len() != 1 {
+            return None;
+        }
+        n = n.children.swap_remove(0);
+    }
+}
+
 /// `PlanEstimate` of the EXPLAIN node `n`, of `width_of` columns.
 fn plan_estimate(n: ExNode, width_of: usize) -> PlanEstimate {
     let cols = if n.cols.len() == width_of {
