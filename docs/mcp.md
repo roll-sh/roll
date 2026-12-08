@@ -3447,9 +3447,9 @@ previews are listed once those products are on.
 | `search_delete_alert` | Delete a health alert rule and what it still owed. | `DELETE /v1/search/clusters/{cluster}/alerts/{rule}` |
 | `search_test_alert` | Queue a test delivery to each of a rule's targets. | `POST /v1/search/clusters/{cluster}/alerts/{rule}/test` |
 | `search_alert_deliveries` | A rule's newest deliveries and how each went. | `GET /v1/search/clusters/{cluster}/alerts/{rule}/deliveries` |
-| `search_get_export` | A cluster's OTLP export: where it pushes (never a header's value) and each stream's state. | `GET /v1/search/clusters/{cluster}/export` |
-| `search_delete_export` | Stop a cluster's OTLP export. | `DELETE /v1/search/clusters/{cluster}/export` |
-| `search_test_export` | Queue a test record to a cluster's collector. | `POST /v1/search/clusters/{cluster}/export/test` |
+| `search_get_export` | A cluster's OTLP export: each target, where it pushes (never a header's value) and each stream's state. | `GET /v1/search/clusters/{cluster}/export` |
+| `search_delete_export` | Stop one target of a cluster's OTLP export. | `DELETE /v1/search/clusters/{cluster}/export` |
+| `search_test_export` | Queue a test record to one target's collector. | `POST /v1/search/clusters/{cluster}/export/test` |
 | `search_list_remotes` | The clusters this one searches across: alias, cluster, key id, whether it connects (never the key). | `GET /v1/search/clusters/{id}/remotes` |
 | `search_overview` | What roll search offers here: versions, endpoint, defaults, pricing. | `GET /v1/search` |
 | `search_unlink_remote` | Unlink a remote cluster (its credentials go; a key roll made is revoked). | `DELETE /v1/search/clusters/{cluster}/remotes/{alias}` |
