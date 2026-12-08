@@ -1027,7 +1027,7 @@ CREATE TABLE IF NOT EXISTS service_transfers (
 CREATE INDEX IF NOT EXISTS service_transfers_service ON service_transfers (service, created_at);
 CREATE INDEX IF NOT EXISTS service_transfers_to ON service_transfers (to_project, created_at);
 CREATE INDEX IF NOT EXISTS service_transfers_from ON service_transfers (from_project, created_at);
--- People an admin cut off (docs/permissions.md, "Cutting a person off"), and when: every node
+-- People an admin cut off (docs/permissions.md, Cutting a person off), and when: every node
 -- ends their shells, commands, tunnels and SSH connections opened before it (`cut_off.rs`).
 CREATE TABLE IF NOT EXISTS cut_offs (
     person TEXT PRIMARY KEY,
