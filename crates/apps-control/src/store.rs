@@ -1034,9 +1034,11 @@ CREATE INDEX IF NOT EXISTS service_transfers_from ON service_transfers (from_pro
 /// `rav1 ‖ nonce ‖ ciphertext`. It also holds the key mails' unsubscribe links are signed with,
 /// derived from the same secret (so every node checks a link any node made). Sealed and signed with
 /// the current deployment key; opened and checked with the previous and next ones too, while a
-/// rotation runs (docs/secrets.md, "Key rotation").
+/// rotation runs (docs/secrets.md, "Key rotation"). A node that sealed with its own key file
+/// before it was given the deployment key keeps opening with it after those ([`Sealer::also_opening`]),
+/// never sealing: a value is sealed with the deployment key when it's next written.
 #[derive(Clone)]
-pub struct Sealer(roll_keyring::Ring<SealerKey>);
+pub struct Sealer(roll_keyring::Ring<SealerKey>, Option<SealerKey>);
 
 #[derive(Clone)]
 struct SealerKey(Aes256Gcm, [u8; 32]);
@@ -1050,12 +1052,18 @@ impl std::fmt::Debug for Sealer {
 impl Sealer {
     /// One secret alone (a node's own key file).
     pub fn new(secret: &str) -> anyhow::Result<Sealer> {
-        Ok(Sealer(roll_keyring::Ring::of(Sealer::key(secret)?)))
+        Ok(Sealer(roll_keyring::Ring::of(Sealer::key(secret)?), None))
     }
 
     /// The deployment key: its current key seals, every one opens.
     pub fn with_keys(keys: &roll_keyring::DeploymentKeys) -> anyhow::Result<Sealer> {
-        Ok(Sealer(keys.ring(Sealer::key)?))
+        Ok(Sealer(keys.ring(Sealer::key)?, None))
+    }
+
+    /// `former` (the node's own key file, from before it had the deployment key) opens too, after
+    /// every deployment key; nothing is sealed or signed with it.
+    pub fn also_opening(self, former: &str) -> anyhow::Result<Sealer> {
+        Ok(Sealer(self.0, Some(Sealer::key(former)?)))
     }
 
     fn key(secret: &str) -> anyhow::Result<SealerKey> {
@@ -1073,7 +1081,7 @@ impl Sealer {
     /// Whether `check` holds for a key a link may have been signed with (the previous and next
     /// deployment keys' too).
     pub(crate) fn any_unsubscribe_key(&self, mut check: impl FnMut(&[u8]) -> bool) -> bool {
-        self.0.any(|k| check(&k.1))
+        self.0.any(|k| check(&k.1)) || self.1.as_ref().is_some_and(|k| check(&k.1))
     }
 
     fn seal(&self, aad: &str, value: &str) -> String {
@@ -1094,7 +1102,8 @@ impl Sealer {
             return Err(bad());
         }
         let (nonce, ct) = rest.split_at(12);
-        let pt = self.0.open(|k| k.0.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: aad.as_bytes() }).ok()).ok_or_else(bad)?;
+        let decrypt = |k: &SealerKey| k.0.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: aad.as_bytes() }).ok();
+        let pt = self.0.open(decrypt).or_else(|| self.1.as_ref().and_then(decrypt)).ok_or_else(bad)?;
         String::from_utf8(pt).map_err(|_| bad())
     }
 }
@@ -8119,6 +8128,11 @@ impl Store {
         Ok(self.write(|c| c.execute("DELETE FROM state WHERE key = ?", [key]))? > 0)
     }
 
+    /// `key` deleted only while its value is still `value` (a claim given back by its claimer).
+    pub fn take_state_if(&self, key: &str, value: &str) -> Result<bool> {
+        Ok(self.write(|c| c.execute("DELETE FROM state WHERE key = ? AND value = ?", [key, value]))? > 0)
+    }
+
     /// `key`'s value, set to `value` first if it has none (two nodes asking at once read the same).
     pub fn state_or(&self, key: &str, value: &str) -> Result<String> {
         self.write(|c| {
@@ -8441,6 +8455,20 @@ mod tests {
         assert_eq!(s.publish_stale_audits(i64::MAX).unwrap().len(), 1);
         assert_eq!(entries(&s), ["audit.signing.set", "audit.environment"], "a change that never finished still has its entry");
         assert!(s.publish_stale_audits(i64::MAX).unwrap().is_empty(), "once");
+    }
+
+    /// A node that sealed with its own key file, then was given the deployment key, still opens
+    /// what the file sealed, and seals only with the deployment key from then on.
+    #[test]
+    fn the_former_node_key_opens_but_never_seals() {
+        let own = Sealer::new(&"f".repeat(48)).unwrap();
+        let before = own.seal("v:a", "value");
+        let keys = roll_keyring::DeploymentKeys::from("d".repeat(48).as_str());
+        assert!(Sealer::with_keys(&keys).unwrap().open("v:a", &before).is_err());
+        let now = Sealer::with_keys(&keys).unwrap().also_opening(&"f".repeat(48)).unwrap();
+        assert_eq!(now.open("v:a", &before).unwrap(), "value");
+        let after = now.seal("v:a", "value");
+        assert!(own.open("v:a", &after).is_err() && Sealer::with_keys(&keys).unwrap().open("v:a", &after).is_ok());
     }
 
     /// A move's left link keys outlive the service's purge (their record goes only once they're

@@ -1753,7 +1753,7 @@ async fn restore_volume(State(apps): S, Path((id, env, bid)): Path<(String, Stri
         Some(Value::String(f)) => Some(f.clone()),
         Some(_) => return Err(Error::BadRequest("from is another environment's name".into())),
     };
-    let b = apps.restore_volume(&id, &env, &bid, from.as_deref()).await?;
+    let b = apps.restore_volume(&id, &env, &bid, from.as_deref(), |on| may(&ext, on, roll_auth::scope::Action::Reveal)).await?;
     apps.audit("volume.restored", &id, &env, actor(&ext), json!({ "backup": b.id, "from": from })).await;
     ok(b)
 }
