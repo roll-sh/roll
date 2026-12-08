@@ -383,6 +383,9 @@ impl Ctx<'_> {
                 break;
             }
             biases.clear();
+            // Exactly the partition's length: doubling would hold up to twice it (the merge's
+            // reservation counts 12 bytes a unit for each thread's first partition).
+            biases.reserve_exact(units.len());
             let (mut max_left, mut min_right) = (f32::NEG_INFINITY, f32::INFINITY);
             for (i, &u) in units.iter().enumerate() {
                 let mut b = 0f32;
@@ -638,14 +641,14 @@ mod tests {
         let max_doc = 6000u32;
         // Two topics, interleaved; some terms too rare to keep, one in every doc.
         let fields: Vec<Vec<(Vec<u8>, Vec<u32>)>> = (0..2)
-            .map(|f| {
+            .map(|f: u64| {
                 (0..40u32)
                     .map(|t| {
                         let docs = (0..max_doc)
                             .filter(|&d| match t {
                                 0 => true,
                                 1..=5 => next(400) == 0,
-                                _ => (d % 2 == t % 2) && next(4 + u64::from(f)) == 0,
+                                _ => (d % 2 == t % 2) && next(4 + f) == 0,
                             })
                             .collect();
                         (format!("t{t:02}").into_bytes(), docs)
