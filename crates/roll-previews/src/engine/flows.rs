@@ -311,7 +311,7 @@ impl Engine {
                         && !own_said.contains(&(u.svc.name.clone(), Some(engine.clone())))
                     {
                         own_said.push((u.svc.name.clone(), Some(engine.clone())));
-                        self.store.log(&r.id, &format!("its flows on {} weren't replayed{}: they run on the preview's own data, which another engine's replay would write into again", u.svc.name, crate::flows::in_engine(Some(engine))))?;
+                        self.store.log(&r.id, &format!("its flows on {} weren't replayed{}: they ran on the preview's own data, which another engine's replay would write into again", u.svc.name, crate::flows::in_engine(Some(engine))))?;
                     }
                     if d.late && !own_said.contains(&(u.svc.name.clone(), None)) {
                         own_said.push((u.svc.name.clone(), None));

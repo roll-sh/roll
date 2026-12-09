@@ -3686,7 +3686,8 @@ async fn mains_run_in_another_engine_that_broke_is_asked_once_more() {
 async fn a_timing_failure_in_another_engine_is_retried_there_unless_it_wrote_elsewhere() {
     use roll_previews::flows::{FlowFailure, FlowState};
     let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true, "flow_browsers": ["firefox"] }, "sessions": { "on": true, "days": 3 } }));
-    let (id, _, _) = flow_on_runtime(&e, "chg_ffr").await;
+    // A change to the repo of the service its flow is on (the first, api): replayed at each push.
+    let (id, _, _) = flow_on_runtime_of(&e, ChangeInfo { repo: "acme/api".into(), ..change("chg_ffr", 1) }).await;
     let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
     passes_until(&e, "main's checkpoint in Firefox", || e.engine.store.page_checks(&base.id).unwrap().iter().any(|p| p.path == "flow:checkout.1@firefox")).await;
     let firefox = "flow:checkout.1@firefox".to_string();
