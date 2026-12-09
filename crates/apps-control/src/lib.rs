@@ -232,7 +232,7 @@ pub(crate) fn only_fields(o: &serde_json::Map<String, Value>, accepted: &[&str])
 }
 
 /// "unknown field x: this takes a, b or c".
-pub(crate) fn unknown_field(k: &str, accepted: &[&str]) -> String {
+pub fn unknown_field(k: &str, accepted: &[&str]) -> String {
     match accepted {
         [] => format!("unknown field {k}: this takes none"),
         [one] => format!("unknown field {k}: this takes only {one}"),

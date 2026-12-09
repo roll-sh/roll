@@ -313,6 +313,11 @@ the agents' header pieces counted above, and the products' clients that Home's r
 - **The figures (`Stats`) wrap instead of clipping** below `sm`: two share a row at 390 px, and a
   word value ("scaled to zero") or its sub-line ("wakes on the first connection") was cut off with
   no tooltip. The value is 18 px there (20 px from `sm`) and both lines wrap.
+- **A service's deployments read on a phone** (#2206): each row's figures broke inside phrases
+  ("ready / in / 2.3 s") in the column beside its buttons. They're one line that wraps between
+  figures, and below 640 px the buttons go under the row. Its addresses and a deployment's message
+  are 24 px targets. Driven on a real nginx service: Roll back's two-step works at 390 px, and so
+  does a preview note's reply.
 
 ## Keys (`components/go-keys.tsx`)
 
@@ -540,22 +545,19 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Phone pages beyond axe.** The 390 px sweep reads what axe can see; it doesn't use the pages.
-   Drive the flows people take on a phone (open a preview from its link, answer a note, read a
-   failed check, roll a service back) and look for what a thumb can't reach or a sheet that won't
-   close.
-2. **The heaviest first loads, again.** The entry is 436 KiB by source (#2161); Home 782 KiB. With
-   today's additions (`use-title`, `project-crumb`, `copiesOf`'s extra request on every inventory
-   load), measure both commits and the inventory's request count on a project with many previews.
-3. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+1. **A service's alerts, end to end.** Set one, make it fire, see it on the service, acknowledge
+   it from its message's link (`/app/apps/alerts`), silence the environment, and see it resolve,
+   on a desktop and a phone (Vercel's and Better Stack's alerts are the bar). A log alert fires
+   on demand: a pattern nginx prints, then requests. `pv-restart-apps.sh` turns roll apps on.
+2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-4. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-5. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
@@ -1033,6 +1035,25 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   Linear's are; the full-width request was roll code's pages) and the tasks overview's AWS cost
   estimate (search shows the same panel: what roll costs to run, the operator's view, a product
   decision rather than polish).
+- Phones, used rather than read (390 px, touch): a preview's sheet covers the screen there, so it's a
+  modal dialog on a phone (focus in, back to its row), the non-modal peek on a desktop (#2195);
+  targets are 24 px (a preview's service links, secrets' set-in-several button, which was also
+  invisible without hover, its environment headers, a repo's crumb and file list, #2195 #2197).
+- First loads, again, two days after #2161: every page's entry had grown from 436 to 534 KiB by
+  source and Home from 745 to 895. The bots' teammate panel host was imported by the root route,
+  bringing the workspace's every-product client through `org-scope` (a one-line `resourceKey`): it
+  loads when a dashboard frame appears now, and the entry rule starts from the root (459 KiB,
+  #2198). Home carried the ⌘K palette's contents and the automations' UI for one `cronText`: on
+  demand, and in `cron-text.ts` (841 KiB, #2199). The bots' sidebar roster is on every dashboard
+  page by its design and stays.
+- A weight budget the merge gate checks (#2201): `pnpm --filter dashboard weight` builds with a
+  manifest, sums the entry's and Home's first-load chunks, and fails over
+  `apps/dashboard/weight-budget.json` (entry 500 KiB, Home 920; 476 and 879 at landing) with the
+  largest chunks. Its own CI job, `dashboard-weight`. With #2198's root route put back it fails
+  (552 KiB of 500).
+- Answering a note on a phone works (the Reply box mid-screen, in reach); a preview sheet's service
+  address is a 24 px target and its "open on a phone" code hides on a phone, where the link is the
+  way (#2202).
 - Read and nothing to change: roll CI's follow-up (an outside reporter's link http(s) only, why a
   log is incomplete), access's checkup saying when its scan looked (#2084), and the cut-off naming
   code tokens and machine links (#2093).

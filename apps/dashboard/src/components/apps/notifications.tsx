@@ -600,7 +600,7 @@ function HistoryRow({ alert: a }: { alert: OpenAlert }) {
     <li className="text-[13px]">
       <div className="flex flex-wrap items-center gap-2">
         <span className="size-1.5 rounded-full bg-subtle" aria-hidden />
-        <span className="min-w-0 flex-1 truncate">{a.about}</span>
+        <span className="min-w-0 flex-1 break-words">{a.about}</span>
         {a.acked && (
           <span className="inline-flex items-center gap-1 text-[12px] text-muted" title={`Acknowledged ${clock(a.acked.at, true)}`}>
             <Check className="size-3.5" /> {a.acked.by}
@@ -621,7 +621,7 @@ export function AlertRow({ alert: a, busy, onAck }: { alert: OpenAlert; busy: bo
   return (
     <li className="flex flex-wrap items-center gap-2 text-[13px]">
       <span className={`size-1.5 rounded-full ${a.acked ? "bg-subtle" : "bg-danger"}`} aria-hidden />
-      <span className="min-w-0 flex-1 truncate">{a.about}</span>
+      <span className="min-w-0 flex-1 break-words">{a.about}</span>
       <span className="text-[12px] text-subtle">{since(a.opened_at)}</span>
       {a.escalated_at !== null && !a.acked && <span className="text-[12px] text-danger">escalated</span>}
       {a.acked ? (
@@ -629,8 +629,8 @@ export function AlertRow({ alert: a, busy, onAck }: { alert: OpenAlert; busy: bo
           <Check className="size-3.5" /> {a.acked.by}
         </span>
       ) : (
-        <button type="button" className={btn} disabled={busy} onClick={onAck}>
-          Ack
+        <button type="button" className={btn} disabled={busy} title="Stops its escalation; it stays open until it clears" onClick={onAck}>
+          Acknowledge
         </button>
       )}
     </li>
