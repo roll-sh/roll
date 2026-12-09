@@ -2127,6 +2127,92 @@ fn code(e: &tokio_postgres::Error) -> String {
     e.as_db_error().map(|d| d.code().code().to_string()).unwrap_or_default()
 }
 
+/// A client of the proxy speaking the protocol by hand, for what no driver here sends (an unnamed
+/// statement bound after its transaction ended).
+struct Raw {
+    s: tokio::net::TcpStream,
+    inbox: pg_proxy::protocol::Inbox,
+}
+
+impl Raw {
+    /// Logged in to `endpoint` (`<id>` directly, `<id>-pooler` pooled) as `user`.
+    async fn login(h: &Harness, user: &str, password: &str, endpoint: &str) -> Raw {
+        use pg_proxy::protocol::{Inbox, encode_startup, message};
+        use postgres_protocol::authentication::sasl::{ChannelBinding, ScramSha256};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", h.proxy_port)).await.unwrap();
+        let params = [("user", user), ("database", "main"), ("options", &format!("endpoint={endpoint}"))].map(|(k, v)| (k.to_string(), v.to_string()));
+        s.write_all(&encode_startup(196608, &params)).await.unwrap();
+        let mut inbox = Inbox::default();
+        assert_eq!(inbox.next(&mut s, 1 << 16).await.unwrap().0, b'R');
+        let mut scram = ScramSha256::new(password.as_bytes(), ChannelBinding::unsupported());
+        let first = [&b"SCRAM-SHA-256\0"[..], &(scram.message().len() as i32).to_be_bytes(), scram.message()].concat();
+        s.write_all(&message(b'p', &first)).await.unwrap();
+        let (_, challenge) = inbox.next(&mut s, 1 << 16).await.unwrap();
+        scram.update(&challenge[4..]).unwrap();
+        s.write_all(&message(b'p', scram.message())).await.unwrap();
+        let mut raw = Raw { s, inbox };
+        raw.until_ready().await;
+        raw
+    }
+
+    async fn until_ready(&mut self) -> Vec<(u8, Vec<u8>)> {
+        let mut got = Vec::new();
+        loop {
+            let (tag, body) = tokio::time::timeout(Duration::from_secs(10), self.inbox.next(&mut self.s, 1 << 20)).await.expect("an answer").unwrap();
+            got.push((tag, body.to_vec()));
+            if tag == b'Z' {
+                return got;
+            }
+        }
+    }
+
+    /// `messages` sent, and what came back up to a `ReadyForQuery`.
+    async fn send(&mut self, messages: &[bytes::BytesMut]) -> Vec<(u8, Vec<u8>)> {
+        self.s.write_all(&messages.concat()).await.unwrap();
+        self.until_ready().await
+    }
+}
+
+/// The protocol's messages, for [`Raw`].
+mod wire {
+    use bytes::BytesMut;
+    use pg_proxy::protocol::message;
+
+    pub fn parse(name: &str, sql: &str) -> BytesMut {
+        message(b'P', &[name.as_bytes(), b"\0", sql.as_bytes(), b"\0", &0i16.to_be_bytes()].concat())
+    }
+    pub fn bind(stmt: &str) -> BytesMut {
+        message(b'B', &[b"\0", stmt.as_bytes(), b"\0", &0i16.to_be_bytes(), &0i16.to_be_bytes(), &0i16.to_be_bytes()].concat())
+    }
+    pub fn execute() -> BytesMut {
+        message(b'E', &[&b"\0"[..], &0i32.to_be_bytes()].concat())
+    }
+    pub fn describe(stmt: &str) -> BytesMut {
+        message(b'D', &[b"S", stmt.as_bytes(), b"\0"].concat())
+    }
+    pub fn sync() -> BytesMut {
+        message(b'S', &[])
+    }
+    /// The statement `name` run: `Bind`, `Execute`.
+    pub fn run(name: &str) -> [BytesMut; 2] {
+        [bind(name), execute()]
+    }
+}
+
+/// What a session's answers come to: the first value of each `DataRow`, and each error's code.
+fn answered(got: &[(u8, Vec<u8>)]) -> Vec<String> {
+    got.iter()
+        .filter_map(|(tag, body)| match tag {
+            b'D' => {
+                let len = i32::from_be_bytes(body[2..6].try_into().unwrap()) as usize;
+                Some(String::from_utf8_lossy(&body[6..6 + len]).into_owned())
+            }
+            b'E' => Some(format!("error {}", pg_proxy::protocol::error_fields(body).0)),
+            _ => None,
+        })
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pooled_url_shares_backends() {
     let h = pooled_harness!(Limits { pool_size: 2, wait: Duration::from_secs(30), ..Limits::default() });
@@ -2267,14 +2353,73 @@ async fn pooled_prepared_statements_follow_the_client() {
     b.query_one("SELECT 1", &[]).await.unwrap();
     assert_eq!(a.query_one(&s, &[&"y"]).await.unwrap().get::<_, String>(0), "xy");
 
-    // Closed, then prepared again; and SQL's DEALLOCATE ALL in the middle of a transaction.
+    // Closed, then prepared again; and SQL's DEALLOCATE ALL in the middle of a transaction drops
+    // the client's statements, as directly.
     drop(sa);
     let sa = a.prepare("SELECT 1000 + $1::int").await.unwrap();
     a.batch_execute("BEGIN").await.unwrap();
     assert_eq!(a.query_one(&sa, &[&1i32]).await.unwrap().get::<_, i32>(0), 1001);
     a.batch_execute("DEALLOCATE ALL").await.unwrap();
-    assert_eq!(a.query_one(&sa, &[&2i32]).await.unwrap().get::<_, i32>(0), 1002);
-    a.batch_execute("COMMIT").await.unwrap();
+    assert_eq!(code(&a.query_one(&sa, &[&2i32]).await.unwrap_err()), "26000");
+    a.batch_execute("ROLLBACK").await.unwrap();
+
+    // psycopg 3 (libpq before 17) evicts a statement with SQL DEALLOCATE, by its own name, in a
+    // transaction and out of one: gone, as directly, and its name free again.
+    let mut seen = Vec::new();
+    for endpoint in [format!("{ep}-pooler"), ep.clone()] {
+        use pg_proxy::protocol::query;
+        use wire::*;
+        let mut r = Raw::login(&h, &role, &pw, &endpoint).await;
+        let mut got = Vec::new();
+        for tx in [false, true] {
+            if tx {
+                got.extend(r.send(&[query("BEGIN")]).await);
+            }
+            got.extend(r.send(&[&[parse("_pg3_0", "SELECT 'one'")][..], &run("_pg3_0")[..], &[sync()][..]].concat()).await);
+            got.extend(r.send(&[query("DEALLOCATE _pg3_0")]).await);
+            got.extend(r.send(&[&run("_pg3_0")[..], &[sync()][..]].concat()).await);
+            if tx {
+                got.extend(r.send(&[query("ROLLBACK; BEGIN")]).await);
+            }
+            got.extend(r.send(&[&[parse("_pg3_0", "SELECT 'two'")][..], &run("_pg3_0")[..], &[sync()][..]].concat()).await);
+            got.extend(r.send(&[query("deallocate prepare \"_pg3_0\";")]).await);
+            if tx {
+                got.extend(r.send(&[query("COMMIT")]).await);
+            }
+        }
+        seen.push(answered(&got));
+    }
+    assert_eq!(seen[0], seen[1], "pooled, then direct");
+    assert_eq!(seen[1], ["one", "error 26000", "two", "one", "error 26000", "two"]);
+
+    // An unnamed statement bound after the transaction that prepared it ended, on the next
+    // backend, resolves its names as Postgres does when it plans one again (the coordinator's
+    // condition on round 6): by the search_path when it's bound, the same as directly. A simple
+    // query drops it, as directly.
+    a.batch_execute(
+        "CREATE SCHEMA sp_a; CREATE TABLE sp_a.t (v text); INSERT INTO sp_a.t VALUES ('a'); \
+         CREATE SCHEMA sp_b; CREATE TABLE sp_b.t (v text); INSERT INTO sp_b.t VALUES ('b')",
+    )
+    .await
+    .unwrap();
+    let mut seen = Vec::new();
+    for endpoint in [format!("{ep}-pooler"), ep.clone()] {
+        use wire::*;
+        let mut r = Raw::login(&h, &role, &pw, &endpoint).await;
+        let names = [parse("b", "BEGIN"), parse("c", "COMMIT"), parse("sa", "SET LOCAL search_path = sp_a"), parse("sb", "SET LOCAL search_path = sp_b"), sync()];
+        r.send(&names).await;
+        let mut got = Vec::new();
+        got.extend(r.send(&[&run("b")[..], &run("sa")[..], &[parse("", "SELECT v FROM t"), describe(""), sync()][..]].concat()).await);
+        got.extend(r.send(&[&run("c")[..], &[sync()][..]].concat()).await);
+        // Another client's transaction between, on the pooled URL's one backend.
+        b.query_one("SELECT 1", &[]).await.unwrap();
+        got.extend(r.send(&[&run("b")[..], &run("sb")[..], &run("")[..], &run("c")[..], &[sync()][..]].concat()).await);
+        got.extend(r.send(&[pg_proxy::protocol::query("SELECT 'q'")]).await);
+        got.extend(r.send(&[&run("")[..], &[sync()][..]].concat()).await);
+        seen.push(answered(&got));
+    }
+    assert_eq!(seen[0], seen[1], "pooled, then direct");
+    assert_eq!(seen[1], ["b", "q", "error 26000"], "as Postgres plans it again");
 
     // A connection keeps at most 1,000 named statements.
     let c = h.pooled(&role, &pw, &ep).await.unwrap();

@@ -174,8 +174,15 @@ fn error() -> Vec<u8> {
 struct Model {
     recv: BytesMut,
     out: BytesMut,
+    /// Extended-protocol answers Postgres keeps until a `Sync` or `Flush` (or 8 KiB of them).
+    unflushed: BytesMut,
     skipping: bool,
     copy: bool,
+    /// The copy-in was begun by an `Execute`: its end is answered by `CommandComplete` alone, and
+    /// a `Sync` after it by `ReadyForQuery`.
+    copy_ext: bool,
+    /// The unnamed statement is a `COPY`.
+    copy_stmt: bool,
     status: u8,
     /// Steps it answers nothing.
     pause: u64,
@@ -194,9 +201,23 @@ impl Model {
         Model { status: b'I', ..Default::default() }
     }
 
-    /// Whether it owes the relay anything now or will without more input.
+    /// Whether it owes the relay anything now or will without more input (what it keeps unflushed
+    /// it sends only when asked).
     fn owes(&self) -> bool {
         !self.out.is_empty() || self.rows > 0 || self.pause > 0 && complete(&self.recv)
+    }
+
+    /// An extended-protocol answer: kept until a `Sync` or `Flush`, as Postgres does.
+    fn hold(&mut self, m: &[u8]) {
+        self.unflushed.extend_from_slice(m);
+        if self.unflushed.len() >= 8 * 1024 {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        let held = std::mem::take(&mut self.unflushed);
+        self.out.extend_from_slice(&held);
     }
 
     fn run(&mut self, rng: &mut Rng) {
@@ -225,7 +246,12 @@ impl Model {
             match tag {
                 b'Q' => {
                     let sql = String::from_utf8_lossy(body);
-                    if sql.contains("COPY") {
+                    if sql.contains("DEALLOCATE") {
+                        // The relay answers a client's DEALLOCATE of its own statements itself:
+                        // one reaching Postgres names none of them.
+                        self.out.extend_from_slice(&m(b'E', &[b"SERROR\0C26000\0Mno such statement\0\0"]));
+                        self.out.extend_from_slice(&ready(self.status));
+                    } else if sql.contains("COPY") {
                         self.copy = true;
                         self.out.extend_from_slice(&m(b'G', &[&[0u8][..], &0i16.to_be_bytes()]));
                     } else if sql.contains("ERR") {
@@ -247,34 +273,59 @@ impl Model {
                         self.out.extend_from_slice(&ready(self.status));
                     }
                 }
-                b'P' if rng.chance(3) => {
-                    self.out.extend_from_slice(&error());
+                // An error is flushed at once, what was kept before it with it (elog.c).
+                b'P' if rng.chance(3) && !body.windows(4).any(|w| w == b"COPY") => {
+                    self.hold(&error());
+                    self.flush();
                     self.skipping = true;
                 }
                 b'P' => {
                     self.slow = body.windows(4).any(|w| w == b"SLOW");
-                    self.out.extend_from_slice(&message(b'1', &[]));
+                    if body.first() == Some(&0) {
+                        self.copy_stmt = body.windows(4).any(|w| w == b"COPY");
+                    }
+                    self.hold(&message(b'1', &[]));
                 }
-                b'B' => self.out.extend_from_slice(&message(b'2', &[])),
-                b'D' => self.out.extend_from_slice(&message(b'n', &[])),
+                b'B' => self.hold(&message(b'2', &[])),
+                b'D' => self.hold(&message(b'n', &[])),
+                // An Execute of a COPY begins a copy-in, flushed as Postgres does.
+                b'E' if std::mem::take(&mut self.copy_stmt) => {
+                    self.copy = true;
+                    self.copy_ext = true;
+                    self.hold(&m(b'G', &[&[0u8][..], &0i16.to_be_bytes()]));
+                    self.flush();
+                }
                 b'E' => {
-                    self.out.extend_from_slice(&row(8));
-                    self.out.extend_from_slice(&done());
+                    self.hold(&row(8));
+                    self.hold(&done());
                     if std::mem::take(&mut self.slow) {
                         self.pause = 2 * IDLE;
                         return;
                     }
                 }
-                b'C' => self.out.extend_from_slice(&message(b'3', &[])),
-                b'S' if self.copy => {}
+                b'C' => self.hold(&message(b'3', &[])),
+                // In a copy-in Postgres ignores a Sync and a Flush.
+                b'S' | b'H' if self.copy => {}
+                b'H' => self.flush(),
                 b'S' => {
                     self.skipping = false;
-                    self.out.extend_from_slice(&ready(self.status));
+                    self.hold(&ready(self.status));
+                    self.flush();
                 }
                 b'c' | b'f' if self.copy => {
                     self.copy = false;
-                    self.out.extend_from_slice(&if tag == b'c' { m(b'C', &[b"COPY 1\0"]) } else { error() });
-                    self.out.extend_from_slice(&ready(self.status));
+                    let end = if tag == b'c' { m(b'C', &[b"COPY 1\0"]) } else { error() };
+                    if std::mem::take(&mut self.copy_ext) {
+                        // Then the Sync the client sends after its end.
+                        self.skipping = tag == b'f';
+                        self.hold(&end);
+                        if tag == b'f' {
+                            self.flush();
+                        }
+                    } else {
+                        self.out.extend_from_slice(&end);
+                        self.out.extend_from_slice(&ready(self.status));
+                    }
                 }
                 _ => {}
             }
@@ -333,11 +384,25 @@ enum Kind {
     /// Review 7. `Sync`s and `Close`s with no backend whose answers come to exactly 32 KiB, read
     /// once they're all in; then idle.
     Exact,
+    /// The coordinator's slow but steady sender (round 6, condition 2): 1 KiB every 5 s, a named
+    /// statement of 24 KiB with no backend held, then a query of 24 KiB in a transaction, each
+    /// for about two minutes. Must complete.
+    Steady,
+    /// Errors with no backend (as `Unread`) it reads 20 KiB of, then nothing more: what it read
+    /// stays hidden in its buffer's allocation unless it's taken back.
+    PartRead,
+    /// libpq's and tokio-postgres' COPY in the extended protocol: `Parse`/`Bind`/`Execute`/`Sync`
+    /// (that `Sync` is ignored in the copy), then the data, `CopyDone` and another `Sync`. Must
+    /// complete.
+    ExtCopy,
+    /// psycopg 3 with libpq before 17: prepared statements evicted with SQL `DEALLOCATE`, then
+    /// prepared again by the same name, in a transaction and out of one. Must complete.
+    Psycopg,
 }
 
 /// The clients that must complete.
 fn good(kind: Kind) -> bool {
-    matches!(kind, Kind::Normal | Kind::Slow | Kind::EagerCopy | Kind::Orm | Kind::BigOrm | Kind::Busy)
+    matches!(kind, Kind::Normal | Kind::Slow | Kind::EagerCopy | Kind::Orm | Kind::BigOrm | Kind::Busy | Kind::Steady | Kind::ExtCopy | Kind::Psycopg)
 }
 
 /// What a client waits to read before it sends its next segment.
@@ -345,6 +410,8 @@ fn good(kind: Kind) -> bool {
 enum Wait {
     Ready(usize),
     CopyIn,
+    /// A `CommandComplete` (after a `Flush`, no `ReadyForQuery` comes).
+    Complete,
     Nothing,
 }
 
@@ -356,9 +423,10 @@ struct Client {
     wait: Wait,
     readbuf: BytesMut,
     finished: bool,
-    /// The step it starts sending at, and what it has sent.
+    /// The step it starts sending at, and what it has sent and read.
     start: u64,
     total: usize,
+    read: usize,
 }
 
 impl Client {
@@ -395,6 +463,11 @@ impl Client {
                             segments.push_back(([data(200 * 1024), s(), data(200 * 1024), m(b'c', &[])].concat(), Wait::Ready(1)));
                         }
                         6 => segments.push_back((q("SELECT ERR"), Wait::Ready(1))),
+                        // A Flush, its answers read before the Sync (Postgres keeps them till one).
+                        8 if rng.chance(50) => {
+                            segments.push_back(([p("", "SELECT $1"), b("", 8), e(), m(b'H', &[])].concat(), Wait::Complete));
+                            segments.push_back((s(), Wait::Ready(1)));
+                        }
                         7 => {
                             segments.push_back((q("BEGIN"), Wait::Ready(1)));
                             let mut churn = Vec::new();
@@ -487,10 +560,51 @@ impl Client {
                 }
                 segments.push_back((both, Wait::Nothing));
             }
+            Kind::Steady => {
+                let name = format!("steady{id}");
+                segments.push_back(([p(&name, &format!("SELECT $1, '{}'", "s".repeat(24 * 1024))), s()].concat(), Wait::Ready(1)));
+                segments.push_back(([b(&name, 8), e(), s()].concat(), Wait::Ready(1)));
+                segments.push_back((q("BEGIN"), Wait::Ready(1)));
+                segments.push_back((q(&format!("SELECT '{}'", "t".repeat(24 * 1024))), Wait::Ready(1)));
+                segments.push_back((q("COMMIT"), Wait::Ready(1)));
+                segments.push_back((m(b'X', &[]), Wait::Nothing));
+            }
+            Kind::PartRead => {
+                let mut flood = Vec::new();
+                for _ in 0..4000 {
+                    flood.extend(b("zz", 0));
+                    flood.extend(s());
+                }
+                segments.push_back((flood, Wait::Nothing));
+            }
+            Kind::ExtCopy => {
+                for _ in 0..2 {
+                    segments.push_back(([p("", "COPY t FROM STDIN"), b("", 0), e(), s()].concat(), Wait::CopyIn));
+                    segments.push_back(([data(100), m(b'c', &[]), s()].concat(), Wait::Ready(1)));
+                }
+                segments.push_back((q("SELECT 1"), Wait::Ready(1)));
+                segments.push_back((m(b'X', &[]), Wait::Nothing));
+            }
+            Kind::Psycopg => {
+                for tx in [false, true] {
+                    let name = format!("_pg3_{id}");
+                    if tx {
+                        segments.push_back((q("BEGIN"), Wait::Ready(1)));
+                    }
+                    segments.push_back(([p(&name, "SELECT $1"), b(&name, 8), e(), s()].concat(), Wait::Ready(1)));
+                    segments.push_back((q(&format!("DEALLOCATE {name}")), Wait::Ready(1)));
+                    segments.push_back(([p(&name, "SELECT $1 + 1"), b(&name, 8), e(), s()].concat(), Wait::Ready(1)));
+                    segments.push_back((q(&format!("deallocate prepare \"{name}\";")), Wait::Ready(1)));
+                    if tx {
+                        segments.push_back((q("COMMIT"), Wait::Ready(1)));
+                    }
+                }
+                segments.push_back((m(b'X', &[]), Wait::Nothing));
+            }
         }
         // Those that leave something behind arrive one by one, so what they leave adds up.
         let start = if matches!(kind, Kind::Exact | Kind::LongClose) { rng.below(300) } else { 0 };
-        Client { kind, segments, sending: Vec::new(), sent: 0, wait: Wait::Nothing, readbuf: BytesMut::new(), finished: false, start, total: 0 }
+        Client { kind, segments, sending: Vec::new(), sent: 0, wait: Wait::Nothing, readbuf: BytesMut::new(), finished: false, start, total: 0, read: 0 }
     }
 
     /// Bytes it has ready to send now.
@@ -511,6 +625,8 @@ impl Client {
         let sending = self.sent < self.sending.len() || !self.segments.is_empty();
         match self.kind {
             Kind::NoRead | Kind::Unread => None,
+            Kind::PartRead if self.read >= 20 * 1024 => None,
+            Kind::PartRead => Some(20 * 1024 - self.read),
             Kind::Rebind if self.segments.is_empty() && self.total > 0 => None,
             Kind::Exact if sending || self.total == 0 => None,
             Kind::Slow => Some(2048),
@@ -519,12 +635,13 @@ impl Client {
     }
 
     fn take(&mut self, bytes: &[u8]) {
+        self.read += bytes.len();
         self.readbuf.extend_from_slice(bytes);
         while complete(&self.readbuf) {
             let (tag, len) = header(&self.readbuf).unwrap();
             self.readbuf.advance(5 + len as usize);
             match (self.wait, tag) {
-                (Wait::Ready(1), b'Z') | (Wait::CopyIn, b'G') => self.wait = Wait::Nothing,
+                (Wait::Ready(1), b'Z') | (Wait::CopyIn, b'G') | (Wait::Complete, b'C' | b'E') => self.wait = Wait::Nothing,
                 (Wait::Ready(n), b'Z') => self.wait = Wait::Ready(n - 1),
                 _ => {}
             }
@@ -633,7 +750,7 @@ fn step(c: &mut Conn, now: u64, rng: &mut Rng) {
     let _tag = Tag::set(c.id);
     let r = c.relay.as_mut().unwrap();
     // A write to the backend wakes the loop (`BackendWrote`).
-    let mut wrote = false;
+    let mut wrote = 0;
     if let Some(h) = r.held.as_mut() {
         // Postgres' socket takes what fits, and Postgres reads the message it's in whole into its
         // own buffer, whatever its size, unless it's blocked writing its answers (or busy). The
@@ -645,24 +762,27 @@ fn step(c: &mut Conn, now: u64, rng: &mut Rng) {
         {
             room = room.max((5 + len.max(0) as usize).saturating_sub(c.model.recv.len()));
         }
-        let n = h.bout.len().min(room);
-        untagged(|| c.model.recv.extend_from_slice(&h.bout[..n]));
-        h.bout.advance(n);
-        wrote = n > 0;
+        wrote = h.bout.len().min(room);
+        untagged(|| c.model.recv.extend_from_slice(&h.bout[..wrote]));
+        r.backend_wrote(wrote);
         untagged(|| c.model.run(rng));
     }
+    let mut moved = r.moved(wrote);
+    let wrote = wrote > 0;
     let first = c.plan.is_none();
     let plan = c.plan.unwrap_or(Plan { client: 0, backend: 0, timer: false, retry: false });
     let active = now >= c.client.start;
-    // A trickle sends its header at once, then a byte just inside the idle limit, every time.
+    // A trickle sends its header at once, then a byte just inside the idle limit, every time; a
+    // steady sender 1 KiB every 5 s (the idle limit is 60).
     let drip = c.client.kind == Kind::Trickle && c.client.total >= 7;
-    let client_ready = active && plan.client > 0 && !c.client.pending().is_empty() && (!drip || now % (IDLE - 10) == 0);
+    let steady = c.client.kind == Kind::Steady;
+    let paced = (!drip || now.is_multiple_of(IDLE - 10)) && (!steady || now.is_multiple_of(IDLE / 12));
+    let client_ready = active && plan.client > 0 && !c.client.pending().is_empty() && paced;
     let client_gone = c.client.kind == Kind::Drop && c.client.segments.is_empty() && c.client.sent == c.client.sending.len();
     let cout_ready = !r.cout.is_empty() && c.client.reads().is_some();
     let backend_ready = r.held.is_some() && plan.backend > 0 && !c.model.out.is_empty();
     let timer_due = plan.timer && c.quiet >= IDLE;
     let retry_due = plan.retry && now >= c.retry_at;
-    let mut moved = false;
     if client_gone && c.client.sent > 0 {
         return end(c, None);
     }
@@ -682,16 +802,17 @@ fn step(c: &mut Conn, now: u64, rng: &mut Rng) {
     if client_ready {
         let room = plan.client.min(READ_CHUNK);
         let ready = c.client.pending();
-        let n = ready.len().min(room).min(if drip { 1 } else { usize::MAX });
+        let n = ready.len().min(room).min(if drip { 1 } else if steady { 1024 } else { usize::MAX });
         r.cin.extend_from_slice(&ready[..n]);
         c.client.sent += n;
         c.client.total += n;
-        moved = true;
+        moved |= r.client_read(n);
     }
     if cout_ready {
         let n = r.cout.len().min(c.client.reads().unwrap());
         untagged(|| c.client.take(&r.cout[..n]));
-        r.cout.advance(n);
+        r.client_wrote(n);
+        moved |= r.moved(n);
     }
     if backend_ready {
         let h = r.held.as_mut().unwrap();
@@ -700,10 +821,10 @@ fn step(c: &mut Conn, now: u64, rng: &mut Rng) {
         let got = untagged(|| c.model.out.split_to(n));
         h.st.inbox.extend_from_slice(&got);
         untagged(|| drop(got));
-        moved = true;
+        moved |= r.moved(n);
     }
-    // As `pooled.rs`: `quiet` is reset by reads only (review 7, finding 4: a write to the backend
-    // should reset it too; with `moved |= wrote` here the first scenario passes).
+    // As `pooled.rs`: bytes moving either way start the idle clock again, an admitted message's
+    // only every `AHEAD` of it.
     c.quiet = if moved { 0 } else { c.quiet + 1 };
     if timer_due {
         return end(c, Some(error_with("FATAL", "25P03", "idle")));
@@ -747,7 +868,27 @@ fn check_b(c: &mut Conn, plan: &Plan) {
     };
     if !plan.timer && !c.model.owes() && h.bout.is_empty() && !complete(&h.st.inbox) {
         c.unowed += 1;
-        assert!(c.unowed < 2 * IDLE, "a {:?} client's backend is held with no timer though nothing is owed (invariant B)", c.client.kind);
+        let pending: Vec<_> = h
+            .pending
+            .iter()
+            .map(|i| match i {
+                Item::Parse(_) => "Parse",
+                Item::Sync(_) => "Sync",
+                Item::Query(_) => "Query",
+                Item::Execute(true, _) => "Execute(flushed)",
+                Item::Execute(..) => "Execute",
+                Item::Setup => "Setup",
+                Item::Answer(_) => "Answer",
+            })
+            .collect();
+        assert!(
+            c.unowed < 2 * IDLE,
+            "a {:?} client's backend is held with no timer though nothing is owed (invariant B): owed {pending:?}, copy {:?}, unflushed {} bytes, received {} bytes",
+            c.client.kind,
+            h.copy_end,
+            c.model.unflushed.len(),
+            c.model.recv.len()
+        );
     } else {
         c.unowed = 0;
     }
@@ -866,5 +1007,25 @@ fn a_trickled_statement_doesnt_end_the_others() {
 #[test]
 fn re_prepared_statements_stay_in_the_bound() {
     scenario("everything rebound on a new backend that stops reading", &[(Kind::Normal, 4), (Kind::Rebind, 6)], 0);
+}
+
+/// The coordinator's condition on round 6: the cut of a half-sent message is an idle limit, not
+/// one on the whole message; a slow but steady sender isn't cut, with a backend held or not.
+#[test]
+fn a_slow_steady_sender_isnt_cut() {
+    scenario("1 KiB every 5 s", &[(Kind::Steady, 4)], 0);
+}
+
+/// What a client read of its output stays allocated, hidden from `capacity()`, until it's taken
+/// back: clients that read part of their answers and stop.
+#[test]
+fn a_partly_read_buffer_is_counted() {
+    scenario("answers read in part, then not", &[(Kind::Normal, 12), (Kind::PartRead, 130)], 30);
+}
+
+/// COPY in the extended protocol (libpq, tokio-postgres) and psycopg 3's SQL `DEALLOCATE`s.
+#[test]
+fn drivers_copies_and_deallocates_complete() {
+    scenario("extended-protocol COPY, psycopg's DEALLOCATE", &[(Kind::ExtCopy, 4), (Kind::Psycopg, 4), (Kind::Normal, 4)], 0);
 }
 

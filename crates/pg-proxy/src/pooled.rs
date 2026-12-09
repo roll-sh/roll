@@ -6,7 +6,7 @@ use crate::protocol::{Inbox, error_response, message, parameter_status, query, r
 use crate::relay::{CARRIED, Close, Flow, Relay};
 use crate::scram::{self, Outcome, Server, Verifier};
 use crate::{Proxy, RouteError, Router};
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{BufMut, BytesMut};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
@@ -564,10 +564,9 @@ impl<R: Router> Proxy<R> {
             let _ = tx.send(row.as_deref().and_then(lost_state));
             if ok {
                 b.state.stmts.clear();
-                // An idle backend keeps no more than its base, whatever its last client read.
-                if b.state.inbox.capacity() > 2 * crate::relay::AHEAD {
-                    b.state.inbox = BytesMut::from(&b.state.inbox[..]);
-                }
+                // An idle backend keeps nothing of what its last client read (what was read past
+                // is hidden from `capacity()`, still allocated).
+                b.state.inbox = BytesMut::from(&b.state.inbox[..]);
                 pooler.put_back(b);
             }
         });
@@ -636,7 +635,14 @@ impl<R: Router> Proxy<R> {
                 _ = tokio::time::sleep(Duration::from_millis(50)), if awaiting_room => Event::Retry,
                 _ = shared.kill.notified() => Event::Killed,
             };
-            if matches!(event, Event::ClientRead(1..) | Event::BackendRead(1..)) {
+            // Bytes moving either way start the idle clock again (review 7: Postgres taking what's
+            // for it is Postgres working), but a message admitted whole only every 32 KiB of it.
+            let moved = match event {
+                Event::ClientRead(n) => relay.client_read(n),
+                Event::ClientWrote(n) | Event::BackendRead(n) | Event::BackendWrote(n) => relay.moved(n),
+                _ => false,
+            };
+            if moved {
                 quiet = tokio::time::Instant::now();
             }
             match event {
@@ -645,7 +651,7 @@ impl<R: Router> Proxy<R> {
                     break None;
                 }
                 Event::ClientRead(_) => {}
-                Event::ClientWrote(n) => relay.cout.advance(n),
+                Event::ClientWrote(n) => relay.client_wrote(n),
                 // The backend went away: the client is told what it said last, as directly.
                 Event::BackendRead(0) => {
                     io = None;
@@ -653,7 +659,7 @@ impl<R: Router> Proxy<R> {
                     break None;
                 }
                 Event::BackendRead(_) => {}
-                Event::BackendWrote(n) => relay.held.as_mut().expect("held").bout.advance(n),
+                Event::BackendWrote(n) => relay.backend_wrote(n),
                 Event::Acquired(Ok(b)) => {
                     acquiring = None;
                     let (new, st) = Io::split(b);
@@ -666,6 +672,10 @@ impl<R: Router> Proxy<R> {
                 Event::Verdict(v) => {
                     verdict = None;
                     doomed = v;
+                }
+                Event::Idle if quiet.elapsed() >= idle_limit && relay.held.is_none() && relay.need == 0 => {
+                    let text = format!("the client read none of its answers for {}s: the pooled URL ends the connection", idle_limit.as_secs());
+                    break Some(error_response("08006", &text));
                 }
                 Event::Idle if quiet.elapsed() >= idle_limit && relay.held.is_none() => {
                     let text = format!("a message stopped arriving for {}s: the pooled URL ends the connection", idle_limit.as_secs());

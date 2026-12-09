@@ -483,7 +483,12 @@ wait) so the swaps happen.
      results.
    - A statement prepared in one transaction runs in the next, on another backend.
    - `Close`, then preparing the same name again, works.
-   - SQL `DEALLOCATE ALL` in the middle doesn't break the next `Bind`.
+   - SQL `DEALLOCATE ALL` in the middle of a transaction drops the client's statements: the next
+     `Bind` of one gets `26000`, as directly.
+   - SQL `DEALLOCATE` of one statement by its own name (psycopg 3's eviction), in a transaction and
+     out of one: gone, as directly.
+   - An unnamed statement prepared under one `search_path` and bound after its transaction ended,
+     under another, answers as a direct session does; a simple query drops it.
    - The 1,001st named statement gets `54000`.
 3. `pooled_backend_held_until_idle`:
    - With `pool_size` 1, client A runs `BEGIN; INSERT` (`T`), and client B waits.
@@ -569,51 +574,76 @@ rounds of patching cases each opened another; they're also at the top of `relay.
 
 - **A: one ledger per connection.** Every byte the proxy keeps for a client is charged to its
   connection's ledger and so to the endpoint's budget: its buffers both ways and its held
-  backend's; the answers it's owed and the statement texts its pending `Parse`s hold; its
-  statements' names and texts with a fixed 192 bytes each (the unnamed one's too, and the
-  backend's copies); the statement maps' capacity; the reported settings it was told. What's freed
-  is given back: a `Close` (a client's `Close` of the last name for a text closes the backend's
-  copy too), a `DEALLOCATE`, a backend's statements dropped at the reset, a buffer or map that a
-  large message or many statements grew, shrunk back once little is left in it.
+  backend's; the answers it's owed; its statements' names and texts with a fixed 192 bytes each
+  (the unnamed one's too, and the backend's copies); the statement maps' capacity; the reported
+  settings it was told. A buffer is counted by what it has allocated: after bytes are taken from
+  its front, the space they took is taken back in place, or what's left is copied to a buffer of
+  its own (an emptied buffer was counted as nothing, review 7). What's freed is given back: a
+  `Close` (a client's `Close` of the last name for a text closes the backend's copy too), a
+  `DEALLOCATE`, a backend's statements dropped at the reset, a buffer or map that a large message
+  or many statements grew, shrunk back once little is left in it.
   - A client's read reserves its room first: 16 KiB, or 512 bytes when nothing is in flight, so an
     idle client holds about 3 KiB (10,000 of them, the most an endpoint takes, about 30 MiB of its
     128 MiB). With no room the proxy stops reading the client and looks again every 50 ms (another
-    connection may give some back); it never ends a client for being busy.
+    connection may give some back); it never ends a client with no backend for being busy, and its
+    idle limit doesn't run meanwhile (it's the proxy that waits). A client holding a backend (in a
+    transaction, or mid-pipeline) isn't stalled for room: its reads are within its own cap and
+    counted past the budget when that's full, as a backend's are, its buffers bounding them.
+  - What the proxy writes itself is reserved before it's written, not counted after: its own
+    answers with no backend held (`ReadyForQuery` for a `Sync`, an error, `CloseComplete`, a
+    `DEALLOCATE`'s), and a statement's text copied to prepare it again on another backend. With no
+    room the message waits, unhandled. Answers stop at 32 KiB the client hasn't taken, and a
+    client with no backend that takes none of them for 60 s is ended (`08006`).
   - A statement, named or unnamed, is read whole and kept, to prepare again on another backend.
-    Its whole room is reserved when it's admitted, within a quarter of the endpoint's budget for
-    all admissions together, and nothing more of it is read until then (it's then read into a
-    buffer of exactly its size). A statement over 16 MiB, or that can never fit beside what the
-    connection keeps, is refused before any of it is read: `ERROR 54000` naming its size, or
-    `FATAL` inside a transaction (an unnamed one that large passes through, kept nowhere; a later
-    `Bind` of it on another backend gets `54000` naming the limit). Every other message (`Query`,
-    `Bind` with its parameters, `CopyData`) passes through to the held backend in pieces, under
-    backpressure, whatever its size.
+    One over 32 KiB is admitted with its whole room, within a quarter of the endpoint's budget for
+    all admissions together, nothing more of it read until then; it's then read into a buffer of
+    exactly its size, kept so until it's in. An admitted message must keep arriving: its idle
+    limit starts again only every 32 KiB of it, so at least 32 KiB a minute, and a trickle can't
+    hold room others wait for (review 7: one byte a minute held 16 MiB). A statement over 16 MiB,
+    or that can never fit beside what the connection keeps, is refused before any of it is read:
+    `ERROR 54000` naming its size, or `FATAL` inside a transaction (an unnamed one that large
+    passes through, kept nowhere; a later `Bind` of it on another backend gets `54000` naming the
+    limit). Every other message (`Query`, `Bind` with its parameters, `CopyData`) passes through to
+    the held backend in pieces, under backpressure, whatever its size.
   - Kept statements may hold half a connection's 32 MiB (and 1,000 of them) and three quarters of
     the endpoint's budget, counted apart from the rest, so there's always room for the client's
-    messages (a `Close` among them); past that a statement gets `54000`.
+    messages (a `Close` among them); past that a statement gets `54000`. With the endpoint's budget
+    full of what's in flight, a statement waits for room instead.
+  - A statement prepared again on another backend is copied there one at a time (Postgres takes
+    one before the next is made), its room reserved: its text is counted once as kept and once as
+    the copy, not again for the `Parse` awaiting its answer (counted three times before review 7).
+    A pending `Parse` whose text the client has since closed is counted until it's answered.
   - A backend's read is never held back by the ledger: only its answers drain what the client is
     owed, so holding them back could wait forever (a pgx or psycopg batch of thousands of
     `Execute`s). It's counted after the read; with the client's output full, it reads only the
-    rest of the message in progress. Counted as allocated capacity, that's at most about 256 KiB
-    per held backend, 100 of them: about 25 MiB past the budget, per endpoint.
-  - So an endpoint's connections hold at most its budget (128 MiB), plus about 25 MiB of backends'
-    reads, plus a few KiB of fixed structure each. The budget is per endpoint: an endpoint's
-    clients can't take another endpoint's. A tenant has one endpoint per branch and one per read
-    replica, and nothing in phase 2 bounds the node as a whole (a node-wide budget is a
-    follow-up). A re-prepared statement's text is counted twice (kept and pending) while its
-    `Parse` is answered: conservative, not a gap.
+    rest of the message in progress. With a held client's own reads, counted as allocated, that's
+    at most about 256 KiB per held backend, 100 of them: about 25 MiB past the budget, per
+    endpoint.
+  - So an endpoint's connections hold at most its budget (128 MiB), plus about 25 MiB of held
+    backends' reads, plus a few KiB of fixed structure each. The budget is per endpoint: an
+    endpoint's clients can't take another endpoint's. A tenant has one endpoint per branch and one
+    per read replica, and nothing in phase 2 bounds the node as a whole (a node-wide budget is a
+    follow-up).
 - **B: no wait without a timer.** A held backend waits under the proxy's idle limit (60 s with no
-  bytes either way) in every state but one: an answer Postgres is known to owe (a `Sync`, a
-  `Query`, or an `Execute` a `Flush` or `Sync` followed), outside a copy-in, the client not in the
-  middle of a message, and the backend taking what's queued for it. A message partly arrived is
-  under the same limit whether or not a backend is held (`08P01` with none), so a half-sent one
-  holds its admitted room for 60 s at most.
+  bytes moving: the client's either way, or Postgres taking what it was sent, review 7) in every
+  state but one: an answer Postgres is known to owe (a `Sync`, a `Query`, or an `Execute` a
+  `Flush` or `Sync` followed), outside a copy-in, the client not in the middle of a message, and
+  the backend taking what's queued for it. A message partly arrived is under the same limit
+  whether or not a backend is held (`08P01` with none). It's an idle limit, not one on the whole
+  message: a client sending a statement or a query 1 KiB every 5 s isn't cut (the pg-engine
+  coordinator's condition; an admitted one needs 32 KiB a minute, above).
+  - With a backend held the limit runs while the client waits for the proxy's room too: a client
+    in a transaction whose statement waits 60 s for room on an endpoint whose budget stays full is
+    cut with `25P03`. It's the one case where others' load ends a client; the budget stays full
+    that long only when kept statements and idle clients fill it.
   - Where the proxy couldn't tell whose answer is whose, it refuses: a simple `Query` (or
     `FunctionCall`) while extended-protocol messages that can fail (all but `Close`) wait for
     their `Sync` gets `FATAL 08P01`. No driver we know of sends it; the fix is the direct URL.
-    Postgres ignores a `Sync` or `Flush` during a copy-in, and so does the proxy: it's passed on
-    with nothing owed, and the copy goes on to its `CopyDone` or `CopyFail`. Any error ends a copy,
-    as in Postgres.
+  - A copy-in belongs to the command it answers, and ends at the client's first `CopyDone` or
+    `CopyFail` after that command, in the client's own wire order, as Postgres reads it: pgx's
+    `CopyFrom` writes its `CopyDone` before the `CopyInResponse` is back (review 7: in a
+    transaction its `COMMIT` got `08P01`). Postgres ignores a `Sync` or `Flush` sent before that
+    end, and so does the proxy: passed on with nothing owed. Any error ends a copy, as in Postgres.
   - A `Parse`, `Bind` or `Describe` followed by a `Flush` and blocked in Postgres for longer than
     the limit (parse analysis waiting on a lock a migration holds) is cut with `25P03`: only
     `Execute` is counted as owed after a `Flush`.
@@ -622,25 +652,28 @@ rounds of patching cases each opened another; they're also at the top of `relay.
     before it does. Not when the proxy ended the client (an administrator's `end_app_sessions`,
     the idle limit): what was stopped isn't run.
 
-Both are checked by an adversarial simulation (`crates/pg-proxy/src/relay_sim.rs`, a unit test,
-about 5 s): hundreds of clients on one endpoint driving the real relay, ledger and budget the way
-the session loop does, against an in-memory backend that speaks the protocol (with errors, pauses
-and large results), on a mocked clock where a connection moves only on what would wake the real
-loop. Clients pipeline, run transactions, send large `Bind`s, `Query`s and `CopyData`, churn
-statements and batches; others never read, read slowly, sit idle, send half a statement, stall
-or vanish mid-message. After every step it measures what each connection and the endpoint hold
-(buffer capacities, owed answers, kept texts: not the ledger's own counts) against the bound
-above, checks that a backend held with no timer is owed something, and at the end that every
-client that reads normally completed. Run against the fifth round's code it found all three of
-the sixth review's blocking findings: a client that doesn't read a large result held 2.6 MB
-against a 2 MiB cap (the backend read went on); 400 idle clients filled the budget and a
-well-behaved client whose read was refused was never retried, and was cut with `25P03` (and in
-the mix a statement was refused because the statements' share counted flow); and 8 half-sent
-statements' admissions held 7.4 of 8 MiB, so well-behaved clients stalled. Unit tests besides
+Both are checked by an adversarial simulation (`crates/pg-proxy/src/relay_sim.rs`, unit tests,
+about 6 s in all): hundreds of clients on one endpoint driving the real relay, ledger and budget
+the way the session loop does, on a mocked clock where a connection moves only on what would wake
+the real loop (and reserves as the loop's reads do, as they're polled). The backend is an
+in-memory Postgres: it reads only what its socket takes, keeps extended-protocol answers until a
+`Sync` or `Flush` (errors at once), answers with errors, pauses and large results, and runs COPY
+in both protocols. Clients pipeline, run transactions, send large `Bind`s, `Query`s and
+`CopyData`, churn statements and batches, prepare unnamed and bind after a release, write pgx's
+eager `CopyDone`, evict with psycopg's `DEALLOCATE`, or send 1 KiB every 5 s; others never read,
+read part and stop, sit idle, send half a statement or trickle one, stall, vanish mid-message,
+flood errors they never read, or rebind everything on a backend that stops reading. After every
+step it measures what each connection and the endpoint hold, as allocated (a counting allocator
+tags each connection's allocations: not buffer capacities, not the ledger's own counts), against
+the bound above, checks that a backend held with no timer is owed something, and at the end that
+every well-behaved client completed. The sixth round's version found that round's three blocking
+findings on the fifth round's code; the seventh review made its model and measurement honest and
+added six scenarios that failed on the sixth round's code (pgx's `CopyFrom` in a transaction;
+unread answers with no backend; an emptied buffer counted as nothing; a trickled statement; a
+re-`Parse` counted three times; a busy backend taken for an idle client). Unit tests besides
 (`a_connection_keeps_no_more_than_its_ledger`, `a_batch_larger_than_the_ledger_completes`,
 `every_wait_on_a_held_backend_has_a_timer`), and e2e test 1 sends a 4 MiB bytea parameter and a
 4 MiB `CopyData` through the pooled URL.
-
 
 - **Protocol 3.2 is spoken to clients**, with a 32-byte cancel key (section 6's first line);
   backends are opened with 3.0. A client asking for more than 3.2, or for `_pq_.` options, gets
@@ -660,7 +693,21 @@ statements' admissions held 7.4 of 8 MiB, so well-behaved clients stalled. Unit 
   backend's statement.
 - **The client's unnamed statement is carried too**: a driver that prepares unnamed and binds in a
   later `Sync` (pgx's describe-exec) gets it prepared again on its next backend. A simple query
-  drops it, as Postgres does.
+  or a new unnamed `Parse` drops it, as Postgres does.
+  - A statement prepared again (named or unnamed) is parsed where the client's `Bind` or
+    `Describe` is, in the client's stream: under the session state at that point (the carried
+    settings, and a `SET LOCAL search_path` or `SET LOCAL ROLE` the transaction made). That's
+    what Postgres does when it plans a statement again after its `search_path` changed (it
+    re-analyses under the current one), so names resolve as directly. E2e test 2 compares the
+    pooled URL with a direct session: an unnamed statement prepared under one `search_path`, its
+    transaction ended, bound on the next backend under another, then a simple query (pg-engine
+    coordinator's condition).
+- **psycopg 3's `DEALLOCATE`**: with libpq before 17, psycopg evicts a prepared statement with SQL
+  (`DEALLOCATE _pg3_N`). A simple query that's exactly `DEALLOCATE [PREPARE] <name>` of one of the
+  client's statements is answered by the proxy (`CommandComplete`, in order after what's before
+  it), the statement dropped as Postgres would, its name free again; any other `DEALLOCATE` goes
+  to Postgres. The client's own `DEALLOCATE ALL` or `DISCARD ALL` drops every one of its
+  statements, as directly (a `Bind` of one then gets `26000`).
 - **Answers the proxy gives itself** (a named statement past the limit, `54000`; a duplicate
   name; an unknown statement; `Close` or `Sync` with no backend held) are an `ERROR`, then
   messages are dropped to the next `Sync`, as Postgres does, when the client holds no backend.
@@ -719,13 +766,14 @@ statements' admissions held 7.4 of 8 MiB, so well-behaved clients stalled. Unit 
   - After an extended-protocol error Postgres reads nothing but a `Sync`; the proxy does the same,
     dropping the client's messages until it, so nothing is queued, kept or sent meanwhile.
   - Memory in rolld is invariant A's: at most the endpoint's budget, 128 MiB, plus about 25 MiB of
-    backends' reads and a few KiB of fixed structure for each connection. A buffer a large message
-    grew is given back once little is left in it, and an idle backend's too before it's pooled
-    again.
+    held backends' reads and a few KiB of fixed structure for each connection. A buffer a large
+    message grew is given back once little is left in it, and an idle backend's all of it before
+    it's pooled again.
   - A simple `Query` while extended-protocol messages wait for their `Sync` is refused (`08P01`);
     use the direct URL for a driver that sends one.
   - `Sync` and `Flush` have no body: a length that says otherwise is `08P01`. A `Parse` is read
-    whole before a backend is asked for, so one arriving slowly holds none.
+    whole before a backend is asked for, so one arriving slowly holds none; one over 32 KiB holds
+    its admitted room, and arrives at 32 KiB a minute or is cut (`08P01`).
 - **Logins**: a pooled login is one of the role's sessions from the moment it begins, before its
   verifier is read, as a direct session is in `pg_stat_activity` from `backend_start`: ending the
   role's sessions (`end_app_sessions`, after a rotation) ends it there and then, its SCRAM exchange
@@ -749,6 +797,13 @@ statements' admissions held 7.4 of 8 MiB, so well-behaved clients stalled. Unit 
     backend fail at the rotation rather than at `end_app_sessions`.
   - An error mid-pipeline before a `Query` with no `Sync` leaves a backend the reset can't reach
     (Postgres ignores the reset until a `Sync`): it's closed after 10 s, never pooled.
+  - A `DEALLOCATE` the proxy answers in a failed transaction gets `25P02`, as directly, but the
+    statement is dropped anyway (directly it would stay until the transaction's end).
+  - A statement prepared again on a new backend after its table changed can give a different error
+    than directly (directly `0A000`, "cached plan must not change result type").
+  - The carried unnamed statement counts in the endpoint's share for kept statements: once named
+    statements fill it, an unnamed one isn't kept, and a driver that binds it in a later `Sync`
+    gets `54000` from another backend (review 7, finding 10).
 - **Rotation and the deterministic salt**: a branch's role's verifier is salted with a keyed hash of
   the deployment's secret (`internal_token`), the role and the password (`roles::app_verifier`),
   so the role made again with the same password (a restore, a reset, each deploy) keeps the

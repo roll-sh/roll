@@ -101,6 +101,15 @@ impl Budget {
     }
 }
 
+/// What [`Ledger::keep`] came to.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Keep {
+    Kept,
+    Refused,
+    /// Not now: the endpoint's budget is full of what's in flight.
+    Later,
+}
+
 /// One connection's bytes in rolld, all of them (docs/postgres/pooled-url.md, "Built (phase 2)",
 /// invariant A), charged here and to the endpoint's [`Budget`]:
 /// - `kept`: what outlives a message, its statements' names and texts (each with a fixed cost).
@@ -132,18 +141,20 @@ impl Ledger {
         self.kept
     }
 
-    /// Keep `n` more bytes past this message, if they fit.
-    pub fn keep(&mut self, n: usize) -> bool {
+    /// Keep `n` more bytes past this message, if they fit: past the connection's half or the
+    /// endpoint's share for statements they're refused; with the endpoint's budget full of what's
+    /// in flight, they wait.
+    pub fn keep(&mut self, n: usize) -> Keep {
         let b = &self.budget;
         if self.kept + n > self.cap / 2 || !b.kept.take(n, b.limit / 4 * 3) {
-            return false;
+            return Keep::Refused;
         }
         if !b.used.take(n, b.limit) {
             b.kept.give(n);
-            return false;
+            return Keep::Later;
         }
         self.kept += n;
-        true
+        Keep::Kept
     }
 
     pub fn unkeep(&mut self, n: usize) {
@@ -161,6 +172,32 @@ impl Ledger {
     /// Room for `n` more bytes of flow (a read), if there is some.
     pub fn reserve(&mut self, n: usize) -> bool {
         if self.kept + self.flow + n > self.cap || !self.budget.used.take(n, self.budget.limit) {
+            return false;
+        }
+        self.flow += n;
+        true
+    }
+
+    /// Room for a read of `n` by a connection that holds a backend: within its own cap, and past
+    /// the endpoint's budget when that's full (counted, as a backend's reads are). Its buffers
+    /// bound it (what's read ahead each way, about 256 KiB a held backend), and a client in a
+    /// transaction is never stalled by others (review 7: it would hold its backend meanwhile).
+    pub fn reserve_held(&mut self, n: usize) -> bool {
+        if self.kept + self.flow + n > self.cap {
+            return false;
+        }
+        if !self.budget.used.take(n, self.budget.limit) {
+            self.budget.used.force(n);
+        }
+        self.flow += n;
+        true
+    }
+
+    /// Room for `n` bytes copying a statement it keeps (one prepared again on another backend):
+    /// within the cap beside the rest of the flow (the kept text is counted once as kept, once
+    /// here as the copy) and within the endpoint's budget.
+    pub fn reserve_copy(&mut self, n: usize) -> bool {
+        if self.flow + n > self.cap || !self.budget.used.take(n, self.budget.limit) {
             return false;
         }
         self.flow += n;
