@@ -65,6 +65,27 @@ pub trait Accum {
     fn held(&self) -> Option<(u32, &Value)> {
         None
     }
+    /// A transition state that grows with the values, as a HashAggregate's memory follows
+    /// it (`feed_held`). None: no state yet (no row came), or not such a state.
+    fn grown(&self) -> Option<Grown<'_>> {
+        None
+    }
+}
+
+/// A growing transition state (`Accum::grown`).
+pub enum Grown<'a> {
+    /// A StringInfo (string_agg's, json_agg's): the bytes its buffer has room for now, as
+    /// enlargeStringInfo doubles it from initStringInfo's 1024; and the bytes of the struct
+    /// the state has around it (json_agg's JsonAggState; 0: the StringInfo is the state).
+    Room(i64, i64),
+    /// An ArrayBuildState (array_agg of a scalar): the elements so far, and the one just
+    /// added when it isn't NULL (a by-reference one is copied into the context).
+    Elems(u32, Option<&'a Value>),
+}
+
+/// The room a StringInfo of `len` bytes has: for them and a NUL, doubled from 1024.
+fn string_info_room(len: usize) -> i64 {
+    (len as u64 + 1).next_power_of_two().max(1024) as i64
 }
 
 pub type MakeAccum = fn(&AggInit) -> Result<Box<dyn Accum>>;
@@ -794,6 +815,9 @@ impl Accum for BitStrAgg {
 struct StringAgg {
     out: Option<Vec<u8>>,
     bytea: bool,
+    /// The first row's delimiter's bytes: string_agg_transfn appends it to the state too
+    /// (the final function skips it, `cursor`), so the state holds them besides `out`.
+    lead: usize,
 }
 impl Accum for StringAgg {
     fn add(&mut self, a: &[Value], _: &ExecCtx) -> Result<()> {
@@ -805,7 +829,14 @@ impl Accum for StringAgg {
             }
         };
         match &mut self.out {
-            None => self.out = Some(bytes(&a[0])),
+            None => {
+                self.lead = match a.get(1) {
+                    Some(Value::Bytea(b)) => b.len(),
+                    Some(Value::Text(t)) => t.len(),
+                    _ => 0,
+                };
+                self.out = Some(bytes(&a[0]));
+            }
             Some(o) => {
                 if !a[1].is_null() {
                     o.extend(bytes(&a[1]));
@@ -821,6 +852,9 @@ impl Accum for StringAgg {
             Some(b) if self.bytea => Value::bytea(b.clone()),
             Some(b) => Value::text(String::from_utf8_lossy(b).into_owned()),
         })
+    }
+    fn grown(&self) -> Option<Grown<'_>> {
+        Some(Grown::Room(string_info_room(self.out.as_ref()?.len() + self.lead), 0))
     }
 }
 
@@ -850,6 +884,13 @@ impl Accum for ArrayAgg {
         self.any = true;
         self.items.push(a[0].clone());
         Ok(())
+    }
+    // (accumArrayResult; an array of arrays is built another way, accumArrayResultArr.)
+    fn grown(&self) -> Option<Grown<'_>> {
+        if !self.any || self.elem.is_array() {
+            return None;
+        }
+        Some(Grown::Elems(self.items.len() as u32, self.items.last().filter(|v| !v.is_null())))
     }
     fn result(&self, _: &ExecCtx) -> Result<Value> {
         if !self.any {
@@ -897,6 +938,8 @@ impl Accum for ArrayAgg {
 
 struct JsonAgg {
     items: Vec<String>,
+    /// The items' bytes (json_agg's StringInfo holds them after a `[`, `, ` between).
+    bytes: usize,
     jsonb: Vec<Jsonb>,
     binary: bool,
     ty: T,
@@ -926,9 +969,18 @@ impl Accum for JsonAgg {
                 s.push_str("\n ");
             }
             crate::sql::func::json::value_to_json_text(&a[0], &self.ty, ctx.fmt(), &mut s)?;
+            self.bytes += s.len();
             self.items.push(s);
         }
         Ok(())
+    }
+    // (json_agg_transfn_worker: a JsonAggState, 64 bytes, and its StringInfo.)
+    fn grown(&self) -> Option<Grown<'_>> {
+        if !self.any || self.binary {
+            return None;
+        }
+        let len = 1 + self.bytes + 2 * self.items.len().saturating_sub(1);
+        Some(Grown::Room(string_info_room(len), 64))
     }
     fn result(&self, _: &ExecCtx) -> Result<Value> {
         if !self.any {
@@ -1701,6 +1753,7 @@ fn register(b: &mut Builder) {
         |_| {
             Ok(Box::new(StringAggNullable(StringAgg {
                 out: None,
+                lead: 0,
                 bytea: false,
             })))
         },
@@ -1714,6 +1767,7 @@ fn register(b: &mut Builder) {
         |_| {
             Ok(Box::new(StringAggNullable(StringAgg {
                 out: None,
+                lead: 0,
                 bytea: true,
             })))
         },
@@ -1756,6 +1810,7 @@ fn register(b: &mut Builder) {
         |i| {
             Ok(Box::new(JsonAgg {
                 items: Vec::new(),
+                bytes: 0,
                 jsonb: Vec::new(),
                 binary: false,
                 ty: first_elem(i),
@@ -1773,6 +1828,7 @@ fn register(b: &mut Builder) {
         |i| {
             Ok(Box::new(JsonAgg {
                 items: Vec::new(),
+                bytes: 0,
                 jsonb: Vec::new(),
                 binary: true,
                 ty: first_elem(i),
@@ -1790,6 +1846,7 @@ fn register(b: &mut Builder) {
         |i| {
             Ok(Box::new(JsonAgg {
                 items: Vec::new(),
+                bytes: 0,
                 jsonb: Vec::new(),
                 binary: false,
                 ty: first_elem(i),
@@ -1807,6 +1864,7 @@ fn register(b: &mut Builder) {
         |i| {
             Ok(Box::new(JsonAgg {
                 items: Vec::new(),
+                bytes: 0,
                 jsonb: Vec::new(),
                 binary: true,
                 ty: first_elem(i),
@@ -2191,6 +2249,9 @@ impl Accum for StringAggNullable {
     fn result(&self, ctx: &ExecCtx) -> Result<Value> {
         self.0.result(ctx)
     }
+    fn grown(&self) -> Option<Grown<'_>> {
+        self.0.grown()
+    }
 }
 
 /// A user-defined aggregate: its transition function folds the rows into a state, its final
@@ -2507,17 +2568,42 @@ pub fn new_state(call: &AggCall, direct: Vec<Value>) -> Result<AggState> {
     Ok(AggState { acc, extra })
 }
 
+/// The aggregates of a HashAggregate whose state the table's memory follows as the rows
+/// come (`feed_held`), by aggregate: one that keeps a by-reference value of its input (min,
+/// max: `agg_held_values`, Some(whether the value comes packed)), or one whose state is a
+/// state that grows (`Accum::grown`: a plain string_agg, json_agg or array_agg of scalars;
+/// None inside).
+fn followed(aggs: &[AggCall]) -> Vec<Option<Option<bool>>> {
+    let held = crate::sql::paths::parallel::agg_held_values(aggs);
+    aggs.iter()
+        .zip(held)
+        .map(|(a, h)| match h {
+            Some(packed) => Some(Some(packed)),
+            None if a.user.is_none()
+                && !a.distinct
+                && a.order_by.is_empty()
+                && (matches!(a.def.sig.name, "string_agg" | "json_agg" | "json_agg_strict")
+                    || (a.def.sig.name == "array_agg" && a.arg_types.first().is_some_and(|t| !t.is_array()))) =>
+            {
+                Some(None)
+            }
+            None => None,
+        })
+        .collect()
+}
+
 /// Feed one input row to an aggregate.
-/// A row fed to group `gi`'s states in a HashAggregate with `held` aggregates (min / max of
-/// a by-reference type: the aggregate, and whether its values come packed): a value one of
-/// them keeps is told to the table's memory (`lens`: every group's values' bytes).
+/// A row fed to group `gi`'s states in a HashAggregate with `held` aggregates (`followed`:
+/// the aggregate, and whether its values come packed, or None for a state that grows): a
+/// value one of them keeps, or a step of its buffer's growth, is told to the table's memory
+/// (`lens`: every group's values' bytes, or its buffer's room).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn feed_held(
     aggs: &[AggCall],
     states: &mut [AggState],
     share: &[Option<usize>],
-    held: &[(usize, bool)],
+    held: &[(usize, Option<bool>)],
     lens: &mut Vec<u32>,
     gi: usize,
     row: &[Value],
@@ -2536,12 +2622,60 @@ fn feed_held(
             feed(a, st, row, ctx)?;
             continue;
         }
+        let Some(packed) = held[h].1 else {
+            // (A StringInfo: makeStringInfo's struct and its first 1024 bytes when the
+            // group's first value comes, then enlargeStringInfo's repalloc at each
+            // doubling: the larger chunk taken, the smaller freed.)
+            feed(a, st, row, ctx)?;
+            let slot = &mut lens[gi * held.len() + h];
+            match st.acc.grown() {
+                Some(Grown::Room(room, state)) => {
+                    if *slot == 0 {
+                        if state > 0 {
+                            mem.swap(None, state);
+                        }
+                        mem.swap(None, 24);
+                        mem.swap(None, 1024);
+                        *slot = 1024;
+                    }
+                    if room != *slot as i64 {
+                        mem.swap(Some(*slot as i64), room);
+                        *slot = room.min(u32::MAX as i64) as u32;
+                    }
+                }
+                // (initArrayResult in the aggregate's context: the ArrayBuildState, 8
+                // Datums and 8 flags; accumArrayResult doubles both arrays when they are
+                // full, and copies a by-reference element, a varlena with a 4-byte header.)
+                Some(Grown::Elems(n, last)) if n != *slot => {
+                    let room = |n: u32| (n.max(1) as u64).next_power_of_two().max(8) as i64;
+                    if *slot == 0 {
+                        mem.swap(None, 48);
+                        mem.swap(None, 64);
+                        mem.swap(None, 8);
+                    }
+                    let (old, new) = (room(*slot), room(n));
+                    if new != old {
+                        mem.swap(Some(8 * old), 8 * new);
+                        mem.swap(Some(old), new);
+                    }
+                    if let Some(v) = last
+                        && let Some(t) = a.arg_types.first().filter(|t| !t.by_value())
+                    {
+                        mem.swap(None, super::workmem::datum_len(v, t, false, ctx));
+                    }
+                    *slot = n;
+                }
+                _ => {}
+            }
+            h += 1;
+            continue;
+        };
         let before = st.acc.held().map(|(n, _)| n);
         feed(a, st, row, ctx)?;
         if let Some((n, v)) = st.acc.held()
             && before != Some(n)
         {
-            let len = super::workmem::datum_len(v, &a.arg_types[0], held[h].1, ctx);
+            let len = super::workmem::datum_len(v, &a.arg_types[0], packed, ctx);
             let slot = &mut lens[gi * held.len() + h];
             mem.swap((*slot != 0).then_some(*slot as i64), len);
             *slot = len as u32;
@@ -2952,6 +3086,10 @@ pub struct AggNode {
     /// thousands of times (TPC-H q20: 8,332; made anew each run, +3.5% of the query).
     read_cols: std::cell::OnceCell<Option<Box<[u32]>>>,
     narrow_in: std::cell::OnceCell<Option<std::rc::Rc<NarrowIn>>>,
+    /// By column of the input: the "less than" a sort on it orders by (`coll_lt`), found
+    /// once and kept for the next runs (`lt_of`). Found at every run, a correlated SubPlan's
+    /// grouping with an ordered aggregate took 1,200 instructions a run more (+2.5%).
+    col_lts: std::cell::RefCell<Vec<(usize, Option<Arc<FuncDef>>)>>,
     /// The plan the node's input and expressions are of when they aren't `plan`'s: the same
     /// Aggregate over a projection of the outputs it reads alone (`nodes::narrow_agg`). `plan`
     /// stays for the estimates (its input's width, as PostgreSQL's planner has it).
@@ -2980,6 +3118,7 @@ impl AggNode {
             whole_tried: std::cell::Cell::new(false),
             read_cols: std::cell::OnceCell::new(),
             narrow_in: std::cell::OnceCell::new(),
+            col_lts: Default::default(),
             narrow: None,
         }
     }
@@ -3044,6 +3183,50 @@ impl AggNode {
         }
     }
 
+    /// The plan of the input the node's expressions read (`narrow`'s, else the plan's).
+    fn below(&self) -> Option<Arc<crate::sql::plan::Plan>> {
+        match self.narrow.as_deref().or(self.plan.as_deref()) {
+            Some(crate::sql::plan::Plan::Agg { input, .. }) => Some(input.clone()),
+            _ => None,
+        }
+    }
+
+    /// `coll_lt` of `e` over the node's input: a column's kept from the first time it is
+    /// asked (a column whose type neither collates nor is an enum has none, unasked).
+    #[inline(never)]
+    fn lt_of(&self, e: &crate::sql::expr::Expr, ctx: &ExecCtx) -> Option<Arc<FuncDef>> {
+        let crate::sql::expr::Expr::Col(j, t) = e else {
+            return coll_lt(e, self.below().as_deref(), ctx);
+        };
+        if !t.collatable() && !matches!(t, T::Enum(..)) {
+            return None;
+        }
+        if let Some((_, lt)) = self.col_lts.borrow().iter().find(|(c, _)| c == j) {
+            return lt.clone();
+        }
+        let lt = coll_lt(e, self.below().as_deref(), ctx);
+        self.col_lts.borrow_mut().push((*j, lt.clone()));
+        lt
+    }
+
+    /// `group_sort_key` of grouping expression `g` of the node.
+    #[inline(never)]
+    fn group_key(&self, g: &crate::sql::expr::Expr, desc: bool, nulls_first: bool, ctx: &ExecCtx) -> SortKey {
+        SortKey { expr: unmarked(g).clone(), desc, nulls_first, using: self.lt_of(g, ctx) }
+    }
+
+    /// Whether `k` is `group_key` of the node's grouping expression `g` (none made).
+    fn is_group_key(&self, k: &SortKey, g: &crate::sql::expr::Expr, desc: bool, nulls_first: bool, ctx: &ExecCtx) -> bool {
+        let name = |f: &Option<Arc<FuncDef>>| f.as_ref().map(|f| (f.name, f.coll.as_ref().map(|c| c.name.clone())));
+        k.expr.same_as(unmarked(g)) && k.desc == desc && k.nulls_first == nulls_first && name(&k.using) == name(&self.lt_of(g, ctx))
+    }
+
+    /// `distinct_keys` of an aggregate's arguments over the node's input.
+    #[inline(never)]
+    fn distinct_keys(&self, args: &[crate::sql::expr::Expr], ctx: &ExecCtx) -> Vec<SortKey> {
+        args.iter().map(|e| SortKey { expr: e.clone(), desc: false, nulls_first: false, using: self.lt_of(e, ctx) }).collect()
+    }
+
     fn group_order(
         &self,
         keys: &[(Vec<Value>, Vec<AggState>)],
@@ -3067,7 +3250,7 @@ impl AggNode {
                     expr: crate::sql::expr::Expr::Col(i, g.ty()),
                     desc: false,
                     nulls_first: false,
-                    using: None,
+                    using: self.lt_of(g, ctx),
                 })
                 .collect();
             // (By the keys' order-preserving bytes where every key encodes (`fastsort`, as a
@@ -3110,7 +3293,7 @@ impl AggNode {
                             expr: crate::sql::expr::Expr::Col(i, self.groups[i].ty()),
                             desc,
                             nulls_first,
-                            using: None,
+                            using: self.lt_of(&self.groups[i], ctx),
                         },
                     )
                 })
@@ -3265,7 +3448,8 @@ impl AggNode {
             num_hashes: 1,
             total_groups: e.rows,
         };
-        let held = crate::sql::paths::parallel::agg_held_values(&self.aggs);
+        // (The states followed as the rows come aren't counted at a group's start.)
+        let held: Vec<Option<bool>> = followed(&self.aggs).into_iter().map(|f| f.map(|p| p.unwrap_or(false))).collect();
         let mut mem = super::workmem::HashAggMem::new(
             super::workmem::work_mem(ctx),
             num_trans,
@@ -3523,28 +3707,10 @@ impl AggNode {
                     let mut keys: Vec<SortKey> = self
                         .groups
                         .iter()
-                        .map(|g| SortKey {
-                            expr: g.clone(),
-                            desc: false,
-                            nulls_first: false,
-                            using: None,
-                        })
+                        .map(|g| self.group_key(g, false, false, ctx))
                         .collect();
                     if a.distinct {
-                        // (Under the arguments' collations, as the Sort the planner puts
-                        // below orders them: ties a nondeterministic one finds stay in
-                        // input order.)
-                        let colls = sort_collations(&a.args, ctx);
-                        keys.extend(a.args.iter().zip(colls).map(|(e, c)| SortKey {
-                            expr: e.clone(),
-                            desc: false,
-                            nulls_first: false,
-                            using: c.and_then(|c| {
-                                let ty = e.ty();
-                                let lt = crate::sql::func::resolve_binop("<", &ty, &ty).ok()?.def;
-                                Some(Arc::new(crate::sql::func::FuncDef { coll: Some(c), ..(*lt).clone() }))
-                            }),
-                        }));
+                        keys.extend(self.distinct_keys(&a.args, ctx));
                     } else {
                         keys.extend(a.order_by.iter().cloned());
                     }
@@ -3567,12 +3733,7 @@ impl AggNode {
                     sorted
                         .iter()
                         .filter(|(i, _, _)| *i < self.groups.len())
-                        .map(|&(i, desc, nulls_first)| SortKey {
-                            expr: self.groups[i].clone(),
-                            desc,
-                            nulls_first,
-                            using: None,
-                        })
+                        .map(|&(i, desc, nulls_first)| self.group_key(&self.groups[i], desc, nulls_first, ctx))
                         .collect(),
                 )
             });
@@ -3668,12 +3829,8 @@ impl AggNode {
             let mut batch: Option<super::hashspill::Batch> = None;
             // min / max of by-reference values, which the table's memory counts as they are
             // copied: the aggregates, and each group's value's bytes now (0: none yet).
-            let held: Vec<(usize, bool)> = match &spill {
-                Some(_) => crate::sql::paths::parallel::agg_held_values(&self.aggs)
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(i, h)| h.map(|packed| (i, packed)))
-                    .collect(),
+            let held: Vec<(usize, Option<bool>)> = match &spill {
+                Some(_) => followed(&self.aggs).into_iter().enumerate().filter_map(|(i, f)| f.map(|kind| (i, kind))).collect(),
                 None => Vec::new(),
             };
             let mut held_len: Vec<u32> = Vec::new();
@@ -4146,7 +4303,7 @@ impl AggNode {
                     expr: crate::sql::expr::Expr::Col(c, self.groups[c].ty()),
                     desc: false,
                     nulls_first: false,
-                    using: None,
+                    using: self.lt_of(&self.groups[c], ctx),
                 })
                 .collect();
             let mut f = |a: &(Row, Vec<Value>), b: &(Row, Vec<Value>)| -> Result<Ordering> {
@@ -4376,7 +4533,7 @@ impl AggNode {
         }
         let keys = sorted
             .iter()
-            .map(|&(g, desc, nulls_first)| Some(SortKey { expr: self.groups.get(g)?.clone(), desc, nulls_first, using: None }))
+            .map(|&(g, desc, nulls_first)| Some(self.group_key(self.groups.get(g)?, desc, nulls_first, ctx)))
             .collect::<Option<Vec<_>>>()?;
         Some((keys, e.incr))
     }
@@ -4533,24 +4690,55 @@ impl AggNode {
     }
 }
 
-/// The keys a DISTINCT aggregate's arguments are sorted on: ascending, each under its
-/// collation when that doesn't sort by bytes (the Sort the planner puts below orders them so:
-/// ties a nondeterministic one finds stay in input order).
-fn distinct_keys(args: &[crate::sql::expr::Expr], ctx: &ExecCtx) -> Vec<SortKey> {
-    let colls = sort_collations(args, ctx);
-    args.iter()
-        .zip(colls)
-        .map(|(e, c)| SortKey {
-            expr: e.clone(),
-            desc: false,
-            nulls_first: false,
-            using: c.and_then(|c| {
-                let ty = e.ty();
-                let lt = crate::sql::func::resolve_binop("<", &ty, &ty).ok()?.def;
-                Some(Arc::new(crate::sql::func::FuncDef { coll: Some(c), ..(*lt).clone() }))
-            }),
-        })
-        .collect()
+/// The key a sort below a grouping sorts grouping expression `g` on: `g` without the
+/// binder's mark of its collation (`Binder::nondeterministic_key`: the sort's tuple holds
+/// the column itself, as PostgreSQL's does; left on, the key was a value computed and put
+/// after the tuple's columns, 4 bytes a tuple more on tape, and the runs ended elsewhere),
+/// ordered under that collation (`coll_lt`). `below`: the grouping's input plan.
+pub(super) fn group_sort_key(
+    g: &crate::sql::expr::Expr,
+    desc: bool,
+    nulls_first: bool,
+    below: Option<&crate::sql::plan::Plan>,
+    ctx: &ExecCtx,
+) -> SortKey {
+    SortKey { expr: unmarked(g).clone(), desc, nulls_first, using: coll_lt(g, below, ctx) }
+}
+
+/// Grouping expression `g` without the binder's mark of its collation.
+fn unmarked(g: &crate::sql::expr::Expr) -> &crate::sql::expr::Expr {
+    match g {
+        crate::sql::expr::Expr::Collate(x, _, -1) => x,
+        g => g,
+    }
+}
+
+/// The "less than" a sort on `e` orders by when `e`'s collation doesn't sort by bytes: the
+/// Sort PostgreSQL puts below a grouping orders its keys under their collations, so the
+/// groups come in that order, a group's rows in the sort's, and a group of values a
+/// nondeterministic collation finds equal shows the first of them so. The collation is the
+/// one the binder marked `e` with (a nondeterministic one, `sort_collations`), or, of a
+/// column of the plan `below` (the grouping's input), that column's as far as the planner
+/// traces it (`optimize::output_collation`: through projections, groupings, joins, a set
+/// operation's first arm, to a table's column). A computed key that isn't marked has none
+/// here. An enum orders by its type's "<" (its labels' places, not their names), as the
+/// binder gives an ORDER BY key of one. None: by the values' own order (`SortKey::using`
+/// unset, the sorts' packed keys).
+pub(super) fn coll_lt(e: &crate::sql::expr::Expr, below: Option<&crate::sql::plan::Plan>, ctx: &ExecCtx) -> Option<Arc<FuncDef>> {
+    use crate::sql::expr::Expr as E;
+    let ty = e.ty();
+    if matches!(ty, T::Enum(..)) {
+        return Some(crate::sql::func::resolve_binop("<", &ty, &ty).ok()?.def);
+    }
+    let c = match e {
+        E::Col(j, _) if ty.collatable() => {
+            let name = crate::sql::binder::optimize::output_collation(below?, *j)?;
+            crate::types::collation::by_name(&ctx.catalog(), &name).filter(|c| !c.bytewise())?
+        }
+        _ => sort_collations(std::slice::from_ref(e), ctx).pop()??,
+    };
+    let lt = crate::sql::func::resolve_binop("<", &ty, &ty).ok()?.def;
+    Some(Arc::new(FuncDef { coll: Some(c), ..(*lt).clone() }))
 }
 
 fn same_key(a: &SortKey, b: &SortKey) -> bool {
@@ -4625,7 +4813,7 @@ impl AggNode {
             return Ok(None);
         }
         let asc: Vec<SortKey> =
-            self.groups.iter().map(|g| SortKey { expr: g.clone(), desc: false, nulls_first: false, using: None }).collect();
+            self.groups.iter().map(|g| self.group_key(g, false, false, ctx)).collect();
         let ascending: Vec<(usize, bool, bool)> = (0..n).map(|i| (i, false, false)).collect();
         // The groups' order out of `run` (`group_order`): the sort's must give it.
         let out_order: Option<&Vec<(usize, bool, bool)>> = match &e {
@@ -4650,7 +4838,7 @@ impl AggNode {
                 .map(|a| {
                     let mut a = a.clone();
                     if a.distinct && a.order_by.is_empty() && a.def.kind == AggKind::Normal {
-                        a.order_by = distinct_keys(&a.args, ctx);
+                        a.order_by = self.distinct_keys(&a.args, ctx);
                     }
                     a
                 })
@@ -4669,7 +4857,7 @@ impl AggNode {
                     .presort
                     .iter()
                     .flatten()
-                    .map(|&(i, desc, nulls_first)| SortKey { expr: self.groups[i].clone(), desc, nulls_first, using: None })
+                    .map(|&(i, desc, nulls_first)| self.group_key(&self.groups[i], desc, nulls_first, ctx))
                     .collect(),
                 _ => return Ok(None),
             };
@@ -4678,9 +4866,7 @@ impl AggNode {
         // (The groups come out in the sort's order: `run`'s, every key that groups sorted.)
         if let Some(order) = out_order {
             let red = self.redundant_keys(ctx);
-            let lead = order.iter().zip(&keys).all(|(&(i, desc, nf), k)| {
-                k.expr.same_as(&self.groups[i]) && k.desc == desc && k.nulls_first == nf && k.using.is_none()
-            });
+            let lead = order.iter().zip(&keys).all(|(&(i, desc, nf), k)| self.is_group_key(k, &self.groups[i], desc, nf, ctx));
             if keys.len() < order.len() || !lead || !(0..n).all(|g| red.get(g).copied().unwrap_or(false) || order.iter().any(|o| o.0 == g)) {
                 return Ok(None);
             }
@@ -4754,9 +4940,9 @@ impl AggNode {
         });
         let presort = self.aggs.iter().find(|a| presortable(a) && (presorted_agg.is_some() || !self.groups.is_empty())).map(|a| {
             let mut keys: Vec<SortKey> =
-                self.groups.iter().map(|g| SortKey { expr: g.clone(), desc: false, nulls_first: false, using: None }).collect();
+                self.groups.iter().map(|g| self.group_key(g, false, false, ctx)).collect();
             if a.distinct {
-                keys.extend(distinct_keys(&a.args, ctx));
+                keys.extend(self.distinct_keys(&a.args, ctx));
             } else {
                 keys.extend(a.order_by.iter().cloned());
             }
@@ -4830,7 +5016,7 @@ impl AggNode {
             {
                 continue;
             }
-            let keys = if a.distinct { distinct_keys(&a.args, ctx) } else { a.order_by.clone() };
+            let keys = if a.distinct { self.distinct_keys(&a.args, ctx) } else { a.order_by.clone() };
             if keys.iter().any(|k| k.expr.is_volatile()) {
                 continue;
             }
@@ -5324,7 +5510,15 @@ impl IntGroups {
 
 #[cfg(test)]
 mod tests {
-    use super::flat_batch_fits;
+    use super::{flat_batch_fits, string_info_room};
+
+    /// A StringInfo's room: the bytes and a NUL, doubled from 1024 (enlargeStringInfo).
+    #[test]
+    fn a_string_infos_room_doubles_from_1024() {
+        for (len, room) in [(0, 1024), (1, 1024), (1023, 1024), (1024, 2048), (2047, 2048), (2048, 4096), (8191, 8192), (8192, 16384), (22_000, 32768)] {
+            assert_eq!(string_info_room(len), room, "{len} bytes");
+        }
+    }
 
     /// A batch is read only when it is of the columns asked, whole rows of them.
     #[test]

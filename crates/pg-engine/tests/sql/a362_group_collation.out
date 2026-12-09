@@ -1,0 +1,773 @@
+> CREATE COLLATION a362_ci (provider = icu, locale = '@colStrength=secondary', deterministic = false)
+NOTICE 00000: using standard form "und-u-ks-level2" for ICU locale "@colStrength=secondary"
+-- CREATE COLLATION
+
+> CREATE TYPE a362_mood AS ENUM ('sad', 'ok', 'happy')
+-- CREATE TYPE
+
+> CREATE TABLE a362_gc (id int, x text COLLATE a362_ci, y text COLLATE "en-x-icu", m a362_mood, n int)
+-- CREATE TABLE
+
+> INSERT INTO a362_gc
+>   SELECT i,
+>          (ARRAY['abc', 'ABC', 'Abc', 'def', 'DEF', 'ghi', 'b', 'B', 'a', 'Z'])[1 + (i * 7) % 10],
+>          (ARRAY['apple', 'Banana', 'cherry', 'Apple', 'banana', 'Cherry', 'a', 'B', 'c', 'D'])[1 + (i * 3) % 10],
+>          (ARRAY['happy', 'sad', 'ok'])[1 + i % 3]::a362_mood,
+>          i % 4
+>   FROM generate_series(1, 400) i
+-- INSERT 0 400
+
+> INSERT INTO a362_gc VALUES (401, NULL, NULL, NULL, 1), (402, 'abc', NULL, 'ok', 2), (403, NULL, 'apple', 'sad', 3)
+-- INSERT 0 3
+
+> ANALYZE a362_gc
+-- ANALYZE
+
+> SET enable_hashagg = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT x, count(*), md5(string_agg(id::text, ',')) FROM a362_gc GROUP BY x
+QUERY PLAN:text
+GroupAggregate
+  Group Key: x
+  ->  Sort
+        Sort Key: x COLLATE a362_ci
+        ->  Seq Scan on a362_gc
+-- EXPLAIN
+
+> SELECT x, count(*), md5(string_agg(id::text, ',')) FROM a362_gc GROUP BY x
+x:text | count:int8 | md5:text
+B | 80 | 8877d362395cde805766462dc7559347
+DEF | 80 | 25ad34a227468fe072aa8931f336055c
+NULL | 2 | 28a34fe730434c7089bfa26583546b39
+Z | 40 | 426876350a68b06020f18f636a96c335
+a | 40 | 48e3c9da9f23688e9a6a2cea635de7f1
+abc | 121 | 8e64f908e53cef3304854faf4b12c1a9
+ghi | 40 | 4d3a8a2c43f2aeafeae85f447d1b50c1
+-- SELECT 7
+
+> SELECT x, count(*), string_agg(x, ',') FROM a362_gc WHERE id <= 24 GROUP BY x ORDER BY x
+x:text | count:int8 | string_agg:text
+a | 3 | a,a,a
+ABC | 7 | ABC,ABC,Abc,abc,Abc,abc,ABC
+B | 5 | B,B,b,b,B
+DEF | 5 | DEF,def,def,DEF,DEF
+ghi | 2 | ghi,ghi
+Z | 2 | Z,Z
+-- SELECT 6
+
+> EXPLAIN (COSTS OFF) SELECT y, count(*), md5(string_agg(id::text, ',')) FROM a362_gc GROUP BY y
+QUERY PLAN:text
+GroupAggregate
+  Group Key: y
+  ->  Sort
+        Sort Key: y COLLATE "en-x-icu"
+        ->  Seq Scan on a362_gc
+-- EXPLAIN
+
+> SELECT y, count(*), md5(string_agg(id::text, ',')) FROM a362_gc GROUP BY y
+y:text | count:int8 | md5:text
+Apple | 40 | 989a555bf65ce1230deb5fccee02688a
+B | 40 | dae2a76f106e61ab00badd634b5053d2
+Banana | 40 | a880932b0998538c3b1d921064b9a8c1
+Cherry | 40 | ba2a05b2cd1125d93b6ed6113d4026d2
+D | 40 | f14ec7f9194004cbcdc6436dc03b9a93
+NULL | 2 | e8941073eb486ea6ebd15eb77337e565
+a | 40 | 11ae59f5a3414c40045d6d74c0b95bf2
+apple | 41 | 7a6f15bf5c9af01b0ca85349414b58eb
+banana | 40 | 013050debc658876250c3a330d94245b
+c | 40 | 2116316c356ac193b4cd280f55a04dfd
+cherry | 40 | f840d977680eb55b61cadfec1a418df4
+-- SELECT 11
+
+> SELECT y, x, count(*), min(id) FROM a362_gc GROUP BY y, x
+y:text | x:text | count:int8 | min:int4
+Apple | B | 40 | 1
+B | def | 40 | 9
+Banana | Z | 40 | 7
+Cherry | ghi | 40 | 5
+D | ABC | 40 | 3
+NULL | NULL | 1 | 401
+NULL | abc | 1 | 402
+a | DEF | 40 | 2
+apple | NULL | 1 | 403
+apple | abc | 40 | 10
+banana | b | 40 | 8
+c | Abc | 40 | 6
+cherry | a | 40 | 4
+-- SELECT 13
+
+> SELECT x, y, count(*), min(id) FROM a362_gc GROUP BY x, y
+x:text | y:text | count:int8 | min:int4
+ABC | D | 40 | 3
+Abc | c | 40 | 6
+B | Apple | 40 | 1
+DEF | a | 40 | 2
+NULL | NULL | 1 | 401
+NULL | apple | 1 | 403
+Z | Banana | 40 | 7
+a | cherry | 40 | 4
+abc | NULL | 1 | 402
+abc | apple | 40 | 10
+b | banana | 40 | 8
+def | B | 40 | 9
+ghi | Cherry | 40 | 5
+-- SELECT 13
+
+> SELECT y FROM a362_gc GROUP BY y
+y:text
+Apple
+B
+Banana
+Cherry
+D
+NULL
+a
+apple
+banana
+c
+cherry
+-- SELECT 11
+
+> SELECT y, count(*) FROM a362_gc GROUP BY y ORDER BY y DESC
+y:text | count:int8
+NULL | 2
+D | 40
+Cherry | 40
+cherry | 40
+c | 40
+Banana | 40
+banana | 40
+B | 40
+Apple | 40
+apple | 41
+a | 40
+-- SELECT 11
+
+> SELECT x || '' AS k, count(*) FROM a362_gc GROUP BY 1
+k:text | count:int8
+B | 80
+DEF | 80
+NULL | 2
+Z | 40
+a | 40
+abc | 121
+ghi | 40
+-- SELECT 7
+
+> SELECT upper(y) COLLATE "en-x-icu" AS k, count(*), min(y) FROM a362_gc GROUP BY 1
+k:text | count:int8 | min:text
+A | 40 | a
+APPLE | 81 | apple
+B | 40 | B
+BANANA | 80 | banana
+C | 40 | c
+CHERRY | 80 | cherry
+D | 40 | D
+NULL | 2 | NULL
+-- SELECT 8
+
+> SELECT y, count(DISTINCT n), string_agg(DISTINCT x, ',') FROM a362_gc GROUP BY y
+y:text | count:int8 | string_agg:text
+Apple | 2 | B
+B | 2 | def
+Banana | 2 | Z
+Cherry | 2 | ghi
+D | 2 | ABC
+NULL | 2 | abc
+a | 2 | DEF
+apple | 3 | abc
+banana | 2 | b
+c | 2 | Abc
+cherry | 2 | a
+-- SELECT 11
+
+> SELECT x, md5(string_agg(id::text, ',' ORDER BY id DESC)), count(DISTINCT y) FROM a362_gc GROUP BY x
+x:text | md5:text | count:int8
+a | ffdcb0600d563c479f36e9d8338f3f77 | 1
+abc | 6da637447307f6d9a776386d3b231a7f | 3
+b | 488147d0df5fba23069fbeb710f4e6c2 | 2
+def | 1a79a2b41649fb08475411047d430414 | 2
+ghi | b397c1f715767141e73906756f7be7fd | 1
+Z | 9179502aade2856359337b58d8e283ac | 1
+NULL | 84e0ee6c68084087d40916edcc178456 | 1
+-- SELECT 7
+
+> SELECT y, string_agg(x, ',' ORDER BY x, id) FROM a362_gc WHERE id <= 30 GROUP BY y
+y:text | string_agg:text
+a | DEF,DEF,DEF
+apple | abc,abc,abc
+Apple | B,B,B
+B | def,def,def
+banana | b,b,b
+Banana | Z,Z,Z
+c | Abc,Abc,Abc
+cherry | a,a,a
+Cherry | ghi,ghi,ghi
+D | ABC,ABC,ABC
+-- SELECT 10
+
+> SELECT n, string_agg(DISTINCT y, ','), count(DISTINCT m) FROM a362_gc GROUP BY n
+n:int4 | string_agg:text | count:int8
+0 | a,apple,banana,c,cherry | 3
+1 | Apple,B,Banana,Cherry,D | 3
+2 | a,apple,banana,c,cherry | 3
+3 | apple,Apple,B,Banana,Cherry,D | 3
+-- SELECT 4
+
+> SELECT string_agg(DISTINCT y, ','), string_agg(DISTINCT x, ',') FROM a362_gc
+string_agg:text | string_agg:text
+a,apple,Apple,B,banana,Banana,c,cherry,Cherry,D | a,abc,B,def,ghi,Z
+-- SELECT 1
+
+> SELECT k, count(*) FROM (SELECT y AS k, id FROM a362_gc WHERE id <= 200 OFFSET 0) s GROUP BY k
+k:text | count:int8
+Apple | 20
+B | 20
+Banana | 20
+Cherry | 20
+D | 20
+a | 20
+apple | 20
+banana | 20
+c | 20
+cherry | 20
+-- SELECT 10
+
+> SELECT a.y, count(*) FROM a362_gc a JOIN a362_gc b ON a.id = b.id + 1 WHERE a.id <= 100 GROUP BY a.y
+y:text | count:int8
+Apple | 9
+B | 10
+Banana | 10
+Cherry | 10
+D | 10
+a | 10
+apple | 10
+banana | 10
+c | 10
+cherry | 10
+-- SELECT 10
+
+> SELECT x, y, count(*) FROM a362_gc WHERE id <= 60 GROUP BY ROLLUP (x, y)
+x:text | y:text | count:int8
+ABC | D | 6
+ABC | NULL | 18
+Abc | c | 6
+B | Apple | 6
+DEF | a | 6
+NULL | NULL | 60
+Z | Banana | 6
+Z | NULL | 6
+a | NULL | 6
+a | cherry | 6
+abc | apple | 6
+b | NULL | 12
+b | banana | 6
+def | B | 6
+def | NULL | 12
+ghi | Cherry | 6
+ghi | NULL | 6
+-- SELECT 17
+
+> SELECT x, y, count(*) FROM a362_gc WHERE id <= 60 GROUP BY GROUPING SETS ((y), (x), ())
+x:text | y:text | count:int8
+Abc | NULL | 18
+B | NULL | 12
+DEF | NULL | 12
+NULL | Apple | 6
+NULL | B | 6
+NULL | Banana | 6
+NULL | Cherry | 6
+NULL | D | 6
+NULL | NULL | 60
+NULL | a | 6
+NULL | apple | 6
+NULL | banana | 6
+NULL | c | 6
+NULL | cherry | 6
+Z | NULL | 6
+a | NULL | 6
+ghi | NULL | 6
+-- SELECT 17
+
+> SELECT y, n, count(*) FROM a362_gc GROUP BY CUBE (y, n)
+y:text | n:int4 | count:int8
+Apple | 1 | 20
+Apple | 3 | 20
+Apple | NULL | 40
+B | 1 | 20
+B | 3 | 20
+B | NULL | 40
+Banana | 1 | 20
+Banana | 3 | 20
+Banana | NULL | 40
+Cherry | 1 | 20
+Cherry | 3 | 20
+Cherry | NULL | 40
+D | 1 | 20
+D | 3 | 20
+D | NULL | 40
+NULL | 0 | 100
+NULL | 1 | 1
+NULL | 1 | 101
+NULL | 2 | 1
+NULL | 2 | 101
+NULL | 3 | 101
+NULL | NULL | 2
+NULL | NULL | 403
+a | 0 | 20
+a | 2 | 20
+a | NULL | 40
+apple | 0 | 20
+apple | 2 | 20
+apple | 3 | 1
+apple | NULL | 41
+banana | 0 | 20
+banana | 2 | 20
+banana | NULL | 40
+c | 0 | 20
+c | 2 | 20
+c | NULL | 40
+cherry | 0 | 20
+cherry | 2 | 20
+cherry | NULL | 40
+-- SELECT 39
+
+> CREATE TABLE a362_gn (id int, n numeric, y int, z int)
+-- CREATE TABLE
+
+> INSERT INTO a362_gn VALUES (1, 1.0, 1, 1), (2, 1.00, 2, 1), (3, 1.000, 3, 1), (4, 1.0000, 3, 2), (5, 2, 1, 1), (6, 2.0, 1, 2), (7, 2.00, 4, 1), (8, NULL, 1, 1)
+-- INSERT 0 8
+
+> SELECT n, y, count(*), min(id) FROM a362_gn GROUP BY ROLLUP (n, y)
+n:numeric | y:int4 | count:int8 | min:int4
+1.0 | 1 | 1 | 1
+1.00 | 2 | 1 | 2
+1.000 | 3 | 2 | 3
+1.000 | NULL | 4 | 1
+2 | 1 | 2 | 5
+2.00 | 4 | 1 | 7
+2.00 | NULL | 3 | 5
+NULL | 1 | 1 | 8
+NULL | NULL | 1 | 8
+NULL | NULL | 8 | 1
+-- SELECT 10
+
+> SELECT n, y, z, count(*), min(id) FROM a362_gn GROUP BY ROLLUP (n, y, z)
+n:numeric | y:int4 | z:int4 | count:int8 | min:int4
+1.0 | 1 | 1 | 1 | 1
+1.0 | 1 | NULL | 1 | 1
+1.00 | 2 | 1 | 1 | 2
+1.00 | 2 | NULL | 1 | 2
+1.000 | 3 | 1 | 1 | 3
+1.0000 | 3 | 2 | 1 | 4
+1.0000 | 3 | NULL | 2 | 3
+1.0000 | NULL | NULL | 4 | 1
+2 | 1 | 1 | 1 | 5
+2.0 | 1 | 2 | 1 | 6
+2.0 | 1 | NULL | 2 | 5
+2.00 | 4 | 1 | 1 | 7
+2.00 | 4 | NULL | 1 | 7
+2.00 | NULL | NULL | 3 | 5
+NULL | 1 | 1 | 1 | 8
+NULL | 1 | NULL | 1 | 8
+NULL | NULL | NULL | 1 | 8
+NULL | NULL | NULL | 8 | 1
+-- SELECT 18
+
+> SELECT n, y, count(*), min(id) FROM a362_gn GROUP BY GROUPING SETS ((n, y), (n))
+n:numeric | y:int4 | count:int8 | min:int4
+1.0 | 1 | 1 | 1
+1.00 | 2 | 1 | 2
+1.000 | 3 | 2 | 3
+1.000 | NULL | 4 | 1
+2 | 1 | 2 | 5
+2.00 | 4 | 1 | 7
+2.00 | NULL | 3 | 5
+NULL | 1 | 1 | 8
+NULL | NULL | 1 | 8
+-- SELECT 9
+
+> SELECT n, y, count(*) FROM a362_gn GROUP BY CUBE (n, y)
+n:numeric | y:int4 | count:int8
+1.0 | 1 | 1
+1.00 | 2 | 1
+1.000 | 3 | 2
+1.000 | NULL | 4
+2 | 1 | 2
+2.00 | 4 | 1
+2.00 | NULL | 3
+NULL | 1 | 1
+NULL | 1 | 4
+NULL | 2 | 1
+NULL | 3 | 2
+NULL | 4 | 1
+NULL | NULL | 1
+NULL | NULL | 8
+-- SELECT 14
+
+> SELECT n, count(*) FROM a362_gn GROUP BY n
+n:numeric | count:int8
+1.0 | 4
+2 | 3
+NULL | 1
+-- SELECT 3
+
+> DROP TABLE a362_gn
+-- DROP TABLE
+
+> SET work_mem = '64kB'
+-- SET
+
+> INSERT INTO a362_gc SELECT i, x || (i % 50), y || (i % 70), m, n FROM a362_gc, generate_series(1000, 1040) i WHERE id <= 400
+-- INSERT 0 16400
+
+> ANALYZE a362_gc
+-- ANALYZE
+
+> SELECT count(*), md5(string_agg(y || ':' || c, ',')) FROM (SELECT y, count(*)::text AS c FROM a362_gc GROUP BY y OFFSET 0) g
+count:int8 | md5:text
+421 | d36d6345801593a6e80b82a18608188a
+-- SELECT 1
+
+> SELECT count(*), md5(string_agg(coalesce(x, '-') || ':' || c || ':' || f, ',')) FROM (SELECT x, count(*)::text AS c, min(id)::text AS f FROM a362_gc GROUP BY x OFFSET 0) g
+count:int8 | md5:text
+253 | 82b2abf4f343a9ebce9f16ce81c186b9
+-- SELECT 1
+
+> RESET work_mem
+-- RESET
+
+> SELECT m, count(*) FROM a362_gc GROUP BY m
+m:user | count:int8
+NULL | 1
+happy | 5586
+ok | 5587
+sad | 5629
+-- SELECT 4
+
+> SELECT m, md5(string_agg(id::text, ',' ORDER BY id DESC)), count(DISTINCT n) FROM a362_gc GROUP BY m
+m:user | md5:text | count:int8
+sad | 5531262c0520087727569ba7a091d020 | 4
+ok | 825f6cf1d49e2a846cb2b2833ca0744b | 4
+happy | b725db9f304416f90f4923eff4e0da79 | 4
+NULL | 816b112c6105b3ebd537828a39af4818 | 1
+-- SELECT 4
+
+> SELECT m, n, count(*) FROM a362_gc WHERE id <= 403 GROUP BY ROLLUP (m, n)
+m:user | n:int4 | count:int8
+NULL | 1 | 1
+NULL | NULL | 1
+NULL | NULL | 403
+happy | 0 | 33
+happy | 1 | 33
+happy | 2 | 33
+happy | 3 | 34
+happy | NULL | 133
+ok | 0 | 33
+ok | 1 | 33
+ok | 2 | 35
+ok | 3 | 33
+ok | NULL | 134
+sad | 0 | 34
+sad | 1 | 34
+sad | 2 | 33
+sad | 3 | 34
+sad | NULL | 135
+-- SELECT 18
+
+> SELECT n, m, count(*) FROM a362_gc WHERE id <= 403 GROUP BY GROUPING SETS ((n, m), (m))
+n:int4 | m:user | count:int8
+0 | happy | 33
+0 | ok | 33
+0 | sad | 34
+1 | NULL | 1
+1 | happy | 33
+1 | ok | 33
+1 | sad | 34
+2 | happy | 33
+2 | ok | 35
+2 | sad | 33
+3 | happy | 34
+3 | ok | 33
+3 | sad | 34
+NULL | NULL | 1
+NULL | happy | 133
+NULL | ok | 134
+NULL | sad | 135
+-- SELECT 17
+
+> SELECT y, m, md5(string_agg(id::text, ',' ORDER BY id DESC)) FROM a362_gc WHERE id <= 403 GROUP BY y, m
+y:text | m:user | md5:text
+a | sad | b424a5b2019843545cc6bd2434509f96
+a | ok | 66bd80c54f0f9fd142410bf8395d6389
+a | happy | 670dfd8bbef4474b2814fdf887b3f60f
+apple | sad | 3bb635f7bc019fd0d5b16ceae9557cec
+apple | ok | 962448a84c3c58ba9f613cc0f8f9c5f0
+apple | happy | 7c50cb940861ead378b3bc52375242a0
+Apple | sad | 405dea4fb5043db768559e36bf4218e2
+Apple | ok | bd1243ebbf4c7084d2180218c827b7ce
+Apple | happy | a6c4457c8b73a521ca62e27dfc960c67
+B | sad | 58fb408c435851fa388c49014a62134f
+B | ok | 6301c1ac1858b8a871059075ee7d3a06
+B | happy | 9cb64295db555000acda3f685f6fc3f4
+banana | sad | f2fd89c5c2e1f108cb0d7b400b8f2ac5
+banana | ok | 9f1a045a30a6030eb0d352503ff14960
+banana | happy | 7dc56d78a691cce7572072593f1f1fb4
+Banana | sad | de4a237260ac97803fe184b3a51e1cab
+Banana | ok | b4caee1c0663524788422ea4071232eb
+Banana | happy | a8c1b91e836db1f6824251a3d56c26a6
+c | sad | 9874c05f43c5c2f58b65d59ab7431b17
+c | ok | f1e0c7d41fc99ae3141d033fd591ccb3
+c | happy | dc434ccc73e0d42ab4ba98b479ff542f
+cherry | sad | fdb44f6f758f3bc1f33c41681135a451
+cherry | ok | 4baf1d5551126124b3106d81b0b92b05
+cherry | happy | 2995a1094b1de7afcbc45c737adc0f0a
+Cherry | sad | f4e6f8b130762ff80d539971b689cc38
+Cherry | ok | 1a5d10bb10a4ed3ae02687580b2c9da6
+Cherry | happy | 1ac3894c13fca590f6ec10ebba377c69
+D | sad | dde3187cd91b11bf0d23121ca5b3764e
+D | ok | a756ca18275ab4e4fb5a4b69c57bad46
+D | happy | 25289a8ca0b6ddaa67223ed65ef3e9e4
+NULL | ok | 69cb3ea317a32c4e6143e665fdb20b14
+NULL | NULL | 816b112c6105b3ebd537828a39af4818
+-- SELECT 32
+
+> SELECT m, y, count(DISTINCT n), md5(string_agg(id::text, ',' ORDER BY id DESC)) FROM a362_gc WHERE id <= 403 GROUP BY m, y
+m:user | y:text | count:int8 | md5:text
+sad | a | 2 | b424a5b2019843545cc6bd2434509f96
+sad | apple | 3 | 3bb635f7bc019fd0d5b16ceae9557cec
+sad | Apple | 2 | 405dea4fb5043db768559e36bf4218e2
+sad | B | 2 | 58fb408c435851fa388c49014a62134f
+sad | banana | 2 | f2fd89c5c2e1f108cb0d7b400b8f2ac5
+sad | Banana | 2 | de4a237260ac97803fe184b3a51e1cab
+sad | c | 2 | 9874c05f43c5c2f58b65d59ab7431b17
+sad | cherry | 2 | fdb44f6f758f3bc1f33c41681135a451
+sad | Cherry | 2 | f4e6f8b130762ff80d539971b689cc38
+sad | D | 2 | dde3187cd91b11bf0d23121ca5b3764e
+ok | a | 2 | 66bd80c54f0f9fd142410bf8395d6389
+ok | apple | 2 | 962448a84c3c58ba9f613cc0f8f9c5f0
+ok | Apple | 2 | bd1243ebbf4c7084d2180218c827b7ce
+ok | B | 2 | 6301c1ac1858b8a871059075ee7d3a06
+ok | banana | 2 | 9f1a045a30a6030eb0d352503ff14960
+ok | Banana | 2 | b4caee1c0663524788422ea4071232eb
+ok | c | 2 | f1e0c7d41fc99ae3141d033fd591ccb3
+ok | cherry | 2 | 4baf1d5551126124b3106d81b0b92b05
+ok | Cherry | 2 | 1a5d10bb10a4ed3ae02687580b2c9da6
+ok | D | 2 | a756ca18275ab4e4fb5a4b69c57bad46
+ok | NULL | 1 | 69cb3ea317a32c4e6143e665fdb20b14
+happy | a | 2 | 670dfd8bbef4474b2814fdf887b3f60f
+happy | apple | 2 | 7c50cb940861ead378b3bc52375242a0
+happy | Apple | 2 | a6c4457c8b73a521ca62e27dfc960c67
+happy | B | 2 | 9cb64295db555000acda3f685f6fc3f4
+happy | banana | 2 | 7dc56d78a691cce7572072593f1f1fb4
+happy | Banana | 2 | a8c1b91e836db1f6824251a3d56c26a6
+happy | c | 2 | dc434ccc73e0d42ab4ba98b479ff542f
+happy | cherry | 2 | 2995a1094b1de7afcbc45c737adc0f0a
+happy | Cherry | 2 | 1ac3894c13fca590f6ec10ebba377c69
+happy | D | 2 | 25289a8ca0b6ddaa67223ed65ef3e9e4
+NULL | NULL | 1 | 816b112c6105b3ebd537828a39af4818
+-- SELECT 32
+
+> RESET enable_hashagg
+-- RESET
+
+> CREATE INDEX a362_gc_y ON a362_gc (y)
+-- CREATE INDEX
+
+> ANALYZE a362_gc
+-- ANALYZE
+
+> EXPLAIN SELECT y, count(*) FROM a362_gc GROUP BY y
+QUERY PLAN:text
+HashAggregate  (cost=367.04..371.24 rows=420 width=14)
+  Group Key: y
+  ->  Seq Scan on a362_gc  (cost=0.00..283.03 rows=16803 width=6)
+-- EXPLAIN
+
+> EXPLAIN SELECT DISTINCT y FROM a362_gc
+QUERY PLAN:text
+HashAggregate  (cost=325.04..329.24 rows=420 width=6)
+  Group Key: y
+  ->  Seq Scan on a362_gc  (cost=0.00..283.03 rows=16803 width=6)
+-- EXPLAIN
+
+> EXPLAIN SELECT y, count(*) FROM a362_gc GROUP BY y HAVING y = 'apple'
+QUERY PLAN:text
+GroupAggregate  (cost=4.61..87.30 rows=1 width=14)
+  ->  Bitmap Heap Scan on a362_gc  (cost=4.61..87.19 rows=41 width=6)
+        Recheck Cond: (y = 'apple'::text)
+        ->  Bitmap Index Scan on a362_gc_y  (cost=0.00..4.59 rows=41 width=0)
+              Index Cond: (y = 'apple'::text)
+-- EXPLAIN
+
+> EXPLAIN SELECT y, count(*) FROM a362_gc GROUP BY y HAVING upper(y) = 'APPLE'
+QUERY PLAN:text
+GroupAggregate  (cost=369.73..371.12 rows=76 width=14)
+  Group Key: y
+  ->  Sort  (cost=369.73..369.94 rows=84 width=6)
+        Sort Key: y COLLATE "en-x-icu"
+        ->  Seq Scan on a362_gc  (cost=0.00..367.04 rows=84 width=6)
+              Filter: (upper(y) = 'APPLE'::text)
+-- EXPLAIN
+
+> EXPLAIN SELECT y, count(*) FROM a362_gc GROUP BY y HAVING y <> 'a'
+QUERY PLAN:text
+HashAggregate  (cost=408.84..413.04 rows=420 width=14)
+  Group Key: y
+  ->  Seq Scan on a362_gc  (cost=0.00..325.04 rows=16761 width=6)
+        Filter: (y <> 'a'::text)
+-- EXPLAIN
+
+> SELECT y, count(*) FROM a362_gc GROUP BY y HAVING y <> 'a' AND upper(y) LIKE 'A%'
+y:text | count:int8
+Apple | 40
+Apple20 | 40
+Apple21 | 40
+Apple22 | 40
+Apple23 | 40
+Apple24 | 40
+Apple25 | 40
+Apple26 | 40
+Apple27 | 40
+Apple28 | 40
+Apple29 | 40
+Apple30 | 40
+Apple31 | 40
+Apple32 | 40
+Apple33 | 40
+Apple34 | 40
+Apple35 | 40
+Apple36 | 40
+Apple37 | 40
+Apple38 | 40
+Apple39 | 40
+Apple40 | 40
+Apple41 | 40
+Apple42 | 40
+Apple43 | 40
+Apple44 | 40
+Apple45 | 40
+Apple46 | 40
+Apple47 | 40
+Apple48 | 40
+Apple49 | 40
+Apple50 | 40
+Apple51 | 40
+Apple52 | 40
+Apple53 | 40
+Apple54 | 40
+Apple55 | 40
+Apple56 | 40
+Apple57 | 40
+Apple58 | 40
+Apple59 | 40
+Apple60 | 40
+a20 | 40
+a21 | 40
+a22 | 40
+a23 | 40
+a24 | 40
+a25 | 40
+a26 | 40
+a27 | 40
+a28 | 40
+a29 | 40
+a30 | 40
+a31 | 40
+a32 | 40
+a33 | 40
+a34 | 40
+a35 | 40
+a36 | 40
+a37 | 40
+a38 | 40
+a39 | 40
+a40 | 40
+a41 | 40
+a42 | 40
+a43 | 40
+a44 | 40
+a45 | 40
+a46 | 40
+a47 | 40
+a48 | 40
+a49 | 40
+a50 | 40
+a51 | 40
+a52 | 40
+a53 | 40
+a54 | 40
+a55 | 40
+a56 | 40
+a57 | 40
+a58 | 40
+a59 | 40
+a60 | 40
+apple | 41
+apple20 | 40
+apple21 | 40
+apple22 | 40
+apple23 | 40
+apple24 | 40
+apple25 | 40
+apple26 | 40
+apple27 | 40
+apple28 | 40
+apple29 | 40
+apple30 | 40
+apple31 | 40
+apple32 | 40
+apple33 | 40
+apple34 | 40
+apple35 | 40
+apple36 | 40
+apple37 | 40
+apple38 | 40
+apple39 | 40
+apple40 | 40
+apple41 | 40
+apple42 | 40
+apple43 | 40
+apple44 | 40
+apple45 | 40
+apple46 | 40
+apple47 | 40
+apple48 | 40
+apple49 | 40
+apple50 | 40
+apple51 | 40
+apple52 | 40
+apple53 | 40
+apple54 | 40
+apple55 | 40
+apple56 | 40
+apple57 | 40
+apple58 | 40
+apple59 | 40
+apple60 | 40
+-- SELECT 125
+
+> DROP INDEX a362_gc_y
+-- DROP INDEX
+
+> SET enable_sort = off
+-- SET
+
+> SELECT count(*), sum(c) FROM (SELECT x, count(*) AS c FROM a362_gc WHERE id <= 403 GROUP BY x OFFSET 0) g
+count:int8 | sum:numeric
+7 | 403
+-- SELECT 1
+
+> RESET enable_sort
+-- RESET
+
+> DROP TABLE a362_gc
+-- DROP TABLE
+
+> DROP TYPE a362_mood
+-- DROP TYPE
+
+> DROP COLLATION a362_ci
+-- DROP COLLATION
+

@@ -82,7 +82,7 @@ const TRAILER: usize = 8 + 4 + 4 + 2 + 1;
 /// (530 MB against 621). Level -1 writes 5% fewer than format 1 at level 1 for TPC-H and the bulk
 /// script's files, but 14% more for the OLTP benchmark's accounts (its rows compress worse at
 /// any negative level): HANDOFF "Storage format v2: design".
-const ZSTD_LEVEL: i32 = 1;
+pub(crate) const ZSTD_LEVEL: i32 = 1;
 
 /// How a file's blocks are compressed (the writer's choice; each block records its own, and
 /// one compression didn't shrink by an eighth is stored raw).
@@ -5506,6 +5506,14 @@ impl SstReader {
             ));
         }
         Ok(())
+    }
+
+    /// Block `i`'s codec byte as stored (0 raw, 1 zstd, 2 LZ4, 3 zstd with the dictionary).
+    #[cfg(test)]
+    pub fn block_codec(&self, i: usize) -> Result<u8> {
+        let mut buf = Vec::new();
+        self.stored_block(i, &mut buf)?;
+        Ok(buf.first().copied().unwrap_or(0))
     }
 
     /// How many of its blocks are stored compressed with LZ4 (`Codec::Lz4`), for tests.

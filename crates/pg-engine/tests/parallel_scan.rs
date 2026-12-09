@@ -838,6 +838,72 @@ fn flat_batches_of_column_blocks_match_serial_inner() {
 }
 
 #[test]
+fn col_rows_aggregate_as_made_rows() {
+    on_session_thread(col_rows_aggregate_as_made_rows_inner);
+}
+
+/// A parallel aggregation's row path (filters and aggregates the column batches don't take:
+/// LIKE, min / max over text) over a table whose rows a compaction put in column blocks: a
+/// column block's row read from the block's columns (`partial_col_row`, storage format 5) gives
+/// what the row made whole gives (`partial_row`) and the serial scan's. The shapes of agent 362's
+/// `a362_minmax_text`: NULLs, NULL-only filters, char(n) ties, a column dropped between two read
+/// ones, columns added after the blocks' rows with a default and without; grouped, and below a
+/// join.
+fn col_rows_aggregate_as_made_rows_inner() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(
+        "CREATE TABLE cr (id int, k int, t text, x text, c char(4), n int); \
+         INSERT INTO cr SELECT i, i % 5000, CASE WHEN i % 37 = 0 THEN NULL ELSE 't' || (i % 1013) END, 'x' || i, \
+           CASE WHEN i % 29 = 0 THEN NULL ELSE substr('ab  cd', 1 + i % 5, 2) END, i % 11 FROM generate_series(1, 300000) i; \
+         CREATE TABLE sm (k int, w text); INSERT INTO sm SELECT i * 25, 'w' || (i % 3) FROM generate_series(0, 199) i",
+    )
+    .unwrap();
+    last_level_only(&s);
+    s.query("ALTER TABLE cr DROP COLUMN x; ALTER TABLE cr ADD COLUMN e int DEFAULT 5; ALTER TABLE cr ADD COLUMN g text; ALTER TABLE cr ADD COLUMN h text DEFAULT 'zz'").unwrap();
+    s.query("INSERT INTO cr SELECT i, i % 5000, 'u' || (i % 7), 'cd', i % 11, i % 3, 'g' || (i % 5), 'a' || (i % 4) FROM generate_series(300001, 315000) i").unwrap();
+    s.query("ANALYZE cr; ANALYZE sm").unwrap();
+    const COL_QUERIES: &[&str] = &[
+        "SELECT max(t), min(t), count(t), count(*), sum(k) FROM cr WHERE t LIKE 't1%'",
+        "SELECT max(c), min(c), count(c), max(t), sum(e), count(g), max(g), min(h), max(h) FROM cr",
+        "SELECT n, max(t), min(t), count(c), sum(e), max(h) FROM cr WHERE t IS NULL OR t LIKE '%3' GROUP BY n",
+        "SELECT max(t), min(c), count(*), sum(n) FROM cr WHERE t IS NULL",
+        "SELECT max(g), min(g), count(g) FROM cr WHERE g IS NOT NULL OR c = 'cd'",
+        "SELECT sm.w, count(*), max(cr.t), min(cr.h), sum(cr.e) FROM cr JOIN sm ON cr.k = sm.k WHERE cr.t LIKE 't%' GROUP BY sm.w",
+    ];
+    // (Groups come in a hash table's order: compared as sets.)
+    let run = |s: &mut Session| -> Vec<Vec<String>> {
+        COL_QUERIES
+            .iter()
+            .map(|q| {
+                let mut rows = out(s, q);
+                rows.sort();
+                rows
+            })
+            .collect()
+    };
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    let serial = run(&mut s);
+    s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+    let (before, c0) = (pg_engine::exec::parscan::started(), pg_engine::exec::parscan::COL_PART_ROWS.load(Relaxed));
+    let parallel = run(&mut s);
+    let rows = pg_engine::exec::parscan::without_vectors(|| run(&mut s));
+    assert!(pg_engine::exec::parscan::started() > before, "the scans ran in parallel");
+    for (((q, a), b), c) in COL_QUERIES.iter().zip(&serial).zip(&parallel).zip(&rows) {
+        assert_eq!(a, b, "{q}");
+        assert_eq!(a, c, "{q}: row by row");
+    }
+    assert!(serial[1][0].contains("Int8(15000)"), "the rows stored after the column was added: {:?}", serial[1]);
+    if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
+        let p = pg_engine::exec::parscan::COL_PART_ROWS.load(Relaxed) - c0;
+        // (Rows of the blocks the compaction wrote as column blocks: not every block is one.)
+        assert!(p > 100_000, "rows read from the blocks' columns: {p}");
+    }
+}
+
+#[test]
 fn split_keys_cover_in_order() {
     use pg_engine::exec::parscan::split_keys;
     let lo = vec![0, 0, 0, 7, 1, 2, 3];

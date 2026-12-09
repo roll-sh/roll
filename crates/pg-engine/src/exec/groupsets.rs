@@ -528,7 +528,7 @@ impl GroupingSetsNode {
         for (chain, cols) in &rollup_chains(&self.sets) {
             let keys: Vec<SortKey> = cols
                 .iter()
-                .map(|&c| SortKey { expr: Expr::Col(c, self.groups[c].ty()), desc: false, nulls_first: false, using: None })
+                .map(|&c| SortKey { expr: Expr::Col(c, self.groups[c].ty()), desc: false, nulls_first: false, using: super::agg::coll_lt(&self.groups[c], Some(&self.plan_in), ctx) })
                 .collect();
             let mut f = |a: &Held, b: &Held| -> Result<Ordering> {
                 for (k, &c) in keys.iter().zip(cols.iter()) {
@@ -598,11 +598,27 @@ impl GroupingSetsNode {
                 }
             }
         }
+        // (The chain's largest set starts a group with this row: every smaller set's group
+        // that goes on shows this row's values from here. nodeAgg projects a group of any set
+        // from grp_firstTuple, the first tuple of the largest set's current group, so a
+        // subtotal shows the key as its last finer group's first row has it: of 1.0, 1.00 and
+        // 1.000 under ROLLUP (n, y), the row of n alone shows the n of the last (n, y).)
+        let fresh = cur.first().is_some_and(Option::is_none);
         for (ci, &si) in chain.iter().enumerate() {
-            if cur[ci].is_none() {
-                let key = Self::set_key(&self.keeps[si], full);
-                let states = self.states(&key, ctx)?;
-                cur[ci] = Some(Group { key, states });
+            match &mut cur[ci] {
+                None => {
+                    let key = Self::set_key(&self.keeps[si], full);
+                    let states = self.states(&key, ctx)?;
+                    cur[ci] = Some(Group { key, states });
+                }
+                Some(g) if fresh => {
+                    for ((v, keep), f) in g.key.iter_mut().zip(&self.keeps[si]).zip(full) {
+                        if *keep {
+                            v.clone_from(f);
+                        }
+                    }
+                }
+                Some(_) => {}
             }
             for (a, st) in self.aggs.iter().zip(cur[ci].as_mut().unwrap().states.iter_mut()) {
                 feed(a, st, row, ctx)?;
@@ -630,7 +646,7 @@ impl GroupingSetsNode {
     fn sorter(&self, cols: &[usize], types: &Vec<T>, mask: &Option<Vec<bool>>, ctx: &ExecCtx) -> ExtSort {
         let keys: Vec<SortKey> = cols
             .iter()
-            .map(|&c| SortKey { expr: self.groups[c].clone(), desc: false, nulls_first: false, using: None })
+            .map(|&c| super::agg::group_sort_key(&self.groups[c], false, false, Some(&self.plan_in), ctx))
             .collect();
         ExtSort::new(&keys, types.clone(), mask.clone(), None, false, ctx)
     }

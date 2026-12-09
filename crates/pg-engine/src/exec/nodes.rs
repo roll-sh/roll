@@ -96,7 +96,9 @@ pub(super) fn open_agg_input(input: &Arc<Plan>, groups: &[Expr], aggs: &[crate::
 /// same Aggregate over a projection of those outputs alone, its groups' and aggregates' columns
 /// numbered in it, for `AggNode::narrowed` (None: not such an Aggregate, or one this doesn't
 /// take). A projection under the Aggregate's mask made its unread outputs NULL and still a row
-/// of all of them, which the Aggregate dropped: TPC-H q11's of 16, 3 read. Not under EXPLAIN
+/// of all of them, which the Aggregate dropped: TPC-H q11's of 16, 3 read. One it reads none of
+/// (count(*) over joins) is a projection of no outputs, its rows of none: a chain of nine joins'
+/// 21 NULLs evaluated and dropped for each joined row were 53% of its count. Not under EXPLAIN
 /// ANALYZE (nothing is masked there), nor for grouping sets, user-defined aggregates, direct
 /// arguments, or a projection a worker's part is keyed by.
 fn narrow_agg(plan: &Plan, ctx: &ExecCtx) -> Option<Arc<Plan>> {
@@ -110,7 +112,12 @@ fn narrow_agg(plan: &Plan, ctx: &ExecCtx) -> Option<Arc<Plan>> {
     }
     let need = agg_input_need(groups, aggs)?;
     let keep: Vec<usize> = (0..exprs.len()).filter(|&i| need.get(i).copied().unwrap_or(false)).collect();
-    if keep.is_empty() || keep.len() == exprs.len() || need.len() > exprs.len() {
+    if keep.len() == exprs.len() || need.len() > exprs.len() {
+        return None;
+    }
+    // (None read: only when every output is a plain column, whose reading has no effect; any
+    // other is evaluated for each row as the projection's arm evaluates it.)
+    if keep.is_empty() && !exprs.iter().all(|e| matches!(e, Expr::Col(..))) {
         return None;
     }
     let mut at = vec![usize::MAX; exprs.len()];
