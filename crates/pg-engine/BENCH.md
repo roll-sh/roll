@@ -3811,6 +3811,30 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A FROM subquery's Subquery Scan (order, Filter, quals' order, charge): level checks (2026-12-09, agent 361)
+
+HANDOFF "A FROM subquery's Subquery Scan: its grouping's order under the query's ORDER BY, its Filter and the
+quals' order, and what the scan is charged" has the change: the planner's and EXPLAIN's, and the order a
+Subquery Scan's quals are checked in. Plain dist builds (`tools/dist.sh`): **b46** = `4de99503de` (cand/a361-23's
+head), **n47** = `5f0faaaa30` (the change on it; cand/a361-24 is the same patch on origin `e0c398a28c`).
+
+| | b46 | n47 |
+|---|---|---|
+| the 22 at SF1, G user instructions (lane C, two passes each; hashes equal; 582 plan lines equal) | 65.166 | 65.158 (-0.01%) |
+| planning, M an EXPLAIN (two server starts): a chain of nine joins | 7.66, 7.67 | 7.67, 7.66 |
+| a chain of twelve | 22.37, 22.38 | 22.38, 22.37 |
+| a star of eight | 76.33, 76.32 | 76.33, 76.32 |
+| a snowflake of seven | 3.83, 3.84 | 3.86, 3.83 |
+| point select, pipelined, prepared (instructions a statement, five readings) | 25,749 to 25,777 | 25,749 to 25,778 |
+| planned each time | 43,054 to 43,059 | 43,056 to 43,059 |
+| agent 362's join, M: two workers, work_mem 4MB (four readings) | 6,968.6 to 6,970.2 | 6,970.3 to 6,974.0 |
+| two workers, 1MB | 7,124.3 to 7,126.0 | 7,126.6 to 7,128.2 |
+| no workers (three server starts an arm) | 8,254.3, 8,254.3, 8,254.3 | 8,267.4, 8,257.3, 8,257.3 |
+
+The 22's largest moves: q11 +0.17%, q13 -0.15%, q02 +0.14% (two passes). The join without workers has no
+subquery, ORDER BY or grouping key and none of its path's code changed; +0.04% on two of n47's starts and
++0.16% on one is a build's layout (the b41 binary of the section below read 8,252.1 and 8,267.1 on two starts).
+
 ## An index under a key's own collation for a DISTINCT and a grouping; what an Index Only Scan through a whole index costs (2026-12-09, agent 361)
 
 HANDOFF "An index under a key's own collation orders a grouping and a DISTINCT; one under another collation
