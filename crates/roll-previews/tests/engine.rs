@@ -3584,8 +3584,9 @@ async fn a_flow_replays_in_each_engine_the_project_asks_for_and_fails_there_by_n
     e.apps.page_report.lock().insert("flow:checkout.1@firefox".into(), failed_at_1("click #add: nothing matched", false));
     e.code.edit("chg_eng", |c| c.head = "cs_eng2".into());
     passes_until(&e, "the change's flows replayed", || shot_at(&e, &id, "cs_eng2")).await;
+    let run = format!("{}@flows", e.engine.store.services(&id).unwrap()[0].name);
     let runs: Vec<(String, Option<String>)> = e.apps.flow_runs.lock().iter().filter(|(p, ..)| *p == id).map(|(_, svc, eng, _)| (svc.clone(), eng.clone())).collect();
-    assert!(runs.contains(&("web@flows".into(), None)) && runs.contains(&("web@flows".into(), Some("firefox".into()))), "{runs:?}");
+    assert!(runs.contains(&(run.clone(), None)) && runs.contains(&(run, Some("firefox".into()))), "{runs:?}");
     assert_eq!(*found.lock(), vec![vec!["seed".to_string()]; 2], "each engine's run starts from fresh copies, never from what the other wrote");
     assert_eq!(e.pg.rows.lock().get(&live).cloned(), Some(vec!["seed".to_string()]), "nothing reached what the preview serves");
     let page = e.engine.store.page_checks(&id).unwrap().into_iter().find(|p| p.path == "flow:checkout.1@firefox").expect("its Firefox checkpoint");
@@ -3600,22 +3601,23 @@ async fn a_flow_replays_in_each_engine_the_project_asks_for_and_fails_there_by_n
     assert_eq!((run.failed, run.engines), (None, vec![EngineRun { engine: "firefox".into(), failed: Some(gone), retried: None }]));
 }
 
-/// A flow recorded on another service than the first (api here) replays on that service, on a
-/// copy of the data as the first's do: `api@flows` on fresh copies of its own, beside web's run
-/// of web's flows, and what it writes never reaches the preview's own branch.
+/// A flow recorded on another service than the first replays on that service, on a copy of the
+/// data as the first's do: `<service>@flows` on fresh copies of its own, beside the first's run of
+/// its flows, and what it writes never reaches the preview's own branch.
 #[tokio::test]
 async fn a_flow_recorded_on_another_service_replays_there_on_a_copy() {
     let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     let (id, live, found) = flow_on_runtime(&e, "chg_svc").await;
-    let session = keep_checkout_session_on(&e, &id, "api");
+    let services: Vec<String> = e.engine.store.services(&id).unwrap().into_iter().map(|s| s.name).collect();
+    let session = keep_checkout_session_on(&e, &id, &services[1]);
     let (flow, _) = e.engine.make_flow(&e.project, &id, "admin", roll_previews::engine::flows::FlowSource::Session(session), "ada").await.unwrap();
-    assert_eq!(flow.from.service.as_deref(), Some("api"));
+    assert_eq!(flow.from.service.as_deref(), Some(services[1].as_str()));
     found.lock().clear();
     e.code.edit("chg_svc", |c| c.head = "cs_svc2".into());
     passes_until(&e, "both services' flows replayed", || shot_at(&e, &id, "cs_svc2")).await;
     let runs: Vec<(String, Vec<String>)> = e.apps.flow_runs.lock().iter().filter(|(p, ..)| *p == id).map(|(_, svc, _, names)| (svc.clone(), names.clone())).collect();
-    let last: Vec<_> = runs[runs.len() - 2..].to_vec();
-    assert_eq!(last, vec![("web@flows".to_string(), vec!["checkout".to_string()]), ("api@flows".to_string(), vec!["admin".to_string()])], "{runs:?}");
+    let last: Vec<_> = runs[runs.len().saturating_sub(2)..].to_vec();
+    assert_eq!(last, vec![(format!("{}@flows", services[0]), vec!["checkout".to_string()]), (format!("{}@flows", services[1]), vec!["admin".to_string()])], "{runs:?}");
     assert_eq!(*found.lock(), vec![vec!["seed".to_string()]; 2], "each service's run on fresh copies");
     assert_eq!(e.pg.rows.lock().get(&live).cloned(), Some(vec!["seed".to_string()]), "nothing reached what the preview serves");
     assert!(e.engine.store.page_checks(&id).unwrap().iter().any(|p| p.path == "flow:admin.1"), "its checkpoint is a page of the review");
