@@ -1199,7 +1199,23 @@ pub enum Syncs {
         #[arg(long)]
         preview: bool,
     },
-    /// Push it now, every key.
+    /// Edit a sync's target and options, keeping its id (and so its subject a cloud's trust names):
+    /// the whole definition, as `add` takes it. A URL shown by host only keeps the sync's own.
+    Edit {
+        id: String,
+        /// The target's fields as `name=value` (repeat): every one, as `add` takes them.
+        #[arg(long = "target", value_name = "NAME=VALUE")]
+        target: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        keys: Vec<String>,
+        #[arg(long)]
+        prefix: Option<String>,
+        #[arg(long)]
+        template: Option<String>,
+        #[arg(long)]
+        keep_removed: bool,
+    },
+    /// Queue a push of every key now (the next pass, in seconds; `syncs ls` shows how it went).
     Run { id: String },
     /// Delete a sync. What it pushed stays at the target, unless --remove (certificate syncs:
     /// deletes the certificate and private key there first, and keeps the sync if that fails).
@@ -6201,24 +6217,10 @@ async fn syncs(c: &Client<'_>, cmd: Syncs, json_out: bool) -> anyhow::Result<()>
             eprintln!("Kinds: {}", kinds.join(", "));
         }
         Syncs::Add { kind, target, keys, prefix, template, keep_removed, preview } => {
-            let mut t = serde_json::Map::new();
-            for kv in target {
-                let (k, v) = kv.split_once('=').with_context(|| format!("{kv}: --target is name=value"))?;
-                t.insert(k.into(), json!(v));
-            }
-            let mut body = json!({ "environment": c.at.env, "path": c.at.path, "kind": kind, "target": t });
-            if !keys.is_empty() {
-                body["keys"] = json!(keys);
-            }
-            if let Some(p) = prefix {
-                body["prefix"] = json!(p);
-            }
-            if let Some(t) = template {
-                body["template"] = json!(t);
-            }
-            if keep_removed {
-                body["keep_removed"] = json!(true);
-            }
+            let mut body = sync_definition(target, keys, prefix, template, keep_removed)?;
+            body["environment"] = json!(c.at.env);
+            body["path"] = json!(c.at.path);
+            body["kind"] = json!(kind);
             if preview {
                 let v = c.call(Method::POST, &format!("{base}/preview"), Some(body)).await?;
                 if json_out {
@@ -6249,9 +6251,17 @@ async fn syncs(c: &Client<'_>, cmd: Syncs, json_out: bool) -> anyhow::Result<()>
                 eprintln!("That's its signing secret (X-Roll-Signature), shown this once.");
             }
         }
+        Syncs::Edit { id, target, keys, prefix, template, keep_removed } => {
+            let v = c.call(Method::PUT, &format!("{base}/{}", enc(&id)), Some(sync_definition(target, keys, prefix, template, keep_removed)?)).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            println!("Edited {id} ({} of {}:{}); it pushes at the next pass", s(&v["kind"]), s(&v["environment"]), s(&v["path"]));
+        }
         Syncs::Run { id } => {
-            let v = c.call(Method::POST, &format!("{base}/{}/run", enc(&id)), None).await?;
-            println!("{} is {}{}", id, s(&v["status"]), v["error"].as_str().map(|e| format!(": {e}")).unwrap_or_default());
+            c.call(Method::POST, &format!("{base}/{}/run", enc(&id)), None).await?;
+            println!("Queued a push of every key of {id}: `roll secrets syncs ls` shows how it went");
         }
         Syncs::Rm { id, remove } => {
             let q = if remove { "?remove=true" } else { "" };
@@ -6263,6 +6273,29 @@ async fn syncs(c: &Client<'_>, cmd: Syncs, json_out: bool) -> anyhow::Result<()>
         }
     }
     Ok(())
+}
+
+/// A sync's target and options as `syncs add` and `syncs edit` send them.
+fn sync_definition(target: Vec<String>, keys: Vec<String>, prefix: Option<String>, template: Option<String>, keep_removed: bool) -> anyhow::Result<serde_json::Value> {
+    let mut t = serde_json::Map::new();
+    for kv in target {
+        let (k, v) = kv.split_once('=').with_context(|| format!("{kv}: --target is name=value"))?;
+        t.insert(k.into(), json!(v));
+    }
+    let mut body = json!({ "target": t });
+    if !keys.is_empty() {
+        body["keys"] = json!(keys);
+    }
+    if let Some(p) = prefix {
+        body["prefix"] = json!(p);
+    }
+    if let Some(t) = template {
+        body["template"] = json!(t);
+    }
+    if keep_removed {
+        body["keep_removed"] = json!(true);
+    }
+    Ok(body)
 }
 
 async fn sinks(c: &Client<'_>, cmd: Sinks, json_out: bool) -> anyhow::Result<()> {

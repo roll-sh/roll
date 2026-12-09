@@ -40,6 +40,8 @@ export interface WorkspaceState {
   inventory: Map<string, ResourceView>;
   /** The kinds whose product this rolld runs (what Add offers). */
   kinds: Set<ResourceKind>;
+  /** The kinds whose list this person was refused: their placed cards aren't missing. */
+  refused?: Set<ResourceKind>;
   /** USD this month per `kind:ref`; absent while loading, null when the product couldn't say. */
   spend: Map<string, number | null>;
   staged: Record<string, Staged[]>;
@@ -69,7 +71,7 @@ function saveStaged(staged: Record<string, Staged[]>) {
   }
 }
 
-let state: WorkspaceState = { status: "loading", projects: [], inventory: new Map(), kinds: new Set(), spend: new Map(), staged: savedStaged() };
+let state: WorkspaceState = { status: "loading", projects: [], inventory: new Map(), kinds: new Set(), refused: new Set(), spend: new Map(), staged: savedStaged() };
 const listeners = new Set<() => void>();
 let loading: Promise<void> | null = null;
 
@@ -128,7 +130,7 @@ export function loadWorkspace(): Promise<void> {
       const [projects, inv] = await Promise.all([workspaceApi.projects(), loadInventory()]);
       const ids = new Set(projects.map((p) => p.id));
       const staged = Object.fromEntries(Object.entries(state.staged).filter(([id]) => ids.has(id)));
-      set({ status: "ready", error: undefined, projects, inventory: inv.views, kinds: inv.kinds, staged });
+      set({ status: "ready", error: undefined, projects, inventory: inv.views, kinds: inv.kinds, refused: inv.refused ?? new Set(), staged });
       void loadSpend();
     } catch (e) {
       set({ status: "error", error: errorText(e) });
@@ -141,7 +143,7 @@ export function loadWorkspace(): Promise<void> {
 
 export async function refreshInventory() {
   const inv = await loadInventory();
-  set({ inventory: inv.views, kinds: inv.kinds });
+  set({ inventory: inv.views, kinds: inv.kinds, refused: inv.refused ?? new Set() });
 }
 
 export const workspace = {
@@ -282,7 +284,7 @@ const subscribe = (l: () => void) => {
   return () => listeners.delete(l);
 };
 
-const serverState: WorkspaceState = { status: "loading", projects: [], inventory: new Map(), kinds: new Set(), spend: new Map(), staged: {} };
+const serverState: WorkspaceState = { status: "loading", projects: [], inventory: new Map(), kinds: new Set(), refused: new Set(), spend: new Map(), staged: {} };
 
 /** The workspace, loading it the first time anything asks. */
 export function useWorkspace(): WorkspaceState {

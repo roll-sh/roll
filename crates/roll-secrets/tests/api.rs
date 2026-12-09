@@ -186,7 +186,11 @@ impl SyncTarget for FakeSync {
     fn refuses(&self, name: &str) -> Option<String> {
         name.starts_with("FAKE_").then(|| format!("{name}: FAKE_ is the platform's"))
     }
-    fn push(&self, _: &Value, p: &Push<'_>) -> roll_secrets::Result<()> {
+    fn push(&self, target: &Value, p: &Push<'_>) -> roll_secrets::Result<()> {
+        // A target that's down answers every push with an error (and no value).
+        if target["name"] == "down" {
+            return Err(roll_secrets::Error::Link("fake down: 503 Service Unavailable".into()));
+        }
         // The platform's owner made `NPM_TOKEN` there: a sync that didn't make it leaves it alone,
         // as GitHub's does.
         let theirs = |n: &str| n == "NPM_TOKEN" && !p.owned.owns(n);
@@ -3787,6 +3791,143 @@ async fn a_sync_pushes_each_change_once_removes_deleted_keys_and_is_audited() {
     let listed = api.ok(Method::GET, "/syncs", None).await;
     let paused = listed["syncs"].as_array().unwrap().iter().find(|s| s["id"] == web["id"]).unwrap().clone();
     assert!(paused["paused_why"].as_str().is_some_and(|w| w.contains("its folder /services/web was deleted")), "{paused}");
+}
+
+/// A sync's credential decides where its values go (whose account, whose team), so only whoever
+/// may make the sync chooses it (the 75th review, 1.1): a `write`-only, key-scoped token that sets
+/// it to its own account's gets nothing pushed with it, and the sync pauses for an admin, once.
+/// An admin's own change pushes; and a credential that isn't the folder's own (an import, a
+/// reference) is refused.
+#[tokio::test]
+async fn a_sync_pushes_only_with_a_credential_whoever_may_make_it_chose() {
+    use roll_secrets::Action;
+    let api = Api::new().await;
+    api.set("production", "TOKEN", "fake-admins-token").await;
+    api.set("production", "A", "fake-a-1").await;
+    let sync = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "production", "kind": "fake", "target": { "name": "x", "token_key": "TOKEN" } }))).await;
+    let id = sync["id"].as_str().unwrap().to_string();
+    api.secrets.sweep().unwrap();
+    let last = || api.sync.pushes.lock().unwrap().last().cloned().unwrap().0;
+    assert_eq!(last()["credential:TOKEN"], "fake-admins-token");
+
+    // CI's token may write TOKEN (to rotate it) but not make syncs: it points TOKEN at its own account.
+    let mut rule = roll_secrets::access::rule(&api.project, Some(vec!["production".into()]), None, &[Action::Read, Action::Write]);
+    rule.keys = Some(vec!["TOKEN".into()]);
+    let ci = api.gate.issue("ci", rule, None);
+    let (s, e) = api.req(Method::PUT, "/environments/production/secrets/TOKEN", Some(json!({ "value": "fake-attackers-token" })), Some(&ci)).await;
+    assert_eq!(s, StatusCode::OK, "{e}");
+    let pushes = api.sync.pushes.lock().unwrap().len();
+    for v in ["fake-a-2", "fake-a-3"] {
+        api.set("production", "A", v).await;
+        api.secrets.sweep_due_syncs().unwrap();
+    }
+    assert_eq!(api.sync.pushes.lock().unwrap().len(), pushes, "nothing goes out with the attacker's token");
+    let shown = api.ok(Method::GET, "/syncs", None).await["syncs"][0].clone();
+    let why = shown["paused_why"].as_str().unwrap_or_default();
+    assert!(why.starts_with("TOKEN, the fake sync's credential, was changed by token:") && why.contains("an admin resumes it") && !why.contains("fake-attackers"), "{shown}");
+    let failed = api.ok(Method::GET, &format!("/audit?actor=sync:{id}&action=sync.push"), None).await;
+    assert_eq!(failed.as_array().unwrap().iter().filter(|r| r["summary"].as_str().unwrap().contains("failed")).count(), 1, "one row for the pause: {failed}");
+    let health = api.ok(Method::GET, "/health", None).await.to_string();
+    assert!(health.contains("sync_stopped") && health.contains("was changed by token:"), "{health}");
+
+    // An admin sets it back and resumes it: it pushes with theirs. Their own later change pushes
+    // with no pause, since they may make the sync.
+    api.set("production", "TOKEN", "fake-admins-token-2").await;
+    api.ok(Method::PATCH, &format!("/syncs/{id}"), Some(json!({ "paused": false }))).await;
+    api.secrets.sweep_due_syncs().unwrap();
+    assert_eq!((last()["credential:TOKEN"].as_str(), last()["A"].as_str()), ("fake-admins-token-2", "fake-a-3"));
+    api.set("production", "TOKEN", "fake-admins-token-3").await;
+    api.set("production", "A", "fake-a-4").await;
+    api.secrets.sweep_due_syncs().unwrap();
+    assert_eq!(last()["credential:TOKEN"], "fake-admins-token-3");
+
+    // A credential imported from another folder, or a reference, is never the sync's own.
+    api.set("staging", "SHARED_TOKEN", "fake-shared-token").await;
+    api.ok(Method::PUT, "/environments/production/imports?path=/", Some(json!([{ "environment": "staging", "path": "/" }]))).await;
+    let imported = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "production", "kind": "fake", "target": { "name": "y", "token_key": "SHARED_TOKEN" } }))).await;
+    let p = api.ok(Method::POST, "/syncs/preview", Some(json!({ "environment": "production", "kind": "fake", "target": { "name": "y", "token_key": "SHARED_TOKEN" } }))).await;
+    assert_eq!(p["missing_credentials"], json!(["SHARED_TOKEN"]), "{p}");
+    api.set("production", "REF_TOKEN", "${staging.SHARED_TOKEN}").await;
+    let referenced = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "production", "kind": "fake", "target": { "name": "z", "token_key": "REF_TOKEN" } }))).await;
+    api.secrets.sweep().unwrap();
+    let listed = api.ok(Method::GET, "/syncs", None).await;
+    let error_of = |s: &Value| listed["syncs"].as_array().unwrap().iter().find(|x| x["id"] == s["id"]).unwrap()["error"].as_str().unwrap_or_default().to_string();
+    assert!(error_of(&imported).contains("SHARED_TOKEN (the fake sync's credential) comes from staging:/, which this folder imports"), "{listed}");
+    assert!(error_of(&referenced).contains("REF_TOKEN (the fake sync's credential) is a reference"), "{listed}");
+    assert!(!api.sync.pushes.lock().unwrap().iter().any(|(v, ..)| v.values().any(|v| v == "fake-shared-token")));
+}
+
+/// A failing sync waits longer after each failure, is audited (and sends `sync.failed`) once per
+/// new error rather than per try, and pauses after a day of failing (the 75th review, 2.3).
+#[tokio::test]
+async fn a_failing_sync_backs_off_says_so_once_and_pauses_after_a_day() {
+    let api = Api::new().await;
+    api.set("staging", "A", "fake-a").await;
+    let sync = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "staging", "kind": "fake", "target": { "name": "down" } }))).await;
+    let id = sync["id"].as_str().unwrap().to_string();
+    let state = || {
+        let (id, now) = (id.clone(), api.db.now_ms().unwrap());
+        api.db.read(move |c| c.query_row("SELECT failures, retry_at - ?, paused_why FROM syncs WHERE id = ?", code_sql::params![now, id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?)))).unwrap()
+    };
+    // Its wait passes (as time would): the next try.
+    let due = || {
+        let id = id.clone();
+        api.db.write(move |c| c.execute("UPDATE syncs SET retry_at = 0 WHERE id = ?", [&id])).unwrap();
+    };
+    let rows = async || api.ok(Method::GET, &format!("/audit?actor=sync:{id}"), None).await.as_array().unwrap().len();
+    api.secrets.sweep().unwrap();
+    let (n, wait, _) = state();
+    assert!(n == 1 && (4 * 60_000..=5 * 60_000).contains(&wait), "{n} {wait}");
+    due();
+    api.secrets.sweep().unwrap();
+    let (n, wait, _) = state();
+    assert!(n == 2 && (9 * 60_000..=10 * 60_000).contains(&wait), "twice as long: {n} {wait}");
+    assert_eq!(rows().await, 1, "the same error again isn't news");
+    assert!(api.secrets.sweep_due_syncs().unwrap() == (0, 0), "nothing tries it before its wait");
+    // A day of failing: paused, said once more.
+    let id2 = id.clone();
+    api.db.write(move |c| c.execute("UPDATE syncs SET retry_at = 0, failing_since = failing_since - 86400000 WHERE id = ?", [&id2])).unwrap();
+    api.secrets.sweep().unwrap();
+    let (_, _, paused) = state();
+    assert!(paused.as_deref().is_some_and(|w| w.starts_with("failing since ") && w.contains("fake down: 503") && w.ends_with("an admin resumes it once it's fixed")), "{paused:?}");
+    assert_eq!(rows().await, 2);
+    let events = api.ok(Method::GET, "/events?kinds=sync.failed", None).await;
+    assert_eq!(events["events"].as_array().unwrap().len(), 2, "{events}");
+}
+
+/// `POST …/syncs/{id}/run` queues a push of every key and answers at once (202, `queued`), and
+/// `PUT …/syncs/{id}` edits a sync under its id: a new target starts afresh there, and what it made
+/// at the old one waits for a sync made again to it (the 75th review, 2.5 and 2.7).
+#[tokio::test]
+async fn a_sync_runs_from_a_queue_and_is_edited_in_place() {
+    let api = Api::new().await;
+    api.set("staging", "DB_URL", "fake-db").await;
+    api.set("staging", "STRIPE_KEY", "fake-stripe").await;
+    let sync = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "staging", "kind": "fake-store", "target": { "name": "ci" } }))).await;
+    let id = sync["id"].as_str().unwrap().to_string();
+    api.secrets.sweep().unwrap();
+    let (s, queued) = api.call(Method::POST, &format!("/syncs/{id}/run"), None).await;
+    assert_eq!((s, &queued["queued"]), (StatusCode::ACCEPTED, &json!(true)), "{queued}");
+    api.secrets.sweep_due_syncs().unwrap();
+    let shown = api.ok(Method::GET, "/syncs", None).await["syncs"][0].clone();
+    assert!(shown.get("queued").is_none() && shown["status"] == "ok", "{shown}");
+    let ran = api.ok(Method::GET, &format!("/audit?actor=sync:{id}&action=sync.push"), None).await;
+    assert_eq!(ran[0]["keys"], json!(["DB_URL", "STRIPE_KEY"]), "every key: {ran}");
+
+    // Edited: another target and fewer keys, the same id.
+    let (s, e) = api.call(Method::PUT, &format!("/syncs/{id}"), Some(json!({ "target": { "name": "ci-2" }, "keys": ["DB_URL"], "prefix": "APP_" }))).await;
+    assert_eq!((s, e["id"].as_str(), e["prefix"].as_str()), (StatusCode::OK, Some(id.as_str()), Some("APP_")), "{e}");
+    assert_eq!(api.call(Method::PUT, &format!("/syncs/{id}"), Some(json!({ "target": {} }))).await.0, StatusCode::BAD_REQUEST, "checked as making it is");
+    api.secrets.sweep_due_syncs().unwrap();
+    assert_eq!((api.store.at("ci-2", "APP_DB_URL").as_deref(), api.store.at("ci-2", "APP_STRIPE_KEY")), (Some("fake-db"), None));
+    assert_eq!(api.store.at("ci", "STRIPE_KEY").as_deref(), Some("fake-stripe"), "the old target keeps what it had");
+    let edited = api.ok(Method::GET, "/audit?action=sync.update", None).await;
+    assert!(edited[0]["summary"].as_str().unwrap().contains(&format!("edited fake-store sync {id}: its target, keys, prefix; the 2 names it made at the old target wait")), "{edited}");
+    // A sync made again at the old target adopts what this one made there.
+    api.ok(Method::POST, "/syncs", Some(json!({ "environment": "staging", "kind": "fake-store", "target": { "name": "ci" } }))).await;
+    api.set("staging", "STRIPE_KEY", "fake-stripe-2").await;
+    api.secrets.sweep_due_syncs().unwrap();
+    assert_eq!(api.store.at("ci", "STRIPE_KEY").as_deref(), Some("fake-stripe-2"));
 }
 
 /// roll apps' purge of a service's folder (`Secrets::delete_folder_as_maker`), and its moved

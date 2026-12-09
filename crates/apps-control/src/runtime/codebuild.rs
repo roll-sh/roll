@@ -312,7 +312,10 @@ impl CodeBuild {
     /// Run the build to its end: the image.
     async fn run(&self, job: &BuildJob, log: &LogSink, cancel: &CancellationToken, source: &str, secret: Option<&str>, names: &[String]) -> anyhow::Result<String> {
         let tag = job.deployment.strip_prefix("dep_").unwrap_or(&job.deployment);
-        let args = super::build_args(job);
+        let (args, dropped) = super::build_args(job);
+        for k in &dropped {
+            log.line(super::dropped_arg_line(k));
+        }
         let env: Vec<EnvironmentVariable> = match secret {
             Some(s) => names
                 .iter()

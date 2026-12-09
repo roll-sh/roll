@@ -193,11 +193,11 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     return [
       ...placed.map((r, i): Card => {
         const key = resourceKey(r);
-        return { type: "placed", key, x: at[i].x, y: at[i].y, view: ws.inventory.get(key) ?? missing(r), addedAt: r.added_at };
+        return { type: "placed", key, x: at[i].x, y: at[i].y, view: ws.inventory.get(key) ?? missing(r, ws.refused), addedAt: r.added_at };
       }),
       ...staged.map((s): Card => ({ type: "staged", key: s.id, x: s.x, y: s.y, staged: s })),
     ];
-  }, [project.resources, staged, ws.inventory, ws.status]);
+  }, [project.resources, staged, ws.inventory, ws.refused, ws.status]);
 
   // The project's secrets, a card among them: once it holds one, once anything else is here, or
   // once it was put here. An empty project's canvas stays the list of what it could run.

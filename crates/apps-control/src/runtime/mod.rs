@@ -744,22 +744,34 @@ impl std::fmt::Debug for BuildJob {
 /// secret, which isn't an environment. Narrower than `roll run`'s list (roll-cli's
 /// `steering.json`): that one guards a person's machine and refuses `NODE_`, `PYTHON` and the
 /// like, which are ordinary `ARG`s in a Dockerfile.
+///
+/// Every `AWS_` name stays out: buildx reads AWS credentials and settings from its environment
+/// for the layer cache (and would write them into BuildKit's history). Of `GIT_`, only the names
+/// git itself never reads, which Dockerfiles use for the commit they build ([`GIT_NAMES`]), pass.
 pub fn steers_a_process(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
+    if GIT_NAMES.contains(&n.as_str()) {
+        return false;
+    }
     const PREFIXES: [&str; 16] = ["DOCKER_", "BUILDKIT_", "BUILDX_", "COMPOSE_", "LD_", "DYLD_", "GCONV_", "MALLOC_", "SSL_", "XDG_", "BASH_FUNC_", "AWS_", "OTEL_", "GRPC_", "SSH_", "GIT_"];
-    const NAMES: [&str; 46] = [
+    const NAMES: [&str; 49] = [
         "PATH", "HOME", "USER", "SHELL", "TMPDIR", "ENV", "BASH_ENV", "ZDOTDIR", "IFS", "CDPATH", "SHELLOPTS", "BASHOPTS", "PROMPT_COMMAND", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
         "PS0", "PS1", "PS2", "PS3", "PS4", "PROMPT", "PROMPT2", "PROMPT3", "PROMPT4", "RPROMPT", "RPROMPT2", "RPS1", "RPS2", "SPROMPT", "PROMPT_EOL_MARK", "GLIBC_TUNABLES",
-        "HOSTALIASES", "LOCPATH", "LOCALDOMAIN", "NLSPATH", "RES_OPTIONS", "TZDIR", "GODEBUG", "GOGC", "GOMAXPROCS", "GOMEMLIMIT", "GOTRACEBACK", "GORACE", "GOFLAGS",
+        "HOSTALIASES", "LOCPATH", "LOCALDOMAIN", "NLSPATH", "RES_OPTIONS", "TZDIR", "GETCONF_DIR", "NIS_PATH", "RESOLV_HOST_CONF", "GODEBUG", "GOGC", "GOMAXPROCS", "GOMEMLIMIT", "GOTRACEBACK", "GORACE", "GOFLAGS",
     ];
     PREFIXES.iter().any(|p| n.starts_with(p)) || NAMES.contains(&n.as_str())
 }
 
+/// `GIT_` names git doesn't read (it reads only its documented ones), as Dockerfiles name the
+/// commit they build: build arguments like any other.
+const GIT_NAMES: [&str; 10] = ["GIT_SHA", "GIT_COMMIT", "GIT_COMMIT_SHA", "GIT_HASH", "GIT_REV", "GIT_REVISION", "GIT_BRANCH", "GIT_TAG", "GIT_VERSION", "GIT_REF"];
+
 /// The build arguments of a tree's own Dockerfile: the job's variables its `ARG` lines declare,
-/// minus names that steer a process. A generated Dockerfile takes none (it reads secrets).
-pub fn build_args(job: &BuildJob) -> Vec<String> {
+/// minus names that steer a process, which are the second list (the build's log names them). A
+/// generated Dockerfile takes none (it reads secrets).
+pub fn build_args(job: &BuildJob) -> (Vec<String>, Vec<String>) {
     if !job.own_dockerfile {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let text = match std::fs::File::open(job.context.join(&job.dockerfile)) {
         Ok(f) => {
@@ -767,10 +779,15 @@ pub fn build_args(job: &BuildJob) -> Vec<String> {
             let _ = std::io::Read::read_to_string(&mut std::io::Read::take(f, 1 << 20), &mut buf);
             buf
         }
-        Err(_) => return Vec::new(),
+        Err(_) => return (Vec::new(), Vec::new()),
     };
     let declared = declared_args(&text);
-    job.env.iter().map(|(k, _)| k).filter(|k| declared.contains(k.as_str()) && !steers_a_process(k)).cloned().collect()
+    job.env.iter().map(|(k, _)| k).filter(|k| declared.contains(k.as_str())).cloned().partition(|k| !steers_a_process(k))
+}
+
+/// The build log's line for a declared `ARG` that isn't passed.
+pub fn dropped_arg_line(name: &str) -> String {
+    format!("ARG {name} gets no value: the name steers the build's own tools, so it's never a build argument; its value is a secret mount (RUN --mount=type=secret,id={name},env={name} …)")
 }
 
 /// The names a Dockerfile's `ARG` lines declare (`ARG A`, `ARG B=default C`).
@@ -889,14 +906,14 @@ mod tests {
             priority: true,
             remote_layers: None,
         };
-        assert_eq!(build_args(&job), ["NPM_TOKEN", "A"]);
+        assert_eq!(build_args(&job), (vec!["NPM_TOKEN".to_string(), "A".to_string()], vec!["LD_PRELOAD".to_string()]));
         job.own_dockerfile = false;
-        assert!(build_args(&job).is_empty());
+        assert_eq!(build_args(&job), (Vec::new(), Vec::new()));
         std::fs::remove_dir_all(dir).unwrap();
         for n in ["BASH_ENV", "ld_preload", "GODEBUG", "DOCKER_HOST", "SSL_CERT_FILE", "PATH", "glibc_tunables", "PS0", "Prompt"] {
             assert!(steers_a_process(n), "{n}");
         }
-        for n in ["NPM_TOKEN", "GOOGLE_API_KEY", "LOCATION", "DATABASE_URL"] {
+        for n in ["NPM_TOKEN", "GOOGLE_API_KEY", "LOCATION", "DATABASE_URL", "GIT_SHA", "git_commit"] {
             assert!(!steers_a_process(n), "{n}");
         }
     }

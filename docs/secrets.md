@@ -1145,7 +1145,15 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   variables) stay sealed with the previous key until they're set again. So keep
   `ROLL_SECRET_KEY_PREVIOUS` set after roll secrets reports `"resealed": all`: drop it only once
   each of those was written again, or when losing what wasn't (people enrol their authenticator
-  again, owners enter their keys again) is the point, as after a leak.
+  again, owners enter their keys again) is the point, as after a leak. roll apps is the exception
+  to "written again": every deployment it keeps holds a sealed copy of its variables as they went
+  live (what a rollback restores), and those are never written again; nor are registry and Git
+  logins, notification targets, link credentials and unsubscribe signatures until someone sets
+  them. Its sealed values carry no key id, so nothing can count what's left. Keep the previous key
+  for as long as roll apps keeps any deployment older than the rotation (its newest 10 per
+  environment, `ROLL_APPS_KEEP_DEPLOYMENTS`) and every one of those other values hasn't been set
+  again: without it, an environment whose variables include one sealed under it fails its
+  listing and its deploys, and every older rollback fails.
 - **A wrong key serves nothing.** A deployment key that opens none of the store's data keys (a
   typo, or a rotation without `ROLL_SECRET_KEY_PREVIOUS`) is refused at start: every roll secrets
   route answers 503 `wrong_key` saying so, and no digest or issuer key is made under it. Restart
@@ -7095,12 +7103,18 @@ certificate):
   rest, least recently checked first, each node claiming a batch of its own. Either compares the
   sync's environment `digest` (the hash `roll run --watch` polls) with the sync's
   `last_digest`. A sync whose digest moved is claimed with a compare-and-swap on its
-  `running_until` (5 minutes), so two nodes never push one sync at once. Each claim is a new
+  `running_until` (5 minutes), so two nodes never push one sync at once. The push renews its hold
+  every minute while it runs (a compare-and-swap on its generation), so a long first push (a
+  thousand Key Vault secrets) is never overtaken; only a push whose node stopped is, once its last
+  hold ends. Each claim is a new
   `generation`, and a push records its outcome only while the sync still has it: one that outlived
   its hold and was overtaken never overwrites the newer push's record. Its values may still have
   reached the target after the newer one's, so it counts as `lost`, the sync is due at once, and
   the next push sends every key again. A new sync first pushes
-  within seconds. `POST …/syncs/{id}/run` pushes now, every key, whatever the digest says. The
+  within seconds. `POST …/syncs/{id}/run` queues a push of every key, whatever the digest says,
+  and answers at once (202, the sync with `queued: true`): the 2-second pass pushes it on any node,
+  so a slow target never holds the request, and `GET …/syncs` shows it `queued` until then, and
+  `last_synced_at` or `error` after. It ends a failing sync's wait too. The
   2-second pass takes only the syncs a change marked; a credential changed where roll doesn't see
   it (SQL, a product's own automation) reaches syncs at the next 30 s sweep, through the digest.
 - **Only what changed.** A sync remembers a stamp per name it pushed (the secret's id, version,
@@ -7115,10 +7129,15 @@ certificate):
   deployment's own token. A workload identity's login can't make one (400). Syncs an admin's
   session made before this are `operator` and stay so: health flags them (`operator_made`). So a reference to an environment its creator can't reveal stays unresolved. Every push is
   audited as `sync.push` by `sync:<id>`, with the keys it pushed or removed (roll's names, without
-  the prefix) and never a value; a push that fails is audited too.
+  the prefix) and never a value; a push that fails is audited too, once per new error (below).
 - **Errors** name keys and the target, never a value: `github owner/app: 404 Not Found`,
   `DB_URL: ${staging.X} doesn't exist`. A failed push keeps the previous `last_digest` and is tried
-  again after 5 minutes. Deleting a sync leaves what it pushed at the target (a certificate sync
+  again after 5 minutes, then after twice as long each failure in a row, up to 6 hours (longer when
+  the platform asked for it: `Retry-After`). It's audited as `sync.push` and sent as `sync.failed`
+  once per change: its first failure, or an error other than the last one; the same error again is
+  only counted. A sync that has failed for 24 hours pauses (`paused_why: "failing since …"`), once
+  more audited and sent, shows on Health (`sync_stopped`), and waits for an admin to resume it
+  (`PATCH …/syncs/{id}`) once it's fixed. A push that succeeds clears the count. Deleting a sync leaves what it pushed at the target (a certificate sync
   can remove its certificate: "Getting certificates where TLS terminates"). Deleting its
   environment or project deletes the sync.
 - **Deleting its folder stops it.** Its next push would find the folder empty and remove every name
@@ -7136,8 +7155,20 @@ certificate):
   own side (roll search: who may change the cluster), and `reveal` on the folder is enough to make,
   run or delete one, as reading the value and pasting it there would be; `admin` may delete one
   too (it doesn't include `reveal`, and stopping a sync sends nothing).
-- **Who.** Creating, deleting and running a sync need `admin` on its environment: it sends values
-  out of roll. Listing needs `read` and shows the syncs of environments the caller can read.
+- **Who.** Creating, editing, deleting and running a sync need `admin` on its environment: it
+  sends values out of roll. Listing needs `read` and shows the syncs of environments the caller can
+  read.
+- **Editing.** `PUT …/syncs/{id}` (`roll secrets syncs edit`) replaces a sync's `target`, `keys`,
+  `prefix`, `template` and `keep_removed`, checked as making one is, and keeps its id: its subject
+  (which a cloud's trust names) and its audit trail stay, as Doppler's and Infisical's edits do.
+  Its kind, environment and folder stay too (make another sync for another folder). A URL shown by
+  host only (`https://hooks.example.com/…`) keeps the one the sync has. Its credentials are pinned
+  as they are then (below). A target that writes somewhere else (another `place`) leaves what the
+  sync made at the old one as deleting it would (a tombstone a sync made again there adopts) and
+  starts with nothing of its own at the new one; the same place keeps its names, and a key the
+  edit leaves out is removed there at the next push, as `keys` does. 409 `running` while a push
+  holds it; it's due at once, and audited as `sync.update` naming what changed. A product's own
+  kind is edited by its product (400).
 - **Only what roll made.** roll never overwrites, narrows or deletes a variable or secret at a
   target that it didn't make, on every kind. A sync records the names it created there (`made`,
   kept whatever a push's outcome; a sync from before the record counts the names it had pushed).
@@ -7151,7 +7182,18 @@ certificate):
   syncs once that variable is gone there. A removed key is deleted only if the sync made it. Kinds
   that keep a mark at the target instead (`managed-by=roll-secrets` on Google's, Key Vault's, App
   Configuration's, Secrets Manager's, Vault's and Kubernetes' objects, Terraform Cloud's
-  description) go by the mark. A `webhook` or `notify` sync writes nothing of anyone's.
+  description) go by the mark, and beside it they write the sync's own, `roll-sync=<mark>` (32 hex
+  digits of the project and the sync's place: its kind, environment, folder and target; Kubernetes'
+  label `roll.sh/sync`, Terraform Cloud's description `managed by roll secrets (roll-sync <mark>)`):
+  an object with another sync's mark (staging's and production's syncs writing to one Key Vault, two
+  projects sharing a cluster's Secret) is another sync's, never written or deleted, and named under
+  "not synced" ("exists and another roll sync made it"). A sync made again at the same place, or
+  edited back to it, has the same mark. An object with the old mark alone (made before) counts as
+  the sync's that writes it; Key Vault, App Configuration, Kubernetes and Terraform Cloud write
+  their marks again on each write, so it takes the new one then. A kind writing one name per object
+  (Google, Key Vault, App Configuration, Terraform Cloud) skips a name it may not write and pushes
+  the rest; one writing one object (Secrets Manager, Vault, Kubernetes) fails the push with the
+  reason, since nothing could be pushed. A `webhook` or `notify` sync writes nothing of anyone's.
 - **A sync made again.** A sync's record is per sync, so one made again (the remedy for a stopped
   sync, Terraform replacing a sync on any edit, a restore) would otherwise refuse every name its
   predecessor made, and a rotated value would never reach the target. So deleting a sync keeps the
@@ -7237,10 +7279,32 @@ A platform's own credential is never in the sync. The target names **keys of the
 environment and folder** that hold it (`token_key`; for AWS `access_key_id_key` and
 `secret_access_key_key`, an IAM user's key the team stores, not a roll bucket's managed key).
 AWS, Google and Azure don't need one: see "Syncing without a cloud key".
-They are resolved at each push like any value (references work), never pushed themselves (they're
+They are resolved at each push, never pushed themselves (they're
 left out of the synced keys, and `keys` can't list them), and never stored, logged or put in an
 error. A credential key that isn't set, is empty or doesn't resolve fails the push with an error
-naming it. The calls go to the platforms' fixed hosts (`api.vercel.com`, `api.cloudflare.com`,
+naming it.
+
+**Who chooses a credential.** A credential decides where a sync's values go: whose AWS account a
+Secrets Manager secret is made in, which Vercel team a project name means, which CA a Vault or
+Kubernetes sync's TLS trusts. So it's only what whoever may make the sync (`admin` on its folder)
+chose, never what anyone who may write the key decided:
+
+- It's a key of the sync's own environment and folder, set as a value: one imported (another
+  project's export included) or inherited from a base fails the push ("comes from …"), and so
+  does a reference (`${…}`), since whoever writes where it points would choose. Preview counts
+  such a credential as missing.
+- Its version is pinned (`cred_pins`: the secret's id and version, never a value) when the sync
+  is made, edited or resumed, as the admin doing so sees it. A version written since counts only
+  when its writer (`updated_by`, or for a linked key whoever linked it, whose link's rotations
+  they chose) is a person, a token or the operator that may make the sync now; it's pinned at
+  that push. A sync from before pins counts a version written before the sync was made.
+- Any other version (a `write`-only token rotating `AWS_*`, a key-scoped rule, an answer to a
+  secret request, a change request applied as its requester) pushes nothing: the sync pauses with
+  `paused_why` naming the key and who changed it ("TOKEN, the vercel sync's credential, was changed
+  by token:tok_…, who may not make this sync…"), audited once and sent as `sync.failed`, shown on
+  Health (`sync_stopped`), until an admin resumes it (`PATCH …/syncs/{id}`), which pins what's
+  there then. Infisical's App Connections and Doppler's integrations keep a platform credential
+  as an admin-managed object for the same reason. The calls go to the platforms' fixed hosts (`api.vercel.com`, `api.cloudflare.com`,
 `ssm.<region>.amazonaws.com`; `region` is `[a-z0-9-]`), with timeouts, no redirects and at most
 1 MiB of an answer read; an error carries the platform's status and error code, never its message.
 
@@ -9318,8 +9382,9 @@ isn't in the workspace is 404.
 | `POST /syncs` | `NewSync` | 201 `Sync & {signing_secret?}` (shown once; `admin`) |
 | `POST /syncs/preview` | `NewSync` | `{names, credentials, missing_credentials, unknown_keys}`: what it would push, before it exists (`admin`; names only, the platform isn't called) |
 | `DELETE /syncs/{id}` | `?remove=true` (certificate kinds) | 204 (`admin`). With `remove=true` the certificate it pushed is deleted at the target first: 409 `in_use` when ACM refuses one in use, 502 for another failure (both keep the sync, with the error); 400 for a kind that pushes values |
-| `PATCH /syncs/{id}` | `{paused}` | `Sync`: pause or resume, with what running the kind needs (`admin`; `reveal` for a product's kind) or `admin`. Resuming one a cut-off paused is `admin` only; it's due at once |
-| `POST /syncs/{id}/run` | | `Sync` after pushing every key (`admin`; 409 `running` while another push holds it) |
+| `PATCH /syncs/{id}` | `{paused}` | `Sync`: pause or resume, with what running the kind needs (`admin`; `reveal` for a product's kind) or `admin`. Resuming one roll or a cut-off paused (`paused_why`) is `admin` only; resuming pins its credentials' versions as they are; it's due at once |
+| `PUT /syncs/{id}` | `{target, keys?, prefix?, template?, keep_removed?}` | `Sync`: its definition edited under its id, checked as `POST /syncs` checks one (`admin`; 400 for a product's kind; 409 `running` while a push holds it); due at once ("Editing") |
+| `POST /syncs/{id}/run` | | 202 `Sync` with `queued: true`: a push of every key, made by the next pass (`admin`; 409 `paused`) |
 | `GET /v1/secrets/shares/{id}` (public) | | `{note, views_left, expires_at}` |
 | `POST /v1/secrets/shares/{id}/open` (public) | | `{ciphertext}` (one open used) |
 | `POST /environments/{env}/value-requests?path=` | `NewValueRequest` | 201 `ValueRequest` with its `token` (`rlq_…`, only here) and `link` (`write` on the folder) |
@@ -9589,6 +9654,8 @@ type Sync = {
   signed: boolean; created_at: number; created_by: string;
   remote_id?: string; // a certificate kind's: the ACM ARN, Key Vault version or Cloudflare id it pushed to
   subject?: string; // a federated one's (Google, Azure without a stored key): the subject its trust names, roll-secrets:<project>:sync:<id>
+  paused_at: number | null; paused_why: string | null; // paused by an admin, a cut-off, roll (a credential changed by who may not make it, a day of failing)
+  queued?: true; // a run …/run queued that hasn't pushed yet
 };
 type NewSync = { environment: string; path?: string; kind: string; target: Record<string, unknown>; keys?: string[]; prefix?: string; template?: string; keep_removed?: boolean };
 type SyncKind = { kind: string; label: string; values: boolean; signed: boolean; certificate: boolean; fields: { name: string; label: string; required: boolean; placeholder: string }[] }; // certificate: keys names one managed pki key
@@ -9642,9 +9709,11 @@ audit_keys(kid PK, sealed_dek, private BLOB, x, legacy, created_at, retired_at, 
       -- legacy: issuer kids whose RS256 digests from before it count
 syncs(id PK, project_id, env_id, path, kind, target, keys, prefix, secret BLOB, status, error,
       last_digest, state, last_synced_at, running_until, retry_at, checked_at, created_at, created_by,
-      remote_id)
+      remote_id, cred_pins, failures, failing_since, forced)
       -- secret: the sealed signing secret; state: {name: stamp} of what was pushed (no values);
-      -- remote_id: what a certificate kind's target calls what it pushed (an ARN, an id)
+      -- remote_id: what a certificate kind's target calls what it pushed (an ARN, an id);
+      -- cred_pins: {key: "<secret id>:<version>"} of the credentials it pushes with; failures,
+      -- failing_since: its failed pushes in a row (backoff, the pause); forced: a queued …/run
 value_requests(id PK, project_id, env_id, path, keys, note, public_key, seal_key BLOB, answers_left,
       created_by, created_at, expires_at, answered_at, cancelled_at, outcome)
       -- seal_key: the request's X25519 secret key, sealed with the data key; NULL once it closes

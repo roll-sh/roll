@@ -199,7 +199,7 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{P}/value-requests/{{id}}"), axum::routing::delete(cancel_value_request))
         .route(&format!("{P}/syncs"), get(list_syncs).post(create_sync))
         .route(&format!("{P}/syncs/preview"), post(preview_sync))
-        .route(&format!("{P}/syncs/{{id}}"), axum::routing::delete(delete_sync).patch(update_sync))
+        .route(&format!("{P}/syncs/{{id}}"), axum::routing::delete(delete_sync).patch(update_sync).put(edit_sync))
         .route(&format!("{P}/syncs/{{id}}/run"), post(run_sync))
         // Public: a share's link (docs/secrets.md, "Sharing a value once").
         .route("/v1/secrets/shares/{id}", get(peek_share))
@@ -2282,6 +2282,13 @@ async fn update_sync(State(s): S, Who(c): Who, Path((project, id)): Path<(String
     Ok(ok(blocking(s, move |s| s.update_sync(&project, &id, ch, &c)).await?))
 }
 
+async fn edit_sync(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let e: crate::SyncEdit = body(&b)?;
+    Ok(ok(blocking(s, move |s| s.edit_sync(&project, &id, e, &c)).await?))
+}
+
+/// 202: queued for the next pass; `GET …/syncs` shows it `queued` until it pushed.
 async fn run_sync(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>) -> crate::Result<Response> {
-    Ok(ok(blocking(s, move |s| s.run_sync(&project, &id, &c)).await?))
+    let v = blocking(s, move |s| s.run_sync(&project, &id, &c)).await?;
+    Ok((StatusCode::ACCEPTED, axum::Json(v)).into_response())
 }

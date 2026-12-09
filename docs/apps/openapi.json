@@ -6771,7 +6771,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/volume/backups/{bid}/restore": {
       "post": {
-        "description": "Answers `Backup` (the volume as it was; what's there now backed up first under this environment's name; the environment asleep meanwhile). A MySQL, MongoDB or RabbitMQ template's server is then set to this environment's variables once it runs on the restored files (its administrator and link user given their passwords; root signs in with this environment's password, else the backup environment's), by the pass every 10 s, tried again while it fails, and audited as `audit.template.converged`.",
+        "description": "Answers `Backup` (the volume as it was; what's there now backed up first under this environment's name; the environment asleep meanwhile). A MySQL, MongoDB or RabbitMQ template's server is then set to this environment's variables once it runs on the restored files (its administrator and link user given their passwords; root signs in with this environment's password, else the backup environment's), by the pass every 10 s, tried again while it fails (8 tries at most; the backup environment's administrator is read once, at the restore, and kept sealed until then), and audited as `audit.template.converged`.",
         "operationId": "postServicesIdEnvironmentsEnvVolumeBackupsBidRestore",
         "parameters": [
           {
@@ -6811,7 +6811,7 @@
         },
         "responses": {
           "200": {
-            "description": "`Backup` (the volume as it was; what's there now backed up first under this environment's name; the environment asleep meanwhile). A MySQL, MongoDB or RabbitMQ template's server is then set to this environment's variables once it runs on the restored files (its administrator and link user given their passwords; root signs in with this environment's password, else the backup environment's), by the pass every 10 s, tried again while it fails, and audited as `audit.template.converged`"
+            "description": "`Backup` (the volume as it was; what's there now backed up first under this environment's name; the environment asleep meanwhile). A MySQL, MongoDB or RabbitMQ template's server is then set to this environment's variables once it runs on the restored files (its administrator and link user given their passwords; root signs in with this environment's password, else the backup environment's), by the pass every 10 s, tried again while it fails (8 tries at most; the backup environment's administrator is read once, at the restore, and kept sealed until then), and audited as `audit.template.converged`"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -6821,7 +6821,7 @@
         "tags": [
           "services"
         ],
-        "x-roll-action": "delete (it replaces the volume's files); with `from`, reveal on that environment too"
+        "x-roll-action": "delete (it replaces the volume's files); with `from`, reveal on that environment too (the gate decides it, an approval included)"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/wake": {
