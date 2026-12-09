@@ -292,6 +292,12 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tower::ServiceExt;
 
+    /// A signed-in person's session grant, as rolld's gate puts it beside their request on a
+    /// route roll-access decides (every one but the ticket's).
+    fn session_grant(who: &str) -> roll_auth::Grant {
+        roll_auth::Grant { id: "ses_1".into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(roll_auth::scope::Scope(Vec::new())), user: Some(format!("usr_{who}")), ask_otherwise: false, consented: false }
+    }
+
     /// roll code, with no changes; `github`: the GitHub repository acme/web mirrors through a
     /// connected link, as a test sets it.
     #[derive(Default)]
@@ -570,6 +576,8 @@ mod tests {
         let attach = |who: &str, through: &str| {
             let mut req = Request::post(format!("/v1/previews/{id}/notes/rev_1/requests")).header(header::CONTENT_TYPE, "application/json").body(axum::body::Body::from(serde_json::json!({ "through": through }).to_string())).unwrap();
             req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            // As rolld's gate sends it: roll-access decided this route by their role.
+            req.extensions_mut().insert(session_grant(who));
             send(req)
         };
         assert!(matches!(engine.attach_requests(&id, "rev_1", &through, Some(&["bob".to_string()])).await, Err(crate::Error::Forbidden(_))), "someone else's note");
