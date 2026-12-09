@@ -755,16 +755,16 @@ function Form({
         )}
         {s.github.screenshot && <Flows projectId={projectId} />}
         {s.github.screenshot && (
-          <Field label="Flows in other browsers" note="Each flow replayed in Firefox and WebKit too, each in a run of its own on a fresh copy of the data, its checkpoints compared with main's in that browser. Each browser is one more run: about as long again.">
-            <div className="flex gap-4">
-              {(["firefox", "webkit"] as const).map((b) => (
+          <Field label="Flows in other browsers" note="Each flow replayed in Firefox and WebKit too, or in WebKit at a phone's size, each browser in runs of its own on fresh copies of the data, its checkpoints compared with main's in that browser and size. The runs go side by side with Chromium's, so a browser adds little time; each run's containers are charged. At a phone's size a step on what only a desktop shows fails, saying so.">
+            <div className="flex flex-wrap gap-x-4 gap-y-1">
+              {(["firefox", "webkit", "webkit-phone"] as const).map((b) => (
                 <label key={b} className="flex items-center gap-1.5 text-[12px] text-soft">
                   <input
                     type="checkbox"
                     checked={(s.github.flow_browsers ?? []).includes(b)}
                     onChange={(e) => set("github", { ...s.github, flow_browsers: e.target.checked ? [...(s.github.flow_browsers ?? []).filter((x) => x !== b), b] : (s.github.flow_browsers ?? []).filter((x) => x !== b) })}
                   />
-                  {b === "firefox" ? "Firefox" : "WebKit"}
+                  {b === "firefox" ? "Firefox" : b === "webkit" ? "WebKit" : "WebKit, phone"}
                 </label>
               ))}
             </div>

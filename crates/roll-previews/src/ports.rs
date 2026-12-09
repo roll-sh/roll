@@ -574,6 +574,10 @@ pub struct ShotOptions {
     /// `firefox`, `webkit`): its pages are `flow:<name>.<n>@<engine>`, and nothing else is taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
+    /// The most it may take (ms), under its own budget: a flows' run's, what's left of its
+    /// screenshot run's flows' time ([`crate::flows::FLOWS_STAGE`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within_ms: Option<u64>,
 }
 
 /// A screenshot run's sign-in (`github.login`) with its `$NAME`s in place: it may hold a

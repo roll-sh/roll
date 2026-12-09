@@ -789,7 +789,7 @@ pub struct PreviewVisualReview {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreviewFlowResult {
     pub name: String,
-    /// The engine it replayed in, when not Chromium (`firefox`, `webkit`): each engine's replay
+    /// The engine it replayed in, when not Chromium (`firefox`, `webkit`, `webkit-phone`): each engine's replay
     /// is a result of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
@@ -807,6 +807,10 @@ pub struct PreviewFlowResult {
     /// them flaky (the change may have made it slower; said, never held).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steady_on_main: Option<u32>,
+    /// Not replayed at this head (nothing its run starts from changed since): the head whose
+    /// result it keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_from: Option<String>,
 }
 
 /// A visual review's entry (`pages[].path`) for the stories the change touched that the run

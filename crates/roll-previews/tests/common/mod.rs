@@ -558,6 +558,10 @@ pub struct FakeApps {
     /// Each flows' run: its preview, the service it ran as (`web@flows` on copies), its engine
     /// (`None`: Chromium) and its flows' names.
     pub flow_runs: Mutex<Vec<FlowRunAsked>>,
+    /// How long each flows' run takes (ms; 0: at once), and the most that ran side by side.
+    pub flow_ms: std::sync::atomic::AtomicU64,
+    pub flows_now: AtomicUsize,
+    pub flows_peak: AtomicUsize,
     /// The other browsers' run fails (no `browser:` pages come back).
     pub no_browsers: std::sync::atomic::AtomicBool,
     /// A page whose picture isn't `shot`'s, by its entry (`flow:checkout.1`).
@@ -784,6 +788,13 @@ impl Apps for FakeApps {
         if !opts.flows.is_empty() {
             self.flows.lock().push((preview.to_string(), opts.flows.clone()));
             self.flow_runs.lock().push((preview.to_string(), service.to_string(), opts.engine.clone(), opts.flows.iter().map(|f| f.name.clone()).collect()));
+            let ms = self.flow_ms.load(Ordering::SeqCst);
+            if ms > 0 {
+                let now = self.flows_now.fetch_add(1, Ordering::SeqCst) + 1;
+                self.flows_peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                self.flows_now.fetch_sub(1, Ordering::SeqCst);
+            }
         }
         // On roll's runtime a run on a copy (`web@flows`) starts with what the engine gives it.
         let mut vars = Vars::new();

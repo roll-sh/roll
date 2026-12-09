@@ -1362,10 +1362,11 @@ impl Engine {
         // preview serves; a failure there is the run's.
         let flows_base = crate::ports::ShotOptions { hide: hide.clone(), login: login.clone(), ..Default::default() };
         let flows_shot = if ran_flows.is_empty() { Ok(None) } else { self.flows_shot(r, &flows, &flows_base, &engines).await.map(Some) };
-        // What each service's flows ran on.
-        let flows_data = match &flows_shot {
-            Ok(Some(f)) => f.data.clone(),
-            _ => Vec::new(),
+        // What each service's flows ran on; the checkpoints kept from an earlier head (their
+        // runs not replayed: nothing they start from changed), and the runs that passed whole.
+        let (flows_data, flows_kept, flows_passed) = match &flows_shot {
+            Ok(Some(f)) => (f.data.clone(), f.kept.clone(), f.inputs.clone()),
+            _ => (Vec::new(), Vec::new(), Vec::new()),
         };
         let data_of = |f: &crate::flows::FlowRun| -> (bool, Option<String>) {
             let svc = f.service.as_deref().unwrap_or(&first.name);
@@ -1431,7 +1432,7 @@ impl Engine {
                 // Another browser's page, or a flow's checkpoint, only when this run took it: a
                 // failed browsers' or flows' run leaves no older picture behind to be compared and
                 // reviewed as this head's.
-                let took = |k: &String| !(k.starts_with("browser:") || k.starts_with("flow:")) || pages.iter().any(|p| p.path == *k);
+                let took = |k: &String| !(k.starts_with("browser:") || k.starts_with("flow:")) || pages.iter().any(|p| p.path == *k) || flows_kept.contains(k);
                 // The stories this run took (or kept): a story gone from Storybook goes.
                 let stories: Vec<String> = pages.iter().filter(|p| p.path.starts_with("story:")).map(|p| p.path.clone()).collect();
                 let wanted: Vec<String> = entries.iter().cloned().chain(width_keys.iter().cloned()).chain(own_keys.iter().filter(|k| took(k)).cloned()).chain(stories).collect();
@@ -1445,19 +1446,19 @@ impl Engine {
                 // Each checkpoint with what it shows (its flow's steps up to it, the flows before it
                 // and the data it ran on), so it's compared only with main's that started the same
                 // way; and each flow's run: whether it failed and where, what its checkpoints said.
-                // The flows before it are its service's (a run is one service's), in the engine's run.
+                // The flows before it are its run's (one share of its service's), in the engine's run.
                 for p in pages.iter_mut() {
                     if let Some(key) = crate::flows::flow_key(&p.path)
                         && let Some(i) = ran_flows.iter().position(|f| f.name == key.name)
                     {
                         let f = &ran_flows[i];
-                        let before: Vec<crate::flows::FlowRun> = ran_flows[..i].iter().filter(|g| g.service == f.service).cloned().collect();
-                        p.report.flow = Some(f.digest(key.k, &before, data_of(f).0, key.engine));
+                        p.report.flow = Some(f.digest(key.k, &crate::flows::before_in_run(&ran_flows, i), data_of(f).0, key.engine));
                     }
                 }
                 let at = self.store.now_ms().unwrap_or_default();
                 let main = self.is_main(r).await;
-                for f in &ran_flows {
+                // A flow not replayed keeps its last run, as its checkpoints are kept.
+                for f in ran_flows.iter().filter(|f| !f.pages().iter().any(|k| flows_kept.contains(k))) {
                     let checkpoints = f.pages().into_iter().map(|page| crate::flows::CheckpointRun { step: pages.iter().find(|p| p.path == page).and_then(|p| p.report.step.clone()), page }).collect();
                     let failed = crate::flows::LastRun::failure(&pages, f, None);
                     // Replayed once more after its first try failed on timing: how that went.
@@ -1478,10 +1479,16 @@ impl Engine {
                     }
                 }
                 let (store, id, head) = (self.store.clone(), r.id.clone(), r.build().to_string());
+                // Which runs passed whole: never naming checkpoints this run replaces (cleared
+                // first, so a crash between leaves every run to replay at the next head).
+                let _ = self.store.set_runtime_fact::<Vec<super::flows::FlowsPassed>>(&r.id, super::flows::FLOWS_PASSED, None);
                 // One transaction: a comparison never sees the picture without its checks and pages.
                 let kept = tokio::task::spawn_blocking(move || store.keep_shot(&id, &head, &shot, &pages, &wanted).is_ok())
                 .await
                 .unwrap_or(false);
+                if kept && r.change_id.is_some() && !flows_passed.is_empty() {
+                    let _ = self.store.set_runtime_fact(&r.id, super::flows::FLOWS_PASSED, Some(&flows_passed));
+                }
                 if kept && r.change_id.is_some() {
                     self.compare_with_default_branch(r).await;
                     // Stories main's preview hasn't: it takes them (once per set at its head).

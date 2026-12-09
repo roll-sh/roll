@@ -361,17 +361,20 @@ export interface FlowResultLine {
   retried?: string | null;
   /** Flaky here where main never was: how many of main's runs of its steps there are, none flaky. */
   steady_on_main?: number | null;
+  /** Not replayed at this head (nothing its run starts from changed since): the head whose result it keeps. */
+  kept_from?: string | null;
 }
 
 /**
  * Each flow's result at a change's head (docs/previews.md, "Flows"): passed; failed at a step,
  * where main's same steps don't (red: its checkpoint waits for a review); broken on main (it fails
  * the same way there: not the change's, and it holds nothing); stopped by roll before a value to
- * give; or flaky (it failed on timing and passed when replayed once more: it holds nothing).
- * Nothing when every flow passed.
+ * give; or flaky (it failed on timing and passed when replayed once more: it holds nothing). A flow
+ * not replayed at this head (nothing its run starts from changed) says whose result it keeps.
+ * Nothing when every flow passed at this head.
  */
 export function FlowResults({ flows, branch }: { flows: FlowResultLine[]; branch: string }) {
-  if (flows.every((f) => f.state === "passed")) return null;
+  if (flows.every((f) => f.state === "passed" && !f.kept_from)) return null;
   return (
     <ul aria-label="Flows" className="mt-1 space-y-0.5 text-[11.5px]">
       {flows.map((f) => (
@@ -388,6 +391,7 @@ export function FlowResults({ flows, branch }: { flows: FlowResultLine[]; branch
                 : f.state === "stopped"
                   ? `stopped: ${f.why}`
                   : "passed"}
+          {f.kept_from && <span className="text-subtle"> at {f.kept_from.slice(0, 7)}, not replayed since: nothing its run starts from changed</span>}
         </li>
       ))}
     </ul>

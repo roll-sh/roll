@@ -500,6 +500,8 @@ export interface PageCheck {
   play_step?: string | null;
   /** Why it wasn't compared with main's (a flow's checkpoint main hasn't replayed with the same steps): never under review for it. */
   base_none?: string | null;
+  /** A flow's checkpoint not replayed at the screenshot's head (nothing its run starts from changed): the head it was taken at. */
+  kept_from?: string | null;
 }
 
 /** The visual review's entry for the stories a change touched that its run didn't take. */
@@ -1025,6 +1027,8 @@ export interface FlowResult {
   stop?: string | null;
   retried?: FlowFailure | null;
   steady_on_main?: number | null;
+  /** Not replayed at this head (nothing its run starts from changed since it passed there): the head whose result it keeps. */
+  kept_from?: string | null;
 }
 
 /** A project's flow (`GET …/projects/{project}/flows`): steps a team member took, from a
@@ -1067,11 +1071,11 @@ export interface PreviewFlow {
 }
 
 /** The engines flows may replay in besides Chromium (`github.flow_browsers`). */
-export type FlowEngine = "firefox" | "webkit";
+export type FlowEngine = "firefox" | "webkit" | "webkit-phone";
 
 /** How an engine is named in a sentence: "" for Chromium. */
 export function inEngine(engine?: FlowEngine | null): string {
-  return engine === "firefox" ? " in Firefox" : engine === "webkit" ? " in WebKit" : "";
+  return engine === "firefox" ? " in Firefox" : engine === "webkit" ? " in WebKit" : engine === "webkit-phone" ? " in WebKit at a phone's size" : "";
 }
 
 /** A make, change or delete of a project's flow. */
@@ -1087,7 +1091,7 @@ export interface FlowLogEntry {
 /** A flow checkpoint's page (`flow:checkout.2`, `flow:checkout.2@firefox` in another engine): its
  * flow, which checkpoint and the engine, else `null`. */
 export function flowPage(path: string): { name: string; n: number; engine: FlowEngine | null } | null {
-  const m = /^flow:([a-z0-9-]{1,40})\.([1-5])(?:@(firefox|webkit))?$/.exec(path);
+  const m = /^flow:([a-z0-9-]{1,40})\.([1-5])(?:@(firefox|webkit-phone|webkit))?$/.exec(path);
   return m ? { name: m[1], n: Number(m[2]), engine: (m[3] as FlowEngine | undefined) ?? null } : null;
 }
 

@@ -222,8 +222,12 @@ const stories = async (names) => {
 // sent_elsewhere?}), its picture to $OUT.<n>.png. Elements are found and assertions checked through
 // Playwright's locators, which run in its utility world (the page's DOM, none of its JavaScript),
 // as shot.js's run in roll's own world; a click is dispatched to the element as shot.js's
-// `el.click()` is, and typing sets the field's value as shot.js does.
-const FLOW_PAGE = /^flow:([a-z0-9-]{1,40})\.([1-5])@(firefox|webkit)$/;
+// `el.click()` is, and typing sets the field's value as shot.js does. `webkit-phone` is WebKit at a
+// phone's size (390 px wide, touch on): a flow recorded at a desktop's width acts there only on
+// what's shown, so a step on what only a desktop shows (a menu hidden at a phone's width) fails
+// at its step, saying so, never clicked through as an element hidden at that size.
+const FLOW_PAGE = /^flow:([a-z0-9-]{1,40})\.([1-5])@(firefox|webkit|webkit-phone)$/;
+const PHONE = { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true };
 const FLOW_PAGES = 40;
 const BLANK_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
 const flowsIn = async (name) => {
@@ -239,8 +243,9 @@ const flowsIn = async (name) => {
   const said = [];
   let browser = null;
   try {
-    browser = await pw[name].launch();
-    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const phone = name === "webkit-phone";
+    browser = await pw[phone ? "webkit" : name].launch();
+    const context = await browser.newContext(phone ? PHONE : { viewport: { width: 1280, height: 800 } });
     // What's still out, by request: when it was sent, by which document (`doc`: a main-frame
     // navigation starts another) and during which step (shot.js's `unanswered`, as Playwright
     // sees it); what was written to another origin (`elsewhere`); what went wrong (`errors`).
@@ -318,8 +323,16 @@ const flowsIn = async (name) => {
       let el = null;
       if (typeof target === "string") {
         const timeout = Math.max(Math.min(until, Date.now() + 5000) - Date.now(), 1);
-        el = page.locator(target).first();
-        if (!(await el.waitFor({ state: "attached", timeout }).then(() => true, () => false))) el = null;
+        // At a phone's size, only what's shown there: its first match with a box.
+        const all = page.locator(target);
+        el = phone ? all.filter({ visible: true }).first() : all.first();
+        if (!(await el.waitFor({ state: "attached", timeout }).then(() => true, () => false))) {
+          el = null;
+          // There, but hidden at a phone's width (a desktop's menu): said so, never acted on.
+          if (phone && (await all.count().catch(() => 0)) > 0) {
+            return { why: `${typeof s.click === "string" ? "click" : Array.isArray(s.type) ? "type" : "press"} ${target}: it isn't shown at a phone's size (390 px wide); the flow was recorded at a desktop's`, waited: true };
+          }
+        }
       }
       const said = (why) => (why ? { why, waited: !el } : null);
       if (typeof s.click === "string") {
@@ -472,7 +485,7 @@ const flowsIn = async (name) => {
   try {
     browsers = JSON.parse(process.env.BROWSERS || "[]").filter((b) => b === "firefox" || b === "webkit" || b === "webkit-phone");
   } catch {}
-  if (process.env.FLOWS) return flowsIn(browsers.find((b) => b === "firefox" || b === "webkit"));
+  if (process.env.FLOWS) return flowsIn(browsers[0]);
   if (process.env.STORY_IDS) return stories(browsers);
   for (const name of browsers) {
     let browser = null;
