@@ -34178,6 +34178,12 @@ check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALY
   table only read is never. Format 5's gains and costs apply to tables written through the
   memtable and compacted.
 
+**`cand/a356-19`** (plain dist, **r48** on `9538b9b509`; a projecting parallel scan of column blocks
+sends its columns flat, taken from the blocks): format 5's q14 **-15.9%** (1.155 -> 0.972 G), now
++0.6% against format 4's 0.966 G (the flip table had +20.7%); q13 -3.4 / -2.3%, the 22 -0.5%. Format 4
+is level (q14 -0.17% in exact counts). Left of the flip table's rows: the bulk DELETE, q05, the load,
+TPC-B-like. The default stays off.
+
 **`cand/a356-17`** (plain dist, **r42** on `b083147586`; a unique index's entries not compared, the
 lazy rows' run kept): range reads through an index with format 5, 1,000 rows -12.4%, 100 rows
 -6.6% (keyed reads with no waits). Against format 4 they are now level in pgbench's cells (r1000
@@ -34347,6 +34353,69 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Storage format 5: a hash join's build side (and every projecting parallel scan) takes its columns from the blocks into flat batches (`cand/a356-19`, agent 356)
+
+Measured on origin's `9538b9b509`. Builds, plain dist: **h25** that head, **r48** this candidate.
+BENCH "Storage format 5, cand/a356-19" has every cell. This is Step 2c: format 5's TPC-H q14 was
++20.7% against format 4 in the flip table (shipped build). Agent 362 (`exec/parscan.rs`) and agent
+352 (`ScanNode::projects` in `exec/scan.rs`) agreed the lines before the build.
+
+**Where it was** (a line-table build of `cand/a356-16`'s code, `-c 4000003`, 40 runs of q14):
+- q14 was +21% with format 5 (9,329 -> 11,311 samples). The lineitem rows' keyed fetch cost the
+  same in both formats.
+- The difference was the hash join's build side, the parallel scan of `part`:
+  - `ScanNode::projects` refused every scan of a store writing column blocks, so format 5's scan
+    went `run_rows_cols`;
+  - that decoded every column of every row (`Decode::row_cols`: `ColDir::decoded`, each string
+    a new `Arc<str>` after `from_utf8`), and `Narrow::shrink` cut the rows down: 2,765 + 694
+    samples;
+  - format 4's `run_rows_proj` sends the projected columns flat (`Msg::Flat`), repeated strings
+    shared (`Strings`): 1,540 samples.
+
+**What changed:**
+- `ScanNode::projects` no longer refuses a store writing column blocks, and loses its now unused
+  `ctx`.
+- `run_rows` sends a projecting reader of column blocks to **`run_rows_proj_cols`**: the same
+  `Msg::Flat` batches as `run_rows_proj` (exactly `cols.len()` plus the keys' values a row, rows
+  in scan order, `over` counted as it counts it, never `Msg::Rows`).
+  - A column block's row left unmade is taken from its columns, `cols` alone, by
+    `Decode::proj_cols_into`: a text's bytes from `ColDir::text_bytes` shared through `Strings`,
+    other kinds through `ColDir::decoded`, a column the block lacks as its `missing` value.
+  - A made row goes through `Decode::proj_made_into`, `proj_into`'s copy of its own.
+- `Reader::next_col_proj` is `next_col_row`'s sibling, taking the unmade row's work as a closure.
+  `run_rows_cols` keeps its own unchanged.
+- `PROJ_COL_ROWS` counts the rows taken from the columns, one add a run.
+- `Strings::get` is `#[inline(always)]`, as h25 had it inlined in `run_rows_proj`.
+- Under format 5 a projecting build side no longer goes through `Narrow::shrink` (agent 360's
+  note).
+
+**Format 4 is level, after two forms that weren't** ("a new caller un-inlines a helper"):
+- The first had the new path call `proj_into`, which then lost its inlining in `run_rows_proj`:
+  q14 with the switch off +0.85% in exact counts.
+- `#[inline(always)]` on it took that to +0.49%: `row::decode_cols_with`, specialised for
+  `proj_into`'s closure, was still a function of its own with two callers.
+- The new path's own `proj_made_into` (a closure of another type, so an instance of its own)
+  leaves `run_rows_proj` with `proj_into` inlined as before: -0.17% in exact counts.
+
+**Measured** (r48 against h25):
+- **Format 5 q14 -15.88%** in exact counts (3.4754 -> 2.9237 G a 3 runs). In gate2: -15.86 /
+  -15.91%, q13 -3.36 / -2.33%, the 22 -0.51 / -0.49%.
+- Format 5's q14 against format 4's is now +0.6% (0.972 against 0.966 G).
+- **Format 4**: q14 -0.17% in exact counts; the 22, the bulk script and the TPC-H-data reads
+  level in gate2.
+
+**Tests:**
+- `parallel_scan::flat_batches_of_column_blocks_match_serial` (agent 362's conditions):
+  - a table that a compaction put in column blocks, with a column added after its rows (the
+    older rows' value its default);
+  - read through a hash join's build side, aggregations not made in parts (`string_agg` shows
+    the rows' order; the floats are whole numbers and eighths, so a sum's order doesn't show),
+    the same spilling at 64 kB, and a sort;
+  - against the serial scan, the groupings as sets;
+  - with the switch on it asserts the rows were taken from the blocks' columns.
+- `parallel_scan`'s keyed test asserts its join's build side, over 400,000 rows, took them from
+  the blocks' columns (`PROJ_COL_ROWS`, where it counted `COL_ROWS` before).
 
 ## A parallel scan's rows read in place find only the columns the scan reads (`cand/a356-18`, agent 356)
 
