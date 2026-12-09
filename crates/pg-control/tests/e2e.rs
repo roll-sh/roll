@@ -2195,6 +2195,18 @@ async fn pooled_url_shares_backends() {
     let rows = c.query("SELECT g, repeat('x', 100) FROM generate_series(1, 200000) g", &[]).await.unwrap();
     assert_eq!(rows.len(), 200_000);
 
+    // A 4 MiB bytea parameter and a 4 MiB CopyData pass through in pieces, none held whole.
+    let blob = vec![7u8; 4 << 20];
+    c.batch_execute("CREATE TABLE blobs (b bytea)").await.unwrap();
+    c.execute("INSERT INTO blobs VALUES ($1)", &[&blob]).await.unwrap();
+    assert_eq!(c.query_one("SELECT length(b) FROM blobs", &[]).await.unwrap().get::<_, i32>(0), 4 << 20);
+    let sink = c.copy_in("COPY bulk FROM STDIN").await.unwrap();
+    futures::pin_mut!(sink);
+    let lines: String = (0..200_000).map(|i| format!("{i}\tname-{i:012}\n")).collect();
+    assert!(lines.len() > 4 << 20);
+    sink.send(bytes::Bytes::from(lines)).await.unwrap();
+    assert_eq!(sink.finish().await.unwrap(), 200_000);
+
     // A cancel reaches the query, and its backend isn't pooled again.
     c.batch_execute("BEGIN").await.unwrap();
     let pid: i32 = c.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
@@ -2211,7 +2223,7 @@ async fn pooled_url_shares_backends() {
     c.batch_execute("ROLLBACK").await.unwrap();
     let gone = format!("SELECT count(*) FROM pg_stat_activity WHERE pid = {pid}");
     wait_for("the cancelled backend to close", Duration::from_secs(10), || async { count(&su, &gone).await == 0 }).await;
-    assert_eq!(count(&c, "SELECT count(*) FROM bulk").await, 10_000);
+    assert_eq!(count(&c, "SELECT count(*) FROM bulk").await, 210_000);
 
     // A read replica's pooled URL, DISCARD ALL on a standby included.
     let replica = h.control.create_replica(&db.project.id, "main").await.unwrap();

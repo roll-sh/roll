@@ -22,8 +22,6 @@ use tracing::{debug, info};
 const AUTH_TIMEOUT: Duration = Duration::from_secs(60);
 /// `PG_MAX_SASL_MESSAGE_LENGTH`.
 const MAX_SASL: usize = 1024;
-/// The most one read takes.
-const READ_CHUNK: usize = 16 * 1024;
 /// The longest message the proxy reads whole from a backend while it logs in or resets.
 const MAX_SETUP_MESSAGE: usize = 64 * 1024;
 /// How long a reset may take before the backend is closed instead.
@@ -162,6 +160,7 @@ enum Event {
     Acquired(Result<Backend, Refusal>),
     Verdict(Option<Refusal>),
     Idle,
+    Retry,
     Killed,
 }
 
@@ -612,24 +611,12 @@ impl<R: Router> Proxy<R> {
             if flow == Flow::NeedBackend && relay.held.is_none() && acquiring.is_none() && verdict.is_none() && doomed.is_none() {
                 acquiring = Some(Box::pin(self.acquire(pooler, endpoint, key)));
             }
-            // Invariant A: the ledger holds what this connection has now, and each read takes room
-            // reserved for it first (none: no read, the backpressure).
-            relay.trim();
-            let flow = relay.flow_bytes();
-            relay.ledger.settle(flow);
-            let read_client = match relay.wants_client() && relay.ledger.reserve(READ_CHUNK) {
-                true => relay.read_cap() - relay.cin.len(),
-                false => 0,
-            };
+            let (read_client, read_backend) = relay.read_rooms();
             // Invariant B: a held backend that owes nothing waits on the client, under the proxy's
             // own limit whatever the client set `idle_in_transaction_session_timeout` to; except
             // while the backend isn't taking what's queued for it.
             let waits_on_client = relay.held.as_ref().is_some_and(|h| h.bout.len() < crate::relay::AHEAD) && !relay.backend_owes();
-            let backend_room = match relay.held.as_ref() {
-                Some(h) if relay.cout.len() < crate::relay::AHEAD || h.need > h.st.inbox.len() => crate::relay::AHEAD.max(h.need).saturating_sub(h.st.inbox.len()),
-                _ => 0,
-            };
-            let read_backend = if backend_room > 0 && relay.ledger.reserve(READ_CHUNK) { backend_room } else { 0 };
+            let awaiting_room = relay.awaiting_room();
             let event = tokio::select! {
                 r = client_io(&mut cr, &mut cw, &mut relay.cin, &relay.cout, read_client) => match r {
                     Ok(e) => e,
@@ -642,6 +629,8 @@ impl<R: Router> Proxy<R> {
                 r = opt(&mut acquiring) => Event::Acquired(r),
                 r = opt(&mut verdict) => Event::Verdict(r.ok().flatten()),
                 _ = tokio::time::sleep_until(quiet + idle_limit), if waits_on_client => Event::Idle,
+                // A message waiting for room to be read whole: asked again shortly.
+                _ = tokio::time::sleep(Duration::from_millis(50)), if awaiting_room => Event::Retry,
                 _ = shared.kill.notified() => Event::Killed,
             };
             if matches!(event, Event::ClientRead(1..) | Event::BackendRead(1..)) {
@@ -676,12 +665,12 @@ impl<R: Router> Proxy<R> {
                     let text = format!("terminating connection due to idle-in-transaction timeout (the pooled URL's, {}s)", idle_limit.as_secs());
                     break Some(error_response("25P03", &text));
                 }
-                Event::Idle => {}
+                Event::Idle | Event::Retry => {}
             }
         };
         drop(acquiring);
         // A backend still held goes back only if nothing is left half done on it.
-        if let Some(i) = io.take() {
+        if let Some(mut i) = io.take() {
             match relay.releasable() {
                 true => {
                     let st = relay.detach().expect("held");
@@ -689,6 +678,11 @@ impl<R: Router> Proxy<R> {
                 }
                 false => {
                     shared.current.lock().unwrap().target = None;
+                    // What the client sent before it went (a COMMIT, then Terminate) reaches
+                    // Postgres before the backend's socket closes, as it would directly.
+                    if let Some(h) = relay.held.as_ref().filter(|h| !h.bout.is_empty()) {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), i.w.write_all(&h.bout)).await;
+                    }
                 }
             }
         }
@@ -710,7 +704,7 @@ impl<R: Router> Proxy<R> {
 /// capacity it has.
 async fn client_io<S: AsyncRead + AsyncWrite>(r: &mut ReadHalf<S>, w: &mut WriteHalf<S>, cin: &mut BytesMut, cout: &BytesMut, room: usize) -> io::Result<Event> {
     tokio::select! {
-        n = async { cin.reserve(room.min(READ_CHUNK)); (&mut *r).take(room.min(READ_CHUNK) as u64).read_buf(cin).await }, if room > 0 => n.map(Event::ClientRead),
+        n = async { cin.reserve(room.min(crate::relay::READ_CHUNK)); (&mut *r).take(room.min(crate::relay::READ_CHUNK) as u64).read_buf(cin).await }, if room > 0 => n.map(Event::ClientRead),
         n = w.write(cout), if !cout.is_empty() => n.map(Event::ClientWrote),
         else => std::future::pending().await,
     }
@@ -722,7 +716,7 @@ async fn backend_io(io: Option<&mut Io>, held: Option<&mut crate::relay::Held>, 
     let inbox = &mut h.st.inbox;
     let bout = &h.bout;
     tokio::select! {
-        n = async { inbox.reserve(room.min(READ_CHUNK)); (&mut io.r).take(room.min(READ_CHUNK) as u64).read_buf(inbox).await }, if room > 0 => n.map(Event::BackendRead),
+        n = async { inbox.reserve(room.min(crate::relay::READ_CHUNK)); (&mut io.r).take(room.min(crate::relay::READ_CHUNK) as u64).read_buf(inbox).await }, if room > 0 => n.map(Event::BackendRead),
         n = io.w.write(bout), if !bout.is_empty() => n.map(Event::BackendWrote),
         else => std::future::pending().await,
     }

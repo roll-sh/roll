@@ -371,7 +371,8 @@ The limits, all per endpoint:
 | Idle backend kept | 60 s | rolld flag |
 | Idle inside a transaction | 60 s | rolld flag |
 | Named statements per client | 1,000 | rolld flag |
-| Bytes in rolld per client (statements may keep half) | 1 MiB | rolld flag |
+| Bytes in rolld per client (statements may keep half) | 32 MiB | rolld flag |
+| A named statement's text | 16 MiB | fixed |
 | Bytes in rolld per endpoint (statements may keep three quarters) | 128 MiB | rolld flag |
 
 `pool_size` on `PATCH /v1/endpoints/{id}` is a body field on a route that has an MCP tool
@@ -567,29 +568,52 @@ Two invariants hold by construction (the fourth review of #2174 asked for them, 
 rounds of patching cases each opened another; they're also at the top of `relay.rs`):
 
 - **A: one ledger per connection.** Every byte the proxy keeps for a client is charged to its
-  connection's ledger and so to the endpoint's budget: its buffers both ways, its held backend's,
-  the answers it's owed, its statements' names and texts with a fixed 192 bytes each (the unnamed
-  one's too, and the backend's copies). What's freed is given back: a `Close` (a client's `Close`
-  of the last name for a text closes the backend's copy too), a `DEALLOCATE`, a backend's
-  statements dropped at the reset. A read reserves its room (16 KiB) first; with none, the proxy
-  stops reading the client, and never ends it for being busy. Statements may keep half the
-  connection's 1 MiB and three quarters of the endpoint's 128 MiB, so there's always room for the
-  client's messages (a `Close` among them); past that a statement is refused with `54000`. A
-  client is ended only for one message larger than half its cap, which no Postgres client sends
-  whole (a `Parse` is kept whole up to 256 KiB for an unnamed statement; longer passes through).
-  So an endpoint's connections hold at most its budget, 128 MiB, plus their fixed structures (a
-  few KiB each).
+  connection's ledger and so to the endpoint's budget: its buffers both ways and its held
+  backend's; the answers it's owed and the statement texts its pending `Parse`s hold; its
+  statements' names and texts with a fixed 192 bytes each (the unnamed one's too, and the
+  backend's copies); the statement maps' capacity; the reported settings it was told. What's freed
+  is given back: a `Close` (a client's `Close` of the last name for a text closes the backend's
+  copy too), a `DEALLOCATE`, a backend's statements dropped at the reset, a buffer or map that a
+  large message or many statements grew, shrunk back once little is left in it.
+  - A client's read reserves its room (16 KiB) first; with none, the proxy stops reading the client
+    (backpressure), and never ends it for being busy.
+  - A message the proxy must read whole (a named `Parse`, which is kept to prepare again on
+    another backend; names; a `Describe` or `Close`) reserves its whole room when it's admitted,
+    beside what the client keeps; until that room is free nothing of it is read. A named
+    `Parse` over 16 MiB, or that can never fit beside what the connection keeps, is refused before
+    any of it is read: `ERROR 54000` naming its size, or `FATAL` inside a transaction. Every other
+    message (`Query`, `Bind` with its parameters, `CopyData`, an unnamed `Parse` over 256 KiB)
+    passes through to the held backend in pieces, under backpressure, whatever its size.
+  - A backend's read is never held back by the ledger: only its answers drain what the client is
+    owed, so holding them back could wait forever (a pgx or psycopg batch of thousands of
+    `Execute`s). What it adds is counted after the read, at most 32 KiB plus one 64 KiB message per
+    held backend, 100 of them: about 10 MiB past the budget, at most, per endpoint.
+  - Statements may keep half a connection's 32 MiB (and 1,000 of them) and three quarters of the
+    endpoint's 128 MiB, so there's always room for the client's messages, a `Close` among them;
+    past that a statement gets `54000`.
+  - So an endpoint's connections hold at most its budget, 128 MiB, plus the backends' reads above
+    and a few KiB of fixed structure each. The budget is per endpoint: an endpoint's clients
+    can't take another endpoint's. A tenant has one endpoint per branch and one per read replica,
+    and nothing in phase 2 bounds the node as a whole (a node-wide budget is a follow-up).
 - **B: no wait without a timer.** A held backend waits under the proxy's idle limit (60 s with no
   bytes either way) in every state but one: an answer Postgres is known to owe (a `Sync`, a
   `Query`, or an `Execute` a `Flush` or `Sync` followed), outside a copy-in, the client not in the
-  middle of a message, and the backend taking what's queued for it. Where the proxy couldn't tell
-  whose answer is whose it refuses the protocol rather than guess: a `Query` while
-  extended-protocol messages wait for their `Sync`, and a `Sync` in a copy-in (Postgres ignores
-  it), are `08P01`; no driver sends either. An extended-protocol error during a copy ends the copy,
-  as Postgres does.
+  middle of a message, and the backend taking what's queued for it.
+  - Where the proxy couldn't tell whose answer is whose, it refuses: a simple `Query` (or
+    `FunctionCall`) while extended-protocol messages that can fail (all but `Close`) wait for
+    their `Sync` gets `FATAL 08P01`. No driver we know of sends it; the fix is the direct URL.
+    Postgres ignores a `Sync` or `Flush` during a copy-in, and so does the proxy: it's passed on
+    with nothing owed, and the copy goes on to its `CopyDone` or `CopyFail`. Any error ends a copy,
+    as in Postgres.
+  - A `Parse`, `Bind` or `Describe` followed by a `Flush` and blocked in Postgres for longer than
+    the limit (parse analysis waiting on a lock a migration holds) is cut with `25P03`: only
+    `Execute` is counted as owed after a `Flush`.
+  - On `Terminate`, or the client closing its side, what it already sent (a `COMMIT`) is written to
+    the backend before the backend is closed.
 
-Each has a unit test that tries to break it (`a_connection_keeps_no_more_than_its_ledger`,
-`every_wait_on_a_held_backend_has_a_timer`).
+Each has unit tests that try to break it (`a_connection_keeps_no_more_than_its_ledger`,
+`a_batch_larger_than_the_ledger_completes`, `every_wait_on_a_held_backend_has_a_timer`), and e2e
+test 1 sends a 4 MiB bytea parameter and a 4 MiB `CopyData` through the pooled URL.
 
 
 - **Protocol 3.2 is spoken to clients**, with a 32-byte cancel key (section 6's first line);
@@ -637,8 +661,9 @@ Each has a unit test that tries to break it (`a_connection_keeps_no_more_than_it
     backend isn't checked: it's closed. If its transaction was one the check would have read, the
     client's next message is answered with `0A000` saying the state can't be known.
   - **Throughput** (`pooled_throughput`: 8 clients, `pool_size` 4, three prepared statements in
-    turn, one transaction each, 3 s a run, a 0.25 CU compute): 760, 721 and 697 transactions/s
-    (median 721; 2026-12-09, after the fourth review round's ledger, host load about 40); 781,
+    turn, one transaction each, 3 s a run, a 0.25 CU compute): 674, 697 and 740 transactions/s
+    (median 697; 2026-12-09, after the fifth review round, host load about 30-40); 760, 721 and
+    697 after the fourth's ledger (host load about 40); 781,
     816 and 750 after the third (host load about 30); 672, 599 and 642 after the second (host
     load about 18). Its statements hint at nothing, so this is the
     path most transactions take. For comparison on 2026-12-08 (host load about 30): no check at
@@ -665,9 +690,12 @@ Each has a unit test that tries to break it (`a_connection_keeps_no_more_than_it
     an `Execute` followed by a `Flush` or `Sync`, is the backend owing an answer, and isn't cut.
   - After an extended-protocol error Postgres reads nothing but a `Sync`; the proxy does the same,
     dropping the client's messages until it, so nothing is queued, kept or sent meanwhile.
-  - Memory in rolld is invariant A's: at most the endpoint's budget, 128 MiB, plus a few KiB of
-    fixed structures for each connection. A buffer a large message grew is given back once little
-    is left in it, and an idle backend's too before it's pooled again.
+  - Memory in rolld is invariant A's: at most the endpoint's budget, 128 MiB, plus about 10 MiB of
+    backends' reads and a few KiB of fixed structure for each connection. A buffer a large message
+    grew is given back once little is left in it, and an idle backend's too before it's pooled
+    again.
+  - A simple `Query` while extended-protocol messages wait for their `Sync` is refused (`08P01`);
+    use the direct URL for a driver that sends one.
   - `Sync` and `Flush` have no body: a length that says otherwise is `08P01`. A `Parse` is read
     whole before a backend is asked for, so one arriving slowly holds none.
 - **Logins**: a pooled login is one of the role's sessions from the moment it begins, before its

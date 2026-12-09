@@ -44,7 +44,7 @@ impl Default for Limits {
             idle: Duration::from_secs(60),
             idle_in_transaction: Duration::from_secs(60),
             statements: 1_000,
-            connection_bytes: 1 << 20,
+            connection_bytes: 32 << 20,
             endpoint_bytes: 128 << 20,
         }
     }
@@ -94,8 +94,10 @@ impl Budget {
 ///   Past half the connection's cap, or three quarters of the endpoint's budget, a statement is
 ///   refused (`54000`): the rest is always room for the client's messages, a `Close` among them.
 /// - `flow`: its buffers both ways, the backend's it holds, and the answers it's owed. Room for a
-///   read is reserved before the read; with none, the proxy stops reading the client
-///   (backpressure), and never ends it for that.
+///   client's read is reserved before the read; with none, the proxy stops reading the client
+///   (backpressure), and never ends it for that. A backend's read is never held back (only its
+///   answers drain what's owed): what it adds is counted after, at most `AHEAD` plus one whole
+///   message of 64 KiB per held backend.
 pub(crate) struct Ledger {
     budget: Arc<Budget>,
     cap: usize,
@@ -106,10 +108,6 @@ pub(crate) struct Ledger {
 impl Ledger {
     pub fn new(budget: Arc<Budget>, cap: usize) -> Ledger {
         Ledger { budget, cap, kept: 0, flow: 0 }
-    }
-
-    pub fn cap(&self) -> usize {
-        self.cap
     }
 
     /// What's kept now.
@@ -131,6 +129,11 @@ impl Ledger {
         let n = n.min(self.kept);
         self.kept -= n;
         self.budget.give(n);
+    }
+
+    /// Whether a message of `n` bytes could ever be held whole, beside what's kept.
+    pub fn fits_message(&self, n: usize) -> bool {
+        self.kept + n <= self.cap
     }
 
     /// Room for `n` more bytes of flow (a read), if there is some.
