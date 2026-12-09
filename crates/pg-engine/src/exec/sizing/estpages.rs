@@ -5,7 +5,8 @@
 //! every table of a database, of fixed size (`PAGE_SLOTS` pages, `ROW_SLOTS` rows, in sets of
 //! `WAYS`): a page that isn't in it is taken as loaded (rows of the new version's size
 //! up to the fillfactor), a row that isn't by where its estimate or its stored TID puts it.
-//! In memory only (a restart starts it empty). Agent 331.
+//! Agent 331. Kept across a clean close with the kept models (`encode`, `decode`,
+//! `kept::persist` / `kept::open`): after a crash it starts empty.
 
 use super::{EstHeap, Tid};
 use crate::catalog::{heapsim, relsize};
@@ -20,6 +21,46 @@ const ROW_SLOTS: usize = 1 << 15;
 /// Slots a page or row may take (a set: the least recently updated page, or a row's by its
 /// hash, put out for a new one).
 const WAYS: usize = 4;
+
+/// `Record::encode`'s form (its first byte).
+const RECORD_VERSION: u8 = 1;
+
+/// A page slot's bytes in `Record::encode`'s form.
+const PAGE_BYTES: usize = 8 + 8 + 2 * 14;
+
+/// `Record::decode`'s place in the bytes.
+struct Reader<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn varint(&mut self) -> Option<u64> {
+        let (mut v, mut shift) = (0u64, 0);
+        loop {
+            let c = *self.b.get(self.at)?;
+            self.at += 1;
+            v |= u64::from(c & 0x7f) << shift;
+            if c < 0x80 {
+                return Some(v);
+            }
+            shift += 7;
+            if shift > 63 {
+                return None;
+            }
+        }
+    }
+
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let s = self.b.get(self.at..self.at.checked_add(n)?)?;
+        self.at += n;
+        Some(s)
+    }
+}
+
+fn fnv(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &c| (h ^ u64::from(c)).wrapping_mul(0x100_0000_01b3))
+}
 
 /// PD_PAGE_FULL, in `Page::lps`' top bit (a page has at most `MAX_HEAP_TUPLES` line pointers).
 const FULL: u16 = 1 << 15;
@@ -339,6 +380,137 @@ impl Record {
         }
     }
 
+    /// The record as a clean close keeps it (`kept::persist`): None when nothing is in it.
+    /// Its occupied page and row slots by position (a slot's set is by its hash), the free
+    /// space maps, then an FNV-1a hash of what came before (a record that fails it isn't
+    /// used); zstd-compressed.
+    pub(super) fn encode(&self) -> Option<Vec<u8>> {
+        if self.pages.is_empty() {
+            return None;
+        }
+        let mut b = vec![RECORD_VERSION];
+        let put = |b: &mut Vec<u8>, mut v: u64| {
+            while v >= 0x80 {
+                b.push(v as u8 | 0x80);
+                v >>= 7;
+            }
+            b.push(v as u8);
+        };
+        let pages: Vec<(usize, &Page)> = self.pages.iter().enumerate().filter(|(_, p)| p.table != 0).collect();
+        put(&mut b, pages.len() as u64);
+        let mut prev = 0;
+        for (i, p) in pages {
+            put(&mut b, (i - prev) as u64);
+            prev = i;
+            for v in [p.table, p.page] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in [p.free, p.lps, p.unused, p.lp_dead] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            for d in [&p.older, &p.last] {
+                b.extend_from_slice(&[d.redirect, d.only, d.dead, d.chain]);
+                b.extend_from_slice(&d.bytes.to_le_bytes());
+                b.extend_from_slice(&d.newest.to_le_bytes());
+            }
+        }
+        let rows: Vec<(usize, u64)> = self.rows.iter().copied().enumerate().filter(|(_, r)| *r != 0).collect();
+        put(&mut b, rows.len() as u64);
+        let mut prev = 0;
+        for (i, r) in rows {
+            put(&mut b, (i - prev) as u64);
+            prev = i;
+            b.extend_from_slice(&r.to_le_bytes());
+        }
+        let mut fsm: Vec<(&u32, &(Vec<u32>, usize))> = self.fsm.iter().collect();
+        fsm.sort_unstable_by_key(|(t, _)| **t);
+        put(&mut b, fsm.len() as u64);
+        for (t, (pages, at)) in fsm {
+            b.extend_from_slice(&t.to_le_bytes());
+            put(&mut b, *at as u64);
+            put(&mut b, pages.len() as u64);
+            let mut prev = 0u32;
+            for &pg in pages {
+                put(&mut b, u64::from(pg.wrapping_sub(prev)));
+                prev = pg;
+            }
+        }
+        let h = fnv(&b);
+        b.extend_from_slice(&h.to_le_bytes());
+        let mut out = (b.len() as u64).to_le_bytes().to_vec();
+        out.extend_from_slice(&zstd::bulk::compress(&b, 1).ok()?);
+        Some(out)
+    }
+
+    /// A record `encode` made, or None when the bytes aren't one (another version, a hash
+    /// that doesn't hold, a slot past the record's size).
+    pub(super) fn decode(bytes: &[u8]) -> Option<Record> {
+        let raw = u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?) as usize;
+        if raw > 64 << 20 {
+            return None;
+        }
+        let b = zstd::bulk::decompress(&bytes[8..], raw).ok()?;
+        let (body, h) = b.split_at(b.len().checked_sub(8)?);
+        if fnv(body) != u64::from_le_bytes(h.try_into().ok()?) || body.first() != Some(&RECORD_VERSION) {
+            return None;
+        }
+        let mut r = Reader { b: body, at: 1 };
+        let mut rec = Record::default();
+        rec.alloc();
+        let mut slot = 0usize;
+        for _ in 0..r.varint()? {
+            slot = slot.checked_add(r.varint()? as usize)?;
+            // (Table and page, 4 bytes each; free, lps, unused, lp_dead, 2 each; two `Dead`s of 14.)
+            let f = r.take(PAGE_BYTES)?;
+            let u32_at = |i: usize| u32::from_le_bytes(f[i..i + 4].try_into().unwrap());
+            let u16_at = |i: usize| u16::from_le_bytes(f[i..i + 2].try_into().unwrap());
+            let dead_at = |i: usize| Dead {
+                redirect: f[i],
+                only: f[i + 1],
+                dead: f[i + 2],
+                chain: f[i + 3],
+                bytes: u16_at(i + 4),
+                newest: u64::from_le_bytes(f[i + 6..i + 14].try_into().unwrap()),
+            };
+            let p = Page {
+                table: u32_at(0),
+                page: u32_at(4),
+                free: u16_at(8),
+                lps: u16_at(10),
+                unused: u16_at(12),
+                lp_dead: u16_at(14),
+                older: dead_at(16),
+                last: dead_at(30),
+            };
+            if p.table == 0 {
+                return None;
+            }
+            *rec.pages.get_mut(slot)? = p;
+        }
+        let mut slot = 0usize;
+        for _ in 0..r.varint()? {
+            slot = slot.checked_add(r.varint()? as usize)?;
+            let v = u64::from_le_bytes(r.take(8)?.try_into().ok()?);
+            *rec.rows.get_mut(slot)? = v;
+        }
+        for _ in 0..r.varint()? {
+            let t = u32::from_le_bytes(r.take(4)?.try_into().ok()?);
+            let next = r.varint()? as usize;
+            let len = r.varint()? as usize;
+            if len > PAGE_SLOTS {
+                return None;
+            }
+            let mut pages = Vec::with_capacity(len);
+            let mut prev = 0u32;
+            for _ in 0..len {
+                prev = prev.wrapping_add(u32::try_from(r.varint()?).ok()?);
+                pages.push(prev);
+            }
+            rec.fsm.insert(t, (pages, next));
+        }
+        (r.at == body.len()).then_some(rec)
+    }
+
     /// `table`'s pages are new files (a rewrite, TRUNCATE, DROP) or modelled again: nothing
     /// kept of them, nor of any row (the rows' entries don't say their table).
     pub(super) fn forget(&mut self, table: u32) {
@@ -351,5 +523,41 @@ impl Record {
         if had {
             self.rows.fill(0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A kept record reads back as it was; a byte changed, the end cut off or another version
+    /// gives none, so a torn or stale write starts the record empty.
+    #[test]
+    fn kept_record_round_trips_and_refuses_damage() {
+        let mut r = Record::default();
+        r.alloc();
+        // (In their sets, as `page_slot` puts them: `page_at` looks there.)
+        let (i, _) = r.page_slot(16_384, 307);
+        r.pages[i] = Page { table: 16_384, page: 307, free: 120, lps: 66 | FULL, unused: 1, lp_dead: 2, older: Dead { dead: 1, bytes: 112, newest: 9, ..Default::default() }, last: Dead { redirect: 1, bytes: 112, newest: 12, ..Default::default() } };
+        let (i, _) = r.page_slot(16_384, 1);
+        r.pages[i] = Page { table: 16_384, page: 1, free: 8, lps: 65, ..Default::default() };
+        r.rows[3] = row_tag(0xdead_beef_0000_0003) | 307;
+        r.fsm.insert(16_384, (vec![1, 2, 307], 1));
+        let b = r.encode().unwrap();
+        let back = Record::decode(&b).unwrap();
+        assert_eq!(back.encode().unwrap(), b);
+        assert_eq!(back.row(0xdead_beef_0000_0003), Some((307, false)));
+        assert_eq!(back.fsm.get(&16_384), Some(&(vec![1, 2, 307], 1)));
+        let i = back.page_at(16_384, 307).unwrap();
+        assert_eq!((back.pages[i].free, back.pages[i].full(), back.pages[i].last.newest), (120, true, 12));
+        // (Damaged: the compressed bytes, a byte of the record under the hash, the end.)
+        for k in [9, b.len() / 2, b.len() - 1] {
+            let mut d = b.clone();
+            d[k] ^= 0x41;
+            assert!(Record::decode(&d).is_none(), "byte {k} changed");
+        }
+        assert!(Record::decode(&b[..b.len() - 3]).is_none());
+        assert!(Record::decode(&[]).is_none());
+        assert!(Record::default().encode().is_none());
     }
 }

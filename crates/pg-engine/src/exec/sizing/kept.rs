@@ -20,6 +20,9 @@ use std::hash::Hasher;
 
 const PREFIX: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 0x23];
 const MARKER: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 0x24];
+/// The pages updates past the model changed (`estpages::Record`), kept with the models: valid
+/// only with the marker, as they are.
+const PAGES: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 0x2b];
 /// 2: the heap's shape and each btree's pages (1: each btree's keys per row).
 const VERSION: u8 = 2;
 /// A record's first byte: the rest as it is, or compressed (zstd).
@@ -105,11 +108,13 @@ pub fn open(db: &Database, reset: &[u32]) -> Result<()> {
     let ts = store.visible_ts();
     let mut gone: Vec<(Vec<u8>, Option<bytes::Bytes>)> = Vec::new();
     let mut stored = HashSet::new();
+    let mut pages = None;
     match store.get(MARKER, ts)? {
         // (The marker lists the tables kept.)
         Some(m) => {
             stored.extend(m.as_chunks::<4>().0.iter().map(|o| u32::from_be_bytes(*o)));
             gone.push((MARKER.to_vec(), None));
+            pages = store.get(PAGES, ts)?.and_then(|b| super::estpages::Record::decode(&b));
         }
         None => {
             for r in store.scan(PREFIX, &prefix_end(PREFIX), ts) {
@@ -118,8 +123,19 @@ pub fn open(db: &Database, reset: &[u32]) -> Result<()> {
         }
     }
     let kept: HashSet<u32> = stored.iter().copied().filter(|o| !reset.contains(o)).collect();
+    // (Used once: deleted with the marker, so a crash after this open leaves none.)
+    if store.get(PAGES, ts)?.is_some() {
+        gone.push((PAGES.to_vec(), None));
+    }
     if !gone.is_empty() {
         store.commit(gone, |_| Ok(()))?;
+    }
+    {
+        let mut rec = pages.unwrap_or_default();
+        for &oid in reset {
+            rec.forget(oid);
+        }
+        *db.relfiles.pages.lock() = rec;
     }
     for shard in db.relfiles.all() {
         let mut rf = shard.write();
@@ -367,6 +383,12 @@ fn persist_inner(db: &Database) -> Result<()> {
             writes.push((key(oid), None));
         }
     }
+    // (The pages updates past the model changed, as they are now.)
+    let pages = db.relfiles.pages.lock().encode();
+    if let Some(p) = &pages {
+        tracing::info!(db = db.oid, bytes = p.len(), "kept the pages updates past the model changed");
+    }
+    writes.push((PAGES.to_vec(), pages.map(bytes::Bytes::from)));
     // (The marker last, listing the tables kept: what is kept is valid only with it.)
     let marker: Vec<u8> = keep.iter().flat_map(|o| o.to_be_bytes()).collect();
     writes.push((MARKER.to_vec(), Some(bytes::Bytes::from(marker))));
