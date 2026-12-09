@@ -558,25 +558,39 @@ was acknowledged, silenced and left to clear, on a desktop and at 390 px.
   settings), then curl the service with its `Host`. It opens within a minute and resolves about
   five minutes after the requests stop, asleep or not.
 
+## A project's notifications (#2214)
+
+Driven with roll apps on, delivering only on the machine: a webhook to a local receiver
+(`ROLL_APPS_ALLOW_PRIVATE=1`) and email to the accounts outbox. A real log alert's email reached
+the members with its Open and Acknowledge links.
+
+- **A target's Test says what it got back** under the target ("Test sent: it answered 200.", or
+  why it didn't arrive). A successful test showed nothing, and Deliveries still said "Nothing sent
+  yet" (a test isn't a delivery).
+- **A target reads "30 events · every service · every environment"**, with the list on hover,
+  not five lines of event names. Once there's a target, the add form (about 50 checkboxes) is
+  behind "Add a target".
+- **The sheet's three "Add" buttons name what they add** (target, drain, domain). On a phone a
+  target's buttons wrap (Remove ran off the sheet, clipped), and an open alert's time and
+  Acknowledge go under what fired. `CopyButton` and Redeliver are 24 px targets.
+- roll apps': an email target's Test by the operator's token says "the project's owners has no
+  one who can sign in" for a target set to members (`notify.rs`); in #2214's description.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A project's notifications.** Adding a target (email to members, a webhook), its deliveries
-   and their retries, editing its events, escalation, and the open alerts and history, on a
-   desktop and a phone (the project settings sheet's Apps tab). Vercel's and Linear's
-   notification settings are the bar.
-2. **Making an organisation, on a phone.** New organisation, inviting a member, the member
+1. **Making an organisation, on a phone.** New organisation, inviting a member, the member
    accepting, and the org's billing page: not driven since #2053.
-3. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-4. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-5. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
