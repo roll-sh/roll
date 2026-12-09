@@ -1,16 +1,26 @@
-//! A cluster's metrics, slow log and audit log pushed over OTLP/HTTP to a collector its owner
+//! A cluster's metrics, slow log and audit log pushed over OTLP/HTTP to collectors its owner
 //! names (`/v1/search/clusters/{id}/export`; docs/search/guides/metrics-prometheus-datadog.md,
 //! "Push over OTLP"). OTLP's JSON encoding, to `<url>/v1/metrics` and `<url>/v1/logs` as
-//! `OTEL_EXPORTER_OTLP_ENDPOINT` would name them.
+//! `OTEL_EXPORTER_OTLP_ENDPOINT` would name them, or to a URL used as is
+//! (`OTEL_EXPORTER_OTLP_{METRICS,LOGS}_ENDPOINT`'s way: `exact`), which then takes one signal's
+//! streams.
 //!
+//! - **Targets.** A cluster has at most [`TARGETS_MAX`], each under a name (`?target=`, default
+//!   [`DEFAULT_TARGET`], which an export set before targets became), with its own URL, headers,
+//!   streams, maker, test and pause, and its own read position and state in each stream: one
+//!   collector failing holds only its own batches. A URL used as is suits an intake whose
+//!   paths aren't OTLP's own, or a collector per signal. Each target builds its own batches
+//!   from its own cursors (so four targets in step encode a batch, and read an audit object, four
+//!   times a pass; a per-pass cache of bodies by stream, cursor and size, and of audit objects by
+//!   key, would share them: not needed at four).
 //! - **The collector** is a URL the cluster's admin chooses: https, a public address (checked
 //!   when set, by name too when sent: the client resolves through `roll_net::PublicOnly` and
 //!   follows no redirects), its own headers (a key) sealed with the catalog's key and never
 //!   answered; an answer shows the URL's origin and path, never its query. URL and header rules,
 //!   the bounded POST and what a collector's answer means are `roll_otlp`'s, as roll-access's
 //!   audit sinks have them.
-//! - **Three streams**, each with a read position in the catalog (`search_export_streams`), so a
-//!   restart or a takeover picks up where the last batch taken ended. Delivery is at least once:
+//! - **Three streams**, each with a read position per target in the catalog
+//!   (`search_export_target_streams`), so a restart or a takeover picks up where the last batch taken ended. Delivery is at least once:
 //!   a node that stops between a send and recording it leaves the batch claimed, and it goes again
 //!   once the claim lapses ([`CLAIM_MS`]).
 //!   - `metrics`: each finished minute of the request metrics' minute ring (the catalog's, as
@@ -51,9 +61,12 @@
 //!   ([`Control::skip_export`]), as an audit sink's is the operator's: the skip moves exactly past
 //!   the batch that was refused (where it ended is kept when it's refused), and an audit object
 //!   that won't read goes whole, unread. roll never skips one on its own.
-//! - **One cluster gets at most [`CLUSTER_BUDGET`]** of a pass (and one send over): a collector
-//!   that's slow to answer only delays its own cluster's streams to the next pass, and the stream
-//!   that goes first turns each minute, so one stream's backlog can't take every pass.
+//! - **One target gets at most [`TARGET_BUDGET`]** of a pass (and one send over): a collector
+//!   that's slow to answer only delays its own target's streams to the next pass, and the stream
+//!   that goes first turns each minute, so one stream's backlog can't take every pass. The
+//!   worker runs [`CLUSTERS_AT_ONCE`] clusters at a time, each cluster's targets side by side, so
+//!   a cluster takes one place whatever its targets, and slow collectors on a few clusters can't
+//!   hold up every other cluster's.
 //! - **Whoever set it** must still administer the cluster when it sends (setting it takes admin;
 //!   asked on every pass through [`Control::set_export_makers`]' hook, roll-access's answer now):
 //!   a person demoted or removed, or a revoked token, pauses it (the export says so; each stream
@@ -86,9 +99,15 @@ pub const AUDIT_SETTLE_MS: i64 = 10 * 60_000;
 const TEST_EVERY_MS: i64 = 30_000;
 /// Why a stream is paused: whoever set the export may no longer administer the cluster.
 const MAKER_LOST: &str = "paused: whoever set the export may no longer administer the cluster";
-/// The most of a pass one cluster's export takes (a send times out after 10 s, so a pass runs
-/// at most this and one send over).
-pub const CLUSTER_BUDGET: Duration = Duration::from_secs(45);
+/// The most of a pass one target takes (a send times out after 10 s, so a pass runs at most this
+/// and one send over).
+pub const TARGET_BUDGET: Duration = Duration::from_secs(45);
+/// Targets one cluster may have.
+pub const TARGETS_MAX: usize = 4;
+/// Clusters whose exports run at once in one node's pass (each with all its targets).
+pub const CLUSTERS_AT_ONCE: usize = 8;
+/// The target a call naming none acts on, and the one an export set before targets became.
+pub const DEFAULT_TARGET: &str = "default";
 /// How often a cluster that isn't loaded here has its audit objects listed.
 pub const AUDIT_IDLE_LIST_MS: i64 = 10 * 60_000;
 
@@ -145,26 +164,45 @@ impl Exports {
     }
 }
 
+/// A target's name as a caller gives it (`?target=`): 1 to 32 of `a-z`, `0-9` and `-`, not
+/// starting with `-`; [`DEFAULT_TARGET`] when none is given.
+pub fn target_name(given: Option<&str>) -> Result<String> {
+    let name = given.unwrap_or(DEFAULT_TARGET);
+    let ok = (1..=32).contains(&name.len()) && !name.starts_with('-') && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !ok {
+        return Err(invalid("[target] is 1 to 32 of a-z, 0-9 and -, not starting with -"));
+    }
+    Ok(name.to_string())
+}
+
 /// An export as the API sets it (no `Debug`: its headers hold a key).
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewExport {
-    /// The collector's base URL (`…/v1/metrics` and `…/v1/logs` are added).
+    /// The collector's base URL (`…/v1/metrics` and `…/v1/logs` are added), or with `exact`, the
+    /// one signal's URL, used as is.
     pub url: String,
+    /// `url` is one signal's endpoint, used as is (an intake whose paths aren't OTLP's own): the
+    /// streams are then `metrics` alone, or `slowlog` and/or `audit`. Absent on a change: the
+    /// target's stays (a new one's is `false`).
+    pub exact: Option<bool>,
     /// The collector's headers (`Authorization`, `DD-API-KEY`…): sealed, never answered. Absent
     /// on a change to the same collector (scheme, host and port): the ones it has stay, a new
     /// path included (a gateway that tells tenants apart by path needs them given again); a
     /// change to another collector must give them (`{}` for none), so a key is never sent to
     /// another host.
     pub headers: Option<BTreeMap<String, String>>,
-    /// Which streams (default all three).
+    /// Which streams. Absent on a change: the target's stay (a new one's are all three).
     pub streams: Option<Vec<String>>,
 }
 
-/// What the catalog keeps of an export.
+/// What the catalog keeps of an export's target.
 struct Row {
     cluster_id: String,
+    name: String,
     url: String,
+    /// `url` is used as is (one signal's endpoint).
+    exact: bool,
     headers: Option<String>,
     header_names: Vec<String>,
     streams: Vec<Stream>,
@@ -178,29 +216,75 @@ struct Row {
     paused: Option<String>,
 }
 
-const COLS: &str = "cluster_id, url, headers, header_names, streams, made_by, created_at, updated_at, test_asked, test, paused";
+const COLS: &str = "cluster_id, name, url, exact, headers, header_names, streams, made_by, created_at, updated_at, test_asked, test, paused";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
-    let names: String = r.get(3)?;
-    let streams: String = r.get(4)?;
-    let test: Option<String> = r.get(9)?;
+    let names: String = r.get(5)?;
+    let streams: String = r.get(6)?;
+    let test: Option<String> = r.get(11)?;
     Ok(Row {
         cluster_id: r.get(0)?,
-        url: r.get(1)?,
-        headers: r.get(2)?,
+        name: r.get(1)?,
+        url: r.get(2)?,
+        exact: r.get::<_, i64>(3)? != 0,
+        headers: r.get(4)?,
         header_names: serde_json::from_str(&names).unwrap_or_default(),
         streams: serde_json::from_str::<Vec<String>>(&streams).unwrap_or_default().iter().filter_map(|s| Stream::parse(s)).collect(),
-        made_by: r.get(5)?,
-        created_at: r.get(6)?,
-        updated_at: r.get(7)?,
-        test_asked: r.get(8)?,
+        made_by: r.get(7)?,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
+        test_asked: r.get(10)?,
         test: test.and_then(|t| serde_json::from_str(&t).ok()),
-        paused: r.get(10)?,
+        paused: r.get(12)?,
     })
 }
 
+impl Row {
+    /// Where a batch of `signal` goes: the URL as is, or the base with OTLP's path added.
+    fn endpoint(&self, signal: Signal) -> String {
+        if self.exact { self.url.clone() } else { roll_otlp::endpoint(&self.url, signal) }
+    }
+
+    /// The signal a test goes as: logs when a log stream is on, else metrics (so a target whose
+    /// URL is a metrics intake's is tested there).
+    fn test_signal(&self) -> Signal {
+        if self.streams.iter().any(|s| s.signal() == Signal::Logs) { Signal::Logs } else { Signal::Metrics }
+    }
+
+    /// The target as the API answers it, with `streams`' state: never a header's value or the
+    /// URL's query.
+    fn to_value(&self, streams: &[StreamRow]) -> Value {
+        let mut by = serde_json::Map::new();
+        let mut status = "ok";
+        for s in self.streams.iter().filter_map(|t| streams.iter().find(|r| r.stream == *t)) {
+            by.insert(s.stream.name().into(), s.to_value());
+            if s.state == "error" {
+                status = "failing";
+            }
+        }
+        if self.paused.is_some() {
+            status = "paused";
+        }
+        json!({
+            "name": self.name,
+            "status": status,
+            "paused": self.paused,
+            "url": shown(&self.url),
+            "exact": self.exact,
+            "headers": self.header_names,
+            "streams": by,
+            "made_by": self.made_by,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "test": self.test.clone().or_else(|| self.test_asked.map(|at| json!({ "asked_at": at, "state": "queued" }))),
+        })
+    }
+}
+
 /// One stream's position and state.
+#[derive(Clone)]
 struct StreamRow {
+    target: String,
     stream: Stream,
     cursor: String,
     state: String,
@@ -221,26 +305,27 @@ struct StreamRow {
     batch_limit: Option<i64>,
 }
 
-const STREAM_COLS: &str = "signal, cursor, state, error, error_at, delivered_at, failures, retry_at, records, bytes, rejected, held_cursor, held_records, batch_limit";
+const STREAM_COLS: &str = "target, stream, cursor, state, error, error_at, delivered_at, failures, retry_at, records, bytes, rejected, held_cursor, held_records, batch_limit";
 
 fn stream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Option<StreamRow>> {
-    let name: String = r.get(0)?;
+    let name: String = r.get(1)?;
     let Some(stream) = Stream::parse(&name) else { return Ok(None) };
     Ok(Some(StreamRow {
+        target: r.get(0)?,
         stream,
-        cursor: r.get(1)?,
-        state: r.get(2)?,
-        error: r.get(3)?,
-        error_at: r.get(4)?,
-        delivered_at: r.get(5)?,
-        failures: r.get(6)?,
-        retry_at: r.get(7)?,
-        records: r.get(8)?,
-        bytes: r.get(9)?,
-        rejected: r.get(10)?,
-        held_cursor: r.get(11)?,
-        held_records: r.get(12)?,
-        batch_limit: r.get(13)?,
+        cursor: r.get(2)?,
+        state: r.get(3)?,
+        error: r.get(4)?,
+        error_at: r.get(5)?,
+        delivered_at: r.get(6)?,
+        failures: r.get(7)?,
+        retry_at: r.get(8)?,
+        records: r.get(9)?,
+        bytes: r.get(10)?,
+        rejected: r.get(11)?,
+        held_cursor: r.get(12)?,
+        held_records: r.get(13)?,
+        batch_limit: r.get(14)?,
     }))
 }
 
@@ -268,8 +353,10 @@ fn shown(url: &str) -> String {
     }
 }
 
-fn sealed_kind(cluster_id: &str) -> String {
-    format!("search export headers {cluster_id}")
+/// What a target's headers are sealed for: its cluster and name (the default target's as an
+/// export's were before targets, so those set then still open).
+fn sealed_kind(cluster_id: &str, target: &str) -> String {
+    if target == DEFAULT_TARGET { format!("search export headers {cluster_id}") } else { format!("search export headers {cluster_id} {target}") }
 }
 
 fn invalid(m: impl Into<String>) -> ControlError {
@@ -299,56 +386,48 @@ struct Batch {
 }
 
 impl Control {
-    async fn export_row(&self, cluster_id: &str) -> Result<Option<Row>> {
+    async fn export_rows(&self, cluster_id: &str) -> Result<Vec<Row>> {
         let id = cluster_id.to_string();
-        Ok(self.store.db().read(move |x| x.query_row(&format!("SELECT {COLS} FROM search_exports WHERE cluster_id = ?1"), params![id], row).optional())?)
+        Ok(self.store.db().read(move |x| x.query(&format!("SELECT {COLS} FROM search_export_targets WHERE cluster_id = ?1 ORDER BY created_at, name"), params![id], row))?)
     }
 
-    async fn export_value(&self, c: &SearchCluster) -> Result<Value> {
-        let Some(e) = self.export_row(&c.id).await? else { return Ok(json!({ "export": null })) };
+    /// Every target of cluster `c`, and the one named `target` as `export` (`null` without it).
+    async fn export_value(&self, c: &SearchCluster, target: &str) -> Result<Value> {
+        let rows = self.export_rows(&c.id).await?;
         let id = c.id.clone();
-        let streams: Vec<StreamRow> = self.store.db().read(move |x| x.query(&format!("SELECT {STREAM_COLS} FROM search_export_streams WHERE cluster_id = ?1"), params![id], stream_row))?.into_iter().flatten().collect();
-        let mut by = serde_json::Map::new();
-        let mut status = "ok";
-        for s in e.streams.iter().filter_map(|t| streams.iter().find(|r| r.stream == *t)) {
-            by.insert(s.stream.name().into(), s.to_value());
-            if s.state == "error" {
-                status = "failing";
-            }
-        }
-        if e.paused.is_some() {
-            status = "paused";
-        }
-        Ok(json!({ "export": {
-            "status": status,
-            "paused": e.paused,
-            "url": shown(&e.url),
-            "headers": e.header_names,
-            "streams": by,
-            "made_by": e.made_by,
-            "created_at": e.created_at,
-            "updated_at": e.updated_at,
-            "test": e.test.or_else(|| e.test_asked.map(|at| json!({ "asked_at": at, "state": "queued" }))),
-        } }))
+        let streams: Vec<StreamRow> = self.store.db().read(move |x| x.query(&format!("SELECT {STREAM_COLS} FROM search_export_target_streams WHERE cluster_id = ?1"), params![id], stream_row))?.into_iter().flatten().collect();
+        let values: Vec<(String, Value)> = rows
+            .iter()
+            .map(|e| {
+                let own: Vec<StreamRow> = streams.iter().filter(|s| s.target == e.name).cloned().collect();
+                (e.name.clone(), e.to_value(&own))
+            })
+            .collect();
+        let export = values.iter().find(|(n, _)| n == target).map(|(_, v)| v.clone());
+        // How many push besides the one named: what a client from before targets, which reads
+        // `export` alone, can still show.
+        let other_targets = values.len() - usize::from(export.is_some());
+        Ok(json!({ "export": export, "other_targets": other_targets, "targets": values.into_iter().map(|(_, v)| v).collect::<Vec<_>>(), "max_targets": TARGETS_MAX }))
     }
 
-    /// Cluster `id`'s export, with each stream's state; `{"export": null}` without one.
-    pub async fn export(&self, id: &str) -> Result<Value> {
+    /// Cluster `id`'s export targets, with each stream's state, and `target`'s as `export`.
+    pub async fn export(&self, id: &str, target: &str) -> Result<Value> {
         let c = self.get(id).await?;
-        self.export_value(&c).await
+        self.export_value(&c, target).await
     }
 
-    /// Sets cluster `id`'s export (a change keeps each stream's position, and its headers when
-    /// none are given); made by `made_by`.
-    pub async fn set_export(&self, id: &str, made_by: &str, n: NewExport) -> Result<Value> {
+    /// Sets target `target` of cluster `id`'s export (a change keeps each stream's position, and
+    /// its headers when none are given); made by `made_by`. 409 for a new one past
+    /// [`TARGETS_MAX`].
+    pub async fn set_export(&self, id: &str, target: &str, made_by: &str, n: NewExport) -> Result<Value> {
         let c = self.get(id).await?;
         let url = n.url.trim().to_string();
         let u = roll_otlp::check_url(&url, self.exports.allow_private, "[url]").map_err(invalid)?;
         if !u.username().is_empty() || u.password().is_some() || u.fragment().is_some() {
             return Err(invalid("[url] has no credentials or fragment: a collector's key goes in [headers]"));
         }
-        let streams: Vec<Stream> = match &n.streams {
-            None => Stream::ALL.to_vec(),
+        let given: Option<Vec<Stream>> = match &n.streams {
+            None => None,
             Some(list) => {
                 let mut out = Vec::new();
                 for s in list {
@@ -360,38 +439,61 @@ impl Control {
                 if out.is_empty() {
                     return Err(invalid("[streams] names at least one of metrics, slowlog and audit"));
                 }
-                out
+                Some(out)
             }
         };
         let headers = n.headers.as_ref().map(|h| Headers::check(h).map_err(invalid)).transpose()?;
-        let sealed = headers.as_ref().map(|h| (if h.is_empty() { None } else { Some(self.store.seal_secret(&sealed_kind(&c.id), &h.sealed_text())) }, json!(h.names()).to_string()));
-        let names: Vec<&str> = streams.iter().map(|s| s.name()).collect();
-        let streams_text = json!(names).to_string();
+        let sealed = headers.as_ref().map(|h| (if h.is_empty() { None } else { Some(self.store.seal_secret(&sealed_kind(&c.id, target), &h.sealed_text())) }, json!(h.names()).to_string()));
+        let given_exact = n.exact;
         let now = self.store.db().now_ms()?;
         let now_s = now / 1000;
-        let (cid, made_by) = (c.id.clone(), made_by.to_string());
+        let (cid, name, made_by, cluster) = (c.id.clone(), target.to_string(), made_by.to_string(), c.name.clone());
         let start_minute = now_s - now_s.rem_euclid(60) - 60;
         self.store.db().write(move |x| {
-            let kept: Option<(String, Option<String>)> = x.query_row("SELECT url, headers FROM search_exports WHERE cluster_id = ?1", params![cid], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let kept: Option<(String, Option<String>, i64, String)> = x
+                .query_row("SELECT url, headers, exact, streams FROM search_export_targets WHERE cluster_id = ?1 AND name = ?2", params![cid, name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .optional()?;
             let had = kept.is_some();
+            // What a change leaves out stays as the target has it; a new target sends all three
+            // streams to a base URL.
+            let exact = given_exact.unwrap_or_else(|| kept.as_ref().is_some_and(|k| k.2 != 0));
+            let streams: Vec<Stream> = match (&given, &kept) {
+                (Some(g), _) => g.clone(),
+                (None, Some(k)) => serde_json::from_str::<Vec<String>>(&k.3).unwrap_or_default().iter().filter_map(|s| Stream::parse(s)).collect(),
+                (None, None) => Stream::ALL.to_vec(),
+            };
+            if exact && streams.contains(&Stream::Metrics) && streams.iter().any(|s| s.signal() == Signal::Logs) {
+                return Err(invalid("[exact]: a URL used as is takes one signal's streams: [streams] metrics alone, or slowlog and/or audit (another target takes the other signal)"));
+            }
+            let names: Vec<&str> = streams.iter().map(|s| s.name()).collect();
+            let streams_text = json!(names).to_string();
+            if !had {
+                let others: i64 = x.query_row("SELECT COUNT(*) FROM search_export_targets WHERE cluster_id = ?1", params![cid], |r| r.get(0))?;
+                if others as usize >= TARGETS_MAX {
+                    return Err(ControlError::Conflict(format!("cluster [{cluster}] has {TARGETS_MAX} export targets, the most it may have: delete one first")));
+                }
+            }
             // A key goes only to the collector it was given for: another one (scheme, host, port)
             // needs its own headers in the same call.
-            if let (Some((was, Some(_))), None) = (&kept, &sealed)
+            if let (Some((was, Some(_), _, _)), None) = (&kept, &sealed)
                 && url::Url::parse(was).map(|w| w.origin()).ok() != url::Url::parse(&url).map(|u| u.origin()).ok()
             {
-                return Err(invalid("[headers]: the export's headers were set for another collector (scheme, host or port): give the new one's in [headers], {} to send none"));
+                return Err(invalid("[headers]: the target's headers were set for another collector (scheme, host or port): give the new one's in [headers], {} to send none"));
             }
             match (&sealed, had) {
                 (Some((h, n)), true) => x.execute(
-                    "UPDATE search_exports SET url = ?2, headers = ?3, header_names = ?4, streams = ?5, made_by = ?6, updated_at = ?7 WHERE cluster_id = ?1",
-                    params![cid, url, h, n, streams_text, made_by, now],
+                    "UPDATE search_export_targets SET url = ?3, exact = ?4, headers = ?5, header_names = ?6, streams = ?7, made_by = ?8, updated_at = ?9 WHERE cluster_id = ?1 AND name = ?2",
+                    params![cid, name, url, exact as i64, h, n, streams_text, made_by, now],
                 )?,
-                (None, true) => x.execute("UPDATE search_exports SET url = ?2, streams = ?3, made_by = ?4, updated_at = ?5 WHERE cluster_id = ?1", params![cid, url, streams_text, made_by, now])?,
+                (None, true) => x.execute(
+                    "UPDATE search_export_targets SET url = ?3, exact = ?4, streams = ?5, made_by = ?6, updated_at = ?7 WHERE cluster_id = ?1 AND name = ?2",
+                    params![cid, name, url, exact as i64, streams_text, made_by, now],
+                )?,
                 (s, false) => {
                     let (h, n) = s.clone().unwrap_or((None, "[]".to_string()));
                     x.execute(
-                        "INSERT INTO search_exports (cluster_id, url, headers, header_names, streams, made_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-                        params![cid, url, h, n, streams_text, made_by, now],
+                        "INSERT INTO search_export_targets (cluster_id, name, url, exact, headers, header_names, streams, made_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                        params![cid, name, url, exact as i64, h, n, streams_text, made_by, now],
                     )?
                 }
             };
@@ -402,54 +504,64 @@ impl Control {
                 (Stream::Slowlog, json!({ "row": row_at }).to_string()),
                 (Stream::Audit, serde_json::to_string(&AuditCursor { watermark: now, ..Default::default() }).unwrap_or_default()),
             ] {
+                if !names.contains(&s.name()) {
+                    continue;
+                }
                 x.execute(
-                    "INSERT INTO search_export_streams (cluster_id, signal, cursor, state, failures, retry_at, running_until, records, bytes, rejected) VALUES (?1, ?2, ?3, 'new', 0, 0, 0, 0, 0, 0)
-                     ON CONFLICT (cluster_id, signal) DO NOTHING",
-                    params![cid, s.name(), cursor],
+                    "INSERT INTO search_export_target_streams (cluster_id, target, stream, cursor, state, failures, retry_at, running_until, records, bytes, rejected) VALUES (?1, ?2, ?3, ?4, 'new', 0, 0, 0, 0, 0, 0)
+                     ON CONFLICT (cluster_id, target, stream) DO NOTHING",
+                    params![cid, name, s.name(), cursor],
                 )?;
             }
             // Off: its place goes, so turning it on again starts from then.
             for s in Stream::ALL.into_iter().filter(|s| !names.contains(&s.name())) {
-                x.execute("DELETE FROM search_export_streams WHERE cluster_id = ?1 AND signal = ?2", params![cid, s.name()])?;
+                x.execute("DELETE FROM search_export_target_streams WHERE cluster_id = ?1 AND target = ?2 AND stream = ?3", params![cid, name, s.name()])?;
             }
             // A change is tried again at once.
-            x.execute("UPDATE search_export_streams SET retry_at = 0 WHERE cluster_id = ?1", params![cid])?;
+            x.execute("UPDATE search_export_target_streams SET retry_at = 0 WHERE cluster_id = ?1 AND target = ?2", params![cid, name])?;
             Ok::<_, ControlError>(())
         })?;
-        self.export_value(&c).await
+        crate::audit::note("cluster.export.set", Some(json!({ "target": target })));
+        self.export_value(&c, target).await
     }
 
-    /// Stops cluster `id`'s export (its positions go with it).
-    pub async fn delete_export(&self, id: &str) -> Result<()> {
+    /// Stops target `target` of cluster `id`'s export (its positions go with it).
+    pub async fn delete_export(&self, id: &str, target: &str) -> Result<()> {
         let c = self.get(id).await?;
-        let cid = c.id.clone();
+        let (cid, name) = (c.id.clone(), target.to_string());
         let n = self.store.db().write(move |x| {
-            x.execute("DELETE FROM search_export_streams WHERE cluster_id = ?1", params![cid])?;
-            x.execute("DELETE FROM search_exports WHERE cluster_id = ?1", params![cid])
+            x.execute("DELETE FROM search_export_target_streams WHERE cluster_id = ?1 AND target = ?2", params![cid, name])?;
+            x.execute("DELETE FROM search_export_targets WHERE cluster_id = ?1 AND name = ?2", params![cid, name])
         })?;
-        if n == 0 { Err(ControlError::NotFound(format!("search cluster {id} has no export"))) } else { Ok(()) }
+        if n == 0 {
+            return Err(ControlError::NotFound(format!("search cluster {id} has no export target {target}")));
+        }
+        crate::audit::note("cluster.export.delete", Some(json!({ "target": target })));
+        Ok(())
     }
 
-    /// Queues a test log record to the collector; the worker sends it at once and records how it
-    /// went on the export (`test`).
-    pub async fn test_export(&self, id: &str) -> Result<Value> {
+    /// Queues a test record to target `target`'s collector; the worker sends it at once and
+    /// records how it went on the target (`test`).
+    pub async fn test_export(&self, id: &str, target: &str) -> Result<Value> {
         let c = self.get(id).await?;
         let now = self.store.db().now_ms()?;
-        let cid = c.id.clone();
+        let (cid, name) = (c.id.clone(), target.to_string());
         let queued = self.store.db().write(move |x| {
-            let row: Option<(Option<i64>, Option<String>)> = x.query_row("SELECT test_asked, test FROM search_exports WHERE cluster_id = ?1", params![cid], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let row: Option<(Option<i64>, Option<String>)> =
+                x.query_row("SELECT test_asked, test FROM search_export_targets WHERE cluster_id = ?1 AND name = ?2", params![cid, name], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             let Some((asked, last)) = row else { return Ok::<_, ControlError>(None) };
             let last_at = last.and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|t| t["at"].as_i64());
             if asked.is_some() || last_at.is_some_and(|at| now - at < TEST_EVERY_MS) {
                 return Ok(Some(false));
             }
-            x.execute("UPDATE search_exports SET test_asked = ?2 WHERE cluster_id = ?1", params![cid, now])?;
+            x.execute("UPDATE search_export_targets SET test_asked = ?3 WHERE cluster_id = ?1 AND name = ?2", params![cid, name, now])?;
             Ok(Some(true))
         })?;
         match queued {
-            None => Err(ControlError::NotFound(format!("search cluster {id} has no export"))),
+            None => Err(ControlError::NotFound(format!("search cluster {id} has no export target {target}"))),
             Some(false) => Err(ControlError::Conflict("a test is queued, or one was sent in the last 30 seconds".into())),
             Some(true) => {
+                crate::audit::note("cluster.export.test", Some(json!({ "target": target })));
                 self.spawn_exports();
                 Ok(json!({ "queued": true, "asked_at": now }))
             }
@@ -485,7 +597,7 @@ impl Control {
         use futures::StreamExt;
         let rows = match self.store.db().read(|x| {
             x.query(
-                &format!("SELECT {} FROM search_exports e JOIN search_clusters c ON c.id = e.cluster_id WHERE c.deleted_at IS NULL ORDER BY e.cluster_id", COLS.split(", ").map(|c| format!("e.{c}")).collect::<Vec<_>>().join(", ")),
+                &format!("SELECT {} FROM search_export_targets e JOIN search_clusters c ON c.id = e.cluster_id WHERE c.deleted_at IS NULL ORDER BY e.cluster_id, e.name", COLS.split(", ").map(|c| format!("e.{c}")).collect::<Vec<_>>().join(", ")),
                 params![],
                 row,
             )
@@ -496,10 +608,23 @@ impl Control {
                 return;
             }
         };
-        futures::stream::iter(rows).for_each_concurrent(8, |e| async move { self.run_export(e, now_ms).await }).await;
+        // One place per cluster, its targets side by side (each with its own budget): a cluster
+        // with four slow collectors holds one of the places, as a cluster with one does.
+        let mut clusters: Vec<Vec<Row>> = Vec::new();
+        for e in rows {
+            match clusters.last_mut() {
+                Some(group) if group[0].cluster_id == e.cluster_id => group.push(e),
+                _ => clusters.push(vec![e]),
+            }
+        }
+        futures::stream::iter(clusters)
+            .for_each_concurrent(CLUSTERS_AT_ONCE, |targets| async move {
+                futures::future::join_all(targets.into_iter().map(|e| self.run_export(e, now_ms))).await;
+            })
+            .await;
     }
 
-    /// One export: on its cluster's owner only.
+    /// One target: on its cluster's owner only.
     async fn run_export(&self, e: Row, now_ms: i64) {
         let Ok(Some(c)) = self.store.get(&e.cluster_id).await else { return };
         // On a fleet, only while this node holds the cluster's lease (taking it if it's placed
@@ -513,7 +638,7 @@ impl Control {
         };
         let headers = match &e.headers {
             None => Ok(Headers::default()),
-            Some(sealed) => self.store.open_secret(&sealed_kind(&c.id), sealed).ok_or_else(|| "the collector's headers can't be opened".to_string()).and_then(|p| Headers::from_opened(&p)),
+            Some(sealed) => self.store.open_secret(&sealed_kind(&c.id, &e.name), sealed).ok_or_else(|| "the collector's headers can't be opened".to_string()).and_then(|p| Headers::from_opened(&p)),
         };
         let maker = self.export_maker_may(&e.made_by, &c).await;
         if e.test_asked.is_some() {
@@ -527,8 +652,8 @@ impl Control {
             _ => None,
         };
         if let Some(paused) = change {
-            let cid = c.id.clone();
-            if let Err(err) = self.store.db().write(move |x| x.execute("UPDATE search_exports SET paused = ?2 WHERE cluster_id = ?1", params![cid, paused])) {
+            let (cid, name) = (c.id.clone(), e.name.clone());
+            if let Err(err) = self.store.db().write(move |x| x.execute("UPDATE search_export_targets SET paused = ?3 WHERE cluster_id = ?1 AND name = ?2", params![cid, name, paused])) {
                 tracing::warn!(cluster = c.name, error = %err, "recording a search export's pause failed");
             }
         }
@@ -537,7 +662,7 @@ impl Control {
         }
         // The stream that goes first turns each minute, so one stream's backlog can't take every
         // pass's budget.
-        let deadline = tokio::time::Instant::now() + CLUSTER_BUDGET;
+        let deadline = tokio::time::Instant::now() + TARGET_BUDGET;
         let mut order = e.streams.clone();
         if !order.is_empty() {
             let turn = (now_ms.max(0) / 60_000) as usize % order.len();
@@ -552,7 +677,7 @@ impl Control {
                     Ok(true) => continue,
                     Ok(false) => break,
                     Err(err) => {
-                        tracing::warn!(cluster = c.name, stream = s.name(), error = %err, "a search export pass failed");
+                        tracing::warn!(cluster = c.name, target = e.name, stream = s.name(), error = %err, "a search export pass failed");
                         break;
                     }
                 }
@@ -582,16 +707,20 @@ impl Control {
         }
     }
 
-    /// The cluster admin's call: moves stream `stream` of cluster `id`'s export past the batch it
+    /// The cluster admin's call: moves stream `stream` of target `target` past the batch it
     /// holds (one a collector keeps refusing, an audit object that won't read), which the
     /// collector never gets. Never roll's own. How many records were skipped (an audit object's
     /// are unread: `null`).
-    pub async fn skip_export(&self, id: &str, stream: &str) -> Result<Value> {
+    pub async fn skip_export(&self, id: &str, target: &str, stream: &str) -> Result<Value> {
         let c = self.get(id).await?;
         let s = Stream::parse(stream).ok_or_else(|| ControlError::NotFound(format!("an export has no stream {}", stream.chars().take(32).collect::<String>())))?;
-        let (cid, name) = (c.id.clone(), s.name());
-        let st = self.store.db().read(move |x| x.query_row(&format!("SELECT {STREAM_COLS} FROM search_export_streams WHERE cluster_id = ?1 AND signal = ?2"), params![cid, name], stream_row).optional())?.flatten();
-        let Some(st) = st else { return Err(ControlError::NotFound(format!("search cluster {id}'s export has no {name} stream"))) };
+        let (cid, t, name) = (c.id.clone(), target.to_string(), s.name());
+        let st = self
+            .store
+            .db()
+            .read(move |x| x.query_row(&format!("SELECT {STREAM_COLS} FROM search_export_target_streams WHERE cluster_id = ?1 AND target = ?2 AND stream = ?3"), params![cid, t, name], stream_row).optional())?
+            .flatten();
+        let Some(st) = st else { return Err(ControlError::NotFound(format!("search cluster {id}'s export target {target} has no {name} stream"))) };
         if st.state != "error" {
             return Err(ControlError::Conflict(format!("the {name} stream holds no failed batch")));
         }
@@ -606,12 +735,12 @@ impl Control {
             (None, _) => return Err(ControlError::Conflict(format!("the {name} stream holds no refused batch (one that couldn't be read from the catalog is tried again on its own)"))),
         };
         let db_now = self.store.db().now_ms()?;
-        let (cid, old, held, to) = (c.id.clone(), st.cursor.clone(), st.held_cursor.clone().unwrap_or_default(), next.clone());
+        let (cid, t, old, held, to) = (c.id.clone(), target.to_string(), st.cursor.clone(), st.held_cursor.clone().unwrap_or_default(), next.clone());
         let moved = self.store.db().write(move |x| {
             x.execute(
-                "UPDATE search_export_streams SET cursor = ?3, state = 'ok', error = NULL, failures = 0, retry_at = 0, held_cursor = NULL, held_records = NULL
-                 WHERE cluster_id = ?1 AND signal = ?2 AND cursor = ?4 AND COALESCE(held_cursor, '') = ?5 AND running_until <= ?6",
-                params![cid, name, to, old, held, db_now],
+                "UPDATE search_export_target_streams SET cursor = ?4, state = 'ok', error = NULL, failures = 0, retry_at = 0, held_cursor = NULL, held_records = NULL
+                 WHERE cluster_id = ?1 AND target = ?2 AND stream = ?3 AND cursor = ?5 AND COALESCE(held_cursor, '') = ?6 AND running_until <= ?7",
+                params![cid, t, name, to, old, held, db_now],
             )
         })?;
         if moved != 1 {
@@ -619,43 +748,53 @@ impl Control {
         }
         // The cluster's audit entry says what the collector never got.
         let through = skipped_through(s, &next);
-        crate::audit::note("cluster.export.skip", Some(json!({ "stream": name, "skipped": skipped, "through": through })));
-        Ok(json!({ "stream": name, "skipped": skipped, "through": through }))
+        crate::audit::note("cluster.export.skip", Some(json!({ "target": target, "stream": name, "skipped": skipped, "through": through })));
+        Ok(json!({ "target": target, "stream": name, "skipped": skipped, "through": through }))
     }
 
-    /// The test record: sent, and how it went recorded on the export.
+    /// The test: one log record (or, to a target with no log stream, one metric point), sent,
+    /// and how it went recorded on the target.
     async fn send_test(&self, c: &SearchCluster, e: &Row, headers: &std::result::Result<Headers, String>, maker: bool) {
         let at = self.store.db().now_ms().unwrap_or_else(|_| crate::meter::now_ms());
-        let record = json!({
-            "timeUnixNano": roll_otlp::nanos(at),
-            "severityNumber": 9,
-            "severityText": "INFO",
-            "body": { "stringValue": "roll search export test" },
-            "attributes": [roll_otlp::attribute("event.name", &json!("roll.search.export.test"))],
-        });
-        let body = serde_json::to_vec(&logs_body(c, "roll.search.export", vec![record])).unwrap_or_default();
+        let signal = e.test_signal();
+        let body = if signal == Signal::Logs {
+            let record = json!({
+                "timeUnixNano": roll_otlp::nanos(at),
+                "severityNumber": 9,
+                "severityText": "INFO",
+                "body": { "stringValue": "roll search export test" },
+                "attributes": [roll_otlp::attribute("event.name", &json!("roll.search.export.test"))],
+            });
+            logs_body(c, "roll.search.export", vec![record])
+        } else {
+            json!({ "resourceMetrics": [{ "resource": resource(c), "scopeMetrics": [{ "scope": { "name": "roll.search.export" }, "metrics": [
+                { "name": "roll.search.export.test", "description": "A test the export's admin asked for.", "unit": "1",
+                  "gauge": { "dataPoints": [{ "timeUnixNano": roll_otlp::nanos(at), "asInt": "1" }] } },
+            ] }] }] })
+        };
+        let body = serde_json::to_vec(&body).unwrap_or_default();
         let result = if !maker {
             json!({ "at": at, "ok": false, "error": MAKER_LOST })
         } else {
-            match self.post(&e.url, Signal::Logs, headers, body, 1, at).await {
+            match self.post(&e.endpoint(signal), signal, headers, body, 1, at).await {
                 (Outcome::Taken(_), _, _) => json!({ "at": at, "ok": true }),
                 (Outcome::Held(why, _), _, _) => json!({ "at": at, "ok": false, "error": why }),
             }
         };
-        let (cid, text) = (c.id.clone(), result.to_string());
-        if let Err(err) = self.store.db().write(move |x| x.execute("UPDATE search_exports SET test_asked = NULL, test = ?2 WHERE cluster_id = ?1", params![cid, text])) {
+        let (cid, name, text) = (c.id.clone(), e.name.clone(), result.to_string());
+        if let Err(err) = self.store.db().write(move |x| x.execute("UPDATE search_export_targets SET test_asked = NULL, test = ?3 WHERE cluster_id = ?1 AND name = ?2", params![cid, name, text])) {
             tracing::warn!(cluster = c.name, error = %err, "recording a search export test failed");
         }
     }
 
-    /// POSTs a batch: what became of it, its body's size, and whether the collector called it too
-    /// large (413).
-    async fn post(&self, base: &str, signal: Signal, headers: &std::result::Result<Headers, String>, body: Vec<u8>, records: usize, now: i64) -> (Outcome, usize, bool) {
+    /// POSTs a batch of `signal` to `url`: what became of it, its body's size, and whether the
+    /// collector called it too large (413).
+    async fn post(&self, url: &str, signal: Signal, headers: &std::result::Result<Headers, String>, body: Vec<u8>, records: usize, now: i64) -> (Outcome, usize, bool) {
         let h = match headers {
             Ok(h) => h,
             Err(why) => return (Outcome::Held(why.clone(), None), 0, false),
         };
-        let url = roll_otlp::endpoint(base, signal);
+        let url = url.to_string();
         let host = roll_otlp::host(&url);
         // The URL as set was checked; a literal private address is refused again here.
         if let Err(why) = roll_otlp::check_url(&url, self.exports.allow_private, "the collector") {
@@ -673,9 +812,14 @@ impl Control {
     async fn run_stream(&self, c: &SearchCluster, e: &Row, s: Stream, headers: &std::result::Result<Headers, String>, now_ms: i64) -> anyhow::Result<bool> {
         let db = self.store.db();
         let db_now = db.now_ms()?;
-        let (cid, name) = (c.id.clone(), s.name());
+        let (cid, t, name) = (c.id.clone(), e.name.clone(), s.name());
         let Some(st) = db.read(move |x| {
-            x.query_row(&format!("SELECT {STREAM_COLS} FROM search_export_streams WHERE cluster_id = ?1 AND signal = ?2 AND running_until <= ?3 AND retry_at <= ?3"), params![cid, name, db_now], stream_row).optional()
+            x.query_row(
+                &format!("SELECT {STREAM_COLS} FROM search_export_target_streams WHERE cluster_id = ?1 AND target = ?2 AND stream = ?3 AND running_until <= ?4 AND retry_at <= ?4"),
+                params![cid, t, name, db_now],
+                stream_row,
+            )
+            .optional()
         })?
         .flatten() else {
             return Ok(false);
@@ -685,7 +829,7 @@ impl Control {
         let built = match s {
             Stream::Metrics => self.metrics_batch(c, &st.cursor, now_ms, limit).await,
             Stream::Slowlog => self.slowlog_batch(c, &st.cursor, limit).await,
-            Stream::Audit => self.audit_batch(c, &st.cursor, now_ms, limit).await,
+            Stream::Audit => self.audit_batch(c, &e.name, &st.cursor, now_ms, limit).await,
         };
         let b = match built {
             // Nothing new; the audit watermark may still have moved.
@@ -694,37 +838,42 @@ impl Control {
             // A batch that can't be built (a damaged audit object, the catalog failing) holds its
             // stream as a refused one does, and says so on it.
             Err(err) => {
-                let (cid, cursor, done) = (c.id.clone(), st.cursor.clone(), db.now_ms()?);
+                let (cid, t, cursor, done) = (c.id.clone(), e.name.clone(), st.cursor.clone(), db.now_ms()?);
                 let (why, retry) = (format!("building the next batch failed: {err:#}").chars().take(300).collect::<String>(), done + crate::alerts::wait_ms(self.cfg.alert_retry, st.failures + 1));
-                tracing::warn!(cluster = c.name, stream = name, "a search export batch couldn't be built: {why}");
+                tracing::warn!(cluster = c.name, target = e.name, stream = name, "a search export batch couldn't be built: {why}");
                 db.write(move |x| {
                     x.execute(
-                        "UPDATE search_export_streams SET state = 'error', error = ?4, error_at = ?5, failures = failures + 1, retry_at = ?6, held_cursor = NULL, held_records = NULL
-                         WHERE cluster_id = ?1 AND signal = ?2 AND cursor = ?3 AND running_until <= ?5",
-                        params![cid, name, cursor, why, done, retry],
+                        "UPDATE search_export_target_streams SET state = 'error', error = ?5, error_at = ?6, failures = failures + 1, retry_at = ?7, held_cursor = NULL, held_records = NULL
+                         WHERE cluster_id = ?1 AND target = ?2 AND stream = ?3 AND cursor = ?4 AND running_until <= ?6",
+                        params![cid, t, name, cursor, why, done, retry],
                     )
                 })?;
                 return Ok(false);
             }
         };
         let hold = db_now + CLAIM_MS;
-        let (cid, cursor) = (c.id.clone(), st.cursor.clone());
+        let (cid, t, cursor) = (c.id.clone(), e.name.clone(), st.cursor.clone());
         let claimed = db.write(move |x| {
-            x.execute("UPDATE search_export_streams SET running_until = ?4 WHERE cluster_id = ?1 AND signal = ?2 AND cursor = ?3 AND running_until <= ?5", params![cid, name, cursor, hold, db_now])
+            x.execute(
+                "UPDATE search_export_target_streams SET running_until = ?5 WHERE cluster_id = ?1 AND target = ?2 AND stream = ?3 AND cursor = ?4 AND running_until <= ?6",
+                params![cid, t, name, cursor, hold, db_now],
+            )
         })?;
         if claimed != 1 {
             return Ok(false);
         }
         // What a batch spans in the source: minutes, rows, or lines (its records may be fewer).
         let span = b.span;
-        let (outcome, size, too_large) = self.post(&e.url, s.signal(), headers, b.body, b.records, db_now).await;
+        let (outcome, size, too_large) = self.post(&e.endpoint(s.signal()), s.signal(), headers, b.body, b.records, db_now).await;
         let (records, next, full) = (b.records, b.cursor, b.full);
         let done = db.now_ms()?;
-        let cid = c.id.clone();
+        let (cid, t) = (c.id.clone(), e.name.clone());
         // Too large for the collector: half the size, tried again at once, down to one record.
         if too_large && span > 1 {
             let half = (span / 2) as i64;
-            db.write(move |x| x.execute("UPDATE search_export_streams SET batch_limit = ?3, running_until = 0 WHERE cluster_id = ?1 AND signal = ?2 AND running_until = ?4", params![cid, name, half, hold]))?;
+            db.write(move |x| {
+                x.execute("UPDATE search_export_target_streams SET batch_limit = ?4, running_until = 0 WHERE cluster_id = ?1 AND target = ?2 AND stream = ?3 AND running_until = ?5", params![cid, t, name, half, hold])
+            })?;
             return Ok(true);
         }
         // A batch taken lets the size grow back, doubling up to the full size.
@@ -739,22 +888,22 @@ impl Control {
                 let (records, size) = (records as i64, size as i64);
                 db.write(move |x| {
                     x.execute(
-                        "UPDATE search_export_streams SET cursor = ?3, state = ?4, error = COALESCE(?5, error), error_at = CASE WHEN ?5 IS NULL THEN error_at ELSE ?6 END, delivered_at = ?6, failures = 0, retry_at = 0, running_until = 0,
-                         records = records + ?7, bytes = bytes + ?8, rejected = rejected + ?9, held_cursor = NULL, held_records = NULL, batch_limit = ?11 WHERE cluster_id = ?1 AND signal = ?2 AND running_until = ?10",
-                        params![cid, name, next, state, why, done, records, size, rejected, hold, grown],
+                        "UPDATE search_export_target_streams SET cursor = ?4, state = ?5, error = COALESCE(?6, error), error_at = CASE WHEN ?6 IS NULL THEN error_at ELSE ?7 END, delivered_at = ?7, failures = 0, retry_at = 0, running_until = 0,
+                         records = records + ?8, bytes = bytes + ?9, rejected = rejected + ?10, held_cursor = NULL, held_records = NULL, batch_limit = ?12 WHERE cluster_id = ?1 AND target = ?2 AND stream = ?3 AND running_until = ?11",
+                        params![cid, t, name, next, state, why, done, records, size, rejected, hold, grown],
                     )
                 })?;
                 full
             }
             Outcome::Held(why, w) => {
                 let (why, retry, held_records) = (why.clone(), done + wait(*w), records as i64);
-                tracing::info!(cluster = c.name, stream = name, host = %roll_otlp::host(&e.url), "a search export batch was held: {why}");
+                tracing::info!(cluster = c.name, target = e.name, stream = name, host = %roll_otlp::host(&e.url), "a search export batch was held: {why}");
                 // Where the refused batch ends: what an admin's skip moves past.
                 db.write(move |x| {
                     x.execute(
-                        "UPDATE search_export_streams SET state = 'error', error = ?3, error_at = ?4, failures = failures + 1, retry_at = ?5, running_until = 0, held_cursor = ?7, held_records = ?8
-                         WHERE cluster_id = ?1 AND signal = ?2 AND running_until = ?6",
-                        params![cid, name, why, done, retry, hold, next, held_records],
+                        "UPDATE search_export_target_streams SET state = 'error', error = ?4, error_at = ?5, failures = failures + 1, retry_at = ?6, running_until = 0, held_cursor = ?8, held_records = ?9
+                         WHERE cluster_id = ?1 AND target = ?2 AND stream = ?3 AND running_until = ?7",
+                        params![cid, t, name, why, done, retry, hold, next, held_records],
                     )
                 })?;
                 false
@@ -822,7 +971,7 @@ impl Control {
 
     /// The audit entries after the stream's position: the rest of the current object, or the
     /// next one's first lines.
-    async fn audit_batch(&self, c: &SearchCluster, cursor: &str, now_ms: i64, limit: usize) -> anyhow::Result<Option<Batch>> {
+    async fn audit_batch(&self, c: &SearchCluster, target: &str, cursor: &str, now_ms: i64, limit: usize) -> anyhow::Result<Option<Batch>> {
         let mut cur: AuditCursor = serde_json::from_str(cursor).unwrap_or_default();
         // A cluster that isn't loaded here writes few objects: listed in at most one pass every
         // AUDIT_IDLE_LIST_MS (each round of that pass lists), unless an object is half sent.
@@ -853,10 +1002,13 @@ impl Control {
         let Some(o) = next else {
             if moved {
                 // Only the watermark moved: kept (nothing is sent), unless a claim holds it.
-                let (cid, old, new) = (c.id.clone(), cursor.to_string(), serde_json::to_string(&cur)?);
+                let (cid, t, old, new) = (c.id.clone(), target.to_string(), cursor.to_string(), serde_json::to_string(&cur)?);
                 let db_now = self.store.db().now_ms()?;
                 self.store.db().write(move |x| {
-                    x.execute("UPDATE search_export_streams SET cursor = ?3 WHERE cluster_id = ?1 AND signal = 'audit' AND cursor = ?2 AND running_until <= ?4", params![cid, old, new, db_now])
+                    x.execute(
+                        "UPDATE search_export_target_streams SET cursor = ?4 WHERE cluster_id = ?1 AND target = ?2 AND stream = 'audit' AND cursor = ?3 AND running_until <= ?5",
+                        params![cid, t, old, new, db_now],
+                    )
                 })?;
             }
             return Ok(None);

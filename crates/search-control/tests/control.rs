@@ -774,7 +774,7 @@ async fn an_export_pushes_metrics_slow_logs_and_audit_over_otlp() {
     let id = c["id"].as_str().unwrap().to_string();
     let (user, pw) = creds(&c);
     let path = format!("/v1/search/clusters/{id}/export");
-    assert_eq!(e.get(&path).await, json!({ "export": null }));
+    assert_eq!(e.get(&path).await, json!({ "export": null, "other_targets": 0, "targets": [], "max_targets": 4 }));
 
     // A stranger neither sees nor sets it.
     let set = json!({ "url": format!("{base}?tenant=a-query-secret"), "headers": { "Authorization": KEY, "X-Scope-OrgID": "tenant-1" } });
@@ -888,7 +888,7 @@ async fn an_export_pushes_metrics_slow_logs_and_audit_over_otlp() {
 
     // Stopped: its places go with it.
     assert_eq!(e.call(Method::DELETE, &path, None).await.0, 204);
-    assert_eq!(e.get(&path).await, json!({ "export": null }));
+    assert_eq!(e.get(&path).await, json!({ "export": null, "other_targets": 0, "targets": [], "max_targets": 4 }));
     assert_eq!(e.call(Method::POST, &format!("{path}/test"), None).await.0, 404);
 }
 
@@ -1093,6 +1093,136 @@ async fn a_batch_too_large_for_the_collector_is_halved() {
     assert_eq!((&v["export"]["status"], &v["export"]["streams"]["slowlog"]["records"]), (&json!("ok"), &json!(5)), "{v}");
 }
 
+/// Two targets, as Datadog's agentless intakes need: metrics to one URL and logs to another, each
+/// used as is (`exact`) with its own key, and each target's streams on their own, so one collector
+/// failing holds only its own batches; a URL used as is takes one signal's streams, a name is
+/// checked, and a cluster has at most four targets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn targets_send_metrics_and_logs_to_their_own_urls_with_their_own_keys() {
+    use reqwest::Method;
+    let (m, seen_m, _) = collector().await;
+    let (l, seen_l, answer_l) = collector().await;
+    let e = env_with(|c| {
+        c.exports_allow_private = true;
+        c.alert_retry = Duration::from_secs(3600);
+    })
+    .await;
+    let c = e.post("/v1/search/clusters", json!({ "name": "twotargets" })).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let (user, pw) = creds(&c);
+    let path = format!("/v1/search/clusters/{id}/export");
+    // As is, each URL takes one signal: metrics with logs is refused, and so is a bad name.
+    let both = json!({ "url": format!("{m}/v1/metrics"), "exact": true, "streams": ["metrics", "slowlog"] });
+    assert_eq!(e.call(Method::PUT, &format!("{path}?target=dd-metrics"), Some(both)).await.0, 400);
+    assert_eq!(e.call(Method::PUT, &format!("{path}?target=Bad_Name"), Some(json!({ "url": m }))).await.0, 400);
+    let metrics = json!({ "url": format!("{m}/v1/metrics"), "exact": true, "streams": ["metrics"], "headers": { "dd-api-key": "metrics-key-0123" } });
+    let (s, v) = e.call(Method::PUT, &format!("{path}?target=dd-metrics"), Some(metrics)).await;
+    assert_eq!(s, 200, "{v}");
+    let logs = json!({ "url": format!("{l}/v1/logs"), "exact": true, "streams": ["slowlog"], "headers": { "dd-api-key": "logs-key-0123" } });
+    assert_eq!(e.call(Method::PUT, &format!("{path}?target=dd-logs"), Some(logs)).await.0, 200);
+    let v = e.get(&path).await;
+    let names: std::collections::BTreeSet<&str> = v["targets"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, std::collections::BTreeSet::from(["dd-logs", "dd-metrics"]), "{v}");
+    assert_eq!((&v["export"], &v["other_targets"]), (&Value::Null, &json!(2)), "no default target, two others: {v}");
+    assert!(!v.to_string().contains("-key-0123"), "{v}");
+
+    // Traffic, a slow log entry; delivered: each collector gets its own signal with its own key.
+    assert_eq!(e.es(&user, &pw, Method::PUT, "/logs", None).await.0, 200);
+    assert_eq!(e.es(&user, &pw, Method::POST, "/logs/_search", Some(json!({ "query": { "match_all": {} } }))).await.0, 200);
+    e.control.sample().await.unwrap();
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("1ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let sent = |seen: &Collected| seen.lock().unwrap().iter().map(|(p, h, _)| (p.clone(), h.get("dd-api-key").and_then(|v| v.to_str().ok()).map(str::to_string))).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(sent(&seen_m), std::collections::BTreeSet::from([("/otlp/v1/metrics".to_string(), Some("metrics-key-0123".to_string()))]));
+    assert_eq!(sent(&seen_l), std::collections::BTreeSet::from([("/otlp/v1/logs".to_string(), Some("logs-key-0123".to_string()))]));
+    assert!(!otlp_requests(&seen_m).is_empty() && otlp_logs(&seen_l, "roll.search.slowlog").len() == 1);
+
+    // The logs collector fails: only its target holds.
+    *answer_l.lock().unwrap() = (503, Some("3600"), "{}".to_string());
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("2ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let v = e.get(&format!("{path}?target=dd-logs")).await;
+    assert_eq!((&v["export"]["name"], &v["export"]["status"]), (&json!("dd-logs"), &json!("failing")), "{v}");
+    let metrics_target = v["targets"].as_array().unwrap().iter().find(|t| t["name"] == "dd-metrics").unwrap();
+    assert_eq!((&metrics_target["status"], &metrics_target["exact"]), (&json!("ok"), &json!(true)), "{v}");
+    // Its held batch is skipped by the target's name; there's no default target to skip on.
+    assert_eq!(e.call(Method::POST, &format!("{path}/streams/slowlog/skip"), None).await.0, 404);
+    let (s, skip) = e.call(Method::POST, &format!("{path}/streams/slowlog/skip?target=dd-logs"), None).await;
+    assert_eq!((s, &skip["target"], &skip["skipped"]), (200, &json!("dd-logs"), &json!(1)), "{skip}");
+    // A change that leaves out `exact` and `streams` keeps them (a key rotated from the CLI).
+    let (s, v) = e.call(Method::PUT, &format!("{path}?target=dd-metrics"), Some(json!({ "url": format!("{m}/v1/metrics"), "headers": { "dd-api-key": "metrics-key-0456" } }))).await;
+    assert_eq!((s, &v["export"]["exact"], &v["export"]["streams"].as_object().map(|o| o.len())), (200, &json!(true), &Some(1)), "{v}");
+    // A test to a target sending metrics alone goes as a metric point to its URL.
+    assert_eq!(e.call(Method::POST, &format!("{path}/test?target=dd-metrics"), None).await.0, 202);
+    e.control.deliver_exports_at(later_ms()).await;
+    assert_eq!(e.get(&format!("{path}?target=dd-metrics")).await["export"]["test"]["ok"], true);
+    assert!(seen_m.lock().unwrap().iter().any(|(p, _, b)| p == "/otlp/v1/metrics" && b.to_string().contains("roll.search.export.test")));
+
+    // At most four; deleting one leaves the others.
+    for t in ["third", "fourth"] {
+        assert_eq!(e.call(Method::PUT, &format!("{path}?target={t}"), Some(json!({ "url": m, "streams": ["audit"] }))).await.0, 200);
+    }
+    assert_eq!(e.call(Method::PUT, &format!("{path}?target=fifth"), Some(json!({ "url": m }))).await.0, 409);
+    // A misspelt parameter is refused, never read as `default`.
+    assert_eq!(e.call(Method::DELETE, &format!("{path}?targte=third"), None).await.0, 400);
+    assert_eq!(e.call(Method::DELETE, &format!("{path}?target=third"), None).await.0, 204);
+    assert_eq!(e.call(Method::DELETE, &format!("{path}?target=third"), None).await.0, 404);
+    assert_eq!(e.get(&path).await["targets"].as_array().unwrap().len(), 3);
+}
+
+/// An export set before targets (one per cluster, in `search_exports`) is the cluster's `default`
+/// target after an upgrade: its URL, sealed headers and each stream's place kept, so it sends on
+/// from where it was with its key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_export_set_before_targets_is_the_default_target() {
+    let (base, seen, _) = collector().await;
+    let e = env_with(|c| c.exports_allow_private = true).await;
+    let c = e.post("/v1/search/clusters", json!({ "name": "legacy" })).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("1ms"))]).await.unwrap();
+    // The catalog as the version before wrote it: the first entry already sent.
+    let mut cfg = e.cfg.clone();
+    cfg.home = e.home.with_extension("upgraded");
+    std::fs::create_dir_all(&cfg.home).unwrap();
+    for f in ["search.db", "search.db-wal", "search.db-shm", "search.db.pg-schema", "key"] {
+        let _ = std::fs::copy(e.home.join(f), cfg.home.join(f));
+    }
+    // Sealed as the version before sealed it (kind `search export headers <cluster id>`), so the
+    // test fails if the default target's sealing kind ever moves.
+    let sealed = e.control.store.seal_secret(&format!("search export headers {id}"), r#"[["authorization","Bearer legacy-key"]]"#);
+    assert!(!sealed.contains("legacy-key"));
+    let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(cfg.home.join("search.db")), "search").unwrap();
+    db.write(|x| {
+        x.execute_batch(
+            "CREATE TABLE search_exports (cluster_id TEXT PRIMARY KEY, url TEXT NOT NULL, headers TEXT, header_names TEXT NOT NULL, streams TEXT NOT NULL, made_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, test_asked INTEGER, test TEXT, paused TEXT);
+             CREATE TABLE search_export_streams (cluster_id TEXT NOT NULL, signal TEXT NOT NULL, cursor TEXT NOT NULL, state TEXT NOT NULL, error TEXT, error_at INTEGER, delivered_at INTEGER, failures INTEGER NOT NULL, retry_at INTEGER NOT NULL, running_until INTEGER NOT NULL, records INTEGER NOT NULL, bytes INTEGER NOT NULL, rejected INTEGER NOT NULL, held_cursor TEXT, held_records INTEGER, batch_limit INTEGER, PRIMARY KEY (cluster_id, signal))",
+        )?;
+        let row: i64 = x.query_row("SELECT MAX(rowid) FROM search_slowlog WHERE cluster_id = ?1", code_sql::params![id], |r| r.get(0))?;
+        x.execute(
+            "INSERT INTO search_exports (cluster_id, url, headers, header_names, streams, made_by, created_at, updated_at) VALUES (?1, ?2, ?3, '[\"authorization\"]', '[\"slowlog\"]', 'operator', 1, 1)",
+            code_sql::params![id, base, sealed],
+        )?;
+        x.execute(
+            "INSERT INTO search_export_streams (cluster_id, signal, cursor, state, failures, retry_at, running_until, records, bytes, rejected) VALUES (?1, 'slowlog', ?2, 'ok', 0, 0, 0, 1, 10, 0)",
+            code_sql::params![id, json!({ "row": row }).to_string()],
+        )
+    })
+    .unwrap();
+    drop(db);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    cfg.http_port = listener.local_addr().unwrap().port();
+    let control = Control::new(cfg.clone(), e.objects.clone()).await.unwrap();
+    let v = control.export(&id, "default").await.unwrap();
+    assert_eq!((&v["export"]["url"], &v["export"]["headers"], &v["export"]["streams"]["slowlog"]["records"]), (&json!(base), &json!(["authorization"]), &json!(1)), "{v}");
+    control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("2ms"))]).await.unwrap();
+    control.deliver_exports_at(later_ms()).await;
+    let sent = otlp_logs(&seen, "roll.search.slowlog");
+    assert_eq!(sent.len(), 1, "only what came after its place: {sent:?}");
+    assert_eq!(seen.lock().unwrap()[0].1.get("authorization").unwrap(), "Bearer legacy-key");
+    control.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(cfg.home);
+}
+
 /// With private addresses refused (every deployment but local development), a collector at one
 /// written as an address or `localhost`, over plain http, or with credentials in its URL is
 /// refused when set (a name that resolves to one is refused when sent: the client resolves
@@ -1108,7 +1238,7 @@ async fn an_export_to_a_private_address_is_refused() {
         assert_eq!(s, 400, "{url}: {v}");
         assert!(!v.to_string().contains("pw-secret") && !v.to_string().contains("a-datadog-key"), "{v}");
     }
-    assert_eq!(e.get(&path).await, json!({ "export": null }));
+    assert_eq!(e.get(&path).await, json!({ "export": null, "other_targets": 0, "targets": [], "max_targets": 4 }));
 }
 
 /// The samples of an OpenMetrics 1.0 text exposition, by name and labels (less `cluster_id`),
