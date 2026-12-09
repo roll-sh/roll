@@ -7288,15 +7288,23 @@ database, never production's:
   services' `pv-<id>` environments (the environment PUT's own field, the operator's only, or
   `access.untrusted`), and `true` on none. It fails closed: a preview never told, a public one
   included, is refused (403), and `access: null` never clears what was said. A fork's code would
-  read the data. The check goes by the `pv-` name, not by `ephemeral`: a preview's environment a
-  person kept (`ephemeral: false`) is still refused, and a person's own ephemeral environment that
-  isn't a preview's is seeded as any environment is. A template preview has no backups of its
-  own, so a restore from one is a 409.
-- **Trust that drops takes the data.** A restore from another environment into a `pv-`
-  environment is recorded. When roll previews says `untrusted: true` of a preview, each of its
-  environments seeded that way is deleted before the PUT answers, so the untrusted head never runs
-  beside the data; the previews that link a template make theirs again, empty. One whose service
-  another node owns is deleted there by its pass, and the PUT answers 409 until it's gone.
+  read the data. It's one rule for every restore into a `pv-` environment, whatever the source,
+  its own backups included (one taken while it held another environment's data is that data). It
+  goes by the `pv-` name, not by `ephemeral`: a preview's environment a person kept
+  (`ephemeral: false`) is still refused, and a person's own ephemeral environment that isn't a
+  preview's is seeded as any environment is. A template preview, and a preview's environment ever
+  seeded, is never backed up, so a restore from one is a 409; when it goes, the backups under its
+  name go with it.
+- **Trust that drops takes the data.** A restore into a `pv-` environment is recorded before it
+  writes, and reads the preview's trust again after recording, all under a lock per environment.
+  When roll previews says `untrusted: true` of a preview, the PUT takes each recorded
+  environment's lock (waiting out a restore in flight) and deletes it before it makes or changes
+  its own environment, so the untrusted head never runs beside the data; the previews that link a
+  template make theirs again, empty, and the PUT's own is made new if it was one. A restore that
+  finds its environment gone or made again when its write ends removes the volume it wrote. One
+  whose service another node owns is deleted there by its pass (10 s), and the PUT answers 409
+  until it's gone: roll previews' next try (15 s on) passes. Closing a preview's egress later
+  refuses new seeds but doesn't drop what was seeded: only `untrusted: true` does.
 - **Only roll previews turns one ephemeral.** An existing environment of a template that isn't
   ephemeral holds its own data and backups, so only the operator (roll previews) makes it
   ephemeral (403 for anyone else), and a template's production never is (400).
@@ -7308,7 +7316,9 @@ database, never production's:
   preview goes without the database (its log says so, and its variables are left out), and a
   template's own `pv-<id>` environment (roll previews makes one for each catalog service) is made
   plainly, with no passwords, and a deploy into it is answered `inactive` ("skipped"), with
-  nothing started.
+  nothing started. Everything else that would start or fill it (a promote, a redeploy, a
+  rollback, a restart, a wake, a restore) is a 409, through one check: a database never runs
+  without its passwords.
 
 roll previews (`crates/rolld/src/previews/services.rs`): its `PUT` and deploy of each service's
 `pv-<id>` environment make the template previews, and its `DELETE` of them closes them. It sends

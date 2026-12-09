@@ -1125,11 +1125,13 @@ async fn put_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
     // one so.
     if put.get("ephemeral") == Some(&Value::Bool(true)) && !operator {
         let (sid, e) = (id.clone(), env.clone());
-        if let Ok((svc, row)) = apps.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await
-            && svc.template.is_some()
-            && !row.ephemeral
-        {
-            return Err(Error::Forbidden(format!("{env} of {} holds its own data: only roll previews makes an existing environment of a template ephemeral (a throwaway preview database, never backed up)", svc.name)));
+        // A new environment (none yet) is anyone's; a store that can't say refuses.
+        match apps.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await {
+            Ok((svc, row)) if svc.template.is_some() && !row.ephemeral => {
+                return Err(Error::Forbidden(format!("{env} of {} holds its own data: only roll previews makes an existing environment of a template ephemeral (a throwaway preview database, never backed up)", svc.name)));
+            }
+            Ok(_) | Err(Error::NotFound(_)) => {}
+            Err(e) => return Err(e),
         }
     }
     // Nor does anyone else's `access: null` drop them (a later write would find neither to keep).

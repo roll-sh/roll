@@ -632,6 +632,9 @@ pub struct Apps {
     /// Templates made for deployment URLs (`deployment_template`), kept a minute: each would make
     /// a closed environment's placeholders again.
     viewed_templates: Mutex<HashMap<String, (Arc<live::Template>, std::time::Instant)>>,
+    /// Per `<service>/<env>`: held by a restore while it writes another's data into a preview, and
+    /// by a trust drop before it deletes it ([`Apps::seed_lock`]).
+    seed_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Each private network's peer as it last went (`running`, `failed: …`), by environment.
     pub(crate) peer_status: Mutex<HashMap<String, String>>,
     /// One change to an environment's peer at a time (a PUT, a deploy and the minute's check
@@ -1137,6 +1140,7 @@ impl Apps {
             intercept_renewing: Mutex::new(HashMap::new()),
             intercept_stale: Mutex::new(Default::default()),
             viewed_templates: Mutex::new(HashMap::new()),
+            seed_locks: Mutex::new(HashMap::new()),
             peer_status: Mutex::new(HashMap::new()),
             peer_locks: Mutex::new(HashMap::new()),
             peer_backoff: Mutex::new(HashMap::new()),
@@ -2418,7 +2422,12 @@ impl Apps {
         // Each environment's volume goes with it (a last backup first, kept a week).
         for e in &envs {
             let had = row.for_env(e).map(|s| s.run.volume.is_some()).unwrap_or(row.run.volume.is_some());
-            self.last_backup(id, &e.name, had && !template_previews::never_backed_up(&row, e)).await;
+            let (r, ee) = (row.clone(), e.clone());
+            let throwaway = self.db(move |s| template_previews::never_backed_up(s, &r, &ee)).await.unwrap_or(true);
+            self.last_backup(id, &e.name, had && !throwaway).await;
+            if throwaway {
+                self.drop_backups(id, &e.name).await;
+            }
             self.deps.runtime.remove_volume(&volume_name(id, &e.name)).await;
         }
         for name in self.deps.runtime.list(Some(id)).await {
@@ -3554,6 +3563,14 @@ impl Apps {
             }
             self.template_preview_room(&svc.project, more).await?;
         }
+        // Untrusted now: what was seeded into the preview while it was trusted goes first, before
+        // this PUT makes or changes its own environment (it may be one of them: made again, empty).
+        if untrusted.or_else(|| o.get("access").and_then(|a| a.get("untrusted")).and_then(Value::as_bool)) == Some(true) {
+            let (k, v) = (format!("{}{service}/{env}", template_previews::TRUST), "1".to_string());
+            self.db(move |s| s.set_state(&k, &v)).await?;
+            let drop: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> = Box::pin(self.drop_seeded(&svc.project, env));
+            drop.await?;
+        }
         self.ensure_environment(&svc, env, branch.as_ref().map(|b| b.as_deref()), ephemeral, &pname).await?;
         // Kept by a person (`ephemeral: false`): no longer a template preview to delete.
         if ephemeral == Some(false) {
@@ -3857,14 +3874,6 @@ impl Apps {
         // A preview's trust, kept apart from its access (`access: null`, a public preview, never
         // clears it), and its access's own flag agreeing.
         let trust = untrusted.or_else(|| o.get("access").and_then(|a| a.get("untrusted")).and_then(Value::as_bool));
-        // Untrusted now: what was seeded into the preview while it was trusted goes first.
-        if trust == Some(true) {
-            let (k, v) = (format!("{}{service}/{env}", template_previews::TRUST), "1".to_string());
-            self.db(move |s| s.set_state(&k, &v)).await?;
-            // (Boxed: a delete's future inside this one would be past the compiler's depth.)
-            let drop: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> = Box::pin(self.drop_seeded(&svc.project, env));
-            drop.await?;
-        }
         if let Some(u) = trust {
             let (sid, e, k) = (service.to_string(), env.to_string(), format!("{}{service}/{env}", template_previews::TRUST));
             let changed = self
@@ -4037,7 +4046,7 @@ impl Apps {
         let (sid, e) = (service.to_string(), env.to_string());
         let (row, throwaway) = self.db(move |s| {
             let row = s.environment(&sid, &e)?;
-            let throwaway = template_previews::never_backed_up(&s.service(&sid)?, &row);
+            let throwaway = template_previews::never_backed_up(s, &s.service(&sid)?, &row)?;
             Ok((row, throwaway))
         })
         .await?;
@@ -4088,6 +4097,11 @@ impl Apps {
         let sid = service.to_string();
         let had = self.db(move |s| s.service(&sid)).await.is_ok_and(|s| s.run.volume.is_some());
         self.last_backup(service, env, had && !throwaway).await;
+        // And whatever backups it has go with it: a seeded preview's would be another
+        // environment's data under its name.
+        if throwaway {
+            self.drop_backups(service, env).await;
+        }
         self.deps.runtime.remove_volume(&volume_name(service, env)).await;
         let sid = service.to_string();
         if let Ok(svc) = self.db(move |s| s.service(&sid)).await {
@@ -4187,6 +4201,7 @@ impl Apps {
 
     pub async fn wake(self: &Arc<Self>, service: &str, env: &str) -> Result<Environment> {
         self.environment(service, env).await?;
+        self.refuse_template_preview_off(service, env).await?;
         self.load_live(service, env).await?;
         let live = self.live(service, env);
         live.acquire().await.map_err(|e| Error::wake(&e, e.to_string()))?;
@@ -4196,6 +4211,7 @@ impl Apps {
     /// `POST …/instances/{name}/restart`: just that one, replaced ([`EnvLive::restart_instance`]).
     pub async fn restart_instance(self: &Arc<Self>, service: &str, env: &str, name: &str) -> Result<Environment> {
         self.environment(service, env).await?;
+        self.refuse_template_preview_off(service, env).await?;
         let live = self.load_live(service, env).await?;
         live.restart_instance(name).await.map_err(|e| if e.starts_with("no instance") { Error::NotFound(e) } else { Error::Conflict(e) })?;
         self.environment(service, env).await
@@ -4203,6 +4219,7 @@ impl Apps {
 
     pub async fn restart(self: &Arc<Self>, service: &str, env: &str) -> Result<Environment> {
         self.environment(service, env).await?;
+        self.refuse_template_preview_off(service, env).await?;
         self.load_live(service, env).await?;
         self.live(service, env).restart().await;
         self.environment(service, env).await

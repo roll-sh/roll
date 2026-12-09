@@ -43,12 +43,61 @@ pub(crate) fn template_cap_refusal(open: usize, cap: usize) -> Error {
     }
 }
 
-/// A template's preview: its volume is never backed up and it has no backups of its own.
-pub(crate) fn never_backed_up(svc: &ServiceRow, row: &EnvRow) -> bool {
-    row.ephemeral && svc.template.is_some()
+/// Whether `row`'s volume is never backed up, and has no backups to restore: a template's preview
+/// (it goes with the preview), or a preview's environment ever seeded from another environment
+/// (its files would be that environment's data, kept under the preview's name).
+pub(crate) fn never_backed_up(s: &crate::store::Store, svc: &ServiceRow, row: &EnvRow) -> Result<bool> {
+    Ok((row.ephemeral && svc.template.is_some()) || (row.name.starts_with("pv-") && s.get_state(&format!("{SEEDED}{}/{}", svc.id, row.name))?.is_some()))
 }
 
 impl Apps {
+    /// Whether `row` of `svc` is a template's preview where this node makes none
+    /// (`ROLL_APPS_TEMPLATE_PREVIEWS=0`): it has no passwords, so nothing of it may run.
+    pub(crate) fn template_preview_off(&self, svc: &ServiceRow, row: &EnvRow) -> bool {
+        svc.template.is_some() && row.ephemeral && self.cfg.template_previews == 0
+    }
+
+    /// The one refusal of anything that would start or fill a template preview where this node
+    /// makes none (a promote, a redeploy, a rollback, a restart, a wake, a restore): it would run a
+    /// database without its passwords. A deploy is answered `inactive` instead (`Apps::deploy_as`).
+    pub(crate) async fn refuse_template_preview_off(self: &Arc<Self>, service: &str, env: &str) -> Result<()> {
+        let (sid, e) = (service.to_string(), env.to_string());
+        let Ok((svc, row)) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await else { return Ok(()) };
+        match self.template_preview_off(&svc, &row) {
+            true => Err(Error::Conflict(format!("{env} of {} is a preview's database, and this node makes none (ROLL_APPS_TEMPLATE_PREVIEWS=0): nothing of it runs", svc.name))),
+            false => Ok(()),
+        }
+    }
+
+    /// The one rule for a restore into a preview's environment (`pv-`), whatever its source (its
+    /// own backups included: one taken while it held another environment's data is that data):
+    /// refused while the preview may run code from outside the repo.
+    pub(crate) async fn refuse_untrusted_restore(self: &Arc<Self>, project: &str, env: &str) -> Result<()> {
+        if env.starts_with("pv-") && self.preview_untrusted(project, env).await? {
+            return Err(Error::Forbidden(format!("{env} may run code from outside the repo: nothing is restored into it (its code would read the data)")));
+        }
+        Ok(())
+    }
+
+    /// The lock a restore into `env` of `service` holds from recording its seed to its check after
+    /// the write, and a trust drop takes before deleting the environment: one waits for the other.
+    pub(crate) fn seed_lock(&self, service: &str, env: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.seed_locks.lock().entry(format!("{service}/{env}")).or_default().clone()
+    }
+
+    /// A seeded preview environment deleted (its trust dropped), after any restore into it ends.
+    async fn drop_seeded_env(self: &Arc<Self>, service: &str, env: &str) -> Result<()> {
+        let lock = self.seed_lock(service, env);
+        let _held = lock.lock().await;
+        let audit = Audit::service("environment.removed", service, env, None, json!({ "why": "seeded while its preview was the repo's own code; it isn't any more" }));
+        // (Boxed: a delete's future inside its callers' would be past the compiler's depth.)
+        let gone: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> = Box::pin(self.delete_environment(service, env, Some(audit)));
+        match gone.await {
+            Ok(()) | Err(Error::NotFound(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The template services of `svc`'s project it links (another service's URLs).
     pub(crate) async fn linked_templates(self: &Arc<Self>, svc: &ServiceRow) -> Result<Vec<(ServiceRow, Template)>> {
         let (sid, p) = (svc.id.clone(), svc.project.clone());
@@ -211,17 +260,15 @@ impl Apps {
             KICK => self.kick(service, env),
             SLEEP => self.live(service, env).sleep().await,
             _ => {
-                let audit = Audit::service("environment.removed", service, env, None, json!({ "why": "seeded while its preview was the repo's own code; it isn't any more" }));
-                let gone: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> = Box::pin(self.delete_environment(service, env, Some(audit)));
-                if let Err(err) = gone.await {
+                if let Err(err) = self.drop_seeded_env(service, env).await {
                     tracing::warn!(service, env, error = %err, "apps: a seeded preview environment of an untrusted preview couldn't be deleted");
                 }
             }
         }
     }
 
-    /// A restore `from` another environment finished into `env` of `service`: in a preview, kept
-    /// so it goes if the preview stops being the repo's own code ([`Apps::drop_seeded`]).
+    /// A restore into `env` of `service` is about to write its volume: in a preview, kept so it
+    /// goes if the preview stops being the repo's own code ([`Apps::drop_seeded`]).
     pub(crate) async fn preview_seeded(self: &Arc<Self>, service: &str, env: &str) -> Result<()> {
         if !env.starts_with("pv-") {
             return Ok(());
@@ -251,10 +298,7 @@ impl Apps {
         let mut elsewhere = Vec::new();
         for id in seeded {
             match self.owns(&id) {
-                true => match self.delete_environment(&id, env, Some(Audit::service("environment.removed", &id, env, None, json!({ "why": "seeded while its preview was the repo's own code; it isn't any more" })))).await {
-                    Ok(()) | Err(Error::NotFound(_)) => {}
-                    Err(err) => return Err(err),
-                },
+                true => self.drop_seeded_env(&id, env).await?,
                 false => {
                     let k = format!("{DROP}{id}/{env}");
                     self.db(move |s| s.set_state(&k, "")).await?;
@@ -264,6 +308,7 @@ impl Apps {
         }
         match elsewhere.is_empty() {
             true => Ok(()),
+            // roll previews' next try (15 s on) passes once the owner's pass (10 s) deleted it.
             false => Err(Error::Conflict(format!("{env} holds data seeded while it was the repo's own code: it's being deleted on its owner; ask again in a few seconds"))),
         }
     }

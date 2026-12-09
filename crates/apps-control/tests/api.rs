@@ -2701,8 +2701,8 @@ async fn a_preview_gets_a_database_of_its_own_from_a_template_it_links() {
     // Nor once the project's previews turn public (`access: null`): its trust isn't its access.
     assert_eq!(operator("PUT", pv(&app_id, "pv-1"), json!({"access": null})).await.0, StatusCode::OK);
     assert_eq!(call(&w.api, "POST", &format!("{}/volume/backups/latest/restore", pv(&id, "pv-1")), Some(json!({"from": "production"}))).await.0, StatusCode::FORBIDDEN);
-    // And it has no backups of its own to restore.
-    assert_eq!(call(&w.api, "POST", &format!("{}/volume/backups/latest/restore", pv(&id, "pv-1")), None).await.0, StatusCode::CONFLICT);
+    // Nor anything of its own name's.
+    assert_eq!(call(&w.api, "POST", &format!("{}/volume/backups/latest/restore", pv(&id, "pv-1")), None).await.0, StatusCode::FORBIDDEN);
     // A public preview nobody said is the repo's own counts as a fork's (fails closed).
     let (st, e) = operator("PUT", pv(&app_id, "pv-3"), json!({"ephemeral": true})).await;
     assert_eq!(st, StatusCode::OK, "{e}");
@@ -2716,6 +2716,8 @@ async fn a_preview_gets_a_database_of_its_own_from_a_template_it_links() {
     assert_eq!((st, &r["id"]), (StatusCode::OK, &b["id"]), "{r}");
     assert_eq!(w.fake.volume(&apps_control::volume_name(&id, "pv-2")).as_deref(), Some(&b"production's rows"[..]));
     assert_eq!(call(&w.api, "GET", &format!("{}/volume/backups", pv(&id, "pv-2")), None).await.1, json!([]), "nothing backed up before the restore either");
+    // A template preview has no backups of its own to restore.
+    assert_eq!(call(&w.api, "POST", &format!("{}/volume/backups/latest/restore", pv(&id, "pv-2")), None).await.0, StatusCode::CONFLICT);
     // Asleep with the preview.
     call(&w.api, "POST", &format!("{}/wake", pv(&id, "pv-1")), Some(json!({}))).await;
     call(&w.api, "POST", &format!("{}/sleep", pv(&app_id, "pv-1")), Some(json!({}))).await;
@@ -2756,6 +2758,9 @@ async fn a_preview_gets_a_database_of_its_own_from_a_template_it_links() {
     let (_, again) = call(&w.api, "GET", &pv(&id, "pv-2"), None).await;
     assert_eq!(again["ephemeral"], true, "made again for the preview: {again}");
     assert!(w.fake.volume(&apps_control::volume_name(&id, "pv-2")).is_none_or(|v| v != b"production's rows"), "production's rows went");
+    assert_eq!(objects.list(&format!("apps/volumes/{id}/pv-2/")).await.unwrap(), vec![], "and no backup of them stays");
+    // Nothing is restored into it now, its own name's backups included.
+    assert_eq!(call(&w.api, "POST", &format!("{}/volume/backups/latest/restore", pv(&id, "pv-2")), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
 }
 
 /// With `ROLL_APPS_TEMPLATE_PREVIEWS=0` no template preview runs, and a preview still comes up:
@@ -2785,6 +2790,9 @@ async fn with_no_template_previews_a_preview_comes_up_without_its_database() {
         }
     }
     assert!(w.fake.instances(&id).iter().all(|(_, dep, _)| *dep != skipped), "nothing of pv-1 started");
+    // Nor by any other way in: production's image promoted into it would run without passwords.
+    let (st, e) = call(&w.api, "POST", &format!("{}/promote", pv(&id)), Some(json!({"from": "production"}))).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{e}");
     let (_, v) = call(&w.api, "GET", &format!("{}/variables/values", pv(&app_id)), None).await;
     assert!(v.get("DATABASE_URL").is_none(), "{v}");
 }

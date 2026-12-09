@@ -42,7 +42,9 @@ impl Apps {
         let Some(v) = run.volume else {
             return Err(Error::Conflict(format!("{} has no volume", svc.name)));
         };
-        Ok((volume_name(service, env), v.backups.unwrap_or(crate::model::VolumeBackups::DEFAULT), crate::template_previews::never_backed_up(&svc, &row)))
+        let (sid, e) = (service.to_string(), env.to_string());
+        let throwaway = self.db(move |s| crate::template_previews::never_backed_up(s, &s.service(&sid)?, &s.environment(&sid, &e)?)).await?;
+        Ok((volume_name(service, env), v.backups.unwrap_or(crate::model::VolumeBackups::DEFAULT), throwaway))
     }
 
     /// `GET …/volume/backups`: newest first.
@@ -111,6 +113,18 @@ impl Apps {
         }
     }
 
+    /// Every backup kept under an environment's name, deleted (a seeded preview's: another
+    /// environment's data). Best effort: what isn't deleted goes with the week's sweep.
+    pub(crate) async fn drop_backups(self: &Arc<Self>, service: &str, env: &str) {
+        let Some(objects) = self.deps.objects.as_ref() else { return };
+        let p = prefix(service, env);
+        for (key, _) in objects.list(&p).await.unwrap_or_default() {
+            if let Err(e) = objects.delete(&key).await {
+                tracing::warn!(service, env, error = %e, "apps: a seeded preview's backup couldn't be deleted");
+            }
+        }
+    }
+
     /// The volume's last backup before it goes (its environment or service deleted): taken after
     /// its instances stopped, kept [`ORPHAN_MS`] under the same prefix, best effort (a node
     /// without object storage, or a service without a volume, has none to take).
@@ -144,21 +158,18 @@ impl Apps {
         let objects = self.backup_store()?.clone();
         // Another environment's: one of the service's that exists (its backups, its volume or not).
         let source = from.unwrap_or(env).to_string();
+        // A preview's environment whose code may be from outside the repo gets nothing restored,
+        // whatever the source (by its `pv-` name, not `ephemeral`: one a person kept is still the
+        // preview's), and nothing of a template preview where this node makes none.
+        let (sid, e) = (service.to_string(), env.to_string());
+        let (svc, made) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?.created_at))).await?;
+        self.refuse_untrusted_restore(&svc.project, env).await?;
+        self.refuse_template_preview_off(service, env).await?;
         // A template's preview has no backups (none is ever taken), so nothing restores from one:
         // not even an object left under its name by something else.
         let (sid, f) = (service.to_string(), source.clone());
-        if self.db(move |s| Ok(crate::template_previews::never_backed_up(&s.service(&sid)?, &s.environment(&sid, &f)?))).await? {
-            return Err(Error::Conflict(format!("{source} is a preview's database: it has no backups to restore")));
-        }
-        if source != env {
-            let sid = service.to_string();
-            let svc = self.db(move |s| s.service(&sid)).await?;
-            // A preview of code from outside the repo (a fork's) never gets another environment's
-            // data: its code would read it. By its name, not `ephemeral`: one a person kept is
-            // still the preview's.
-            if env.starts_with("pv-") && self.preview_untrusted(&svc.project, env).await? {
-                return Err(Error::Forbidden(format!("{env} runs code from outside the repo: it's never seeded from {source}'s data")));
-            }
+        if self.db(move |s| crate::template_previews::never_backed_up(s, &s.service(&sid)?, &s.environment(&sid, &f)?)).await? {
+            return Err(Error::Conflict(format!("{source} is a preview's database or holds another environment's data: it has no backups to restore")));
         }
         // `latest`: the newest (a preview's database seeded from its base's last backup).
         let stored = self.stored_backups(service, &source).await?;
@@ -169,8 +180,8 @@ impl Apps {
         let Some(b) = found else {
             return Err(Error::NotFound(format!("no backup {id} of {service} in {source}")));
         };
-        let sid = service.to_string();
-        let template = self.db(move |s| s.service(&sid)).await?.template.is_some();
+        let template = svc.template.is_some();
+        let project = svc.project.clone();
         let (this, service, env) = (self.clone(), service.to_string(), env.to_string());
         tokio::spawn(async move {
             let key = format!("{}{}.tar", prefix(&service, &source), b.id);
@@ -204,11 +215,19 @@ impl Apps {
                         let _ = tokio::fs::remove_file(&path).await;
                         return Err(Error::Internal(format!("backing up what's there before the restore (the volume is untouched): {e}")));
                     }
-                    // Another environment's data in a preview: recorded before it's written, so it
-                    // goes if the preview stops being the repo's own code.
-                    if source != env
-                        && let Err(e) = this.preview_seeded(&service, &env).await
-                    {
+                    // In a preview: recorded before it's written (so it goes if the preview stops
+                    // being the repo's own code), then trust read again (a drop meanwhile saw no
+                    // record: this refuses instead), all under the lock a drop takes first.
+                    let lock = this.seed_lock(&service, &env);
+                    let _seeding = lock.lock().await;
+                    let checked = match env.starts_with("pv-") {
+                        true => match this.preview_seeded(&service, &env).await {
+                            Ok(()) => this.refuse_untrusted_restore(&project, &env).await,
+                            Err(e) => Err(e),
+                        },
+                        false => Ok(()),
+                    };
+                    if let Err(e) = checked {
                         let _ = tokio::fs::remove_file(&path).await;
                         return Err(e);
                     }
@@ -216,6 +235,17 @@ impl Apps {
                     let written = match tokio::fs::File::open(&path).await {
                         Ok(f) => this.deps.runtime.write_volume(&volume, Box::new(f)).await.map_err(|e| Error::Internal(format!("writing the volume (it's as it was): {e:#}"))),
                         Err(e) => Err(Error::Internal(e.to_string())),
+                    };
+                    // Still the environment it was asked for (not deleted, nor made again, while
+                    // it wrote): else what it wrote goes.
+                    let (sid, e) = (service.clone(), env.clone());
+                    let same = this.db(move |s| Ok(s.environment(&sid, &e).ok().map(|r| r.created_at))).await.ok().flatten() == Some(made);
+                    let written = match (written, same) {
+                        (Ok(()), false) => {
+                            this.deps.runtime.remove_volume(&volume).await;
+                            Err(Error::Conflict(format!("{env} went while its volume was restored: what was written is removed")))
+                        }
+                        (w, _) => w,
                     };
                     // A template's server holds its users and passwords in its files: set to the
                     // variables once it runs on the restored ones (recorded while it's held, so
