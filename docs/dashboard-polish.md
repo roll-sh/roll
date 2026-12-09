@@ -681,12 +681,20 @@ hides on a phone, where its link is the way there, as in the preview sheet (#220
 links, search's results and case toggle, the repo's latest changes, a folder's ".." and CI's docs
 link are 24 px. The rest read top to bottom as they were.
 
+## The account page on a phone (#2249)
+
+Ada's account, billing and invites at 390 px, whole page. The account page had no title on a
+phone (its "Account" was the header's crumb, which a phone doesn't show); it has an `<h1>` now.
+Deleting the account comes last, after an admin's sections too. "Add a passkey" no longer clips
+beside its note, and the email's Change is 24 px.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The account and settings pages on a phone**: account, security (passkeys, sessions), tokens,
-   notifications and billing's neighbours, whole page.
+1. **Light mode on a phone.** Every drive since the 12-06 axe sweep ran dark. Run axe (contrast
+   first) and the whole-page target check over the dashboard's pages in the light scheme at
+   390 px (`review-1206/a11y-real.mjs` with `colorScheme: "light"`).
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
