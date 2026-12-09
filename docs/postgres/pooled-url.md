@@ -606,8 +606,9 @@ are folded in):
     backend isn't checked: it's closed. If its transaction was one the check would have read, the
     client's next message is answered with `0A000` saying the state can't be known.
   - **Throughput** (`pooled_throughput`: 8 clients, `pool_size` 4, three prepared statements in
-    turn, one transaction each, 3 s a run, a 0.25 CU compute, 2026-12-09, host load about 18):
-    672, 599 and 642 transactions/s (median 642). Its statements hint at nothing, so this is the
+    turn, one transaction each, 3 s a run, a 0.25 CU compute): 781, 816 and 750 transactions/s
+    (median 781; 2026-12-09, after the third review round, host load about 30); 672, 599 and 642
+    after the second (host load about 18). Its statements hint at nothing, so this is the
     path most transactions take. For comparison on 2026-12-08 (host load about 30): no check at
     all 650; the advisory-lock check after every transaction, this round's first answer, 250.
   - The check and the reset go one after the other, each answered before the next is sent: sent
