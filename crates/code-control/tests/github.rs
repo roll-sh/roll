@@ -1715,10 +1715,11 @@ async fn push_webhooks_for_branches_tags_and_echoes() {
     assert_eq!(a.ok("GET", "/v1/code/repos/acme/app", None).await["head_git"], roll_head, "nothing was landed");
 }
 
-/// roll secrets for acme/app: STRIPE_KEY in production holds [`PUSHED`]. Records each push it
-/// was asked about and what it found (as roll secrets reports a leak).
+/// roll secrets for acme/app (until the flag says it's on no project): STRIPE_KEY in production
+/// holds [`PUSHED`]. Records each push it was asked about and what it found (as roll secrets
+/// reports a leak).
 #[derive(Default)]
-struct PushSecrets(Mutex<Vec<Asked>>);
+struct PushSecrets(Mutex<Vec<Asked>>, std::sync::atomic::AtomicBool);
 
 /// (repo, installation, pusher, ref, keys found).
 type Asked = (String, String, Option<String>, String, Vec<String>);
@@ -1737,7 +1738,7 @@ impl code_control::SecretEnv for PushSecrets {
         Ok(Vec::new())
     }
     async fn scans_pushes(&self, repo: &str) -> anyhow::Result<bool> {
-        Ok(repo == "acme/app")
+        Ok(repo == "acme/app" && !self.1.load(std::sync::atomic::Ordering::SeqCst))
     }
     async fn scan_push(&self, repo: &str, push: &code_control::PushScan, candidates: Vec<String>) -> anyhow::Result<Vec<code_control::FoundLeak>> {
         let found: Vec<code_control::FoundLeak> = candidates
@@ -1754,7 +1755,9 @@ impl code_control::SecretEnv for PushSecrets {
 /// GitHub.com runs no pre-receive hook: a push that adds a production value is scanned after it
 /// by the App's installation (a scanner of the repo's project), reported to roll secrets as a
 /// leak, and its commit gets a failing `roll secrets` check run naming the file, line, key and
-/// environment, never the value; a push that takes it out of the branch passes.
+/// environment, never the value; a push that takes it out of the branch passes. Once the repo is
+/// on no project, a push of a roll token still goes to roll's access service (revoked), with no
+/// check run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_push_to_github_that_adds_a_value_fails_its_check_and_reports_the_leak() {
     let g = github_mock().await;
@@ -1808,6 +1811,26 @@ async fn a_push_to_github_that_adds_a_value_fails_its_check_and_reports_the_leak
     let run = check(fixed.clone()).await.unwrap();
     assert_eq!((run["conclusion"].as_str(), run["output"]["title"].as_str()), (Some("success"), Some("Adds no value of roll secrets")), "{run}");
     assert_eq!(secrets.0.lock().last().unwrap().4, Vec::<String>::new());
+
+    // On no project now: a roll token pushed there is still read, and goes to be revoked.
+    secrets.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let s2 = seen.clone();
+    a.code.on_leaked_secrets(Arc::new(move |text: String, at: String| {
+        s2.lock().push((text, at));
+        1
+    }));
+    let token = format!("rlt_{}", "f".repeat(40));
+    write(&w, "deploy.sh", &format!("export ROLL_TOKEN={token}\n"));
+    git(home, &w, &["add", "-A"]);
+    git(home, &w, &["commit", "-qm", "deploy"]);
+    git(home, &w, &["push", "-q", "origin", "pay"]);
+    let tokened = rev(home, &w, "pay");
+    assert_eq!(hook(&a, "push", "s-3", &push(&fixed, &tokened), SECRET).await, StatusCode::OK);
+    until("the token handed over", || async { !seen.lock().is_empty() }).await;
+    let seen = seen.lock().clone();
+    assert!(seen.iter().any(|(text, at)| text.contains(&token) && (at.starts_with("acme/app at ") || at.starts_with("a private repository"))), "{seen:?}");
+    assert!(check(tokened.clone()).await.is_none(), "no check run: no project's value to fail it on");
 }
 
 /// Pull request and issue actions end to end, the queue included: edits, draft and ready, a

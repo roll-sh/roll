@@ -119,7 +119,8 @@ export function secretsApi(project: string) {
     removeKms: () => req<{ key: null }>("DELETE", `${P}/kms`),
 
     /** `can`: what the caller may be offered in the folder (docs/secrets.md's contract); the server still decides every request. */
-    folders: (env: string, path = "/") => req<{ path: string; folders: Folder[]; can: Action[] }>("GET", `${E(env)}/folders${qs({ path })}`),
+    /** `can_environment` and `can_project`: the same over the whole environment and project, for what acts on all of it. */
+    folders: (env: string, path = "/") => req<{ path: string; folders: Folder[]; can: Action[]; can_environment?: Action[]; can_project?: Action[] }>("GET", `${E(env)}/folders${qs({ path })}`),
     createFolder: (env: string, path: string) => req<Folder>("POST", `${E(env)}/folders`, { path }),
     deleteFolder: (env: string, path: string) => req<{ change: Change | null }>("DELETE", `${E(env)}/folders${qs({ path })}`),
     imports: (env: string, path = "/") => req<Import[]>("GET", `${E(env)}/imports${qs({ path })}`),
@@ -311,6 +312,8 @@ export function secretsApi(project: string) {
     /** A finding isn't to fix, and why (audited): it stays listed, marked dismissed, and stops counting. */
     dismissFinding: (f: FindingRef, reason: DismissReason, comment = "") => req<Dismissal>("POST", `${P}/health/dismiss`, { issue: f.issue, environment: f.environment, path: f.path, key: f.key, reason, comment }),
     /** Take a dismissal back: the finding counts again. */
+    /** An `operator_made` registration made the caller's (`adopt` and `key` of its finding). */
+    adopt: (kind: string, id: string) => req<{ kind: string; id: string; by: string }>("POST", `${P}/adopt`, { kind, id }),
     reopenFinding: (f: FindingRef) => req<null>("POST", `${P}/health/reopen`, { issue: f.issue, environment: f.environment, path: f.path, key: f.key }),
     /** Every managed credential: schedule, last issue, next due, last failure. */
     rotations: () => req<Rotation[]>("GET", `${P}/rotations`),

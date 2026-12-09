@@ -96,10 +96,14 @@ pub enum Issue {
     /// …/kubernetes/{id}`, a project admin's) ends it. `key` is the cluster's name, `environment`
     /// and `path` empty.
     KubernetesUnscoped,
-    /// A sync, a workload identity or an audit sink whose maker is the operator account: made
-    /// from an admin's session before makers were people, so it would act after they're demoted
-    /// or can't sign in. Re-saving it from a person's session binds it to them. `key` is its id
-    /// (an identity's or a sink's `environment` is empty, its `path` `/`).
+    /// Something that acts later whose maker is the operator account (a sync, a workload identity,
+    /// a folder share, a secret request or share link, a gateway, an ACME binding, a placeholder,
+    /// an audit sink, a registration a link acts through, a backup schedule, an approval notices'
+    /// URL, a host binding): made from an admin's session before makers were people, or with the
+    /// deployment's token, so it would act after they're demoted or can't sign in. Re-saving it
+    /// from a person's session binds it to them; where `adopt` is set a standing admin adopts it
+    /// (`POST …/adopt`). `key` is its id (a project-wide one's `environment` is empty, its `path`
+    /// `/`; an approval notices' URL's is its environment, a host binding's its key's id).
     OperatorMade,
     /// A sync whose maker may no longer push it (gone, or no longer allowed to make it: an admin
     /// made developer), so it stopped: its target keeps what it had. `key` is the sync's id,
@@ -126,6 +130,12 @@ pub enum Issue {
     /// registered again by someone else); the numbers never are. A warning, never a refusal at
     /// login. `key` is its id, `environment` and `path` empty, `detail` the claim to add.
     IdentityByName,
+    /// An enabled GitHub Actions or GitLab CI identity whose subject names one repository but
+    /// takes any of its refs (a wildcard after the repository, and no claim rule pinning a ref,
+    /// workflow or environment: [`roll_oidc::any_ref`]): a job on any branch anyone who may push
+    /// there makes logs in. One wider than a repository is `identity_refused`. A warning, never a
+    /// refusal at login. `key` is its id, `environment` and `path` empty, `detail` the claims to pin.
+    IdentityAnyRef,
     /// Its value stops working outside roll within two weeks (a credential a vendor ends by
     /// itself, such as a GitLab token, that roll hasn't rotated by then), or a SaaS rotator's
     /// registered credential does (`credential_expires_at`; `key` its name, `environment` empty).
@@ -206,6 +216,9 @@ pub struct Finding {
     /// The key's version when the finding was made, for a fix that sets it (`if_version`): a key
     /// changed since isn't overwritten. Only on a finding about one stored key.
     pub version: Option<i64>,
+    /// An `operator_made` registration a standing admin may adopt (`POST …/adopt {kind, id}`,
+    /// [`crate::adopt`]): its kind; `key` is its id.
+    pub adopt: Option<&'static str>,
 }
 
 impl Serialize for Finding {
@@ -232,6 +245,9 @@ impl Serialize for Finding {
         }
         if let Some(v) = self.version {
             m.serialize_entry("version", &v)?;
+        }
+        if let Some(a) = self.adopt {
+            m.serialize_entry("adopt", a)?;
         }
         m.end()
     }
@@ -292,7 +308,13 @@ impl Raw {
 
 /// A finding with nothing but its issue and where.
 fn found(issue: Issue, environment: impl Into<String>, path: impl Into<String>, key: impl Into<String>, detail: impl Into<String>) -> Finding {
-    Finding { issue, environment: environment.into(), path: path.into(), key: key.into(), detail: detail.into(), owner: None, decoy: None, leak: None, dismissed: None, version: None }
+    Finding { issue, environment: environment.into(), path: path.into(), key: key.into(), detail: detail.into(), owner: None, decoy: None, leak: None, dismissed: None, version: None, adopt: None }
+}
+
+/// An `operator_made` finding an admin may adopt as `kind` ([`crate::adopt::KINDS`]).
+fn adoptable(kind: &'static str, environment: impl Into<String>, path: impl Into<String>, id: impl Into<String>, detail: impl Into<String>) -> Finding {
+    debug_assert!(crate::adopt::kind(kind).is_some(), "{kind}");
+    Finding { adopt: Some(kind), ..found(Issue::OperatorMade, environment, path, id, detail) }
 }
 
 /// A project's findings as worked out with every right, before any caller's answer.
@@ -914,10 +936,11 @@ impl Secrets {
                 "export" => format!("{env}:{path} shared with project {id} by the operator account: share the folder again from a person's session to bind it to them"),
                 "ask" => format!("secret request {id} ({}) made by the operator account: cancel it and ask again from a person's session, so an answer lands only while they may write", from_json::<Vec<String>>(&what).join(", ")),
                 "personal" => format!("a personal value of {id} made by the operator account: every admin's session and the operator's token shared it, so nobody reads it any more; whoever it was sets it again from their own session, and the operator's token deletes this one (DELETE …/secrets/{id}?type=personal)"),
-                _ => format!("placeholder for {what} taken by the operator account: it swaps whatever its taker's rights; revoke it and resolve again from a person's session or a token"),
+                _ => format!("placeholder for {what} taken by the operator account: it swaps whatever its taker's rights; adopt it from your session, or revoke it and resolve again from a person's session or a token"),
             };
             let needs = vec![folder(&env, &path)];
-            out.push(Raw::new(found(Issue::OperatorMade, env, path, id, detail), needs));
+            let f = if kind == "placeholder" { adoptable("placeholder", env, path, id, detail) } else { found(Issue::OperatorMade, env, path, id, detail) };
+            out.push(Raw::new(f, needs));
         }
         // Syncs whose maker may no longer push them (their last push said so), and those roll
         // paused itself (a credential changed by someone who may not make the sync, a day of
@@ -977,22 +1000,48 @@ impl Secrets {
         for (id, detail) in self.identities_by_name(project)? {
             out.push(whole(found(Issue::IdentityByName, "", "", id, detail)));
         }
+        for (id, detail) in self.identities_any_ref(project)? {
+            out.push(whole(found(Issue::IdentityAnyRef, "", "", id, detail)));
+        }
         for (env, path, id, name) in identities {
-            out.push(whole(found(Issue::OperatorMade, env, path, id, format!("identity {name} made by the operator account: make it again (or set its pinned keys again) from a person's session to bind it to them"))));
+            out.push(whole(adoptable("identity", env, path, id, format!("identity {name} made by the operator account: adopt it from your session, make it again (or set its pinned keys again) from a person's session to bind it to them, or delete it"))));
         }
         for (env, path, id, note) in shares {
             out.push(whole(found(Issue::OperatorMade, env, path, id, format!("share link \"{note}\" made by the operator account: revoke it and share again from a person's session, so it ends unopened when they may no longer reveal it"))));
         }
         for (env, path, id, name) in gateways {
-            out.push(whole(found(Issue::OperatorMade, env, path, id, format!("gateway {name} added by the operator account: add it again from a person's session to bind it to them"))));
+            out.push(whole(adoptable("gateway", env, path, id, format!("gateway {name} added by the operator account: adopt it from your session, add it again from a person's session to bind it to them, or delete it"))));
         }
         // An admin's: sinks are an admin's to see and set up.
         for (env, path, id, url) in sinks {
-            let detail = format!("audit sink to {} made by the operator account: it streams the audit log whoever made it; add it again from a person's session (that records them as its maker), then delete this one", crate::sinks::host(&url));
-            out.push(Raw::new(found(Issue::OperatorMade, env, path, id, detail), vec![Need::Whole, Need::Admin]));
+            let detail = format!("audit sink to {} made by the operator account: it streams the audit log whoever made it; adopt it from your session, or add it again from a person's session (that records them as its maker), then delete this one", crate::sinks::host(&url));
+            out.push(Raw::new(adoptable("audit_sink", env, path, id, detail), vec![Need::Whole, Need::Admin]));
         }
         for (env, path, id, ca) in bindings {
-            out.push(whole(found(Issue::OperatorMade, env, path, id, format!("ACME binding on CA {ca} made by the operator account: its key gets certificates whoever made it; make a new one from a person's session and revoke this one"))));
+            out.push(whole(adoptable("acme_binding", env, path, id, format!("ACME binding on CA {ca} made by the operator account: its key gets certificates whoever made it; adopt it from your session, or make a new one from a person's session and revoke this one"))));
+        }
+        // Registrations links act through, a backup schedule, approval notices' URLs and host
+        // bindings made as the operator account: each acts later whoever made it. An admin's to
+        // see (and adopt) for the project-wide ones; a host binding's folder's readers see it too.
+        for (kind, id, name) in self.operator_registrations(project)? {
+            let Some(k) = crate::adopt::kind(kind) else { continue };
+            let detail = format!("{} {name} registered by the operator account: it acts whoever registered it; adopt it from your session to bind it to you, or {}", k.what, k.remove);
+            out.push(Raw::new(adoptable(kind, "", "/", id, detail), vec![Need::Whole, Need::Admin]));
+        }
+        let (notify, hosts): (Made, Made) = self.db.read(|c| {
+            Ok::<_, crate::Error>((
+                made(c, "SELECT slug, '/', slug, '' FROM environments WHERE project_id = ? AND forgotten_at IS NULL AND notify_url IS NOT NULL AND (notify_by IS NULL OR notify_by = 'operator') ORDER BY position", [project])?,
+                made(c, "SELECT e.slug, s.path, h.secret_id, s.key FROM key_hosts h JOIN secrets s ON s.id = h.secret_id JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE h.project_id = ? AND h.set_by = 'operator' ORDER BY e.position, s.path, s.key", [project])?,
+            ))
+        })?;
+        for (env, _, slug, _) in notify {
+            let detail = format!("{env}'s approval notices' URL set by the operator account (or before roll recorded who): notices go there whoever set it; adopt it from your session, or set it again from a person's session, or clear it");
+            out.push(Raw::new(adoptable("notify_url", env, "/", slug, detail), vec![Need::Whole, Need::Admin]));
+        }
+        for (env, path, id, key) in hosts {
+            let detail = format!("{key}'s host binding set by the operator account: its placeholders swap whoever bound it; adopt it from your session, or bind the key again from a person's session, or clear it");
+            let needs = vec![folder(&env, &path)];
+            out.push(Raw::new(adoptable("host_binding", env, path, id, detail), needs));
         }
         let owners = required.into_iter().filter(|r| r.owner.is_some()).collect();
         let position = envs.iter().map(|e| (e.slug.clone(), e.position)).collect();
@@ -1144,7 +1193,7 @@ impl Secrets {
             }
             let advice: Vec<String> = carried.iter().map(|r| crate::backup::advice(r)).collect();
             let detail = format!("took a backup on {} and may no longer back the project up: {}", chrono_day(last), advice.join("; "));
-            out.push(Finding { issue: Issue::BackupLeft, environment: String::new(), path: "/".into(), key: user, detail, owner: None, decoy: None, leak: None, dismissed: None, version: None });
+            out.push(Finding { issue: Issue::BackupLeft, environment: String::new(), path: "/".into(), key: user, detail, owner: None, decoy: None, leak: None, dismissed: None, version: None, adopt: None });
         }
         Ok(out)
     }

@@ -208,7 +208,7 @@ pub(crate) fn aad(project: &str, id: &str) -> String {
 }
 
 /// A replaced root key's, bound to its generation.
-fn previous_aad(project: &str, id: &str, generation: u32) -> String {
+pub(crate) fn previous_aad(project: &str, id: &str, generation: u32) -> String {
     format!("roll-secrets:pki:{project}:{id}:key:{generation}")
 }
 
@@ -328,7 +328,7 @@ impl Provider {
 }
 
 /// When a certificate (PEM) ends.
-fn not_after(pem: &str) -> Result<time::OffsetDateTime> {
+pub(crate) fn not_after(pem: &str) -> Result<time::OffsetDateTime> {
     x509_parser::pem::parse_x509_pem(pem.as_bytes())
         .ok()
         .and_then(|(_, p)| x509_parser::parse_x509_certificate(&p.contents).ok().map(|(_, c)| c.validity().not_after.timestamp()))
@@ -682,6 +682,78 @@ pub(crate) fn admit_archived(certificate: Option<&str>, csr: Option<&str>, chain
             Ok(Admitted { certificate: certificate.to_string(), chain: None, policy, unconstrained: false })
         }
     }
+}
+
+/// One older key of a root, from a backup: `(generation, certificate, key, cross_signed)`.
+pub(crate) type Older<'a> = (u32, &'a str, &'a str, Option<&'a str>);
+
+/// A root's older keys from a backup, checked as renewing made them, so nothing in the archive is
+/// taken on trust: `root` and `key` are its current certificate and key (already admitted),
+/// `generation` its key's number, `cross` the current certificate as the key before it signed it.
+/// Each older certificate is self-signed by its own key with the root's subject; each
+/// cross-signed certificate is its key's, signed by the next key. Answers the older keys whose
+/// certificates haven't ended, with when they end (unix ms), and whether `cross` is kept (while
+/// the key that signed it is).
+pub(crate) fn admit_older<'a>(root: &str, key: &str, generation: u32, older: &[Older<'a>], cross: Option<&str>) -> Result<(Vec<(Older<'a>, i64)>, bool)> {
+    use x509_parser::certificate::X509Certificate;
+    let bad = |why: String| Error::BadRequest(why);
+    let one = |pem: &str, what: &str| -> Result<Vec<u8>> {
+        let mut ders = certificates(pem, what)?;
+        match ders.len() {
+            1 => Ok(ders.remove(0)),
+            _ => Err(bad(format!("{what} is one PEM certificate"))),
+        }
+    };
+    let public = |pem: &str| rcgen::KeyPair::from_pem(pem).map(|k| k.public_key_raw().to_vec()).map_err(|_| bad("an older key of it isn't one roll reads".into()));
+    let mut roots: BTreeMap<u32, Vec<u8>> = BTreeMap::from([(generation, one(root, "its certificate")?)]);
+    let subject = parse(&roots[&generation], "its certificate")?.subject().as_raw().to_vec();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
+    let mut kept = vec![];
+    for &(g, certificate, key, cross_signed) in older {
+        if g == 0 || g >= generation || roots.contains_key(&g) {
+            return Err(bad(format!("its older key {g} isn't one before its key {generation}")));
+        }
+        let der = one(certificate, "an older certificate of it")?;
+        let c = parse(&der, "an older certificate of it")?;
+        if c.public_key().subject_public_key.data.as_ref() != public(key)? || !self_signed(&c) || c.subject().as_raw() != subject {
+            return Err(bad(format!("its older certificate {g} isn't a root of the same name on its key {g}")));
+        }
+        let end = c.validity().not_after.timestamp() * 1000;
+        roots.insert(g, der);
+        if end > now {
+            kept.push(((g, certificate, key, cross_signed), end));
+        }
+    }
+    // `pem` is key `g`'s certificate, signed by key `g + 1`.
+    let signed_on = |pem: &str, g: u32| -> Result<()> {
+        let refused = || bad(format!("a cross-signed certificate of it isn't its key {g}'s signed by its key {}", g + 1));
+        let (Some(own), Some(by)) = (roots.get(&g), roots.get(&(g + 1))) else { return Err(refused()) };
+        let der = one(pem, "a cross-signed certificate of it")?;
+        let (c, own, by): (X509Certificate<'_>, X509Certificate<'_>, X509Certificate<'_>) = (parse(&der, "a cross-signed certificate of it")?, parse(own, "")?, parse(by, "")?);
+        if c.public_key().raw != own.public_key().raw || c.subject().as_raw() != subject.as_slice() || c.verify_signature(Some(by.public_key())).is_err() {
+            return Err(refused());
+        }
+        Ok(())
+    };
+    for &((g, _, _, cross_signed), _) in &kept {
+        if let Some(pem) = cross_signed {
+            signed_on(pem, g)?;
+        }
+    }
+    let before = generation - 1;
+    let cross_kept = match cross {
+        Some(pem) if kept.iter().any(|((g, ..), _)| *g == before) => {
+            // The current certificate as the key before it signed it: the current key's.
+            let der = one(pem, "its cross-signed certificate")?;
+            let (c, by) = (parse(&der, "its cross-signed certificate")?, parse(&roots[&before], "")?);
+            if c.public_key().subject_public_key.data.as_ref() != public(key)? || c.subject().as_raw() != subject.as_slice() || c.verify_signature(Some(by.public_key())).is_err() {
+                return Err(bad(format!("its cross-signed certificate isn't its key's signed by its key {before}")));
+            }
+            true
+        }
+        _ => false,
+    };
+    Ok((kept, cross_kept))
 }
 
 /// A DNS name constraint's domain: no leading or trailing dot, lowercase (`""` is every name).
@@ -1207,8 +1279,8 @@ impl Secrets {
                 c.execute("DELETE FROM ca_previous WHERE ca_id = ? AND not_after <= ?", params![id, at])?;
                 if old_live {
                     c.execute(
-                        "INSERT INTO ca_previous (ca_id, generation, certificate, private_key, cross_signed, not_after) VALUES (?, ?, ?, ?, ?, ?)",
-                        params![id, generation, before, old_sealed, cross_old, old_end],
+                        "INSERT INTO ca_previous (ca_id, project_id, generation, certificate, private_key, cross_signed, not_after) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        params![id, project, generation, before, old_sealed, cross_old, old_end],
                     )?;
                 }
                 audit::record(c, self.keys()?, project, caller, "ca.renew", None, None, &[], &summary, at)
