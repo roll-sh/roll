@@ -1122,7 +1122,8 @@ async fn targets_send_metrics_and_logs_to_their_own_urls_with_their_own_keys() {
     assert_eq!(e.call(Method::PUT, &format!("{path}?target=dd-logs"), Some(logs)).await.0, 200);
     let v = e.get(&path).await;
     let names: std::collections::BTreeSet<&str> = v["targets"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!((names, &v["export"]), (["dd-logs", "dd-metrics"].into(), &Value::Null), "{v}");
+    assert_eq!(names, std::collections::BTreeSet::from(["dd-logs", "dd-metrics"]), "{v}");
+    assert_eq!(v["export"], Value::Null, "no default target: {v}");
     assert!(!v.to_string().contains("-key-0123"), "{v}");
 
     // Traffic, a slow log entry; delivered: each collector gets its own signal with its own key.
@@ -1132,8 +1133,8 @@ async fn targets_send_metrics_and_logs_to_their_own_urls_with_their_own_keys() {
     e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("1ms"))]).await.unwrap();
     e.control.deliver_exports_at(later_ms()).await;
     let sent = |seen: &Collected| seen.lock().unwrap().iter().map(|(p, h, _)| (p.clone(), h.get("dd-api-key").and_then(|v| v.to_str().ok()).map(str::to_string))).collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(sent(&seen_m), [("/otlp/v1/metrics".to_string(), Some("metrics-key-0123".to_string()))].into());
-    assert_eq!(sent(&seen_l), [("/otlp/v1/logs".to_string(), Some("logs-key-0123".to_string()))].into());
+    assert_eq!(sent(&seen_m), std::collections::BTreeSet::from([("/otlp/v1/metrics".to_string(), Some("metrics-key-0123".to_string()))]));
+    assert_eq!(sent(&seen_l), std::collections::BTreeSet::from([("/otlp/v1/logs".to_string(), Some("logs-key-0123".to_string()))]));
     assert!(!otlp_requests(&seen_m).is_empty() && otlp_logs(&seen_l, "roll.search.slowlog").len() == 1);
 
     // The logs collector fails: only its target holds.
