@@ -3534,8 +3534,15 @@ async fn a_forks_preview_runs_no_flow_before_approval() {
 /// run on a copy starts with what the engine gives it), and its Postgres branch holding `seed`.
 /// Each screenshot run's page writes `order` where it runs, as a flow's "Place order" does.
 async fn flow_on_runtime(e: &Env, change_id: &str) -> (String, String, Arc<parking_lot::Mutex<Vec<Vec<String>>>>) {
+    flow_on_runtime_of(e, change(change_id, 1)).await
+}
+
+/// [`flow_on_runtime`] for change `c`.
+async fn flow_on_runtime_of(e: &Env, c: ChangeInfo) -> (String, String, Arc<parking_lot::Mutex<Vec<Vec<String>>>>) {
+    let change_id = c.id.clone();
+    let change_id = change_id.as_str();
     *e.apps.shot.lock() = Some(grey(0));
-    e.code.open(change(change_id, 1));
+    e.code.open(c);
     passes_until(e, "the change's preview", || e.engine.store.row_by_change(change_id).unwrap().is_some_and(|r| r.state == State::Ready && e.engine.store.screenshot_head(&r.id).unwrap().is_some())).await;
     let id = e.engine.store.row_by_change(change_id).unwrap().unwrap().id;
     e.apps.runtime.store(true, Ordering::SeqCst);
@@ -3571,7 +3578,8 @@ fn shot_at(e: &Env, id: &str, head: &str) -> bool {
 #[tokio::test]
 async fn a_flows_writes_never_reach_the_data_the_next_run_starts_from() {
     let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
-    let (id, live, found) = flow_on_runtime(&e, "chg_wr").await;
+    // A change to the repo of the service its flow is on (the first, api): replayed at each push.
+    let (id, live, found) = flow_on_runtime_of(&e, ChangeInfo { repo: "acme/api".into(), ..change("chg_wr", 1) }).await;
     for head in ["cs_wr2", "cs_wr3"] {
         e.code.edit("chg_wr", |c| c.head = head.into());
         passes_until(&e, "the flow replayed at the new head", || shot_at(&e, &id, head)).await;
@@ -3923,10 +3931,15 @@ async fn a_project_at_its_flow_limits_gets_every_checkpoint_taken() {
     use roll_previews::flows::{FlowState, FlowStep::*, MAX_CHECKPOINTS, MAX_FLOW_PAGES, MAX_FLOW_RUNS, RUN_PAGES};
     let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     *e.apps.shot.lock() = Some(grey(0));
-    e.code.open(change("chg_lim", 1));
+    // A change to the repo of the service its flows are on (the first, api), on copies: replayed
+    // at each push, side by side.
+    e.code.open(ChangeInfo { repo: "acme/api".into(), ..change("chg_lim", 1) });
     let chg = || e.engine.store.row_by_change("chg_lim").unwrap().unwrap();
     let review = || e.engine.store.preview(&chg().id).unwrap().visual_review;
     passes_until(&e, "the change's first review", || e.engine.store.row_by_change("chg_lim").unwrap().is_some() && review().is_some()).await;
+    e.apps.runtime.store(true, Ordering::SeqCst);
+    let source: Arc<dyn roll_previews::ports::EnvSource> = e.engine.clone();
+    *e.apps.env_source.lock() = Some(Arc::downgrade(&source));
     let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
     let email = "input[name=\"email\"]".to_string();
     let steps = vec![Click("#add".into()), Shot, Scroll(420), Shot, Click(email.clone()), Shot, Type(email.clone(), Some("ada@example.com".into())), Shot, Press(email, "Enter".into()), Shot];
