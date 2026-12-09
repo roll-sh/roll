@@ -540,17 +540,13 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The last strays are copies too.** Home's 11 left are previews' copies of a stream, queue vhosts
-   and tasks tenants. `GET /v1/streams` leaves out the `branch_of` a stream's own answer has, and
-   queue vhosts and tasks tenants say no parent: each product's list saying what a copy branched
-   from (streams, queues and tasks threads; the dashboard reads it as `parent`, #2184).
-2. Smaller ones, each a few lines:
-   - The changes list's empty state says "Open one by pushing a branch, or POST …/changes" (the API
-     in a person's hint; `roll push`'s words instead).
-   - The Account page is a narrow panel in the middle of an empty content area (pages fill it).
-   - The tasks overview shows the operator's "AWS cost estimate" (Fargate nodes) on a product page.
-   - An idle debug rolld with every product on reached 6.9 GB: measure it the next time one is up
-     for a drive, and file it with whichever product holds the memory.
+1. **Phone pages beyond axe.** The 390 px sweep reads what axe can see; it doesn't use the pages.
+   Drive the flows people take on a phone (open a preview from its link, answer a note, read a
+   failed check, roll a service back) and look for what a thumb can't reach or a sheet that won't
+   close.
+2. **The heaviest first loads, again.** The entry is 436 KiB by source (#2161); Home 782 KiB. With
+   today's additions (`use-title`, `project-crumb`, `copiesOf`'s extra request on every inventory
+   load), measure both commits and the inventory's request count on a project with many previews.
 3. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
@@ -1023,6 +1019,20 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
 - A resource's page keeps its project: "shop / Redis / cache" in the crumb, linked to its canvas
   (Redis, NoSQL, search, buckets; a service's did already), and the project's row lit in the
   sidebar on the page of anything it holds (#2186).
+- The pull-request hints said "POST …/changes" (an API path in a person's hint): `roll push` or
+  `git push` from any branch but the default one, named (#2188).
+- Previews' copies of streams, queue vhosts and tasks tenants are their project's too: the previews
+  list says whose copy each is, and an earlier push's carries the preview's name. Home's strays went
+  from 11 to the 3 that really are (#2191). An idle e2e rolld with every product on held
+  250–480 MiB over 8 minutes, not growing: the 6.9 GB of 12-08 built up over a long run with drives.
+- Every page at 390 px, both schemes: nothing wider than the screen, but axe found controls with no
+  name there (Home's New project, a repo's and a package's owner link, a bot's Shrink: their words
+  hide on a phone) and Redis's and NoSQL's quickstart out of the keyboard's reach. A conventions rule
+  now fails on a control whose only words hide under 640 px (#2192).
+- Left as they are: the Account page's narrow column (a long settings form, as Vercel's and
+  Linear's are; the full-width request was roll code's pages) and the tasks overview's AWS cost
+  estimate (search shows the same panel: what roll costs to run, the operator's view, a product
+  decision rather than polish).
 - Read and nothing to change: roll CI's follow-up (an outside reporter's link http(s) only, why a
   log is incomplete), access's checkup saying when its scan looked (#2084), and the cut-off naming
   code tokens and machine links (#2093).
