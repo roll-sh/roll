@@ -400,10 +400,10 @@ function ProcessorList({
                     </span>
                   )}
                   <span className="flex shrink-0 items-center">
-                    <button type="button" onClick={() => move(i, -1)} disabled={i === 0} className="rounded-md p-1 text-subtle transition hover:text-fg disabled:opacity-30" aria-label={`Move ${p.type} up`}>
+                    <button type="button" onClick={() => move(i, -1)} disabled={i === 0} className="min-h-6 min-w-6 rounded-md p-1 text-subtle transition hover:text-fg disabled:opacity-30" aria-label={`Move ${p.type} up`}>
                       <ArrowUp className="size-3.5" />
                     </button>
-                    <button type="button" onClick={() => move(i, 1)} disabled={i === list.length - 1} className="rounded-md p-1 text-subtle transition hover:text-fg disabled:opacity-30" aria-label={`Move ${p.type} down`}>
+                    <button type="button" onClick={() => move(i, 1)} disabled={i === list.length - 1} className="min-h-6 min-w-6 rounded-md p-1 text-subtle transition hover:text-fg disabled:opacity-30" aria-label={`Move ${p.type} down`}>
                       <ArrowDown className="size-3.5" />
                     </button>
                     <button type="button" onClick={() => (onChange(list.filter((_, j) => j !== i)), setOpen(null))} className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md text-subtle transition hover:text-danger" aria-label={`Remove ${p.type}`}>
@@ -651,7 +651,7 @@ function TestPipeline({ cluster, pipeline, indices, onSteps, onOpenConsole }: { 
                   role="tab"
                   aria-selected={i === selected}
                   onClick={() => (setSelected(i), onSteps(r.steps))}
-                  className={`rounded-md border px-2 py-0.5 font-mono text-[11px] transition ${i === selected ? "border-line-2 text-fg" : "border-transparent text-muted hover:text-fg"} ${r.error ? "text-danger" : ""}`}
+                  className={`min-h-6 rounded-md border px-2 py-0.5 font-mono text-[11px] transition ${i === selected ? "border-line-2 text-fg" : "border-transparent text-muted hover:text-fg"} ${r.error ? "text-danger" : ""}`}
                 >
                   doc {i + 1}
                 </button>

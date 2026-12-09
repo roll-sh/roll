@@ -42,7 +42,7 @@ export function RepoCrumb({ repo }: { repo: Pick<Repo, "owner" | "owner_kind" | 
             href={repo.remote.web_url}
             target="_blank"
             rel="noreferrer"
-            className="inline-flex max-w-[14rem] min-w-0 items-center gap-1.5 rounded-full border border-line px-2 py-0.5 text-[11px] text-muted transition hover:border-line-2 hover:text-fg max-lg:hidden"
+            className="min-h-6 inline-flex max-w-[14rem] min-w-0 items-center gap-1.5 rounded-full border border-line px-2 py-0.5 text-[11px] text-muted transition hover:border-line-2 hover:text-fg max-lg:hidden"
             title={`Mirrored to ${remoteHost(repo.remote)}`}
           >
             <HostIcon kind={repo.remote.kind} className="size-3.5 shrink-0" /> <span className="truncate">{repo.remote.path}</span>

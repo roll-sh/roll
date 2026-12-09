@@ -354,7 +354,7 @@ function FirstQueries({
             <span className="flex items-center gap-1 text-[12px] text-subtle">
               Copy as
               {SNIPPET_LANGUAGES.map((lang) => (
-                <button key={lang} onClick={() => copy(lang, snippet(lang))} className="rounded-md px-1.5 py-0.5 font-mono text-[11px] text-muted transition hover:bg-panel-2 hover:text-fg">
+                <button key={lang} onClick={() => copy(lang, snippet(lang))} className="min-h-6 rounded-md px-1.5 py-0.5 font-mono text-[11px] text-muted transition hover:bg-panel-2 hover:text-fg">
                   {copied === lang ? "copied" : lang}
                 </button>
               ))}

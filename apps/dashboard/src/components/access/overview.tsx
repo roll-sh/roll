@@ -233,7 +233,7 @@ export function ConnectPanel({ token }: { token?: string }) {
                     type="button"
                     aria-pressed={on}
                     onClick={() => setPicked(on ? picked.filter((x) => x !== p && !x.startsWith(`${p}.`)) : [...picked, p])}
-                    className={`rounded-full border px-2.5 py-0.5 text-[12px] transition-colors duration-150 ${on ? "border-fg text-fg" : "border-line text-muted hover:border-line-2"}`}
+                    className={`min-h-6 rounded-full border px-2.5 py-0.5 text-[12px] transition-colors duration-150 ${on ? "border-fg text-fg" : "border-line text-muted hover:border-line-2"}`}
                   >
                     {productName(p)}
                   </button>
@@ -254,7 +254,7 @@ export function ConnectPanel({ token }: { token?: string }) {
                         type="button"
                         aria-pressed={on}
                         onClick={() => setPicked(pickArea(picked, p, a))}
-                        className={`rounded-full border px-2.5 py-0.5 text-[12px] transition-colors duration-150 ${on ? "border-fg text-fg" : "border-line text-muted hover:border-line-2"}`}
+                        className={`min-h-6 rounded-full border px-2.5 py-0.5 text-[12px] transition-colors duration-150 ${on ? "border-fg text-fg" : "border-line text-muted hover:border-line-2"}`}
                       >
                         {a === null ? "All" : a[0].toUpperCase() + a.slice(1)}
                       </button>
