@@ -1050,7 +1050,8 @@ in every arm).
 - **Writes hold at most half the slots** (`search_server::Node`): the node's cap stays
   `2 × cores`; a write first takes a share of the writes' half (a second `FairScheduler`, round
   robin by cluster too), then its running slot. Searches and everything else may use any free
-  slot, so they never wait behind writes, and writes can't take the whole node.
+  slot, so they never wait behind writes, and writes can't take the whole node. (A quarter of
+  the slots since "Writes on idle CPU", where one cluster may hold all of those.)
 
 ### Measured
 
