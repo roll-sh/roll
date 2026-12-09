@@ -26919,6 +26919,110 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A FROM subquery's Subquery Scan: its grouping's order under the query's ORDER BY, its Filter and the quals' order, and what the scan is charged (agent 361)
+
+Two plan differences agent 362 found (a result in another order, a missing Filter line) and two found beside
+them: cand/a361-24, on cand/a361-23. `tests/sql/a361_subquery_scan.sql`, recorded from PostgreSQL 18.6: 107
+of its first 448 lines differed.
+
+**1. A subquery's grouping doesn't take an ORDER BY's other direction.** A subquery planned apart sorts its
+grouping by its GROUP BY's own pathkeys, ascending. An ORDER BY of the query above in another direction
+(DESC, NULLS FIRST) is no order that sorted grouping gives, so PostgreSQL sorts what the subquery's cheapest
+grouping returns. roll passed the outer ORDER BY's directions through the subquery's level
+(`explain.rs` `sort_group_order`, `paths.rs` `sort_group_dirs`): with enable_sort off and work_mem 64kB,
+`SELECT k, a[1], md5(a::text) FROM (SELECT k, array_agg(id) AS a FROM t GROUP BY 1) g ORDER BY k DESC LIMIT 12`
+ran a GroupAggregate over a Sort (k DESC) where PostgreSQL has a Sort over the Subquery Scan over a
+HashAggregate, and the arrays came out in another order (`a[1]` 23998 for 998: a result difference, not only a
+plan's). Through a subquery's level only the leading plain ascending keys are its grouping's order now, in
+both places; `ORDER BY k, j DESC` over a subquery grouped by k, j is an Incremental Sort above it (presorted
+k), as PostgreSQL. Over an index on the key the planner's side shows: the subquery's grouping reads the index
+forward and a Sort orders its groups (PostgreSQL's plan), where roll read the index backward for the outer
+`ORDER BY k DESC`. The query's own grouping takes its ORDER BY's directions as before (transformGroupClause),
+the index read backward.
+
+**2. The Subquery Scan's Filter under an ORDER BY.** A WHERE over a subquery that keeps its level (OFFSET 0)
+is its Subquery Scan's Filter. Under an ORDER BY the scan shown was one of the subquery's other paths (the
+sorted grouping's, `ExNode::alt`), which had no Filter line: `fold_filter_own` puts the quals (their line,
+rows and cost) on those scans too. Results were right before.
+
+**3. The quals' order.** The quals that stay over a subquery are its scan's quals and are checked in
+order_qual_clauses' order, as a relation's own: cheapest first, an equivalence class's equality (`k % 97 = 0`:
+process_equivalence takes it, generate_base_implied_equalities gives it back after the others) after the other
+quals of its cost. roll kept them as written, shown and checked: `Filter: (((g.k % 97) = 0) AND (length(g.s) >
+100))` for PostgreSQL's `((length(g.s) > 100) AND ((g.k % 97) = 0))`. `binder/optimize.rs`, the subquery arm
+of `add_filter_as`: `order_quals` over the quals that stay (a security barrier's keep their levels' order).
+
+**4. What the scan is charged.** cost_subqueryscan charges a Subquery Scan cpu_tuple_cost a row unless it has
+no qual and the relation's target list is the subquery's columns as they are (trivial_pathtarget: every
+column, a plain Var, each first named in the subquery's order). The scan can still show: it computes the
+level's expressions over them (`SELECT k, a[1] FROM (...) g`, `SELECT k, 1`, `SELECT k::bigint, j`, `ORDER BY
+j + 1`). roll charged every shown scan (635.50 for 625.50; a Sort above it 685.33 for 675.33). `explain.rs`
+`read_as_they_are` finds the subqueries read so: a projection that is its level's own, directly over the
+scan, whose expressions name every column of the subquery, each first in the subquery's order. Not judged, so
+charged as before: a projection under a join (it computes PlaceHolderVars there, which are no Vars of the
+relation's target list: golden a55_sublink_written, and the LEFT JOIN statement of this golden) and a set
+operation's arm (its own rule, generate_setop_tlist's trivial_tlist: golden a285_plans). The walk is made only
+for a plan with a Subquery Scan to show.
+
+**Whose lines.** `explain.rs`, `paths.rs`, `binder/optimize.rs`: the planner's and EXPLAIN's; no executor
+line. Agent 362 has the repros' outcome.
+
+**Measured.** A planner / EXPLAIN change (and the order a Subquery Scan's quals are checked in), measured for
+what it costs the statements it doesn't concern. Plain dist builds b46 = 4de99503de (cand/a361-23's head), n47
+= 5f0faaaa30 (the change on it):
+
+- The 22 at SF1 (lane C, two passes each): 65.166 -> 65.158 G (-0.01%), hashes equal in every pass, the 582
+  plan lines (EXPLAIN with costs) all the same; the largest moves q11 +0.17%, q13 -0.15%, q02 +0.14% (two
+  passes: those queries' pass-to-pass spread).
+- Planning, M user instructions an EXPLAIN, two server starts an arm (`read_as_they_are` is a walk of the
+  plan, made only when a Subquery Scan shows): a chain of nine joins 7.66, 7.67 -> 7.67, 7.66; of twelve
+  22.37, 22.38 -> 22.38, 22.37; a star of eight 76.33, 76.32 -> 76.33, 76.32; a snowflake of seven 3.83, 3.84
+  -> 3.86, 3.83.
+- Point select, pipelined (instructions a statement, five readings): prepared 25,749 to 25,777 both; planned
+  each time 43,054 to 43,059 -> 43,056 to 43,059.
+- Agent 362's join (M instructions): two workers 6,968.6 to 6,970.2 -> 6,970.3 to 6,974.0 (4MB) and 7,124.3
+  to 7,126.0 -> 7,126.6 to 7,128.2 (1MB); no workers 8,254.3 on each of b46's three server starts, n47 8,257.3
+  on two starts and 8,267.4 on one (+0.04% and +0.16%). The statement has no subquery, ORDER BY or grouping
+  key and none of its path's code changed: a build's layout (the same b41 binary read 8,252.1 and 8,267.1 on
+  two starts in the section below's pair).
+
+**Tests.** The golden above: (1) the DESC, NULLS FIRST, DESC NULLS LAST and unlimited forms, two keys with
+the second descending, a DISTINCT subquery, the query's own grouping, with sorting on and at the default
+work_mem (costs), and the arrays' order; (2) the Filter under ORDER BY ascending, descending, without one,
+with two quals under a LIMIT, with costs; (3) two and four quals in another order than written, and the rows;
+(4) sixteen target lists with costs: read as they are, in another order, in part, under a qual, over a
+grouping, a sorted and a windowed subquery, under a Sort, constants and an InitPlan beside the columns, a
+coerced column, and the PlaceHolderVar under a LEFT JOIN. Eight mutants, each failing the golden: the direction rule dropped from `sort_group_order` (36 lines) and
+from `sort_group_dirs` (48; this one survived the golden's first form, which had no index for the planner's
+side to choose: the statements over `a361s_i` are there for it), the Filter not put on the other paths'
+scans, the quals left as written, the charge always made, a projection under a join or a set operation judged
+too (the PlaceHolderVar statement), and `read_as_they_are` without its order test, without its every-column
+test.
+
+**Gates.** Quick-check and `crash-binary` were not run: left to the train on the coordinator's word (the disk
+stayed under the 70 GB a build starts at). Run: the whole golden suite on the candidate's commit one base
+earlier (5f0faaaa30 on cand/a361-23's head: 3 passed, 0 failed), the eight mutants, the dist pair above.
+Rebased onto origin e0c398a28c (cand/a361-23 landed; no conflict, the same patch) as 0bd9998c6b: nothing run
+again there.
+
+**Left.**
+
+- A subquery read as it is under a Sort or an aggregation with no projection between is still charged:
+  `SELECT k FROM (SELECT k, j FROM t OFFSET 0) g ORDER BY j` (Subquery Scan 0.00..763.00 for PostgreSQL's
+  463.00), `SELECT k + 1, count(*) FROM (SELECT k FROM t OFFSET 0) g GROUP BY 1` (838.00 for 538.00). The
+  relation's target list there is the Vars the level's target list and then its other clauses first name;
+  `read_as_they_are` judges only a projection directly over the scan (`~/.cache/a361/db.sql`).
+- A hash join of two subqueries kept apart: `SELECT g.k + 1, h.j FROM (SELECT k FROM t OFFSET 0) g JOIN
+  (SELECT j, k FROM t WHERE id < 50 OFFSET 0) h ON h.k = g.k` hashes the 30,000 rows and probes with the 49
+  (896.00..1512.33) where PostgreSQL hashes the 49 (596.61..1248.49). Before this change too
+  (`~/.cache/a361/da.sql`).
+- `SELECT k, count(*) FROM (SELECT k + 0 AS k FROM t OFFSET 0) g GROUP BY k`: PostgreSQL estimates 200 groups
+  (a computed column has no statistics) and names the key `(s5.k + 0)`; roll estimates 1,000 and shows
+  `((s5.k + 0))` (`db.sql`).
+- A set operation's arm over a FROM subquery is named `"*SELECT* 2"` in PostgreSQL, by the subquery's alias
+  here.
+- A LIMIT above an ORDER BY a subquery's grouping already gives (the section above's Left).
+
 ## An index under a key's own collation orders a grouping and a DISTINCT; one under another collation doesn't (agent 361)
 
 The Left item of the section below ("A sorted DISTINCT's and a set operation's sorts order each column
