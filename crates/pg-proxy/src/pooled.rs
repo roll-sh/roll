@@ -608,10 +608,13 @@ impl<R: Router> Proxy<R> {
             if flow == Flow::NeedBackend && relay.held.is_none() && acquiring.is_none() && verdict.is_none() && doomed.is_none() {
                 acquiring = Some(Box::pin(self.acquire(pooler, endpoint, key)));
             }
+            relay.trim();
             let read_client = if relay.wants_client() { relay.read_cap() - relay.cin.len() } else { 0 };
             // A held backend that owes nothing waits on the client: bounded by the proxy itself,
             // whatever the client set `idle_in_transaction_session_timeout` to.
-            let waits_on_client = relay.held.is_some() && !relay.backend_owes();
+            // Only while the proxy reads the client: when it has stopped (the backend isn't taking
+            // what's queued), the client isn't the one waited on.
+            let waits_on_client = relay.held.is_some() && !relay.backend_owes() && read_client > 0;
             let read_backend = match relay.held.as_ref() {
                 Some(h) if relay.cout.len() < crate::relay::AHEAD || h.need > h.st.inbox.len() => crate::relay::AHEAD.max(h.need).saturating_sub(h.st.inbox.len()),
                 _ => 0,

@@ -594,8 +594,8 @@ are folded in):
   a transaction that either ran a command whose tag says it can leave state (`SET`, `RESET`,
   `DECLARE CURSOR`, `PREPARE`, `CREATE TABLE`), or sent statement text (a `Query`, a `Parse`, or a
   `Bind` of a statement whose text matched) containing, case-insensitively, `advisory_lock`,
-  `advisory_xact`, `set_config`, `temp` or `with hold`: a substring scan in the proxy, no round
-  trip. Every other release is `DISCARD ALL` alone, with no verdict to wait for.
+  `advisory_xact`, `set_config`, `pg_temp` or `with hold`, or `temp` or `temporary` as a whole
+  word (not `attempts` or `template`): a scan in the proxy, no round trip. Every other release is `DISCARD ALL` alone, with no verdict to wait for.
   - **Not caught, so unsupported on the pooled URL** (the direct URL is the fix): state made
     inside a server-side function whose text the proxy never sees (a PL/pgSQL function that calls
     `pg_advisory_lock` or `set_config`), and custom settings no extension defines (`app.tenant_id`),
@@ -626,24 +626,31 @@ are folded in):
   refused with `0A000`.
 - **Limits the proxy holds itself**, whatever a client sets:
   - A held backend that owes the client nothing ends the client with `25P03` after
-    `idle_in_transaction` (60 s) with no bytes either way, as PgBouncer's
-    `idle_transaction_timeout` does. "Owes nothing": no `Sync`, `Query` or `Execute` it hasn't
-    answered, or a copy-in waiting for data, or the client stopped in the middle of a message. It
-    covers a client that sets `idle_in_transaction_session_timeout = 0`, one that sends
-    `Parse`/`Bind` and never `Sync`, one that stops mid-copy and one that sends half a `Query`. A
-    query running longer, by `Query` or by `Execute` with or without a `Sync`, is the backend owing
-    an answer, and isn't cut.
-  - Memory in rolld. Each read takes at most what its buffer still has room for (16 KiB at a
-    time), whatever spare capacity the buffer has. The proxy reads no more from a client while
-    32 KiB wait to be written either way, or while 32 KiB of its input wait to be handled; a
-    message it must read whole (a `Parse` up to 256 KiB, names up to 128 KiB) may go past that,
-    and every byte past 32 KiB is charged to the endpoint's budget below. A client's kept statement
-    text is at most 256 KiB, and all of an endpoint's clients' kept text and messages waited on
-    whole past 32 KiB share one budget of 64 MiB (`endpoint_statement_bytes`); past it a `Parse`
-    gets `54000`. So one endpoint holds at most about 64 MiB of statement text, plus about 80 KiB
-    for each client with no backend (input and output buffers) and about 180 KiB for each of the
-    100 that hold one (with the backend's): under 1 GiB with all 10,000 clients stalled at once,
-    a few MiB in ordinary use.
+    `idle_in_transaction` (60 s) with no bytes either way while the proxy is reading the client,
+    as PgBouncer's `idle_transaction_timeout` does. "Owes nothing": no `Sync` or `Query` it hasn't
+    answered, and no `Execute` that a `Flush` or `Sync` asked the answer of (without either,
+    Postgres may keep the answer buffered), or a copy-in waiting for data, or the client stopped
+    in the middle of a message. It covers a client that sets `idle_in_transaction_session_timeout
+    = 0`, one that sends `Parse`/`Bind`/`Execute` and never `Sync` or `Flush`, one that stops
+    mid-copy and one that sends half a `Query`. A query running longer, by `Query` or by an
+    `Execute` followed by a `Flush` or `Sync`, is the backend owing an answer, and isn't cut; nor is
+    a client whose input the proxy has stopped reading because the backend isn't taking it yet.
+  - After an extended-protocol error Postgres reads nothing but a `Sync`; the proxy does the same,
+    dropping the client's messages until it, so nothing is queued, kept or sent meanwhile. A held
+    backend owes at most 4,096 answers at once (`FATAL 54000` past that).
+  - Memory in rolld, per endpoint, with the defaults:
+    - Statement text: every client's named statements (names and text) and unnamed statement,
+      and any message waited on whole past 32 KiB, share one budget of 64 MiB
+      (`endpoint_statement_bytes`; a client keeps at most 256 KiB). Past it a `Parse` gets
+      `54000`, and an unnamed one is sent but not kept for another backend.
+    - A client's buffers: each read takes at most the room left, 16 KiB at a time; the proxy reads
+      no more from a client while 32 KiB wait to be written either way or 32 KiB of its input wait
+      to be handled; and a buffer a large message grew is given back once it's drained. So an idle
+      client holds a few KiB; one that stops reading while it sends holds at most about 100 KiB;
+      one holding a backend (at most 100) adds that backend's buffers and its owed answers, under
+      1 MiB.
+    - Together: at most about 64 MiB + 10,000 × 100 KiB + 100 × 1 MiB, about 1.1 GiB, only if all
+      10,000 clients stall at once; a few MiB in ordinary use.
   - `Sync` and `Flush` have no body: a length that says otherwise is `08P01`. A `Parse` is read
     whole before a backend is asked for, so one arriving slowly holds none.
 - **Logins**: a pooled login is one of the role's sessions from the moment it begins, before its

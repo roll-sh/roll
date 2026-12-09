@@ -27,6 +27,8 @@ const MAX_NAME: usize = 64 * 1024;
 const WHOLE: usize = 64 * 1024;
 /// Postgres' own ceiling on a message (`PQ_LARGE_MESSAGE_LIMIT`).
 const MAX_MESSAGE: usize = 0x3fff_ffff;
+/// The most messages a held backend may owe answers to.
+const MAX_PENDING: usize = 4096;
 /// How much is read ahead of what's handled, and held to be written either way: with a client
 /// that doesn't read, its connection holds about three times this (docs/postgres/pooled-url.md,
 /// "Built (phase 2)").
@@ -44,9 +46,10 @@ enum Item {
     Sync(u64),
     /// `Query` or `FunctionCall`: answered up to a `ReadyForQuery` of its own.
     Query,
-    /// `Execute`: owed until its `CommandComplete`, `EmptyQueryResponse`, `PortalSuspended` or
-    /// error, `Sync` or not.
-    Execute,
+    /// `Execute`: once a `Flush` or `Sync` follows it (`true`), owed until its `CommandComplete`,
+    /// `EmptyQueryResponse`, `PortalSuspended` or error; before, the backend may keep its answer
+    /// buffered, and the client is waited on.
+    Execute(bool),
     /// The proxy's own `SET`s of the client's settings, answered to no one.
     Setup,
 }
@@ -78,6 +81,9 @@ pub(crate) struct Held {
     pending: VecDeque<Item>,
     /// Messages went to it since the last `Sync` or `Query`.
     unsynced: bool,
+    /// It answered an extended-protocol error and reads nothing but a `Sync` now (Postgres skips
+    /// to it): the client's messages until then are dropped here, as there.
+    skipping: bool,
     /// The client's unnamed statement is on it.
     unnamed_here: bool,
     /// Bytes of the backend's current message still to pass on (or drop, `swallow`).
@@ -128,6 +134,8 @@ pub(crate) struct Relay {
     max_stmts: usize,
     max_stmt_bytes: usize,
     unnamed: Unnamed,
+    /// What the kept unnamed statement charged to the budget.
+    unnamed_bytes: usize,
     /// The client's [`CARRIED`] settings.
     pub settings: BTreeMap<String, String>,
     /// Every reported setting as the client was last told it.
@@ -157,6 +165,7 @@ impl Relay {
             max_stmts,
             max_stmt_bytes,
             unnamed: Unnamed::None,
+            unnamed_bytes: 0,
             settings: BTreeMap::new(),
             seen: BTreeMap::new(),
             cin: BytesMut::new(),
@@ -177,7 +186,7 @@ impl Relay {
     /// A backend for the client: the client's settings set on it first, and anything it reports
     /// that the client was told otherwise, told.
     pub fn attach(&mut self, st: BackendState) {
-        let mut h = Held { st, bout: BytesMut::new(), pending: VecDeque::new(), unsynced: false, unnamed_here: false, pass: 0, swallow: false, status: b'I', need: 0, copy_ends: 0, copies: 0, hinted: false };
+        let mut h = Held { st, bout: BytesMut::new(), pending: VecDeque::new(), unsynced: false, skipping: false, unnamed_here: false, pass: 0, swallow: false, status: b'I', need: 0, copy_ends: 0, copies: 0, hinted: false };
         for (k, v) in &h.st.params {
             if !CARRIED.contains(&k.as_str()) && self.seen.get(k) != Some(v) {
                 self.cout.extend_from_slice(&parameter_status(k, v));
@@ -198,13 +207,29 @@ impl Relay {
         self.cin.len() < self.read_cap() && self.cout.len() < AHEAD && self.held.as_ref().is_none_or(|h| h.bout.len() < AHEAD)
     }
 
+    /// Give back what a large message grew the buffers to, once they're drained: a client idle
+    /// after one holds no more than its base.
+    pub fn trim(&mut self) {
+        let shrink = |b: &mut BytesMut| {
+            if b.is_empty() && b.capacity() > 2 * AHEAD {
+                *b = BytesMut::new();
+            }
+        };
+        shrink(&mut self.cin);
+        shrink(&mut self.cout);
+        if let Some(h) = self.held.as_mut() {
+            shrink(&mut h.bout);
+            shrink(&mut h.st.inbox);
+        }
+    }
+
     /// Whether the backend held owes the client an answer (a `Sync`, `Query` or `Execute` not yet
     /// answered, outside a copy-in, and the client not in the middle of a message): otherwise a
     /// held backend waits on the client, which the proxy's own idle-in-transaction limit bounds.
     pub fn backend_owes(&self) -> bool {
         self.pass == 0
             && self.need == 0
-            && self.held.as_ref().is_some_and(|h| h.copies <= h.copy_ends && h.pending.iter().any(|i| !matches!(i, Item::Parse(_))))
+            && self.held.as_ref().is_some_and(|h| h.copies <= h.copy_ends && h.pending.iter().any(|i| !matches!(i, Item::Parse(_) | Item::Execute(false))))
     }
 
     /// Whether the backend can go back to its pool: idle, everything the client sent answered
@@ -256,10 +281,17 @@ impl Relay {
                 continue;
             }
             self.need = 0;
+            self.scan = None;
             self.budget.give(std::mem::take(&mut self.charged));
             let Some((tag, len)) = header(&self.cin) else { return Ok(Flow::More) };
             let len = usize::try_from(len).ok().filter(|l| *l <= MAX_MESSAGE).ok_or_else(|| fatal("08P01", "invalid message length"))?;
-            if self.skip && tag != b'S' {
+            if let Some(h) = self.held.as_ref()
+                && h.pending.len() >= MAX_PENDING
+            {
+                return Err(fatal("54000", "too many messages waiting for their answers on the pooled URL: read them, or send a Sync"));
+            }
+            let skipping = self.held.as_ref().is_some_and(|h| h.skipping);
+            if (self.skip || skipping) && tag != b'S' && tag != b'X' {
                 self.cin.advance(5);
                 self.drop = len;
                 continue;
@@ -275,12 +307,20 @@ impl Relay {
                         return Ok(Flow::More);
                     }
                     let m = self.cin.split_to(5 + len);
+                    if let Some(h) = self.held.as_mut() {
+                        for i in h.pending.iter_mut() {
+                            if let Item::Execute(flushed) = i {
+                                *flushed = true;
+                            }
+                        }
+                    }
                     match (self.held.as_mut(), tag) {
                         (Some(h), b'H') => h.bout.extend_from_slice(&m),
                         (Some(h), _) => {
                             h.bout.extend_from_slice(&m);
                             h.pending.push_back(Item::Sync(h.copy_ends));
                             h.unsynced = false;
+                            h.skipping = false;
                         }
                         // No backend means idle: nothing before it went anywhere.
                         (None, b'S') => {
@@ -310,14 +350,14 @@ impl Relay {
                     let Some(h) = self.held.as_mut() else { return Ok(Flow::NeedBackend) };
                     if tag == b'Q' {
                         // A simple query drops the unnamed statement, as Postgres does.
-                        self.unnamed = Unnamed::None;
+                        set_unnamed(&mut self.unnamed, &mut self.unnamed_bytes, &self.budget, Unnamed::None);
                         self.unnamed_hints = false;
                         h.unnamed_here = false;
                     }
                     h.pending.push_back(Item::Query);
                     h.unsynced = false;
                     self.forward(len);
-                    self.scan = Some(Scan::default());
+                    self.scan = (len > 0).then(Scan::default);
                     None
                 }
                 b'P' => self.parse(len)?,
@@ -332,7 +372,7 @@ impl Relay {
                     };
                     h.unsynced = true;
                     if tag == b'E' {
-                        h.pending.push_back(Item::Execute);
+                        h.pending.push_back(Item::Execute(false));
                     }
                     self.forward(len);
                     None
@@ -419,22 +459,23 @@ impl Relay {
             }
             let Some(h) = self.held.as_mut() else { return Ok(Some(Flow::NeedBackend)) };
             if body_len > self.max_stmt_bytes {
-                self.unnamed = Unnamed::TooBig;
+                set_unnamed(&mut self.unnamed, &mut self.unnamed_bytes, &self.budget, Unnamed::TooBig);
                 self.unnamed_hints = false;
                 h.unnamed_here = true;
                 h.pending.push_back(Item::Parse(Parsed { swallow: false, client: None, body: Bytes::new(), name: Bytes::new() }));
                 h.unsynced = true;
                 self.forward(len);
-                self.scan = Some(Scan::default());
+                self.scan = (len > 0).then(Scan::default);
                 return Ok(None);
             }
             let m = self.cin.split_to(5 + len);
             let body = Bytes::copy_from_slice(&m[6..]);
             self.unnamed_hints = hints(&body);
             h.hinted |= self.unnamed_hints;
-            self.unnamed = Unnamed::Some(body.clone());
+            set_unnamed(&mut self.unnamed, &mut self.unnamed_bytes, &self.budget, Unnamed::Some(body));
             h.unnamed_here = true;
-            h.pending.push_back(Item::Parse(Parsed { swallow: false, client: Some(Bytes::new()), body, name: Bytes::new() }));
+            // The error path reads no unnamed body: none kept twice.
+            h.pending.push_back(Item::Parse(Parsed { swallow: false, client: Some(Bytes::new()), body: Bytes::new(), name: Bytes::new() }));
             h.unsynced = true;
             h.bout.extend_from_slice(&m);
             return Ok(None);
@@ -442,14 +483,16 @@ impl Relay {
         if self.stmts.contains_key(&name) {
             return self.refuse(len, "42P05", &format!("prepared statement \"{}\" already exists", String::from_utf8_lossy(&name)));
         }
-        if self.stmts.len() >= self.max_stmts || self.stmt_bytes + body_len > self.max_stmt_bytes {
+        // A statement costs its name and its text.
+        let cost = name.len() + body_len;
+        if self.stmts.len() >= self.max_stmts || self.stmt_bytes + cost > self.max_stmt_bytes {
             let text = format!(
                 "too many prepared statements on the pooled URL: a connection keeps at most {} named statements and {} bytes of their text (close some, or use the direct URL)",
                 self.max_stmts, self.max_stmt_bytes
             );
             return self.refuse(len, "54000", &text);
         }
-        if !self.budget.fits(body_len) {
+        if !self.budget.fits(cost) {
             let text = self.budget.refusal();
             return self.refuse(len, "54000", &text);
         }
@@ -459,13 +502,13 @@ impl Relay {
         if self.held.is_none() {
             return Ok(Some(Flow::NeedBackend));
         }
-        if !self.budget.take(body_len) {
+        if !self.budget.take(cost) {
             let text = self.budget.refusal();
             return self.refuse(len, "54000", &text);
         }
         let m = self.cin.split_to(5 + len);
         let body = Bytes::copy_from_slice(&m[5 + name.len() + 1..]);
-        self.stmt_bytes += body.len();
+        self.stmt_bytes += cost;
         self.stmts.insert(name.clone(), body.clone());
         let hinted = hints(&body);
         if hinted {
@@ -574,11 +617,11 @@ impl Relay {
             }
             (b'C', b'S') => {
                 if name.is_empty() {
-                    self.unnamed = Unnamed::None;
+                    set_unnamed(&mut self.unnamed, &mut self.unnamed_bytes, &self.budget, Unnamed::None);
                     self.unnamed_hints = false;
                 } else if let Some(body) = self.stmts.remove(&name) {
-                    self.stmt_bytes -= body.len();
-                    self.budget.give(body.len());
+                    self.stmt_bytes -= name.len() + body.len();
+                    self.budget.give(name.len() + body.len());
                     self.hinting.remove(&name);
                 }
                 self.cin.advance(5 + len);
@@ -612,7 +655,7 @@ impl Relay {
 
     /// Handle what the backend sent.
     pub fn backend(&mut self) -> Result<(), Close> {
-        let Relay { held, stmts, stmt_bytes, unnamed, settings, seen, cout, budget, hinting, .. } = self;
+        let Relay { held, stmts, stmt_bytes, unnamed, unnamed_bytes, settings, seen, cout, budget, hinting, .. } = self;
         let Some(h) = held.as_mut() else { return Ok(()) };
         loop {
             if h.pass > 0 {
@@ -700,18 +743,20 @@ impl Relay {
                 }
                 b'E' if !matches!(h.pending.front(), Some(Item::Query)) => {
                     // An extended-protocol error: the backend skips to the next Sync, so what
-                    // was prepared since never was.
-                    while matches!(h.pending.front(), Some(Item::Parse(_) | Item::Query | Item::Execute)) {
+                    // was prepared since never was; with no Sync on its way, what the client
+                    // sends until one is dropped here too.
+                    h.skipping = true;
+                    while matches!(h.pending.front(), Some(Item::Parse(_) | Item::Query | Item::Execute(_))) {
                         if let Some(Item::Parse(p)) = h.pending.pop_front() {
                             if p.client.as_deref() == Some(b"") {
-                                *unnamed = Unnamed::None;
+                                set_unnamed(unnamed, unnamed_bytes, budget, Unnamed::None);
                             } else if let Some(name) = &p.client
                                 && stmts.get(name) == Some(&p.body)
                             {
                                 stmts.remove(name);
                                 hinting.remove(name);
-                                *stmt_bytes -= p.body.len();
-                                budget.give(p.body.len());
+                                *stmt_bytes -= name.len() + p.body.len();
+                                budget.give(name.len() + p.body.len());
                             }
                             if p.name.is_empty() {
                                 h.unnamed_here = false;
@@ -719,6 +764,10 @@ impl Relay {
                                 h.st.stmts.remove(&p.body);
                             }
                         }
+                    }
+                    // A Sync already on its way ends the skip there.
+                    if matches!(h.pending.front(), Some(Item::Sync(_))) {
+                        h.skipping = false;
                     }
                 }
                 // A copy-in: the Syncs sent before the copy's end are ignored, as Postgres does.
@@ -728,11 +777,11 @@ impl Relay {
                     h.pending.retain(|i| !matches!(i, Item::Sync(e) if *e == k));
                 }
                 // An Execute's end: CommandComplete, EmptyQueryResponse, PortalSuspended.
-                b'I' | b's' if matches!(h.pending.front(), Some(Item::Execute)) => {
+                b'I' | b's' if matches!(h.pending.front(), Some(Item::Execute(_))) => {
                     h.pending.pop_front();
                 }
                 b'C' => {
-                    if matches!(h.pending.front(), Some(Item::Execute)) {
+                    if matches!(h.pending.front(), Some(Item::Execute(_))) {
                         h.pending.pop_front();
                     }
                     let tag_text = body.strip_suffix(b"\0").unwrap_or(body);
@@ -758,12 +807,18 @@ impl Relay {
 /// Words in statement text that can leave session state behind without a command tag saying so
 /// (the pg-engine coordinator's choice on #2174): a release after a transaction that ran one is
 /// checked in full. A substring scan, case-insensitive, no round trip.
-const HINTS: [&[u8]; 4] = [b"advisory_lock", b"advisory_xact", b"set_config", b"temp"];
+const HINTS: [&[u8]; 4] = [b"advisory_lock", b"advisory_xact", b"set_config", b"pg_temp"];
 
-/// Whether `text` holds any of [`HINTS`] or `WITH HOLD`.
+/// Whether `text` holds any of [`HINTS`], `temp` or `temporary` as a word, or `WITH HOLD`.
 pub(crate) fn hints(text: &[u8]) -> bool {
     let lower = text.to_ascii_lowercase();
-    HINTS.iter().any(|h| lower.windows(h.len()).any(|w| w == *h)) || with_hold(&lower)
+    HINTS.iter().any(|h| lower.windows(h.len()).any(|w| w == *h)) || word(&lower, b"temp") || word(&lower, b"temporary") || with_hold(&lower)
+}
+
+/// `w` with no identifier character either side (so not `attempts` or `template`).
+fn word(lower: &[u8], w: &[u8]) -> bool {
+    let ident = |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'$');
+    lower.windows(w.len()).enumerate().any(|(i, x)| x == w && !ident(i.checked_sub(1).and_then(|j| lower.get(j))) && !ident(lower.get(i + w.len())))
 }
 
 /// `with hold`, whatever whitespace is between.
@@ -793,10 +848,24 @@ impl Scan {
     }
 }
 
+/// The client's unnamed statement now `new`, its text charged to the budget (kept only if it fits:
+/// otherwise it's on the backend it was sent to and nowhere else, as one too long to keep).
+fn set_unnamed(unnamed: &mut Unnamed, charged: &mut usize, budget: &Budget, new: Unnamed) {
+    budget.give(std::mem::take(charged));
+    *unnamed = match new {
+        Unnamed::Some(body) if budget.take(body.len()) => {
+            *charged = body.len();
+            Unnamed::Some(body)
+        }
+        Unnamed::Some(_) => Unnamed::TooBig,
+        other => other,
+    };
+}
+
 impl Drop for Relay {
     /// A client gone gives its statement bytes back to the endpoint's budget.
     fn drop(&mut self) {
-        self.budget.give(self.stmt_bytes + self.charged);
+        self.budget.give(self.stmt_bytes + self.charged + self.unnamed_bytes);
     }
 }
 
@@ -954,11 +1023,56 @@ mod tests {
         assert!(r.backend_owes(), "the Execute runs");
         backend_says(&mut r, &[msg(b'C', &[b"SELECT 1\0"])]);
         assert!(!r.backend_owes(), "done, no Sync: the client is waited on");
+        // With neither a Flush nor a Sync after it, the backend may keep its answer: the client is
+        // the one waited on.
+        let mut r = relay();
+        r.attach(BackendState::default());
+        feed(&mut r, &[parse("", "SELECT 1"), bind(""), msg(b'E', &[b"\0", &0i32.to_be_bytes()])]);
+        assert!(!r.backend_owes());
+    }
+
+    #[test]
+    fn after_an_extended_error_the_client_is_dropped_to_its_sync() {
+        let mut r = relay();
+        r.attach(BackendState::default());
+        feed(&mut r, &[bind("nope_portal"), msg(b'H', &[])]);
+        backend_says(&mut r, &[msg(b'E', &[b"SERROR\0C34000\0\0"])]);
+        r.held.as_mut().unwrap().bout.clear();
+        let execute = msg(b'E', &[b"\0", &0i32.to_be_bytes()]);
+        for _ in 0..10_000 {
+            r.cin.extend_from_slice(&execute);
+            r.client().unwrap();
+        }
+        feed(&mut r, &[parse("s9", "SELECT 9")]);
+        let h = r.held.as_ref().unwrap();
+        assert!(h.pending.is_empty() && h.bout.is_empty() && r.stmts.is_empty(), "nothing queued, sent or kept while the backend skips");
+        feed(&mut r, &[sync()]);
+        assert_eq!(split(std::mem::take(&mut r.held.as_mut().unwrap().bout)).iter().map(|m| m.0).collect::<Vec<_>>(), [b'S']);
+        backend_says(&mut r, &[ready(b'I')]);
+        assert!(r.releasable());
+    }
+
+    #[test]
+    fn the_unnamed_statement_is_charged_and_buffers_shrink() {
+        let budget = Budget::new(1 << 20);
+        let mut r = Relay::new(10, 1 << 20, budget.clone());
+        r.attach(BackendState::default());
+        let text = format!("SELECT '{}'", "x".repeat(200_000));
+        feed(&mut r, &[parse("", &text), sync()]);
+        assert!(!budget.fits((1 << 20) - 150_000), "the unnamed text is charged");
+        backend_says(&mut r, &[msg(b'1', &[]), ready(b'I')]);
+        r.held.as_mut().unwrap().bout.clear();
+        r.trim();
+        assert!(r.cin.capacity() <= 2 * AHEAD, "back to its base once drained");
+        feed(&mut r, &[query("SELECT 1")]);
+        assert!(budget.fits((1 << 20) - 10), "a simple query drops it, and its charge");
     }
 
     #[test]
     fn statement_text_that_can_leave_state_hints_the_release() {
         assert!(hints(b"SELECT pg_advisory_lock(1)") && hints(b"select SET_CONFIG('a','b',false)") && hints(b"CREATE TEMPORARY TABLE x ()"));
+        assert!(hints(b"create temp table t (n int)") && hints(b"CREATE VIEW pg_temp.v AS SELECT 1"));
+        assert!(!hints(b"UPDATE jobs SET attempts = attempts + 1") && !hints(b"SELECT * FROM template_items"));
         assert!(hints(b"DECLARE c CURSOR WITH\n  HOLD FOR SELECT 1"));
         assert!(!hints(b"SELECT id FROM users WHERE id = $1"));
         let mut scan = Scan::default();
