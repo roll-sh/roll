@@ -90,8 +90,11 @@ input, nor `Totp.ToString()` its code), and `RollSecretsOptions` is a class whos
 doesn't print the token.
 
 No request to roll follows a redirect: a 3xx is a `RollSecretsException` with the code `redirect`
-(set the API's URL to where it points). The client's own `HttpClient` follows none; one you pass in
-`RollSecretsOptions.HttpClient` can't be changed from outside, so build it on a handler with
+(set the API's URL to where it points). The client's own `HttpClient` follows none. To send through
+a proxy, client certificates or a handler of your own, pass `RollSecretsOptions.Handler`: the client
+turns redirects off on the `SocketsHttpHandler` or `HttpClientHandler` at the end of its chain (one
+that has already sent a request is refused), and doesn't dispose it. An `HttpClient` you pass in
+`RollSecretsOptions.HttpClient` instead can't be changed from outside, so build it on a handler with
 `AllowAutoRedirect = false` (an answer it got by following one is the same error, never read, but
 the request went there). GitHub Actions' OIDC token is another service's and follows redirects as
 before.

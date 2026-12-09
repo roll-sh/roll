@@ -132,8 +132,8 @@ pub struct ClusterConfig {
     /// the cluster's state ([`crate::xpack::entsearch::sync::crawler::verify::Sites`]); `None`:
     /// every site is unverified and crawls are counted on the node.
     pub sites: Option<std::sync::Arc<dyn crate::xpack::entsearch::sync::crawler::verify::Sites>>,
-    /// The pool of connector sync slots this cluster takes from (`None`: the process's, shared by
-    /// every cluster on the node; tests give clusters a pool of their own).
+    /// The pool of connector sync slots this cluster takes from: the node's, shared by every
+    /// cluster it serves (`None`: the process's).
     pub connector_slots: Option<std::sync::Arc<crate::slots::Slots>>,
     /// The parent's catalog id, on a new branch's first load only: what it inherited from the
     /// parent is marked then, so its jobs don't act on the parent's outside storage or run twice

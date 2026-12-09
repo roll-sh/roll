@@ -139,6 +139,9 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
         TimeSpan UntilDue() => due.Count == 0 ? TimeSpan.MaxValue : Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), due.Values.Min(d => d.At));
         // Rounds that failed in a row: the wait after one grows with them.
         int failures = 0;
+        // A lease that can't be renewed: the next round reads again for a new credential, whatever
+        // the digest says.
+        bool reread = false;
         while (!_stopped)
         {
             TimeSpan next = _o.Every;
@@ -152,8 +155,8 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
                     // A long poll never outlasts the next renewal.
                     var untilDue = UntilDue();
                     var wait = untilDue < Wait ? (untilDue > TimeSpan.FromSeconds(1) ? untilDue : TimeSpan.FromSeconds(1)) : Wait;
-                    now = await _client.DigestSinceAsync(_env, _o.Path, last, wait, ct).ConfigureAwait(false);
-                    if (now != last)
+                    now = await _client.DigestSinceAsync(_env, _o.Path, reread ? null : last, wait, ct).ConfigureAwait(false);
+                    if (now != last || reread)
                     {
                         v = await _client.LoadAsync(_env, _o, _held, ct).ConfigureAwait(false);
                         if (v.Problems.Count > 0)
@@ -164,6 +167,7 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
                             var p = v.Problems[0];
                             throw new RollSecretsException(409, "unresolved", $"{_env} doesn't resolve: {p.Key}: {p.Description}");
                         }
+                        reread = false;
                     }
                 }
                 catch (Exception e) when (e is not OperationCanceledException || !_stopped)
@@ -173,7 +177,7 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
                     throw;
                 }
                 failures = 0;
-                bool changed = now != last;
+                bool changed = now != last || v is not null;
                 // At once after a changed or held answer; `Every` after an unchanged one that came
                 // straight back (a server without long polls).
                 if (changed || Stopwatch.GetElapsedTime(asked) >= TimeSpan.FromSeconds(1))
@@ -255,7 +259,8 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
             }
             // Each lease that's due, scheduled again from what the answer says: a renewal that got
             // no answer, a 429 or a 5xx is tried again after a backoff, well before the lease
-            // ends; any other refusal leaves it to end when it's due.
+            // ends; one that can't be renewed has the next round read again for a new credential;
+            // any other refusal leaves it to end when it's due.
             foreach (var (id, d) in due.ToArray())
             {
                 if (d.At > Stopwatch.GetTimestamp())
@@ -284,6 +289,7 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
                     var r = e as RollSecretsException;
                     long? after = r?.RetryAfter is { } ra ? (long)Math.Min(ra.TotalSeconds, 3600) * 1000 : null;
                     wait = LeaseSchedule.Retryable(r?.Status ?? 0) ? LeaseSchedule.RetryIn(++d.Failures, d.End, NowMs(), after, Random.Shared.NextDouble()) : null;
+                    reread |= wait is null && LeaseSchedule.Rereads(r?.Status ?? 0);
                 }
                 if (wait is { } w)
                 {
@@ -294,7 +300,7 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
                     due.Remove(id);
                 }
             }
-            if (next > TimeSpan.Zero)
+            if (next > TimeSpan.Zero && !reread)
             {
                 var untilRenew = UntilDue();
                 var pause = untilRenew < next ? untilRenew : next;

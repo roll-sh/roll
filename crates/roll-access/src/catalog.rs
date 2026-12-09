@@ -2067,6 +2067,7 @@ static ROWS: &[Row] = &[
     // environment and folder (`filters_itself`).
     row("POST", "/v1/secrets/projects/{project}/health/dismiss", "secrets", W, one(&["project"], "project")).filters_itself(),
     row("POST", "/v1/secrets/projects/{project}/health/reopen", "secrets", W, one(&["project"], "project")).filters_itself(),
+    row("POST", "/v1/secrets/projects/{project}/adopt", "secrets", ADMIN, one(&["project"], "project")),
     // Which candidates are this project's stored values (`roll secrets scan`): read on the
     // project. Secrets keeps only matches in folders the caller may reveal, so it's no oracle.
     row("POST", "/v1/secrets/projects/{project}/leaks", "secrets", R, one(&["project"], "project")).filters_itself(),
@@ -2788,11 +2789,13 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/hosts", "code", R, Tgt::Product),
     row("GET", "/v1/code/github/installations", "code", ADMIN, Tgt::Product),
     // A person's own GitHub authorization for an owner (roll code checks the owner is the caller's
-    // to manage): who it is and what it reaches are reads; starting one, and dropping it, connect
-    // an outside account: admin. Its callback is operator-only for grants (below).
+    // to manage): who it is and what it reaches are reads; starting one, installing the App from
+    // one, and dropping it, connect an outside account: admin. Its callback is operator-only for
+    // grants (below).
     row("GET", "/v1/code/github/me", "code", R, Tgt::Product),
     row("DELETE", "/v1/code/github/me", "code", ADMIN, Tgt::Product),
     row("POST", "/v1/code/github/me/authorize", "code", ADMIN, Tgt::Product),
+    row("POST", "/v1/code/github/me/install", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/github/me/repos", "code", R, Tgt::Product),
     // git smart HTTP with a scoped token (Basic: any user name, the token as password).
     row("GET", "/git/{owner}/{repo}/info/refs", "code", R, one(REPO, "git-repo")),

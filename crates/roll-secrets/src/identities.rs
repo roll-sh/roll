@@ -688,6 +688,27 @@ impl Secrets {
             .collect())
     }
 
+    /// Enabled GitHub Actions and GitLab CI identities that name one repository but take any of
+    /// its refs (health's `identity_any_ref`, [`roll_oidc::any_ref`]): (id, what to narrow). Ones
+    /// refused anyway are `identity_refused` only.
+    pub(crate) fn identities_any_ref(&self, project: &str) -> Result<Vec<(String, String)>> {
+        let rows = self.db.read(|c| c.query(&format!("SELECT {COLUMNS} FROM identities WHERE project_id = ? AND disabled_at IS NULL ORDER BY id"), [project], identity_row))?;
+        Ok(rows
+            .into_iter()
+            .filter(|(i, ..)| i.kind == IdentityKind::Oidc && refused_now(i).is_none())
+            .filter_map(|(i, ..)| {
+                let pins = roll_oidc::any_ref(&i.issuer, &i.subject, &i.claims)?;
+                let detail = format!(
+                    "identity {} takes any branch, tag or environment of its repository ({}): a job on any branch anyone who may push there makes logs in. Narrow its subject to one ref or environment, or add a claim rule on {}",
+                    i.name,
+                    i.subject,
+                    pins.join(", ")
+                );
+                Some((i.id, detail))
+            })
+            .collect())
+    }
+
     /// `POST /v1/secrets/login` (public): an OIDC token or a signed `GetCallerIdentity` for
     /// `identity` in, a scoped token out.
     pub fn login(&self, identity: &str, proof: Proof, ip: Option<String>) -> Result<Login> {

@@ -61,7 +61,7 @@ export function FormsPanel({ service, env, runner }: { service: string; env: str
                     <div className="mb-1 flex items-center justify-between text-[11px] text-subtle">
                       <span>{new Date(s.created_at).toLocaleString()}</span>
                       <SureButton
-                        className="p-1 text-subtle hover:text-fg"
+                        className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg"
                         label="Delete this submission"
                         sure="Sure? Delete"
                         disabled={runner.busy !== null}

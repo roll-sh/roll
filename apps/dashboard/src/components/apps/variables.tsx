@@ -401,7 +401,7 @@ export function VariablesTab({
                     <button
                       disabled={!editable || gone}
                       onClick={() => setEdits((x) => ({ ...x, [v.name]: v.sealed ? "" : (v.reference ?? values?.[v.name] ?? "") }))}
-                      className="min-w-0 flex-1 truncate text-left font-mono text-[12px] text-muted enabled:hover:text-fg max-sm:basis-full"
+                      className="min-h-6 min-w-0 flex-1 truncate text-left font-mono text-[12px] text-muted enabled:hover:text-fg max-sm:basis-full"
                       title={editable ? "Edit" : `Set by ${v.source === "link" ? "a link" : v.source === "secret" ? "the project's secrets" : "roll"}`}
                     >
                       {v.sealed ? v.masked : (v.reference ?? values?.[v.name] ?? v.masked)}
@@ -420,7 +420,7 @@ export function VariablesTab({
                   )}
                   {own && !inFolder && !v.sealed && !gone && v.source === "service" && !v.reference && looksSecret(v.name) && (
                     <SureButton
-                      className="p-1 text-subtle hover:text-fg"
+                      className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg"
                       disabled={runner.busy !== null}
                       label={`Move ${v.name} to roll secrets`}
                       sure={`Sure? Move ${v.name}`}
@@ -479,7 +479,7 @@ export function VariablesTab({
                         toggle(setRemoved, v.name);
                         setEdits(({ [v.name]: _, ...rest }) => rest);
                       }}
-                      className="p-1 text-subtle hover:text-fg"
+                      className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg"
                       aria-label={gone ? `Keep ${v.name}` : `Remove ${v.name}`}
                       title={gone ? "Keep" : "Remove"}
                     >
@@ -514,7 +514,7 @@ export function VariablesTab({
                 >
                   {a.seal ? <Lock className="size-3.5" /> : <LockOpen className="size-3.5" />}
                 </button>
-                <button onClick={() => setAdded((l) => l.filter((_, j) => j !== i))} className="p-1 text-subtle hover:text-fg" aria-label="Drop">
+                <button onClick={() => setAdded((l) => l.filter((_, j) => j !== i))} className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg" aria-label="Drop">
                   <Trash2 className="size-3.5" />
                 </button>
               </li>
@@ -612,7 +612,7 @@ function Links({ service, project, runner, onChange }: { service: string; projec
             ) : null}
             {l.rotates && (
               <SureButton
-                className="p-1 text-subtle hover:text-fg"
+                className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg"
                 label="Rotate"
                 title="Rotate: a new credential, every environment that uses it redeployed, the old one revoked once nothing runs with it"
                 sure="Sure? Rotate"
@@ -628,7 +628,7 @@ function Links({ service, project, runner, onChange }: { service: string; projec
               </SureButton>
             )}
             <SureButton
-              className="p-1 text-subtle hover:text-fg"
+              className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg"
               label="Unlink"
               title="Unlink: its variables leave the next deploy"
               sure="Sure? Unlink"

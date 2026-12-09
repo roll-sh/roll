@@ -12,7 +12,8 @@ import { useEffect, useSyncExternalStore } from "react";
 import type { Repo } from "./code-api";
 import { orgsApi, type Org } from "./orgs-api";
 import type { WorkspaceProject } from "./workspace-api";
-import { resourceKey, type ResourceView } from "./workspace-resources";
+import { resourceKey } from "./resource-key";
+import type { ResourceView } from "./workspace-resources";
 
 /** `personal`, or an org's id (`org_…`). */
 export type Scope = "personal" | `org_${string}`;

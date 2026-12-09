@@ -9,10 +9,14 @@
  * sessionStorage key per error message that is never cleared. Safari's message names no file, so
  * after one deploy a Safari tab never reloads again (the blank page of 2026-11-29). This guard is a
  * time window instead; with both, a route chunk still reloads at most once a minute.
+ *
+ * Before the app runs at all (its entry script or stylesheet didn't arrive), `boot-guard.ts` asks
+ * once more and then reloads under the same guard.
  */
 
-const KEY = "roll:stale-build-reload";
-const WINDOW_MS = 60_000;
+/** When this tab last reloaded for a new build (session storage), and how long until it may again. */
+export const RELOAD_KEY = "roll:stale-build-reload";
+export const RELOAD_WINDOW_MS = 60_000;
 
 /** Whether `error` is a module (chunk) that failed to load, in any browser's words. */
 export function isStaleChunkError(error: unknown): boolean {
@@ -27,9 +31,9 @@ export function isStaleChunkError(error: unknown): boolean {
  */
 export function reloadForNewBuild(to?: string, now = Date.now()): boolean {
   try {
-    const last = Number(window.sessionStorage.getItem(KEY) ?? 0);
-    if (now - last < WINDOW_MS) return false;
-    window.sessionStorage.setItem(KEY, String(now));
+    const last = Number(window.sessionStorage.getItem(RELOAD_KEY) ?? 0);
+    if (now - last < RELOAD_WINDOW_MS) return false;
+    window.sessionStorage.setItem(RELOAD_KEY, String(now));
   } catch {
     // No session storage (a locked-down browser): reloading without a guard could loop.
     return false;

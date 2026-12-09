@@ -7,6 +7,7 @@
     "build": "vite build",
     "start": "node server.mjs",
     "typecheck": "tsc --noEmit",
+    "weight": "node scripts/weight.mjs",
     "test": "vitest run && pnpm run test:node",
     "test:node": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --import ./test/register.mjs --test \"test/*.test.ts\""
   },

@@ -1,4 +1,4 @@
-import { CircleCheck, Dices, EyeOff, FileSearch, RotateCcw, RotateCw, ShieldCheck } from "lucide-react";
+import { CircleCheck, Dices, EyeOff, FileSearch, RotateCcw, RotateCw, ShieldCheck, UserCheck } from "lucide-react";
 import { useState } from "react";
 import { Link } from "@/components/link";
 import { needsApproval, secretsPolicyReport, type DismissReason, type Finding, type Guardrails, type Op, type SecretsApi, type SetSecret, type Written } from "@/lib/secrets-api";
@@ -30,11 +30,12 @@ const ISSUES: { issue: Finding["issue"]; what: string; serious: boolean }[] = [
   { issue: "public_repo_no_leak_rotation", what: "Repositories this project stands for that anyone may read (on roll code, or the GitHub repository it mirrors), while leaked keys aren't rotated: a value pushed there is world-readable at once, and roll only reports it. Turn on Rotate a leaked managed key at once in Settings' Leaked keys (roll secrets leaks managed).", serious: false },
   { issue: "unplaced", what: "Keys bound to hosts without naming the header or query parameter that carries them: a placeholder may ride in any header, one the host might echo back, and untrusted code's doesn't swap. Bind each again (Authorization: Bearer {} by default).", serious: false },
   { issue: "kubernetes_unscoped", what: "Kubernetes clusters registered before namespace allowlists: anyone who may link a key in any folder can mint tokens in any namespace there, or make cluster-wide roles. Set the namespaces each allows in Credentials' Kubernetes clusters (roll secrets kubernetes-clusters set).", serious: false },
-  { issue: "operator_made", what: "Syncs, workload identities, folders shared with other projects, open secret requests and share links, gateways and audit streams an admin's session made before roll recorded the person: they'd keep acting after that admin is demoted or can't sign in. Make each again from your session to bind it to you.", serious: false },
+  { issue: "operator_made", what: "What acts later and was made as the operator account (an admin's session before roll recorded the person, or the deployment's own token): syncs, workload identities, shared folders, open secret requests and share links, gateways, ACME bindings, placeholders, audit streams, CAs and other registrations, backup schedules, approval notice URLs and host bindings. They'd keep acting after that admin is demoted or can't sign in. Adopt one to bind it to you, or make it again from your session, or remove it.", serious: false },
   { issue: "sync_stopped", what: "Syncs whose maker may no longer push them: they left, or may no longer make the sync (an admin made developer). Their targets keep what they had. Someone who may makes each sync again.", serious: true },
   { issue: "sync_holds_sensitive", what: "Keys tagged sensitive after a sync pushed them: the sync never pushes or deletes them now, so the platform still holds their last value in plain text. Delete each there, and rotate the key if its value matters.", serious: true },
   { issue: "syncs_faked", what: "This server sends every sync to a local fake (ROLL_SECRETS_SYNC_FAKE), for local development: nothing reaches GitHub, Vercel, Cloudflare or the other platforms. Unset it to sync for real.", serious: true },
   { issue: "stored_cloud_key", what: "Syncs that sign in to AWS, Google or Azure with a key stored here, when they could sign in without one: the project's AWS role, or roll's issuer through workload identity federation or a federated credential. The key works, but it can leak, expire and needs rotating. Make each sync again without it, then delete the key.", serious: false },
+  { issue: "identity_any_ref", what: "GitHub Actions and GitLab CI identities that name one repository but take any of its branches, tags and environments: a job on any branch anyone who may push there makes logs in. Narrow each subject to one ref or environment, or add a claim rule on ref, job_workflow_ref or environment.", serious: false },
   { issue: "identity_by_name", what: "GitHub Actions identities that trust a repository by its name only: if its owner is renamed or deleted, whoever registers the name next can log in. Add the claim repository_owner_id (the owner's numeric id) or repository_id to each identity's claims.", serious: false },
   { issue: "expiring", what: "Values that stop working outside roll within two weeks, and SaaS rotators whose own credential does.", serious: false },
   { issue: "certificate_expiring", what: "Certificates a CA here signed for a CSR that end within two weeks: nothing renews them but whoever asked. Sign a new CSR.", serious: false },
@@ -55,6 +56,8 @@ const reasonLabel = (r: DismissReason) => REASONS.find((x) => x.reason === r)?.l
 /** A SaaS rotator's own credential ending (`expired`/`expiring` with no environment): named, not a key to open or date. */
 /** A registration's own finding (no environment): a SaaS rotator's credential, a public certificate's revocation. */
 const registration = (f: Finding) => (f.issue === "expired" || f.issue === "expiring" || f.issue === "revoke_failing") && !f.environment;
+/** An encryption key's scheduled rotation, failing: named by the key, no folder. */
+const encryptionKey = (f: Finding) => f.issue === "rotation_failing" && !f.environment;
 
 /** Everything insights flag, in every environment at once, worst first (docs/secrets.md, "Health"). */
 export function HealthView() {
@@ -196,10 +199,10 @@ export function HealthView() {
                     <span className="text-fg">Every sync</span>
                   ) : f.issue === "production_unprotected" || (f.issue === "off_policy" && !f.key) ? (
                     <span className="text-fg">{f.environment ? name(f.environment) : "Leaked keys"}</span>
-                  ) : f.issue === "certificate_expiring" || f.issue === "kubernetes_unscoped" || f.issue === "operator_made" || f.issue === "sync_stopped" || f.issue === "sync_holds_sensitive" || f.issue === "identity_refused" || f.issue === "identity_by_name" || f.issue === "backup_failing" || f.issue === "sink_failing" || f.issue === "public_repo_no_leak_rotation" || f.issue === "stored_cloud_key" || f.issue === "off_policy" || f.issue === "backup_left" || registration(f) ? (
+                  ) : f.issue === "certificate_expiring" || f.issue === "kubernetes_unscoped" || f.issue === "operator_made" || f.issue === "sync_stopped" || f.issue === "sync_holds_sensitive" || f.issue === "identity_refused" || f.issue === "identity_by_name" || f.issue === "identity_any_ref" || f.issue === "backup_failing" || f.issue === "sink_failing" || f.issue === "public_repo_no_leak_rotation" || f.issue === "stored_cloud_key" || f.issue === "off_policy" || f.issue === "backup_left" || registration(f) || encryptionKey(f) ? (
                     <span className="flex min-w-0 items-center gap-3">
                       <span className="font-mono text-fg">{f.key}</span>
-                      <span className="text-subtle">{f.issue === "certificate_expiring" ? `CA ${f.path}` : f.issue === "kubernetes_unscoped" ? "Kubernetes cluster" : f.issue === "backup_failing" ? "backup bucket" : f.issue === "sink_failing" ? "audit stream" : registration(f) ? (f.issue === "revoke_failing" ? "public certificate" : "SaaS rotator") : f.environment ? `${name(f.environment)}${f.path === "/" ? "" : ` ${f.path}`}` : ""}</span>
+                      <span className="text-subtle">{f.issue === "certificate_expiring" ? `CA ${f.path}` : f.issue === "kubernetes_unscoped" ? "Kubernetes cluster" : f.issue === "backup_failing" ? "backup bucket" : f.issue === "sink_failing" ? "audit stream" : encryptionKey(f) ? "encryption key" : registration(f) ? (f.issue === "revoke_failing" ? "public certificate" : "SaaS rotator") : f.environment ? `${name(f.environment)}${f.path === "/" ? "" : ` ${f.path}`}` : ""}</span>
                     </span>
                   ) : (
                     <Link href={secretsHref(project.id, { env: f.environment, path: f.path === "/" ? undefined : f.path, key: f.issue === "missing" ? undefined : f.key })} className="flex min-w-0 items-center gap-3 rounded transition-colors hover:text-accent">
@@ -231,6 +234,19 @@ export function HealthView() {
                         void act(f, () => api.rotate(f.environment, f.key, f.path), `${f.key} in ${name(f.environment)}: rotated (a change request where it needs approvals); the leak clears with the old value`);
                       }} title="Issue a new credential now; the leaked one is revoked">
                       <RotateCw className={`size-3.5 ${busy === rowKey(f) ? "motion-safe:animate-spin" : ""}`} /> Rotate…
+                    </button>
+                  )}
+                  {f.adopt && !f.dismissed && (
+                    <button
+                      className={`${ghost} h-6`}
+                      disabled={!!busy}
+                      onClick={async () => {
+                        if (!(await confirmAction(`Adopt ${f.key}? From now on it acts as you, and only while you may: it stops if you're demoted or leave.`, { action: "Adopt" }))) return;
+                        void act(f, () => api.adopt(f.adopt!, f.key), `${f.key}: adopted, it acts as you from now on`);
+                      }}
+                      title="Make it yours: it acts only while you may (a standing admin's, audited)"
+                    >
+                      <UserCheck className="size-3.5" /> Adopt…
                     </button>
                   )}
                   {f.issue === "weak" && (

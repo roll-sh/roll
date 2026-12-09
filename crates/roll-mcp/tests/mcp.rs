@@ -454,6 +454,18 @@ async fn a_connections_url_picks_its_tools() {
         // The operator's run of a write: roll_run_read refuses it, and a read-only connection lists no roll_run.
         let (_, _, op) = d.http(OPERATOR, Method::POST, &at(""), Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "roll_run_read", "arguments": { "tool": "postgres_delete_project", "arguments": { "project": "pa" } } } }))).await;
         assert!(op["result"]["content"][0]["text"].as_str().unwrap().contains("roll_run"), "{op}");
+        // The whole list has roll_find_tools too, for the workflows: those this token is offered,
+        // read as prompts/get answers them; one it isn't (a write it can't make) is no such workflow.
+        let full = names(&rpc("/v1/mcp".into(), "tools/list", json!({})).await);
+        assert!(full.contains(&"roll_find_tools".into()) && full.contains(&"postgres_list_projects".into()), "{full:?}");
+        let found = rpc("/v1/mcp".into(), "tools/call", json!({ "name": "roll_find_tools", "arguments": { "query": "compare a branch's schema with main" } })).await;
+        assert_eq!(found["structuredContent"]["workflows"][0]["name"], "compare_branch_schemas", "{found}");
+        let args = json!({ "project": "pa", "branch": "dev" });
+        let read = rpc("/v1/mcp".into(), "tools/call", json!({ "name": "roll_find_tools", "arguments": { "workflow": "compare_branch_schemas", "arguments": args } })).await;
+        let got = rpc("/v1/mcp".into(), "prompts/get", json!({ "name": "compare_branch_schemas", "arguments": args })).await;
+        assert_eq!(read["content"][0]["text"], got["messages"][0]["content"]["text"], "{read}");
+        let refused = rpc("/v1/mcp".into(), "tools/call", json!({ "name": "roll_find_tools", "arguments": { "workflow": "try_migration_on_branch", "arguments": { "project": "pa" } } })).await;
+        assert!(refused["isError"] == true && refused["content"][0]["text"].as_str().unwrap().starts_with("no such workflow"), "{refused}");
         let (_, _, ro) = d.http(OPERATOR, Method::POST, &at("&readonly=1"), Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))).await;
         assert!(!names(&ro["result"]).contains(&"roll_run".into()), "{ro}");
         let (s, _, _) = d.http(OPERATOR, Method::POST, "/v1/mcp?tools=some", Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))).await;

@@ -274,7 +274,7 @@ function RowDetail({
           <button onClick={() => copy("json", JSON.stringify(json, null, 2))} className="px-1.5 text-[12px] text-subtle hover:text-fg">
             {copied === "json" ? "Copied JSON" : "Copy as JSON"}
           </button>
-          <button onClick={onClose} className="p-1 text-subtle hover:text-fg" aria-label="Close row">
+          <button onClick={onClose} className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg" aria-label="Close row">
             <X className="size-3.5" />
           </button>
         </div>

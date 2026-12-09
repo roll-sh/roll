@@ -21,6 +21,10 @@
 //!   which roll's blockers checked) aren't read.
 //! - **Never a value**: the check names `file:line KEY (environment)`; candidates go to roll
 //!   secrets in process and nowhere else.
+//! - **roll's own tokens, on every repo.** A push to a repo no roll secrets project stands for is
+//!   read too, the same way and within the same bounds, but only for roll's own tokens (`rlt_…`,
+//!   `SECRET_PREFIXES`): each live one is revoked through roll's access service, as a landing's is
+//!   ([`crate::leaks`]). It gets no check run: there's no project's value to fail it on.
 
 use super::outbox::{self, Job};
 use super::{Hub, link_of, mark, set_mark};
@@ -48,13 +52,12 @@ const PLACES: usize = 20;
 const SHOWN: usize = 50;
 const UNREAD_SHOWN: usize = 20;
 
-/// After a push's commits are in roll (its handler did its work): its scan, when the repo is on a
-/// roll secrets project. A deletion, a tag, or a push roll secrets doesn't scan queues nothing.
+/// After a push's commits are in roll (its handler did its work): its scan, for roll secrets'
+/// values when the repo is on a project, for roll's own tokens on any. A deletion or a tag queues
+/// nothing, nor a push when neither roll secrets nor roll's access service is on this server.
 pub(super) async fn queue(code: &Code, r: &RepoRow, p: &PushDraft) -> Result<()> {
     let (Some(_), Some(after)) = (p.branch(), &p.after) else { return Ok(()) };
-    let Some(secrets) = code.secret_env.get().cloned() else { return Ok(()) };
-    // When roll secrets can't say, the scan asks again.
-    if !secrets.scans_pushes(&r.full_name()).await.unwrap_or(true) {
+    if code.secret_env.get().is_none() && code.leak_handler.get().is_none() {
         return Ok(());
     }
     let job = Job::PushScan { r#ref: p.ref_name.clone(), before: p.before.clone(), after: after.clone(), pusher: p.sender.clone() };
@@ -73,17 +76,23 @@ pub(crate) struct Outcome {
 }
 
 /// Scan a push to repo `r` (once per pushed commit): `None` when roll secrets doesn't scan the
-/// repo's pushes, or the commit isn't in roll any more. `principal` is who asks roll secrets (one
-/// per installation or connection and repo, so one repo's pushes never spend another's limits).
+/// repo's pushes (its roll tokens are still revoked: [`roll_tokens`]), or the commit isn't in
+/// roll any more. `principal` is who asks roll secrets (one per installation or connection and
+/// repo, so one repo's pushes never spend another's limits).
 pub(crate) async fn scan(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>, after: &str, principal: String, pusher: Option<&str>) -> Result<Option<Outcome>> {
-    let Some(secrets) = code.secret_env.get().cloned() else { return Ok(None) };
     let out_key = format!("secret-scan-out:{}:{after}", r.id);
     if let Some(o) = mark(code, &out_key)?.and_then(|v| serde_json::from_str::<Outcome>(&v).ok()) {
         return Ok(Some(o));
     }
-    if !secrets.scans_pushes(&r.full_name()).await.map_err(Error::Internal)? {
+    let secrets = code.secret_env.get().cloned();
+    let scans = match &secrets {
+        Some(s) => s.scans_pushes(&r.full_name()).await.map_err(Error::Internal)?,
+        None => false,
+    };
+    let Some(secrets) = secrets.filter(|_| scans) else {
+        roll_tokens(code, r, r#ref, before, after).await?;
         return Ok(None);
-    }
+    };
     let Some(head) = oid(after).and_then(|o| code.store.changeset_of_git(&r.id, &o).ok().flatten()) else {
         // The push's handler brought it in before queueing this: it's gone since (the repo was
         // imported again), and a newer push has its own scan.
@@ -124,6 +133,28 @@ pub(super) async fn run(code: &Code, hub: &Hub, repo_id: &str, r#ref: &str, befo
             let run = hub.client.create_check_run(link.installation_id, &link.owner, &link.repo, &req).await.map_err(gh)?;
             set_mark(code, &run_key, &run.id.to_string())?;
         }
+    }
+    Ok(())
+}
+
+/// A push to a repo no roll secrets project stands for: what it adds read for roll's own tokens,
+/// each live one revoked as a landing's is ([`crate::leaks`]; roll secrets' scan does it for a
+/// project's repos). Named as the landing scan names a repo: a private one by its id only.
+async fn roll_tokens(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>, after: &str) -> Result<()> {
+    let Some(handler) = code.leak_handler.get().cloned() else { return Ok(()) };
+    let Some(head) = oid(after).and_then(|o| code.store.changeset_of_git(&r.id, &o).ok().flatten()) else { return Ok(()) };
+    let read = read(code, r, r#ref, before, head).await?;
+    let found: Vec<String> = read.index.into_keys().filter(|c| roll_auth::credentials::SECRET_PREFIXES.iter().any(|p| c.contains(p))).collect();
+    if found.is_empty() {
+        return Ok(());
+    }
+    let at = match r.visibility {
+        crate::model::Visibility::Public => format!("{} at {}", r.full_name(), &after[..12.min(after.len())]),
+        _ => format!("a private repository ({})", r.id),
+    };
+    let revoked = tokio::task::spawn_blocking(move || handler(found.join("\n"), at)).await.unwrap_or(0);
+    if revoked > 0 {
+        tracing::warn!(repo = %r.id, revoked, "roll tokens pushed to a repo were revoked");
     }
     Ok(())
 }

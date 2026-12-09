@@ -119,7 +119,7 @@ export function OverviewGrid() {
                 <th className="sticky left-0 z-[1] w-[32%] bg-canvas py-1.5 pr-3 pl-2 font-medium">Key</th>
                 {cols.map((c) => (
                   <th key={c} className="px-2 py-1.5 font-medium">
-                    <Link href={secretsHref(project.id, { env: c, path: path === "/" ? undefined : path })} className="hover:text-fg">
+                    <Link href={secretsHref(project.id, { env: c, path: path === "/" ? undefined : path })} className="inline-flex min-h-6 items-center hover:text-fg">
                       {names.get(c) ?? c}
                     </Link>
                   </th>
@@ -179,7 +179,7 @@ const Row = memo(function Row({ row, cols, path, names, onOpen, onSet }: { row: 
             onClick={() => setSetting((s) => !s)}
             aria-label={`Set ${row.key} in several environments`}
             title="Set in several environments"
-            className="ml-auto shrink-0 rounded p-0.5 text-subtle opacity-0 transition-opacity hover:text-fg focus-visible:opacity-100 group-hover/row:opacity-100"
+            className="ml-auto grid size-6 shrink-0 place-items-center rounded text-subtle opacity-0 transition-opacity hover:text-fg focus-visible:opacity-100 group-hover/row:opacity-100 [@media(hover:none)]:opacity-100"
           >
             <PenLine className="size-3.5" />
           </button>

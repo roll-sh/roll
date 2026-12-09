@@ -129,6 +129,19 @@ describe("an org's billing page", () => {
     to.mockRestore();
   });
 
+  // Back from Checkout before Stripe's webhook: it says so, reads the plan again until it's
+  // subscribed, then says the plan; the parameter leaves the address bar.
+  it("says where the plan stands when Checkout comes back", async () => {
+    orgs.get.mockResolvedValue(org("admin"));
+    billing.summary.mockResolvedValueOnce(summary("free")).mockResolvedValue(summary("team"));
+    window.history.replaceState(null, "", "/app/orgs/rollhq/billing?checkout=done");
+
+    show();
+    expect(await screen.findByText(/^Payment taken\. The plan changes here as soon as Stripe tells roll/)).toBeInTheDocument();
+    expect(window.location.search).toBe("");
+    expect(await screen.findByText("You're on Team now.", {}, { timeout: 5000 })).toBeInTheDocument();
+  });
+
   it("lets an admin change the cap, and shows a member the cap without the editor", async () => {
     orgs.get.mockResolvedValue(org("admin"));
     billing.summary.mockResolvedValue(summary("team"));

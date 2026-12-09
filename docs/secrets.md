@@ -126,11 +126,14 @@ behave alike in these places:
   only when it follows them), TypeScript's `fetch` is called with `redirect: "manual"`, and
   Python's http.client, Ruby's Net::HTTP and .NET's own `HttpClient` follow none. A 301, 302, 303, 307
   or 308 is the client's error with the code `redirect`, naming the status and nothing of the
-  body (a browser's opaque redirect is status 0): set the API's URL to where it points. .NET can't
-  change an `HttpClient` from outside, so one passed in `RollSecretsOptions.HttpClient` must be
-  built on a handler with `AllowAutoRedirect = false`; an answer that one followed a redirect for
-  is the same error (status 0), never read, but the request went there (without `Authorization`,
-  which .NET drops on every redirect). Calls to other services keep their own behaviour: GitHub
+  body (a browser's opaque redirect is status 0): set the API's URL to where it points. .NET takes
+  a caller's handler (`RollSecretsOptions.Handler`: a proxy, client certificates, a delegating
+  handler) and turns redirects off on the `SocketsHttpHandler` or `HttpClientHandler` at the end
+  of its chain, refusing one that has already sent a request. It can't change an `HttpClient` from
+  outside, so one passed in `RollSecretsOptions.HttpClient` instead must be built on a handler with
+  `AllowAutoRedirect = false`; an answer that one followed a redirect for is the same error (status
+  0), never read, but the request went there (without `Authorization`, which .NET drops on every
+  redirect). Calls to other services keep their own behaviour: GitHub
   Actions' OIDC token (every client), and Python's AWS calls (STS, the container and instance
   credentials endpoints). No client cuts an answer short: the Go, Python, Java, .NET and Ruby
   clients fail on one over 16 MiB. The `roll` CLI follows none either: every HTTP client it builds
@@ -296,10 +299,19 @@ agent`, the six clients' watches) follows one schedule:
   5xx is tried again after 1 s, doubling up to a minute, with jitter (between half and all of it),
   at least a 429's `Retry-After`, and never later than half the life the lease has left: a
   15-minute lease whose renewal fails at 10 minutes is tried about ten times before it ends, not
-  once 10 minutes later. Any other refusal won't change by asking again (409: the lease ended, it
-  would outlive its 30 days, or its resource left the project; 403: the caller may no longer
-  renew it), so the lease ends when it's due and the next change's read issues a new one. A
+  once 10 minutes later. A 403 (the caller may no longer renew it) or a 404 won't change by
+  asking again, so the lease ends when it's due and the next change's read issues a new one. A
   watch's error callback sees each failure; `roll run` names the lease and when it ends.
+- **A lease that can't be renewed is replaced.** A 400 (GitHub App tokens, Google and Azure access
+  tokens and AWS sessions don't renew: "resolve again for a new one") or a 409 (the lease ended,
+  would outlive its 30 days, or its resource left the project) has the watch read its folder again
+  at once, whatever the digest says, as Vault Agent re-fetches a lease it can't renew: the
+  process gets a new credential two thirds into the old one's life, `roll run --watch` restarts the
+  command with it, and a client's change callback gets it (with `revokeOnStop`, the old lease is
+  revoked once the callback took the new one). A read that fails is tried again as a change's is.
+  The Lambda extension renews nothing on a schedule: it keeps a folder with dynamic credentials
+  only until a fifth of its first lease's life is left and reads it again on the next request, so
+  it gets a new one the same way.
 - **A server before `lease_ends`.** A lease whose end the answer doesn't say is renewed 10 minutes
   after it was issued (`renewMs`, `RenewEvery`, `renew_every`, Java's `renewEvery`), as every watch
   did before, and from then on as its renewal's answer says.
@@ -1204,6 +1216,15 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
     claim writes nothing), up to 20,000 rows a sweep. Every row is a compare-and-swap on the
     ciphertext read, so a write in between wins, and a round that changed anything is followed by
     another. Fingerprints, versions and digests don't move, so nothing redeploys for it.
+  - **Taking turns.** A sweep takes up to 20 projects, those whose last turn ended longest ago
+    first, and gives each a share of its 20,000 rows (what one leaves goes to those after it), so
+    one big project doesn't hold back the others. A project whose turn got nowhere is stuck: its
+    ring didn't open (the customer's key was revoked or disabled mid-rotation, 423 `kms_denied`), or
+    a round found nothing left to move but rows that open with no key it holds. It waits before
+    its next turn, a minute doubling up to an hour, and says why: `GET …/kms` answers `stuck: {why,
+    retry_at}`, and the deployment's health lists it under `rekey_stuck`. A turn that gets anywhere
+    clears it. A clean round before the 10 minutes below waits for them instead of reading the
+    project again every sweep.
   - **Destroying the older key.** Once a whole round finds every row under the current key, and that
     round began 10 minutes after the rotation (longer than any request holds a key ring it read),
     the ring is sealed again with the current key alone, written only if it's still what was read
@@ -1840,8 +1861,14 @@ URI.
   else is a 400); the step before and after the current one count too, for a clock a period off.
   - It needs `write` on the key, not `reveal`: it hands out nothing, but every call is a guess at a
     million codes, so only whoever could set the seed may ask, and a service that checks codes
-    never gets to read one. `read` alone is a 403.
+    never gets to read one. `read` alone is a 403. It's asked where the seed is set too: a base's
+    or an import's of the same project is only seen with `write` there, and one another project
+    shares into the folder is a 403 naming it unless the caller may write it in that project, so a
+    writer here never guesses at, or locks, a seed the services of another project check codes
+    against.
   - Each code is accepted once: a code (or an older one) after one was accepted answers `false`.
+    A new seed (a new version of the key) starts afresh: the old seed's last code and lock don't
+    count against it.
   - Five wrong codes in 15 minutes lock the seed until that window ends (429 `rate_limited`, a right
     code too), counted per seed in the database every node shares (`totp_checks`), so asking another
     node gives no more guesses. A lock is checked before the seed is opened.
@@ -1973,7 +2000,9 @@ key past its `expires_at`, or a SaaS rotator whose registered credential has end
 `environment` empty, `key` its name), `rotation_failing` (a managed key's scheduled rotation fails: the
 database, vendor, product or rotator refused or didn't answer; the detail says why, the old
 credential keeps working, and the sweeper tries again; cleared by the next rotation that works, or
-when the key's value or link changes: set by hand or unlinked, nothing is failing any more),
+when the key's value or link changes: set by hand or unlinked, nothing is failing any more; an
+encryption key's scheduled rotation too, `key` its name and `environment` empty, tried again after
+a backoff),
 `link_lapsed` (serious: a link to another product's resource, a database, bucket, stream, queue or
 search cluster, whose writer may no longer do on that resource what the link hands out, "Who links
 a resource": it reads and issues nothing, and its managed credential isn't rotated, until someone
@@ -2021,8 +2050,14 @@ pushed it, `key` the sync's id, `detail` the key and its name at the target: the
 or deletes it now, so the platform keeps its last value in plain text until someone deletes it
 there; rotate it if its value matters), `operator_made` (a sync, a workload identity, a folder shared with
 another project (`key` the project), an open secret request or share link, a gateway, a live ACME
-binding, a live placeholder, or an audit sink (the admins' only, `environment` empty, `path` `/`,
-the detail its host, never its URL), made as the operator account: "made by the
+binding, a live placeholder, an audit sink (the admins' only, `environment` empty, `path` `/`,
+the detail its host, never its URL), a registration links act through (a CA, an SSH CA, a SaaS
+rotator, a public certificate, a rotator, a database outside roll, a GitHub App, an AWS role or
+IAM user, a cloud account, a Kubernetes cluster, a Snowflake account, an Atlas project, a
+directory), a backup schedule (those the admins' only, `environment` empty, `path` `/`), an
+environment's approval notices' URL (the admins' only, `key` the environment, also when it was set
+before roll recorded who) or a key's host binding (`key` the key's id), made as the operator
+account: "made by the
 operator account: re-save to bind it to a person"; or a personal value the operator account was
 given, which nobody reads any more ("Secrets", `key` its key). Before makers
 were people, an admin's session made them as `operator`, which would act forever after the admin
@@ -2033,7 +2068,8 @@ the folder again, asking or sharing again, adding the gateway again, or making a
 (revoke it to end it sooner). Dynamic leases aren't flagged: the deployment's own token takes them
 as `operator` too, and one an admin's session took before leases were the person's ends at its
 expiry (revoke it to end it sooner). `key` is its id, an identity's, share's, gateway's or
-binding's environment and folder empty),
+binding's environment and folder empty; `adopt` names its kind where a standing admin may adopt it
+instead: see "Adopting what the operator account made"),
 `syncs_faked` (serious: the server sends every sync to a local fake, `ROLL_SECRETS_SYNC_FAKE`,
 so nothing reaches the real platforms; `environment`, `path` and `key` empty, the detail names the
 fake; see "A local fake for every platform"),
@@ -2045,6 +2081,12 @@ neither `repository_owner_id` nor `repository_id` to a number, so it trusts a re
 only, and a name is registered again by someone else once its owner is renamed or deleted; logins
 still work; `key` is its id, `environment` and `path` empty, the detail the claim to add; see
 "Workload identities (OIDC)"),
+`identity_any_ref` (a warning: an enabled GitHub Actions or GitLab CI identity whose subject names
+one repository but has a wildcard after it, `repo:acme/web:*` or `…:ref:refs/heads/*`, and no
+claim rule pins `ref`, `job_workflow_ref`, `workflow_ref` or `environment` (GitLab: `ref`,
+`ref_protected` or `environment`) without one, so a job on any branch anyone who may push there
+makes logs in; one wider than a repository is `identity_refused` and doesn't log in; logins still
+work; `key` is its id, `environment` and `path` empty, the detail the claims to pin),
 `stale`, then `unread` (nobody revealed, exported, resolved or synced it in 90 days,
 and it's older than that: its row's `last_read_at`, as Insights read it, so a read through an
 import, a shared folder or an ephemeral environment's base counts for the key read; keys read in
@@ -2072,6 +2114,19 @@ can, else revoke it where it was issued and set a new value. The key's row carri
 health`. It resolves on its own once the key holds another value: a rotation, a new value, or the
 key deleted. Nothing else closes it, and the same value found again only moves `last_at`. A
 personal value's leak has no alert (only its owner sees the value); its `secret.leaked` row stays.
+
+**Adopting what the operator account made.** An `operator_made` finding with `adopt` (an audit
+sink, an approval notices' URL, a host binding, a gateway, an ACME binding, a workload identity, a
+backup schedule, a placeholder, or a registration links act through) can be adopted rather than
+made again: `POST …/adopt {kind, id}` (the finding's `adopt` and `key`; the Health view's Adopt)
+makes the caller its maker, so from then on it acts only while they may, as everything a person
+made does. It's a standing admin's of the project who is a person, signed in or with their own
+token (400 for the operator account, 403 for an elevated admin: an elevation ends, and what it
+adopted would act past it), one write that changes it only while its maker is still `operator`
+(404 otherwise: never another person's), audited as `registration.adopt`. To remove one instead,
+delete or revoke it where it's registered; the finding's detail says how. Syncs, folder shares,
+secret requests and share links aren't adopted: each pins what its maker may do when it's made, so
+it's made again.
 
 **Dismissing a finding.** A finding that isn't to fix can be dismissed with a reason, as GitHub's
 secret scanning alerts are: `revoked` (the leaked credential was revoked where it was issued),
@@ -4145,8 +4200,11 @@ TLS certificates for services (mTLS between them), with no CA to run.
     old root lasts, come with `ca_chain` = the cross-signed certificate and then the old root, so a
     server that presents it after its own reaches clients that trust either root. Leaves the old
     key signed keep verifying against the old root until they end (a root's leaves live 397 days at
-    most). A backup carries the current key: a restore leaves the previous one out, so its leaves'
-    CRL and OCSP answers come from the current key there.
+    most). A backup carries the older key too while its certificate lasts (with `generation` and both
+    cross-signed certificates), and a restore checks each as a renewal made it (its root of the
+    same name on that key, each cross-signature by the next key) before it takes it, so restored
+    leaves keep CRL and OCSP answers signed by the key that issued them. A data key rotation
+    re-encrypts the older key with the rest.
   - **If you pinned the old root** (a trust store, a mesh's CA bundle, a mobile app's pin):
     1. Renew with `--rekey` well before the old root ends.
     2. Add the new certificate (`roll secrets cas cert NAME`, or the answer) to every trust store
@@ -4867,7 +4925,11 @@ numbers, tokens, notes) in its own database without holding a key.
   RSA-4096 version takes), makes the version outside any write, then adds it in a second write only
   if nothing rotated the key meanwhile, audited as `roll:transit-auto-rotate` ("rotated encryption
   key tokens on its schedule (every 1 day), version 2"). Older versions keep decrypting and
-  verifying as after a hand rotation; `min_decrypt_version` still retires them.
+  verifying as after a hand rotation; `min_decrypt_version` still retires them. A scheduled
+  rotation that fails (the project is being deleted, the customer's key refuses, a damaged
+  version) is tried again an hour later, doubling, never later than the period, and the key is on
+  Health as `rotation_failing` (`key` its name, `environment` empty, the detail why and when it's
+  tried again) until a rotation works, by the schedule or by hand.
 
 ## Consumption
 
@@ -5087,12 +5149,17 @@ roll completions bash|zsh|fish|powershell
     backoff, well before the lease ends (["Renewing leases"](#renewing-leases)); a restart revokes the ones it replaced once the old command has stopped, and the command's end
     revokes the last ones (best effort, a failure named by the lease's route). `--keep-leases`
     leaves them to their TTL.
-- `roll secrets edit` opens the folder's own keys as a `.env` in `$EDITOR` (a 0600 file under
-  `$XDG_RUNTIME_DIR` when there is one, removed after; vim and emacs started without their swap,
-  backup, undo, viminfo, auto-save and lock files, which would keep values beside it or past a
-  crash; other editors as they're configured) and applies what changed as one change
-  (`import` with `replace`: a removed line deletes its key; linked and personal keys aren't in the
-  file and never deleted). `set KEY --generate N` makes a random value of N letters and digits.
+- `roll secrets edit` opens the folder's own keys as a `.env` in `$EDITOR` (a file only you can
+  open, 0600 or on Windows an access list of you and the Administrators set before its first byte,
+  under `$XDG_RUNTIME_DIR` when there is one, removed after; vim and emacs started without their
+  swap, backup, undo, viminfo, auto-save and lock files, which would keep values beside it or past
+  a crash; other editors as they're configured) and applies what changed as one change: a set for
+  each line changed or added, a delete for each line removed, against what it read (`if_seq`).
+  A key whose value it can't show you (sensitive, or past a rule limited to some keys) isn't in
+  the file and is named in its header ("Not shown, kept as they are"), as linked keys are; edit
+  never sends anything about those, nor about personal keys. The import route's `replace` keeps
+  them too, for any other client and older CLIs (the `…/import` row of the HTTP API).
+  `set KEY --generate N` makes a random value of N letters and digits.
 - `roll run` fetches the resolved values (`…/values`), adds them to the child's environment and
   execs the command. It writes no file, and it fails before running anything if a reference is
   unresolved. Variables already set in the shell keep their value unless `--override` is passed.
@@ -5967,6 +6034,11 @@ has the commit before roll hears of it, so a value found is a leak.
   pull request comes as GitHub's `pull_request`, never a push, and is the Action's to check. Tags
   and roll's own mirror pushes (landings, which roll's blockers checked) aren't read; a push
   missed while roll was down is read when roll compares GitHub's branches with its own.
+- **roll's own tokens, on every connected repository.** A push to a repository no project roll
+  secrets trusts for it stands for is read the same way and within the same bounds, but only for
+  roll's own tokens (`rlt_…` and the other prefixes of docs/permissions.md, "Leaked tokens"): each
+  live one is revoked, as one that lands in roll code is. It gets no check run (there's no
+  project's value to fail it on). On a project's repository the scan above revokes them.
 
 **The `scan` right.** `POST …/scan` answers whether whole candidates are values of the project,
 and in which environment (`{index, environment}`; the key and folder too, `{index, key,
@@ -6142,7 +6214,8 @@ the binding, issues placeholders, decides each swap and audits it, and ships the
   useless, and the alert says who to look at. An expired, revoked or unknown placeholder is refused
   quietly.
 - **Ending.** A placeholder ends as a lease does: when it expires, with `DELETE …/placeholders/{id}`
-  (`roll secrets placeholders revoke ID`), and with its consumer. `Secrets::end_consumer(consumer)`
+  (`roll secrets placeholders revoke ID`; found by its id, however many newer ones the list's
+  1,000 hold), and with its consumer. `Secrets::end_consumer(consumer)`
   (or `DELETE …/placeholders?consumer=`, `roll secrets placeholders end --consumer C`)
   ends every placeholder issued to it, when a sandbox stops or a preview is torn down
   (`end_consumer` ends its interception CAs too). A preview's
@@ -6480,7 +6553,9 @@ Doppler and Infisical come in with their structure, not only their values:
 
 `roll secrets keygen` makes an X25519 key pair (the secret key in a 0600 file, the public key
 printed); `roll secrets backup --to <public key> --out shop.backup` writes the whole project
-(archive version 2):
+(archive version 2) into a file only you can open. An existing file is replaced only with
+`--force`, or when you answer `y` at a terminal: it may be the last good backup, and a new one made
+with the wrong `--to` wouldn't open:
 
 - every environment (with its base, labels, expiry, trust, protection, approvals and age limit),
   its folders, its own keys with their values, comments, tags and links, its imports, folder
@@ -7169,6 +7244,12 @@ certificate):
   edit leaves out is removed there at the next push, as `keys` does. 409 `running` while a push
   holds it; it's due at once, and audited as `sync.update` naming what changed. A product's own
   kind is edited by its product (400).
+  - **The editor becomes its maker.** Choosing where a sync pushes is making it: a kind that pushes
+    values needs `reveal` on its folder too (403 otherwise), and the sync pushes at the editor's
+    rights from then on ("What a person made acts later only at their rights now"), never its
+    previous maker's to a target they didn't choose. The audit row names both. Pausing and resuming
+    (`PATCH`) keep the maker, as the target doesn't change; resuming pins the credentials as they
+    are then, as below.
 - **Only what roll made.** roll never overwrites, narrows or deletes a variable or secret at a
   target that it didn't make, on every kind. A sync records the names it created there (`made`,
   kept whatever a push's outcome; a sync from before the record counts the names it had pushed).
@@ -9279,7 +9360,7 @@ isn't in the workspace is 404.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/secrets/health` | | `{ok, error?, fips, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"pkcs11"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, rekeying, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `rekeying`: projects still re-encrypting after a data key rotation; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days; `error`: why a wrong deployment key serves nothing, when it is one, and every route then answers 503 `wrong_key`) |
+| `GET /v1/secrets/health` | | `{ok, error?, fips, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"pkcs11"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, rekeying, rekey_stuck: {project, why, retry_at}[], issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `rekeying`: projects still re-encrypting after a data key rotation; `rekey_stuck`: those whose last turn got nowhere, waiting to be tried again ("Taking turns"); `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days; `error`: why a wrong deployment key serves nothing, when it is one, and every route then answers 503 `wrong_key`) |
 | `GET`, `POST /v1/secrets/unseal` | `{share}` (`POST`) | `{sealed, have?, need?, error?}`: a sealed node's progress (public; see "Starting sealed"); 429 with `Retry-After` past the limits |
 | `GET` | | `{project, environments: Environment[], previews: number, history_days: number \| null, validity_checks: "on" \| "off", leaks: {rotate: "managed" \| "off"}, breakglass: string[], deletion: {window_days, holds: string \| null}}` (`deletion`: what deleting the workspace project takes with it, as its refusal says it, and how many days it stays recoverable; `leaks.rotate`: "When a value leaks") |
 | `PATCH` | `{history_days?, validity_checks?: "on" \| "off", leaks?: {rotate: "managed" \| "off"}, breakglass?: string[]}` (`breakglass`: who may push past a pre-receive hook, at most 100 of a pusher's login through one hook's token, `alice@token:<id>` (taken once that token's hook has named a pusher), a bare `alice` (bound to the one scan-only token whose hook has named alice; 400 when none has, or several have), `token:<id>` and `*`; `[]` no one; a list that lets anyone past is a standing admin's signed-in session or the operator's (an elevation 403, any other token or a call through roll's MCP server 403 `needs_session`), `[]` any admin's; the answer is the list as stored, and `breakglass_hooks: {"token:<id>": name}`, each bound scan-only token's name as roll-access has it now) | what changed, as given (`admin`; validity checks audited as `validity.checks`, leak rotation as `leaks.rotate`, break glass as `scan.breakglass`) |
@@ -9298,7 +9379,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/folder-policies` | | `FolderPolicy[]` |
 | `PUT /environments/{env}/folder-policies?path=` | `{approvals?, approvers?, approval_ttl_days?}` | `FolderPolicy` (`admin`: a standing admin's signed-in session or the operator, any other token or a call through roll's MCP server 403 `needs_session`; `approval_ttl_days` 1–30, kept when absent, 7 for a new policy) |
 | `DELETE /environments/{env}/folder-policies?path=` | | 204; 404 when the folder has none (`admin`, as `PUT`) |
-| `GET /environments/{env}/folders?path=` | | `{path, folders: Folder[], can: Action[]}` (`can`: of `read`, `reveal`, `write`, `delete` and `admin`, what the caller may do in the folder, or be asked for at the gate (`ask`); a rule limited to some keys counts. The dashboard offers only these; every request is still decided on its own) |
+| `GET /environments/{env}/folders?path=` | | `{path, folders: Folder[], can: Action[], can_environment: Action[], can_project: Action[]}` (`can`: of `read`, `reveal`, `write`, `delete` and `admin`, what the caller may do in the folder, or be asked for at the gate (`ask`); a rule limited to some keys counts. `can_environment` and `can_project` the same over the whole environment (a rollback's `write` and `reveal`) and the whole project (a decoy's and "who can read it"'s `admin`), so a caller with rights on a folder alone isn't offered those. The dashboard offers only these; every request is still decided on its own) |
 | `POST /environments/{env}/folders` | `{path}` | 201 `Folder` |
 | `DELETE /environments/{env}/folders?path=&retire_now=` | | `{change: Change \| null}` (`retire_now=true`: every key's, as a delete's; other people's personal values under it go too, but `keys` counts only shared keys and the caller's own, and `change` is `null` when it deleted only others', as the change view shows it) |
 | `GET /environments/{env}/imports?path=` | | `Import[]` |
@@ -9321,7 +9402,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/secrets/{key}/value?path=&resolve=` | | `{value, problems}` |
 | `POST /environments/{env}/decoys` | `NewDecoy` | 201 `Secret` (admin, signed in or the operator; 403 for any token; a new key, never its value; 409 `exists` when the key is there; "Decoys") |
 | `GET /environments/{env}/secrets/{key}/totp?path=` | | `{code, expires_at, period}` (`reveal`; a key that isn't a TOTP key is a 400; audited as `secrets.totp`, without the code) |
-| `POST /environments/{env}/secrets/{key}/totp/verify?path=` | `{code}` | `{valid}` (`write` on the key; 6–8 digits or a 400; each code accepted once; five wrong ones in 15 minutes are a 429 `rate_limited` until the window ends; audited as `secrets.totp_verify`, without the code) |
+| `POST /environments/{env}/secrets/{key}/totp/verify?path=` | `{code}` | `{valid}` (`write` on the key, and where its seed is set when another project shares it; 6–8 digits or a 400; each code accepted once; five wrong ones in 15 minutes are a 429 `rate_limited` until the window ends; audited as `secrets.totp_verify`, without the code) |
 | `GET /environments/{env}/secrets/{key}/versions?path=&type=` | | `Version[]` newest first |
 | `GET /environments/{env}/secrets/{key}/versions/{v}/value?path=&type=` | | `{value}` |
 | `POST /environments/{env}/secrets/{key}/rotate?path=` | | `Applied` |
@@ -9339,7 +9420,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/changes?before=&limit=` | | `Change[]` newest first (without the changes that only wrote another person's personal values; `keys` never counts those) |
 | `POST /environments/{env}/changes` | `Batch` | 201 `Applied` |
 | `POST /environments/{env}/diff` | `{dotenv} \| {json}, path?` | `{added, changed, same, missing, references, linked}`: a local copy against the folder by fingerprint, names only (`reveal`, audited) |
-| `POST /environments/{env}/import` | `{dotenv \| json, path?, overwrite?, replace?, message?, request?, if_seq?}` (`json`'s array items may say `sensitive: true`: the key gets the tag) | 201 `Applied & {skipped}` or `{request, skipped}` |
+| `POST /environments/{env}/import` | `{dotenv \| json, path?, overwrite?, replace?, message?, request?, if_seq?}` (`json`'s array items may say `sensitive: true`: the key gets the tag; `replace` never deletes a key the caller can't reveal, nor sets one to an empty value: it's named in `kept`, and in a warning) | 201 `Applied & {skipped, kept}` or `{request, skipped, kept}` |
 | `GET /environments/{env}/changes/{seq}?state=` | | `ChangeDetail` (a personal value's item only for its owner; 404 for a change that only wrote another person's; fingerprints only where the caller may reveal the key: `null` in an item, `""` in `state`) |
 | `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?, reason?}` (`reason` required with `bypass`, audited; `bypass` is a standing admin's from their signed-in session or the operator: an elevation 403, any other token or a call through roll's MCP server 403 `needs_session`) | 201 `Applied` (shared keys and the caller's own personal values) |
 | `GET /compare?from=&to=&path=` | | `Compare` |
@@ -9383,7 +9464,7 @@ isn't in the workspace is 404.
 | `POST /syncs/preview` | `NewSync` | `{names, credentials, missing_credentials, unknown_keys}`: what it would push, before it exists (`admin`; names only, the platform isn't called) |
 | `DELETE /syncs/{id}` | `?remove=true` (certificate kinds) | 204 (`admin`). With `remove=true` the certificate it pushed is deleted at the target first: 409 `in_use` when ACM refuses one in use, 502 for another failure (both keep the sync, with the error); 400 for a kind that pushes values |
 | `PATCH /syncs/{id}` | `{paused}` | `Sync`: pause or resume, with what running the kind needs (`admin`; `reveal` for a product's kind) or `admin`. Resuming one roll or a cut-off paused (`paused_why`) is `admin` only; resuming pins its credentials' versions as they are; it's due at once |
-| `PUT /syncs/{id}` | `{target, keys?, prefix?, template?, keep_removed?}` | `Sync`: its definition edited under its id, checked as `POST /syncs` checks one (`admin`; 400 for a product's kind; 409 `running` while a push holds it); due at once ("Editing") |
+| `PUT /syncs/{id}` | `{target, keys?, prefix?, template?, keep_removed?}` | `Sync`: its definition edited under its id, checked as `POST /syncs` checks one (`admin`, and `reveal` for a kind that pushes values; 400 for a product's kind; 409 `running` while a push holds it); the editor becomes its maker; due at once ("Editing") |
 | `POST /syncs/{id}/run` | | 202 `Sync` with `queued: true`: a push of every key, made by the next pass (`admin`; 409 `paused`) |
 | `GET /v1/secrets/shares/{id}` (public) | | `{note, views_left, expires_at}` |
 | `POST /v1/secrets/shares/{id}/open` (public) | | `{ciphertext}` (one open used) |
@@ -9405,11 +9486,12 @@ isn't in the workspace is 404.
 | `GET /health?code=` | | `Finding[]`, worst first: every standard environment's findings the caller may read (`read` on the project). A `Finding` is `{issue, level: "critical" \| "serious" \| "warning", environment, path, key, detail, owner?, decoy?, leak?: {found, first_at, last_at, rotatable}, dismissed?: {reason, comment?, by, at}, version?}` (`version`: the key's when the finding was made, on a finding about one stored key; the dashboard's fixes send it as `if_version`, so a key changed since isn't overwritten) ("Health") |
 | `POST /health/dismiss` | `{issue, environment, path, key, reason: "revoked" \| "false_positive" \| "used_in_tests" \| "wont_fix", comment?}` (the finding as `…/health` lists it; `comment` one line, at most 500 characters) | `{reason, comment?, by, at}` (`write` where it is, `admin` of the project for one with no environment; 404 for a finding the caller doesn't see now; audited as `health.dismiss`) |
 | `POST /health/reopen` | `{issue, environment, path, key}` | 204 (the same rights; 404 when it isn't dismissed; audited as `health.reopen`) |
+| `POST /adopt` | `{kind, id}` (an `operator_made` finding's `adopt` and `key`) | `{kind, id, by}` (a standing admin of the project who is a person: 400 for the operator account, 403 for an elevated admin, 404 when it isn't the project's or its maker isn't `operator` any more; audited as `registration.adopt`; "Adopting what the operator account made") |
 | `POST /leaks` | `{candidates: string[], leaked?: boolean}` (at most 20,000; `leaked`: the text was published, so what it matches is a leak, answered as in "When a value leaks": it rotates a managed key only where the caller may `write`, and a live link's resource only where it's an `admin`; 400 with the guard header); header `X-Roll-Guard: 1` from a credential guard (roll MCP's check of what a tool call would write), audited as `secrets.guard` instead of `secrets.scan`; rolld keeps the header only on a request roll MCP's guard tool makes in process, and removes anyone else's | `{index, key, environment, path, not_rotated?}[]`: candidates that are values the caller may reveal (`read` on the project); `not_rotated`, on a `leaked` report under `leaks.rotate = managed`: why this key wasn't rotated (the right `…/rotate` needs, and where) |
 | `POST /scan` | `{candidates: string[], breakglass?: boolean, pusher?: string, refs?: string[]}` (at most 20,000 candidates and 100 refs; `breakglass`: the push it checks goes through anyway, audited as `secrets.scan.breakglass`, 403 unless the project's `breakglass` list names the token, or `pusher` through this token; `pusher` and `refs` go in the audit row as text, as the hook's word) | `{index, environment, key?, path?}[]`: candidates that are values, in the environments and folders the caller may `scan`, with `key` and `path` only where it may also `read` ("On the git server: a pre-receive hook"); only candidates of 16 characters or more with fair entropy, in each part someone who knows the value's shape wouldn't know, are tried, never sensitive or personal values; 429 past 600 calls or 400,000 tried candidates a minute, or 2,000,000 an hour, per token, 60 calls or 200,000 a minute, or 1,000,000 an hour, per token and `pusher`, or 2,000,000 a minute or 10,000,000 an hour per project, naming the budget and when it has room again |
 | `POST /validity` | `{credentials: {value, pair?}[]}` (at most 200; `pair`: an AWS access key id's secret access key) | `{validity_checks: "on" \| "off", results: Checked[]}`, one per credential in order (`write` on the project); while checks are off, `results` is empty and nothing is asked. `Checked` is `{fingerprint, kind, result: "live" \| "invalid" \| "unknown", account?, checked_at?, why?, rotator?: "aws-iam" \| "github-app"}` ("Is it live?") |
 | `GET /unstored/{fingerprint}` | | `Checked`: a credential's last check (`read`; 404 when it hasn't been checked) |
-| `GET /kms` | | `{key: string \| null, data_key: {current, older: number[], rotated_at: number \| null, left, unreadable}}`: the customer-managed key wrapping the project's data key, and its data keys: the current one's id, older ones still held, how many sealed things are still under them and how many of those open with no key held (admin; "Rotating a project's data key") |
+| `GET /kms` | | `{key: string \| null, data_key: {current, older: number[], rotated_at: number \| null, left, unreadable, stuck?: {why, retry_at}}}`: the customer-managed key wrapping the project's data key, and its data keys: the current one's id, older ones still held, how many sealed things are still under them and how many of those open with no key held, and why re-encrypting got nowhere on its last turn, with when it's tried again (admin; "Rotating a project's data key", "Taking turns") |
 | `POST /kms/rotate-data-key` | | `{data_key}` as above: a new current data key; the sweeper re-encrypts what the older one sealed, then destroys it (admin, audited `project.data_key`; 409 `rekeying` while the last rotation's is still under way) |
 | `PUT /kms` | `{key}` (a KMS key's ARN) | `{key}` after encrypting and decrypting with it (admin; 400 when roll can't use it) |
 | `DELETE /kms` | | `{key: null}`: the data key sealed by roll's deployment key alone again (admin) |
@@ -9610,7 +9692,7 @@ type Insights = { path: string; max_age_days: number | null; reads_since: number
 type Required = { key: string; path: string; comment: string; type?: "url" | "int" | "port" | "bool" | "json" | "email"; pattern?: string; owner?: string /* who supplies it */; password?: { length: number; classes?: ("lower" | "upper" | "digit" | "symbol")[]; symbols?: string } };
 type Sink = { id: string; url: string; status: "new" | "ok" | "error" | "paused" | "closing"; error: string | null; failing_since: number | null; retry_at: number | null; cursor: number; delivered_at: number | null; created_at: number; created_by: string };
 type ProjectFindings = { project: string; project_name: string; findings: Finding[] };
-type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "sink_failing" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy }; // decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
+type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "identity_any_ref" | "sink_failing" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; adopt?: string }; // adopt: on an operator_made finding a standing admin may adopt (POST /adopt); decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
 type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
 type Rotator = { id: string; name: string; host: string; test: boolean; created_at: number; created_by: string }; // test: each value it issues is tested (`{"action": "test"}`) before it's served
 type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle" | "cognito"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };
