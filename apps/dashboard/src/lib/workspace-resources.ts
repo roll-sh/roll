@@ -32,6 +32,8 @@ export interface ResourceView {
   kind: ResourceKind;
   ref: string;
   name: string;
+  /** A branch's parent (its `ref`, of the same kind): a preview's copy, a dev branch. */
+  parent?: string;
   /** The line under the name: an address, an engine. */
   sub: string;
   state: ResourceState;
@@ -129,6 +131,7 @@ function redis(d: RedisDb): ResourceView {
     kind: "redis",
     ref: d.id,
     name: d.name,
+    parent: d.parent_id ?? undefined,
     sub: `${d.host}:${d.port}`,
     state: active ? "online" : "idle",
     stateLabel: active ? "Active" : "Scaled to zero",
@@ -182,6 +185,7 @@ function bucket(b: Bucket): ResourceView {
     kind: "bucket",
     ref: b.name,
     name: b.name,
+    parent: b.parent?.name,
     sub: b.endpoint,
     state: "online",
     stateLabel: b.public ? "Public" : "Private",
@@ -210,6 +214,7 @@ function nosql(d: NosqlDb): ResourceView {
     kind: "nosql",
     ref: d.id,
     name: d.name,
+    parent: d.parent_id ?? undefined,
     sub: `${DIALECT_LABEL[d.dialect]} · ${d.endpoints.cql}`,
     state: running ? "online" : "idle",
     stateLabel: running ? "Running" : "Scaled to zero",
@@ -237,6 +242,7 @@ function search(c: SearchCluster): ResourceView {
     kind: "search",
     ref: c.id,
     name: c.name,
+    parent: c.parent_id ?? undefined,
     sub: `${engine} · ${c.host}:${c.port}`,
     state: loaded ? "online" : "idle",
     stateLabel: loaded ? "Loaded" : "Scaled to zero",
