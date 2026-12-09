@@ -35,7 +35,14 @@ impl ParCfg {
         let (g, p) = s.planner(super::Gucs::read_both);
         // (Planning starts: its sorts' memory, `costs::work_mem`.)
         crate::sql::costs::set_work_mem(g.work_mem);
-        p.clone()
+        let mut p = p.clone();
+        // (`SERIAL`, read here and not with the settings: those are read once for all the
+        // statements run under them, whichever comes first. Read there, a cursor declared
+        // first left every later statement without workers, and one declared later had them.)
+        if SERIAL.get() {
+            p.max_workers = 0;
+        }
+        p
     }
 
     pub(super) fn from_settings(s: &crate::session::settings::Settings) -> ParCfg {
@@ -50,11 +57,7 @@ impl ParCfg {
             tuple_cost: num("parallel_tuple_cost", 0.1),
             min_table_pages: num("min_parallel_table_scan_size", 1024.0),
             min_index_pages: num("min_parallel_index_scan_size", 64.0),
-            max_workers: if SERIAL.get() {
-                0
-            } else {
-                num("max_parallel_workers_per_gather", 2.0).max(0.0) as usize
-            },
+            max_workers: num("max_parallel_workers_per_gather", 2.0).max(0.0) as usize,
             leader: on("parallel_leader_participation"),
             append: on("enable_parallel_append"),
             hash: on("enable_parallel_hash"),

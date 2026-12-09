@@ -1,0 +1,285 @@
+> CREATE TABLE a361o_ab (id int, k int, f float8, d date, t text, pad text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361o_ab SELECT i, CASE WHEN i % 41 = 0 THEN NULL ELSE (i * 7919) % 5000 END, CASE WHEN i % 61 = 0 THEN 1e15::float8 / i ELSE (i % 13) / 8.0 END, DATE '2021-03-01' + (i % 9), 't' || (i % 11), repeat('p', 30) FROM generate_series(1, 30000) i
+-- INSERT 0 30000
+
+> ANALYZE a361o_ab
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT k % 7 AS m, count(*), sum(f), md5(string_agg(id::text, ',')) FROM a361o_ab GROUP BY 1 ORDER BY 1
+QUERY PLAN:text
+GroupAggregate
+  Group Key: ((k % 7))
+  ->  Sort
+        Sort Key: ((k % 7))
+        ->  Seq Scan on a361o_ab
+-- EXPLAIN
+
+> SELECT k % 7 AS m, count(*), sum(f), md5(string_agg(id::text, ',')) FROM a361o_ab GROUP BY 1 ORDER BY 1
+m:int4 | count:int8 | sum:float8 | md5:text
+0 | 4186 | 26694399360543.87 | eef4e64c412306f525e8c5f033c9272c
+1 | 4186 | 14165336003235.588 | 488a30157e8759839312ff3171d45368
+2 | 4180 | 10515760529840.273 | e308e12aea19cdfbdf0120908cdfe24f
+3 | 4179 | 13007892129225.322 | 4f3f22ab57d84ce000ad89f8bd644cc0
+4 | 4179 | 10031488690628.559 | 13b5f2dd9a188697f7be68f8a2cd03ad
+5 | 4180 | 22534661802059.703 | 8e6d9161bef7af7cce2646eb2daaed43
+6 | 4179 | 12903284981021.768 | 820f08a22eed068e58c8cb041be6d58f
+NULL | 731 | 1207467951309.38 | 36bb57dfc685307879743c56ff7de724
+-- SELECT 8
+
+> EXPLAIN (COSTS OFF) SELECT k % 7 AS m, count(*), sum(f) FROM a361o_ab GROUP BY 1 ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: ((k % 7))
+  ->  HashAggregate
+        Group Key: (k % 7)
+        ->  Seq Scan on a361o_ab
+-- EXPLAIN
+
+> SELECT k % 7 AS m, count(*), sum(f) FROM a361o_ab GROUP BY 1 ORDER BY 1
+m:int4 | count:int8 | sum:float8
+0 | 4186 | 26694399360543.87
+1 | 4186 | 14165336003235.59
+2 | 4180 | 10515760529840.275
+3 | 4179 | 13007892129225.322
+4 | 4179 | 10031488690628.557
+5 | 4180 | 22534661802059.707
+6 | 4179 | 12903284981021.766
+NULL | 731 | 1207467951309.3794
+-- SELECT 8
+
+> EXPLAIN (COSTS OFF) SELECT k % 7 AS m, count(*), avg(f), sum(f), md5(array_agg(id)::text), max(t), md5(string_agg(t, '')) FROM a361o_ab GROUP BY 1 HAVING count(*) > 1000 ORDER BY 1 DESC
+QUERY PLAN:text
+GroupAggregate
+  Group Key: ((k % 7))
+  Filter: (count(*) > 1000)
+  ->  Sort
+        Sort Key: ((k % 7)) DESC
+        ->  Seq Scan on a361o_ab
+-- EXPLAIN
+
+> SELECT k % 7 AS m, count(*), avg(f), sum(f), md5(array_agg(id)::text), max(t), md5(string_agg(t, '')) FROM a361o_ab GROUP BY 1 HAVING count(*) > 1000 ORDER BY 1 DESC
+m:int4 | count:int8 | avg:float8 | sum:float8 | md5:text | max:text | md5:text
+6 | 4179 | 3087648954.539788 | 12903284981021.773 | c7830c6dcbbac12145aec395a22c3469 | t9 | e610375a50c7d2ca05113df5680380f0
+5 | 4180 | 5391067416.760693 | 22534661802059.695 | 71fb89b7dae5d845ca15f354ba766dbe | t9 | b3203365e3d3d356e2442f391bd64b6c
+4 | 4179 | 2400451947.9848185 | 10031488690628.557 | d082d8d0c1295616e383265d5b9e0522 | t9 | f3f8b972e911987b961f3e262a78362e
+3 | 4179 | 3112680576.5076146 | 13007892129225.322 | 911f736175f40c5b9e0e0cb73984f5d8 | t9 | 086d49166d8f287d8ace104f17448f8c
+2 | 4180 | 2515732184.1723137 | 10515760529840.271 | 05487a13887bf7c9b64858c3ac87ef66 | t9 | 701c4e8479fa164fcf718bd91bb70e1b
+1 | 4186 | 3383978978.3171473 | 14165336003235.578 | f1e36d37f71f4254d2888b6283dd8566 | t9 | 5611eb7cf317ebee79f3ede60ba35bb3
+0 | 4186 | 6377066259.088359 | 26694399360543.87 | 9e833c94bf872744a1ca7bc8230fed53 | t9 | b8786bbab14a80ba46884a2a98667a6f
+-- SELECT 7
+
+> EXPLAIN (COSTS OFF) SELECT * FROM (SELECT k % 7 AS m, count(*), sum(f), md5(string_agg(id::text, ',')) FROM a361o_ab GROUP BY 1 OFFSET 0) s ORDER BY 1
+QUERY PLAN:text
+GroupAggregate
+  Group Key: ((a361o_ab.k % 7))
+  ->  Sort
+        Sort Key: ((a361o_ab.k % 7))
+        ->  Seq Scan on a361o_ab
+-- EXPLAIN
+
+> SELECT * FROM (SELECT k % 7 AS m, count(*), sum(f), md5(string_agg(id::text, ',')) FROM a361o_ab GROUP BY 1 OFFSET 0) s ORDER BY 1
+m:int4 | count:int8 | sum:float8 | md5:text
+0 | 4186 | 26694399360543.87 | eef4e64c412306f525e8c5f033c9272c
+1 | 4186 | 14165336003235.588 | 488a30157e8759839312ff3171d45368
+2 | 4180 | 10515760529840.273 | e308e12aea19cdfbdf0120908cdfe24f
+3 | 4179 | 13007892129225.322 | 4f3f22ab57d84ce000ad89f8bd644cc0
+4 | 4179 | 10031488690628.559 | 13b5f2dd9a188697f7be68f8a2cd03ad
+5 | 4180 | 22534661802059.703 | 8e6d9161bef7af7cce2646eb2daaed43
+6 | 4179 | 12903284981021.768 | 820f08a22eed068e58c8cb041be6d58f
+NULL | 731 | 1207467951309.38 | 36bb57dfc685307879743c56ff7de724
+-- SELECT 8
+
+> EXPLAIN (COSTS OFF) SELECT k % 7 AS m, count(*), sum(f), md5(string_agg(id::text, ',')) FROM a361o_ab GROUP BY 1 ORDER BY 1 LIMIT 3
+QUERY PLAN:text
+Limit
+  ->  GroupAggregate
+        Group Key: ((k % 7))
+        ->  Sort
+              Sort Key: ((k % 7))
+              ->  Seq Scan on a361o_ab
+-- EXPLAIN
+
+> SELECT k % 7 AS m, count(*), sum(f), md5(string_agg(id::text, ',')) FROM a361o_ab GROUP BY 1 ORDER BY 1 LIMIT 3
+m:int4 | count:int8 | sum:float8 | md5:text
+0 | 4186 | 26694399360543.87 | eef4e64c412306f525e8c5f033c9272c
+1 | 4186 | 14165336003235.588 | 488a30157e8759839312ff3171d45368
+2 | 4180 | 10515760529840.273 | e308e12aea19cdfbdf0120908cdfe24f
+-- SELECT 3
+
+> EXPLAIN (COSTS OFF) SELECT t, count(*), sum(f), md5(string_agg(id::text, ',')) FROM a361o_ab GROUP BY t ORDER BY t
+QUERY PLAN:text
+Sort
+  Sort Key: t
+  ->  HashAggregate
+        Group Key: t
+        ->  Seq Scan on a361o_ab
+-- EXPLAIN
+
+> SELECT t, count(*), sum(f), md5(string_agg(id::text, ',')) FROM a361o_ab GROUP BY t ORDER BY t
+t:text | count:int8 | sum:float8 | md5:text
+t0 | 2727 | 6516730096394.053 | 4cc1545951d1ae10298b514218636bb3
+t1 | 2728 | 14324766403000.873 | b46b4b4f102d24199c0f6fadc7e1f5bf
+t10 | 2727 | 7027322447975.608 | f6dd9f7aab71dde6b92df6c71b939ed7
+t2 | 2728 | 9915033449370.145 | e16bb5bd2841e27ef4c016af3e762228
+t3 | 2728 | 8290431751353.213 | a103d612266a092eef33ae5830755380
+t4 | 2727 | 7353804961621.992 | fe6b1a39f6edd69367e521340c84db81
+t5 | 2727 | 6752676210703.801 | 751018532744c3df4f064d92380548b3
+t6 | 2727 | 22704043790033.035 | d46e11ff68dd767417d5ae3212d0dfd3
+t7 | 2727 | 11429009989335.197 | d5cf4b4eb14cc5b3202238c448ae395a
+t8 | 2727 | 8960584825232.283 | f18944cb076b19cf27dad05805aa1d6f
+t9 | 2727 | 7785887522844.228 | b3ebbd77951200cfd2a375ae959ffd98
+-- SELECT 11
+
+> EXPLAIN (COSTS OFF) SELECT d, k % 3 AS m, count(*), sum(f), md5(string_agg(id::text, ',')) FROM a361o_ab GROUP BY 1, 2 ORDER BY 1, 2
+QUERY PLAN:text
+GroupAggregate
+  Group Key: d, ((k % 3))
+  ->  Sort
+        Sort Key: d, ((k % 3))
+        ->  Seq Scan on a361o_ab
+-- EXPLAIN
+
+> SELECT d, k % 3 AS m, count(*), sum(f), md5(string_agg(id::text, ',')) FROM a361o_ab GROUP BY 1, 2 ORDER BY 1, 2
+d:date | m:int4 | count:int8 | sum:float8 | md5:text
+2021-03-01 | 0 | 1090 | 1763031508357.7437 | ced57511d179256f0f40e6cfc8e9801c
+2021-03-01 | 1 | 1089 | 2336232810662.0913 | a38f27a85d1e2055244d7ac4ede65f0d
+2021-03-01 | 2 | 1073 | 4190426302399.767 | 1c3ef42983e3162fb0bf51e60fd49569
+2021-03-01 | NULL | 81 | 44426673834.80947 | 70ba2ea9008c6cf2dd974e7b7565a9e3
+2021-03-02 | 0 | 1091 | 3569508058260.3184 | c77f52fb13ffcee2ed311810fa65c163
+2021-03-02 | 1 | 1080 | 5695093768041.77 | f8c28193d95d75086953fca174ce23b8
+2021-03-02 | 2 | 1081 | 2111830850181.9927 | c0831423dedde5ba3cfb410cd20cb317
+2021-03-02 | NULL | 82 | 49980008057.67628 | 9614384d767eb922f20f9a54c7f34840
+2021-03-03 | 0 | 1085 | 1873009543301.548 | 11d63bc98f23d4cdbb4349bfb930ec37
+2021-03-03 | 1 | 1080 | 2360406501476.677 | 3c651ba346b2431d5a4d230d040aad5b
+2021-03-03 | 2 | 1088 | 4402838027617.943 | 755ceac53223245ab39ba23dc589f16a
+2021-03-03 | NULL | 81 | 57120009198.20146 | e27a2ee027a1f32fbd6a5c00c5815703
+2021-03-04 | 0 | 1075 | 2644074565193.508 | 783cebf79ec33543125ea63a6f8d1121
+2021-03-04 | 1 | 1089 | 8358224326576.769 | e1372cd6d5d684a0103d8118360f35a8
+2021-03-04 | 2 | 1089 | 1929869695078.7263 | 85e6b32fa3af9278e8faacccf667f556
+2021-03-04 | NULL | 81 | 66640010723.5267 | 4f01660d45ecc2771f39e53d211c7585
+2021-03-05 | 0 | 1085 | 3999839640889.5366 | d2730cd1f9e5abc2bcf13dac527b949e
+2021-03-05 | 1 | 1088 | 1995234382236.6677 | e4613c2fafdc7bb0a5add41287e1b20f
+2021-03-05 | 2 | 1079 | 3053117853144.377 | fc6c8598db79cb89d0cc020a05157b0f
+2021-03-05 | NULL | 81 | 79968012853.25705 | 6976b50e533d391b8967fa452533999f
+2021-03-06 | 0 | 1090 | 2250455581191.737 | b8eed7df21aab876860bc7d8c3a35be5
+2021-03-06 | 1 | 1083 | 3782973774186.6675 | 48bbfd01d99e8b2849440d3f7cf8331f
+2021-03-06 | 2 | 1078 | 9829304382420.19 | 3cb606e5fe5a8b66351b2b50e78d2c64
+2021-03-06 | NULL | 82 | 99960016054.35255 | 7ee9516da15209eb0e8260d9d21cfe49
+2021-03-07 | 0 | 1090 | 5188218755524.725 | 50d9f2184633d3a068561a3b6e873841
+2021-03-07 | 1 | 1074 | 1871200896274.5588 | 06f4b8825041e5af358acbbcef4bcd7c
+2021-03-07 | 2 | 1088 | 2480004025494.9966 | de6ee39910ece748c87e4bc6ed320f90
+2021-03-07 | NULL | 81 | 133280021385.5534 | 0bc1df40d3eaf9d3812ecbf429a14172
+2021-03-08 | 0 | 1081 | 1994007458444.983 | aa7ed76f0124beca48239100ebd762f7
+2021-03-08 | 1 | 1083 | 2559693173186.145 | 2c4f6e7a10c8e40b729f92f95b47c770
+2021-03-08 | 2 | 1088 | 19632971243037.164 | 7201f47732ea139159e68efedcb06f4c
+2021-03-08 | NULL | 81 | 236269128771.4015 | f7d9e75433ed851e267dd301072bea15
+2021-03-09 | 0 | 1081 | 3283745046581.5815 | 730fd1249149e0d2c397ce4dbe333f87
+2021-03-09 | 1 | 1088 | 4992692886326.047 | 8d081911df8a3bcca2465e53348ff277
+2021-03-09 | 2 | 1083 | 1704818440466.8289 | a5be5cb229a39ad9a41202f4d0e7be9a
+2021-03-09 | NULL | 81 | 439824070430.60126 | 0376dc2baeead4e827c4089a1999fd11
+-- SELECT 36
+
+> EXPLAIN (COSTS OFF) SELECT k % 7 AS m, count(DISTINCT d), sum(f), md5(string_agg(id::text, ',')) FROM a361o_ab GROUP BY 1 ORDER BY 1
+QUERY PLAN:text
+GroupAggregate
+  Group Key: ((k % 7))
+  ->  Sort
+        Sort Key: ((k % 7)), d
+        ->  Seq Scan on a361o_ab
+-- EXPLAIN
+
+> SELECT k % 7 AS m, count(DISTINCT d), sum(f), md5(string_agg(id::text, ',')) FROM a361o_ab GROUP BY 1 ORDER BY 1
+m:int4 | count:int8 | sum:float8 | md5:text
+0 | 9 | 26694399360543.863 | 1872678112cff0a2f32d819ac5daafa3
+1 | 9 | 14165336003235.582 | 32dbc2323ff0475e40171bfce5077296
+2 | 9 | 10515760529840.275 | 72ab091f542dbf07dacb29dd98030549
+3 | 9 | 13007892129225.324 | 1b07d7e2c07ffab5740cc3a1620a75ec
+4 | 9 | 10031488690628.559 | a269134262104f46462300c9a24875d9
+5 | 9 | 22534661802059.7 | 443fc7ea73ae35c6c7afc8df53227041
+6 | 9 | 12903284981021.77 | 090ef33dc064a5d8d8c009baef77f2fa
+NULL | 9 | 1207467951309.3796 | 7638bad390a19811f8dd1eae076da71a
+-- SELECT 8
+
+> EXPLAIN (COSTS OFF) SELECT k % 7 AS m, count(*) AS n, sum(f), md5(string_agg(id::text, ',')) FROM a361o_ab GROUP BY 1 ORDER BY 2, 1
+QUERY PLAN:text
+Sort
+  Sort Key: (count(*)), ((k % 7))
+  ->  HashAggregate
+        Group Key: (k % 7)
+        ->  Seq Scan on a361o_ab
+-- EXPLAIN
+
+> SELECT k % 7 AS m, count(*) AS n, sum(f), md5(string_agg(id::text, ',')) FROM a361o_ab GROUP BY 1 ORDER BY 2, 1
+m:int4 | n:int8 | sum:float8 | md5:text
+NULL | 731 | 1207467951309.3794 | 74f895fc024a6c3c0254514a0da04a9e
+3 | 4179 | 13007892129225.322 | d4a27e7cd4c914614790efa788238028
+4 | 4179 | 10031488690628.557 | e66c85833462af40c115f2d093e2490a
+6 | 4179 | 12903284981021.766 | 4a70c38d9e18625f8c024d00cc72d3bd
+2 | 4180 | 10515760529840.275 | 76309cc1a1b310d430e88075ee49934d
+5 | 4180 | 22534661802059.707 | 5f423ff5a1d963b6d9751b2805e071bf
+0 | 4186 | 26694399360543.87 | 394b52a7949f81346019c73bfa60d03e
+1 | 4186 | 14165336003235.59 | b799074a8200dd4996b38e4ba609e568
+-- SELECT 8
+
+> EXPLAIN (COSTS OFF) SELECT k % 7 AS m, count(*), sum(f) FROM a361o_ab GROUP BY 1
+QUERY PLAN:text
+HashAggregate
+  Group Key: (k % 7)
+  ->  Seq Scan on a361o_ab
+-- EXPLAIN
+
+> SELECT m, n, s FROM (SELECT k % 7 AS m, count(*) AS n, sum(f) AS s FROM a361o_ab GROUP BY 1) x ORDER BY n, m
+m:int4 | n:int8 | s:float8
+NULL | 731 | 1207467951309.3794
+3 | 4179 | 13007892129225.322
+4 | 4179 | 10031488690628.557
+6 | 4179 | 12903284981021.766
+2 | 4180 | 10515760529840.275
+5 | 4180 | 22534661802059.707
+0 | 4186 | 26694399360543.87
+1 | 4186 | 14165336003235.59
+-- SELECT 8
+
+> EXPLAIN (COSTS OFF) SELECT DISTINCT k % 7 AS m, t FROM a361o_ab ORDER BY 1, 2
+QUERY PLAN:text
+Sort
+  Sort Key: ((k % 7)), t
+  ->  HashAggregate
+        Group Key: (k % 7), t
+        ->  Seq Scan on a361o_ab
+-- EXPLAIN
+
+> SELECT count(*), md5(string_agg(m::text || t, ',')) FROM (SELECT DISTINCT k % 7 AS m, t FROM a361o_ab ORDER BY 1, 2) x
+count:int8 | md5:text
+88 | fa3611e1a47870336ec4a28fd10f33fc
+-- SELECT 1
+
+> SET enable_hashagg = off
+-- SET
+
+> SELECT k % 7 AS m, count(*), sum(f), md5(string_agg(id::text, ',')) FROM a361o_ab GROUP BY 1 ORDER BY 1
+m:int4 | count:int8 | sum:float8 | md5:text
+0 | 4186 | 26694399360543.87 | eef4e64c412306f525e8c5f033c9272c
+1 | 4186 | 14165336003235.588 | 488a30157e8759839312ff3171d45368
+2 | 4180 | 10515760529840.273 | e308e12aea19cdfbdf0120908cdfe24f
+3 | 4179 | 13007892129225.322 | 4f3f22ab57d84ce000ad89f8bd644cc0
+4 | 4179 | 10031488690628.559 | 13b5f2dd9a188697f7be68f8a2cd03ad
+5 | 4180 | 22534661802059.703 | 8e6d9161bef7af7cce2646eb2daaed43
+6 | 4179 | 12903284981021.768 | 820f08a22eed068e58c8cb041be6d58f
+NULL | 731 | 1207467951309.38 | 36bb57dfc685307879743c56ff7de724
+-- SELECT 8
+
+> RESET enable_hashagg
+-- RESET
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> DROP TABLE a361o_ab
+-- DROP TABLE
+

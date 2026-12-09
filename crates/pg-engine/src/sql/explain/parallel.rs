@@ -920,16 +920,18 @@ impl Builder<'_, '_> {
             // Plain aggregation.
             let mut pa = make("Plain", "Partial", part);
             pa.rows = 1.0;
-            pa.startup_cost = pa.children[0].total_cost + in_rows * trans;
-            pa.total_cost = pa.startup_cost + pser + costs::CPU_TUPLE_COST;
+            // (cost_agg, AGG_PLAIN: the one group's final cost, here its states' serialization,
+            // is paid before its row: in the startup cost.)
+            pa.startup_cost = pa.children[0].total_cost + in_rows * trans + pser;
+            pa.total_cost = pa.startup_cost + costs::CPU_TUPLE_COST;
             pa.output = partial_out.clone();
             let mut gt = self.gather_of(&pa);
             gt.rows = costs::clamp_rows(pa.rows * cfg.divisor(workers));
             gt.total_cost = pa.total_cost + cfg.setup_cost + cfg.tuple_cost * gt.rows;
             let mut f = make("Plain", "Finalize", gt);
             let gi = &f.children[0];
-            f.startup_cost = gi.total_cost + gi.rows * combine;
-            f.total_cost = f.startup_cost + fin + costs::CPU_TUPLE_COST;
+            f.startup_cost = gi.total_cost + gi.rows * combine + fin;
+            f.total_cost = f.startup_cost + costs::CPU_TUPLE_COST;
             f.rows = 1.0;
             finals.push(f);
         } else {

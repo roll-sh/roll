@@ -287,12 +287,13 @@ impl BatchReader {
         }
     }
 
-    fn next(&mut self, files: &mut Files) -> Result<Option<(u32, u32, Row)>> {
+    /// The next row, decoded into `row` (emptied first): its (hash value, t_len).
+    fn next_into(&mut self, files: &mut Files, row: &mut Row) -> Result<Option<(u32, u32)>> {
         loop {
             if let Some(r) = &mut self.cur
-                && let Some(([h, len], row)) = r.read_tagged_row()?
+                && let Some([h, len]) = r.read_tagged_row_into(row)?
             {
-                return Ok(Some((h, len, row)));
+                return Ok(Some((h, len)));
             }
             let Some((s, e)) = self.f.chunks.pop() else { return Ok(None) };
             let file = files.file.as_mut().ok_or_else(|| crate::error::internal("hash join batch file missing"))?;
@@ -639,7 +640,14 @@ impl HashTable {
 
     /// The next row of a batch file: (hash value, t_len, row).
     pub fn read(&mut self, r: &mut BatchReader) -> Result<Option<(u32, u32, Row)>> {
-        r.next(&mut self.files)
+        let mut row = Vec::new();
+        Ok(self.read_into(r, &mut row)?.map(|(h, len)| (h, len, row)))
+    }
+
+    /// The next row of a batch file, decoded into `row` (a vector a row before held): its
+    /// (hash value, t_len).
+    pub fn read_into(&mut self, r: &mut BatchReader, row: &mut Row) -> Result<Option<(u32, u32)>> {
+        r.next_into(&mut self.files, row)
     }
 
     /// ExecHashJoinNewBatch: the next batch with work, its inner rows loaded (None: no
@@ -692,7 +700,11 @@ impl HashTable {
                         KEPT_STORED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         (h, len, Vec::new(), Some(b.into()))
                     }
-                    _ => (h, len, crate::storage::row::decode_row(b)?, None),
+                    _ => {
+                        let mut row = Vec::new();
+                        super::spill::decode_spilled(b, &mut row)?;
+                        (h, len, row, None)
+                    }
                 })
             };
             while let Some((h, len, row, stored)) = r.next_with(&mut self.files, entry)? {

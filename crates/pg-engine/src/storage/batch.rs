@@ -61,6 +61,14 @@ pub trait FillRows: Send {
         Ok(n)
     }
 
+    /// `fill` for a reader that reads the rows' values but no key (a scan's batch decoding
+    /// columns, `parscan::Pre::keyless`): the same rows, some of them without their keys (`RowBatch::
+    /// push_value`). A store `Scan` leaves a row block's keys unmade (`Scan::fill_values`); every
+    /// other source fills.
+    fn fill_values(&mut self, b: &mut RowBatch, max: usize) -> crate::error::Result<()> {
+        self.fill(b, max)
+    }
+
     /// Whether `fill_lazy` may leave rows unmade: a store scan with column blocks (storage
     /// format 5) among its sources.
     fn lazy(&self) -> bool {
@@ -129,6 +137,10 @@ impl FillRows for super::Scan {
         n
     }
 
+    fn fill_values(&mut self, b: &mut RowBatch, max: usize) -> crate::error::Result<()> {
+        self.fill_values(b, max)
+    }
+
     fn lazy(&self) -> bool {
         self.has_cols()
     }
@@ -157,6 +169,10 @@ impl<F: FillRows> FillRows for BulkFill<F> {
 
     fn fill_count(&mut self, b: &mut RowBatch, max: usize) -> crate::error::Result<usize> {
         super::bulk_read(|| self.0.fill_count(b, max))
+    }
+
+    fn fill_values(&mut self, b: &mut RowBatch, max: usize) -> crate::error::Result<()> {
+        super::bulk_read(|| self.0.fill_values(b, max))
     }
 
     fn lazy(&self) -> bool {
@@ -197,6 +213,23 @@ pub struct LazyRows {
     gaps: Vec<(u32, u32)>,
     /// `Scan::pass_keys`' rows of a block (a buffer kept).
     pub(super) found: Vec<u32>,
+    /// Counts the times its runs were taken apart or replaced (`clear`, `adopt`, `make`), so a
+    /// `RowCursor`'s run from before isn't used (runs only added or extended keep it right).
+    generation: u32,
+}
+
+/// Where `LazyRows::row_from` found its last row: a run and a block, by their places, and the
+/// run's rows (`at..end`, from block row `row`) while the runs are those it was found in
+/// (`generation`). Any value is valid for any batch (a place out of range or of another batch is
+/// searched again).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RowCursor {
+    run: usize,
+    blk: usize,
+    at: u32,
+    end: u32,
+    row: u32,
+    generation: u32,
 }
 
 /// Rows `at..at + n` of a batch are rows `row..row + n` of the column block of buffer `buf`.
@@ -223,6 +256,45 @@ impl LazyRows {
         Some((self.block(r.buf), r.row + (i - r.at)))
     }
 
+    /// `row_of` for a reader going through the batch's rows mostly in order (a dense fetch's
+    /// entries): the run and the block found last are looked at first (`c`), so a row costs no
+    /// search through the runs nor the blocks. Any order is answered right: a row before the
+    /// run found last is searched for.
+    #[inline(always)]
+    pub fn row_from(&self, i: usize, c: &mut RowCursor) -> Option<(&Arc<super::sst::Block>, u32)> {
+        let i = i as u32;
+        // (In the run found last: no search, no call.)
+        if c.generation == self.generation && i >= c.at && i < c.end {
+            return Some((&self.blocks[c.blk].1, c.row + (i - c.at)));
+        }
+        self.row_from_runs(i, c)
+    }
+
+    /// `row_from` of a row outside the run found last: the runs searched from it.
+    #[inline(never)]
+    fn row_from_runs(&self, i: u32, c: &mut RowCursor) -> Option<(&Arc<super::sst::Block>, u32)> {
+        let mut k = c.run;
+        if self.runs.get(k).is_none_or(|r| r.at > i) {
+            k = self.runs.partition_point(|r| r.at + r.n <= i);
+        }
+        // (Runs are in batch order: one that ends at or before row `i` is passed, and so are
+        // all before it.)
+        while self.runs.get(k).is_some_and(|r| r.at + r.n <= i) {
+            k += 1;
+        }
+        c.run = k;
+        let r = self.runs.get(k).filter(|r| r.at <= i)?;
+        // (Blocks are in buffer order, as the runs refer to them.)
+        if self.blocks.get(c.blk).is_none_or(|(x, _)| *x != r.buf) {
+            c.blk = match self.blocks.get(c.blk + 1) {
+                Some((x, _)) if *x == r.buf => c.blk + 1,
+                _ => self.blocks.binary_search_by_key(&r.buf, |(x, _)| *x).expect("a column block's buffer"),
+            };
+        }
+        (c.at, c.end, c.row, c.generation) = (r.at, r.at + r.n, r.row, self.generation);
+        Some((&self.blocks[c.blk].1, r.row + (i - r.at)))
+    }
+
     /// How many rows are left unmade.
     pub fn rows(&self) -> usize {
         self.runs.iter().map(|r| r.n as usize).sum()
@@ -234,6 +306,7 @@ impl LazyRows {
         debug_assert!(self.runs.is_empty() && self.blocks.is_empty(), "rows of a batch it no longer describes");
         std::mem::swap(&mut self.blocks, &mut other.blocks);
         std::mem::swap(&mut self.runs, &mut other.runs);
+        self.generation = self.generation.wrapping_add(1);
         other.clear();
     }
 
@@ -241,6 +314,7 @@ impl LazyRows {
     pub fn clear(&mut self) {
         self.blocks.clear();
         self.runs.clear();
+        self.generation = self.generation.wrapping_add(1);
         self.gaps.clear();
     }
 
@@ -431,6 +505,7 @@ impl LazyRows {
             rows.clear();
         }
         let mut left = Vec::with_capacity(self.runs.len());
+        self.generation = self.generation.wrapping_add(1);
         let (mut at, mut rows, mut ends) = (Vec::new(), Vec::new(), Vec::new());
         let mut group = None;
         for run in std::mem::take(&mut self.runs) {
@@ -677,6 +752,13 @@ impl RowBatch {
         let prev = self.key_start(self.ents.len() - 1);
         self.keys.extend_from_within(prev..prev + shared);
         self.keys.extend_from_slice(suffix);
+        self.ents.push(Ent { key_end: self.keys.len() as u32, buf, off: off as u32, len: len as u32 });
+    }
+
+    /// A row without its key (`key` empty): its value `bufs[buf][off..off + len]` (`buf_index`),
+    /// for a reader that reads no key (`Scan::fill_values`).
+    #[inline(always)]
+    pub fn push_value(&mut self, buf: u32, off: usize, len: usize) {
         self.ents.push(Ent { key_end: self.keys.len() as u32, buf, off: off as u32, len: len as u32 });
     }
 

@@ -1,0 +1,156 @@
+> CREATE TABLE a361c_x (id int, a int, c float8) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361c_x SELECT i, i % 1000, (i * 13) % 1000 FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> VACUUM ANALYZE a361c_x
+-- VACUUM
+
+> SET parallel_setup_cost = 0
+-- SET
+
+> SET min_parallel_table_scan_size = 0
+-- SET
+
+> SET max_parallel_workers_per_gather = 2
+-- SET
+
+> BEGIN
+-- BEGIN
+
+> DECLARE a361c_cur CURSOR FOR SELECT count(*) FROM a361c_x WHERE c < 8
+-- DECLARE CURSOR
+
+> FETCH ALL a361c_cur
+count:int8
+160
+-- FETCH 1
+
+> COMMIT
+-- COMMIT
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a361c_x WHERE c < 8
+QUERY PLAN:text
+Finalize Aggregate
+  ->  Gather
+        Workers Planned: 2
+        ->  Partial Aggregate
+              ->  Parallel Seq Scan on a361c_x
+                    Filter: (c < '8'::double precision)
+-- EXPLAIN
+
+> SELECT count(*) FROM a361c_x WHERE c < 8
+count:int8
+160
+-- SELECT 1
+
+> SET max_parallel_workers = 7
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a361c_x WHERE c < 8
+QUERY PLAN:text
+Finalize Aggregate
+  ->  Gather
+        Workers Planned: 2
+        ->  Partial Aggregate
+              ->  Parallel Seq Scan on a361c_x
+                    Filter: (c < '8'::double precision)
+-- EXPLAIN
+
+> BEGIN
+-- BEGIN
+
+> EXPLAIN (COSTS OFF) DECLARE a361c_cur CURSOR FOR SELECT count(*) FROM a361c_x WHERE c < 8
+QUERY PLAN:text
+Aggregate
+  ->  Seq Scan on a361c_x
+        Filter: (c < '8'::double precision)
+-- EXPLAIN
+
+> DECLARE a361c_cur CURSOR FOR SELECT count(*) FROM a361c_x WHERE c < 8
+-- DECLARE CURSOR
+
+> FETCH ALL a361c_cur
+count:int8
+160
+-- FETCH 1
+
+> COMMIT
+-- COMMIT
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a361c_x WHERE c < 8
+QUERY PLAN:text
+Finalize Aggregate
+  ->  Gather
+        Workers Planned: 2
+        ->  Partial Aggregate
+              ->  Parallel Seq Scan on a361c_x
+                    Filter: (c < '8'::double precision)
+-- EXPLAIN
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> CREATE TEMP TABLE a361c_b AS SELECT seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname = 'a361c_x'
+-- SELECT 1
+
+> SELECT count(*) FROM a361c_x WHERE c < 8
+count:int8
+160
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.seq_scan - b.seq_scan AS seq, s.seq_tup_read - b.seq_tup_read AS seq_rows FROM pg_stat_user_tables s, a361c_b b WHERE s.relname = 'a361c_x'
+seq:int8 | seq_rows:int8
+3 | 20000
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> DECLARE a361c_cur CURSOR FOR SELECT count(*) FROM a361c_x WHERE c < 8
+-- DECLARE CURSOR
+
+> FETCH ALL a361c_cur
+count:int8
+160
+-- FETCH 1
+
+> COMMIT
+-- COMMIT
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT s.seq_scan - b.seq_scan AS seq, s.seq_tup_read - b.seq_tup_read AS seq_rows FROM pg_stat_user_tables s, a361c_b b WHERE s.relname = 'a361c_x'
+seq:int8 | seq_rows:int8
+4 | 40000
+-- SELECT 1
+
+> RESET max_parallel_workers
+-- RESET
+
+> RESET parallel_setup_cost
+-- RESET
+
+> RESET min_parallel_table_scan_size
+-- RESET
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> DROP TABLE a361c_b
+-- DROP TABLE
+
+> DROP TABLE a361c_x
+-- DROP TABLE
+

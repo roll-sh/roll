@@ -1008,6 +1008,62 @@ impl ViewDef {
 
 /// Selectivity estimators (pg_proc oid, name) an operator's RESTRICT / JOIN may name; the
 /// join ones end in `joinsel`.
+/// The tables whose relcache entry a change of the catalog from `old` to `new` invalidates
+/// (CacheInvalidateRelcache): their pg_class row (options, columns, constraints, a rewrite's new
+/// file), their indexes, triggers, row-security policies, extended statistics, privileges or
+/// statistics (ANALYZE's; plain VACUUM's in-place ones don't come this way). Tables dropped are
+/// left out. Each session's insertion target for them is forgotten
+/// (`exec::sizing::relcache_invalidated`).
+pub fn relcache_changes(old: &Catalog, new: &Catalog) -> Vec<u32> {
+    let mut out = std::collections::BTreeSet::new();
+    old.tables.diff(&new.tables, Arc::ptr_eq, |k, _, b| {
+        if b.is_some() {
+            out.insert(k);
+        }
+    });
+    old.indexes.diff(&new.indexes, Arc::ptr_eq, |_, a, b| {
+        out.extend(a.into_iter().chain(b).map(|i| i.table));
+    });
+    old.relstats.diff(&new.relstats, |x, y| x == y, |k, _, b| {
+        if b.is_some() {
+            out.insert(k);
+        }
+    });
+    fn changed<T>(old: &BTreeMap<u32, Arc<T>>, new: &BTreeMap<u32, Arc<T>>, table: impl Fn(&T) -> u32, out: &mut std::collections::BTreeSet<u32>) {
+        for (k, a) in old {
+            if new.get(k).is_none_or(|b| !Arc::ptr_eq(a, b)) {
+                out.insert(table(a));
+            }
+        }
+        for (k, b) in new {
+            if !old.contains_key(k) {
+                out.insert(table(b));
+            }
+        }
+    }
+    changed(&old.triggers, &new.triggers, |t| t.table, &mut out);
+    changed(&old.policies, &new.policies, |p| p.table, &mut out);
+    changed(&old.statistics, &new.statistics, |s| s.table, &mut out);
+    if old.acls != new.acls {
+        let rels = |acls: &[acl::ObjAcl]| -> BTreeMap<(u32, i32), acl::Acl> {
+            acls.iter().filter(|a| a.class == 1259).map(|a| ((a.oid, a.sub), a.acl.clone())).collect()
+        };
+        let (a, b) = (rels(&old.acls), rels(&new.acls));
+        for (k, v) in &a {
+            if b.get(k) != Some(v) {
+                out.insert(k.0);
+            }
+        }
+        for k in b.keys() {
+            if !a.contains_key(k) {
+                out.insert(k.0);
+            }
+        }
+    }
+    out.retain(|t| new.tables.contains_key(t));
+    out.into_iter().collect()
+}
+
 impl Catalog {
     /// The function a RESTRICT / JOIN estimator name stands for: a built-in one, or a user
     /// function of the estimator's signature (0: none).

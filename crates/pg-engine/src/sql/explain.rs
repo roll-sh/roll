@@ -518,6 +518,14 @@ struct ExNode {
     order: Vec<String>,
     /// Per `order` key, other names for it (an inner merge join's other side's key).
     order_eq: Vec<Vec<String>>,
+    /// Per `order` key, the column its equivalence class lists first, where a join below
+    /// made the class of an equality written here (`JoinMeta::ec_written`):
+    /// cost_incremental_sort estimates a presorted key's groups from its class's first
+    /// member, whichever member the sort names.
+    order_first: Vec<Option<ColInfo>>,
+    /// A join's equalities as written that make equivalence classes (`JoinMeta::ec_written`,
+    /// column with column), by the columns' names.
+    eq_names: Vec<(String, String)>,
     /// A sorted DISTINCT's Unique: the columns it is sorted on, in order.
     unique_keys: Option<Vec<usize>>,
     /// A full partitionwise aggregation: its HAVING is checked in each partition.
@@ -4596,6 +4604,20 @@ fn uncollated(k: &str) -> String {
     k.strip_suffix(" COLLATE \"C\"").unwrap_or(k).to_string()
 }
 
+/// The equalities of the joins under `n`, at its query level (`ExNode::eq_names`).
+fn level_eqs(n: &ExNode, out: &mut Vec<(String, String)>) {
+    out.extend(n.eq_names.iter().cloned());
+    if matches!(
+        n.node_type,
+        "Nested Loop" | "Hash Join" | "Merge Join" | "Hash" | "Sort" | "Incremental Sort" | "Materialize" | "Memoize"
+            | "Gather" | "Gather Merge" | "Result"
+    ) {
+        for c in &n.children {
+            level_eqs(c, out);
+        }
+    }
+}
+
 fn presorted_name(k: &str) -> String {
     let mut s = k;
     for sfx in [" NULLS FIRST", " NULLS LAST"] {
@@ -4951,6 +4973,89 @@ impl Builder<'_, '_> {
         } else {
             n.plain.clone()
         }
+    }
+
+    /// A DISTINCT's or set operation's own sort key `k`, output column `col` of `input`, with
+    /// the collation it sorts under where that isn't its type's default
+    /// (show_sortorder_options: `Sort Key: y COLLATE "en-x-icu"`): the column's, or the one a
+    /// computed entry derives. The Sort below a Unique or SetOp orders by it, so the node's
+    /// order is named with it too (an ORDER BY of the same column above reads it). A written
+    /// COLLATE and a value computed from a `name` are shown by their own rules.
+    fn sort_collated(&self, input: &Plan, k: &str, col: usize) -> String {
+        if k.contains(" COLLATE ") {
+            return k.to_string();
+        }
+        let types = crate::sql::paths::analyzejoins::col_types(input);
+        let Some(ty) = types.get(col).filter(|t| t.collatable()) else { return k.to_string() };
+        let e = Expr::Col(col, ty.clone());
+        let x = key_expr(input, &e);
+        if matches!(x, Expr::Collate(_, _, loc) if *loc >= 0) || name_derived_c(x) {
+            return k.to_string();
+        }
+        let own = if *ty == DataType::Name { "C" } else { "default" };
+        match key_collation(input, &e).filter(|n| n != own) {
+            Some(n) => {
+                let base = presorted_name(k);
+                format!("{base} COLLATE {}{}", quote_ident(&n), &k[base.len()..])
+            }
+            None => k.to_string(),
+        }
+    }
+
+    /// `sort_collated` for column `col` of a set operation over `arms`: under the collation
+    /// its arms' columns have in common (`optimize::arms_collation`), which every arm's sort
+    /// orders by.
+    fn sort_collated_arms(&self, arms: &[&Arc<Plan>], k: &str, col: usize) -> String {
+        if k.contains(" COLLATE ") {
+            return k.to_string();
+        }
+        let Some(first) = arms.first() else { return k.to_string() };
+        let types = crate::sql::paths::analyzejoins::col_types(first);
+        let Some(ty) = types.get(col).filter(|t| t.collatable()) else { return k.to_string() };
+        let own = if *ty == DataType::Name { "C" } else { "default" };
+        match crate::sql::binder::optimize::arms_collation(arms, col).filter(|n| n != own) {
+            Some(n) => {
+                let base = presorted_name(k);
+                format!("{base} COLLATE {}{}", quote_ident(&n), &k[base.len()..])
+            }
+            None => k.to_string(),
+        }
+    }
+
+    /// A sort's keys as shown: a column by the first entry of its input's target list
+    /// (`exported`) that is in its equivalence class, where the joins under `input` wrote
+    /// the class's equalities (prepare_sort_from_pathkeys takes the first tlist item found
+    /// in the pathkey's class: `SELECT n.g ... ON m.g = n.g ORDER BY m.g` sorts on n.g).
+    fn class_keys(&self, list: &[String], input: &ExNode, exported: &[Name]) -> Vec<String> {
+        let mut eqs = Vec::new();
+        level_eqs(input, &mut eqs);
+        if eqs.is_empty() {
+            return list.to_vec();
+        }
+        list.iter()
+            .map(|k| {
+                let base = presorted_name(k);
+                let mut class = vec![base.clone()];
+                let mut grew = true;
+                while grew {
+                    grew = false;
+                    for (a, b) in &eqs {
+                        let (ia, ib) = (class.contains(a), class.contains(b));
+                        if ia != ib {
+                            class.push(if ia { b.clone() } else { a.clone() });
+                            grew = true;
+                        }
+                    }
+                }
+                if class.len() == 1 || !k.starts_with(base.as_str()) {
+                    return k.clone();
+                }
+                match exported.iter().map(|x| self.pick(x, Cx::Upper)).find(|x| class.contains(x)) {
+                    Some(first) if first != base => format!("{first}{}", &k[base.len()..]),
+                    _ => k.clone(),
+                }
+            })
+            .collect()
     }
 
     /// `e` over columns `cols`, deparsed bare and qualified.
@@ -8423,18 +8528,19 @@ impl Builder<'_, '_> {
                 }
                 if common > 0 && inc_ok {
                     let mut n = ExNode::new("Incremental Sort");
-                    n.details.push(Detail::List("Sort Key", list.clone()));
-                    n.details.push(Detail::List(
-                        "Presorted Key",
-                        list[..common].iter().map(|k| presorted_name(k)).collect(),
-                    ));
+                    let shown = self.class_keys(&list, &c.node, &c.exported);
+                    let presorted: Vec<String> = shown[..common].iter().map(|k| presorted_name(k)).collect();
+                    n.details.push(Detail::List("Sort Key", shown));
+                    n.details.push(Detail::List("Presorted Key", presorted));
                     n.details.push(Detail::IncSortInfo);
                     // (A COLLATE over a column is a RelabelType: examine_variable sees the
                     // column.)
                     let pre: Vec<ColInfo> = keys[..common]
                         .iter()
-                        .map(|k| match crate::sql::paths::uncollated(&k.expr) {
-                            Expr::Col(j, _) => c.node.cols.get(*j).cloned().unwrap_or_default(),
+                        .enumerate()
+                        .map(|(oi, k)| match (c.node.order_first.get(oi), crate::sql::paths::uncollated(&k.expr)) {
+                            (Some(Some(first)), _) => first.clone(),
+                            (_, Expr::Col(j, _)) => c.node.cols.get(*j).cloned().unwrap_or_default(),
                             _ => ColInfo::default(),
                         })
                         .collect();
@@ -8460,7 +8566,7 @@ impl Builder<'_, '_> {
                     return Built::passthrough(with_alts(n, extra), c.exported);
                 }
                 let mut n = ExNode::new("Sort");
-                n.details.push(Detail::List("Sort Key", list.clone()));
+                n.details.push(Detail::List("Sort Key", self.class_keys(&list, &c.node, &c.exported)));
                 n.details.push(Detail::SortInfo);
                 self.sort_costs(&mut n, &c.node);
                 // (Under enable_sort = off, the sort the plan needs anyway.)
@@ -9041,8 +9147,14 @@ impl Builder<'_, '_> {
                             } else if !pre.is_empty() && inc {
                                 let pre_cols: Vec<ColInfo> = pre
                                     .iter()
-                                    .filter_map(|k| named.iter().find(|x| x.1 == presorted_name(k)).map(|x| x.0))
-                                    .filter_map(|i| a.cols.get(i).cloned())
+                                    .enumerate()
+                                    .filter_map(|(oi, k)| match a.order_first.get(oi) {
+                                        Some(Some(first)) => Some(first.clone()),
+                                        _ => named
+                                            .iter()
+                                            .find(|x| x.1 == presorted_name(k))
+                                            .and_then(|x| a.cols.get(x.0).cloned()),
+                                    })
                                     .collect();
                                 let ng = if pre_cols.len() < pre.len() || pre_cols.iter().any(|x| x.var.is_none()) {
                                     a.rows.clamp(1.0, costs::DEFAULT_NUM_DISTINCT)
@@ -9093,10 +9205,11 @@ impl Builder<'_, '_> {
                         merged = Some(ma);
                     }
                     let common = ord.len();
-                    let rest: Vec<String> = names
+                    // (The keys it sorts itself: each under its column's collation.)
+                    let rest: Vec<String> = named
                         .iter()
-                        .filter(|k| !ord.iter().any(|o| presorted_name(o) == **k))
-                        .cloned()
+                        .filter(|(_, k)| !ord.iter().any(|o| presorted_name(o) == *k))
+                        .map(|(i, k)| self.sort_collated(input, k, *i))
                         .collect();
                     ord.extend(rest);
                     let g = crate::sql::paths::Gucs::read(self.ctx);
@@ -9153,8 +9266,11 @@ impl Builder<'_, '_> {
                             sn.counted_at = input_node.key.map(|k| k + 1);
                             let pre_cols: Vec<ColInfo> = ord[..common]
                                 .iter()
-                                .filter_map(|k| named.iter().find(|x| x.1 == *k).map(|x| x.0))
-                                .filter_map(|i| input_node.cols.get(i).cloned())
+                                .enumerate()
+                                .filter_map(|(oi, k)| match input_node.order_first.get(oi) {
+                                    Some(Some(first)) => Some(first.clone()),
+                                    _ => named.iter().find(|x| x.1 == *k).and_then(|x| input_node.cols.get(x.0).cloned()),
+                                })
                                 .collect();
                             let ng = if pre_cols.len() < common || pre_cols.iter().any(|x| x.var.is_none()) {
                                 input_node.rows.clamp(1.0, costs::DEFAULT_NUM_DISTINCT)
@@ -9343,7 +9459,13 @@ impl Builder<'_, '_> {
                 let types = crate::sql::paths::analyzejoins::col_types(arms[0]);
                 let can_hash = all_hashable(self.ctx, &types);
                 let can_sort = types.iter().all(setop_sortable);
-                let names: Vec<String> = app.exported.iter().map(|k| self.pick(k, Cx::Upper)).collect();
+                // (Each column under its collation: the first arm's.)
+                let names: Vec<String> = app
+                    .exported
+                    .iter()
+                    .enumerate()
+                    .map(|(j, k)| self.sort_collated_arms(&arms, &self.pick(k, Cx::Upper), j))
+                    .collect();
                 let mut best: Option<ExNode> = None;
                 if can_sort {
                     // (No columns: no sort.)
@@ -9379,8 +9501,11 @@ impl Builder<'_, '_> {
                         let mut kids = Vec::new();
                         let (mut startup, mut total, mut rows) = (0.0, 0.0, 0.0);
                         for k in kids_in {
-                            let kn: Vec<String> = k.out_names.clone();
-                            let presorted = !kn.is_empty() && k.order.len() >= kn.len() && k.order[..kn.len()] == kn[..];
+                            let plain: Vec<String> = k.out_names.clone();
+                            let kn: Vec<String> = plain.iter().enumerate().map(|(j, x)| self.sort_collated_arms(&arms, x, j)).collect();
+                            let presorted = !kn.is_empty()
+                                && k.order.len() >= kn.len()
+                                && (k.order[..kn.len()] == kn[..] || k.order[..kn.len()] == plain[..]);
                             let kid = if presorted {
                                 k
                             } else {
@@ -9514,9 +9639,13 @@ impl Builder<'_, '_> {
                 let can_sort = types.iter().all(setop_sortable);
                 let entry = ((n.width as f64 / 8.0).ceil() * 8.0) + 16.0;
                 n.disabled = !g.hashagg || entry * groups > g.work_mem * g.hash_mem_multiplier * 1024.0;
-                let sorted_in = |b: &mut Self, c: &Built, key: usize| -> ExNode {
-                    let names: Vec<String> = c.exported.iter().map(|k| b.pick(k, Cx::Upper)).collect();
-                    if c.node.order.len() >= names.len() && c.node.order[..names.len()] == names[..] {
+                let sorted_in = |b: &mut Self, c: &Built, key: usize, sides: &[&Arc<Plan>]| -> ExNode {
+                    let plain: Vec<String> = c.exported.iter().map(|k| b.pick(k, Cx::Upper)).collect();
+                    // (Each column under its collation.)
+                    let names: Vec<String> = plain.iter().enumerate().map(|(j, k)| b.sort_collated_arms(sides, k, j)).collect();
+                    if c.node.order.len() >= names.len()
+                        && (c.node.order[..names.len()] == names[..] || c.node.order[..names.len()] == plain[..])
+                    {
                         return c.node.clone();
                     }
                     let mut sn = ExNode::new("Sort");
@@ -9532,8 +9661,8 @@ impl Builder<'_, '_> {
                     sn.children.push(c.node.clone().child("Outer"));
                     sn
                 };
-                let sl = sorted_in(self, &l, lkey);
-                let sr = sorted_in(self, &r, rkey);
+                let sl = sorted_in(self, &l, lkey, &[left, right]);
+                let sr = sorted_in(self, &r, rkey, &[left, right]);
                 let mut so = n.clone();
                 so.strategy = Some("Sorted");
                 so.title = format!("SetOp {cmd}");
@@ -11467,7 +11596,9 @@ impl Builder<'_, '_> {
         // Or a Unique over the Append sorted on the columns (then sorted for the ORDER BY
         // when that isn't its order).
         if types.iter().all(setop_sortable) && ncols > 0 {
-            let names: Vec<String> = exported.iter().map(|k| self.pick(k, Cx::Upper)).collect();
+            // (Each column under its collation: the first arm's.)
+            let names: Vec<String> =
+                exported.iter().enumerate().map(|(j, k)| self.sort_collated_arms(&arms, &self.pick(k, Cx::Upper), j)).collect();
             let mut us = ExNode::new("Sort");
             us.details.push(Detail::List("Sort Key", names.clone()));
             us.details.push(Detail::SortInfo);
@@ -11529,7 +11660,14 @@ impl Builder<'_, '_> {
                         })
                         .unzip()
                 } else {
-                    c.exported.iter().enumerate().map(|(j, x)| (self.pick(x, Cx::Upper), Some(j))).unzip()
+                    c.exported
+                        .iter()
+                        .enumerate()
+                        .map(|(j, x)| {
+                            let name = self.pick(x, Cx::Upper);
+                            (self.sort_collated_arms(&arms, &name, j), Some(j))
+                        })
+                        .unzip()
                 };
                 if i == 0 {
                     arm_list = alist.clone();
@@ -11572,7 +11710,7 @@ impl Builder<'_, '_> {
                 let names: Vec<String> = if covers {
                     list.clone()
                 } else {
-                    exported.iter().map(|k| self.pick(k, Cx::Upper)).collect()
+                    exported.iter().enumerate().map(|(j, k)| self.sort_collated_arms(&arms, &self.pick(k, Cx::Upper), j)).collect()
                 };
                 ma.details.push(Detail::List("Sort Key", arm_list));
                 ma.rows = rows;
@@ -17905,12 +18043,36 @@ impl Builder<'_, '_> {
             r.node = mn;
         }
         n.subplans.append(&mut self.pending);
+        // (The equalities written here that make equivalence classes, by their columns'
+        // names: `class_keys`.)
+        if kind == JoinKind::Inner {
+            let nl = l.exported.len();
+            for w in &meta.ec_written {
+                if let Expr::Call(d, args, _) = w
+                    && d.name == "="
+                    && args.len() == 2
+                    && let (Expr::Col(p, pt), Expr::Col(q, qt)) = (&args[0], &args[1])
+                    // (Of one type: across types the class's member is the column cast,
+                    // `nk.s = (tx.i)::text`, and tx.i a key of its own.)
+                    && pt.without_typmod() == qt.without_typmod()
+                {
+                    let nm = |i: usize| {
+                        if i < nl { l.exported.get(i) } else { r.exported.get(i - nl) }.map(|x| self.pick(x, Cx::Upper))
+                    };
+                    if let (Some(a), Some(b)) = (nm(*p), nm(*q)) {
+                        n.eq_names.push((a, b));
+                    }
+                }
+            }
+        }
         // The rows' order: a nested loop's or merge join's outer side's (an inner merge
         // join's keys are equal on both sides: either names it).
         if method != JoinMethod::Hash && !matches!(kind, JoinKind::Full) && (kind != JoinKind::Right || swapped) {
             n.order = l.node.order.clone();
             n.order_eq = l.node.order_eq.clone();
             n.order_eq.resize(n.order.len(), Vec::new());
+            n.order_first = l.node.order_first.clone();
+            n.order_first.resize(n.order.len(), None);
             if method == JoinMethod::Merge && kind == JoinKind::Inner {
                 for (i, o) in n.order.iter().enumerate() {
                     for (a, b) in &merge_names {
@@ -17935,12 +18097,33 @@ impl Builder<'_, '_> {
                     }
                     let a = self.show(pe, &l.exported, Cx::Upper);
                     let b = self.show(&Expr::Col(j, pe.ty()), &r.exported, Cx::Upper);
+                    // (Which of the two the equality names first, as written: the class's
+                    // first member.)
+                    let Expr::Col(pi, _) = pe else { continue };
+                    let nl = l.exported.len();
+                    let written = |x: usize, y: usize| {
+                        meta.ec_written.iter().any(|w| {
+                            matches!(w, Expr::Call(d, args, _) if d.name == "=" && args.len() == 2
+                                && matches!((&args[0], &args[1]), (Expr::Col(p, _), Expr::Col(q, _)) if *p == x && *q == y))
+                        })
+                    };
+                    let first = if written(*pi, nl + j) {
+                        l.node.cols.get(*pi).cloned()
+                    } else if written(nl + j, *pi) {
+                        r.node.cols.get(j).cloned()
+                    } else {
+                        None
+                    };
                     for (i, o) in n.order.iter().enumerate() {
                         if let Some(rest) = o.strip_prefix(a.as_str())
                             && (rest.is_empty() || rest.starts_with(' '))
-                            && !n.order_eq[i].iter().any(|x| x.strip_suffix(rest) == Some(b.as_str()))
                         {
-                            n.order_eq[i].push(format!("{b}{rest}"));
+                            if !n.order_eq[i].iter().any(|x| x.strip_suffix(rest) == Some(b.as_str())) {
+                                n.order_eq[i].push(format!("{b}{rest}"));
+                            }
+                            if n.order_first[i].is_none() && first.as_ref().is_some_and(|f| f.var.is_some()) {
+                                n.order_first[i] = first.clone();
+                            }
                         }
                     }
                 }
@@ -21830,6 +22013,17 @@ fn tree_total_gathers(
 ) -> (f64, Vec<GatherAt>) {
     let o = estimate_options();
     let mut b = estimate_builder(plan, ctx, &o);
+    // (standard_planner: no parallel plan for a statement that writes, locks rows or calls a
+    // parallel unsafe function, as `explain`'s own builder has it. The tree a run reads its
+    // Gathers and its join groups' trees off is the one EXPLAIN shows.)
+    if b.par.is_some() && crate::sql::paths::parallel::plan_hazard(plan, &ctx.catalog()) == 'u' {
+        b.par = None;
+        let n = b.level(plan);
+        if let Some(s) = shown {
+            parallel::shown_keys(&n, s);
+        }
+        return (n.total_cost, Vec::new());
+    }
     // A Gather or Gather Merge costs at least parallel_setup_cost: a plan whose every node
     // costs less serially (with add_path's 1% fuzz) has none, and its serial tree, which
     // considers no partial paths, is its tree. (Not under debug_parallel_query.)
@@ -21981,6 +22175,35 @@ pub fn grouping_under_limit(limit: &Arc<Plan>, ctx: &ExecCtx) -> Option<PlanEsti
         let w = child.cols.len();
         plan_estimate(child, w)
     })
+}
+
+/// The grouping below `top` (a Sort, or a LIMIT over one) as `top`'s plan has it; `chain`: the
+/// plan nodes from `top` down to the grouping (projections, a HAVING, subqueries planned
+/// apart and their LIMITs between). Where the ORDER BY above reads the order a sorted grouping
+/// makes its groups in, the plan takes that form of it and no Sort (create_ordered_paths: the
+/// grouping's path in that order, when a Sort of its cheapest path costs more), which the
+/// grouping's node estimated alone doesn't show: its cheapest form may hash. The node is the
+/// one `estimate` of the grouping alone gives wherever the ORDER BY changes nothing (a
+/// parallel plan's Finalize node too), so this build stands in for that one. None: no
+/// grouping of the chain shown there.
+pub fn grouping_below(top: &Arc<Plan>, chain: &[usize], ctx: &ExecCtx) -> Option<PlanEstimate> {
+    let o = estimate_options();
+    let mut b = estimate_builder(top, ctx, &o);
+    let mut n = b.level(top);
+    loop {
+        if matches!(n.node_type, "Aggregate" | "Group") {
+            // (A form the builder took from the grouping's other paths carries the key of
+            // the node it was taken at, one of the chain's.)
+            return n.key.is_some_and(|k| chain.contains(&k)).then(|| {
+                let w = n.cols.len();
+                plan_estimate(n, w)
+            });
+        }
+        if n.children.len() != 1 {
+            return None;
+        }
+        n = n.children.swap_remove(0);
+    }
 }
 
 /// `PlanEstimate` of the EXPLAIN node `n`, of `width_of` columns.
@@ -23009,6 +23232,7 @@ fn limit_over(mut c: ExNode, count: f64, off: f64) -> ExNode {
     // pathkeys.)
     n.order = c.order.clone();
     n.order_eq = c.order_eq.clone();
+    n.order_first = c.order_first.clone();
     n.children.push(c.child("Outer"));
     n
 }

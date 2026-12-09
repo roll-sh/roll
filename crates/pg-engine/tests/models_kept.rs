@@ -269,3 +269,123 @@ fn kept_sizes_plan_as_the_models_do() {
     assert_eq!(first, before);
     assert_eq!(laid, before);
 }
+
+/// A table's fillfactor as the size model reads it per row (`sizing::heap_fillfactor`, kept
+/// per thread by the options' text): what the options say after each ALTER TABLE ... SET and
+/// RESET, with another table's options read between them.
+#[test]
+fn fillfactor_follows_alter_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("CREATE TABLE ff (id int) WITH (fillfactor = 30)").unwrap();
+    s.query("CREATE TABLE gg (id int) WITH (toast_tuple_target = 200, fillfactor = 70)").unwrap();
+    let oid = |s: &mut Session, t: &str| {
+        let r = rows(s, &format!("SELECT '{t}'::regclass::oid::int8"));
+        // ("[Int8(16384)]")
+        let digits = r[0].split(['(', ')']).nth(1).unwrap();
+        digits.parse::<u32>().unwrap()
+    };
+    let (f, g) = (oid(&mut s, "ff"), oid(&mut s, "gg"));
+    let ff = |s: &Session, t: u32| pg_engine::exec::sizing::heap_fillfactor(s.state.db.catalog().table(t).unwrap());
+    let mut seen = Vec::new();
+    for sql in ["", "ALTER TABLE ff SET (fillfactor = 60)", "ALTER TABLE ff RESET (fillfactor)", "ALTER TABLE ff SET (fillfactor = 30)"] {
+        if !sql.is_empty() {
+            s.query(sql).unwrap();
+        }
+        seen.push((ff(&s, f), ff(&s, g), ff(&s, f)));
+    }
+    assert_eq!(seen, [(30, 70, 30), (60, 70, 60), (100, 70, 100), (30, 70, 30)]);
+}
+
+/// Another session, on a thread of its own: a session's insertion target (smgr_targblock) is
+/// its thread's, as each connection runs on one, so two sessions on one thread would share it.
+struct Other {
+    to: Option<std::sync::mpsc::Sender<String>>,
+    from: std::sync::mpsc::Receiver<Vec<String>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Other {
+    fn new(eng: &std::sync::Arc<Engine>, pid: i32) -> Other {
+        let (to, rx) = std::sync::mpsc::channel::<String>();
+        let (tx, from) = std::sync::mpsc::channel::<Vec<String>>();
+        let eng = eng.clone();
+        let thread = std::thread::spawn(move || {
+            let mut o = eng.connect(pid, "postgres", "postgres", "t").unwrap();
+            for sql in rx {
+                let out = if sql.starts_with("SELECT") { rows(&mut o, &sql) } else { exec(&mut o, &sql); Vec::new() };
+                tx.send(out).unwrap();
+            }
+        });
+        Other { to: Some(to), from, thread: Some(thread) }
+    }
+
+    /// Statements `sql` (`;`-separated), or one SELECT's rows.
+    fn run(&self, sql: &str) -> Vec<String> {
+        self.to.as_ref().unwrap().send(sql.to_string()).unwrap();
+        self.from.recv().unwrap()
+    }
+}
+
+impl Drop for Other {
+    fn drop(&mut self) {
+        drop(self.to.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// An ALTER TABLE ... SET (fillfactor) another session hasn't committed doesn't move this
+/// session's rows: each insert's pages keep free what its own statement's fillfactor says. And
+/// after that session's transaction rolls back, the next rows of both go where PostgreSQL 18.6
+/// puts them: this one's on through the pages the aborted rows took, the other's from a page
+/// the free space map gives (digests from the same statements in two psql sessions there).
+#[test]
+fn fillfactor_of_an_uncommitted_alter_is_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let a = Other::new(&eng, 1);
+    let mut b = eng.connect(2, "postgres", "postgres", "t").unwrap();
+    let q = "SELECT count(*), md5(string_agg(ctid::text, ',' ORDER BY id)), max((ctid::text::point)[0])::int FROM cc";
+    a.run("CREATE TABLE cc (id int, t text) WITH (autovacuum_enabled = off)");
+    a.run("BEGIN; ALTER TABLE cc SET (fillfactor = 10); INSERT INTO cc SELECT i, repeat('a', 100) FROM generate_series(1, 50) i");
+    exec(&mut b, "INSERT INTO cc SELECT i, repeat('b', 100) FROM generate_series(1001, 1300) i");
+    assert_eq!(rows(&mut b, q), [r#"[Int8(300), Text("930e5adc61ffb025347b4a95f6e18464"), Int4(9)]"#]);
+    assert_eq!(a.run(q), [r#"[Int8(350), Text("6813d9df88b2d8a29ab677cad9e102a4"), Int4(9)]"#]);
+    a.run("INSERT INTO cc SELECT i, repeat('c', 100) FROM generate_series(2001, 2050) i; ROLLBACK");
+    exec(&mut b, "INSERT INTO cc SELECT i, repeat('d', 100) FROM generate_series(3001, 3300) i");
+    assert_eq!(rows(&mut b, q), [r#"[Int8(600), Text("fd308bec837b53d2d025e7d4008f048a"), Int4(11)]"#]);
+    a.run("INSERT INTO cc SELECT i, repeat('e', 100) FROM generate_series(4001, 4300) i");
+    assert_eq!(rows(&mut b, q), [r#"[Int8(900), Text("3d293d673871af10b23d1a1629b3fd52"), Int4(19)]"#]);
+}
+
+/// Another session's DDL makes this session forget its insertion target (smgr_targblock) once
+/// it commits, not before; as PostgreSQL 18.6 does (the same statements in two psql sessions:
+/// the next wide row goes to page 8 instead of the target, page 3).
+#[test]
+fn insertion_target_forgotten_when_another_sessions_ddl_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    let o = Other::new(&eng, 2);
+    let page = |s: &mut Session, t: &str, id: i32| rows(s, &format!("SELECT (ctid::text::point)[0]::int FROM {t} WHERE id = {id}"));
+    for (t, ddl) in [("tc", "ALTER TABLE tc SET (fillfactor = 100)"), ("tu", "ALTER TABLE tu SET (fillfactor = 100)"), ("ti", "CREATE INDEX ON ti (id)")] {
+        exec(&mut s, &format!("CREATE TABLE {t} (id int, pad text) WITH (autovacuum_enabled = off); INSERT INTO {t} SELECT i, repeat('a', 100) FROM generate_series(1, 1000) i; DELETE FROM {t} WHERE (ctid::text::point)[0] IN (3, 8, 12); VACUUM {t}"));
+        exec(&mut s, &format!("INSERT INTO {t} VALUES (9000, repeat('z', 1000))"));
+        assert_eq!(page(&mut s, t, 9000), ["[Int4(3)]"], "{t}");
+        if t == "tu" {
+            // (Uncommitted: this session keeps its target; the commit takes it.)
+            o.run(&format!("BEGIN; {ddl}"));
+            exec(&mut s, &format!("INSERT INTO {t} VALUES (9001, repeat('z', 1000))"));
+            o.run("COMMIT");
+            exec(&mut s, &format!("INSERT INTO {t} VALUES (9002, repeat('z', 1000))"));
+            assert_eq!([page(&mut s, t, 9001), page(&mut s, t, 9002)], [["[Int4(3)]"], ["[Int4(8)]"]], "{t}");
+        } else {
+            o.run(ddl);
+            exec(&mut s, &format!("INSERT INTO {t} VALUES (9001, repeat('z', 1000)); INSERT INTO {t} VALUES (9002, repeat('z', 1000))"));
+            assert_eq!([page(&mut s, t, 9001), page(&mut s, t, 9002)], [["[Int4(8)]"], ["[Int4(8)]"]], "{t}");
+        }
+    }
+}

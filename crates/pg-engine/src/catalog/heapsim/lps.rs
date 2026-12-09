@@ -100,6 +100,16 @@ impl Slot {
     }
 }
 
+/// A line pointer as `Lps::link` gives it.
+pub enum Link<'a> {
+    /// A small slot's version (no next version: a chain's last).
+    Small(Tup),
+    Full(&'a Tup),
+    Redirect(u16),
+    /// Dead or unused.
+    End,
+}
+
 /// A line pointer as `Lps::shapes` gives it.
 #[derive(Clone, Copy, Debug)]
 pub enum Shape {
@@ -189,6 +199,18 @@ impl Lps {
             _ if s.low() == 1 => Lp::Unused,
             _ => Lp::Dead,
         }
+    }
+
+    /// Line pointer `i` (0-based) for a walk along a HOT chain (`Heap::chain_dead`): a whole
+    /// version by reference, not copied.
+    pub fn link(&self, i: usize) -> Option<Link<'_>> {
+        let s = self.slot_at(i)?;
+        Some(match s.tag() {
+            T_SMALL => Link::Small(s.small_tup(self.own)),
+            T_FULL => Link::Full(&self.full[s.low() as usize]),
+            T_REDIRECT => Link::Redirect(s.low() as u16),
+            _ => Link::End,
+        })
     }
 
     /// Line pointer `i` (0-based).
@@ -378,7 +400,8 @@ impl Lps {
         // `full` is laid out again in slot order (a version at a time would move the last
         // whole one into each freed place, and look for its slot).
         let old = std::mem::take(&mut self.full);
-        let mut keep = Vec::new();
+        // (At most what was there: no growing a version at a time.)
+        let mut keep = Vec::with_capacity(old.len());
         for s in &mut self.slots {
             if s.tag() != T_FULL {
                 continue;
@@ -394,6 +417,11 @@ impl Lps {
             }
             *s = Slot::of(T_FULL, keep.len() as u64);
             keep.push(t);
+        }
+        // (The versions that took their small form release their room: most of the page's,
+        // once every snapshot sees its writers.)
+        if keep.len() < keep.capacity() / 2 {
+            keep.shrink_to_fit();
         }
         self.full = keep;
         if oldest == u64::MAX {

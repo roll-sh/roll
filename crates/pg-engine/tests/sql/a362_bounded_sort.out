@@ -648,6 +648,725 @@ k:int4 | id:int4
 400 | 61600
 -- SELECT 10
 
+> CREATE TABLE a362_is (id int, a int, b int, t text)
+-- CREATE TABLE
+
+> INSERT INTO a362_is SELECT i, i / 10, (i * 7919) % 7, repeat('x', i % 40) FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> CREATE INDEX a362_is_a ON a362_is (a)
+-- CREATE INDEX
+
+> CREATE TABLE a362_il (id int, a int, b int, t text)
+-- CREATE TABLE
+
+> INSERT INTO a362_il SELECT i, i / 6000, (i * 7919) % 40, repeat('x', i % 40) FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> CREATE INDEX a362_il_a ON a362_il (a)
+-- CREATE INDEX
+
+> VACUUM ANALYZE a362_is
+-- VACUUM
+
+> VACUUM ANALYZE a362_il
+-- VACUUM
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SET enable_sort = off
+-- SET
+
+> SET work_mem = '4MB'
+-- SET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_is ORDER BY a, b LIMIT 5
+QUERY PLAN:text
+Limit (actual rows=5.00 loops=1)
+  ->  Incremental Sort (actual rows=5.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 25kB
+        ->  Index Scan using a362_is_a on a362_is (actual rows=10.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_is ORDER BY a, b LIMIT 20
+QUERY PLAN:text
+Limit (actual rows=20.00 loops=1)
+  ->  Incremental Sort (actual rows=20.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 26kB  Peak Memory: 26kB
+        ->  Index Scan using a362_is_a on a362_is (actual rows=30.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_is ORDER BY a, b LIMIT 31
+QUERY PLAN:text
+Limit (actual rows=31.00 loops=1)
+  ->  Incremental Sort (actual rows=31.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 26kB  Peak Memory: 26kB
+        ->  Index Scan using a362_is_a on a362_is (actual rows=40.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_is ORDER BY a, b LIMIT 32
+QUERY PLAN:text
+Limit (actual rows=32.00 loops=1)
+  ->  Incremental Sort (actual rows=32.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 26kB  Peak Memory: 26kB
+        ->  Index Scan using a362_is_a on a362_is (actual rows=40.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_is ORDER BY a, b LIMIT 40
+QUERY PLAN:text
+Limit (actual rows=40.00 loops=1)
+  ->  Incremental Sort (actual rows=40.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 2  Sort Methods: top-N heapsort, quicksort  Average Memory: 26kB  Peak Memory: 26kB
+        ->  Index Scan using a362_is_a on a362_is (actual rows=50.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_is ORDER BY a, b LIMIT 100
+QUERY PLAN:text
+Limit (actual rows=100.00 loops=1)
+  ->  Incremental Sort (actual rows=100.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 3  Sort Method: quicksort  Average Memory: 26kB  Peak Memory: 26kB
+        ->  Index Scan using a362_is_a on a362_is (actual rows=110.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_is ORDER BY a, b LIMIT 1000
+QUERY PLAN:text
+Limit (actual rows=1000.00 loops=1)
+  ->  Incremental Sort (actual rows=1000.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 26  Sort Methods: top-N heapsort, quicksort  Average Memory: 26kB  Peak Memory: 26kB
+        ->  Index Scan using a362_is_a on a362_is (actual rows=1010.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 10
+QUERY PLAN:text
+Limit (actual rows=10.00 loops=1)
+  ->  Incremental Sort (actual rows=10.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: top-N heapsort  Average Memory: 25kB  Peak Memory: 25kB
+        Pre-sorted Groups: 1  Sort Method: top-N heapsort  Average Memory: 25kB  Peak Memory: 25kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=6000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 400
+QUERY PLAN:text
+Limit (actual rows=400.00 loops=1)
+  ->  Incremental Sort (actual rows=400.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 1  Sort Method: top-N heapsort  Average Memory: 51kB  Peak Memory: 51kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=6000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 1000
+QUERY PLAN:text
+Limit (actual rows=1000.00 loops=1)
+  ->  Incremental Sort (actual rows=1000.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 1  Sort Method: top-N heapsort  Average Memory: 115kB  Peak Memory: 115kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=6000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 1023
+QUERY PLAN:text
+Limit (actual rows=1023.00 loops=1)
+  ->  Incremental Sort (actual rows=1023.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 1  Sort Method: top-N heapsort  Average Memory: 116kB  Peak Memory: 116kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=6000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 1024
+QUERY PLAN:text
+Limit (actual rows=1024.00 loops=1)
+  ->  Incremental Sort (actual rows=1024.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 1  Sort Method: top-N heapsort  Average Memory: 164kB  Peak Memory: 164kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=6000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 2000
+QUERY PLAN:text
+Limit (actual rows=2000.00 loops=1)
+  ->  Incremental Sort (actual rows=2000.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 1  Sort Method: top-N heapsort  Average Memory: 228kB  Peak Memory: 228kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=6000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 3000
+QUERY PLAN:text
+Limit (actual rows=3000.00 loops=1)
+  ->  Incremental Sort (actual rows=3000.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 1  Sort Method: quicksort  Average Memory: 427kB  Peak Memory: 427kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=6000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 5999
+QUERY PLAN:text
+Limit (actual rows=5999.00 loops=1)
+  ->  Incremental Sort (actual rows=5999.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 1  Sort Method: quicksort  Average Memory: 427kB  Peak Memory: 427kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=6000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 6000
+QUERY PLAN:text
+Limit (actual rows=6000.00 loops=1)
+  ->  Incremental Sort (actual rows=6000.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 2  Sort Methods: top-N heapsort, quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 2  Sort Methods: top-N heapsort, quicksort  Average Memory: 427kB  Peak Memory: 427kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=12000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 6001
+QUERY PLAN:text
+Limit (actual rows=6001.00 loops=1)
+  ->  Incremental Sort (actual rows=6001.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 2  Sort Methods: top-N heapsort, quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 2  Sort Methods: top-N heapsort, quicksort  Average Memory: 427kB  Peak Memory: 427kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=12000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 7000
+QUERY PLAN:text
+Limit (actual rows=7000.00 loops=1)
+  ->  Incremental Sort (actual rows=7000.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 2  Sort Method: quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 2  Sort Methods: top-N heapsort, quicksort  Average Memory: 427kB  Peak Memory: 427kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=12000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 13000
+QUERY PLAN:text
+Limit (actual rows=13000.00 loops=1)
+  ->  Incremental Sort (actual rows=13000.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 3  Sort Method: quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 3  Sort Methods: top-N heapsort, quicksort  Average Memory: 427kB  Peak Memory: 427kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=18000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 8 OFFSET 990
+a:int4 | b:int4 | id:int4
+0 | 6 | 3434
+0 | 6 | 674
+0 | 6 | 4634
+0 | 6 | 2434
+0 | 6 | 5234
+0 | 6 | 1114
+0 | 6 | 2914
+0 | 6 | 4674
+-- SELECT 8
+
+> SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 8 OFFSET 2990
+a:int4 | b:int4 | id:int4
+0 | 19 | 2101
+0 | 19 | 3181
+0 | 19 | 261
+0 | 19 | 3021
+0 | 19 | 2061
+0 | 19 | 4821
+0 | 19 | 4461
+0 | 19 | 4341
+-- SELECT 8
+
+> SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 8 OFFSET 6990
+a:int4 | b:int4 | id:int4
+1 | 6 | 9434
+1 | 6 | 10154
+1 | 6 | 11234
+1 | 6 | 6674
+1 | 6 | 10674
+1 | 6 | 11274
+1 | 6 | 9394
+1 | 6 | 7114
+-- SELECT 8
+
+> SELECT a, b, id FROM a362_is ORDER BY a, b LIMIT 8 OFFSET 25
+a:int4 | b:int4 | id:int4
+2 | 4 | 23
+2 | 5 | 20
+2 | 5 | 27
+2 | 6 | 24
+3 | 0 | 35
+3 | 1 | 39
+3 | 1 | 32
+3 | 2 | 36
+-- SELECT 8
+
+> SELECT a, b, id FROM a362_is ORDER BY a, b DESC LIMIT 6 OFFSET 2997
+a:int4 | b:int4 | id:int4
+299 | 1 | 2993
+299 | 0 | 2996
+300 | 6 | 3006
+300 | 5 | 3002
+300 | 5 | 3009
+300 | 4 | 3005
+-- SELECT 6
+
+> SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 1000) s
+count:int8 | md5:text
+1000 | 00a19d61050c4db4a58808ecfeafdc19
+-- SELECT 1
+
+> SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 1024) s
+count:int8 | md5:text
+1024 | 3f748760b408cd4d0c6c487f406e6fe5
+-- SELECT 1
+
+> SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 3000) s
+count:int8 | md5:text
+3000 | 5163cabacb4c8e779c6bf55ee6e3e567
+-- SELECT 1
+
+> SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 6001) s
+count:int8 | md5:text
+6001 | 583f97992fcb70b74278f3b3d402a0e7
+-- SELECT 1
+
+> SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 7000) s
+count:int8 | md5:text
+7000 | 29bec353b4fd404717fcd6396de15eb9
+-- SELECT 1
+
+> SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 13000) s
+count:int8 | md5:text
+13000 | 07cbec0285f937de45f2883d68bc56a3
+-- SELECT 1
+
+> SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT a, b, id FROM a362_is ORDER BY a, b LIMIT 5000) s
+count:int8 | md5:text
+5000 | 71da4669eb0f4983163f973880e53cf1
+-- SELECT 1
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, t, id FROM a362_il ORDER BY a, t DESC, b LIMIT 700
+QUERY PLAN:text
+Limit (actual rows=700.00 loops=1)
+  ->  Incremental Sort (actual rows=700.00 loops=1)
+        Sort Key: a, t DESC, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 29kB  Peak Memory: 29kB
+        Pre-sorted Groups: 1  Sort Method: top-N heapsort  Average Memory: 167kB  Peak Memory: 167kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=6000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT a, t, id FROM a362_il ORDER BY a, t DESC, b LIMIT 700) s
+count:int8 | md5:text
+700 | 7929580fba29539135932579a8e0aed9
+-- SELECT 1
+
+> SET work_mem = '64kB'
+-- SET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_is ORDER BY a, b LIMIT 5
+QUERY PLAN:text
+Limit (actual rows=5.00 loops=1)
+  ->  Incremental Sort (actual rows=5.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 25kB
+        ->  Index Scan using a362_is_a on a362_is (actual rows=10.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_is ORDER BY a, b LIMIT 20
+QUERY PLAN:text
+Limit (actual rows=20.00 loops=1)
+  ->  Incremental Sort (actual rows=20.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 26kB  Peak Memory: 26kB
+        ->  Index Scan using a362_is_a on a362_is (actual rows=30.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_is ORDER BY a, b LIMIT 31
+QUERY PLAN:text
+Limit (actual rows=31.00 loops=1)
+  ->  Incremental Sort (actual rows=31.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 26kB  Peak Memory: 26kB
+        ->  Index Scan using a362_is_a on a362_is (actual rows=40.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_is ORDER BY a, b LIMIT 32
+QUERY PLAN:text
+Limit (actual rows=32.00 loops=1)
+  ->  Incremental Sort (actual rows=32.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 26kB  Peak Memory: 26kB
+        ->  Index Scan using a362_is_a on a362_is (actual rows=40.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_is ORDER BY a, b LIMIT 40
+QUERY PLAN:text
+Limit (actual rows=40.00 loops=1)
+  ->  Incremental Sort (actual rows=40.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 2  Sort Methods: top-N heapsort, quicksort  Average Memory: 26kB  Peak Memory: 26kB
+        ->  Index Scan using a362_is_a on a362_is (actual rows=50.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_is ORDER BY a, b LIMIT 100
+QUERY PLAN:text
+Limit (actual rows=100.00 loops=1)
+  ->  Incremental Sort (actual rows=100.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 3  Sort Method: quicksort  Average Memory: 26kB  Peak Memory: 26kB
+        ->  Index Scan using a362_is_a on a362_is (actual rows=110.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_is ORDER BY a, b LIMIT 1000
+QUERY PLAN:text
+Limit (actual rows=1000.00 loops=1)
+  ->  Incremental Sort (actual rows=1000.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 26  Sort Methods: top-N heapsort, quicksort  Average Memory: 26kB  Peak Memory: 26kB
+        ->  Index Scan using a362_is_a on a362_is (actual rows=1010.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 10
+QUERY PLAN:text
+Limit (actual rows=10.00 loops=1)
+  ->  Incremental Sort (actual rows=10.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: top-N heapsort  Average Memory: 25kB  Peak Memory: 25kB
+        Pre-sorted Groups: 1  Sort Method: top-N heapsort  Average Memory: 25kB  Peak Memory: 25kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=6000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 400
+QUERY PLAN:text
+Limit (actual rows=400.00 loops=1)
+  ->  Incremental Sort (actual rows=400.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 1  Sort Method: top-N heapsort  Average Memory: 51kB  Peak Memory: 51kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=6000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 1000
+QUERY PLAN:text
+Limit (actual rows=1000.00 loops=1)
+  ->  Incremental Sort (actual rows=1000.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 1  Sort Method: top-N heapsort  Average Memory: 64kB  Peak Memory: 64kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=6000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 1023
+QUERY PLAN:text
+Limit (actual rows=1023.00 loops=1)
+  ->  Incremental Sort (actual rows=1023.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 1  Sort Method: top-N heapsort  Average Memory: 65kB  Peak Memory: 65kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=6000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 1024
+QUERY PLAN:text
+Limit (actual rows=1024.00 loops=1)
+  ->  Incremental Sort (actual rows=1024.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 1  Sort Method: external merge  Average Disk: 144kB  Peak Disk: 144kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=6000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 2000
+QUERY PLAN:text
+Limit (actual rows=2000.00 loops=1)
+  ->  Incremental Sort (actual rows=2000.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 1  Sort Method: external merge  Average Disk: 144kB  Peak Disk: 144kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=6000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 3000
+QUERY PLAN:text
+Limit (actual rows=3000.00 loops=1)
+  ->  Incremental Sort (actual rows=3000.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 1  Sort Method: external merge  Average Disk: 144kB  Peak Disk: 144kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=6000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 5999
+QUERY PLAN:text
+Limit (actual rows=5999.00 loops=1)
+  ->  Incremental Sort (actual rows=5999.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 1  Sort Method: external merge  Average Disk: 144kB  Peak Disk: 144kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=6000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 6000
+QUERY PLAN:text
+Limit (actual rows=6000.00 loops=1)
+  ->  Incremental Sort (actual rows=6000.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 2  Sort Methods: top-N heapsort, quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 2  Sort Method: external merge  Average Disk: 144kB  Peak Disk: 144kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=12000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 6001
+QUERY PLAN:text
+Limit (actual rows=6001.00 loops=1)
+  ->  Incremental Sort (actual rows=6001.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 2  Sort Methods: top-N heapsort, quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 2  Sort Method: external merge  Average Disk: 144kB  Peak Disk: 144kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=12000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 7000
+QUERY PLAN:text
+Limit (actual rows=7000.00 loops=1)
+  ->  Incremental Sort (actual rows=7000.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 2  Sort Method: quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 2  Sort Method: external merge  Average Disk: 144kB  Peak Disk: 144kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=12000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 13000
+QUERY PLAN:text
+Limit (actual rows=13000.00 loops=1)
+  ->  Incremental Sort (actual rows=13000.00 loops=1)
+        Sort Key: a, b
+        Presorted Key: a
+        Full-sort Groups: 3  Sort Method: quicksort  Average Memory: 27kB  Peak Memory: 27kB
+        Pre-sorted Groups: 3  Sort Method: external merge  Average Disk: 144kB  Peak Disk: 144kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=18000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 8 OFFSET 990
+a:int4 | b:int4 | id:int4
+0 | 6 | 3434
+0 | 6 | 674
+0 | 6 | 4634
+0 | 6 | 2434
+0 | 6 | 5234
+0 | 6 | 1114
+0 | 6 | 2914
+0 | 6 | 4674
+-- SELECT 8
+
+> SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 8 OFFSET 2990
+a:int4 | b:int4 | id:int4
+0 | 19 | 941
+0 | 19 | 741
+0 | 19 | 541
+0 | 19 | 621
+0 | 19 | 901
+0 | 19 | 821
+0 | 19 | 21
+0 | 19 | 101
+-- SELECT 8
+
+> SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 8 OFFSET 6990
+a:int4 | b:int4 | id:int4
+1 | 6 | 9434
+1 | 6 | 10154
+1 | 6 | 11234
+1 | 6 | 6674
+1 | 6 | 10674
+1 | 6 | 11274
+1 | 6 | 9394
+1 | 6 | 7114
+-- SELECT 8
+
+> SELECT a, b, id FROM a362_is ORDER BY a, b LIMIT 8 OFFSET 25
+a:int4 | b:int4 | id:int4
+2 | 4 | 23
+2 | 5 | 20
+2 | 5 | 27
+2 | 6 | 24
+3 | 0 | 35
+3 | 1 | 39
+3 | 1 | 32
+3 | 2 | 36
+-- SELECT 8
+
+> SELECT a, b, id FROM a362_is ORDER BY a, b DESC LIMIT 6 OFFSET 2997
+a:int4 | b:int4 | id:int4
+299 | 1 | 2993
+299 | 0 | 2996
+300 | 6 | 3006
+300 | 5 | 3002
+300 | 5 | 3009
+300 | 4 | 3005
+-- SELECT 6
+
+> SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 1000) s
+count:int8 | md5:text
+1000 | 00a19d61050c4db4a58808ecfeafdc19
+-- SELECT 1
+
+> SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 1024) s
+count:int8 | md5:text
+1024 | 7907bc30566f43b908c9ff1125396f25
+-- SELECT 1
+
+> SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 3000) s
+count:int8 | md5:text
+3000 | ae4621cb819dbdebb3f3b1e1c2bdf080
+-- SELECT 1
+
+> SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 6001) s
+count:int8 | md5:text
+6001 | 7b582a96cba08a906f3941dba74a2465
+-- SELECT 1
+
+> SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 7000) s
+count:int8 | md5:text
+7000 | 9088eea99b396062724b5e6b4930ac72
+-- SELECT 1
+
+> SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT a, b, id FROM a362_il ORDER BY a, b LIMIT 13000) s
+count:int8 | md5:text
+13000 | 8a00bbf96cd053e66417d22b50ad51a6
+-- SELECT 1
+
+> SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT a, b, id FROM a362_is ORDER BY a, b LIMIT 5000) s
+count:int8 | md5:text
+5000 | 71da4669eb0f4983163f973880e53cf1
+-- SELECT 1
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT a, t, id FROM a362_il ORDER BY a, t DESC, b LIMIT 700
+QUERY PLAN:text
+Limit (actual rows=700.00 loops=1)
+  ->  Incremental Sort (actual rows=700.00 loops=1)
+        Sort Key: a, t DESC, b
+        Presorted Key: a
+        Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 29kB  Peak Memory: 29kB
+        Pre-sorted Groups: 1  Sort Method: external merge  Average Disk: 272kB  Peak Disk: 272kB
+        ->  Index Scan using a362_il_a on a362_il (actual rows=6000.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT a, t, id FROM a362_il ORDER BY a, t DESC, b LIMIT 700) s
+count:int8 | md5:text
+700 | a53b56db95031fd4583529984948b2aa
+-- SELECT 1
+
+> RESET work_mem
+-- RESET
+
+> RESET enable_seqscan
+-- RESET
+
+> RESET enable_bitmapscan
+-- RESET
+
+> RESET enable_sort
+-- RESET
+
+> DROP TABLE a362_is
+-- DROP TABLE
+
+> DROP TABLE a362_il
+-- DROP TABLE
+
 > RESET max_parallel_workers_per_gather
 -- RESET
 

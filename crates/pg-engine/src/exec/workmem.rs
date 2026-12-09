@@ -97,10 +97,21 @@ pub struct OrderLen {
     offs: Vec<i64>,
     miss: usize,
     started: bool,
+    fixed: FixedLen,
 }
 
 impl OrderLen {
     pub fn of(&mut self, row: &[Value], types: &[DataType], order: &[usize], ctx: &super::ExecCtx) -> i64 {
+        if let Some(l) = self.fixed.get(row) {
+            return l;
+        }
+        let l = self.of_values(row, types, order, ctx);
+        self.fixed.learn(row, order, l);
+        l
+    }
+
+    #[inline]
+    fn of_values(&mut self, row: &[Value], types: &[DataType], order: &[usize], ctx: &super::ExecCtx) -> i64 {
         if self.started && self.vals.is_empty() {
             return minimal_tuple_len_order(row, types, order, ctx);
         }
@@ -140,6 +151,70 @@ impl OrderLen {
             off = data_len_from(off, std::iter::once((&row[i], &types[i])), ctx);
             *o = off;
         }
+    }
+}
+
+/// A tuple's length kept for rows whose values at its columns (`at`) are of the same
+/// fixed-width kinds, none NULL, as the first row's (`learn`): a fixed-width value's bytes
+/// and padding follow from its kind and place alone (`data_len_from`). Rows whose first
+/// isn't such a row are never looked at again.
+#[derive(Default)]
+pub struct FixedLen {
+    at: Vec<usize>,
+    kinds: Vec<std::mem::Discriminant<Value>>,
+    len: i64,
+    tried: bool,
+}
+
+impl FixedLen {
+    /// The length, when `row` is of the kept kinds.
+    #[inline]
+    pub fn get(&self, row: &[Value]) -> Option<i64> {
+        if self.kinds.is_empty() {
+            return None;
+        }
+        for (k, &i) in self.kinds.iter().zip(&self.at) {
+            if row.get(i).is_none_or(|v| std::mem::discriminant(v) != *k) {
+                return None;
+            }
+        }
+        Some(self.len)
+    }
+
+    /// `len` is the length of `row`'s tuple of columns `at`: kept when they are all
+    /// fixed-width values (none NULL) and `row` is the first row asked about.
+    #[inline]
+    pub fn learn(&mut self, row: &[Value], at: &[usize], len: i64) {
+        if !self.tried {
+            self.tried = true;
+            self.learn_first(row, at, len);
+        }
+    }
+
+    #[cold]
+    fn learn_first(&mut self, row: &[Value], at: &[usize], len: i64) {
+        let fixed = |v: &Value| {
+            matches!(
+                v,
+                Value::Int2(_)
+                    | Value::Int4(_)
+                    | Value::Int8(_)
+                    | Value::Float4(_)
+                    | Value::Float8(_)
+                    | Value::Date(_)
+                    | Value::Oid(_)
+                    | Value::Timestamp(_)
+                    | Value::Timestamptz(_)
+                    | Value::Time(_)
+                    | Value::Bool(_)
+            )
+        };
+        if at.is_empty() || !at.iter().all(|&i| row.get(i).is_some_and(fixed)) {
+            return;
+        }
+        self.at = at.to_vec();
+        self.kinds = at.iter().map(|&i| std::mem::discriminant(&row[i])).collect();
+        self.len = len;
     }
 }
 

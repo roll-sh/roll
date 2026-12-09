@@ -198,7 +198,9 @@ impl HashSpill {
     }
 
     /// hashagg_spill_tuple: a row of a group not in the table, its key hashing to `hash`.
-    pub fn spill(&mut self, hash: u32, row: &Row, ctx: &ExecCtx) -> Result<()> {
+    /// `cols`: the row holds those columns alone (`agg::NarrowIn`); it is spilled at the
+    /// table's width all the same, the others NULL as the mask leaves them.
+    pub fn spill(&mut self, hash: u32, row: &[Value], cols: Option<&[u32]>, ctx: &ExecCtx) -> Result<()> {
         if self.parts.is_empty() {
             // hashagg_spill_init (for the first pass, at hash_agg_enter_spill_mode).
             let (n, bits) = self.num_partitions(self.input_card);
@@ -220,11 +222,22 @@ impl HashSpill {
         }
         let p = if self.shift < 32 { ((hash & self.mask) >> self.shift) as usize } else { 0 };
         // (Columns past the mask's end aren't read either.)
-        let masked: Row = row
-            .iter()
-            .enumerate()
-            .map(|(i, v)| if self.need.get(i).copied().unwrap_or(false) { v.clone() } else { Value::Null })
-            .collect();
+        let masked: Row = match cols {
+            None => row
+                .iter()
+                .enumerate()
+                .map(|(i, v)| if self.need.get(i).copied().unwrap_or(false) { v.clone() } else { Value::Null })
+                .collect(),
+            Some(cols) => {
+                let mut m = vec![Value::Null; self.types.len()];
+                for (v, &c) in row.iter().zip(cols) {
+                    if self.need.get(c as usize).copied().unwrap_or(false) {
+                        m[c as usize] = v.clone();
+                    }
+                }
+                m
+            }
+        };
         let pg = 4 + workmem::minimal_tuple_len(&masked, &self.types, ctx);
         let part = &mut self.parts[p];
         part.ntuples += 1;

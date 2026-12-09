@@ -3080,6 +3080,11 @@ pub static POINT_PICKS: crate::counter::Counter = crate::counter::Counter::new()
 #[doc(hidden)]
 pub static ROWS_FROM_INDEX_ENTRIES: crate::counter::Counter = crate::counter::Counter::new();
 
+/// Index entries a dense fetch matched to rows of column blocks left unmade
+/// (`ScanNode::fetch_dense_cols`, storage format 5), for tests.
+#[doc(hidden)]
+pub static DENSE_COL_ROWS: crate::counter::Counter = crate::counter::Counter::new();
+
 /// Most rows (and their bytes) a heap-order scan holds from its first read of a range,
 /// returning them from there instead of reading it again (`next_heap_ordered`).
 const HELD_ROWS: usize = 1024;
@@ -4309,6 +4314,9 @@ impl ScanNode {
                 self.one = self.next_raw(ctx)?;
                 return Ok(self.one.is_some());
             }
+            // (The new batch's entries from its first: with distinct entries the last one of a
+            // batch no longer reads the next batch as a run's would, `self.epos = i` below.)
+            self.epos = 0;
         }
         let j = self.epos;
         self.epos += 1;
@@ -4322,19 +4330,24 @@ impl ScanNode {
         // (The entries after it with its key: in this batch, and when it ends them, the
         // next batches'.)
         let (n, mut i) = (self.erow.len(), self.epos);
+        // (Entries known to be of distinct keys at the snapshot: none compared, as
+        // `next_secondary_ref` has it.)
+        let distinct = self.distinct && !self.one_run && ctx.snapshot().is_some();
         let same = |s: &Self, i: usize, j: usize| s.one_run || entry_prefix(&s.erb, i) == entry_prefix(&s.erb, j);
         let mut more = Vec::new();
-        loop {
-            while i < n && self.erow[i] == NO_ROW {
+        if !distinct {
+            loop {
+                while i < n && self.erow[i] == NO_ROW {
+                    i += 1;
+                }
+                if i == n || !same(self, i, j) {
+                    break;
+                }
+                more.push(i);
                 i += 1;
             }
-            if i == n || !same(self, i, j) {
-                break;
-            }
-            more.push(i);
-            i += 1;
         }
-        let continues = i == n && (self.iter.is_some() || self.cur_range < self.ranges.len());
+        let continues = !distinct && i == n && (self.iter.is_some() || self.cur_range < self.ranges.len());
         if more.is_empty() && !continues {
             self.rb.set_pos(self.erow[j] as usize);
             if let Some(k) = &mut self.kills {
@@ -4424,7 +4437,25 @@ impl ScanNode {
         let (ents, rb, erow) = (&self.erb, &mut self.rb, &mut self.erow);
         let n = ents.len();
         let key = |i: usize| ents.get(i).1;
-        if !dense_keys(n, key, true) {
+        // (`fetch_dense_ref`'s test and match: each key's value read once as a number, the
+        // rows matched to the keys by their values, not their bytes compared.)
+        use crate::storage::keys::int_key_tail;
+        if n < 4 {
+            return Ok(false);
+        }
+        let head = |k: &[u8]| <[u8; 8]>::try_from(&k[..8]).ok();
+        let p0 = head(key(0));
+        let tail = |i: usize| int_key_tail(key(i)).expect("checked: an integer key");
+        let mut last = None;
+        for i in 0..n {
+            let k = key(i);
+            let Some(v) = int_key_tail(k) else { return Ok(false) };
+            if head(k) != p0 || last.is_some_and(|l| l >= v) {
+                return Ok(false);
+            }
+            last = Some(v);
+        }
+        if last.unwrap_or(0) - tail(0) >= 2 * n as u64 {
             return Ok(false);
         }
         let (first, end) = (key(0), prefix_end(key(n - 1)));
@@ -4440,6 +4471,9 @@ impl ScanNode {
             it.read_cols(read_mask(&self.plan, self.need.as_deref(), self.proj.as_deref(), self.am.is_some() || self.ios_cols.is_some()));
         }
         let mut external = false;
+        let (mut at, mut unmade) = (crate::storage::batch::RowCursor::default(), 0u64);
+        // (The rows matched to the keys by their values: the next key's, `want`.)
+        let mut want = tail(0);
         'fill: while erow.len() < n {
             let had = rb.len();
             match lazy {
@@ -4451,17 +4485,33 @@ impl ScanNode {
             }
             for i in had..rb.len() {
                 let k = rb.key(i);
-                while erow.len() < n && key(erow.len()) < k {
+                // (A row key of another shape in the range: the keys go `fetch_stored`'s way.)
+                let Some(r) = int_key_tail(k).filter(|_| head(k) == p0) else {
+                    external = true;
+                    break 'fill;
+                };
+                while want < r {
                     erow.push(NO_ROW);
+                    if erow.len() == n {
+                        break;
+                    }
+                    want = tail(erow.len());
                 }
-                if erow.len() < n && key(erow.len()) == k {
+                if erow.len() < n && want == r {
                     // (A row with values stored out of line: they're put back after all.)
                     // (A column block's rows have none.)
-                    if lz.row_of(i).is_none() && crate::storage::toast::has_external(rb.get(i).1) {
-                        external = true;
-                        break 'fill;
+                    match lz.row_from(i, &mut at) {
+                        Some(_) => unmade += 1,
+                        None if crate::storage::toast::has_external(rb.get(i).1) => {
+                            external = true;
+                            break 'fill;
+                        }
+                        None => {}
                     }
                     erow.push(i as u32);
+                    if erow.len() < n {
+                        want = tail(erow.len());
+                    }
                 }
                 if erow.len() == n {
                     break;
@@ -4476,6 +4526,7 @@ impl ScanNode {
             self.erow.clear();
             return Ok(false);
         }
+        DENSE_COL_ROWS.fetch_add(unmade, std::sync::atomic::Ordering::Relaxed);
         Ok(true)
     }
 
@@ -6975,6 +7026,34 @@ impl Node for ScanNode {
         self.par.as_mut().map_or(0, |p| std::mem::take(&mut p.skipped))
     }
 
+    fn has_flat(&self) -> bool {
+        self.par.as_ref().is_some_and(|p| p.flat()) && self.plan.filter.is_none() && self.plan.limit.is_none()
+    }
+
+    /// (A parallel scan's batch whole, counted where `next_par` counts its rows: the rows
+    /// read once a batch, the scan's end as there.)
+    fn next_flat(&mut self, ctx: &ExecCtx) -> Result<Option<(Vec<Value>, usize)>> {
+        ctx.check()?;
+        let Some(par) = self.par.as_mut() else {
+            return Err(crate::error::internal("a scan without batches was asked for one"));
+        };
+        match par.next_flat()? {
+            Some((vals, width, read)) => {
+                self.count_read(read as i64, ctx);
+                self.emitted += vals.len() / width;
+                Ok(Some((vals, width)))
+            }
+            None => {
+                let n = par.trailing() as i64;
+                self.count_read(n, ctx);
+                self.count_ios_vis(ctx);
+                // (A modelled heap's pages, as the serial scan's end prunes them.)
+                self.prune_to(self.nblocks, ctx);
+                Ok(None)
+            }
+        }
+    }
+
     fn next_item(&mut self, ctx: &ExecCtx) -> Result<Option<super::pipe::Item>> {
         if self.par.is_some() {
             return self.next_par(ctx);
@@ -7524,6 +7603,7 @@ impl ScanNode {
     fn each_picked_point_cols(&mut self, cols: &[u32], f: &mut dyn FnMut(super::Stored<'_>) -> Result<bool>, ctx: &ExecCtx) -> Result<()> {
         use crate::storage::point::Found;
         let (mut buf, picked) = (Vec::new(), (0..cols.len() as u32).collect::<Vec<u32>>());
+        let plain = self.col_plain(cols);
         let mut rows = self.cols_unsent(cols);
         loop {
             ctx.check()?;
@@ -7531,7 +7611,7 @@ impl ScanNode {
                 match found {
                     Found::Bytes(v) => self.one = Some((k, v)),
                     Found::Col(blk, row) => {
-                        self.pick_col(&k, &blk, row, cols, &picked, &mut buf, &mut rows, f, ctx)?;
+                        self.pick_col(&k, &blk, row, cols, &picked, plain, &mut buf, &mut rows, f, ctx)?;
                         debug_assert!(self.emitted <= 1, "a second visible row of a unique key");
                         if !cfg!(debug_assertions) {
                             self.end_point_range();
@@ -7566,9 +7646,12 @@ impl ScanNode {
     fn each_picked_cols(&mut self, cols: &[u32], f: &mut dyn FnMut(super::Stored<'_>) -> Result<bool>, ctx: &ExecCtx) -> Result<()> {
         let mut lz = crate::storage::batch::LazyRows::default();
         let (mut buf, picked) = (Vec::new(), (0..cols.len() as u32).collect::<Vec<u32>>());
+        let plain = self.col_plain(cols);
         // (Whether the rows go as rows decoded from their blocks: a column the wire writer
         // doesn't send from stored values, or the consumer turned a row's down.)
         let mut rows = self.cols_unsent(cols);
+        // (The rows are offered in the batch's order: each found from where the last was.)
+        let mut at = crate::storage::batch::RowCursor::default();
         loop {
             ctx.check()?;
             if !self.next_secondary_cols(&mut lz, ctx)? {
@@ -7577,8 +7660,8 @@ impl ScanNode {
             let (rb, one) = (std::mem::take(&mut self.rb), self.one.take());
             let r = match &one {
                 Some((k, v)) => self.pick(k, v, cols, f, ctx),
-                None => match lz.row_of(rb.pos()) {
-                    Some((blk, row)) => self.pick_col(rb.key(rb.pos()), blk, row, cols, &picked, &mut buf, &mut rows, f, ctx),
+                None => match lz.row_from(rb.pos(), &mut at) {
+                    Some((blk, row)) => self.pick_col(rb.key(rb.pos()), blk, row, cols, &picked, plain, &mut buf, &mut rows, f, ctx),
                     None => {
                         let (key, bytes) = rb.peek().expect("a row handed out");
                         self.pick(key, bytes, cols, f, ctx)
@@ -7594,6 +7677,14 @@ impl ScanNode {
     /// stored value in text format (`server::put_data_row_stored`: booleans, strings,
     /// integers, OIDs), so a column block's rows had better go decoded from the start (a
     /// guess either way costs only an offer turned down).
+    /// `pick_col`'s checks that don't depend on the block, made once per execution (a prepared
+    /// statement's each execution asks again): how many of a row's columns `cols` reach (a block
+    /// of fewer, rows stored before a column was added, has its rows made), and whether the
+    /// table's values may be compressed or out of line (`sizing::tracked`: they are put back).
+    fn col_plain(&self, cols: &[u32]) -> (u32, bool) {
+        (cols.iter().map(|&c| c + 1).max().unwrap_or(0), super::sizing::tracked(self.plan.table.oid))
+    }
+
     fn cols_unsent(&self, cols: &[u32]) -> bool {
         use crate::types::DataType as T;
         let t = &self.plan.table.columns;
@@ -7614,6 +7705,7 @@ impl ScanNode {
         row: u32,
         cols: &[u32],
         picked: &[u32],
+        (width, tracked): (u32, bool),
         buf: &mut Vec<u8>,
         rows: &mut bool,
         f: &mut dyn FnMut(super::Stored<'_>) -> Result<bool>,
@@ -7622,7 +7714,7 @@ impl ScanNode {
         let dir = blk.col_dir().expect("a column block");
         let d = &blk.data()[..];
         buf.clear();
-        if cols.iter().any(|&c| c >= dir.ncols) || super::sizing::tracked(self.plan.table.oid) {
+        if width > dir.ncols || tracked {
             blk.row_into(row, None, buf);
             return self.pick(key, buf, cols, f, ctx);
         }

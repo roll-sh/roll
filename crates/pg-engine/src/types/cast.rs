@@ -350,7 +350,42 @@ pub fn apply_typmod(v: Value, ty: &DataType, explicit: bool) -> Result<Value> {
 }
 
 /// Convert a non-null value from one type to another (the cast must be allowed).
+#[inline]
 pub fn cast_value(
+    v: Value,
+    from: &DataType,
+    to: &DataType,
+    ctx: &FormatCtx,
+    explicit: bool,
+) -> Result<Value> {
+    if let Some(w) = widened(&v, from, to) {
+        return Ok(w);
+    }
+    cast_value_any(v, from, to, ctx, explicit)
+}
+
+/// A number in a wider type that holds every value of its own (PostgreSQL's i2toi4, int28,
+/// int48, i2tof, i2tod, i4tod, ftod): no range to check, no typmod, nothing the session sets
+/// read. What `cast_value_here` gives for these, without its walk to them: a cast an
+/// aggregate's argument or a join key makes of every row (`sum(a::bigint)`). The type cast
+/// from is asked too, not the value alone: a made base type over one of these converts
+/// through text.
+#[inline]
+fn widened(v: &Value, from: &DataType, to: &DataType) -> Option<Value> {
+    use DataType as T;
+    Some(match (v, from, to) {
+        (Value::Int4(i), T::Int4, T::Int8) => Value::Int8(*i as i64),
+        (Value::Int2(i), T::Int2, T::Int8) => Value::Int8(*i as i64),
+        (Value::Int2(i), T::Int2, T::Int4) => Value::Int4(*i as i32),
+        (Value::Int4(i), T::Int4, T::Float8) => Value::Float8(*i as f64),
+        (Value::Int2(i), T::Int2, T::Float8) => Value::Float8(*i as f64),
+        (Value::Int2(i), T::Int2, T::Float4) => Value::Float4(*i as f32),
+        (Value::Float4(f), T::Float4, T::Float8) => Value::Float8(*f as f64),
+        _ => return None,
+    })
+}
+
+fn cast_value_any(
     v: Value,
     from: &DataType,
     to: &DataType,
