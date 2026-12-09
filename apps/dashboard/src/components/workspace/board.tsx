@@ -5,6 +5,7 @@ import { formatBytes } from "@/lib/roll-api";
 import { CARD_H, CARD_W, trafficWidth, type ResourceView, type TrafficLine } from "@/lib/workspace-resources";
 import type { Staged } from "@/lib/workspace-store";
 import { BoardField, curveAt, edgeCurve } from "./board-field";
+import { useNarrow } from "@/lib/use-narrow";
 
 /**
  * A card on the board: a placed resource (with its view), a staged one, the project's secrets, or
@@ -28,20 +29,6 @@ const BLEED = 320;
 const GLIDE = 220;
 const clampK = (k: number) => Math.min(MAX_K, Math.max(MIN_K, k));
 
-/** A phone's width: the canvas is a list there. */
-const NARROW = "(max-width: 639px)";
-
-export function useNarrow() {
-  const [narrow, setNarrow] = useState(false);
-  useEffect(() => {
-    const m = window.matchMedia(NARROW);
-    setNarrow(m.matches);
-    const on = () => setNarrow(m.matches);
-    m.addEventListener("change", on);
-    return () => m.removeEventListener("change", on);
-  }, []);
-  return narrow;
-}
 
 /** What a press on empty canvas shouldn't start from: a card, or anything of an overlay's that takes clicks. */
 const TAKEN = "[data-card], a, button, input, textarea, select";
