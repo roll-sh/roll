@@ -17,8 +17,9 @@ use code_sql::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-/// Wrong codes and the last step accepted, per seed (the secret row holding it): shared by every
-/// node, so a guesser gets no more tries by asking another.
+/// Wrong codes and the last step accepted, per seed (the secret row holding it, at its `version`:
+/// a new seed starts afresh): shared by every node, so a guesser gets no more tries by asking
+/// another.
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS totp_checks (
     secret_id TEXT PRIMARY KEY,
@@ -245,10 +246,12 @@ impl Secrets {
     }
 
     /// Check a one-time code against a TOTP key's seed (`POST …/secrets/{key}/totp/verify`):
-    /// `{valid}`, never the seed or the code it expected. Needs `write` on the key: a check that
-    /// reveals nothing still lets whoever may ask it guess, which only someone who could set the
-    /// seed may. Wrong codes lock the seed after [`FAILURES_MAX`] in [`LOCK_MS`] (429), a code
-    /// already accepted (or one older than it) is refused, and every check is audited as
+    /// `{valid}`, never the seed or the code it expected. Needs `write` on the key, both where it's
+    /// asked and where its seed is set (a base's or an import's): a check that reveals nothing
+    /// still lets whoever may ask it guess, and locks the seed for everyone, which only someone who
+    /// could set the seed may. Wrong codes lock the seed after [`FAILURES_MAX`] in [`LOCK_MS`]
+    /// (429), a code already accepted (or one older than it) is refused, both until a new seed is
+    /// set, and every check is audited as
     /// `secrets.totp_verify` without the code. An untrusted caller never reaches a protected
     /// environment's seed (`caller_for`, `Secrets::untrusted`).
     pub fn verify_totp(&self, project: &str, slug: &str, path: &str, key: &str, code: &VerifyCode, caller: &Caller) -> Result<Verified> {
@@ -260,14 +263,27 @@ impl Secrets {
         if !(6..=8).contains(&code.len()) || !code.bytes().all(|b| b.is_ascii_digit()) {
             return Err(Error::BadRequest("a one-time code is 6–8 digits".into()));
         }
-        let (secret_id, seed, problems, leases) = self.entry_value(project, slug, &path, key, true, &narrowed, Action::Write)?;
+        let (stored, seed, problems, leases) = self.entry_value(project, slug, &path, key, true, &narrowed, Action::Write)?;
         // Nothing a read issued (a dynamic link's lease) outlives a check.
         for lease in &leases {
             self.revoke_leases_where("id = ?", lease);
         }
+        let set_at = Scope::at(&stored.project, &stored.environment, &stored.path).key(key);
+        if !caller.allows(Action::Write, &set_at) || !narrowed.allows(Action::Write, &set_at) {
+            let there = if stored.project == project { format!("{}:{}", stored.environment, stored.path) } else { format!("project {}'s {}:{}", stored.project, stored.environment, stored.path) };
+            return Err(Error::Forbidden(format!("{key}'s seed is set in {there}: checking its codes needs write there, as setting it does")));
+        }
+        let (secret_id, version) = (stored.id, stored.version);
         let now = self.db.now_ms()?;
         let locked = |failures: i64, from: i64| failures >= FAILURES_MAX && from > now - LOCK_MS;
-        let throttle = |c: &code_sql::Conn<'_>| c.query_row("SELECT failures, failures_from, used_step FROM totp_checks WHERE secret_id = ?", [&secret_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?))).optional();
+        // What this seed's checks counted: a row of an older seed counts nothing.
+        let throttle = |c: &code_sql::Conn<'_>| {
+            c.query_row("SELECT failures, failures_from, used_step, version FROM totp_checks WHERE secret_id = ?", [&secret_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<i64>>(3)?))
+            })
+            .optional()
+            .map(|r| r.filter(|(.., v)| *v == Some(version)).map(|(f, from, used, _)| (f, from, used)))
+        };
         let too_many = || Error::TooMany(format!("too many wrong codes for {key}: try again in {} minutes", LOCK_MS / 60_000));
         // Before the seed is parsed: a locked seed costs a guesser's checks nothing more.
         if self.db.read(throttle)?.is_some_and(|(f, from, _)| locked(f, from)) {
@@ -301,9 +317,9 @@ impl Secrets {
                 None => (Outcome::Wrong, failures + 1, used),
             };
             c.execute(
-                "INSERT INTO totp_checks (secret_id, project_id, failures, failures_from, used_step) VALUES (?, ?, ?, ?, ?)
-                 ON CONFLICT (secret_id) DO UPDATE SET failures = excluded.failures, failures_from = excluded.failures_from, used_step = excluded.used_step",
-                params![secret_id, project, failures, from, used],
+                "INSERT INTO totp_checks (secret_id, project_id, failures, failures_from, used_step, version) VALUES (?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (secret_id) DO UPDATE SET failures = excluded.failures, failures_from = excluded.failures_from, used_step = excluded.used_step, version = excluded.version",
+                params![secret_id, stored.project, failures, from, used, version],
             )?;
             Ok(outcome)
         })?;

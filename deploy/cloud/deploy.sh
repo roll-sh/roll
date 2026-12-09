@@ -3,10 +3,11 @@
 # (.github/workflows/deploy.yml) runs it; so can you, with AWS credentials for the stack.
 #
 #   deploy.sh push [tag]      build the image for linux/arm64 and push it to ECR (default tag:
-#                             the commit; skipped if it's there already)
+#                             the commit; skipped if it's there already), then its dashboard
+#                             assets to the bucket
 #   deploy.sh deploy [tag]    canary (one node of the new version) → bake → replace the fleet one
 #                             node at a time → canary to 0. Any failure puts the previous
-#                             revision back.
+#                             revision back. The image's dashboard assets are in the bucket first.
 #   deploy.sh rollback [td]   put back the revision the last deploy replaced (or the task
 #                             definition ARN given), canary to 0
 #   deploy.sh current         the image tag the fleet runs (pass it as ImageTag to stack updates)
@@ -53,6 +54,7 @@ outputs() {
   ALARMS=$(out DeployAlarms)
   SUPPLIED=$(out SuppliedSecrets)
   NODE_LOGS=$(out NodeLogGroup)
+  BUCKET=$(out DataBucket)
   [ -n "$CLUSTER" ] && [ -n "$REPO" ] || die "stack $STACK has no outputs (is it created?)"
 }
 
@@ -64,21 +66,88 @@ image_of() {
 }
 default_tag() { git rev-parse HEAD 2>/dev/null || die "no tag given and not in a git checkout"; }
 image_exists() { aws ecr describe-images --repository-name "${REPO#*/}" --image-ids "imageTag=$1" >/dev/null 2>&1; }
+ecr_login() { aws ecr get-login-password | docker login --username AWS --password-stdin "${REPO%%/*}" >/dev/null; }
+# The buildx builder: `push` sets one with registry caches; elsewhere the default one does.
+BUILDER=()
+
+# ── the dashboard's assets in the bucket ──
+# While a deploy rolls (the canary's bake too), a page of the new build reaches nodes still on the
+# old one, which have never seen its chunks: they fetch them from s3://<bucket>/dashboard/assets/
+# (apps/dashboard/assets.mjs). So every build's own assets are there before anything rolls, with
+# dashboard/builds/<tag> listing them, written last. The bucket forgets both after 30 days.
+ASSETS_PREFIX=dashboard/assets/
+BUILDS_PREFIX=dashboard/builds/
+# A list older than this is uploaded again, so nothing it names expires before it does.
+ASSETS_FRESH_DAYS=25
+
+# Whether the dashboards of task definition $1 read the bucket (ROLL_DASHBOARD_ASSETS_BUCKET): a
+# stack from before that gives deploys no right to write there either.
+assets_wanted() {
+  aws ecs describe-task-definition --task-definition "$1" --output json |
+    jq -e '[.taskDefinition.containerDefinitions[] | select(.name == "dashboard") | .environment[]? | select(.name == "ROLL_DASHBOARD_ASSETS_BUCKET")] | length > 0' >/dev/null
+}
+
+# Image tag $1's own dashboard assets (the image lists them in /opt/roll/dashboard/builds/<tag>)
+# to the bucket, then their list. Read from the image in ECR: exactly what its nodes serve.
+upload_assets() {
+  local tag=$1 tmp name n=0
+  tmp=$(mktemp -d)
+  printf 'FROM %s AS image\nFROM scratch\nCOPY --from=image /opt/roll/dashboard/dist/client/assets /assets\nCOPY --from=image /opt/roll/dashboard/builds /builds\n' "$REPO:$tag" |
+    docker buildx build "${BUILDER[@]}" --platform linux/arm64 --output "type=local,dest=$tmp/image" -
+  mkdir -p "$tmp/own"
+  if [ -s "$tmp/image/builds/$tag" ]; then
+    while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      cp "$tmp/image/assets/$name" "$tmp/own/"
+      n=$(( n + 1 ))
+    done <"$tmp/image/builds/$tag"
+  else
+    log "$tag lists no assets of its own: uploading every one it carries"
+    cp "$tmp/image/assets/"* "$tmp/own/"
+    n=$(find "$tmp/own" -type f | wc -l)
+  fi
+  (( n > 0 )) || die "$REPO:$tag carries no dashboard assets"
+  aws s3 cp --recursive --only-show-errors "$tmp/own" "s3://$BUCKET/$ASSETS_PREFIX"
+  (cd "$tmp/own" && ls) >"$tmp/list"
+  aws s3 cp --only-show-errors "$tmp/list" "s3://$BUCKET/$BUILDS_PREFIX$tag"
+  rm -rf "$tmp"
+  log "uploaded $n dashboard assets of $tag to s3://$BUCKET/$ASSETS_PREFIX"
+}
+
+# Makes sure image tag $1's dashboard assets are in the bucket, if the dashboards of task
+# definition $2 (the fleet's) read it. Nothing to do when its list is there and fresh.
+ensure_assets() {
+  local tag=$1 td=$2 head age
+  if ! assets_wanted "$td"; then
+    log "the fleet's dashboards don't read assets from the bucket (a stack from before it): not uploading $tag's"
+    return 0
+  fi
+  if head=$(aws s3api head-object --bucket "$BUCKET" --key "$BUILDS_PREFIX$tag" --output json 2>/dev/null); then
+    age=$(jq -r '(now - (.LastModified | sub("\\.[0-9]+"; "") | sub("[+-][0-9]{2}:[0-9]{2}$"; "Z") | fromdateiso8601)) / 86400 | floor' <<<"$head" 2>/dev/null) || age=$ASSETS_FRESH_DAYS
+    if (( age < ASSETS_FRESH_DAYS )); then
+      log "$tag's dashboard assets are in the bucket"
+      return 0
+    fi
+  fi
+  ecr_login
+  upload_assets "$tag"
+}
 
 # ── push ──
 cmd_push() {
   outputs
-  local tag=${1:-$(default_tag)} registry=${REPO%%/*}
+  local tag=${1:-$(default_tag)} live
+  live=$(task_def_of "$SERVICE")
   if image_exists "$tag"; then
     log "$REPO:$tag is already in ECR"
+    ensure_assets "$tag" "$live"
     return 0
   fi
-  aws ecr get-login-password | docker login --username AWS --password-stdin "$registry" >/dev/null
+  ecr_login
   # Registry caches need BuildKit in a container (the workflow's setup-buildx-action makes one).
-  local builder=()
   if [ "$(docker buildx inspect 2>/dev/null | awk '/^Driver:/ { print $2; exit }')" = docker ]; then
     docker buildx inspect roll-cloud >/dev/null 2>&1 || docker buildx create --name roll-cloud --driver docker-container >/dev/null
-    builder=(--builder roll-cloud)
+    BUILDER=(--builder roll-cloud)
   fi
   local jobs=()
   [ -z "${CARGO_BUILD_JOBS:-}" ] || jobs=(--build-arg "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS")
@@ -96,7 +165,7 @@ cmd_push() {
     log "no dashboard-assets image yet: this build carries its own assets only"
   fi
   log "building $REPO:$tag (linux/arm64)"
-  docker buildx build "${builder[@]}" "${jobs[@]}" "${history[@]}" --platform linux/arm64 \
+  docker buildx build "${BUILDER[@]}" "${jobs[@]}" "${history[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" \
     --build-arg "ROLL_COMMIT=$tag" --build-arg "ROLL_COMMITTED_AT=$made" \
     --cache-from "type=registry,ref=$CACHE:main" \
@@ -106,15 +175,17 @@ cmd_push() {
   log "pushed $REPO:$tag"
   # roll-fetch, beside customer code in isolated tasks (the runner templates use fetch-<tag>);
   # its layers come from the build above.
-  docker buildx build "${builder[@]}" "${jobs[@]}" --platform linux/arm64 \
+  docker buildx build "${BUILDER[@]}" "${jobs[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" --target fetch \
     --cache-from "type=registry,ref=$CACHE:main" \
     --label "org.opencontainers.image.revision=$tag" \
     -t "$REPO:fetch-$tag" --push "$root"
   log "pushed $REPO:fetch-$tag"
+  # Before any deploy of it: a page of this build on a node of an older one gets its chunks there.
+  ensure_assets "$tag" "$live"
   # The assets this image carries, for the next build to carry forward. Only after the image is
   # pushed: a build that failed never drops the last builds' assets.
-  docker buildx build "${builder[@]}" "${jobs[@]}" "${history[@]}" --platform linux/arm64 \
+  docker buildx build "${BUILDER[@]}" "${jobs[@]}" "${history[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" --target dashboard-assets \
     --cache-from "type=registry,ref=$CACHE:main" \
     --build-arg "ROLL_COMMIT=$tag" \
@@ -254,6 +325,9 @@ cmd_deploy() {
     log "$SERVICE already runs $image"
     return 0
   fi
+  # The old nodes serve the new build's chunks from the bucket, from the canary's first page on.
+  # `push` put them there; a tag deployed by hand that it didn't (or a month ago) gets them now.
+  ensure_assets "$tag" "$prev"
   # Never start while an alarm is in ALARM; wait for it to clear (one the last deploy left, say)
   # rather than fail, up to ALARM_WAIT. While the tcp-resets alarm still counts the health checks
   # of instances without a node (a stack from before #1337), also wait until there are none: the

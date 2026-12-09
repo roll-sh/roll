@@ -450,6 +450,9 @@ const PERIOD_MAX: u64 = 100 * 365 * 86_400;
 /// How long the sweeper's claim on a due key holds before another node may take it (an RSA-4096
 /// version takes seconds to make).
 const ROTATE_CLAIM_MS: i64 = 10 * 60_000;
+/// A scheduled rotation that failed is tried again after an hour, doubling, never later than the
+/// key's period.
+const ROTATE_RETRY_MS: i64 = 3_600_000;
 /// Who rotates a key on its schedule, in the audit log.
 const AUTO_ROTATION: &str = "roll:transit-auto-rotate";
 
@@ -658,7 +661,7 @@ impl Secrets {
             }
             stored.push(next.clone());
             let next_at = next_rotation(period.unwrap_or(0).max(0) as u64, now);
-            c.execute("UPDATE transit_keys SET versions = ?, next_rotation = ?, rotate_claim = NULL WHERE id = ?", params![serde_json::to_string(&stored).expect("JSON"), next_at, id])?;
+            c.execute("UPDATE transit_keys SET versions = ?, next_rotation = ?, rotate_claim = NULL, rotate_failures = 0, rotate_error = NULL WHERE id = ?", params![serde_json::to_string(&stored).expect("JSON"), next_at, id])?;
             audit::record(c, self.keys()?, project, caller, "transit.rotate", None, None, &[], summary, now)?;
             Ok(true)
         })
@@ -733,10 +736,41 @@ impl Secrets {
             Ok(Some(c.query_row("SELECT project_id, name, auto_rotate_period FROM transit_keys WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?.unwrap_or(0))))?))
         })?;
         let Some((project, name, period)) = claimed else { return Ok(false) };
-        let (latest, kind) = self.transit_open(&project, &name).map(|o| (o.latest_version(), o.kind))?;
-        let next = self.transit_version(&project, id, latest + 1, kind, None)?;
-        let summary = format!("rotated encryption key {name} on its schedule (every {}), version {}", period_words(period.max(0) as u64), next.v);
-        self.transit_push(&project, id, &name, latest, &next, Some(now), &Caller::consumer(AUTO_ROTATION), &summary)
+        let rotated = (|| {
+            let (latest, kind) = self.transit_open(&project, &name).map(|o| (o.latest_version(), o.kind))?;
+            let next = self.transit_version(&project, id, latest + 1, kind, None)?;
+            let summary = format!("rotated encryption key {name} on its schedule (every {}), version {}", period_words(period.max(0) as u64), next.v);
+            self.transit_push(&project, id, &name, latest, &next, Some(now), &Caller::consumer(AUTO_ROTATION), &summary)
+        })();
+        if let Err(e) = &rotated {
+            self.rotation_failed(id, now, period, e)?;
+        }
+        rotated
+    }
+
+    /// A scheduled rotation that failed (its project gone, the customer's key refused, a damaged
+    /// version): it's tried again after a backoff, said in health, rather than at every pass.
+    /// Only while this pass still holds the claim.
+    fn rotation_failed(&self, id: &str, claim: i64, period: i64, e: &Error) -> Result<()> {
+        let at = self.db.now_ms()?;
+        let why: String = e.to_string().chars().take(300).collect();
+        self.db.write(|c| {
+            let failures: i64 = c.query_row("SELECT COALESCE(rotate_failures, 0) FROM transit_keys WHERE id = ? AND rotate_claim = ?", params![id, claim], |r| r.get(0)).optional()?.unwrap_or(0);
+            let wait = ROTATE_RETRY_MS.saturating_mul(1 << failures.clamp(0, 20)).min(period.max(1).saturating_mul(1000)).max(ROTATE_RETRY_MS);
+            c.execute(
+                "UPDATE transit_keys SET rotate_claim = NULL, rotate_failures = ?, rotate_error = ?, next_rotation = ? WHERE id = ? AND rotate_claim = ?",
+                params![failures + 1, why, at + wait, id, claim],
+            )
+        })?;
+        Ok(())
+    }
+
+    /// The project's keys whose scheduled rotation failed last time and still rotate on a schedule
+    /// (health): `(name, why, next try)`.
+    pub(crate) fn transit_rotations_failing(&self, project: &str) -> Result<Vec<(String, String, i64)>> {
+        Ok(self.db.read(|c| {
+            c.query("SELECT name, rotate_error, COALESCE(next_rotation, 0) FROM transit_keys WHERE project_id = ? AND rotate_error IS NOT NULL AND next_rotation IS NOT NULL ORDER BY name", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        })?)
     }
 
     /// Delete a key for good: what it encrypted can't be decrypted again. `confirm` repeats its name.

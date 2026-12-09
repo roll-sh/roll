@@ -454,7 +454,7 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     if pick.picks() {
         let mut known: Vec<String> = tools::all().iter().map(|t| t.name.to_string()).collect();
         known.extend(m.sets.iter().flat_map(|s| s.tools()).filter_map(|t| t["name"].as_str().map(str::to_string)));
-        known.push(find::NAME.to_string());
+        known.extend([find::NAME, search::FIND].map(str::to_string));
         let mut unknown = pick.unknown(&known);
         // An upstream's tool (`<upstream>__<tool>`) is known only once the caller is: picked or
         // dropped here, it's listed only if the gateway offers it.
@@ -1174,6 +1174,12 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                 // Search mode lists the tools this token ran lately too, so its everyday calls take
                 // no search first (each still only if it may use it now).
                 let mut tools = if ctx.search { ctx.search_tools(&used_lately(ctx).await) } else { ctx.tools() };
+                // On the whole list too: the model's way to roll's workflows, which clients offer
+                // only as slash commands a person types.
+                if !ctx.search && ctx.pick.keeps(search::FIND) {
+                    let def = search::definition(&search::products(&tools), false);
+                    tools.push(def);
+                }
                 // In search mode too: finding a resource by name is what a client with few tools needs.
                 if ctx.pick.keeps(find::NAME) {
                     let mut def = find::definition();
@@ -1221,8 +1227,8 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                     // A retry's answers to an input request are an object keyed by request, each an
                     // answer object (SEP-2322).
                     rpc_error(id, -32602, "inputResponses is an object of the answers (each an object), keyed by each input request's name")
-                } else if ctx.search && name == search::FIND {
-                    rpc_result(id, search::find(&ctx.tools(), &args))
+                } else if name == search::FIND && (ctx.search || ctx.pick.keeps(search::FIND)) {
+                    rpc_result(id, search::find(&ctx.tools(), ctx.search, &args))
                 } else if !args.is_object() {
                     rpc_error(id, -32602, "arguments must be an object")
                 } else if name == find::NAME && ctx.pick.keeps(find::NAME) {
@@ -1463,6 +1469,10 @@ fn caller_key(ctx: &Ctx) -> String {
 /// renders it), in the order asked. A name it can't use is left out, as an unknown one is.
 fn resolve_tools(ctx: &Ctx, names: &[String]) -> Vec<Value> {
     let mut all = ctx.tools();
+    if ctx.pick.keeps(search::FIND) {
+        let def = search::definition(&search::products(&all), false);
+        all.push(def);
+    }
     if ctx.pick.keeps(find::NAME) {
         all.push(find::definition());
     }
@@ -1791,14 +1801,21 @@ fn instructions(ctx: &Ctx) -> Value {
             g.name
         ),
     };
+    // A client offers prompts only as slash commands a person types: the model gets them through
+    // roll_find_tools, wherever the connection has it.
+    let workflows = if ctx.search || ctx.pick.keeps(search::FIND) {
+        format!("call {} with what the user wants (workflows come first in its answer), then call it with {{\"workflow\": its name, \"arguments\": {{…}}}} for that workflow's steps, and follow them", search::FIND)
+    } else {
+        "a client offers them as prompts".to_string()
+    };
     // The token's name is a person's: what it might hide stays visible.
     json!(visible(&format!(
         "roll: serverless Postgres (postgres_), Redis (redis_), S3 storage (storage_), Kafka streams (streams_), queues (queues_), tasks and \
 crons (tasks_), NoSQL (nosql_), Elasticsearch-compatible search (search_), app hosting with deploys, logs and domains (apps_), preview \
 environments (previews_), secrets and environment variables (secrets_), source control (code_) and coding agents (agents_), grouped into \
 workspace projects (workspace_) with access tokens (access_). When the user asks to deploy, debug a failing app, change a database, \
-rotate a secret, check a preview, tune search or work in a repo, look for roll's tools by those prefixes; workflows (prompts) walk the \
-common tasks. Tools are named <product>_<verb>. Ids are each product's own (Postgres projects prj_…, Redis rdb_…, streams st_…, buckets by name, repos owner/name). \
+rotate a secret, check a preview, tune search or work in a repo, look for roll's tools by those prefixes; roll's workflows walk the \
+common tasks step by step: {workflows}. Tools are named <product>_<verb>. Ids are each product's own (Postgres projects prj_…, Redis rdb_…, streams st_…, buckets by name, repos owner/name). \
 Given a name (\"the checkout database\") or a roll dashboard link instead of an id, call roll_find: it answers the id and the tool that reads it. \
 If a tool gets in your way (wrong, missing, confusing), tell roll's operator with access_send_feedback. \
 {who} Some actions ask a person first: such a call waits up to a minute, then returns status \"approval_pending\" with an approval id and a link. \

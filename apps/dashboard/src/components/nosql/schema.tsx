@@ -57,7 +57,7 @@ export function SchemaTab({
       <Panel
         title="Keyspaces"
         aside={
-          <button onClick={reload} disabled={loading} className="p-1 text-subtle hover:text-fg" title="Reload schema" aria-label="Reload schema">
+          <button onClick={reload} disabled={loading} className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg" title="Reload schema" aria-label="Reload schema">
             {loading ? <HorizonMark state="thinking" size={14} interactive={false} /> : <RefreshCw className="size-3.5" />}
           </button>
         }

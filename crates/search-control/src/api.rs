@@ -1908,10 +1908,24 @@ async fn link_stream(State(c): State<AppState>, caller: Caller, Path(id): Path<S
     Ok((StatusCode::CREATED, Json(c.link_stream(&id, crate::streams::Linker { maker, acting }, b).await?)))
 }
 
-/// The cluster's push export over OTLP (`crate::exports`), with each stream's state; never its
-/// headers' values or its URL's query.
-async fn export(State(c): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
-    Ok(Json(c.export(&id).await?))
+/// Which export target a call is about (`crate::exports`; `default` when none is named). Any
+/// other parameter is refused, so a misspelt `target` never acts on `default`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TargetQuery {
+    target: Option<String>,
+}
+
+impl TargetQuery {
+    fn name(&self) -> Result<String, ControlError> {
+        crate::exports::target_name(self.target.as_deref())
+    }
+}
+
+/// The cluster's push export over OTLP (`crate::exports`): every target with each stream's
+/// state, and the one `?target=` names as `export`; never its headers' values or its URL's query.
+async fn export(State(c): State<AppState>, Path(id): Path<String>, Query(q): Query<TargetQuery>) -> ApiResult<Value> {
+    Ok(Json(c.export(&id, &q.name()?).await?))
 }
 
 /// Sets the export (the gate asks admin: it sends the cluster's slow log and audit out of roll).
@@ -1919,29 +1933,31 @@ async fn export(State(c): State<AppState>, Path(id): Path<String>) -> ApiResult<
 /// it has stay only on the same collector (scheme, host, port; a new path keeps them, so a
 /// gateway that tells tenants apart by path needs them given again); another collector needs its
 /// own.
-async fn set_export(State(c): State<AppState>, caller: Caller, Path(id): Path<String>, ext: Extensions, Json(b): Json<crate::exports::NewExport>) -> ApiResult<Value> {
+async fn set_export(State(c): State<AppState>, caller: Caller, Path(id): Path<String>, Query(q): Query<TargetQuery>, ext: Extensions, Json(b): Json<crate::exports::NewExport>) -> ApiResult<Value> {
+    let target = q.name()?;
     let person = caller.user().or_else(|| ext.get::<roll_auth::SignedIn>().map(|s| s.user.as_str()));
     let made_by = match (person, ext.get::<roll_auth::Grant>()) {
         (Some(u), _) => u.to_string(),
         (None, Some(g)) => format!("{}{}", crate::alerts::OPERATOR_TOKEN, g.id),
         (None, None) => crate::remotes::OPERATOR.to_string(),
     };
-    Ok(Json(c.set_export(&id, &made_by, b).await?))
+    Ok(Json(c.set_export(&id, &target, &made_by, b).await?))
 }
 
-async fn delete_export(State(c): State<AppState>, Path(id): Path<String>) -> Result<StatusCode, ControlError> {
-    c.delete_export(&id).await?;
+async fn delete_export(State(c): State<AppState>, Path(id): Path<String>, Query(q): Query<TargetQuery>) -> Result<StatusCode, ControlError> {
+    c.delete_export(&id, &q.name()?).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The cluster admin's call: one stream past the batch it holds, which the collector never gets.
-async fn skip_export(State(c): State<AppState>, Path((id, stream)): Path<(String, String)>) -> ApiResult<Value> {
-    Ok(Json(c.skip_export(&id, &stream).await?))
+/// The cluster admin's call: one stream of a target past the batch it holds, which the collector
+/// never gets.
+async fn skip_export(State(c): State<AppState>, Path((id, stream)): Path<(String, String)>, Query(q): Query<TargetQuery>) -> ApiResult<Value> {
+    Ok(Json(c.skip_export(&id, &q.name()?, &stream).await?))
 }
 
-/// Queues a test record to the collector; the export's worker sends it at once.
-async fn test_export(State(c): State<AppState>, Path(id): Path<String>) -> Result<(StatusCode, Json<Value>), ControlError> {
-    Ok((StatusCode::ACCEPTED, Json(c.test_export(&id).await?)))
+/// Queues a test record to a target's collector; the export's worker sends it at once.
+async fn test_export(State(c): State<AppState>, Path(id): Path<String>, Query(q): Query<TargetQuery>) -> Result<(StatusCode, Json<Value>), ControlError> {
+    Ok((StatusCode::ACCEPTED, Json(c.test_export(&id, &q.name()?).await?)))
 }
 
 #[derive(Deserialize)]

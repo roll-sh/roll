@@ -19,6 +19,10 @@ import { useFollowScope } from "@/lib/org-scope";
 /** How many past months the statements list reads. */
 const PAST_MONTHS = 12;
 
+/** Back from Checkout before Stripe's webhook: the summary read again this often, this many times. */
+const CHECKOUT_EVERY_MS = 2000;
+const CHECKOUT_READS = 15;
+
 /** Where Checkout and the portal go: a module object, so tests watch it instead of leaving the page. */
 export const leave = { to: (url: string) => window.location.assign(url) };
 
@@ -96,6 +100,24 @@ function Ready({
   const [current, setCurrent] = useState<Statement | null>(null);
   const [past, setPast] = useState<Statement[] | null>(null);
   const { busy, error, run } = useAction(async () => {});
+  // Back from Stripe's Checkout (`?checkout=done`): Stripe's webhook can land after the person
+  // does, so until the plan says subscribed it's read again for a while. Said either way.
+  const [paid] = useState(() => typeof window !== "undefined" && new URLSearchParams(window.location.search).get("checkout") === "done");
+  useEffect(() => {
+    if (!paid) return;
+    window.history.replaceState(window.history.state, "", window.location.pathname);
+  }, [paid]);
+  useEffect(() => {
+    if (!paid || summary.subscribed) return;
+    let tries = 0;
+    const t = setInterval(() => {
+      if (++tries > CHECKOUT_READS) return clearInterval(t);
+      billingApi.summary(owner).then((s) => s.subscribed && onSummary(s), () => {});
+    }, CHECKOUT_EVERY_MS);
+    return () => clearInterval(t);
+    // `owner` is new each render; its key is the account.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paid, summary.subscribed]);
 
   useEffect(() => {
     if (!manages) return;
@@ -131,6 +153,11 @@ function Ready({
       who={org ? <Portrait name={org.name} size={36} org /> : null}
       aside={org && <Link href={`/${org.name}?tab=settings`} className="text-[12.5px] text-muted hover:text-fg">Organisation settings</Link>}
     >
+      {paid && (
+        <p role="status" className="rise mb-3 rounded-xl border border-line bg-panel px-4 py-3 text-[13px]">
+          {summary.subscribed ? `You're on ${summary.plan_name} now.` : "Payment taken. The plan changes here as soon as Stripe tells roll, usually within seconds."}
+        </p>
+      )}
       <States summary={summary} now={now} manages={manages} onPortal={portal} />
       <div className="grid items-start gap-3 lg:grid-cols-12">
         <div className="flex min-w-0 flex-col gap-3 lg:col-span-8">

@@ -2236,6 +2236,13 @@ export function createCodeApi(
      */
     githubAuthorize: (owner: string, returnTo: string) =>
       call<{ url: string }>("POST", "/v1/code/github/me/authorize", { owner, return_to: returnTo }),
+    /**
+     * Where to send the browser to install the App, or change what an installation reaches (the
+     * same cookie as `githubAuthorize`). GitHub's setup redirect comes back to `returnTo` with
+     * `github=installed`, or `github=requested` when an organisation's owners must approve it.
+     */
+    githubInstall: (owner: string, returnTo: string) =>
+      call<{ url: string }>("POST", "/v1/code/github/me/install", { owner, return_to: returnTo }),
     githubDisconnect: async (owner: string): Promise<void> => {
       await call<null>("DELETE", `/v1/code/github/me${qs({ owner })}`);
     },
