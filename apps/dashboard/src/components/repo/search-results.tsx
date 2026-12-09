@@ -46,7 +46,7 @@ export function SearchResults({
       {files.map((f) => (
         <section key={f.path} className="overflow-hidden rounded-xl border border-line bg-panel">
           <h3 className="border-b border-line px-4 py-2 font-mono text-[12px]">
-            <Link href={blobHref(repo, rev, f.path)} className="text-fg hover:text-accent">
+            <Link href={blobHref(repo, rev, f.path)} className="inline-flex min-h-6 items-center text-fg hover:text-accent">
               {f.path}
             </Link>
             <span className="ml-2 text-subtle">{f.matches.length}</span>
