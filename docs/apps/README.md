@@ -7288,14 +7288,27 @@ database, never production's:
   services' `pv-<id>` environments (the environment PUT's own field, the operator's only, or
   `access.untrusted`), and `true` on none. It fails closed: a preview never told, a public one
   included, is refused (403), and `access: null` never clears what was said. A fork's code would
-  read the data. A template preview has no backups of its own, so a restore from one is a 409.
+  read the data. The check goes by the `pv-` name, not by `ephemeral`: a preview's environment a
+  person kept (`ephemeral: false`) is still refused, and a person's own ephemeral environment that
+  isn't a preview's is seeded as any environment is. A template preview has no backups of its
+  own, so a restore from one is a 409.
+- **Trust that drops takes the data.** A restore from another environment into a `pv-`
+  environment is recorded. When roll previews says `untrusted: true` of a preview, each of its
+  environments seeded that way is deleted before the PUT answers, so the untrusted head never runs
+  beside the data; the previews that link a template make theirs again, empty. One whose service
+  another node owns is deleted there by its pass, and the PUT answers 409 until it's gone.
+- **Only roll previews turns one ephemeral.** An existing environment of a template that isn't
+  ephemeral holds its own data and backups, so only the operator (roll previews) makes it
+  ephemeral (403 for anyone else), and a template's production never is (400).
 - **Capped.** Each runs a database of its own (up to 1 CPU and 1 GiB while awake, and its volume
   on the node's disk), so a project has at most 5 open at once (`ROLL_APPS_TEMPLATE_PREVIEWS`). A
   preview past it is refused before anything is made: 409 `limit_reached`, saying how many are
   open and the cap. Close a preview first. The write that makes each one counts them, so two
-  previews at once can't both pass. With 0, none is made: a linking preview comes up without the
-  database (its log says so, and its variables are left out), and a template's own `pv-<id>`
-  environment (roll previews makes one for each catalog service) is a 409.
+  previews at once can't both pass. With 0, none runs and the previews still come up: a linking
+  preview goes without the database (its log says so, and its variables are left out), and a
+  template's own `pv-<id>` environment (roll previews makes one for each catalog service) is made
+  plainly, with no passwords, and a deploy into it is answered `inactive` ("skipped"), with
+  nothing started.
 
 roll previews (`crates/rolld/src/previews/services.rs`): its `PUT` and deploy of each service's
 `pv-<id>` environment make the template previews, and its `DELETE` of them closes them. It sends

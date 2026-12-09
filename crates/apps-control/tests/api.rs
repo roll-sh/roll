@@ -2651,7 +2651,7 @@ async fn the_mysql_template_makes_a_private_database_a_link_reaches() {
 /// closed); and a project's template previews are capped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_preview_gets_a_database_of_its_own_from_a_template_it_links() {
-    let w = world_full(|cfg| cfg.template_previews = 3, true, |_| {}).await;
+    let w = world_full(|cfg| cfg.template_previews = 4, true, |_| {}).await;
     let (_, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" }))).await;
     let id = db["id"].as_str().unwrap().to_string();
     settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
@@ -2721,10 +2721,18 @@ async fn a_preview_gets_a_database_of_its_own_from_a_template_it_links() {
     call(&w.api, "POST", &format!("{}/sleep", pv(&app_id, "pv-1")), Some(json!({}))).await;
     let (_, dbpv) = call(&w.api, "GET", &pv(&id, "pv-1"), None).await;
     assert!(dbpv["instances"].as_array().unwrap().iter().all(|i| i["state"] != "running"), "{dbpv}");
-    // A fourth open preview's database is past the project's cap: refused, nothing made.
+    // A person's own ephemeral environment (not a preview's) is seeded as any is.
+    assert_eq!(call(&w.api, "PUT", &pv(&id, "qa"), Some(json!({"ephemeral": true}))).await.0, StatusCode::OK);
+    let (st, r) = call(&w.api, "POST", &format!("{}/volume/backups/latest/restore", pv(&id, "qa")), Some(json!({"from": "production"}))).await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    // A fifth open one is past the project's cap: refused, nothing made.
     let (st, e) = operator("PUT", pv(&app_id, "pv-4"), json!({"ephemeral": true})).await;
     assert_eq!((st, &e["code"]), (StatusCode::CONFLICT, &json!("limit_reached")), "{e}");
     assert_eq!(call(&w.api, "GET", &pv(&app_id, "pv-4"), None).await.0, StatusCode::NOT_FOUND);
+    // A template's production is never ephemeral, and only roll previews makes an existing
+    // environment of it so.
+    assert_eq!(call(&w.api, "PUT", &pv(&id, "production"), Some(json!({"ephemeral": true}))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(operator("PUT", pv(&id, "production"), json!({"ephemeral": true})).await.0, StatusCode::BAD_REQUEST);
     // Deleted once the preview that linked it is: the pass, and nothing of it backed up.
     assert_eq!(call(&w.api, "DELETE", &pv(&app_id, "pv-1"), None).await.0, StatusCode::NO_CONTENT);
     w.apps.revoke_pass(code_sql::now_ms()).await;
@@ -2738,6 +2746,47 @@ async fn a_preview_gets_a_database_of_its_own_from_a_template_it_links() {
     assert_eq!(call(&w.api, "DELETE", &pv(&app_id, "pv-2"), None).await.0, StatusCode::NO_CONTENT);
     w.apps.revoke_pass(code_sql::now_ms()).await;
     assert_eq!(call(&w.api, "GET", &pv(&id, "pv-2"), None).await.0, StatusCode::OK, "kept");
+    // Keeping a fork's preview database doesn't make it seedable: it's still the preview's.
+    assert_eq!(call(&w.api, "PUT", &pv(&id, "pv-3"), Some(json!({"ephemeral": false}))).await.0, StatusCode::OK);
+    assert_eq!(call(&w.api, "POST", &format!("{}/volume/backups/latest/restore", pv(&id, "pv-3")), Some(json!({"from": "production"}))).await.0, StatusCode::FORBIDDEN);
+    // A preview that stops being the repo's own code loses what was seeded into it while it was:
+    // deleted before the answer, and made again empty.
+    let (st, e) = operator("PUT", pv(&app_id, "pv-2"), json!({"ephemeral": true, "untrusted": true})).await;
+    assert_eq!(st, StatusCode::OK, "{e}");
+    let (_, again) = call(&w.api, "GET", &pv(&id, "pv-2"), None).await;
+    assert_eq!(again["ephemeral"], true, "made again for the preview: {again}");
+    assert!(w.fake.volume(&apps_control::volume_name(&id, "pv-2")).is_none_or(|v| v != b"production's rows"), "production's rows went");
+}
+
+/// With `ROLL_APPS_TEMPLATE_PREVIEWS=0` no template preview runs, and a preview still comes up:
+/// the template's own `pv-` environment (roll previews makes one for each service) is made, and a
+/// deploy into it is answered `inactive` with nothing started; the linking service goes without
+/// the link's variables.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_no_template_previews_a_preview_comes_up_without_its_database() {
+    let w = world_with(|cfg| cfg.template_previews = 0).await;
+    let (_, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" }))).await;
+    let id = db["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let (app, _) = image_service(&w, "blog", json!({"port": 80})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    call(&w.api, "PUT", &format!("/v1/apps/services/{app_id}/links/service/{id}"), Some(json!({}))).await;
+    let pv = |svc: &str| format!("/v1/apps/services/{svc}/environments/pv-1");
+    let mut skipped = String::new();
+    for svc in [&id, &app_id] {
+        let (st, e) = call(&w.api, "PUT", &pv(svc), Some(json!({"ephemeral": true}))).await;
+        assert_eq!(st, StatusCode::OK, "{e}");
+        let (st, d) = call(&w.api, "POST", &format!("{}/deploys", pv(svc)), Some(json!({}))).await;
+        assert!(st.is_success(), "{d}");
+        let d = settled(&w, svc, "pv-1", d["id"].as_str().unwrap()).await;
+        assert_eq!(d["status"], if *svc == id { "inactive" } else { "active" }, "{d}");
+        if *svc == id {
+            skipped = d["id"].as_str().unwrap().to_string();
+        }
+    }
+    assert!(w.fake.instances(&id).iter().all(|(_, dep, _)| *dep != skipped), "nothing of pv-1 started");
+    let (_, v) = call(&w.api, "GET", &format!("{}/variables/values", pv(&app_id)), None).await;
+    assert!(v.get("DATABASE_URL").is_none(), "{v}");
 }
 
 /// A template's password rotated in place (README, "MySQL", "Rotating the password"): changed in

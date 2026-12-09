@@ -29,6 +29,11 @@ pub(crate) const TRUST: &str = "preview_trust:";
 /// puts it to sleep. Taken by the owner's pass every 10 s, gone with the environment.
 const KICK: &str = "template_preview_kick:";
 const SLEEP: &str = "template_preview_sleep:";
+/// `preview_seeded:<service>/<env>`: a `pv-` environment's volume holds another environment's
+/// data (a restore `from` it): deleted if the preview stops being the repo's own code. Work kept
+/// for the owner when asked elsewhere: `preview_drop:`.
+pub(crate) const SEEDED: &str = "preview_seeded:";
+const DROP: &str = "preview_drop:";
 
 /// The refusal past a project's cap of template previews.
 pub(crate) fn template_cap_refusal(open: usize, cap: usize) -> Error {
@@ -84,8 +89,9 @@ impl Apps {
     /// A template service's preview environment made its own: passwords made for it (sealed),
     /// unless it has some of the template's already, and asleep when nothing uses it (no instance
     /// kept up). True when its variables were made now.
+    /// With a cap of 0 none runs: it gets none, so links leave it out.
     pub(crate) async fn template_preview_own(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow) -> Result<bool> {
-        let Some(t) = svc.template.as_deref().and_then(|t| Template::parse(t).ok()).filter(|_| env.ephemeral) else { return Ok(false) };
+        let Some(t) = svc.template.as_deref().and_then(|t| Template::parse(t).ok()).filter(|_| env.ephemeral && self.cfg.template_previews > 0) else { return Ok(false) };
         let (sid, e) = (svc.id.clone(), env.name.clone());
         let made = self
             .db(move |s| {
@@ -203,7 +209,62 @@ impl Apps {
     async fn template_preview_work(self: &Arc<Self>, work: &'static str, service: &str, env: &str) {
         match work {
             KICK => self.kick(service, env),
-            _ => self.live(service, env).sleep().await,
+            SLEEP => self.live(service, env).sleep().await,
+            _ => {
+                let audit = Audit::service("environment.removed", service, env, None, json!({ "why": "seeded while its preview was the repo's own code; it isn't any more" }));
+                let gone: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> = Box::pin(self.delete_environment(service, env, Some(audit)));
+                if let Err(err) = gone.await {
+                    tracing::warn!(service, env, error = %err, "apps: a seeded preview environment of an untrusted preview couldn't be deleted");
+                }
+            }
+        }
+    }
+
+    /// A restore `from` another environment finished into `env` of `service`: in a preview, kept
+    /// so it goes if the preview stops being the repo's own code ([`Apps::drop_seeded`]).
+    pub(crate) async fn preview_seeded(self: &Arc<Self>, service: &str, env: &str) -> Result<()> {
+        if !env.starts_with("pv-") {
+            return Ok(());
+        }
+        let k = format!("{SEEDED}{service}/{env}");
+        self.db(move |s| s.set_state(&k, "")).await
+    }
+
+    /// The preview `env` of `project` was just said to run code from outside the repo: every one
+    /// of its environments holding another environment's data (seeded while it was trusted) is
+    /// deleted before this answers, so the untrusted code never runs beside it. The previews that
+    /// link a template make theirs again, empty. One whose owner is another node is deleted there
+    /// (its pass, 10 s): a 409 until then.
+    pub(crate) async fn drop_seeded(self: &Arc<Self>, project: &str, env: &str) -> Result<()> {
+        let (p, e) = (project.to_string(), env.to_string());
+        let seeded: Vec<String> = self
+            .db(move |s| {
+                let mut out = Vec::new();
+                for svc in s.services(Some(&p))? {
+                    if s.get_state(&format!("{SEEDED}{}/{e}", svc.id))?.is_some() {
+                        out.push(svc.id);
+                    }
+                }
+                Ok(out)
+            })
+            .await?;
+        let mut elsewhere = Vec::new();
+        for id in seeded {
+            match self.owns(&id) {
+                true => match self.delete_environment(&id, env, Some(Audit::service("environment.removed", &id, env, None, json!({ "why": "seeded while its preview was the repo's own code; it isn't any more" })))).await {
+                    Ok(()) | Err(Error::NotFound(_)) => {}
+                    Err(err) => return Err(err),
+                },
+                false => {
+                    let k = format!("{DROP}{id}/{env}");
+                    self.db(move |s| s.set_state(&k, "")).await?;
+                    elsewhere.push(id);
+                }
+            }
+        }
+        match elsewhere.is_empty() {
+            true => Ok(()),
+            false => Err(Error::Conflict(format!("{env} holds data seeded while it was the repo's own code: it's being deleted on its owner; ask again in a few seconds"))),
         }
     }
 
@@ -228,11 +289,9 @@ impl Apps {
         let (p, e) = (project.to_string(), env.to_string());
         self.db(move |s| {
             let mut trusted = false;
+            // Ephemeral or not: one a person kept still speaks for its preview.
             for svc in s.services(Some(&p))? {
                 let Ok(row) = s.environment(&svc.id, &e) else { continue };
-                if !row.ephemeral {
-                    continue;
-                }
                 if row.egress.closed() {
                     return Ok(true);
                 }
@@ -252,7 +311,7 @@ impl Apps {
     /// pass every 10 s.
     /// Also the work kept for this node as the owner ([`KICK`], [`SLEEP`]).
     pub(crate) async fn template_previews_pass(self: &Arc<Self>) {
-        for work in [KICK, SLEEP] {
+        for work in [KICK, SLEEP, DROP] {
             let Ok(rows) = self.db(move |s| s.states_from(work)).await else { continue };
             for (k, _) in rows {
                 let Some((service, env)) = k.strip_prefix(work).and_then(|r| r.split_once('/')) else { continue };
@@ -269,13 +328,13 @@ impl Apps {
             if !self.owns(&service) {
                 continue;
             }
-            let (sid, e) = (service.clone(), env.clone());
+            let (sid, e, stamp) = (service.clone(), env.clone(), made.clone());
             let used = self
                 .db(move |s| {
                     let Ok(t) = s.service(&sid) else { return Ok(None) };
                     // Only the environment it was made as, still a preview: a person who kept it
                     // (`ephemeral: false`), or another made of its name since, isn't this one.
-                    if !s.environment(&sid, &e).is_ok_and(|r| r.ephemeral && r.created_at.to_string() == made) {
+                    if !s.environment(&sid, &e).is_ok_and(|r| r.ephemeral && r.created_at.to_string() == stamp) {
                         return Ok(None);
                     }
                     for id in s.linking(LinkKind::Service, &sid)? {
@@ -300,7 +359,8 @@ impl Apps {
                     }
                 }
             }
-            let _ = self.db(move |s| s.take_state(&k)).await;
+            // This key only: a newer one (another made of its name since) stays.
+            let _ = self.db(move |s| s.take_state_if(&k, &made)).await;
         }
     }
 }

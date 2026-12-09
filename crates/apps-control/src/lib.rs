@@ -3252,6 +3252,12 @@ impl Apps {
             Some(Value::String(d)) if d == "branch" => Some(true),
             Some(_) => return Err(Error::BadRequest("data is \"branch\" (a branch of each database it links) or null".into())),
         };
+        if o.get("ephemeral") == Some(&Value::Bool(true)) && env == PRODUCTION {
+            let sid = service.to_string();
+            if self.db(move |s| s.service(&sid)).await?.template.is_some() {
+                return Err(Error::BadRequest("a template's production isn't ephemeral: an ephemeral environment of a template is a preview's throwaway database (never backed up)".into()));
+            }
+        }
         if data == Some(true) && (env == "production" || o.get("ephemeral") == Some(&Value::Bool(true))) {
             return Err(Error::BadRequest("data: production's is the databases themselves, and a preview's is roll previews' to branch".into()));
         }
@@ -3851,6 +3857,14 @@ impl Apps {
         // A preview's trust, kept apart from its access (`access: null`, a public preview, never
         // clears it), and its access's own flag agreeing.
         let trust = untrusted.or_else(|| o.get("access").and_then(|a| a.get("untrusted")).and_then(Value::as_bool));
+        // Untrusted now: what was seeded into the preview while it was trusted goes first.
+        if trust == Some(true) {
+            let (k, v) = (format!("{}{service}/{env}", template_previews::TRUST), "1".to_string());
+            self.db(move |s| s.set_state(&k, &v)).await?;
+            // (Boxed: a delete's future inside this one would be past the compiler's depth.)
+            let drop: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> = Box::pin(self.drop_seeded(&svc.project, env));
+            drop.await?;
+        }
         if let Some(u) = trust {
             let (sid, e, k) = (service.to_string(), env.to_string(), format!("{}{service}/{env}", template_previews::TRUST));
             let changed = self

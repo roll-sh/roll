@@ -1120,6 +1120,18 @@ async fn put_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
     if (put.get("untrusted").is_some() || put.get("access").is_some_and(|a| a.get("key_sha256").is_some() || a.get("untrusted").is_some() || a.get("bypass_issuers").is_some())) && !operator {
         return Err(Error::Forbidden("untrusted, access.key_sha256, access.untrusted and access.bypass_issuers are the operator's to set (roll previews sets them on its pv- environments)".into()));
     }
+    // An environment of a template turned ephemeral is a throwaway preview database (never
+    // backed up, deleted with its preview): only the operator (roll previews) makes an existing
+    // one so.
+    if put.get("ephemeral") == Some(&Value::Bool(true)) && !operator {
+        let (sid, e) = (id.clone(), env.clone());
+        if let Ok((svc, row)) = apps.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await
+            && svc.template.is_some()
+            && !row.ephemeral
+        {
+            return Err(Error::Forbidden(format!("{env} of {} holds its own data: only roll previews makes an existing environment of a template ephemeral (a throwaway preview database, never backed up)", svc.name)));
+        }
+    }
     // Nor does anyone else's `access: null` drop them (a later write would find neither to keep).
     if put.get("access").is_some_and(Value::is_null) && !operator && apps.access(&id, &env).await?.is_some_and(|a| a.key_hash.is_some() || a.untrusted || !a.bypass_issuers.is_empty()) {
         return Err(Error::Forbidden("this preview's access holds its key and trust, which are roll previews' to drop: change its way in instead".into()));

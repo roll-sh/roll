@@ -132,6 +132,15 @@ impl Apps {
                 self.db(move |s| s.environment(&sid, &e)).await?
             }
         };
+        // A template preview where this node makes none (`ROLL_APPS_TEMPLATE_PREVIEWS=0`): nothing
+        // runs. Answered `inactive`, saying so, so a preview comes up without the database.
+        if svc.template.is_some() && row.ephemeral && self.cfg.template_previews == 0 {
+            let d = NewDeployment { trigger: by.trigger, revision: None, message: "skipped: this node makes no template previews (ROLL_APPS_TEMPLATE_PREVIEWS=0)".into(), image: None, plan: None, rollback_of: None, run: svc.for_env(&row)?.run, upload: None, status: DeployStatus::Inactive, actor: by.actor, no_traffic: false, no_cache: false, git: None };
+            let (sid, e, k) = (service.to_string(), env.to_string(), key.map(str::to_string));
+            let dep = self.db(move |s| s.create_deployment(&sid, &e, d, "", k.as_deref())).await?;
+            self.logs.sink(format!("env:{service}/{env}"), Stream::System).line("not deployed: this node makes no template previews (ROLL_APPS_TEMPLATE_PREVIEWS=0), so the preview's services that link it go without it");
+            return Ok(dep);
+        }
         let mut message = message.unwrap_or_default();
         let trigger = by.trigger;
         let (revision, image, trigger) = match (&svc.source, upload.is_some(), image) {

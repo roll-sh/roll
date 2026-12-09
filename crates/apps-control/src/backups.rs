@@ -151,11 +151,12 @@ impl Apps {
             return Err(Error::Conflict(format!("{source} is a preview's database: it has no backups to restore")));
         }
         if source != env {
-            let (sid, e) = (service.to_string(), env.to_string());
-            let (svc, here) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await?;
+            let sid = service.to_string();
+            let svc = self.db(move |s| s.service(&sid)).await?;
             // A preview of code from outside the repo (a fork's) never gets another environment's
-            // data: its code would read it.
-            if here.ephemeral && self.preview_untrusted(&svc.project, env).await? {
+            // data: its code would read it. By its name, not `ephemeral`: one a person kept is
+            // still the preview's.
+            if env.starts_with("pv-") && self.preview_untrusted(&svc.project, env).await? {
                 return Err(Error::Forbidden(format!("{env} runs code from outside the repo: it's never seeded from {source}'s data")));
             }
         }
@@ -202,6 +203,14 @@ impl Apps {
                     if !throwaway && let Err(e) = this.backup_volume(&service, &env).await {
                         let _ = tokio::fs::remove_file(&path).await;
                         return Err(Error::Internal(format!("backing up what's there before the restore (the volume is untouched): {e}")));
+                    }
+                    // Another environment's data in a preview: recorded before it's written, so it
+                    // goes if the preview stops being the repo's own code.
+                    if source != env
+                        && let Err(e) = this.preview_seeded(&service, &env).await
+                    {
+                        let _ = tokio::fs::remove_file(&path).await;
+                        return Err(e);
                     }
                     let _held = this.live(&service, &env).hold_asleep().await;
                     let written = match tokio::fs::File::open(&path).await {

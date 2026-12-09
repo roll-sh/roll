@@ -1354,17 +1354,18 @@ pub struct ServiceRow {
     pub template: Option<String>,
 }
 
-/// What a new deployment is.
 const TEMPLATE_PREVIEWS_OPEN: &str = "SELECT COUNT(*) FROM environments e JOIN services s ON s.id = e.service WHERE s.project = ? AND s.template IS NOT NULL AND s.deleted_at IS NULL AND e.ephemeral <> 0";
 
 /// A template preview's cap, checked in the write that makes it ([`Store::put_environment_capped`]).
 pub struct PreviewCap {
     pub project: String,
+    /// 0: none runs, so none is counted or refused (each is a plain environment).
     pub cap: usize,
     /// Made for the previews that link it: marked so the pass deletes it once none does.
     pub mark: bool,
 }
 
+/// What a new deployment is.
 pub struct NewDeployment {
     pub trigger: Trigger,
     pub revision: Option<String>,
@@ -3008,7 +3009,7 @@ impl Store {
                 && let Some(cap) = cap
             {
                 let open = c.query_row(TEMPLATE_PREVIEWS_OPEN, [cap.project.as_str()], |r| r.get::<_, i64>(0))? as usize;
-                if open >= cap.cap {
+                if cap.cap > 0 && open >= cap.cap {
                     return Err(crate::template_previews::template_cap_refusal(open, cap.cap));
                 }
                 if cap.mark {
