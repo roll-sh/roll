@@ -609,13 +609,31 @@ Settings, on an nginx service with traffic and 404s.
 - `highlight.test.ts` flaked under load: shiki's 500 ms per-line `tokenizeTimeLimit` ran out
   while the grammar first compiled. The test warms the grammar first.
 
+## Billing turned on (#2226)
+
+Driven against `scripts/billing-fakes.mjs` (no call to Stripe): Free to Pro through the stand-in's
+Checkout, $27.77 of machines against $20 included, then a failed payment, on a phone and a
+desktop.
+
+- **On a phone each plan is a card.** The compare table's sticky labels left a plan and a third:
+  Team, Scale and Enterprise were off the edge, and Choose Pro was cut. `useNarrow` picks one
+  layout, so only one is in the DOM.
+- **Back from Checkout the page says where the plan stands.** It said nothing, and Stripe's
+  webhook can land after the person: "Payment taken…" while it reads the account again (2 s, 15
+  times), then "You're on Pro now."
+- Fine as they were: overage and the projection to the cap, spend by machine, the failed
+  payment's banner and the cap.
+- Recipe: `pv-restart-billing.sh` (it needs `ROLL_MACHINES_IMAGE`), plus the stand-in with
+  `ROLL_URL` set to the e2e rolld. Usage comes from `POST :12112/fake/usage`.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Billing turned on.** An org's and a person's billing pages with a plan, usage past what's
-   included and a past-due account, on a desktop and a phone (`start-rolld-billing.sh`, Stripe's
-   stand-in; make a fresh org, since the stand-in reuses event ids after a restart).
+1. **The data products on a phone.** A bucket's files (upload, preview, share), Redis keys and
+   its console, a search cluster's query and index pages, NoSQL tables and console, and a queue,
+   at 390 px. The e2e rolld has one of each in prj_lnjirtl7runt. Vercel's Blob and Upstash's
+   consoles are the bar.
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
