@@ -876,11 +876,18 @@ impl Secrets {
         Ok(rows.into_iter().filter(|p| caller.allows(Action::Read, &Scope::at(project, &p.environment, &p.path))).collect())
     }
 
-    /// End placeholder `id` now: whoever may delete in its folder.
+    /// End placeholder `id` now: whoever may delete in its folder. Looked up by its id, however many
+    /// newer ones the project has (the list answers the newest only); one the caller may not read
+    /// is a 404.
     pub fn revoke_placeholder(&self, project: &str, id: &str, caller: &Caller) -> Result<()> {
-        let p = self.placeholders(project, caller)?.into_iter().find(|p| p.id == id).ok_or_else(|| Error::NotFound(format!("no placeholder {id}")))?;
-        caller.need(Action::Delete, &Scope::at(project, &p.environment, &p.path))?;
-        if p.revoked_at.is_none() && self.end_placeholders("id = ?", id, Some((project, caller)))? > 0 {
+        caller.need(Action::Read, &Scope::project(project))?;
+        self.project(project)?;
+        let found: Option<(String, String, Option<i64>)> = self.db.read(|c| {
+            c.query_row("SELECT e.slug, p.path, p.revoked_at FROM placeholders p JOIN environments e ON e.id = p.env_id WHERE p.project_id = ? AND p.id = ?", [project, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()
+        })?;
+        let (environment, path, revoked_at) = found.filter(|(e, path, _)| caller.allows(Action::Read, &Scope::at(project, e, path))).ok_or_else(|| Error::NotFound(format!("no placeholder {id}")))?;
+        caller.need(Action::Delete, &Scope::at(project, &environment, &path))?;
+        if revoked_at.is_none() && self.end_placeholders("id = ?", id, Some((project, caller)))? > 0 {
             Ok(())
         } else {
             Err(Error::Conflict("conflict", format!("{id} is already revoked")))

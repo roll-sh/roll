@@ -11,10 +11,12 @@ import { getGlobalStartContext } from "@tanstack/react-start";
 import { appHref } from "./app-path";
 import type { Repo } from "./code-api";
 import type { RepoLookup } from "./code-server";
-import { RESERVED_NAMES } from "./reserved-names";
+import { RESERVED_NAMES, ROLL_OWN_NAMES } from "./reserved-names";
 import { hintIn } from "./signed-in-hint";
 
-const reserved = new Set<string>(RESERVED_NAMES);
+// roll's own names are reserved for everyone else, but they're owners' pages: roll's org and its redirects.
+const own = new Set<string>(ROLL_OWN_NAMES);
+const reserved = new Set<string>(RESERVED_NAMES.filter((n) => !own.has(n)));
 
 /** Whether a top-level path segment can be an owner's page: not one of the app's names, `_x` or `x.y`. */
 export function canBeOwner(name: string) {

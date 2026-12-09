@@ -330,7 +330,7 @@ export function ProviderCard({ owner, busy, run }: { owner: string; busy: string
               <button type="submit" disabled={!valid || busy !== null} className={primary}>
                 {busy === "provider" ? <span className="shimmer">Saving…</span> : "Save key"}
               </button>
-              <button type="button" onClick={() => (setEditing(false), setKey(""))} className="text-[12px] text-subtle hover:text-fg">
+              <button type="button" onClick={() => (setEditing(false), setKey(""))} className="min-h-6 text-[12px] text-subtle hover:text-fg">
                 Cancel
               </button>
             </div>

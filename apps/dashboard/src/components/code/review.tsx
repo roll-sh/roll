@@ -361,7 +361,7 @@ export function ReviewTimeline({
                 )}
                 <Ago ts={r.created_at} />
                 {r.url && (
-                  <a href={r.url} target="_blank" rel="noreferrer" className="text-[11px] text-subtle hover:text-fg">
+                  <a href={r.url} target="_blank" rel="noreferrer" className="min-h-6 text-[11px] text-subtle hover:text-fg">
                     on {r.source === "roll" ? "GitHub" : hostName(r.source)}
                   </a>
                 )}
@@ -463,7 +463,7 @@ function MarkdownField({
             key={t}
             type="button"
             onClick={() => setPreview(t === "preview")}
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] transition ${
+            className={`min-h-6 inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] transition ${
               (t === "preview") === preview ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"
             }`}
           >
@@ -589,10 +589,10 @@ export function DraftCard({
         <span className="rounded-full border border-accent/40 px-1.5 py-px text-accent">pending</span>
         <span className="font-mono">{selectionLabel({ start: draft.start_line ?? draft.line, end: draft.line })}</span>
         <span className="ml-auto flex items-center gap-1">
-          <button type="button" onClick={() => setEditing((e) => !e)} className="p-1 hover:text-fg" aria-label="Edit pending comment">
+          <button type="button" onClick={() => setEditing((e) => !e)} className="min-h-6 min-w-6 p-1 hover:text-fg" aria-label="Edit pending comment">
             <Pencil className="size-3.5" />
           </button>
-          <button type="button" onClick={onRemove} className="p-1 hover:text-fg" aria-label="Remove pending comment">
+          <button type="button" onClick={onRemove} className="min-h-6 min-w-6 p-1 hover:text-fg" aria-label="Remove pending comment">
             <Trash2 className="size-3.5" />
           </button>
         </span>

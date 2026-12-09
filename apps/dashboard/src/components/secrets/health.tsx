@@ -56,6 +56,8 @@ const reasonLabel = (r: DismissReason) => REASONS.find((x) => x.reason === r)?.l
 /** A SaaS rotator's own credential ending (`expired`/`expiring` with no environment): named, not a key to open or date. */
 /** A registration's own finding (no environment): a SaaS rotator's credential, a public certificate's revocation. */
 const registration = (f: Finding) => (f.issue === "expired" || f.issue === "expiring" || f.issue === "revoke_failing") && !f.environment;
+/** An encryption key's scheduled rotation, failing: named by the key, no folder. */
+const encryptionKey = (f: Finding) => f.issue === "rotation_failing" && !f.environment;
 
 /** Everything insights flag, in every environment at once, worst first (docs/secrets.md, "Health"). */
 export function HealthView() {
@@ -197,10 +199,10 @@ export function HealthView() {
                     <span className="text-fg">Every sync</span>
                   ) : f.issue === "production_unprotected" || (f.issue === "off_policy" && !f.key) ? (
                     <span className="text-fg">{f.environment ? name(f.environment) : "Leaked keys"}</span>
-                  ) : f.issue === "certificate_expiring" || f.issue === "kubernetes_unscoped" || f.issue === "operator_made" || f.issue === "sync_stopped" || f.issue === "sync_holds_sensitive" || f.issue === "identity_refused" || f.issue === "identity_by_name" || f.issue === "identity_any_ref" || f.issue === "backup_failing" || f.issue === "sink_failing" || f.issue === "public_repo_no_leak_rotation" || f.issue === "stored_cloud_key" || f.issue === "off_policy" || f.issue === "backup_left" || registration(f) ? (
+                  ) : f.issue === "certificate_expiring" || f.issue === "kubernetes_unscoped" || f.issue === "operator_made" || f.issue === "sync_stopped" || f.issue === "sync_holds_sensitive" || f.issue === "identity_refused" || f.issue === "identity_by_name" || f.issue === "identity_any_ref" || f.issue === "backup_failing" || f.issue === "sink_failing" || f.issue === "public_repo_no_leak_rotation" || f.issue === "stored_cloud_key" || f.issue === "off_policy" || f.issue === "backup_left" || registration(f) || encryptionKey(f) ? (
                     <span className="flex min-w-0 items-center gap-3">
                       <span className="font-mono text-fg">{f.key}</span>
-                      <span className="text-subtle">{f.issue === "certificate_expiring" ? `CA ${f.path}` : f.issue === "kubernetes_unscoped" ? "Kubernetes cluster" : f.issue === "backup_failing" ? "backup bucket" : f.issue === "sink_failing" ? "audit stream" : registration(f) ? (f.issue === "revoke_failing" ? "public certificate" : "SaaS rotator") : f.environment ? `${name(f.environment)}${f.path === "/" ? "" : ` ${f.path}`}` : ""}</span>
+                      <span className="text-subtle">{f.issue === "certificate_expiring" ? `CA ${f.path}` : f.issue === "kubernetes_unscoped" ? "Kubernetes cluster" : f.issue === "backup_failing" ? "backup bucket" : f.issue === "sink_failing" ? "audit stream" : encryptionKey(f) ? "encryption key" : registration(f) ? (f.issue === "revoke_failing" ? "public certificate" : "SaaS rotator") : f.environment ? `${name(f.environment)}${f.path === "/" ? "" : ` ${f.path}`}` : ""}</span>
                     </span>
                   ) : (
                     <Link href={secretsHref(project.id, { env: f.environment, path: f.path === "/" ? undefined : f.path, key: f.issue === "missing" ? undefined : f.key })} className="flex min-w-0 items-center gap-3 rounded transition-colors hover:text-accent">

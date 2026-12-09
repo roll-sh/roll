@@ -198,9 +198,9 @@ impl Tool {
     }
 
     /// What it answers is data that isn't public (the flow guard's private mark): a product's data
-    /// ([`reads_data`]) or a revealed value.
+    /// ([`answers_data`]) or a revealed value.
     pub fn private(&self) -> bool {
-        reads_data(self.name) || self.actions().contains(&Action::Reveal)
+        answers_data(self.name) || self.actions().contains(&Action::Reveal)
     }
 
     /// Its MCP definition, as `tools/list` shows it.
@@ -1330,9 +1330,9 @@ static TOOLS: &[Tool] = &[
     t("search_get_alert", "Get a health alert", "One health alert rule of the cluster, with its state, since when and the last value.", "search", "GET", "/v1/search/clusters/{cluster}/alerts/{rule}", &[req("cluster", "Cluster id or name"), req("rule", "The rule's id (alr_…)")]),
     t("search_delete_alert", "Delete a health alert", "Delete a health alert rule and the deliveries it still owed.", "search", "DELETE", "/v1/search/clusters/{cluster}/alerts/{rule}", &[req("cluster", "Cluster id or name"), req("rule", "The rule's id (alr_…)")]).destructive(),
     t("search_test_alert", "Send a test alert", "Queue a test delivery to each of the rule's targets (signed webhooks, chat channels); the worker sends them at once. Read the outcome with search_alert_deliveries.", "search", "POST", "/v1/search/clusters/{cluster}/alerts/{rule}/test", &[req("cluster", "Cluster id or name"), req("rule", "The rule's id (alr_…)")]).open_world(),
-    t("search_get_export", "Get a cluster's OTLP export", "Where the cluster's metrics, slow log and audit log are pushed over OTLP/HTTP (the collector URL's origin and path, its header names, never their values), and each stream's state: last success, last error, failures in a row and the next try, records and bytes sent, records the collector rejected; and the last test. {\"export\": null} when none is set. Setting one sets a collector's key, so it has no tool.", "search", "GET", "/v1/search/clusters/{cluster}/export", &[req("cluster", "Cluster id or name")]),
-    t("search_delete_export", "Stop a cluster's OTLP export", "Stop pushing the cluster's metrics, slow log and audit log to its collector; the export's read positions go with it.", "search", "DELETE", "/v1/search/clusters/{cluster}/export", &[req("cluster", "Cluster id or name")]).destructive(),
-    t("search_test_export", "Test a cluster's OTLP export", "Queue one test log record to the cluster's collector; the export's worker sends it at once. Read how it went with search_get_export (test).", "search", "POST", "/v1/search/clusters/{cluster}/export/test", &[req("cluster", "Cluster id or name")]).open_world(),
+    t("search_get_export", "Get a cluster's OTLP export", "Where the cluster's metrics, slow log and audit log are pushed over OTLP/HTTP: every target (at most 4, each to its own collector: its name, the URL's origin and path, whether the URL is one signal's used as is, its header names, never their values), each stream's state per target (last success, last error, failures in a row and the next try, records and bytes sent, records the collector rejected) and the last test; `export` is the target `target` names (default `default`), null when there's none. Setting one sets a collector's key, so it has no tool.", "search", "GET", "/v1/search/clusters/{cluster}/export", &[req("cluster", "Cluster id or name"), q("target", Ty::Str, "Which target is `export` (default `default`)")]),
+    t("search_delete_export", "Stop a cluster's OTLP export target", "Stop pushing the cluster's metrics, slow log and audit log to one target's collector; that target's read positions go with it, the other targets go on.", "search", "DELETE", "/v1/search/clusters/{cluster}/export", &[req("cluster", "Cluster id or name"), q("target", Ty::Str, "The target's name (default `default`)")]).destructive(),
+    t("search_test_export", "Test a cluster's OTLP export target", "Queue one test record to a target's collector (a log record, or a metric point to a target sending metrics alone); the export's worker sends it at once. Read how it went with search_get_export (the target's test).", "search", "POST", "/v1/search/clusters/{cluster}/export/test", &[req("cluster", "Cluster id or name"), q("target", Ty::Str, "The target's name (default `default`)")]).open_world(),
     t("search_alert_deliveries", "Health alert deliveries", "A rule's newest deliveries (firing, resolved, test): which target, pending, delivered or failed, tries, the last HTTP status or error, and when the next try is.", "search", "GET", "/v1/search/clusters/{cluster}/alerts/{rule}/deliveries", &[req("cluster", "Cluster id or name"), req("rule", "The rule's id (alr_…)")]),
     t("search_unlink_remote", "Unlink a remote cluster", "Stop a cluster searching another (alias:index): the remote's settings and credentials go, and a cross-cluster key roll made for it is revoked. Linking one stays the cluster admin's (no tool).", "search", "DELETE", "/v1/search/clusters/{cluster}/remotes/{alias}", &[req("cluster", "Cluster id or name"), req("alias", "The remote's alias")]).destructive(),
     t("search_revoke_key", "Revoke a cluster API key", "Revoke one of a cluster's API keys at once (404 once it's gone; on a deleted cluster the revoke is applied by its restore). Making one answers a credential, so it has no tool.", "search", "DELETE", "/v1/search/clusters/{cluster}/keys/{key}", &[req("cluster", "Cluster id or name"), req("key", "The API key's id")]).destructive(),
@@ -2246,6 +2246,7 @@ const PKG_DIGEST: P = req("digest", "A version's digest (sha256:…)");
 pub const DATA: &[&str] = &[
     "apps_check_screenshot", "apps_cron_run_logs", "apps_csp_reports", "apps_deploy_logs", "apps_deploy_output", "apps_deploy_source", "apps_errors", "apps_events", "apps_fetch",
     "apps_form_submissions", "apps_get_trace", "apps_job_logs", "apps_logs", "apps_visitors", "apps_wait_cron_run",
+    "nosql_diff",
     "postgres_query",
     "previews_connect", "previews_env", "previews_errors", "previews_fetch", "previews_get_trace", "previews_list_mail", "previews_logs", "previews_note_crop", "previews_read_mail", "previews_screenshot",
     "previews_tables", "previews_try_screenshot",
@@ -2261,6 +2262,19 @@ pub const DATA: &[&str] = &[
 /// rolld fronts them (`search_code` is `code_search`; `search` and `fetch` keep their names for
 /// ChatGPT; rolld's `access.rs` test keeps these real).
 pub const CODE_DATA: &[&str] = &["code_read_file", "code_search", "code_blame", "code_compare", "code_get_changeset", "code_log", "search", "fetch"];
+
+/// Tools that change things and answer what they read as well: the rows a statement returns
+/// (`RETURNING`, a `SELECT` through the tool that also writes) and a Redis command's values.
+/// Read-only connections don't list them, so they aren't in [`DATA`]; their answers are customer
+/// data all the same ([`answers_data`]).
+pub const WRITES_DATA: &[&str] = &["nosql_cql", "postgres_execute", "redis_command"];
+
+/// Whether `name` is roll's own tool whose answer is customer data ([`DATA`], [`WRITES_DATA`]):
+/// what it read comes back inside a per-call boundary (`text::fence`), and marks the grant both
+/// untrusted and private for the flow guard (docs/mcp.md, "Customer data is data").
+pub fn answers_data(name: &str) -> bool {
+    DATA.contains(&name) || WRITES_DATA.contains(&name)
+}
 
 /// Whether a metadata-only connection keeps `name` from the model ([`DATA`], [`CODE_DATA`]).
 pub fn reads_data(name: &str) -> bool {
@@ -3294,6 +3308,9 @@ mod tests {
         let ro = |t: &Tool| t.definition()["annotations"]["readOnlyHint"] == true;
         for n in DATA {
             assert!(all().iter().any(|t| t.name == *n && ro(t)), "{n} in DATA isn't a read-only tool");
+        }
+        for n in WRITES_DATA {
+            assert!(all().iter().any(|t| t.name == *n && !ro(t)), "{n} in WRITES_DATA isn't a tool that writes");
         }
         // A read-only tool that reveals (a value, a credential) is decided too, whatever its name.
         let undecided: Vec<&str> = all()

@@ -205,15 +205,20 @@ impl roll_previews::ports::Apps for RollApps {
         // Its label under the project's own preview domain (`<label>.preview.acme.dev`, roll apps'
         // project preview domain): apps routes that name to this environment.
         body["preview_host"] = json!(t.host);
+        // Whether its code is from outside the repo, said on every deploy whatever its access (a
+        // public preview sends no `access`): roll apps treats a `pv-` environment that was never
+        // told as untrusted.
+        body["untrusted"] = json!(t.untrusted);
         // A roll apps that predates a field refuses it (a node not yet upgraded, on a fleet):
         // `report` (#249; then its deploys report as well as previews), `preview_host` (its
         // rolld preview URL still works), `closed_by` (its maker is who set the egress, as
-        // before) or `scheduled` (a preview's cron runs its schedule, as before). The environment
-        // is made without the fields it doesn't know.
+        // before), `scheduled` (a preview's cron runs its schedule, as before) or `untrusted`
+        // (only `access.untrusted` says it there, as before). The environment is made without
+        // the fields it doesn't know.
         let mut made = self.api.call(Method::PUT, &path, Some(body.clone())).await;
         for _ in 0..4 {
             let unknown = match &made {
-                Err(e) => e.downcast_ref::<super::Refused>().filter(|r| r.status.as_u16() == 400).and_then(|r| r.error.strip_prefix("unknown field ")).filter(|f| matches!(*f, "report" | "preview_host" | "closed_by" | "scheduled")).map(str::to_string),
+                Err(e) => e.downcast_ref::<super::Refused>().filter(|r| r.status.as_u16() == 400).and_then(|r| droppable(&r.error)).map(str::to_string),
                 Ok(_) => None,
             };
             let Some(field) = unknown else { break };
@@ -1302,6 +1307,13 @@ enum Already {
 /// A redeploy's idempotency key: what it deploys and the deployment it replaces. A crash's retry
 /// gets the same redeploy; variables back to an earlier set (v1 → v2 → v1) a new one, never the
 /// earlier, superseded one.
+/// The field an older roll apps refused (`unknown field <name>: this takes …`), when it's one a
+/// preview's environment is made without.
+fn droppable(error: &str) -> Option<&str> {
+    let field = error.strip_prefix("unknown field ")?.split([':', ' ']).next()?;
+    matches!(field, "report" | "preview_host" | "closed_by" | "scheduled" | "untrusted").then_some(field)
+}
+
 fn redeploy_key(key: &str, replaces: &str) -> String {
     format!("redeploy:{key}:{replaces}")
 }
@@ -1347,6 +1359,18 @@ fn loopback(mut addr: std::net::SocketAddr) -> std::net::SocketAddr {
 
 #[cfg(test)]
 mod tests {
+    /// A roll apps that doesn't know one of a preview's newer fields refuses it in its own words,
+    /// and the environment is made again without it, whatever else the refusal lists; another
+    /// field it refuses fails the deploy.
+    #[test]
+    fn an_older_roll_apps_refusing_a_newer_field_drops_only_that_field() {
+        for f in ["report", "preview_host", "closed_by", "scheduled", "untrusted"] {
+            assert_eq!(super::droppable(&apps_control::unknown_field(f, &["branch", "ephemeral", "access"])), Some(f));
+            assert_eq!(super::droppable(&apps_control::unknown_field(f, &[])), Some(f));
+        }
+        assert_eq!(super::droppable(&apps_control::unknown_field("egress", &["branch", "access"])), None);
+    }
+
     /// Every variable of a roll apps link to a branched resource comes from the branch, under
     /// roll apps' names, or is blank: a stream's brokers and login, a bucket's endpoint and a
     /// search cluster's key or OpenSearch login never stay production's.

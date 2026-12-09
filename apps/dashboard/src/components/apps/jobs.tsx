@@ -70,7 +70,7 @@ function Schedules({ service, env, schedules, states, runner, onRan }: { service
               >
                 <Play className="size-3.5" /> Run now
               </button>
-              <SureButton className="p-1 text-subtle hover:text-fg" label={`Remove the schedule ${s.name}`} sure="Sure? Remove" disabled={runner.busy !== null} onSure={() => save(schedules.filter((x) => x.name !== s.name))}>
+              <SureButton className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg" label={`Remove the schedule ${s.name}`} sure="Sure? Remove" disabled={runner.busy !== null} onSure={() => save(schedules.filter((x) => x.name !== s.name))}>
                 <Trash2 className="size-3.5" />
               </SureButton>
             </li>

@@ -50,7 +50,7 @@ export function Silences({ service, env, runner }: { service: string; env: strin
             {s.every ? `Quiet every ${s.every.windows.map((w) => `${w.from}–${w.to}`).join(", ")}${s.every.timezone ? ` (${s.every.timezone})` : " UTC"}, until ${at(s.until)}` : `Quiet until ${at(s.until)}`}
           </span>
           <span className="text-subtle">{s.alerts.length ? s.alerts.join(", ") : "every alert"} · {s.reason}</span>
-          <button type="button" className="text-[12px] text-accent hover:underline" disabled={runner.busy !== null} onClick={() => void runner.run(`silence:${s.id}`, async () => { await appsApi.endSilence(service, env, s.id); await load(); })}>
+          <button type="button" className="min-h-6 text-[12px] text-accent hover:underline" disabled={runner.busy !== null} onClick={() => void runner.run(`silence:${s.id}`, async () => { await appsApi.endSilence(service, env, s.id); await load(); })}>
             End now
           </button>
         </div>

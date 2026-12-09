@@ -28,6 +28,7 @@ public class LeaseTests
         foreach (var c in f.RootElement.GetProperty("retryable").EnumerateArray())
         {
             Assert.Equal(c.GetProperty("retry").GetBoolean(), LeaseSchedule.Retryable(c.GetProperty("status").GetInt32()));
+            Assert.Equal(c.GetProperty("reread").GetBoolean(), LeaseSchedule.Rereads(c.GetProperty("status").GetInt32()));
         }
     }
 

@@ -12,7 +12,7 @@ import { mainLanguage } from "@/lib/owner-page";
 import { plural } from "@/lib/profile";
 
 const H2 = "text-[14.5px] font-semibold tracking-[-0.02em]";
-const QUIET = "text-[12.5px] text-muted outline-none transition-colors duration-150 hover:text-fg focus-visible:text-fg focus-visible:underline";
+const QUIET = "inline-flex min-h-6 items-center text-[12.5px] text-muted outline-none transition-colors duration-150 hover:text-fg focus-visible:text-fg focus-visible:underline";
 const said = (e: unknown) => (e instanceof Error && e.message ? e.message : "That didn't work. Try again.");
 
 /** A month of landings as a line; each day answers the pointer with its count. */

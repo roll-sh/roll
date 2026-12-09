@@ -433,8 +433,11 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 
-# The roll cloud fleet image (deploy/cloud/Dockerfile). Release, but rolld's own crate in 16
-# codegen units: as one, its rustc outgrew the 16 GB arm64 runner and was OOM-killed (2026-12-01).
+# The roll cloud fleet image (deploy/cloud/Dockerfile, deploy.sh build). Release without
+# link-time optimisation: thin LTO over the whole binary (1.7M lines) was 16.5 of a deploy build's
+# 29 minutes (2026-12-09), every build, whatever changed. 16 codegen units: as one, rolld's rustc
+# outgrew the 16 GB arm64 runner and was OOM-killed (2026-12-01).
 [profile.fleet]
 inherits = "release"
+lto = false
 codegen-units = 16
