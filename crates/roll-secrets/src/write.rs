@@ -1189,6 +1189,12 @@ pub struct Promote {
     /// Say what it would do ([`PromotePlan`]) and write nothing.
     #[serde(default)]
     pub dry_run: bool,
+    /// Each key the caller reviewed, with its [`PromoteRow::source_stamp`] from the plan: the
+    /// apply copies exactly those keys as the plan saw them, or is refused (409 `stale`) when the
+    /// source moved since (a key changed, went, or another now differs). Absent: whatever the
+    /// source holds now.
+    #[serde(default)]
+    pub expect: Option<BTreeMap<String, String>>,
 }
 
 /// What a promote would do (`dry_run`), by fingerprint: no value.
@@ -1216,6 +1222,15 @@ pub struct PromoteRow {
     /// source's, or a name that says it's a credential or an address.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub per_environment: Option<String>,
+    /// The source key as the plan saw it (a digest of its version, comment, tags, link and expiry;
+    /// no value): sent back in `expect`, so the apply copies what was reviewed or nothing.
+    pub source_stamp: String,
+}
+
+/// A promote's source stamp: 16 bytes of SHA-256, hex.
+fn stamp(seen: &Json) -> String {
+    use sha2::Digest as _;
+    crate::pki::hex(&sha2::Sha256::digest(seen.to_string().as_bytes())[..16])
 }
 
 /// Name endings that say a value is where something is: each environment points at its own.
@@ -1962,7 +1977,13 @@ impl Secrets {
         if from == to {
             return Err(Error::BadRequest("promote copies between two environments".into()));
         }
-        let items = self.promotion(project, from, to, &path, p.keys.as_deref(), caller)?;
+        let (items, stamps) = self.promotion(project, from, to, &path, p.keys.as_deref(), caller)?;
+        if let Some(expect) = &p.expect
+            && *expect != stamps
+        {
+            let moved: Vec<&str> = expect.keys().chain(stamps.keys()).filter(|k| expect.get(*k) != stamps.get(*k)).map(String::as_str).collect::<BTreeSet<_>>().into_iter().collect();
+            return Err(Error::Conflict("stale", format!("{from} changed since the plan was made ({}): review the promotion again", moved.join(", "))));
+        }
         self.check_items(project, to, &items, caller)?;
         let message = p.message.unwrap_or_else(|| format!("promoted {} from {from}", plural(items.len(), "key")));
         names::message(&message)?;
@@ -1992,7 +2013,7 @@ impl Secrets {
         if from == to {
             return Err(Error::BadRequest("promote copies between two environments".into()));
         }
-        let items = self.promotion(project, from, to, &path, p.keys.as_deref(), caller)?;
+        let (items, stamps) = self.promotion(project, from, to, &path, p.keys.as_deref(), caller)?;
         let dek = self.project(project)?;
         let target = self.view(project, to, &path, caller, true, Action::Read)?;
         let to_link = |key: &str| target.iter().find(|t| t.row.owner.is_empty() && t.row.key == key).and_then(|t| t.row.link.clone());
@@ -2010,14 +2031,18 @@ impl Secrets {
                     _ => None,
                 });
                 let per_environment = per_environment(&d.key, d.what.iter().any(|w| w == "added"), from_link.as_ref(), to_link(&d.key).as_ref(), from, to);
-                PromoteRow { item: d.seen_by(caller, project, to, false), per_environment }
+                let source_stamp = stamps.get(&d.key).cloned().unwrap_or_default();
+                PromoteRow { item: d.seen_by(caller, project, to, false), per_environment, source_stamp }
             })
             .collect();
         Ok(PromotePlan { from: from.into(), to: to.into(), path, request, rows })
     }
 
-    /// The items that make `to` match `from` for `keys` (default: every key that differs).
-    pub(crate) fn promotion(&self, project: &str, from: &str, to: &str, path: &str, keys: Option<&[String]>, caller: &Caller) -> Result<Vec<Item>> {
+    /// The items that make `to` match `from` for `keys` (default: every key that differs), and each
+    /// one's source stamp ([`PromoteRow::source_stamp`]): a digest of the row's id and version (a
+    /// new value is a new version), comment, tags, link and expiry, never of a value or a
+    /// fingerprint.
+    pub(crate) fn promotion(&self, project: &str, from: &str, to: &str, path: &str, keys: Option<&[String]>, caller: &Caller) -> Result<(Vec<Item>, BTreeMap<String, String>)> {
         let dek = self.project(project)?;
         // As the caller: what shows through the source's imports and base is only what it may read.
         let source = self.view(project, from, path, caller, true, Action::Reveal)?;
@@ -2027,6 +2052,7 @@ impl Secrets {
             return Err(Error::BadRequest("an ephemeral environment isn't a promotion target".into()));
         }
         let mut items = vec![];
+        let mut stamps = BTreeMap::new();
         let shared: std::collections::HashMap<&str, &crate::read::Entry> = target.iter().filter(|t| t.row.owner.is_empty()).map(|t| (t.row.key.as_str(), t)).collect();
         let wanted: Option<BTreeSet<&str>> = keys.map(|k| k.iter().map(String::as_str).collect());
         // A folder another project shares isn't this project's to copy: the target imports it too, or not.
@@ -2043,6 +2069,7 @@ impl Secrets {
                 continue;
             }
             let link = e.row.link.clone();
+            stamps.insert(e.row.key.clone(), stamp(&serde_json::json!([e.row.id, e.row.version, e.row.comment, tags, link, e.row.expires_at])));
             let value = match (&link, &e.row.value) {
                 (Some(l), _) if l.mode == Mode::Managed => None,
                 (_, Some(ct)) => Some(dek.open(&value_aad(project, &e.row.id, e.row.version), ct)?),
@@ -2060,7 +2087,7 @@ impl Secrets {
         {
             return Err(Error::NotFound(format!("no secret {k} in {from}:{path}")));
         }
-        Ok(items)
+        Ok((items, stamps))
     }
 
     pub fn changes(&self, project: &str, slug: &str, before: Option<i64>, limit: Option<i64>, caller: &Caller) -> Result<Vec<Change>> {
