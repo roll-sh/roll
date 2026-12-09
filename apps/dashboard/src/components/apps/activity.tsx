@@ -44,10 +44,18 @@ export function ChangeLines({ event }: { event: AppEvent }) {
   );
 }
 
-/** One entry of the audit trail as a sentence: what changed (names, never values). */
-export function describe(e: AppEvent): string {
+/** Names shown in a sentence before "and N more" (the whole list is the sentence's title). */
+const NAMES_SHOWN = 8;
+
+/** One entry of the audit trail as a sentence: what changed (names, never values). `all`: every
+ *  name, else the first few and how many more (a variables import named 60). */
+export function describe(e: AppEvent, all = false): string {
   const d = e.data as Record<string, unknown>;
-  const list = (v: unknown) => (Array.isArray(v) && v.length ? (v as string[]).join(", ") : null);
+  const list = (v: unknown) => {
+    if (!Array.isArray(v) || !v.length) return null;
+    const names = v as string[];
+    return all || names.length <= NAMES_SHOWN ? names.join(", ") : `${names.slice(0, NAMES_SHOWN).join(", ")} and ${names.length - NAMES_SHOWN} more`;
+  };
   const where = e.environment ? ` in ${e.environment}` : "";
   switch (e.kind) {
     case "audit.settings":
@@ -154,6 +162,10 @@ export function describe(e: AppEvent): string {
       const what = { "alert.memory": "memory", "alert.cpu": "CPU", "alert.errors": "5xx answers", "alert.latency": "p95 latency", "alert.capacity": "requests over capacity", "alert.log": `lines matching ${String(d.pattern ?? "")}` }[e.kind];
       return `alerted: ${what} at ${String(d.value ?? d.count ?? "")}${unit} (the alert is at ${String(d.threshold ?? "")}${unit})${where}`;
     }
+    case "deploy.vulnerable": {
+      const ids = Array.isArray(d.ids) && d.ids.length ? ` (${(d.ids as string[]).join(", ")})` : "";
+      return `found new known vulnerabilities${where}: ${String(d.critical ?? 0)} critical, ${String(d.high ?? 0)} high${ids}`;
+    }
     case "deploy.base_updated":
       return `saw its base image ${String(d.image ?? "")} updated${where}`;
     case "rollout.waiting":
@@ -222,10 +234,10 @@ export function ActivityPanel({ service }: { service: string }) {
           {events.map((e) => {
             const who = typeof e.data?.actor === "string" ? (e.data.actor as string) : null;
             return (
-              <li key={e.seq} className="flex gap-3 px-5 py-2 text-[12.5px]">
-                <span className="shrink-0 font-mono text-[11.5px] text-subtle tabular-nums">{clock(e.at, true)}</span>
+              <li key={e.seq} className="flex gap-3 px-5 py-2 text-[12.5px] max-sm:flex-wrap max-sm:gap-y-0.5">
+                <span className="shrink-0 font-mono text-[11.5px] text-subtle tabular-nums max-sm:basis-full">{clock(e.at, true)}</span>
                 <span className="min-w-0 flex-1">
-                  <span className="text-fg">{who ?? "the operator"}</span> <span className="text-muted">{describe(e)}</span>
+                  <span className="text-fg">{who ?? "the operator"}</span> <Sentence event={e} />
                   <ChangeLines event={e} />
                 </span>
               </li>
@@ -277,11 +289,12 @@ export function EventsTab({ service, changed }: { service: string; changed: stri
             const bad = /failed|crash_loop|alert\.|expired|spend\.limit/.test(e.kind);
             const who = e.kind.startsWith("audit.") ? (typeof e.data?.actor === "string" ? (e.data.actor as string) : "the operator") : "roll";
             return (
-              <li key={e.seq} className="flex gap-3 px-5 py-2.5 text-[12.5px]">
-                <span className="shrink-0 font-mono text-[11.5px] text-subtle tabular-nums">{clock(e.at, true)}</span>
+              // On a phone its time is a row above it (beside, it took a third of the width).
+              <li key={e.seq} className="flex gap-3 px-5 py-2.5 text-[12.5px] max-sm:flex-wrap max-sm:gap-y-0.5">
+                <span className="shrink-0 font-mono text-[11.5px] text-subtle tabular-nums max-sm:basis-full">{clock(e.at, true)}</span>
                 <i className={`mt-1.5 size-1.5 shrink-0 rounded-full ${bad ? "bg-danger" : who === "roll" ? "bg-subtle" : "bg-accent"}`} />
                 <span className="min-w-0 flex-1 break-words">
-                  <span className="text-fg">{who}</span> <span className="text-muted">{describe(e)}</span>
+                  <span className="text-fg">{who}</span> <Sentence event={e} />
                 </span>
               </li>
             );
@@ -302,3 +315,13 @@ export function EventsTab({ service, changed }: { service: string; changed: stri
 /** A page of the timeline (the API's). */
 const PAGE = 200;
 
+/** An event's sentence; one that names fewer than it changed has all of them as its title. */
+export function Sentence({ event }: { event: AppEvent }) {
+  const short = describe(event);
+  const full = describe(event, true);
+  return (
+    <span className="text-muted" title={full !== short ? full : undefined}>
+      {short}
+    </span>
+  );
+}

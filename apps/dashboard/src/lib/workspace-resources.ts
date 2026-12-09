@@ -267,17 +267,19 @@ function search(c: SearchCluster): ResourceView {
 
 export function repo(r: Repo): ResourceView {
   const importing = r.import?.state === "importing";
+  // An import that stopped: said on the card, with what went wrong (its page has the rest).
+  const failed = r.import?.state === "error";
   const changes = `${r.stats.open_changes} open ${r.stats.open_changes === 1 ? "pull request" : "pull requests"}`;
   return {
     kind: "repo",
     ref: r.full_name,
     name: r.name,
     sub: r.full_name,
-    state: importing ? "starting" : "online",
-    stateLabel: importing ? "Importing" : r.default_branch,
+    state: importing ? "starting" : failed ? "failed" : "online",
+    stateLabel: importing ? "Importing" : failed ? "Import failed" : r.default_branch,
     meta: r.source === "native" ? r.visibility : r.remote ? hostLabel(r.remote) : hostName(r.source),
     // An import's progress, while it runs (open changes are one of the card's figures).
-    attached: importing ? `${formatCount(r.import!.commits)}${r.import!.total ? ` of ${formatCount(r.import!.total)}` : ""} commits` : undefined,
+    attached: importing ? `${formatCount(r.import!.commits)}${r.import!.total ? ` of ${formatCount(r.import!.total)}` : ""} commits` : failed ? (r.import!.error ?? undefined) : undefined,
     stats: [
       ["branch", r.default_branch],
       ["pull requests", String(r.stats.open_changes)],

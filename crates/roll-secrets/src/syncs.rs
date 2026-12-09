@@ -1256,10 +1256,13 @@ impl Secrets {
     }
 
     /// Edit a sync's target and options under its id (`PUT …/syncs/{id}`), checked as making it
-    /// is, by whoever may make it: its subject and audit trail stay. A target that writes somewhere
-    /// else leaves what the sync made at the old place as a deleted sync would (a tombstone, which
-    /// a sync there adopts), and starts afresh at the new one. Its credentials are pinned as they
-    /// are now. 409 `running` while a push holds it. It's due at once.
+    /// is, by whoever may make it (`reveal` too, for a kind that pushes values): its subject and
+    /// audit trail stay. Choosing where it pushes is making it: the editor becomes its maker, so it
+    /// pushes at their rights from then on, never the previous maker's to a target they didn't
+    /// choose. A target that writes somewhere else leaves what the sync made at the old place as a
+    /// deleted sync would (a tombstone, which a sync there adopts), and starts afresh at the new
+    /// one. Its credentials are pinned as they are now. 409 `running` while a push holds it. It's
+    /// due at once.
     pub fn edit_sync(&self, project: &str, id: &str, edit: SyncEdit, caller: &Caller) -> Result<SecretSync> {
         caller.need(Action::Read, &Scope::project(project))?;
         self.project(project)?;
@@ -1285,6 +1288,11 @@ impl Secrets {
         }
         let n = NewSync { environment: r.info.environment.clone(), path: Some(r.info.path.clone()), kind: r.info.kind.clone(), target: wanted, keys: edit.keys, prefix: edit.prefix, template: edit.template, keep_removed: edit.keep_removed };
         let Definition { path, keys, prefix, template, stored_cloud_key } = self.checked_sync(project, &n, caller, false)?;
+        // It pushes what its maker may reveal: the editor, who must be able to.
+        if target.values() {
+            caller.need(Action::Reveal, &Scope::at(project, &n.environment, &path))?;
+        }
+        let by = self.maker_of(caller)?;
         let dek = self.project(project)?;
         let pins = self.credential_pins(project, &n.environment, &path, &target.credentials(&n.target), caller)?;
         let (was, now_at) = (tomb_place(&*target, &n.environment, &path, &r.info.target), tomb_place(&*target, &n.environment, &path, &n.target));
@@ -1325,12 +1333,16 @@ impl Secrets {
                 c.execute("UPDATE syncs SET made = '[]', state = '{}', notes = NULL, remote_id = NULL, last_digest = NULL WHERE id = ?", [id])?;
             }
             c.execute(
-                "UPDATE syncs SET target = ?, keys = ?, prefix = ?, template = ?, keep_removed = ?, urls = ?, cred_pins = ?, checked_at = NULL, retry_at = 0, failures = 0, failing_since = NULL WHERE id = ?",
-                params![json(&stored), keys.as_ref().map(json), prefix, template, i64::from(n.keep_removed), urls, json(&pins), id],
+                "UPDATE syncs SET target = ?, keys = ?, prefix = ?, template = ?, keep_removed = ?, urls = ?, cred_pins = ?, created_by = ?, checked_at = NULL, retry_at = 0, failures = 0, failing_since = NULL WHERE id = ?",
+                params![json(&stored), keys.as_ref().map(json), prefix, template, i64::from(n.keep_removed), urls, json(&pins), by, id],
             )?;
+            let maker = match r.info.created_by == by {
+                true => String::new(),
+                false => format!("; its maker is now {by} (was {})", if r.info.created_by.is_empty() { "nobody" } else { &r.info.created_by }),
+            };
             let summary = match what.is_empty() {
-                true => format!("edited {} sync {id}: nothing changed but its credentials' versions, pinned again", n.kind),
-                false => format!("edited {} sync {id}: {}{kept}", n.kind, what.join(", ")),
+                true => format!("edited {} sync {id}: nothing changed but its credentials' versions, pinned again{maker}", n.kind),
+                false => format!("edited {} sync {id}: {}{kept}{maker}", n.kind, what.join(", ")),
             };
             audit::record(c, self.keys()?, project, caller, "sync.update", Some(&n.environment), Some(&path), keys.as_deref().unwrap_or_default(), &summary, now)
         })?;

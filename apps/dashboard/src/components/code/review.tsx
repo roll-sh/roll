@@ -361,7 +361,7 @@ export function ReviewTimeline({
                 )}
                 <Ago ts={r.created_at} />
                 {r.url && (
-                  <a href={r.url} target="_blank" rel="noreferrer" className="text-[11px] text-subtle hover:text-fg">
+                  <a href={r.url} target="_blank" rel="noreferrer" className="min-h-6 text-[11px] text-subtle hover:text-fg">
                     on {r.source === "roll" ? "GitHub" : hostName(r.source)}
                   </a>
                 )}

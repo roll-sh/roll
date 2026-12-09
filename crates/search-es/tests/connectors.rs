@@ -588,7 +588,8 @@ async fn a_planted_sealed_value_opens_to_nothing() {
 }
 
 /// A cluster whose queued job is canceled while the node's slots are all taken doesn't hold up
-/// the queue: another tenant's sync still runs when a slot frees.
+/// the queue: another tenant's sync still runs when a slot frees, though that tenant ran a sync
+/// before (a cluster refused before it has a place in the queue gets one, so it's woken).
 #[tokio::test]
 async fn a_canceled_queued_job_doesnt_hold_up_other_tenants() {
     use search_es::slots::{Caps, Slots};
@@ -609,6 +610,10 @@ async fn a_canceled_queued_job_doesnt_hold_up_other_tenants() {
     let (silent, _) = fake_postgres(Fake::Silent).await;
     let (port, _) = fake_postgres(Fake::Password).await;
     let (holder, queued, other) = (tenant("holder", "hal").await, tenant("queued", "quinn").await, tenant("other", "olga").await);
+    // The other tenant syncs once while the slot is free, and leaves the queue.
+    pg_connector(&other, &format!("127.0.0.1:{port}"), "pg", "content-o", "*", "pw-o").await;
+    let first = start(&other, "pg", "full").await;
+    assert!(at(&finished(&other, &first).await, "started_at").as_str().is_some());
     // The only slot: a sync waiting on a silent server.
     pg_connector(&holder, &format!("127.0.0.1:{silent}"), "pg", "content-h", "*", "pw-h").await;
     let held = start(&holder, "pg", "full").await;
@@ -628,7 +633,6 @@ async fn a_canceled_queued_job_doesnt_hold_up_other_tenants() {
         assert!(std::time::Instant::now() < deadline, "{:?}", pool.queued());
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    pg_connector(&other, &format!("127.0.0.1:{port}"), "pg", "content-o", "*", "pw-o").await;
     let wanted = start(&other, "pg", "full").await;
     while pool.queued() != ["queued", "other"] {
         assert!(std::time::Instant::now() < deadline, "{:?}", pool.queued());

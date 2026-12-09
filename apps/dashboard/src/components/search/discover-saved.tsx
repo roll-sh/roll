@@ -126,10 +126,10 @@ export function SavedSearches({
                   }}
                 >
                   <input aria-label={`New name for ${s.name}`} autoFocus value={renaming.name} onChange={(e) => setRenaming({ id: s.id, name: e.target.value })} maxLength={128} className={`${input} min-w-0 flex-1 py-1 text-[12px]`} />
-                  <button type="submit" disabled={busy || !renaming.name.trim()} className="rounded p-1 text-subtle transition hover:text-fg" aria-label="Rename">
+                  <button type="submit" disabled={busy || !renaming.name.trim()} className="inline-flex min-h-6 min-w-6 items-center justify-center rounded text-subtle transition hover:text-fg" aria-label="Rename">
                     <Check className="size-3.5" strokeWidth={1.5} />
                   </button>
-                  <button type="button" onClick={() => setRenaming(null)} className="rounded p-1 text-subtle transition hover:text-fg" aria-label="Cancel the rename">
+                  <button type="button" onClick={() => setRenaming(null)} className="inline-flex min-h-6 min-w-6 items-center justify-center rounded text-subtle transition hover:text-fg" aria-label="Cancel the rename">
                     <X className="size-3.5" strokeWidth={1.5} />
                   </button>
                 </form>
@@ -146,7 +146,7 @@ export function SavedSearches({
                   <button type="button" onClick={() => remove(s.id)} disabled={busy} className={`${btn} py-0.5 text-danger`}>
                     Delete {s.name}
                   </button>
-                  <button type="button" onClick={() => setDeleting(null)} className="rounded p-1 text-subtle transition hover:text-fg" aria-label="Keep it">
+                  <button type="button" onClick={() => setDeleting(null)} className="inline-flex min-h-6 min-w-6 items-center justify-center rounded text-subtle transition hover:text-fg" aria-label="Keep it">
                     <X className="size-3.5" strokeWidth={1.5} />
                   </button>
                 </span>

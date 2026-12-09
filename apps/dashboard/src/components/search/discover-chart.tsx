@@ -82,7 +82,7 @@ export function FieldChart({
         )}
         <span className="ml-auto flex items-center gap-1">
           <RequestsButton count={1} shown={showRequest} onToggle={() => setShowRequest((v) => !v)} />
-          <button type="button" onClick={onClose} className="rounded p-1 text-subtle transition hover:text-fg" aria-label="Close the chart">
+          <button type="button" onClick={onClose} className="inline-flex min-h-6 min-w-6 items-center justify-center rounded text-subtle transition hover:text-fg" aria-label="Close the chart">
             <X className="size-3.5" strokeWidth={1.5} />
           </button>
         </span>

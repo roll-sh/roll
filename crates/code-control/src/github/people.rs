@@ -10,6 +10,11 @@
 //!   owner *and* the browser that started it (a second random value in an HttpOnly cookie, set on
 //!   the authenticated answer that made the state): someone else's authorization can't be stored
 //!   under an owner they control by sending them the link.
+//! - Installing the App is a trip of the same kind (`POST …/me/install`): its state rides on
+//!   GitHub's install URL and comes back on the setup URL, so the person lands where they left.
+//!   GitHub's page for an installation that exists ("Add repositories") drops the state, so the
+//!   setup URL also finds the browser's own trip by its cookie: that keeps nothing, it only says
+//!   where to go back to. A token is only ever kept from a callback carrying roll's state.
 //! - None of these routes names a repo: any node answers (control.db is shared).
 
 use crate::{Caller, Code, Error, Result, hash_token};
@@ -54,6 +59,10 @@ const STATE_TTL_S: i64 = 10 * 60;
 /// The cookie that ties a state to the browser that asked for it.
 pub(crate) const COOKIE: &str = "roll_github_oauth";
 const CALLBACK: &str = "/v1/code/github/callback";
+/// Where the cookie goes: the callback and the setup URL, both GitHub's way back.
+const COOKIE_PATH: &str = "/v1/code/github";
+/// Where a trip back from GitHub goes when it isn't one of roll's (an install started on GitHub).
+const NO_TRIP: &str = "/app/code";
 /// Bounds of `GET /me/repos`: installations, and pages of 100 repositories in each.
 const MAX_INSTALLATIONS: usize = 10;
 const MAX_PAGES: u32 = 3;
@@ -305,30 +314,57 @@ fn redirect_uri(code: &Code) -> String {
     format!("{}{CALLBACK}", code.config.api_url.trim_end_matches('/'))
 }
 
-/// `POST /v1/code/github/me/authorize {owner, return_to}` → `{url}`, and the browser's cookie.
-pub async fn authorize(code: &Code, caller: &Caller, body: &Value) -> Result<Response> {
-    let hub = hub(code)?;
+/// A trip to GitHub for the owner the body names: a single-use state bound to the owner, the
+/// dashboard path to go back to, and the browser (whose cookie value is the second half).
+fn begin(code: &Code, caller: &Caller, body: &Value) -> Result<(String, String)> {
     let o = managed(code, caller, body.get("owner").and_then(Value::as_str))?;
     let return_to = return_path(body.get("return_to"))?;
     let (state, browser) = (random_b64(24), random_b64(24));
+    keep_trip(code, &o.id, &browser, &return_to, &state)?;
+    Ok((state, browser))
+}
+
+fn keep_trip(code: &Code, owner_id: &str, browser: &str, return_to: &str, state: &str) -> Result<()> {
     let now = crate::db::now();
     code.db.write(|c| {
         c.execute("DELETE FROM github_oauth_states WHERE expires_at < ?", [now])?;
         c.execute(
             "INSERT INTO github_oauth_states (hash, owner_id, browser, return_to, expires_at) VALUES (?, ?, ?, ?, ?)",
-            params![hash_token(&state), o.id, hash_token(&browser), return_to, now + STATE_TTL_S],
+            params![hash_token(state), owner_id, hash_token(browser), return_to, now + STATE_TTL_S],
         )?;
         Ok(())
     })?;
-    let url = hub.config.authorize_url(&state, &redirect_uri(code)).ok_or_else(|| Error::NotFound("GitHub authorization".into()))?;
-    let cookie = format!(
-        "{COOKIE}={browser}; Path={CALLBACK}; Max-Age={STATE_TTL_S}; HttpOnly; SameSite=Lax{}",
-        if secure(code) { "; Secure" } else { "" }
-    );
+    Ok(())
+}
+
+fn cookie(code: &Code, value: &str, max_age: i64) -> Result<HeaderValue> {
+    let c = format!("{COOKIE}={value}; Path={COOKIE_PATH}; Max-Age={max_age}; HttpOnly; SameSite=Lax{}", if secure(code) { "; Secure" } else { "" });
+    HeaderValue::from_str(&c).map_err(|e| Error::Internal(e.into()))
+}
+
+/// `{url}` to send the browser to, with the cookie that ties the trip to it.
+fn trip_answer(code: &Code, url: String, browser: &str) -> Result<Response> {
     let mut r = axum::Json(json!({ "url": url })).into_response();
-    r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).map_err(|e| Error::Internal(e.into()))?);
+    r.headers_mut().insert(header::SET_COOKIE, cookie(code, browser, STATE_TTL_S)?);
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(r)
+}
+
+/// `POST /v1/code/github/me/authorize {owner, return_to}` → `{url}`, and the browser's cookie.
+pub async fn authorize(code: &Code, caller: &Caller, body: &Value) -> Result<Response> {
+    let hub = hub(code)?;
+    let (state, browser) = begin(code, caller, body)?;
+    let url = hub.config.authorize_url(&state, &redirect_uri(code)).ok_or_else(|| Error::NotFound("GitHub authorization".into()))?;
+    trip_answer(code, url, &browser)
+}
+
+/// `POST /v1/code/github/me/install {owner, return_to}` → `{url}`, and the browser's cookie:
+/// GitHub's page to install the App or change what an installation reaches, coming back to
+/// `return_to` through the setup URL. Needs only the App, not people's authorization.
+pub async fn install(code: &Code, caller: &Caller, body: &Value) -> Result<Response> {
+    let hub = code.github_hub().ok_or_else(|| Error::NotFound("GitHub (roll's App isn't configured)".into()))?;
+    let (state, browser) = begin(code, caller, body)?;
+    trip_answer(code, hub.config.install_url(Some(&state)), &browser)
 }
 
 /// The callback's query.
@@ -344,17 +380,85 @@ pub struct Callback {
     setup_action: Option<String>,
 }
 
+/// The setup URL's query: GitHub's after an install (or an update, with "Redirect on update").
+#[derive(serde::Deserialize)]
+pub struct Setup {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    setup_action: Option<String>,
+}
+
 struct State {
     owner_id: String,
     browser: String,
     return_to: String,
 }
 
-fn cookie_value(headers: &HeaderMap) -> Option<String> {
-    headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|kv| {
-        let (k, v) = kv.trim().split_once('=')?;
-        (k == COOKIE && !v.is_empty()).then(|| v.to_string())
-    })
+/// Every value of the cookie the browser sent (an older one under another path can come too).
+fn cookie_values(headers: &HeaderMap) -> Vec<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| {
+            let (k, v) = kv.trim().split_once('=')?;
+            (k == COOKIE && !v.is_empty() && v.len() <= 200).then(|| v.to_string())
+        })
+        .take(4)
+        .collect()
+}
+
+/// This browser's cookie value for the trip `st`, when it's the one that started it.
+fn browser_of(headers: &HeaderMap, st: &State) -> Option<String> {
+    cookie_values(headers).into_iter().find(|v| crate::constant_eq(hash_token(v).as_bytes(), st.browser.as_bytes()))
+}
+
+/// Takes (once) the trip `state` names.
+fn take_state(code: &Code, state: &str) -> Result<Option<State>> {
+    let hash = hash_token(state);
+    let now = crate::db::now();
+    Ok(code.db.write(|c| {
+        let s = c
+            .query_row(
+                "SELECT owner_id, browser, return_to FROM github_oauth_states WHERE hash = ? AND expires_at > ?",
+                params![hash, now],
+                |r| Ok(State { owner_id: r.get(0)?, browser: r.get(1)?, return_to: r.get(2)? }),
+            )
+            .optional()?;
+        c.execute("DELETE FROM github_oauth_states WHERE hash = ?", [&hash])?;
+        Ok(s)
+    })?)
+}
+
+/// Takes (once) this browser's newest trip, for a way back that lost roll's state.
+fn take_browsers(code: &Code, headers: &HeaderMap) -> Result<Option<State>> {
+    let browsers: Vec<String> = cookie_values(headers).iter().map(|v| hash_token(v)).collect();
+    if browsers.is_empty() {
+        return Ok(None);
+    }
+    let now = crate::db::now();
+    Ok(code.db.write(|c| {
+        let mut newest: Option<(i64, String, State)> = None;
+        for b in &browsers {
+            let row = c
+                .query_row(
+                    "SELECT hash, expires_at, owner_id, browser, return_to FROM github_oauth_states WHERE browser = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1",
+                    params![b, now],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, State { owner_id: r.get(2)?, browser: r.get(3)?, return_to: r.get(4)? })),
+                )
+                .optional()?;
+            if let Some((hash, exp, st)) = row
+                && newest.as_ref().is_none_or(|n| exp > n.0)
+            {
+                newest = Some((exp, hash, st));
+            }
+        }
+        let Some((_, hash, st)) = newest else { return Ok(None) };
+        c.execute("DELETE FROM github_oauth_states WHERE hash = ?", [&hash])?;
+        Ok(Some(st))
+    })?)
 }
 
 /// Back to the dashboard with `github=<outcome>` (and a `reason` code), the cookie cleared.
@@ -373,42 +477,67 @@ fn back(code: &Code, path: &str, outcome: &str, reason: Option<&str>) -> Respons
         to.push('#');
         to.push_str(f);
     }
-    let clear = format!("{COOKIE}=; Path={CALLBACK}; Max-Age=0; HttpOnly; SameSite=Lax{}", if secure(code) { "; Secure" } else { "" });
+    let clear = format!("{COOKIE}=; Path={COOKIE_PATH}; Max-Age=0; HttpOnly; SameSite=Lax{}", if secure(code) { "; Secure" } else { "" });
     (StatusCode::FOUND, [(header::LOCATION, to), (header::SET_COOKIE, clear), (header::CACHE_CONTROL, "no-store".into())]).into_response()
+}
+
+/// On to GitHub's install page, the same browser's trip going on (a new state, the cookie kept).
+fn on_to_install(code: &Code, hub: &super::Hub, browser: &str, st: &State) -> Result<Response> {
+    let state = random_b64(24);
+    keep_trip(code, &st.owner_id, browser, &st.return_to, &state)?;
+    let to = HeaderValue::from_str(&hub.config.install_url(Some(&state))).map_err(|e| Error::Internal(e.into()))?;
+    let headers = [(header::LOCATION, to), (header::SET_COOKIE, cookie(code, browser, STATE_TTL_S)?), (header::CACHE_CONTROL, HeaderValue::from_static("no-store"))];
+    Ok((StatusCode::FOUND, headers).into_response())
+}
+
+/// What GitHub's setup redirect says happened: installed (or changed), or asked of an
+/// organisation's owners (a member who can't install it there).
+fn installed(setup_action: Option<&str>) -> &'static str {
+    if setup_action == Some("request") { "requested" } else { "installed" }
+}
+
+/// `GET /v1/code/github/setup?installation_id&setup_action&state`: GitHub's redirect after the App
+/// was installed or changed. Back where the browser's trip started (`?github=installed`, or
+/// `requested`): the one its state names, else this browser's newest (an installation's own
+/// settings page drops the state); `/app/code` for an install that didn't start in roll. Nothing
+/// is kept: the person's own token says what the App reaches.
+pub async fn setup(code: &Code, q: Setup, headers: &HeaderMap) -> Result<Response> {
+    let outcome = installed(q.setup_action.as_deref());
+    let named = match q.state.as_deref().filter(|s| !s.is_empty() && s.len() <= 200) {
+        Some(state) => take_state(code, state)?.filter(|st| browser_of(headers, st).is_some()),
+        None => None,
+    };
+    let st = match named {
+        Some(st) => Some(st),
+        None => take_browsers(code, headers)?,
+    };
+    Ok(back(code, st.as_ref().map_or(NO_TRIP, |s| s.return_to.as_str()), outcome, None))
 }
 
 /// `GET /v1/code/github/callback?code&state`: GitHub's redirect after a person authorized the
 /// App. The state is taken once and must come with the cookie of the browser that started it;
 /// the code becomes the person's tokens, sealed and kept for the owner. Then back to the
-/// dashboard: `?github=connected`, or `?github=error&reason=<state|denied|github|sealing>`.
+/// dashboard: `?github=connected` (`installed`/`requested` when an install brought them, with
+/// "Request user authorization during installation"), or
+/// `?github=error&reason=<state|denied|github|sealing>`. When the App is installed nowhere the
+/// person reaches, the trip goes on to GitHub's install page first (a new state, the same browser).
 pub async fn callback(code: &Code, q: Callback, headers: &HeaderMap) -> Result<Response> {
     let hub = hub(code)?;
+    // With "Request user authorization during installation", an install comes back here.
+    let installing = q.setup_action.as_deref().map(|a| installed(Some(a)));
     let Some(state) = q.state.filter(|s| !s.is_empty() && s.len() <= 200) else {
-        // "Request user authorization during installation" comes back here without roll's state:
-        // nothing to keep (it isn't bound to an owner), so on to the dashboard as after an install.
-        if q.setup_action.is_some() {
-            return Ok(back(code, "/app/code", "installed", None));
+        // Without roll's state the code is kept by nobody (it could be anyone's, sent in a link),
+        // but the browser's own trip still says where to go back to.
+        if let Some(outcome) = installing {
+            let st = take_browsers(code, headers)?;
+            return Ok(back(code, st.as_ref().map_or(NO_TRIP, |s| s.return_to.as_str()), outcome, None));
         }
         return Ok(back(code, "/app", "error", Some("state")));
     };
-    let hash = hash_token(&state);
-    let now = crate::db::now();
-    let st = code.db.write(|c| {
-        let s = c
-            .query_row(
-                "SELECT owner_id, browser, return_to FROM github_oauth_states WHERE hash = ? AND expires_at > ?",
-                params![hash, now],
-                |r| Ok(State { owner_id: r.get(0)?, browser: r.get(1)?, return_to: r.get(2)? }),
-            )
-            .optional()?;
-        c.execute("DELETE FROM github_oauth_states WHERE hash = ?", [&hash])?;
-        Ok(s)
-    })?;
-    let Some(st) = st else { return Ok(back(code, "/app", "error", Some("state"))) };
-    let browser = cookie_value(headers).map(|v| hash_token(&v));
-    if !browser.is_some_and(|b| crate::constant_eq(b.as_bytes(), st.browser.as_bytes())) {
+    let Some(st) = take_state(code, &state)? else { return Ok(back(code, "/app", "error", Some("state"))) };
+    let Some(browser) = browser_of(headers, &st) else {
         return Ok(back(code, &st.return_to, "error", Some("state")));
-    }
+    };
     if q.error.is_some() {
         return Ok(back(code, &st.return_to, "error", Some("denied")));
     }
@@ -435,6 +564,15 @@ pub async fn callback(code: &Code, q: Callback, headers: &HeaderMap) -> Result<R
     if let Err(e) = put_tokens(code, &st.owner_id, &t, Some(&who)) {
         tracing::warn!(error = %e, "GitHub authorization: keeping the tokens");
         return Ok(back(code, &st.return_to, "error", Some("sealing")));
+    }
+    if let Some(outcome) = installing {
+        return Ok(back(code, &st.return_to, outcome, None));
+    }
+    // Installed nowhere this person reaches: the only next step is installing it, so the trip
+    // goes straight on to GitHub's install page (and comes back here after).
+    let nowhere = hub.client.user_installations(&t.access_token).await.is_ok_and(|p| p.next.is_none() && p.items.iter().all(|i| i.suspended_at.is_some()));
+    if nowhere {
+        return on_to_install(code, hub, &browser, &st);
     }
     Ok(back(code, &st.return_to, "connected", None))
 }

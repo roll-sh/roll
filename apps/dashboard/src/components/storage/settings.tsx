@@ -268,7 +268,7 @@ function LimitsPanel({ bucket, busy, run }: { bucket: Bucket; busy: string | nul
                 spellCheck={false}
                 aria-label="Add an allowed MIME type"
                 aria-invalid={!!draftErr}
-                className="min-w-24 flex-1 bg-transparent px-1 py-0.5 font-mono text-[12px] outline-none placeholder:text-subtle"
+                className="min-h-6 min-w-24 flex-1 bg-transparent px-1 py-0.5 font-mono text-[12px] outline-none placeholder:text-subtle"
               />
             </div>
             <span className={`block text-[11px] ${draftErr ? "text-danger" : "text-subtle"}`}>
@@ -280,7 +280,7 @@ function LimitsPanel({ bucket, busy, run }: { bucket: Bucket; busy: string | nul
                   key={t}
                   type="button"
                   onClick={() => setTypes((x) => [...x, t])}
-                  className="inline-flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 font-mono text-[11px] text-subtle transition hover:text-fg"
+                  className="inline-flex min-h-6 items-center gap-1 rounded-md border border-line px-1.5 py-0.5 font-mono text-[11px] text-subtle transition hover:text-fg"
                 >
                   <Plus className="size-3.5" strokeWidth={1.5} /> {t}
                 </button>

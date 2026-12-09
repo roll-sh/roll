@@ -1,7 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
-import type { Deployment, Environment, Service } from "@/lib/apps-api";
+import type { Deployment, Environment, OpenAlert, Service } from "@/lib/apps-api";
 import { MarkStateProvider } from "../mark-state";
 import { ServicePage } from "./service-page";
 
@@ -52,7 +52,7 @@ const deploy: Deployment = {
 const later = <T,>() => new Promise<T>(() => {});
 
 // What the next read of deployments does: the real list, or a failure.
-const reads = vi.hoisted(() => ({ deploys: async (): Promise<unknown> => [] }));
+const reads = vi.hoisted(() => ({ deploys: async (): Promise<unknown> => [], alerts: async (): Promise<unknown> => [], acked: [] as string[] }));
 
 vi.mock("@/lib/apps-api", async (orig) => {
   const real = await orig<typeof import("@/lib/apps-api")>();
@@ -62,6 +62,11 @@ vi.mock("@/lib/apps-api", async (orig) => {
         service: async () => service,
         environment: async () => env,
         deploys: () => reads.deploys(),
+        alerts: () => reads.alerts(),
+        ackAlert: async (_: string, id: string) => {
+          reads.acked.push(id);
+          return {};
+        },
       })[key as string] ?? (() => later()),
   });
   return { ...real, appsApi: fake, followChanges: () => () => {} };
@@ -112,5 +117,25 @@ describe("ServicePage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("First deploy")).toBeInTheDocument();
     expect(screen.queryByText(/Couldn't load deployments/)).not.toBeInTheDocument();
+  });
+
+  // An alert firing on the service shows on its page, not only in the project's Notifications,
+  // and is acknowledged there; another service's or environment's isn't shown.
+  it("shows the service's open alert and acknowledges it", async () => {
+    reads.deploys = async () => [deploy];
+    const open: OpenAlert = { id: "alr_1", seq: 1, kind: "alert.log", service: "svc_1", environment: "production", about: 'web in production: its log says "timeout"', opened_at: Date.now(), acked: null, escalated_at: null };
+    reads.alerts = async () => [open, { ...open, id: "alr_2", service: "svc_2", about: "api in production: its 5xx rate is 9%" }];
+    render(
+      <MarkStateProvider>
+        <ServicePage id="svc_1" />
+      </MarkStateProvider>,
+    );
+    expect(await screen.findByText(/Alert: its log says "timeout"/)).toBeInTheDocument();
+    expect(screen.queryByText(/5xx rate/)).not.toBeInTheDocument();
+    reads.alerts = async () => [{ ...open, acked: { by: "ada", at: Date.now() } }];
+    fireEvent.click(screen.getByRole("button", { name: "Acknowledge" }));
+    expect(await screen.findByText(/acknowledged by ada/)).toBeInTheDocument();
+    expect(reads.acked).toEqual(["alr_1"]);
+    expect(screen.queryByRole("button", { name: "Acknowledge" })).not.toBeInTheDocument();
   });
 });
