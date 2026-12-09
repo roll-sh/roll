@@ -245,7 +245,7 @@ mod p256 {
     use super::{Error, Format, SecretKey, Zeroizing, salt, sealed};
     use aws_lc_rs::aead::{AES_256_GCM, Aad, Nonce, RandomizedNonceKey};
     use aws_lc_rs::agreement::{self, ECDH_P256, PrivateKey, UnparsedPublicKey};
-    use aws_lc_rs::encoding::AsBigEndian;
+    use aws_lc_rs::encoding::{AsBigEndian, EcPrivateKeyBin};
     use aws_lc_rs::hkdf;
 
     struct Len32;
@@ -286,7 +286,7 @@ mod p256 {
 
     pub(super) fn generate() -> Result<SecretKey, Error> {
         let k = PrivateKey::generate(&ECDH_P256).map_err(|_| Error::NotAKey)?;
-        let bin = k.as_be_bytes().map_err(|_| Error::NotAKey)?;
+        let bin: EcPrivateKeyBin<'static> = k.as_be_bytes().map_err(|_| Error::NotAKey)?;
         let secret: &[u8; 32] = bin.as_ref().try_into().map_err(|_| Error::NotAKey)?;
         SecretKey::from_bytes(Format::P256, secret)
     }

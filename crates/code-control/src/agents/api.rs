@@ -692,12 +692,14 @@ async fn command(
     Ok(reply_response(reply))
 }
 
-/// A machine's seal key as `hello` says it: 32 bytes, base64url without padding.
+/// A machine's seal key as `hello` says it, base64url without padding: X25519's 32 bytes, or a
+/// P-256 point's 65 (roll-seal-v2-p256). Its shape only: a FIPS build refuses to seal to an X25519
+/// key when it comes to sealing, saying so.
 fn check_seal_key(key: &str) -> Result<()> {
     use base64::Engine;
-    let ok = key.len() == 43 && base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(key).is_ok_and(|b| b.len() == 32);
+    let ok = matches!(key.len(), 43 | 87) && base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(key).is_ok_and(|b| matches!(b.len(), 32 | 65));
     if !ok {
-        return Err(Error::Invalid("seal_key is a machine's seal key (32 bytes, base64url)".into()));
+        return Err(Error::Invalid("seal_key is a machine's seal key (base64url: X25519's 32 bytes, or P-256's 65)".into()));
     }
     Ok(())
 }

@@ -36,6 +36,9 @@
 //! [projects]                             # auto-pull (docs/code/agents.md, "Project settings")
 //! pull_every = 60                        # seconds between fetches; 0 never
 //!
+//! [seal]                                 # the key roll seals endpoint keys to (docs/code/agents.md, "Endpoints")
+//! p256 = true                            # a P-256 key (roll-seal-v2-p256), which a FIPS build of rolld needs; X25519 otherwise
+//!
 //! [registry]                             # the ACP registry (docs/code/agents.md, "The ACP registry")
 //! url = "https://…/registry.json"        # another copy of it; the official one when unset
 //! ```
@@ -65,6 +68,9 @@ pub struct Config {
     pub registry_url: Option<String>,
     /// `[pool]`: this machine can host an org's pool (docs/code/bots.md §6.3). Unset: it can't.
     pub pool: Option<PoolHost>,
+    /// `[seal] p256`: the daemon's seal key is P-256 (`roll-seal-v2-p256`), so a FIPS build of
+    /// rolld (which never seals to X25519) can seal to it. Unset: X25519.
+    pub seal_p256: bool,
 }
 
 /// `[pool]`: the CLIProxyAPI release this machine runs for an org's pool. roll never downloads
@@ -130,6 +136,15 @@ struct File {
     #[serde(default)]
     registry: RawRegistry,
     pool: Option<RawPool>,
+    #[serde(default)]
+    seal: RawSeal,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawSeal {
+    #[serde(default)]
+    p256: bool,
 }
 
 #[derive(Deserialize)]
@@ -301,6 +316,7 @@ impl Config {
             pull_every: file.projects.pull_every.map(std::time::Duration::from_secs),
             registry_url,
             pool,
+            seal_p256: file.seal.p256,
         })
     }
 

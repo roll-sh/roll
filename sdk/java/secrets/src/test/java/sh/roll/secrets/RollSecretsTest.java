@@ -80,6 +80,30 @@ class RollSecretsTest {
         }
     }
 
+    /** roll-seal-v2-p256: the vector @roll/secrets sealed (sdk/testdata/seal-v2-p256.json) to the P-256 key whose secret is the bytes 1..32. */
+    @Test
+    void aP256BoxOpensOnlyForItsContextAndKey() throws Exception {
+        Map<String, Object> v = Json.object(java.nio.file.Files.readString(java.nio.file.Path.of("../../testdata/seal-v2-p256.json")));
+        byte[] raw = new byte[32];
+        for (int i = 0; i < 32; i++) {
+            raw[i] = (byte) (i + 1);
+        }
+        SealKey k = SealKey.fromP256(raw, Json.str(v, "public_key"));
+        assertEquals(Json.str(v, "public_key"), k.publicKey());
+        Sealed box = Sealed.of(Json.obj(v, "sealed"));
+        String context = RollSecrets.sealContext("prj_fzuo337olof3", "sdk-vector", "/api", "app:web");
+        assertEquals("{\"DATABASE_URL\":\"postgres://app:hunter2@db/main\"}", new String(k.open(box, context), StandardCharsets.UTF_8));
+        assertThrows(IllegalArgumentException.class, () -> k.open(box, RollSecrets.sealContext("prj_fzuo337olof3", "sdk-vector", "", "app:web")));
+        // v is the curve: the box called v1, or an X25519 key, opens nothing.
+        assertThrows(IllegalArgumentException.class, () -> k.open(new Sealed(1, box.epk(), box.nonce(), box.ct()), context));
+        assertThrows(IllegalArgumentException.class, () -> vectorKey().open(box, context));
+        // Another key's public key isn't this one's.
+        SealKey mine = SealKey.generate(true);
+        assertEquals(87, mine.publicKey().length());
+        assertThrows(IllegalArgumentException.class, () -> mine.open(box, context));
+        assertThrows(IllegalArgumentException.class, () -> SealKey.fromP256(raw, mine.publicKey()));
+    }
+
     @Test
     void aBoxSealedByRollOpensOnlyForItsContext() {
         SealKey k = vectorKey();
