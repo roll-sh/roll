@@ -626,23 +626,40 @@ desktop.
 - Recipe: `pv-restart-billing.sh` (it needs `ROLL_MACHINES_IMAGE`), plus the stand-in with
   `ROLL_URL` set to the e2e rolld. Usage comes from `POST :12112/fake/usage`.
 
+## The data products on a phone (#2229)
+
+Every tab of the e2e project's Redis, NoSQL, search cluster, bucket, tasks, streams, queues and
+databases at 390 px, the whole page (the check had looked at the first screen only).
+
+- **A bucket's path slid under its filter:** the path's nav could shrink below its text. On a
+  phone it's a row of its own.
+- **Small targets below the fold came from a few shared class strings:** icon buttons
+  (`rounded-md p-1 …`, 22 px), chips (`rounded-full … py-0.5 text-[11px]`, 23 px), quiet text
+  buttons (`text-[12px] text-subtle hover:text-fg`, 18 px) and panel-header links. They were
+  changed inside `<button>`, `<a>` and `<Link>` tags only (42 files). A codemod's tag regex must
+  allow `=>` (`(?:=>|[^>])*`), or it stops at `onClick={() =>`.
+- The tasks chart's series say which is shown (`aria-pressed`), and a bucket's filter has a name.
+- Recipe: `/tmp/polish-tour/data-all.mjs <path#tab…>` checks whole pages (`data-cls.mjs` prints
+  each flagged control's class, to find it in the source). Products pick their tab from the hash.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The data products on a phone.** A bucket's files (upload, preview, share), Redis keys and
-   its console, a search cluster's query and index pages, NoSQL tables and console, and a queue,
-   at 390 px. The e2e rolld has one of each in prj_lnjirtl7runt. Vercel's Blob and Upstash's
-   consoles are the bar.
-2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+1. **A rule that keeps controls at 24 px.** The same few small classes were fixed in dozens of
+   files over #2197–#2229. `conventions.test.ts` should fail on a button or link whose padding
+   alone sizes it under 24 px (`p-1`, `py-0.5` with small text) and no size class sets it.
+2. **Previews' flows in Firefox and WebKit (#2210)**, driven: the flow settings' browsers, a flow's
+   results per browser, on a desktop and a phone.
+3. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+4. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+5. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
