@@ -540,22 +540,18 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A weight budget the merge gate checks.** Both regressions above came in through other threads'
-   changes in two days, and nothing failed: the conventions rules check imports, not bytes. A script
-   that builds the dashboard, measures the entry's and Home's first loads by chunk and fails over a
-   budget (with the chain that grew it) would catch the next one at its pull request. The gate has a
-   minute: `vite build` takes about 10 s.
-2. **The phone flows left.** Answering a note and a service's rollback on a phone (the e2e rolld runs
-   without roll apps; a service needs the apps product on).
-3. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+1. **A service on a phone.** A service's page and its rollback on a phone, and the services list:
+   the e2e rolld runs without roll apps, so this needs the apps product on (`ROLL_PRODUCTS` with
+   `apps`, a service deployed through `roll apps`).
+2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-4. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-5. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
@@ -1044,6 +1040,14 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   #2198). Home carried the ⌘K palette's contents and the automations' UI for one `cronText`: on
   demand, and in `cron-text.ts` (841 KiB, #2199). The bots' sidebar roster is on every dashboard
   page by its design and stays.
+- A weight budget the merge gate checks (#2201): `pnpm --filter dashboard weight` builds with a
+  manifest, sums the entry's and Home's first-load chunks, and fails over
+  `apps/dashboard/weight-budget.json` (entry 500 KiB, Home 920; 476 and 879 at landing) with the
+  largest chunks. Its own CI job, `dashboard-weight`. With #2198's root route put back it fails
+  (552 KiB of 500).
+- Answering a note on a phone works (the Reply box mid-screen, in reach); a preview sheet's service
+  address is a 24 px target and its "open on a phone" code hides on a phone, where the link is the
+  way (#2202).
 - Read and nothing to change: roll CI's follow-up (an outside reporter's link http(s) only, why a
   log is incomplete), access's checkup saying when its scan looked (#2084), and the cut-off naming
   code tokens and machine links (#2093).
