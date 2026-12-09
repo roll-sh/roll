@@ -7258,6 +7258,48 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## Sorts and groupings, round 38: the row path told of min / max's strings and count's columns in place (2026-12-09, agent 362)
+
+HANDOFF "Sorts and groupings, round 38" has what it means. Plain dist builds, G user
+instructions a statement, alternated twice in one hold, lane C at 5.7 foreign cores: **b42**
+origin `d63f72b086` (with agent 356's `LazyBuf::read`), **n44** the change on it. Results
+equal in every cell.
+
+| statement | b42 | n44 | |
+|---|---|---|---|
+| the wide scan (`sum(c37), count(c50), max(c2)`, 200k rows of 50 columns) | 0.7617 | 0.6249 | -17.96% |
+| `SELECT max(b), min(b) FROM bulk` (1M rows) | 1.9305 | 1.5192 | -21.30% |
+| `SELECT sum(a), count(c), max(b) FROM bulk` | 2.5371 | 2.0628 | -18.70% |
+| `a % 1000, max(b), min(b)` grouped | 3.1187 | 2.7771 | -10.95% |
+| `a % 1000, max(b), count(*)` grouped | 2.6795 | 2.3799 | -11.18% |
+| `max(b), min(b), count(*) WHERE c > 0.5 AND b LIKE 'value 1%'` | 1.5564 | 1.5555 | -0.06% |
+| `SELECT b ... ORDER BY b OFFSET 999999` | 3.6713 | 3.6711 | -0.01% |
+| the 100,000 groups | 1.4464 | 1.4464 | +0.00% |
+| groups by a text column | 0.8607 | 0.8608 | +0.01% |
+
+TPC-H SF1's 22 (a warm-up pass, each query in its own window): 65.168 -> 65.160 G, every
+result hash equal; q11 +0.50%, q10 +0.20%, q14 +0.15%, q13 -0.47%, the rest within 0.1%.
+
+Included in these: `count(column)` on the row path no longer makes the column's value to
+see whether it is NULL (the wide scan's `count(c50)` over text); its share was not measured
+apart.
+
+**The variants before it** (same base):
+
+| variant | wide scan | `max(b), min(b)` | `sum, count, max` | grouped `max, min` | the 22 |
+|---|---|---|---|---|---|
+| n42: the string read through `Cols::text`, twice a row | -2.51% | +12.80% | +2.87% | +8.85% | -0.00% |
+| n43: bytes read once, the NULL test; asked of every aggregate of every row | -18.55% | -22.16% | -19.62% | -11.56% | +0.04%, q14 +0.86% |
+| n44: decided once a spec | -17.96% | -21.30% | -18.70% | -10.95% | -0.01%, q14 +0.15% |
+
+**The wide scan by aggregate** (round 37's build, before agent 356's walk): all three 0.923
+G; `sum(c37)` alone 0.269 (batches), `count(c50)` alone 0.343 (batches), `max(c2)` alone
+0.419 (row path), `count(*)` 0.033. **TPC-H q1** 5.914 G: `Pre::decode` 2.08, the lanes'
+arithmetic 1.13, `Block::run_values` 0.76, `pack_bytes1` 0.74, batch bookkeeping 0.79.
+
+Against PostgreSQL 18.6 and pgrust (round 31's scouting numbers): the wide scan 0.625
+against 0.559 and 0.331 (it was 0.923).
+
 ## Sorts and groupings, round 37: a HashAggregate's memory follows the states that grow (2026-12-09, agent 362)
 
 HANDOFF "Sorts and groupings, round 37" has what it means: a correctness fix (EXPLAIN
