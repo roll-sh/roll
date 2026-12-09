@@ -2492,8 +2492,9 @@ own rates (the same ones its usage page shows).
 - **Active**, per hour: the services' containers (memory GiB-hours), Postgres compute units
   while connected, and Redis memory while loaded.
 - **Runs**: its browsers' and jobs' containers by their GiB-hours at the same rate: screenshot
-  runs (each container's own time, side by side: Chromium's, the other browsers', the stories'; a
-  run that doesn't finish counts its whole time), another service's run, agents' runs (`try`),
+  runs (each container's own time, side by side: Chromium's, the other browsers', the stories';
+  the flows' runs, one a service with flows and one more in each of `github.flow_browsers`, and a
+  second try where a flow failed on timing; a run that doesn't finish counts its whole time), another service's run, agents' runs (`try`),
   and seed, release and teardown jobs at their `memory_mb` (`run_usage`, this month's). They're
   in `month_to_date_usd`, so `max_usd_month` caps them too, and said apart as `runs_usd`.
   `a_previews_browser_runs_are_in_its_cost`.

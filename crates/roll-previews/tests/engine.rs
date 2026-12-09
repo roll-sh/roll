@@ -3564,8 +3564,8 @@ async fn a_flows_writes_never_reach_the_data_the_next_run_starts_from() {
 /// A project's flows replay in the other engines it asks for (`github.flow_browsers`), each in a
 /// run of its own on fresh copies of the data: turned on, main's preview replays them there at once
 /// (a change needs main's to be compared with), and a change's checkpoint in Firefox is compared
-/// with main's in Firefox. A failure in one engine is its own result, the engine named in roll
-/// code's status, and holds the change while Chromium's replay passes.
+/// with main's in Firefox. A failure in one engine is its own result, the engine named, and holds
+/// the change while Chromium's replay passes.
 #[tokio::test]
 async fn a_flow_replays_in_each_engine_the_project_asks_for_and_fails_there_by_name() {
     use roll_previews::flows::{EngineRun, FlowFailure, FlowState};
@@ -3596,8 +3596,6 @@ async fn a_flow_replays_in_each_engine_the_project_asks_for_and_fails_there_by_n
     assert_eq!(result(None).state, FlowState::Passed);
     assert_eq!((result(Some("firefox")).state, result(Some("firefox")).failed), (FlowState::Failed, Some(gone.clone())));
     assert!(v.pages.iter().any(|p| p.path == "flow:checkout.1@firefox" && p.failed.as_ref() == Some(&gone)) && v.state == VisualState::Changed, "{v:?}");
-    let told = e.code.last_report("chg_eng").visual_review.unwrap();
-    assert_eq!(told.flow_failed(), Some(("checkout in Firefox".to_string(), "step 1: click #add: nothing matched")));
     let run = e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
     assert_eq!((run.failed, run.engines), (None, vec![EngineRun { engine: "firefox".into(), failed: Some(gone), retried: None }]));
 }

@@ -197,16 +197,16 @@ impl Engine {
                 continue;
             }
             for engine in engines {
-                let opts = crate::ports::ShotOptions { pages: flows.iter().flat_map(|f| f.pages_in(Some(engine))).collect(), engine: Some(engine.clone()), ..opts.clone() };
+                let opts = crate::ports::ShotOptions { pages: flows.iter().flat_map(|f| f.pages_in(Some(engine.as_str()))).collect(), engine: Some(engine.clone()), ..opts.clone() };
                 match self.flows_try(r, svc, &opts).await {
                     Ok(FlowsShot { shot: Some(mut shot), on_copy: true, .. }) => {
                         self.flows_again(r, svc, &opts, true, &mut shot).await;
-                        shot.pages.extend(untaken_checkpoints(&flows, &shot.pages, Some(engine)));
+                        shot.pages.extend(untaken_checkpoints(&flows, &shot.pages, Some(engine.as_str())));
                         taken.add(shot);
                     }
                     Ok(FlowsShot { shot: None, .. }) => {}
-                    Ok(_) => self.store.log(&r.id, &format!("its flows on {} weren't replayed{}: its copies couldn't be made", svc.name, crate::flows::in_engine(Some(engine))))?,
-                    Err(e) => self.store.log(&r.id, &format!("its flows on {} couldn't be replayed{}: {e:#}", svc.name, crate::flows::in_engine(Some(engine))))?,
+                    Ok(_) => self.store.log(&r.id, &format!("its flows on {} weren't replayed{}: its copies couldn't be made", svc.name, crate::flows::in_engine(Some(engine.as_str()))))?,
+                    Err(e) => self.store.log(&r.id, &format!("its flows on {} couldn't be replayed{}: {e:#}", svc.name, crate::flows::in_engine(Some(engine.as_str()))))?,
                 }
             }
         }

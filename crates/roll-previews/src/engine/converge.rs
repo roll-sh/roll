@@ -1464,8 +1464,8 @@ impl Engine {
                     // How it went in each other engine it replayed in.
                     let in_engines = engines
                         .iter()
-                        .filter(|e| f.pages_in(Some(e)).iter().any(|k| pages.iter().any(|p| p.path == *k)))
-                        .map(|e| crate::flows::EngineRun { engine: e.clone(), failed: crate::flows::LastRun::failure(&pages, f, Some(e)), retried: retried_in(Some(e)) })
+                        .filter(|e| f.pages_in(Some(e.as_str())).iter().any(|k| pages.iter().any(|p| p.path == *k)))
+                        .map(|e| crate::flows::EngineRun { engine: e.clone(), failed: crate::flows::LastRun::failure(&pages, f, Some(e.as_str())), retried: retried_in(Some(e.as_str())) })
                         .collect();
                     let (on_copy, own_data) = data_of(f);
                     let run = crate::flows::LastRun { preview: r.id.clone(), head: r.build().to_string(), at, failed, checkpoints, on_copy, own_data, retried: retried_in(None), recent: Vec::new(), recent_changes: Vec::new(), engines: in_engines };

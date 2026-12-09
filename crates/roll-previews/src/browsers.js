@@ -255,8 +255,13 @@ const flowsIn = async (name) => {
       page.on("console", (m) => m.type() === "error" && errors++);
       page.on("response", (r) => r.status() >= 400 && errors++);
       page.on("request", (q) => {
-        if (q.frame() === page.mainFrame() && q.isNavigationRequest()) doc++;
-        if (q.resourceType() !== "eventsource" && q.frame() === page.mainFrame()) {
+        // A service worker's request has no frame (Playwright throws for it): never the page's.
+        let main = false;
+        try {
+          main = q.frame() === page.mainFrame();
+        } catch {}
+        if (main && q.isNavigationRequest()) doc++;
+        if (q.resourceType() !== "eventsource" && main) {
           if (unanswered.size >= 1000) unanswered.delete(unanswered.keys().next().value);
           unanswered.set(q, { at: Date.now(), doc, step: stepNo });
         }
