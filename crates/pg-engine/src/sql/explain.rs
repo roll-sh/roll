@@ -864,6 +864,9 @@ struct Builder<'c, 'a> {
     /// The FROM subqueries whose Subquery Scan shows (`shown_subqueries`), by address,
     /// with whether the node above wants just the columns it reads from it.
     shown: HashMap<usize, bool>,
+    /// The FROM subqueries the query above reads as they are (`read_as_they_are`), by
+    /// address: their Subquery Scan, where it shows, is charged nothing.
+    as_they_are: std::collections::HashSet<usize>,
     /// Projections of the query level being converted above the node being converted
     /// (its topmost one computes the select list: JSON_ARRAYAGG's constructor too).
     proj_depth: usize,
@@ -2348,6 +2351,72 @@ fn barrier_junk(input: &Plan, sorted: Option<usize>) -> Option<(&Arc<Plan>, &Vec
         }
         _ => None,
     }
+}
+
+/// The FROM subqueries planned apart (non-secure `Barrier`s) that the query above reads as
+/// they are: its level's target list, computed over the subquery's scan, names every column
+/// of the subquery, each first in the subquery's own order, with no qual between.
+/// cost_subqueryscan charges such a scan nothing (trivial_pathtarget, judged on the
+/// relation's target list: the Vars its level reads, in the order the level's target list
+/// first names them), though the scan shows when it computes expressions over them (`SELECT
+/// k, a[1] FROM (...) g`, `SELECT k, 1`); `SELECT a[1], k` reads them in another order and
+/// is charged cpu_tuple_cost a row, as a scan with a qual is.
+///
+/// Only a projection that is its level's own, over the scan itself, is judged: one under a
+/// join computes PlaceHolderVars (a value a pulled-up subquery under an outer join computes
+/// there is no Var of the relation's target list: charged), and a set operation's arm is
+/// charged by its own rule (generate_setop_tlist's trivial_tlist: a coerced column is not).
+/// A scan read as it is under a Sort or an aggregation with no projection between stays
+/// charged here, which PostgreSQL does not do (HANDOFF).
+fn read_as_they_are(root: &Plan) -> std::collections::HashSet<usize> {
+    fn go(p: &Plan, apart: bool, out: &mut std::collections::HashSet<usize>) {
+        if !apart
+            && let Plan::Project { input, exprs } = p
+            && let Plan::Barrier { secure: false, alias, cols, .. } = &**input
+            && !alias.is_empty()
+        {
+            let mut read: Vec<usize> = Vec::new();
+            for e in exprs {
+                e.walk(&mut |x| {
+                    if let Expr::Col(i, _) = x
+                        && !read.contains(i)
+                    {
+                        read.push(*i);
+                    }
+                });
+            }
+            if read.len() == cols.len() && read.iter().enumerate().all(|(k, i)| k == *i) {
+                out.insert(addr(input));
+            }
+        }
+        let mut es = Vec::new();
+        node_exprs(p, &mut es);
+        let mut sq = Vec::new();
+        for e in es {
+            subqueries_in(e, &mut sq);
+        }
+        for s in sq {
+            go(&s.plan, false, out);
+        }
+        if let Plan::With { ctes, .. } = p {
+            for (_, c) in ctes {
+                go(c, false, out);
+            }
+        }
+        // (Under a join or a set operation: not the level's own projection. A subquery
+        // planned apart is a level of its own again.)
+        let below = match p {
+            Plan::Join { .. } | Plan::SetOp { .. } | Plan::Append { .. } => true,
+            Plan::Barrier { .. } => false,
+            _ => apart,
+        };
+        for c in plan_inputs(p) {
+            go(c, below, out);
+        }
+    }
+    let mut out = std::collections::HashSet::new();
+    go(root, false, &mut out);
+    out
 }
 
 /// The FROM subqueries planned apart (non-secure `Barrier`s) whose Subquery Scan EXPLAIN
@@ -6365,6 +6434,9 @@ impl Builder<'_, '_> {
                     return b;
                 };
                 let needed = self.needed.get(&key).cloned();
+                // (Read as it is, and its target list the scan's own, no resjunk column past
+                // it: trivial_pathtarget, the scan charged nothing though it shows.)
+                let free = junk.is_none() && !window_junk(input) && self.as_they_are.contains(&key);
                 // (Its reference name: the alias made unique, `*SELECT* 1_1` under a UNION
                 // ALL whose parent entry is `*SELECT* 1`.)
                 let alias = &self.refnames.get(&key).cloned().unwrap_or_else(|| alias.clone());
@@ -6407,12 +6479,15 @@ impl Builder<'_, '_> {
                 let saved = self.sub_alias.replace(info);
                 let mut b = self.subquery_scan(c, key);
                 self.sub_alias = saved;
+                if free {
+                    b.node.total_cost -= b.node.rows * costs::CPU_TUPLE_COST;
+                }
                 // (Its whole row is a Var of its own above: `s.*`.)
                 self.whole_vars.insert(quote_ident(alias), cols.len());
                 if let (Some(a), Some(ao)) = (alt, alt_order) {
                     let mut n = b.node.clone();
                     n.startup_cost = a.startup_cost;
-                    n.total_cost = a.total_cost + a.rows * costs::CPU_TUPLE_COST;
+                    n.total_cost = a.total_cost + if free { 0.0 } else { a.rows * costs::CPU_TUPLE_COST };
                     n.order = ao;
                     n.children = vec![a.child("Subquery")];
                     b.node.alt = Some(Box::new(n));
@@ -14391,19 +14466,32 @@ impl Builder<'_, '_> {
                     (est.clauses(&est_quals), quals.iter().map(costs::qual_cost).sum::<f64>())
                 };
                 if subscan {
-                    // (Its scan computes it: the quals go on it.)
+                    // (Its scan computes it: the quals go on it, and on the scans of the
+                    // subquery's other paths kept beside it (`ExNode::alt`), one of which
+                    // the query above may take: a sorted grouping's under an ORDER BY where
+                    // the Sort over the cheapest is disabled showed no Filter line.)
+                    let filter = and_text(texts).unwrap_or_default();
+                    let on = |n: &mut ExNode| {
+                        let below = n.children.first().map_or(n.rows, |k| k.rows);
+                        let below_key = n.children.first().and_then(|k| k.key).unwrap_or(input_key);
+                        n.details.push(Detail::Text("Filter", filter.clone()));
+                        n.details.push(Detail::Removed(
+                            "Rows Removed by Filter",
+                            vec![Removed::Diff(below_key)],
+                        ));
+                        n.key = Some(key);
+                        n.rows = costs::clamp_rows(below * sel);
+                        n.total_cost += below * qc;
+                    };
                     let n = &mut c.node;
-                    let below = n.children.first().map_or(n.rows, |k| k.rows);
-                    let below_key = n.children.first().and_then(|k| k.key).unwrap_or(input_key);
-                    n.details
-                        .push(Detail::Text("Filter", and_text(texts).unwrap_or_default()));
-                    n.details.push(Detail::Removed(
-                        "Rows Removed by Filter",
-                        vec![Removed::Diff(below_key)],
-                    ));
-                    n.key = Some(key);
-                    n.rows = costs::clamp_rows(below * sel);
-                    n.total_cost += below * qc;
+                    on(n);
+                    let mut alt = n.alt.as_deref_mut();
+                    while let Some(a) = alt {
+                        if a.node_type == "Subquery Scan" && !a.details.iter().any(|d| matches!(d, Detail::Text("Filter", _))) {
+                            on(a);
+                        }
+                        alt = a.alt.as_deref_mut();
+                    }
                     n.subplans.append(&mut self.pending);
                 } else {
                 let mut n = ExNode::new("Subquery Scan");
@@ -20733,6 +20821,9 @@ fn estimate_options() -> Options {
 /// A builder making `plan`'s estimates.
 fn estimate_builder<'c, 'a>(plan: &Arc<Plan>, ctx: &'c ExecCtx<'a>, o: &'c Options) -> Builder<'c, 'a> {
     let (refnames, _) = assign_refnames(plan);
+    let shown = shown_subqueries(plan, &needed_masks(plan));
+    // (Asked only of a plan with a Subquery Scan to show: a walk of the whole plan.)
+    let as_they_are = if shown.is_empty() { Default::default() } else { read_as_they_are(plan) };
     Builder {
         ctx,
         o,
@@ -20783,7 +20874,8 @@ fn estimate_builder<'c, 'a>(plan: &Arc<Plan>, ctx: &'c ExecCtx<'a>, o: &'c Optio
         agg_input: None,
         unique_sides: Default::default(),
         plain_distinct: None,
-        shown: shown_subqueries(plan, &needed_masks(plan)),
+        shown,
+        as_they_are,
         rowmarks: Default::default(),
         rowmark_junk: Default::default(),
         copy_marks: Default::default(),
@@ -21360,6 +21452,9 @@ pub fn setop_shape(left: &Arc<Plan>, right: &Arc<Plan>, intersect: bool, ctx: &E
     };
     let groups = |p: &Arc<Plan>| {
         let (refnames, _) = assign_refnames(p);
+        let shown = shown_subqueries(p, &needed_masks(p));
+        // (Asked only of a plan with a Subquery Scan to show: a walk of the whole plan.)
+        let as_they_are = if shown.is_empty() { Default::default() } else { read_as_they_are(p) };
         let mut b = Builder {
             ctx,
             o: &o,
@@ -21410,7 +21505,8 @@ pub fn setop_shape(left: &Arc<Plan>, right: &Arc<Plan>, intersect: bool, ctx: &E
         agg_input: None,
         unique_sides: Default::default(),
         plain_distinct: None,
-        shown: shown_subqueries(p, &needed_masks(p)),
+        shown,
+        as_they_are,
             rowmarks: Default::default(),
             rowmark_junk: Default::default(),
             copy_marks: Default::default(),
@@ -21460,6 +21556,9 @@ pub fn set_group_estimates(
         format: Format::Text,
     };
     let (refnames, _) = assign_refnames(input);
+    let shown = shown_subqueries(input, &needed_masks(input));
+    // (Asked only of a plan with a Subquery Scan to show: a walk of the whole plan.)
+    let as_they_are = if shown.is_empty() { Default::default() } else { read_as_they_are(input) };
     let mut b = Builder {
         ctx,
         o: &o,
@@ -21510,7 +21609,8 @@ pub fn set_group_estimates(
         agg_input: None,
         unique_sides: Default::default(),
         plain_distinct: None,
-        shown: shown_subqueries(input, &needed_masks(input)),
+        shown,
+        as_they_are,
         rowmarks: Default::default(),
         rowmark_junk: Default::default(),
         copy_marks: Default::default(),
@@ -21638,6 +21738,9 @@ pub fn agg_redundant_keys(
         format: Format::Text,
     };
     let (refnames, _) = assign_refnames(input);
+    let shown = shown_subqueries(input, &needed_masks(input));
+    // (Asked only of a plan with a Subquery Scan to show: a walk of the whole plan.)
+    let as_they_are = if shown.is_empty() { Default::default() } else { read_as_they_are(input) };
     let mut b = Builder {
         ctx,
         o: &o,
@@ -21688,7 +21791,8 @@ pub fn agg_redundant_keys(
         agg_input: None,
         unique_sides: Default::default(),
         plain_distinct: None,
-        shown: shown_subqueries(input, &needed_masks(input)),
+        shown,
+        as_they_are,
         rowmarks: Default::default(),
         rowmark_junk: Default::default(),
         copy_marks: Default::default(),
@@ -21727,6 +21831,9 @@ pub fn sets_sorted(plan: &Arc<Plan>, ctx: &ExecCtx) -> bool {
         format: Format::Text,
     };
     let (refnames, _) = assign_refnames(plan);
+    let shown = shown_subqueries(plan, &needed_masks(plan));
+    // (Asked only of a plan with a Subquery Scan to show: a walk of the whole plan.)
+    let as_they_are = if shown.is_empty() { Default::default() } else { read_as_they_are(plan) };
     let mut b = Builder {
         ctx,
         o: &o,
@@ -21777,7 +21884,8 @@ pub fn sets_sorted(plan: &Arc<Plan>, ctx: &ExecCtx) -> bool {
         agg_input: None,
         unique_sides: Default::default(),
         plain_distinct: None,
-        shown: shown_subqueries(plan, &needed_masks(plan)),
+        shown,
+        as_they_are,
         rowmarks: Default::default(),
         rowmark_junk: Default::default(),
         copy_marks: Default::default(),
@@ -21882,6 +21990,9 @@ fn level_node(plan: &Arc<Plan>, ctx: &ExecCtx) -> ExNode {
         format: Format::Text,
     };
     let (refnames, _) = assign_refnames(plan);
+    let shown = shown_subqueries(plan, &needed_masks(plan));
+    // (Asked only of a plan with a Subquery Scan to show: a walk of the whole plan.)
+    let as_they_are = if shown.is_empty() { Default::default() } else { read_as_they_are(plan) };
     let mut b = Builder {
         ctx,
         o: &o,
@@ -21932,7 +22043,8 @@ fn level_node(plan: &Arc<Plan>, ctx: &ExecCtx) -> ExNode {
         agg_input: None,
         unique_sides: Default::default(),
         plain_distinct: None,
-        shown: shown_subqueries(plan, &needed_masks(plan)),
+        shown,
+        as_they_are,
         rowmarks: Default::default(),
         rowmark_junk: Default::default(),
         copy_marks: Default::default(),
@@ -23055,6 +23167,7 @@ fn sort_group_order(input: &Plan, keys: &[SortKey]) -> Option<Vec<(usize, String
         })
         .collect();
     let mut cur = input;
+    let mut apart = false;
     let groups = loop {
         match cur {
             Plan::Project { input, exprs } => {
@@ -23068,7 +23181,13 @@ fn sort_group_order(input: &Plan, keys: &[SortKey]) -> Option<Vec<(usize, String
                 cur = input;
             }
             Plan::Filter { input, .. } if matches!(&**input, Plan::Agg { .. }) => cur = input,
-            Plan::Barrier { input, secure: false, .. } => cur = input,
+            // (A subquery planned apart sorts its grouping by its own GROUP BY's pathkeys,
+            // ascending: an ORDER BY of the query above reads that order only as far as its
+            // leading keys are plain ascending ones, and sorts the rest above.)
+            Plan::Barrier { input, secure: false, .. } => {
+                apart = true;
+                cur = input
+            }
             Plan::Agg { groups, input, .. } => break (groups, input),
             _ => return None,
         }
@@ -23076,6 +23195,9 @@ fn sort_group_order(input: &Plan, keys: &[SortKey]) -> Option<Vec<(usize, String
     let (groups, agg_input) = groups;
     let mut out = Vec::new();
     for (k, c) in keys.iter().zip(cols) {
+        if apart && (k.desc || k.nulls_first) {
+            break;
+        }
         let coll = k.using.as_ref().and_then(|u| u.coll.as_ref()).map(|c| c.name.as_str());
         match c {
             Some(j)
@@ -23331,6 +23453,9 @@ fn explained_tree(plan: &Arc<Plan>, hidden_rtes: usize, o: &Options, ctx: &ExecC
     }
     let excluded = excluded_rte(plan) as usize;
     let names_before = refnames.clone();
+    let shown = shown_subqueries(plan, &needed_masks(plan));
+    // (Asked only of a plan with a Subquery Scan to show: a walk of the whole plan.)
+    let as_they_are = if shown.is_empty() { Default::default() } else { read_as_they_are(plan) };
     let mut b = Builder {
         ctx,
         o,
@@ -23390,7 +23515,8 @@ fn explained_tree(plan: &Arc<Plan>, hidden_rtes: usize, o: &Options, ctx: &ExecC
         agg_input: None,
         unique_sides: Default::default(),
         plain_distinct: None,
-        shown: shown_subqueries(plan, &needed_masks(plan)),
+        shown,
+        as_they_are,
         rowmarks: rowmark_scans(plan),
         rowmark_junk: Default::default(),
         copy_marks: copy_mark_leaves(plan),
