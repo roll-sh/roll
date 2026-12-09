@@ -23133,6 +23133,7 @@ fn sort_group_order(input: &Plan, keys: &[SortKey]) -> Option<Vec<(usize, String
         })
         .collect();
     let mut cur = input;
+    let mut apart = false;
     let groups = loop {
         match cur {
             Plan::Project { input, exprs } => {
@@ -23147,12 +23148,10 @@ fn sort_group_order(input: &Plan, keys: &[SortKey]) -> Option<Vec<(usize, String
             }
             Plan::Filter { input, .. } if matches!(&**input, Plan::Agg { .. }) => cur = input,
             // (A subquery planned apart sorts its grouping by its own GROUP BY's pathkeys,
-            // ascending: an ORDER BY of the query above in another direction is none of its
-            // paths' orders, and sorts what its cheapest path returns.)
+            // ascending: an ORDER BY of the query above reads that order only as far as its
+            // leading keys are plain ascending ones, and sorts the rest above.)
             Plan::Barrier { input, secure: false, .. } => {
-                if keys.iter().any(|k| k.desc || k.nulls_first) {
-                    return None;
-                }
+                apart = true;
                 cur = input
             }
             Plan::Agg { groups, input, .. } => break (groups, input),
@@ -23162,6 +23161,9 @@ fn sort_group_order(input: &Plan, keys: &[SortKey]) -> Option<Vec<(usize, String
     let (groups, agg_input) = groups;
     let mut out = Vec::new();
     for (k, c) in keys.iter().zip(cols) {
+        if apart && (k.desc || k.nulls_first) {
+            break;
+        }
         let coll = k.using.as_ref().and_then(|u| u.coll.as_ref()).map(|c| c.name.as_str());
         match c {
             Some(j)
