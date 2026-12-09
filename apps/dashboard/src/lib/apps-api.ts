@@ -795,6 +795,8 @@ export interface Hsts {
 }
 
 export interface EnvironmentPut {
+  /** A pv- environment's code from outside the repo (roll previews', the operator's only): never sent by the dashboard. */
+  untrusted?: boolean | null;
   /** Attack mode by itself: once a minute's requests reach per_minute, a challenge for every visitor without a pass for minutes; null: never by itself. */
   attack_mode?: { per_minute: number; minutes?: number } | null;
   /** Attack mode on by hand until then (unix ms, within 24 hours); null ends it. */

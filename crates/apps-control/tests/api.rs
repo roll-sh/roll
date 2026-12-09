@@ -2646,11 +2646,12 @@ async fn the_mysql_template_makes_a_private_database_a_link_reaches() {
 /// Templates in previews (README, "Templates in previews"): a preview of a service that links a
 /// template gets an environment of the template's of its own name, with passwords of its own
 /// (sealed, never the base's), asleep with the preview, never backed up, and deleted once no
-/// preview links it. Seeding it from the base's backup is a restore `from` the base, never into a
-/// preview of code from outside the repo; and a project's template previews are capped.
+/// preview links it (unless a person kept it). Seeding it from the base's backup is a restore
+/// `from` the base, only into a preview roll previews said is the repo's own code (failing
+/// closed); and a project's template previews are capped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_preview_gets_a_database_of_its_own_from_a_template_it_links() {
-    let w = world_full(|cfg| cfg.template_previews = 2, true, |_| {}).await;
+    let w = world_full(|cfg| cfg.template_previews = 3, true, |_| {}).await;
     let (_, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" }))).await;
     let id = db["id"].as_str().unwrap().to_string();
     settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
@@ -2697,8 +2698,20 @@ async fn a_preview_gets_a_database_of_its_own_from_a_template_it_links() {
     let (st, e) = call(&w.api, "POST", &format!("{}/volume/backups/latest/restore", pv(&id, "pv-1")), Some(json!({"from": "production"}))).await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{e}");
     assert!(w.fake.volume(&pv1_volume).is_none_or(|v| v != b"production's rows"), "untouched");
-    // A preview of the repo's own code is, from the base's latest backup.
-    operator("PUT", pv(&app_id, "pv-2"), json!({"ephemeral": true})).await;
+    // Nor once the project's previews turn public (`access: null`): its trust isn't its access.
+    assert_eq!(operator("PUT", pv(&app_id, "pv-1"), json!({"access": null})).await.0, StatusCode::OK);
+    assert_eq!(call(&w.api, "POST", &format!("{}/volume/backups/latest/restore", pv(&id, "pv-1")), Some(json!({"from": "production"}))).await.0, StatusCode::FORBIDDEN);
+    // And it has no backups of its own to restore.
+    assert_eq!(call(&w.api, "POST", &format!("{}/volume/backups/latest/restore", pv(&id, "pv-1")), None).await.0, StatusCode::CONFLICT);
+    // A public preview nobody said is the repo's own counts as a fork's (fails closed).
+    let (st, e) = operator("PUT", pv(&app_id, "pv-3"), json!({"ephemeral": true})).await;
+    assert_eq!(st, StatusCode::OK, "{e}");
+    assert_eq!(call(&w.api, "POST", &format!("{}/volume/backups/latest/restore", pv(&id, "pv-3")), Some(json!({"from": "production"}))).await.0, StatusCode::FORBIDDEN);
+    // Trust is roll previews' to say (the operator's), and a preview's only.
+    assert_eq!(call(&w.api, "PUT", &pv(&app_id, "pv-3"), Some(json!({"untrusted": false}))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(operator("PUT", pv(&app_id, "production"), json!({"untrusted": false})).await.0, StatusCode::BAD_REQUEST);
+    // A public preview of the repo's own code is, from the base's latest backup.
+    operator("PUT", pv(&app_id, "pv-2"), json!({"ephemeral": true, "untrusted": false})).await;
     let (st, r) = call(&w.api, "POST", &format!("{}/volume/backups/latest/restore", pv(&id, "pv-2")), Some(json!({"from": "production"}))).await;
     assert_eq!((st, &r["id"]), (StatusCode::OK, &b["id"]), "{r}");
     assert_eq!(w.fake.volume(&apps_control::volume_name(&id, "pv-2")).as_deref(), Some(&b"production's rows"[..]));
@@ -2708,17 +2721,23 @@ async fn a_preview_gets_a_database_of_its_own_from_a_template_it_links() {
     call(&w.api, "POST", &format!("{}/sleep", pv(&app_id, "pv-1")), Some(json!({}))).await;
     let (_, dbpv) = call(&w.api, "GET", &pv(&id, "pv-1"), None).await;
     assert!(dbpv["instances"].as_array().unwrap().iter().all(|i| i["state"] != "running"), "{dbpv}");
-    // A third open preview's database is past the project's cap: refused, nothing made.
-    let (st, e) = operator("PUT", pv(&app_id, "pv-3"), json!({"ephemeral": true})).await;
+    // A fourth open preview's database is past the project's cap: refused, nothing made.
+    let (st, e) = operator("PUT", pv(&app_id, "pv-4"), json!({"ephemeral": true})).await;
     assert_eq!((st, &e["code"]), (StatusCode::CONFLICT, &json!("limit_reached")), "{e}");
-    assert_eq!(call(&w.api, "GET", &pv(&app_id, "pv-3"), None).await.0, StatusCode::NOT_FOUND);
-    // Deleted once the preview that linked it is: the pass, not a backup.
+    assert_eq!(call(&w.api, "GET", &pv(&app_id, "pv-4"), None).await.0, StatusCode::NOT_FOUND);
+    // Deleted once the preview that linked it is: the pass, and nothing of it backed up.
     assert_eq!(call(&w.api, "DELETE", &pv(&app_id, "pv-1"), None).await.0, StatusCode::NO_CONTENT);
     w.apps.revoke_pass(code_sql::now_ms()).await;
     assert_eq!(call(&w.api, "GET", &pv(&id, "pv-1"), None).await.0, StatusCode::NOT_FOUND);
     assert!(w.fake.volume(&pv1_volume).is_none(), "its volume went");
-    assert_eq!(call(&w.api, "GET", &format!("{}/volume/backups", pv(&id, "production")), None).await.1.as_array().map(Vec::len), Some(1), "production's own only");
-    assert_eq!(call(&w.api, "GET", &pv(&id, "pv-2"), None).await.0, StatusCode::OK, "pv-2's stays while its preview does");
+    let objects = w.apps.deps.objects.as_ref().unwrap();
+    assert_eq!(objects.list(&format!("apps/volumes/{id}/pv-1/")).await.unwrap(), vec![], "never backed up, not even as it went");
+    assert_eq!(objects.list(&format!("apps/volumes/{id}/")).await.unwrap().len(), 1, "production's own only");
+    // One a person kept (`ephemeral: false`) isn't deleted with its preview.
+    assert_eq!(call(&w.api, "PUT", &pv(&id, "pv-2"), Some(json!({"ephemeral": false}))).await.0, StatusCode::OK);
+    assert_eq!(call(&w.api, "DELETE", &pv(&app_id, "pv-2"), None).await.0, StatusCode::NO_CONTENT);
+    w.apps.revoke_pass(code_sql::now_ms()).await;
+    assert_eq!(call(&w.api, "GET", &pv(&id, "pv-2"), None).await.0, StatusCode::OK, "kept");
 }
 
 /// A template's password rotated in place (README, "MySQL", "Rotating the password"): changed in

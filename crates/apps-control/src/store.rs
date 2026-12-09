@@ -1355,6 +1355,16 @@ pub struct ServiceRow {
 }
 
 /// What a new deployment is.
+const TEMPLATE_PREVIEWS_OPEN: &str = "SELECT COUNT(*) FROM environments e JOIN services s ON s.id = e.service WHERE s.project = ? AND s.template IS NOT NULL AND s.deleted_at IS NULL AND e.ephemeral <> 0";
+
+/// A template preview's cap, checked in the write that makes it ([`Store::put_environment_capped`]).
+pub struct PreviewCap {
+    pub project: String,
+    pub cap: usize,
+    /// Made for the previews that link it: marked so the pass deletes it once none does.
+    pub mark: bool,
+}
+
 pub struct NewDeployment {
     pub trigger: Trigger,
     pub revision: Option<String>,
@@ -2978,9 +2988,33 @@ impl Store {
     /// a port from `ports`, the first free one, when given), else change its branch and
     /// ephemerality. Returns the row.
     pub fn put_environment(&self, service: &str, env: &str, branch: Option<Option<&str>>, ephemeral: Option<bool>, slugs: &[String], ports: Option<(u16, u16)>) -> Result<EnvRow> {
+        self.put_environment_capped(service, env, branch, ephemeral, slugs, ports, None)
+    }
+
+    /// The template previews open in `project`: ephemeral environments of its template services.
+    pub fn template_previews_open(&self, project: &str) -> Result<usize> {
+        Ok(self.db.query_row(TEMPLATE_PREVIEWS_OPEN, [project], |r| r.get::<_, i64>(0))? as usize)
+    }
+
+    /// [`Store::put_environment`]; with `cap`, a new one is a template preview: counted against
+    /// the project's cap in the same write (refused past it), and marked made for the previews
+    /// that link it when `cap.mark` ([`crate::template_previews::MADE`], its `created_at`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_environment_capped(&self, service: &str, env: &str, branch: Option<Option<&str>>, ephemeral: Option<bool>, slugs: &[String], ports: Option<(u16, u16)>, cap: Option<&PreviewCap>) -> Result<EnvRow> {
         let now = self.now()?;
         self.write(|c| {
             let existing = c.query_row(&format!("SELECT {ENV_COLS} FROM environments WHERE service = ? AND name = ?"), [service, env], env_row).optional()?;
+            if existing.is_none()
+                && let Some(cap) = cap
+            {
+                let open = c.query_row(TEMPLATE_PREVIEWS_OPEN, [cap.project.as_str()], |r| r.get::<_, i64>(0))? as usize;
+                if open >= cap.cap {
+                    return Err(crate::template_previews::template_cap_refusal(open, cap.cap));
+                }
+                if cap.mark {
+                    c.execute("INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [format!("{}{service}/{env}", crate::template_previews::MADE), now.to_string()])?;
+                }
+            }
             if existing.is_some() {
                 if let Some(b) = branch {
                     c.execute("UPDATE environments SET branch = ? WHERE service = ? AND name = ?", params![b, service, env])?;

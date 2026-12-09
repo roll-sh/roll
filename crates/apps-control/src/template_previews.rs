@@ -16,9 +16,32 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// `template_preview:<service>/<env>`: a template's preview environment made for the previews of
-/// that name that link it (none: made by whoever made it, roll previews among the project's
-/// services, and theirs to delete).
-const MADE: &str = "template_preview:";
+/// that name that link it, its `created_at` the value (none: made by whoever made it, roll
+/// previews among the project's services, and theirs to delete). Written in the write that makes
+/// the environment, and gone with it (`Store::delete_environment` drops its state).
+pub(crate) const MADE: &str = "template_preview:";
+/// `preview_trust:<service>/<env>`: whether the preview's code is the repo's own, as roll previews
+/// (the operator) said it (`access.untrusted`: `1` untrusted, `0` not), kept apart from `access`
+/// so `access: null` (a public preview) never clears it. None: untrusted.
+pub(crate) const TRUST: &str = "preview_trust:";
+/// Work on a template preview its service's owner does (on a fleet the request that asks may run
+/// elsewhere): `template_preview_kick:` deploys its queued deployment, `template_preview_sleep:`
+/// puts it to sleep. Taken by the owner's pass every 10 s, gone with the environment.
+const KICK: &str = "template_preview_kick:";
+const SLEEP: &str = "template_preview_sleep:";
+
+/// The refusal past a project's cap of template previews.
+pub(crate) fn template_cap_refusal(open: usize, cap: usize) -> Error {
+    match cap {
+        0 => Error::Refused(Code::LimitReached, "a preview's database: this node makes no template previews (ROLL_APPS_TEMPLATE_PREVIEWS=0)".into()),
+        _ => Error::Refused(Code::LimitReached, format!("a preview's database: the project has {open} template previews open, and this node allows {cap} (each runs a database of its own, up to 1 CPU and 1 GiB while awake, and its volume): close a preview first")),
+    }
+}
+
+/// A template's preview: its volume is never backed up and it has no backups of its own.
+pub(crate) fn never_backed_up(svc: &ServiceRow, row: &EnvRow) -> bool {
+    row.ephemeral && svc.template.is_some()
+}
 
 impl Apps {
     /// The template services of `svc`'s project it links (another service's URLs).
@@ -42,25 +65,19 @@ impl Apps {
 
     /// Room in `project` for `more` template previews, or the refusal naming the cap: each is a
     /// database or broker of its own (up to 1 CPU and 1 GiB while awake, and its volume on the
-    /// node's disk). A cap of 0 makes none.
+    /// node's disk). A read before anything is made, so a preview of a service that links some is
+    /// refused whole; the write that makes each one counts again ([`Store::put_environment`]).
+    /// With a cap of 0 none is made, and a linking preview comes up without them.
     pub(crate) async fn template_preview_room(self: &Arc<Self>, project: &str, more: usize) -> Result<()> {
-        if more == 0 {
+        let cap = self.cfg.template_previews;
+        if more == 0 || cap == 0 {
             return Ok(());
         }
-        let cap = self.cfg.template_previews;
         let p = project.to_string();
-        let open = self
-            .db(move |s| {
-                let mut n = 0;
-                for t in s.services(Some(&p))?.into_iter().filter(|t| t.template.is_some()) {
-                    n += s.environments(&t.id)?.iter().filter(|e| e.ephemeral).count();
-                }
-                Ok(n)
-            })
-            .await?;
+        let open = self.db(move |s| s.template_previews_open(&p)).await?;
         match open + more <= cap {
             true => Ok(()),
-            false => Err(Error::Refused(Code::LimitReached, format!("a preview's database: the project has {open} template previews open, and this node allows {cap} (each runs a database of its own, up to 1 CPU and 1 GiB while awake, and its volume): close a preview first"))),
+            false => Err(template_cap_refusal(open, cap)),
         }
     }
 
@@ -70,11 +87,11 @@ impl Apps {
     pub(crate) async fn template_preview_own(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow) -> Result<bool> {
         let Some(t) = svc.template.as_deref().and_then(|t| Template::parse(t).ok()).filter(|_| env.ephemeral) else { return Ok(false) };
         let (sid, e) = (svc.id.clone(), env.name.clone());
-        let mut run = env.run.clone();
-        run.insert("min_instances".into(), json!(0));
         let made = self
             .db(move |s| {
-                if run != s.environment(&sid, &e)?.run {
+                let mut run = s.environment(&sid, &e)?.run;
+                if run.get("min_instances") != Some(&json!(0)) {
+                    run.insert("min_instances".into(), json!(0));
                     s.set_env_run(&sid, &e, &run)?;
                 }
                 let set: BTreeMap<String, String> = t.variables().into_iter().map(|(k, v)| (k.to_string(), v)).collect();
@@ -97,6 +114,13 @@ impl Apps {
         if !env.ephemeral || svc.template.is_some() {
             return Vec::new();
         }
+        if self.cfg.template_previews == 0 {
+            let names: Vec<String> = self.linked_templates(svc).await.unwrap_or_default().into_iter().map(|(t, _)| t.name).collect();
+            return match names.is_empty() {
+                true => Vec::new(),
+                false => vec![format!("{} get no {} environment: this node makes no template previews (ROLL_APPS_TEMPLATE_PREVIEWS=0), so their variables are left out", names.join(", "), env.name)],
+            };
+        }
         let mut said = Vec::new();
         for (t, tpl) in self.linked_templates(svc).await.unwrap_or_default() {
             if let Err(e) = self.template_preview(svc, env, &t).await {
@@ -114,20 +138,18 @@ impl Apps {
             Some(r) if !r.ephemeral => return Ok(()),
             Some(r) => (r, false),
             None => {
-                self.template_preview_room(&t.project, 1).await?;
                 let pname = {
                     let (this, p) = (self.clone(), t.project.clone());
                     tokio::task::spawn_blocking(move || this.project_name(&p)).await.map_err(|e| Error::Internal(e.to_string()))??
                 };
-                let row = self.ensure_environment(t, &env.name, Some(None), Some(true), &pname).await?;
-                let (k, by) = (format!("{MADE}{}/{}", t.id, env.name), svc.id.clone());
-                self.db(move |s| s.set_state(&k, &by)).await?;
+                // Counted against the cap, and marked ours, in the write that makes it.
+                let row = self.ensure_environment_as(t, &env.name, Some(None), Some(true), &pname, true).await?;
                 self.audit("environment.preview", &t.id, &env.name, None, json!({ "for": svc.id })).await;
                 (row, true)
             }
         };
         // On the preview's network: a closed preview's services reach each other on its closed one.
-        let made = self.state_of(&t.id, &env.name).await;
+        let made = self.made_here(&row).await;
         if (fresh || made) && (row.egress != env.egress || row.egress_by != env.egress_by) {
             let (tid, e, eg, by) = (t.id.clone(), env.name.clone(), env.egress.clone(), env.egress_by.clone());
             self.db(move |s| s.set_egress(&tid, &e, &eg, by.as_deref())).await?;
@@ -157,21 +179,32 @@ impl Apps {
         let (dep, _) = self.db(move |s| s.queue_deployment(&tid, &e, d, "", key.as_deref(), false)).await?;
         self.changed(&t.id);
         self.deploy_log(&dep.id).line(format!("queued ({})", dep.trigger.as_str()));
-        self.kick(&t.id, &row.name);
-        Ok(())
+        self.on_owner(KICK, &t.id, &row.name).await
     }
 
-    /// Whether `env` of `service` is a template's preview, whose volume is never backed up (it
-    /// goes with the preview).
-    pub(crate) async fn never_backed_up(self: &Arc<Self>, service: &str, env: &str) -> bool {
-        let (sid, e) = (service.to_string(), env.to_string());
-        self.db(move |s| Ok(s.service(&sid)?.template.is_some() && s.environment(&sid, &e)?.ephemeral)).await.unwrap_or(false)
+    /// Whether `row` is the template preview made here for the previews that link it (this
+    /// environment, by its making: not another one of its name since).
+    async fn made_here(self: &Arc<Self>, row: &EnvRow) -> bool {
+        let k = format!("{MADE}{}/{}", row.service, row.name);
+        row.ephemeral && self.db(move |s| s.get_state(&k)).await.ok().flatten().is_some_and(|v| v == row.created_at.to_string())
     }
 
-    /// Whether `env` of `service` was made for the previews that link it.
-    async fn state_of(self: &Arc<Self>, service: &str, env: &str) -> bool {
-        let k = format!("{MADE}{service}/{env}");
-        self.db(move |s| s.get_state(&k)).await.ok().flatten().is_some()
+    /// `work` (a [`KICK`] or [`SLEEP`]) on `env` of `service`: now when this node owns the service,
+    /// else kept for its owner's pass.
+    async fn on_owner(self: &Arc<Self>, work: &'static str, service: &str, env: &str) -> Result<()> {
+        if self.owns(service) {
+            self.template_preview_work(work, service, env).await;
+            return Ok(());
+        }
+        let k = format!("{work}{service}/{env}");
+        self.db(move |s| s.set_state(&k, "")).await
+    }
+
+    async fn template_preview_work(self: &Arc<Self>, work: &'static str, service: &str, env: &str) {
+        match work {
+            KICK => self.kick(service, env),
+            _ => self.live(service, env).sleep().await,
+        }
     }
 
     /// A preview environment put to sleep: the template previews it links of its name too (a
@@ -179,23 +212,37 @@ impl Apps {
     pub(crate) async fn sleep_template_previews(self: &Arc<Self>, svc: &ServiceRow, env: &str) {
         for (t, _) in self.linked_templates(svc).await.unwrap_or_default() {
             let (tid, e) = (t.id.clone(), env.to_string());
-            if self.db(move |s| s.environment(&tid, &e)).await.is_ok_and(|r| r.ephemeral) {
-                self.live(&t.id, env).sleep().await;
+            if self.db(move |s| s.environment(&tid, &e)).await.is_ok_and(|r| r.ephemeral)
+                && let Err(err) = self.on_owner(SLEEP, &t.id, env).await
+            {
+                tracing::warn!(service = %t.id, env, error = %err, "apps: a preview's database wasn't put to sleep with it");
             }
         }
     }
 
-    /// Whether the project's preview `env` runs code from outside the repo: any of its services'
-    /// environments of that name says so (roll previews' `access.untrusted`, on each).
+    /// Whether the project's preview `env` may run code from outside the repo. Fails closed: it's
+    /// the repo's own only when roll previews (the operator) said so on one of its services
+    /// (`access.untrusted: false`, kept as [`TRUST`]) and none of them says otherwise or runs
+    /// closed (a fork's egress). A public preview (`access: null`) that never said is untrusted.
     pub(crate) async fn preview_untrusted(self: &Arc<Self>, project: &str, env: &str) -> Result<bool> {
         let (p, e) = (project.to_string(), env.to_string());
         self.db(move |s| {
+            let mut trusted = false;
             for svc in s.services(Some(&p))? {
-                if s.environment(&svc.id, &e).is_ok_and(|r| r.ephemeral) && s.access(&svc.id, &e)?.is_some_and(|a| a.untrusted) {
+                let Ok(row) = s.environment(&svc.id, &e) else { continue };
+                if !row.ephemeral {
+                    continue;
+                }
+                if row.egress.closed() {
                     return Ok(true);
                 }
+                match s.get_state(&format!("{TRUST}{}/{e}", svc.id))?.as_deref() {
+                    Some("0") => trusted = true,
+                    Some(_) => return Ok(true),
+                    None => {}
+                }
             }
-            Ok(false)
+            Ok(!trusted)
         })
         .await
     }
@@ -203,9 +250,21 @@ impl Apps {
     /// The template previews made for previews that no longer link them (the preview closed,
     /// the linking service deleted, moved or unlinked): deleted, on the template's owner, by the
     /// pass every 10 s.
+    /// Also the work kept for this node as the owner ([`KICK`], [`SLEEP`]).
     pub(crate) async fn template_previews_pass(self: &Arc<Self>) {
+        for work in [KICK, SLEEP] {
+            let Ok(rows) = self.db(move |s| s.states_from(work)).await else { continue };
+            for (k, _) in rows {
+                let Some((service, env)) = k.strip_prefix(work).and_then(|r| r.split_once('/')) else { continue };
+                if self.owns(service) {
+                    self.template_preview_work(work, service, env).await;
+                    let k = k.clone();
+                    let _ = self.db(move |s| s.take_state(&k)).await;
+                }
+            }
+        }
         let Ok(rows) = self.db(|s| s.states_from(MADE)).await else { return };
-        for (k, _) in rows {
+        for (k, made) in rows {
             let Some((service, env)) = k.strip_prefix(MADE).and_then(|r| r.split_once('/')).map(|(s, e)| (s.to_string(), e.to_string())) else { continue };
             if !self.owns(&service) {
                 continue;
@@ -213,7 +272,12 @@ impl Apps {
             let (sid, e) = (service.clone(), env.clone());
             let used = self
                 .db(move |s| {
-                    let (Ok(t), Ok(_)) = (s.service(&sid), s.environment(&sid, &e)) else { return Ok(None) };
+                    let Ok(t) = s.service(&sid) else { return Ok(None) };
+                    // Only the environment it was made as, still a preview: a person who kept it
+                    // (`ephemeral: false`), or another made of its name since, isn't this one.
+                    if !s.environment(&sid, &e).is_ok_and(|r| r.ephemeral && r.created_at.to_string() == made) {
+                        return Ok(None);
+                    }
                     for id in s.linking(LinkKind::Service, &sid)? {
                         if s.service(&id).is_ok_and(|o| o.project == t.project) && s.environment(&id, &e).is_ok_and(|r| r.ephemeral) {
                             return Ok(Some(true));

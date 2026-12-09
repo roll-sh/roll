@@ -7271,30 +7271,43 @@ database, never production's:
   links to sleep too.
 - **Deleted with it.** Once no `pv-<id>` environment of the project links it (the preview closed,
   or the linking service deleted, moved to another project or unlinked), the pass every 10 s on
-  the template's owner deletes the one it made: instances, volume, variables. One roll previews
-  made itself is roll previews' to delete. It's never backed up ("Volume backups").
+  the template's owner deletes the one it made: instances, volume, variables. It knows that one
+  by its making (its `created_at`, kept in the write that made it), so another environment of
+  its name made since, or one a person kept (`ephemeral: false`), is left alone. One roll previews
+  made itself is roll previews' to delete. It's never backed up ("Volume backups"), not even as it
+  goes.
+- **On a fleet,** its first deploy and its sleep are the template's owner's: asked elsewhere, they
+  wait in the store for the owner's pass (10 s).
 - **Seeded only when asked.** It starts empty. `roll apps backups -s db -e pv-<id> --from
   production --restore latest` (`POST …/pv-<id>/volume/backups/latest/restore {from:
   "production"}`) puts the base's newest backup on it: the data files and the dump taken before it
   (`roll-dump.sql`, `roll-dump.archive.gz`, `roll-definitions.json`), with a restore's checks: reveal
-  on the base for a scoped token, the volume untouched when the backup doesn't come back whole,
-  and the server's users then set to the preview's own passwords (the converge record, "Volume
-  backups"). A preview of code from outside the repo (roll previews' `access.untrusted` on any of
-  its services) is never seeded from another environment (403): its code would read that data.
+  on the base (the gate's), the volume untouched when the backup doesn't come back whole, and the
+  server's users then set to the preview's own passwords (the converge record, "Volume backups").
+  Only into a preview roll previews said is the repo's own code: `untrusted: false` on one of its
+  services' `pv-<id>` environments (the environment PUT's own field, the operator's only, or
+  `access.untrusted`), and `true` on none. It fails closed: a preview never told, a public one
+  included, is refused (403), and `access: null` never clears what was said. A fork's code would
+  read the data. A template preview has no backups of its own, so a restore from one is a 409.
 - **Capped.** Each runs a database of its own (up to 1 CPU and 1 GiB while awake, and its volume
-  on the node's disk), so a project has at most 5 open at once (`ROLL_APPS_TEMPLATE_PREVIEWS`, 0
-  for none). A preview past it is refused before anything is made: 409 `limit_reached`, saying
-  how many are open and the cap. Close a preview first.
+  on the node's disk), so a project has at most 5 open at once (`ROLL_APPS_TEMPLATE_PREVIEWS`). A
+  preview past it is refused before anything is made: 409 `limit_reached`, saying how many are
+  open and the cap. Close a preview first. The write that makes each one counts them, so two
+  previews at once can't both pass. With 0, none is made: a linking preview comes up without the
+  database (its log says so, and its variables are left out), and a template's own `pv-<id>`
+  environment (roll previews makes one for each catalog service) is a 409.
 
-roll previews (`crates/rolld/src/previews/services.rs`) needs no change: its `PUT` and deploy of
-each service's `pv-<id>` environment make the template previews, and its `DELETE` of them closes
-them. Its own branch credentials (`data: "branch"`'s, roll Postgres and Redis) are another path,
+roll previews (`crates/rolld/src/previews/services.rs`): its `PUT` and deploy of each service's
+`pv-<id>` environment make the template previews, and its `DELETE` of them closes them. It sends
+`untrusted` on every deploy (its side lands after this), so a public preview of the repo's own
+code can be seeded. Its own branch credentials (`data: "branch"`'s, roll Postgres and Redis) are another path,
 untouched.
 
 Tests: `api.rs::a_preview_gets_a_database_of_its_own_from_a_template_it_links` (fake runtime)
-covers the preview's variables, its own sealed passwords, no backups, an untrusted preview refused
-a seed and a trusted one seeded from production's latest backup, sleeping with the preview, the
-cap, and the delete once the preview goes. `docker.rs::a_preview_reaches_its_own_mysql_on_docker`
+covers the preview's variables, its own sealed passwords, no backups (not even as it goes), a fork's
+preview refused a seed (and after `access: null`), a preview never told refused, a public one said
+to be the repo's own seeded from production's latest backup, sleeping with the preview, the cap,
+the delete once the preview goes, and one a person kept staying. `docker.rs::a_preview_reaches_its_own_mysql_on_docker`
 (`pnpm test:apps --docker`): a preview's worker queries `db.pv-1.internal` with its own password.
 
 ## Log drains

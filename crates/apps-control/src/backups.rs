@@ -33,16 +33,16 @@ impl Apps {
         self.deps.objects.as_ref().ok_or_else(|| Error::Conflict("volume backups need object storage on this node".into()))
     }
 
-    /// The environment's volume, and its backups' schedule and retention (its own run's, else the
-    /// service's).
-    async fn volume_of(self: &Arc<Self>, service: &str, env: &str) -> Result<(String, crate::model::VolumeBackups)> {
+    /// The environment's volume, its backups' schedule and retention (its own run's, else the
+    /// service's), and whether it's a template's preview, never backed up.
+    async fn volume_of(self: &Arc<Self>, service: &str, env: &str) -> Result<(String, crate::model::VolumeBackups, bool)> {
         let (sid, e) = (service.to_string(), env.to_string());
         let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await?;
         let run = svc.for_env(&row).map(|s| s.run).unwrap_or_else(|_| svc.run.clone());
         let Some(v) = run.volume else {
             return Err(Error::Conflict(format!("{} has no volume", svc.name)));
         };
-        Ok((volume_name(service, env), v.backups.unwrap_or(crate::model::VolumeBackups::DEFAULT)))
+        Ok((volume_name(service, env), v.backups.unwrap_or(crate::model::VolumeBackups::DEFAULT), crate::template_previews::never_backed_up(&svc, &row)))
     }
 
     /// `GET …/volume/backups`: newest first.
@@ -72,8 +72,8 @@ impl Apps {
 
     /// `POST …/volume/backups`: back the volume up now, then keep the newest `volume.backups.keep`.
     pub async fn backup_volume(self: &Arc<Self>, service: &str, env: &str) -> Result<Backup> {
-        let (volume, kept) = self.volume_of(service, env).await?;
-        if self.never_backed_up(service, env).await {
+        let (volume, kept, throwaway) = self.volume_of(service, env).await?;
+        if throwaway {
             return Err(Error::Conflict(format!("{env} is a preview's database: it's never backed up, and goes with the preview")));
         }
         let objects = self.backup_store()?;
@@ -140,18 +140,19 @@ impl Apps {
     /// its users and, to set them, its administrator's password), so the caller must be allowed
     /// to reveal that environment's values too: rolld's gate decides it, from the route's `from`.
     pub async fn restore_volume(self: &Arc<Self>, service: &str, env: &str, id: &str, from: Option<&str>) -> Result<Backup> {
-        let (volume, _) = self.volume_of(service, env).await?;
+        let (volume, _, throwaway) = self.volume_of(service, env).await?;
         let objects = self.backup_store()?.clone();
         // Another environment's: one of the service's that exists (its backups, its volume or not).
         let source = from.unwrap_or(env).to_string();
+        // A template's preview has no backups (none is ever taken), so nothing restores from one:
+        // not even an object left under its name by something else.
+        let (sid, f) = (service.to_string(), source.clone());
+        if self.db(move |s| Ok(crate::template_previews::never_backed_up(&s.service(&sid)?, &s.environment(&sid, &f)?))).await? {
+            return Err(Error::Conflict(format!("{source} is a preview's database: it has no backups to restore")));
+        }
         if source != env {
-            let (sid, f, e) = (service.to_string(), source.clone(), env.to_string());
-            let (svc, here) = self
-                .db(move |s| {
-                    s.environment(&sid, &f)?;
-                    Ok((s.service(&sid)?, s.environment(&sid, &e)?))
-                })
-                .await?;
+            let (sid, e) = (service.to_string(), env.to_string());
+            let (svc, here) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await?;
             // A preview of code from outside the repo (a fork's) never gets another environment's
             // data: its code would read it.
             if here.ephemeral && self.preview_untrusted(&svc.project, env).await? {
@@ -167,7 +168,6 @@ impl Apps {
         let Some(b) = found else {
             return Err(Error::NotFound(format!("no backup {id} of {service} in {source}")));
         };
-        let throwaway = self.never_backed_up(service, env).await;
         let sid = service.to_string();
         let template = self.db(move |s| s.service(&sid)).await?.template.is_some();
         let (this, service, env) = (self.clone(), service.to_string(), env.to_string());
@@ -311,7 +311,7 @@ impl Apps {
         for l in self.lives().into_iter().filter(|l| self.owns(&l.service)) {
             let Some(tpl) = l.template() else { continue };
             let Some(v) = &tpl.run.volume else { continue };
-            if self.never_backed_up(&l.service, &l.env).await {
+            if self.volume_of(&l.service, &l.env).await.is_ok_and(|(.., throwaway)| throwaway) {
                 continue;
             }
             // Its own schedule (0: by hand only), else once a day.
