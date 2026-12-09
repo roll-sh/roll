@@ -524,9 +524,11 @@ export type Sync = {
   signed: boolean;
   created_at: number;
   created_by: string;
-  /** When a cut-off paused it, and why: it pushes nothing until an admin resumes it. */
+  /** When it was paused, and why (a cut-off; roll, for a credential changed by someone who may not make the sync, or a day of failing): it pushes nothing until an admin resumes it. */
   paused_at: number | null;
   paused_why: string | null;
+  /** A run `…/run` queued that hasn't pushed yet. */
+  queued?: true;
   /** A certificate kind's: what the target calls what it pushed (an ACM ARN, a Key Vault certificate's latest version, a Cloudflare custom certificate's id). */
   remote_id?: string;
   /** A sync that signs in with roll's issuer (workload identity federation, a federated credential): the subject its cloud's trust names, `roll-secrets:<project>:sync:<id>`. */
@@ -535,6 +537,8 @@ export type Sync = {
 /** What a sync would push before it exists (`POST …/syncs/preview`): names only. */
 export type SyncPreview = { names: string[]; credentials: string[]; missing_credentials: string[]; unknown_keys: string[] };
 export type NewSync = { environment: string; path?: string; kind: string; target: Record<string, unknown>; keys?: string[]; prefix?: string; template?: string; keep_removed?: boolean };
+/** A sync's definition, edited under its id (`PUT …/syncs/{id}`): its kind, environment and folder stay. */
+export type SyncEdit = Pick<NewSync, "target" | "keys" | "prefix" | "template" | "keep_removed">;
 export type SyncField = { name: string; label: string; required: boolean; placeholder: string };
 /** A kind the server registered: its target's fields, whether pushes carry values, whether it has a signing secret, whether it pushes one managed `pki` key's certificate (named alone in `keys`). */
 export type SyncKind = { kind: string; label: string; values: boolean; signed: boolean; certificate: boolean; fields: SyncField[] };

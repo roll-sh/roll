@@ -620,3 +620,80 @@ fn the_sweepers_reseal_data_keys_nobody_reads_after_a_rotation() {
     let sealed: String = secrets_db(dir.path()).read(move |c| c.query_row("SELECT dek FROM projects WHERE project_id = ?", [p.as_str()], |r| r.get(0))).unwrap();
     assert!(Keyring::new(&new, None).unwrap().open_dek(&gone, &sealed).is_ok(), "the deleted project's key too");
 }
+
+/// A fake platform whose first push says it started, then waits to be let go; it counts pushes.
+#[derive(Default)]
+struct Slow {
+    held: std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    pushes: std::sync::atomic::AtomicUsize,
+}
+
+impl roll_secrets::SyncTarget for Slow {
+    fn kind(&self) -> &str {
+        "slow"
+    }
+    fn label(&self) -> &str {
+        "Slow"
+    }
+    fn fields(&self) -> &[roll_secrets::SyncField] {
+        &[]
+    }
+    fn check(&self, _: &str, _: &roll_secrets::syncs::Resources, _: &serde_json::Value) -> roll_secrets::Result<()> {
+        Ok(())
+    }
+    fn push(&self, _: &serde_json::Value, _: &roll_secrets::Push<'_>) -> roll_secrets::Result<()> {
+        self.pushes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some((started, go)) = self.held.lock().unwrap().take() {
+            started.send(()).unwrap();
+            go.recv().unwrap();
+        }
+        Ok(())
+    }
+}
+
+/// A push that takes longer than its hold renews it while it runs (the 75th review, 2.4), so
+/// another node never takes the sync over and pushes it at the same time; once it's done, the
+/// other node pushes what changed meanwhile.
+#[test]
+fn a_long_push_keeps_its_hold_against_another_node() {
+    let dir = scratch();
+    let ws_db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
+    let ws = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
+    let project = ws.create("", "shop", "", None).unwrap().id;
+    let slow = Arc::new(Slow::default());
+    let node = |ws: Arc<roll_workspace::Workspace>| {
+        let mut syncs = roll_secrets::Syncs::default();
+        syncs.register(slow.clone());
+        let opts = Options { keyring: Ok(Keyring::new(&"k".repeat(32), None).unwrap()), key_source: roll_secrets::KeySource::Env, links: Default::default(), syncs, open: true, trust_forwarded_for: false, web_url: None, deliver: None, grants: None, people: None, kms: None, sts: None, outside: None, directory: None, github: None, clouds: None, workloads: None, gateways: None };
+        let s = Arc::new(Secrets::new(secrets_db(dir.path()), ws, opts).unwrap());
+        s.set_sync_hold_ms(300);
+        s
+    };
+    let (a, b) = (node(ws.clone()), node(ws));
+    let caller = Caller::operator();
+    let write = |s: &Secrets, v: &str| s.batch(&project, "production", Batch { path: None, message: None, ops: vec![set("A", v)], if_seq: None, confirm: None }, &caller).unwrap();
+    write(&a, "fake-1");
+    let new = roll_secrets::NewSync { environment: "production".into(), path: None, kind: "slow".into(), target: serde_json::json!({}), keys: None, prefix: None, template: None, keep_removed: false };
+    a.create_sync(&project, new, &caller).unwrap();
+    let (started, wait) = std::sync::mpsc::channel();
+    let (go, held) = std::sync::mpsc::channel();
+    *slow.held.lock().unwrap() = Some((started, held));
+    let pusher = std::thread::spawn({
+        let a = a.clone();
+        move || a.sweep_due_syncs().unwrap()
+    });
+    wait.recv().unwrap();
+    // Several holds pass while it pushes, and a change marks the sync due on the other node.
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    write(&b, "fake-2");
+    assert_eq!(b.sweep_due_syncs().unwrap(), (0, 0), "still held: not pushed twice at once");
+    assert_eq!(slow.pushes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    go.send(()).unwrap();
+    // Then the change goes out once, from whichever node gets to it first.
+    let (pushed, failed) = pusher.join().unwrap();
+    let (more, failed_b) = b.sweep_due_syncs().unwrap();
+    assert_eq!((pushed + more, failed + failed_b), (2, 0));
+    assert_eq!(slow.pushes.load(std::sync::atomic::Ordering::SeqCst), 2, "never overtaken: no push sent again");
+    let listed = b.list_syncs(&project, &caller).unwrap();
+    assert_eq!((listed[0].status.as_str(), listed[0].error.as_deref()), ("ok", None));
+}

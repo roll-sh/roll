@@ -2233,6 +2233,8 @@ static ROWS: &[Row] = &[
     row("*", "/v1/secrets/projects/{project}/syncs", "secrets", ADMIN, one(&["project"], "project")).reveals(&["signing_secret"]),
     row("GET", "/v1/secrets/projects/{project}/syncs", "secrets", R, one(&["project"], "project")),
     row("*", "/v1/secrets/projects/{project}/syncs/", "secrets", ADMIN, one(&["project"], "project")),
+    // Editing a sync chooses where its values go, as making one does.
+    row("PUT", "/v1/secrets/projects/{project}/syncs/{id}", "secrets", ADMIN, one(&["project"], "project")),
     // The events feed (docs/secrets.md, "Events"): names, kinds and counts, never a value. Secrets
     // asks the caller's `Grant` for each event's environment (and for `environment=`'s), so a token
     // limited to some environments reads only theirs.
