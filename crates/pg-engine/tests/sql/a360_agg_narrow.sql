@@ -3,7 +3,8 @@
 -- shape, with its HAVING over a sub-select), FILTER, an ORDER BY inside an aggregate,
 -- DISTINCT, a GroupAggregate whose input is sorted for it, a correlated sub-select whose
 -- aggregate's input is a bitmap heap scan (opened again for every outer row), a hashed
--- aggregation past work_mem, and count(*), which reads no column.
+-- aggregation past work_mem, and count(*), which reads no column (alone, over chains of joins, and
+-- over outputs that aren't columns).
 CREATE TABLE a360_n (id int PRIMARY KEY, g int NOT NULL, v numeric(12,2), f float8, t text, d date) WITH (autovacuum_enabled = off);
 INSERT INTO a360_n SELECT i, i % 97, (i * 7 % 1000) / 4.0, ((i * 13) % 1000) / 1000.0, 'r' || (i % 31), date '2020-01-01' + (i % 400)
 FROM generate_series(1, 20000) i;
@@ -57,4 +58,25 @@ RESET work_mem;
 
 -- count(*): no column read
 SELECT count(*) FROM (SELECT n.t, n.v FROM a360_n n JOIN a360_m m ON m.g = n.g) x;
+
+-- No column read over a chain of joins (roll's aggregate reads rows of none): count(*), a
+-- count with a FILTER and a group of a constant, through hash joins and nested loops
+SELECT count(*) FROM a360_n n1, a360_m m1, a360_n n2, a360_m m2
+WHERE m1.g = n1.g AND n2.id = n1.id + 1 AND m2.g = n2.g AND m2.region = 1;
+SELECT count(*) FILTER (WHERE true), 7 AS k FROM a360_n n1 JOIN a360_m m1 ON m1.g = n1.g JOIN a360_m m2 ON m2.g = m1.region GROUP BY 2;
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SELECT count(*) FROM a360_n n1, a360_m m1, a360_n n2 WHERE m1.g = n1.g AND n2.id = n1.id * 2 AND m1.region = 3;
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*) FROM a360_n n1, a360_m m1, a360_n n2, a360_m m2
+WHERE m1.g = n1.g AND n2.id = n1.id + 1 AND m2.g = n2.g AND m2.region = 1;
+
+-- An unread output that isn't a column: one that would fail is not evaluated, a volatile one
+-- is, for every row
+CREATE SEQUENCE a360_n_s;
+SELECT count(*) FROM (SELECT n.v / (n.id - n.id) AS z, m.region FROM a360_n n JOIN a360_m m ON m.g = n.g) x;
+SELECT count(*) FROM (SELECT nextval('a360_n_s') AS s, m.region FROM a360_n n JOIN a360_m m ON m.g = n.g WHERE n.id <= 500) x;
+SELECT currval('a360_n_s');
+DROP SEQUENCE a360_n_s;
 DROP TABLE a360_n, a360_m;
