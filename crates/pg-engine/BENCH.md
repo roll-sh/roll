@@ -4590,6 +4590,29 @@ lineitem 607.87 / 607.87 against the same base. HANDOFF says why, and what this 
 
 none/point_cold is a cold read: n105's own passes are 43,012 and 43,859.
 
+## crossbeam-skiplist's RefRange fix: l0probe (2026-12-09, agent 352)
+
+HANDOFF "A memtable version trimmed after a range scan passed it is freed" has what changed. Plain dist builds
+(`tools/dist.sh`): **b108** = origin `b5e5fa4cad`, **n108** = the fix on it (`97c02b56b4`; replayed onto origin
+`d39153837a` with the same lines). l0probe (`tools/bench/l0probe.sh`), lane B, b108 / n108 / n108 / b108, user
+instructions a statement (the mean of the two passes):
+
+| state | cell | b108 | n108 |
+|---|---|---:|---:|
+| none | point | 33,618 | 33,711 (+0.28%) |
+| none | range100 | 264,104 | 264,847 (+0.28%) |
+| none | range1k | 1,670,899 | 1,671,321 (+0.03%) |
+| l0mem | point | 34,024 | 34,779 (+2.22%) |
+| l0mem | range100 | 277,490 | 277,728 (+0.09%) |
+| l0mem | range1k | 1,755,979 | 1,755,647 (-0.02%) |
+| l0_30 | point | 35,100 | 35,504 (+1.15%) |
+| l0_30 | range100 | 271,356 | 272,739 (+0.51%) |
+| l0_30 | range1k | 1,711,613 | 1,711,378 (-0.01%) |
+
+The point cells take no range step; their spread is each arm's own (l0mem point's b108 passes are 34,427 and 33,620).
+none/point_cold (a cold first read) is 67,472 -> 49,458 in both of n108's passes: no range step either, so not this
+change's.
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds

@@ -27616,6 +27616,36 @@ bounds checks inside a row already checked once against its length, and fewer sl
 **Checks** (on the code commit): the lib tests, the a352_ goldens, quick-check with `QC_CHECKED=1`, crash-binary.
 Agents 356 and 360 told the lines first; neither's work meets them.
 
+## A memtable version trimmed after a range scan passed it is freed: crossbeam-skiplist's RefRange fix vendored (agent 352)
+
+crossbeam-skiplist 0.1.3's `RefRange::next` and `next_back` overwrite the entry they hold (`self.head =
+next_head.clone()`) instead of releasing it, so every step of a `SkipMap::range` leaks one reference on the node it
+leaves (0.1.3's `RefIter` releases it). A node still linked is freed anyway when the list drops (the drop ignores
+reference counts); a node removed after a range passed it never reaches zero and is never freed. The store removes
+memtable versions: a hot range's chains trim old versions (`Store::apply_hot`), and the scans that made the range hot
+went through the memtable first. Those versions' values stayed allocated after their memtable was flushed and
+dropped, for as long as the process ran. Found by option C's leak test (the memtable single search, a352-22): the
+values left were the first version of each key the rounds trimmed, in the searching mode too. cand/a352-21.
+
+**What changed** (`vendor/crossbeam-skiplist`, root `Cargo.toml`, `Cargo.lock`). crates.io's 0.1.3 vendored through
+`[patch.crates-io]` (as `vendor/kafka-protocol`), with upstream master's `e7ccb30d0adf` ("skiplist: Release RefRange
+in SkipList when dropping it", #1217, not in a release yet): `RefRange::next`/`next_back` release the entry they
+replace. No other upstream line is edited; two of upstream's lints are allowed in the crate's own `[lints.rust]`
+(a path dependency's lints aren't capped). `vendor/crossbeam-skiplist/ROLL.md` has the base (git sha, crates.io
+checksum) and how to drop the copy once a release has the fix. The cost is one uncontended atomic decrement a range
+step, which `RefIter` already pays.
+
+Test: `storage::tests::trimmed_versions_a_scan_passed_are_freed` (counted values; 8 keys scanned through the
+memtable until the range is kept, three commits trimming each key's versions, rotate, flush, drop: every value freed
+within 10 s). Against crates.io's 0.1.3 it fails ("7 values never freed").
+
+**Measured** (BENCH "crossbeam-skiplist's RefRange fix: l0probe"): l0probe's range cells level, memtable-resident
+ones too (`l0mem` range100 +0.09%, range1k -0.02%).
+
+**Checks** (on the code commit): the test against 0.1.3 first (fails), the lib tests, quick-check with
+`QC_CHECKED=1` (every test: the vendored crate is in the diff), crash-binary. Agent 351 reviewed the vendored lines
+(the crate byte-identical to the registry's but for the two `RefRange` hunks and the lint allows).
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
