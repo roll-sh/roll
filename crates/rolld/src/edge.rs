@@ -304,6 +304,8 @@ impl Edge {
         roll_edge::install_crypto_provider();
         let hosts = e.hostnames();
         let drain = Drain::new();
+        // The supervisor's next build: it takes connections once the node switches to it.
+        drain.set_held(crate::listen::held());
         let store = CertStore::new();
         store.set_default_name(&hosts.domain);
         let apps_tls = args.apps.tls;

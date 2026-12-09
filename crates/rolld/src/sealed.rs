@@ -46,7 +46,7 @@ impl axum::serve::Listener for Shared {
 /// Serve the unseal on the API's address until the shares give the key: the key, and the same
 /// listener (connections wait in its backlog while the products start). `None`: stopped while
 /// sealed.
-pub async fn unseal(args: &Args, home: &Path, sealed: Sealed, listeners: &[(&'static str, std::net::SocketAddr)]) -> anyhow::Result<Option<(TcpListener, Zeroizing<String>)>> {
+pub async fn unseal(args: &Args, home: &Path, sealed: Sealed, listeners: &[(&'static str, std::net::SocketAddr)], signals: &mut crate::StopSignals) -> anyhow::Result<Option<(TcpListener, Zeroizing<String>)>> {
     for var in other_sources() {
         anyhow::ensure!(std::env::var(var).ok().is_none_or(|v| v.trim().is_empty()), "ROLL_SECRET_KEY_SEALED and {var} can't both be set: a sealed node's key comes only from its shares (finish a key rotation before starting sealed)");
     }
@@ -71,7 +71,7 @@ pub async fn unseal(args: &Args, home: &Path, sealed: Sealed, listeners: &[(&'st
             r?;
             anyhow::bail!("the sealed API stopped");
         }
-        _ = crate::shutdown_signal() => None,
+        _ = signals.next() => None,
     };
     // The last share's answer goes out before the products start.
     let _ = stop.send(());

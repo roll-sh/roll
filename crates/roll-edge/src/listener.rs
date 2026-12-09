@@ -37,8 +37,9 @@ pub struct ListenOptions {
     pub proxy_protocol: bool,
     /// For the PROXY header and the TLS handshake together.
     pub handshake_timeout: Duration,
-    /// Take no connection until the node serves ([`Drain::set_serving`]): the socket is shared
-    /// with the process this one takes over from, which keeps accepting meanwhile.
+    /// Take no connection until the node serves ([`Drain::set_serving`]) and isn't held
+    /// ([`Drain::set_held`]): the socket is shared with the process this one takes over from,
+    /// which keeps accepting meanwhile.
     pub until_serving: bool,
 }
 
@@ -133,7 +134,7 @@ where
         && tokio::select! {
             biased;
             _ = &mut refusing => true,
-            _ = drain.serving() => false,
+            _ = drain.accepting() => false,
         };
     if !refused {
         loop {

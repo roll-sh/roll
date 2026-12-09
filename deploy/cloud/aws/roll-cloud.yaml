@@ -432,10 +432,11 @@ Resources:
       GroupId: !Ref NodeSecurityGroup
       SourceSecurityGroupId: !Ref NodeSecurityGroup
       IpProtocol: tcp
-      # 7070 is the node's API; 7071 and 7072 are its two rolld slots' own (a swap runs both for
-      # a moment, and each advertises its own: deploy/cloud/README.md, "Swaps").
+      # 7070 is the node's API; 7071 to 7073 are its rolld slots' own (a swap runs two for a
+      # moment, a rollback during a handover three, and each advertises its own:
+      # deploy/cloud/README.md, "Swaps").
       FromPort: 7070
-      ToPort: 7072
+      ToPort: 7073
       Description: signed internal hops between nodes
   # Isolated tasks: out to the internet (images, packages, roll's public endpoints); in, only
   # nodes on the preview port. Nothing admits this group (NodeSecurityGroup lists the NLB and
@@ -742,7 +743,9 @@ Resources:
     Properties:
       RepositoryName: !Ref AWS::StackName
       ImageScanningConfiguration: { ScanOnPush: true }
-      # Tags are commit SHAs: one image per commit, never moved.
+      # Tags are commit SHAs: one image per commit, never moved. A swap serves another build on
+      # the tasks' image, so that image can outlive the last 30: deploy.sh tags it (and the
+      # rollback's, and the stack's fetch image) live-<tag>, which the second rule keeps.
       ImageTagMutability: IMMUTABLE
       EmptyOnDelete: true
       LifecyclePolicy:
@@ -751,7 +754,10 @@ Resources:
             {"rulePriority": 1, "description": "untagged layers after a day",
              "selection": {"tagStatus": "untagged", "countType": "sinceImagePushed", "countUnit": "days", "countNumber": 1},
              "action": {"type": "expire"}},
-            {"rulePriority": 2, "description": "keep the last 30 images (rollbacks)",
+            {"rulePriority": 2, "description": "never the images live- tags name (deploy.sh: the tasks', a rollback's, the stack's fetch image)",
+             "selection": {"tagStatus": "tagged", "tagPrefixList": ["live-"], "countType": "sinceImagePushed", "countUnit": "days", "countNumber": 36500},
+             "action": {"type": "expire"}},
+            {"rulePriority": 3, "description": "keep the last 30 images (rollbacks)",
              "selection": {"tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 30},
              "action": {"type": "expire"}}
           ]}
@@ -1277,8 +1283,9 @@ Resources:
             - { Name: ROLL_DRAIN_TIMEOUT, Value: "90" }
             # Swaps (deploy/cloud/README.md): the supervisor holds these ports and runs the
             # fleet's build as its child (deploy/cloud/entrypoint.sh), each in its own slot
-            # (7071, 7072: what ROLL_ADVERTISE_URL names). A second child starts only with this
-            # much memory free on the instance; else deploy.sh replaces tasks.
+            # (7071 to 7073: what ROLL_ADVERTISE_URL names). A second child starts only with this
+            # much memory free on the instance (and as much as the serving one holds); else
+            # deploy.sh replaces tasks.
             - { Name: ROLL_SWAP_SOURCE, Value: !Sub "s3://${DataBucket}" }
             - Name: ROLL_SWAP_SHARE
               Value: ROLL_API=0.0.0.0:7070,ROLL_EDGE_HTTPS=0.0.0.0:8443,ROLL_EDGE_PG=0.0.0.0:5432,ROLL_EDGE_REDIS=0.0.0.0:6379,ROLL_EDGE_KAFKA=0.0.0.0:9092,ROLL_EDGE_NOSQL=0.0.0.0:9042,ROLL_EDGE_AMQPS=0.0.0.0:5671,ROLL_EDGE_MQTTS=0.0.0.0:8883,ROLL_EDGE_STOMPS=0.0.0.0:61614,ROLL_EDGE_MQ_STREAM=0.0.0.0:5551
@@ -1358,14 +1365,16 @@ Resources:
           RestartPolicy: { Enabled: true, RestartAttemptPeriod: 60 }
           Cpu: 256
           MemoryReservation: 256
-          # Two servers for the moment of a swap.
+          # Two servers for the moment of a swap. Its /data is its own (the image's volume, not
+          # rolld's cache): nothing it writes is ever run by rolld's supervisor.
           Memory: 1024
           StopTimeout: 30
-          # The supervisor's builds go under /data/dashboard (swaps; deploy/cloud/entrypoint.sh).
-          MountPoints: [{ SourceVolume: cache, ContainerPath: /data }]
           Environment:
             - { Name: ROLL_API_URL, Value: "http://127.0.0.1:7070" }
             - { Name: ROLL_SWAP_SOURCE, Value: !Sub "s3://${DataBucket}" }
+            # The second server starts only with this much free under the container's limit, and
+            # as much as the serving one holds (its resident set); else deploy.sh replaces tasks.
+            - { Name: ROLL_SWAP_MIN_MEMORY_MB, Value: "256" }
             - { Name: DASHBOARD_HOST, Value: 127.0.0.1 }
             - { Name: DASHBOARD_PORT, Value: "3000" }
             # Another build's assets during a roll: deploy.sh uploads each build's under
@@ -2121,6 +2130,18 @@ Resources:
                   - ecr:PutImage
                   - ecr:DescribeImages
                 Resource: [!GetAtt Repository.Arn, !GetAtt CacheRepository.Arn]
+              # The live- tags that keep the images the fleet may need from the lifecycle policy
+              # (deploy.sh, "the images the fleet needs"): a tag only, the image stays.
+              - Sid: EcrLiveTags
+                Effect: Allow
+                Action: [ecr:BatchDeleteImage, ecr:GetLifecyclePolicy]
+                Resource: !GetAtt Repository.Arn
+              # Scaling held still while a swap runs and is watched (two processes a node, and the
+              # watch counts nodes), then let go.
+              - Sid: HoldScaling
+                Effect: Allow
+                Action: [application-autoscaling:RegisterScalableTarget, application-autoscaling:DescribeScalableTargets]
+                Resource: "*"
               - Sid: TaskDefinitions
                 Effect: Allow
                 Action: [ecs:RegisterTaskDefinition, ecs:DescribeTaskDefinition]

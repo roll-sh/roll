@@ -463,6 +463,12 @@ fn default_git_url(web_url: &str, web_url_set: bool, code_public: &str) -> Strin
 async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Port-0 listeners get their ports before anything reads the flags (the edge's Kafka move too).
     listen::reserve(&mut args)?;
+    // From here on a stop (or the supervisor's handover) is heard, however far the start has got:
+    // it runs once the node is up, rather than end the process with the signal's default action.
+    let mut signals = StopSignals::listen()?;
+    // The supervisor's next build, started held: it takes connections on SIGHUP.
+    #[cfg(unix)]
+    let mut go = listen::held().then(|| tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())).transpose()?;
     edge::configure(&mut args);
     if let Some(web) = web_url_from_dashboard(&args.web_url, std::env::var_os("ROLL_WEB_URL").is_some_and(|v| !v.is_empty()), std::env::var("ROLL_DASHBOARD_ORIGIN").ok().as_deref()) {
         args.web_url = web;
@@ -485,7 +491,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let mut api_listener = None;
     if let Some(s) = args.secret_key_sealed.as_deref().filter(|s| !s.trim().is_empty()) {
         let sealed = roll_secrets::unseal::Sealed::parse(s).map_err(anyhow::Error::msg)?;
-        let Some((listener, key)) = sealed::unseal(&args, &home, sealed, &listeners).await? else { return Ok(()) };
+        let Some((listener, key)) = sealed::unseal(&args, &home, sealed, &listeners, &mut signals).await? else { return Ok(()) };
         args.deployment_key = Some(roll_keyring::DeploymentKeys::new(key, None, None).map_err(anyhow::Error::msg)?);
         args.key_source = Some(roll_secrets::KeySource::Shares);
         api_listener = Some(listener);
@@ -1306,8 +1312,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     };
     tokio::pin!(api);
     // Written once the branches above it have been polled: every listener is bound by then. Under
-    // the supervisor, once the edge has a certificate to serve, this process takes connections on
-    // the shared listeners and says so (`ROLL_READY_FILE`): the supervisor hands over then.
+    // the supervisor, once the edge has a certificate to serve, this process says it's ready
+    // (`ROLL_READY_FILE`). Started held, it takes connections on the shared listeners only once
+    // told to (SIGHUP), and says it does (`ROLL_SERVING_FILE`): the supervisor hands over then.
     let announce = async {
         if let Some(path) = &args.addr_file {
             listen::announce(path, &listeners, false)?;
@@ -1316,11 +1323,23 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             if let Some(d) = &edge_drain {
                 d.serving().await;
             }
-            let _ = ready_tx.send(true);
-            if let Some(path) = std::env::var_os("ROLL_READY_FILE").filter(|p| !p.is_empty()) {
-                std::fs::write(&path, b"ready\n").map_err(|e| anyhow::anyhow!("ROLL_READY_FILE {}: {e}", std::path::Path::new(&path).display()))?;
+            let write = |var: &str, what: &[u8]| match std::env::var_os(var).filter(|p| !p.is_empty()) {
+                Some(path) => std::fs::write(&path, what).map_err(|e| anyhow::anyhow!("{var} {}: {e}", std::path::Path::new(&path).display())),
+                None => Ok(()),
+            };
+            #[cfg(unix)]
+            if let Some(go) = go.as_mut() {
+                write("ROLL_READY_FILE", b"ready\n")?;
+                info!("ready, held: taking connections once the supervisor switches to this process");
+                go.recv().await;
             }
-            info!("ready: taking connections on the shared listeners");
+            if let Some(d) = &edge_drain {
+                d.set_held(false);
+            }
+            let _ = ready_tx.send(true);
+            write("ROLL_READY_FILE", b"ready\n")?;
+            write("ROLL_SERVING_FILE", b"serving\n")?;
+            info!("taking connections on the shared listeners");
         }
         std::future::pending::<anyhow::Result<()>>().await
     };
@@ -1328,7 +1347,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         biased;
         r = &mut api => r?,
         (r, ..) = futures::future::select_all(serving) => r?,
-        grace = stop(code.as_ref(), queues.as_ref(), &cluster, &args, &hand) => {
+        grace = stop(code.as_ref(), queues.as_ref(), &cluster, &args, &hand, &mut signals) => {
             metrics.flush();
             // Queue clients go while the API finishes its requests: gradually, so they don't
             // all reconnect at once (a node alone closes them quickly, as it always did).
@@ -1437,8 +1456,8 @@ impl CodeNode {
 /// SIGUSR2 is the supervisor's handover (`rolld supervise`): the next process already takes
 /// connections on the shared listeners, so this one stops accepting there at once (`hand`) and
 /// drains as on SIGTERM, without waiting for the load balancer, which keeps sending to the instance.
-async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, cluster: &roll_cluster::Cluster, args: &Args, hand: &tokio::sync::watch::Sender<bool>) -> std::time::Duration {
-    let handover = shutdown_signal().await == Signal::Handover;
+async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, cluster: &roll_cluster::Cluster, args: &Args, hand: &tokio::sync::watch::Sender<bool>, signals: &mut StopSignals) -> std::time::Duration {
+    let handover = signals.next().await == Signal::Handover;
     let started = std::time::Instant::now();
     if handover {
         info!("handing over to the next process on this node");
@@ -1645,22 +1664,42 @@ enum Signal {
     Handover,
 }
 
-async fn shutdown_signal() -> Signal {
+/// Ctrl-C, SIGTERM and SIGUSR2, listened for from the start ([`run_with`]).
+struct StopSignals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
-        let mut usr2 = signal(SignalKind::user_defined2()).expect("SIGUSR2 handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => Signal::Stop,
-            _ = term.recv() => Signal::Stop,
-            _ = usr2.recv() => Signal::Handover,
+    term: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    int: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    usr2: tokio::signal::unix::Signal,
+}
+
+impl StopSignals {
+    fn listen() -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Ok(StopSignals { term: signal(SignalKind::terminate())?, int: signal(SignalKind::interrupt())?, usr2: signal(SignalKind::user_defined2())? })
         }
+        #[cfg(not(unix))]
+        Ok(StopSignals {})
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-        Signal::Stop
+
+    /// The next one (or the first, if it came while the node started).
+    async fn next(&mut self) -> Signal {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.term.recv() => Signal::Stop,
+                _ = self.int.recv() => Signal::Stop,
+                _ = self.usr2.recv() => Signal::Handover,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            Signal::Stop
+        }
     }
 }
 

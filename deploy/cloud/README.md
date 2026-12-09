@@ -393,43 +393,64 @@ workflow by hand with that commit's tag.
 Replacing tasks took about 22 minutes for three nodes (3 for the canary, 10.5 baking, 4.5 waiting
 for the capacity provider's spare instance, then a minute a node). A swap keeps the tasks:
 
-1. `deploy.sh` takes the new image's `rolld` and dashboard from ECR into the bucket as
-   `releases/<sha>/` (a manifest with their sha256s, written last), and writes
-   `fleet/release.json`: `{"image": <the tasks' image>, "serve": <what serves>, "next": <sha>}`.
+1. `deploy.sh push` takes the new image's `rolld` and dashboard from ECR into the bucket as
+   `releases/<sha>/` (a manifest with their sha256s, written last), so a deploy starts with them
+   there. `deploy.sh deploy` holds the service's scaling still and writes `fleet/release.json`:
+   `{"image": <the tasks' image>, "serve": <what serves>, "next": <sha>, "id": …}`.
 2. In both containers, `rolld supervise` (crates/rolld/src/supervise.rs) holds the ports for good
-   and runs the build as its child, the sockets inherited. It fetches `next` (checked against the
-   manifest), starts it beside the one serving, on the same sockets, in its own slot (rolld: its
-   own home, node id `<instance>-b` and cluster port 7071 or 7072), and reports to
-   `fleet/nodes/<instance>/`. A new rolld takes no connection until it's ready; from then on it
-   takes its share of connections and, as a member of the cluster, of keys (rebalancing), beside
-   the old one, for the few seconds until the switch.
-3. Once every node has it ready, `serve` names it. Each old child stops accepting at once and
-   hands its leases over as on SIGTERM (new owners load from object storage, as on any handoff);
-   the two shared each socket's accept queue throughout, so nothing is refused or reset. Kafka,
-   CQL and AMQP clients' connections to the old one close gracefully and reconnect, as on a drain.
-4. `deploy.sh` watches the deploy alarms for `WATCH_SECONDS` (300). Any alarm, a stopped node or
-   a failure on the way writes the record back: each node swaps back to the build it kept on disk.
+   and runs the build as its child, the sockets inherited. It fetches `next` in the background
+   (checked against the manifest), and starts it beside the one serving, on the same sockets, in a
+   slot of its own (rolld: its own home, node id `<instance>-b` and cluster port 7071 to 7073),
+   **held**: it joins the cluster but takes no connection. Each node reports to
+   `fleet/nodes/<instance>/<component>.json`, naming the record (`id`) and its ECS task.
+3. Once every node has it ready, the nodes switch one at a time: the record's `nodes` names the
+   next node, whose new process takes connections (SIGHUP), says so, and only then the old one
+   stops accepting and hands its leases over as on SIGTERM (new owners load from object storage,
+   as on any handoff). The sockets stay open in the supervisor throughout, so nothing is refused
+   or reset. `deploy.sh` moves on once that node's old processes are gone (its leases moved), then
+   waits `FLIP_GAP` (5 s): Kafka, CQL, AMQP and MQTT clients of one node reconnect and its keys
+   move before the next node's do, as in a roll, but in seconds.
+4. `deploy.sh` watches the deploy alarms for `WATCH_SECONDS` (300), then lets scaling go. Any
+   alarm, a stopped node or a failure on the way swaps back the same way: the build before starts
+   beside the new one on every node that switched (from disk; a rollback isn't held to the memory
+   check), then those nodes switch back one at a time, `ROLLBACK_GAP` (2 s) apart, in about half a
+   minute; past `ROLLBACK_STAGE_TIMEOUT` (60 s) they all switch at once. A deploy given up before
+   any switch drops the held builds, which took nothing.
 
 A build is named by the commit its image was built from (`ROLL_COMMIT`, which `/v1/info`
 reports), not the tag: a commit that changed nothing the image is built from gets the last
 image's tag too, and swapping to it is a no-op.
 
 The build that runs only ever comes from roll's own image: the deploy role alone may write
-`releases/` and `fleet/release.json` (the bucket's policy denies the nodes' role), and every node
-checks each file against its manifest. A supervisor ignores a record for another image, so a task
-replaced or added runs the record's build if it's for its image, else its own.
+`releases/` and `fleet/release.json` (the bucket's policy denies the nodes' role), every node checks
+each file against its manifest when it fetches it, and again before every start against the
+hashes it holds in memory, never a copy on disk (a dashboard's unpacked tree too). The dashboard's
+`/data` is its own container's volume, not rolld's cache. A supervisor ignores a record for another
+image, but for the slow path's `before` (what the image before serves, for its tasks still running
+or started meanwhile). A node whose record names a build for its image that it can't fetch, or
+that can't read the record, exits and ECS starts it again: it never serves the image's own build
+when the fleet has moved on.
+
+The tasks' image stays pullable however many deploys swap on top of it: `deploy.sh` tags it
+`live-<tag>` (and the revision a rollback goes back to, and the stack's `fetch-<ImageTag>`), which
+the repository's lifecycle policy never expires, and takes the tag off images the fleet no longer
+needs. On a stack from before that rule, a deploy replaces tasks once the tasks' image is 25 images
+old.
 
 A deploy replaces the tasks instead when the new image's base differs from the tasks' (OS
 packages, node, `entrypoint.sh`, `health.sh`, the image's environment), when its swap protocol
 does (`supervise::PROTOCOL`), when twice the nodes' database connections wouldn't fit (`2 × nodes
-≤ MaxNodes + 2`), when a node hasn't `ROLL_SWAP_MIN_MEMORY_MB` free for a second process, with
-`SWAP=never`, or on a stack from before swaps. Changes to the task definition or the stack go
-through stack updates, as before. `deploy.sh status` shows what each node serves and stages, and
-`GET /v1/info` the commit.
+≤ MaxNodes + 2`), when a node hasn't the memory for a second process (`ROLL_SWAP_MIN_MEMORY_MB`,
+and at least what the serving one holds, of what's free under the container's limit or on the
+instance), when scaling can't be held, with `SWAP=never`, or on a stack from before swaps. Changes
+to the task definition or the stack go through stack updates, as before. `deploy.sh status` shows
+what each node serves and stages, and `GET /v1/info` the commit. `deploy.sh rollback` with nothing
+recorded only puts back a record a deploy left half-done.
 
 Swaps start once the stack is updated to a template that has them (`ROLL_SWAP_SOURCE` in the task
-definition, the slot ports in the security group, the bucket policy and the deploy role's rights),
-with `ImageTag` an image that has the supervisor. That update replaces the tasks once.
+definition, the slot ports in the security group, the bucket policy, the live- rule and the deploy
+role's rights), with `ImageTag` an image that has the supervisor. That update replaces the tasks
+once.
 
 ### Stack updates
 

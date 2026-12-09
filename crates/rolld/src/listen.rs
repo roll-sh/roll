@@ -36,6 +36,12 @@ pub fn supervised() -> bool {
     SHARED.get().is_some_and(|s| !s.is_empty())
 }
 
+/// Whether the supervisor started this process held (`ROLL_SWAP_HOLD=1`): beside the one
+/// serving, taking no connection on the shared listeners until SIGHUP.
+pub fn held() -> bool {
+    supervised() && std::env::var("ROLL_SWAP_HOLD").is_ok_and(|v| v == "1")
+}
+
 /// Read `ROLL_LISTEN_FDS` once: `<address>=<fd>,…`. Each descriptor is marked close-on-exec here,
 /// so nothing this process starts inherits it.
 fn take_inherited() -> anyhow::Result<()> {

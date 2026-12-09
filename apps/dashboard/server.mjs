@@ -7,8 +7,10 @@
 //
 // Under `rolld supervise dashboard` (deploy/cloud/README.md, "Swaps") the port is the
 // supervisor's: it hands the socket over as `ROLL_LISTEN_FDS=<address>=<fd>`, so the next build's
-// server shares its accept queue with this one. Once listening it writes `ROLL_READY_FILE`, and
-// on SIGUSR2 (the next build is ready) it stops accepting, finishes what it has and exits.
+// server shares its accept queue with this one. Started beside the one serving (`ROLL_SWAP_HOLD`),
+// it loads, writes `ROLL_READY_FILE` and takes no connection until SIGHUP (SIGUSR1 would start
+// Node's inspector); then it listens and writes `ROLL_SERVING_FILE`. On SIGUSR2 (the next build
+// serves) it stops accepting, finishes what it has and exits.
 import { writeFileSync } from "node:fs";
 import { extname } from "node:path";
 import { parseArgs } from "node:util";
@@ -32,8 +34,10 @@ const listen = inherited
   ? { node: { fd: Number(inherited) } }
   : { hostname: values.hostname ?? process.env.HOST, port: Number(values.port ?? process.env.PORT ?? 3000) };
 
+const held = process.env.ROLL_SWAP_HOLD === "1";
 const server = serve({
   ...listen,
+  manual: true,
   middleware: [
     async (request, next) => {
       const { pathname } = new URL(request.url);
@@ -48,12 +52,24 @@ const server = serve({
   fetch: (request) => app.fetch(request),
 });
 
-if (process.env.ROLL_READY_FILE) {
-  await server.ready();
-  writeFileSync(process.env.ROLL_READY_FILE, "ready\n");
+// Idle keep-alive connections outlive the edge's (roll-edge's upstream pool lets go after 30 s), so
+// the edge, not this server, closes them: a request never goes out on one this end is closing.
+const http = server.node?.server;
+if (http) {
+  http.keepAliveTimeout = 65_000;
+  http.headersTimeout = 66_000;
 }
+// Held, it has taken nothing: SIGUSR2 then just ends it.
 process.on("SIGUSR2", () => {
   // A request still running after this long is cut: the supervisor's own stop waits less.
   setTimeout(() => process.exit(0), 20_000).unref();
-  server.close().finally(() => process.exit(0));
+  server.close().catch(() => {}).finally(() => process.exit(0));
 });
+const say = (variable, what) => process.env[variable] && writeFileSync(process.env[variable], what);
+const go = held ? new Promise((resolve) => process.once("SIGHUP", resolve)) : Promise.resolve();
+if (held) say("ROLL_READY_FILE", "ready\n");
+await go;
+await server.serve();
+await server.ready();
+say("ROLL_READY_FILE", "ready\n");
+say("ROLL_SERVING_FILE", "serving\n");

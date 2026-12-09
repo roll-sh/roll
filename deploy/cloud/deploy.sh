@@ -10,15 +10,16 @@
 #                             its dashboard assets to the bucket
 #   deploy.sh unchanged [tag] exit 0 when the fleet already runs tag's image: nothing to deploy
 #   deploy.sh deploy [tag]    a swap when it can (deploy/cloud/README.md, "Swaps"): every node
-#                             starts the new build beside the old one, they all switch, and the
-#                             alarms are watched for WATCH_SECONDS; any failure or alarm swaps
-#                             back. Else (another base, a stack from before swaps, too little
-#                             memory) it replaces the tasks: canary (one node of the new version)
-#                             → bake → replace the fleet one node at a time → canary to 0, any
-#                             failure putting the previous revision back. The image's dashboard
-#                             assets are in the bucket first.
+#                             starts the new build beside the old one, held, then the nodes
+#                             switch one at a time, and the alarms are watched for WATCH_SECONDS;
+#                             any failure or alarm swaps back, node by node. Else (another base, a
+#                             stack from before swaps, too little memory) it replaces the tasks:
+#                             canary (one node of the new version) → bake → replace the fleet one
+#                             node at a time → canary to 0, any failure putting the previous
+#                             revision back. The image's dashboard assets are in the bucket first.
 #   deploy.sh rollback [td]   put back what the last deploy replaced (the build the nodes served,
-#                             or the revision; or the task definition ARN given), canary to 0
+#                             or the revision; or the task definition ARN given; with neither,
+#                             only a record a deploy left half-done), canary to 0
 #   deploy.sh current         the image tag of the fleet's tasks (pass it as ImageTag to stack
 #                             updates; the build they serve may be a newer one, swapped in)
 #   deploy.sh status          what's live (commit, since when, what the API says, what each node
@@ -33,7 +34,9 @@
 # stack from before #1337; SETTLE_FLOOR, 480, the least), ROLL_DEPLOY_STATE (where the previous
 # revision is kept for `rollback`), CARGO_BUILD_JOBS. Swaps: SWAP (auto; never replaces tasks
 # every time), WATCH_SECONDS (300: the alarms watched after a swap), STAGE_TIMEOUT (600: for every
-# node to have the new build ready), SWAP_TIMEOUT (300: for every old one to hand over).
+# node to have the new build ready), FLIP_GAP (5 s between nodes), NODE_SWAP_TIMEOUT (150: for one
+# node to switch), SWAP_TIMEOUT (300: for the whole fleet), ROLLBACK_GAP (2), ROLLBACK_STAGE_TIMEOUT
+# (60: for the build before to be ready again; past it, every node switches back at once).
 set -euo pipefail
 
 STACK=${ROLL_CLOUD_STACK:-roll-cloud}
@@ -151,16 +154,29 @@ ensure_assets() {
 
 # ── swaps (deploy/cloud/README.md, "Swaps") ──
 # On a stack whose nodes run under `rolld supervise` (the task definition sets ROLL_SWAP_SOURCE),
-# a deploy keeps the tasks: every node starts the new build beside the one serving, on the same
-# sockets, and once every node's is ready the old ones hand over. fleet/release.json says what the
-# fleet runs: {"image": <the tasks' image's build>, "serve": <build>, "next": <build>}, read by
-# the supervisors of that image only; each node reports to fleet/nodes/<instance>/. A build is
-# the commit its image was built from (its ROLL_COMMIT: `push` gives an image a later commit's tag
-# too when that commit changed nothing it's built from). A build's files are in
-# releases/<build>/, taken from its image in ECR and checked by every node against the manifest,
-# written last. Only the deploy role writes either (the bucket's policy).
+# a deploy keeps the tasks: every node starts the new build beside the one serving, held, on the
+# same sockets; then the nodes switch to it one at a time. fleet/release.json says what the fleet
+# runs (supervise.rs, `Desired`): {"image": <the tasks' image's build>, "serve": <build>,
+# "next": <build every node starts beside>, "nodes": {<node>[/<component>]: <the build it serves
+# instead>}, "back": <a rollback's>, "before": <the slow path's: what the image before serves>,
+# "id": <new with every write>}, read by the supervisors of that image only. Each node reports to
+# fleet/nodes/<instance>/<component>.json, saying which record (`id`) it answers. A build is the
+# commit its image was built from (its ROLL_COMMIT: `push` gives an image a later commit's tag too
+# when that commit changed nothing it's built from). A build's files are in releases/<build>/,
+# taken from its image in ECR and checked by every node against the manifest, written last. Only
+# the deploy role writes either (the bucket's policy).
 RELEASES_PREFIX=releases/
 RECORD_KEY=fleet/release.json
+# Between one node's switch and the next's (seconds), and how long each may take (a node switches
+# once its old processes have handed their leases over: up to ROLL_DRAIN_TIMEOUT, 90 s).
+FLIP_GAP=${FLIP_GAP:-5}
+NODE_SWAP_TIMEOUT=${NODE_SWAP_TIMEOUT:-150}
+# A rollback: the build before starts beside the new one on every node (from disk), then the
+# nodes switch back one at a time, ROLLBACK_GAP apart; past ROLLBACK_STAGE_TIMEOUT, all at once.
+ROLLBACK_GAP=${ROLLBACK_GAP:-2}
+ROLLBACK_STAGE_TIMEOUT=${ROLLBACK_STAGE_TIMEOUT:-60}
+# The id of the record last written (`put_record`): reports answering an older one don't count.
+RECORD_ID=
 
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 tag_of() { local image; image=$(image_of "$1"); echo "${image##*:}"; }
@@ -195,25 +211,29 @@ swaps_on() {
 # The record (fleet/release.json), or nothing.
 record() { aws s3 cp --only-show-errors "s3://$BUCKET/$RECORD_KEY" - 2>/dev/null || true; }
 
-# Writes the record: image $1 serves $2, with $3 (if given) started beside it on every node.
-write_record() {
-  jq -nc --arg image "$1" --arg serve "$2" --arg next "${3:-}" \
-    '{image: $image, serve: $serve} + (if $next == "" then {} else {next: $next} end)' |
-    aws s3 cp --only-show-errors --content-type application/json - "s3://$BUCKET/$RECORD_KEY"
+# Writes record $1 (JSON) with a new id, kept in RECORD_ID.
+put_record() {
+  local id
+  id="$(date -u +%s)-$RANDOM$RANDOM"
+  jq -c --arg id "$id" '. + {id: $id}' <<<"$1" |
+    aws s3 cp --only-show-errors --content-type application/json - "s3://$BUCKET/$RECORD_KEY" || return 1
+  RECORD_ID=$id
 }
 
-# The build the nodes of task definition $1 serve: the record's when it's for their image, else
-# the image's own.
-serving_of() {
-  local image rec
-  image=$(td_build "$1")
-  rec=$(record)
-  if [ -n "$rec" ] && [ "$(jq -r '.image' <<<"$rec")" = "$image" ]; then
-    jq -r '.serve' <<<"$rec"
-  else
-    echo "$image"
-  fi
+# Writes the record: image $1 serves $2, with $3 (if given) started beside it on every node.
+write_record() {
+  put_record "$(jq -nc --arg image "$1" --arg serve "$2" --arg next "${3:-}" \
+    '{image: $image, serve: $serve} + (if $next == "" then {} else {next: $next} end)')"
 }
+
+# What record $1 has image (build) $2 serve: its own `serve`, the slow path's `before`, or the
+# image's own build.
+serve_in() {
+  jq -r --arg image "$2" 'if .image == $image then .serve elif .before.image == $image then .before.serve else $image end' <<<"${1:-null}" 2>/dev/null || echo "$2"
+}
+
+# The build the nodes of task definition $1 serve (or, mid-deploy, served before it).
+serving_of() { serve_in "$(record)" "$(td_build "$1")"; }
 
 # Image tag $1's build as a release (printing its manifest, whose `tag` is the build): rolld and the dashboard as the image
 # has them, their sha256s, the swap protocol rolld speaks (none: a build from before swaps, never
@@ -263,7 +283,7 @@ prune_releases() {
   local keep rec tags tag
   rec=$(record)
   [ -n "$rec" ] || rec='{}'
-  keep=" $(jq -r '[.serve, .next, .image] | map(select(. != null)) | join(" ")' <<<"$rec") "
+  keep=" $(jq -r '[.serve, .next, .image, .before.serve, (.nodes // {} | .[])] | map(select(. != null)) | join(" ")' <<<"$rec") "
   tags=$(aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "$RELEASES_PREFIX" --output json |
     jq -r '[.Contents[]? | select(.Key | endswith("/manifest.json"))] | sort_by(.LastModified) | reverse | .[5:][] | .Key | split("/")[1]')
   for tag in $tags; do
@@ -272,9 +292,78 @@ prune_releases() {
   done
 }
 
+# ── the images the fleet needs ──
+# A swap serves another build on the tasks' image, so their task definition can name an image
+# older than the last 30 the repository keeps (its lifecycle policy): a node that ECS replaces
+# (Spot, a failed instance, scaling out) or a rollback would then have nothing to pull. Each image
+# the fleet may need carries a live-<tag> tag, which the policy's second rule never expires: the
+# tasks' image, the one a rollback goes back to, and the stack's fetch image (isolated tasks'
+# templates name fetch-<ImageTag>). Any other image's live- tag goes (only the tag).
+LIVE=live-
+
+stack_image_tag() {
+  aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Parameters[?ParameterKey=='ImageTag'].ParameterValue | [0]" --output text
+}
+
+# Tags live-<tag> onto the images of task definitions $@ and the stack's fetch image, and takes
+# it off every other one. Fails (status 1) when it can't.
+protect_images() {
+  local keep=() td t it tags
+  for td in "$@"; do
+    [ -n "$td" ] && keep+=("$(tag_of "$td")")
+  done
+  it=$(stack_image_tag) && [ -n "$it" ] && [ "$it" != None ] && image_exists "fetch-$it" && keep+=("fetch-$it")
+  for t in "${keep[@]}"; do
+    image_exists "$LIVE$t" || tag_image "$t" "$LIVE$t" || return 1
+  done
+  tags=$(aws ecr describe-images --repository-name "${REPO#*/}" --filter tagStatus=TAGGED --query 'imageDetails[].imageTags[]' --output text | tr '\t' '\n' | grep "^$LIVE" || true)
+  for t in $tags; do
+    [[ " ${keep[*]} " == *" ${t#"$LIVE"} "* ]] && continue
+    aws ecr batch-delete-image --repository-name "${REPO#*/}" --image-ids "imageTag=$t" >/dev/null || return 1
+  done
+}
+
+# Why task definition $1's image may expire under the lifecycle policy (printed), or nothing
+# (status 1): it's protected (its live- tag, a policy that keeps those), or among the last 25.
+image_expiring() {
+  local tag=$1 policy pushed newer
+  policy=$(aws ecr get-lifecycle-policy --repository-name "${REPO#*/}" --query lifecyclePolicyText --output text 2>/dev/null || true)
+  if [[ "$policy" == *"\"$LIVE\""* ]] && image_exists "$LIVE$tag"; then
+    return 1
+  fi
+  pushed=$(aws ecr describe-images --repository-name "${REPO#*/}" --image-ids "imageTag=$tag" --query 'imageDetails[0].imagePushedAt' --output text) || { echo "can't read when $tag was pushed"; return 0; }
+  newer=$(aws ecr describe-images --repository-name "${REPO#*/}" --output json |
+    jq --arg p "$pushed" '[.imageDetails[] | select((.imagePushedAt | tostring) > $p)] | length')
+  (( newer < 25 )) && return 1
+  echo "the tasks' image ($tag) has $newer newer images: the lifecycle policy expires it past 30, and nothing keeps it (a stack from before live- tags)"
+}
+
+# ── scaling, held still during a swap ──
+# Both processes of a node for the moment of a swap (memory, database connections), and the watch
+# counts nodes: no node is added or taken away from the swap's start to the watch's end.
+SCALING_HELD=0
+hold_scaling() {
+  local on=$1
+  aws application-autoscaling register-scalable-target --service-namespace ecs --scalable-dimension ecs:service:DesiredCount \
+    --resource-id "service/$CLUSTER/$SERVICE" \
+    --suspended-state "DynamicScalingInSuspended=$on,DynamicScalingOutSuspended=$on,ScheduledScalingSuspended=$on" >/dev/null || return 1
+  if [ "$on" = true ]; then SCALING_HELD=1; else SCALING_HELD=0; fi
+}
+
+# Lets scaling go, if a deploy (this one, or one that died) held it.
+release_scaling() {
+  local held
+  held=$(aws application-autoscaling describe-scalable-targets --service-namespace ecs --resource-ids "service/$CLUSTER/$SERVICE" \
+    --query 'ScalableTargets[0].SuspendedState.DynamicScalingOutSuspended' --output text 2>/dev/null || echo unknown)
+  if [ "$held" = True ] || [ "$held" = true ] || (( SCALING_HELD )); then
+    log "scaling: let go"
+    hold_scaling false || log "couldn't let scaling go: aws application-autoscaling register-scalable-target … --suspended-state DynamicScalingInSuspended=false,DynamicScalingOutSuspended=false,ScheduledScalingSuspended=false"
+  fi
+}
+
 # Why task definition $1 can't swap to image tag $2 (printed), or nothing (status 1) when it can.
 swap_blocker() {
-  local td=$1 tag=$2 image s n max mine theirs
+  local td=$1 tag=$2 image s n max mine theirs why
   [ "${SWAP:-auto}" != never ] || { echo "SWAP=never"; return 0; }
   swaps_on "$td" || { echo "the task definition runs no supervisor (a stack from before swaps)"; return 0; }
   image=$(tag_of "$td")
@@ -285,6 +374,8 @@ swap_blocker() {
   max=$(aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Parameters[?ParameterKey=='MaxNodes'].ParameterValue | [0]" --output text)
   [[ "$max" =~ ^[0-9]+$ ]] || max=4
   (( 2 * n <= max + 2 )) || { echo "$n nodes twice over would hold more database connections than $((max + 2)) nodes' worth (MaxNodes $max + 2)"; return 0; }
+  # The tasks keep their image: it must stay pullable for as long as they run on it.
+  why=$(image_expiring "$image") && { echo "$why"; return 0; }
   # What runs under the supervisor must be built on the image's base, for its protocol.
   mine=$(ensure_release "$image") || { echo "couldn't make a release of $image"; return 0; }
   theirs=$(ensure_release "$tag") || { echo "couldn't make a release of $tag"; return 0; }
@@ -296,80 +387,103 @@ swap_blocker() {
   return 1
 }
 
-# The fleet's nodes now: the instance ids of the node service's running tasks.
+# The fleet's nodes now, one `<instance id> <task ARN>` line each: the node service's running tasks.
 fleet_nodes() {
-  local tasks instances
+  local tasks json
   tasks=$(aws ecs list-tasks --cluster "$CLUSTER" --service-name "$SERVICE" --desired-status RUNNING --query 'taskArns' --output text)
   [ -n "$tasks" ] && [ "$tasks" != None ] || return 0
   # shellcheck disable=SC2086 # one ARN per word
-  instances=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks $tasks --query 'tasks[].containerInstanceArn' --output text)
-  # shellcheck disable=SC2086
-  aws ecs describe-container-instances --cluster "$CLUSTER" --container-instances $instances \
-    --query 'containerInstances[].ec2InstanceId' --output text | tr '\t' '\n' | sort
+  json=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks $tasks --query 'tasks[].[containerInstanceArn, taskArn]' --output json)
+  # shellcheck disable=SC2046
+  aws ecs describe-container-instances --cluster "$CLUSTER" --container-instances $(jq -r '.[][0]' <<<"$json") \
+    --query 'containerInstances[].[containerInstanceArn, ec2InstanceId]' --output json |
+    jq -r --argjson t "$json" '(map({(.[0]): .[1]}) | add) as $i | $t[] | "\($i[.[0]]) \(.[1])"' | sort
 }
 
 # Node $1's report for component $2 (rolld, dashboard), or {}.
 node_report() { aws s3 cp --only-show-errors "s3://$BUCKET/fleet/nodes/$1/$2.json" - 2>/dev/null || echo '{}'; }
 
-# Waits up to $3 seconds until every node's two supervisors (of image $1) have build $2 $4:
-# `staged` (started beside the one serving, and ready) or `serving` (and the old one gone). Fails
-# at once on a node that couldn't start $2 (status 3 when for want of memory: that's the slow
-# path's to do).
+# Waits up to $3 seconds until the supervisors (of image $1) of the nodes given after $4 (`<node>
+# <task> [<component>,…]` lines, both components by default; every node if none) have build $2 $4: `staged` (started beside the one serving,
+# held, and ready) or `serving` (and the old one gone). Only reports answering the record last
+# written (RECORD_ID), from the task ECS runs on that instance, count. Fails at once on a node that
+# couldn't start $2 (status 3 when for want of memory: that's the slow path's to do).
 wait_nodes() {
-  local image=$1 want=$2 timeout=$3 test start=$SECONDS nodes node c r waiting failed
+  local image=$1 want=$2 timeout=$3 state=$4 test start=$SECONDS nodes node task comps c r waiting failed
+  shift 4
   # shellcheck disable=SC2016 # jq's variables
-  case "$4" in
+  case "$state" in
     staged) test='.staged == $want and .staged_ready' ;;
-    serving) test='.serving == $want and .serving_ready and .retiring == 0' ;;
+    serving) test='.serving == $want and .serving_ready and .retiring == 0 and .staged == null' ;;
   esac
   while :; do
-    nodes=$(fleet_nodes)
+    if (( $# > 0 )); then nodes=$(printf '%s\n' "$@"); else nodes=$(fleet_nodes); fi
     [ -n "$nodes" ] || die "no running nodes"
     waiting=()
-    for node in $nodes; do
-      for c in rolld dashboard; do
-        r=$(node_report "$node" "$c")
-        failed=$(jq -r --arg want "$want" 'select(.failed == $want) | .error // "failed"' <<<"$r")
+    while read -r node task comps <&3; do
+      [ -n "$node" ] || continue
+      comps=${comps:-rolld,dashboard}
+      for c in ${comps//,/ }; do
+        r=$(jq -c --arg id "$RECORD_ID" --arg image "$image" --arg task "$task" \
+          'select(.record == $id and .image == $image and .task == $task)' <<<"$(node_report "$node" "$c")" 2>/dev/null || true)
+        failed=$(jq -r --arg want "$want" 'select(.failed == $want) | .error // "failed"' <<<"${r:-null}" 2>/dev/null || true)
         if [ -n "$failed" ]; then
           log "$node $c couldn't start $want: $failed"
           [[ "$failed" == *"memory available"* ]] && return 3
           return 1
         fi
-        jq -e --arg want "$want" --arg image "$image" --argjson now "$(date -u +%s)" \
-          "(.image == \$image) and (\$now - (.at // 0) < 180) and ($test)" <<<"$r" >/dev/null || waiting+=("$node/$c")
+        [ -n "$r" ] && jq -e --arg want "$want" "$test" <<<"$r" >/dev/null || waiting+=("$node/$c")
       done
-    done
+    done 3<<<"$nodes"
     (( ${#waiting[@]} > 0 )) || return 0
     if (( SECONDS - start > timeout )); then
       log "after ${timeout}s, still waiting for: ${waiting[*]}"
       return 1
     fi
-    log "waiting for ${#waiting[@]} of $(( $(wc -w <<<"$nodes") * 2 )): ${waiting[*]}"
-    sleep 5
+    log "waiting for ${#waiting[@]} to have $want $state: ${waiting[*]}"
+    sleep 2
   done
 }
 
-# Deploys build $2 onto the nodes of task definition $1 without replacing them: stage on every
-# node, then serve, then watch the alarms for WATCH_SECONDS (any one in ALARM swaps back).
-# Status 3: a node hasn't the memory for a second process (nothing changed; replace the tasks).
-# Called as `deploy_swap … || rc=$?`, so `set -e` is off inside: every step checks itself.
+# Deploys build $2 onto the nodes of task definition $1 without replacing them: every node starts
+# it, held, beside the one it serves; then the nodes switch to it one at a time, FLIP_GAP apart,
+# each once the last has handed its leases over; then the alarms are watched for WATCH_SECONDS
+# (any one in ALARM, or a node gone, swaps back). Scaling is held still throughout.
+# Status 3: a node hasn't the memory for a second process, or scaling can't be held (nothing
+# changed; replace the tasks). Called as `deploy_swap … || rc=$?`, so `set -e` is off inside:
+# every step checks itself.
 deploy_swap() {
-  local td=$1 tag=$2 image live rc=0
+  local td=$1 tag=$2 image live rc=0 nodes node task flipped='{}' started=$SECONDS
   image=$(td_build "$td")
   live=$(serving_of "$td")
-  log "swap: starting $tag beside $live on every node"
+  hold_scaling true || { log "couldn't hold scaling still"; return 3; }
+  log "swap: starting $tag beside $live on every node (held)"
   write_record "$image" "$live" "$tag" || die "couldn't write fleet/release.json"
   wait_nodes "$image" "$tag" "$STAGE_TIMEOUT" staged || rc=$?
   if (( rc == 3 )); then
     write_record "$image" "$live" || die "couldn't write fleet/release.json"
+    release_scaling
     return 3
   fi
   (( rc == 0 )) || die "the new build didn't start on every node"
-  log "swap: every node has $tag ready; it serves"
+  nodes=$(fleet_nodes)
+  log "swap: $tag ready on every node after $(( SECONDS - started ))s; switching them one at a time"
+  while read -r node task <&3; do
+    [ -n "$node" ] || continue
+    if ! fleet_nodes | grep -qx "$node $task"; then
+      log "swap: $node is gone; the others go on"
+      continue
+    fi
+    flipped=$(jq -c --arg n "$node" --arg t "$tag" '. + {($n): $t}' <<<"$flipped")
+    put_record "$(jq -nc --arg image "$image" --arg serve "$live" --arg next "$tag" --argjson nodes "$flipped" \
+      '{image: $image, serve: $serve, next: $next, nodes: $nodes}')" || die "couldn't write fleet/release.json"
+    wait_nodes "$image" "$tag" "$NODE_SWAP_TIMEOUT" serving "$node $task" || die "$node didn't switch to $tag"
+    log "swap: $node serves $tag"
+    sleep "$FLIP_GAP"
+  done 3<<<"$nodes"
   write_record "$image" "$tag" || die "couldn't write fleet/release.json"
-  wait_nodes "$image" "$tag" "$SWAP_TIMEOUT" serving ||
-    die "the nodes didn't finish handing over to $tag"
-  log "swap: every node serves $tag; watching for ${WATCH_SECONDS}s: $ALARMS"
+  wait_nodes "$image" "$tag" "$SWAP_TIMEOUT" serving || die "the nodes didn't all serve $tag"
+  log "swap: every node serves $tag ($(( SECONDS - started ))s); watching for ${WATCH_SECONDS}s: $ALARMS"
   local until=$(( SECONDS + WATCH_SECONDS )) bad s
   while (( SECONDS < until )); do
     bad=$(alarming) || die "couldn't read the alarms"
@@ -378,7 +492,50 @@ deploy_swap() {
     [ "$(jq -r '.runningCount' <<<"$s")" = "$(jq -r '.desiredCount' <<<"$s")" ] || die "a node stopped after the swap"
     sleep "$POLL"
   done
+  release_scaling
   prune_releases || log "couldn't prune old releases"
+}
+
+# Puts the record back for task definition $1's image to serve $2 (and nothing beside it), and
+# moves the nodes still on another build back, one at a time: on every node that serves another
+# build, $2 starts beside it (from disk, whatever memory is free), then those nodes switch back,
+# ROLLBACK_GAP apart. Past ROLLBACK_STAGE_TIMEOUT for that, or for a node, all switch at once.
+swap_back() {
+  local image=$1 serve=$2 nodes node task c r away='{}' staging=() line
+  nodes=$(fleet_nodes)
+  # What each node's components serve now, where it isn't $serve.
+  while read -r node task <&3; do
+    [ -n "$node" ] || continue
+    for c in rolld dashboard; do
+      r=$(node_report "$node" "$c")
+      if jq -e --arg image "$image" --arg task "$task" --arg serve "$serve" \
+        '.image == $image and .task == $task and .serving != null and .serving != $serve' <<<"$r" >/dev/null 2>&1; then
+        away=$(jq -c --arg k "$node/$c" --arg b "$(jq -r '.serving' <<<"$r")" '. + {($k): $b}' <<<"$away")
+      fi
+    done
+    c=$(jq -r --arg n "$node" '[keys[] | select(startswith($n + "/")) | ltrimstr($n + "/")] | join(",")' <<<"$away")
+    [ -z "$c" ] || staging+=("$node $task $c")
+  done 3<<<"$nodes"
+  if (( ${#staging[@]} > 0 )); then
+    log "rollback: $serve starts beside what $(jq -r 'to_entries | map("\(.key) serves (\(.value))") | join(", ")' <<<"$away")"
+    put_record "$(jq -nc --arg image "$image" --arg serve "$serve" --argjson nodes "$away" \
+      '{image: $image, serve: $serve, next: $serve, nodes: $nodes, back: true}')" || return 1
+    if wait_nodes "$image" "$serve" "$ROLLBACK_STAGE_TIMEOUT" staged "${staging[@]}"; then
+      for line in "${staging[@]}"; do
+        node=${line%% *}
+        away=$(jq -c --arg n "$node" 'with_entries(select(.key | startswith($n + "/") | not))' <<<"$away")
+        put_record "$(jq -nc --arg image "$image" --arg serve "$serve" --argjson nodes "$away" \
+          '{image: $image, serve: $serve, next: $serve, nodes: $nodes, back: true}')" || return 1
+        wait_nodes "$image" "$serve" "$NODE_SWAP_TIMEOUT" serving "${line% *}" || { log "rollback: $node didn't switch back; switching the rest at once"; break; }
+        log "rollback: $node serves $serve"
+        sleep "$ROLLBACK_GAP"
+      done
+    else
+      log "rollback: $serve didn't start everywhere in ${ROLLBACK_STAGE_TIMEOUT}s; switching every node at once"
+    fi
+  fi
+  put_record "$(jq -nc --arg image "$image" --arg serve "$serve" '{image: $image, serve: $serve, back: true}')" || return 1
+  wait_nodes "$image" "$serve" "$SWAP_TIMEOUT" serving
 }
 
 # ── build ──
@@ -437,12 +594,20 @@ tag_image() {
 
 digest_of() { aws ecr describe-images --repository-name "${REPO#*/}" --image-ids "imageTag=$1" --query 'imageDetails[0].imageDigest' --output text 2>/dev/null; }
 
+# Image tag $1's release, when the fleet (task definition $2) swaps: a deploy that has to make it
+# spends about a minute on it. Never fails the push (the deploy makes it then).
+ensure_push_release() {
+  swaps_on "$2" || return 0
+  ensure_release "$1" >/dev/null || log "couldn't make $1's release (the deploy will)"
+}
+
 cmd_push() {
   outputs
   local tag=${1:-$(default_tag)} live
   live=$(task_def_of "$SERVICE")
   if image_exists "$tag"; then
     log "$REPO:$tag is already in ECR"
+    ensure_push_release "$tag" "$live"
     ensure_assets "$tag" "$live"
     return 0
   fi
@@ -452,6 +617,7 @@ cmd_push() {
     log "$tag changed nothing the image is built from: $REPO:$tag is $key"
     tag_image "$key" "$tag"
     image_exists "fetch-$key" && tag_image "fetch-$key" "fetch-$tag"
+    ensure_push_release "$tag" "$live"
     ensure_assets "$tag" "$live"
     return 0
   fi
@@ -497,6 +663,8 @@ cmd_push() {
     --label "org.opencontainers.image.revision=$tag" \
     -t "$REPO:fetch-$tag" -t "$REPO:fetch-$key" --push "$root"
   log "pushed $REPO:fetch-$tag"
+  # Its release (rolld and the dashboard, for swaps) now, so the deploy starts with it in place.
+  ensure_push_release "$tag" "$live"
   # Before any deploy of it: a page of this build on a node of an older one gets its chunks there.
   ensure_assets "$tag" "$live"
   # The assets this image carries, for the next build to carry forward. Only after the image is
@@ -606,11 +774,13 @@ on_deploy_exit() {
   local rc=$?
   trap - EXIT
   if [ "$rc" -ne 0 ]; then
+    log "rolling back"
+    # Rollback first, the explanation after: a swap goes back in seconds.
+    (cmd_rollback "$ROLLBACK_TO") || log "rollback failed: deploy.sh rollback $ROLLBACK_TO"
     log "deploy failed; what happened:"
     explain "$DEPLOY_STARTED" || log "couldn't read why"
-    log "rolling back"
-    cmd_rollback "$ROLLBACK_TO" || log "rollback failed: deploy.sh rollback $ROLLBACK_TO"
   fi
+  release_scaling
   exit "$rc"
 }
 
@@ -646,9 +816,16 @@ cmd_deploy() {
     return 0
   fi
   rec=$(record)
-  if [ -n "$rec" ] && [ "$(jq -r '.image' <<<"$rec")" = "$(td_build "$prev")" ] && [ -n "$(jq -r '.next // empty' <<<"$rec")" ]; then
-    die "fleet/release.json starts $(jq -r '.next' <<<"$rec") beside $live: another deploy, or one that didn't clean up (deploy.sh rollback)"
+  if [ -n "$rec" ] && [ "$(jq -r '.image' <<<"$rec")" = "$(td_build "$prev")" ] && jq -e '.next != null or (.nodes // {} | length > 0)' <<<"$rec" >/dev/null; then
+    # Kept for `rollback` (the workflow's runs on this failure): it puts back what the record
+    # served, and takes the rest away.
+    mkdir -p "$(dirname "$STATE")"
+    printf '%s\n' "$prev" >"$STATE"
+    jq -nc --arg i "$(td_build "$prev")" --arg s "$live" '{image: $i, serve: $s}' >"$STATE.release"
+    die "fleet/release.json starts $(jq -r '.next // "a build"' <<<"$rec") beside $live: another deploy, or one that didn't clean up (deploy.sh rollback puts $live back)"
   fi
+  # Scaling a deploy that died left held.
+  release_scaling
   # The old nodes serve the new build's chunks from the bucket, from the canary's first page on.
   # `push` put them there; a tag deployed by hand that it didn't (or a month ago) gets them now.
   ensure_assets "$tag" "$prev"
@@ -703,7 +880,10 @@ cmd_deploy() {
   mkdir -p "$(dirname "$STATE")"
   printf '%s\n' "$prev" >"$STATE"
   if swaps_on "$prev"; then
-    printf '%s\n' "${rec:-$(jq -nc --arg i "$(td_build "$prev")" '{image: $i, serve: $i}')}" >"$STATE.release"
+    # What the tasks' image serves, whatever the record said (another image's, after a rollback
+    # to an older revision).
+    jq -nc --arg i "$(td_build "$prev")" --arg s "$live" '{image: $i, serve: $s}' >"$STATE.release"
+    protect_images "$prev" || log "couldn't tag the images the fleet needs live- (a stack from before it?)"
   else
     rm -f "$STATE.release"
   fi
@@ -723,18 +903,22 @@ cmd_deploy() {
       return 0
     fi
     (( rc == 3 )) || exit "$rc"
-    log "replacing tasks: a node hasn't the memory for a second process"
+    log "replacing tasks: the swap couldn't start (above); nothing changed"
   fi
 
-  # Tasks of the new image run its own build: say so before any starts (nodes of the old image
-  # ignore a record that isn't theirs; a rollback puts the old one back first).
+  # Tasks of the new image run its own build: say so before any starts. Tasks of the old image
+  # (still running, or started meanwhile) serve what they served (`before`); a rollback puts the
+  # old record back first.
   if swaps_on "$prev"; then
-    write_record "$want" "$want"
+    put_record "$(jq -nc --arg w "$want" --arg i "$(td_build "$prev")" --arg s "$live" '{image: $w, serve: $w, before: {image: $i, serve: $s}}')"
   fi
 
   local next
   next=$(register_with_image "$prev" "$image")
   log "registered $next ($image), replacing $prev"
+  if swaps_on "$prev"; then
+    protect_images "$next" "$prev" || log "couldn't tag the images the fleet needs live-"
+  fi
 
   # 1. canary: one node of the new version joins the fleet and takes its share.
   log "canary: $CANARY → 1 × $next"
@@ -813,31 +997,49 @@ cmd_deploy() {
 
 cmd_rollback() {
   outputs
-  local prev=${1:-} rec=""
+  local prev=${1:-} saved="" image serve rec
   if [ -z "$prev" ]; then
-    [ -s "$STATE" ] || die "no previous revision recorded in $STATE: pass a task definition ARN"
-    prev=$(cat "$STATE")
+    if [ -s "$STATE" ]; then
+      prev=$(cat "$STATE")
+    else
+      # Nothing recorded: the revision the service runs, so what's left is only the record's.
+      prev=$(task_def_of "$SERVICE")
+      log "rollback: no previous revision recorded in $STATE; keeping $prev"
+    fi
   fi
-  # The build the last deploy's nodes served, when it's this revision's: written first, so any
-  # task that starts from here on (the revision's own) runs it.
-  [ "$prev" != "$(cat "$STATE" 2>/dev/null)" ] || rec=$(cat "$STATE.release" 2>/dev/null || true)
+  # The record first, before anything else can fail: the build the last deploy's nodes served,
+  # when it's this revision's, else what the record has the revision's image serve, else the
+  # image's own. Nothing beside it.
+  if swaps_on "$prev"; then
+    image=$(td_build "$prev")
+    [ "$prev" != "$(cat "$STATE" 2>/dev/null)" ] || saved=$(cat "$STATE.release" 2>/dev/null || true)
+    rec=$(record)
+    if [ -n "$saved" ] && [ "$(jq -r '.image' <<<"$saved")" = "$image" ]; then
+      serve=$(jq -r '.serve' <<<"$saved")
+    else
+      serve=$(serve_in "$rec" "$image")
+    fi
+    if [ "$(task_def_of "$SERVICE")" = "$prev" ]; then
+      # The same tasks: each node goes back to the build it kept on disk, node by node.
+      log "rollback: the nodes serve $serve"
+      swap_back "$image" "$serve" || log "rollback: not every node is back on $serve yet (deploy.sh status)"
+    else
+      log "rollback: fleet/release.json → $image serves $serve"
+      put_record "$(jq -nc --arg i "$image" --arg s "$serve" '{image: $i, serve: $s, back: true}')" || log "rollback: couldn't write fleet/release.json"
+    fi
+    protect_images "$prev" || log "couldn't tag the images the fleet needs live-"
+  fi
   log "rollback: $CANARY → 0"
-  aws ecs update-service --cluster "$CLUSTER" --service "$CANARY" --desired-count 0 >/dev/null
-  if [ -n "$rec" ]; then
-    log "rollback: fleet/release.json → $rec"
-    printf '%s' "$rec" | aws s3 cp --only-show-errors --content-type application/json - "s3://$BUCKET/$RECORD_KEY"
-  fi
+  aws ecs update-service --cluster "$CLUSTER" --service "$CANARY" --desired-count 0 >/dev/null || log "rollback: couldn't scale $CANARY to 0"
   if [ "$(task_def_of "$SERVICE")" != "$prev" ]; then
     log "rollback: $SERVICE → $prev"
     aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" --task-definition "$prev" >/dev/null
     wait_rolled_out "$SERVICE" "$prev" $(( NODE_TIMEOUT * 4 ))
-  elif [ -n "$rec" ] && [ "$(jq -r '.image' <<<"$rec")" = "$(td_build "$prev")" ]; then
-    # The same tasks: each node swaps back to the build it kept on disk.
-    wait_nodes "$(td_build "$prev")" "$(jq -r '.serve' <<<"$rec")" "$SWAP_TIMEOUT" serving
-  else
+  elif ! swaps_on "$prev"; then
     wait_rolled_out "$SERVICE" "$prev" $(( NODE_TIMEOUT * 4 ))
   fi
-  log "rolled back to $prev${rec:+, serving $(jq -r '.serve' <<<"$rec")}"
+  release_scaling
+  log "rolled back to $prev${serve:+, serving $serve}"
 }
 
 # Whether the fleet (and no canary) already runs tag $1's image: then a deploy has nothing to do.
@@ -882,10 +1084,10 @@ cmd_status() {
   if swaps_on "$td"; then
     log "fleet/release.json: $(record)"
     local node c
-    for node in $(fleet_nodes); do
+    for node in $(fleet_nodes | cut -d' ' -f1); do
       for c in rolld dashboard; do
-        node_report "$node" "$c" | jq -r --arg n "$node" --arg c "$c" --argjson now "$(date -u +%s)" \
-          '"  \($n) \($c): serves \(.serving // "?")\(if .serving_ready then "" else " (not ready)" end)\(if .staged then ", \(.staged) beside it\(if .staged_ready then " (ready)" else "" end)" else "" end)\(if .retiring > 0 then ", \(.retiring) handing over" else "" end)\(if .failed then ", \(.failed) failed: \(.error)" else "" end), \($now - (.at // 0))s ago"' >&2
+        node_report "$node" "$c" | jq -r --arg n "$node" --arg c "$c" --argjson now "$(date -u +%s)" --arg id "$(record | jq -r '.id // ""' 2>/dev/null)" \
+          '"  \($n) \($c): serves \(.serving // "?")\(if .serving_ready then "" else " (not ready)" end)\(if .staged then ", \(.staged) beside it\(if .staged_ready then " (ready)" else "" end)" else "" end)\(if .retiring > 0 then ", \(.retiring) handing over" else "" end)\(if .fetching then ", fetching \(.fetching)" else "" end)\(if .failed then ", \(.failed) failed: \(.error)" else "" end), \($now - (.at // 0))s ago\(if .record != $id then " (an older record)" else "" end)"' >&2
       done
     done
   fi
@@ -1059,7 +1261,7 @@ case "${1:-}" in
     "cmd_$cmd" "$@"
     ;;
   *)
-    sed -n '2,36p' "$0" >&2
+    sed -n '2,39p' "$0" >&2
     exit 2
     ;;
 esac
