@@ -12,6 +12,7 @@
 !apps/dashboard
 !deploy/cloud/entrypoint.sh
 !deploy/cloud/health.sh
+!deploy/cloud/.prebuilt
 **/node_modules
 **/dist
 **/target

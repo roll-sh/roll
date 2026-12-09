@@ -2,9 +2,13 @@
 # Builds, ships and rolls back the roll cloud fleet (deploy/cloud/README.md). The deploy workflow
 # (.github/workflows/deploy.yml) runs it; so can you, with AWS credentials for the stack.
 #
+#   deploy.sh build           build rolld and roll-fetch here (an arm64 Linux host), with the
+#                             compiler cache in the stack's build cache bucket, for `push`
 #   deploy.sh push [tag]      build the image for linux/arm64 and push it to ECR (default tag:
-#                             the commit; skipped if it's there already), then its dashboard
-#                             assets to the bucket
+#                             the commit; skipped if it's there already, and a commit that changed
+#                             nothing the image is built from gets the last image that did), then
+#                             its dashboard assets to the bucket
+#   deploy.sh unchanged [tag] exit 0 when the fleet already runs tag's image: nothing to deploy
 #   deploy.sh deploy [tag]    canary (one node of the new version) → bake → replace the fleet one
 #                             node at a time → canary to 0. Any failure puts the previous
 #                             revision back. The image's dashboard assets are in the bucket first.
@@ -55,6 +59,7 @@ outputs() {
   SUPPLIED=$(out SuppliedSecrets)
   NODE_LOGS=$(out NodeLogGroup)
   BUCKET=$(out DataBucket)
+  BUILD_CACHE=$(out BuildCacheBucket)
   [ -n "$CLUSTER" ] && [ -n "$REPO" ] || die "stack $STACK has no outputs (is it created?)"
 }
 
@@ -133,13 +138,77 @@ ensure_assets() {
   upload_assets "$tag"
 }
 
+# ── build ──
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+PREBUILT=$ROOT/deploy/cloud/.prebuilt
+
+# rolld and roll-fetch for the image, built outside Docker so the compiler cache (sccache, objects
+# in s3://<BuildCacheBucket>/sccache/) carries every crate a commit didn't change from the last
+# build: a build compiles what changed and what depends on it, then links. The image's
+# `rolld-prebuilt` stage takes them (Dockerfile). Linked with mold. Needs an arm64 Linux host with
+# Rust, libclang, mold and sccache (the deploy workflow's build job sets them up).
+cmd_build() {
+  outputs
+  local tag
+  tag=$(default_tag)
+  if image_exists "$tag" || image_exists "inputs-$(inputs_of "$tag")"; then
+    log "an image of $tag's build inputs is in ECR already: nothing to build"
+    return 0
+  fi
+  [ "$(uname -s)/$(uname -m)" = Linux/aarch64 ] || die "build runs on an arm64 Linux host (the fleet's); elsewhere push builds in Docker"
+  if command -v sccache >/dev/null && [ -n "$BUILD_CACHE" ]; then
+    export RUSTC_WRAPPER=sccache SCCACHE_BUCKET=$BUILD_CACHE SCCACHE_REGION=$AWS_REGION SCCACHE_S3_KEY_PREFIX=sccache/
+    # The cache unreachable: compile without it, never fail the build.
+    export SCCACHE_IGNORE_SERVER_IO_ERROR=1
+    sccache --stop-server >/dev/null 2>&1 || true
+    sccache --start-server
+  else
+    log "no compiler cache (sccache, or the stack's BuildCacheBucket, is missing): building everything"
+  fi
+  export CARGO_INCREMENTAL=0 RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-fuse-ld=mold"
+  local jobs=()
+  [ -z "${CARGO_BUILD_JOBS:-}" ] || jobs=(-j "$CARGO_BUILD_JOBS")
+  log "building rolld and roll-fetch (fleet profile)"
+  (cd "$ROOT" && cargo build --locked "${jobs[@]}" --profile fleet -p rolld --bin rolld -p roll-fetch --bin roll-fetch)
+  [ -z "${RUSTC_WRAPPER:-}" ] || sccache --show-stats >&2 || true
+  rm -rf "$PREBUILT" && mkdir -p "$PREBUILT"
+  cp "$ROOT/target/fleet/rolld" "$ROOT/target/fleet/roll-fetch" "$PREBUILT/"
+  strip --strip-debug "$PREBUILT/rolld" "$PREBUILT/roll-fetch"
+  log "built: $(du -h "$PREBUILT/rolld" | cut -f1) rolld; needs $(readelf -d "$PREBUILT/rolld" | awk '/NEEDED/ { gsub(/[][]/, "", $5); printf "%s ", $5 }')"
+}
+
 # ── push ──
+# What the image is built from at commit $1: its build context (Dockerfile.dockerignore) and the
+# Dockerfile. A commit that changed none of it (docs, workflows, other tools) gets the image of the
+# last commit that did, and then deploys nothing (`unchanged`). Its ROLL_COMMIT stays that commit.
+INPUTS=(Cargo.toml Cargo.lock crates vendor package.json pnpm-lock.yaml pnpm-workspace.yaml packages apps/dashboard
+  deploy/cloud/Dockerfile deploy/cloud/Dockerfile.dockerignore deploy/cloud/entrypoint.sh deploy/cloud/health.sh)
+inputs_of() { git -C "$ROOT" ls-tree "$1" -- "${INPUTS[@]}" | sha256sum | cut -c1-40; }
+
+# Tag image $1 as $2 too (the same manifest, a new immutable tag).
+tag_image() {
+  local manifest
+  manifest=$(aws ecr batch-get-image --repository-name "${REPO#*/}" --image-ids "imageTag=$1" --query 'images[0].imageManifest' --output text)
+  aws ecr put-image --repository-name "${REPO#*/}" --image-tag "$2" --image-manifest "$manifest" >/dev/null
+}
+
+digest_of() { aws ecr describe-images --repository-name "${REPO#*/}" --image-ids "imageTag=$1" --query 'imageDetails[0].imageDigest' --output text 2>/dev/null; }
+
 cmd_push() {
   outputs
   local tag=${1:-$(default_tag)} live
   live=$(task_def_of "$SERVICE")
   if image_exists "$tag"; then
     log "$REPO:$tag is already in ECR"
+    ensure_assets "$tag" "$live"
+    return 0
+  fi
+  local key
+  key=inputs-$(inputs_of "$tag")
+  if image_exists "$key"; then
+    log "$tag changed nothing the image is built from: $REPO:$tag is $key"
+    tag_image "$key" "$tag"
+    image_exists "fetch-$key" && tag_image "fetch-$key" "fetch-$tag"
     ensure_assets "$tag" "$live"
     return 0
   fi
@@ -151,8 +220,12 @@ cmd_push() {
   fi
   local jobs=()
   [ -z "${CARGO_BUILD_JOBS:-}" ] || jobs=(--build-arg "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS")
-  local root
-  root=$(cd "$(dirname "$0")/../.." && pwd)
+  local root=$ROOT stage=()
+  # rolld from `deploy.sh build` when it ran (the workflow), else built in Docker.
+  if [ -x "$PREBUILT/rolld" ] && [ -x "$PREBUILT/roll-fetch" ]; then
+    stage=(--build-arg ROLLD_STAGE=rolld-prebuilt)
+    log "using the rolld built outside Docker ($PREBUILT)"
+  fi
   # What's deployed, for GET /v1/info (and the footer): the commit and when it was made.
   local made
   made=$(git -C "$root" show -s --format=%cI "$tag" 2>/dev/null || true)
@@ -165,21 +238,21 @@ cmd_push() {
     log "no dashboard-assets image yet: this build carries its own assets only"
   fi
   log "building $REPO:$tag (linux/arm64)"
-  docker buildx build "${BUILDER[@]}" "${jobs[@]}" "${history[@]}" --platform linux/arm64 \
+  docker buildx build "${BUILDER[@]}" "${jobs[@]}" "${history[@]}" "${stage[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" \
     --build-arg "ROLL_COMMIT=$tag" --build-arg "ROLL_COMMITTED_AT=$made" \
     --cache-from "type=registry,ref=$CACHE:main" \
     --cache-to "type=registry,ref=$CACHE:main,mode=max,image-manifest=true,oci-mediatypes=true" \
     --label "org.opencontainers.image.revision=$tag" \
-    -t "$REPO:$tag" --push "$root"
+    -t "$REPO:$tag" -t "$REPO:$key" --push "$root"
   log "pushed $REPO:$tag"
   # roll-fetch, beside customer code in isolated tasks (the runner templates use fetch-<tag>);
   # its layers come from the build above.
-  docker buildx build "${BUILDER[@]}" "${jobs[@]}" --platform linux/arm64 \
+  docker buildx build "${BUILDER[@]}" "${jobs[@]}" "${stage[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" --target fetch \
     --cache-from "type=registry,ref=$CACHE:main" \
     --label "org.opencontainers.image.revision=$tag" \
-    -t "$REPO:fetch-$tag" --push "$root"
+    -t "$REPO:fetch-$tag" -t "$REPO:fetch-$key" --push "$root"
   log "pushed $REPO:fetch-$tag"
   # Before any deploy of it: a page of this build on a node of an older one gets its chunks there.
   ensure_assets "$tag" "$live"
@@ -474,6 +547,21 @@ cmd_rollback() {
   log "rolled back to $prev"
 }
 
+# Whether the fleet (and no canary) already runs tag $1's image: then a deploy has nothing to do.
+cmd_unchanged() {
+  outputs
+  local tag=${1:-$(default_tag)} live want
+  live=$(image_of "$(task_def_of "$SERVICE")")
+  want=$(digest_of "$tag")
+  [ -n "$want" ] && [ "$want" != None ] || return 1
+  [ "$(service "$CANARY" | jq -r '.desiredCount')" = 0 ] || return 1
+  if [ "$(digest_of "${live##*:}")" = "$want" ]; then
+    log "the fleet runs ${live##*:}, the same image as $tag: nothing to deploy"
+    return 0
+  fi
+  return 1
+}
+
 cmd_current() {
   outputs
   local image
@@ -653,13 +741,13 @@ cmd_aws-cli() {
 }
 
 case "${1:-}" in
-  push | deploy | rollback | current | status | diagnose | aws-cli)
+  build | push | unchanged | deploy | rollback | current | status | diagnose | aws-cli)
     cmd=$1
     shift
     "cmd_$cmd" "$@"
     ;;
   *)
-    sed -n '2,23p' "$0" >&2
+    sed -n '2,28p' "$0" >&2
     exit 2
     ;;
 esac
