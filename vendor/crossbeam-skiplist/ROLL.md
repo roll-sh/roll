@@ -5,7 +5,24 @@ This is upstream `crossbeam-skiplist` 0.1.3 from crates.io (crossbeam-rs/crossbe
 `df29de440c58ca2cc6e587ec3d22347551a32435fbde9d2bff64e78a9ffa151b`, the base to diff against),
 used through `[patch.crates-io]` in the root `Cargo.toml`, which by intent applies to every
 workspace member that uses it; the workspace dependency (`crossbeam-skiplist = "0.1"`) is
-unchanged. One fix from upstream's master, not in a release yet, marked `roll:`:
+unchanged. Everything changed is marked `roll:`.
+
+One method added:
+
+- `src/base.rs`: `RefEntry::mark_removed`, and its wrapper `Entry::mark_removed` in `src/map.rs`:
+  `RefEntry::remove`'s first half (the tower marked, `len` decremented) without the search that
+  unlinks the node. The entry is removed for every reader at once; the next search or iteration
+  that passes the node unlinks it (`help_unlink`), or the list's drop frees it. An iteration
+  (`next_node`) unlinks a marked node at level 0 only, so a tall node can stay linked at its upper
+  levels alone: the drop's port below frees it.
+
+Why: pg-engine's commit trims a hot key's old versions from the memtable (`Store::apply_hot`). The
+version it trims lies a node or two after the version the same commit just inserted, so it is
+reached with `Entry::next` and marked (`Store::trim_after`), instead of a second search from the
+head (about 1.5-2k instructions each, under the commit lock). A scan, or a search of a key after
+it, unlinks it.
+
+Two fixes from upstream's master, not in a release yet:
 
 - `src/base.rs`: `RefRange::next` and `next_back` release the entry they replace, as upstream
   `e7ccb30d0adf` ("skiplist: Release RefRange in SkipList when dropping it", #1217) does (and as
@@ -15,11 +32,43 @@ unchanged. One fix from upstream's master, not in a release yet, marked `roll:`:
   is never freed. pg-engine removes memtable versions (hot-chain trims, `Store::apply_hot`) that
   range scans passed, and those versions' values stayed allocated after the memtable dropped
   (`storage::tests::trimmed_versions_a_scan_passed_are_freed`).
+- `src/base.rs`: `SkipList`'s `Drop` walks every level and frees each node at its last
+  occurrence, as upstream `81ff7fe69e8c` ("skiplist: reclaim upper-level nodes when dropping a
+  list", #1344) does, ported to 0.1.3's types (`self.head[level]` and `(*node).tower[level]` for
+  master's `get_level`, raw pointers from `as_raw()` for master's `NodeRef`, so a node is freed
+  through the pointer that linked it and never through a reference made from it; upstream's
+  `tests/drop.rs` uses master's comparator API and isn't copied). 0.1.3's walked level 0 alone, so a removed node an
+  iteration had unlinked at level 0 but that stayed linked above was never freed; `mark_removed`
+  makes such nodes (pg-engine's `storage::tests::hot_trims_mark_in_place` caught it: 127 values).
+  `IntoIter` (a list consumed by `into_iter`) keeps 0.1.3's level-0 walk: pg-engine never consumes
+  a memtable's map that way, and nothing else in the workspace uses this crate.
 
-`Cargo.toml`'s `[lints.rust]` also allows two lints (marked `roll:`): built from a path, the crate's
-lints aren't capped as crates.io's are, and two of upstream's own lines would fail the build
+`tests/roll.rs` (roll's own): eight threads insert versions of a few shared keys and mark the version
+after each (`mark_removed`, any height), remove others with their search, and read with `RefRange`,
+`iter` and `lower_bound`; then a tail of keys trimmed once and never searched again, iterated. Every
+surviving key is read back and every value is freed once the list and its own `Collector` drop (as
+upstream's `tests/drop.rs`). It fails with 0.1.3's `RefRange` (3,741 values never freed) and with
+0.1.3's drop (129). Smaller under miri. The crate's tests were run from a copy outside the
+workspace, with its own target dir.
+
+Miri (nightly 2026-12-08, every test alone, from a copy; 2026-12-09):
+- Stacked borrows stops every test inside crossbeam-epoch 0.9.18 (`internal.rs:549`, `&*local_ptr`
+  in `Local::pin`) before this crate runs: epoch's, not vendored here.
+- Tree borrows reports one kind of UB, at `src/base.rs:124` (`Node::dealloc`): a node freed through
+  a pointer made from a `&Node` (a Frozen tag). 0.1.3 unmodified, and this copy without `mark_removed`
+  and #1344, report it in 59 of upstream's 78 tests: 56 through 0.1.3's `SkipList::drop`, 3 through
+  `Node::decrement`'s / `decrement_with_pin`'s deferred `Self::finalize(self)`. With the drop's port
+  on raw pointers, the drop reports none; 7 tests (`tests/roll.rs` among them) report the
+  `decrement` path, 0.1.3's own, which upstream changed in `b8c88aa57de3` ("skiplist: Fix stacked
+  borrows violations", `NodeRef` throughout) and isn't ported here.
+- Every test that ends reports memory still pending in crossbeam-epoch's default (static, never
+  dropped) collector, in all three: epoch's design, not a leak of the list.
+
+`Cargo.toml`'s `[lints.rust]` also allows two lints: built from a path, the crate's lints aren't
+capped as crates.io's are, and two of upstream's own lines would fail the build
 (`dangerous_implicit_autorefs` at base.rs's `(*self.node).tower[0]`) or warn (`isize::max_value`,
 deprecated). No other upstream line is edited.
 
-To re-sync: drop this directory and the `[patch.crates-io]` line once a release has #1217; until
-then, replace it with a newer release and apply the fix again.
+To re-sync: replace this directory with a newer upstream release and add `mark_removed` again (it
+uses only `Node::mark_tower` and `hot_data.len`); a release with #1217 and #1344 needs no copy of
+those fixes. Drop this copy once upstream has an equivalent of `mark_removed`.

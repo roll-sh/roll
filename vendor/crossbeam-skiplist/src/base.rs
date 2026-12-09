@@ -1255,23 +1255,41 @@ where
 
 impl<K, V> Drop for SkipList<K, V> {
     fn drop(&mut self) {
+        // roll: upstream 81ff7fe69e8c ("skiplist: reclaim upper-level nodes when dropping a
+        // list", #1344), ported to 0.1.3: every level walked, each node freed at its last
+        // occurrence. A removed node can stay linked above level 0 alone (an iteration unlinks
+        // at level 0 only); 0.1.3 walked level 0 and never freed it.
         unsafe {
-            let mut node = self.head[0]
-                .load(Ordering::Relaxed, epoch::unprotected())
-                .as_ref();
+            let guard = epoch::unprotected();
 
-            // Iterate through the whole skip list and destroy every node.
-            while let Some(n) = node {
-                // Unprotected loads are okay because this function is the only one currently using
-                // the skip list.
-                let next = n.tower[0]
-                    .load(Ordering::Relaxed, epoch::unprotected())
-                    .as_ref();
+            // (Raw pointers, as upstream's `NodeRef`: a node is freed through the pointer it was
+            // linked by, never through a reference made from it.)
+            //
+            // With exclusive access, the reference-count bits record each reachable node's
+            // highest linked level; its height bits stay (`Node::dealloc` needs them).
+            for level in 0..MAX_HEIGHT {
+                let mut node = self.head[level].load(Ordering::Relaxed, guard).as_raw();
+                while !node.is_null() {
+                    let height_bits = (*node).refs_and_height.load(Ordering::Relaxed) & HEIGHT_MASK;
+                    (*node)
+                        .refs_and_height
+                        .store(height_bits | ((level + 1) << HEIGHT_BITS), Ordering::Relaxed);
+                    node = (*node).tower[level].load(Ordering::Relaxed, guard).as_raw();
+                }
+            }
 
-                // Deallocate every node.
-                Node::finalize(n);
-
-                node = next;
+            // The same order again, each node freed at its last occurrence (nodes on later
+            // levels stay allocated); the next pointer read before freeing.
+            for level in 0..MAX_HEIGHT {
+                let mut node = self.head[level].load(Ordering::Relaxed, guard).as_raw();
+                self.head[level].store(Shared::null(), Ordering::Relaxed);
+                while !node.is_null() {
+                    let next = (*node).tower[level].load(Ordering::Relaxed, guard).as_raw();
+                    if (*node).refs_and_height.load(Ordering::Relaxed) >> HEIGHT_BITS == level + 1 {
+                        Node::finalize(node);
+                    }
+                    node = next;
+                }
             }
         }
     }
@@ -1526,6 +1544,21 @@ where
     K: Ord + Send + 'static,
     V: Send + 'static,
 {
+    /// roll: `remove`'s first half, the tower marked without the search that unlinks it: the
+    /// entry is removed for every reader at once, and the next search or iteration passing the
+    /// node unlinks it (`help_unlink`; an iteration at level 0 only), or the list's drop frees
+    /// it (at every level it is still linked: the drop's `roll:` port). For a writer that
+    /// removes an entry it reached by `next` from one it just inserted (`pg-engine`'s hot-chain
+    /// trims). Returns `true` if this call removed the entry.
+    pub fn mark_removed(&self) -> bool {
+        if self.node.mark_tower() {
+            self.parent.hot_data.len.fetch_sub(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Removes the entry from the skip list.
     ///
     /// Returns `true` if this call removed the entry and `false` if it was already removed.

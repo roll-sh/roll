@@ -632,6 +632,23 @@ impl Default for StoreOptions {
 /// node's own cache lines, not behind another pointer (and is no allocation of its own).
 type MemKey = smallvec::SmallVec<[u8; 40]>;
 
+/// Versions a commit's hot-chain trims marked removed from where its new version is
+/// (`Store::trim_after`), and those it searched for.
+#[cfg(test)]
+static TRIM_MARKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static TRIM_SEARCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: this thread's commits prune hot-chain trims at once, searching (as before
+    /// `Store::trim_after`).
+    static PLAIN_TRIMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// For tests: run by this thread's grouped commit between its versions going in and the
+    /// trims it prunes after them.
+    static BETWEEN_INSERT_AND_TRIM: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
+
 pub struct Memtable {
     map: SkipMap<MemKey, Option<Bytes>>,
     size: AtomicUsize,
@@ -701,6 +718,13 @@ impl Memtable {
 
     /// Version `ts` of user key `user`.
     fn insert(&self, user: &[u8], value: Option<Bytes>, ts: u64) {
+        self.insert_entry(user, value, ts);
+    }
+
+    /// `insert`, the new version's entry given back: the versions of its key a hot chain trims
+    /// lie just after it (`Store::trim_after`).
+    #[inline(always)]
+    fn insert_entry(&self, user: &[u8], value: Option<Bytes>, ts: u64) -> crossbeam_skiplist::map::Entry<'_, MemKey, Option<Bytes>> {
         let mut key = MemKey::with_capacity(user.len() + 8);
         key.extend_from_slice(user);
         key.extend_from_slice(&(!ts).to_be_bytes());
@@ -709,9 +733,10 @@ impl Memtable {
         // its key.)
         self.prefixes.add(user);
         self.keys.add(sst::hash64_2(user));
-        self.map.insert(key, value);
+        let e = self.map.insert(key, value);
         self.size.fetch_add(n, Ordering::Relaxed);
         self.max_ts.fetch_max(ts, Ordering::Relaxed);
+        e
     }
 
     pub fn bytes(&self) -> usize {
@@ -1931,16 +1956,67 @@ impl Store {
     }
 
     /// A commit's writes at `ts` into the kept hot ranges (under the commit lock), the
-    /// versions their chains drop pruned from the memtables of `view` as well.
-    fn apply_hot(&self, ts: u64, writes: &[(Vec<u8>, Option<Bytes>)], view: &View) {
+    /// versions their chains drop pruned from the memtables of `view` as well: at once, or
+    /// (`trims`) noted as (the write's place in `writes`, the version) for the commit to prune
+    /// once its versions are in (`trim_after`). Either way before the commit is visible; a
+    /// version a chain drops is older than its key's newest at or before the gc horizon, so no
+    /// snapshot sees it.
+    fn apply_hot(&self, ts: u64, writes: &[(Vec<u8>, Option<Bytes>)], view: &View, mut trims: Option<&mut smallvec::SmallVec<[(usize, u64); 8]>>) {
         // (The commit's span, before its writes go in: `dead`.)
         self.dead.note(ts, Some(&mut writes.iter().map(|w| w.0.as_slice())));
+        // (The write a dropped version is of: `Hot::apply` goes through `writes` in order and
+        // names the key by the write's own bytes. A key not among them runs `at` to the end:
+        // pruned at once, below, as before.)
+        let mut at = 0;
         self.hot.apply(ts, writes, || self.gc_horizon(), |k, t| {
+            if let Some(trims) = trims.as_deref_mut() {
+                while at < writes.len() && writes[at].0.as_ptr() != k.as_ptr() {
+                    at += 1;
+                }
+                if at < writes.len() {
+                    trims.push((at, t));
+                    return;
+                }
+                at = 0;
+            }
             let key = mvcc_key(k, t);
             for m in view.memtables() {
                 m.map.remove(key.as_slice());
             }
         });
+    }
+
+    /// Version `t` of the key of entry `e` (a version a commit just put in the live memtable)
+    /// pruned: reached from `e` along the list (a key's versions lie newest first, side by side)
+    /// and marked removed, its unlinking left to the next scan or search passing it: no search of
+    /// its own. Not found within a few entries (another key's entries between, or the version in
+    /// a frozen memtable): removed from every memtable of `view`, each a search, as before.
+    fn trim_after(e: &crossbeam_skiplist::map::Entry<'_, MemKey, Option<Bytes>>, t: u64, view: &View) {
+        const HOPS: usize = 4;
+        let k = e.key();
+        let user = &k[..k.len().saturating_sub(8)];
+        let target = mvcc_key(user, t);
+        let mut cur = e.next();
+        for _ in 0..HOPS {
+            let Some(n) = cur else { break };
+            match n.key().as_slice().cmp(target.as_slice()) {
+                std::cmp::Ordering::Equal => {
+                    if n.mark_removed() {
+                        #[cfg(test)]
+                        TRIM_MARKED.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    break;
+                }
+                std::cmp::Ordering::Greater => break,
+                std::cmp::Ordering::Less => cur = n.next(),
+            }
+        }
+        #[cfg(test)]
+        TRIM_SEARCHED.fetch_add(1, Ordering::Relaxed);
+        for m in view.memtables() {
+            m.map.remove(target.as_slice());
+        }
     }
 
     /// Atomically apply `writes` at a new commit timestamp. `check` runs under the commit lock
@@ -2081,11 +2157,53 @@ impl Store {
             self.sync_assigned.store(ts, Ordering::Release);
             ranged = self.note_rdels(writes.iter().map(|(k, v)| (k.as_slice(), v.as_deref())), ts);
             let view = self.view.load();
-            self.apply_hot(ts, &writes, &view);
+            // (The versions the hot chains drop, pruned once this commit's versions are in: each
+            // reached from its key's new version (`trim_after`), not searched for.)
+            let mut trims = smallvec::SmallVec::<[(usize, u64); 8]>::new();
+            #[cfg(test)]
+            let plain = PLAIN_TRIMS.with(|p| p.get());
+            #[cfg(not(test))]
+            let plain = false;
+            self.apply_hot(ts, &writes, &view, (!plain).then_some(&mut trims));
             self.note_untouched(&writes);
             let mem = view.mem.clone();
-            for (k, v) in writes {
-                mem.insert(&k, v, ts);
+            match trims.is_empty() {
+                true => {
+                    for (k, v) in writes {
+                        mem.insert(&k, v, ts);
+                    }
+                }
+                false => {
+                    debug_assert!(trims.windows(2).all(|w| w[0].0 <= w[1].0), "trims in write order");
+                    let mut kept = smallvec::SmallVec::<[(usize, crossbeam_skiplist::map::Entry<'_, MemKey, Option<Bytes>>); 4]>::new();
+                    for (i, (k, v)) in writes.iter_mut().enumerate() {
+                        let e = mem.insert_entry(k, v.take(), ts);
+                        if trims.iter().any(|&(j, _)| j == i) {
+                            kept.push((i, e));
+                        }
+                    }
+                    #[cfg(test)]
+                    BETWEEN_INSERT_AND_TRIM.with(|f| {
+                        if let Some(f) = f.borrow_mut().as_mut() {
+                            f();
+                        }
+                    });
+                    for &(i, t) in &trims {
+                        match kept.iter().find(|(j, _)| *j == i) {
+                            Some((_, e)) => Self::trim_after(e, t, &view),
+                            // (Never: every trim's write is kept above. Pruned by searching, as
+                            // before, rather than a panic under the commit lock.)
+                            None => {
+                                if let Some((k, _)) = writes.get(i) {
+                                    let key = mvcc_key(k, t);
+                                    for m in view.memtables() {
+                                        m.map.remove(key.as_slice());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             appended(ts);
             rotate = (mem.bytes() >= self.opts.memtable_bytes).then_some(mem);
@@ -2135,7 +2253,7 @@ impl Store {
             self.assigned.store(ts, Ordering::Release);
             before = self.sync_assigned.load(Ordering::Acquire);
             let view = self.view.load();
-            self.apply_hot(ts, &writes, &view);
+            self.apply_hot(ts, &writes, &view, None);
             self.note_untouched(&writes);
             let mem = view.mem.clone();
             for (k, v) in writes {
@@ -2244,7 +2362,7 @@ impl Store {
                 self.assigned.store(ts, Ordering::Release);
                 ranged = self.note_rdels(writes.iter().map(|(k, v)| (k.as_slice(), v.as_deref())), ts);
                 let view = self.view.load();
-                self.apply_hot(ts, &writes, &view);
+                self.apply_hot(ts, &writes, &view, None);
                 self.note_untouched(&writes);
                 let mem = view.mem.clone();
                 for (k, v) in writes {
@@ -6910,6 +7028,190 @@ mod tests {
                 churn.remove(&i);
             }
             assert!(start.elapsed() < std::time::Duration::from_secs(10), "{} values never freed", LIVE.load(Ordering::SeqCst));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// A hot key's commit prunes the versions its chain drops by marking them where its new
+    /// version lies (`Store::trim_after`), not by a search: every snapshot (pinned old ones, the
+    /// newest, one taken between the commit's versions going in and its trims, a reader thread
+    /// at the snapshots held, released as the rounds go) reads what the model has; keys trimmed and never written again
+    /// leave marked entries no search unlinks, and still the flush to L0 writes exactly the
+    /// entries the searching prune (`PLAIN_TRIMS`) leaves, and every value is freed once the
+    /// memtable and the chains are gone.
+    #[test]
+    fn hot_trims_mark_in_place() {
+        use std::sync::atomic::AtomicI64;
+        static LIVE: AtomicI64 = AtomicI64::new(0);
+        // (The values alive, by content: what the assertion names if any is never freed.)
+        static ALIVE: std::sync::Mutex<BTreeMap<Vec<u8>, usize>> = std::sync::Mutex::new(BTreeMap::new());
+        struct Counted(Vec<u8>);
+        impl AsRef<[u8]> for Counted {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                let mut a = ALIVE.lock().unwrap();
+                if let std::collections::btree_map::Entry::Occupied(mut e) = a.entry(self.0.clone()) {
+                    *e.get_mut() -= 1;
+                    if *e.get() == 0 {
+                        e.remove();
+                    }
+                }
+                LIVE.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let value = |s: String| {
+            *ALIVE.lock().unwrap().entry(s.clone().into_bytes()).or_default() += 1;
+            LIVE.fetch_add(1, Ordering::SeqCst);
+            Bytes::from_owner(Counted(s.into_bytes()))
+        };
+        type Model = BTreeMap<Vec<u8>, Vec<(u64, Option<Vec<u8>>)>>;
+        let run_here = |plain: bool| -> (Vec<(Vec<u8>, Option<Bytes>)>, u64) {
+            PLAIN_TRIMS.with(|p| p.set(plain));
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path(), StoreOptions { sync: true, memtable_bytes: 256 << 20, ..StoreOptions::default() }).unwrap();
+            let rel = keys::index_prefix(16_385, 0);
+            let end = keys::prefix_end(&rel);
+            let key = |i: u32| [rel.as_slice(), &i.to_be_bytes()].concat();
+            let model = std::sync::Arc::new(std::sync::Mutex::new(Model::new()));
+            let expect = |m: &Model, ts: u64| -> Vec<(Vec<u8>, Vec<u8>)> {
+                m.iter().filter_map(|(k, vs)| Some((k.clone(), vs.iter().rev().find(|(t, _)| *t <= ts)?.1.clone()?))).collect()
+            };
+            let read = |s: &Store, ts: u64| -> Vec<(Vec<u8>, Vec<u8>)> { s.scan(&rel, &end, ts).map(|r| r.unwrap()).map(|(k, v)| (k, v.to_vec())).collect() };
+            let commit = |s: &Arc<Store>, w: Vec<(Vec<u8>, Option<String>)>| {
+                let mut w: Vec<_> = w.into_iter().map(|(k, v)| (k, v.map(value))).collect();
+                w.sort_by(|a, b| a.0.cmp(&b.0));
+                let copy: Vec<_> = w.iter().map(|(k, v)| (k.clone(), v.as_ref().map(|v| v.to_vec()))).collect();
+                let ts = s.commit(w, |_| Ok(())).unwrap();
+                let mut m = model.lock().unwrap();
+                for (k, v) in copy {
+                    m.entry(k).or_default().push((ts, v));
+                }
+                ts
+            };
+            commit(&store, (0..64).map(|i| (key(i), Some(format!("v0-{i}")))).collect());
+            // (Scanned whole again and again: the range kept as chains, `hot`.)
+            for _ in 0..12 {
+                let _ = read(&store, store.visible_ts());
+            }
+            assert!(store.hot.any.load(Ordering::Acquire), "the range is kept");
+            // (A reader at the snapshots held, throughout: each held with the rows it sees, the pin
+            // kept by the reader while it reads. Released ones move the gc horizon on, and the
+            // commits trim the chains.)
+            type Held = std::sync::Arc<(SnapshotPin, Vec<(Vec<u8>, Vec<u8>)>)>;
+            let held: std::sync::Arc<std::sync::Mutex<Vec<Held>>> = Default::default();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reader = {
+                let (store, stop, held, rel, end) = (store.clone(), stop.clone(), held.clone(), rel.clone(), end.clone());
+                std::thread::spawn(move || {
+                    let mut n = 0;
+                    while !stop.load(Ordering::Acquire) {
+                        let now: Vec<Held> = held.lock().unwrap().clone();
+                        for h in &now {
+                            let got: Vec<_> = store.scan(&rel, &end, h.0.ts).map(|r| r.unwrap()).map(|(k, v)| (k, v.to_vec())).collect();
+                            assert_eq!(got, h.1, "the reader at a held snapshot, ts {}", h.0.ts);
+                            n += 1;
+                        }
+                        std::thread::yield_now();
+                    }
+                    n
+                })
+            };
+            let mut pins: Vec<SnapshotPin> = vec![];
+            let between = std::rc::Rc::new(std::cell::Cell::new(0u32));
+            for round in 0..300u32 {
+                // (Between the versions and the trims: the snapshots pinned, and the newest.)
+                if round % 17 == 3 {
+                    let (st, m, pins_ts, b) = (store.clone(), model.clone(), pins.iter().map(|p: &SnapshotPin| p.ts).collect::<Vec<_>>(), between.clone());
+                    let (rel, end) = (rel.clone(), end.clone());
+                    BETWEEN_INSERT_AND_TRIM.with(|f| {
+                        *f.borrow_mut() = Some(Box::new(move || {
+                            let m = m.lock().unwrap();
+                            for ts in pins_ts.iter().copied().chain([st.visible_ts()]) {
+                                let got: Vec<_> = st.scan(&rel, &end, ts).map(|r| r.unwrap()).map(|(k, v)| (k, v.to_vec())).collect();
+                                let want: Vec<_> = m.iter().filter_map(|(k, vs)| Some((k.clone(), vs.iter().rev().find(|(t, _)| *t <= ts)?.1.clone()?))).collect();
+                                assert_eq!(got, want, "a snapshot between the versions and the trims, ts {ts}");
+                            }
+                            b.set(b.get() + 1);
+                        }))
+                    });
+                }
+                let w = vec![(key(round % 8), (round % 13 != 12).then(|| format!("v{round}"))), (key(8 + round % 5), Some(format!("w{round}")))];
+                commit(&store, w);
+                BETWEEN_INSERT_AND_TRIM.with(|f| *f.borrow_mut() = None);
+                if round % 20 == 0 {
+                    pins.push(store.pin_visible());
+                }
+                if round % 45 == 44 {
+                    pins.remove(0);
+                }
+                if round % 30 == 5 {
+                    let p = store.pin_visible();
+                    let rows = expect(&model.lock().unwrap(), p.ts);
+                    held.lock().unwrap().push(std::sync::Arc::new((p, rows)));
+                }
+                if round % 30 == 25 {
+                    held.lock().unwrap().clear();
+                }
+                let m = model.lock().unwrap();
+                for ts in pins.iter().map(|p| p.ts).chain([store.visible_ts()]) {
+                    assert_eq!(read(&store, ts), expect(&m, ts), "round {round}, ts {ts}");
+                }
+            }
+            drop(pins);
+            // (Keys trimmed and never written again: their marked versions no search unlinks.)
+            for pass in 0..3 {
+                commit(&store, (100..300).map(|i| (key(i), Some(format!("x{pass}-{i}")))).collect());
+            }
+            stop.store(true, Ordering::Release);
+            assert!(reader.join().unwrap() > 0, "the reader read");
+            held.lock().unwrap().clear();
+            assert!(plain || between.get() > 0, "no snapshot read between the versions and the trims");
+            assert_eq!(read(&store, store.visible_ts()), expect(&model.lock().unwrap(), store.visible_ts()));
+            // (The flush: the L0 file's every entry, versions too.)
+            store.rotate().unwrap();
+            store.flush_all().unwrap();
+            let view = store.view();
+            assert_eq!(view.l0.len(), 1);
+            let mut c = Cursor::level(vec![view.l0[0].clone()], &[], &[]);
+            let mut out = Vec::new();
+            loop {
+                c.fill().unwrap();
+                if c.head().is_none() {
+                    break;
+                }
+                out.push(c.take());
+            }
+            drop(view);
+            store.hot.clear();
+            let ts = store.visible_ts();
+            drop(store);
+            (out, ts)
+        };
+        // (Each run on a thread of its own, ended before its values are counted.)
+        let run = |plain: bool| std::thread::scope(|s| s.spawn(|| run_here(plain)).join().unwrap());
+        let (marked0, searched0) = (TRIM_MARKED.load(Ordering::Relaxed), TRIM_SEARCHED.load(Ordering::Relaxed));
+        let (with_marks, ts_a) = run(false);
+        assert!(TRIM_MARKED.load(Ordering::Relaxed) > marked0, "no trim marked in place");
+        let searched = TRIM_SEARCHED.load(Ordering::Relaxed) - searched0;
+        let (plain, ts_b) = run(true);
+        assert_eq!(ts_a, ts_b);
+        assert_eq!(with_marks.len(), plain.len(), "entries flushed ({searched} trims searched)");
+        assert!(with_marks == plain, "the L0 file's entries differ from the searching prune's");
+        // (Every value freed: the memtables and the chains gone, marked entries with them.)
+        drop((with_marks, plain));
+        let start = std::time::Instant::now();
+        while LIVE.load(Ordering::SeqCst) != 0 {
+            // (Removals elsewhere move the epoch on: what unlinking deferred is freed.)
+            let churn = SkipMap::new();
+            for i in 0..256u32 {
+                churn.insert(i, i);
+                churn.remove(&i);
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "{} values never freed: {:?}", LIVE.load(Ordering::SeqCst), ALIVE.lock().unwrap().keys().map(|k| String::from_utf8_lossy(k).into_owned()).collect::<Vec<_>>());
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
