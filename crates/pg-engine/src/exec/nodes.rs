@@ -4681,7 +4681,22 @@ pub(super) fn sort_all(
     counted: Option<usize>,
     ctx: &ExecCtx,
 ) -> Result<BoxNode> {
-    sort_counted(input, keys, types, held, counted, ctx)
+    sort_counted(input, keys, types, held, None, counted, ctx)
+}
+
+/// `sort_all` of a sort whose tuple PostgreSQL's plan lists as `target` (expressions over the
+/// input's row, each a column of it or one of `keys`: `ExtSort::layout`): what its tuplesort
+/// counts of a tuple, and so when it leaves work_mem, follow that list.
+pub(super) fn sort_all_as(
+    input: BoxNode,
+    keys: &[SortKey],
+    types: Vec<crate::types::DataType>,
+    held: Option<Vec<usize>>,
+    target: Option<Vec<Expr>>,
+    counted: Option<usize>,
+    ctx: &ExecCtx,
+) -> Result<BoxNode> {
+    sort_counted(input, keys, types, held, target, counted, ctx)
 }
 
 /// `sort_all`, its tuplesort's figures EXPLAIN ANALYZE's for instrumentation key `counted`.
@@ -4690,6 +4705,7 @@ fn sort_counted(
     keys: &[SortKey],
     types: Vec<crate::types::DataType>,
     held: Option<Vec<usize>>,
+    target: Option<Vec<Expr>>,
     counted: Option<usize>,
     ctx: &ExecCtx,
 ) -> Result<BoxNode> {
@@ -4733,13 +4749,21 @@ fn sort_counted(
             None => {
                 // (Rows of another width than the plan's types: held whole.)
                 fits = held.is_some() && (picked || r.len() == width);
-                sort.insert(match (fits, &held, &held_keys) {
+                let s = sort.insert(match (fits, &held, &held_keys) {
                     (true, Some(cols), Some(k)) => {
                         let t = cols.iter().map(|&c| types[c].clone()).collect();
                         super::extsort::ExtSort::new(k, t, None, None, false, ctx)
                     }
                     _ => super::extsort::ExtSort::new(keys, types.clone(), None, None, false, ctx),
-                })
+                });
+                // (The tuple as the plan's target list has it, over the rows as they are held.)
+                if let Some(t) = &target {
+                    match fits {
+                        true => s.layout(&t.iter().map(|e| e.clone().remap_cols(&|i| place[i])).collect::<Vec<_>>()),
+                        false => s.layout(t),
+                    }
+                }
+                s
             }
         };
         if fits && !picked && let Some(cols) = &held {
