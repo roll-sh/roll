@@ -24,15 +24,15 @@ pub(crate) async fn hash(password: &str) -> Result<String, String> {
 
 /// Whether `password` is the one `hash` was made from, and whether to store a new hash (on the
 /// blocking pool). A hash that doesn't parse matches nothing.
-pub(crate) async fn check(password: &str, hash: &str) -> roll_crypto::password::Check {
+pub(crate) async fn verified(password: &str, hash: &str) -> roll_crypto::password::Check {
     let pw = zeroize::Zeroizing::new(password.to_string());
     let hash = hash.to_string();
     tokio::task::spawn_blocking(move || roll_crypto::password::verify(pw.as_bytes(), &hash)).await.unwrap_or(roll_crypto::password::Check { matches: false, rehash: false })
 }
 
-/// Whether `password` is the one `hash` was made from ([`check`]).
+/// Whether `password` is the one `hash` was made from ([`verified`]).
 pub(crate) async fn verify(password: &str, hash: &str) -> bool {
-    check(password, hash).await.matches
+    verified(password, hash).await.matches
 }
 
 /// Whether `password` is any of `hashes` (`PasswordReusePrevention`).

@@ -87,7 +87,8 @@ fn the_moved_primitives_are_the_modules_and_give_the_known_answers() {
 #[test]
 fn md5_and_sha1_only_through_legacy() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    const NAMES: &[&str] = &["md5::", "md_5::", "sha1::", "SHA1_FOR_LEGACY", "HMAC_SHA1", "Hmac<Sha1>", "Hmac::<Sha1>"];
+    // The last: MD5's and SHA-1's first state word, which an implementation of either of them has.
+    const NAMES: &[&str] = &["md5::", "md_5::", "sha1::", "SHA1_FOR_LEGACY", "HMAC_SHA1", "Hmac<Sha1>", "Hmac::<Sha1>", "0x67452301"];
     let mut found = Vec::new();
     for entry in std::fs::read_dir(crates).unwrap().flatten() {
         let dir = entry.path();

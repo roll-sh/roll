@@ -418,7 +418,7 @@ pub(crate) async fn sign_in(store: &Store, account: &str, user: &str, pw: &str, 
     if store.throttled(&acct.id, &key, MAX_PASSWORD_FAILS, PASSWORD_WINDOW_MS).map_err(fail)? {
         return Err(SignInError::Throttled);
     }
-    let checked = password::check(pw, &lp.hash).await;
+    let checked = password::verified(pw, &lp.hash).await;
     if !checked.matches {
         store.record_failure(&acct.id, &key, PASSWORD_WINDOW_MS).map_err(fail)?;
         return Err(SignInError::InvalidCredentials);

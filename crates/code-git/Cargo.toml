@@ -21,5 +21,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# Tests only: digests to check against.
+sha1.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
