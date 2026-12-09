@@ -35038,6 +35038,25 @@ other reads after the DELETE -3.4%; the load -0.8%. What is left, by cause, is i
 
 ## Storage format 5: a bulk DELETE's rewrite writes rows, and the table's first column encode waits for its next compaction (`cand/a356-11`, agent 356)
 
+**Replayed onto origin `c0ec2c4d22` and approved (2026-12-09, `cand/a356-11b`).** The coordinator
+approved (B), the user having delegated the decision. Under (B) a table a bulk DELETE rewrote reads
+as format 4 does until its next compaction, so format 5 never lands below format 4 there: the gain
+is deferred, not lost. The code commit applied unchanged; agent 351's L0 files with LZ4 since don't
+touch it (L0's writers are `plain_blocks`). Measured again, plain dist **h27** (`c0ec2c4d22`) against
+**r51** (`a638b2c861`), gate2's bulk script, two alternating pairs, exact counts (BENCH "Storage
+format 5, cand/a356-11b"):
+- Format 5's DELETE **-15.32%** in both pairs (4.302 -> 3.643 G): against format 4's 3.637 G, +0.15%.
+- After it, until a compaction, the steps read rows as format 4's do: VACUUM 1.197 -> 1.305 G,
+  `count_after` 0.216 -> 0.263, the sums 0.209 -> 0.240, the `count(*)` steps 0.128 -> 0.077. Each
+  is now format 4's within 0.2%.
+- Format 4 is level: every step within 0.2%, except `update_half`'s first pair +0.36% (its second
+  -0.02%). The 22 are level both ways.
+- Found on the way, for the flip table: on this origin format 5's `count(*)` steps over column
+  blocks are 0.128 G against format 4's 0.077 (+66%). Format 4's fell from 0.130 G since
+  2026-12-07 and format 5's didn't; still to be traced.
+
+The rest of this section is as handed in on 2026-12-05.
+
 Measured on origin's `8a3f298f87` (`cand/a356-9` in); handed in rebased onto `643b19381a`
 (`cand/a356-10` landed, then agent 351's "Bulk writes, round 38" and agent 352's block index). Only
 `storage/sst.rs` changed under it, which this patch doesn't touch; the patch applied as it was. Builds, plain dist: **h14** that head (the

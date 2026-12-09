@@ -9692,6 +9692,29 @@ Exact counts with format 5 (three runs each, alternating, G): q11 r31 1.6362, 1.
 1,290, its header closure 0 / 262, `put_ints` 0 / 296, `encode_lens` 0 / 285, `add_from` 2,601 /
 2,872, LZ4 `compress_internal` 4,460 / 3,456.
 
+## Storage format 5, cand/a356-11b: (B) replayed onto `c0ec2c4d22` (2026-12-09, agent 356)
+
+HANDOFF "Storage format 5: a bulk DELETE's rewrite writes rows ...", its 2026-12-09 paragraph. Plain
+dist: **h27** origin's `c0ec2c4d22`, **r51** `a638b2c861` ((B) on it). gate2's bulk script, two
+alternating pairs (pair 1 / pair 2), G instructions:
+
+| step | format 5, h27 | format 5, r51 | | format 4, h27 / r51 |
+|---|---|---|---|---|
+| delete_quarter | 4.3017 / 4.3017 | 3.6427 / 3.6425 | -15.32% / -15.32% | 3.6363 / 3.6371, 3.6365 / 3.6371 |
+| vacuum | 1.1971 / 1.1972 | 1.3045 / 1.3063 | +8.97% / +9.12% | 1.3045 / 1.3030, 1.3054 / 1.3029 |
+| analyze | 0.4074 / 0.4074 | 0.4045 / 0.4089 | -0.71% / +0.36% | 0.4044 / 0.4045, 0.4044 / 0.4044 |
+| count_after | 0.2155 / 0.2155 | 0.2632 / 0.2632 | +22.09% / +22.12% | 0.2632 / 0.2632, 0.2632 / 0.2632 |
+| seq_count | 0.1283 / 0.1283 | 0.0772 / 0.0772 | -39.82% / -39.82% | 0.0772 / 0.0772, 0.0773 / 0.0772 |
+| seq_sum | 0.2087 / 0.2088 | 0.2404 / 0.2404 | +15.20% / +15.18% | 0.2405 / 0.2404, 0.2404 / 0.2404 |
+| count_star | 0.1282 / 0.1281 | 0.0771 / 0.0770 | -39.84% / -39.88% | 0.0770 / 0.0770, 0.0772 / 0.0771 |
+| sum_a | 0.2085 / 0.2085 | 0.2402 / 0.2402 | +15.24% / +15.21% | 0.2402 / 0.2402, 0.2402 / 0.2403 |
+| update_half | 9.8133 / 9.8111 | 9.8473 / 9.8082 | +0.35% / -0.03% | 9.8109 / 9.8464, 9.8105 / 9.8089 |
+
+The steps before the DELETE (copy_in, the two index builds, copy_out, insert_select) are level both
+ways within 0.25%. So are the 22 (format 5 57.627 / 57.628 G and 57.654 / 57.632 G) and, with the
+switch off, the TPC-H-data reads (range -0.07 / +0.10% and -0.22 / -0.00%; point +0.22% in pair 1,
+pair 2's -22% under 3.4 cores of foreign load).
+
 ## Storage format 5, cand/a356-19: a column block's rows' projected columns into flat batches (2026-12-09, agent 356)
 
 HANDOFF "Storage format 5: a hash join's build side (and every projecting parallel scan) takes its
