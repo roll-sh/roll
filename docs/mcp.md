@@ -132,7 +132,7 @@ connection has no grant, so it lists none:
 
 | Tool | What it does |
 | --- | --- |
-| `roll_find_tools` | Searches the tools this connection may use by what the agent wants to do (`query`, optional `product`, `limit` up to 25) and answers each match's name, description, input schema and which run tool takes it. With no query, it answers every tool's name and title. Words count by how rare they are among the tools, more in a name than a title than a description, and of two names holding the query, the one it covers more of comes first (`apps_deploy` before `apps_cancel_deploy`); a title that holds every word of the query counts double ("run a function now" is `tasks_invoke`, not `tasks_cancel_function_runs`). Question words (why, are, does) and plurals (`queries` is `query`) don't change a match. `search::finds` holds 73 everyday queries, across every product, to their tool. |
+| `roll_find_tools` | Searches roll's workflows and the tools this connection may use by what the agent wants to do (`query`, optional `product`, `limit` up to 25). Matching workflows come first (at most 3: name, title, one-line description, arguments; see [Prompts](#prompts)), then each matching tool's name, description, input schema and which run tool takes it. With `workflow` and `arguments`, it answers that workflow's text instead. With no query, it answers every workflow's and tool's name and title. Words count by how rare they are among the tools, more in a name than a title than a description, and of two names holding the query, the one it covers more of comes first (`apps_deploy` before `apps_cancel_deploy`); a title that holds every word of the query counts double ("run a function now" is `tasks_invoke`, not `tasks_cancel_function_runs`). Question words (why, are, does) and plurals (`queries` is `query`) don't change a match. `search::finds` holds 73 everyday queries, across every product, to their tool. |
 | `roll_run_read` | Runs a read-only tool: `{"tool": …, "arguments": {…}}`. It refuses one that changes things. |
 | `roll_run` | Runs any tool the connection has. |
 
@@ -149,8 +149,8 @@ for word what the direct call gets (decided 2026-12-05, gap review 8: "no tool o
 told the agent nothing it could act on, and the refusal tells it nothing a direct call wouldn't).
 A name roll has no tool by, or an upstream's tool the rules hide (its name is the operator's), is
 still "no tool on this connection". Search mode only changes what
-`tools/list` answers. Toolsets and read-only narrow what it searches. Prompts and the instructions
-stay the same, and the instructions say to run named tools through the run tools. `GET
+`tools/list` answers. Toolsets and read-only narrow what it searches. Prompts stay the same, and
+the instructions say to run named tools through the run tools. `GET
 /v1/mcp/toolsets` reports search mode's cost (`search`), and the connect panel has a checkbox for it.
 
 `tools=` (or `X-MCP-Tools`) also takes a comma list of tool names, as GitHub's server does: only
@@ -3128,6 +3128,19 @@ to try on, a read metadata mode leaves out) is named at the end of the text, so 
 step and says so instead of calling a tool it doesn't have (15 of the 23 name one). Arguments are
 ids (letters, digits, `_`, `.`, `-`, at most 64), quoted in the message: anyone can name a project,
 and a prompt's text is the person's own message to the agent.
+
+Claude Code, Cursor and Codex offer prompts only as slash commands a person types: the model can't
+call `prompts/get`. So the model gets them through `roll_find_tools`, in search mode and on a
+connection that lists every tool (where it's listed beside `roll_find`, and a tool match is called
+by its name), as Supabase's, Vercel's, Cloudflare's and Sentry's servers give the model a tool for
+theirs (decided 2026-12-07, gap review 10). A search's matching workflows come first, from the same
+set `prompts/list` gives the connection (its token's rules, toolsets, read-only and metadata mode
+decide it; an upstream's prompts stay a person's to pick). `{"workflow": "<name>", "arguments":
+{…}}` answers the workflow's text with its arguments filled in, through `prompts/get`'s own function
+(`prompts::get`), so the checks and quoting are the same; in search mode a second line says to run
+the tools it names through the run tools. Inline text, not a `skill://` resource: most clients don't
+let the model read resources. A workflow the connection isn't offered is "no such workflow", as an
+unknown one is. The server's instructions say how to get one.
 
 A prompt's arguments complete as the person types (`completion/complete`): the values come from
 the list tool the connection would call (`workspace_list_projects`; a Postgres project's from
