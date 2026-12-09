@@ -14,29 +14,32 @@
 //!
 //! - **A: one ledger per connection.** Every byte the proxy keeps for a client is charged to its
 //!   [`Ledger`] ([`Relay::flow_bytes`]): its buffers, as allocated (what an `advance` passed is
-//!   taken back, [`reclaim`]), the answers it's owed, its statements' names and texts with a fixed
-//!   cost each (the unnamed one's too, and the backend's copies), the maps' capacity and the
-//!   reported settings. What's freed is given back. The endpoint's budget is shared out: reads,
+//!   taken back, [`reclaim`]), the answers it's owed, its statements' names with a fixed cost each
+//!   and their texts (stored once per endpoint however many connections keep them, and charged
+//!   once), the backend's copies and the maps' capacity. What's freed is given back. The endpoint's budget is shared out: reads,
 //!   copies and kept statements take at most three quarters (kept statements half), and whole
 //!   messages being admitted the last quarter, no role more than half of it. What a connection
 //!   buffers of answers for its client (its output, its backend's input) is capped at [`ANSWERS`]
-//!   by construction and counted apart ([`Relay::answer_bytes`]): a client that reads slowly holds
-//!   back its own backend, as a direct session does, and takes no one's budget. A client's read
-//!   reserves its room first (512 bytes when nothing is in flight, never held back, so an idle
-//!   client can always send its next message's head); out of room, the proxy stops reading the
-//!   client and looks again shortly, never ending it for that ([`Relay::read_rooms`]); a client
-//!   holding a backend reads within its own cap, counted past the budget when that's full. A
-//!   statement is kept before a backend is asked for, a copy to prepare one again is reserved
-//!   before it's made ([`grow`]), one at a time. A message read whole is admitted with its whole
-//!   room, read no further until then, and must arrive at [`AHEAD`] a minute, measured across it
-//!   ([`Relay::client_read`]). A statement too large ever to fit is refused by its size
-//!   (`54000`); every other message passes through in pieces.
+//!   by construction and counted apart with its own few KiB (its reported settings, an idle read:
+//!   [`Relay::own_bytes`]): a client that reads slowly holds back its own backend, as a direct
+//!   session does, and takes no one's budget. A client's read reserves its room first (512 bytes
+//!   when nothing is in flight, its own, so an idle client can always send its next message's
+//!   head; with no backend, no more than a partial message still needs); out of room, the proxy
+//!   stops reading the client and looks again shortly, never ending it for that
+//!   ([`Relay::read_rooms`]); a client holding a backend reads within its own cap, counted past
+//!   the budget when that's full. A statement is kept, and the copy the next backend needs of one
+//!   reserved, before a backend is asked for ([`Relay::precopy`]); copies are made one at a time
+//!   ([`grow`]). A message read whole is admitted with its whole room, read no further until then,
+//!   and must arrive at [`AHEAD`] a minute, a smaller partial message at a quarter of it a minute,
+//!   measured across it ([`Relay::client_read`]). A statement too large ever to fit, or to be
+//!   admitted, is refused by its size (`54000`); every other message passes through in pieces.
 //! - **B: no wait without a timer.** A held backend waits under the proxy's idle limit (no bytes
 //!   moving, Postgres taking what it was sent included) in every state but one: an answer
 //!   Postgres is known to owe (a `Sync`, a `Query`, or an `Execute` a `Flush` or `Sync` followed),
-//!   outside a copy-in, the client not in the middle of a message ([`Relay::backend_owes`]); and a
-//!   message partly arrived is under it too with no backend, unless it's the proxy that isn't
-//!   reading, the clock starting over when it reads again ([`Relay::plan`]). A client that stops
+//!   outside a copy-in, the client not in the middle of a message ([`Relay::backend_owes`]), or what's
+//!   queued for Postgres at [`AHEAD`] (Postgres busy); and a message partly arrived is under it too
+//!   with no backend, unless it's the proxy that isn't reading, the clock starting over when it
+//!   reads again ([`Relay::plan`]). A backend isn't released while its client waits for room. A client that stops
 //!   reading what Postgres owes it holds its backend, as a direct session holds its Postgres. A
 //!   copy-in ends at the client's first copy end after its command, in the client's own order,
 //!   those Postgres skips included ([`Item::Sync`]). Where the proxy couldn't tell whose answer is
@@ -273,7 +276,7 @@ pub(crate) struct Relay {
     dropall: Option<u64>,
     /// What the statement at the head of `cin` was kept with before a backend was asked for
     /// (review 8: a statement that waits for room holds no backend).
-    prekept: usize,
+    prekept: Option<(usize, Bytes)>,
     /// Those whose text hints at session state ([`hints`]), and the unnamed one's.
     hinting: std::collections::HashSet<Bytes>,
     unnamed_hints: bool,
@@ -309,7 +312,25 @@ pub(crate) struct Relay {
     waits_room: bool,
     /// The last plan had the proxy waiting for room.
     pressed: bool,
+    /// Room reserved for the copy of a statement the next backend needs ([`Relay::precopy`]).
+    precopy: usize,
     pub held: Option<Held>,
+}
+
+impl Drop for Relay {
+    /// The endpoint's shared texts of its statements are given back (its own costs go with the
+    /// ledger).
+    fn drop(&mut self) {
+        for (name, body) in self.stmts.drain() {
+            self.ledger.unkeep_statement(own_cost(&name), &body);
+        }
+        if let Unnamed::Some(body) = std::mem::replace(&mut self.unnamed, Unnamed::None) {
+            self.ledger.unkeep_statement(STMT_COST, &body);
+        }
+        if let Some((own, body)) = self.prekept.take() {
+            self.ledger.unkeep_statement(own, &body);
+        }
+    }
 }
 
 impl Relay {
@@ -319,7 +340,7 @@ impl Relay {
             born: HashMap::new(),
             queries: 0,
             dropall: None,
-            prekept: 0,
+            prekept: None,
             hinting: Default::default(),
             unnamed_hints: false,
             ledger,
@@ -339,6 +360,7 @@ impl Relay {
             refused: false,
             waits_room: false,
             pressed: false,
+            precopy: 0,
             held: None,
         }
     }
@@ -398,12 +420,12 @@ impl Relay {
     /// What this connection's buffers and owed answers take in rolld now (the ledger's flow).
     pub fn flow_bytes(&self) -> usize {
         let params = |m: &BTreeMap<String, String>| m.iter().map(|(k, v)| k.len() + v.len() + 64).sum::<usize>();
-        self.cin.capacity().max(self.admitted)
+        // (An idle client's read and its settings are its own: [`Relay::own_bytes`].)
+        let cin = if self.idle_read() { 0 } else { self.cin.capacity().max(self.admitted) };
+        cin + self.precopy
             + self.stmts.capacity() * 64
             + self.born.capacity() * 48
             + self.hinting.capacity() * 32
-            + params(&self.seen)
-            + params(&self.settings)
             + self.held.as_ref().map_or(0, |h| {
                 h.bout.capacity() + h.pending.capacity() * ITEM_COST + h.pending_bytes + h.st.stmts.capacity() * 64 + h.st.stmts.len() * STMT_COST + params(&h.st.params)
             })
@@ -415,6 +437,20 @@ impl Relay {
         self.cout.capacity() + self.held.as_ref().map_or(0, |h| h.st.inbox.capacity())
     }
 
+    /// What's this connection's own, counted apart from the budget with its answers: the answers,
+    /// the reported settings it was told, and an idle client's read (review 9: idle clients'
+    /// fixed cost took the budget's reads' share, 18 MiB at 10,000 of them). Bounded by the
+    /// connection, at most [`ANSWERS`] and a few KiB.
+    pub fn own_bytes(&self) -> usize {
+        let params = |m: &BTreeMap<String, String>| m.iter().map(|(k, v)| k.len() + v.len() + 64).sum::<usize>();
+        self.answer_bytes() + params(&self.seen) + params(&self.settings) + if self.idle_read() { self.cin.capacity() } else { 0 }
+    }
+
+    /// The client's input is at most an idle read's: its own, not the budget's.
+    fn idle_read(&self) -> bool {
+        self.held.is_none() && self.admitted == 0 && self.cin.capacity() <= IDLE_READ
+    }
+
     /// How much to read from the client and from the backend now (invariant A). The ledger is
     /// brought up to what the connection holds, and a client's read takes room reserved for it
     /// first (none: no read, the backpressure), or the room its whole message was admitted with.
@@ -422,19 +458,24 @@ impl Relay {
     pub fn read_rooms(&mut self) -> (usize, usize) {
         self.trim();
         let flow = self.flow_bytes();
-        self.ledger.settle(flow, self.answer_bytes());
+        self.ledger.settle(flow, self.own_bytes());
         // A client with nothing in flight reads a little first: an idle one holds no more, and
         // that read is never held back, so an idle client can always send its next message's head
         // (review 8). One with no backend and answers it hasn't taken reads as little (what it
         // sends waits on its answers).
         let idle = self.held.is_none() && self.cin.is_empty() && self.cout.is_empty();
-        let chunk = if self.held.is_none() && (idle || !self.cout.is_empty()) { IDLE_READ } else { READ_CHUNK };
+        let mut chunk = if self.held.is_none() && (idle || !self.cout.is_empty()) { IDLE_READ } else { READ_CHUNK };
+        // With no backend, a message partly arrived reads no more than it still needs (review 9:
+        // each held a 16 KiB read's room whatever had come).
+        if self.held.is_none() && self.need > self.cin.len() {
+            chunk = chunk.min(self.need - self.cin.len());
+        }
         self.refused = false;
         let client = if self.admitted_room() > 0 {
             self.admitted_room()
         } else if !self.wants_client() {
             0
-        } else if if self.held.is_some() || idle { self.ledger.reserve_held(chunk) } else { self.ledger.reserve(chunk) } {
+        } else if if idle { true } else if self.held.is_some() { self.ledger.reserve_held(chunk) } else { self.ledger.reserve(chunk) } {
             chunk.min(self.read_cap() - self.cin.len())
         } else {
             // Out of room now: the loop looks again shortly (another connection may give some).
@@ -468,20 +509,28 @@ impl Relay {
             None => !backpressure && self.need > 0,
             // Invariant B: a held backend waits under the limit unless Postgres owes an answer, or
             // is working on what it was sent (it reads nothing more meanwhile).
-            Some(h) => self.need > 0 || h.bout.len() < AHEAD && !self.backend_owes(),
+            // With what's for it at [`AHEAD`], Postgres is the one not reading (busy, or blocked
+            // on a client that doesn't read): the proxy stopped reading the client, not the client
+            // sending (review 9).
+            Some(h) => h.bout.len() < AHEAD && (self.need > 0 || !self.backend_owes()),
         };
         Plan { client, backend, timer, retry: backpressure, restart }
     }
 
-    /// The client sent `n` bytes: whether that starts the idle clock again. A message admitted
-    /// whole holds room others may need, so its clock starts again only every [`AHEAD`] of it
-    /// (or at its end): at least 32 KiB a minute (review 7: one byte a minute kept 16 MiB).
+    /// The client sent `n` bytes: whether that starts the idle clock again. A message partly
+    /// arrived holds room others may need, so its clock starts again only as it comes, measured
+    /// across it, whatever the reads: every [`AHEAD`] of a message admitted whole, at least 32 KiB
+    /// a minute (review 7: one byte a minute kept 16 MiB), or at its end.
     pub fn client_read(&mut self, n: usize) -> bool {
-        if self.admitted == 0 {
+        if self.need == 0 {
             return n > 0;
         }
+        // A smaller message partly arrived, every quarter of it (review 9: one a byte a minute
+        // held its read room for good; a 24 KiB one sent 1 KiB every 5 s, the coordinator's
+        // steady sender, starts its clock over every 30 s).
         self.progress += n;
-        if self.progress >= AHEAD || self.cin.len() >= self.need {
+        let step = if self.admitted > 0 { AHEAD } else { self.need.div_ceil(4) };
+        if self.progress >= step || self.cin.len() >= self.need {
             self.progress = 0;
             return true;
         }
@@ -496,7 +545,9 @@ impl Relay {
     /// Bytes moved that weren't the client's (a write either way, a backend's read): they start the
     /// idle clock again, unless a message admitted whole is arriving ([`Relay::client_read`]).
     pub fn moved(&self, n: usize) -> bool {
-        n > 0 && self.admitted == 0
+        // (Nor, with no backend, while a message is partly arrived: answers taken slowly don't
+        // keep its room.)
+        n > 0 && self.admitted == 0 && (self.held.is_some() || self.need == 0)
     }
 
     /// The client took `n` bytes of its output.
@@ -575,7 +626,10 @@ impl Relay {
     /// Whether the backend can go back to its pool: idle, everything the client sent answered
     /// and written, nothing sent since.
     pub fn releasable(&self) -> bool {
-        self.held.as_ref().is_some_and(|h| {
+        // Never while a message waits for room: the backend would go back unused, and come again
+        // at once (review 9).
+        !self.waits_room
+            && self.held.as_ref().is_some_and(|h| {
             h.status == b'I' && !h.unsynced && h.pass == 0 && self.pass == 0 && h.bout.is_empty() && !h.pending.iter().any(|i| !matches!(i, Item::Parse(_)))
         })
     }
@@ -736,7 +790,7 @@ impl Relay {
                             let failed = self.held.as_ref().is_some_and(|h| h.status == b'E' && h.pending.is_empty());
                             if !failed {
                                 let body = self.stmts.remove(&name[..]).expect("kept");
-                                self.ledger.unkeep(stmt_cost(&name, body.len()));
+                                self.ledger.unkeep_statement(own_cost(&name), &body);
                                 self.hinting.remove(&name[..]);
                                 self.born.remove(&name[..]);
                                 if let Some(h) = self.held.as_mut() {
@@ -903,25 +957,25 @@ impl Relay {
         if name.is_empty() {
             // Kept like a named one, to prepare again on another backend (read whole before a
             // backend is asked for); one too large ever to hold passes through, kept nowhere.
-            let mut keepable = self.prekept > 0 || body_len <= MAX_PARSE && self.ledger.fits_message(5 + len + stmt_cost(b"", body_len));
+            let mut keepable = self.prekept.is_some() || body_len <= MAX_PARSE && self.ledger.fits_message(5 + len + stmt_cost(b"", body_len)) && (5 + len <= AHEAD || self.ledger.admissible(5 + len));
             if keepable && !self.whole(len)? {
                 return Ok(Some(Flow::More));
             }
             // Kept before a backend is asked for: one that waits for room holds none (review 8).
-            if keepable && self.prekept == 0 {
-                match self.ledger.keep(stmt_cost(b"", body_len)) {
-                    Keep::Kept => self.prekept = stmt_cost(b"", body_len),
-                    Keep::Later => {
+            if keepable && self.prekept.is_none() {
+                match self.ledger.keep_statement(STMT_COST, &self.cin[6..5 + len]) {
+                    Ok(text) => self.prekept = Some((STMT_COST, text)),
+                    Err(Keep::Later) => {
                         self.waits_room = true;
                         return Ok(Some(Flow::More));
                     }
-                    Keep::Refused => keepable = false,
+                    Err(_) => keepable = false,
                 }
             }
             if self.held.is_none() {
                 return Ok(Some(Flow::NeedBackend));
             }
-            self.prekept = 0;
+            let kept = self.prekept.take().map(|(_, text)| text);
             let h = self.held.as_mut().unwrap();
             if !keepable {
                 set_unnamed(&mut self.unnamed, &mut self.ledger, Unnamed::TooBig, Some(&mut *h));
@@ -935,7 +989,7 @@ impl Relay {
                 return Ok(None);
             }
             let m = self.cin.split_to(5 + len);
-            let body = Bytes::copy_from_slice(&m[6..]);
+            let body = kept.expect("kept");
             self.unnamed_hints = hints(&body);
             h.hinted |= self.unnamed_hints;
             set_unnamed(&mut self.unnamed, &mut self.ledger, Unnamed::Some(body), Some(&mut *h));
@@ -952,7 +1006,7 @@ impl Relay {
         if self.dropall.is_some_and(|q| self.born.get(&name).is_some_and(|b| *b <= q))
             && let Some(body) = self.stmts.remove(&name)
         {
-            self.ledger.unkeep(stmt_cost(&name, body.len()));
+            self.ledger.unkeep_statement(own_cost(&name), &body);
             self.hinting.remove(&name);
             self.born.remove(&name);
             if let Some(h) = self.held.as_mut() {
@@ -960,7 +1014,7 @@ impl Relay {
             }
         }
         if self.stmts.contains_key(&name) {
-            return self.refuse(len, "42P05", &format!("prepared statement \"{}\" already exists", String::from_utf8_lossy(&name)));
+            return self.refuse(len, "42P05", &format!("prepared statement \"{}\" already exists", quoted(&name)));
         }
         if self.stmts.len() >= self.max_stmts {
             let text = format!("too many prepared statements on the pooled URL: a connection keeps at most {} (close some, or use the direct URL)", self.max_stmts);
@@ -968,7 +1022,7 @@ impl Relay {
         }
         // A named statement is read whole and kept, to prepare again on another backend: one
         // that can't be is refused by its size, before any of it is read.
-        if self.prekept == 0 && (body_len > MAX_PARSE || !self.ledger.fits_message(5 + len + stmt_cost(&name, body_len))) {
+        if self.prekept.is_none() && (body_len > MAX_PARSE || !self.ledger.fits_message(5 + len + stmt_cost(&name, body_len)) || !(5 + len <= AHEAD || self.ledger.admissible(5 + len))) {
             let text = format!("a prepared statement of {body_len} bytes is more than the pooled URL keeps (at most {MAX_PARSE}): use the direct URL (DATABASE_URL)");
             return self.refuse(len, "54000", &text);
         }
@@ -977,24 +1031,23 @@ impl Relay {
         }
         // Kept before a backend is asked for: one that waits for room holds none, and runs no
         // timer (review 8: it was cut with 25P03 holding a pool's backend).
-        if self.prekept == 0 {
-            match self.ledger.keep(stmt_cost(&name, body_len)) {
-                Keep::Kept => self.prekept = stmt_cost(&name, body_len),
+        if self.prekept.is_none() {
+            match self.ledger.keep_statement(own_cost(&name), &self.cin[5 + name.len() + 1..5 + len]) {
+                Ok(text) => self.prekept = Some((own_cost(&name), text)),
                 // The endpoint's budget is full of what's in flight now: it waits for room, as a
                 // read does (review 7: a client in a transaction was ended for others' load).
-                Keep::Later => {
+                Err(Keep::Later) => {
                     self.waits_room = true;
                     return Ok(Some(Flow::More));
                 }
-                Keep::Refused => return self.refuse(len, "54000", &refusal("statement text")),
+                Err(_) => return self.refuse(len, "54000", &refusal("statement text")),
             }
         }
         if self.held.is_none() {
             return Ok(Some(Flow::NeedBackend));
         }
-        self.prekept = 0;
-        let m = self.cin.split_to(5 + len);
-        let body = Bytes::copy_from_slice(&m[5 + name.len() + 1..]);
+        let (_, body) = self.prekept.take().expect("kept");
+        self.cin.advance(5 + len);
         self.stmts.insert(name.clone(), body.clone());
         self.born.insert(name.clone(), self.queries);
         let hinted = hints(&body);
@@ -1019,6 +1072,8 @@ impl Relay {
     /// shortly). A copy is made one at a time, its room reserved (review 7: a backend that stopped
     /// reading had them all copied, counted after).
     fn backend_name(&mut self, name: &[u8]) -> Result<Option<Bytes>, ()> {
+        // What was reserved for the copy before the backend was asked for goes to it.
+        let mut pre = std::mem::take(&mut self.precopy);
         let h = self.held.as_mut().expect("a held backend");
         let body = if name.is_empty() {
             match &self.unnamed {
@@ -1038,7 +1093,12 @@ impl Relay {
         if h.bout.len() >= AHEAD {
             return Err(());
         }
-        if !grow(&mut h.bout, size, |k| self.ledger.reserve_copy(k)) {
+        let reserved = |k: usize| {
+            let covered = pre.min(k);
+            pre -= covered;
+            covered == k || self.ledger.reserve_copy(k - covered)
+        };
+        if !grow(&mut h.bout, size, reserved) {
             self.waits_room = true;
             return Err(());
         }
@@ -1053,6 +1113,33 @@ impl Relay {
         h.bout.extend_from_slice(&parse_message(&n, body));
         h.push(Parsed::item(true, None, body.clone(), n.clone()));
         Ok(Some(n))
+    }
+
+    /// Before a backend is asked for: room for the copy a fresh one needs of the statement `name`
+    /// (none has the client's statements after its reset), reserved now, as a statement is kept
+    /// before (review 9: reserved after an acquire, a backend went back unused, and came again at
+    /// once). `false`: no room now, and the message waits, holding no backend.
+    fn precopy(&mut self, name: &[u8]) -> bool {
+        if self.precopy > 0 {
+            return true;
+        }
+        let len = match (name.is_empty(), &self.unnamed) {
+            (true, Unnamed::Some(body)) => body.len(),
+            (true, _) => return true,
+            (false, _) => match self.stmts.get(name) {
+                Some(body) => body.len(),
+                None => return true,
+            },
+        };
+        // The copy's message, and the proxy's own settings sent before it.
+        let size = 6 + 32 + len + 1024;
+        if self.ledger.reserve_copy(size) {
+            self.precopy = size;
+            true
+        } else {
+            self.waits_room = true;
+            false
+        }
     }
 
     /// A name that no backend has, for a statement the client doesn't have: the backend answers
@@ -1081,13 +1168,16 @@ impl Relay {
         let stmt = &self.cin[5..][names[1].clone()];
         let known = stmt.is_empty() || self.stmts.contains_key(stmt);
         if !known && self.held.is_none() {
-            let text = format!("prepared statement \"{}\" does not exist", String::from_utf8_lossy(stmt));
+            let text = format!("prepared statement \"{}\" does not exist", quoted(stmt));
             return self.refuse(len, "26000", &text);
         }
+        let stmt = Bytes::copy_from_slice(stmt);
         if self.held.is_none() {
+            if known && !self.precopy(&stmt) {
+                return Ok(Some(Flow::More));
+            }
             return Ok(Some(Flow::NeedBackend));
         }
-        let stmt = Bytes::copy_from_slice(stmt);
         let Ok(bname) = self.backend_name(&stmt) else { return Ok(Some(Flow::More)) };
         let bname = bname.unwrap_or_else(|| Self::missing(&stmt));
         // Running a statement whose text hints at session state makes the release check it.
@@ -1134,9 +1224,12 @@ impl Relay {
                 }
                 let known = name.is_empty() || self.stmts.contains_key(&name);
                 if !known && self.held.is_none() {
-                    return self.refuse(len, "26000", &format!("prepared statement \"{}\" does not exist", String::from_utf8_lossy(&name)));
+                    return self.refuse(len, "26000", &format!("prepared statement \"{}\" does not exist", quoted(&name)));
                 }
                 if self.held.is_none() {
+                    if known && !self.precopy(&name) {
+                        return Ok(Some(Flow::More));
+                    }
                     return Ok(Some(Flow::NeedBackend));
                 }
                 let Ok(bname) = self.backend_name(&name) else { return Ok(Some(Flow::More)) };
@@ -1156,7 +1249,7 @@ impl Relay {
                     set_unnamed(&mut self.unnamed, &mut self.ledger, Unnamed::None, self.held.as_mut());
                     self.unnamed_hints = false;
                 } else if let Some(body) = self.stmts.remove(&name) {
-                    self.ledger.unkeep(stmt_cost(&name, body.len()));
+                    self.ledger.unkeep_statement(own_cost(&name), &body);
                     self.hinting.remove(&name);
                     self.born.remove(&name);
                     if let Some(h) = self.held.as_mut() {
@@ -1327,7 +1420,7 @@ impl Relay {
                                 stmts.remove(name);
                                 hinting.remove(name);
                                 born.remove(name);
-                                ledger.unkeep(stmt_cost(name, p.body.len()));
+                                ledger.unkeep_statement(own_cost(name), &p.body);
                             }
                             if p.name.is_empty() {
                                 h.unnamed_here = false;
@@ -1380,7 +1473,7 @@ impl Relay {
                         let gone: Vec<Bytes> = stmts.keys().filter(|n| born.get(*n).is_none_or(|b| *b <= q)).cloned().collect();
                         for name in gone {
                             let body = stmts.remove(&name).expect("listed");
-                            ledger.unkeep(stmt_cost(&name, body.len()));
+                            ledger.unkeep_statement(own_cost(&name), &body);
                             hinting.remove(&name);
                             born.remove(&name);
                             h.orphan(&body);
@@ -1448,11 +1541,22 @@ fn stmt_cost(name: &[u8], body: usize) -> usize {
     name.len() + body + STMT_COST
 }
 
+/// What of a kept statement is its connection's own (its text is the endpoint's, shared).
+fn own_cost(name: &[u8]) -> usize {
+    name.len() + STMT_COST
+}
+
+/// A statement's name as the proxy's own errors quote it: at most 63 bytes, as Postgres keeps
+/// (`NAMEDATALEN`; review 9: a 64 KiB name made a 64 KiB answer).
+fn quoted(name: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(&name[..name.len().min(63)])
+}
+
 /// The client's unnamed statement now `new` (`Some`: kept in the ledger already). A copy of the
 /// old one still pending on the backend held is charged till it's answered.
 fn set_unnamed(unnamed: &mut Unnamed, ledger: &mut Ledger, new: Unnamed, held: Option<&mut Held>) {
     if let Unnamed::Some(old) = unnamed {
-        ledger.unkeep(stmt_cost(b"", old.len()));
+        ledger.unkeep_statement(STMT_COST, old);
         if let Some(h) = held {
             h.orphan(old);
         }
@@ -1912,6 +2016,33 @@ mod tests {
         assert!(ledger.reserve(32 * 1024) && ledger.reserve(32 * 1024) && !ledger.reserve(1));
         ledger.settle(16 * 1024, 0);
         assert!(ledger.reserve(16 * 1024));
+    }
+
+    /// Review 9: a `Bind` of a statement the next backend must be given again waits for the
+    /// copy's room before a backend is asked for, so none is acquired and released unused.
+    #[test]
+    fn a_bind_waits_for_its_copys_room_before_a_backend_is_asked_for() {
+        let budget = Budget::new(1 << 20);
+        let mut r = Relay::new(10, Ledger::new(budget.clone(), 256 * 1024, "r"));
+        assert_eq!(feed(&mut r, &[parse("s", &"t".repeat(4096)), sync()]), Flow::NeedBackend);
+        r.attach(BackendState::default());
+        r.client().unwrap();
+        r.held.as_mut().unwrap().bout.clear();
+        backend_says(&mut r, &[msg(b'1', &[]), ready(b'I')]);
+        assert!(r.releasable());
+        r.detach();
+        r.cout.clear();
+        // Everyone else's reads fill the share.
+        let mut hog = Ledger::new(budget.clone(), 1 << 20, "h");
+        while hog.reserve(1024) {}
+        assert_eq!(feed(&mut r, &[bind("s"), sync()]), Flow::More, "no backend asked for");
+        assert!(r.plan().retry);
+        drop(hog);
+        assert_eq!(r.client().unwrap(), Flow::NeedBackend);
+        r.attach(BackendState::default());
+        r.client().unwrap();
+        let sent = split(std::mem::take(&mut r.held.as_mut().unwrap().bout));
+        assert_eq!(sent.iter().map(|m| m.0).collect::<Vec<_>>(), [b'P', b'B', b'S']);
     }
 
     #[test]

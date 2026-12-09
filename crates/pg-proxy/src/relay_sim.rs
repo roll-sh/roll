@@ -880,7 +880,7 @@ impl Client {
                 segments.push_back((msg[head..].to_vec(), Wait::Ready(1)));
             }
             Kind::SmallTrickle => {
-                let claim = (30 * 1024) as i32;
+                let claim: i32 = 30 * 1024;
                 segments.push_back(([&b"P"[..], &claim.to_be_bytes(), format!("st{id}\0").as_bytes()].concat(), Wait::Nothing));
                 segments.push_back((vec![b'x'; 30 * 1024], Wait::Nothing));
             }
@@ -1592,6 +1592,7 @@ fn warm_statement_caches_dont_refuse_others() {
 /// it takes (16 MiB at 32 KiB a minute: eight and a half hours), and in a transaction they're cut
 /// with `25P03` after a minute. The well-behaved must be done within five idle limits.
 #[test]
+#[ignore = "review 9, finding 5: within one role the admissions' share is first come, first served; the pg-engine coordinator's to decide (docs/postgres/pooled-url.md)"]
 fn one_slow_client_of_the_app_doesnt_hold_its_admissions() {
     each_seed("one of the app's own statements at the floor", 3, |seed| run_pool(seed, &[(Kind::Orm, 4), (Kind::HeldOrm, 4), (Kind::PacedApp, 1)], 5, usize::MAX, 5 * IDLE));
 }

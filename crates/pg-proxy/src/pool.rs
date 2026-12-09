@@ -73,6 +73,8 @@ pub struct Budget {
     admitted: Counter,
     /// What each role's connections have admitted.
     roles: std::sync::Mutex<HashMap<String, usize>>,
+    /// Kept statements' texts, once each, and how many of its connections' statements keep each.
+    texts: std::sync::Mutex<HashMap<Bytes, usize>>,
     /// The answers its connections buffer.
     answers: Counter,
 }
@@ -109,7 +111,7 @@ impl Counter {
 
 impl Budget {
     pub fn new(limit: usize) -> Arc<Budget> {
-        Arc::new(Budget { limit, used: Counter::default(), kept: Counter::default(), admitted: Counter::default(), roles: Default::default(), answers: Counter::default() })
+        Arc::new(Budget { limit, used: Counter::default(), kept: Counter::default(), admitted: Counter::default(), roles: Default::default(), texts: Default::default(), answers: Counter::default() })
     }
 
     /// What's charged now, answers apart.
@@ -129,10 +131,9 @@ impl Budget {
     }
 }
 
-/// What [`Ledger::keep`] came to.
+/// Why [`Ledger::keep_statement`] didn't keep a statement.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Keep {
-    Kept,
     Refused,
     /// Not now: the endpoint's budget is full of what's in flight.
     Later,
@@ -153,7 +154,10 @@ pub(crate) struct Ledger {
     cap: usize,
     /// Its role, for the role's part of the admissions.
     role: String,
+    /// What it keeps, its statements' shared texts included (its own half counts them), and of
+    /// that what's charged to the endpoint as its own (the rest is the endpoint's shared texts).
     kept: usize,
+    charged: usize,
     flow: usize,
     admitted: usize,
     answers: usize,
@@ -161,7 +165,7 @@ pub(crate) struct Ledger {
 
 impl Ledger {
     pub fn new(budget: Arc<Budget>, cap: usize, role: &str) -> Ledger {
-        Ledger { budget, cap, role: role.to_string(), kept: 0, flow: 0, admitted: 0, answers: 0 }
+        Ledger { budget, cap, role: role.to_string(), kept: 0, charged: 0, flow: 0, admitted: 0, answers: 0 }
     }
 
     /// What's kept now.
@@ -170,27 +174,60 @@ impl Ledger {
         self.kept
     }
 
-    /// Keep `n` more bytes past this message, if they fit: past the connection's half or the
-    /// endpoint's half for statements they're refused; with the endpoint's budget full of what's
-    /// in flight, they wait.
-    pub fn keep(&mut self, n: usize) -> Keep {
-        let b = &self.budget;
-        if self.kept + n > self.cap / 2 || !b.kept.take(n, b.limit / 2) {
-            return Keep::Refused;
+    /// Keep a statement: `own` bytes (its name and fixed cost) the connection's, its `text` the
+    /// endpoint's, stored and charged once however many connections keep it (review 9: drivers'
+    /// warm caches, the same statements in every connection of an app, filled the endpoint's
+    /// half). The connection's own half counts the whole statement. The endpoint's copy of the
+    /// text, or why not.
+    pub fn keep_statement(&mut self, own: usize, text: &[u8]) -> Result<Bytes, Keep> {
+        if self.kept + own + text.len() > self.cap / 2 {
+            return Err(Keep::Refused);
+        }
+        let b = self.budget.clone();
+        let mut texts = b.texts.lock().unwrap();
+        let shared = texts.get_key_value(text).map(|(k, _)| k.clone());
+        let n = own + if shared.is_some() { 0 } else { text.len() };
+        if !b.kept.take(n, b.limit / 2) {
+            return Err(Keep::Refused);
         }
         if !b.used.take(n, b.flow_ceiling()) {
             b.kept.give(n);
-            return Keep::Later;
+            return Err(Keep::Later);
         }
-        self.kept += n;
-        Keep::Kept
+        let shared = shared.unwrap_or_else(|| Bytes::copy_from_slice(text));
+        *texts.entry(shared.clone()).or_default() += 1;
+        self.kept += own + text.len();
+        self.charged += own;
+        Ok(shared)
     }
 
-    pub fn unkeep(&mut self, n: usize) {
-        let n = n.min(self.kept);
-        self.kept -= n;
+    /// A statement [`Ledger::keep_statement`] kept is gone: its text is the endpoint's still while
+    /// another connection keeps it.
+    pub fn unkeep_statement(&mut self, own: usize, text: &Bytes) {
+        self.kept = self.kept.saturating_sub(own + text.len());
+        self.unkeep_charged(own);
+        let mut texts = self.budget.texts.lock().unwrap();
+        if let Some(n) = texts.get_mut(&text[..]) {
+            *n -= 1;
+            if *n == 0 {
+                texts.remove(&text[..]);
+                self.budget.kept.give(text.len());
+                self.budget.used.give(text.len());
+            }
+        }
+    }
+
+    fn unkeep_charged(&mut self, n: usize) {
+        let n = n.min(self.charged);
+        self.charged -= n;
         self.budget.kept.give(n);
         self.budget.used.give(n);
+    }
+
+    /// Whether a message of `n` bytes read whole could ever be admitted: within its role's part of
+    /// the admissions (review 9: one past it waited for good).
+    pub fn admissible(&self, n: usize) -> bool {
+        n <= self.budget.limit / 8
     }
 
     /// Whether a message of `n` bytes could ever be held whole, beside what's kept.
@@ -296,8 +333,9 @@ impl Ledger {
 
 impl Drop for Ledger {
     fn drop(&mut self) {
-        self.budget.used.give(self.kept + self.flow);
-        self.budget.kept.give(self.kept);
+        // (Kept texts are given back as the relay drops its statements.)
+        self.budget.used.give(self.charged + self.flow);
+        self.budget.kept.give(self.charged);
         self.budget.answers.give(self.answers);
         self.unadmit();
     }
@@ -513,6 +551,10 @@ const REFUSED_LOGGED: u32 = 20;
 impl Pooler {
     /// A pooler, with its reaper of idle backends running (it needs a Tokio runtime).
     pub fn new(limits: Limits, hooks: impl Hooks) -> Arc<Pooler> {
+        // The largest statement a connection may send is admissible only within its role's part
+        // of the admissions: a connection's cap at most a quarter of its endpoint's budget
+        // (review 9).
+        assert!(limits.connection_bytes <= limits.endpoint_bytes / 4, "the pooled URL's connection_bytes must be at most a quarter of endpoint_bytes");
         let mut mock_secret = [0u8; 32];
         getrandom::fill(&mut mock_secret).expect("os randomness");
         let pooler = Arc::new(Pooler { limits, hooks: Box::new(hooks), state: Mutex::default(), mock_secret, refused: Mutex::new((Instant::now(), 0, 0)) });

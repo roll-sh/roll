@@ -622,25 +622,48 @@ rounds of patching cases each opened another; they're also at the top of `relay.
     come, whatever the reads; the pg-engine coordinator's condition), so a short stall in a fast
     sender (a 20 s pause in a 64 KiB statement, e2e test 2) isn't cut, and a trickle can't hold
     room others wait for. One that falls under it is ended with an `08P01` error naming the rate,
-    before the close. A statement over 16 MiB, or that can never fit beside what the connection
+    before the close. **A smaller message partly arrived** (under 32 KiB, not admitted) has a floor
+    too, measured the same way: a quarter of it a minute, so the coordinator's 1 KiB-every-5-s
+    sender of a 24 KiB statement isn't cut, and one a byte a minute is (review 9: about 3,100 of
+    them held the reads' share for good). With no backend it reads no more than it still needs,
+    and answers it takes slowly don't start its clock over. A statement that couldn't be admitted
+    within its role's part (an eighth of the budget) is refused by its size, before it's read. A statement over 16 MiB, or that can never fit beside what the connection
     keeps, is refused before any of it is read: `ERROR 54000` naming its size, or `FATAL` inside a
     transaction (an unnamed one that large passes through, kept nowhere; a later `Bind` of it on
     another backend gets `54000` naming the limit). Every other message (`Query`, `Bind` with its
     parameters, `CopyData`) passes through to the held backend in pieces, under backpressure,
     whatever its size.
   - Kept statements may hold half a connection's 32 MiB (and 1,000 of them) and half the endpoint's
-    budget; past that a statement gets `54000`. With the budget's three quarters full of what's in
-    flight, a statement waits for room instead.
+    budget; past that a statement gets `54000` (an `ERROR` with no backend held, `FATAL` with one:
+    in a transaction, and mid-pipeline outside one too, as pgx's `SendBatch` and psycopg's pipeline
+    mode hold a backend). With the budget's three quarters full of what's in flight, a statement
+    waits for room instead. **A statement's text is stored once per endpoint**, however many
+    connections keep it, and charged to the endpoint's half once; each connection pays its name and
+    192 bytes (review 9: drivers' warm caches, the same statements in every connection of an app,
+    filled the half at about 145 ordinary connections, or 30 PgJDBC/Hibernate ones). A connection's
+    own half counts its whole statements. Unique texts still fill the endpoint's half: that's the
+    tenant's own endpoint.
   - A statement prepared again on another backend is copied there one at a time (Postgres takes
     one before the next is made), its room reserved: its text is counted once as kept and once as
     the copy, not again for the `Parse` awaiting its answer (counted three times before review 7).
-    A pending `Parse` whose text the client has since closed is counted until it's answered.
+    A pending `Parse` whose text the client has since closed is counted until it's answered. The
+    copy a fresh backend needs for the client's first `Bind` or `Describe` is reserved **before** a
+    backend is asked for, as a statement is kept before: one that waits for room holds none, and a
+    backend is never released before anything was sent to it (review 9: with the reads' share
+    full, a backend went back unused, a reset each time, and came again at once).
   - A backend's read is never held back by the ledger, only by the answers' cap: only its answers
     drain what the client is owed, so holding them back could wait forever (a pgx or psycopg batch
     of thousands of `Execute`s). A held client's own reads, counted past the budget when it's
     full, are at most about 96 KiB a held backend, 100 of them: about 10 MiB.
+  - **A connection's own costs are counted apart**, with its answers (`Pooler::answers`): its
+    reported settings and an idle client's 512-byte read, about 2 KiB each, take none of the reads'
+    share (review 9: 10,000 idle clients took 18 MiB of it). The proxy's own errors quote at most 63
+    bytes of a statement's name, as Postgres keeps (`NAMEDATALEN`), so an answer is small.
   - So an endpoint's connections hold at most its budget (128 MiB), plus 256 KiB of answers a
     connection, plus about 10 MiB of held clients' reads, plus a few KiB of fixed structure each.
+    A connection's cap (`connection_bytes`) must be at most a quarter of its endpoint's budget
+    (`endpoint_bytes`), or its largest statements couldn't be admitted: the pooler checks it at
+    start.
     The budget is per endpoint: an endpoint's clients can't take another endpoint's. A tenant has
     one endpoint per branch and one per read replica, and nothing in phase 2 bounds the node as a
     whole (a node-wide budget is a follow-up).
@@ -652,6 +675,9 @@ rounds of patching cases each opened another; they're also at the top of `relay.
   whether or not a backend is held (`08P01` with none). It's an idle limit, not one on the whole
   message: a client sending a statement or a query 1 KiB every 5 s isn't cut (the pg-engine
   coordinator's condition; an admitted one needs 32 KiB a minute, above).
+  - It doesn't run while what's queued for the backend is at 32 KiB: then Postgres is the one not
+    reading (busy, as with a `Parse` waiting on a lock a migration holds, with a pipeline behind
+    it; review 9), and the proxy stopped reading the client, not the client sending.
   - With a backend held the limit runs while the client waits for the proxy's room too: a client
     in a transaction whose statement is prepared again on its backend and waits 60 s for room for
     the copy, on an endpoint whose budget stays full, is cut with `25P03`. That's the one case
@@ -847,6 +873,16 @@ re-`Parse` counted three times; a busy backend taken for an idle client). Unit t
   - The carried unnamed statement counts in the endpoint's share for kept statements: once named
     statements fill it, an unnamed one isn't kept, and a driver that binds it in a later `Sync`
     gets `54000` from another backend (review 7, finding 10).
+  - **Within one role, the admissions' part is first come, first served** (review 9, finding 5;
+    the pg-engine coordinator's to decide). The pooled URL serves a branch's app role, so one of
+    the app's own connections sending a statement of 16 MiB at the floor (32 KiB a minute) holds
+    the role's part for as long as that takes (8.5 hours), and the app's other statements over
+    32 KiB wait: with no backend, under backpressure; in a transaction, cut with `25P03` after a
+    minute. Its trigger is a bulk statement over a slow uplink (under about 280 KB/s for 16 MiB).
+    Options: a deadline that scales with size (`idle_limit + need / 256 KiB/s`), or a slice per
+    connection with larger statements taking turns (which needs the role's part above the
+    largest statement), or both. Recorded by the ignored scenario
+    `one_slow_client_of_the_app_doesnt_hold_its_admissions`.
 - **Rotation and the deterministic salt**: a branch's role's verifier is salted with a keyed hash of
   the deployment's secret (`internal_token`), the role and the password (`roles::app_verifier`),
   so the role made again with the same password (a restore, a reset, each deploy) keeps the

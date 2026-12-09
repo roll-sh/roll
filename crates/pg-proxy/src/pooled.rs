@@ -688,7 +688,11 @@ impl<R: Router> Proxy<R> {
                     break Some(error_response("08P01", &text));
                 }
                 Event::Idle if quiet.elapsed() >= idle_limit && relay.held.is_none() => {
-                    let text = format!("a message stopped arriving for {}s: the pooled URL ends the connection", idle_limit.as_secs());
+                    let text = format!(
+                        "a message of {} bytes stopped arriving, or arrived at less than a quarter of it in {}s: the pooled URL ends the connection",
+                        relay.need,
+                        idle_limit.as_secs()
+                    );
                     break Some(error_response("08P01", &text));
                 }
                 Event::Idle if quiet.elapsed() >= idle_limit => {

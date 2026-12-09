@@ -2308,7 +2308,8 @@ async fn pooled_url_shares_backends() {
         }
     }
     assert_eq!(rows, 20);
-    assert!(most > 0 && most <= pg_proxy::pool::ANSWERS, "the proxy buffered {most} bytes of answers for one slow reader");
+    // (The counter has each connection's own few KiB too: its reported settings.)
+    assert!(most > 0 && most <= pg_proxy::pool::ANSWERS + 8 * 1024, "the proxy buffered {most} bytes of answers for one slow reader");
 
     // A 4 MiB bytea parameter and a 4 MiB CopyData pass through in pieces, none held whole.
     let blob = vec![7u8; 4 << 20];
