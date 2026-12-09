@@ -82,7 +82,7 @@ export function ChangesTab({ repo, tick }: { repo: Repo; tick: number }) {
           <Segmented value={filter} options={FILTERS} onChange={setFilter} />
         </div>
         <p className="text-[12px] text-subtle">
-          Push a branch, open a PR on GitHub, or <span className="font-mono">POST …/changes</span>.
+          Push any branch but <span className="font-mono">{repo.default_branch}</span> (<span className="font-mono">roll push</span> or <span className="font-mono">git push</span>), or open a PR on GitHub.
         </p>
       </div>
       {error && <p className="text-[13px] text-danger">{error}</p>}

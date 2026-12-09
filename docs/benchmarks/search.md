@@ -688,10 +688,10 @@ Probe, p50 / p90 / p99 in ms (`took` p99 is the server's own time). The load was
 - **A top-10 search stays fast up to 20,000 docs/s: 4 shards answer like 1** (p99 16 ms). At
   full speed, a 4-shard search takes about twice as long as a 1-shard one (p50 27.5 against
   12.5 ms, p99 80 against 46). The server's own time doubles with it (`took` p99 60 against
-  30), so the extra time is spent in the server, not before the request is read. These runs
-  can't tell whether the 4-shard search's slices wait on the search pool behind bulk preparation
-  (#1888's leftover) or only share the CPU. Even so, it's 80 ms at p99 with all 8 threads busy,
-  where #1888 measured 0.7–1.2 s before its fix.
+  30), so the extra time is spent in the server, not before the request is read. Part of it was
+  the search pool's queue: the 4-shard search's helper jobs waited behind `_bulk`'s work there
+  (11–17 ms on average, measured later). Searches now go first ("Searches first on the pool" below). Even so, it's 80 ms
+  at p99 with all 8 threads busy, where #1888 measured 0.7–1.2 s before its fix.
 - **The WAL stays about a minute of writes, but with several shards it's the full minute.** A
   shard commits once it holds 64 MiB in memory or its log is 60 s old. One shard written at
   100,000 docs/s crossed 64 MiB every few seconds, so its WAL stayed at 21–76 MiB. Each of 4
@@ -702,6 +702,131 @@ Probe, p50 / p90 / p99 in ms (`took` p99 is the server's own time). The load was
   acknowledged documents.
 - The cgroup's `memory.peak` reached the 8 GiB limit in every run. That is page cache (the
   segments and the WAL, reclaimable): anonymous memory peaked at 0.97–1.9 GiB.
+
+#### Searches first on the pool
+
+A search of several shards runs its shards' query phases on the search pool
+(`search_index::search::pool`, one worker per core). `_bulk` uses the same pool to prepare
+documents (`api/bulk_ahead.rs`) and, on an index of several shards, to apply each shard's items
+(`api/bulk.rs`). A refresh broadcast to several shards uses it too, and so does a large response's
+gzip. With `search-dev --stats-file` the pool counts each job's time in the queue by kind
+(`pool::waits`), plus how many of a fan-out's indices its calling thread ran itself because no
+worker had started them. Off, the counters cost one relaxed load a job.
+
+**What it found.** With one queue in arrival order (as on `main`, measured with
+`ROLL_PERF_POOL_FIFO`: `main` has no counters), a 4-shard top-10 search's helper jobs waited 11–17
+ms on average while `_bulk` ran at full speed, behind bulk preparation's and bulk apply's helpers,
+and the search's own thread ran 79–83% of the shards itself (25% when its 3 helpers start at
+once). So the slices didn't only share the CPU: they queued behind bulk work and
+the shards ran one after another. A 1-shard top-10 search queues no job: it runs on its own thread.
+
+**The fix** (`pool.rs`):
+
+- A search's slices and a response's gzip chunks are urgent: workers take them first. While other
+  jobs wait, one other job goes after every 4 urgent ones (`OTHER_EVERY`), so neither kind waits
+  forever.
+- Other work reaches the pool only as a fan-out's helpers, and a fan-out's caller runs every index
+  no helper started. So a helper only speeds its fan-out up: a helper of `_bulk` or a refresh runs
+  one waiting urgent job between its indices, then goes back to its fan-out (a bulk-preparation
+  index is a 32-document chunk, about a millisecond).
+- A fan-out that ends takes its never-started helpers back out of the queue, so none pile up
+  behind steady searches.
+- A served job runs under its own request's CPU sink. A response's gzip has none, and gets a region
+  of its own, so a `_bulk` request is never charged for another request's compression.
+- The order is by kind, process-wide: tenants share both queues in arrival order. Under one
+  tenant's search load, another tenant's explicit refresh of several shards (`_refresh`,
+  `refresh=true`, `wait_for`) can run its shards one after another. Scheduled refreshes don't use
+  the pool.
+- The pool stays one thread per core, with nothing reserved for searches: an idle node lends all of
+  them to `_bulk`. Bulk preparation didn't get a pool of its own: held to one thread per core in
+  total, it would cap indexing even when nobody searches, and the queue's order removed the wait
+  without that cost.
+
+**Measured** (2026-12-08). `search-dev` (release) pinned as above, 4 shards, the probe of
+"Searches ahead of bulk" with `_bulk` as fast as the node takes it. Three builds, each built after
+touching its checkout's sources in the shared target: `main` (`730e86100d`, sha256 `74cb21fb…`),
+the fix (`f0334d061f`, `4d206445…`) and the fix with `ROLL_PERF_POOL_FIFO` (one queue in arrival
+order, as `main`, plus the take-back), interleaved, 3 runs each. Median [range]; the probe and
+`took` in ms; docs/s during the 30 s of bulk; "wait" and "ran itself" are the search jobs' mean
+queue time and the share of shards the search's own thread ran (`main` has no counters). Load
+29–60:
+
+| arm | build | wait | ran itself | probe p50 / p90 / p99 | `_bulk` `took` p50 | docs/s | searchers: per s, p99 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| probe only | `main` | | | 30.7 / 72.1 [47–73] / 306 | 283 | 105,768 [87,147–116,122] | |
+| probe only | FIFO | 13.3 [12.2–15.5] | 83% | 28.9 / 58.8 / 285 | 280 | 102,787 [93,675–103,855] | |
+| probe only | the fix | 3.7 [3.4–3.9] | 45% | 21.8 / 42.0 [40–43] / 248 | 284 | 102,395 [98,748–106,196] | |
+| 8 more searchers | `main` | | | 42.7 / 81.6 / 268 | 390 [307–395] | 71,862 [69,429–96,317] | 202, 136 |
+| 8 more searchers | FIFO | 9.6 [8.7–12.2] | 87% | 37.9 / 77.6 / 152 | 321 [305–406] | 94,053 [70,403–95,816] | 252, 100 |
+| 8 more searchers | the fix | 5.0 [4.0–5.1] | 60% | 37.3 / 68.0 / 133 | 421 [380–533] | 70,739 [55,819–80,330] | 240, 115 |
+| 16 more searchers, 1 run | `main` / FIFO / the fix | — / 9.7 / 4.9 | — / 87% / 64% | 57 / 52 / 48 p50 | 373 / 354 / 422 | 77,687 / 80,700 / 67,447 | 306 / 324 / 394 |
+
+The 8-searcher arm's bulk numbers were the question, so the next window ran it again on one binary
+of the fix (`7763a87a45`, `274d27b2…`) with switches for the rule, interleaved, 3 runs each, load
+11–38: 1-in-4 (the default), 1-in-1, helpers that don't serve, both, and FIFO:
+
+| setting | wait | ran itself | probe p90 | `_bulk` `took` p50 | docs/s | bulk preparation: wait, ran itself | searchers: per s, p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1-in-4, serving (kept) | 3.9 | 60% | 49.4 | 323 [316–338] | 94,016 [88,459–96,512] | 63.6, 49% | 313, 78 |
+| 1-in-1, serving | 3.7 | 60% | 57.6 | 337 | 90,963 [89,168–97,065] | 61.2, 49% | 320, 83 |
+| 1-in-4, no serving | 7.4 | 73% | 66.0 | 341 | 84,238 [54,598–96,827] | 57.4, 38% | 287, 90 |
+| 1-in-1, no serving | 9.2 | 79% | 74.8 | 346 | 84,064 [62,232–98,851] | 52.6, 35% | 259, 104 |
+| FIFO | 9.5 | 84% | 68.5 | 336 [287–351] | 85,800 [83,584–102,061] | 49.5, 33% | 244, 108 |
+
+- **The wait is a third or less.** A search job waits 3.7–5.0 ms on average against 9.5–14.2 ms in
+  arrival order, the spreads apart in every arm. The search's own thread runs 42–48% of the shards
+  instead of 79–83% with the probe alone, and 58–64% instead of 81–89% beside 8–16 searchers. With the probe alone its p90 fell from 72 (`main`) and 59 (FIFO) to 42 ms,
+  and its p50 from 29–31 to 22 ms.
+- **Indexing next to many searches gives up CPU to them.** With 8–16 searchers keeping the node
+  busy, serving moves CPU from bulk preparation to searches (its helpers wait 63–87 ms against
+  42–59, and its caller runs 42–51% of the preparation against 32–33%): at the same server CPU,
+  5–17% fewer docs/s for 14–29% more searches a second and a 24–28% lower searchers' p99 (CPU from
+  the stats file's per-cluster `cpu_us`, runs paired by load). A search costs the same CPU as
+  before (fit over all 21 runs: about 40 µs a document, 6.6 ms a search, every run within ±9%, no
+  arm apart), so the fix wastes none, and searchers arriving at a fixed rate shouldn't cost
+  indexing throughput (an inference; no run measured it). Without concurrent searchers docs/s is
+  unchanged. The raw docs/s rows above also carry host noise: the fix's lowest run got 3.8 of the
+  8 CPUs where FIFO's got 5.4, and FIFO ran last in every round of the tuning window. The ratio
+  (1-in-1) changed nothing measurable; not serving gave part of bulk preparation back at the same
+  exchange rate (no more docs/s per CPU) and halved the searches' gain, so the default stays 1-in-4
+  with serving. Elasticsearch splits the CPU the same way, with separate search and write pools.
+- **The tail.** The probe's p99 is no worse than `main`'s in any arm (248 against 306, 133 against
+  268). The p99 of 150 probes is two samples, and runs of one build spread 77–345 ms.
+- **Many searches, nothing writing** (16 searchers, 1M documents, 2 runs each): 3,187 against
+  3,175 searches a second, p99 12.3 ms on both. Taking back never-started helpers costs nothing
+  measurable there.
+- **Two tenants** (`--tenants 2`, 2 runs each): `t1` indexing 4 shards with `refresh=wait_for`, `t2`
+  running 8 searchers: 56,821 against 57,332 docs/s, `_bulk` p50 632 against 640 ms (client time,
+  the wait included), refresh helpers waiting 0.28 ms, `t2`'s searchers p99 27.1 against 26.7 ms.
+  Each tenant's pools are sized for one processor there, so the search pool stays short.
+- **Large gzipped pages** (`t2` searching 1,000 hits a page with gzip while `t1` indexes at full
+  speed, 1 run each): the response gzip's jobs wait 0.36 ms, about as long as searches (0.57). That
+  a bulk helper serving `t2`'s gzip doesn't charge it to `t1` is
+  `a_served_job_without_a_sink_is_not_charged_to_the_fanout`'s; the run is consistent with it (`t1`'s
+  metered CPU 74.9 s against 76.8 s on `main`).
+- **Quiet searches, counters off** (1M documents, 300 probes each, 5 runs a build): a 4-shard
+  top-10 at p50 2.0–2.9 ms on `main` and 2.1–2.9 ms with the fix, a `size: 0` 1.8–2.6 and 2.1–2.5
+  ms. One run with the counters on answered in 2.8 and 2.4 ms: their cost (two clock reads and a
+  few relaxed adds a job) is below what these runs resolve.
+- **Correctness.** Every run's `_count` matched the acknowledged documents, and no bulk job ran
+  after a bulk stopped (no queue left behind).
+
+`pool.rs`'s tests check the rules, each holding the pool's only worker on a channel, with no
+timing: a search queued while a helper is inside a `_bulk` index starts at the helper's next
+index, ahead of a refresh queued before it, then the helper goes back to the bulk; a fan-out that
+ends takes back its never-started helpers; a refresh queued behind ten searches runs after exactly
+4; a served job without a CPU sink isn't charged to the bulk's request. Each fails with its rule
+taken out.
+
+Raw outputs (`busy.jsonl` and `node-stats.jsonl` per run, `ab4.py`, the summaries) are in
+`~/.cache/rsearch/t3-878a2dd3-wait/ab4` and `ab5` on the machine that ran them.
+
+```sh
+cargo build --release -p search-server --bin search-dev
+scripts/bench-search-busy.sh target/release/search-dev ~/busy Q8 SHARDS=4 RATE=0 SEARCHERS=8
+# EXTRA="--stats-file ~/busy/node-stats.jsonl" for the pool's queue time; QUIET=1, BULK_WORKERS=0,
+# TENANTS=2 (with EXTRA="--tenants 2"), BULK_REFRESH, SEARCH_SIZE and SEARCH_GZIP for the other arms
+```
 
 #### Several tenants
 
@@ -902,9 +1027,8 @@ After review round 1 (2026-12-05), one interleaved pair of D on one load window,
 Several shards and tenants: "Several shards" and "Several tenants" above (2026-12-07; `SHARDS`
 in this harness). A 4-shard top-10 search answers like a 1-shard one at 20,000 docs/s. At full
 speed it takes about twice as long (p99 80 against 46 ms), with the server's own time doubled
-too. Whether its slices queue on the search pool behind bulk preparation (`api/bulk_ahead.rs`
-runs on the same pool) or only share the CPU isn't decided yet. A separate pool for bulk
-preparation is the next step if it's the queue.
+too. Part of that was its shards queueing on the search pool behind `_bulk`'s work; searches
+go first there now ("Searches first on the pool" above), and what's left is CPU.
 
 ```sh
 cargo build --release -p search-server --bin search-dev

@@ -180,7 +180,7 @@ impl Ahead {
         let budget = &self.budget;
         // The request's dialect follows the work onto the workers (document grammar differs).
         let opensearch = crate::opensearch::active();
-        search_index::search::pool::for_each_index(chunks.len(), cores - 1, &|c| {
+        search_index::search::pool::for_each_index(search_index::search::pool::Kind::BulkPrep, chunks.len(), cores - 1, &|c| {
             crate::opensearch::with(opensearch, || {
                 let part = chunks[c];
                 let mut out = Vec::with_capacity(part.len());
