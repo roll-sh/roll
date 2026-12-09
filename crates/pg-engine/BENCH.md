@@ -8607,6 +8607,76 @@ Exact counts with format 5 (three runs each, alternating, G): q11 r31 1.6362, 1.
 1,290, its header closure 0 / 262, `put_ints` 0 / 296, `encode_lens` 0 / 285, `add_from` 2,601 /
 2,872, LZ4 `compress_internal` 4,460 / 3,456.
 
+## A wide row's columns found in place, cand/a356-18 (2026-12-09, agent 356)
+
+HANDOFF "A parallel scan's rows read in place find only the columns the scan reads". Plain dist on
+`b83a346ff4`: **h23** that head, **r45** the candidate. Lane A. Exact `instructions:u` of the
+server's cgroup per statement (`~/.cache/a356/s344/bench/wide.sh`: a fresh server, the
+statement 20 times in one message after a warm-up; 5 times for the narrow cell). Two
+alternating pairs:
+
+| cell | h23 | r45 | |
+|---|---|---|---|
+| `wide_scan` (362's: `SELECT sum(c37), count(c50), max(c2) FROM wide`, 50 columns, 200,000 rows) | 922,824,634 / 922,710,830 | 750,215,522 / 750,217,693 | **-18.70 / -18.69%** |
+| narrow (`SELECT count(id), sum(a), max(b), sum(c) FROM narrow`, every column of 4, 1,000,000 rows) | 2,983,735,393 / 2,983,740,607 | 2,992,700,557 / 2,992,692,543 | +0.30 / +0.30% |
+
+- The first form, with the wanted walk inline in `read` (r43): -20.51% / +0.60%.
+- Before (h22, 200,000 rows): roll 0.923 G, PostgreSQL 0.559 G, pgrust 0.331 G (362's
+  `scout-20261205`: 0.934 / 0.559 / 0.331).
+- Format 5 on the same query at 1,000,000 rows, loaded by 20 inserts so a compaction writes
+  column blocks: 4.669 G against format 4's 4.566 G (+2.3%). The partial aggregate's reader makes
+  whole rows from the columns (`ColDir::rows_into`), then walks them. A `CREATE TABLE AS` of the
+  same rows never reaches column blocks.
+
+**gate2** (h23 against r45, two alternating pairs):
+- Switch off: the 22 level, q21 -0.37 / -0.44%; the bulk steps within their spread; TPC-H-data
+  reads +0.02 / -0.02%, -0.01 / +0.03%, -0.00 / +0.02%.
+- Switch on: the 22 -0.03 / -0.07%, the bulk steps within +-0.4%, except `create_index` +0.70 /
+  +1.17%. Three more alternating runs of `copy_in` and `create_index`: h23 2.954051 / 2.966551 /
+  2.928077 G, r45 2.950565 / 2.966536 / 2.944250 G (+0.14% on the means; earlier gates' range of
+  this step on unchanged code: 2.900-2.975 G).
+
+## The connection's socket wait, measured (2026-12-09, agent 356)
+
+HANDOFF "The connection's socket wait: a pause between the spin's looks, measured and dropped".
+Select-only (`pgbench -S -M prepared`, scale 32, 15 s), `~/.cache/a356/s344/bench/polls.sh`,
+lane A, perf stat over the server's cgroup.
+
+roll (h22, plain dist on `b083147586`) against PostgreSQL 18.6, two alternating runs:
+
+| | roll 1 client | PG 1 client | roll 8 clients | PG 8 clients |
+|---|---|---|---|---|
+| tps | 24,118 / 26,366 | 9,201 / 11,726 | 67,265 / 104,504 | 64,840 / 66,141 |
+| CPU / txn (µs) | 41.2 / 35.4 | 73.1 / 64.0 | 39.2 / 32.4 | 55.2 / 55.7 |
+| user instructions / txn | 43.9k / 43.5k | 44.8k / 44.8k | 34.9k / 32.2k | 44.6k / 44.6k |
+| kernel instructions / txn | 72.9k / 86.4k | 61.0k / 58.6k | 28.0k / 27.1k | 58.7k / 59.0k |
+| recvfrom / txn | 33.4 / 42.1 | 2.0 / 2.0 | 1.4 / 1.2 | 2.0 / 2.0 |
+
+roll's 1-client cycles (`-c 4000003`, user and kernel), the polling's share:
+- syscall entry and exit: `clear_bhb_loop` 5.0%, `entry_SYSCALL_64` 2.7%, `do_syscall_64`
+  1.4%, the returns about 1.9%;
+- the recv path: `__sys_recvfrom` 3.1%, `tcp_recvmsg` 3.8%, socket locks 4.6%, `fdget`/`fput`
+  3.0%;
+- per call: seccomp 1.65%, AppArmor 0.95%;
+- `IdleRead::read` 2.4%, `clock_gettime` 2.4%.
+
+That's about a third of the cycles.
+
+h23 (`b83a346ff4`) against r44 (h23 + a 1 µs pause between `recv`s), two alternating pairs:
+
+| select-only, 1 client | pair 1 | pair 2 |
+|---|---|---|
+| recvfrom / txn | 44.4 -> 14.3 | 30.5 -> 11.1 |
+| kernel instructions / txn | 89.3k -> 42.1k | 67.9k -> 37.1k |
+| user instructions / txn | 44.4k -> 56.9k | 43.5k -> 52.3k |
+| CPU / txn (µs) | 41.9 -> 43.7 | 51.7 -> 45.5 |
+| p50 / p99 (µs) | 38 / 87 -> 41 / 103 | 50 / 107 -> 43 / 82 |
+| foreign load (cores) | 0.7-0.9 | about 2 |
+
+- Select-only at 8 clients: within noise.
+- TPC-B-like (agent 333's measure), connection threads' exact instructions a transaction: 1
+  client 392,256 -> 482,978; 8 clients 255,959 -> 259,370; 32 clients 263,120 -> 259,111.
+
 ## Storage format 5, cand/a356-17: distinct entries not compared, the lazy rows' run kept (2026-12-08, agent 356)
 
 HANDOFF "Storage format 5: a unique index's entries not compared in each_picked_cols; the lazy

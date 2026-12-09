@@ -33503,6 +33503,15 @@ format 4's alone), format 5 not.
 check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALYZE +8.2%, the rest as
 `cand/a356-9` below. The default stays off.
 
+**Two corrections to the flip table (2026-12-09):**
+- Format 5's bulk DELETE +21.8%: the key allocated per row in `SstWriter::add_row` (agent 351's fix,
+  `5769f373bc`) was about 1.3 points of it, not about 2.3. The fix measured -1.0% of the DELETE
+  (4.330 -> 4.288 G, plain dist). The rest is the rewrite's column encode.
+- A table made by `CREATE TABLE AS` (or any one commit's run) never reaches column blocks: the run
+  goes to L1 as it was written, in row blocks, until a compaction takes its files, which for a
+  table only read is never. Format 5's gains and costs apply to tables written through the
+  memtable and compacted.
+
 **`cand/a356-17`** (plain dist, **r42** on `b083147586`; a unique index's entries not compared, the
 lazy rows' run kept): range reads through an index with format 5, 1,000 rows -12.4%, 100 rows
 -6.6% (keyed reads with no waits). Against format 4 they are now level in pgbench's cells (r1000
@@ -33672,6 +33681,140 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## A parallel scan's rows read in place find only the columns the scan reads (`cand/a356-18`, agent 356)
+
+Measured on origin's `b83a346ff4`; handed in rebased onto `d39153837a`. The commits since touch
+`exec/parscan.rs` (agent 362's lever 1 and width check: `ParScan`'s `flat`, `makes_flat`,
+`next_flat`, nothing in `LazyBuf`) and `tests/parallel_scan.rs`. The rebased tree passed
+`cargo check --all-targets --features powerloss`. Builds, plain dist: **h23** that head, **r45**
+this candidate.
+BENCH "A wide row's columns found in place, cand/a356-18" has every cell. Agent 362's scouting
+pass (`cand/a362-18`) had a 50-column scan at 2.8x pgrust:
+`SELECT sum(c37), count(c50), max(c2) FROM wide`, 200,000 rows of integers and strings
+alternately, roll 0.934 G, PostgreSQL 0.559 G, pgrust 0.331 G. Agents 362 and 352 agreed who
+changes which function before anything was built.
+
+**Where it was** (h22, `instructions:u -c 4000003`, LBR; 99.8% in the scan's workers, a
+parallel seq scan under a partial aggregate):
+- `parscan::LazyBuf::read`, 47.8% self. A worker's read of each row in place (`Lazy`) walked
+  every column up to the last one the scan reads (all 50: `c50`), with a `cols::skip` and a
+  stored offset per column. It also cleared every column's two `OnceCell`s, about 100 writes a
+  row, where 3 columns are read.
+- `partial_row`, 19.8%: the partial aggregate's own work (agent 362's).
+- The 3 values' decode (`Lazy::decode`, `row::decode_value`, `row::text`, the cells' init and
+  drops) about 16%, the fill about 8%.
+- PostgreSQL deforms up to the last attribute read at about 10-20 instructions an attribute, with
+  no per-attribute state to clear.
+
+**What changed** (`exec/parscan.rs`):
+- `LazyBuf` holds `wanted`, the columns below `upto` the scan reads, when it doesn't read all of
+  them (`LazyBuf::new`).
+- `LazyBuf::find_wanted` (`#[inline(never)]`) is `read`'s walk then:
+  - each wanted column is stepped to over the run before it in one `cols::skip_cols` call (agent
+    352's table-driven skip), and its offset noted;
+  - the last stored one is stepped over too, so a row cut short in it fails in `read`, as the
+    whole walk's did (agent 362's condition);
+  - only the wanted columns' cells and numbers are cleared, and the key's cell.
+- A column the scan doesn't read is never looked up by its offset: `Lazy::decode`, `text` and
+  `num` check `i < upto && needed(i)` first. Its cell can only ever hold NULL, its value in every
+  row, so a cell left from an earlier row is right. A plain `debug_assert!` checks it.
+- A scan that reads every column runs `read`'s walk as it was.
+
+**Measured** (r45 against h23, two alternating pairs, exact instructions):
+- `wide_scan`: 0.92282 -> 0.75022 G, **-18.70 / -18.69%**.
+- **The narrow cell, every column of a 4-column table read: +0.30 / +0.30%** (2.98374 ->
+  2.99270 G). Its rows go `read`'s walk as it was. The cost is the per-row choice of walk:
+  about 9 instructions a row of about 3,000, the branch and three more stack accesses in `read`
+  (41 against 38). `read` is out of line in both builds, so no inline hint recovers it.
+  - A first form with the walk inline in `read` was -20.5% / +0.60%.
+  - Choosing the walk once per scan would mean monomorphizing the three callers' loops
+    (`run_rows_in` twice, `partial_row`). Agent 362 chose to take the +0.3% instead.
+- The 22, the bulk script and the TPC-H-data reads, switch off and on: level.
+  - The switch off's q21 was -0.37 / -0.44%.
+  - Format 5's `create_index` read +0.70 / +1.17% in the pairs. Three more alternating runs of
+    it read h23 2.954 / 2.967 / 2.928 G against r45 2.951 / 2.967 / 2.944 G: +0.14% on the
+    means, inside the step's own 1.3% spread.
+
+**Tests.** `parallel_scan::wide_rows_read_in_place_match_serial` checks a 31-column table's
+partial aggregate, grouped aggregate and two filtered scans, against the serial scan:
+- with a column added after rows were stored, so rows of two stored widths, the older ones'
+  value its default;
+- with long strings in a column the scans read.
+
+A table that may hold values stored out of line or compressed never reaches the workers
+(`sizing::reads_tracked` in `start_parallel`), so `LazyBuf`'s out-of-line branch, unchanged,
+isn't reachable there.
+
+**Checks** on this code (`caa902dc5d` on `b83a346ff4`):
+- The new test, the `exec::` unit tests and all of `parallel_scan`, switch off and on, and
+  clippy: pass.
+- Quick-check (`QC_CHECKED=1`) with the switch off: 398 tests in the 5 binaries it picks,
+  regress, isolation, pg_dump (14,609), crash seeds 1-3 x 2. Pass.
+- Quick-check with the switch on (the diagnostic commit): 462 tests in 21 binaries, the same
+  stages. Pass.
+- With the switch on: `disk_full`, the full-disk power cut with column blocks and the L0 merge's.
+  Pass.
+- `tools/crash-binary.py` on r45 with `ROLL_COLBLOCKS=1`: seeds 1-5, `--power drop` seeds 1-5 and
+  `--kinds rewrite` seeds 1-5. Pass.
+
+**Left:**
+- (b) a faster skip of a run of columns, in `cols::skip_cols` (agent 352's).
+- (c) `partial_row`'s own per-row cost, about 20% of `wide_scan` (agent 362's).
+- The format 5 form of this read (mine, with agent 362's OK on its lines): a partial aggregate
+  over column blocks takes only the columns it reads from the blocks, instead of making whole
+  rows (`ColDir::rows_into`) and walking them. Format 5 is +2.3% on this query today.
+
+## The connection's socket wait: a pause between the spin's looks, measured and dropped (agent 356)
+
+The wait spin is `server::spin_read`, behind `IdleRead::spin` (agent 180's modes). After a
+message, a connection thread polls its socket for up to 50 µs while a quarter of the cores are
+free, before it sleeps in its read. BENCH "The connection's socket wait" has the cells.
+
+**What the spin costs** (h22, plain dist on `b083147586`, select-only `-M prepared`, scale 32,
+against PostgreSQL 18.6, lane A, 4 server CPUs):
+- **At 1 client**, roll's polling is about a third of the server's cycles: 33-42 `recvfrom`s a
+  transaction. That's about +50k kernel instructions (syscall entry and exit with the BHB clear,
+  docker's seccomp and AppArmor on every call, the socket lock, `tcp_recvmsg`) and about +10k
+  user instructions a transaction (`IdleRead::read`'s loop, `clock_gettime`).
+- **What it buys is latency:** roll runs 2.3-2.6x PostgreSQL's 1-client tps (24-26k against
+  9-12k), at a lower CPU per transaction (35-41 µs against 64-73).
+- **At 8 clients** it rarely runs (`QUARTER_CORES` is 1 on 4 CPUs): 1.2-1.4 `recvfrom`s a
+  transaction.
+- PostgreSQL tries one non-blocking `recv`, then sleeps in `WaitEventSetWait` (`epoll_wait` on
+  the socket and its latch): 2.0 `recvfrom`s a transaction. It never spins.
+- Agent 351's note: TPC-B's exact counts rise as tps falls because of this polling, 5.0-5.6k
+  user instructions a transaction at 32 clients.
+
+**Tried and dropped: a 1 µs pause between `recv`s** (`spin_read` alone; h23 = `b83a346ff4`
+against r44 = it plus the pause, two pairs, the second under about 2 cores of foreign load):
+
+| select-only, 1 client | pair 1 | pair 2 |
+|---|---|---|
+| recvfrom / txn | 44.4 -> 14.3 | 30.5 -> 11.1 |
+| kernel instructions / txn | 89.3k -> 42.1k | 67.9k -> 37.1k |
+| user instructions / txn | 44.4k -> 56.9k | 43.5k -> 52.3k |
+| CPU / txn (µs) | 41.9 -> 43.7 (+4%) | 51.7 -> 45.5 (-12%) |
+| p50 / p99 (µs) | 38 / 87 -> 41 / 103 | 50 / 107 -> 43 / 82 |
+
+TPC-B, connection threads' exact instructions a transaction: 1 client 392k -> 483k (+23%), 8
+clients 256k -> 259k, 32 clients 263k -> 259k.
+
+**Why it can't win:** the spin holds the core for its whole window whether it loops on `recv` or
+on PAUSE. Fewer syscalls cut kernel instructions, but not CPU time; the pause loop's clock reads
+add user instructions, and a message that lands mid-pause waits for it. **The spin's cost is
+the window itself, not the syscalls in it.** Don't propose a back-off again.
+
+**Left: an adaptive window** (a design note, not built). Spin only up to about the client's recent
+reply gap (a few observed gaps, plus a margin) rather than a flat 50 µs, and stop spinning after
+a run of waits that went past the window.
+- What it can win is the window's CPU at low client counts. At 1 client that's the third of the
+  server's cycles the polling takes: about 12-15 µs of the 35-52 µs CPU per transaction measured
+  above.
+- It must keep the latency the spin buys (p50 38-50 µs, p99 82-107 µs at 1 client).
+- The gate would be select-only and TPC-B at 1, 8 and 32 clients: CPU per transaction, p50 and
+  p99, recvfrom per transaction. Exact counts are no measure of it, since they move with the
+  wait.
 
 ## Storage format 5: a unique index's entries not compared in each_picked_cols; the lazy rows' run kept (`cand/a356-17`, agent 356)
 
