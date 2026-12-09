@@ -62,7 +62,7 @@ struct World {
 async fn world() -> World {
     let a = app(A);
     let reach = Arc::new(Reach::default());
-    let acme = a.code.create_org_owner("acme", "Acme").unwrap();
+    let acme = a.code.create_org_owner("acme", "Acme", false).unwrap();
     let mut ids = BTreeMap::new();
     for (name, display) in [("ana", "Ana"), ("bo", "Bo")] {
         let id = a.code.create_user_owner(name, display).unwrap().unwrap();

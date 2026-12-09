@@ -140,18 +140,19 @@ impl Code {
     }
 
     /// Whether `name` could be a new org's owner: `Unprocessable` when it isn't a valid owner name
-    /// or is reserved, `Conflict` when an owner has it.
-    pub fn check_org_owner_name(&self, name: &str) -> Result<String> {
-        let n = names::owner(name).map_err(|(_, msg)| Error::Unprocessable(msg))?;
+    /// or is reserved (roll's own names are the `operator`'s), `Conflict` when an owner has it.
+    pub fn check_org_owner_name(&self, name: &str, operator: bool) -> Result<String> {
+        let n = names::owner_as(name, operator).map_err(|(_, msg)| Error::Unprocessable(msg))?;
         if self.db.owner(&n)?.is_some() {
             return Err(Error::Conflict(format!("{n} is taken")));
         }
         Ok(n)
     }
 
-    /// The roll code owner of a new org (kind `org`): its id.
-    pub fn create_org_owner(&self, name: &str, display_name: &str) -> Result<String> {
-        let name = self.check_org_owner_name(name)?;
+    /// The roll code owner of a new org (kind `org`): its id. One of roll's own names (the
+    /// operator's) takes the others that no owner has as its redirects.
+    pub fn create_org_owner(&self, name: &str, display_name: &str, operator: bool) -> Result<String> {
+        let name = self.check_org_owner_name(name, operator)?;
         let o = Owner {
             id: new_id("own"),
             display_name: Some(display_name.trim()).filter(|d| !d.is_empty()).unwrap_or(&name).chars().take(100).collect(),
@@ -166,17 +167,27 @@ impl Code {
         if !self.db.insert_owner(&o)? {
             return Err(Error::Conflict(format!("{} is taken", o.name)));
         }
+        self.redirect_roll_own(&o.id, &o.name)?;
         Ok(o.id)
+    }
+
+    /// When owner `id` is named one of roll's own names, the others that no owner has lead to it.
+    fn redirect_roll_own(&self, id: &str, name: &str) -> Result<()> {
+        if names::ROLL_OWN.contains(&name) {
+            let others: Vec<&str> = names::ROLL_OWN.iter().copied().filter(|n| *n != name).collect();
+            self.db.redirect_free_names(id, &others)?;
+        }
+        Ok(())
     }
 
     /// Rename owner `id` (an org's, renamed in the workspace): its old name leads to it, and its
     /// repos' old full names answer where they are now.
-    pub fn rename_owner(&self, id: &str, name: &str) -> Result<()> {
-        let n = names::owner(name).map_err(|(_, msg)| Error::Unprocessable(msg))?;
+    pub fn rename_owner(&self, id: &str, name: &str, operator: bool) -> Result<()> {
+        let n = names::owner_as(name, operator).map_err(|(_, msg)| Error::Unprocessable(msg))?;
         if !self.db.rename_owner(id, &n)? {
             return Err(Error::Conflict(format!("{n} is taken")));
         }
-        Ok(())
+        self.redirect_roll_own(id, &n)
     }
 
     /// How many repos owner `id` holds.

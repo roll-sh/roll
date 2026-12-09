@@ -469,7 +469,7 @@ async fn an_orgs_roles_reach_its_repos_per_request_and_a_repo_moves_in() {
     let a = app(None);
     let ada = a.code.create_user_owner("ada", "Ada").unwrap().unwrap();
     let bob = a.code.create_user_owner("bob", "Bob").unwrap().unwrap();
-    let acme = a.code.create_org_owner("acme", "Acme").unwrap();
+    let acme = a.code.create_org_owner("acme", "Acme", false).unwrap();
     let reach = Arc::new(Reach(Mutex::new(BTreeMap::new())));
     let set = |user: &str, repos: Option<RepoPermission>, manages: bool| {
         reach.0.lock().unwrap().insert(user.into(), Orgs(Arc::new(BTreeMap::from([(acme.clone(), OrgAccess { repos, manages })]))));
@@ -516,11 +516,28 @@ async fn an_orgs_roles_reach_its_repos_per_request_and_a_repo_moves_in() {
     assert_eq!(as_person("bob", "GET", notes.clone(), None).await.0, StatusCode::NOT_FOUND, "base none, on the next request");
     let (_, page, _) = as_person("bob", "GET", "/v1/code/owners/acme".into(), None).await;
     assert_eq!(page["repos"], json!([]), "{page}");
-    a.code.rename_owner(&acme, "acme-inc").unwrap();
+    a.code.rename_owner(&acme, "acme-inc", false).unwrap();
     let (s, _, to) = as_person("ada", "GET", "/v1/code/owners/acme".into(), None).await;
     assert_eq!((s, to.as_deref()), (StatusCode::MOVED_PERMANENTLY, Some("/v1/code/owners/acme-inc")));
     let (s, _, to) = as_person("ada", "GET", notes.clone(), None).await;
     assert_eq!((s, to.as_deref()), (StatusCode::MOVED_PERMANENTLY, Some("/v1/code/repos/acme-inc/notes")));
+}
+
+/// roll's own names (`roll`, `rollsh`, `roll-sh`) are reserved for everyone but the operator, whose
+/// org takes one and leads the others to it.
+#[tokio::test]
+async fn roll_own_names_are_the_operators_and_lead_to_its_org() {
+    let a = app(Some(PROFILE_ADMIN));
+    let (_, v) = a.req("GET", "/v1/code/names/roll", None, None).await;
+    assert_eq!((v["available"].as_bool(), v["reason"].as_str()), (Some(false), Some("reserved")), "{v}");
+    let (_, v) = a.req("GET", "/v1/code/names/roll", None, Some(PROFILE_ADMIN)).await;
+    assert_eq!(v["available"].as_bool(), Some(true), "{v}");
+    assert!(a.code.create_org_owner("roll", "roll", false).is_err(), "not someone else's org");
+    a.code.create_org_owner("roll", "roll", true).unwrap();
+    for old in ["roll-sh", "rollsh"] {
+        let (s, v) = a.req("GET", &format!("/v1/code/owners/{old}"), None, None).await;
+        assert_eq!((s, v["redirect"].as_str()), (StatusCode::MOVED_PERMANENTLY, Some("roll")), "{old}: {v}");
+    }
 }
 
 // ── profiles ──
@@ -995,7 +1012,7 @@ async fn an_orgs_page_names_only_the_members_who_chose_to_be_named() {
     let a = app(None);
     let owner = |name: &str| a.code.create_user_owner(name, name).unwrap().unwrap();
     let (zed, bob, cat, dan) = (owner("zed"), owner("bob"), owner("cat"), owner("dan"));
-    let acme = a.code.create_org_owner("acme", "Acme").unwrap();
+    let acme = a.code.create_org_owner("acme", "Acme", false).unwrap();
     // Zed owns the org and Cat is in it, both privately; Bob shows he's in it. Dan isn't in it.
     let members = vec![("usr_cat", cat.clone(), false, false), ("usr_bob", bob.clone(), false, true), ("usr_zed", zed.clone(), true, false)];
     a.code.set_org_reach(Arc::new(Reach { acme: acme.clone(), members }));
