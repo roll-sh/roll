@@ -636,7 +636,7 @@ impl AuditDeliver {
 /// own CA, as one built per call did. Dropped once unused for [`TRUSTING_IDLE`]; [`TRUSTING_MAX`]
 /// at most (the least recently used goes first).
 #[derive(Default)]
-pub(crate) struct Trusting(parking_lot::Mutex<std::collections::HashMap<[u8; 32], (reqwest::Client, std::time::Instant)>>);
+pub(crate) struct Trusting(std::sync::Mutex<std::collections::HashMap<[u8; 32], (reqwest::Client, std::time::Instant)>>);
 
 const TRUSTING_IDLE: Duration = Duration::from_secs(10 * 60);
 const TRUSTING_MAX: usize = 64;
@@ -647,7 +647,7 @@ impl Trusting {
         use sha2::Digest as _;
         let key: [u8; 32] = sha2::Sha256::digest(pem.as_bytes()).into();
         let now = std::time::Instant::now();
-        let mut m = self.0.lock();
+        let mut m = self.0.lock().unwrap_or_else(|p| p.into_inner());
         m.retain(|_, (_, used)| now.duration_since(*used) < TRUSTING_IDLE);
         if let Some((client, used)) = m.get_mut(&key) {
             *used = now;
@@ -665,7 +665,7 @@ impl Trusting {
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.0.lock().len()
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 }
 
