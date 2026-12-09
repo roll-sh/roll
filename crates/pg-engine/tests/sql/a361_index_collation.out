@@ -375,6 +375,45 @@ Limit  (cost=0.28..4.31 rows=3 width=11)
         ->  Index Only Scan using a361x_t_y on a361x_t  (cost=0.28..145.27 rows=3000 width=3)
 -- EXPLAIN
 
+> EXPLAIN SELECT y, c FROM (SELECT y, count(*) AS c FROM a361x_t GROUP BY y) s ORDER BY y
+QUERY PLAN:text
+Sort  (cost=70.34..70.64 rows=120 width=11)
+  Sort Key: a361x_t.y COLLATE "en-x-icu"
+  ->  HashAggregate  (cost=65.00..66.20 rows=120 width=11)
+        Group Key: a361x_t.y
+        ->  Seq Scan on a361x_t  (cost=0.00..50.00 rows=3000 width=3)
+-- EXPLAIN
+
+> SELECT y, c FROM (SELECT y, count(*) AS c FROM a361x_t GROUP BY y) s ORDER BY y LIMIT 4
+y:text | c:int8
+a0 | 25
+A1 | 25
+a10 | 25
+A11 | 25
+-- SELECT 4
+
+> SET enable_hashagg = off
+-- SET
+
+> EXPLAIN SELECT y, c FROM (SELECT y, count(*) AS c FROM a361x_t GROUP BY y) s ORDER BY y
+QUERY PLAN:text
+GroupAggregate  (cost=0.28..161.47 rows=120 width=11)
+  Group Key: a361x_t.y
+  ->  Index Only Scan using a361x_t_y on a361x_t  (cost=0.28..145.27 rows=3000 width=3)
+-- EXPLAIN
+
+> EXPLAIN SELECT y, c FROM (SELECT y, count(*) AS c FROM a361x_t GROUP BY y OFFSET 0) s WHERE c > 20 ORDER BY y
+QUERY PLAN:text
+Subquery Scan on s  (cost=0.28..162.97 rows=40 width=11)
+  Filter: (s.c > 20)
+  ->  GroupAggregate  (cost=0.28..161.47 rows=120 width=11)
+        Group Key: a361x_t.y
+        ->  Index Only Scan using a361x_t_y on a361x_t  (cost=0.28..145.27 rows=3000 width=3)
+-- EXPLAIN
+
+> RESET enable_hashagg
+-- RESET
+
 > SELECT DISTINCT y FROM a361x_t ORDER BY y LIMIT 3
 y:text
 a0

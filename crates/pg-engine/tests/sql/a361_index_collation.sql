@@ -73,6 +73,13 @@ EXPLAIN SELECT DISTINCT y FROM a361x_t;
 EXPLAIN SELECT y, count(*) FROM a361x_t GROUP BY y;
 EXPLAIN SELECT y, count(*) FROM a361x_t GROUP BY y ORDER BY y;
 EXPLAIN SELECT y, count(*) FROM a361x_t GROUP BY y ORDER BY y LIMIT 3;
+-- A subquery's grouping in its index's order, for the query above.
+EXPLAIN SELECT y, c FROM (SELECT y, count(*) AS c FROM a361x_t GROUP BY y) s ORDER BY y;
+SELECT y, c FROM (SELECT y, count(*) AS c FROM a361x_t GROUP BY y) s ORDER BY y LIMIT 4;
+SET enable_hashagg = off;
+EXPLAIN SELECT y, c FROM (SELECT y, count(*) AS c FROM a361x_t GROUP BY y) s ORDER BY y;
+EXPLAIN SELECT y, c FROM (SELECT y, count(*) AS c FROM a361x_t GROUP BY y OFFSET 0) s WHERE c > 20 ORDER BY y;
+RESET enable_hashagg;
 SELECT DISTINCT y FROM a361x_t ORDER BY y LIMIT 3;
 DROP TABLE a361x_t;
 DROP COLLATION a361x_ci;
