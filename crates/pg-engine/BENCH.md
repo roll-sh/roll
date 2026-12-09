@@ -6797,6 +6797,36 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## Sorts and groupings, round 36: a sorted grouping's keys under their collations (2026-12-08, agent 362)
+
+HANDOFF "Sorts and groupings, round 36" has what it means: a correctness fix, measured for
+its cost. Plain dist builds, G user instructions a statement, alternated twice in one hold,
+lane C at 1.3 foreign cores: **b38** `cand/a362-28`'s tip (`6f2aded7e7`), **n39** the fix on
+it. Results equal in every cell.
+
+| statement | b38 | n39 | |
+|---|---|---|---|
+| `SELECT a ... ORDER BY a OFFSET 999999` | 2.2181 | 2.2181 | +0.00% |
+| `SELECT b ... ORDER BY b OFFSET 999999` | 3.6634 | 3.6634 | +0.00% |
+| `count(DISTINCT b)` | 5.2363 | 5.2363 | +0.00% |
+| groups by a text column | 0.8607 | 0.8608 | +0.01% |
+| the 100,000 groups | 1.4476 | 1.4464 | -0.09% |
+| the window query | 7.3622 | 7.3578 | -0.06% |
+| a sorted ROLLUP over 1M rows (`enable_hashagg = off`, `GROUP BY ROLLUP (a % 1000, a % 7)`) | 7.2309 | 7.2355 | +0.06% |
+| a correlated SubPlan's grouping with `string_agg(t, ',' ORDER BY t)`, 20,000 runs | 0.9760 | 0.9824 | +0.66% |
+| a correlated SubPlan's grouping with `count(DISTINCT v)`, 20,000 runs | 0.9186 | 0.9286 | +1.09% |
+
+TPC-H SF1's 22 (a warm-up pass, each query in its own window): 65.374 -> 65.368 G, every
+result hash equal; q18 +0.14%, q20 +0.13%, q13 -0.36%, the rest within 0.1%.
+
+The two correlated cells run a one-row sorted grouping over a text key 20,000 times, 46,000
+instructions a run: +300 and +500 a run. Of those, 100 are `AggNode::lt_of` (a profile pair,
+9,500 samples an arm); the rest is in no function above the profile's noise.
+
+**The build before** (n38: the orderings found at every run, a sort key made to be
+compared): the first correlated cell +2.45% (1,200 instructions a run), the second +0.41%,
+the 22 +0.06% with q13 +0.73%.
+
 ## Sorts and groupings, round 35: an aggregation reads a sequential scan's rows a batch at a time (2026-12-08, agent 362)
 
 HANDOFF "Sorts and groupings, round 35" has what it means. Plain dist builds, G user

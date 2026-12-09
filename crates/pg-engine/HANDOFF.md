@@ -30856,6 +30856,111 @@ part's processes each run once were not measured on PostgreSQL and are not count
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
 
+## Sorts and groupings, round 36: a sorted grouping's keys under their collations; the key a subtotal shows (`cand/a362-29`, agent 362)
+
+`cand/a362-29`: one code commit and this section; BENCH "Sorts and groupings, round 36" has
+the table. Agent 361 found the first of it: with `enable_hashagg = off`, `SELECT x, count(*),
+string_agg(x, ',') FROM t GROUP BY x ORDER BY x` over a column under a nondeterministic
+collation gave `ABC | 2 | ABC,abc` where PostgreSQL 18.6 gives `abc | 2 | abc,ABC`.
+
+**1. A sorted grouping's keys were ordered by their bytes.** Every sort below a grouping
+(the presort for DISTINCT / ordered aggregates, the planner's presort, the incremental and
+streamed sorts, the groups' output order, grouping sets' phases) built its keys with
+`SortKey::using` unset, and `nodes::compare_values` then compares by `cmp_total`. PostgreSQL's
+Sort below a GroupAggregate orders a key under its collation. What showed, on 173 of the first
+470 lines of the golden script's results: the groups in byte order; a group's rows in it (`string_agg`,
+float sums); of values a nondeterministic collation finds equal, another one shown for the
+group; and under ROLLUP / GROUPING SETS **wrong groups**: sorted by bytes, `ABC` and `abc`
+aren't next to each other, so each got its own subtotal (20 rows where 18.6 gives 17). An
+enum key came in its labels' order, not the type's.
+
+**What changed** (`exec/agg.rs`, `exec/groupsets.rs`; the binder and the plans untouched).
+- `agg::coll_lt(e, below, ctx)`: the "less than" a sort on `e` orders by. A key the binder
+  marked with its collation (a nondeterministic one: `Binder::nondeterministic_key`) by the
+  mark; a bare column of the grouping's input `below` by the column's collation as the
+  planner traces it (`binder::optimize::output_collation`: through projections, groupings,
+  joins, a set operation's first arm, to a table's column), when it doesn't sort by bytes; an
+  enum by its type's "<". None: `using` stays unset, and the sorts keep their packed keys.
+- `agg::group_sort_key`: every grouping sort key is made by it (nine sites in agg.rs, two in
+  groupsets.rs), **without the binder's mark on the key's expression**. With the mark the
+  sort took the key for a computed value and put a copy of it after every tuple's columns:
+  `Disk: 440kB` where 18.6 shows 376kB for 16,800 rows, so runs ended elsewhere and equal
+  keys merged in another order (the value a group showed differed once the sort spilled).
+  That part was there before, for nondeterministic keys.
+- `AggNode::lt_of` keeps each input column's ordering on the node; a column whose type
+  neither collates nor is an enum is never asked. `is_group_key` compares a sort key with a
+  grouping expression's without making one.
+- Why not in the binder: marking a deterministic ICU key as the nondeterministic ones are
+  was tried (one condition in `nondeterministic_key`) and refused by agent 361: several
+  planner rules read the mark as "nondeterministic" (HAVING moved to WHERE, DISTINCT's path,
+  `distinct_on_unsafe`, `window_unsafe`, `output_collation`'s Agg arm, join paths).
+
+**2. The key a subtotal shows** (older, and apart from collations). nodeAgg projects every
+grouping set's group from `grp_firstTuple`, the first tuple of the finest set's current
+group. So a subtotal shows the key as the first row of its **last finer group** has it: of n
+= 1.0, 1.00, 1.000, 1.0000 with y = 1, 2, 3, 3 under `ROLLUP (n, y)`, the row of n alone is
+`1.000 | | 4`. The engine showed the group's first row's, `1.0`. `GroupingSetsNode::phase_row`
+now gives a coarser set's continuing group the new finest group's key values, in place (no
+vector made). It shows only for keys whose equal values look different: numerics, intervals,
+strings under a nondeterministic collation.
+
+**Checks.** Golden `a362_group_collation`, recorded from PostgreSQL 18.6, 64 statements: a
+nondeterministic ICU collation, a deterministic one (`"en-x-icu"`), an enum; the groups'
+order, the value shown, the rows' order (`string_agg`, md5 of it) under GroupAggregate, with
+two keys, DESC, expression keys, DISTINCT and ordered aggregates, ROLLUP / CUBE / GROUPING
+SETS, sorted runs at 64 kB, the key's collation reached through a subquery and a join;
+numerics under ROLLUP of two and three keys, GROUPING SETS and CUBE for the subtotal; and, as
+agent 361 asked, EXPLAIN with costs over an indexed, analysed ICU column of GROUP BY,
+DISTINCT and three HAVING forms (`y = ..`, `upper(y) = ..`, `y <> ..`), so a planner rule
+taking such a key for a nondeterministic one would show as a plan difference. Checked quick-check on `34dae26340` (the code with the golden's
+first 59 statements, on `cand/a362-28`'s tip, whose tree is origin `409095b003`'s), compiled
+in its own run (1610 s): all ok (455 tests in 10 binaries, the same under `verify-checked`,
+regress 51148/51150 with none newly differing, isolation 1647/1648, pg_dump 14609). Origin
+then took `cand/a361-20` (a grouping under an ORDER BY runs in the form its plan has), which
+meets this change: on the commit replayed onto `d39153837a`, not quick-checked again, the
+compile check, this golden, agent 361's sixteen goldens (recorded again from 18.6),
+`a362_agg_batches` and the lib's aggregation tests pass. The
+golden then grew by five statements for two mutants that passed it (below); it was recorded
+again and passes, the code unchanged. Mutants, each failing the golden: a bare column's
+collation not looked for; a marked key's not used; an enum ordered by its labels; the
+binder's mark left on the sort key; grouping sets sorted by bytes; a subtotal keeping its
+first row's key; the node's kept ordering given for any column. Two passed it as first
+written. The enum one: a plain `GROUP BY m` takes the planner's own key in the stream and
+never asks; what asks is a grouping by an enum with an ordered or DISTINCT aggregate, and
+grouping sets over one (both wrong before the change too). The kept ordering: no grouping
+asked two columns with different orders; `GROUP BY y, m` and `GROUP BY m, y` with a sorting
+aggregate do.
+
+**Measured** (BENCH; plain dist b38 = `cand/a362-28`'s tip against n39). Text and integer
+sorts and groupings 0.00% to +0.01%, the 100,000 groups -0.09%, a sorted ROLLUP over 1M rows
++0.06%, TPC-H SF1's 22 65.374 -> 65.368 G with every hash equal (largest +0.14%). A
+correlated SubPlan whose sorted grouping runs 20,000 times: +0.66% (an ordered aggregate) and
++1.09% (`count(DISTINCT)`), 300 to 500 instructions a run of 46,000. A profile pair puts 100
+of them in `AggNode::lt_of` (the text key is asked a few times a run: a borrow, a search of
+the kept columns, an Arc's clone); nothing else is above the profile's noise, and the build
+before, which did more a run, read +0.41% on the second cell, so part is layout. Accepted by
+the coordinator as a correctness fix's cost. **A later cut:** keep the grouping keys'
+orderings by key index (an array read a hit), for perhaps 60 of the 100. The first build,
+which found the orderings at every run and made a key to compare it, read +2.45% on the
+first cell and +0.06% on the 22.
+
+**Left.**
+- A computed key the binder doesn't mark (`GROUP BY lower(y)` over a deterministic ICU
+  column) is still sorted by bytes: the groups in another order than 18.6's, no value wrong.
+  The clean carrier is a sort collation a key on the Agg / Distinct plan (`Binder::
+  collated_key`), a wide edit (agent 361).
+- A DISTINCT aggregate that isn't the presorted one sorts its own values (`agg::Distinct::
+  cmp`): an enum's by label, a bare ICU column's by bytes. `SELECT n, string_agg(DISTINCT y,
+  ','), array_agg(DISTINCT m) .. GROUP BY n` gives `{happy,ok,sad}` where 18.6 gives
+  `{sad,ok,happy}`.
+- Not this file's: `SELECT DISTINCT y`, UNION, INTERSECT and a merge join over a
+  deterministic ICU column give 18.6's rows in byte order (`exec/nodes.rs` builds those keys
+  from the columns' types, which carry no collation), and EXPLAIN's `Sort Key` lacks the
+  `COLLATE` 18.6 prints for the first two. Probed on the base: order only, no value wrong.
+- The planner's choice between GroupAggregate and hashing under an ORDER BY (round 35's
+  first difference) is agent 361's fix; it guarded nondeterministic keys around this bug and
+  can drop that guard now.
+
 ## Sorts and groupings, round 35: an aggregation reads a sequential scan's rows a batch at a time, of the columns it reads (`cand/a362-27`, agent 362)
 
 `cand/a362-27`: two code commits and this section; BENCH "Sorts and groupings, round 35" has
