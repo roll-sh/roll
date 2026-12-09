@@ -664,6 +664,14 @@ behind the `Apps` trait:
     `signed_in: true`, the bypass secret's `bypass_sha256`, the preview key's `key_sha256`
     (`null`: none), `untrusted` (the code is a fork's) and its webhook URLs (`webhooks`). Hashes
     only, never a secret (`Target::apps_access`).
+  - Every deploy also says `untrusted` at the top, whatever the preview's access: a public
+    preview sends no `access`, and roll apps treats a `pv-` environment that was never told as
+    untrusted (a fork's: no OIDC tokens from roll's issuer, no service worker, no data seeded from
+    production). A roll apps that predates the field refuses it (`unknown field untrusted`), and
+    the environment is made without it, as for `report`, `preview_host`, `closed_by` and
+    `scheduled` (`droppable`, which reads roll apps' refusal whatever else it lists). A change
+    whose trust drops at the same head (still approved to run) is deployed again at once saying
+    so: its trust is part of what a deploy to roll apps compares, and the discover pass wakes it.
   - Every variable of a link to a branched resource comes from the branch, under roll apps'
     names (a stream's `KAFKA_BROKERS`/`KAFKA_USERNAME`/`KAFKA_PASSWORD`, a bucket's
     `AWS_ENDPOINT_URL`, a search cluster's `ELASTICSEARCH_API_KEY` or `OPENSEARCH_URL`/

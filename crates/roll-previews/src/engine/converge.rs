@@ -861,6 +861,10 @@ impl Engine {
                 + &maker.as_deref().filter(|_| on_apps).map(|m| format!("m{m}")).unwrap_or_default()
                 // Crons on their schedule or not: roll apps' environment is told again.
                 + if s.crons && on_apps { "k" } else { "" }
+                // Whether the code is a fork's: roll apps keeps it on the environment (what its
+                // instances may ask roll's issuer for, a template's data), so a change that lost
+                // its trust is deployed again saying so, whatever the project allows production.
+                + if on_apps && !r.trusted { "u" } else { "" }
                 + &rebuilt;
             let was = self.store.service_config(&r.id, &spec.name)?;
             let config_moved = was.as_deref() != Some(fingerprint.as_str());
