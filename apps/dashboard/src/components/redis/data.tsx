@@ -434,7 +434,7 @@ function KeyValue({
             onClick={() => setConfirmDelete(true)}
             title="Delete key"
             aria-label="Delete key"
-            className="p-1 text-subtle hover:text-danger"
+            className="min-h-6 min-w-6 p-1 text-subtle hover:text-danger"
           >
             <Trash2 className="size-3.5" />
           </button>
@@ -723,7 +723,7 @@ function Console({ api, name, prefill }: { api: Api; name: string; prefill: { li
             spellCheck={false}
             autoComplete="off"
             aria-label="Redis command"
-            className="min-w-0 flex-1 bg-transparent font-mono text-[12px] outline-none placeholder:text-subtle"
+            className="min-h-6 min-w-0 flex-1 bg-transparent font-mono text-[12px] outline-none placeholder:text-subtle"
           />
           <button type="submit" disabled={running || !line.trim()} className={primary}>
             {running ? (

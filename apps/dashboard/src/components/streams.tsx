@@ -526,7 +526,7 @@ function ConnectPanel({ detail, busy, run, onSecret }: { detail: StreamDetail; b
                     run("delete-key", () => streams.deleteKey(detail.id, k.username));
                   }
                 }}
-                className="p-0.5 text-subtle opacity-0 transition group-hover:opacity-100 hover:text-danger"
+                className="min-h-6 min-w-6 p-0.5 text-subtle opacity-0 transition group-hover:opacity-100 hover:text-danger"
                 title="Revoke"
               >
                 <Trash2 className="size-3.5" />
@@ -683,7 +683,7 @@ function TopicView({ streamId, name, busy, run }: { streamId: string; name: stri
             onClick={async () => {
               if ((await confirmAction(`Delete topic ${name} and its data?`))) run("delete-topic", () => streams.deleteTopic(streamId, name));
             }}
-            className="inline-flex items-center gap-1.5 text-[12px] text-subtle hover:text-danger"
+            className="inline-flex min-h-6 items-center gap-1.5 text-[12px] text-subtle hover:text-danger"
           >
             <Trash2 className="size-3.5" /> Delete
           </button>

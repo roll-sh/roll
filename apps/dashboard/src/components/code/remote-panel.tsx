@@ -277,7 +277,7 @@ function GithubAccess() {
   }, []);
   if (!url) return <span className="text-[12px] text-subtle">Give roll&apos;s GitHub App access to it again on GitHub.</span>;
   return (
-    <a href={url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[12px] text-accent hover:underline">
+    <a href={url} target="_blank" rel="noreferrer" className="inline-flex min-h-6 items-center gap-1 text-[12px] text-accent hover:underline">
       Give roll&apos;s App access on GitHub <ArrowUpRight className="size-3.5" />
     </a>
   );

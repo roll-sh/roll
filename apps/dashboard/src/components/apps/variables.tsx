@@ -410,7 +410,7 @@ export function VariablesTab({
                   {own && !v.sealed && !gone && (
                     <button
                       onClick={() => toggle(setSealing, v.name)}
-                      className={`p-1 hover:text-fg ${sealing.has(v.name) ? "text-accent" : "text-subtle"}`}
+                      className={`min-h-6 min-w-6 p-1 hover:text-fg ${sealing.has(v.name) ? "text-accent" : "text-subtle"}`}
                       aria-pressed={sealing.has(v.name)}
                       aria-label={`Seal ${v.name}`}
                       title={sealing.has(v.name) ? "Sealed at Save: click to keep it readable" : "Seal: the app runs with it, nothing shows it again"}
@@ -434,7 +434,7 @@ export function VariablesTab({
                     <button
                       onClick={() => void runtimeOnly(v.name, !v.runtime_only)}
                       disabled={runner.busy !== null}
-                      className={`p-1 hover:text-fg ${v.runtime_only ? "text-fg" : "text-subtle"}`}
+                      className={`min-h-6 min-w-6 p-1 hover:text-fg ${v.runtime_only ? "text-fg" : "text-subtle"}`}
                       aria-pressed={!!v.runtime_only}
                       aria-label={`Keep ${v.name} from builds`}
                       title={v.runtime_only ? "Only its instances get it: click to give it to builds again" : "Only for its instances: no build step (a dependency's install script) can read it"}
@@ -445,7 +445,7 @@ export function VariablesTab({
                   {own && !gone && (
                     <button
                       onClick={() => setFiling(filing?.name === v.name ? null : { name: v.name, path: v.file ?? `/etc/secrets/${v.name.toLowerCase().replace(/_/g, "-")}` })}
-                      className={`p-1 hover:text-fg ${v.file ? "text-fg" : "text-subtle"}`}
+                      className={`min-h-6 min-w-6 p-1 hover:text-fg ${v.file ? "text-fg" : "text-subtle"}`}
                       aria-label={`Keep ${v.name} as a file`}
                       title="Keep as a file in its instances (a key file, a certificate) instead of in their environment"
                     >
@@ -507,7 +507,7 @@ export function VariablesTab({
                 />
                 <button
                   onClick={() => setAdded((l) => l.map((x, j) => (j === i ? { ...x, seal: !x.seal, sealSet: true } : x)))}
-                  className={`p-1 hover:text-fg ${a.seal ? "text-accent" : "text-subtle"}`}
+                  className={`min-h-6 min-w-6 p-1 hover:text-fg ${a.seal ? "text-accent" : "text-subtle"}`}
                   aria-pressed={!!a.seal}
                   aria-label="Seal"
                   title={a.seal ? "Sealed at Save" : "Seal: the app runs with it, nothing shows it again"}

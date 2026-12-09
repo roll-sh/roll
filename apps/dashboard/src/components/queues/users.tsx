@@ -113,7 +113,7 @@ function TagPicker({ tags, onChange }: { tags: string[]; onChange: (t: string[])
             key={t}
             type="button"
             onClick={() => onChange(on ? tags.filter((x) => x !== t) : [...tags, t])}
-            className={`rounded-full border px-2.5 py-0.5 text-[12px] transition ${on ? "border-line-2 bg-panel-2 text-fg" : "border-line text-subtle hover:text-fg"}`}
+            className={`min-h-6 rounded-full border px-2.5 py-0.5 text-[12px] transition ${on ? "border-line-2 bg-panel-2 text-fg" : "border-line text-subtle hover:text-fg"}`}
           >
             {t}
           </button>

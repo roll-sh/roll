@@ -93,7 +93,7 @@ export function Templates({ cluster, onOpenConsole }: { cluster: SearchCluster; 
                   <td className="whitespace-nowrap px-3 py-2 text-right font-mono text-[12px] tabular-nums">{t.index_template.priority ?? 0}</td>
                   <td className="px-3 py-2 text-[12px] text-muted">{effect(t.index_template)}</td>
                   <td className="px-5 py-2 text-right">
-                    <button onClick={() => onOpenConsole(`GET /_index_template/${encodeURIComponent(t.name)}`)} className="rounded-md p-1 text-subtle transition hover:text-fg" title="Open in console">
+                    <button onClick={() => onOpenConsole(`GET /_index_template/${encodeURIComponent(t.name)}`)} className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md text-subtle transition hover:text-fg" title="Open in console">
                       <SquareTerminal className="size-3.5" />
                     </button>
                   </td>

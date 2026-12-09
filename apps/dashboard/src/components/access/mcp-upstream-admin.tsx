@@ -1042,7 +1042,7 @@ function ToolRow({
           onChange={onPick}
           aria-label={r.kind === "tool" ? `Offer ${listedAs}` : `Offer ${r.kind} ${listedAs}`}
         />
-        <button onClick={onOpen} aria-expanded={open} className="flex min-w-0 items-center gap-1.5 text-left">
+        <button onClick={onOpen} aria-expanded={open} className="flex min-h-6 min-w-0 items-center gap-1.5 text-left">
           <ChevronRight className={`size-3.5 shrink-0 text-subtle transition-transform duration-150 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} strokeWidth={1.5} />
           <span className="min-w-0 truncate font-mono text-fg">{listedAs}</span>
         </button>

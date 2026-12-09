@@ -638,7 +638,7 @@ function SshKeys() {
             </p>
             <div className="flex items-start gap-2 rounded-lg border border-line-2 bg-canvas px-2.5 py-2">
               <code className="min-w-0 flex-1 break-all font-mono text-[11.5px]">{challenge.command}</code>
-              <button type="button" onClick={() => void copyPlain(challenge.command).then(() => setCopied(true), () => {})} className="p-0.5 text-subtle hover:text-fg" title="Copy" aria-label="Copy the command">
+              <button type="button" onClick={() => void copyPlain(challenge.command).then(() => setCopied(true), () => {})} className="min-h-6 min-w-6 p-0.5 text-subtle hover:text-fg" title="Copy" aria-label="Copy the command">
                 {copied ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
               </button>
             </div>

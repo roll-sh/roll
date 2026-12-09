@@ -46,7 +46,9 @@ type Org = {
   too; an org the operator makes has no members until someone is invited.
 - Its name is checked as a roll code owner's (`code_control::names::owner`: 1–39 of `[a-z0-9-]`,
   the reserved names) and must not be a person's handle or another owner. The org's roll code
-  owner of kind `org` is made with it, under the same name.
+  owner of kind `org` is made with it, under the same name. roll's own names (`roll`, `rollsh`,
+  `roll-sh`: `names::ROLL_OWN`) are reserved for everyone but the operator (an admin's session or
+  the operator's token), whose org takes one; the others then redirect to it.
 - A **project** has an owner (its namespace): a person (`usr_…`), an org (`org_…`), or the operator
   (empty). Names are unique per namespace, as before.
 - A **repository** is owned by a roll code owner; an org's repos are under its code owner.

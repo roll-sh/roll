@@ -371,7 +371,7 @@ function Quickstart({ db }: { db: RedisDb }) {
       className="lg:col-span-3"
       aside={
         <div className="flex items-center gap-1">
-          <button onClick={() => setReveal((r) => !r)} className="px-1.5 text-[12px] text-subtle hover:text-fg">
+          <button onClick={() => setReveal((r) => !r)} className="min-h-6 px-1.5 text-[12px] text-subtle hover:text-fg">
             {reveal ? "Hide secrets" : "Show secrets"}
           </button>
           <CopyButton id="snippet" text={full} copied={copied} onCopy={copy} />
@@ -530,7 +530,7 @@ function PointInTime({ db, value, onChange }: { db: RedisDb; value: number; onCh
             key={p.s}
             type="button"
             onClick={() => onChange(now() - p.s)}
-            className="rounded-full border border-line px-2.5 py-0.5 text-[11px] text-muted transition hover:border-line-2 hover:text-fg"
+            className="inline-flex min-h-6 items-center rounded-full border border-line px-2.5 py-0.5 text-[11px] text-muted transition hover:border-line-2 hover:text-fg"
           >
             {p.label}
           </button>

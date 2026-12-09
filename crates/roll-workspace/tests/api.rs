@@ -753,15 +753,15 @@ async fn a_projects_events_are_for_whoever_sees_its_members() {
 struct CodeOwners;
 
 impl roll_workspace::OrgOwners for CodeOwners {
-    fn check_name(&self, _: &str) -> Result<(), roll_workspace::Refusal> {
+    fn check_name(&self, _: &str, _: bool) -> Result<(), roll_workspace::Refusal> {
         Ok(())
     }
 
-    fn create(&self, name: &str, _: &str) -> Result<String, roll_workspace::Refusal> {
+    fn create(&self, name: &str, _: &str, _: bool) -> Result<String, roll_workspace::Refusal> {
         Ok(format!("own_{name}"))
     }
 
-    fn rename(&self, _: &str, _: &str) -> Result<(), roll_workspace::Refusal> {
+    fn rename(&self, _: &str, _: &str, _: bool) -> Result<(), roll_workspace::Refusal> {
         Ok(())
     }
 

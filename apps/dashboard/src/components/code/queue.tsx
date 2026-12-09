@@ -252,7 +252,7 @@ function Lane({
                     // Keeps its place in time: it moves ahead of every normal entry, behind urgent ones queued earlier.
                     onClick={() => act(`urgent-${e.change}`, () => codeApi.moveLane(e.change, "urgent"))}
                     disabled={busy !== null}
-                    className="p-1 text-subtle transition hover:text-fg disabled:opacity-40"
+                    className="min-h-6 min-w-6 p-1 text-subtle transition hover:text-fg disabled:opacity-40"
                     title="Move to the urgent lane"
                     aria-label={`Move #${e.number} to the urgent lane`}
                   >
@@ -262,7 +262,7 @@ function Lane({
                 <button
                   onClick={() => act(`dequeue-${e.change}`, () => codeApi.dequeue(e.change))}
                   disabled={busy !== null}
-                  className="p-1 text-subtle transition hover:text-fg disabled:opacity-40"
+                  className="min-h-6 min-w-6 p-1 text-subtle transition hover:text-fg disabled:opacity-40"
                   title="Remove from the queue"
                   aria-label={`Remove #${e.number} from the queue`}
                 >

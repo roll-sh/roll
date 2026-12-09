@@ -807,6 +807,18 @@ impl Db {
         })
     }
 
+    /// Names that no owner has lead to owner `id` (a redirect another owner already has stays).
+    pub fn redirect_free_names(&self, id: &str, names: &[&str]) -> Result<()> {
+        self.write(|c| {
+            for n in names {
+                if c.query_row("SELECT 1 FROM owners WHERE name = ?", [n], |_| Ok(())).optional()?.is_none() {
+                    c.execute("INSERT INTO owner_redirects (name_lower, owner_id) VALUES (?, ?) ON CONFLICT (name_lower) DO NOTHING", [*n, id])?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// How many repos owner `id` holds.
     pub fn count_owner_repos(&self, id: &str) -> Result<u64> {
         Ok(self.sql.query_row("SELECT COUNT(*) FROM repos WHERE owner_id = ?", [id], |r| r.get::<_, i64>(0))? as u64)

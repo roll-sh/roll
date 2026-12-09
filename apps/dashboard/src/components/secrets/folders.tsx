@@ -17,7 +17,7 @@ export function FolderCrumbs({ path, onPath }: { path: string; onPath: (p: strin
           <button
             onClick={() => onPath(c.path)}
             disabled={i === parts.length - 1}
-            className={`rounded px-1 py-0.5 transition-colors ${i === parts.length - 1 ? "text-fg" : "text-muted hover:bg-fg/[0.05] hover:text-fg"}`}
+            className={`min-h-6 rounded px-1 py-0.5 transition-colors ${i === parts.length - 1 ? "text-fg" : "text-muted hover:bg-fg/[0.05] hover:text-fg"}`}
           >
             {c.name}
           </button>

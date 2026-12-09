@@ -789,6 +789,10 @@ pub struct PreviewVisualReview {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreviewFlowResult {
     pub name: String,
+    /// The engine it replayed in, when not Chromium (`firefox`, `webkit`): each engine's replay
+    /// is a result of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
     pub state: String,
     /// Failed or broken on main: the step (1 on) and why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -830,10 +834,19 @@ pub struct PreviewPageReview {
 
 impl PreviewVisualReview {
     /// A failed flow's checkpoint nobody accepted: its flow's name and what it says.
-    pub fn flow_failed(&self) -> Option<(&str, &str)> {
+    /// The flow is named with the engine it failed in, when not Chromium ("checkout in Firefox").
+    pub fn flow_failed(&self) -> Option<(String, &str)> {
         self.pages.iter().filter(|p| p.by.is_none()).find_map(|p| {
-            let name = p.path.strip_prefix("flow:")?.rsplit_once('.')?.0;
-            Some((name, p.failed.as_deref()?))
+            let key = p.path.strip_prefix("flow:")?;
+            let (key, engine) = key.split_once('@').map_or((key, None), |(k, e)| (k, Some(e)));
+            let name = key.rsplit_once('.')?.0;
+            let named = match engine {
+                Some("firefox") => format!("{name} in Firefox"),
+                Some("webkit") => format!("{name} in WebKit"),
+                Some(e) => format!("{name} in {e}"),
+                None => name.to_string(),
+            };
+            Some((named, p.failed.as_deref()?))
         })
     }
 

@@ -21,6 +21,9 @@ ARG NODE_IMAGE=node:24-trixie-slim
 # The dashboard assets of the last builds (`dashboard-assets`, the previous build's image of that
 # target; deploy.sh push passes it). Unset: this build's only.
 ARG DASHBOARD_ASSETS=dashboard-assets-none
+# Where rolld and roll-fetch come from: `rolld` builds them here; `rolld-prebuilt` takes the ones
+# `deploy.sh build` made outside Docker, with its compiler cache (deploy/cloud/.prebuilt/).
+ARG ROLLD_STAGE=rolld
 
 # ── rolld ──
 FROM ${RUST_IMAGE} AS chef
@@ -55,10 +58,15 @@ RUN cargo build --profile "$PROFILE" -p rolld --bin rolld -p roll-fetch --bin ro
  && cp "target/$dir/rolld" "target/$dir/roll-fetch" /usr/local/bin/ \
  && strip --strip-debug /usr/local/bin/rolld /usr/local/bin/roll-fetch
 
+FROM scratch AS rolld-prebuilt
+COPY deploy/cloud/.prebuilt/rolld deploy/cloud/.prebuilt/roll-fetch /usr/local/bin/
+
+FROM ${ROLLD_STAGE} AS rolld-bin
+
 # ── roll-fetch: its own small image (no shell needed, root only to write the task's volumes) ──
 FROM debian:trixie-slim AS fetch
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
-COPY --from=rolld /usr/local/bin/roll-fetch /usr/local/bin/roll-fetch
+COPY --from=rolld-bin /usr/local/bin/roll-fetch /usr/local/bin/roll-fetch
 CMD ["roll-fetch"]
 
 # ── the dashboard ──
@@ -102,7 +110,7 @@ ADD https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem /etc/roll/
 RUN chmod 755 /etc/roll && chmod 644 /etc/roll/rds-global-bundle.pem \
  && apt-get update && apt-get install -y --no-install-recommends ca-certificates tini curl && rm -rf /var/lib/apt/lists/* \
  && useradd --system --home /data --create-home --uid 10001 roll
-COPY --from=rolld /usr/local/bin/rolld /usr/local/bin/rolld
+COPY --from=rolld-bin /usr/local/bin/rolld /usr/local/bin/rolld
 COPY --from=dashboard /out /opt/roll/dashboard
 COPY --from=dashboard-assets /history/assets /opt/roll/dashboard/dist/client/assets
 COPY --from=dashboard-assets /history/builds /opt/roll/dashboard/builds
