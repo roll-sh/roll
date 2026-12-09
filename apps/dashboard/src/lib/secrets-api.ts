@@ -7,7 +7,7 @@
  * revealed value for as long as it's shown and no longer.
  */
 
-import type { Action, SecretType, Environment, NewEnvironment, Overview, Folder, Import, Link, Secret, SetSecret, Batch, Change, Written, Applied, ChangeDetail, Version, Problem, Values, HeldValues, ValuesDelta, Grid, Compare, PromotePlan, RequestState, RequestValue, Insights, ChangeRequest, LinkTarget, Lease, Hosts, PlaceholderRecord, Token, Export, Ensure, Ensured, Suggestion, Identity, NewIdentity, NewBootstrap, MadeBootstrap, MachineChain, Required, KeyType, Totp, Share, NewShare, ValueRequest, NewValueRequest, NewToken, AuditEntry, AuditFilter, AuditVerification, AuditFormat, EventsQuery, EventPage, NewNotification, SecretsNotification, Sink, Imported, ImportedAsRequest, ExportFormat, Sync, NewSync, SyncEdit, SyncKind, Health, WhoAmI, Place, Found, Rotator, SaasRotator, NewSaasRotator, SaasRotatorChange, PublicCert, NewPublicCert, PublicCertChange, RevokePublicCert, AwsRole, Finding, FindingRef, Dismissal, DismissReason, ProjectFindings, SyncPreview, FileDiff, OutsideDatabase, Directory, NewDirectory, SnowflakeAccount, NewSnowflakeAccount, AtlasProject, NewAtlasProject, AwsUser, CloudAccount, NewCloudAccount, KubernetesCluster, NewKubernetesCluster, KubernetesClusterChange, SignedCertificate, CaCertificate, CaRevokeReason, Ca, AcmeSettings, NewAcmeKey, SshCa, HostCertificate, UserCertificate, TransitKey, TransitPublicKey, Rotation, FolderPolicy, Reach, GitHubApp, SinkFormat, SinkTested, Gateway, MadeGateway, NewDecoy, CutOff, CutOffRequest, ValidityProbe, CheckedCredential, LeakRotate, DeletedProject, Recovered, EnvironmentDeletion, EnvironmentDeleted, RecoveredEnvironment, Guardrails } from "@roll/secrets/types";
+import type { Action, SecretType, Environment, NewEnvironment, Overview, Folder, Import, Link, Secret, SetSecret, Batch, Change, Written, Applied, ChangeDetail, Version, Problem, Values, HeldValues, ValuesDelta, Grid, Compare, PromotePlan, RequestState, RequestValue, Insights, ChangeRequest, LinkTarget, Lease, Hosts, PlaceholderRecord, Token, Export, Ensure, Ensured, Suggestion, Identity, NewIdentity, NewBootstrap, MadeBootstrap, MachineChain, Required, KeyType, Totp, Share, NewShare, ValueRequest, NewValueRequest, NewToken, AuditEntry, AuditFilter, AuditVerification, AuditFormat, EventsQuery, EventPage, NewNotification, SecretsNotification, Sink, Imported, ImportedAsRequest, ExportFormat, Sync, NewSync, SyncEdit, SyncKind, Health, WhoAmI, Place, Found, Rotator, SaasRotator, NewSaasRotator, SaasRotatorChange, PublicCert, NewPublicCert, PublicCertChange, RevokePublicCert, AwsRole, Finding, FindingRef, Dismissal, DismissReason, ProjectFindings, SyncPreview, FileDiff, OutsideDatabase, Directory, NewDirectory, SnowflakeAccount, NewSnowflakeAccount, AtlasProject, NewAtlasProject, AwsUser, CloudAccount, NewCloudAccount, KubernetesCluster, NewKubernetesCluster, KubernetesClusterChange, SignedCertificate, CaCertificate, CaRevokeReason, Ca, AcmeSettings, NewAcmeKey, SshCa, HostCertificate, UserCertificate, TransitKey, TransitKeyType, TransitPublicKey, Rotation, FolderPolicy, Reach, GitHubApp, SinkFormat, SinkTested, Gateway, MadeGateway, NewDecoy, CutOff, CutOffRequest, ValidityProbe, CheckedCredential, LeakRotate, DeletedProject, Recovered, EnvironmentDeletion, EnvironmentDeleted, RecoveredEnvironment, Guardrails } from "@roll/secrets/types";
 import type { Grant, TokenPage } from "./access-api";
 import { withSession } from "./code-token";
 import { grantFor, tokenOf } from "./secrets-tokens";
@@ -316,7 +316,9 @@ export function secretsApi(project: string) {
     rotations: () => req<Rotation[]>("GET", `${P}/rotations`),
     /** Encryption keys: apps encrypt and decrypt through roll; the key never leaves it. */
     transitKeys: () => req<TransitKey[]>("GET", `${P}/transit`),
-    addTransitKey: (name: string) => req<TransitKey>("POST", `${P}/transit`, { name }),
+    addTransitKey: (name: string, o: { type?: TransitKeyType; auto_rotate_period?: string | number } = {}) => req<TransitKey>("POST", `${P}/transit`, { name, ...o }),
+    /** Rotate a key on a schedule (`24h`, `30d`, seconds; an hour at least), or 0 to stop. */
+    setTransitAutoRotate: (name: string, period: string | number) => req<TransitKey>("PATCH", `${P}/transit/${enc(name)}`, { auto_rotate_period: period }),
     rotateTransitKey: (name: string) => req<TransitKey>("POST", `${P}/transit/${enc(name)}/rotate`),
     /** Versions before `min` stop decrypting and verifying (rewrap first); a lower `min` brings them back. */
     retireTransitVersions: (name: string, min: number) => req<TransitKey>("PATCH", `${P}/transit/${enc(name)}`, { min_decrypt_version: min }),
@@ -329,6 +331,8 @@ export function secretsApi(project: string) {
     addCa: (c: { name: string; domains: string[]; allow_ip?: boolean; max_days?: number; environments?: string[]; intermediate?: boolean }) => req<Ca>("POST", `${P}/cas`, c),
     /** An intermediate's certificate, signed by the customer's root, and the chain up to that root (PEM): the CA becomes active. */
     installCaChain: (id: string, b: { certificate: string; chain?: string; unconstrained?: boolean }) => req<Ca>("PUT", `${P}/cas/${enc(id)}/chain`, b),
+    /** Renew a root: the same key, or a new one (`rekey`), cross-signed with the old both ways. */
+    renewCa: (id: string, b: { rekey?: boolean; days?: number } = {}) => req<Ca>("POST", `${P}/cas/${enc(id)}/renew`, b),
     deleteCa: (id: string) => req<null>("DELETE", `${P}/cas/${enc(id)}`),
     /** SSH CAs (ssh links): servers trust their public keys. */
     sshCas: () => req<SshCa[]>("GET", `${P}/ssh-cas`),

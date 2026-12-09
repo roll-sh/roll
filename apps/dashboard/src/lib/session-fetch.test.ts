@@ -11,7 +11,8 @@ describe("fetches to rolld", () => {
     const bare: string[] = [];
     for (const f of readdirSync(dir).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"))) {
       const src = readFileSync(join(dir, f), "utf8");
-      for (const m of src.matchAll(/fetch\(\s*`\$\{(ROLL_API|TASKS_API)\}/g)) {
+      // Every request to roll's API builds its URL with `apiUrl` (or from TASKS_API).
+      for (const m of src.matchAll(/fetch\(\s*(?:apiUrl\(|`\$\{(?:ROLL_API|TASKS_API)\})/g)) {
         if (!/withSession\(/.test(src.slice(m.index, m.index + 400))) bare.push(`${f}:${src.slice(0, m.index).split("\n").length}`);
       }
     }
