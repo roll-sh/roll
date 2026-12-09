@@ -1340,17 +1340,33 @@ impl Store {
         Ok(w)
     }
 
-    /// `sst_writer` for an L0 file (a flush, an ingested commit): its blocks as before small
-    /// blocks and dictionaries (`SstWriter::plain_blocks`), as a compaction to L1 writes them
-    /// again.
+    /// `sst_writer` for an L0 file (a flush, an ingested commit, L0's merge): its blocks as
+    /// before small blocks and dictionaries (`SstWriter::plain_blocks`), compressed with LZ4
+    /// where the store compresses, as a compaction to L1 writes them again with zstd. LZ4 takes
+    /// about a third of what zstd does to compress a block and a third to read one, for files
+    /// about half again as large, which live until the next compaction (HANDOFF "The flush
+    /// thread: L0 files written with LZ4"). Every build since block tag 2 (cand/a351-9) reads
+    /// them.
     fn l0_writer(&self, id: u64, compress: bool) -> Result<SstWriter> {
-        let mut w = self.sst_writer(id, compress)?;
+        let codec = if compress && self.opts.compress { sst::Codec::Lz4 } else { sst::Codec::None };
+        let mut w = SstWriter::create_with(&self.dir, id, codec, self.opts.format >= 2)?;
         w.plain_blocks();
         Ok(w)
     }
 
     pub(crate) fn compress(&self) -> bool {
         self.opts.compress
+    }
+
+    /// L0's bytes as its merge and compaction rules count them (`merge_l0`, `maybe_compact`'s
+    /// small-L0 rule). Those were set for zstd's files, and `l0_writer`'s LZ4 makes the same
+    /// entries about a quarter larger (TPC-B's three L0 files before a merge: 17.5 MB against
+    /// 14.0 MB), so a compressing store counts four fifths of them: merges and compactions
+    /// come as before. (An L0 file a build before this one wrote with zstd is counted at four
+    /// fifths too, until its first merge.)
+    fn l0_counted(&self, files: &[Arc<SstReader>]) -> u64 {
+        let bytes: u64 = files.iter().map(|s| s.meta.size).sum();
+        if self.opts.compress { bytes / 5 * 4 } else { bytes }
     }
 
     /// `StoreOptions::txn_spill_bytes`.
@@ -2893,7 +2909,7 @@ impl Store {
         let (n, bytes, newest, before) = self.view.with(|v| {
             let newest = v.l0.iter().map(|s| s.meta.max_ts).max().unwrap_or(0);
             let before = v.l0.iter().map(|s| s.meta.max_ts).filter(|&t| t < newest).max().unwrap_or(0);
-            (v.l0.len(), v.l0.iter().map(|s| s.meta.size).sum::<u64>(), newest, before)
+            (v.l0.len(), self.l0_counted(&v.l0), newest, before)
         });
         let due = self.view.with(|v| deletions_due(&v.l0, &v.l1));
         // (L0 merged one file before the trigger: a read then meets no more L0 files on
@@ -2997,7 +3013,7 @@ impl Store {
         if inputs.iter().any(|s| s.meta.commit_ts.is_some() || s.meta.max_ts > flushed) {
             return Ok(false);
         }
-        let l0_bytes: u64 = inputs.iter().map(|s| s.meta.size).sum();
+        let l0_bytes = self.l0_counted(&inputs);
         let target = self.opts.target_file_bytes;
         if l0_bytes >= target / 2 {
             return Ok(false);
@@ -3079,7 +3095,7 @@ impl Store {
         for s in &inputs {
             s.mark_obsolete();
         }
-        info!(dir = %self.dir.display(), files = inputs.len(), l0_bytes, l1_bytes, "merged L0");
+        info!(dir = %self.dir.display(), files = inputs.len(), l0_bytes, l0_file_bytes = inputs.iter().map(|s| s.meta.size).sum::<u64>(), l1_bytes, "merged L0");
         Ok(true)
     }
 
@@ -8634,6 +8650,35 @@ mod tests {
     /// are recovered around them after a crash (the store dropped unclosed, its background
     /// work off so nothing was flushed), and flushing and partial compactions keep every
     /// version a pinned snapshot needs.
+    /// What a store's blocks take with zstd at `sst::ZSTD_LEVEL` without a dictionary (L0's
+    /// codec before `l0_writer` took LZ4) and with LZ4 (its codec since): every block of every
+    /// file, decompressed and compressed again both ways. A measurement, not a check (HANDOFF
+    /// "The flush thread: L0 files written with LZ4"): `L0_RATIO_DIRS=<store dir>,…` (copies;
+    /// each is opened as a store), `cargo test --lib -- --ignored l0_codec_ratio --nocapture`.
+    #[test]
+    #[ignore]
+    fn l0_codec_ratio() {
+        let Ok(dirs) = std::env::var("L0_RATIO_DIRS") else { return };
+        for d in dirs.split(',').filter(|d| !d.is_empty()) {
+            let s = Store::open(Path::new(d), StoreOptions { background: false, ..StoreOptions::default() }).unwrap();
+            let v = s.view();
+            let (mut blocks, mut raw, mut zstd, mut lz4) = (0u64, 0u64, 0u64, 0u64);
+            for f in v.l0.iter().chain(v.l1.iter()) {
+                for i in 0..f.block_count() {
+                    let body = f.body(i).unwrap();
+                    blocks += 1;
+                    raw += body.len() as u64;
+                    zstd += zstd::bulk::compress(&body, sst::ZSTD_LEVEL).unwrap().len() as u64;
+                    lz4 += lz4_flex::block::compress(&body).len() as u64;
+                }
+            }
+            println!(
+                "l0_codec_ratio {d}: {blocks} blocks, raw {raw}, zstd {zstd}, lz4 {lz4}, lz4/zstd {:.3}",
+                lz4 as f64 / zstd.max(1) as f64
+            );
+        }
+    }
+
     #[test]
     fn ingested_commits_and_crash_recovery() {
         let dir = tempfile::tempdir().unwrap();
@@ -8655,6 +8700,7 @@ mod tests {
         };
         let mut pins: Vec<SnapshotPin> = Vec::new();
         let mut around = 0;
+        let mut lz4_crashed = 0;
         for round in 0..40u64 {
             // Small commits: a few keys each, under the ingest size.
             for _ in 0..rnd(6) {
@@ -8699,6 +8745,8 @@ mod tests {
                     // A crash: nothing closed or flushed; pinned snapshots are gone with it.
                     pins.clear();
                     let last = s.visible_ts();
+                    // (L0's files LZ4's, which recovery reads: `Store::l0_writer`.)
+                    lz4_crashed += s.view().l0.iter().map(|f| f.lz4_blocks().unwrap()).sum::<usize>();
                     // (The case to recover around: an ingested commit with older commits
                     // only in the WAL.)
                     let imm = s.view().imm.clone();
@@ -8727,9 +8775,17 @@ mod tests {
             for p in &pins {
                 check_at(&s, &model, p.ts, &format!("round {round}, pinned"));
             }
+            // L0 is written with LZ4 (or raw, a block it doesn't shrink), L1 with zstd.
+            let v = s.view();
+            for f in v.l0.iter() {
+                let zstd = (0..f.block_count()).filter(|&b| matches!(f.block_codec(b).unwrap(), 1 | 3)).count();
+                assert_eq!(zstd, 0, "round {round}: L0 file {} has zstd blocks", f.meta.id);
+            }
+            assert!(v.l1.iter().all(|f| f.lz4_blocks().unwrap() == 0), "round {round}: an L1 block LZ4's");
         }
         // A clean close leaves nothing to replay; reopened, everything reads the same.
         assert!(around > 0, "no crash with an ingested commit over unflushed ones");
+        assert!(lz4_crashed > 0, "no crash with LZ4 blocks in L0");
         let last = s.visible_ts();
         s.close().unwrap();
         drop(s);
