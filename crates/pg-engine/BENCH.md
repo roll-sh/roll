@@ -2062,6 +2062,42 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## An index-only scan past the model after a VACUUM (2026-12-09, agent 351)
+
+HANDOFF "Tables past the model: an index-only scan after a VACUUM fetches nothing" has the change.
+Plain dist builds:
+- **b39**: `e0c398a28c`.
+- **n76**: `7a01ebdeb2` on it (the flag, cleared through a wrapper around `add_in`).
+- **n77**: `91ba491fdc` (the flag cleared in `add_in` itself; the code handed in).
+
+TPC-B-like, 32 clients, 480,000 seeded, exact instructions a transaction on the connection threads
+(three B/N/N/B pairs):
+
+| | b39 | new | new | b39 |
+|---|---:|---:|---:|---:|
+| pair 1 (n76) | 263,534 | 265,430 | 267,086 (2 compactions) | 264,169 |
+| pair 2 (n76) | 266,080 | 266,154 | 267,939 | 263,776 |
+| pair 3 (n77) | 267,835 (2 compactions) | 263,123 | 260,456 | 262,913 |
+| its flush thread | 53,618 | 29,275 | 34,204 | 33,011 |
+
+The means are 264,718 (b39) and 265,031 (the flag), +0.12%. One pair reads anywhere from -3.6k to
++2.3k. n76's and n77's `add_in` are both 0x541 bytes (b39's 0x53a), and `placed` is 0x288 in all
+three. An LBR profile of each of b39 and n77 (cg32, period 4,000,003, about 9,500 and 10,000
+samples): `untracked_write` 95 -> 131 samples, of them `rowid_tid` 20 -> 33, `est_entries` 19 -> 29,
+`placed` 7 -> 15, `add_in` 4 -> 1. The first two are code this doesn't change, and functions
+nothing touched move by 20-35 samples in the same pair (`with_search_path` 87 -> 128,
+`TxnState::lock` 93 -> 122).
+
+The probe (`~/.cache/a351/probes/hfprobe.sh`: 20,000 rows, limit 5,000, a PK table and one with a
+plain index, VACUUM, `count(*) WHERE id < 2000` as an Index Only Scan, then one UPDATE and one
+DELETE of each, and the scan again):
+
+| | 18.6 | b39 | n77 |
+|---|---:|---:|---:|
+| Heap Fetches after VACUUM (each table) | 0 | 1,999 | 0 |
+| after the UPDATE and DELETE | 131 | 1,998 | 1,998 |
+| `idx_tup_fetch` (each table) | 131 | 3,999 | 2,000 |
+
 ## The pages updates past the model changed, kept across a clean restart (2026-12-09, agent 351)
 
 HANDOFF "Tables past the model: the pages updates changed kept across a clean restart; HOT by
