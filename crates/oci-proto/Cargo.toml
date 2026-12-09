@@ -1,0 +1,13 @@
+[package]
+name = "oci-proto"
+description = "roll packages: the OCI distribution wire format (digests, names, manifests, ranges, token scopes, errors), no I/O"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

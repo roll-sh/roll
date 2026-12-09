@@ -74,6 +74,7 @@ GET /v1/code/github/installations                                               
 GET /v1/code/github/me                                                          a person's GitHub authorization
 DELETE /v1/code/github/me                                                       a person's GitHub authorization
 POST /v1/code/github/me/authorize                                               a person's GitHub authorization: OAuth in a browser
+POST /v1/code/github/me/install                                                 installing roll's GitHub App: GitHub's pages, in a browser
 GET /v1/code/github/me/repos                                                    a person's GitHub authorization
 GET /v1/code/github/callback                                                    a person's GitHub authorization: GitHub's redirect, in a browser
 GET /v1/code/github/setup                                                       GitHub's redirect after an App install, in a browser
@@ -102,6 +103,16 @@ GET /v1/code/owners/{owner}                                                     
 PATCH /v1/code/owners/{owner}                                                   an admin's: an owner's settings
 GET /v1/code/owners/{owner}/billing                                             a person's: an owner's billing
 PUT /v1/code/owners/{owner}/billing                                             a person's: an owner's billing
+GET /v1/code/owners/{owner}/profile                                             a person's page: followers, pins and a contribution calendar are for people to look at
+PUT /v1/code/owners/{owner}/follow                                              a person's call: who a person follows is theirs
+DELETE /v1/code/owners/{owner}/follow                                           a person's call: who a person follows is theirs
+GET /v1/code/owners/{owner}/followers                                           a person's page: who follows an owner is for people to look at
+GET /v1/code/owners/{owner}/following                                           a person's page: who an owner follows is for people to look at
+PUT /v1/code/owners/{owner}/pins                                                a person's: an owner's page is its managers' to arrange
+GET /v1/code/owners/{owner}/starred                                             a person's page: what a person starred is for people to look at
+PUT /v1/code/repos/{owner}/{repo}/star                                          a person's call: a star is a person's own mark
+DELETE /v1/code/repos/{owner}/{repo}/star                                       a person's call: a star is a person's own mark
+GET /v1/code/repos/{owner}/{repo}/stargazers                                    a person's page: who starred a repo is for people to look at
 GET /v1/code/owners/{owner}/review-apps                                         an admin's: review apps hold an rla_ token
 POST /v1/code/owners/{owner}/review-apps                                        a credential: a new review app's token is answered once
 DELETE /v1/code/owners/{owner}/review-provider                                  an admin's: the owner's own model key
@@ -148,3 +159,55 @@ GET /v1/code/review-apps/{id}/deliveries                                        
 POST /v1/code/review-apps/{id}/deliveries/{did}/redeliver                       an admin's: review apps hold an rla_ token
 POST /v1/code/review-apps/{id}/rotate                                           a credential: the new token is answered once
 GET /v1/code/threads/{id}                                                       get_change answers a change's threads in full
+GET /v1/code/agents/{owner}/bots/{handle}                                       list_bots answers each bot in full
+GET /v1/code/agents/{owner}/bots/{handle}/access                                the dashboard's bot settings: what a bot may reach
+GET /v1/code/agents/{owner}/bots/{handle}/instructions                          the dashboard's bot settings: the prompt reads them for the bot
+GET /v1/code/agents/{owner}/bots/{handle}/instructions/{rev}                    the dashboard's revision diff
+GET /v1/code/agents/{owner}/bots/{handle}/memory                                the prompt carries what a turn loads; the list is the dashboard's
+PATCH /v1/code/agents/{owner}/bots/{handle}/memory/{id}                         a person's: editing what a bot remembered
+DELETE /v1/code/agents/{owner}/bots/{handle}/memory/{id}                        a person's: making a bot forget
+GET /v1/code/agents/{owner}/bots/{handle}/audit                                 a person's: the admins' audit log, read in the dashboard
+GET /v1/code/agents/{owner}/bots/{handle}/usage                                 the dashboard's Budget tab: a month's totals
+GET /v1/code/agents/{owner}/bots/settings                                       the dashboard's Settings → Bots; a turn reads them itself
+PUT /v1/code/agents/{owner}/bots/settings                                       a person's: how an owner's bots pay is its admins' call
+GET /v1/code/agents/{owner}/bots/me                                             a person's own plan for bots, set up in the dashboard
+PUT /v1/code/agents/{owner}/bots/me                                             a person's: only they offer their own plan, never an agent for them
+GET /v1/code/agents/{owner}/bots/seats                                          the admins' seat usage page
+GET /v1/code/agents/{owner}/bots/audit                                          a person's: the admins' audit log, read in the dashboard
+GET /v1/code/agents/{owner}/bots/options                                        the dashboard's New bot form
+POST /v1/code/agents/{owner}/bots/requests/{id}/answer                          a person's call: whose plan pays and what a bot is told back is never an agent's
+GET /v1/code/bots/inbox                                                         a person's Needs you, in the dashboard
+GET /v1/code/bots/digest                                                        a person's day across their owners, in the dashboard
+POST /v1/code/agents/{owner}/bots/estop                                         a person's: stopping every bot is a person's call, never an agent's
+POST /v1/code/agents/{owner}/bots/{handle}/estop                                a person's: stopping a bot is a person's call, never an agent's
+GET /v1/code/agents/{owner}/bots/pool                                           a credential's: the org's pool of its members' sign-ins
+POST /v1/code/agents/{owner}/bots/pool                                          a credential's: setting up the org's pool
+PATCH /v1/code/agents/{owner}/bots/pool                                         a credential's: the org's pool's settings
+DELETE /v1/code/agents/{owner}/bots/pool                                        a credential's: removing the org's pool and every sign-in in it
+POST /v1/code/agents/{owner}/bots/pool/signins                                  a credential's: a person adds their own account
+GET /v1/code/agents/{owner}/bots/pool/signins/{id}                              a credential's: a person's sign-in
+DELETE /v1/code/agents/{owner}/bots/pool/signins/{id}                           a credential's: a person's sign-in
+POST /v1/code/agents/{owner}/bots/pool/signins/{id}/finish                      a credential's: the address a person pastes, sealed in their browser
+PATCH /v1/code/agents/{owner}/bots/pool/accounts/{id}                           a credential's: a person's account in the pool
+DELETE /v1/code/agents/{owner}/bots/pool/accounts/{id}                          a credential's: a person's account in the pool
+GET /v1/code/agents/{owner}/bots/{handle}/sessions                              no tool yet (bot_session reads one; a chat is bot_chat)
+POST /v1/code/agents/{owner}/bots/{handle}/chat/stop                            a person's: the Stop button in their chat
+POST /v1/code/agents/{owner}/bots/{handle}/chat/fresh                           a person's: starting their chat over is their call
+POST /v1/code/agents/{owner}/bots/{handle}/chat/read                            the dashboard's: what a person has seen of their chat
+GET /v1/code/changes/{id}/bot-sessions                                          no tool yet (bot_session reads one)
+GET /v1/code/changes/{id}/comments                                              no tool yet (comment_change posts)
+DELETE /v1/code/changes/{id}/comments/{cid}                                     a person's: removing a comment in the conversation
+PATCH /v1/code/changes/{id}/comments/{cid}                                      a person's: editing their comment (a bot's tracking comment is edited by roll)
+POST /v1/code/agents/{owner}/bots/{handle}/schedules/{id}/run                   a person's: Run now on the bot's page (ask_bot asks a bot)
+POST /v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo                    a person's: undoing what a bot did for them is their call, never a bot's
+GET /v1/code/owners/{owner}/bots                                                the public profile's bots (list_bots is the owner's own)
+GET /v1/code/owners/{owner}/bots/{handle}                                       the public profile's bot page
+GET /v1/code/owners/{owner}/bots/{handle}/activity                              the public profile's bot page
+GET /v1/code/work/{id}/blockers                                                 no tool yet (set_work_blockers writes them; get_work's caller reads the issue)
+GET /v1/code/work/{id}/plan                                                     no tool yet (update_work_plan writes it; a lead's turn is told the revision it builds on)
+POST /v1/code/work/{id}/plan/approve                                            a person's call: approving a plan is never an agent's, nor a bot's
+GET /v1/code/work/{id}/goal                                                     the team view's read (the dashboard); a lead's sweep turn carries the same digest
+GET /v1/code/work/{id}/bot-sessions                                             no tool yet (bot_session reads one)
+GET /v1/code/work/{id}/comments                                                 no tool yet (comment_work posts)
+DELETE /v1/code/work/{id}/comments/{cid}                                        a person's: removing a comment on an issue
+PATCH /v1/code/work/{id}/comments/{cid}                                         a person's: editing their comment (a bot's tracking comment is edited by roll)

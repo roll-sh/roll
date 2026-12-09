@@ -14,13 +14,19 @@
 //! request holds a key ring it read), the older keys are destroyed and that's in the audit log. A
 //! row that opens with no key held keeps the older keys (nothing is destroyed while one can't be
 //! read) and is counted in the project's answer.
+//!
+//! Projects take turns: each sweep takes those whose turn came longest ago, and each gets a share
+//! of the sweep's rows. A project whose pass got nowhere (its ring didn't open: a customer's key
+//! revoked mid-rotation; or a round found nothing to move but rows that open with no key) waits
+//! before its next turn, a minute doubling up to an hour, and says why in its answer and in
+//! health: it never holds back another tenant's rotation.
 
 use crate::access::{Action, Caller, Scope};
 use crate::crypto::{CryptoError, Dek, Rekeyed};
 use crate::{Error, Result, Secrets, audit, kms};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use code_sql::{Value as Cell, params};
+use code_sql::{OptionalExtension, Value as Cell, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
@@ -30,6 +36,11 @@ const BATCH: usize = 500;
 pub(crate) const ROWS_PER_PASS: usize = 20_000;
 /// How long a node's claim on a project's re-encryption lasts without a batch renewing it.
 const CLAIM_MS: i64 = 120_000;
+/// Projects one sweep takes turns on.
+const PROJECTS_PER_PASS: usize = 20;
+/// A stuck project's first wait before its next turn; it doubles up to [`STUCK_MAX_MS`].
+const STUCK_FIRST_MS: i64 = 60_000;
+const STUCK_MAX_MS: i64 = 3_600_000;
 /// The default of [`Secrets::rekey_grace_ms`].
 pub(crate) const GRACE_MS: i64 = 600_000;
 
@@ -87,6 +98,8 @@ const SEALED: &[Sealed] = &[
     Sealed { table: "environments", column: "notify_url", order: &["id"], with: &[], form: Form::Bytes(|p, r| crate::notices::notify_aad(p, text(r, 0))) },
     Sealed { table: "value_requests", column: "seal_key", order: &["id"], with: &[], form: Form::Bytes(|p, r| crate::value_requests::key_aad(p, text(r, 0))) },
     Sealed { table: "cas", column: "private_key", order: &["id"], with: &[], form: Form::Bytes(|p, r| crate::pki::aad(p, text(r, 0))) },
+    // A root's older keys, while their certificates last (a renewal with a new key).
+    Sealed { table: "ca_previous", column: "private_key", order: &["ca_id", "generation"], with: &[], form: Form::Bytes(|p, r| crate::pki::previous_aad(p, text(r, 0), int(r, 1) as u32)) },
     Sealed { table: "ssh_cas", column: "private_key", order: &["id"], with: &[], form: Form::Bytes(|p, r| crate::ssh::aad(p, text(r, 0))) },
     Sealed { table: "acme_bindings", column: "hmac", order: &["id"], with: &[], form: Form::Bytes(|p, r| crate::acme::bindings::eab_aad(p, text(r, 0))) },
     Sealed { table: "saas_rotators", column: "credential", order: &["id"], with: &["vendor", "target"], form: Form::Bytes(|p, r| crate::saas::aad(p, text(r, 0), text(r, 1), text(r, 2))) },
@@ -258,6 +271,26 @@ pub struct DataKeys {
     pub left: u64,
     /// Of those, ones that open with no key the project holds: the older keys are kept for them.
     pub unreadable: u64,
+    /// Why re-encrypting got nowhere on its last turn, and when it's tried again (unix ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stuck: Option<Stuck>,
+}
+
+/// A project whose re-encryption got nowhere on its last turn.
+#[derive(Debug, Clone, Serialize)]
+pub struct Stuck {
+    pub why: String,
+    pub retry_at: i64,
+}
+
+/// How a project's turn ended.
+enum Turn {
+    /// It moved rows, or read on through a round: its next turn comes as usual.
+    Going,
+    /// A clean round, before the grace after the rotation ended: nothing to do until then.
+    Waiting(i64),
+    /// It got nowhere: why.
+    Stuck(String),
 }
 
 impl Secrets {
@@ -274,11 +307,22 @@ impl Secrets {
     pub fn data_keys(&self, project: &str, caller: &Caller) -> Result<DataKeys> {
         caller.need(Action::Admin, &Scope::project(project))?;
         let dek = self.project(project)?;
-        let (rotated_at, cursor): (Option<i64>, Option<String>) = self.db.read(|c| c.query_row("SELECT dek_rotated_at, rekey_cursor FROM projects WHERE project_id = ?", [project], |r| Ok((r.get(0)?, r.get(1)?))))?;
+        let (rotated_at, cursor, why, retry_at): (Option<i64>, Option<String>, Option<String>, Option<i64>) =
+            self.db.read(|c| c.query_row("SELECT dek_rotated_at, rekey_cursor, rekey_stuck, rekey_retry_at FROM projects WHERE project_id = ?", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))?;
         let older = dek.old_ids();
         let left = if older.is_empty() { 0 } else { self.left_under_older(project, &dek)? };
         let unreadable = cursor.and_then(|c| serde_json::from_str::<Cursor>(&c).ok()).map_or(0, |c| c.last_broken.max(c.broken));
-        Ok(DataKeys { current: dek.current_id(), older, rotated_at, left, unreadable: if left == 0 { 0 } else { unreadable } })
+        let stuck = why.filter(|_| !older.is_empty()).map(|why| Stuck { why, retry_at: retry_at.unwrap_or(0) });
+        Ok(DataKeys { current: dek.current_id(), older, rotated_at, left, unreadable: if left == 0 { 0 } else { unreadable }, stuck })
+    }
+
+    /// Projects whose re-encryption got nowhere on their last turn (health): `(project, why, retry_at)`.
+    pub(crate) fn rekey_stuck(&self) -> Result<Vec<(String, Stuck)>> {
+        Ok(self.db.read(|c| {
+            c.query("SELECT project_id, rekey_stuck, COALESCE(rekey_retry_at, 0) FROM projects WHERE rekey_since IS NOT NULL AND rekey_stuck IS NOT NULL ORDER BY project_id", (), |r| {
+                Ok((r.get(0)?, Stuck { why: r.get(1)?, retry_at: r.get(2)? }))
+            })
+        })?)
     }
 
     /// How many sealed things of `project` an older key still seals: by the key id in front of
@@ -328,7 +372,7 @@ impl Secrets {
         let summary = format!("rotated the project's data key: data key {} seals from now on; data key {} is kept until everything it sealed is re-encrypted, then destroyed", next.current_id(), dek.current_id());
         self.db.write(|c| {
             let n = c.execute(
-                "UPDATE projects SET dek = ?, kek_id = ?, dek_rotated_at = ?, rekey_since = ?, rekey_claim = NULL, rekey_claimed_at = NULL, rekey_cursor = NULL WHERE project_id = ? AND dek = ?",
+                "UPDATE projects SET dek = ?, kek_id = ?, dek_rotated_at = ?, rekey_since = ?, rekey_claim = NULL, rekey_claimed_at = NULL, rekey_cursor = NULL, rekey_retry_at = NULL, rekey_failures = 0, rekey_stuck = NULL WHERE project_id = ? AND dek = ?",
                 params![sealed, keys.current_id(), now, now, project, stored],
             )?;
             if n == 0 {
@@ -340,24 +384,36 @@ impl Secrets {
         self.data_keys(project, caller)
     }
 
-    /// One sweep's re-encryption: projects whose older data keys are still held, each claimed for
-    /// this node, [`BATCH`] rows at a time, at most [`ROWS_PER_PASS`] rows looked at. How many
-    /// rows it re-encrypted (the sweeper's step; public for the bench).
+    /// One sweep's re-encryption: projects whose older data keys are still held, those whose turn
+    /// came longest ago first (one that got nowhere waits out its backoff), each claimed for this
+    /// node and given a share of the [`ROWS_PER_PASS`] rows looked at, [`BATCH`] rows at a time.
+    /// How many rows it re-encrypted (the sweeper's step; public for the bench).
     pub fn rekey_data_keys(&self) -> usize {
         let Ok(now) = self.db.now_ms() else { return 0 };
         let rows: Vec<String> = self
             .db
-            .read(|c| c.query("SELECT project_id FROM projects WHERE rekey_since IS NOT NULL AND COALESCE(rekey_claimed_at, 0) < ? ORDER BY rekey_since LIMIT 20", [now - CLAIM_MS], |r| r.get(0)))
+            .read(|c| {
+                c.query(
+                    &format!("SELECT project_id FROM projects WHERE rekey_since IS NOT NULL AND COALESCE(rekey_claimed_at, 0) < ? AND COALESCE(rekey_retry_at, 0) <= ? ORDER BY COALESCE(rekey_turn_at, 0), rekey_since LIMIT {PROJECTS_PER_PASS}"),
+                    [now - CLAIM_MS, now],
+                    |r| r.get(0),
+                )
+            })
             .unwrap_or_default();
-        let (mut budget, mut moved) = (ROWS_PER_PASS, 0);
+        let (mut budget, mut moved, mut left) = (ROWS_PER_PASS, 0, rows.len());
         for project in rows {
             if budget == 0 {
                 break;
             }
-            match self.rekey_project(&project, &mut budget) {
+            // Its share of what's left; what it doesn't use goes to those after it.
+            let mut share = (budget / left.max(1)).max(BATCH).min(budget);
+            let before = share;
+            left -= 1;
+            match self.rekey_project(&project, &mut share) {
                 Ok(n) => moved += n,
                 Err(e) => tracing::warn!(%project, "re-encrypting a project's values after its data key rotated: {e}"),
             }
+            budget -= before - share;
         }
         moved
     }
@@ -376,13 +432,36 @@ impl Secrets {
             return Ok(0);
         }
         let res = self.rekey_claimed(project, &token, budget);
-        // Let go at the end of the pass (a pass that destroyed the older key already did), so the
-        // next sweep of any node goes on from the cursor; a node that dies lets go when it lapses.
-        self.db.write(|c| c.execute("UPDATE projects SET rekey_claim = NULL, rekey_claimed_at = NULL WHERE project_id = ? AND rekey_claim = ?", params![project, token]))?;
-        res
+        let (moved, turn) = match &res {
+            Ok((n, turn)) => (*n, turn),
+            Err(e) => (0, &Turn::Stuck(format!("its data key didn't open: {e}").chars().take(300).collect())),
+        };
+        // Let go at the end of the turn (one that destroyed the older key already did), so the next
+        // sweep of any node goes on from the cursor; a node that dies lets go when it lapses. Its
+        // next turn comes after the others', later still when this one got nowhere.
+        let at = self.db.now_ms()?;
+        self.db.write(|c| match turn {
+            Turn::Stuck(why) => {
+                let failures: i64 = c.query_row("SELECT COALESCE(rekey_failures, 0) FROM projects WHERE project_id = ? AND rekey_claim = ?", [project, &token], |r| r.get(0)).optional()?.unwrap_or(0);
+                let wait = STUCK_FIRST_MS.saturating_mul(1 << failures.clamp(0, 10)).min(STUCK_MAX_MS);
+                c.execute(
+                    "UPDATE projects SET rekey_claim = NULL, rekey_claimed_at = NULL, rekey_turn_at = ?, rekey_failures = ?, rekey_retry_at = ?, rekey_stuck = ? WHERE project_id = ? AND rekey_claim = ?",
+                    params![at, failures + 1, at + wait, why, project, token],
+                )
+            }
+            Turn::Waiting(until) => c.execute(
+                "UPDATE projects SET rekey_claim = NULL, rekey_claimed_at = NULL, rekey_turn_at = ?, rekey_failures = 0, rekey_retry_at = ?, rekey_stuck = NULL WHERE project_id = ? AND rekey_claim = ?",
+                params![at, until, project, token],
+            ),
+            Turn::Going => c.execute(
+                "UPDATE projects SET rekey_claim = NULL, rekey_claimed_at = NULL, rekey_turn_at = ?, rekey_failures = 0, rekey_retry_at = NULL, rekey_stuck = NULL WHERE project_id = ? AND rekey_claim = ?",
+                params![at, project, token],
+            ),
+        })?;
+        res.map(|_| moved)
     }
 
-    fn rekey_claimed(&self, project: &str, token: &str, budget: &mut usize) -> Result<usize> {
+    fn rekey_claimed(&self, project: &str, token: &str, budget: &mut usize) -> Result<(usize, Turn)> {
         let keys = self.keys()?;
         let now = self.db.now_ms()?;
         let (since, cursor): (i64, Option<String>) = self.db.read(|c| c.query_row("SELECT rekey_since, rekey_cursor FROM projects WHERE project_id = ?", [project], |r| Ok((r.get(0)?, r.get(1)?))))?;
@@ -392,25 +471,34 @@ impl Secrets {
         let dek = self.stored_key(project)?;
         let mut moved = 0;
         if dek.old_ids().is_empty() {
-            self.db.write(|c| c.execute("UPDATE projects SET rekey_since = NULL, rekey_claim = NULL, rekey_claimed_at = NULL, rekey_cursor = NULL WHERE project_id = ? AND rekey_claim = ?", params![project, token]))?;
-            return Ok(0);
+            self.db.write(|c| c.execute("UPDATE projects SET rekey_since = NULL, rekey_claim = NULL, rekey_claimed_at = NULL, rekey_cursor = NULL, rekey_stuck = NULL WHERE project_id = ? AND rekey_claim = ?", params![project, token]))?;
+            return Ok((0, Turn::Going));
         }
         while *budget > 0 {
             let Some(s) = SEALED.get(cur.e) else {
                 // A round is over.
                 let clean = !cur.dirty && cur.broken == 0;
-                if clean && cur.started >= since + self.rekey_grace_ms() {
+                let grace = since + self.rekey_grace_ms();
+                if clean && cur.started >= grace {
                     self.destroy_older(project, token, keys)?;
-                    return Ok(moved);
+                    return Ok((moved, Turn::Going));
                 }
                 // Rows that don't open keep the older keys: say how many, and wait for a change.
-                let wait = !cur.dirty;
-                cur = Cursor { started: self.db.now_ms()?, last_broken: cur.broken, ..Default::default() };
+                let (wait, broken) = (!cur.dirty, cur.broken);
+                // A clean round before the grace ends: the next one isn't read before it (its turn
+                // waits), so that's when it begins.
+                let now = self.db.now_ms()?;
+                let started = if wait && broken == 0 { now.max(grace) } else { now };
+                cur = Cursor { started, last_broken: broken, ..Default::default() };
                 if wait {
-                    // Nothing more to move until the grace passes (or a row that doesn't open is
-                    // written again): the next sweep starts the next round.
+                    // Nothing more to move until the grace passes, or a row that doesn't open is
+                    // written again: the next round starts then (a stuck one after its backoff).
                     self.store_cursor(project, token, &cur)?;
-                    return Ok(moved);
+                    let turn = match broken {
+                        0 => Turn::Waiting(grace),
+                        n => Turn::Stuck(format!("{} open{} with no key the project holds, so its older data key is kept", crate::write::plural(n as usize, "sealed row"), if n == 1 { "s" } else { "" })),
+                    };
+                    return Ok((moved, turn));
                 }
                 continue;
             };
@@ -455,10 +543,10 @@ impl Secrets {
             })?;
             match wrote {
                 Some(n) => moved += n,
-                None => return Ok(moved),
+                None => return Ok((moved, Turn::Going)),
             }
         }
-        Ok(moved)
+        Ok((moved, Turn::Going))
     }
 
     fn store_cursor(&self, project: &str, token: &str, cur: &Cursor) -> Result<()> {
@@ -485,7 +573,7 @@ impl Secrets {
         let summary = format!("destroyed data key {ids}: nothing in the project is sealed under it any more, so a value it sealed no longer opens with anything roll holds");
         let done = self.db.write(|c| {
             let n = c.execute(
-                "UPDATE projects SET dek = ?, kek_id = ?, rekey_since = NULL, rekey_claim = NULL, rekey_claimed_at = NULL, rekey_cursor = NULL WHERE project_id = ? AND dek = ? AND rekey_claim = ?",
+                "UPDATE projects SET dek = ?, kek_id = ?, rekey_since = NULL, rekey_claim = NULL, rekey_claimed_at = NULL, rekey_cursor = NULL, rekey_retry_at = NULL, rekey_failures = 0, rekey_stuck = NULL WHERE project_id = ? AND dek = ? AND rekey_claim = ?",
                 params![sealed, keys.current_id(), project, stored, token],
             )?;
             if n == 1 && !older.is_empty() {
@@ -525,33 +613,51 @@ fn page(c: &code_sql::Conn<'_>, s: &Sealed, project: &str, after: &[Cell], limit
 
 #[cfg(test)]
 mod tests {
-    /// Every file that seals with a project's data key has its columns in [`super::SEALED`]: a new
-    /// sealed column without a row there would keep an older key alive forever (its rows never
-    /// re-encrypted) or, worse, be unreadable once it's destroyed. A file listed here seals only
-    /// what's listed (or with a data key of its own: the issuer's and digest keys').
+    /// Every column sealed with a project's data key has a row in [`super::SEALED`]: a new sealed
+    /// column without one would keep an older key alive forever (its rows never re-encrypted) or,
+    /// worse, be unreadable once it's destroyed. Each `dek.seal(&<aad>(…` names the function that
+    /// binds what it seals; that function must be one this file re-encrypts with. A file already
+    /// listed gains no new column unnoticed (#2175's `ca_previous` did, under a file-level check).
     #[test]
     fn every_seal_with_a_project_data_key_is_re_encrypted() {
-        const KNOWN: &[&str] = &[
-            "acme/bindings.rs", "atlas.rs", "audit_key.rs", "backup.rs", "backup_rows.rs", "directories.rs", "envs.rs", "github_app.rs", "issuer.rs", "kubernetes.rs", "outside.rs", "pki.rs", "public_certs.rs", "requests.rs",
-            "rotators.rs", "saas.rs", "sinks.rs", "snowflake.rs", "ssh.rs", "syncs.rs", "transit.rs", "value_requests.rs", "write.rs",
+        // Seals that aren't a project data key's columns, and why.
+        const NOT_HERE: &[(&str, &str)] = &[
+            ("audit_key::aad", "the digest keys have a data key of their own"),
+            ("issuer::aad", "the issuer's keys have a data key of their own"),
+            ("backup_rows::aad", "a restore seals a carried column with its table's own function, each listed"),
+            ("write::format!", "a managed credential's parts: `credential_parts` reads them inside link_state"),
         ];
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut sealing = vec![];
+        let here = std::fs::read_to_string(src.join("data_keys.rs")).unwrap();
+        let here = &here[..here.find("#[cfg(test)]").unwrap()];
+        let seal = regex::Regex::new(r"dek\.seal\(\s*&\s*((?:crate::)?[\w:]+!?)\(").unwrap();
+        let mut unknown = vec![];
         for dir in [src.clone(), src.join("acme")] {
             for e in std::fs::read_dir(&dir).unwrap() {
                 let path = e.unwrap().path();
-                if path.extension().is_none_or(|x| x != "rs") {
+                let name = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                if path.extension().is_none_or(|x| x != "rs") || name == "crypto.rs" || name == "data_keys.rs" {
                     continue;
                 }
-                let name = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                let module = name.trim_end_matches(".rs").trim_end_matches("/mod").replace('/', "::");
                 let body = std::fs::read_to_string(&path).unwrap();
-                if name != "crypto.rs" && name != "data_keys.rs" && body.contains("dek.seal(") {
-                    sealing.push(name);
+                for m in seal.captures_iter(&body) {
+                    let f = &m[1];
+                    // Where the function is: its own path, a `use crate::…` of it, or this file.
+                    let path = match f.strip_prefix("crate::") {
+                        Some(p) => p.to_string(),
+                        None => regex::Regex::new(&format!(r"use crate::([\w:]+)::(?:\{{[^}}]*\b{f}\b|{f}\b)", f = regex::escape(f)))
+                            .unwrap()
+                            .captures(&body)
+                            .map_or_else(|| format!("{module}::{f}"), |u| format!("{}::{f}", &u[1])),
+                    };
+                    let listed = here.contains(&format!("crate::{path}(")) || NOT_HERE.iter().any(|(p, _)| *p == path);
+                    if !listed && !unknown.contains(&path) {
+                        unknown.push(path);
+                    }
                 }
             }
         }
-        sealing.sort();
-        let unknown: Vec<_> = sealing.iter().filter(|n| !KNOWN.contains(&n.as_str())).collect();
-        assert!(unknown.is_empty(), "{unknown:?} seal with a data key: add their columns to SEALED (data_keys.rs) and the file here");
+        assert!(unknown.is_empty(), "{unknown:?} seal with a project's data key: add their columns to SEALED (data_keys.rs), or the function to NOT_HERE with why");
     }
 }

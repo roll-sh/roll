@@ -170,18 +170,36 @@ pub enum Search {
 
 #[derive(Subcommand)]
 pub enum Export {
-    /// The export's status, its collector, its headers' names and each stream's state.
-    Get { cluster: String },
-    /// Sets the export, or changes it (each stream keeps its place). Header values are read from
-    /// a file, never from the command line: `--header-file collector.headers`, one `Name: value`
-    /// a line (`-` reads them from stdin).
+    /// Every target: its status, its collector, its headers' names and each stream's state.
+    Get {
+        cluster: String,
+        /// Only this target (with --json, only its object; null without it).
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Sets a target, or changes it (each stream keeps its place). A cluster has at most 4
+    /// targets, each to its own collector. Header values are read from a file, never from the
+    /// command line: `--header-file collector.headers`, one `Name: value` a line (`-` reads
+    /// them from stdin).
     Set {
         cluster: String,
+        /// The target's name (a-z, 0-9 and -; default `default`).
+        #[arg(long)]
+        target: Option<String>,
         /// The collector's base URL, as you'd give OTEL_EXPORTER_OTLP_ENDPOINT (an https URL on a
-        /// public address; roll adds /v1/metrics and /v1/logs).
+        /// public address; roll adds /v1/metrics and /v1/logs); with --exact, one signal's URL.
         #[arg(long)]
         url: String,
-        /// metrics, slowlog and/or audit, comma separated (default all three).
+        /// Use --url as is, as OTEL_EXPORTER_OTLP_{METRICS,LOGS}_ENDPOINT would (an intake whose
+        /// paths aren't OTLP's own): the streams are then metrics alone, or slowlog and/or
+        /// audit. Left out on a change, the target keeps what it has.
+        #[arg(long, conflicts_with = "no_exact")]
+        exact: bool,
+        /// Add /v1/metrics and /v1/logs to --url again (undoes --exact).
+        #[arg(long)]
+        no_exact: bool,
+        /// metrics, slowlog and/or audit, comma separated (a new target: all three; left out on
+        /// a change, the target keeps its own).
         #[arg(long, value_delimiter = ',')]
         streams: Vec<String>,
         /// The collector's headers (its key), one `Name: value` a line; `-` reads stdin. They
@@ -193,14 +211,30 @@ pub enum Export {
         #[arg(long)]
         no_headers: bool,
     },
-    /// Sends one test log record to the collector and waits (up to 30 s) for its answer; fails
-    /// when the collector refuses it.
-    Test { cluster: String },
-    /// Moves a stream (metrics, slowlog or audit) past the batch its collector refuses: the
-    /// collector never gets those records. What came after it is sent as usual.
-    Skip { cluster: String, stream: String },
-    /// Stops the export; each stream's place goes with it.
-    Delete { cluster: String },
+    /// Sends one test record to a target's collector and waits (up to 30 s) for its answer;
+    /// fails when the collector refuses it.
+    Test {
+        cluster: String,
+        /// The target's name (default `default`).
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Moves a target's stream (metrics, slowlog or audit) past the batch its collector refuses:
+    /// the collector never gets those records. What came after it is sent as usual.
+    Skip {
+        cluster: String,
+        stream: String,
+        /// The target's name (default `default`).
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Stops a target; each of its streams' places goes with it.
+    Delete {
+        cluster: String,
+        /// The target's name (default `default`).
+        #[arg(long)]
+        target: Option<String>,
+    },
 }
 
 /// The collector's headers from `Name: value` lines (blank lines and `#` comments skipped). An
@@ -227,14 +261,31 @@ fn ago_ms(ms: i64) -> String {
     ago(ms / 1000)
 }
 
-fn print_export(v: &Value) {
-    let e = &v["export"];
-    if e.is_null() {
-        println!("no export: roll search export set <cluster> --url https://… --header-file <file>");
+/// Every target of an export answer (`only`: just that one).
+fn print_export(v: &Value, only: Option<&str>) {
+    let targets: Vec<&Value> = v["targets"].as_array().into_iter().flatten().filter(|t| only.is_none_or(|n| t["name"] == n)).collect();
+    if targets.is_empty() {
+        match only {
+            Some(n) => println!("no export target {n}: roll search export set <cluster> --target {n} --url https://… --header-file <file>"),
+            None => println!("no export: roll search export set <cluster> --url https://… --header-file <file>"),
+        }
         return;
     }
+    for (i, e) in targets.into_iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+        print_target(e);
+    }
+    if only.is_none() && v["targets"].as_array().is_some_and(|t| t.iter().any(|t| t["streams"].as_object().is_some_and(|m| m.values().any(|st| st["state"] == "error")))) {
+        println!("a held batch goes again on its own; one the collector will never take: roll search export skip <cluster> <stream> --target <name>");
+    }
+}
+
+fn print_target(e: &Value) {
+    println!("target   {}", s(&e["name"]));
     println!("status   {}{}", s(&e["status"]), e["paused"].as_str().map(|p| format!(" ({p})")).unwrap_or_default());
-    println!("url      {}", s(&e["url"]));
+    println!("url      {}{}", s(&e["url"]), if e["exact"] == true { " (as is)" } else { "" });
     let names: Vec<&str> = e["headers"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     println!("headers  {}", if names.is_empty() { "none".to_string() } else { format!("{} (values never shown)", names.join(", ")) });
     let t = &e["test"];
@@ -256,9 +307,6 @@ fn print_export(v: &Value) {
             let retry = st["retry_at"].as_i64().map(|at| format!("; {} failures in a row, next try at {} UTC", st["failures"], key_time(at))).unwrap_or_default();
             println!("         last error: {err}{retry}");
         }
-    }
-    if e["streams"].as_object().is_some_and(|m| m.values().any(|st| st["state"] == "error")) {
-        println!("a held batch goes again on its own; one the collector will never take: roll search export skip <cluster> <stream>");
     }
 }
 
@@ -1653,22 +1701,30 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
             }
         }
         Search::Export(x) => {
-            let cluster = match &x {
-                Export::Get { cluster } | Export::Set { cluster, .. } | Export::Test { cluster } | Export::Skip { cluster, .. } | Export::Delete { cluster } => cluster.clone(),
+            let (cluster, target) = match &x {
+                Export::Get { cluster, target } | Export::Set { cluster, target, .. } | Export::Test { cluster, target } | Export::Skip { cluster, target, .. } | Export::Delete { cluster, target } => (cluster.clone(), target.clone()),
             };
             let c = find(api, &cluster).await?;
             let base = format!("/v1/search/clusters/{}/export", urlencoding::encode(&s(&c["id"])));
+            // `?target=` on every call but a read of them all.
+            let q = target.as_deref().map(|t| format!("?target={}", urlencoding::encode(t))).unwrap_or_default();
+            let flag = target.as_deref().map(|t| format!(" --target {t}")).unwrap_or_default();
             match x {
                 Export::Get { .. } => {
-                    let v = api.get(&base).await?;
+                    let v = api.get(&format!("{base}{q}")).await?;
                     if !as_json {
-                        print_export(&v);
+                        print_export(&v, target.as_deref());
                         return Ok(());
                     }
-                    v
+                    // One target asked for: only its object.
+                    if target.is_some() { v["export"].clone() } else { v }
                 }
-                Export::Set { url, streams, header_file, no_headers, .. } => {
+                Export::Set { url, exact, no_exact, streams, header_file, no_headers, .. } => {
                     let mut body = json!({ "url": url });
+                    // Neither flag: the target keeps what it has.
+                    if exact || no_exact {
+                        body["exact"] = json!(exact);
+                    }
                     if !streams.is_empty() {
                         body["streams"] = json!(streams);
                     }
@@ -1684,23 +1740,23 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                         };
                         body["headers"] = Value::Object(parse_headers(&text)?);
                     }
-                    let v = api.call(Method::PUT, &base, Some(body)).await?;
+                    let v = api.call(Method::PUT, &format!("{base}{q}"), Some(body)).await?;
                     if !as_json {
-                        print_export(&v);
-                        println!("check it: roll search export test {cluster}");
+                        print_target(&v["export"]);
+                        println!("check it: roll search export test {cluster}{flag}");
                         return Ok(());
                     }
                     v
                 }
                 Export::Test { .. } => {
-                    api.post(&format!("{base}/test"), json!({})).await?;
-                    let mut v = api.get(&base).await?;
+                    api.post(&format!("{base}/test{q}"), json!({})).await?;
+                    let mut v = api.get(&format!("{base}{q}")).await?;
                     for _ in 0..30 {
                         if v["export"]["test"]["at"].is_i64() {
                             break;
                         }
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                        v = api.get(&base).await?;
+                        v = api.get(&format!("{base}{q}")).await?;
                     }
                     let t = v["export"]["test"].clone();
                     if as_json {
@@ -1710,7 +1766,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                     } else if t["at"].is_i64() {
                         // The failure goes to stderr with a non-zero exit, below.
                     } else {
-                        println!("the test is still queued: roll search export get {cluster} shows the collector's answer");
+                        println!("the test is still queued: roll search export get {cluster}{flag} shows the collector's answer");
                     }
                     if t["ok"] == false {
                         bail!("the test failed: {}", s(&t["error"]));
@@ -1718,7 +1774,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                     return Ok(());
                 }
                 Export::Skip { stream, .. } => {
-                    let v = api.post(&format!("{base}/streams/{}/skip", urlencoding::encode(&stream)), json!({})).await?;
+                    let v = api.post(&format!("{base}/streams/{}/skip{q}", urlencoding::encode(&stream)), json!({})).await?;
                     if !as_json {
                         match v["skipped"].as_i64() {
                             Some(n) => println!("skipped {n} {} of {stream}: the collector never gets them", if n == 1 { "record" } else { "records" }),
@@ -1729,9 +1785,9 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                     v
                 }
                 Export::Delete { .. } => {
-                    api.call(Method::DELETE, &base, None).await?;
+                    api.call(Method::DELETE, &format!("{base}{q}"), None).await?;
                     if !as_json {
-                        println!("export of {} removed", s(&c["name"]));
+                        println!("export target {} of {} removed", target.as_deref().unwrap_or("default"), s(&c["name"]));
                         return Ok(());
                     }
                     json!({ "deleted": true })
@@ -2287,6 +2343,9 @@ mod tests {
         let t = T::try_parse_from(["t", "export", "set", "app", "--url", "https://otlp.example.com", "--streams", "slowlog,audit", "--header-file", "-"]).unwrap();
         assert!(matches!(t.s, Search::Export(Export::Set { ref streams, ref header_file, .. }) if streams.len() == 2 && header_file.as_deref() == Some("-")));
         assert!(T::try_parse_from(["t", "export", "set", "app", "--url", "https://x", "--header-file", "h", "--no-headers"]).is_err());
+        let t = T::try_parse_from(["t", "export", "set", "app", "--target", "dd-metrics", "--exact", "--url", "https://otlp.datadoghq.com/v1/metrics", "--streams", "metrics"]).unwrap();
+        assert!(matches!(t.s, Search::Export(Export::Set { ref target, exact: true, .. }) if target.as_deref() == Some("dd-metrics")));
+        assert!(T::try_parse_from(["t", "export", "set", "app", "--url", "https://x", "--exact", "--no-exact"]).is_err());
         let h = parse_headers("# the collector's key\nAuthorization: Bearer a:b\n\nX-Scope-OrgID : t1\n").unwrap();
         assert_eq!(Value::Object(h), json!({ "Authorization": "Bearer a:b", "X-Scope-OrgID": "t1" }));
         let e = parse_headers("Authorization Bearer secret-value").unwrap_err().to_string();

@@ -749,12 +749,39 @@ async fn a_projects_events_are_for_whoever_sees_its_members() {
     assert_eq!(sent(&page)["email"], "bob@example.com");
 }
 
+/// roll code's side of an org, as rolld answers it: an owner `own_<name>`.
+struct CodeOwners;
+
+impl roll_workspace::OrgOwners for CodeOwners {
+    fn check_name(&self, _: &str, _: bool) -> Result<(), roll_workspace::Refusal> {
+        Ok(())
+    }
+
+    fn create(&self, name: &str, _: &str, _: bool) -> Result<String, roll_workspace::Refusal> {
+        Ok(format!("own_{name}"))
+    }
+
+    fn rename(&self, _: &str, _: &str, _: bool) -> Result<(), roll_workspace::Refusal> {
+        Ok(())
+    }
+
+    fn repos(&self, _: &str) -> Result<u64, roll_workspace::Refusal> {
+        Ok(0)
+    }
+
+    fn delete(&self, _: &str) -> Result<(), roll_workspace::Refusal> {
+        Ok(())
+    }
+}
+
 /// An org (docs/orgs.md): anyone signed in makes one and owns it; invites by handle or email are
 /// accepted by the invitee's session; an admin grants up to admin and never touches an owner; a
-/// member sees the org and its members (no addresses); the org always keeps an owner.
+/// member sees the org and its members (no addresses); a member shows the org on their public
+/// profile only by their own choice; the org always keeps an owner.
 #[tokio::test]
 async fn an_org_is_made_joined_and_left_and_always_keeps_an_owner() {
     let api = Api::new();
+    api.ws.set_org_owners(Arc::new(CodeOwners));
     let (ann, bob, cat) = (Some("usr_ann"), Some("usr_bob"), Some("usr_cat"));
     let (s, org) = api.call_as(ann, Method::POST, "/v1/orgs", Some(json!({ "name": "Acme" }))).await;
     assert_eq!(s, StatusCode::CREATED, "{org}");
@@ -794,6 +821,27 @@ async fn an_org_is_made_joined_and_left_and_always_keeps_an_owner() {
     let (s, members) = api.call_as(cat, Method::GET, "/v1/orgs/acme/members", None).await;
     assert_eq!((s, members.as_array().map(Vec::len)), (StatusCode::OK, Some(3)));
     assert!(members[0]["email"].is_null(), "only admins see addresses");
+
+    // A membership is on nobody's public profile until its member says so, and only they say it.
+    assert!(members.as_array().unwrap().iter().all(|m| m["public"] == false), "{members}");
+    assert_eq!(api.ws.public_orgs("usr_cat").unwrap(), vec![]);
+    let (s, _) = api.call_as(bob, Method::PATCH, "/v1/orgs/acme/members/usr_cat", Some(json!({ "public": true }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "not an admin's to set");
+    let (s, _) = api.call(Method::PATCH, "/v1/orgs/acme/members/me", Some(json!({ "public": true }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "the operator isn't a member");
+    let (s, _) = api.call_as(Some("usr_eve"), Method::PATCH, "/v1/orgs/acme/members/me", Some(json!({ "public": true }))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "nor a stranger");
+    let (s, m) = api.call_as(cat, Method::PATCH, "/v1/orgs/acme/members/me", Some(json!({ "public": true }))).await;
+    assert_eq!((s, m["user"].as_str(), m["public"].as_bool()), (StatusCode::OK, Some("usr_cat"), Some(true)), "{m}");
+    assert_eq!(api.ws.public_orgs("usr_cat").unwrap(), vec![("own_acme".to_string(), 3)]);
+    assert_eq!(api.ws.public_orgs("usr_bob").unwrap(), vec![], "each member's own");
+    // The org's page: everyone to a member, only who shows it to anyone else; the count names nobody.
+    assert_eq!(api.ws.org_people("own_acme", false, 100).unwrap(), (3, vec![("usr_cat".to_string(), false)]));
+    assert_eq!(api.ws.org_people("own_acme", true, 100).unwrap(), (3, vec![("usr_ann".to_string(), true), ("usr_bob".to_string(), false), ("usr_cat".to_string(), false)]));
+    assert_eq!(api.ws.org_people("own_other", true, 100).unwrap(), (0, vec![]));
+    let (s, m) = api.call_as(cat, Method::PATCH, "/v1/orgs/acme/members/me", Some(json!({ "public": false }))).await;
+    assert_eq!((s, m["public"].as_bool()), (StatusCode::OK, Some(false)));
+    assert_eq!(api.ws.public_orgs("usr_cat").unwrap(), vec![]);
 
     // The last owner stays until there's another.
     let (s, e) = api.call_as(ann, Method::DELETE, "/v1/orgs/acme/members/me", None).await;

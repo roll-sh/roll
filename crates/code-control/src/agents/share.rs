@@ -409,6 +409,7 @@ fn share_url(code: &Code, id: &str) -> String {
 /// `POST /v1/code/agents/{owner}/threads/{thread}/shares {subtree?}`: freeze a copy of the thread.
 pub(super) async fn create(State(code): S, caller: Caller, Path((owner, thread)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<ShareSummary>)> {
     let o = manageable(&code, &caller, &owner)?;
+    super::api::not_private(&code, &caller, &o.id, &thread)?;
     let subtree = match b.get("subtree") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(v)) => *v,

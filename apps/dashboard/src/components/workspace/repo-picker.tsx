@@ -1,7 +1,7 @@
-import { ArrowLeft, Check, ChevronRight, ExternalLink, Link2, Lock, Plus, Search } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { walkArrows } from "@/components/ui";
-import { codeApi, validOwnerName, validRepoName, type GithubRepo, type HostConnection, type HostKind, type Owner, type Repo } from "@/lib/code-api";
+import { ArrowLeft, ArrowUpRight, Check, ChevronRight, ExternalLink, Link2, Lock, Plus, Search } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { walkArrows } from "@/components/menu-keys";
+import { codeApi, validOwnerName, validRepoName, type HostConnection, type HostKind, type Owner, type Repo } from "@/lib/code-api";
 import { connectionName, HOST_ORDER, HOSTS, hostName, remoteHost } from "@/lib/hosts";
 import { pickKey, type RepoPick } from "@/lib/project-repos";
 import { useSiteHost } from "@/lib/site";
@@ -16,6 +16,7 @@ import { GitRemoteForm, HostCredentials, HostRepoList, useConnections, useHostKi
 import { HostIcon, RepoMark } from "../code/host-mark";
 import { NameHint, useOwnerName } from "../code/names";
 import { Skeleton } from "../loading";
+import { GithubLead, useGithub, useGithubTrip } from "./github-import";
 
 /** A step of connecting a repository from another host (`ConnectFlow`). */
 type Flow =
@@ -27,83 +28,6 @@ type Flow =
   | { at: "repos"; connection: HostConnection }
   /** A plain git remote by its URL. */
   | { at: "git" };
-
-/** A GitHub repository as the picker lists it, whoever's access found it. */
-type Listed = GithubRepo & { /** The person can't push to it on GitHub, so roll can't mirror it. */ readOnly?: boolean };
-
-/**
- * Where GitHub's repositories come from. A person lists through their own GitHub authorization
- * (#1584: `github/people.rs`), connected once per roll owner; the operator, who has no account of
- * their own, lists what the App's installations hold.
- */
-type Hub =
-  | { at: "loading" }
-  /** Not set up on this roll, or nothing this caller may list. */
-  | { at: "none"; setUp: boolean }
-  /** People connect their own GitHub here, and this owner hasn't yet. */
-  | { at: "disconnected" }
-  | { at: "listed"; login: string | null; accounts: { id: number; account: string; repos: Listed[] }[]; installUrl: string | null; truncated: boolean };
-
-const GITHUB_ERRORS: Record<string, string> = {
-  denied: "GitHub wasn't connected: the authorization was declined.",
-  state: "That GitHub sign-in had expired. Connect again.",
-};
-
-/** What the last trip to GitHub came back with, when it failed (`?github=error&reason=…`). */
-function githubProblem(): string | null {
-  if (typeof window === "undefined") return null;
-  const q = new URLSearchParams(window.location.search);
-  return q.get("github") === "error" ? (GITHUB_ERRORS[q.get("reason") ?? ""] ?? "Connecting GitHub didn't finish. Try again.") : null;
-}
-
-function useGithub(owner: string, q: string): { hub: Hub; reload: () => void } {
-  const [hub, setHub] = useState<Hub>({ at: "loading" });
-  // Connected as: the person's list is asked again as the search changes (GitHub's side has more than one page).
-  const [login, setLogin] = useState<string | null>(null);
-  const [n, setN] = useState(0);
-  useEffect(() => {
-    let live = true;
-    (async () => {
-      const app = await codeApi.github().catch(() => null);
-      if (!live) return;
-      if (!app?.configured) return setHub({ at: "none", setUp: false });
-      const me = app.user_auth && owner ? await codeApi.githubMe(owner).catch(() => null) : null;
-      if (!live) return;
-      if (me?.connected) return setLogin(me.login);
-      setLogin(null);
-      // Every installation's repositories: the operator's to list (403 for anyone else).
-      const installs = await codeApi.installations().catch(() => null);
-      if (!live) return;
-      if (installs) setHub({ at: "listed", login: null, accounts: installs.map((i) => ({ id: i.id, account: i.account, repos: i.repos })), installUrl: app.install_url, truncated: false });
-      else setHub(me?.enabled ? { at: "disconnected" } : { at: "none", setUp: true });
-    })();
-    return () => {
-      live = false;
-    };
-  }, [owner, n]);
-  useEffect(() => {
-    if (!login) return;
-    let live = true;
-    const t = setTimeout(
-      () =>
-        codeApi.githubRepos(owner, q.trim() || undefined).then(
-          (list) => {
-            if (!live) return;
-            const accounts = list.installations.map((i) => ({ id: i.id, account: i.account, repos: list.repos.filter((r) => r.installation_id === i.id).map((r): Listed => ({ ...r, readOnly: !r.can_import })) }));
-            setHub({ at: "listed", login, accounts, installUrl: list.install_url, truncated: list.truncated });
-          },
-          // Expired, or revoked on GitHub's side: connect again.
-          () => live && (setLogin(null), setHub({ at: "disconnected" })),
-        ),
-      q ? 250 : 0,
-    );
-    return () => {
-      live = false;
-      clearTimeout(t);
-    };
-  }, [owner, login, q, n]);
-  return { hub, reload: useCallback(() => setN((n) => n + 1), []) };
-}
 
 /** roll code's own repositories (`null` while asking). */
 function useRollRepos(): { repos: Repo[] | null; error: string | null } {
@@ -124,8 +48,10 @@ function useRollRepos(): { repos: Repo[] | null; error: string | null } {
 /**
  * One searchable list of every repository a project could take (Vercel's import list, in the
  * Add menu's rows): those on roll that are in no project, those on GitHub (the person's own
- * connection; "Connect GitHub" until there is one), "Connect a repository" from every other host
- * (the owner's connections, a new one, any git remote), and a new one named after what was typed.
+ * connection: "Continue with GitHub" until there is one, "Install on GitHub" until the App reaches
+ * something, then each with Import and "Add repositories on GitHub" at the foot; every trip comes
+ * back to `returnTo`), "Connect a repository" from every other host (the owner's connections, a
+ * new one, any git remote), and a new one named after what was typed.
  * Connecting a host happens here, in the list's own box; picking a repository tells the caller,
  * which makes it.
  */
@@ -161,43 +87,19 @@ export function RepoPicker({
   const [q, setQ] = useState("");
   const { repos, error } = useRollRepos();
   const { hub, reload } = useGithub(owner, q);
-  const [connecting, setConnecting] = useState(false);
-  const [problem, setProblem] = useState<string | null>(githubProblem);
+  const trip = useGithubTrip(owner, returnTo, onLeave);
   // Connecting a repository from another host, in the list's own box.
   const [hosts, setHosts] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (autoFocus && !hosts) requestAnimationFrame(() => input.current?.focus());
   }, [autoFocus, hosts]);
-  // Back from connecting GitHub: its answer has been read (`problem`), so the address is tidied.
-  useEffect(() => {
-    const url = new URL(window.location.href);
-    if (!url.searchParams.has("github")) return;
-    url.searchParams.delete("github");
-    url.searchParams.delete("reason");
-    window.history.replaceState(window.history.state, "", url);
-  }, []);
-  // Back from giving roll's App access on GitHub (another tab): what it can see has changed.
+  // Back from GitHub in another tab (an installation's settings): what the App reaches has changed.
   useEffect(() => {
     const on = () => document.visibilityState === "visible" && reload();
     document.addEventListener("visibilitychange", on);
     return () => document.removeEventListener("visibilitychange", on);
   }, [reload]);
-
-  const connect = () => {
-    setConnecting(true);
-    setProblem(null);
-    codeApi.githubAuthorize(owner, returnTo).then(
-      ({ url }) => {
-        onLeave?.();
-        window.location.assign(url);
-      },
-      (e) => {
-        setConnecting(false);
-        setProblem(e instanceof Error ? e.message : String(e));
-      },
-    );
-  };
 
   const needle = q.trim().toLowerCase();
   const match = (s: string) => s.toLowerCase().includes(needle);
@@ -208,6 +110,10 @@ export function RepoPicker({
   const fresh = (needle ? q.trim() : suggest).replace(/\s+/g, "-");
   const canMake = validRepoName(fresh);
   const seesNothing = hub.at === "listed" && !needle && !hub.accounts.some((a) => a.repos.length);
+  // The person's own GitHub, and the App reaches something of theirs: more is a trip to GitHub away.
+  const personal = hub.at === "listed" && !!hub.login && hub.installations > 0;
+  /** The next step with GitHub, wherever it's offered (the list's lead, the hosts' GitHub row). */
+  const githubStep = hub.at === "failed" ? reload : hub.at === "listed" && hub.login && hub.installations === 0 ? trip.install : trip.connect;
   const firstGithub = accounts.flatMap((a) => a.repos.filter((r) => !r.readOnly).map((r): RepoPick => ({ type: "github", installation: a.id, repo: r })))[0];
   const first: RepoPick | null = loose[0] ? { type: "existing", repo: loose[0] } : (firstGithub ?? (canMake ? { type: "new", name: fresh, visibility: "private" } : null));
   const has = (p: RepoPick) => taken?.has(pickKey(p)) ?? false;
@@ -223,25 +129,29 @@ export function RepoPicker({
           <>
             <Row
               mark={<RepoMark host="github" />}
-              title={connecting ? "Opening GitHub…" : "GitHub"}
+              title={trip.leaving ? "Opening GitHub…" : "GitHub"}
               sub={
                 hub.at === "listed"
-                  ? `Connected${hub.login ? ` as ${hub.login}` : ""}: its repositories are in the list`
+                  ? hub.login && hub.installations === 0
+                    ? `Connected as ${hub.login}: install roll's App on the repositories it should reach`
+                    : `Connected${hub.login ? ` as ${hub.login}` : ""}: its repositories are in the list`
                   : hub.at === "disconnected"
                     ? owner
-                      ? "Through roll's GitHub App: pick from the repositories you can push to"
+                      ? "Continue with GitHub: pick from the repositories you can push to"
                       : "Start a repository on roll first: it gives you a name here"
-                    : hub.at === "loading"
-                      ? "Asking GitHub…"
-                      : hub.setUp
-                        ? "Nothing on GitHub for you to list here"
-                        : "Not set up on this roll yet: its operator adds roll's GitHub App"
+                    : hub.at === "failed"
+                      ? "GitHub didn't answer: try again"
+                      : hub.at === "loading"
+                        ? "Asking GitHub…"
+                        : hub.setUp
+                          ? "Nothing on GitHub for you to list here"
+                          : "Not set up on this roll yet: its operator adds roll's GitHub App"
               }
-              disabled={hub.at === "loading" || hub.at === "none" || connecting || (hub.at === "disconnected" && !owner)}
+              disabled={hub.at === "loading" || hub.at === "none" || trip.leaving || (hub.at === "disconnected" && !owner)}
               done={false}
-              onClick={() => (hub.at === "listed" ? setHosts(false) : connect())}
+              onClick={() => (hub.at === "listed" && !(hub.login && hub.installations === 0) ? setHosts(false) : githubStep())}
             />
-            {problem && <p className="px-2 py-2 text-[11.5px] text-danger">{problem}</p>}
+            {trip.problem && <p className="px-2 py-2 text-[11.5px] text-danger">{trip.problem}</p>}
           </>
         }
       />
@@ -269,6 +179,16 @@ export function RepoPicker({
         />
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto p-1 [scrollbar-width:none]">
+        <GithubLead
+          hub={hub}
+          owner={owner}
+          leaving={trip.leaving}
+          problem={trip.problem}
+          requested={trip.back?.outcome === "requested"}
+          onConnect={trip.connect}
+          onInstall={trip.install}
+          onRetry={reload}
+        />
         {loose.length > 0 && <Group>On roll</Group>}
         {loose.map((r) => {
           const pick: RepoPick = { type: "existing", repo: r };
@@ -296,6 +216,7 @@ export function RepoPicker({
                   title={r.full_name}
                   locked={r.private}
                   sub={r.readOnly ? "Read only for you on GitHub, so roll can't mirror it" : r.default_branch}
+                  action={r.readOnly ? undefined : "Import"}
                   disabled={r.readOnly}
                   done={has(pick)}
                   onClick={() => onPick(pick)}
@@ -337,7 +258,7 @@ export function RepoPicker({
         )}
 
         {needle && !loose.length && !accounts.length && !canMake && <p className="px-2 py-3 text-[12px] text-subtle">Nothing matches, and that isn&apos;t a name a repository can have.</p>}
-        {(problem || error) && <p className="px-2 py-2 text-[11.5px] text-danger">{problem ?? error}</p>}
+        {error && <p className="px-2 py-2 text-[11.5px] text-danger">{error}</p>}
       </div>
       {/* Every other way in, always in reach however long the list: GitHub, the owner's connections, other hosts, any git remote. */}
       <button
@@ -354,13 +275,20 @@ export function RepoPicker({
         </span>
         <ChevronRight className="size-3.5 shrink-0 text-subtle" />
       </button>
-      {/* Where more would come from, said once at the foot: GitHub not set up here, or roll's App sees too little. */}
-      {hub.at === "listed" && (
+      {/* Where more would come from, said once at the foot: the person's own GitHub (a trip that comes back here), or the operator's listing. */}
+      {personal && hub.at === "listed" && (
         <div className="flex shrink-0 items-center gap-2 border-t border-line px-3 py-2 text-[11px] text-subtle">
           <GitHubMark className="size-3.5 shrink-0" />
-          <span className="min-w-0 flex-1 truncate">
-            {seesNothing ? "roll can't see any repository yet." : hub.truncated ? "More than fit here: search for it." : hub.login ? `Connected as ${hub.login}` : "Not listed?"}
-          </span>
+          <span className="min-w-0 flex-1 truncate">{hub.truncated ? "More than fit here: search for it." : trip.back?.outcome === "requested" ? "Asked the organisation's owners to approve roll." : `${hub.login} · Missing a repository?`}</span>
+          <button type="button" onClick={trip.install} disabled={trip.leaving} className="flex shrink-0 items-center gap-1 text-muted transition-colors hover:text-fg disabled:opacity-50">
+            {trip.leaving ? "Opening GitHub…" : "Add repositories on GitHub"} <ArrowUpRight className="size-3.5" strokeWidth={1.5} />
+          </button>
+        </div>
+      )}
+      {hub.at === "listed" && !hub.login && (
+        <div className="flex shrink-0 items-center gap-2 border-t border-line px-3 py-2 text-[11px] text-subtle">
+          <GitHubMark className="size-3.5 shrink-0" />
+          <span className="min-w-0 flex-1 truncate">{seesNothing ? "roll can't see any repository yet." : "Not listed?"}</span>
           {hub.installUrl && (
             <a href={hub.installUrl} target="_blank" rel="noreferrer" className="flex shrink-0 items-center gap-1 text-muted transition-colors hover:text-fg">
               {seesNothing ? "Install roll on GitHub" : "Give roll access on GitHub"} <ExternalLink className="size-3.5" />
@@ -473,13 +401,32 @@ export function ConnectFlow({
 
 const Group = ({ children }: { children: ReactNode }) => <div className="px-2 pt-2 pb-1 text-[10.5px] font-medium text-subtle first:pt-1">{children}</div>;
 
-function Row({ mark, title, sub, locked, disabled, done, onClick }: { mark: ReactNode; title: ReactNode; sub: string; locked?: boolean; disabled?: boolean; done: boolean; onClick: () => void }) {
+function Row({
+  mark,
+  title,
+  sub,
+  locked,
+  action,
+  disabled,
+  done,
+  onClick,
+}: {
+  mark: ReactNode;
+  title: ReactNode;
+  sub: string;
+  locked?: boolean;
+  /** What picking it does, said on the row's right (GitHub's Import). */
+  action?: string;
+  disabled?: boolean;
+  done: boolean;
+  onClick: () => void;
+}) {
   return (
     <button
       type="button"
       onClick={onClick}
       disabled={done || disabled}
-      className="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-fg/[0.05] focus-visible:bg-fg/[0.07] disabled:hover:bg-transparent"
+      className="group flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-fg/[0.05] focus-visible:bg-fg/[0.07] disabled:hover:bg-transparent"
     >
       {mark}
       <span className={`min-w-0 flex-1 leading-tight ${done || disabled ? "opacity-60" : ""}`}>
@@ -489,7 +436,16 @@ function Row({ mark, title, sub, locked, disabled, done, onClick }: { mark: Reac
         </span>
         <span className="block truncate text-[11px] text-subtle">{sub}</span>
       </span>
-      {done && <Check className="size-3.5 shrink-0 text-accent" aria-label="Added" />}
+      {done ? (
+        <Check className="size-3.5 shrink-0 text-accent" aria-label="Added" />
+      ) : (
+        action &&
+        !disabled && (
+          <span aria-hidden className="shrink-0 rounded-md border border-line-2 px-2 py-0.5 text-[11px] font-medium text-muted transition-colors group-hover:border-line-3 group-hover:text-fg group-focus-visible:text-fg">
+            {action}
+          </span>
+        )
+      )}
     </button>
   );
 }

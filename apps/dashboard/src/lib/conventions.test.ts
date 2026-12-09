@@ -137,6 +137,54 @@ it("requests to roll's API check their path (apiUrl), so an id from an address c
   expect(found, "Build the URL with `apiUrl(path)` from lib/roll-api (it refuses a `.`/`..` segment), not `${ROLL_API}${…}`.").toEqual([]);
 });
 
+// A control whose only words hide on a phone (`max-sm:hidden`) has no name there: a screen reader
+// says "button". It needs an `aria-label` (axe's button-name and link-name at 390 px).
+it("a control whose words hide on a phone keeps a name there", () => {
+  const found: string[] = [];
+  for (const { rel, src } of files) {
+    const s = ts.createSourceFile(rel, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    walk(s, (n) => {
+      if (!ts.isJsxElement(n)) return;
+      const tag = n.openingElement.tagName.getText(s);
+      if (!["button", "a", "Link"].includes(tag)) return;
+      if (n.openingElement.attributes.properties.some((p) => ts.isJsxAttribute(p) && ["aria-label", "aria-labelledby"].includes(p.name.getText(s)))) return;
+      let hidden = 0;
+      let named = false;
+      for (const c of n.children) {
+        if (ts.isJsxText(c)) named ||= c.text.trim() !== "";
+        else if (ts.isJsxSelfClosingElement(c)) continue; // an icon
+        else if (ts.isJsxElement(c) && c.openingElement.tagName.getText(s) === "span" && /max-sm:hidden/.test(c.openingElement.getText(s)) && !/sr-only/.test(c.openingElement.getText(s))) hidden++;
+        else named = true;
+      }
+      if (hidden && !named) found.push(`${rel}:${line(s, n)}`);
+    });
+  }
+  expect(found, "Give it an aria-label: its words are hidden under 640 px, and an icon alone names nothing.").toEqual([]);
+});
+
+// A control sized only by a small padding is under 24 px (WCAG 2.2's 2.5.8): an icon in `p-1` is
+// 22, a chip in `py-0.5` with 11–12 px text 22–23. #2197–#2229 fixed some 150 of them, one page at
+// a time; this keeps new ones out. Text links inside sentences are exempt and aren't matched.
+it("a control sized by a small padding is at least 24 px", () => {
+  const small = /(^|\s)(p-(1|0\.5|px)|py-(0\.5|0|px))(\s|$)/;
+  const sized = /(^|\s)(size-|min-h-|h-\d|h-\[|leading-[67]\b|py-(1|1\.5|2|3)\b|p-(1\.5|2|3)\b)/;
+  const found: string[] = [];
+  for (const f of files) {
+    const s = ast(f);
+    walk(s, (n) => {
+      if (!ts.isJsxOpeningElement(n) && !ts.isJsxSelfClosingElement(n)) return;
+      if (!["button", "a", "Link", "SureButton"].includes(n.tagName.getText(s))) return;
+      const cls = n.attributes.properties.find((a): a is ts.JsxAttribute => ts.isJsxAttribute(a) && a.name.getText(s) === "className");
+      const init = cls?.initializer;
+      const e = init && ts.isJsxExpression(init) ? init.expression : undefined;
+      // The class's fixed part: a string, or a template's text before its first `${…}`.
+      const v = init && ts.isStringLiteral(init) ? init.text : e && ts.isNoSubstitutionTemplateLiteral(e) ? e.text : e && ts.isTemplateExpression(e) ? e.head.text : null;
+      if (v && small.test(v) && !sized.test(v) && !/(^|\s)(hidden|sr-only|absolute)(\s|$)/.test(v)) found.push(`${f.rel}:${line(s, n)}`);
+    });
+  }
+  expect(found, "Give it a 24 px minimum: `min-h-6` (and `min-w-6` for an icon). A link is inline, so it needs `inline-flex items-center` too; a button centres its content itself.").toEqual([]);
+});
+
 it("hovers and selections use the foreground colour, which shows in light mode too", () => {
   const found = files.flatMap((f) => (f.src.match(/\bbg-white\/\[[^\]]+\]/g) ?? []).map((m) => `${f.rel}: ${m}`));
   expect(found, "`bg-white/[…]` is white on white in light mode: use `bg-fg/[…]` (the same alpha reads the same in dark).").toEqual([]);
@@ -154,7 +202,10 @@ it("a strip or table that scrolls sideways fades where it runs off", () => {
 
 // Dialogs every page can open, whose code only the opening needs: the shell holds a small host
 // that loads them on first open or when the page is idle (components/on-demand.ts).
-const ON_DEMAND = [{ module: "workspace/new-project", host: "workspace/new-project-open.tsx" }];
+const ON_DEMAND = [
+  { module: "workspace/new-project", host: "workspace/new-project-open.tsx" },
+  { module: "bots/new-bot", host: "bots/new-bot-open.tsx" },
+];
 
 it("a dialog every page can open loads when it opens, not with the page", () => {
   // Each static import, resolved to a path under components/ (`@/components/x`, `./x`, `../x`).
@@ -348,11 +399,22 @@ function reaching(roots: string[], bad: (spec: string, file: string | null) => b
 
 it("nothing every page or Home loads imports the motion library, Base UI or a whole product client", () => {
   const found = reaching(
-    // The public header is in the entry too: route skeletons show it (`ENTRY_ALLOWED`).
-    ["components/app-shell.tsx", "routes/app/index.tsx", "components/repo/public-header.tsx"],
+    // The public header is in the entry too: route skeletons show it (`ENTRY_ALLOWED`); the root
+    // route is on every page, public ones too (the teammate panel's host loads on demand from it).
+    ["components/app-shell.tsx", "routes/app/index.tsx", "components/repo/public-header.tsx", "routes/__root.tsx"],
     (spec, file) => spec === "motion/react" || spec === "motion" || spec === "framer-motion" || spec.startsWith("@base-ui/") || (file !== null && SHELL_PARTS_ONLY.includes(file)),
   );
   expect(found, "Load it with the code that needs it (`onDemand`, `lazy`, `import()`), or import the shell's part (`access-approvals.ts`, `apps-services.ts`, `storage-buckets.ts`…), not where the shell can reach it statically.").toEqual([]);
+});
+
+// Every page's first load (the entry) holds the root route, the route skeletons' modules and the
+// public header. What only a dashboard page or an opened panel needs comes with that page's chunk:
+// components/ui.tsx (its icons, `DotField`, the clipboard; #2161), the workspace's every-product
+// client and the bots' team state (the teammate panel's host, on every page from the root: #2198).
+const ENTRY_KEEPS_OUT = ["components/ui.tsx", "lib/workspace-resources.ts", "lib/workspace-store.ts", "lib/bots-team.ts", "lib/bot-state.ts", "lib/bots-api.ts"];
+it("nothing in every page's first load imports what only a dashboard page needs", () => {
+  const found = reaching(["routes/__root.tsx", "components/repo/public-header.tsx", "components/loading.tsx", "components/error-page.tsx", "components/not-found.tsx"], (_spec, file) => file !== null && ENTRY_KEEPS_OUT.includes(file));
+  expect(found, "Load it with the code that needs it (`lazy`, `onDemand`, `import()`), or import the small module the part lives in (menu-keys.ts, loading.tsx, resource-key.ts).").toEqual([]);
 });
 
 // The project canvas shows no menu or dialog before a click: its sheets, the deploy review and a

@@ -1,0 +1,36 @@
+[package]
+name = "packages-control"
+description = "roll packages: an OCI registry under roll code's owners (store, uploads, GC, metering, /v2 and /v1/packages)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+oci-proto = { path = "../oci-proto" }
+code-sql.workspace = true
+pg-storage.workspace = true
+roll-auth.workspace = true
+roll-billing.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+futures.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+percent-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-util = { workspace = true, features = ["io"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower.workspace = true
+http-body-util.workspace = true

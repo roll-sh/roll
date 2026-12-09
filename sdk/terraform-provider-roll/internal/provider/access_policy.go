@@ -28,6 +28,8 @@ type accessPolicyModel struct {
 	MaxDays             types.Int64  `tfsdk:"max_days"`
 	RequireExpiry       types.Bool   `tfsdk:"require_expiry"`
 	MaxIdleDays         types.Int64  `tfsdk:"max_idle_days"`
+	MaxRatePerMinute    types.Int64  `tfsdk:"max_rate_per_minute"`
+	MaxTokensPerPerson  types.Int64  `tfsdk:"max_tokens_per_person"`
 	ApprovePeople       types.Set    `tfsdk:"approve_people"`
 	ApprovalRules       types.String `tfsdk:"approval_rules"`
 	AgentsAsk           types.String `tfsdk:"agents_ask"`
@@ -48,7 +50,7 @@ const accessPolicyPath = "/v1/access/policy"
 // The settings this resource writes, as roll's policy names them. One roll has that isn't here (a
 // newer roll's) is left as it is. roll-access's tests/terraform_policy.rs fails when roll's policy
 // has a setting this list doesn't, so a new one can't be written over unseen.
-var accessPolicyKeys = []string{"max_days", "require_expiry", "max_idle_days", "approve_people", "approval_rules", "agents_ask", "mcp_lockdown", "mcp_read_only", "mcp_require_grant", "oauth_clients", "approval_wait_minutes", "never", "exempt_admins", "flow_guard", "unusual", "reviews"}
+var accessPolicyKeys = []string{"max_days", "require_expiry", "max_idle_days", "max_rate_per_minute", "max_tokens_per_person", "approve_people", "approval_rules", "agents_ask", "mcp_lockdown", "mcp_read_only", "mcp_require_grant", "oauth_clients", "approval_wait_minutes", "never", "exempt_admins", "flow_guard", "unusual", "reviews"}
 
 type accessPolicyResource struct{ c *client }
 
@@ -70,6 +72,8 @@ func (r *accessPolicyResource) Schema(_ context.Context, _ resource.SchemaReques
 			"max_days":              schema.Int64Attribute{Optional: true, Validators: days, Description: "The longest a token may live, in days from when it's made or changed (no limit when left out)."},
 			"require_expiry":        flag("Every token expires."),
 			"max_idle_days":         schema.Int64Attribute{Optional: true, Validators: days, Description: "A token not used for this many days stops working (never when left out)."},
+			"max_rate_per_minute":   schema.Int64Attribute{Optional: true, Validators: []validator.Int64{int64validator.Between(1, 100000)}, Description: "The most requests a minute a token made or changed from now on may make (docs/permissions.md, \"Caps per person\"): a token asked for without a rate limit or with a higher one is refused, and a connection made through the consent screen gets this one. No cap when left out."},
+			"max_tokens_per_person": schema.Int64Attribute{Optional: true, Validators: []validator.Int64{int64validator.Between(1, 100)}, Description: "The most live tokens and connections one person holds: the next one is refused (409) until they revoke one. roll's own cap, 100, when left out."},
 			"approve_people":        schema.SetAttribute{Optional: true, ElementType: types.StringType, Description: "A person's token whose rules reach one of these actions (reveal, admin…) waits for an admin's approval."},
 			"approval_rules":        schema.StringAttribute{Optional: true, Description: `What needs more than one approver, as JSON: jsonencode([{ product = "secrets", actions = ["reveal"], environments = ["production"], approvals = 2 }]) (docs/permissions.md, "Two-person approvals").`},
 			"agents_ask":            schema.StringAttribute{Optional: true, Description: `What an agent asks a person for first, whatever its token allows, as JSON: jsonencode([{ product = "apps", actions = ["deploy"], environments = ["production"] }]).`},
@@ -111,7 +115,7 @@ func (m *accessPolicyModel) body(ctx context.Context, d *diag.Diagnostics) map[s
 	if u := m.Unusual.ValueString(); u != "" {
 		b["unusual"] = u
 	}
-	for k, v := range map[string]types.Int64{"max_days": m.MaxDays, "max_idle_days": m.MaxIdleDays, "approval_wait_minutes": m.ApprovalWaitMinutes} {
+	for k, v := range map[string]types.Int64{"max_days": m.MaxDays, "max_idle_days": m.MaxIdleDays, "max_rate_per_minute": m.MaxRatePerMinute, "max_tokens_per_person": m.MaxTokensPerPerson, "approval_wait_minutes": m.ApprovalWaitMinutes} {
 		if !v.IsNull() {
 			b[k] = v.ValueInt64()
 		}
@@ -144,6 +148,7 @@ func (m *accessPolicyModel) fill(v map[string]json.RawMessage, was *accessPolicy
 	_ = json.Unmarshal(raw, &flat)
 	m.ID = types.StringValue("policy")
 	m.MaxDays, m.MaxIdleDays, m.ApprovalWaitMinutes = jInt(flat, "max_days"), jInt(flat, "max_idle_days"), jInt(flat, "approval_wait_minutes")
+	m.MaxRatePerMinute, m.MaxTokensPerPerson = jInt(flat, "max_rate_per_minute"), jInt(flat, "max_tokens_per_person")
 	m.RequireExpiry, m.MCPLockdown, m.MCPReadOnly, m.MCPRequireGrant = jBool(flat, "require_expiry"), jBool(flat, "mcp_lockdown"), jBool(flat, "mcp_read_only"), jBool(flat, "mcp_require_grant")
 	m.ExemptAdmins = jBool(flat, "exempt_admins")
 	m.ReviewsEveryDays = types.Int64Null()

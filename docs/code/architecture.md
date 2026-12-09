@@ -71,7 +71,8 @@ Every repository has a full name, `<owner>/<repo>`, exactly as on GitHub.
   - are case-insensitive, stored lowercase, and first come, first served
   - can't be reserved words: every top-level route of roll.sh (`dashboard`, `api`, `docs`,
     `login`, `new`, `settings`, `explore`, `pricing`, …) is reserved, see
-    `code_control::names::RESERVED`
+    `code_control::names::RESERVED`. roll's own names (`roll`, `rollsh`, `roll-sh`,
+    `names::ROLL_OWN`) are the exception: the operator's org takes one, and the others redirect to it
   - can be checked live with `GET /v1/code/names/{name}`
 - **Repo names**:
   - are 1–100 characters of `[A-Za-z0-9._-]`
@@ -583,7 +584,7 @@ requests and issues; the mirror loop) are `crates/code-control/src/hosts/` (`ing
     parents on roll's mainline), so a mirror stopped because GitHub had commits roll never saw
     resumes. Other branches are ingested when their head is a commit roll doesn't have; pull
     requests into the default branch unless their change already matches.
-- **When roll is down** (the client side): `roll code land` and `roll code change create` on a
+- **When roll is down** (the client side): `roll land -R` and `roll change create` on a
   connected repo, and an agent thread's publish (`thread.publish`, whose grant names the repo's
   GitHub side), fall back to pushing a branch of their own to GitHub and opening a pull request
   with the user's own GitHub credentials on that machine (`GH_TOKEN`/`GITHUB_TOKEN`,

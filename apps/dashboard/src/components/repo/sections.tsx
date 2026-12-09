@@ -6,11 +6,19 @@ import { firstLine, shortId } from "@/lib/code-names";
 import type { DirectoryData, Doc } from "@/lib/repo-read";
 import { formatCount } from "@/lib/redis-api";
 import { ago } from "@/lib/time";
+import { Portrait } from "./avatar";
 import { FileTable } from "./file-table";
 import { KeysTarget } from "./finder";
 import { changesetHref, commitsHref, treeHref } from "./paths";
 
-/** The latest change under a path: author, message, id and age, plus a link to the history. */
+const HISTORY =
+  "flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] text-muted outline-none transition-colors duration-150 hover:bg-fg/[0.06] hover:text-fg focus-visible:bg-fg/[0.06] focus-visible:text-fg";
+
+/**
+ * The latest change under a path: who (with their portrait), what they said, which changeset and
+ * when, and the way to the history. A bar on top of a card, or `flat`: a strip across the files
+ * workspace.
+ */
 export function LastChangeBar({
   repo,
   rev,
@@ -18,6 +26,7 @@ export function LastChangeBar({
   last,
   count,
   now,
+  flat = false,
 }: {
   repo: string;
   rev: string;
@@ -25,27 +34,26 @@ export function LastChangeBar({
   last: ChangesetSummary | null;
   count?: number;
   now: number;
+  flat?: boolean;
 }) {
   return (
-    <div className="flex items-center gap-3 border-b border-line bg-panel-2/40 px-4 py-2.5 text-[13px]">
+    <div className={`flex shrink-0 items-center gap-2.5 border-b border-line text-[13px] ${flat ? "h-11 px-4 sm:px-5" : "bg-panel-2/40 px-4 py-2"}`}>
       {last ? (
         <>
+          <Portrait name={last.author.name} size={20} />
           <span className="shrink-0 font-medium">{last.author.name}</span>
-          <Link href={changesetHref(repo, last.id)} className="min-w-0 truncate text-muted hover:text-fg">
+          <Link href={changesetHref(repo, last.id)} className="block min-w-0 truncate leading-6 text-muted outline-none hover:text-fg focus-visible:text-fg">
             {firstLine(last.message) || "(no message)"}
           </Link>
-          <Link href={changesetHref(repo, last.id)} className="ml-auto hidden shrink-0 font-mono text-[11px] text-subtle hover:text-fg sm:inline">
+          <Link href={changesetHref(repo, last.id)} className="ml-auto shrink-0 font-mono text-[11.5px] text-subtle outline-none hover:text-fg focus-visible:text-fg max-sm:hidden">
             {shortId(last.id)}
           </Link>
-          <span className="hidden shrink-0 text-[12px] text-subtle sm:inline">{ago(last.author.time, now)}</span>
+          <span className="shrink-0 text-[12px] text-subtle max-sm:hidden">{ago(last.author.time, now)}</span>
         </>
       ) : (
         <span className="text-subtle">No history</span>
       )}
-      <Link
-        href={commitsHref(repo, rev, path || undefined)}
-        className={`flex shrink-0 items-center gap-1.5 text-[12px] text-muted hover:text-fg ${last ? "" : "ml-auto"}`}
-      >
+      <Link href={commitsHref(repo, rev, path || undefined)} className={`${HISTORY} ${last ? "max-sm:ml-auto" : "ml-auto"}`} title={path ? "Every change under this path" : "Every change"}>
         {count != null ? <GitCommitHorizontal className="size-3.5" /> : <History className="size-3.5" />}
         {count != null ? (
           <span>
@@ -59,17 +67,22 @@ export function LastChangeBar({
   );
 }
 
-/** A directory at a revision, with its last change on top and its README below. */
-export function Directory({ repo, rev, path, data: { tree, last, readme, now } }: { repo: Repo; rev: string; path: string; data: DirectoryData }) {
+/**
+ * A directory at a revision, with its last change on top and its README below: two cards on the
+ * repo's home, or `flat` in the files workspace, where the listing runs edge to edge under the
+ * change's strip and the README reads in a column beneath it.
+ */
+export function Directory({ repo, rev, path, data: { tree, last, readme, now }, flat = false }: { repo: Repo; rev: string; path: string; data: DirectoryData; flat?: boolean }) {
   const full = repo.full_name;
   return (
-    <div className="space-y-6">
+    <div className={flat ? "flex min-w-0 flex-1 flex-col" : "space-y-6"}>
       <KeysTarget rev={rev} permalink={treeHref(full, tree.changeset, path)} />
       <FileTable
         repo={full}
         rev={rev}
         tree={tree}
         now={now}
+        flat={flat}
         header={
           <LastChangeBar
             repo={full}
@@ -80,10 +93,11 @@ export function Directory({ repo, rev, path, data: { tree, last, readme, now } }
             // changeset in the repo, so it matches the commits page it links to.
             count={path || !last ? undefined : last.generation + 1}
             now={now}
+            flat={flat}
           />
         }
       />
-      {readme && <Readme doc={readme} name={readme.name} />}
+      {readme && <Readme doc={readme} name={readme.name} flat={flat} />}
     </div>
   );
 }
@@ -106,7 +120,7 @@ export function readmeTarget(root: HTMLElement, hash: string): HTMLElement | nul
 }
 
 /** A README (or any markdown file), rendered by the API and styled by `.markdown`. */
-export function Readme({ doc, name, bare = false }: { doc: Doc; name?: string; bare?: boolean }) {
+export function Readme({ doc, name, bare = false, flat = false }: { doc: Doc; name?: string; bare?: boolean; flat?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   // Opened with `#install` in the address, or back and forward to one: its heading.
   useEffect(() => {
@@ -132,12 +146,23 @@ export function Readme({ doc, name, bare = false }: { doc: Doc; name?: string; b
   // The API sanitizes this HTML (see docs/code/http-api.md).
   const body = <div ref={ref} onClick={onClick} className="markdown px-6 py-6 sm:px-10 sm:py-8" dangerouslySetInnerHTML={{ __html: doc.html }} />;
   if (bare) return body;
+  const title = (
+    <>
+      <BookOpen className="size-3.5 text-subtle" />
+      <span className="font-medium">{name ?? doc.path.split("/").pop()}</span>
+    </>
+  );
+  if (flat) {
+    return (
+      <section id="readme" className="border-t border-line">
+        <div className="flex h-11 items-center gap-2 border-b border-line px-4 text-[13px] sm:px-5">{title}</div>
+        <div className="mx-auto w-full max-w-[900px]">{body}</div>
+      </section>
+    );
+  }
   return (
     <section id="readme" className="overflow-hidden rounded-xl border border-line bg-panel">
-      <div className="flex items-center gap-2 border-b border-line px-4 py-2.5 text-[13px]">
-        <BookOpen className="size-3.5 text-subtle" />
-        <span className="font-medium">{name ?? doc.path.split("/").pop()}</span>
-      </div>
+      <div className="flex items-center gap-2 border-b border-line px-4 py-2.5 text-[13px]">{title}</div>
       {body}
     </section>
   );

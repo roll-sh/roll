@@ -150,7 +150,7 @@ export function Exchanges() {
           meta={focus !== null ? <span className="font-mono">from {exchangeLabel(focus)}</span> : bs.data ? `${bindings.length}` : undefined}
           actions={
             focus !== null && (
-              <button onClick={() => setFocus(null)} className="text-[12px] text-subtle hover:text-fg">
+              <button onClick={() => setFocus(null)} className="min-h-6 text-[12px] text-subtle hover:text-fg">
                 Show all
               </button>
             )
@@ -286,7 +286,7 @@ function BindForm({
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <input value={key} onChange={(e) => setKey(e.target.value)} placeholder="routing key (orders.* for topic)" spellCheck={false} className={`${input} min-w-0 flex-1 font-mono text-[12px]`} />
-        <button type="button" onClick={() => setShowArgs((s) => !s)} className="text-[12px] text-subtle hover:text-fg">
+        <button type="button" onClick={() => setShowArgs((s) => !s)} className="min-h-6 text-[12px] text-subtle hover:text-fg">
           {showArgs ? "Hide arguments" : "Arguments"}
         </button>
         <button type="submit" disabled={busy !== null || !src || !dest.trim()} className={btn}>

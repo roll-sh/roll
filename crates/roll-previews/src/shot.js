@@ -87,17 +87,45 @@ listeners.add((m) => {
   else if (m.method === "Network.responseReceived" && p.response?.status >= 400) keep(failed, `${p.response.status} ${p.response.url}`);
   else if (m.method === "Network.loadingFailed" && !p.canceled) keep(failed, `${p.errorText} ${p.requestId}`);
 });
-// The page's requests still unanswered, by id: when each was sent (an event stream's never ends,
-// so it isn't one). A flow's wait that ran out while one sent in the last 10 s was still out is
-// timing, tried once more; on a page at rest, the step can't run (docs/previews.md, "A flow that
-// fails only on timing is replayed once more").
+// The page's requests still unanswered, by id: when each was sent, by which document (its
+// loader) and during which of a flow's steps (`stepNo`; a page's load is one). An event stream's
+// never ends, so it isn't one. A flow's wait that ran out while one was still out is timing,
+// tried once more; on a page at rest, the step can't run (docs/previews.md, "A flow that fails
+// only on timing is replayed once more"). Only the current document's count (a document that's
+// gone, or a renderer that crashed, answers nothing for what it sent), and only one sent in the
+// last 10 s, during the step whose wait ran out or the one or two before it: what those steps
+// asked for. One open since before that (a long poll, a beacon held open) was out before any of
+// them asked anything, and the page is at rest for it.
 const unanswered = new Map();
+let stepNo = 0;
+let loader = null;
+// What a flow's page sent besides reads (POST, PUT, PATCH, DELETE…) to another origin than its
+// own while it was taken, by host (5 at most): a second try would send it again.
+const ORIGIN = (() => {
+  try {
+    return new URL(process.env.URL).origin;
+  } catch {
+    return "";
+  }
+})();
+const elsewhere = new Set();
 listeners.add((m) => {
   const p = m.params || {};
   if (m.method === "Network.requestWillBeSent" && p.type !== "EventSource") {
     if (unanswered.size >= 1000) unanswered.delete(unanswered.keys().next().value);
-    unanswered.set(p.requestId, Date.now());
+    unanswered.set(p.requestId, { at: Date.now(), loader: p.loaderId, step: stepNo });
+    const method = String(p.request?.method || "GET").toUpperCase();
+    if (!["GET", "HEAD", "OPTIONS"].includes(method) && elsewhere.size < 5) {
+      try {
+        const u = new URL(p.request.url);
+        if (/^https?:$/.test(u.protocol) && u.origin !== ORIGIN) elsewhere.add(u.hostname.slice(0, 253));
+      } catch {}
+    }
   } else if (m.method === "Network.loadingFinished" || m.method === "Network.loadingFailed") unanswered.delete(p.requestId);
+  else if (m.method === "Page.frameNavigated" && !p.frame?.parentId) {
+    loader = p.frame?.loaderId ?? null;
+    for (const [id, r] of [...unanswered]) if (r.loader !== loader) unanswered.delete(id);
+  } else if (m.method === "Inspector.targetCrashed") unanswered.clear();
 });
 // Every check below runs in a world of its own (an isolated world, as an extension's content
 // scripts do): the page's DOM, but none of its JavaScript, so its code can't replace JSON,
@@ -181,9 +209,9 @@ const SEO = `JSON.stringify({
 // pictured (its sign-in and cookies are the pages'), but none of its checks or its phone width
 // are taken, which the screenshot run beside it takes.
 const PAGES_ONLY = process.env.PAGES_ONLY === "1";
-// The most other pages a run takes: 10, or a flows' run's every checkpoint (5 flows of 3: roll's
-// `runtime::pages_budget`, which reads as many back).
-const MAX_PAGES = PAGES_ONLY ? 15 : 10;
+// The most other pages a run takes: 10, or a flows' run's every checkpoint (a project's flows
+// hold 40 in all: roll's `runtime::pages_budget`, which reads as many back).
+const MAX_PAGES = PAGES_ONLY ? 40 : 10;
 // How long one of them may take: past it (a page whose script never yields, a renderer that
 // stopped answering) it's said as broken and the run goes on to the next.
 const PAGE_MS = 90000;
@@ -588,11 +616,12 @@ const ASSERTS = [
   ["absent", (sel) => `!(${SHOWN(sel)})`, (sel) => `absent ${sel}: still shown`],
   ["path", (p) => `location.pathname === ${p}`, (p, now) => `path is ${p}: it's ${now}`],
 ];
-// Whether the page is still loading: a request it sent in the last 10 s unanswered, or its
-// document not loaded yet (or unreadable: a page between documents).
+// Whether the page is still loading: a request its document sent in the last 10 s, during this
+// step or the two before it, unanswered; or its document not loaded yet (or unreadable: a page
+// between documents).
 const loading = async (sessionId) => {
   const now = Date.now();
-  if ([...unanswered.values()].some((at) => now - at < 10000)) return true;
+  if ([...unanswered.values()].some((r) => now - r.at < 10000 && r.step >= stepNo - 2 && (loader == null || r.loader === loader))) return true;
   const r = await checkIn({ expression: "document.readyState", returnByValue: true }, sessionId).catch(() => null);
   return r?.result?.value !== "complete";
 };
@@ -617,6 +646,7 @@ const replayFlow = async (sessionId, flow, live, k) => {
     if (Date.now() > live.until) return { why: "its 20 s were up", at, timing: true };
     // Never a step on a page another origin serves (a link away, a redirect).
     if (!(await onOrigin(sessionId))) return { why: "the page left the preview's origin", at };
+    stepNo++;
     const failed = await flowStep(sessionId, s || {}, live.until);
     if (failed) return { why: failed.why, at, timing: Date.now() >= live.until || (failed.waited && (await loading(sessionId))) };
     await sleep(150);
@@ -1079,7 +1109,9 @@ const tryIt = async (sessionId) => {
     if (width) await send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: width < 600 }, sessionId);
     else await send("Emulation.clearDeviceMetricsOverride", {}, sessionId);
     const before = errors.length + failed.length;
+    if (flowAt) elsewhere.clear();
     if (!goesOn) {
+      stepNo++;
       const done = once("Page.loadEventFired");
       await send("Page.navigate", { url: width || mode ? process.env.URL : new URL(at || (flowAt ? "/" : path), process.env.URL).href }, sessionId);
       await Promise.race([done, sleep(10000)]);
@@ -1134,6 +1166,7 @@ const tryIt = async (sessionId) => {
     if (stepFailed) page.step = stepFailed;
     if (stepFailed && stepAt) page.step_at = stepAt;
     if (stepFailed && stepAt && flowAt && live?.failed?.timing) page.timing = true;
+    if (flowAt && elsewhere.size) page.sent_elsewhere = [...elsewhere];
     if (stepMs != null) page.step_ms = stepMs;
     // The same checks as the first page's, each bounded in time.
     const value = async (expression, wait) => {
@@ -1152,7 +1185,7 @@ const tryIt = async (sessionId) => {
     return { page, png: shot.data };
   };
   for (const [n, path] of (Array.isArray(asked) ? asked : []).slice(0, MAX_PAGES).entries()) {
-    const flowAt = typeof path === "string" ? /^flow:([a-z0-9-]{1,40})\.([1-3])$/.exec(path) : null;
+    const flowAt = typeof path === "string" ? /^flow:([a-z0-9-]{1,40})\.([1-5])$/.exec(path) : null;
     let timer = null;
     try {
       const took = await Promise.race([takePage(path, flowAt), new Promise((_, fail) => (timer = setTimeout(() => fail(new Error(`it took over ${PAGE_MS / 1000} s`)), PAGE_MS)))]);
@@ -1164,6 +1197,7 @@ const tryIt = async (sessionId) => {
       // later ones are taken where it stopped), with a picture, blank where the page gives none.
       const why = `the page broke while it was taken: ${String(e?.message || e).replace(/[\x00-\x1f]/g, " ").slice(0, 150)}`;
       const page = { path: String(path), errors: 0, step: why };
+      if (flowAt && elsewhere.size) page.sent_elsewhere = [...elsewhere];
       const bounded = (p) => Promise.race([p.catch(() => null), sleep(5000).then(() => null)]);
       await bounded(send("Runtime.terminateExecution", {}, sessionId));
       await bounded(send("Emulation.clearDeviceMetricsOverride", {}, sessionId));

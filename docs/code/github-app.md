@@ -10,26 +10,42 @@ Go to GitHub → Settings → Developer settings → GitHub Apps → **New GitHu
 under an organisation.
 
 - **Homepage URL**: your roll web app, for example `https://roll.sh`.
-- **Setup URL**: `https://<rolld>/v1/code/github/setup`. After installing, users land back on
-  `/app/code`. Tick *Redirect on update*.
+- **Setup URL**: `https://<rolld>/v1/code/github/setup`. After installing, people land back where
+  they started in the dashboard (the picker they left), or on `/app/code` for an install that
+  started on GitHub. Tick *Redirect on update*, so "Add repositories on GitHub" comes back too.
 - **Webhook URL**: `https://<rolld>/v1/code/github/webhook`. rolld has to be reachable from
   GitHub; for local development, use a tunnel such as `cloudflared` or `ngrok`.
 - **Webhook secret**: a long random string. It becomes `ROLL_GITHUB_WEBHOOK_SECRET`.
 
 Repository permissions:
 
-| permission      | access         | why                                                           |
-| --------------- | -------------- | ------------------------------------------------------------- |
-| Contents        | Read and write | import history over git; mirror the default branch            |
-| Pull requests   | Read and write | PRs become changes; comment on and close PRs that roll landed; resolve review threads (GraphQL) |
-| Issues          | Read and write | issues become work items; close them when the work is done   |
-| Checks          | Read and write | report roll's checks as check runs                            |
-| Metadata        | Read           | required by GitHub                                            |
-| Administration  | Read           | optional: read branch protection to show whether only roll can push |
+| permission         | access         | why                                                           |
+| ------------------ | -------------- | ------------------------------------------------------------- |
+| Contents           | Read and write | import history over git; mirror the default branch            |
+| Pull requests      | Read and write | PRs become changes; comment on and close PRs that roll landed; resolve review threads (GraphQL) |
+| Issues             | Read and write | issues become work items; close them when the work is done; labels |
+| Checks             | Read and write | report roll's checks as check runs                            |
+| Commit statuses    | Read and write | report checks and chat ops as statuses; read a CI's status for a broken default branch |
+| Deployments        | Read and write | roll apps' and previews' deployments on the commit they deploy |
+| Actions            | Read           | the agents' pickers list a repository's workflows             |
+| Environments       | Read and write | the agents' pickers list environments; roll secrets syncs environment secrets |
+| Secrets            | Read and write | roll secrets syncs a repository's Actions secrets (docs/secrets.md) |
+| Dependabot secrets | Read and write | roll secrets syncs Dependabot secrets                         |
+| Administration     | Read           | read branch protection to show whether only roll can push    |
+| Metadata           | Read           | required by GitHub                                            |
 
-Subscribe to these events: **Push**, **Pull request**, **Issues**, **Issue comment**, **Public**
-and **Repository** (a repository made public or private, which roll secrets' Health reads; Metadata
-is enough). Installation events are sent without subscribing.
+Organization permissions:
+
+| permission         | access         | why                                                           |
+| ------------------ | -------------- | ------------------------------------------------------------- |
+| Members            | Read           | the agents' pickers list an organization's teams             |
+| Secrets            | Read and write | roll secrets syncs organization Actions secrets               |
+| Dependabot secrets | Read and write | roll secrets syncs organization Dependabot secrets            |
+
+Subscribe to these events: **Push**, **Pull request**, **Pull request review**, **Pull request
+review comment**, **Pull request review thread**, **Issues**, **Issue comment**, **Check run**,
+**Status**, **Public** and **Repository** (a repository made public or private, which roll
+secrets' Health reads; Metadata is enough). Installation events are sent without subscribing.
 
 roll also reads the App's own delivery log with its JWT (no extra permission): when rolld was
 down, it asks GitHub to redeliver what failed (Settings → Advanced shows the same log), and
@@ -51,10 +67,11 @@ reach. Without it, only the admin token lists installations and imports.
 - *Expire user authorization tokens*: on. roll keeps the refresh token (sealed) and renews the
   8-hour token as it's used; when the refresh token lapses (6 months unused) or is revoked, the
   dashboard asks the person to connect GitHub again.
-- *Request user authorization (OAuth) during installation*: optional. If it's on, GitHub sends
-  people who install the App to the callback without roll's state; roll keeps nothing from that
-  visit (it isn't tied to a roll owner) and sends them on to `/app/code?github=installed`.
-  They then connect from the dashboard as usual.
+- *Request user authorization (OAuth) during installation*: leave it off. roll's flow authorizes
+  first and installs after (the callback goes straight on to the install page when the App is
+  installed nowhere the person reaches), so it isn't needed. If it's on, GitHub sends installs to
+  the callback instead of the setup URL: roll keeps the person's token only when the visit carries
+  roll's state, and otherwise only uses the browser's own trip to go back where it started.
 - *Enable Device Flow*: off (roll uses the web flow).
 - Under the App's **General** page, generate a **client secret**, and note the **Client ID**.
   They become `ROLL_GITHUB_CLIENT_SECRET` and `ROLL_GITHUB_CLIENT_ID`. Tokens are sealed with
@@ -88,9 +105,12 @@ reachable). PR comments and the setup redirect link there.
 
 ## 3. Install and connect
 
-1. In the dashboard, open **New repository → Connect GitHub**. If nothing is installed yet,
-   follow the install link to GitHub and pick the repositories.
-2. Pick a repository. roll imports its history, its open issues and its open PRs; progress shows
+1. In the dashboard, open a project's **Add a repository** and press **Continue with GitHub**.
+   GitHub asks to authorize roll; if the App is installed nowhere you reach, it goes straight on
+   to installing it, where you pick the repositories. Either way you land back in the same list,
+   now showing your repositories. A missing one is **Add repositories on GitHub**, which comes
+   back too.
+2. Pick a repository (**Import**). roll imports its history, its open issues and its open PRs; progress shows
    on the repo page. Commit ids match GitHub's exactly.
 3. On GitHub, protect the default branch and allow only the roll App to push:
    - Settings → Branches → the rule for `main`
@@ -108,7 +128,7 @@ seconds, however many changes land in between.
   back, and every comment, close, check run and review roll owes GitHub waits in roll's delivery
   queue until GitHub answers.
 - **roll down**: GitHub's failed deliveries are redelivered and the repos reconciled when roll is
-  back. Meanwhile `roll code land`, `roll code change create` and agent threads open pull requests
+  back. Meanwhile `roll land -R`, `roll change create` and agent threads open pull requests
   on GitHub with the user's own GitHub login (`gh auth login`, `GH_TOKEN`, or git's credential
   helper); they land through roll once it's back. See
   [architecture.md](architecture.md#connected-repositories).

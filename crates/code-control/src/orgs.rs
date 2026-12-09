@@ -54,6 +54,52 @@ impl Orgs {
 /// (rolld answers). Asked on every request roll code serves them; a failed lookup is a 503.
 pub trait OrgReach: Send + Sync {
     fn orgs(&self, user: &str) -> std::result::Result<Orgs, String>;
+
+    /// [`OrgReach::orgs`] of the person whose roll code owner is `code_owner` (`own_…`): a bot's
+    /// asker or person (docs/code/bots.md §4.1), known to roll code only by their owner.
+    fn orgs_of_owner(&self, _code_owner: &str) -> std::result::Result<Orgs, String> {
+        Ok(Orgs::default())
+    }
+
+    /// The orgs the person whose roll code owner is `code_owner` (`own_…`) shows on their profile:
+    /// the memberships they made public (docs/orgs.md). Asked on every profile read.
+    fn public_orgs(&self, _code_owner: &str) -> std::result::Result<Vec<PublicOrg>, String> {
+        Ok(Vec::new())
+    }
+
+    /// The people of the org whose roll code owner is `code_owner`, for its page: how many members
+    /// it has, and at most `limit` of them to name. `all` is asked only for a caller who is in the
+    /// org; otherwise only the members who made their membership public are named.
+    fn people(&self, _code_owner: &str, _all: bool, _limit: usize) -> std::result::Result<OrgPeople, String> {
+        Ok(OrgPeople::default())
+    }
+}
+
+/// An org's people, as its page shows them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OrgPeople {
+    /// How many members the org has, shown or not.
+    pub count: u64,
+    /// The members to name.
+    pub members: Vec<OrgPerson>,
+}
+
+/// A member an org's page names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrgPerson {
+    /// Their roll code owner (`own_…`).
+    pub code_owner: String,
+    /// They're one of the org's owners.
+    pub owner: bool,
+}
+
+/// An org a person shows on their profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicOrg {
+    /// The org's roll code owner (`own_…`).
+    pub code_owner: String,
+    /// How many members the org has.
+    pub members: u64,
 }
 
 impl Caller {
@@ -85,19 +131,28 @@ impl Code {
         }
     }
 
+    /// The orgs of the person whose roll code owner is `owner_id`, now.
+    pub(crate) fn orgs_of_owner(&self, owner_id: &str) -> Result<Orgs> {
+        match self.org_reach.get() {
+            None => Ok(Orgs::default()),
+            Some(r) => r.orgs_of_owner(owner_id).map_err(|e| Error::Unavailable(format!("reading orgs: {e}"))),
+        }
+    }
+
     /// Whether `name` could be a new org's owner: `Unprocessable` when it isn't a valid owner name
-    /// or is reserved, `Conflict` when an owner has it.
-    pub fn check_org_owner_name(&self, name: &str) -> Result<String> {
-        let n = names::owner(name).map_err(|(_, msg)| Error::Unprocessable(msg))?;
+    /// or is reserved (roll's own names are the `operator`'s), `Conflict` when an owner has it.
+    pub fn check_org_owner_name(&self, name: &str, operator: bool) -> Result<String> {
+        let n = names::owner_as(name, operator).map_err(|(_, msg)| Error::Unprocessable(msg))?;
         if self.db.owner(&n)?.is_some() {
             return Err(Error::Conflict(format!("{n} is taken")));
         }
         Ok(n)
     }
 
-    /// The roll code owner of a new org (kind `org`): its id.
-    pub fn create_org_owner(&self, name: &str, display_name: &str) -> Result<String> {
-        let name = self.check_org_owner_name(name)?;
+    /// The roll code owner of a new org (kind `org`): its id. One of roll's own names (the
+    /// operator's) takes the others that no owner has as its redirects.
+    pub fn create_org_owner(&self, name: &str, display_name: &str, operator: bool) -> Result<String> {
+        let name = self.check_org_owner_name(name, operator)?;
         let o = Owner {
             id: new_id("own"),
             display_name: Some(display_name.trim()).filter(|d| !d.is_empty()).unwrap_or(&name).chars().take(100).collect(),
@@ -107,21 +162,32 @@ impl Code {
             url: None,
             created_at: now(),
             repos_count: 0,
+            show_usage: false,
         };
         if !self.db.insert_owner(&o)? {
             return Err(Error::Conflict(format!("{} is taken", o.name)));
         }
+        self.redirect_roll_own(&o.id, &o.name)?;
         Ok(o.id)
+    }
+
+    /// When owner `id` is named one of roll's own names, the others that no owner has lead to it.
+    fn redirect_roll_own(&self, id: &str, name: &str) -> Result<()> {
+        if names::ROLL_OWN.contains(&name) {
+            let others: Vec<&str> = names::ROLL_OWN.iter().copied().filter(|n| *n != name).collect();
+            self.db.redirect_free_names(id, &others)?;
+        }
+        Ok(())
     }
 
     /// Rename owner `id` (an org's, renamed in the workspace): its old name leads to it, and its
     /// repos' old full names answer where they are now.
-    pub fn rename_owner(&self, id: &str, name: &str) -> Result<()> {
-        let n = names::owner(name).map_err(|(_, msg)| Error::Unprocessable(msg))?;
+    pub fn rename_owner(&self, id: &str, name: &str, operator: bool) -> Result<()> {
+        let n = names::owner_as(name, operator).map_err(|(_, msg)| Error::Unprocessable(msg))?;
         if !self.db.rename_owner(id, &n)? {
             return Err(Error::Conflict(format!("{n} is taken")));
         }
-        Ok(())
+        self.redirect_roll_own(id, &n)
     }
 
     /// How many repos owner `id` holds.

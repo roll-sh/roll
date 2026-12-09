@@ -664,6 +664,14 @@ behind the `Apps` trait:
     `signed_in: true`, the bypass secret's `bypass_sha256`, the preview key's `key_sha256`
     (`null`: none), `untrusted` (the code is a fork's) and its webhook URLs (`webhooks`). Hashes
     only, never a secret (`Target::apps_access`).
+  - Every deploy also says `untrusted` at the top, whatever the preview's access: a public
+    preview sends no `access`, and roll apps treats a `pv-` environment that was never told as
+    untrusted (a fork's: no OIDC tokens from roll's issuer, no service worker, no data seeded from
+    production). A roll apps that predates the field refuses it (`unknown field untrusted`), and
+    the environment is made without it, as for `report`, `preview_host`, `closed_by` and
+    `scheduled` (`droppable`, which reads roll apps' refusal whatever else it lists). A change
+    whose trust drops at the same head (still approved to run) is deployed again at once saying
+    so: its trust is part of what a deploy to roll apps compares, and the discover pass wakes it.
   - Every variable of a link to a branched resource comes from the branch, under roll apps'
     names (a stream's `KAFKA_BROKERS`/`KAFKA_USERNAME`/`KAFKA_PASSWORD`, a bucket's
     `AWS_ENDPOINT_URL`, a search cluster's `ELASTICSEARCH_API_KEY` or `OPENSEARCH_URL`/
@@ -2011,7 +2019,11 @@ thirty-fourth review found them in the clear.
       is a 401. The preview's host never sees roll's session cookie (another site), so the
       dashboard asks `POST /v1/previews/{id}/visit {to}` as the person for a one-use ticket (a
       minute) to the page they wanted: only for a URL at one of the preview's own service
-      hosts, and only for a person's session, never a token.
+      hosts, and only for a person's session, never a token. roll-access decides no role on
+      that route (it has no row: a browser session, never a token's), so the person finds the
+      previews of every project they're a member of there, and their role decides the ticket
+      (`may_open`). Elsewhere a request with no role decided reaches only the projects they own;
+      the ticket's route once did too, which turned away every teammate who wasn't an owner.
     - *A session of its own.* The ticket goes back to the preview's host (`/__roll/visit`),
       which trades it for a host-only `HttpOnly`, `SameSite=Lax` cookie, `roll_visit_<preview>`
       (`__Host-` over HTTPS; only on a top-level navigation, above),
@@ -2492,8 +2504,9 @@ own rates (the same ones its usage page shows).
 - **Active**, per hour: the services' containers (memory GiB-hours), Postgres compute units
   while connected, and Redis memory while loaded.
 - **Runs**: its browsers' and jobs' containers by their GiB-hours at the same rate: screenshot
-  runs (each container's own time, side by side: Chromium's, the other browsers', the stories'; a
-  run that doesn't finish counts its whole time), another service's run, agents' runs (`try`),
+  runs (each container's own time, side by side: Chromium's, the other browsers', the stories';
+  the flows' runs, one a service with flows and one more in each of `github.flow_browsers`, and a
+  second try where a flow failed on timing; a run that doesn't finish counts its whole time), another service's run, agents' runs (`try`),
   and seed, release and teardown jobs at their `memory_mb` (`run_usage`, this month's). They're
   in `month_to_date_usd`, so `max_usd_month` caps them too, and said apart as `runs_usd`.
   `a_previews_browser_runs_are_in_its_cost`.
@@ -3526,10 +3539,12 @@ service's: "Notes on every preview", below).
     moment.
     - **Its page's errors**, as the recorder heard them (`recorder.js`, `{k: "error", t, m}`): an
       uncaught error or a rejected promise, at most 20 a segment and one again the same as the
-      last only after a second. roll cleans each as a note's error is (`notes::page_line`: one
-      line, 200 characters) and masks its words with the preview's values, as a note's request
-      lines are; a recording keeps the last 20 (`recording::LOG_ERRORS`). A note's recording
-      carries them too.
+      last only after a second, each on one line and cut at 2,000 characters (`LINE_MAX`). roll
+      masks its words with the preview's values as they came, as a note's request lines are, and
+      only then cuts it to a note's error line (`notes::page_line`: 200 characters), so a value
+      past the cut (`console.error("auth failed " + token)` after 188 characters of words) goes
+      whole, never leaving its start at the line's end; a recording keeps the last 20
+      (`recording::LOG_ERRORS`). A note's recording carries them too, cut the same.
     - **Its page's console** (LogRocket's console tab, PostHog's console logs): `console.error`
       and `console.warn` (`{k: "console", t, l, m}`; `l` is `error` or `warn`), heard only where
       the page's sessions can be kept (the recorder is told, `logs`): those two methods are
@@ -3541,6 +3556,17 @@ service's: "Notes on every preview", below).
       print someone's data. roll cleans and masks each as an error's line and keeps the last 50
       (`LOG_CONSOLE`). A note's recording keeps none (`recording::for_note`): only a session's
       lines are masked with the preview's values.
+    - **Nothing typed in a line** (the toolbar's "Nothing you type is in it"). A page's code can
+      put a field's value in a line (`console.warn("invalid card", input.value)`, a React `%s`
+      warning, an error's message), so before a line is kept the recorder puts dots for what its
+      person typed and what the page masks: the values of the last 32 fields typed into
+      (`TYPED_MAX`; inputs, textareas and editable regions; a password field's too, read only to
+      be compared, never kept) and the text of a `[data-roll-mask]` region's first 200 text nodes
+      (`MASKED_TEXTS`), each on one line as the line is. An argument that is one of them is dots,
+      however short; one of 3 characters or more is dots wherever a line holds it. It costs a walk
+      of those fields and regions a line, at most 70 lines a segment. Errors and console lines
+      alike. What it can't know isn't caught: a value the page changed before logging it (its
+      digits only, in capitals), or one typed into a field since removed from the page.
     - **Where its page went** (`{k: "nav", t, path}`): the page's path at each segment's start and
       whenever its address changes (a single-page app's route), never its query; cleaned as the
       recording's own path is and masked, the last 50 (`LOG_NAVS`). What a "visited" filter reads
@@ -3576,11 +3602,16 @@ service's: "Notes on every preview", below).
     errors' words and the requests' paths (any case). What the list says and searches is kept
     sealed beside the recording (`log`, `recording::LogSummary`, bound to its row: the errors'
     words, the counts, the requests' paths, 50 at most, and what its person did), so neither a
-    search nor a filter opens a recording. A page reads at most 500 of the project's sessions
-    (`SESSIONS_SCANNED`, 100 a read, newest first) and opens a summary only to search or filter
-    it or to list its session: a search or filter that finds fewer than the page's in them ends
-    the page there, with a `next` that goes on from the last one read, so a page costs the same
-    however many the project keeps.
+    search nor a filter opens a recording. A page reads at most 500 of the sessions of the
+    previews it lists (`SESSIONS_SCANNED`, 100 a read, newest first: the previews the caller reads,
+    and only `preview`'s or `branch`'s where it names one, in the query itself, `preview_id IN …`)
+    and opens a summary only to search or filter it or to list its session: a search or filter
+    that finds fewer than the page's in them ends the page there, with a `next` that goes on from
+    the last one read, so a page costs the same however many the project keeps. Until 2026-12-07
+    the query read the whole project's and dropped the others' after: a page's `next` could name
+    another preview's session, a grant on one preview could count another's matching sessions by
+    its paging, and a quiet preview asked for by `preview` said "No kept session matches" behind
+    500 of a busy one's.
     - **Filtered by what people did** (PostHog's event and sequence filters, LogRocket's
       "clicked on" and "visited URL"): `did` is one step, and `then` a second that happened after
       it. A step is `click:<selector>` (clicked the element a flow's selector names, exactly as
@@ -3589,8 +3620,10 @@ service's: "Notes on every preview", below).
       checkout&then=error` is "visited /checkout, then errored". Each session's summary holds
       what its person did as a short list (`did`: each selector clicked, page visited and status
       answered once, with the first and last time it happened on the recording's clock; at most
-      32 selectors, 16 pages and 16 statuses), made from the cleaned, masked recording as it's
-      kept, so "A then B" is the first A at or before the last B. Errors and statuses narrow the
+      32 selectors, 16 pages and 16 statuses, and past that the half its person did first and the
+      half they did last, so a long session's last clicks are filtered on as its first are), made
+      from the cleaned, masked recording as it's kept, so "A then B" is the first A at or before
+      the last B. Errors and statuses narrow the
       rows before any summary is opened: the session's row says how many errors it had and its
       highest status in the clear (`errors`, `top_status`: numbers, nothing of the page's words).
       A step roll can't read is a 400 (a selector outside the recorder's grammar, a path not from
@@ -3624,8 +3657,13 @@ service's: "Notes on every preview", below).
   `a_projects_sessions_filter_by_what_people_did_without_opening_recordings`,
   `a_sessions_link_opens_at_its_moment_for_note_readers_only`,
   `a_projects_sessions_list_only_what_the_caller_reads_and_filters`,
-  `a_projects_sessions_search_reads_a_bounded_part_a_page`
-  (`visit::tests`, `store::tests`, `rolld/tests/auth.rs`), `preview-sessions.test.tsx`,
+  `a_projects_sessions_search_reads_a_bounded_part_a_page`,
+  `a_grant_on_one_preview_never_pages_through_anothers_sessions`
+  (`visit::tests`, `store::tests`, `rolld/tests/auth.rs`),
+  `a_value_past_a_lines_cut_leaves_no_part_of_itself`,
+  `a_long_sessions_last_clicks_are_still_filtered_on` (`recording::tests`),
+  `a_console_or_error_line_never_carries_what_was_typed` (`tests/shot.rs`: the real
+  `recorder.js` in Playwright's image), `preview-sessions.test.tsx`,
   `preview-replay.test.tsx`.
 - **Flows: recorded sessions as regression tests** (Meticulous): a team member's session replay,
   kept without a note or with one, becomes a flow in one click ("Make a flow from this" under the
@@ -3703,10 +3741,16 @@ service's: "Notes on every preview", below).
     (`recording::selector_ok`), so a selector can't carry typed text or anything the page didn't
     mark up itself.
   - **Where it runs.** In a browser run of its own beside the first service's screenshot run
-    (`shot.js`, its checks' world, its budgets), on a copy of the preview's data run by the first
-    service again (below), against each new head of every
-    preview of the repo its recording came from, on that service (a project with several repos
-    runs each flow only where it was recorded), main's preview too. Each checkpoint is a page of
+    (`shot.js`, its checks' world, its budgets), on a copy of the preview's data run by the
+    service its recording came from again (below), against each new head of every preview of the
+    repo its recording came from, on that service (a project with several repos runs each flow only
+    where it was recorded), main's preview too. A flow recorded on another service than the first
+    (`api`) replays on that one, in a flows' run of its own on fresh copies (`api@flows`), shut in
+    as the first's is ("What the run on the copy reaches": its own network, no other service's
+    address): one run a service with flows, one after another, the first service's first. Its
+    flows run signed out: `github.login` signs in on the first service's page, and the activity says
+    so. Until 2026-12-09 only the first service's recordings made flows, because the run on copies
+    was the first service's; nothing in it was, and `<service>@flows` resolves any service's. Each checkpoint is a page of
     its own, `flow:<name>.<n>`, taken on one replay of the flow: the run loads the flow's page,
     replays its steps to its first checkpoint and takes the picture and its checks as it does a
     state's, then goes on from that page to the next checkpoint, and so on. A flow with three
@@ -3720,16 +3764,19 @@ service's: "Notes on every preview", below).
     it at their next push. Main's preview keeps which flows it was last asked to replay, as the
     run starts: a run that fails is tried once more, as any screenshot is, and then waits for the
     flows or the head to change instead of starting a browser at every converge. A checkpoint is
-    one of the flows' run's pages, which takes every checkpoint: 15 at most (5 flows of 3), a
-    budget of its own beside the screenshot run's 10 (`runtime::pages_budget`; `shot.js` takes as
-    many), so a project at its limits has none cut. A checkpoint its run brings nothing back of
+    one of the flows' run's pages, which takes every checkpoint: 40 at most, a hard budget of its
+    own beside the screenshot run's 10 (`runtime::pages_budget`; `shot.js` and `browsers.js` take
+    as many), and a project's flows hold 40 checkpoints in all (a make or an edit past it is a 409:
+    `flows::MAX_FLOW_PAGES`), so a project at its limits has none cut. A checkpoint its run brings nothing back of
     (a page that broke without a word, a report that couldn't be read) is no pass: it fails its
     flow at that checkpoint's step, `its checkpoint wasn't taken`, and holds as any failure does.
   - **Compared only with the same steps.** Each checkpoint's picture keeps a digest of what it
     shows: the flow's page and its steps up to that checkpoint (its earlier checkpoints among
     them: the one replay took every step before it, assertions too, and why it stopped, where it
-    stopped short), the flows replayed before it in the same run, whole (the data it starts on is
-    what they left on the copy), and whether it ran on a copy or on the preview's own data. A change's checkpoint is compared with main's at the change's merge base
+    stopped short), the flows replayed before it in the same run (its service's), whole (the data it
+    starts on is what they left on the copy), whether it ran on a copy or on the preview's own
+    data, and the engine where it isn't Chromium (Chromium's digests are as they were before other
+    engines). A change's checkpoint is compared with main's at the change's merge base
     only when the digests match, so a flow edited after a change branched (the change still on
     the old steps, or main's history still on them) is never a diff of the edit's, and one made
     after the merge base has nothing there. Such a checkpoint isn't compared and never holds the
@@ -3774,7 +3821,7 @@ service's: "Notes on every preview", below).
       its own flow's steps up to it, each once. Its digest covers all of that (above), so it's
       compared only with main's checkpoint that got there the same way. A fresh
       copy and run per flow would cost about 12 s a flow more (the copies, a cold start, a
-      browser run and the deletes, measured below), up to a minute for a project's 5, for
+      browser run and the deletes, measured below), up to four minutes for a project's 20, for
       comparisons the digest already keeps honest.
     - **Main's and the change's.** Equivalent data here: each side's flows start from a copy of
       its own preview's branches as they are when its run starts, both branches of the same
@@ -3790,10 +3837,24 @@ service's: "Notes on every preview", below).
       error, alike on main's and the change's. Its mail is caught, as replay's run's is, into the
       preview's own Mail tab (bounded as every caught mail), so a flow that sends one shows what
       it sent and nobody gets it. No crons, no traces, no `ROLL_PREVIEW_KEY`, and none of the
-      services' `ROLL_PREVIEW_URL_*`: the preview's other services aren't run on the copies, and a
-      page that calls one by a URL it was built with reaches it as it serves, on the preview's
-      own data, so what that service writes isn't held. The activity says so on each run of a
-      preview with more than one service ("what they wrote through api stays").
+      services' `ROLL_PREVIEW_URL_*`: the preview's other services aren't run on the copies, and
+      the run reaches none of them. Its service and the browser that takes its pictures share one
+      network namespace on the preview's internal network (`egress: "roll"` whatever the
+      project's), whose resolver answers only the network's own names: another service's address
+      on roll (`api-pr1-shop.preview.roll.sh`) doesn't resolve there, the internet and Docker's
+      default network (where an `"open"` project's services run) are unreachable, and without
+      `ROLL_PREVIEW_KEY` roll's proxy would refuse it anyway. So a page that calls another service
+      by the URL it was built with gets an error on the copy, alike on main's and the change's,
+      and nothing it does reaches that service's data. Measured on ai-server (2026-12-07): a
+      container made as the run is (an internal network, `--dns 192.0.2.1`) got `SERVFAIL` for a
+      public name and "Network unreachable" for 1.1.1.1 and for a container on the default bridge,
+      and reached only a container on its own network by its Docker name. The activity says so on
+      each run of a preview with more than one service ("api didn't run on the copies and the run
+      reached none of it"). Running the others on copies too would cost a cold start each (about
+      the run's own 5.7 s with its browser run, below) and still not reach them: a page's URLs for
+      them name the preview's own hosts, which the browser would have to be pointed elsewhere for.
+      Until 2026-12-07 this said the opposite (that such a call reached the service as it
+      serves), which the network never let it.
     - **Masks, release, seed, sleep.** The copies are made from the masked branches, so they're
       masked as the preview serves them, and they live only for the run: none outlives a change
       of the rules, so none is ever read under other masks than the branch had. They're made after
@@ -3813,7 +3874,57 @@ service's: "Notes on every preview", below).
       under 0.3 s) and the run's cold start and browser run (5.7 s); nothing while no flow runs.
       Putting a point back instead would cost about as much for Postgres, and the services'
       sleep and cold start on top, in front of the people using the preview.
-  - **Bounds.** 5 flows a project, 30 steps a flow, 3 checkpoints. A replay waits for each step's
+  - **In Firefox and WebKit too** (Percy's and Chromatic's browsers; `github.flow_browsers`:
+    `firefox`, `webkit`, opt-in per project, beside the flows in the previews settings). Each
+    engine is a flows' run of its own, after Chromium's, on fresh copies of every branch (made and
+    deleted as Chromium's are, `<branch>-f` again) by a fresh `<service>@flows`: never the copy
+    Chromium's run wrote to, so each engine's flows start from the data Chromium's did. Its
+    checkpoints are pages of their own, `flow:<name>.<n>@firefox`, with a digest of their own
+    (the engine in it), compared only with main's in the same engine and the same steps, and
+    reviewed, accepted and held as Chromium's are. Each engine's replay is its own result
+    (`visual_review.flows[].engine`): a flow that fails only in WebKit is `failed` there, its
+    checkpoint under review, and named so everywhere ("Flow checkout in WebKit failed at step 3"
+    in `roll/visual`, the comment and the landing's blocker; "checkout flow in WebKit failed at
+    step 3" in the sheet), while its Chromium result passes. A timing failure is tried once more
+    in the engine it failed in, as Chromium's is. The flow's last run keeps each engine's outcome
+    (`last_run.engines[]`: `{engine, failed?, retried?}`); its `recent` history is Chromium's.
+    - **How.** `browsers.js` in the other browsers' image (Playwright's Firefox and WebKit, the
+      one `github.browsers` builds), in the service's network and locked down as that run is,
+      signed in first as Chromium's run is. It replays as `shot.js` does: each element waited for
+      up to 5 s, the 20 s a flow, the origin kept, timing told apart by the page's own document's
+      unanswered requests and its load, writes to another origin said (`sent_elsewhere`). Its
+      lookups and assertions go through Playwright's locators, which run in Playwright's utility
+      world (the page's DOM, none of its JavaScript), as `shot.js`'s run in roll's own world; a
+      click is dispatched to the element as `shot.js`'s `el.click()` is, typing sets the field's
+      value and fires `input` and `change` as `shot.js` does, a key is the engine's own key press,
+      and `present` is "some match has a box", Chromium's rule. It takes the picture and none of
+      the checks (accessibility, links, words): those are Chromium's run's, so a given value is
+      never in another engine's report.
+    - **Not on the preview's own data.** Where a service's flows ran on its own data (roll apps,
+      a branch that can't be copied), no other engine replays them: it would write into what
+      people use once an engine more. The activity says so.
+    - **Best effort.** A copy that fails or a browser that breaks in another engine leaves
+      Chromium's results standing, said in the activity ("its flows on web couldn't be replayed
+      in Firefox: …"); that engine's checkpoints from an earlier push are dropped rather than
+      compared as this one's.
+    - Turning an engine on replays main's flows there at once, at the head main serves (main
+      keeps which engines it last replayed in, `flows_engines`), so the changes' next pushes have
+      main's to be compared with.
+  - **Bounds.** 20 flows a project, 30 steps a flow, 5 checkpoints a flow and 40 in all (one
+    flows' run takes them all). Picked from a flows' run measured on ai-server (2026-12-09,
+    under a load of about 60 from other work; Playwright's image at the run's 1 CPU and 1 GiB,
+    a small page whose flows click, place an order and check, `~/.cache/rpv/a67a-measure`):
+    Chromium's run is linear at about 1.75 s a checkpoint (its checks included) after about
+    3.5 s to start: 15 checkpoints 28.7 s, 30 in 54.9 s, 40 in 74.8 s, 60 in 107.7 s. Firefox's
+    and WebKit's runs take the picture only: 30 checkpoints in 27.3 s and 26.5 s, 40 in 37.8 s and
+    36.0 s. So a project at its 40 takes about 75 s of Chromium more than at the old 15, plus each
+    run's copies and cold start (about 16 s, "Flows on a copy"), and each other engine about 40 s
+    more and its own copies. A real app's pages are slower than the measured one, and a page that
+    breaks takes up to its 90 s: the run's time is bounded by its checkpoints (`90 + 55` s each,
+    as before), so 40 is where a project's run still ends in minutes, not tens of them. Every run
+    is charged as any screenshot run is ("Cost": its browser container's time at 1 GiB, each
+    engine's run its own), and its copies and `<service>@flows` as the preview's data and
+    services are, while they live. A replay waits for each step's
     element up to 5 s (the page may still be loading what the click asked for) and has 20 s for
     all of its steps, the whole flow's. The first step that fails ends it, and fails the flow
     there (below; a failure on timing is tried once more). A page that breaks while it's taken (a call the browser refuses, a renderer
@@ -3839,7 +3950,7 @@ service's: "Notes on every preview", below).
     that checkpoint says only `step`, and the flow is `stopped`.
     - **Each flow's result** on a change's preview is in its visual review
       (`visual_review.flows[]`: `{name, state, failed?: {step, why}, page?, stop?, retried?:
-      {step, why}}`): `passed`, `failed`, `broken_on_main`, `stopped` or `flaky` (below); and on
+      {step, why}, steady_on_main?}`): `passed`, `failed`, `broken_on_main`, `stopped` or `flaky` (below); and on
       the flow's last run (`last_run.failed`).
       Main's result for the same steps is the checkpoint's `against.flow_main` (`null`: it
       passed there), read from main's run at the change's merge base, else from main's latest
@@ -3874,8 +3985,14 @@ service's: "Notes on every preview", below).
         and is never tried again: an element that isn't there on a page at rest, an assertion
         that's false on a page at rest, a page that left the origin, a page that broke while it
         was taken, a checkpoint the run brought nothing of. The browser decides, where it saw
-        the page (`shot.js`). A page that keeps a request open (polling) reads as loading, so its
-        misses are tried once more, which costs only the second try.
+        the page (`shot.js`). A request counts only when the page's current document sent it (a
+        document that's gone, or a renderer that crashed, answers nothing for what it sent), and
+        during the step whose wait ran out or the one or two before it (the page's load counts as
+        one): what those steps asked for. One open since before them (a long poll, a beacon held
+        open) was out before any of them asked anything, so the page is at rest for it; a miss
+        then is a step that can't run. A long poll opened by the step before still reads as
+        loading, which costs only the second try. (Until 2026-12-07 any request out in the last
+        10 s counted, a gone page's too.)
       - **How.** Once a screenshot run, after its flows' run: the flows that failed on timing are
         replayed in one more flows' run, on fresh copies of every branch (made and deleted as the
         first run's are, `<branch>-f` again) by a fresh `<service>@flows`, with the same limits.
@@ -3889,8 +4006,13 @@ service's: "Notes on every preview", below).
         takes 25 s, fails both tries and holds; only chance is forgiven. Not where the flows ran
         on the preview's own data (roll apps, a branch that can't be copied): a second try would
         write a second time into what people use, so the failure stands, and the activity says it
-        wasn't tried again and why. Bounded: one more run a screenshot run and never a third try,
-        at most the first run's checkpoints (15) under the same budgets, about 16 s more ("Flows on
+        wasn't tried again and why. Nor where a page of the flows it would replay sent a write
+        (POST, PUT, PATCH, DELETE, anything but GET, HEAD and OPTIONS) to another host than its own
+        origin during the first try (`sent_elsewhere` on its checkpoint, the browser's word, 5
+        hosts at most): that host is outside the copies, so a second try would send it again. The
+        run's network lets nothing out (above), so this only holds if that ever changes, and it
+        costs a set of host names in the browser. Bounded: one more run a screenshot run and never a third try,
+        at most the first run's checkpoints (40) under the same budgets, about 16 s more ("Flows on
         a copy"), only when a flow failed on timing. A second run that can't be made (a copy that
         fails, a browser that breaks) leaves the first try's failure standing, said in the
         activity.
@@ -3907,17 +4029,31 @@ service's: "Notes on every preview", below).
         main's same steps passed within the limits was the other way, and it lets a failure
         through: a change whose page never stops loading at step 2 would pass whenever main is
         slow at step 9.
-      - **How often.** Each flow keeps its last 20 runs' outcomes (`last_run.recent`: `passed`,
-        `failed`, `flaky` or `stopped`, oldest first), whichever preview ran it, and the flows
-        list says "flaky in 3 of its last 20 runs": a flow that's often flaky wants a wait, or an
-        assertion where it's slow.
+      - **How often.** Each flow keeps its last 20 runs' outcomes on main's previews
+        (`last_run.recent`: `passed`, `failed`, `flaky` or `stopped`, oldest first) and, apart,
+        its last 20 on every other preview (`recent_changes`): a change's code is its own, so its
+        flakes say nothing of main's and main's say nothing of it. An edit of its steps starts
+        both again: how often the old steps were flaky says nothing of the new ones (a run of the
+        old steps that ends after the edit still counts toward the new). The flows list says
+        "flaky in 3 of its last 20 runs on main" and "… on changes": a flow that's often flaky
+        wants a wait, or an assertion where it's slow. (Until 2026-12-07 one list held every
+        preview's runs, whatever the steps.)
+      - **Flaky only on the change.** A change's flow that's flaky where main's last runs of the
+        same steps (at least 5, `STEADY_RUNS`) never were says so
+        (`visual_review.flows[].steady_on_main`: how many of main's runs there are; in the sheet
+        and the change's preview panel, "main's last 7 runs of these steps never needed a second,
+        so this change may have made it slower"), and still holds nothing. Holding it was the other
+        way: one flake is chance as often as not, and the second try passed under the same limits
+        on as cold a start; a change that really made the flow slower fails both tries more often
+        than not, and that holds. Said, a person can look; held, every chance flake on a steady
+        flow would wait for someone to accept it, which is what the retry is there to spare.
 
   - **Whose recordings.** Only a team visitor's: a session (only ever kept for a team visitor), or
     a note's recording that a team visitor's page sent (never a share link's guest's). Never from
-    a fork's preview, whose page is a stranger's code, and so are its selectors. Only the
-    project's first service's (flows replay there). A flow never runs on a fork's preview until a
-    writer approved the head it serves (`trusted`, or the approved head running, as sessions are
-    kept), and runs signed in when `github.login` signs the run in.
+    a fork's preview, whose page is a stranger's code, and so are its selectors. Any of the
+    preview's services' (the flow replays on that service). A flow never runs on a fork's preview
+    until a writer approved the head it serves (`trusted`, or the approved head running, as sessions
+    are kept), and runs signed in when `github.login` signs the run in (the first service's flows).
   - **Kept per project** (`flows`): each flow's name (as a state's, `a-z 0-9 -`), page, steps,
     the steps its recording gave (what an edit is checked against), where it came from (the
     preview, and the session or note), who made it and when, who last changed it, and a version
@@ -3925,7 +4061,8 @@ service's: "Notes on every preview", below).
     and delete is written to `flow_log` (who, when, which version), which the list answers. A
     flow's last run is on its row: the preview, the head, when, what each checkpoint said, and
     the data it ran on (`on_copy`, or `own_data`: why it ran on the preview's own), how its first
-    try failed where it was tried twice (`retried`), and its last 20 runs' outcomes (`recent`).
+    try failed where it was tried twice (`retried`), and its last 20 runs' outcomes on main's
+    previews and on the others, since its steps last changed (`recent`, `recent_changes`).
     Only people who manage the project's previews make, change or delete flows (roll-access's
     `admin` on the project, as the project's rules are: a project's admins and owners); whoever
     reads the project's previews lists them.
@@ -3942,7 +4079,11 @@ service's: "Notes on every preview", below).
     each flow that didn't pass: failed (red), broken on main, stopped, or flaky (passed on its
     second try, with how its first failed); a failed checkpoint in the review says "failed at
     step 1" where a page says its percent. A flow's last run in the list says when it passed only
-    on its second try, and "flaky in 3 of its last 20 runs" where it was.
+    on its second try, and "flaky in 3 of its last 20 runs on main" (and "… on changes") where it
+    was; a change's flake where main never was says that main's last runs of it never needed a
+    second. With other browsers on (a toggle beside the flows), each engine's failure is said with
+    its engine: "checkout flow in WebKit failed at step 3" in the sheet and the change's panel,
+    "failed in WebKit at step 3" in the list, where Chromium's passed.
   `a_flow_from_a_recording_replays_and_its_checkpoint_is_reviewed`,
   `a_typed_step_without_its_value_is_never_replayed`, `a_forks_preview_runs_no_flow_before_approval`,
   `a_flow_edited_after_a_change_branched_is_no_false_diff`,
@@ -3951,13 +4092,19 @@ service's: "Notes on every preview", below).
   `a_timing_failure_that_passes_on_its_second_try_is_flaky_and_holds_nothing`,
   `a_step_that_cant_run_is_never_tried_again_and_holds`,
   `a_timing_failure_that_persists_holds_unless_main_fails_the_same_way`,
+  `a_flows_retry_never_sends_a_write_outside_the_copies_twice`,
+  `a_flows_history_keeps_main_apart_from_changes_and_restarts_after_an_edit`,
   `a_project_at_its_flow_limits_gets_every_checkpoint_taken`,
+  `a_flow_replays_in_each_engine_the_project_asks_for_and_fails_there_by_name`,
+  `a_flow_recorded_on_another_service_replays_there_on_a_copy`,
   `a_flows_given_value_is_masked_in_its_page_and_logs` (`tests/engine.rs`),
   `a_flow_with_several_checkpoints_replays_once`,
   `an_assertion_that_doesnt_hold_fails_the_flow_at_its_step`,
   `a_flows_run_takes_every_checkpoint_at_the_limits`,
+  `a_flow_replays_in_firefox_and_webkit_as_in_chromium`,
   `a_page_that_breaks_doesnt_drop_the_flows_after_it`,
-  `a_wait_that_runs_out_while_the_page_loads_is_timing` (`tests/shot.rs`: the real `shot.js`
+  `a_wait_that_runs_out_while_the_page_loads_is_timing`,
+  `a_long_poll_doesnt_make_a_missing_element_timing` (`tests/shot.rs`: the real `shot.js`
   in Playwright's image, skipped without it), `assertions_go_anywhere_and_stay_bounded`,
   `an_unnamed_password_field_ends_the_flow`, `a_listed_flow_says_a_given_value_is_set_without_it`
   (`flows::tests`), `flow_routes_are_the_project_admins` (`roll-access`'s catalogue),
@@ -4290,10 +4437,10 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/projects/{project}/hooks` | | `{hooks: [{id, name, branches, created_at, fired_at, made_by}]}` (never their secrets) |
 | `POST /v1/previews/projects/{project}/hooks` | `{name, branches?}` (1–64 characters; globs, `["*"]` by default; at most 20 hooks a project) | 201 `{hook, path}`: `path` is `/v1/previews/hooks/rlb_…`, shown only here (kept as its SHA-256). It's the caller's, as the bypass secret is |
 | `DELETE /v1/previews/projects/{project}/hooks/{hook}` | | 204 |
-| `GET /v1/previews/projects/{project}/flows` | | `{flows: [{id, name, page, steps, recorded, from: {preview, repo?, service?, session?, note?}, by, at, changed_by, changed_at, version, to_give, last_run?: {preview, head, at, failed?: {step, why}, checkpoints: [{page, step?}], on_copy, own_data?, retried?: {step, why}, recent?: ("passed" | "failed" | "stopped" | "flaky")[]}}], log: [{flow, name, what, by, at, version}]}` ("Flows: recorded sessions as regression tests"): the project's flows by name, and the latest 50 makes, changes and deletes (`what`: `made`, `changed` or `deleted`). A typed step's given value is only said to be (`{"type": [selector, {"set": true}]}`). `from.repo` and `from.service`: where it runs (none on a flow made before they were kept: every preview's first service). `to_give`: its typed steps still without a value. `last_run.failed`: the step it failed at (1 on, checkpoints counted) and why, none when it passed or roll stopped it before a value to give. `last_run.on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the preview's own data instead, where what it wrote stays (neither on a run from before flows ran on copies). `last_run.retried`: its first try failed so on timing and it was replayed once more (without `failed`, it passed then: flaky); `recent`: its last 20 runs' outcomes, oldest first ("A flow that fails only on timing is replayed once more"). Read as the project's previews are. MCP: `previews_list_flows` |
+| `GET /v1/previews/projects/{project}/flows` | | `{flows: [{id, name, page, steps, recorded, from: {preview, repo?, service?, session?, note?}, by, at, changed_by, changed_at, version, to_give, last_run?: {preview, head, at, failed?: {step, why}, checkpoints: [{page, step?}], on_copy, own_data?, retried?: {step, why}, recent?: ("passed" | "failed" | "stopped" | "flaky")[], recent_changes?: ("passed" | "failed" | "stopped" | "flaky")[], engines?: [{engine: "firefox" | "webkit", failed?: {step, why}, retried?: {step, why}}]}}], log: [{flow, name, what, by, at, version}]}` ("Flows: recorded sessions as regression tests"): the project's flows by name, and the latest 50 makes, changes and deletes (`what`: `made`, `changed` or `deleted`). A typed step's given value is only said to be (`{"type": [selector, {"set": true}]}`). `from.repo` and `from.service`: where it runs, any of the preview's services (none on a flow made before they were kept: every preview's first service). `to_give`: its typed steps still without a value. `last_run.failed`: the step it failed at (1 on, checkpoints counted) and why, none when it passed or roll stopped it before a value to give. `last_run.on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the preview's own data instead, where what it wrote stays (neither on a run from before flows ran on copies). `last_run.retried`: its first try failed so on timing and it was replayed once more (without `failed`, it passed then: flaky); `recent`: its last 20 runs' outcomes on main's previews since its steps last changed, oldest first, and `recent_changes` the same on the others ("A flow that fails only on timing is replayed once more", "How often"). `last_run.engines`: how it went in each other engine it replayed in (`github.flow_browsers`, "In Firefox and WebKit too"); the fields beside it are Chromium's. Read as the project's previews are. MCP: `previews_list_flows` |
 | `GET /v1/previews/projects/{project}/flows/{flow}` | | `{flow}`: one flow as the list has it, with its typed steps' values, for its editor. 404 for a flow the project hasn't. The project's admins only (roll-access `admin`), as editing it is. No MCP tool: a person's, in the dashboard |
-| `POST /v1/previews/projects/{project}/flows` | `{name, preview, session}` or `{name, preview, note}` (a kept session's `pvs_…` id, or a note with a session replay, on one of the project's previews) | 201 `{flow, said}`: the flow derived from that recording on the server (`said`: what it left out, in words: clicks it couldn't name, a password field it stopped at, steps past 30). 400 for a recording of a fork's preview, a guest's, or another service's than the first, and a name outside `a-z 0-9 -`; 404 for a session or note that isn't the preview's or has no replay; 409 for a name the project has, or a sixth flow. The project's admins only (roll-access `admin`). No MCP tool: a person's step from a replay they watched |
-| `PUT /v1/previews/projects/{project}/flows/{flow}` | `{name?, steps?, version?}` | `{flow}`: renamed, or its steps replaced whole, within what its recording gave (steps taken out, typed values given, waits, checkpoints and assertions (`{"text"}`, `{"present"}`, `{"absent"}`, `{"path"}`, bounded as "What a flow holds" says) added; a click, typing or key on an element the recording didn't name, or an assertion after the last checkpoint, is a 400); its `version` raised. 409 when `version` isn't the flow's. The project's admins only. No MCP tool: a person's edit in the flow's editor |
+| `POST /v1/previews/projects/{project}/flows` | `{name, preview, session}` or `{name, preview, note}` (a kept session's `pvs_…` id, or a note with a session replay, on one of the project's previews) | 201 `{flow, said}`: the flow derived from that recording on the server (`said`: what it left out, in words: clicks it couldn't name, a password field it stopped at, steps past 30). 400 for a recording of a fork's preview, a guest's, or a service the preview no longer has, and a name outside `a-z 0-9 -`; 404 for a session or note that isn't the preview's or has no replay; 409 for a name the project has, a 21st flow, or a checkpoint past the project's 40. The project's admins only (roll-access `admin`). No MCP tool: a person's step from a replay they watched |
+| `PUT /v1/previews/projects/{project}/flows/{flow}` | `{name?, steps?, version?}` | `{flow}`: renamed, or its steps replaced whole, within what its recording gave (steps taken out, typed values given, waits, checkpoints and assertions (`{"text"}`, `{"present"}`, `{"absent"}`, `{"path"}`, bounded as "What a flow holds" says) added; a click, typing or key on an element the recording didn't name, or an assertion after the last checkpoint, is a 400; more than 5 checkpoints is a 400); its `version` raised. 409 when `version` isn't the flow's, or its checkpoints would take the project's past 40. The project's admins only. No MCP tool: a person's edit in the flow's editor |
 | `DELETE /v1/previews/projects/{project}/flows/{flow}` | | 204; its checkpoints leave the visual review at each preview's next screenshot run. The project's admins only. No MCP tool: a person's call |
 | `POST /v1/previews/hooks/{secret}` | any (ignored: a CMS's own payload) | 202 `{rebuilt: [preview ids], coalesced}`: every active preview of the hook's project whose branch a glob matches is built again at its head with nothing cached (roll apps' `no_cache`; the runtime builds at each start), each said in its activity with the caller's address. At most once a minute per hook (`coalesced: true`, nothing done). No token: the secret is the credential (rolld's gate lets `/v1/previews/hooks` through); anything but a live hook is a 404, one whose maker may no longer open the project's previews included (it's deleted at that call). A leaked `rlb_` secret is revoked like a token (`Access::on_leaked`) |
 | `DELETE /v1/previews/projects/{project}/bypass` | | 204 |
@@ -4346,7 +4493,7 @@ type Preview = {
   phone_screenshot?: boolean;
   base_change?: { branch: string; percent: number; phone_percent: number | null; head?: string | null; load_ms?: number | null; lcp_ms?: number | null; a11y_added?: number | null; errors_added?: number | null; text?: TextDiff | null; links_added?: number | null; seo_added?: number | null; api?: TextDiff | null; api_breaking?: string[]; api_unread?: boolean; endpoints?: EndpointTime[] /* {path, ms, status, main_ms, shape_changes?: {path, main, now: string | null}[]} */ } | null;
   pages?: PageCheck[];
-  visual_review?: { state: "unchanged" | "changed" | "accepted" | "refused"; reason?: string /* refused: why */; branch: string; percent: number; by: string | null; at: number | null; required: boolean; head: string; pages: { path: string; percent: number; by: string | null; at: number | null; unstable?: boolean; failed?: { step: number; why: string } /* a flow failed at this checkpoint where main's same steps didn't */ }[]; untaken?: number /* stories the change touched its run didn't take: one more page, `stories:untaken` */; flows?: { name: string; state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky"; failed?: { step: number; why: string }; page?: string; stop?: string; retried?: { step: number; why: string } /* its first try failed so on timing: replayed once more */ }[] } | null;
+  visual_review?: { state: "unchanged" | "changed" | "accepted" | "refused"; reason?: string /* refused: why */; branch: string; percent: number; by: string | null; at: number | null; required: boolean; head: string; pages: { path: string; percent: number; by: string | null; at: number | null; unstable?: boolean; failed?: { step: number; why: string } /* a flow failed at this checkpoint where main's same steps didn't */ }[]; untaken?: number /* stories the change touched its run didn't take: one more page, `stories:untaken` */; flows?: { name: string; engine?: "firefox" | "webkit" /* its replay in that engine (github.flow_browsers), a result of its own; none: Chromium's */; state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky"; failed?: { step: number; why: string }; page?: string; stop?: string; retried?: { step: number; why: string } /* its first try failed so on timing: replayed once more */; steady_on_main?: number /* flaky here where main's last runs of these steps (5 or more) never were: how many; said, never held */ }[] } | null;
   page_speed?: { now: PageSpeed; before: PageSpeed | null } | null;
   page_health?: { errors: number; first_error: string | null; failed: number; first_failed: string | null } | null;
   page_a11y?: { issues: A11yIssue[]; lang: boolean; title: boolean; seo?: PageSeo | null } | null;
@@ -4391,7 +4538,7 @@ type Settings = {
   max_usd_month: number;              // 0: no cap; once the month's cost reaches it, new previews wait
   secrets: { base: string; allow_production: boolean };      // "development", false
   env: Record<string, string>;        // overrides every service gets
-  github: { comment: boolean; status: boolean; deployment: boolean; screenshot: boolean; baseline: boolean; pages: string[]; hide: string[]; budget: { load_ms: number; bytes: number }; openapi?: string; endpoints?: string[]; states?: {name, page, steps}[]; login?: {page, steps} /* a type step's text may be "$NAME" and any other typed text is sealed at rest and answered as "***" which a write may send back to keep it */; modes?: {name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string}[]; storybook?: string /* "web" or "web:/storybook/" */; story_runs?: number /* 1 to 4 containers side by side, 40 stories each (1) */; browsers?: ("firefox" | "webkit" | "webkit-phone")[] };   // all true but screenshot; pages, hide: []; budget 0s (none); openapi: the first service's OpenAPI JSON path, compared with main's; endpoints: up to 5 GET paths timed against main's
+  github: { comment: boolean; status: boolean; deployment: boolean; screenshot: boolean; baseline: boolean; pages: string[]; hide: string[]; budget: { load_ms: number; bytes: number }; openapi?: string; endpoints?: string[]; states?: {name, page, steps}[]; login?: {page, steps} /* a type step's text may be "$NAME" and any other typed text is sealed at rest and answered as "***" which a write may send back to keep it */; modes?: {name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string}[]; storybook?: string /* "web" or "web:/storybook/" */; story_runs?: number /* 1 to 4 containers side by side, 40 stories each (1) */; browsers?: ("firefox" | "webkit" | "webkit-phone")[]; flow_browsers?: ("firefox" | "webkit")[] /* the flows replayed in these too, each a flows' run of its own on fresh copies: `flow:<name>.<n>@<engine>` pages */ };   // all true but screenshot; pages, hide: []; budget 0s (none); openapi: the first service's OpenAPI JSON path, compared with main's; endpoints: up to 5 GET paths timed against main's
   access: "link" | "team" | "public"; // "link": a preview's URLs need its link; "team": a person signed in to roll who may open the project
   visual_review: "off" | "check" | "required";   // the roll/visual review; required also blocks landing in roll ("off")
   feedback: boolean;                  // a feedback button on its pages for people who came in through roll (true)
@@ -5734,20 +5881,42 @@ given to a fork's preview; and the sessions search unsealing a whole project per
 end-to-end run's `/__roll/pass` hop, reported against a dashboard origin, was the script's own
 first page load (#2102).
 
-1. **Retrying a flaky flow before it holds**: a failure only the change's cold copy hits (its 20 s
-   were up) holds the change today. Meticulous replays recorded responses, so its runs are
-   deterministic; a retry, or a timing failure told apart from a step that can't run, would do.
-2. **More flows, checkpoints and browsers**: 5 flows and 15 checkpoints, Chromium only, the first
-   service only (Meticulous: hundreds of sessions; Chromatic and Percy: several browsers).
-3. **A session's console and its full network waterfall** (PostHog, LogRocket): today its timeline
-   holds errors and failed or slow requests, and search doesn't reach request paths.
-4. **Sessions filtered by what people did** ("clicked #pay", "visited /checkout then errored"),
-   as PostHog's event filters and LogRocket do; today by person, page and why.
-5. **A link to a session at a moment** (LogRocket, PostHog); today only a note can point at one.
-6. **Fonts that weren't inlined and pictures over 256 KiB in replays** still show as the page's
+Landed since: a flow whose first failure is timing (an element not there yet while the page's
+requests were still loading) tried once more on the same copies, called flaky with its recent
+runs, and held only when both tries fail (#2120); and a kept session's console and network
+waterfall, sessions filtered by what their person did (`did`, `then`), and a link to a session at
+a moment (#2130).
+
+Ranked again on 2026-12-08, after a twenty-eighth review of #2120 and #2130, and the product
+against the same competitors. Of its six findings, four were real and are fixed (#2163): console and error lines kept what a visitor had typed; a grant on one preview paged
+through the others' sessions (its `next` and counts); a secret was masked after the line's cut, so
+a part of one past the cut was kept; and a flow's flaky history mixed main's runs with changes',
+while a long session's `did` kept only its first actions. Two were wrong as reported, and each
+changed something anyway. A flows run is shut in (its own network, no other service's address),
+so a retry can't write twice into another service's data: the docs said it could, and a write a
+flow sends to another host now refuses the retry. "Timing" was too broad: only the current page's
+requests from the failing step and the two before it count now, so a long poll from the page's
+load doesn't make a missing element timing.
+
+1. **Hundreds of flows** (Meticulous replays hundreds of sessions): a project's flows hold 40
+   checkpoints, taken one after another in one run a service and engine (about 75 s in Chromium,
+   "Bounds"). More would need runs side by side, each on copies of its own (as `github.story_runs`
+   shares out stories), and a way to pick the flows a change touches. Flows in WebKit at a phone's
+   size (`webkit-phone`) aren't replayed either: they're recorded at a desktop's width.
+2. **A flow that flakes on main set aside** (Cypress Cloud's and Buildkite's flaky-test
+   management): a change's flake where main never flaked is said and not held (#2163), but a flow
+   flaky on main itself still runs at every head and can still hold a change when it fails twice.
+3. **Fonts that weren't inlined and pictures over 256 KiB in replays** still show as the page's
    fallback and grey boxes.
-7. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
+4. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
    without a note.
+5. **Searching sessions' console lines** (LogRocket, PostHog): `q` reaches the page, the errors'
+   words and the requests' paths, not what the console said.
+6. **Funnels of more than two steps, and saved filters** (PostHog): `did` and `then` are two steps,
+   and a filter lives only in its address.
+7. **Requests to other hosts and their timing phases in the waterfall** (LogRocket, a browser's
+   network tab): roll sees only what its proxy answered, as one span each, with no DNS, connect or
+   first-byte split.
 
 Blocked on other threads or unowned:
 

@@ -529,6 +529,7 @@ pub fn mirror(db: &code_sql::Db, owner_id: &str, machine_id: &str, items: &[Stam
             if let Entity::Thread(t) = &mut entity {
                 overlay(c, machine_id, t)?;
             }
+            // Who may see it: a private thread's person, for the thread and all that's in it.
             let json = serde_json::to_string(&entity).unwrap_or_default();
             let (more, grows) = match held {
                 None => (1, json.chars().count() as i64),
@@ -556,13 +557,14 @@ pub fn mirror(db: &code_sql::Db, owner_id: &str, machine_id: &str, items: &[Stam
                 {
                     c.execute("DELETE FROM agent_links WHERE machine_id = ? AND thread = ?", [machine_id, r.id.as_str()])?;
                 }
+                let private_to = private_of(c, machine_id, &entity)?;
                 c.execute(
-                    "INSERT INTO agent_entities (owner_id, machine_id, kind, id, thread, scope, seq, cursor, json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                    "INSERT INTO agent_entities (owner_id, machine_id, kind, id, thread, scope, seq, cursor, json, private_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                      ON CONFLICT (machine_id, kind, id) DO UPDATE SET thread = excluded.thread, scope = excluded.scope, seq = excluded.seq, \
-                     cursor = excluded.cursor, json = excluded.json",
-                    params![owner_id, machine_id, kind_str(&s.entity), s.entity.id(), s.entity.thread().map(|t| t.as_str()), scope, s.seq as i64, cursor as i64, json],
+                     cursor = excluded.cursor, json = excluded.json, private_to = excluded.private_to",
+                    params![owner_id, machine_id, kind_str(&s.entity), s.entity.id(), s.entity.thread().map(|t| t.as_str()), scope, s.seq as i64, cursor as i64, json, private_to],
                 )?;
-                changed.push(Mirrored { cursor, machine: MachineId(machine_id.into()), entity });
+                changed.push(Mirrored { cursor, machine: MachineId(machine_id.into()), entity, private_to });
             }
         }
         c.execute(
@@ -573,33 +575,70 @@ pub fn mirror(db: &code_sql::Db, owner_id: &str, machine_id: &str, items: &[Stam
     })
 }
 
+/// The person a record is private to (docs/code/bots.md, "Agents a bot starts"): a thread's own
+/// `private_to`, and for anything in a thread, its thread's.
+fn private_of(c: &code_sql::Conn<'_>, machine_id: &str, entity: &Entity) -> code_sql::Result<Option<String>> {
+    if let Entity::Thread(t) = entity {
+        return Ok(t.private_to.clone());
+    }
+    let (kind, id) = match (entity, entity.thread()) {
+        (Entity::Removed(r), _) if r.entity == agent_proto::EntityKind::Thread => ("thread", r.id.clone()),
+        (_, Some(t)) => ("thread", t.as_str().to_string()),
+        _ => return Ok(None),
+    };
+    Ok(c.query_row("SELECT private_to FROM agent_entities WHERE machine_id = ? AND kind = ? AND id = ?", [machine_id, kind, id.as_str()], |r| r.get::<_, Option<String>>(0))
+        .optional()?
+        .flatten())
+}
+
 fn mirrored_row(r: &Row<'_>) -> code_sql::Result<Option<Mirrored>> {
     let machine: String = r.get(0)?;
     let cursor: i64 = r.get(1)?;
     let json: String = r.get(2)?;
+    let private_to: Option<String> = r.get(3)?;
     // A record this relay can't read (written by a newer version) is skipped, not fatal.
-    Ok(serde_json::from_str::<Entity>(&json).ok().map(|entity| Mirrored { cursor: cursor.max(0) as u64, machine: MachineId(machine), entity }))
+    Ok(serde_json::from_str::<Entity>(&json).ok().map(|entity| Mirrored { cursor: cursor.max(0) as u64, machine: MachineId(machine), entity, private_to }))
 }
 
-/// Which records a client wants: always the shell; detail only for these threads.
+/// Which records a client wants: always the shell; detail only for these threads. Never a
+/// thread private to someone else, or what's in it.
 pub struct Filter {
     pub threads: Vec<String>,
+    /// Who's reading: a person's (or a token's) owner id, or `None` for the operator, who sees
+    /// every record.
+    pub viewer: Option<String>,
 }
 
 impl Filter {
-    pub fn wants(&self, e: &Entity) -> bool {
-        match e.scope() {
+    pub fn wants(&self, m: &Mirrored) -> bool {
+        if !self.sees(m.private_to.as_deref()) {
+            return false;
+        }
+        match m.entity.scope() {
             Scope::Shell => true,
-            Scope::Detail => e.thread().is_some_and(|t| self.threads.iter().any(|x| x == t.as_str())),
+            Scope::Detail => m.entity.thread().is_some_and(|t| self.threads.iter().any(|x| x == t.as_str())),
+        }
+    }
+
+    /// May the viewer see a record private to `to`?
+    pub fn sees(&self, to: Option<&str>) -> bool {
+        match (to, &self.viewer) {
+            (None, _) | (_, None) => true,
+            (Some(to), Some(me)) => to == me,
         }
     }
 
     fn sql(&self) -> (String, Vec<code_sql::Value>) {
+        let (private, mut params) = match &self.viewer {
+            None => ("1 = 1".to_string(), Vec::new()),
+            Some(me) => ("(private_to IS NULL OR private_to = ?)".to_string(), vec![code_sql::Value::Text(me.clone())]),
+        };
         if self.threads.is_empty() {
-            return ("scope = 'shell'".into(), Vec::new());
+            return (format!("scope = 'shell' AND {private}"), params);
         }
         let marks = vec!["?"; self.threads.len()].join(", ");
-        (format!("(scope = 'shell' OR thread IN ({marks}))"), self.threads.iter().map(|t| code_sql::Value::Text(t.clone())).collect())
+        params.extend(self.threads.iter().map(|t| code_sql::Value::Text(t.clone())));
+        (format!("{private} AND (scope = 'shell' OR thread IN ({marks}))"), params)
     }
 }
 
@@ -608,7 +647,7 @@ pub fn snapshot(db: &code_sql::Db, owner_id: &str, filter: &Filter) -> code_sql:
     let (cond, extra) = filter.sql();
     let mut params = vec![code_sql::Value::Text(owner_id.into())];
     params.extend(extra);
-    let rows = db.query(&format!("SELECT machine_id, cursor, json FROM agent_entities WHERE owner_id = ? AND {cond} ORDER BY cursor"), params, mirrored_row)?;
+    let rows = db.query(&format!("SELECT machine_id, cursor, json, private_to FROM agent_entities WHERE owner_id = ? AND {cond} ORDER BY cursor"), params, mirrored_row)?;
     Ok(rows.into_iter().flatten().filter(|m| !matches!(m.entity, Entity::Removed(_))).collect())
 }
 
@@ -620,7 +659,7 @@ pub fn entities_after(db: &code_sql::Db, owner_id: &str, cursor: u64, filter: &F
     params.push(code_sql::Value::Int(PAGE));
     // The last cursor read, even of a row skipped as unreadable, so paging moves on.
     let rows = db.query(
-        &format!("SELECT machine_id, cursor, json FROM agent_entities WHERE owner_id = ? AND cursor > ? AND {cond} ORDER BY cursor LIMIT ?"),
+        &format!("SELECT machine_id, cursor, json, private_to FROM agent_entities WHERE owner_id = ? AND cursor > ? AND {cond} ORDER BY cursor LIMIT ?"),
         params,
         |r| Ok((r.get::<_, i64>(1)?, mirrored_row(r)?)),
     )?;
@@ -688,17 +727,19 @@ pub struct GrantRow {
     pub push: bool,
     /// The one ref it may push to (create or update, never delete).
     pub push_ref: Option<String>,
+    /// The bot whose turn asked for it (docs/code/bots.md §4.3).
+    pub bot_id: Option<String>,
 }
 
 /// Store a grant (made by the caller); expired ones go here. `push_ref` is the one ref it may
 /// push; without one it only fetches.
-pub fn insert_grant(db: &code_sql::Db, hash: &str, machine_id: &str, repo_id: &str, push_ref: Option<&str>, expires_at: i64) -> code_sql::Result<()> {
+pub fn insert_grant(db: &code_sql::Db, hash: &str, machine_id: &str, repo_id: &str, push_ref: Option<&str>, expires_at: i64, bot_id: Option<&str>) -> code_sql::Result<()> {
     let now = code_sql::now_ms();
     db.write(|c| {
         c.execute("DELETE FROM agent_grants WHERE expires_at < ?", [now])?;
         c.execute(
-            "INSERT INTO agent_grants (token_hash, machine_id, repo_id, can_push, push_ref, expires_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (token_hash) DO NOTHING",
-            params![hash, machine_id, repo_id, push_ref.is_some(), push_ref, expires_at],
+            "INSERT INTO agent_grants (token_hash, machine_id, repo_id, can_push, push_ref, expires_at, bot_id) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (token_hash) DO NOTHING",
+            params![hash, machine_id, repo_id, push_ref.is_some(), push_ref, expires_at, bot_id],
         )?;
         Ok(())
     })
@@ -707,13 +748,13 @@ pub fn insert_grant(db: &code_sql::Db, hash: &str, machine_id: &str, repo_id: &s
 /// The grant a token is, while it hasn't expired and its machine isn't revoked.
 pub fn grant_by_token(db: &code_sql::Db, hash: &str) -> code_sql::Result<Option<GrantRow>> {
     db.query_row(
-        "SELECT g.machine_id, m.name, m.owner_id, g.repo_id, g.push_ref FROM agent_grants g JOIN agent_machines m ON m.id = g.machine_id \
+        "SELECT g.machine_id, m.name, m.owner_id, g.repo_id, g.push_ref, g.bot_id FROM agent_grants g JOIN agent_machines m ON m.id = g.machine_id \
          WHERE g.token_hash = ? AND g.expires_at >= ? AND m.revoked_at IS NULL",
         params![hash, code_sql::now_ms()],
         |r| {
             // A grant from before grants named their ref pushes nothing.
             let push_ref: Option<String> = r.get(4)?;
-            Ok(GrantRow { machine_id: r.get(0)?, machine_name: r.get(1)?, owner_id: r.get(2)?, repo_id: r.get(3)?, push: push_ref.is_some(), push_ref })
+            Ok(GrantRow { machine_id: r.get(0)?, machine_name: r.get(1)?, owner_id: r.get(2)?, repo_id: r.get(3)?, push: push_ref.is_some(), push_ref, bot_id: r.get(5)? })
         },
     )
     .optional()
@@ -824,6 +865,7 @@ pub fn update_link(db: &code_sql::Db, owner_id: &str, machine_id: &str, thread: 
         let json: Option<String> =
             c.query_row("SELECT json FROM agent_entities WHERE machine_id = ? AND kind = 'thread' AND id = ?", [machine_id, thread], |r| r.get(0)).optional()?;
         let Some(Ok(Entity::Thread(mut t))) = json.as_deref().map(serde_json::from_str::<Entity>) else { return Ok(None) };
+        let private_to = t.private_to.clone();
         overlay(c, machine_id, &mut t)?;
         let entity = Entity::Thread(t);
         let merged = serde_json::to_string(&entity).unwrap_or_default();
@@ -835,6 +877,6 @@ pub fn update_link(db: &code_sql::Db, owner_id: &str, machine_id: &str, thread: 
             "UPDATE agent_entities SET cursor = ?, json = ? WHERE machine_id = ? AND kind = 'thread' AND id = ?",
             params![cursor as i64, merged, machine_id, thread],
         )?;
-        Ok(Some(Mirrored { cursor, machine: MachineId(machine_id.into()), entity }))
+        Ok(Some(Mirrored { cursor, machine: MachineId(machine_id.into()), entity, private_to }))
     })
 }

@@ -25,6 +25,7 @@ import {
 import { decode } from "./decode";
 import { applyEvents, applySnapshot, emptyData, follow, type AgentsData } from "./agents-store";
 import { isAutomationEvent, type AutomationEvent } from "./automations-store";
+import { emitBot } from "./bots-events";
 import { streamSse } from "./sse";
 
 export interface AgentsTransport {
@@ -93,6 +94,7 @@ export class AgentsClient {
   private generation = 0;
   private terminals = new Map<TerminalId, { chunks: string[]; size: number; listeners: Set<(b64: string) => void> }>();
   private automationListeners = new Set<(ev: AutomationEvent) => void>();
+  private botListeners = new Set<(ev: BotStreamEvent) => void>();
 
   constructor(
     readonly owner: string,
@@ -249,6 +251,12 @@ export class AgentsClient {
       for (const l of this.automationListeners) l(ev);
       return;
     }
+    // Nor are roll bots' (`bots-live.ts` keeps them).
+    if (ev.type === "bot" || ev.type === "bot_session" || ev.type === "bot_request") {
+      for (const l of this.botListeners) l(ev);
+      emitBot(ev, this.owner);
+      return;
+    }
     if (ev.type === "delta" && ev.delta.type === "terminal") {
       this.terminalBytes(ev.delta.terminal, ev.delta.data);
       return;
@@ -279,6 +287,12 @@ export class AgentsClient {
     return () => void this.automationListeners.delete(fn);
   }
 
+  /** The stream's roll bots events (`bot`, `bot_session`, `bot_request`) as they arrive. */
+  onBot(fn: (ev: BotStreamEvent) => void): () => void {
+    this.botListeners.add(fn);
+    return () => void this.botListeners.delete(fn);
+  }
+
   /** Terminal output as it arrives (base64). Returns what was kept so far and the unsubscribe. */
   onTerminal(id: TerminalId, fn: (b64: string) => void): { backlog: string[]; off: () => void } {
     let t = this.terminals.get(id);
@@ -302,6 +316,9 @@ export class AgentsClient {
 }
 
 export { CommandError };
+
+export type BotStreamEvent = Extract<StreamEvent, { type: "bot" | "bot_session" | "bot_request" }>;
+
 
 /** The demo's owner name (`/app/agents?demo`). */
 export const DEMO_OWNER = "demo";

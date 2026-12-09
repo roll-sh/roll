@@ -1199,6 +1199,17 @@ fn recording_aad(preview: &str, token: &str) -> String {
 /// in the clear may hold (`FlowStep::ok`).
 const SEALED_VALUE: &str = "\u{1}";
 
+/// Whether `steps`' checkpoints fit beside the project's other flows' (`others`, their steps as
+/// kept): [`crate::flows::MAX_FLOW_PAGES`] in all, the pages one flows' run takes, else a 409.
+fn checkpoints_fit(others: &[String], steps: &[crate::flows::FlowStep]) -> Result<()> {
+    let taken: usize = others.iter().map(|s| serde_json::from_str::<Vec<crate::flows::FlowStep>>(s).map_or(0, |s| crate::flows::checkpoints(&s))).sum();
+    let max = crate::flows::MAX_FLOW_PAGES;
+    if taken + crate::flows::checkpoints(steps) > max {
+        return Err(Error::Conflict(format!("the project's flows would have {} checkpoints, past the {max} a flows' run takes: take one out of another flow first", taken + crate::flows::checkpoints(steps))));
+    }
+    Ok(())
+}
+
 fn flow_value_aad(project: &str, flow: &str, step: usize, sel: &str) -> String {
     format!("preview-flow:{project}:{flow}:{step}:{sel}")
 }
@@ -3351,7 +3362,18 @@ impl Store {
             .collect();
         // A flow that failed where main's same steps didn't: its checkpoint is under review for
         // that, whatever its picture (a failure on main too is main's, and holds nothing).
-        let flows = crate::flows::results(pages);
+        let mut flows = crate::flows::results(pages);
+        // A flake here where main's runs of the same steps never were: said (never held).
+        if flows.iter().any(|f| f.state == crate::flows::FlowState::Flaky) {
+            let kept = self.flows(&r.project_id)?;
+            // Main's history is its Chromium runs': another engine's flake is only said flaky.
+            for f in flows.iter_mut().filter(|f| f.state == crate::flows::FlowState::Flaky && f.engine.is_none()) {
+                let main = kept.iter().find(|k| k.name == f.name).and_then(|k| k.last_run.as_ref()).map(|l| l.recent.as_slice()).unwrap_or_default();
+                if main.len() >= crate::flows::STEADY_RUNS && !main.contains(&crate::flows::FlowState::Flaky) {
+                    f.steady_on_main = Some(main.len() as u32);
+                }
+            }
+        }
         for f in flows.iter().filter(|f| f.state == crate::flows::FlowState::Failed) {
             let Some(path) = &f.page else { continue };
             match reviews.iter_mut().find(|p| p.path == *path) {
@@ -4013,7 +4035,8 @@ impl Store {
 
     // ── flows: a project's recorded sessions replayed as regression tests ──
 
-    /// A new flow in `project`: 409 for a name it has, or past [`crate::flows::MAX_FLOWS`].
+    /// A new flow in `project`: 409 for a name it has, past [`crate::flows::MAX_FLOWS`], or past
+    /// [`crate::flows::MAX_FLOW_PAGES`] checkpoints in all.
     pub fn create_flow(&self, project: &str, name: &str, page: &str, steps: &[crate::flows::FlowStep], from: &crate::flows::FlowFrom, by: &str) -> Result<crate::flows::Flow> {
         let (id, now) = (format!("pvf_{}", crate::new_id()), self.now_ms()?);
         let (steps_json, source) = (json_of(&steps)?, json_of(from)?);
@@ -4022,6 +4045,8 @@ impl Store {
             if n as usize >= crate::flows::MAX_FLOWS {
                 return Err(Error::Conflict(format!("the project has {} flows: delete one first", crate::flows::MAX_FLOWS)));
             }
+            let others: Vec<String> = c.query("SELECT steps FROM flows WHERE project_id = ?", [project], |r| r.get(0))?;
+            checkpoints_fit(&others, steps)?;
             if c.query_row("SELECT 1 FROM flows WHERE project_id = ? AND name = ?", [project, name], |r| r.get::<_, i64>(0)).optional()?.is_some() {
                 return Err(Error::Conflict(format!("the project has a flow named {name}")));
             }
@@ -4081,9 +4106,11 @@ impl Store {
     }
 
     /// A flow renamed or given new steps (checked by the caller), its version raised: 404 for one
-    /// the project hasn't, 409 when `version` isn't its own or the name is another's.
+    /// the project hasn't, 409 when `version` isn't its own, the name is another's, or its
+    /// checkpoints would take the project's past [`crate::flows::MAX_FLOW_PAGES`].
     pub fn update_flow(&self, project: &str, id: &str, name: Option<&str>, steps: Option<&[crate::flows::FlowStep]>, version: Option<i64>, by: &str) -> Result<crate::flows::Flow> {
         let now = self.now_ms()?;
+        let new_steps = steps.map(<[crate::flows::FlowStep]>::to_vec);
         let steps = steps.map(|s| self.seal_flow_values(project, id, s)).transpose()?;
         let steps = steps.as_deref().map(json_of).transpose()?;
         self.db.write(|c| {
@@ -4097,11 +4124,23 @@ impl Store {
             if name != old_name && c.query_row("SELECT 1 FROM flows WHERE project_id = ? AND name = ?", [project, name], |r| r.get::<_, i64>(0)).optional()?.is_some() {
                 return Err(Error::Conflict(format!("the project has a flow named {name}")));
             }
+            if let Some(new_steps) = &new_steps {
+                let others: Vec<String> = c.query("SELECT steps FROM flows WHERE project_id = ? AND id != ?", [project, id], |r| r.get(0))?;
+                checkpoints_fit(&others, new_steps)?;
+            }
             c.execute(
                 "UPDATE flows SET name = ?, steps = COALESCE(?, steps), changed_by = ?, changed_at = ?, version = ? WHERE project_id = ? AND id = ?",
                 params![name, steps, by, now, at + 1, project, id],
             )?;
             c.execute("INSERT INTO flow_log (project_id, flow_id, name, what, by, at, version) VALUES (?, ?, ?, 'changed', ?, ?, ?)", params![project, id, name, by, now, at + 1])?;
+            // New steps are another flow to time: how often the old ones were flaky says nothing.
+            if steps.is_some() {
+                let last: Option<String> = c.query_row("SELECT last_run FROM flows WHERE project_id = ? AND id = ?", [project, id], |r| r.get(0)).optional()?.flatten();
+                if let Some(mut run) = last.and_then(|l| serde_json::from_str::<crate::flows::LastRun>(&l).ok()) {
+                    (run.recent, run.recent_changes) = (Vec::new(), Vec::new());
+                    c.execute("UPDATE flows SET last_run = ? WHERE project_id = ? AND id = ?", params![json_of(&run)?, project, id])?;
+                }
+            }
             Ok(())
         })?;
         self.flow(project, id)?.ok_or_else(|| Error::NotFound("no such flow".into()))
@@ -4129,15 +4168,20 @@ impl Store {
     }
 
     /// A flow's latest run, by its name (one deleted meanwhile records nothing), its outcome added
-    /// to the last [`crate::flows::RECENT_RUNS`] its run before kept (`recent`: how often it's flaky).
-    pub fn set_flow_run(&self, project: &str, name: &str, run: &crate::flows::LastRun) -> Result<()> {
+    /// to the last [`crate::flows::RECENT_RUNS`] its runs before kept on main's previews (`main`:
+    /// `recent`) or on the others (`recent_changes`), since its steps last changed: how often
+    /// it's flaky.
+    pub fn set_flow_run(&self, project: &str, name: &str, run: &crate::flows::LastRun, main: bool) -> Result<()> {
         self.db.write(|c| {
             let before: Option<String> = c.query_row("SELECT last_run FROM flows WHERE project_id = ? AND name = ?", params![project, name], |r| r.get(0)).optional()?.flatten();
             let mut run = run.clone();
-            run.recent = before.and_then(|b| serde_json::from_str::<crate::flows::LastRun>(&b).ok()).map(|b| b.recent).unwrap_or_default();
-            run.recent.push(run.outcome());
-            let over = run.recent.len().saturating_sub(crate::flows::RECENT_RUNS);
-            run.recent.drain(..over);
+            let before = before.and_then(|b| serde_json::from_str::<crate::flows::LastRun>(&b).ok());
+            (run.recent, run.recent_changes) = before.map(|b| (b.recent, b.recent_changes)).unwrap_or_default();
+            let outcome = run.outcome();
+            let recent = if main { &mut run.recent } else { &mut run.recent_changes };
+            recent.push(outcome);
+            let over = recent.len().saturating_sub(crate::flows::RECENT_RUNS);
+            recent.drain(..over);
             let json = json_of(&run)?;
             Ok::<_, Error>(c.execute("UPDATE flows SET last_run = ? WHERE project_id = ? AND name = ?", params![json, project, name]).map(drop)?)
         })
@@ -4845,20 +4889,30 @@ impl Store {
         })?)
     }
 
-    /// A project's kept sessions that pass `f`, newest first (by time, then id), without their
-    /// recordings, `limit` of them from `f.after` on: every preview's, for the caller to keep those
-    /// it reads.
-    pub fn project_sessions(&self, project: &str, f: &SessionFilter, limit: usize) -> Result<Vec<ProjectSessionRow>> {
+    /// A project's kept sessions on `previews` (those the caller reads, and the list's `preview` and
+    /// `branch`: never another's, so neither a row, a page's `next` nor its paging says anything of
+    /// one) that pass `f`, newest first (by time, then id), without their recordings, `limit` of
+    /// them from `f.after` on.
+    pub fn project_sessions(&self, project: &str, previews: &[String], f: &SessionFilter, limit: usize) -> Result<Vec<ProjectSessionRow>> {
+        if previews.is_empty() {
+            return Ok(Vec::new());
+        }
         let (after_at, after_id) = f.after.clone().unwrap_or((i64::MAX, String::new()));
         let why_like = format!("%,{},%", f.why);
         let (error, status) = f.narrows();
+        let (until, limit, error, status) = (f.until.unwrap_or(i64::MAX), limit as i64, error as i64, i64::from(status));
+        let marks = (13..13 + previews.len()).map(|n| format!("?{n}")).collect::<Vec<_>>().join(", ");
         Ok(self.db.read(|c| {
+            let mut args: Vec<&dyn code_sql::ToValue> = vec![&project, &f.since, &until, &f.by, &f.path, &f.why, &why_like, &after_at, &after_id, &limit, &error, &status];
+            args.extend(previews.iter().map(|p| p as &dyn code_sql::ToValue));
             c.query(
-                "SELECT preview_id, id, handle, service, path, why, ms, size, at, log FROM sessions WHERE project_id = ?1 AND at > ?2 AND at <= ?3 \
-                 AND (?4 = '' OR handle = ?4) AND (?5 = '' OR path = ?5) AND (?6 = '' OR (?6 = 'sample' AND why = '') OR (',' || why || ',') LIKE ?7) \
-                 AND (?11 = 0 OR errors > 0) AND top_status >= ?12 \
-                 AND (at < ?8 OR (at = ?8 AND id < ?9)) ORDER BY at DESC, id DESC LIMIT ?10",
-                params![project, f.since, f.until.unwrap_or(i64::MAX), f.by, f.path, f.why, why_like, after_at, after_id, limit as i64, error as i64, i64::from(status)],
+                &format!(
+                    "SELECT preview_id, id, handle, service, path, why, ms, size, at, log FROM sessions WHERE project_id = ?1 AND preview_id IN ({marks}) AND at > ?2 AND at <= ?3 \
+                     AND (?4 = '' OR handle = ?4) AND (?5 = '' OR path = ?5) AND (?6 = '' OR (?6 = 'sample' AND why = '') OR (',' || why || ',') LIKE ?7) \
+                     AND (?11 = 0 OR errors > 0) AND top_status >= ?12 \
+                     AND (at < ?8 OR (at = ?8 AND id < ?9)) ORDER BY at DESC, id DESC LIMIT ?10"
+                ),
+                &args[..],
                 |r| {
                     let why: String = r.get(5)?;
                     let session = crate::Session { id: r.get(1)?, by: r.get(2)?, service: r.get(3)?, path: r.get(4)?, why: why.split(',').filter(|w| !w.is_empty()).map(str::to_string).collect(), ms: r.get(6)?, size: r.get(7)?, at: r.get(8)?, link: String::new() };

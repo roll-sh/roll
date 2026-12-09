@@ -21,12 +21,12 @@ export interface WebhookForm {
 
 export const WEBHOOK_EVENT_HINT: Record<WebhookEvent, string> = {
   landed: "a changeset lands on the default branch",
-  change: "a change is opened, revised, queued, landed or closed",
+  change: "a pull request is opened, revised, queued, landed or closed",
   review: "a review is submitted or dismissed",
   thread: "a comment thread is opened, replied to or resolved",
   check: "a check or commit status changes",
   queue: "the merge queue starts, bisects or lands a batch",
-  work: "a work item is created, claimed or finished",
+  work: "an issue is created, claimed or finished",
   preview: "a preview starts, sleeps or fails",
   push: "a branch is pushed over git (accepted or not)",
   budget: "the project's previews pass 80% or 100% of their monthly budget",

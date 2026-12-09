@@ -7,7 +7,8 @@ import { connectionName, connectionWhere, HOST_ORDER, HOSTS, hostLabel, remoteHo
 import { realise, type RepoPick } from "@/lib/project-repos";
 import { formatCount } from "@/lib/search-clusters";
 import { RepoDetails } from "../workspace/new-repo";
-import { ago, btn, Connecting, danger, Panel, useCopy, useDismiss, walkArrows } from "../ui";
+import { ago, btn, Connecting, danger, Panel, useCopy } from "../ui";
+import { useDismiss, walkArrows } from "../menu-keys";
 import { HostCredentials, HostRepoList, Problem, ReplaceToken, useConnections, useHostKinds } from "./connect-host";
 import { HostIcon } from "./host-mark";
 
@@ -167,7 +168,7 @@ export function HostConnections({ owner, repos = [], onMade }: { owner: string; 
                     {c.repos.map((full) => {
                       const im = imports.get(full);
                       return (
-                        <Link key={full} href={`/${full}`} className="rounded-md border border-line-2 px-1.5 py-0.5 font-mono text-[11px] text-muted transition-colors hover:border-line-3 hover:text-fg">
+                        <Link key={full} href={`/${full}`} className="inline-flex items-center min-h-6 rounded-md border border-line-2 px-1.5 py-0.5 font-mono text-[11px] text-muted transition-colors hover:border-line-3 hover:text-fg">
                           {full}
                           {im?.state === "importing" && (
                             <span className="shimmer ml-1.5 font-sans">
@@ -182,7 +183,7 @@ export function HostConnections({ owner, repos = [], onMade }: { owner: string; 
                       <button
                         type="button"
                         onClick={() => setBringing(c.id)}
-                        className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] text-muted transition-colors hover:bg-fg/[0.05] hover:text-fg"
+                        className="min-h-6 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] text-muted transition-colors hover:bg-fg/[0.05] hover:text-fg"
                       >
                         <Plus className="size-3.5" /> Bring in a repository
                       </button>

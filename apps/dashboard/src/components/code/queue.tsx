@@ -81,9 +81,9 @@ export function QueueTab({ repo, info, tick, busy, run }: { repo: Repo; info: Co
 
       {q.policy !== "queue" && (
         <p className="rounded-lg border border-line bg-panel px-3 py-2 text-[13px] text-muted">
-          This repository lands post-merge: changes land when they merge cleanly and checks run on{" "}
+          This repository lands post-merge: pull requests land when they merge cleanly and checks run on{" "}
           <span className="font-mono">{repo.default_branch}</span> afterwards. Turn the merge queue on in Settings to test every
-          change before it lands.
+          pull request before it lands.
         </p>
       )}
       {q.settings.error && (
@@ -115,7 +115,7 @@ export function QueueTab({ repo, info, tick, busy, run }: { repo: Repo; info: Co
         {lanes.urgent.length + lanes.normal.length === 0 ? (
           <p className="px-5 py-4 text-[12px] text-subtle">
             {q.policy === "queue"
-              ? "Nothing waiting. Landing a change, or pushing to the default branch, adds it here."
+              ? "Nothing waiting. Landing a pull request, or pushing to the default branch, adds it here."
               : "The queue is off for this repository."}
           </p>
         ) : (
@@ -141,7 +141,7 @@ export function QueueTab({ repo, info, tick, busy, run }: { repo: Repo; info: Co
         }
       >
         {q.recent.length === 0 ? (
-          <p className="px-5 py-4 text-[12px] text-subtle">Changes appear here as they land or are ejected.</p>
+          <p className="px-5 py-4 text-[12px] text-subtle">Pull requests appear here as they land or are ejected.</p>
         ) : (
           <ul>
             {q.recent.map((e) => (
@@ -174,11 +174,11 @@ function BatchPanel({ queue, batch, repo }: { queue: Queue; batch: QueueEntry[];
           {b.state === "testing" && "Testing the batch rebased on the default branch, once, at its tip."}
           {b.state === "bisecting" &&
             (split != null
-              ? `A check failed on the batch. Testing the first ${split} of ${b.changes.length} to find the change that broke it; the ones before it land, it's ejected, the rest keep their places.`
-              : "A check failed on the batch. Testing its prefixes to find the change that broke it; the ones before it land, it's ejected, the rest keep their places.")}
+              ? `A check failed on the batch. Testing the first ${split} of ${b.changes.length} to find the pull request that broke it; the ones before it land, it's ejected, the rest keep their places.`
+              : "A check failed on the batch. Testing its prefixes to find the pull request that broke it; the ones before it land, it's ejected, the rest keep their places.")}
           {b.state === "landing" && "Green. Landing the whole batch with one compare-and-swap."}
         </p>
-        <ol className="flex flex-wrap items-stretch gap-1.5" aria-label="Changes in the batch, in landing order">
+        <ol className="flex flex-wrap items-stretch gap-1.5" aria-label="Pull requests in the batch, in landing order">
           {segments.map((sg, i) => (
             <li key={sg.change} className="flex items-stretch gap-1.5">
               {split != null && i === split && <span aria-hidden className="w-px self-stretch bg-line-2" />}
@@ -252,7 +252,7 @@ function Lane({
                     // Keeps its place in time: it moves ahead of every normal entry, behind urgent ones queued earlier.
                     onClick={() => act(`urgent-${e.change}`, () => codeApi.moveLane(e.change, "urgent"))}
                     disabled={busy !== null}
-                    className="p-1 text-subtle transition hover:text-fg disabled:opacity-40"
+                    className="min-h-6 min-w-6 p-1 text-subtle transition hover:text-fg disabled:opacity-40"
                     title="Move to the urgent lane"
                     aria-label={`Move #${e.number} to the urgent lane`}
                   >
@@ -262,7 +262,7 @@ function Lane({
                 <button
                   onClick={() => act(`dequeue-${e.change}`, () => codeApi.dequeue(e.change))}
                   disabled={busy !== null}
-                  className="p-1 text-subtle transition hover:text-fg disabled:opacity-40"
+                  className="min-h-6 min-w-6 p-1 text-subtle transition hover:text-fg disabled:opacity-40"
                   title="Remove from the queue"
                   aria-label={`Remove #${e.number} from the queue`}
                 >

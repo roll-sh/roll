@@ -15,6 +15,11 @@ export const RESERVED_NAMES = [
   "favicon.ico",
   "_next",
   "_serverfn",
+  // roll packages: a package's page (`/packages/<owner>/<name>`) and the registry (`/v2/…`).
+  "packages",
+  "v2",
+  // The feed (`/feed`): trending repositories and people, and a signed-in person's own.
+  "feed",
   "install.sh",
   "install.ps1",
   // Web conventions.
@@ -126,3 +131,9 @@ const reserved = new Set<string>(RESERVED_NAMES);
 export function isReservedName(name: string) {
   return reserved.has(name.toLowerCase());
 }
+
+/**
+ * The reserved names that are roll's own: only an admin takes one (roll's own org, `roll`), and the
+ * others then lead to it, so they're owner pages, not the app's. Mirrors `code_control::names::ROLL_OWN`.
+ */
+export const ROLL_OWN_NAMES = ["roll", "rollsh", "roll-sh"] as const;

@@ -1,7 +1,7 @@
 import { SecretsError } from "./errors.js";
 import { openSealed, publicKey } from "./seal.js";
 import { redacted } from "./redact.js";
-import { renewIn, retryable, retryIn } from "./leases.js";
+import { renewIn, rereads, retryable, retryIn } from "./leases.js";
 import type { Deleted, ExportFormat, Lease, Problem, SealedValues, Secret, SecretInfo, Totp, TransitPublicKey, Values, ValuesDelta, Written } from "./types.js";
 
 export type ClientOptions = {
@@ -655,6 +655,9 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
     let due = new Map<string, { end: number | null; at: number; failures: number }>();
     let renewTimer: ReturnType<typeof setTimeout> | undefined;
     let renewing = false;
+    // A lease that can't be renewed: the next round reads again for a new credential, whatever
+    // the digest says.
+    let reread = false;
     // Leases handed to `onChange` and not revoked (`revokeOnStop`).
     let handed = new Set<string>();
     let last: string | null = null;
@@ -686,6 +689,7 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
           const wait = retryable(status) ? retryIn(++d.failures, d.end, Date.now(), after, Math.random()) : null;
           if (wait === null) due.delete(id);
           else d.at = Date.now() + wait;
+          if (wait === null && rereads(status)) reread = true;
         }
       }
       renewing = false;
@@ -722,18 +726,22 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
         const now = await digest(environment, o.path, last === null ? { signal: abort.signal } : { since: last, waitSeconds: 25, signal: abort.signal });
         if (stopped) return;
         if (last !== null && (now !== last || Date.now() - asked >= 1000)) next = 0;
-        if (last === null || now !== last) {
+        if (last === null || now !== last || reread) {
           const before = last;
+          const wanted = reread;
+          reread = false;
           last = now;
           // A load that failed (the network, the server), or a change that doesn't resolve, keeps
           // what's running and is read again after a backoff, until it resolves: the digest may
           // not move when a link recovers (as `roll run --watch`).
           const v = await load().catch((e) => {
             last = before;
+            reread ||= wanted;
             throw e;
           });
           if (v.problems.length) {
             last = before;
+            reread ||= wanted;
             throw new SecretsError(`${environment} doesn't resolve: ${v.problems.map((p) => `${p.key}: ${p.problem}`).join("; ")}`, 409, "unresolved");
           }
           // A callback that throws waits for the next change (the first: the next round).
@@ -771,7 +779,7 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
     return {
       encrypt: async (data: Uint8Array | string, context?: string) => (await post<{ ciphertext: string }>("encrypt", { plaintext: toB64(bytes(data)), context })).ciphertext,
       decrypt: async (ciphertext: string, context?: string) => fromB64((await post<{ plaintext: string }>("decrypt", { ciphertext, context })).plaintext),
-      /** Ed25519 over the bytes as given: anyone with `publicKeys()` checks it. */
+      /** Over the bytes as given, by the key's type (Ed25519; RSA-PSS or ECDSA DER, Vault's defaults): anyone with `publicKeys()` checks it. */
       sign: async (data: Uint8Array | string) => (await post<{ signature: string }>("sign", { input: toB64(bytes(data)) })).signature,
       verify: async (data: Uint8Array | string, signature: string) => (await post<{ valid: boolean }>("verify", { input: toB64(bytes(data)), signature })).valid,
       /** HMAC-SHA256, the same for the same input: a lookup column over encrypted fields. */

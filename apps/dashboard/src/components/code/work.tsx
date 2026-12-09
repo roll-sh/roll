@@ -10,7 +10,7 @@ import { Field, formatLease, SourceBadge, useNow, type Run } from "./shared";
 const COLUMNS: { state: WorkState; label: string; hint: string }[] = [
   { state: "open", label: "Open", hint: "waiting for an agent" },
   { state: "claimed", label: "Claimed", hint: "leased to an agent" },
-  { state: "review", label: "Review", hint: "change open" },
+  { state: "review", label: "Review", hint: "pull request open" },
   { state: "done", label: "Done", hint: "landed" },
 ];
 
@@ -51,13 +51,13 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="max-w-2xl text-[13px] text-muted">
-          Agents pull the highest-priority open item with{" "}
+          Agents claim the highest-priority open issue with{" "}
           <span className="font-mono text-[12px] text-fg">POST …/work/claim</span> and hold a lease while they work; an
-          expired lease puts the item back.{" "}
+          expired lease puts the issue back.{" "}
           {repo.remote && HOSTS[repo.remote.kind]?.issues && `Issues on ${remoteHost(repo.remote)} sync in both directions.`}
         </p>
         <button onClick={() => setCreating((c) => !c)} className={primary}>
-          <Plus className="size-3.5" /> New work item
+          <Plus className="size-3.5" /> New issue
         </button>
       </div>
 
@@ -76,7 +76,7 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
       {error && <p className="text-[13px] text-danger">{error}</p>}
 
       {items === null ? (
-        <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading work…" /></div>
+        <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading issues…" /></div>
       ) : (
         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
           {COLUMNS.map((col) => {
@@ -106,7 +106,7 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
 
       {closed.length > 0 && (
         <div>
-          <button onClick={() => setShowClosed((s) => !s)} className="text-[12px] text-subtle hover:text-fg">
+          <button onClick={() => setShowClosed((s) => !s)} className="min-h-6 text-[12px] text-subtle hover:text-fg">
             {showClosed ? "Hide" : "Show"} {closed.length} closed
           </button>
           {showClosed && (
@@ -148,7 +148,9 @@ function WorkCard({
         >
           P{item.priority}
         </span>
-        <p className="min-w-0 flex-1 text-[13px] leading-snug">{item.title}</p>
+        <Link href={`/${repo.full_name}/work/${item.number}`} className="min-w-0 flex-1 text-[13px] leading-snug outline-none hover:underline focus-visible:underline">
+          {item.title}
+        </Link>
       </div>
       {item.body && <p className="mt-1 line-clamp-2 text-[12px] text-subtle">{item.body}</p>}
       <div className="mt-2 flex flex-wrap items-center gap-1.5">
@@ -187,7 +189,7 @@ function WorkCard({
             <button
               disabled={busy !== null}
               onClick={() => act(`release-${item.id}`, () => codeApi.release(item.id))}
-              className="rounded px-1.5 py-0.5 text-[11px] text-subtle hover:bg-panel-2 hover:text-fg disabled:opacity-40"
+              className="min-h-6 rounded px-1.5 py-0.5 text-[11px] text-subtle hover:bg-panel-2 hover:text-fg disabled:opacity-40"
             >
               Release
             </button>
@@ -196,7 +198,7 @@ function WorkCard({
             <button
               disabled={busy !== null}
               onClick={() => act(`close-${item.id}`, () => codeApi.updateWork(item.id, { state: "closed" }))}
-              className="rounded p-0.5 text-subtle hover:bg-panel-2 hover:text-fg disabled:opacity-40"
+              className="min-h-6 min-w-6 rounded p-0.5 text-subtle hover:bg-panel-2 hover:text-fg disabled:opacity-40"
               title="Close"
               aria-label={`Close ${item.title}`}
             >

@@ -92,6 +92,16 @@ impl Mcp {
     async fn of(session: &FakeSession) -> Mcp {
         let server = &session.config.mcp[0];
         assert_eq!(server.name, "roll");
+        Mcp::to(server).await
+    }
+
+    /// The server a session was given by this name.
+    async fn named(session: &FakeSession, name: &str) -> Mcp {
+        let server = session.config.mcp.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("no {name} server: {:?}", session.config.mcp));
+        Mcp::to(server).await
+    }
+
+    async fn to(server: &agent_host::provider::McpServer) -> Mcp {
         let auth = server.headers.iter().find(|(k, _)| k == "Authorization").unwrap().1.clone();
         let mcp = Mcp { http: reqwest::Client::new(), url: server.url.clone(), auth, ids: Arc::default() };
         let init = mcp
@@ -878,4 +888,62 @@ async fn parts_for_an_unavailable_provider_are_refused_and_the_orchestrator_stil
         assert_eq!(s.thread(&lead).unwrap().run_count, 1, "nothing woke it");
         assert_eq!(s.runs(&lead)[0].status, RunStatus::Completed);
     }
+}
+
+/// A roll bot's turn (`bot.start` with `agents`; docs/code/bots.md, "Agents a bot starts") gets
+/// this daemon's orchestrator as `agents` beside roll code's `roll`, and starts at most that many
+/// agents at once, at most one level down. They run on its provider with its isolation, no MCP
+/// server at all, private to the chat's person; their results wake no one, and they stop when its
+/// run ends. A lead's turn gets none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bots_turn_starts_agents_that_end_with_it() {
+    let claude = manual("claude");
+    let w = world(vec![claude.clone()], "").await;
+    let start = |lead: bool| Command::BotStart {
+        project: (!lead).then(|| w.project.clone()),
+        provider: ProviderId::claude(),
+        model: None,
+        effort: None,
+        title: "@rev with @ana".into(),
+        prompt: "Split the work.".into(),
+        thread: None,
+        branch: if lead { String::new() } else { "bot/rev/a1b2c3".into() },
+        mcp: BotMcp { name: "roll".into(), url: "http://127.0.0.1:1/v1/code/mcp".into(), headers: Default::default() },
+        isolated: true,
+        pool: None,
+        lead,
+        agents: 2,
+        private_to: Some("own_ana".into()),
+    };
+    let Reply::Created { id } = w.run(start(false)).await else { panic!("the bot's turn didn't start") };
+    let bot = ThreadId(id);
+    let t = w.wait_thread(&bot, |t| t.status == ThreadStatus::Running).await;
+    assert_eq!(t.private_to.as_deref(), Some("own_ana"));
+    let session = claude.session(0).await;
+    assert_eq!(session.config.mcp.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["roll", "agents"]);
+    let agents = Mcp::named(&session, "agents").await;
+    let caps = agents.ok("orchestrator_capabilities", json!({})).await;
+    assert_eq!((caps["max_concurrent_tasks"].as_u64(), caps["max_depth"].as_u64()), (Some(2), Some(1)), "{caps}");
+    let (one, child) = agents.delegate(json!({ "task": "Part 1", "title": "Part 1" })).await;
+    agents.delegate(json!({ "task": "Part 2", "title": "Part 2" })).await;
+    assert_eq!(agents.refused("delegate_task", json!({ "task": "Part 3" })).await, "too_many_tasks");
+    let c = w.wait_thread(&child, |t| t.status == ThreadStatus::Running).await;
+    assert_eq!(c.private_to.as_deref(), Some("own_ana"), "as private as the chat");
+    let kid = claude.sessions().into_iter().find(|s| s.config.cwd.to_str() == Some(c.cwd.as_str()) && s.config.mcp.is_empty());
+    let kid = kid.unwrap_or_else(|| panic!("an agent with no MCP server: {:?}", claude.sessions().iter().map(|s| s.config.mcp.len()).collect::<Vec<_>>()));
+    assert!(kid.config.isolated, "the bot's isolation");
+    let running = agents.ok("task_status", json!({ "task_id": one })).await;
+    assert!(running["next"].as_str().unwrap().contains("roll stops every agent you started"), "{running}");
+    // The bot's run ends: its agents stop, and nothing wakes it.
+    answer(&session, "Reported.");
+    w.wait_thread(&child, |t| t.active_run.is_none() && t.run_count == 1).await;
+    settle().await;
+    let s = w.state().await;
+    assert!(s.runs(&child).iter().all(|r| r.status == RunStatus::Interrupted), "{:?}", s.runs(&child));
+    assert_eq!(s.thread(&bot).map(|t| (t.run_count, t.queued.len())), Some((1, 0)), "no wake");
+    // A lead's turn starts none.
+    let Reply::Created { id } = w.run(start(true)).await else { panic!("the lead's turn didn't start") };
+    w.wait_thread(&ThreadId(id), |t| t.status == ThreadStatus::Running).await;
+    let lead = claude.sessions().into_iter().last().unwrap();
+    assert_eq!(lead.config.mcp.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["roll"]);
 }

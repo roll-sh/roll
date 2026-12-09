@@ -47,6 +47,7 @@ pub mod scale;
 pub mod registry;
 pub mod config;
 pub mod cron;
+pub mod cut_off;
 mod cycle;
 pub mod data_copy;
 pub mod data_rollback;
@@ -231,7 +232,7 @@ pub(crate) fn only_fields(o: &serde_json::Map<String, Value>, accepted: &[&str])
 }
 
 /// "unknown field x: this takes a, b or c".
-pub(crate) fn unknown_field(k: &str, accepted: &[&str]) -> String {
+pub fn unknown_field(k: &str, accepted: &[&str]) -> String {
     match accepted {
         [] => format!("unknown field {k}: this takes none"),
         [one] => format!("unknown field {k}: this takes only {one}"),
@@ -566,6 +567,11 @@ pub struct Apps {
     explainer: std::sync::OnceLock<Arc<dyn integrations::Explainer>>,
     /// ECR logins' tokens by service: (the token, when it expires, unix ms).
     ecr_tokens: Mutex<HashMap<String, (String, i64)>>,
+    /// roll packages (rolld sets it): images in roll's own registry.
+    packages: std::sync::OnceLock<Arc<dyn integrations::Packages>>,
+    /// When each service's roll registry login was minted (unix ms): the reaper mints the next
+    /// before its hour runs out.
+    roll_logins: Mutex<HashMap<String, i64>>,
     /// Instances' OIDC tokens by `<service>/<env>/<aud>`: (the token, when it expires, unix ms).
     pub(crate) oidc_tokens: Mutex<HashMap<String, (String, i64)>>,
     /// When a deployment's explanation last failed (unix ms): asked again at most a minute later,
@@ -769,6 +775,8 @@ pub struct Apps {
     /// What ends a service's open streams (log follows, its change events, shells, tunnels) when
     /// it goes to another owner ([`Apps::streams_of`], [`Apps::end_streams_of`]).
     streams: Mutex<HashMap<String, CancellationToken>>,
+    /// What people hold open here, ended when they're cut off ([`cut_off`]).
+    held: Arc<cut_off::Held>,
     /// One at a time per service: a transfer's accept and what follows it, and an environment's
     /// resume ([`Apps::transfer_lock`]).
     transfer_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -1098,6 +1106,8 @@ impl Apps {
             gated: std::sync::OnceLock::new(),
             explainer: std::sync::OnceLock::new(),
             ecr_tokens: Mutex::new(HashMap::new()),
+            packages: std::sync::OnceLock::new(),
+            roll_logins: Mutex::new(HashMap::new()),
             oidc_tokens: Mutex::new(HashMap::new()),
             explain_failed: Mutex::new(HashMap::new()),
             pushers: push::Pushers::default(),
@@ -1176,6 +1186,7 @@ impl Apps {
             exec_people: Mutex::new(HashMap::new()),
             tunnels: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
+            held: Default::default(),
             transfer_locks: Mutex::new(HashMap::new()),
             services_moved: Default::default(),
             notify_client: net::client(cfg_allow, Duration::from_secs(10)),
@@ -1232,7 +1243,7 @@ impl Apps {
     /// `actor`: who asked (the first deployment's).
     /// A source's shape, and a Git URL's address against this node's private-address rule.
     fn check_source(&self, source: &Source) -> Result<()> {
-        source.check()?;
+        source.check_for(self.roll_registry_host().as_deref())?;
         if let Source::Git { url, .. } = source {
             git_source::check_url(url, self.cfg.allow_private).map_err(Error::BadRequest)?;
         }
@@ -6687,6 +6698,39 @@ impl Apps {
         })
         .await
         .unwrap_or(false)
+    }
+
+    /// roll packages, roll's own registry (rolld). Set once.
+    pub fn set_packages(&self, p: Arc<dyn integrations::Packages>) {
+        let _ = self.packages.set(p);
+    }
+
+    /// roll packages, when `image` is in roll's own registry.
+    pub(crate) fn roll_registry_of(&self, image: &str) -> Option<Arc<dyn integrations::Packages>> {
+        let p = self.packages.get()?;
+        (crate::model::registry_host(image).is_some_and(|h| crate::model::registry_key(h) == crate::model::registry_key(p.host()))).then(|| p.clone())
+    }
+
+    /// roll's own registry's host, when roll packages is on.
+    pub(crate) fn roll_registry_host(&self) -> Option<String> {
+        self.packages.get().map(|p| p.host().to_string())
+    }
+
+    /// A roll registry image's pull for `service`: pinned, with its login (README, "roll
+    /// apps"). Fargate pulls with Secrets Manager credentials, which roll's registry can't give
+    /// yet: refused, saying so.
+    pub(crate) async fn roll_pull(self: &Arc<Self>, service: &str, image: &str) -> Result<Option<integrations::Pull>> {
+        let Some(p) = self.roll_registry_of(image) else { return Ok(None) };
+        if self.deps.runtime.name() == "fargate" {
+            return Err(Error::BadRequest("Fargate can't pull from roll's registry yet; use the Docker runtime or an ECR copy".into()));
+        }
+        let sid = service.to_string();
+        let svc = self.db(move |s| s.service(&sid)).await?;
+        let pull = p.pull(&svc.project, service, image).await.map_err(|e| Error::BadRequest(format!("{e:#}")))?;
+        if pull.as_ref().is_some_and(|p| p.login.is_some()) {
+            self.roll_logins.lock().insert(service.to_string(), code_sql::now_ms());
+        }
+        Ok(pull)
     }
 
     /// How email reaches people (roll-accounts' mailer). Set once.

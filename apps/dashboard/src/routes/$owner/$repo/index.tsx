@@ -2,7 +2,9 @@ import { createFileRoute } from "@tanstack/react-router";
 import { GitBranch, Link2 } from "lucide-react";
 import { Link } from "@/components/link";
 import { LatestLandings, LivePanel } from "@/components/repo/live";
+import { Topic } from "@/components/owner/owner-repos";
 import { Languages, Sparkline } from "@/components/repo/meta";
+import { RepoPackages } from "@/components/repo/packages";
 import { QuickStart } from "@/components/repo/quick-start";
 import { RefPicker } from "@/components/repo/ref-picker";
 import { Directory } from "@/components/repo/sections";
@@ -42,8 +44,8 @@ function RepoHome() {
     <div className="grid gap-x-12 gap-y-10 xl:grid-cols-[minmax(0,1fr)_20rem]">
       <div className="min-w-0 space-y-4">
         <div className="flex flex-wrap items-center gap-3">
-          <RefPicker repo={r.full_name} rev={r.default_branch} kind="tree" />
-          <Link href={`/${r.full_name}/commits/${encodeURIComponent(r.default_branch)}`} className="flex items-center gap-1.5 text-[13px] text-muted hover:text-fg">
+          <RefPicker repo={r.full_name} rev={r.default_branch} kind="tree" defaultBranch={r.default_branch} />
+          <Link href={`/${r.full_name}/commits/${encodeURIComponent(r.default_branch)}`} className="flex min-h-6 items-center gap-1.5 text-[13px] text-muted hover:text-fg">
             <GitBranch className="size-4" />
             <span className="font-mono tabular-nums">{formatCount(r.stats.changesets)}</span> changesets
           </Link>
@@ -60,8 +62,8 @@ function Rail({ repo, landings, now }: { repo: Repo; landings: ChangesetSummary[
   const stats = [
     ["Changesets", formatCount(s.changesets)],
     ["Contributors", formatCount(s.contributors)],
-    ["Open changes", formatCount(s.open_changes)],
-    ["Open work", formatCount(s.open_work)],
+    ["Open pull requests", formatCount(s.open_changes)],
+    ["Open issues", formatCount(s.open_work)],
   ] as const;
   const h2 = "text-[13px] font-semibold tracking-[-0.01em]";
   return (
@@ -69,6 +71,13 @@ function Rail({ repo, landings, now }: { repo: Repo; landings: ChangesetSummary[
       <section>
         <h2 className={h2}>About</h2>
         <p className="mt-2 text-[14px] leading-relaxed text-muted">{repo.description ?? <span className="text-subtle">No description.</span>}</p>
+        {(repo.topics?.length ?? 0) > 0 && (
+          <div className="mt-3 flex flex-wrap gap-1.5">
+            {repo.topics?.map((t) => (
+              <Topic key={t} owner={repo.owner} topic={t} />
+            ))}
+          </div>
+        )}
         <p className="mt-3 flex items-center gap-1.5 font-mono text-[11.5px] text-subtle">
           <Link2 className="size-3.5" />
           {repo.remote ? (
@@ -80,6 +89,7 @@ function Rail({ repo, landings, now }: { repo: Repo; landings: ChangesetSummary[
           )}
         </p>
       </section>
+      <RepoPackages repo={repo} />
       <section>
         <h2 className={h2}>Live</h2>
         <div className="mt-2">

@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The shop: "Place order" posts an order (counted) and says it was placed, at `/orders`; "Check
-/// stock" asks `/stock`, which answers after 8 s, and says what it answered.
+/// stock" asks `/stock`, which answers after 8 s, and says what it answered. At `/?poll` it keeps
+/// a long poll open from its load (`/poll` answers after a minute).
 const SHOP: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Shop</title></head><body>
 <h1>Shop</h1><button id="order">Place order</button><button id="stock">Check stock</button><p id="done"></p><p data-testid="error" style="display:none">Out of stock</p>
 <script>
@@ -22,6 +23,7 @@ document.getElementById("order").onclick = async () => {
 document.getElementById("stock").onclick = async () => {
   document.getElementById("done").textContent = await (await fetch("/stock")).text();
 };
+if (location.search === "?poll") fetch("/poll");
 </script></body></html>"#;
 
 /// Whether the browser image is here to run (Docker answering, the image pulled).
@@ -37,11 +39,41 @@ fn browser_or_skip() -> bool {
 /// `flows` (name → steps, each from `/`) replayed by `shot.js` as a flows' run takes them, every
 /// checkpoint a page: what it said of each page (`pages.json`), and how many orders were placed.
 async fn replay(flows: &[(&str, Vec<FlowStep>)]) -> (Vec<serde_json::Value>, usize) {
-    replay_pages(flows, None).await
+    replay_pages(flows, None, "/").await
 }
 
-/// [`replay`], asked for `pages` (else every checkpoint, in order).
-async fn replay_pages(flows: &[(&str, Vec<FlowStep>)], pages: Option<Vec<String>>) -> (Vec<serde_json::Value>, usize) {
+/// [`replay`], asked for `pages` (else every checkpoint, in order), each flow from `page`.
+async fn replay_pages(flows: &[(&str, Vec<FlowStep>)], pages: Option<Vec<String>>, page: &str) -> (Vec<serde_json::Value>, usize) {
+    let (app, orders) = shop();
+    let runs: Vec<roll_previews::flows::FlowRun> = flows.iter().map(|(name, steps)| roll_previews::flows::FlowRun::of(name, page, steps)).collect();
+    let pages: Vec<String> = pages.unwrap_or_else(|| runs.iter().flat_map(|f| f.pages()).collect());
+    let env = [("PAGES_ONLY", "1".to_string()), ("PAGES", serde_json::to_string(&pages).unwrap()), ("FLOWS", flows_env(&runs))];
+    let out = shot(app, &env).await;
+    let said = std::fs::read_to_string(out.path().join("s.png.pages.json")).unwrap();
+    (serde_json::from_str(&said).unwrap(), orders.load(Ordering::SeqCst))
+}
+
+/// `flows` (name → steps, each from `/`) replayed by `browsers.js` in `engine` as a flows' run
+/// there takes them (`runtime::flows_in_engine`), in the other browsers' image rolld builds: what
+/// it said of each checkpoint, and how many orders were placed.
+async fn replay_in(engine: &str, flows: &[(&str, Vec<FlowStep>)]) -> (Vec<serde_json::Value>, usize) {
+    let (app, orders) = shop();
+    let runs: Vec<roll_previews::flows::FlowRun> = flows.iter().map(|(name, steps)| roll_previews::flows::FlowRun::of(name, "/", steps)).collect();
+    let pages: Vec<String> = runs.iter().flat_map(|f| f.pages_in(Some(engine))).collect();
+    let env = [("BROWSERS", json!([engine]).to_string()), ("PAGES", serde_json::to_string(&pages).unwrap()), ("FLOWS", flows_env(&runs)), ("OUT", "/o/f".to_string())];
+    let out = run_in(app, roll_previews::runtime::BROWSERS_IMAGE, r#"node -e "$ROLL_BROWSERS_JS""#, ("ROLL_BROWSERS_JS", include_str!("../src/browsers.js")), &env).await;
+    let said = std::fs::read_to_string(out.path().join("f.pages.json")).unwrap();
+    (serde_json::from_str(&said).unwrap(), orders.load(Ordering::SeqCst))
+}
+
+/// What a flows' run is given of `runs` (`$FLOWS`): name → {page, steps, stop}.
+fn flows_env(runs: &[roll_previews::flows::FlowRun]) -> String {
+    let given: serde_json::Map<String, serde_json::Value> = runs.iter().map(|f| (f.name.clone(), json!({ "page": f.page, "steps": f.steps, "stop": f.stop }))).collect();
+    serde_json::Value::Object(given).to_string()
+}
+
+/// The shop, and how many orders it took.
+fn shop() -> (axum::Router, Arc<AtomicUsize>) {
     let orders = Arc::new(AtomicUsize::new(0));
     let placed = orders.clone();
     let app = axum::Router::new()
@@ -54,37 +86,55 @@ async fn replay_pages(flows: &[(&str, Vec<FlowStep>)], pages: Option<Vec<String>
             }),
         )
         .route(
+            "/poll",
+            axum::routing::get(|| async {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                "nothing new"
+            }),
+        )
+        .route(
             "/order",
             axum::routing::post(move || {
                 let placed = placed.clone();
                 async move { (placed.fetch_add(1, Ordering::SeqCst) + 1).to_string() }
             }),
         );
+    (app, orders)
+}
+
+/// `shot.js` run in Playwright's image against `app` (at `http://127.0.0.1:<port>/`) with `env`
+/// besides its own: the directory it wrote its output to.
+async fn shot(app: axum::Router, env: &[(&str, String)]) -> tempfile::TempDir {
+    run_in(app, roll_previews::runtime::SCREENSHOT_IMAGE, roll_previews::runtime::SCREENSHOT_COMMAND, ("ROLL_SHOT_JS", include_str!("../src/shot.js")), env).await
+}
+
+/// `command` in `image` against `app`, with `js` (the script's variable and its source) and `env`:
+/// the directory it wrote to (`/o`).
+async fn run_in(app: axum::Router, image: &str, command: &str, js: (&str, &str), env: &[(&str, String)]) -> tempfile::TempDir {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
-    let runs: Vec<roll_previews::flows::FlowRun> = flows.iter().map(|(name, steps)| roll_previews::flows::FlowRun::of(name, "/", steps)).collect();
-    let pages: Vec<String> = pages.unwrap_or_else(|| runs.iter().flat_map(|f| f.pages()).collect());
-    let given: serde_json::Map<String, serde_json::Value> = runs.iter().map(|f| (f.name.clone(), json!({ "page": f.page, "steps": f.steps, "stop": f.stop }))).collect();
     let out = tempfile::tempdir().unwrap();
     let uid = String::from_utf8(std::process::Command::new("id").args(["-u"]).output().unwrap().stdout).unwrap();
     let gid = String::from_utf8(std::process::Command::new("id").args(["-g"]).output().unwrap().stdout).unwrap();
     let name = format!("roll-previews-shottest-{}-{port}", std::process::id());
-    let run = tokio::process::Command::new("docker")
-        .args(["run", "--rm", "--name", &name, "--network", "host", "--user", &format!("{}:{}", uid.trim(), gid.trim())])
-        .args(["-v", &format!("{}:/o", out.path().display()), "-e", &format!("URL=http://127.0.0.1:{port}/"), "-e", "OUT=/o/s.png", "-e", "PAGES_ONLY=1", "-e", "HOME=/tmp"])
-        .args(["-e", &format!("PAGES={}", serde_json::to_string(&pages).unwrap()), "-e", &format!("FLOWS={}", serde_json::Value::Object(given))])
-        .args(["-e", "ROLL_SHOT_JS", roll_previews::runtime::SCREENSHOT_IMAGE, "sh", "-c", roll_previews::runtime::SCREENSHOT_COMMAND])
-        .env("ROLL_SHOT_JS", include_str!("../src/shot.js"))
+    let mut run = tokio::process::Command::new("docker");
+    run.args(["run", "--rm", "--name", &name, "--network", "host", "--user", &format!("{}:{}", uid.trim(), gid.trim())])
+        .args(["-v", &format!("{}:/o", out.path().display()), "-e", &format!("URL=http://127.0.0.1:{port}/"), "-e", "OUT=/o/s.png", "-e", "HOME=/tmp"]);
+    for (k, v) in env {
+        run.args(["-e", &format!("{k}={v}")]);
+    }
+    let run = run
+        .args(["-e", js.0, image, "sh", "-c", command])
+        .env(js.0, js.1)
         .kill_on_drop(true)
         .output();
     let ran = tokio::time::timeout(std::time::Duration::from_secs(300), run).await;
     let _ = std::process::Command::new("docker").args(["rm", "-fv", &name]).output();
     server.abort();
     let ran = ran.expect("the browser's run took over 300 s").unwrap();
-    assert!(ran.status.success(), "shot.js failed: {}", String::from_utf8_lossy(&ran.stderr));
-    let said = std::fs::read_to_string(out.path().join("s.png.pages.json")).unwrap();
-    (serde_json::from_str(&said).unwrap(), orders.load(Ordering::SeqCst))
+    assert!(ran.status.success(), "{image} failed: {}", String::from_utf8_lossy(&ran.stderr));
+    out
 }
 
 /// What a page's run said of a flow's checkpoint: the step it failed at, and why.
@@ -125,18 +175,18 @@ async fn an_assertion_that_doesnt_hold_fails_the_flow_at_its_step() {
     assert_eq!(failed(&pages, "flow:missing.1"), (Some(1), Some("click #gone: nothing matched".to_string())));
 }
 
-/// A project at its flow limits (5 flows of 3 checkpoints) has every checkpoint taken in its flows'
-/// run: 15 pages, past the 10 a screenshot run's other pages are cut at.
+/// A project at its checkpoint budget (8 flows of 5 checkpoints) has every checkpoint taken in its
+/// flows' run: 40 pages, past the 10 a screenshot run's other pages are cut at.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_flows_run_takes_every_checkpoint_at_the_limits() {
     if !browser_or_skip() {
         return;
     }
-    use roll_previews::flows::{MAX_CHECKPOINTS, MAX_FLOWS};
-    let names: Vec<String> = (1..=MAX_FLOWS).map(|n| format!("f{n}")).collect();
-    let flows: Vec<(&str, Vec<FlowStep>)> = names.iter().map(|n| (n.as_str(), vec![Present("#order".into()), Shot, Shot, Shot])).collect();
+    use roll_previews::flows::{MAX_CHECKPOINTS, MAX_FLOW_PAGES};
+    let names: Vec<String> = (1..=MAX_FLOW_PAGES / MAX_CHECKPOINTS).map(|n| format!("f{n}")).collect();
+    let flows: Vec<(&str, Vec<FlowStep>)> = names.iter().map(|n| (n.as_str(), std::iter::once(Present("#order".into())).chain(std::iter::repeat_n(Shot, MAX_CHECKPOINTS)).collect())).collect();
     let (pages, _) = replay(&flows).await;
-    assert_eq!(pages.len(), MAX_FLOWS * MAX_CHECKPOINTS, "{pages:?}");
+    assert_eq!(pages.len(), MAX_FLOW_PAGES, "{pages:?}");
     for n in &names {
         for k in 1..=MAX_CHECKPOINTS {
             assert_eq!(failed(&pages, &format!("flow:{n}.{k}")), (None, None));
@@ -154,7 +204,7 @@ async fn a_page_that_breaks_doesnt_drop_the_flows_after_it() {
     let before = vec![Present("#order".into()), Shot];
     let after = vec![Click("#order".into()), Shot, Text("Order 1 placed".into()), Shot];
     let asked = ["flow:before.1", "@99999999", "flow:after.1", "flow:after.2"].map(String::from).to_vec();
-    let (pages, orders) = replay_pages(&[("before", before), ("after", after)], Some(asked)).await;
+    let (pages, orders) = replay_pages(&[("before", before), ("after", after)], Some(asked), "/").await;
     assert_eq!(failed(&pages, "flow:before.1"), (None, None));
     let broke = pages.iter().find(|p| p["path"] == "@99999999").unwrap_or_else(|| panic!("the broken page is said: {pages:?}"));
     assert!(broke["step"].as_str().is_some_and(|s| s.starts_with("the page broke while it was taken")), "{broke}");
@@ -179,4 +229,100 @@ async fn a_wait_that_runs_out_while_the_page_loads_is_timing() {
     assert_eq!(timing("flow:gone.1"), Some(false), "a page at rest: {pages:?}");
     assert_eq!(failed(&pages, "flow:slow.1"), (Some(2), Some("text \"In stock\" isn't on the page".to_string())));
     assert_eq!(timing("flow:slow.1"), Some(true), "its request still out: {pages:?}");
+}
+
+/// A page that keeps a request open from its load (a long poll) is at rest for a step that can't
+/// run two steps on: a missing element there is never timing, so it isn't tried again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_poll_doesnt_make_a_missing_element_timing() {
+    if !browser_or_skip() {
+        return;
+    }
+    let gone = vec![Present("#order".into()), Present("#stock".into()), Click("#gone".into()), Shot];
+    let (pages, _) = replay_pages(&[("gone", gone)], None, "/?poll").await;
+    assert_eq!(failed(&pages, "flow:gone.1"), (Some(3), Some("click #gone: nothing matched".to_string())));
+    let p = pages.iter().find(|p| p["path"] == "flow:gone.1").unwrap();
+    assert_ne!(p["timing"], true, "only the poll was out: {pages:?}");
+}
+
+/// Whether the other browsers' image (which rolld builds once from the screenshot image) is here.
+fn browsers_or_skip() -> bool {
+    let here = std::process::Command::new("docker").args(["image", "inspect", "-f", "ok", roll_previews::runtime::BROWSERS_IMAGE]).output().is_ok_and(|o| o.status.success());
+    assert!(here || std::env::var_os("ROLL_PREVIEWS_BROWSER_REQUIRED").is_none(), "docker or {} isn't here", roll_previews::runtime::BROWSERS_IMAGE);
+    if !here {
+        eprintln!("skipping: docker or {} isn't here", roll_previews::runtime::BROWSERS_IMAGE);
+    }
+    here
+}
+
+/// A flow replays in Firefox and WebKit as in Chromium (`github.flow_browsers`): its order placed
+/// once, its checkpoints passing where its assertions hold, and a step that can't run failing at
+/// its step with why, each checkpoint a page of its own in that engine.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flow_replays_in_firefox_and_webkit_as_in_chromium() {
+    if !browsers_or_skip() {
+        return;
+    }
+    for engine in ["firefox", "webkit"] {
+        let checkout = vec![Click("#order".into()), Shot, Text("Order 1 placed".into()), Path("/orders".into()), Shot];
+        let missing = vec![Present("#order".into()), Click("#gone".into()), Shot];
+        let (pages, orders) = replay_in(engine, &[("checkout", checkout), ("missing", missing)]).await;
+        assert_eq!(orders, 1, "{engine}: its order placed once: {pages:?}");
+        assert_eq!(failed(&pages, &format!("flow:checkout.1@{engine}")), (None, None), "{engine}");
+        assert_eq!(failed(&pages, &format!("flow:checkout.2@{engine}")), (None, None), "{engine}");
+        assert_eq!(failed(&pages, &format!("flow:missing.1@{engine}")), (Some(2), Some("click #gone: nothing matched".to_string())), "{engine}");
+    }
+}
+
+/// A kept session's console and error lines never carry what a person typed, nor what a
+/// `[data-roll-mask]` region holds: the page logs a card number typed into a field and a masked
+/// name, as `console.warn`'s argument, inside `console.error`'s words and in an uncaught error,
+/// and the recording the recorder sends has the lines without them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_console_or_error_line_never_carries_what_was_typed() {
+    if !browser_or_skip() {
+        return;
+    }
+    const PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Pay</title><script src="/recorder.js"></script></head><body>
+<input id="card"><p data-roll-mask>Ada Lovelace</p><button id="pay">Pay</button>
+<script>
+document.getElementById("pay").onclick = () => {
+  const v = document.getElementById("card").value;
+  console.warn("invalid card", v);
+  console.error("card " + v + " refused for Ada Lovelace");
+  setTimeout(() => { throw new Error("bad card " + v); }, 0);
+  setTimeout(async () => {
+    const b = window.__rec.take("/");
+    await fetch("/got", { method: "POST", body: b ? await b.text() : "none" });
+  }, 800);
+};
+</script></body></html>"#;
+    let got = Arc::new(parking_lot::Mutex::new(String::new()));
+    let kept = got.clone();
+    let recorder = format!("window.__rec = ({}\n)(null, false, true);", include_str!("../src/recorder.js"));
+    let app = axum::Router::new()
+        .route("/", axum::routing::get(|| async { axum::response::Html(PAGE) }))
+        .route(
+            "/recorder.js",
+            axum::routing::get(move || {
+                let js = recorder.clone();
+                async move { ([(axum::http::header::CONTENT_TYPE, "text/javascript")], js) }
+            }),
+        )
+        .route(
+            "/got",
+            axum::routing::post(move |body: String| {
+                let kept = kept.clone();
+                async move { *kept.lock() = body }
+            }),
+        );
+    let tried = json!({ "path": "/", "steps": [{ "wait": 1500 }, { "type": ["#card", "4242 4242 4242 4242"] }, { "click": "#pay" }, { "wait": 2500 }] });
+    shot(app, &[("TRY", tried.to_string())]).await;
+    let rec = got.lock().clone();
+    let v: serde_json::Value = serde_json::from_str(&rec).unwrap_or_else(|_| panic!("the page sent no recording: {rec}"));
+    let lines: Vec<String> = v["events"].as_array().unwrap().iter().filter(|e| e["k"] == "console" || e["k"] == "error").map(|e| e["m"].as_str().unwrap_or("").to_string()).collect();
+    assert!(lines.iter().any(|m| m.starts_with("invalid card")) && lines.iter().any(|m| m.contains("bad card")) && lines.iter().any(|m| m.contains("refused for")), "{lines:?}");
+    for m in &lines {
+        assert!(!m.contains("4242") && !m.contains("Lovelace"), "a line holds what was typed or masked: {m}");
+    }
 }

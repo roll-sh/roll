@@ -472,6 +472,9 @@ pub struct Node {
     /// What reindex from remote may use on this node, shared by every cluster it serves (its
     /// operator's settings; no tenant's raise it).
     reindex: Arc<search_es::api::remote::RemoteNode>,
+    /// The node's connector sync slots, shared fairly by every cluster it serves
+    /// ([`search_es::slots`]).
+    connector_slots: Arc<search_es::slots::Slots>,
     reaper: AtomicBool,
     /// A loaded cluster has an idle timeout or memory budget of its own: the reaper must run
     /// even when the node has neither. Cleared when the reaper stops (nothing loaded).
@@ -1340,6 +1343,7 @@ impl Node {
                 search_index::merge::budget::MergeBudget::new(l)
             },
             reindex,
+            connector_slots: search_es::slots::Slots::new(search_es::xpack::entsearch::sync::SLOTS),
             catalog,
             stores,
             fair: (running != usize::MAX).then(|| FairScheduler::new(running)),
@@ -1718,6 +1722,7 @@ impl Node {
         cfg.request_memory = Some(self.request_memory.clone());
         cfg.cache_memory = Some(self.cache_memory.clone());
         cfg.reindex_node = Some(self.reindex.clone());
+        cfg.connector_slots = Some(self.connector_slots.clone());
         let meta_ms = ms(t);
         let t = Instant::now();
         let mut cluster = Cluster::open(cfg, store).await?;

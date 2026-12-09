@@ -1194,7 +1194,9 @@ A rule can hold only at some hours of the week, as GCP IAM conditions on `reques
 ### Quotas
 
 A rule can allow at most so many requests a day of an action: `"quota": {"write": 50}` on a rule
-that allows `write` lets a token make 50 writes a day through that rule. Past it the rule **asks**
+that allows `write` lets a token make 50 writes a day through that rule. The quota is the grant's,
+so a person's grants add theirs up; the policy's `max_tokens_per_person` bounds how many there are
+("Caps per person"). Past it the rule **asks**
 a person instead of allowing, so an agent in a loop stops at the count, and a person can still
 let it go on. Counts, not money: billing isn't roll's yet, and a request count is what a person
 can read and set. Requests a minute ("Rate limits") protect roll from a flood; a quota bounds
@@ -2406,7 +2408,8 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   until the cap at most) and enterprise apps' connections, which live as long as the policy
   allows; `tests/policy_callers.rs` fails on a writer that doesn't ask.
   `max_idle_days` stops a grant nobody has used for that long (since its last use, or since it was
-  made): an unused credential is risk with nothing to show for it. The evaluator reads the policy at
+  made): an unused credential is risk with nothing to show for it. `max_rate_per_minute` and
+  `max_tokens_per_person` cap what one person's grants add up to ("Caps per person"). The evaluator reads the policy at
   most every 10 seconds, so a change reaches every node within that.
 - For agents, the policy also holds (Stripe asks a person before refunds whatever a key allows;
   PlanetScale sets MCP access org-wide): `agents_ask` lists requests an agent asks a person for
@@ -2533,6 +2536,7 @@ most serious first, and its fix.
 | `unused` | no request in 30 days (or never, 30 days after it was made) | revoke |
 | `narrower` | its requests in the last 30 days needed less than its rules allow (its tighten proposal is narrower; the hourly scans', 200 recently used tokens a scan, taking turns: "Stored findings") | tighten |
 | `roams` | used from five or more networks, with no address limit | limit its addresses |
+| `over_cap` | past a cap per person the policy set after it was made ("Caps per person"): no rate limit or a higher one than `max_rate_per_minute`, or one of the least recently used tokens of a person holding more than `max_tokens_per_person` (as many as they're over by; never a decoy) | lower its rate (`limit_rate`; `roll token edit <id> --rate <n>`), or revoke it |
 | `suspended` | suspended (first: it doesn't work) | resume it, or (its sponsor offboarded) name a sponsor |
 | `pending` | a person's token waits for an admin's approval: it doesn't work until one decides (left out of the person's own checkup) | approve or deny it |
 | `unapproved` | a person's token that reaches what the policy has an admin approve, made before the policy asked | approve or deny it |
@@ -2542,8 +2546,8 @@ most serious first, and its fix.
 A disabled or deleted person's tokens are left out: they're dead already, so there's nothing to
 fix on them. A person's checkup is their own tokens' and the ones they sponsor: it's their attention list. The
 hourly look for new findings (`checkup_finding` on `access.alert`) leaves out `suspended` and
-`review_due` (each is its own alert when it happens) and `no_sponsor` (it would be news about every
-old token at once).
+`review_due` (each is its own alert when it happens), and `no_sponsor` and `over_cap` (each would be
+news about every old token at once).
 
 #### Stored findings
 
@@ -3069,11 +3073,18 @@ everywhere; `sessions: false` keeps them), their own sign-ins to the MCP gateway
 code owner is cut off as a disabled person's is (`Code::suspend_owner`): its tokens are deleted,
 then each of its agent machines is revoked, so its link closes and its `rlm_` token and per-command
 `rlg_` grants stop (the daemon and its data stay on the person's computer; docs/code/agents.md,
-"Machines"). Each revoked grant gets an audit row naming who and why.
+"Machines"), and every chat identity they linked (Slack, Discord) is unlinked, so a chat
+user still signed in elsewhere presses no card as them (docs/code/chatops.md, "Other products'
+cards"). Their SSH keys are removed (roll apps' SSH listener signs in with them; their
+security log names the admin), and what they hold open in roll apps ends: shells, commands
+(`ssh`, `scp`, `rsync`), tunnels, dashboard terminals and SSH connections, at once on the node that
+cut them off and within 30 seconds on every other (docs/apps/README.md, "Plain SSH, scp and
+rsync"). Each revoked grant gets an audit row naming who and why.
 
 It answers `{user, ended: {tokens, connections, machine_clients, approvals, sessions?,
-upstream_sign_ins?, code_tokens?, machine_links?}, revoked: Grant[]}` (each `?` is there when this
-node runs what it counts), and it's idempotent: a second call revokes nothing more
+upstream_sign_ins?, code_tokens?, machine_links?, chat_links?, ssh_keys?, apps_sessions?}, revoked: Grant[]}`
+(each `?` is there when this node runs what it counts; `apps_sessions` counts what ended on this
+node), and it's idempotent: a second call revokes nothing more
 and answers 200 with zeros. A hook that fails answers 502 `incomplete`, naming what didn't end,
 after everything else did; calling again finishes it. Their account stays on, so they can sign in
 again and make new tokens: disable them (docs/accounts.md, "Offboarding") to keep them out. People
@@ -3108,6 +3119,11 @@ part of a tenant) and Agent ID's sponsors, who disable but don't re-enable
   (`args.org`), a token's call included.
 - The dashboard's org settings show "Tokens in this org" to its owners and admins, with Suspend
   and Revoke, never Resume.
+
+Decided 2026-12-07 (safest): a token's owner or sponsor may resume an org admin's suspension, and
+the owner is told who suspended it and why; revoking is the org admin's durable stop. Why: a
+suspension is a pause; resumes only by a roll admin would bring back the one-admin bottleneck, and a
+compromised owner is the cut-off's case (`POST /v1/access/people/{user}/revoke`).
 
 ## Sponsors, suspending and access reviews
 
@@ -3285,6 +3301,13 @@ it's found, as GitHub does for its own tokens:
   can't read is skipped, never retried forever. A file that mentions a token prefix goes to
   roll-access, which matches checksums and revokes each live token. A token found in a private
   repository says only that and the repository's id (whoever owns the token may not read it).
+- **Pushed to a connected repository.** A push to a repository connected through roll code's
+  GitHub App (or another git host's connection) doesn't land, so the land log never has it: it's
+  read after it's in roll, in roll code's delivery queue, as roll secrets' push check reads it
+  (docs/secrets.md, "On GitHub.com: roll code's GitHub App", its bounds too), whether or not a roll
+  secrets project stands for the repository. On a project's repository roll secrets' scan revokes
+  the tokens it finds; on any other, the lines that mention a token prefix go to roll-access the
+  same way, with no check run. Named as above: a private repository by its id only.
 - **From GitHub.** `POST /v1/access/leaks/github` takes reports from GitHub's secret scanning
   partner program: tokens found in public repositories, gists and issues. Each report is signed
   with one of GitHub's ECDSA P-256 keys (`Github-Public-Key-Identifier` and
@@ -3327,6 +3350,38 @@ agent loop; it isn't billing.
   same limiter ([mcp.md](mcp.md#limits-and-health)): past one, the call's route answers `429`
   `upstream_rate_limited` with that limit in `RateLimit-*` (the grant's allowance isn't written
   over it), and over MCP it's a tool error, since the connection itself isn't over anything.
+
+### Caps per person
+
+A rate limit and a quota are per grant, so a person with 20 tokens has 20 times the allowance (gap
+review 9). Two policy settings bound the sum, like GitHub's and Atlassian's caps on a person's
+tokens. Both are off by default. Decided 2026-12-06 (safest; kept):
+
+- **`max_rate_per_minute`** (1 to 100,000): a grant made or changed from then on has a
+  `rate_per_minute` at or below it. A token, or a machine client, asked for without one or with
+  more is refused with a `400` naming the cap: `POST /v1/access/tokens`, a change to a token's
+  rules, lifetime, addresses or rate, a rotation and an approval remembered for good. Nobody picks a
+  rate on some paths. There the grant gets the cap instead of a refusal
+  (`Access::within_rate`): a consent's or a device's connection, a step-up (it only lowers the
+  rate), an enterprise app's connection, an exchanged child and a product's own token
+  (`Access::create_grant`). The consent screen's own rate field still applies when it's lower. It
+  is one check with `max_days`, `Access::meets_policy`.
+- **`max_tokens_per_person`** (1 to 100): the most live tokens and connections one person holds,
+  counted as roll's own cap of 100 counts them. That is every grant of theirs that isn't revoked,
+  an exchanged child only until it ends, and no workloads. The store counts in the write that makes
+  the grant, with the policy read in the same transaction (`store::check_room`). Past it, the
+  request is refused with `409` `conflict`: "roll's policy: a person holds at most <n> live tokens
+  and connections, and you have <m>: revoke ones you don't use first". Left out, roll's own
+  100 applies.
+- **What a person can add up to** is then at most `max_tokens_per_person` × `max_rate_per_minute`
+  requests a minute. A rule's daily quota stays per grant ("Quotas"), so the count also bounds the
+  quotas added up.
+- **Nothing made before breaks.** Both hold grants made or changed after them, as `max_days` does.
+  A running agent's token keeps its rate, and someone past the count keeps every token they hold.
+  The checkup names them instead ("Checkup", `over_cap`): each grant over the rate cap, and for each
+  person over the count, as many of their least recently used tokens as they're over by.
+- Workload logins (minutes long, capped by count per identity) and decoys (they allow nothing) aren't
+  asked for a rate.
 
 ## Listing tokens
 
@@ -3423,7 +3478,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `PUT /v1/access/tokens/{id}/sponsor` | access admin: an admin only | `{sponsor: "usr_…"}`, a person who can sign in → the grant; 409 for a person's own; resumes one suspended for its sponsor's offboarding ("Sponsors") |
 | `POST /v1/access/tokens/{id}/confirm` | access admin: its sponsor or an admin; never a token | its access review: the clock starts again, and a missed review's suspension ends → the grant ("Access reviews") |
 | `POST /v1/access/tokens/revoke` | operator | `{ids, why}`: every listed token revoked at once, all or none (404 for an unknown id), `why` on each → `{revoked: Grant[]}` |
-| `POST /v1/access/people/{user}/revoke` | operator | `{why, sessions?: true}`: cut a person off ("Cutting a person off") → `{user, ended: {tokens, connections, machine_clients, approvals, sessions?, upstream_sign_ins?, code_tokens?, machine_links?}, revoked: Grant[]}`; idempotent; 502 `incomplete` when a hook failed (call again) |
+| `POST /v1/access/people/{user}/revoke` | operator | `{why, sessions?: true}`: cut a person off ("Cutting a person off") → `{user, ended: {tokens, connections, machine_clients, approvals, sessions?, upstream_sign_ins?, code_tokens?, machine_links?, chat_links?, ssh_keys?, apps_sessions?}, revoked: Grant[]}`; idempotent; 502 `incomplete` when a hook failed (call again) |
 | `POST /v1/access/requests` | the token itself | `{product, action, resource?, environment?, path?, index?, for, reason}`: ask for one more rule for a while ("Access requests"); `202` the pending approval |
 | `DELETE /v1/access/tokens/{id}/temporary/{approval}` | operator | take back what an approval allowed it for a while, and the approval if its request hasn't used it |
 | `POST /v1/access/simulate` | access admin | `{token, rules}`, `{policy: {never?, agents_ask?, flow_guard?, unusual?}, replace?}` (lists added to the policy's unless `replace`) or `{upstream: {id, tool, action?, constraints?}}`, with `days?` (1-90, 7) and `max?` (1-20,000, 5,000) → `{days, since, rows: [{audit_id, at, grant, user?, route, product, resource, action, was, would_be, rule_was, rule_would_be}], totals: {replayed, changed, gained, lost, may, skipped}, capped, lists?}`: the last days' requests replayed against a proposed change; read-only, no values ("What would change") |
@@ -3453,7 +3508,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `PATCH /v1/access/enterprise/apps/{id}` | operator | `{name?, rules?}`: the app as changed; its people's connections take new rules in the same write |
 | `POST /v1/access/enterprise/apps/{id}/rotate` | operator | `{public_jwk?, keep_old_for_s?}`: a new key, or a new `client_secret` answered once; the old secret works that long (at most a week) or stops now with every token its people hold |
 | `DELETE /v1/access/enterprise/apps/{id}` | operator | remove an app, revoking its people's connections: `{revoked}` |
-| `GET /v1/access/policy` | operator | `{max_days, require_expiry, max_idle_days, approve_people, approval_rules, agents_ask, mcp_lockdown, mcp_read_only, mcp_require_grant, oauth_clients, approval_wait_minutes, never, exempt_admins, flow_guard, unusual, reviews}`: roll's rules for every grant, what needs several approvers ("Two-person approvals"), and what nobody may do ("Guardrails") |
+| `GET /v1/access/policy` | operator | `{max_days, require_expiry, max_idle_days, max_rate_per_minute, max_tokens_per_person, approve_people, approval_rules, agents_ask, mcp_lockdown, mcp_read_only, mcp_require_grant, oauth_clients, approval_wait_minutes, never, exempt_admins, flow_guard, unusual, reviews}`: roll's rules for every grant, what needs several approvers ("Two-person approvals"), and what nobody may do ("Guardrails") |
 | `PUT /v1/access/policy` | operator | change them; a grant made, rotated, or whose rules, lifetime or addresses change, must fit (consent too). Removing or changing a guardrail, or `exempt_admins`, is the operator's own token's only (403 for an admin signed in) |
 | `GET /v1/access/notify` | operator | where approvals are posted: `{chat: {install, channel, approvers} \| null}` |
 | `PUT /v1/access/notify` | operator | `{chat: {install, channel, approvers} \| null}` |

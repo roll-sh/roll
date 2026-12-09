@@ -157,7 +157,7 @@ export function DomainsTab({ service, env, runner }: { service: string; env: Env
           {(roll.length ? roll.map((d) => `https://${d.hostname}`) : env.url ? [env.url] : []).map((url) => (
             <li key={url} className="flex items-center gap-3 px-5 py-3">
               <Globe className="size-3.5 text-subtle" />
-              <a href={url} target="_blank" rel="noreferrer" className="min-w-0 flex-1 truncate font-mono text-[12.5px] text-accent hover:underline">
+              <a href={url} target="_blank" rel="noreferrer" className="min-w-0 flex-1 truncate font-mono text-[12.5px] leading-6 text-accent hover:underline">
                 {url.replace(/^https?:\/\//, "")}
               </a>
               <CopyButton id={url} text={url} copied={copied} onCopy={copy} />
@@ -177,7 +177,7 @@ export function DomainsTab({ service, env, runner }: { service: string; env: Env
             return (
               <li key={d.hostname} className="space-y-3 px-5 py-4">
                 <div className="flex flex-wrap items-center gap-3">
-                  <a href={`https://${d.hostname}`} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-mono text-[13px] hover:underline">
+                  <a href={`https://${d.hostname}`} target="_blank" rel="noreferrer" className="inline-flex min-h-6 items-center gap-1 font-mono text-[13px] hover:underline">
                     {d.hostname} <ExternalLink className="size-3.5 text-subtle" />
                   </a>
                   <span className="inline-flex items-center gap-1.5 text-[12px] text-muted">
@@ -386,7 +386,7 @@ function AtProvider({ service, env, host, runner }: { service: string; env: stri
   const [replace, setReplace] = useState(false);
   if (!open)
     return (
-      <button type="button" className="text-[12px] text-accent hover:underline" onClick={() => setOpen(true)}>
+      <button type="button" className="min-h-6 text-[12px] text-accent hover:underline" onClick={() => setOpen(true)}>
         Its DNS is on Cloudflare, Route 53, Cloud DNS or DigitalOcean? Write the records there
       </button>
     );

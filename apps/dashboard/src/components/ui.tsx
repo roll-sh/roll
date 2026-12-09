@@ -1,10 +1,12 @@
 import { DotField, HorizonMark } from "@roll/brand";
 import { Check, Copy, Eye, EyeOff, RefreshCw } from "lucide-react";
-import { useEffect, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { useState, type KeyboardEvent, type ReactNode } from "react";
 import { ROLL_API } from "@/lib/roll-api";
 import { ago as since } from "@/lib/time";
-import { SkeletonLines, SkeletonList, SkeletonPage } from "./loading";
-import { useMarkBusy } from "./mark-state";
+
+// A page's loading state lives with the skeletons it draws: route files import it from there,
+// without the rest of this module (its icons, `DotField`, the clipboard) on every page.
+export { Connecting } from "./loading";
 import { copyPlain } from "@/lib/clipboard";
 
 /** Shared building blocks of the dashboard pages (Postgres, Redis). */
@@ -81,7 +83,7 @@ export function SecretField({
       {masked !== value && (
         <button
           onClick={() => setReveal((r) => !r)}
-          className="p-1 text-subtle hover:text-fg"
+          className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg"
           title={reveal ? "Hide" : "Reveal"}
           aria-label={reveal ? "Hide" : "Reveal"}
         >
@@ -105,34 +107,10 @@ export function CopyButton({
   onCopy: (key: string, text: string) => void;
 }) {
   return (
-    <button onClick={() => onCopy(id, text)} className="p-1 text-subtle hover:text-fg" title="Copy" aria-label="Copy">
+    <button onClick={() => onCopy(id, text)} className="inline-flex size-6 shrink-0 items-center justify-center text-subtle hover:text-fg" title="Copy" aria-label="Copy">
       {copied === id ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
     </button>
   );
-}
-
-/**
- * A menu's or popover's dismissal: a press outside `root`, or Escape, closes it. Escape also gives
- * the keyboard back to `trigger` when it was inside: a closed panel is unmounted or inert, and focus
- * would fall to the page.
- */
-export function useDismiss(open: boolean, close: () => void, root: RefObject<HTMLElement | null>, trigger?: RefObject<HTMLElement | null>) {
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: PointerEvent) => root.current && !root.current.contains(e.target as Node) && close();
-    const esc = (e: globalThis.KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      const inside = !!root.current?.contains(document.activeElement);
-      close();
-      if (inside) trigger?.current?.focus();
-    };
-    document.addEventListener("pointerdown", away);
-    document.addEventListener("keydown", esc);
-    return () => {
-      document.removeEventListener("pointerdown", away);
-      document.removeEventListener("keydown", esc);
-    };
-  }, [open, close, root, trigger]);
 }
 
 /**
@@ -150,20 +128,6 @@ export function enterSubmits(ready: boolean, submit: () => void) {
     e.preventDefault();
     submit();
   };
-}
-
-/**
- * Arrow keys walk the controls inside the element the handler is on (a menu with its trigger, a
- * command menu's search and options): down to the next, up to the previous, holding at the ends.
- * Anything in a closed (inert) panel is skipped.
- */
-export function walkArrows(e: KeyboardEvent<HTMLElement>) {
-  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
-  const stops = [...e.currentTarget.querySelectorAll<HTMLElement>("input, button:not(:disabled), a[href]")].filter((el) => !el.closest("[inert]"));
-  const at = stops.indexOf(document.activeElement as HTMLElement);
-  if (at < 0) return;
-  e.preventDefault();
-  stops[Math.min(stops.length - 1, Math.max(0, at + (e.key === "ArrowDown" ? 1 : -1)))]?.focus();
 }
 
 /**
@@ -206,33 +170,6 @@ export function LoadError({ what, error, onRetry, className = "px-5 py-4" }: { w
       <button type="button" onClick={onRetry} className={btn}>
         <RefreshCw className="size-3.5" strokeWidth={1.5} /> Retry
       </button>
-    </div>
-  );
-}
-
-/**
- * A page's content while its first answer is on the way: the shared skeleton (components/loading.tsx)
- * in the content's shape, faded in only if the wait passes 150 ms, with the marks thinking.
- * `shape`: `rows` a list panel (the default); `list` a product's figures and list (Redis, NoSQL,
- * search); `detail` one database's page; `lines` rows inside a panel or form that's already drawn.
- */
-export function Connecting({
-  rows = 3,
-  shape = "rows",
-  label = "Loading",
-}: {
-  rows?: number;
-  shape?: "rows" | "list" | "detail" | "lines";
-  /** What a screen reader hears ("Loading rules…"). */
-  label?: string;
-}) {
-  useMarkBusy(true);
-  return (
-    <div aria-busy="true" className={`skeleton-in ${shape === "lines" ? "" : shape === "detail" ? "mt-2" : "mt-6"}`}>
-      <span className="sr-only" role="status">
-        {label}
-      </span>
-      {shape === "lines" ? <SkeletonLines rows={rows} /> : shape === "rows" ? <SkeletonList rows={rows} /> : <SkeletonPage shape={shape} />}
     </div>
   );
 }
@@ -345,7 +282,7 @@ export function Switch({ checked, onChange, disabled, "aria-label": ariaLabel }:
       aria-label={ariaLabel}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={`relative mt-0.5 inline-flex h-4 w-7 shrink-0 rounded-full border transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent motion-reduce:transition-none ${
+      className={`relative mt-0.5 inline-flex h-4 w-7 shrink-0 rounded-full border transition-colors duration-150 pointer-coarse:after:absolute pointer-coarse:after:-inset-x-1.5 pointer-coarse:after:-inset-y-2.5 pointer-coarse:after:content-[''] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent motion-reduce:transition-none ${
         checked ? "border-accent bg-accent" : "border-line-2 bg-panel-2"
       }`}
     >

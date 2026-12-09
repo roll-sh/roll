@@ -173,6 +173,8 @@ pub struct OrgMember {
     /// Their account can't sign in now: they count for nothing, the last owner rule included.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub inactive: bool,
+    /// They show this membership on their public profile (their own choice, off until they set it).
+    pub public: bool,
     /// They're a member themselves (invited, or the org's maker), not only through `via`.
     pub direct: bool,
     /// The linked groups that make them a member, with the role each gives.
@@ -266,13 +268,13 @@ impl Namespace {
 /// An org's roll code owner, kept by roll code (rolld answers). Each is called outside the
 /// workspace's write; a refusal is answered as it is.
 pub trait OrgOwners: Send + Sync {
-    /// Whether `name` may be a new org's: a valid owner name, not reserved, not a person's handle,
-    /// not another roll code owner's.
-    fn check_name(&self, name: &str) -> std::result::Result<(), Refusal>;
+    /// Whether `name` may be a new org's: a valid owner name, not reserved (roll's own names are
+    /// the `operator`'s), not a person's handle, not another roll code owner's.
+    fn check_name(&self, name: &str, operator: bool) -> std::result::Result<(), Refusal>;
     /// Make the org's roll code owner (kind `org`): its id.
-    fn create(&self, name: &str, display_name: &str) -> std::result::Result<String, Refusal>;
+    fn create(&self, name: &str, display_name: &str, operator: bool) -> std::result::Result<String, Refusal>;
     /// Rename it (its old name redirects).
-    fn rename(&self, code_owner: &str, name: &str) -> std::result::Result<(), Refusal>;
+    fn rename(&self, code_owner: &str, name: &str, operator: bool) -> std::result::Result<(), Refusal>;
     /// How many repositories it holds.
     fn repos(&self, code_owner: &str) -> std::result::Result<u64, Refusal>;
     /// Delete it (it holds no repositories).
@@ -645,9 +647,9 @@ impl Workspace {
             Ok(())
         })?;
         if let Some(h) = &hook {
-            h.check_name(&name).map_err(Error::Refused)?;
+            h.check_name(&name, actor.is_operator()).map_err(Error::Refused)?;
         }
-        let code_owner = hook.as_ref().map(|h| h.create(&name, &display)).transpose().map_err(Error::Refused)?;
+        let code_owner = hook.as_ref().map(|h| h.create(&name, &display, actor.is_operator())).transpose().map_err(Error::Refused)?;
         let id = format!("org_{}", random(12));
         let made = self.db.write(|c| {
             if c.query_row("SELECT 1 FROM orgs WHERE name = ?", [name.as_str()], |r| r.get::<_, i64>(0)).optional()?.is_some() {
@@ -701,8 +703,8 @@ impl Workspace {
                 return Err(Error::Conflict(format!("{n} is taken")));
             }
             if let (Some(h), Some(o)) = (&hook, &code_owner) {
-                h.check_name(n).map_err(Error::Refused)?;
-                h.rename(o, n).map_err(Error::Refused)?;
+                h.check_name(n, actor.is_operator()).map_err(Error::Refused)?;
+                h.rename(o, n, actor.is_operator()).map_err(Error::Refused)?;
             }
         }
         let now = self.db.now_ms()?;
@@ -739,7 +741,7 @@ impl Workspace {
         });
         if done.is_err()
             && let (Some(_), Some(h), Some(o)) = (&rename, &hook, &code_owner)
-            && let Err(e) = h.rename(o, &old)
+            && let Err(e) = h.rename(o, &old, true)
         {
             tracing::warn!(code_owner = %o, error = %e.message, "workspace: an org's rename failed after its roll code owner's; it keeps the new name");
         }
@@ -796,7 +798,7 @@ impl Workspace {
     pub fn org_members(&self, actor: &Actor, r: &str) -> Result<Vec<OrgMember>> {
         let (id, rows, mut via) = self.db.read(|c| {
             let id = org_for(c, actor.scope(), r)?;
-            let rows: Vec<MemberRow> = c.query("SELECT user_id, role, direct, added_by, added_at FROM org_members WHERE org_id = ? ORDER BY added_at, user_id", [id.as_str()], member_row)?;
+            let rows: Vec<MemberRow> = c.query("SELECT user_id, role, direct, added_by, added_at, public FROM org_members WHERE org_id = ? ORDER BY added_at, user_id", [id.as_str()], member_row)?;
             let mut via: std::collections::HashMap<String, Vec<OrgVia>> = std::collections::HashMap::new();
             let links: Vec<(String, String, String, String)> = c.query(
                 "SELECT gm.user_id, og.group_id, g.name, og.role FROM org_groups og JOIN groups g ON g.id = og.group_id JOIN group_members gm ON gm.group_id = og.group_id WHERE og.org_id = ? ORDER BY og.role = 'admin' DESC, g.name, og.group_id",
@@ -824,6 +826,7 @@ impl Workspace {
             inactive: p.is_none(),
             direct: direct_of(&m.role, m.direct.as_deref()).is_some(),
             via,
+            public: m.public,
             role: OrgRole::stored(&m.role),
             user: m.user,
             added_by: m.added_by,
@@ -833,11 +836,39 @@ impl Workspace {
 
     fn org_member_now(&self, org: &str, user: &str, emails: bool) -> Result<OrgMember> {
         let (row, via) = self.db.read(|c| {
-            let row = c.query_row("SELECT user_id, role, direct, added_by, added_at FROM org_members WHERE org_id = ? AND user_id = ?", [org, user], member_row).optional()?;
+            let row = c.query_row("SELECT user_id, role, direct, added_by, added_at, public FROM org_members WHERE org_id = ? AND user_id = ?", [org, user], member_row).optional()?;
             Ok::<_, Error>((row, vias(c, org, user)?))
         })?;
         let row = row.ok_or_else(|| Error::NotFound(format!("{user} isn't in the org")))?;
         Ok(self.org_member(org, row, via, emails))
+    }
+
+    /// Show or hide `user`'s own membership of the org on their public profile: theirs alone to
+    /// set, whatever their role (nobody sets it for them).
+    pub fn set_org_public(&self, actor: &Actor, r: &str, user: &str, public: bool) -> Result<OrgMember> {
+        let id = self.db.read(|c| org_for(c, actor.scope(), r))?;
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            if role_in(c, &id, user)?.is_none() {
+                return Err(Error::NotFound(format!("{user} isn't in the org")));
+            }
+            c.execute("UPDATE org_members SET public = ? WHERE org_id = ? AND user_id = ?", params![i64::from(public), id.as_str(), user])?;
+            record(c, now, "org.visibility", &id, actor, Some(user), json!({ "public": public }))
+        })?;
+        self.run_events();
+        self.org_member_now(&id, user, actor.allowed(&id, Action::Admin))
+    }
+
+    /// The roll code owners of the orgs `user` shows on their public profile, each with how many
+    /// members it has: for anyone to read, so only what the person chose to show.
+    pub fn public_orgs(&self, user: &str) -> Result<Vec<(String, u64)>> {
+        self.db.read(|c| {
+            Ok(c.query(
+                "SELECT o.code_owner, (SELECT COUNT(*) FROM org_members c WHERE c.org_id = o.id) FROM org_members m JOIN orgs o ON o.id = m.org_id WHERE m.user_id = ? AND m.public = 1 AND o.code_owner IS NOT NULL ORDER BY o.name",
+                [user],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)),
+            )?)
+        })
     }
 
     /// The SCIM groups linked to the org (its owners and admins).
@@ -1242,6 +1273,24 @@ impl Workspace {
         matches!(manages, Ok(Some(org)) if self.owners.get().is_some_and(|o| o.trusts(&org, kind, &r#ref)))
     }
 
+    /// The people of the org whose roll code owner is `code_owner`, for its public page: how many
+    /// members it has, and `limit` at most of them as `(user, is an owner)`, owners first, then
+    /// whoever has been in longest. Every member when `all` (the asker is in the org), else only
+    /// the ones who show their membership publicly: a count names nobody.
+    pub fn org_people(&self, code_owner: &str, all: bool, limit: usize) -> Result<(u64, Vec<(String, bool)>)> {
+        self.db.read(|c| {
+            let Some(org) = c.query_row("SELECT id FROM orgs WHERE code_owner = ?", [code_owner], |r| r.get::<_, String>(0)).optional()? else { return Ok((0, Vec::new())) };
+            let count: i64 = c.query_row("SELECT COUNT(*) FROM org_members WHERE org_id = ?", [org.as_str()], |r| r.get(0))?;
+            let shown = if all { "" } else { "AND public = 1" };
+            let members = c.query(
+                &format!("SELECT user_id, role FROM org_members WHERE org_id = ? {shown} ORDER BY CASE role WHEN 'owner' THEN 0 ELSE 1 END, added_at, user_id LIMIT ?"),
+                params![org, limit as i64],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)? == "owner")),
+            )?;
+            Ok((count.max(0) as u64, members))
+        })
+    }
+
     /// The org `r` names (its id, its name or a name it had) and what's in it: the org itself, then
     /// the projects in its namespace, as `org.lost` names them. With `user`, only when they're one of
     /// its owners or admins now: whose tokens they may stop (docs/permissions.md, "Org admins").
@@ -1413,10 +1462,11 @@ struct MemberRow {
     direct: Option<String>,
     added_by: String,
     added_at: i64,
+    public: bool,
 }
 
 fn member_row(r: &code_sql::Row<'_>) -> code_sql::Result<MemberRow> {
-    Ok(MemberRow { user: r.get(0)?, role: r.get(1)?, direct: r.get(2)?, added_by: r.get(3)?, added_at: r.get(4)? })
+    Ok(MemberRow { user: r.get(0)?, role: r.get(1)?, direct: r.get(2)?, added_by: r.get(3)?, added_at: r.get(4)?, public: r.get::<_, i64>(5)? != 0 })
 }
 
 fn scope_user<'a>(scope: Scope<'a>) -> Option<&'a str> {

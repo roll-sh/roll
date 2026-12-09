@@ -6,12 +6,14 @@ pub const RESERVED: &[&str] = &[
     // Routes and files in apps/dashboard/src/routes and public/, and the app's own paths (`dashboard`,
     // where the app lived before `/app`, stays taken).
     "app", "dashboard", "icon.svg", "favicon.ico", "_next", "_serverfn", "install.sh", "install.ps1",
+    // roll packages: a package's page (`/packages/<owner>/<name>`) and the registry (`/v2/…`).
+    "packages", "v2",
     // Web conventions.
     "api", "robots.txt", "sitemap.xml", "manifest.json", "manifest.webmanifest", ".well-known", "opengraph-image",
     "twitter-image", "apple-icon", "static", "assets", "public",
     // Product and marketing pages.
     "about", "blog", "brand", "careers", "changelog", "community", "contact", "customers", "docs", "enterprise", "explore",
-    "features", "help", "jobs", "legal", "pricing", "privacy", "products", "security", "status", "support", "terms",
+    "features", "feed", "help", "jobs", "legal", "pricing", "privacy", "products", "security", "status", "support", "terms",
     "trust",
     // Accounts and auth.
     "account", "admin", "auth", "billing", "callback", "join", "login", "logout", "new", "oauth", "settings", "signin",
@@ -25,6 +27,11 @@ pub const RESERVED: &[&str] = &[
     // roll itself.
     "roll", "rollsh", "roll-sh", "www", "mail", "apps", "cdn", "v1", "health", "root", "system",
 ];
+
+/// The reserved names that are roll's own (in [`RESERVED`] too): only the operator takes one, for
+/// roll's own org, and the others then lead to it. Mirrors `ROLL_OWN_NAMES` in
+/// `apps/dashboard/src/lib/reserved-names.ts`.
+pub const ROLL_OWN: &[&str] = &["roll", "rollsh", "roll-sh"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NameError {
@@ -43,6 +50,11 @@ impl NameError {
 
 /// An owner name, lowercased: 1–39 of `[a-z0-9-]`, no leading, trailing or double `-`.
 pub fn owner(name: &str) -> Result<String, (NameError, String)> {
+    owner_as(name, false)
+}
+
+/// As [`owner`], with the operator also taking one of [`ROLL_OWN`].
+pub fn owner_as(name: &str, operator: bool) -> Result<String, (NameError, String)> {
     let n = name.trim().to_ascii_lowercase();
     let valid = (1..=39).contains(&n.len())
         && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -55,7 +67,7 @@ pub fn owner(name: &str) -> Result<String, (NameError, String)> {
             "names are 1-39 characters of a-z, 0-9 and single hyphens, not at the start or end".into(),
         ));
     }
-    if RESERVED.contains(&n.as_str()) {
+    if RESERVED.contains(&n.as_str()) && !(operator && ROLL_OWN.contains(&n.as_str())) {
         return Err((NameError::Reserved, format!("{n} is reserved")));
     }
     Ok(n)
@@ -107,6 +119,11 @@ mod tests {
         for taken in ["App", "Dashboard"] {
             assert_eq!(owner(taken).unwrap_err().0, NameError::Reserved, "{taken}");
         }
+        // roll's own names: the operator's alone, and never the app's own paths.
+        assert_eq!(owner("Roll").unwrap_err().0, NameError::Reserved);
+        assert_eq!(owner_as("Roll", true).unwrap(), "roll");
+        assert_eq!(owner_as("app", true).unwrap_err().0, NameError::Reserved);
+        assert!(ROLL_OWN.iter().all(|n| RESERVED.contains(n)));
     }
 
     #[test]
@@ -134,6 +151,12 @@ mod tests {
         theirs.sort_unstable();
         ours.sort_unstable();
         assert_eq!(ours, theirs, "crates/code-control/src/names.rs and apps/dashboard/src/lib/reserved-names.ts differ");
+        let start = ts.find("ROLL_OWN_NAMES = [").expect("ROLL_OWN_NAMES array") + "ROLL_OWN_NAMES = [".len();
+        let own: Vec<&str> = ts[start..start + ts[start..].find(']').expect("end of array")]
+            .split(',')
+            .filter_map(|item| item.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+            .collect();
+        assert_eq!(own, ROLL_OWN, "ROLL_OWN and the dashboard's ROLL_OWN_NAMES differ");
 
         // Every top-level route the app answers is reserved: routes (src/routes, TanStack's file
         // names: `foo.tsx`, `foo.bar.tsx` and `foo/` are all `/foo`) and static files (public/).

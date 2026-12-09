@@ -296,7 +296,7 @@ function DocTools({ path, text, onOpenConsole }: { path: string; text: string | 
   return (
     <span className="flex gap-1">
       {text && <CopyButton id="doc" text={text} copied={copied} onCopy={copy} />}
-      <button onClick={() => onOpenConsole(`GET ${path}`)} className="rounded-md p-1 text-subtle transition hover:text-fg" title="Open in console">
+      <button onClick={() => onOpenConsole(`GET ${path}`)} className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md text-subtle transition hover:text-fg" title="Open in console">
         <SquareTerminal className="size-3.5" />
       </button>
     </span>
@@ -872,16 +872,16 @@ function SourceView({
         <CopyButton id={`src-${hit._id}`} text={text} copied={copied} onCopy={copy} />
         {/* An id of . or .. can't be named in a path: such a document is only shown. */}
         {hit.source !== undefined && !idProblem(hit._id) && (
-          <button onClick={() => setMode("edit")} className="rounded-md p-1 text-subtle transition hover:text-fg" title="Edit document">
+          <button onClick={() => setMode("edit")} className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md text-subtle transition hover:text-fg" title="Edit document">
             <Pencil className="size-3.5" />
           </button>
         )}
         {!idProblem(hit._id) && (
           <>
-            <button onClick={() => setMode("delete")} className="rounded-md p-1 text-subtle transition hover:text-danger" title="Delete document">
+            <button onClick={() => setMode("delete")} className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md text-subtle transition hover:text-danger" title="Delete document">
               <Trash2 className="size-3.5" />
             </button>
-            <button onClick={() => onOpenConsole(`PUT ${docPath}\n${text}`)} className="rounded-md p-1 text-subtle transition hover:text-fg" title="Edit in console">
+            <button onClick={() => onOpenConsole(`PUT ${docPath}\n${text}`)} className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md text-subtle transition hover:text-fg" title="Edit in console">
               <SquareTerminal className="size-3.5" />
             </button>
           </>

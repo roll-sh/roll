@@ -251,6 +251,7 @@ async fn run() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!(addr = %listener.local_addr()?, cluster = args.cluster, persistent = args.data_dir.is_some(), "roll search (dev) listening");
     if let Some(path) = &args.stats_file {
+        search_index::search::pool::count_waits();
         tokio::spawn(write_stats(node.clone(), path.clone()));
     }
     let shutdown = search_server::Shutdown::new();
@@ -281,7 +282,8 @@ async fn run() -> anyhow::Result<()> {
 
 /// `--stats-file`: one JSON line a second with the node's merge budget (the most it held at any
 /// of the second's 100 ms checks: pool threads lent, shards merging and waiting, bytes reserved),
-/// its running slots, and each cluster's metered CPU so far (it takes what SIGUSR1 would log).
+/// its running slots, each cluster's metered CPU so far (it takes what SIGUSR1 would log), and
+/// the search pool's queue time by job kind since the start (`search_index::search::pool::waits`).
 async fn write_stats(node: Arc<Node>, path: std::path::PathBuf) {
     use std::io::Write;
     let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else {
@@ -313,9 +315,25 @@ async fn write_stats(node: Arc<Node>, path: std::path::PathBuf) {
             "slots": slots(node.scheduler()),
             "write_slots": slots(node.write_scheduler()),
             "cpu_us": cpu_us,
+            "pool": pool_waits(),
         });
         if writeln!(f, "{line}").is_err() {
             return;
         }
     }
+}
+
+/// The search pool's queue-time counters by kind: jobs, total wait, the wait buckets (log2 µs,
+/// trailing zeros cut), fan-outs and the indices their calling thread ran itself.
+fn pool_waits() -> serde_json::Value {
+    let mut m = serde_json::Map::new();
+    for (k, w) in search_index::search::pool::waits() {
+        let used = w.buckets.iter().rposition(|&n| n > 0).map_or(0, |i| i + 1);
+        m.insert(
+            k.name().into(),
+            serde_json::json!({"jobs": w.jobs, "wait_ns": w.wait_ns, "buckets": &w.buckets[..used],
+                               "calls": w.calls, "indices": w.indices, "inline": w.inline}),
+        );
+    }
+    serde_json::Value::Object(m)
 }

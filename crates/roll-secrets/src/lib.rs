@@ -13,6 +13,7 @@
 pub mod folder_policy;
 pub mod access;
 pub mod acme;
+pub mod adopt;
 mod alerts;
 pub mod decoys;
 pub mod elevations;
@@ -57,6 +58,7 @@ pub mod leak_alerts;
 pub mod links;
 pub mod names;
 pub mod transit;
+mod transit_asym;
 pub mod ocsp;
 pub mod pki;
 pub mod public_certs;
@@ -120,7 +122,7 @@ pub use value_requests::{Answer, NewValueRequest, ValuePeek, ValueRequest};
 pub use sweep::{Lease, Pending, Retired, Swept};
 pub use sinks::{Deliver, NewSink, Sink};
 pub use notifications::{Channel, NewNotification, Notification, Notifier};
-pub use syncs::{NewSync, Push, SecretSync, SyncField, SyncKind, SyncTarget, Syncs};
+pub use syncs::{NewSync, Push, SecretSync, SyncEdit, SyncField, SyncKind, SyncTarget, Syncs};
 pub use write::{Applied, Batch, Change, ItemDiff, Op, Promote, Rollback, SecretType, SlotNow, Written};
 
 use code_sql::{Db, OptionalExtension, Target};
@@ -560,6 +562,8 @@ pub struct Secrets {
     delete_window_days: std::sync::atomic::AtomicU32,
     /// How long after a data key rotation its older keys may be destroyed at the earliest (data_keys.rs).
     rekey_grace_ms: std::sync::atomic::AtomicI64,
+    /// How long a push holds its sync (syncs.rs, `HOLD_MS`; renewed while it runs).
+    sync_hold_ms: std::sync::atomic::AtomicI64,
     /// Machines one machine identity has at once (identities.rs).
     machines_max: std::sync::atomic::AtomicI64,
     /// A token's scanner budget in candidates (leaks.rs).
@@ -841,6 +845,8 @@ impl Secrets {
         db.ensure_schema(placeholders::SCHEMA)?;
         db.ensure_schema(rotators::SCHEMA)?;
         db.ensure_schema(totp::SCHEMA)?;
+        // The seed's version its checks count against: a new seed starts with none.
+        db.add_column("totp_checks", "version", "INTEGER")?;
         db.add_column("rotators", "test", "INTEGER NOT NULL DEFAULT 0")?;
         db.ensure_schema(saas::SCHEMA)?;
         db.add_column("saas_rotators", "credential_expires_at", "INTEGER")?;
@@ -849,7 +855,24 @@ impl Secrets {
         // Cognito's opt-in to delete the client's original secret (saas.rs, `Provider::retire_other`).
         db.add_column("saas_rotators", "retire_original", "INTEGER NOT NULL DEFAULT 0")?;
         db.ensure_schema(transit::SCHEMA)?;
+        // Transit keys' type (NULL: AES, every key made before types were) and schedule
+        // (transit.rs): seconds between rotations, when the next is due, and a sweeper's claim.
+        db.add_column("transit_keys", "key_type", "TEXT")?;
+        db.add_column("transit_keys", "auto_rotate_period", "INTEGER")?;
+        db.add_column("transit_keys", "next_rotation", "INTEGER")?;
+        db.add_column("transit_keys", "rotate_claim", "INTEGER")?;
+        // A scheduled rotation that failed: how many in a row, and why (health), while it backs off.
+        db.add_column("transit_keys", "rotate_failures", "INTEGER")?;
+        db.add_column("transit_keys", "rotate_error", "TEXT")?;
         db.ensure_schema(pki::SCHEMA)?;
+        // A root renewed with a new key (pki.rs, `renew_ca`): which key it is now (NULL: the
+        // first), and its certificate signed by the key before it, while that one is valid.
+        db.add_column("cas", "generation", "INTEGER")?;
+        db.add_column("cas", "cross_signed", "TEXT")?;
+        // A root's older keys' project, so a data key rotation re-encrypts them (data_keys.rs):
+        // rows from before it (or a node not yet upgraded) take their CA's.
+        db.add_column("ca_previous", "project_id", "TEXT")?;
+        db.write(|c| c.execute("UPDATE ca_previous SET project_id = (SELECT project_id FROM cas WHERE cas.id = ca_previous.ca_id) WHERE project_id IS NULL", ()))?;
         // A revocation's RFC 5280 reason code, for the CRL and OCSP (acme/mod.rs's revokeCert).
         db.add_column("ca_certs", "reason", "INTEGER")?;
         // An intermediate CA (pki.rs): its CSR while it's pending, then the certificates above it.
@@ -929,6 +952,14 @@ impl Secrets {
         // A target's URLs (deploy hooks', chats'), sealed (syncs.rs, `open_urls`): `target` keeps
         // them by host only.
         db.add_column("syncs", "urls", "BLOB")?;
+        // Which version of each credential key a sync pushes with (syncs.rs, `sync_credentials`):
+        // `{key: "<secret id>:<version>"}`, pinned when it's made, edited or resumed by whoever may
+        // make it. A failing sync's run of failures and since when (its backoff and pause), and a
+        // run `POST …/syncs/{id}/run` queued (`forced`: the next push sends every key).
+        db.add_column("syncs", "cred_pins", "TEXT")?;
+        db.add_column("syncs", "failures", "INTEGER NOT NULL DEFAULT 0")?;
+        db.add_column("syncs", "failing_since", "INTEGER")?;
+        db.add_column("syncs", "forced", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("shares", "env_id", "TEXT")?;
         db.add_column("shares", "path", "TEXT")?;
         db.add_column("shares", "key", "TEXT")?;
@@ -947,6 +978,12 @@ impl Secrets {
         db.add_column("projects", "rekey_claim", "TEXT")?;
         db.add_column("projects", "rekey_claimed_at", "INTEGER")?;
         db.add_column("projects", "rekey_cursor", "TEXT")?;
+        // Turns between projects re-encrypting: when its last ended, and one that got nowhere's
+        // backoff (how many in a row, when it's tried again, why).
+        db.add_column("projects", "rekey_turn_at", "INTEGER")?;
+        db.add_column("projects", "rekey_failures", "INTEGER")?;
+        db.add_column("projects", "rekey_retry_at", "INTEGER")?;
+        db.add_column("projects", "rekey_stuck", "TEXT")?;
         // When a node took a project's data key to reseal it (sweep.rs, `reseal_keys`).
         db.add_column("projects", "resealing_at", "INTEGER")?;
         // A deployment key that opens none of the store's data keys (a typo, a rotation without
@@ -1073,7 +1110,7 @@ impl Secrets {
         if let (Some(github), Ok(keys)) = (&opts.github, &opts.keyring) {
             links.register(Arc::new(github_app::Provider { db: db.clone(), keys: keys.clone(), unwrap: unwrap.clone(), github: github.clone() }));
         }
-        Ok(Secrets { db, keys: opts.keyring, key_refused, audit_required: Default::default(), key_source: opts.key_source, workspace, links, syncs: opts.syncs, deliver: opts.deliver, grants: opts.grants, people: opts.people, workloads: opts.workloads, gateway_links: opts.gateways, unwrap: unwrap.clone(), open: opts.open, trust_forwarded_for: opts.trust_forwarded_for, web_url: opts.web_url, outside: opts.outside, directory: opts.directory, github: opts.github, oidc: Default::default(), logins: Default::default(), answers: Default::default(), reads_per_minute: read::READS_PER_MINUTE.into(), code_refs: Default::default(), reach_holders: Default::default(), sts: opts.sts.clone(), clouds: opts.clouds, public_api, aws_server_id: Default::default(), crls, live_fps: Default::default(), issuer_keys: Default::default(), issuer_rotate_days: issuer::ROTATE_DAYS.into(), audit_keys: Default::default(), audit_rotate_days: audit_key::ROTATE_DAYS.into(), digests: Default::default(), health_cache: Default::default(), counters: Default::default(), acme: Default::default(), recorder: Default::default(), validity: Default::default(), bound_hosts: Default::default(), uses: Default::default(), delete_window_days: deleted::WINDOW_DAYS.into(), rekey_grace_ms: data_keys::GRACE_MS.into(), machines_max: identities::CHAINS_MAX.into(), scan_candidates: std::sync::Mutex::new(leaks::Candidates { minute: leaks::TOKEN_SCAN_CANDIDATES_PER_MINUTE, hour: leaks::TOKEN_SCAN_CANDIDATES_PER_HOUR }), purge_sink_grace_hours: deleted::SINK_GRACE_HOURS.into(), notifier: Default::default(), public_ca: Default::default() })
+        Ok(Secrets { db, keys: opts.keyring, key_refused, audit_required: Default::default(), key_source: opts.key_source, workspace, links, syncs: opts.syncs, deliver: opts.deliver, grants: opts.grants, people: opts.people, workloads: opts.workloads, gateway_links: opts.gateways, unwrap: unwrap.clone(), open: opts.open, trust_forwarded_for: opts.trust_forwarded_for, web_url: opts.web_url, outside: opts.outside, directory: opts.directory, github: opts.github, oidc: Default::default(), logins: Default::default(), answers: Default::default(), reads_per_minute: read::READS_PER_MINUTE.into(), code_refs: Default::default(), reach_holders: Default::default(), sts: opts.sts.clone(), clouds: opts.clouds, public_api, aws_server_id: Default::default(), crls, live_fps: Default::default(), issuer_keys: Default::default(), issuer_rotate_days: issuer::ROTATE_DAYS.into(), audit_keys: Default::default(), audit_rotate_days: audit_key::ROTATE_DAYS.into(), digests: Default::default(), health_cache: Default::default(), counters: Default::default(), acme: Default::default(), recorder: Default::default(), validity: Default::default(), bound_hosts: Default::default(), uses: Default::default(), delete_window_days: deleted::WINDOW_DAYS.into(), rekey_grace_ms: data_keys::GRACE_MS.into(), sync_hold_ms: syncs::HOLD_MS.into(), machines_max: identities::CHAINS_MAX.into(), scan_candidates: std::sync::Mutex::new(leaks::Candidates { minute: leaks::TOKEN_SCAN_CANDIDATES_PER_MINUTE, hour: leaks::TOKEN_SCAN_CANDIDATES_PER_HOUR }), purge_sink_grace_hours: deleted::SINK_GRACE_HOURS.into(), notifier: Default::default(), public_ca: Default::default() })
     }
 
     pub fn links(&self) -> &Links {
@@ -1200,7 +1237,10 @@ impl Secrets {
             .into_iter()
             .map(|(kid, at)| serde_json::json!({ "kid": kid, "pulled_at": at, "detail": format!("roll's issuer key {kid} was pulled: tokens it signed no longer verify, and a cloud trust or verifier that pinned it (not roll's JWKS) needs the new key") }))
             .collect();
-        Ok(serde_json::json!({ "ok": self.keys.is_ok(), "error": self.key_refused, "key": self.key_source, "fips": FIPS, "resealed": resealed, "customer_managed": customer_managed, "rekeying": self.rekeying()?, "issuer_pulled": pulled, "links": self.links.kinds().map(|p| p.kind().to_string()).collect::<Vec<_>>(), "syncs": self.syncs.kinds().map(|t| t.kind().to_string()).collect::<Vec<_>>() }))
+        // Projects whose data key rotation got nowhere on their last turn (a customer's key revoked
+        // mid-rotation, rows that open with no key): they wait, and never hold back the others.
+        let rekey_stuck: Vec<serde_json::Value> = self.rekey_stuck()?.into_iter().map(|(project, s)| serde_json::json!({ "project": project, "why": s.why, "retry_at": s.retry_at })).collect();
+        Ok(serde_json::json!({ "ok": self.keys.is_ok(), "error": self.key_refused, "key": self.key_source, "fips": FIPS, "resealed": resealed, "customer_managed": customer_managed, "rekeying": self.rekeying()?, "rekey_stuck": rekey_stuck, "issuer_pulled": pulled, "links": self.links.kinds().map(|p| p.kind().to_string()).collect::<Vec<_>>(), "syncs": self.syncs.kinds().map(|t| t.kind().to_string()).collect::<Vec<_>>() }))
     }
 }
 

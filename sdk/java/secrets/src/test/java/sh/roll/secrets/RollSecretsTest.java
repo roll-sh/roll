@@ -842,6 +842,7 @@ class RollSecretsTest {
         }
         for (Map<String, Object> c : Json.objects(f, "retryable")) {
             assertEquals(c.get("retry"), LeaseSchedule.retryable((int) Json.num(c, "status")), c.toString());
+            assertEquals(c.get("reread"), LeaseSchedule.rereads((int) Json.num(c, "status")), c.toString());
         }
     }
 

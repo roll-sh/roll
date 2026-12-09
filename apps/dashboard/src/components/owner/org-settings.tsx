@@ -1,10 +1,10 @@
 import { useNavigate } from "@tanstack/react-router";
-import { ArrowUpRight, Link2, Mail, RotateCw, Trash2, Unlink, UserMinus, X } from "lucide-react";
+import { ArrowUpRight, Eye, EyeOff, Link2, Mail, RotateCw, Trash2, Unlink, UserMinus, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Field, Segmented, useAction } from "@/components/code/shared";
 import { Link } from "@/components/link";
 import { Select } from "@/components/agents/ui/select";
-import { Monogram } from "@/components/repo/avatar";
+import { Portrait } from "@/components/repo/avatar";
 import { useSession } from "@/lib/accounts-session";
 import { appHref } from "@/lib/app-path";
 import { billingPage } from "@/lib/billing-api";
@@ -52,7 +52,7 @@ const roleOptions = (roles: OrgRole[]) => roles.map((r) => ({ value: r, label: r
 
 function Section({ id, title, lead, children }: { id: string; title: string; lead: string; children: React.ReactNode }) {
   return (
-    <section id={id} className="scroll-mt-24">
+    <section id={id} className="scroll-mt-36">
       <h2 className="text-[15px] font-semibold tracking-[-0.02em]">{title}</h2>
       <p className="mt-1 text-[13px] text-muted">{lead}</p>
       <div className="mt-4">{children}</div>
@@ -114,9 +114,9 @@ export function Members({ org, members, reload }: { org: Org; members: OrgMember
             const kept = (m.via ?? []).length > 0;
             return (
               <li key={m.user} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
-                <Monogram name={m.handle} size={30} />
+                <Portrait name={m.handle} size={30} />
                 <span className="min-w-0 flex-1">
-                  <Link href={`/${m.handle}`} title={m.handle} className="block truncate text-[14px] font-medium hover:text-accent">
+                  <Link href={`/${m.handle}`} title={m.handle} className="block truncate text-[14px] leading-6 font-medium hover:text-accent">
                     {m.handle}
                     {mine && <span className="ml-1.5 text-[12px] font-normal text-subtle">you</span>}
                   </Link>
@@ -155,6 +155,7 @@ export function Members({ org, members, reload }: { org: Org; members: OrgMember
                     <UserMinus className="size-4" strokeWidth={1.5} />
                   </button>
                 )}
+                {mine && <VisibilityButton org={org} member={m} onChanged={() => void reload()} />}
                 {mine && !kept && <LeaveButton org={org} onlyOwner={m.role === "owner" && members.filter((x) => x.role === "owner").length === 1} />}
               </li>
             );
@@ -163,6 +164,39 @@ export function Members({ org, members, reload }: { org: Org; members: OrgMember
       )}
       <ErrorNote error={error} />
     </Section>
+  );
+}
+
+/**
+ * Whether the viewer's own membership shows on the org's page: theirs to choose, private at first.
+ * Members always see each other; this is what everyone else sees.
+ */
+export function VisibilityButton({ org, member, onChanged }: { org: Org; member: OrgMember; onChanged: (m: OrgMember) => void }) {
+  const [busy, setBusy] = useState(false);
+  if (member.public === undefined) return null;
+  const shown = member.public;
+  const name = org.display_name || org.name;
+  return (
+    <button
+      type="button"
+      aria-pressed={shown}
+      disabled={busy}
+      title={shown ? `Everyone sees you on ${name}'s page. Press to keep it to its members.` : `Only ${name}'s members see you're in it. Press to show it on its page.`}
+      className={btn}
+      onClick={async () => {
+        setBusy(true);
+        try {
+          onChanged(await orgsApi.setPublic(org.id, !shown));
+        } catch {
+          // Unchanged: the button still says what it is.
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      {shown ? <Eye className="size-3.5" strokeWidth={1.5} /> : <EyeOff className="size-3.5" strokeWidth={1.5} />}
+      {shown ? "Public" : "Private"}
+    </button>
   );
 }
 
@@ -239,7 +273,7 @@ function Invitations({ org, invites, reload }: { org: Org; invites: OrgInvite[] 
       {link && (
         <div className="rise mt-3 rounded-xl border border-line bg-panel px-4 py-3 text-[13px]">
           <p className="text-muted">
-            Invited <span className="text-fg">{link.to}</span>. They&apos;re emailed when they have an account; this link shows only now:
+            Invited <span className="text-fg">{link.to}</span>. They&apos;re emailed when they have an account (someone without one needs an invite to roll from its admins first); this link shows only now:
           </p>
           <p className="mt-2 flex items-center gap-2 rounded-lg border border-line bg-bg px-2.5 py-1.5 font-mono text-[12px]">
             <span className="min-w-0 flex-1 break-all">{link.url}</span>
@@ -254,7 +288,8 @@ function Invitations({ org, invites, reload }: { org: Org; invites: OrgInvite[] 
             const w = i.handle ?? i.email ?? "";
             return (
               <li key={i.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3 text-[13px]">
-                <span className="min-w-0 flex-1">
+                {/* On a phone, the whole address above its buttons (beside them it was cut). */}
+                <span className="min-w-0 flex-1 max-sm:basis-full">
                   <span title={w} className="block truncate font-medium">
                     {w}
                   </span>
@@ -408,7 +443,7 @@ function GroupLinks({ org, reloadMembers }: { org: Org; reloadMembers: () => Pro
 const REPO_ABOUT: Record<BaseRepoPermission, string> = {
   none: "Members see only public repositories.",
   read: "Members read and clone every repository, private ones too.",
-  write: "Members also push, open and land changes.",
+  write: "Members also push, and open and land pull requests.",
   admin: "Members also change every repository's settings.",
 };
 

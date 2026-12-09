@@ -3,7 +3,7 @@ import { StorageBucket } from "@/components/storage/bucket";
 import { pageHead } from "@/lib/head";
 
 export const Route = createFileRoute("/app/storage/$bucket")({
-  head: () => pageHead({ title: "Storage" }),
+  head: ({ params }) => pageHead({ title: `${params.bucket} · Storage` }),
   component: function StorageBucketPage() {
     const { bucket } = Route.useParams();
     return <StorageBucket key={bucket} name={bucket} />;

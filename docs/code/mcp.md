@@ -67,7 +67,7 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `search_code` | literal or regex search; `rev` searches a change's head or a branch | `GET /repos/{r}/search` |
 | `read_file` | a file at a revision; long files come back in line ranges (`start_line`, `end_line`) | `GET /repos/{r}/blob/{rev}/{path}` |
 | `list_tree` | a directory, with each entry's last change | `GET /repos/{r}/tree/{rev}/{path}` |
-| `list_repos` | the repositories the caller can read, optionally one owner's | `GET /repos` |
+| `list_repos` | the repositories the caller can read, optionally one owner's or one topic's | `GET /repos` |
 | `log` | first-parent history, optionally for one path | `GET /repos/{r}/log` |
 | `blame` | which changeset last changed each line | `GET /repos/{r}/blame/{rev}/{path}` |
 | `get_changeset` | a changeset and its diff | `GET /repos/{r}/changesets/{id}` |
@@ -81,8 +81,13 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `claim_work` | claim the highest-priority open work item (a lease) | `POST /repos/{r}/work/claim` |
 | `heartbeat_work`, `release_work`, `complete_work` | keep, give back or finish a claimed item | `POST /work/{id}/…` |
 | `list_work`, `create_work` | work items | `GET`/`POST /repos/{r}/work` |
-| `get_work`, `update_work` | one work item; change its title, body, labels or priority (its state moves through claim, release and complete) | `GET`/`PATCH /work/{id}` |
+| `get_work`, `update_work` | one work item; change its title, body, labels, priority, `parent_id` or `acceptance` (its state moves through claim, release and complete) | `GET`/`PATCH /work/{id}` |
+| `delegate_work`, `set_work_blockers`, `update_work_plan` | a goal's lead (docs/code/bots.md §5.7): hand an issue to a bot (or take it back), set the issues it waits for, write the goal's next plan revision (a lead's asks the person who answers for the goal to approve it). A lead makes the goal's issues with `create_work`'s `parent_id` and `acceptance` | `PATCH /work/{id}` (`delegate`), `PUT /work/{id}/blockers`, `PUT /work/{id}/plan` |
 | `comment` | reply in a thread, or start one on a line of a change | `POST /threads/{id}/comments`, `POST /changes/{id}/threads` |
+| `comment_change`, `comment_work` | post in a change's conversation or an issue's comments; an `@bot` in it summons that bot when the caller may write the repo (the answer's `acks`), and the same `key` answers the comment it made (docs/code/bots.md) | `POST /changes/{id}/comments`, `POST /work/{id}/comments` |
+| `list_bots`, `bot_session` | an owner's bots (its members'); one bot's session on a subject, with its turns | `GET /agents/{owner}/bots`, `GET …/bots/{handle}/sessions/{id}` |
+| `ask_bot`, `message_bot`, `stop_bot_session` | open a session with a bot (a chat, or on a change or an issue the caller may write), message it (a steer while the caller's own turn runs, else a new turn), stop it | `POST …/bots/{handle}/sessions`, `…/sessions/{id}/messages`, `…/sessions/{id}/stop` |
+| `report` | a bot's terminal call, with its turn's own token: the turn's answer (`done`, `failed`, `needs_input`); a turn that ends without it fails (docs/code/bots.md §7.6) | `POST …/sessions/{id}/report` |
 | `review` | approve, request changes or comment, with inline comments | `POST /changes/{id}/reviews` |
 | `resolve_thread`, `reopen_thread` | mark a review thread resolved, or open again | `POST /threads/{id}/resolve`, `/unresolve` |
 | `apply_suggestion` | apply a comment's ```` ```suggestion ```` as a new revision and resolve its thread | `POST /threads/{id}/apply` |

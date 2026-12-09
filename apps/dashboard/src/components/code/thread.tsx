@@ -5,7 +5,7 @@ import type { Reviewer, ReviewComment, ReviewSource, Thread } from "@/lib/code-a
 import { applyState, reviewerBadges, reviewerName, stripSuggestion, suggestionDiff, type MiniLine } from "@/lib/review";
 import { findingOf } from "@/lib/ai-review";
 import { ago } from "@/lib/time";
-import { Monogram } from "../repo/avatar";
+import { Portrait } from "../repo/avatar";
 import { btn, input } from "../ui";
 import { Confidence, SeverityChip } from "./ai";
 import { hostName } from "@/lib/hosts";
@@ -47,7 +47,7 @@ export function ReviewerAvatar({ reviewer, size = 20 }: { reviewer: Pick<Reviewe
       </span>
     );
   }
-  return <Monogram name={reviewerName(reviewer)} size={size} org={reviewer.kind === "app"} />;
+  return <Portrait name={reviewerName(reviewer)} size={size} org={reviewer.kind === "app"} />;
 }
 
 /** `coderabbitai` · app · github: a name with quiet kind badges. */
@@ -219,7 +219,7 @@ export function ThreadCard({
     <div
       ref={ref}
       id={`thread-${thread.id}`}
-      className={`scroll-mt-24 rounded-lg border bg-panel font-sans transition-colors duration-200 ${
+      className={`scroll-mt-36 rounded-lg border bg-panel font-sans transition-colors duration-200 ${
         focused ? "border-accent/60" : "border-line"
       }`}
     >
@@ -316,7 +316,7 @@ export function ThreadCard({
                         setReplyOpen(false);
                         actions.onReplyDone?.();
                       }}
-                      className="text-[12px] text-subtle hover:text-fg"
+                      className="min-h-6 text-[12px] text-subtle hover:text-fg"
                     >
                       Cancel
                     </button>

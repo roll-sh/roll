@@ -39,7 +39,10 @@ export function AnimatedHeight({ children, className = "", closed = false, onClo
     const el = content.current;
     // Out of the document (a list kept while its sheet is closed) it measures nothing: not a height.
     if (!el?.isConnected) return;
-    const h = closed ? 0 : Math.ceil(el.scrollHeight || el.getBoundingClientRect().height);
+    // Its layout height: what's inside arriving with a transform (a row sliding up 4px) would
+    // stretch `scrollHeight` for the length of its animation, and the box then settled back in a
+    // second transition; a transformed ancestor (a popup scaling in) would scale a client rect.
+    const h = closed ? 0 : el.offsetHeight;
     if (shown.current === h) return;
     const first = shown.current === null;
     shown.current = h;
@@ -71,7 +74,11 @@ export function AnimatedHeight({ children, className = "", closed = false, onClo
         if (closed) done.current?.();
       }}
     >
-      <div ref={content} inert={closed || undefined}>
+      {/* Its own formatting context: a first child's margin stays inside the measured height rather
+          than collapsing out through the wrapper (it jumped by that margin on the first frame). Not
+          while empty: an empty one would keep the margins around a shut disclosure from collapsing
+          through it, and the gap there doubled. */}
+      <div ref={content} inert={closed || undefined} className={children === null || children === undefined || children === false ? undefined : "flow-root"}>
         {children}
       </div>
     </div>

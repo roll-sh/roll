@@ -106,7 +106,7 @@ export function SigningPanel({ project, projectName, runner }: { project: string
                       {short(k)}
                     </span>
                     <CopyButton id={`key:${i}`} text={k} copied={copied} onCopy={copy} />
-                    <button type="button" className="p-1 text-subtle hover:text-fg disabled:opacity-40" aria-label={`Take key ${i + 1} out of the rule`} title="Take it out (saved with Save)" disabled={runner.busy !== null} onClick={() => setKeys((ks) => ks.filter((_, j) => j !== i))}>
+                    <button type="button" className="min-h-6 min-w-6 p-1 text-subtle hover:text-fg disabled:opacity-40" aria-label={`Take key ${i + 1} out of the rule`} title="Take it out (saved with Save)" disabled={runner.busy !== null} onClick={() => setKeys((ks) => ks.filter((_, j) => j !== i))}>
                       <Trash2 className="size-3.5" />
                     </button>
                   </li>

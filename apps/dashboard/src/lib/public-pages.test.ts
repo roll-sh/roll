@@ -4,7 +4,7 @@ import { fetchShare } from "./agents-server";
 import { fetchRepo } from "./code-server";
 import { canBeOwner, homeOrApp, ownerOr404, repoOr404, signedInHint } from "./public-pages";
 import { findRepo } from "./repo-data";
-import { RESERVED_NAMES } from "./reserved-names";
+import { RESERVED_NAMES, ROLL_OWN_NAMES } from "./reserved-names";
 
 // The server function is the anonymous read; outside a server, call what it runs.
 vi.mock("./code-server", async (actual) => {
@@ -40,7 +40,7 @@ describe("canBeOwner", () => {
   it("is false for the app's own names, `_x` and `x.y`", () => {
     expect(canBeOwner("acme")).toBe(true);
     for (const n of ["app", "App", "dashboard", "Dashboard", "_next", "_roll", "icon.svg", "favicon.ico", "install.sh", "settings"]) expect(canBeOwner(n), n).toBe(false);
-    for (const r of RESERVED_NAMES) expect(canBeOwner(r), r).toBe(false);
+    for (const r of RESERVED_NAMES) expect(canBeOwner(r), r).toBe((ROLL_OWN_NAMES as readonly string[]).includes(r));
   });
 });
 

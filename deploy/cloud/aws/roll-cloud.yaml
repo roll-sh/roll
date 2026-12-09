@@ -18,6 +18,8 @@ Metadata:
         Parameters: [ResetsPerMinute, ErrorsPerMinute, LatencyP99Ms, ConnectionsPerNode, DashboardErrorsPer5Min, DashboardStaleErrorsPer5Min]
       - Label: { default: GitHub }
         Parameters: [GitHubRepo, GitHubOidcProviderArn, GitHubAppId, GitHubAppSlug, GitHubAppClientId]
+      - Label: { default: Slack }
+        Parameters: [SlackClientId]
       - Label: { default: Isolated work }
         Parameters: [PreviewPort, ChecksOnSpot, SandboxImage, Agent37Template]
 
@@ -220,6 +222,13 @@ Parameters:
     Type: String
     Default: ""
     Description: "ROLL_GITHUB_CLIENT_ID, the App's client id (Iv…), for people's own authorization (callback https://api.<Domain>/v1/code/github/callback). Empty: only the admin imports repositories."
+  # roll's Slack app, Rollie (docs/code/chatops.md, "Rollie's manifest"): off until SlackClientId
+  # is set. Put its client secret and signing secret in their Secrets Manager entries first. Its
+  # OAuth redirect is https://api.<Domain>/v1/code/chat/slack/oauth (the edge's ROLL_CODE_PUBLIC_URL).
+  SlackClientId:
+    Type: String
+    Default: ""
+    Description: "ROLL_SLACK_CLIENT_ID, the Slack app's client id (its events are https://api.<Domain>/v1/code/chat/slack/events). Empty: Slack is off."
   EcsAmiId:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ecs/optimized-ami/amazon-linux-2023/arm64/recommended/image_id
@@ -238,6 +247,7 @@ Conditions:
   HasGoogleSignIn: !Not [!Equals [!Ref GoogleOAuthClientId, ""]]
   HasGitHubApp: !Not [!Equals [!Ref GitHubAppId, ""]]
   HasGitHubAppOAuth: !And [!Condition HasGitHubApp, !Not [!Equals [!Ref GitHubAppClientId, ""]]]
+  HasSlack: !Not [!Equals [!Ref SlackClientId, ""]]
 
 Resources:
   # ── network: three public subnets, no NAT; S3 and DynamoDB through free gateway endpoints ──
@@ -493,8 +503,39 @@ Resources:
             Prefix: code/runs/
             ExpirationInDays: 1
             NoncurrentVersionExpiration: { NoncurrentDays: 1 }
+          # The dashboard's assets of each build, which a node on an older build serves to a
+          # newer build's pages while a deploy rolls (apps/dashboard/assets.mjs). deploy.sh
+          # uploads a build's again when its list is 25 days old.
+          - Id: dashboard-30-days
+            Status: Enabled
+            Prefix: dashboard/
+            ExpirationInDays: 30
+            NoncurrentVersionExpiration: { NoncurrentDays: 1 }
       OwnershipControls:
         Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+  # The deploy build's compiler cache (deploy.sh build: sccache objects under sccache/), so a build
+  # compiles only the crates a commit changed. Nothing in it is needed: an object it lacks is
+  # compiled again. Never customer data, so S3's own encryption, not the stack's key.
+  BuildCacheBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub roll-cloud-build-cache-${AWS::AccountId}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      LifecycleConfiguration:
+        Rules:
+          - Id: cache-14-days
+            Status: Enabled
+            ExpirationInDays: 14
+          - Id: abandoned-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 }
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         BlockPublicPolicy: true
@@ -634,6 +675,25 @@ Resources:
       Description: ROLL_GITHUB_CLIENT_SECRET, the GitHub App's client secret. Put the real value before setting GitHubAppClientId.
       KmsKeyId: !Ref Key
       SecretString: unset
+  # roll's Slack app (docs/code/chatops.md): read only when SlackClientId is set.
+  SlackClientSecret:
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub ${AWS::StackName}/slack-client-secret
+      Description: ROLL_SLACK_CLIENT_SECRET, the Slack app's client secret. Put the real value before setting SlackClientId.
+      KmsKeyId: !Ref Key
+      SecretString: unset
+  SlackSigningSecret:
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub ${AWS::StackName}/slack-signing-secret
+      Description: ROLL_SLACK_SIGNING_SECRET, the Slack app's signing secret. Put the real value before setting SlackClientId.
+      KmsKeyId: !Ref Key
+      SecretString: unset
   GoogleOAuthSecret:
     DeletionPolicy: Delete
     UpdateReplacePolicy: Delete
@@ -643,13 +703,17 @@ Resources:
       Description: ROLL_ACCOUNTS_GOOGLE_CLIENT_SECRET, the Google OAuth client's secret. Put the real value before setting GoogleOAuthClientId.
       KmsKeyId: !Ref Key
       SecretString: unset
-  # Mail for sign-in codes and invites: the domain as an SES identity (Easy DKIM; the three
-  # CNAMEs are in the outputs). A new account's SES is in the sandbox until AWS lifts it.
+  # Mail for sign-in codes and invites: the domain as an SES identity, made even while MailFrom
+  # is empty, so DKIM is verified and SES's production access granted (a new account's SES is in
+  # the sandbox until AWS reviews a request) before mail turns on. Easy DKIM, bounces from
+  # mail.<Domain> (the records are in the outputs; deploy/cloud/README.md, "Mail").
   MailIdentity:
     Type: AWS::SES::EmailIdentity
-    Condition: HasMail
     Properties:
       EmailIdentity: !Ref Domain
+      MailFromAttributes:
+        MailFromDomain: !Sub mail.${Domain}
+        BehaviorOnMxFailure: USE_DEFAULT_VALUE
 
   # ── images ──
   Repository:
@@ -868,7 +932,7 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
-                Resource: [!Ref ClusterSecret, !Ref SecretKey, !Ref AdminToken, !Ref QueuesPassword, !Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret]
+                Resource: [!Ref ClusterSecret, !Ref SecretKey, !Ref AdminToken, !Ref QueuesPassword, !Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret]
               - Effect: Allow
                 Action: kms:Decrypt
                 Resource: !GetAtt Key.Arn
@@ -1223,6 +1287,8 @@ Resources:
             - !If [HasGitHubApp, { Name: ROLL_GITHUB_APP_ID, Value: !Ref GitHubAppId }, !Ref AWS::NoValue]
             - !If [HasGitHubApp, { Name: ROLL_GITHUB_APP_SLUG, Value: !Ref GitHubAppSlug }, !Ref AWS::NoValue]
             - !If [HasGitHubAppOAuth, { Name: ROLL_GITHUB_CLIENT_ID, Value: !Ref GitHubAppClientId }, !Ref AWS::NoValue]
+            # roll's Slack app, Rollie (docs/code/chatops.md): on once SlackClientId is.
+            - !If [HasSlack, { Name: ROLL_SLACK_CLIENT_ID, Value: !Ref SlackClientId }, !Ref AWS::NoValue]
           Secrets:
             - { Name: ROLL_CLUSTER_SECRET, ValueFrom: !Ref ClusterSecret }
             - { Name: ROLL_SECRET_KEY, ValueFrom: !Ref SecretKey }
@@ -1236,6 +1302,8 @@ Resources:
             - !If [HasGitHubApp, { Name: ROLL_GITHUB_PRIVATE_KEY, ValueFrom: !Ref GitHubAppPrivateKey }, !Ref AWS::NoValue]
             - !If [HasGitHubApp, { Name: ROLL_GITHUB_WEBHOOK_SECRET, ValueFrom: !Ref GitHubAppWebhookSecret }, !Ref AWS::NoValue]
             - !If [HasGitHubAppOAuth, { Name: ROLL_GITHUB_CLIENT_SECRET, ValueFrom: !Ref GitHubAppClientSecret }, !Ref AWS::NoValue]
+            - !If [HasSlack, { Name: ROLL_SLACK_CLIENT_SECRET, ValueFrom: !Ref SlackClientSecret }, !Ref AWS::NoValue]
+            - !If [HasSlack, { Name: ROLL_SLACK_SIGNING_SECRET, ValueFrom: !Ref SlackSigningSecret }, !Ref AWS::NoValue]
           # A deploy's next step waits for this. Generous retries: during a DynamoDB or system
           # database blip every node is unhealthy for a few seconds, and ECS must not replace
           # them all for it.
@@ -1267,6 +1335,10 @@ Resources:
             - { Name: ROLL_API_URL, Value: "http://127.0.0.1:7070" }
             - { Name: DASHBOARD_HOST, Value: 127.0.0.1 }
             - { Name: DASHBOARD_PORT, Value: "3000" }
+            # Another build's assets during a roll: deploy.sh uploads each build's under
+            # dashboard/assets/ before it rolls, read with the task role (apps/dashboard/assets.mjs).
+            - { Name: ROLL_DASHBOARD_ASSETS_BUCKET, Value: !Ref DataBucket }
+            - { Name: AWS_REGION, Value: !Ref AWS::Region }
           HealthCheck:
             Command: [CMD, /usr/local/bin/roll-health, dashboard]
             Interval: 15
@@ -2040,6 +2112,26 @@ Resources:
                 Action: iam:PassRole
                 Resource: [!GetAtt TaskRole.Arn, !GetAtt ExecutionRole.Arn]
                 Condition: { StringEquals: { iam:PassedToService: ecs-tasks.amazonaws.com } }
+              # Each build's dashboard assets, uploaded before it rolls (deploy.sh, "the
+              # dashboard's assets in the bucket"); nothing else in the bucket.
+              - Sid: DashboardAssets
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub "${DataBucket.Arn}/dashboard/*"
+              - Sid: DashboardAssetsKey
+                Effect: Allow
+                Action: [kms:GenerateDataKey, kms:Decrypt]
+                Resource: !GetAtt Key.Arn
+                Condition: { StringEquals: { kms:ViaService: !Sub "s3.${AWS::Region}.amazonaws.com" } }
+              # The build's compiler cache (deploy.sh build).
+              - Sid: BuildCache
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub "${BuildCacheBucket.Arn}/sccache/*"
+              - Sid: BuildCacheList
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt BuildCacheBucket.Arn
               - Sid: Watch
                 Effect: Allow
                 Action: [cloudwatch:DescribeAlarms, cloudwatch:GetMetricData]
@@ -2059,7 +2151,7 @@ Resources:
               - Sid: SecretsFilled
                 Effect: Allow
                 Action: secretsmanager:ListSecretVersionIds
-                Resource: [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret]
+                Resource: [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret]
 
 Outputs:
   LoadBalancerDnsName:
@@ -2071,6 +2163,8 @@ Outputs:
     Value: !Join [",", [!Ref Eip1, !Ref Eip2, !Ref Eip3]]
   DataBucket:
     Value: !Ref DataBucket
+  BuildCacheBucket:
+    Value: !Ref BuildCacheBucket
   ClusterTable:
     Value: !Ref ClusterTable
   RepositoryUri:
@@ -2090,16 +2184,21 @@ Outputs:
     Description: The alarms a canary's bake watches (and that roll a deploy back).
     Value: !Join [",", [!Ref CapacityAlarm, !Ref ResetsAlarm, !Ref TaskFailuresAlarm, !Ref ErrorsAlarm, !Ref LatencyAlarm, !Ref HandoffFailuresAlarm, !Ref TakeoversAlarm]]
   SuppliedSecrets:
-    Description: Secrets to fill in after creation (deploy/cloud/README.md); the OAuth ones before turning their sign-in on, agent37's before naming its template, the GitHub App's before setting GitHubAppId (its client secret before GitHubAppClientId).
-    Value: !Join [",", [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret]]
+    Description: Secrets to fill in after creation (deploy/cloud/README.md); the OAuth ones before turning their sign-in on, agent37's before naming its template, the GitHub App's before setting GitHubAppId (its client secret before GitHubAppClientId), the Slack app's before setting SlackClientId.
+    Value: !Join [",", [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret]]
   MailDkimRecords:
-    Condition: HasMail
     Description: The CNAMEs SES's Easy DKIM needs in the domain's DNS (name=value).
     Value: !Join
       - ","
       - - !Join ["=", [!GetAtt MailIdentity.DkimDNSTokenName1, !GetAtt MailIdentity.DkimDNSTokenValue1]]
         - !Join ["=", [!GetAtt MailIdentity.DkimDNSTokenName2, !GetAtt MailIdentity.DkimDNSTokenValue2]]
         - !Join ["=", [!GetAtt MailIdentity.DkimDNSTokenName3, !GetAtt MailIdentity.DkimDNSTokenValue3]]
+  MailFromRecords:
+    Description: The records mail.<Domain> needs, SES's MAIL FROM domain for bounces (name type value).
+    Value: !Join
+      - ","
+      - - !Sub "mail.${Domain} MX 10 feedback-smtp.${AWS::Region}.amazonses.com"
+        - !Sub "mail.${Domain} TXT v=spf1 include:amazonses.com ~all"
   NodeLogGroup:
     Value: !Ref NodeLogs
   RunnerLogGroup:

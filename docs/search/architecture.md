@@ -175,11 +175,15 @@ server.
      - when it BP-reorders (2^18 documents and more), BP's forward index: the postings BP will
        keep (those of terms in 4,096 documents or more) are counted from the inputs' term
        dictionaries merged term by term (doc freqs, no postings; deleted documents count, so the
-       count is never low), BP's list is allocated for them with a quarter more room, and BP's RAM
-       budget is set to that (8 bytes a posting). BP never grows its list past the budget: past
-       it, the merge is written in its merge order and counted in `_stats`
-       (`merges.bp_skipped`, roll's own, shown once it happens). Capped at 768 MiB; plus about 28
-       bytes a document;
+       count is never low), and BP's RAM budget is set to 4 bytes each. BP builds its forward
+       index in two passes over the postings: it counts each document's kept postings, then
+       writes the term ids straight into each document's row, so it allocates one `u32` a kept
+       posting, once, at its exact length. Past the budget, the merge is written in its merge
+       order and counted in `_stats`
+       (`merges.bp_skipped`, roll's own, shown once it happens). Capped at 768 MiB (a merge
+       whose estimate is past it with no deleted documents isn't planned with BP); plus a 128th of
+       the budget (each thread's per-term arrays) and 24 bytes a document (offsets, unit starts
+       and order, and one bias scratch across BP's threads);
      - the writer: up to 64 MiB in each of the five spill streams a segment writer grows side by
        side, never more than the data it writes, and for vector fields the HNSW graph (about
        `8m + 52` bytes a vector);
@@ -1095,7 +1099,10 @@ both with Elasticsearch 9.5.5's shapes, validation and state machines
   removed connector never holds it up), a woken waiter that doesn't take its slot within 30
   seconds loses its place, and a successful take, or a waiter dropped for no longer counting,
   wakes the next waiter, so slots that free together all find a taker. While every slot of its own is taken a
-  pending job isn't due (a slot freeing wakes the scheduler), and a sync running here isn't
+  pending job isn't due (a slot freeing wakes the scheduler). A cluster without a place in the
+  queue is due at once whatever the slots, since only its take queues it with a wake: refused
+  without one, it would wait for the 60-second look-again instead of the next free slot. A sync
+  running here isn't
   due again for its stale time (a long statement can outlast it). While
   one runs the cluster is pinned loaded (`Syncs::busy`), and every write it makes goes through
   the cluster, so a node that lost the cluster fails its next write and the sync stops there. A
@@ -1467,15 +1474,19 @@ search and indexing slow logs, in the dashboard's Performance tab and through
 - **Pushed out** (`search-control` `exports.rs`, the guide's "Push over OTLP"): a cluster's
   export sends its finished minutes (from the minute ring, as OTLP delta sums and histograms),
   its slow log rows (by row id) and its audit objects (by a watermark on their keys' time range,
-  and by line within one) to a collector over OTLP/HTTP. Each stream's read position is a row of
-  `search_export_streams`, claimed in a catalog write on the database's clock before a batch is
+  and by line within one) over OTLP/HTTP to each of its targets (at most 4 collectors, each a
+  base URL or one signal's URL used as is, with its own sealed headers; `search_export_targets`;
+  an export from before targets is moved to the `default` one at start). Each target's stream's
+  read position is a row of `search_export_target_streams`, so one collector failing holds only
+  its own batches, claimed in a catalog write on the database's clock before a batch is
   sent and moved only while the claim is still the sender's, so two nodes never send one batch
   and a restart or a takeover carries on from the last batch taken. Delivery is at least once: a
   node that stops between the send and its record sends the batch again once the 120 s claim
   lapses. It skips what's gone before it's sent: slow log entries past the newest 500, minutes
   past the ring's 24 hours, audit objects past the audit log's retention, and what came while a
   stream was off. Delivery runs on the cluster's owner after each metering pass, in a worker the
-  pass doesn't await, at most 45 s per cluster a pass; it reads the catalog and object storage
+  pass doesn't await, 8 clusters at a time with each cluster's targets side by side, at most 45 s per target a pass
+  (so a node makes at most 8 × 4 = 32 sends at once, each at most 10 s and 2 MiB); it reads the catalog and object storage
   only, so a sleeping cluster stays asleep. A refused batch, or one that can't be built, is held
   and retried threefold from `alert_retry`, or as a 429's or 503's `Retry-After` asks (a 413
   halves the batch first, down to one record); only the cluster's admin moves a stream past

@@ -1,4 +1,6 @@
 import { HorizonMark } from "@roll/brand";
+import { ProjectCrumb } from "@/components/workspace/project-crumb";
+import { useTitle } from "@/lib/use-title";
 import { ArrowLeft, GitBranch, KeyRound, Moon, Plus, RotateCcw, Trash2 } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useState } from "react";
@@ -114,8 +116,10 @@ export function RedisDatabase({ id }: { id: string }) {
     window.history.replaceState(null, "", t === "overview" ? window.location.pathname : `#${t}`);
   };
 
+  useTitle(db && `${db.name} · Redis`);
   const crumb = (
     <>
+      <ProjectCrumb kind="redis" refId={id} />
       <Link href="/app/redis" className="text-muted hover:text-fg">
         Redis
       </Link>{" "}
@@ -367,7 +371,7 @@ function Quickstart({ db }: { db: RedisDb }) {
       className="lg:col-span-3"
       aside={
         <div className="flex items-center gap-1">
-          <button onClick={() => setReveal((r) => !r)} className="px-1.5 text-[12px] text-subtle hover:text-fg">
+          <button onClick={() => setReveal((r) => !r)} className="min-h-6 px-1.5 text-[12px] text-subtle hover:text-fg">
             {reveal ? "Hide secrets" : "Show secrets"}
           </button>
           <CopyButton id="snippet" text={full} copied={copied} onCopy={copy} />
@@ -387,7 +391,7 @@ function Quickstart({ db }: { db: RedisDb }) {
           </button>
         ))}
       </div>
-      <pre className="min-h-56 flex-1 overflow-x-auto px-5 py-4 font-mono text-[12px] leading-relaxed text-muted">
+      <pre tabIndex={0} aria-label={`Quickstart: ${client}`} className="min-h-56 flex-1 overflow-x-auto px-5 py-4 font-mono text-[12px] leading-relaxed text-muted outline-none focus-visible:ring-2 focus-visible:ring-accent/60 focus-visible:ring-inset">
         {shown}
       </pre>
     </Panel>
@@ -526,7 +530,7 @@ function PointInTime({ db, value, onChange }: { db: RedisDb; value: number; onCh
             key={p.s}
             type="button"
             onClick={() => onChange(now() - p.s)}
-            className="rounded-full border border-line px-2.5 py-0.5 text-[11px] text-muted transition hover:border-line-2 hover:text-fg"
+            className="inline-flex min-h-6 items-center rounded-full border border-line px-2.5 py-0.5 text-[11px] text-muted transition hover:border-line-2 hover:text-fg"
           >
             {p.label}
           </button>

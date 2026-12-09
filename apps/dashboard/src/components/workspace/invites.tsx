@@ -6,7 +6,7 @@ import { orgsApi, type OrgInvite } from "@/lib/orgs-api";
 import { addOrg, loadOrgs } from "@/lib/org-scope";
 import { workspaceApi, type Invite } from "@/lib/workspace-api";
 import { loadWorkspace } from "@/lib/workspace-store";
-import { Monogram } from "../repo/avatar";
+import { Portrait } from "../repo/avatar";
 import { btn, Connecting, EmptyPanel, ErrorNote, panel, primary } from "../ui";
 
 const when = (ms: number) => new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
@@ -23,17 +23,29 @@ export function Invites({ token: linked, orgToken: orgLinked }: { token?: string
   const session = useSession();
   // The links' tokens, kept here and taken out of the address bar (and so out of history, a
   // screenshot or a shared URL) as soon as they're read.
-  const [token] = useState(linked);
-  const [orgToken] = useState(orgLinked);
+  const [token, setToken] = useState(linked);
+  const [orgToken, setOrgToken] = useState(orgLinked);
   useEffect(() => {
     if ((linked || orgLinked) && typeof window !== "undefined") window.history.replaceState(window.history.state, "", window.location.pathname);
   }, [linked, orgLinked]);
+  const signedIn = session.status === "signed_in";
+  const signedOut = session.status !== "loading" && !signedIn;
+  // Opened signed out, the link's invite waits in this tab while they sign in (sign-in comes back
+  // to this page without it), then is offered here once and forgotten.
+  useEffect(() => {
+    if (signedOut && (token || orgToken)) stashLink({ token, orgToken });
+    if (!signedIn || token || orgToken) return;
+    const kept = takeLink();
+    if (kept) {
+      setToken(kept.token);
+      setOrgToken(kept.orgToken);
+    }
+  }, [signedIn, signedOut, token, orgToken]);
   const [list, setList] = useState<Invite[] | null>(null);
   const [orgList, setOrgList] = useState<OrgInvite[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [joined, setJoined] = useState<Joined | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const signedIn = session.status === "signed_in";
 
   const load = useCallback(() => {
     workspaceApi.myInvites().then(setList, (e: Error) => setError(e.message));
@@ -88,14 +100,15 @@ export function Invites({ token: linked, orgToken: orgLinked }: { token?: string
         <p className="text-[13px] text-muted">Organisations and projects people have invited you to. Each invite is for you only.</p>
       </div>
       <ErrorNote error={error} />
-      {!signedIn && session.status !== "loading" && (
+      {signedOut && (
         <EmptyPanel>
           <span className="text-[13px] text-muted">
-            Sign in as the person the invite went to, then open its link again.{" "}
+            {token || orgToken ? "Sign in as the person the invite went to: it's here to accept when you're back." : "Sign in as the person the invite went to, then open its link again."}{" "}
             <Link href={`/signin?return_to=${encodeURIComponent("/app/invites")}`} className="text-accent">
               Sign in
             </Link>
           </span>
+          <span className="text-[12px] text-subtle">No roll account yet? roll is invite-only: ask whoever invited you to have roll&apos;s admins invite your address too.</span>
         </EmptyPanel>
       )}
       {joined && (
@@ -166,7 +179,7 @@ export function Invites({ token: linked, orgToken: orgLinked }: { token?: string
             <ul className="divide-y divide-line">
               {orgList.map((i) => (
                 <li key={i.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3 text-[13px]">
-                  <Monogram name={i.org_name} size={24} org />
+                  <Portrait name={i.org_name} size={24} org />
                   <span title={i.org_name} className="min-w-0 flex-1 truncate font-medium">
                     {i.org_name}
                   </span>
@@ -197,4 +210,25 @@ export function Invites({ token: linked, orgToken: orgLinked }: { token?: string
         ))}
     </div>
   );
+}
+
+/** A link's invite tokens, kept for this tab only while its person signs in. */
+const LINK_KEY = "roll.invite-link";
+function stashLink(link: { token?: string; orgToken?: string }) {
+  try {
+    sessionStorage.setItem(LINK_KEY, JSON.stringify(link));
+  } catch {
+    // Storage blocked: they open the link again after signing in, as the page says without it.
+  }
+}
+function takeLink(): { token?: string; orgToken?: string } | null {
+  try {
+    const raw = sessionStorage.getItem(LINK_KEY);
+    sessionStorage.removeItem(LINK_KEY);
+    const v = raw ? (JSON.parse(raw) as { token?: unknown; orgToken?: unknown }) : null;
+    const str = (x: unknown) => (typeof x === "string" && x ? x : undefined);
+    return v && (str(v.token) || str(v.orgToken)) ? { token: str(v.token), orgToken: str(v.orgToken) } : null;
+  } catch {
+    return null;
+  }
 }

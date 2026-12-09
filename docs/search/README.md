@@ -1083,6 +1083,11 @@ origins (browser search), once they're on main.
 | GET, DELETE | `/v1/search/clusters/{id}/alerts/{rule}` | one rule; deleting it drops what it still owed (204) |
 | POST | `/v1/search/clusters/{id}/alerts/{rule}/test` | answers 202 `{queued: [delivery ids]}`: a `search.alert.test` delivery per target, sent by the worker at once |
 | GET | `/v1/search/clusters/{id}/alerts/{rule}/deliveries` | the rule's newest 50 deliveries: `{deliveries: [{id, target, event, status, attempts, next_at, last_status, last_error, created_at, delivered_at}]}` |
+| GET | `/v1/search/clusters/{id}/export?target=` | the push over OTLP ([guides/metrics-prometheus-datadog.md](guides/metrics-prometheus-datadog.md), "Push over OTLP"): `{export, other_targets, targets, max_targets}`, `targets` every collector it pushes to (at most 4), each `{name, status, paused, url, exact, headers, streams: {metrics?, slowlog?, audit?: {state, last_success_at, last_error, last_error_at, failures, retry_at, records, bytes, rejected}}, made_by, created_at, updated_at, test}`, and `export` the one `target` names (`default` when none is given; `null` without it), `other_targets` how many besides it. `url` is the origin and path (never the query), `headers` the names (never the values). On every export route a query parameter other than `target` is 400 |
+| PUT | `/v1/search/clusters/{id}/export?target=` | sets or adds target `target` (`default` when none is given; a-z, 0-9 and -, at most 32): `{url, exact?, headers?, streams?}` → the read above. `exact`: `url` is one signal's endpoint, used as is, and `streams` are then `metrics` alone or `slowlog` and/or `audit`; else roll adds `/v1/metrics` and `/v1/logs`. A change that leaves `exact` or `streams` out keeps the target's (a new target: `false`, all three). `headers` (at most 8) are sealed and never answered; left out, the ones the target has stay on the same collector only (another scheme, host or port: 400). A stream turned on starts from now. 400 for a private address, credentials in the URL or bad streams; 409 for a fifth target. `admin` |
+| DELETE | `/v1/search/clusters/{id}/export?target=` | stops that target; its streams' places go with it, the other targets go on (204; 404 without it). `admin` |
+| POST | `/v1/search/clusters/{id}/export/test?target=` | one test record to that target's collector (a log record; a metric point when it sends metrics alone), sent by the worker at once (answers 202 `{queued, asked_at}`); its `test` shows the answer. 409 within 30 s of the last. `write` |
+| POST | `/v1/search/clusters/{id}/export/streams/{stream}/skip?target=` | the cluster admin moves that target's stream past the batch its collector refuses: `{target, stream, skipped, through}` (`skipped`: `null` for an audit object skipped unread); 409 when it holds none. Audited. `admin` |
 | GET | `/v1/search/clusters/{id}/remotes` | the remote clusters it holds credentials for: `{remotes: [{alias, cluster, cluster_id, key_id, minted, created_at, connected}]}` (never the key) |
 | PUT | `/v1/search/clusters/{id}/remotes/{alias}` | link another cluster of the same owner as remote `alias` (above): `{cluster, skip_unavailable?, access?}` or `{cluster, skip_unavailable?, api_key}` → `{alias, cluster, cluster_id, mode, proxy_address, key_id, minted, skip_unavailable?}`; 404 for a cluster the caller can't link to, missing or not. `admin` on both clusters for roll-access |
 | DELETE | `/v1/search/clusters/{id}/remotes/{alias}` | unlink: the remote's settings and credentials go, a key roll made is revoked (204) |
@@ -1979,13 +1984,16 @@ Ranked; the top item is in progress. Updated as work lands (the watchdog reads t
 Working order (2026-12-07; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
 on the watchdog's machine, are folded in):
 - **what the size ceiling's scale runs found** (gap 5; [benchmarks, "The scale runs"](../benchmarks/search.md#the-scale-runs-2026-12-07)):
-  - BP on the largest merges of a small node: since the merge memory keeps room for small
-    merges, a natural merge whose BP phase doesn't fit seven eighths of it is written in merge
-    order (448 MiB with a 4 GiB node budget, about 2M access-log documents; [benchmarks, "Small
-    merges beside a large one"](../benchmarks/search.md#small-merges-beside-a-large-one)).
-    Halve BP's forward index (built in two passes over the postings, 4 bytes a posting instead
-    of 8), or keep it on disk as Lucene's `BPIndexReorderer` does, and measure the largest
-    merges' query speed with and without BP;
+  - BP on the largest merges of a small node: BP's forward index is now built in two passes
+    over the postings, 4 bytes a posting instead of 10 in the reservation (#2169), so with a
+    4 GiB node budget BP fits merges of about 4.1M access-log documents in the 448 MiB a large
+    merge may reserve, where it fitted about 2M. Those merges now pay BP's price (about twice
+    the merge time); with BP the largest merge's filters and term queries are 15–20% faster,
+    and a date histogram over every document is 5% slower ([benchmarks, "BP's forward index at
+    half the cost"](../benchmarks/search.md#bps-forward-index-at-half-the-cost)). Left: a
+    natural merge past that is still written in merge order. Keeping the forward index on
+    disk, as Lucene's `BPIndexReorderer` does, would lift the limit, at the cost of reading
+    the index back on every iteration;
   - a cluster on the fleet ran one write at a time, so one tenant alone indexed 47,000 docs/s
     with half the node idle. Decided: writes are work-conserving (CPU is metered per request,
     so a tenant pays for what it uses). A cluster's write pool spans the node's writes' share,
@@ -1994,18 +2002,23 @@ on the watchdog's machine, are folded in):
     another, and their probe p99 is no worse. A quiet tenant's searches while another floods
     now share that CPU: p50 5 to 8-15 ms ([benchmarks, "Writes on idle CPU"](../benchmarks/search.md#writes-on-idle-cpu-2026-12-09)).
     Left: what keeps the last 1-1.6 threads idle in the flood (the clients or the one shard);
-  - a 4-shard top-10 search at full indexing speed takes twice a 1-shard one (p99 80 against
-    46 ms; the same at 20,000 docs/s). Measure the search pool's queue time there. Give bulk
-    preparation a pool of its own if the slices queue behind it (#1888's leftover);
   - the runs on S3 (the cold start at 4–10 GiB, the takeover download) wait for S3 credentials
     on the benchmark host (`ROLL_E2E_S3_BUCKET`); a local MinIO doesn't stand in for them;
 - what roll streams into search (#2063, gap 11) leaves: grants narrowed to one topic once roll
   streams names topics as resources; reads metered to the stream's owner (waking a sleeping
   cluster, the `search_link_stream` tool and the fleet and rolld tests are built);
 - what a cluster's metrics, slow logs and audit to the outside (#1954, #1972, #2044, gap 14)
-  leave: apps' `otlp` drains onto `roll-otlp` (roll apps'); an export to a second collector, or
-  metrics and logs to different URLs, which Datadog's agentless intakes need; billing an
-  export's CPU and egress (waits for the user's call on background CPU);
+  leave: apps' `otlp` drains onto `roll-otlp` (roll apps'); billing an export's CPU and egress
+  (waits for the user's call on background CPU). Up to 4 collectors per cluster, and a URL used
+  as is per signal with its own headers, are built (#2177). Left:
+  - OTLP's protobuf encoding for the export (it sends JSON only): Datadog's agentless
+    [logs intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/logs/) documents
+    only HTTP protobuf, so the guide sends logs to Datadog through its Agent or a Collector; its
+    [metrics intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/metrics/) takes
+    the JSON as it is;
+  - sharing batches between targets: each builds and encodes its own, and reads each audit
+    object, from its own cursors (a per-pass cache by stream, cursor and size, and of audit
+    objects by key, would make four targets in step cost one);
 - the [test-coverage.md](test-coverage.md) map's dashboard gaps, and a browser-level run of the
   search pages against a real rolld, as `scripts/agents-e2e.mjs` does for the agents (gap 10);
 - item 37 (Elasticsearch 9.6; [compatibility.md](compatibility.md#version-policy)): when 9.6.0
@@ -2029,6 +2042,15 @@ on the watchdog's machine, are folded in):
   change, and clusters an older roll gave hidden `.kibana*` indices (compatibility.md's OSD
   section has the one-line fix; roll can't tell which it hid itself).
 
+Landed 2026-12-08: searches first on the search pool (#1888's leftover; benchmarks, "Searches
+first on the pool"): with `_bulk` at full speed a 4-shard search's helper jobs waited 11–17 ms
+behind its work there in arrival order (`ROLL_PERF_POOL_FIFO`), now 3.7–5.0 ms, and the probe's
+p90 fell from 59–72 to 42 ms; with 8–16 searchers keeping the node busy they run 14–29% more
+searches a second, and indexing gives up 5–17% of its docs/s to them at the same CPU. Bulk
+preparation didn't get a pool of its own: held to one thread per core in total, it would cap
+indexing when nobody searches. The pool's queue time is counted by kind (`search-dev
+--stats-file`).
+
 Landed 2026-12-07: a large merge no longer stops small ones (an eighth of the merge memory kept
 for small merges, natural merges planned to fit the rest; at 34,000 docs/s, 13–41 segments where
 the stall reached 305, benchmarks "Small merges beside a large one"); the size ceiling's runs
@@ -2042,7 +2064,8 @@ allowlist (#1906); an app's Logs link reading its drains' cluster and stream (#1
 dashboard flow tests, a search coverage map and Restore to a moment's test and fix (#1944,
 #1955, gap 10); the cluster page's tabs grouped by job (#1949, #1964, gap 15); a version
 policy, measured against the 9.6 branch (#1973, gap 13); a cluster's metrics as a Prometheus
-scrape, pushed over OTLP through a shared `roll-otlp`, and both in the dashboard and
+scrape, pushed over OTLP through a shared `roll-otlp` to up to four collectors (metrics and logs
+to URLs of their own where an intake needs it), and both in the dashboard and
 `roll search export` (#1954, #1972, #2044, gap 14); roll streams into search through a
 `roll_stream` connector (#2063, gap 11).
 

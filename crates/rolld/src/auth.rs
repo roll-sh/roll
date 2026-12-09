@@ -82,6 +82,12 @@ pub const RULES: &[Rule] = &[
     // operator's token as its admin.
     Rule { route: "/v1/code", access: Access::Product("roll code: owners, tokens, public repos, signed webhooks, device login") },
     Rule { route: "/git", access: Access::Product("roll code's git smart HTTP: its tokens, public repos") },
+    // roll packages (docs/packages/README.md, "Auth"): `/v2` is the OCI registry with Docker's
+    // token flow (its own short-lived registry tokens, a roll token or an owner token as the
+    // password, public packages anonymously); `/v1/packages` takes a session, a roll token, an
+    // owner token, or nobody for public packages. Both decide every request themselves.
+    Rule { route: "/v2", access: Access::Product("roll packages' OCI registry: registry tokens, roll and owner tokens as passwords, public packages") },
+    Rule { route: "/v1/packages", access: Access::Product("roll packages: sessions, roll and owner tokens, public packages") },
     // roll apps' deploy hooks: the secret is the URL's last segment (`rlk_…`, a hash kept), for CI
     // and registries' webhooks that send no header; anything but a live hook is a 404, and each
     // deploy is in the service's activity with the caller's address (docs/apps/README.md).

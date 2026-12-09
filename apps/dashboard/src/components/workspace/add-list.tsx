@@ -1,7 +1,7 @@
 import { ChevronRight, ClipboardPaste, KeyRound, Search } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
-import { walkArrows } from "@/components/ui";
+import { walkArrows } from "@/components/menu-keys";
 import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
 import { TEMPLATES } from "@/lib/templates";
 import { CREATABLE, KIND_BLURB, KIND_LABEL, resourceKey, type ResourceView } from "@/lib/workspace-resources";
@@ -103,7 +103,7 @@ export function AddList({
                 key={t.id}
                 href={templateHref(t.id)}
                 title={`${t.blurb} · ${t.with}`}
-                className="rounded-md border border-line-2 px-1.5 py-0.5 text-[11.5px] text-muted transition-colors hover:border-line-3 hover:text-fg"
+                className="inline-flex items-center min-h-6 rounded-md border border-line-2 px-1.5 py-0.5 text-[11.5px] text-muted transition-colors hover:border-line-3 hover:text-fg"
               >
                 {t.name}
               </Link>

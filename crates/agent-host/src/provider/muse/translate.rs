@@ -323,7 +323,9 @@ impl Translator {
                 let quota = c.error.as_ref().and_then(|e| e.quota.as_ref());
                 if quota.is_some() || detail.as_deref().is_some_and(is_usage_limit) {
                     let resets = self.exhausted.iter().copied().chain(quota.and_then(|q| q.resets_at_ms).filter(|ms| ms.is_finite() && *ms > 0.0 && *ms <= LATEST_MS).map(|ms| ms as Millis));
-                    TurnEnd::Failed(usage_limit_message(resets.filter(|ms| *ms > usage::now()).max(), detail.as_deref()))
+                    let resets_at = resets.filter(|ms| *ms > usage::now()).max();
+                    out.push(Action::Event(ProviderEvent::PlanLimit { resets_at }));
+                    TurnEnd::Failed(usage_limit_message(resets_at, detail.as_deref()))
                 } else {
                     TurnEnd::Failed(detail.unwrap_or_else(|| "Muse turn failed.".into()))
                 }

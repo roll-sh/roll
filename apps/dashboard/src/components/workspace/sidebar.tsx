@@ -5,7 +5,7 @@ import { Link } from "@/components/link";
 import { requestSignIn } from "@/lib/code-token";
 import { hideAgents, showAgents, useAgentsSurface } from "@/lib/agents-surface";
 import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
-import type { WorkspaceProject } from "@/lib/workspace-api";
+import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
 import { loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
 import { projectInScope, useOrgs } from "@/lib/org-scope";
 import { formatUsd, type BillingSummary } from "@/lib/billing-api";
@@ -19,6 +19,7 @@ import { ActiveElevations, ElevationOfferNote } from "./elevation-notes";
 import { liveThreads, SidebarAgents, threadsOf, useAgents } from "./agents";
 import { openNewProject } from "./new-project-open";
 import { ProjectIcon } from "./project-icon";
+import { SidebarBots } from "../bots/sidebar-bots";
 
 const row =
   "flex items-center gap-2.5 rounded-lg border px-2 py-1.5 transition-colors duration-150 motion-reduce:transition-none";
@@ -26,11 +27,12 @@ const row =
 /**
  * The dashboard's sidebar: the nav (Agents is a row in it), the projects (their icons, what their
  * agents are doing, this month's spend; a project's repositories are on its canvas, so code has
- * no row of its own), the agents live right now, and the month's spend across
- * everything. Agents open over the page beside it, so the sidebar stays in reach; while they're
+ * no row of its own), the bots as teammates (each one's living head and what it's doing; a bot
+ * opens in the teammate panel beside the page), the agents live right now, and the month's spend
+ * across everything. Agents open over the page beside it, so the sidebar stays in reach; while they're
  * open theirs is the nav's current row, not the page's under them.
  */
-export function Sidebar({ onSearch }: { onSearch: () => void }) {
+export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void }) {
   const ws = useWorkspace();
   const pathname = useLocation({ select: (l) => l.pathname });
   const { open: agentsOpen } = useAgentsSurface();
@@ -44,7 +46,7 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
   return (
     <div className="flex h-full flex-col px-2.5 pt-3 pb-2.5">
       <div className="relative flex items-center gap-1.5 pb-2.5 pl-1.5">
-        <Link href="/app" aria-label="roll home" className="shrink-0 py-0.5">
+        <Link href="/app" aria-label="roll home" className="inline-flex items-center min-h-6 shrink-0 py-0.5">
           <MarkLogo size={17} />
         </Link>
         <span aria-hidden className="text-[13px] text-line-3 select-none">
@@ -54,7 +56,7 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
       </div>
 
       <button
-        onClick={onSearch}
+        onClick={(e) => onSearch(e.currentTarget)}
         className="mb-4 flex h-7 items-center gap-2 rounded-lg border border-line bg-fg/[0.015] px-2 text-[12px] text-subtle transition-colors hover:border-line-2 hover:text-muted"
       >
         <Search className="size-3.5" />
@@ -68,6 +70,7 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
       <AgentsLink open={agentsOpen} />
 
       <Projects pathname={pathname} covered={agentsOpen} />
+      <SidebarBots />
       <SidebarAgents />
 
       {billing.status === "ready" ? (
@@ -203,8 +206,21 @@ function AgentsLink({ open }: { open: boolean }) {
   );
 }
 
+/** The resource a page in the dashboard shows, from its address: a product's page for one of them. */
+export function resourceAt(pathname: string, stream?: string): { kind: ResourceKind; ref: string } | null {
+  const m = pathname.match(/^\/app\/(redis|nosql|search|storage|apps)\/([^/]+)\/?$/);
+  if (m) {
+    const kind = ({ redis: "redis", nosql: "nosql", search: "search", storage: "bucket", apps: "service" } as const)[m[1] as "redis" | "nosql" | "search" | "storage" | "apps"];
+    const ref = decodeURIComponent(m[2]);
+    return ["visit", "alerts"].includes(ref) && kind === "service" ? null : { kind, ref };
+  }
+  return pathname === "/app/streams" && stream ? { kind: "stream", ref: stream } : null;
+}
+
 /** `covered`: the agents are open over the page, so no project's row is the current one. */
 function Projects({ pathname, covered }: { pathname: string; covered: boolean }) {
+  const stream = useLocation({ select: (l) => (l.search as { stream?: unknown }).stream });
+  const here = resourceAt(pathname, typeof stream === "string" ? stream : undefined);
   const ws = useWorkspace();
   const { scope } = useOrgs();
   const projects = ws.projects.filter((p) => projectInScope(p, scope));
@@ -241,7 +257,8 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
         {ws.status === "loading" && <ProjectRowsSkeleton />}
         {projects.map((p) => {
           const base = `/app/projects/${p.id}`;
-          const inside = pathname === base || pathname.startsWith(`${base}/`);
+          // Its own pages, or the page of a resource it holds (a Redis database, a bucket, a service).
+          const inside = pathname === base || pathname.startsWith(`${base}/`) || (!!here && p.resources.some((r) => r.kind === here.kind && r.ref === here.ref));
           const active = !covered && pathname === base;
           const spend = spendOf(ws, p.resources);
           const staged = ws.staged[p.id] ?? [];

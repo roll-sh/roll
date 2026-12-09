@@ -409,6 +409,9 @@ pub type Vars = Vec<(String, String)>;
 /// What a test's page does as a screenshot run takes it: (preview, service, the run's variables).
 pub type OnShot = Box<dyn Fn(&str, &str, &Vars) + Send + Sync>;
 
+/// A flows' run the fake was asked for: preview, service, engine, flows' names.
+pub type FlowRunAsked = (String, String, Option<String>, Vec<String>);
+
 #[derive(Default)]
 pub struct FakeApps {
     /// Pages a screenshot run brings nothing back of (a page that broke without a word).
@@ -435,6 +438,8 @@ pub struct FakeApps {
     pub hooks: Mutex<HashMap<(String, String), Vars>>,
     /// The bypass secret's SHA-256 each service was last deployed with (roll apps' own copy).
     pub bypass: Mutex<HashMap<(String, String), Option<String>>>,
+    /// Whether each service's `pv-` environment was last deployed as a fork's code (`untrusted`).
+    pub untrusted: Mutex<HashMap<(String, String), bool>>,
     /// The `access` each service's `pv-` environment was last deployed with (roll apps' body).
     pub access: Mutex<HashMap<(String, String), Option<serde_json::Value>>>,
     /// Each preview's request log (newest first), and JSON answers by `<preview> <path>`.
@@ -550,6 +555,9 @@ pub struct FakeApps {
     pub states: Mutex<Vec<String>>,
     /// The flows each screenshot run was asked to replay, by preview.
     pub flows: Mutex<Vec<(String, Vec<roll_previews::flows::FlowRun>)>>,
+    /// Each flows' run: its preview, the service it ran as (`web@flows` on copies), its engine
+    /// (`None`: Chromium) and its flows' names.
+    pub flow_runs: Mutex<Vec<FlowRunAsked>>,
     /// The other browsers' run fails (no `browser:` pages come back).
     pub no_browsers: std::sync::atomic::AtomicBool,
     /// A page whose picture isn't `shot`'s, by its entry (`flow:checkout.1`).
@@ -578,6 +586,7 @@ impl Apps for FakeApps {
         self.hooks.lock().insert((t.preview.clone(), t.service.clone()), t.webhooks.clone());
         self.bypass.lock().insert((t.preview.clone(), t.service.clone()), t.bypass_sha256.clone());
         self.access.lock().insert((t.preview.clone(), t.service.clone()), t.apps_access());
+        self.untrusted.lock().insert((t.preview.clone(), t.service.clone()), t.untrusted);
         if self.still.load(Ordering::SeqCst) > 0 {
             self.still.fetch_sub(1, Ordering::SeqCst);
             return Err(roll_previews::ports::StillDeploying("building".into()).into());
@@ -774,6 +783,7 @@ impl Apps for FakeApps {
         self.states.lock().extend(opts.states.iter().map(|s| s.name.clone()));
         if !opts.flows.is_empty() {
             self.flows.lock().push((preview.to_string(), opts.flows.clone()));
+            self.flow_runs.lock().push((preview.to_string(), service.to_string(), opts.engine.clone(), opts.flows.iter().map(|f| f.name.clone()).collect()));
         }
         // On roll's runtime a run on a copy (`web@flows`) starts with what the engine gives it.
         let mut vars = Vars::new();

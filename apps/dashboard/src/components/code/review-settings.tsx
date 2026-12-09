@@ -8,7 +8,7 @@ import { btn, Connecting, input, primary, Switch } from "../ui";
 import { Sheet, type Run } from "./shared";
 
 const TOGGLES: { key: keyof ReviewRules; label: string; hint: string }[] = [
-  { key: "require_codeowners", label: "Code owners must approve", hint: "Each CODEOWNERS pattern a change touches needs one of its owners." },
+  { key: "require_codeowners", label: "Code owners must approve", hint: "Each CODEOWNERS pattern a pull request touches needs one of its owners." },
   { key: "count_ai_approval", label: "AI approvals count", hint: "roll's reviewer and review apps can satisfy the required approvals." },
   { key: "block_on_request_changes", label: "Block on requested changes", hint: "An open request for changes stops it landing." },
   { key: "dismiss_stale", label: "Dismiss stale approvals", hint: "A new revision needs approving again." },
@@ -127,7 +127,7 @@ export function ReviewSettingsPanel({ repo, writer, tick, busy, run }: { repo: R
         <div className="space-y-2">
           <div>
             <p className="text-[13px]">Auto-approve</p>
-            <p className="text-[11px] text-subtle">Changes that touch only these paths, or only comments and whitespace, need no human review.</p>
+            <p className="text-[11px] text-subtle">Pull requests that touch only these paths, or only comments and whitespace, need no human review.</p>
           </div>
           {rules.auto_approve.length === 0 && <p className="text-[12px] text-subtle">No rules.</p>}
           <ul className="space-y-2">
@@ -160,7 +160,7 @@ export function ReviewSettingsPanel({ repo, writer, tick, busy, run }: { repo: R
                   <button
                     type="button"
                     onClick={() => set("auto_approve", rules.auto_approve.filter((_, j) => j !== i))}
-                    className="p-1 text-subtle hover:text-fg"
+                    className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg"
                     aria-label="Remove rule"
                   >
                     <X className="size-3.5" />
@@ -182,7 +182,7 @@ export function ReviewSettingsPanel({ repo, writer, tick, busy, run }: { repo: R
               {busy === "review-settings" ? <span className="shimmer">Saving…</span> : "Save"}
             </button>
             {dirty && (
-              <button type="button" onClick={() => setRules(data.settings)} className="text-[12px] text-subtle hover:text-fg">
+              <button type="button" onClick={() => setRules(data.settings)} className="min-h-6 text-[12px] text-subtle hover:text-fg">
                 Reset
               </button>
             )}
@@ -191,7 +191,7 @@ export function ReviewSettingsPanel({ repo, writer, tick, busy, run }: { repo: R
       </form>
     </Sheet>
 
-    <Sheet title="From the repository" hint="Read from the default branch, never from the change being reviewed.">
+    <Sheet title="From the repository" hint="Read from the default branch, never from the pull request being reviewed.">
       <div className="space-y-5 px-5 py-4">
         <div>
           <p className="flex items-center gap-2 text-[13px]">

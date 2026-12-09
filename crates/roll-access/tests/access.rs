@@ -204,6 +204,7 @@ fn postgres() -> Router {
         .route("/v1/apps/services/{id}/links/{kind}/{ref}", axum::routing::put(|| async { axum::Json(json!({ "ok": true })) }))
         .route("/v1/apps/services/{id}/environments/{env}", axum::routing::put(|| async { axum::Json(json!({ "ok": true })) }))
         .route("/v1/apps/services/{id}/environments/{env}/redeploy", post(|| async { axum::Json(json!({ "ok": true })) }))
+        .route("/v1/apps/services/{id}/environments/{env}/volume/backups/{bid}/restore", post(|| async { axum::Json(json!({ "ok": true })) }))
         .route("/v1/apps/services/{id}/environments/{env}/domains/{host}/configure", post(|| async { axum::Json(json!({ "status": "active" })) }))
         .route("/v1/search/clusters/{id}/indices/{index}/search", post(|| async { axum::Json(json!({ "hits": [] })) }))
         .route("/v1/search/clusters/{id}/esql", post(|ext: axum::http::Extensions| async move { axum::Json(json!({ "index_scope": roll_auth::IndexScope::on(&ext).map(|s| s.0.clone()) })) }))
@@ -2342,6 +2343,58 @@ async fn the_audit_log_is_a_chain_roll_signs() {
     assert_eq!(db.read(|c| c.query_row("SELECT COUNT(*) FROM audit WHERE seq < 4", (), |r| r.get::<_, i64>(0))).unwrap(), 0);
 }
 
+/// The policy's caps per person (gap review 9: rate limits are per grant, so 20 tokens got 20 times
+/// the allowance): `max_tokens_per_person` refuses the token past it with a 409 counted in the write
+/// that makes it, `max_rate_per_minute` refuses a token asked for with more (a consent gets it set),
+/// and grants made before either keep working while the checkup names them.
+#[tokio::test(flavor = "multi_thread")]
+async fn caps_per_person_hold_new_grants_and_the_checkup_names_old_ones() {
+    let d = Daemon::new(50);
+    d.people.add("usr_ana", "ana");
+    let read = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }]);
+    let make = |rate: Value| d.as_user("usr_ana", Method::POST, "/v1/access/tokens", Some(json!({ "name": "t", "rules": read, "rate_per_minute": rate })));
+    let mut hers = Vec::new();
+    for _ in 0..4 {
+        let (s, made) = make(Value::Null).await;
+        assert_eq!(s, StatusCode::CREATED, "{made}");
+        hers.push(made["grant"]["id"].as_str().unwrap().to_string());
+    }
+    for bad in [json!({ "max_tokens_per_person": 0 }), json!({ "max_tokens_per_person": 101 }), json!({ "max_rate_per_minute": 0 })] {
+        assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(bad)).await.0, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "max_tokens_per_person": 3, "max_rate_per_minute": 60 }))).await.0, StatusCode::OK);
+
+    // Past the count: refused, naming the cap and how many she has.
+    let (s, e) = make(json!(60)).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{e}");
+    assert!(e["error"].as_str().is_some_and(|m| m.contains("at most 3") && m.contains("you have 4") && m.contains("revoke")), "{e}");
+    // Her old tokens still work; the checkup names each one's rate, and the least used one to revoke.
+    assert_eq!(d.as_user("usr_ana", Method::PATCH, &format!("/v1/access/tokens/{}", hers[3]), Some(json!({ "name": "renamed" }))).await.0, StatusCode::OK);
+    let (_, checkup) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
+    let over = |id: &str| checkup["tokens"].as_array().unwrap().iter().find(|c| c["grant"]["id"] == json!(id)).and_then(|c| c["findings"].as_array().unwrap().iter().find(|f| f["kind"] == "over_cap").map(|f| f["fix"].as_str().unwrap().to_string()));
+    let mut fixes: Vec<_> = hers.iter().map(|id| over(id)).collect();
+    fixes.sort();
+    assert_eq!(fixes, [Some("limit_rate".to_string()), Some("limit_rate".into()), Some("limit_rate".into()), Some("revoke".into())], "one to revoke (she's one over), every one's rate: {checkup}");
+
+    // Under the count: the rate is held to the cap, on a new token and a changed one.
+    for id in &hers[..2] {
+        assert_eq!(d.as_user("usr_ana", Method::DELETE, &format!("/v1/access/tokens/{id}"), None).await.0, StatusCode::OK);
+    }
+    for rate in [Value::Null, json!(61)] {
+        let (s, e) = make(rate).await;
+        assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().is_some_and(|m| m.contains("at most 60 requests a minute")), "{s} {e}");
+    }
+    assert_eq!(d.as_user("usr_ana", Method::PATCH, &format!("/v1/access/tokens/{}", hers[2]), Some(json!({ "rate_per_minute": null }))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(make(json!(60)).await.0, StatusCode::CREATED);
+    // A consent isn't refused: its connection gets the cap.
+    assert_eq!(d.as_user("usr_ana", Method::DELETE, &format!("/v1/access/tokens/{}", hers[2]), None).await.0, StatusCode::OK);
+    let (_, client) = d.call("", Method::POST, "/v1/access/oauth/register", Some(json!({ "client_name": "Cursor", "redirect_uris": ["http://127.0.0.1:43113/cb"] }))).await;
+    let consent = json!({ "client_id": client["client_id"], "redirect_uri": "http://127.0.0.1:43113/cb", "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "rules": read });
+    assert_eq!(d.as_user("usr_ana", Method::POST, "/v1/access/oauth/authorize", Some(consent)).await.0, StatusCode::OK);
+    let connection = d.access.store.live_of_user("usr_ana").unwrap().into_iter().find(|g| g.kind == "oauth").unwrap();
+    assert_eq!(connection.rate_per_minute, Some(60));
+}
+
 /// A person's token that reaches what the policy has an admin approve waits for one (GitHub's
 /// organization approval of fine-grained tokens): it doesn't work, says why, and only an admin
 /// decides; widening an approved one waits again.
@@ -3106,6 +3159,10 @@ async fn approvals_can_be_remembered() {
     let (_, asked) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{apr}"), None).await;
     assert_eq!((asked["action"].as_str(), asked["environment"].as_str()), (Some("reveal"), Some("production")), "{asked}");
     assert_eq!(d.call(&dev, Method::PUT, "/v1/apps/services/svc_a/environments/dev2", Some(json!({}))).await.0, StatusCode::OK);
+    // So is restoring another environment's volume backup: its data (a template's users) comes too.
+    let (restorer, _) = d.token(json!([{ "product": "apps", "resources": "*", "environments": ["dev", "dev2"], "actions": { "delete": "allow", "reveal": "allow" } }]), json!({})).await;
+    let (s, e) = d.call(&restorer, Method::POST, "/v1/apps/services/svc_a/environments/dev2/volume/backups/bk_a/restore", Some(json!({ "from": "production" }))).await;
+    assert_eq!((s, e["needs"]["action"].as_str()), (StatusCode::FORBIDDEN, Some("reveal")), "{e}");
     // Secrets' promote names where it copies from in the query: the same rule.
     let (promoter, _) = d.token(json!([{ "product": "secrets", "resources": "*", "environments": ["development", "staging"], "actions": { "write": "allow", "reveal": "allow" } }]), json!({})).await;
     let promote = |from: &'static str| {

@@ -18,11 +18,11 @@ pub const SCAN_BATCH: usize = 200;
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Finding {
     /// `suspended`, `pending`, `unapproved`, `review_due`, `everything`, `refused_identity`,
-    /// `never_expires`, `secret_client`, `unused`, `narrower`, `roams` or `no_sponsor`.
+    /// `never_expires`, `secret_client`, `unused`, `narrower`, `roams`, `over_cap` or `no_sponsor`.
     pub kind: &'static str,
     /// In words, for the person.
     pub why: String,
-    /// What fixes it: `tighten`, `expire`, `revoke`, `limit_addresses`, `rotate_client` (to a key
+    /// What fixes it: `tighten`, `expire`, `revoke`, `limit_addresses`, `limit_rate`, `rotate_client` (to a key
     /// or CI's own identity), `rotate_identity` (to a CI identity that names one project or
     /// repository), `approve` (an admin's decision on a person's pending token), `resume`,
     /// `confirm` (its sponsor's review) or `sponsor` (an admin names who answers for it).
@@ -38,12 +38,26 @@ pub struct Seen {
     pub machine: Option<Machine>,
     /// Its access review is due (the policy's `reviews`; docs/permissions.md, "Access reviews").
     pub review_due: bool,
+    /// Past the policy's caps per person (docs/permissions.md, "Caps per person"), which hold only
+    /// grants made or changed after them: nothing is refused, the checkup names it.
+    pub over: Over,
+}
+
+/// How a grant is past the policy's caps per person ([`Seen::over`]).
+#[derive(Default)]
+pub struct Over {
+    /// The policy's `max_rate_per_minute`, when it has no rate limit or a higher one.
+    pub rate: Option<u32>,
+    /// The policy's `max_tokens_per_person` and how many its person holds, when they hold more and
+    /// it's one of those they used least lately (as many as they're over by).
+    pub count: Option<(u32, i64)>,
 }
 
 /// The findings that are their own news: roll alerts them itself when they happen (`suspended`,
-/// `review_due`), or they'd be news about every old token at once (`no_sponsor`), so the hourly
+/// `review_due`), or they'd be news about every old token at once (`no_sponsor`, and `over_cap`
+/// when an admin sets a cap), so the hourly
 /// look at the checkup (`Access::checkup_alerts`) leaves them out.
-pub const NOT_NEWS: [&str; 3] = ["suspended", "review_due", "no_sponsor"];
+pub const NOT_NEWS: [&str; 4] = ["suspended", "review_due", "no_sponsor", "over_cap"];
 
 /// A machine client, as the checkup sees it.
 pub struct Machine {
@@ -109,6 +123,17 @@ pub fn findings(g: &Grant, seen: &Seen, now: i64) -> Vec<Finding> {
     }
     if seen.networks >= ROAMING && g.ip_allow.is_empty() {
         out.push(Finding { kind: "roams", why: format!("it's been used from {} networks, with no address limit", seen.networks), fix: "limit_addresses" });
+    }
+    // Past a cap the policy set after it was made: a rate to lower, or one of its person's least
+    // used tokens to revoke.
+    let rate = seen.over.rate.map(|cap| match g.rate_per_minute {
+        Some(r) => format!("it may make {r} requests a minute, more than roll's policy now allows a token ({cap})"),
+        None => format!("it has no rate limit, and roll's policy now limits a token to {cap} requests a minute"),
+    });
+    let count = seen.over.count.map(|(cap, n)| format!("its person holds {n} tokens and connections, more than roll's policy now allows ({cap}), and it's one of those they used least lately"));
+    if rate.is_some() || count.is_some() {
+        let fix = if count.is_some() { "revoke" } else { "limit_rate" };
+        out.push(Finding { kind: "over_cap", why: rate.into_iter().chain(count).collect::<Vec<_>>().join("; "), fix });
     }
     // No person owns it and nobody answers for it (docs/permissions.md, "Sponsors").
     if g.sponsorable() && g.sponsor.is_none() {

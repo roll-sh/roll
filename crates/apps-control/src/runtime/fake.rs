@@ -286,6 +286,9 @@ impl Fake {
     }
 
     fn pinned(&self, image: &str) -> String {
+        if image.contains('@') {
+            return image.to_string();
+        }
         let digest = self.tags.lock().get(image).cloned().unwrap_or_else(|| format!("sha256:{}", "0".repeat(64)));
         format!("{image}@{digest}")
     }

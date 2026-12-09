@@ -149,7 +149,7 @@ async fn queue_positions_are_unique_across_nodes() {
                         .map(|k| {
                             let i = (k + t * 7) % CHANGES;
                             let lane = if i.is_multiple_of(5) { Lane::Urgent } else { Lane::Normal };
-                            let e = code.db.enqueue(&format!("qe_{t}_{i}"), &repo, &format!("ch_{i}"), lane, Some("agent")).unwrap();
+                            let e = code.db.enqueue(&format!("qe_{t}_{i}"), &repo, &format!("ch_{i}"), lane, Some("agent"), None).unwrap();
                             (e.change_id, e.id, e.seq)
                         })
                         .collect::<Vec<_>>()

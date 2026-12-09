@@ -89,7 +89,7 @@ export function SearchForm({
           onClick={() => setRegex((r) => !r)}
           aria-pressed={regex}
           title="Regular expression"
-          className={`rounded p-0.5 transition ${regex ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"}`}
+          className={`min-h-6 min-w-6 rounded p-0.5 transition ${regex ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"}`}
         >
           <Regex className="size-3.5" />
         </button>
@@ -154,8 +154,8 @@ export function CodeSearch({
       {error && <p className="text-[12px] text-danger">{error}</p>}
       {query && result && !loading && (
         <div className="space-y-3">
-          <SearchResults repo={repo} result={result} query={query} defaultBranch={defaultBranch} what={rev ? "this change" : undefined} />
-          <button type="button" onClick={() => (setQuery(null), setResult(null))} className="text-[12px] text-subtle hover:text-fg">
+          <SearchResults repo={repo} result={result} query={query} defaultBranch={defaultBranch} what={rev ? "this pull request" : undefined} />
+          <button type="button" onClick={() => (setQuery(null), setResult(null))} className="min-h-6 text-[12px] text-subtle hover:text-fg">
             Clear search
           </button>
         </div>

@@ -35,14 +35,15 @@ impl Engine {
         };
         // This page's entries, as screenshot runs keep them.
         let mine = |key: &str| -> bool {
+            // A flow's checkpoints, in every engine, are the page of the service it replays on.
+            if let Some((name, _)) = crate::flows::flow_entry(key) {
+                return flows.iter().any(|f| f.name == name && f.page == path && f.from.service.as_deref().map_or(first, |s| s == service));
+            }
             if !first {
                 return key.strip_prefix(service).and_then(|k| k.strip_prefix(':')) == Some(path);
             }
             if path == "/" && (key.starts_with('@') || key.starts_with("mode:") || key.starts_with("browser:")) {
                 return true;
-            }
-            if let Some((name, _)) = crate::flows::flow_entry(key) {
-                return flows.iter().any(|f| f.name == name && f.page == path);
             }
             match key.strip_prefix("state:") {
                 Some(name) => states.iter().any(|s| s.name == name && s.page.split('?').next() == Some(path)),

@@ -38,8 +38,16 @@
   rolls out (`SETTLE_FLOOR`, #1626), so those minutes are evaluated before the bake starts.
 - **Open tabs survive deploys** (#1385): each image carries the last 10 builds' dashboard assets,
   a miss under `/assets/` is a 404 nothing caches (`no-store`, Cloudflare `BYPASS`), and a tab
-  whose chunk still fails to load reloads once. During a roll a node of the older build doesn't
-  have the newer build's chunks yet: such a miss reloads the tab.
+  whose chunk still fails to load reloads once.
+- **Pages of the new build during a roll.** A node of the older build never had the newer
+  build's chunks, so a page from the canary (or a replaced node) whose chunks reached an old node
+  sat on its skeletons (2026-12-09 14:36, roll-cloud:552: 15 dashboard 404s in two minutes). Now
+  `deploy.sh push` uploads every build's own assets to `s3://roll-cloud-data-<account>/dashboard/assets/`
+  before anything rolls, and a node answers a local miss from there ("Deploys", step 1). Until
+  the stack update that gives the dashboard container `ROLL_DASHBOARD_ASSETS_BUCKET` and the deploy
+  role its `dashboard/*` rights, deploys skip the upload and say so. A page whose entry or
+  stylesheet still doesn't arrive asks once more, then reloads once a minute, then says so
+  (apps/dashboard/src/lib/boot-guard.ts).
 - **Agent sandboxes run on agent37** since 2026-11-30 18:50 UTC: a stack update of the
   template then live plus `Agent37Template=roll-agent-sandbox` (agent37's template, revision 1,
   from `deploy/agent/Dockerfile`'s runtime stage with an amd64 `roll`), its key in
@@ -58,6 +66,14 @@
   wait out instances without a node or settle the canary first.
 - **Later:** roll apps on the fleet needs stack resources of its own (docs/apps/README.md, "On the
   fleet").
+- **Builds took 29 minutes whatever changed** (2026-12-09, 4b5ed8475): roll's other crates 7
+  minutes, then 16.5 on rolld's link, thin LTO over the whole 1.7M-line binary, then 2.5 exporting
+  the image and its cache. Now the `fleet` profile has no LTO, and `deploy.sh build` compiles rolld
+  outside Docker with sccache, its objects in the stack's `BuildCacheBucket`, so a build compiles
+  only the crates a commit changed and those depending on them; the image takes that binary
+  (`rolld-prebuilt`). A commit that changes nothing the image is built from (docs, workflows) gets
+  the last image that did (`inputs-<hash>` in ECR) and deploys nothing (`deploy.sh unchanged`).
+  Needs the stack update that adds the bucket; until then `build` compiles without the cache.
 - **Builds OOM-killed** (2026-12-01, 84c3d7624 and d84eac2af, issue #1561): rustc compiling
   rolld itself as one codegen unit (release's `codegen-units = 1`, thin LTO) outgrew the 16 GB
   arm64 runner and was SIGKILLed about 10 minutes into that crate (`ResourceExhausted`, exit 102);
@@ -205,6 +221,11 @@ Every later `aws cloudformation deploy` of the stack takes the same `--s3-bucket
   `https://api.<Domain>/v1/code/github/callback`) once `roll-cloud/github-app-client-secret` holds
   the App's client secret. `GET https://api.<Domain>/v1/code/github` then says `configured` and
   `user_auth`.
+- roll's Slack app, Rollie (docs/code/chatops.md, "Rollie's manifest"), is off until
+  `SlackClientId` is set: first put the app's client secret in `roll-cloud/slack-client-secret` and
+  its signing secret in `roll-cloud/slack-signing-secret`. Its OAuth redirect is
+  `https://api.<Domain>/v1/code/chat/slack/oauth` (the edge sets `ROLL_CODE_PUBLIC_URL` to
+  `https://api.<Domain>`).
 
 Read the outputs:
 
@@ -298,6 +319,23 @@ touches the other's records. The global names (`roll.sh`, `api.roll.sh`, `git.ro
 
 From now on every merge to `main` deploys.
 
+## Mail
+
+Sign-in codes and invites go out through SES from the stack's domain (docs/accounts.md, "Mail").
+The stack makes the domain an SES identity whether or not mail is on, so the slow parts can
+finish first; mail itself turns on with `MailFrom`.
+
+1. Put the records from the outputs in the domain's DNS (DNS only, not proxied):
+   `MailDkimRecords` (three CNAMEs for Easy DKIM) and `MailFromRecords` (an MX and an SPF TXT on
+   `mail.<Domain>`, the MAIL FROM domain bounces come back to). SES checks them by itself:
+   `aws sesv2 get-email-identity --email-identity <Domain>` then says
+   `VerifiedForSendingStatus: true` and `MailFromAttributes.MailFromDomainStatus: SUCCESS`.
+2. A new AWS account's SES is in the sandbox: it sends only to verified addresses, 200 a day.
+   Once the domain is verified, ask for production access (`aws sesv2 put-account-details`, mail
+   type `TRANSACTIONAL`, or the SES console). AWS reviews the request by hand, usually within a
+   day; `aws sesv2 get-account` reads its status.
+3. Turn mail on with a stack update that sets `MailFrom` (e.g. `roll <noreply@roll.sh>`).
+
 ## Deploys
 
 Every merge to `main` runs `.github/workflows/deploy.yml`. It runs one deploy at a time; a newer
@@ -305,7 +343,13 @@ merge waits. The job:
 
 1. Builds the image for linux/arm64 on an arm64 runner and pushes it to ECR as `<commit sha>`,
    and roll's `fetch` image as `fetch-<commit sha>`. Layers are cached in the `roll-cloud-cache`
-   repository.
+   repository. Then it uploads the build's own dashboard assets to the data bucket under
+   `dashboard/assets/`, with `dashboard/builds/<sha>` listing them, written last. While the
+   build rolls, a node still on the older build serves a newer page's chunks from there (the
+   dashboard server fetches the one object with the task role, cached for good only when found:
+   `apps/dashboard/assets.mjs`); an image only carries older builds' assets. The deploy checks the
+   list is there before the canary, and uploads it from the image in ECR if not (a tag deployed by
+   hand, or one whose list is 25 days old: the bucket forgets `dashboard/` after 30 days).
 2. **Canary.** Registers a new task definition revision with the new image and scales
    `rolld-canary` to 1. The capacity provider adds an instance for it. One node of the new version
    joins the fleet and takes its share.
@@ -324,7 +368,7 @@ to 0.
 By hand, with credentials for the stack:
 
 ```sh
-deploy/cloud/deploy.sh push <sha>       # build and push (skipped if the tag exists)
+deploy/cloud/deploy.sh push <sha>       # build and push (skipped if the tag exists), then its dashboard assets
 deploy/cloud/deploy.sh deploy <sha>     # canary, bake, roll
 deploy/cloud/deploy.sh rollback         # put back the revision the last deploy replaced
 deploy/cloud/deploy.sh current          # the tag the fleet runs

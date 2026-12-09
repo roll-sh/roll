@@ -21,8 +21,8 @@ pub(crate) mod defs;
 pub(crate) mod engine;
 pub mod filter;
 pub mod registry;
-mod schedule;
-mod steps;
+pub(crate) mod schedule;
+pub(crate) mod steps;
 pub(crate) mod store;
 pub mod template;
 pub(crate) mod triggers;
@@ -46,6 +46,7 @@ pub(crate) fn register_integrations(code: &std::sync::Arc<Code>) {
     crate::chatops::register(code);
     crate::agents::linear::register(code);
     crate::trackers::jira::register(code);
+    crate::bots::turn::register(code);
 }
 
 /// Call tokens (one API call of a step, as its automation) start with this.
@@ -62,6 +63,9 @@ pub struct Automations {
     pub(crate) wake: Arc<tokio::sync::Notify>,
     /// The engine runs on this node.
     pub(crate) started: AtomicBool,
+    /// The engine waits for [`Code::release_automations`] (rolld, until it has wired the orgs,
+    /// the gate and secrets in: a run read before that would see a person reach nothing).
+    pub(crate) deferred: AtomicBool,
     /// Runs being worked on here.
     pub(crate) working: Mutex<HashSet<String>>,
     /// Owners kicked lately (their lease holder works on them).
@@ -106,7 +110,16 @@ impl Code {
         let hash = crate::hash_token(token);
         let Some((owner_id, name)) = store::token(self.db.sql(), &hash)? else { return Err(Error::Unauthorized) };
         let Some(o) = self.db.owner_by_id(&owner_id)? else { return Err(Error::Unauthorized) };
-        Ok(Caller::Owner { id: o.id, name: o.name, token: name, orgs: Default::default() })
+        // `agent:<run_as>` is the owner's bot of that handle (docs/code/bots.md §4.1): an
+        // unattended run, so the bot's own access (and, for a personal bot, its person's).
+        let bot = match name.strip_prefix("agent:") {
+            Some(h) => {
+                let b = crate::bots::bot_by_handle(self.db.sql(), &o.id, h)?.ok_or_else(crate::bots::bot_deleted)?;
+                Some(self.bot_caller(&o.id, &b.id, None)?)
+            }
+            None => None,
+        };
+        Ok(Caller::Owner { id: o.id, name: o.name, token: name, orgs: Default::default(), bot })
     }
 
     fn automation_client(&self) -> std::result::Result<reqwest::Client, HttpError> {
