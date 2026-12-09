@@ -3784,6 +3784,46 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A sorted DISTINCT's and a set operation's sorts under their columns' collations: the default path level (2026-12-09, agent 361)
+
+HANDOFF "A sorted DISTINCT's and a set operation's sorts order each column under its collation" has the
+change (a correctness fix, measured for what it costs the columns it doesn't concern). Plain dist builds
+(`tools/dist.sh`): **b41** = origin `50fa100ecc`, **n43** = `49e6479754` (cand/a361-22); **n42** = `d88a701170`,
+the candidate before its default path got its fixed key back.
+
+### Sorts of default-collation text (M user instructions of the server a statement; `pinstr.sh`, perf stat around three runs, two readings each)
+
+`a361m_t`: 1,000,000 rows, `s` an md5 text (all distinct), `k` a text of 1,000 values; hashing off, work_mem
+256MB, no workers.
+
+| | b41 | n42 | n43 | b41 -> n43 |
+|---|---|---|---|---|
+| `SELECT DISTINCT s` (1M distinct) | 5,875.12, 5,875.11 | 5,875.16, 5,875.16 | 5,875.14, 5,875.15 | +0.00% |
+| `SELECT DISTINCT k` (1,000 values) | 4,943.94, 4,943.83 | 4,943.96, 4,943.95 | 4,943.85, 4,943.84 | -0.00% |
+| `s ... UNION s ...` (two sets of 500k) | 11,270.26, 11,270.18 | 11,309.62, 11,309.56 | 11,267.33, 11,267.33 | -0.03% |
+
+The collation is looked up once a column a sort (`agg::coll_lt` where the keys are built), never a row. The
+sorted DISTINCTs go through `UniqueNode` (its keys had the column's type already). The UNION sorts in
+`sort_rows_by`: with a key a column read in the comparison (n42) it cost +0.35%, about 2 instructions a
+comparison (the key loaded, its `using` and direction tested, where one fixed key had been folded in). n43
+picks the comparison once a sort: the old closure with its fixed key when no column has an order of its own,
+the keyed one otherwise.
+
+### Level checks, b41 / n43
+
+TPC-H SF1, the 22 (lane C; b41 seven passes, n43 five; hashes equal in every pass; the plan lines file, 582
+lines of EXPLAIN with costs: every line the same):
+
+| | b41 -> n43, G user instructions |
+|---|---|
+| sum of the 22 | 65.335 -> 65.337 (+0.00%) |
+| largest moves | q11 +0.09%, q21 -0.07%, q18 +0.06% (b41 13.883 to 13.887 over its passes, n43 13.883 to 13.910; n42, the same code on q18's path, 13.884 and 13.886), q07 +0.04%, q13 -0.04% (b41 3.502 to 3.537, n43 3.503 to 3.549: its two levels) |
+
+Point select, pipelined (instructions a statement, five readings): prepared b41 25,851 to 25,854, n43 25,850
+to 25,856; planned each time b41 43,083 to 43,090, n43 43,085 to 43,093 (one server start each). Agent 362's
+join (M instructions; four readings): no workers 8,252.1 (8,259.2 once) both; two workers, work_mem 4MB b41
+6,958.4 to 6,959.8, n43 6,956.7 to 6,959.0; two workers, 1MB b41 7,111.8 to 7,114.3, n43 7,112.5 to 7,113.8.
+
 ## Planning time, fourth part: the plain dist builds, and what a run of the planning statements costs (2026-12-09, agent 361)
 
 HANDOFF "Planning time, fourth part: a WHERE's way down a FROM list without column lists or unneeded pairs;
@@ -3817,6 +3857,9 @@ chain-of-nine run on n38 (13,000 samples): `sql::expr::eval_here` 33.3%, `exec::
 `exec::eval_all` 14.2%, Value drops 10.8%, `AggNode::run` 5.8%, `HashJoinNode::step` 3.9%, `ProjectNode::next`
 2.4%: a 21-column projection of NULLs made and dropped for each of the top join's 294,738 rows under a
 count(*) (HANDOFF; with agent 360).
+
+The star of eight's run, split: of its 99.6 M, planning (the join search) is 74.6 M, 1.07 times PostgreSQL
+18.6's 70.06 M, and execution 25 M against PostgreSQL's about 5 M of 75.2 M.
 
 ### Where an EXPLAIN of the chain of nine goes (n38; `perf script` stacks, 4,583 samples of 2,400 EXPLAINs)
 

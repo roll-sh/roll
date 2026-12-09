@@ -26881,6 +26881,134 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A sorted DISTINCT's and a set operation's sorts order each column under its collation (agent 361)
+
+Two EXPLAIN lines agent 362 found on a column of a deterministic ICU collation (`Sort Key: y` for PostgreSQL's
+`Sort Key: y COLLATE "en-x-icu"` under a DISTINCT's Sort and a UNION's Merge Append) were the visible end of
+three things: the rows' order, the label, and a plan shape the label hid. cand/a361-22, built on cand/a362-29's
+`agg::coll_lt`, two commits: the sorts, and the guard below.
+
+**What it was.** The Sort PostgreSQL puts under a Unique or a SetOp sorts a column of a collation of its own
+under that collation, and an enum by its labels' places. roll's sorted DISTINCT, UNION, INTERSECT and EXCEPT
+sorted every column by its bytes and an enum by its labels' text (`happy, ok, sad` for `sad, ok, happy,
+angry`): the rows came out in another order than PostgreSQL's. EXPLAIN named the key bare, and because the
+Unique's order was named without its collation, an ORDER BY of the same column above it (named with it) did
+not match: `SELECT DISTINCT y FROM t ORDER BY y` showed, and ran, a Sort over a Unique over a Sort where
+PostgreSQL has the Unique over one Sort, and `ORDER BY y DESC` did not lead the DISTINCT's sort.
+
+**What changed.**
+
+- The rows' order (`exec/nodes.rs`, agent 360's file, its OK): `sort_rows_by`, the sort of a DISTINCT's and a
+  set operation's output, gets the node's plan and builds a key a column with `agg::coll_lt` (agent 362's,
+  its OK: the column's "<" under its collation where that doesn't sort by bytes, an enum's own "<"), asked
+  once a column a sort; its four callers pass the plan they have. `UniqueNode::of`, the streamed path of a
+  sorted DISTINCT, builds its keys the same way (agent 360's condition: the two paths get the same keys, so
+  one DISTINCT can't order two ways). A set operation's column types are its first arm's (`col_types` of a
+  SetOp is empty). By line in the hand-in.
+- A set operation's collation (`binder/optimize.rs` `output_collation`, its SetOp arm): of its arms' by
+  select_common_collation's rule (`setop_collation`, `common_collation`), not its first arm's: a written
+  COLLATE beats a column's collation, a column's own beats the default (a literal's, a column of the
+  default), whichever arm has it; INTERSECT's arms may also have been swapped by the planner. `y UNION
+  'x'::text`, `'x'::text UNION y`, `y UNION y COLLATE "C"`, a default column with a collated one: seven
+  orders that followed the first arm.
+- EXPLAIN (`explain.rs`): `sort_collated` / `sort_collated_arms` name a DISTINCT's and a set operation's
+  own sort keys with their collation where that isn't the type's default (show_sortorder_options), in the
+  DISTINCT's arm (the keys it sorts itself) and the three set-operation sites (the Unique's Sort, the Merge
+  Append and its arms' sorts, the SetOp's inputs). The nodes' orders carry the same names, so an ORDER BY of
+  the column above reads the Unique's order and no second Sort is planned or run.
+- `paths.rs` `ordered_distinct` (an ORDER BY leading the DISTINCT's sort, transformDistinctClause) accepts
+  a key ordered under its column's own collation (it refused any key with a `using`), and the keys it adds
+  for the other columns order under theirs (`column_lt`).
+
+- The guard of cand/a361-20 goes (`exec/pghash.rs` `note_order_grouping`, the second commit): a grouping
+  under an ORDER BY kept its node's own form when a key was under a nondeterministic collation, because run
+  sorted, as its plan has it, the sort of its input compared without the key's collation ('ABC' shown for
+  'abc'). That sort orders its keys under their collations since cand/a362-29, so the grouping takes its
+  plan's form for such a key too: golden a2_grouping_misc's `SELECT x, count(*) FROM a2_g3ci GROUP BY x HAVING
+  x IN ('abc', 'def') ORDER BY 1` (a GroupAggregate over a Sort in PostgreSQL 18.6) runs so and shows 'abc'.
+
+**Whose lines, and their OKs.** `exec/nodes.rs` is agent 360's: `sort_rows_by` (its signature, the keys it
+builds, the comparison picked once a sort, its four call sites) and `UniqueNode::of`'s keys, +48 -14, sent
+by line and OK'd (the keys, then the picked comparison) on one condition, kept: the streamed Unique and the
+sort-whole path get the same keys (a golden case through each, and an enum through a UNION and a sorted
+DISTINCT for the keyed comparison's other kind of order). `agg::coll_lt`
+is agent 362's (`exec/agg.rs`, not edited): OK'd to call from nodes.rs, once a column a sort, never a row; 362
+hears first if its call shape or visibility has to change. The merge join's sorts are neither's change here
+(360's condition from before: its inputs' sorts and its comparison change together).
+
+**Measured.** A correctness fix, so measured for what it costs the columns it doesn't concern (BENCH "A sorted
+DISTINCT's and a set operation's sorts under their columns' collations: the default path level"; plain dist
+builds b41 = origin 50fa100ecc, n43 = 49e6479754):
+
+- Sorts of default-collation text, M user instructions a statement, two readings each: a sorted DISTINCT
+  over 1,000,000 md5 texts 5,875.12 and 5,875.11 -> 5,875.14 and 5,875.15; over 1,000,000 texts of 1,000
+  values 4,943.94 and 4,943.83 -> 4,943.85 and 4,943.84; a UNION of two sets of 500,000 texts 11,270.26 and
+  11,270.18 -> 11,267.33 and 11,267.33 (-0.03%). Level.
+- The collation lookup does not land per row: `coll_lt` is asked once a column a sort, where the keys are
+  built. What did land per comparison in the candidate's first build (n42 = d88a701170) was the key itself:
+  `sort_rows_by` read a key a column in its comparison where one fixed key had been folded in, and the UNION
+  cost +0.35% (11,309.6 M, about 2 instructions a comparison). `sort_rows_by` now picks its comparison once
+  a sort: the old closure with its fixed key when no column has an order of its own (the usual case), the
+  keyed one otherwise (agent 360's OK on these lines too). The sorted DISTINCTs go through `UniqueNode`,
+  whose keys had the column's type already: level in both builds.
+- The 22 at SF1 (lane C, seven and five passes): 65.335 -> 65.337 G (+0.00%), hashes equal in every pass, the
+  582 plan lines (EXPLAIN with costs) all the same; the largest moves q11 +0.09%, q21 -0.07%, q18 +0.06%
+  (n43's passes 13.883 to 13.910 against 13.883 to 13.887; n42, the same code on q18's path, 13.884 and
+  13.886). Point select, pipelined: prepared 25,851 to 25,854 -> 25,850 to 25,856 instructions a statement,
+  planned each time 43,083 to 43,090 -> 43,085 to 43,093. Agent 362's join: 8,252.1 M both without workers,
+  6,958.4 to 6,959.8 -> 6,956.7 to 6,959.0 with two.
+
+**Tests.** `tests/sql/a361_distinct_collation.sql`, recorded from PostgreSQL 18.6 on columns of "en-x-icu",
+"C" and the default, and an enum: a DISTINCT of one column, of two of different collations, of a subquery's
+column, of a computed one; one through each executor path (text alone: the streamed Unique; a numeric beside
+it: sorted whole first); an enum under DISTINCT, UNION and INTERSECT; UNION, INTERSECT, EXCEPT and a
+three-arm UNION, plans and the rows' order; arms that differ (eight orders, the two errors); ORDER BY
+ascending and descending over a DISTINCT, with a second key and under a LIMIT, and over UNION and INTERSECT;
+the hashed forms. 91 of its 347 lines differed before (23 Sort Key lines, 8 orders, the plan shapes).
+Seven mutants, each failing it on a statement of its own (run on the candidate's head): the collation
+dropped from the keys in `sort_rows_by` (a DISTINCT's order beside a numeric), from `UniqueNode::of`'s (the
+streamed DISTINCT's order), from `sort_collated` (the Unique's Sort Key line), from `sort_collated_arms` (a
+set operation's lines), from `ordered_distinct`'s acceptance (the plan shape under an ORDER BY, 48 lines), a
+set operation's collation its first arm's again (an order of arms that differ), and `sort_rows_by` always
+taking its fixed-key comparison.
+
+**Gates.** On 49e6479754 (the two commits on origin 50fa100ecc): the whole golden suite (3 passed, 0 failed;
+a2_grouping_misc through the sorted form); quick-check `qc all ok 3411s 49e647975` (clippy: no new warning
+in the changed files; 489 tests in 13 binaries, plain and checked; regress 51,148 of 51,150 units, 0 newly
+differing; isolation 1,647 of 1,648 permutations; dump 14,609 passed); `crash-binary` on n43: ok (seed
+2655972739, 7 rounds of kills, 48 s); the seven mutants; the dist pair above. Rebased onto origin cf68687ee1
+(cand/a360-16, a360-17 and a362-30 landed meanwhile; no conflict, the same patches) as f7b2de763d: the whole
+golden suite again there (3 passed, 0 failed); the pair, quick-check and the mutants not run again on it.
+
+**Left.**
+
+- An index on a column of a collation of its own is not used for a DISTINCT's or a grouping's order:
+  PostgreSQL plans `Unique -> Index Only Scan` for `SELECT DISTINCT y` with an index on y, a GroupAggregate
+  over it, an Incremental Sort over an Index Scan for `DISTINCT y, id ORDER BY y, id LIMIT 5`; roll sorts a
+  Seq Scan. `paths.rs` `index_pathkeys` keeps an index's order for a grouping or DISTINCT only when the index
+  key sorts by bytes (`k.cmp == 0 && k.coll == 0` where merge usefulness is judged): right for merge joins,
+  too strict for DISTINCT and GROUP BY on the column's own collation. The other way round too: roll takes an
+  index keyed under another collation than the column's (`(d COLLATE "C")` for `GROUP BY d`), which is no
+  pathkey of the grouping's in PostgreSQL. Results are right; the plans and their costs differ. The next
+  candidate (drafted with its golden: 83 of 263 lines differ on b41), agents 360 and 362 told; the executor
+  sorts under a Unique / GroupAggregate over such a scan (a collated index scan reports no `key_order`), to
+  be measured against today's run there.
+- A set operation's arms never read an index in order, for any type (`SELECT n FROM t UNION SELECT n FROM u`
+  on int columns with indexes: PostgreSQL has a Unique over a Merge Append of two Index Only Scans, and a
+  SetOp over two for INTERSECT / EXCEPT; roll sorts two Seq Scans). A gap of its own, not collation's:
+  `~/.cache/a361/d2.sql`.
+- A computed DISTINCT key (`upper(y)`) is shown under its derived collation and still sorted by bytes (no
+  column to ask; `coll_lt` has none for an unmarked expression), as a computed grouping key is.
+- Set operations whose arms differ in type or collation: PostgreSQL relabels an arm under a Subquery Scan
+  (`(("*SELECT* 1".p)::text) COLLATE "en-x-icu"`) and sorts an Append where roll shows a Merge Append of the
+  arms sorted bare; a written COLLATE in an arm shows `(t.y)` for `((t.y)::text) COLLATE "C"`. The orders
+  are PostgreSQL's now; the plans' shapes are not (also for `int UNION numeric`, no collation involved).
+- Not collation's: a sorted UNION's Unique and Merge Append show `width=3` where PostgreSQL has 32;
+  `SELECT DISTINCT y, z ... ORDER BY z` keeps a Sort over the Unique where PostgreSQL reorders the DISTINCT's
+  sort to `z, y`.
+- The merge join's sorts still order by bytes (agent 360's condition: its inputs' sorts and its comparison
+  change together), in agent 362's Left.
+
 ## Planning time, fourth part: a WHERE's way down a FROM list without column lists or unneeded pairs; where a join statement's time goes (agent 361)
 
 The planning round after "Planning time of large join searches, third part", started from a fresh profile.
