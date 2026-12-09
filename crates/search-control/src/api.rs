@@ -1908,8 +1908,10 @@ async fn link_stream(State(c): State<AppState>, caller: Caller, Path(id): Path<S
     Ok((StatusCode::CREATED, Json(c.link_stream(&id, crate::streams::Linker { maker, acting }, b).await?)))
 }
 
-/// Which export target a call is about (`crate::exports`; `default` when none is named).
+/// Which export target a call is about (`crate::exports`; `default` when none is named). Any
+/// other parameter is refused, so a misspelt `target` never acts on `default`.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TargetQuery {
     target: Option<String>,
 }

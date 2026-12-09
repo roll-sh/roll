@@ -173,7 +173,7 @@ pub enum Export {
     /// Every target: its status, its collector, its headers' names and each stream's state.
     Get {
         cluster: String,
-        /// Only this target.
+        /// Only this target (with --json, only its object; null without it).
         #[arg(long)]
         target: Option<String>,
     },
@@ -190,11 +190,16 @@ pub enum Export {
         /// public address; roll adds /v1/metrics and /v1/logs); with --exact, one signal's URL.
         #[arg(long)]
         url: String,
-        /// Use --url as is, as OTEL_EXPORTER_OTLP_{METRICS,LOGS}_ENDPOINT would (Datadog's
-        /// agentless intakes): the streams are then metrics alone, or slowlog and/or audit.
-        #[arg(long)]
+        /// Use --url as is, as OTEL_EXPORTER_OTLP_{METRICS,LOGS}_ENDPOINT would (an intake whose
+        /// paths aren't OTLP's own): the streams are then metrics alone, or slowlog and/or
+        /// audit. Left out on a change, the target keeps what it has.
+        #[arg(long, conflicts_with = "no_exact")]
         exact: bool,
-        /// metrics, slowlog and/or audit, comma separated (default all three).
+        /// Add /v1/metrics and /v1/logs to --url again (undoes --exact).
+        #[arg(long)]
+        no_exact: bool,
+        /// metrics, slowlog and/or audit, comma separated (a new target: all three; left out on
+        /// a change, the target keeps its own).
         #[arg(long, value_delimiter = ',')]
         streams: Vec<String>,
         /// The collector's headers (its key), one `Name: value` a line; `-` reads stdin. They
@@ -210,6 +215,7 @@ pub enum Export {
     /// fails when the collector refuses it.
     Test {
         cluster: String,
+        /// The target's name (default `default`).
         #[arg(long)]
         target: Option<String>,
     },
@@ -218,12 +224,14 @@ pub enum Export {
     Skip {
         cluster: String,
         stream: String,
+        /// The target's name (default `default`).
         #[arg(long)]
         target: Option<String>,
     },
     /// Stops a target; each of its streams' places goes with it.
     Delete {
         cluster: String,
+        /// The target's name (default `default`).
         #[arg(long)]
         target: Option<String>,
     },
@@ -1703,17 +1711,19 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
             let flag = target.as_deref().map(|t| format!(" --target {t}")).unwrap_or_default();
             match x {
                 Export::Get { .. } => {
-                    let v = api.get(&base).await?;
+                    let v = api.get(&format!("{base}{q}")).await?;
                     if !as_json {
                         print_export(&v, target.as_deref());
                         return Ok(());
                     }
-                    v
+                    // One target asked for: only its object.
+                    if target.is_some() { v["export"].clone() } else { v }
                 }
-                Export::Set { url, exact, streams, header_file, no_headers, .. } => {
+                Export::Set { url, exact, no_exact, streams, header_file, no_headers, .. } => {
                     let mut body = json!({ "url": url });
-                    if exact {
-                        body["exact"] = json!(true);
+                    // Neither flag: the target keeps what it has.
+                    if exact || no_exact {
+                        body["exact"] = json!(exact);
                     }
                     if !streams.is_empty() {
                         body["streams"] = json!(streams);
@@ -2335,6 +2345,7 @@ mod tests {
         assert!(T::try_parse_from(["t", "export", "set", "app", "--url", "https://x", "--header-file", "h", "--no-headers"]).is_err());
         let t = T::try_parse_from(["t", "export", "set", "app", "--target", "dd-metrics", "--exact", "--url", "https://otlp.datadoghq.com/v1/metrics", "--streams", "metrics"]).unwrap();
         assert!(matches!(t.s, Search::Export(Export::Set { ref target, exact: true, .. }) if target.as_deref() == Some("dd-metrics")));
+        assert!(T::try_parse_from(["t", "export", "set", "app", "--url", "https://x", "--exact", "--no-exact"]).is_err());
         let h = parse_headers("# the collector's key\nAuthorization: Bearer a:b\n\nX-Scope-OrgID : t1\n").unwrap();
         assert_eq!(Value::Object(h), json!({ "Authorization": "Bearer a:b", "X-Scope-OrgID": "t1" }));
         let e = parse_headers("Authorization Bearer secret-value").unwrap_err().to_string();

@@ -150,11 +150,14 @@ export function OtlpExport({ cluster }: { cluster: SearchCluster }) {
       <div className="space-y-3 px-4 py-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="text-[12px] text-muted">Push over OTLP: metrics, the slow log and the audit log to your collectors</p>
-          {targets.length > 0 && editing === undefined && targets.length < max && (
-            <button type="button" className={btn} onClick={() => setEditing(null)}>
-              <Plus size={14} strokeWidth={1.5} aria-hidden /> Add a collector
-            </button>
-          )}
+          {targets.length > 0 && editing === undefined &&
+            (targets.length < max ? (
+              <button type="button" className={btn} onClick={() => setEditing(null)}>
+                <Plus size={14} strokeWidth={1.5} aria-hidden /> Add a collector
+              </button>
+            ) : (
+              <span className="text-[12px] text-subtle">Up to {max} collectors: remove one to add another</span>
+            ))}
         </div>
 
         {data === undefined && !loadErr && <Connecting shape="lines" rows={2} label="Reading the export…" />}
@@ -364,8 +367,8 @@ function ExportForm({ current, taken, busy, onSave, onCancel }: { current: Searc
     if (mixed) return setErr(mixed);
     if (replace && empty) return setErr(empty.name.trim() ? `Give ${empty.name.trim()} a value.` : "Give each header a name.");
     setErr(null);
-    const body: SearchExportBody = { url: url.trim(), streams };
-    if (exact) body.exact = true;
+    // Always said: a change that leaves it out keeps the target's.
+    const body: SearchExportBody = { url: url.trim(), exact, streams };
     if (replace) body.headers = Object.fromEntries(filled.map((r) => [r.name.trim(), r.value]));
     onSave(current?.name ?? target, body);
   };
@@ -393,7 +396,7 @@ function ExportForm({ current, taken, busy, onSave, onCancel }: { current: Searc
       </label>
       <label className="inline-flex items-center gap-1.5 text-[13px]">
         <input type="checkbox" className="accent-accent" checked={exact} onChange={(e) => setExact(e.target.checked)} />
-        Use the URL as is (an intake with one URL for metrics and another for logs, such as Datadog&apos;s: add a collector for each)
+        Use the URL as is (an intake whose paths aren&apos;t OTLP&apos;s own takes one signal at its URL: add a collector for each)
       </label>
 
       <fieldset className="space-y-1">

@@ -8,8 +8,11 @@
 //! - **Targets.** A cluster has at most [`TARGETS_MAX`], each under a name (`?target=`, default
 //!   [`DEFAULT_TARGET`], which an export set before targets became), with its own URL, headers,
 //!   streams, maker, test and pause, and its own read position and state in each stream: one
-//!   collector failing holds only its own batches. Datadog's agentless intakes are two targets,
-//!   metrics to one URL and logs to another, each with its headers.
+//!   collector failing holds only its own batches. A URL used as is suits an intake whose
+//!   paths aren't OTLP's own, or a collector per signal. Each target builds its own batches
+//!   from its own cursors (so four targets in step encode a batch, and read an audit object, four
+//!   times a pass; a per-pass cache of bodies by stream, cursor and size, and of audit objects by
+//!   key, would share them: not needed at four).
 //! - **The collector** is a URL the cluster's admin chooses: https, a public address (checked
 //!   when set, by name too when sent: the client resolves through `roll_net::PublicOnly` and
 //!   follows no redirects), its own headers (a key) sealed with the catalog's key and never
@@ -60,7 +63,10 @@
 //!   that won't read goes whole, unread. roll never skips one on its own.
 //! - **One target gets at most [`TARGET_BUDGET`]** of a pass (and one send over): a collector
 //!   that's slow to answer only delays its own target's streams to the next pass, and the stream
-//!   that goes first turns each minute, so one stream's backlog can't take every pass.
+//!   that goes first turns each minute, so one stream's backlog can't take every pass. The
+//!   worker runs [`CLUSTERS_AT_ONCE`] clusters at a time, each cluster's targets side by side, so
+//!   a cluster takes one place whatever its targets, and slow collectors on a few clusters can't
+//!   hold up every other cluster's.
 //! - **Whoever set it** must still administer the cluster when it sends (setting it takes admin;
 //!   asked on every pass through [`Control::set_export_makers`]' hook, roll-access's answer now):
 //!   a person demoted or removed, or a revoked token, pauses it (the export says so; each stream
@@ -98,6 +104,8 @@ const MAKER_LOST: &str = "paused: whoever set the export may no longer administe
 pub const TARGET_BUDGET: Duration = Duration::from_secs(45);
 /// Targets one cluster may have.
 pub const TARGETS_MAX: usize = 4;
+/// Clusters whose exports run at once in one node's pass (each with all its targets).
+pub const CLUSTERS_AT_ONCE: usize = 8;
 /// The target a call naming none acts on, and the one an export set before targets became.
 pub const DEFAULT_TARGET: &str = "default";
 /// How often a cluster that isn't loaded here has its audit objects listed.
@@ -174,8 +182,9 @@ pub struct NewExport {
     /// The collector's base URL (`…/v1/metrics` and `…/v1/logs` are added), or with `exact`, the
     /// one signal's URL, used as is.
     pub url: String,
-    /// `url` is one signal's endpoint, used as is (Datadog's agentless intakes): the streams are
-    /// then `metrics` alone, or `slowlog` and/or `audit`.
+    /// `url` is one signal's endpoint, used as is (an intake whose paths aren't OTLP's own): the
+    /// streams are then `metrics` alone, or `slowlog` and/or `audit`. Absent on a change: the
+    /// target's stays (a new one's is `false`).
     pub exact: Option<bool>,
     /// The collector's headers (`Authorization`, `DD-API-KEY`…): sealed, never answered. Absent
     /// on a change to the same collector (scheme, host and port): the ones it has stay, a new
@@ -183,7 +192,7 @@ pub struct NewExport {
     /// change to another collector must give them (`{}` for none), so a key is never sent to
     /// another host.
     pub headers: Option<BTreeMap<String, String>>,
-    /// Which streams (default all three).
+    /// Which streams. Absent on a change: the target's stay (a new one's are all three).
     pub streams: Option<Vec<String>>,
 }
 
@@ -395,7 +404,10 @@ impl Control {
             })
             .collect();
         let export = values.iter().find(|(n, _)| n == target).map(|(_, v)| v.clone());
-        Ok(json!({ "export": export, "targets": values.into_iter().map(|(_, v)| v).collect::<Vec<_>>(), "max_targets": TARGETS_MAX }))
+        // How many push besides the one named: what a client from before targets, which reads
+        // `export` alone, can still show.
+        let other_targets = values.len() - usize::from(export.is_some());
+        Ok(json!({ "export": export, "other_targets": other_targets, "targets": values.into_iter().map(|(_, v)| v).collect::<Vec<_>>(), "max_targets": TARGETS_MAX }))
     }
 
     /// Cluster `id`'s export targets, with each stream's state, and `target`'s as `export`.
@@ -414,8 +426,8 @@ impl Control {
         if !u.username().is_empty() || u.password().is_some() || u.fragment().is_some() {
             return Err(invalid("[url] has no credentials or fragment: a collector's key goes in [headers]"));
         }
-        let streams: Vec<Stream> = match &n.streams {
-            None => Stream::ALL.to_vec(),
+        let given: Option<Vec<Stream>> = match &n.streams {
+            None => None,
             Some(list) => {
                 let mut out = Vec::new();
                 for s in list {
@@ -427,24 +439,34 @@ impl Control {
                 if out.is_empty() {
                     return Err(invalid("[streams] names at least one of metrics, slowlog and audit"));
                 }
-                out
+                Some(out)
             }
         };
-        let exact = n.exact.unwrap_or(false);
-        if exact && streams.contains(&Stream::Metrics) && streams.iter().any(|s| s.signal() == Signal::Logs) {
-            return Err(invalid("[exact]: a URL used as is takes one signal's streams: [streams] metrics alone, or slowlog and/or audit (another target takes the other signal)"));
-        }
         let headers = n.headers.as_ref().map(|h| Headers::check(h).map_err(invalid)).transpose()?;
         let sealed = headers.as_ref().map(|h| (if h.is_empty() { None } else { Some(self.store.seal_secret(&sealed_kind(&c.id, target), &h.sealed_text())) }, json!(h.names()).to_string()));
-        let names: Vec<&str> = streams.iter().map(|s| s.name()).collect();
-        let streams_text = json!(names).to_string();
+        let given_exact = n.exact;
         let now = self.store.db().now_ms()?;
         let now_s = now / 1000;
         let (cid, name, made_by, cluster) = (c.id.clone(), target.to_string(), made_by.to_string(), c.name.clone());
         let start_minute = now_s - now_s.rem_euclid(60) - 60;
         self.store.db().write(move |x| {
-            let kept: Option<(String, Option<String>)> = x.query_row("SELECT url, headers FROM search_export_targets WHERE cluster_id = ?1 AND name = ?2", params![cid, name], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let kept: Option<(String, Option<String>, i64, String)> = x
+                .query_row("SELECT url, headers, exact, streams FROM search_export_targets WHERE cluster_id = ?1 AND name = ?2", params![cid, name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .optional()?;
             let had = kept.is_some();
+            // What a change leaves out stays as the target has it; a new target sends all three
+            // streams to a base URL.
+            let exact = given_exact.unwrap_or_else(|| kept.as_ref().is_some_and(|k| k.2 != 0));
+            let streams: Vec<Stream> = match (&given, &kept) {
+                (Some(g), _) => g.clone(),
+                (None, Some(k)) => serde_json::from_str::<Vec<String>>(&k.3).unwrap_or_default().iter().filter_map(|s| Stream::parse(s)).collect(),
+                (None, None) => Stream::ALL.to_vec(),
+            };
+            if exact && streams.contains(&Stream::Metrics) && streams.iter().any(|s| s.signal() == Signal::Logs) {
+                return Err(invalid("[exact]: a URL used as is takes one signal's streams: [streams] metrics alone, or slowlog and/or audit (another target takes the other signal)"));
+            }
+            let names: Vec<&str> = streams.iter().map(|s| s.name()).collect();
+            let streams_text = json!(names).to_string();
             if !had {
                 let others: i64 = x.query_row("SELECT COUNT(*) FROM search_export_targets WHERE cluster_id = ?1", params![cid], |r| r.get(0))?;
                 if others as usize >= TARGETS_MAX {
@@ -453,7 +475,7 @@ impl Control {
             }
             // A key goes only to the collector it was given for: another one (scheme, host, port)
             // needs its own headers in the same call.
-            if let (Some((was, Some(_))), None) = (&kept, &sealed)
+            if let (Some((was, Some(_), _, _)), None) = (&kept, &sealed)
                 && url::Url::parse(was).map(|w| w.origin()).ok() != url::Url::parse(&url).map(|u| u.origin()).ok()
             {
                 return Err(invalid("[headers]: the target's headers were set for another collector (scheme, host or port): give the new one's in [headers], {} to send none"));
@@ -586,7 +608,20 @@ impl Control {
                 return;
             }
         };
-        futures::stream::iter(rows).for_each_concurrent(8, |e| async move { self.run_export(e, now_ms).await }).await;
+        // One place per cluster, its targets side by side (each with its own budget): a cluster
+        // with four slow collectors holds one of the places, as a cluster with one does.
+        let mut clusters: Vec<Vec<Row>> = Vec::new();
+        for e in rows {
+            match clusters.last_mut() {
+                Some(group) if group[0].cluster_id == e.cluster_id => group.push(e),
+                _ => clusters.push(vec![e]),
+            }
+        }
+        futures::stream::iter(clusters)
+            .for_each_concurrent(CLUSTERS_AT_ONCE, |targets| async move {
+                futures::future::join_all(targets.into_iter().map(|e| self.run_export(e, now_ms))).await;
+            })
+            .await;
     }
 
     /// One target: on its cluster's owner only.

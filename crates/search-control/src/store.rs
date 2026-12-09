@@ -902,7 +902,9 @@ impl Store {
         // An export set before targets (one per cluster, `search_exports` and
         // `search_export_streams`) becomes the cluster's `default` target, positions, claims and
         // held batches kept (its headers' sealing is the default target's). Moved on every start,
-        // so what a node of the version before writes during a rolling upgrade moves too.
+        // so what a node of the version before writes during a rolling upgrade moves too: a row it
+        // set after the move replaces the moved one (the newer `updated_at` wins), and its
+        // streams keep the places already moved, adding any it turned on.
         if db.has_column("search_exports", "cluster_id")? {
             db.add_column("search_exports", "paused", "TEXT")?;
             for c in ["held_cursor TEXT", "held_records INTEGER", "batch_limit INTEGER"] {
@@ -913,7 +915,9 @@ impl Store {
                 x.execute(
                     "INSERT INTO search_export_targets (cluster_id, name, url, exact, headers, header_names, streams, made_by, created_at, updated_at, test_asked, test, paused)
                      SELECT cluster_id, 'default', url, 0, headers, header_names, streams, made_by, created_at, updated_at, test_asked, test, paused FROM search_exports WHERE 1 = 1
-                     ON CONFLICT (cluster_id, name) DO NOTHING",
+                     ON CONFLICT (cluster_id, name) DO UPDATE SET url = excluded.url, exact = 0, headers = excluded.headers, header_names = excluded.header_names,
+                       streams = excluded.streams, made_by = excluded.made_by, updated_at = excluded.updated_at, test_asked = excluded.test_asked, test = excluded.test, paused = excluded.paused
+                     WHERE excluded.updated_at > search_export_targets.updated_at",
                     params![],
                 )?;
                 x.execute(

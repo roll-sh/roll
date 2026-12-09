@@ -8,7 +8,10 @@ import { OtlpExport } from "./otlp-export";
 const api = vi.hoisted(() => ({ export: vi.fn(), setExport: vi.fn(), testExport: vi.fn(), skipExport: vi.fn(), deleteExport: vi.fn(), prometheusUrl: (id: string) => `http://roll.test/v1/search/clusters/${id}/metrics/prometheus` }));
 vi.mock("@/lib/search-api", async (orig) => ({ ...(await orig<typeof import("@/lib/search-api")>()), searchApi: api }));
 
-const one = (...targets: SearchExport[]) => ({ export: targets.find((t) => t.name === "default") ?? null, targets, max_targets: 4 });
+const one = (...targets: SearchExport[]) => {
+  const named = targets.find((t) => t.name === "default") ?? null;
+  return { export: named, other_targets: targets.length - (named ? 1 : 0), targets, max_targets: 4 };
+};
 const cluster = { id: "srch_1", name: "logs", flavor: "elasticsearch" } as unknown as SearchCluster;
 const stream = { state: "ok" as const, last_success_at: Date.now() - 60_000, last_error: null, last_error_at: null, failures: 0, retry_at: null, records: 120, bytes: 4096, rejected: 0 };
 const base: SearchExport = { name: "default", status: "ok", paused: null, url: "https://otlp.example.com:4318", exact: false, headers: ["Authorization"], streams: { slowlog: { ...stream }, audit: { ...stream } }, made_by: "operator", created_at: 0, updated_at: 0, test: null };
@@ -30,7 +33,7 @@ it("sets a push to a collector, sends a test, shows the failure and skips the ba
   api.setExport.mockResolvedValue(one(base));
   api.export.mockResolvedValue(one(base));
   await user.click(within(form).getByRole("button", { name: "Start pushing" }));
-  expect(api.setExport).toHaveBeenCalledWith("srch_1", "default", { url: "https://otlp.example.com:4318", streams: ["slowlog", "audit"], headers: { Authorization: "Bearer k1" } });
+  expect(api.setExport).toHaveBeenCalledWith("srch_1", "default", { url: "https://otlp.example.com:4318", exact: false, streams: ["slowlog", "audit"], headers: { Authorization: "Bearer k1" } });
   const status = await within(panel).findByLabelText("Export status");
   expect(status).toHaveTextContent("headers Authorization (values hidden)");
   expect(panel).not.toHaveTextContent("Bearer k1");
@@ -44,7 +47,7 @@ it("sets a push to a collector, sends a test, shows the failure and skips the ba
   expect(change).toHaveTextContent("This is another collector");
   api.setExport.mockRejectedValueOnce(new ApiError("[headers]: the export's headers were set for another collector", 400));
   await user.click(within(change).getByRole("button", { name: "Save changes" }));
-  expect(api.setExport).toHaveBeenLastCalledWith("srch_1", "default", { url: "https://other.example.com", streams: ["slowlog", "audit"] });
+  expect(api.setExport).toHaveBeenLastCalledWith("srch_1", "default", { url: "https://other.example.com", exact: false, streams: ["slowlog", "audit"] });
   expect(await within(panel).findByRole("alert")).toHaveTextContent("headers were set for another collector");
   await user.click(within(change).getByRole("button", { name: "Cancel" }));
 
@@ -85,9 +88,9 @@ it("adds a second collector whose URL is used as is, one signal to each, and rem
   const panel = await screen.findByRole("region", { name: "Export" });
   await user.click(await within(panel).findByRole("button", { name: /Add a collector/ }));
   const form = within(panel).getByRole("form", { name: "Set the export" });
-  await user.type(within(form).getByLabelText(/Name/), "dd-metrics");
+  await user.type(within(form).getByLabelText(/Name/), "metrics-only");
   await user.click(within(form).getByLabelText(/Use the URL as is/));
-  await user.type(within(form).getByLabelText(/Endpoint URL/), "https://otlp.datadoghq.com/v1/metrics");
+  await user.type(within(form).getByLabelText(/Endpoint URL/), "https://intake.example.com/otlp/metrics");
   // As is, one URL takes one signal: metrics with the logs (all three, as a new one starts) is
   // refused before the API.
   await user.click(within(form).getByRole("button", { name: "Add collector" }));
@@ -95,21 +98,21 @@ it("adds a second collector whose URL is used as is, one signal to each, and rem
   expect(api.setExport).not.toHaveBeenCalled();
   await user.click(within(form).getByLabelText("Slow log"));
   await user.click(within(form).getByLabelText("Audit log"));
-  await user.type(within(form).getByLabelText("Header 1 name"), "dd-api-key");
-  await user.type(within(form).getByLabelText("Header 1 value"), "dd-key");
-  const dd: SearchExport = { ...base, name: "dd-metrics", url: "https://otlp.datadoghq.com/v1/metrics", exact: true, headers: ["dd-api-key"], streams: { metrics: { ...stream } } };
+  await user.type(within(form).getByLabelText("Header 1 name"), "x-api-key");
+  await user.type(within(form).getByLabelText("Header 1 value"), "intake-key");
+  const dd: SearchExport = { ...base, name: "metrics-only", url: "https://intake.example.com/otlp/metrics", exact: true, headers: ["x-api-key"], streams: { metrics: { ...stream } } };
   api.setExport.mockResolvedValue(one(base, dd));
   api.export.mockResolvedValue(one(base, dd));
   await user.click(within(form).getByRole("button", { name: "Add collector" }));
-  expect(api.setExport).toHaveBeenCalledWith("srch_1", "dd-metrics", { url: "https://otlp.datadoghq.com/v1/metrics", exact: true, streams: ["metrics"], headers: { "dd-api-key": "dd-key" } });
-  const added = await within(panel).findByRole("group", { name: "Collector dd-metrics" });
+  expect(api.setExport).toHaveBeenCalledWith("srch_1", "metrics-only", { url: "https://intake.example.com/otlp/metrics", exact: true, streams: ["metrics"], headers: { "x-api-key": "intake-key" } });
+  const added = await within(panel).findByRole("group", { name: "Collector metrics-only" });
   expect(added).toHaveTextContent("as is");
-  expect(panel).not.toHaveTextContent("dd-key");
+  expect(panel).not.toHaveTextContent("intake-key");
 
   await user.click(within(added).getByRole("button", { name: /Remove/ }));
   api.deleteExport.mockResolvedValue(null);
   api.export.mockResolvedValue(one(base));
-  await user.click(within(added).getByRole("button", { name: "Remove dd-metrics" }));
-  expect(api.deleteExport).toHaveBeenCalledWith("srch_1", "dd-metrics");
-  expect(await within(panel).findByText("Collector dd-metrics removed.")).toBeInTheDocument();
+  await user.click(within(added).getByRole("button", { name: "Remove metrics-only" }));
+  expect(api.deleteExport).toHaveBeenCalledWith("srch_1", "metrics-only");
+  expect(await within(panel).findByText("Collector metrics-only removed.")).toBeInTheDocument();
 });

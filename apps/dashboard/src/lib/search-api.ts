@@ -574,6 +574,8 @@ export interface SearchExport {
 /** `GET …/export`: every target, and `export`, the one `?target=` names (default `default`). */
 export interface SearchExports {
   export: SearchExport | null;
+  /** Targets besides `export`. */
+  other_targets: number;
   targets: SearchExport[];
   max_targets: number;
 }
@@ -597,7 +599,7 @@ const target = (name: string) => `?target=${encodeURIComponent(name)}`;
 
 export interface SearchExportBody {
   url: string;
-  /** `url` is used as is: the streams are then metrics alone, or slowlog and/or audit. */
+  /** `url` is used as is: the streams are then metrics alone, or slowlog and/or audit. Left out on a change: the target's stays. */
   exact?: boolean;
   /** Replaces every header; `{}` sends none. Left out: the ones it has stay (same collector only). */
   headers?: Record<string, string>;

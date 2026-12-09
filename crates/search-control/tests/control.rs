@@ -774,7 +774,7 @@ async fn an_export_pushes_metrics_slow_logs_and_audit_over_otlp() {
     let id = c["id"].as_str().unwrap().to_string();
     let (user, pw) = creds(&c);
     let path = format!("/v1/search/clusters/{id}/export");
-    assert_eq!(e.get(&path).await, json!({ "export": null, "targets": [], "max_targets": 4 }));
+    assert_eq!(e.get(&path).await, json!({ "export": null, "other_targets": 0, "targets": [], "max_targets": 4 }));
 
     // A stranger neither sees nor sets it.
     let set = json!({ "url": format!("{base}?tenant=a-query-secret"), "headers": { "Authorization": KEY, "X-Scope-OrgID": "tenant-1" } });
@@ -888,7 +888,7 @@ async fn an_export_pushes_metrics_slow_logs_and_audit_over_otlp() {
 
     // Stopped: its places go with it.
     assert_eq!(e.call(Method::DELETE, &path, None).await.0, 204);
-    assert_eq!(e.get(&path).await, json!({ "export": null, "targets": [], "max_targets": 4 }));
+    assert_eq!(e.get(&path).await, json!({ "export": null, "other_targets": 0, "targets": [], "max_targets": 4 }));
     assert_eq!(e.call(Method::POST, &format!("{path}/test"), None).await.0, 404);
 }
 
@@ -1123,7 +1123,7 @@ async fn targets_send_metrics_and_logs_to_their_own_urls_with_their_own_keys() {
     let v = e.get(&path).await;
     let names: std::collections::BTreeSet<&str> = v["targets"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, std::collections::BTreeSet::from(["dd-logs", "dd-metrics"]), "{v}");
-    assert_eq!(v["export"], Value::Null, "no default target: {v}");
+    assert_eq!((&v["export"], &v["other_targets"]), (&Value::Null, &json!(2)), "no default target, two others: {v}");
     assert!(!v.to_string().contains("-key-0123"), "{v}");
 
     // Traffic, a slow log entry; delivered: each collector gets its own signal with its own key.
@@ -1145,6 +1145,13 @@ async fn targets_send_metrics_and_logs_to_their_own_urls_with_their_own_keys() {
     assert_eq!((&v["export"]["name"], &v["export"]["status"]), (&json!("dd-logs"), &json!("failing")), "{v}");
     let metrics_target = v["targets"].as_array().unwrap().iter().find(|t| t["name"] == "dd-metrics").unwrap();
     assert_eq!((&metrics_target["status"], &metrics_target["exact"]), (&json!("ok"), &json!(true)), "{v}");
+    // Its held batch is skipped by the target's name; there's no default target to skip on.
+    assert_eq!(e.call(Method::POST, &format!("{path}/streams/slowlog/skip"), None).await.0, 404);
+    let (s, skip) = e.call(Method::POST, &format!("{path}/streams/slowlog/skip?target=dd-logs"), None).await;
+    assert_eq!((s, &skip["target"], &skip["skipped"]), (200, &json!("dd-logs"), &json!(1)), "{skip}");
+    // A change that leaves out `exact` and `streams` keeps them (a key rotated from the CLI).
+    let (s, v) = e.call(Method::PUT, &format!("{path}?target=dd-metrics"), Some(json!({ "url": format!("{m}/v1/metrics"), "headers": { "dd-api-key": "metrics-key-0456" } }))).await;
+    assert_eq!((s, &v["export"]["exact"], &v["export"]["streams"].as_object().map(|o| o.len())), (200, &json!(true), &Some(1)), "{v}");
     // A test to a target sending metrics alone goes as a metric point to its URL.
     assert_eq!(e.call(Method::POST, &format!("{path}/test?target=dd-metrics"), None).await.0, 202);
     e.control.deliver_exports_at(later_ms()).await;
@@ -1156,6 +1163,8 @@ async fn targets_send_metrics_and_logs_to_their_own_urls_with_their_own_keys() {
         assert_eq!(e.call(Method::PUT, &format!("{path}?target={t}"), Some(json!({ "url": m, "streams": ["audit"] }))).await.0, 200);
     }
     assert_eq!(e.call(Method::PUT, &format!("{path}?target=fifth"), Some(json!({ "url": m }))).await.0, 409);
+    // A misspelt parameter is refused, never read as `default`.
+    assert_eq!(e.call(Method::DELETE, &format!("{path}?targte=third"), None).await.0, 400);
     assert_eq!(e.call(Method::DELETE, &format!("{path}?target=third"), None).await.0, 204);
     assert_eq!(e.call(Method::DELETE, &format!("{path}?target=third"), None).await.0, 404);
     assert_eq!(e.get(&path).await["targets"].as_array().unwrap().len(), 3);
@@ -1178,6 +1187,10 @@ async fn an_export_set_before_targets_is_the_default_target() {
     for f in ["search.db", "search.db-wal", "search.db-shm", "search.db.pg-schema", "key"] {
         let _ = std::fs::copy(e.home.join(f), cfg.home.join(f));
     }
+    // Sealed as the version before sealed it (kind `search export headers <cluster id>`), so the
+    // test fails if the default target's sealing kind ever moves.
+    let sealed = e.control.store.seal_secret(&format!("search export headers {id}"), r#"[["authorization","Bearer legacy-key"]]"#);
+    assert!(!sealed.contains("legacy-key"));
     let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(cfg.home.join("search.db")), "search").unwrap();
     db.write(|x| {
         x.execute_batch(
@@ -1187,7 +1200,7 @@ async fn an_export_set_before_targets_is_the_default_target() {
         let row: i64 = x.query_row("SELECT MAX(rowid) FROM search_slowlog WHERE cluster_id = ?1", code_sql::params![id], |r| r.get(0))?;
         x.execute(
             "INSERT INTO search_exports (cluster_id, url, headers, header_names, streams, made_by, created_at, updated_at) VALUES (?1, ?2, ?3, '[\"authorization\"]', '[\"slowlog\"]', 'operator', 1, 1)",
-            code_sql::params![id, base, r#"[["authorization","Bearer legacy-key"]]"#],
+            code_sql::params![id, base, sealed],
         )?;
         x.execute(
             "INSERT INTO search_export_streams (cluster_id, signal, cursor, state, failures, retry_at, running_until, records, bytes, rejected) VALUES (?1, 'slowlog', ?2, 'ok', 0, 0, 0, 1, 10, 0)",
@@ -1225,7 +1238,7 @@ async fn an_export_to_a_private_address_is_refused() {
         assert_eq!(s, 400, "{url}: {v}");
         assert!(!v.to_string().contains("pw-secret") && !v.to_string().contains("a-datadog-key"), "{v}");
     }
-    assert_eq!(e.get(&path).await, json!({ "export": null, "targets": [], "max_targets": 4 }));
+    assert_eq!(e.get(&path).await, json!({ "export": null, "other_targets": 0, "targets": [], "max_targets": 4 }));
 }
 
 /// The samples of an OpenMetrics 1.0 text exposition, by name and labels (less `cluster_id`),
