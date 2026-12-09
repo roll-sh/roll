@@ -804,7 +804,7 @@ pub fn note_limit_grouping(
 pub fn note_order_grouping(
     top: &std::sync::Arc<crate::sql::plan::Plan>,
     from: &std::sync::Arc<crate::sql::plan::Plan>,
-    ctx: &super::ExecCtx,
+    _ctx: &super::ExecCtx,
 ) {
     use crate::sql::plan::Plan;
     let mut chain = vec![std::sync::Arc::as_ptr(top) as usize];
@@ -833,22 +833,7 @@ pub fn note_order_grouping(
     if ABOVE.with_borrow(|m| m.get(&key).is_some_and(|a| a.agg.strong_count() > 0)) {
         return;
     }
-    // (Not a key under a nondeterministic collation: the sorted form's sort of the input
-    // (`agg.rs`: its keys carry no collation) orders the values such a collation finds equal
-    // by their bytes, where PostgreSQL's sort leaves them as they came, so the group's first
-    // row, the value it shows, would be another: 'ABC' for 'abc'. Such a grouping runs as
-    // its node alone says, as before, until that sort compares under the key's collation.)
-    let mut level = Some(std::sync::Arc::downgrade(top));
-    if let Plan::Agg { groups, .. } = &**agg {
-        let cat = ctx.catalog();
-        let loose = |g: &crate::sql::expr::Expr| {
-            matches!(g, crate::sql::expr::Expr::Collate(_, name, _)
-                if crate::types::collation::by_name(&cat, name).is_some_and(|c| !c.deterministic))
-        };
-        if groups.iter().any(loose) {
-            level = None;
-        }
-    }
+    let level = Some(std::sync::Arc::downgrade(top));
     ABOVE.with_borrow_mut(|m| {
         if m.len() >= PRESORTED_MAX {
             m.retain(|_, a| a.agg.strong_count() > 0);
