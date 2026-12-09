@@ -3615,7 +3615,8 @@ async fn a_flow_replays_in_each_engine_the_project_asks_for_and_fails_there_by_n
     // its own.
     found.lock().clear();
     e.apps.page_report.lock().insert("flow:checkout.1@firefox".into(), failed_at_1("click #add: nothing matched", false));
-    (e.apps.flows_peak.store(0, Ordering::SeqCst), e.apps.flow_ms.store(50, Ordering::SeqCst));
+    e.apps.flows_peak.store(0, Ordering::SeqCst);
+    e.apps.flow_ms.store(50, Ordering::SeqCst);
     e.code.edit("chg_eng", |c| c.head = "cs_eng2".into());
     passes_until(&e, "the change's flows replayed", || shot_at(&e, &id, "cs_eng2")).await;
     e.apps.flow_ms.store(0, Ordering::SeqCst);
@@ -3655,7 +3656,8 @@ async fn a_flow_recorded_on_another_service_replays_there_on_a_copy() {
     // Side by side: in either order.
     let mut last: Vec<_> = runs[runs.len().saturating_sub(2)..].to_vec();
     let mut want = vec![(format!("{}@flows", services[0]), vec!["checkout".to_string()]), (format!("{}@flows", services[1]), vec!["admin".to_string()])];
-    (last.sort(), want.sort());
+    last.sort();
+    want.sort();
     assert_eq!(last, want, "{runs:?}");
     assert_eq!(*found.lock(), vec![vec!["seed".to_string()]; 2], "each service's run on fresh copies");
     assert_eq!(e.pg.rows.lock().get(&live).cloned(), Some(vec!["seed".to_string()]), "nothing reached what the preview serves");
