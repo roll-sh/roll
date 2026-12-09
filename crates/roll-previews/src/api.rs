@@ -144,20 +144,24 @@ async fn scoped(AxState(e): S, mut req: axum::extract::Request, next: axum::midd
     // is beside it). Without one it came another way (in process, past the gate): only the
     // projects they own, so reaching this router directly never widens a member's role.
     let decided = req.extensions().get::<roll_auth::Grant>().is_some();
+    // The path's segments as the handlers read them (percent-decoded): a client may encode an id
+    // (`pv%5Fabc`), and a check on the raw one would look up nothing.
+    let segs = segments(req.uri().path().trim_start_matches("/v1/previews"));
+    let rest: Vec<&str> = segs.iter().map(String::as_str).collect();
+    // `POST …/{id}/visit` is a person's browser session by design (roll-access's catalogue has no
+    // row for it, so it never decides a role there): their memberships bound which previews they
+    // can find, and `visit_ticket` asks whether their role opens the project's (`may_open`).
+    let visit = req.method() == axum::http::Method::POST && matches!(rest.as_slice(), [_, "visit"]);
     let visible = match who {
         None => Visible(None),
         Some(user) => {
             let e2 = e.clone();
-            match blocking(e2, move |e| if decided { e.projects_of(&user) } else { e.projects_owned(&user) }).await {
+            match blocking(e2, move |e| if decided || visit { e.projects_of(&user) } else { e.projects_owned(&user) }).await {
                 Ok(ids) => Visible(Some(ids)),
                 Err(err) => return err.into_response(),
             }
         }
     };
-    // The path's segments as the handlers read them (percent-decoded): a client may encode an id
-    // (`pv%5Fabc`), and a check on the raw one would look up nothing.
-    let segs = segments(req.uri().path().trim_start_matches("/v1/previews"));
-    let rest: Vec<&str> = segs.iter().map(String::as_str).collect();
     let project = match rest.as_slice() {
         ["projects", project, ..] => Some(project.to_string()),
         [_, "screenshot.png"] => None,
