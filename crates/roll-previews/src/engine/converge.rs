@@ -1333,7 +1333,10 @@ impl Engine {
         // at every converge (a failure is tried once more below, as any screenshot is, and then
         // waits for the flows or the head to change).
         let _ = self.store.set_runtime_fact(&r.id, super::flows::FLOWS_RAN, Some(&ran_flows));
-        let _ = self.store.set_runtime_fact(&r.id, super::flows::FLOWS_ENGINES, Some(&engines));
+        // And in which engines, at this head: one asked once already is on its last try.
+        let before = self.store.runtime_fact(&r.id, super::flows::FLOWS_ENGINES).ok().flatten();
+        let mut engines_ran = super::flows::EnginesRan::start(before, r.build(), &ran_flows, &engines);
+        let _ = self.store.set_runtime_fact(&r.id, super::flows::FLOWS_ENGINES, Some(&engines_ran));
         // The open notes' elements not cropped yet, on the first service's pages (a note's link
         // is the preview's first URL and its path): what each note is about, as a picture.
         let crops = self.crops_wanted(r).await;
@@ -1362,10 +1365,10 @@ impl Engine {
         // preview serves; a failure there is the run's.
         let flows_base = crate::ports::ShotOptions { hide: hide.clone(), login: login.clone(), ..Default::default() };
         let flows_shot = if ran_flows.is_empty() { Ok(None) } else { self.flows_shot(r, &flows, &flows_base, &engines).await.map(Some) };
-        // What each service's flows ran on.
-        let flows_data = match &flows_shot {
-            Ok(Some(f)) => f.data.clone(),
-            _ => Vec::new(),
+        // What each service's flows ran on, and the other engines that didn't come back.
+        let (flows_data, engines_failed) = match &flows_shot {
+            Ok(Some(f)) => (f.data.clone(), f.failed.clone()),
+            _ => (Vec::new(), Vec::new()),
         };
         let data_of = |f: &crate::flows::FlowRun| -> (bool, Option<String>) {
             let svc = f.service.as_deref().unwrap_or(&first.name);
@@ -1378,12 +1381,16 @@ impl Engine {
             Err(e) => Err(e),
             Ok(flows_shot) => match self.apps.screenshot(&r.id, &first.name, &opts).await {
                 Ok(Some(mut shot)) => {
-                    // The flows' checkpoints join the run's pages, with what that run said.
-                    if let Some(f) = flows_shot.and_then(|f| f.shot) {
-                        shot.pages.extend(f.pages.into_iter().filter(|p| flow_keys.contains(&p.path)));
-                        shot.skipped.pages.extend(f.skipped.pages);
-                        shot.bodies.extend(f.bodies);
-                        shot.container_ms += f.container_ms;
+                    // The flows' checkpoints join the run's pages, with what that run said; the time
+                    // of another engine's run that broke is charged too.
+                    if let Some(taken) = flows_shot {
+                        shot.container_ms += taken.failed_ms;
+                        if let Some(f) = taken.shot {
+                            shot.pages.extend(f.pages.into_iter().filter(|p| flow_keys.contains(&p.path)));
+                            shot.skipped.pages.extend(f.skipped.pages);
+                            shot.bodies.extend(f.bodies);
+                            shot.container_ms += f.container_ms;
+                        }
                     }
                     self.mask_shot(&r.id, &mut shot).await.map(|()| Some(shot)).map_err(|e| anyhow::anyhow!("reading what its page mustn't show: {e}"))
                 }
@@ -1510,6 +1517,17 @@ impl Engine {
                 if kept {
                     Counters::add(&self.counters.screenshots);
                     self.shots_failed.lock().retain(|(p, _)| *p != r.id);
+                    // An engine whose run broke on its first try at this head: main asks it once
+                    // more ([`Engine::flows_due`]), so its changes have main's to compare with.
+                    if !ran_flows.is_empty() && !engines.is_empty() {
+                        let again = engines_ran.finish(&engines_failed);
+                        let _ = self.store.set_runtime_fact(&r.id, super::flows::FLOWS_ENGINES, Some(&engines_ran));
+                        if !again.is_empty() && main {
+                            let named: Vec<String> = again.iter().map(|e| crate::flows::in_engine(Some(e.as_str())).trim_start_matches(" in ").to_string()).collect();
+                            let _ = self.store.log(&r.id, &format!("its flows are replayed once more in {} at this head: the run there didn't come back", named.join(" and ")));
+                            self.shots_wanted.lock().insert(r.id.clone());
+                        }
+                    }
                     let _ = self.store.log(&r.id, &format!("took a screenshot of {} in {:.1} s", first.name, started.elapsed().as_secs_f64()));
                 }
                 kept

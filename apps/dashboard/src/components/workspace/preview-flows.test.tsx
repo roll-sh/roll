@@ -115,3 +115,29 @@ it("tells a change's failed flow from one broken on main", () => {
   rerender(<FlowResults branch="main" flows={[{ name: "signup", state: "passed" }]} />);
   expect(screen.queryByRole("list", { name: "Flows" })).toBeNull();
 });
+
+/** The list says where each flow runs and how many of the project's 40 checkpoints its flows take;
+ * at the budget, the editor refuses a checkpoint more before anything is sent. */
+it("shows each flow's service and refuses a checkpoint past the project's 40", async () => {
+  const five: PreviewFlow["steps"] = [{ click: "#a" }, "shot", { click: "#b" }, "shot", { click: "#c" }, "shot", { click: "#d" }, "shot", { scroll: 400 }, "shot"];
+  const full = Array.from({ length: 7 }, (_, n) => ({ ...flow, id: `pvf_${n}`, name: `flow-${n}`, to_give: 0, steps: five, from: { preview: "pv_1", service: "admin" } }));
+  const two: PreviewFlow["steps"] = [{ click: "#a" }, "shot", { click: "#b" }, "shot", { click: "#c" }, { click: "#d" }, { scroll: 400 }];
+  const extra = { ...flow, id: "pvf_extra", name: "extra", to_give: 0, steps: two };
+  const short = { ...flow, id: "pvf_short", name: "short", to_give: 0, steps: two };
+  vi.mocked(previewsApi.flows).mockResolvedValue({ flows: [...full, extra, short], log: [] });
+  vi.mocked(previewsApi.flow).mockResolvedValue({ flow: short });
+  vi.mocked(previewsApi.updateFlow).mockClear();
+  render(<Flows projectId="prj_1" />);
+  expect(await screen.findByText("39 of 40 checkpoints")).toBeVisible();
+  expect(screen.getByRole("button", { name: /flow-0/ })).toHaveTextContent("admin:/checkout");
+  await userEvent.click(screen.getByRole("button", { name: /short/ }));
+  // One checkpoint more fits; then the project is at its 40 and the next is refused, though the
+  // flow itself takes 5.
+  const boxes = await screen.findAllByRole("checkbox", { name: "checkpoint" });
+  await userEvent.click(boxes[2]);
+  const unchecked = screen.getAllByRole("checkbox", { name: "checkpoint" }).filter((b) => !(b as HTMLInputElement).checked);
+  expect(unchecked).toHaveLength(2);
+  expect(unchecked.every((b) => (b as HTMLInputElement).disabled)).toBe(true);
+  expect(screen.getByText(/take 40 checkpoints in all, and its other flows have 37/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+});

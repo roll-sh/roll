@@ -3623,6 +3623,83 @@ async fn a_flow_replays_in_each_engine_the_project_asks_for_and_fails_there_by_n
     assert!(v.pages.iter().any(|p| p.path == "flow:checkout.1@firefox" && p.failed.as_ref() == Some(&gone)) && v.state == VisualState::Changed, "{v:?}");
     let run = e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
     assert_eq!((run.failed, run.engines), (None, vec![EngineRun { engine: "firefox".into(), failed: Some(gone), retried: None }]));
+    // The next push's Firefox run breaks: Chromium's results stand, and the Firefox checkpoint
+    // the push before took isn't kept, compared or held as this one's.
+    e.apps.fail_engine.lock().insert("firefox".into(), 1);
+    e.code.edit("chg_eng", |c| c.head = "cs_eng3".into());
+    passes_until(&e, "the change's next flows", || shot_at(&e, &id, "cs_eng3")).await;
+    assert!(!has(&id, "flow:checkout.1@firefox") && has(&id, "flow:checkout.1"), "{:?}", e.engine.store.page_checks(&id).unwrap());
+    let v = e.engine.store.preview(&id).unwrap().visual_review.unwrap();
+    assert!(v.flows.iter().all(|f| f.engine.is_none() && f.state == FlowState::Passed) && v.state == VisualState::Unchanged, "{v:?}");
+    let said: Vec<String> = e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect();
+    let first = e.engine.store.services(&id).unwrap()[0].name.clone();
+    assert!(said.iter().any(|m| m.starts_with(&format!("its flows on {first} couldn't be replayed in Firefox:"))), "{said:?}");
+}
+
+/// Main's flows' run in another engine that broke (a timeout, a crash) is asked once more at the
+/// same head, as a failed screenshot run is: main then has its checkpoint there, so a change that
+/// fails there the same way is broken on main and held by nothing.
+#[tokio::test]
+async fn mains_run_in_another_engine_that_broke_is_asked_once_more() {
+    use roll_previews::flows::FlowState;
+    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let (id, _, _) = flow_on_runtime(&e, "chg_ffm").await;
+    let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
+    let has = |pv: &str, page: &str| e.engine.store.page_checks(pv).unwrap().iter().any(|p| p.path == page);
+    passes_until(&e, "main's checkpoint", || has(&base.id, "flow:checkout.1")).await;
+    // The flow fails at its first step in Firefox, on main and the change alike; main's first run
+    // there breaks.
+    e.apps.page_report.lock().insert("flow:checkout.1@firefox".into(), failed_at_1("click #add: nothing matched", false));
+    e.apps.fail_engine.lock().insert("firefox".into(), 1);
+    let s = e.engine.store.settings(&e.project).unwrap().patched(&json!({ "github": { "flow_browsers": ["firefox"] } })).unwrap();
+    e.engine.store.put_settings(&e.project, &s).unwrap();
+    e.engine.reconverge(&e.project).unwrap();
+    passes_until(&e, "main's checkpoint in Firefox at the same head", || has(&base.id, "flow:checkout.1@firefox")).await;
+    let in_firefox = e.apps.flow_runs.lock().iter().filter(|(p, _, engine, _)| *p == base.id && engine.as_deref() == Some("firefox")).count();
+    assert_eq!((in_firefox, e.engine.store.row(&base.id).unwrap().head), (2, base.head.clone()), "asked once more, at the same head");
+    // The change fails there the same way: main's failure, not its own.
+    e.code.edit("chg_ffm", |c| c.head = "cs_ffm2".into());
+    let result = || e.engine.store.preview(&id).unwrap().visual_review.filter(|v| v.head == "cs_ffm2").and_then(|v| v.flows.into_iter().find(|f| f.engine.as_deref() == Some("firefox")));
+    passes_until(&e, "the change's Firefox result", || shot_at(&e, &id, "cs_ffm2") && result().is_some()).await;
+    assert_eq!(result().unwrap().state, FlowState::BrokenOnMain);
+    let v = e.engine.store.preview(&id).unwrap().visual_review.unwrap();
+    assert!(!v.pages.iter().any(|p| p.path == "flow:checkout.1@firefox") && v.state == VisualState::Unchanged, "nothing holds it: {v:?}");
+}
+
+/// A flow that fails on timing in Firefox is replayed once more there, on fresh copies, as
+/// Chromium's is: passing then, its Firefox result is flaky and holds nothing. One whose first try
+/// there sent a write outside the copies isn't replayed: it fails there, and the activity says why.
+#[tokio::test]
+async fn a_timing_failure_in_another_engine_is_retried_there_unless_it_wrote_elsewhere() {
+    use roll_previews::flows::{FlowFailure, FlowState};
+    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true, "flow_browsers": ["firefox"] }, "sessions": { "on": true, "days": 3 } }));
+    let (id, _, _) = flow_on_runtime(&e, "chg_ffr").await;
+    let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
+    passes_until(&e, "main's checkpoint in Firefox", || e.engine.store.page_checks(&base.id).unwrap().iter().any(|p| p.path == "flow:checkout.1@firefox")).await;
+    let firefox = "flow:checkout.1@firefox".to_string();
+    let slow = failed_at_1("its 20 s were up", true);
+    let first = FlowFailure { step: 1, why: "its 20 s were up".into() };
+    let runs = || e.apps.flow_runs.lock().iter().filter(|(p, _, engine, _)| *p == id && engine.as_deref() == Some("firefox")).count();
+    // `head`'s push, its flows' runs saying `tries` in turn (Chromium's first): Firefox's result,
+    // and how many Firefox runs it took.
+    let (env, at) = (&e, id.as_str());
+    let push = move |head: &'static str, tries: Vec<std::collections::HashMap<String, roll_previews::PageReport>>| async move {
+        let before = runs();
+        env.apps.flow_reports.lock().insert(at.to_string(), tries.into());
+        env.code.edit("chg_ffr", |c| c.head = head.into());
+        let result = || env.engine.store.preview(at).unwrap().visual_review.filter(|v| v.head == head).and_then(|v| v.flows.into_iter().find(|f| f.engine.as_deref() == Some("firefox")));
+        passes_until(env, "the change's Firefox result", || shot_at(env, at, head) && result().is_some()).await;
+        (result().unwrap(), runs() - before)
+    };
+    let (result, took) = push("cs_ffr2", vec![std::collections::HashMap::new(), [(firefox.clone(), slow.clone())].into(), std::collections::HashMap::new()]).await;
+    assert_eq!(took, 2, "replayed once more in Firefox");
+    assert_eq!((result.state, result.retried.as_ref(), result.failed.as_ref()), (FlowState::Flaky, Some(&first), None), "{result:?}");
+    let elsewhere = roll_previews::PageReport { sent_elsewhere: vec!["api.example".into()], ..slow };
+    let (result, took) = push("cs_ffr3", vec![std::collections::HashMap::new(), [(firefox.clone(), elsewhere)].into(), std::collections::HashMap::new()]).await;
+    assert_eq!(took, 1, "never replayed: its write would be sent again");
+    assert_eq!((result.state, result.failed.as_ref(), result.retried.as_ref()), (FlowState::Failed, Some(&first), None), "{result:?}");
+    let said: Vec<String> = e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect();
+    assert!(said.iter().any(|m| m.contains("failed on timing in Firefox and weren't tried again") && m.contains("api.example")), "{said:?}");
 }
 
 /// A flow recorded on another service than the first replays on that service, on a copy of the
@@ -3807,10 +3884,10 @@ async fn data_a_person_wrote_isnt_lost_to_a_flows_run() {
 
 /// Where a branch can't be copied (search here), the flows run on the preview's own service and
 /// data, never on some copies and some real branches, and every place says so: the activity and
-/// each flow's last run. Nothing is left copied.
+/// each flow's last run. No other engine replays them there. Nothing is left copied.
 #[tokio::test]
 async fn a_branch_that_cant_be_copied_runs_flows_on_the_previews_own_data_and_says_so() {
-    let e = env_with_search(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env_with_search(json!({ "enabled": true, "github": { "screenshot": true, "flow_browsers": ["firefox"] }, "sessions": { "on": true, "days": 3 } }));
     let (id, _, found) = flow_on_runtime(&e, "chg_nc").await;
     e.code.edit("chg_nc", |c| c.head = "cs_nc2".into());
     passes_until(&e, "the flow replayed", || shot_at(&e, &id, "cs_nc2")).await;
@@ -3821,6 +3898,10 @@ async fn a_branch_that_cant_be_copied_runs_flows_on_the_previews_own_data_and_sa
     assert!(!flows_ran_on.is_empty() && flows_ran_on.iter().all(|s| !s.contains('@')), "the preview's own service: {flows_ran_on:?}");
     let said: Vec<String> = e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect();
     assert!(said.iter().any(|m| m == "its flows ran on the preview's own data, and what they wrote stays: search:srch_logs can't be copied"), "{said:?}");
+    // Nor in another engine: it would write into what people use once more.
+    assert!(!e.apps.flow_runs.lock().iter().any(|(p, _, engine, _)| *p == id && engine.is_some()), "never in Firefox");
+    let first = e.engine.store.services(&id).unwrap()[0].name.clone();
+    assert!(said.iter().any(|m| m.starts_with(&format!("its flows on {first} weren't replayed in Firefox: they ran on the preview's own data"))), "{said:?}");
     assert!(!e.pg.branches.lock().iter().any(|b| b.ends_with("-f")), "the Postgres copy made first is gone: {:?}", e.pg.branches.lock());
 }
 

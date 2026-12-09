@@ -651,12 +651,23 @@ the 75 it found (32 icons, 43 chips) by adding `min-h-6` (`min-w-6` for an icon;
 `inline-flex items-center`). Not ruled: text buttons with no padding (74), many inside sentences,
 which WCAG exempts.
 
+## A label holds one control (#2241)
+
+Driving previews' "Flows in other browsers" (#2210) on the e2e rolld rebuilt from main: its
+Firefox and WebKit checkboxes were both named "Flows in other browsers", because a settings `Field`
+is a `<label>` around its children, and a label around labels names every control after the field.
+The screenshots' "Other browsers" had the same bug. Both are `<Field group>`, a group is a named
+`role=group`, and `conventions.test.ts` fails on a `<label>` (or a `Field` without `group`) holding
+a `<label>`. Real Firefox and WebKit runs weren't seen: main's preview was asleep, and waking it
+takes a push and three runs in Docker. #2210's tests cover the results.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Previews' flows in Firefox and WebKit (#2210)**, driven: the flow settings' browsers, a flow's
-   results per browser, on a desktop and a phone.
+1. **The access pages on a phone.** The overview and its policy (with #2230's caps per person),
+   tokens, a token's page, MCP servers and connected apps, every tab with the whole-page check
+   (`/tmp/polish-tour/data-all.mjs`), and a cap set and saved.
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
