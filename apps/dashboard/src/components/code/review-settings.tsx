@@ -182,7 +182,7 @@ export function ReviewSettingsPanel({ repo, writer, tick, busy, run }: { repo: R
               {busy === "review-settings" ? <span className="shimmer">Saving…</span> : "Save"}
             </button>
             {dirty && (
-              <button type="button" onClick={() => setRules(data.settings)} className="text-[12px] text-subtle hover:text-fg">
+              <button type="button" onClick={() => setRules(data.settings)} className="min-h-6 text-[12px] text-subtle hover:text-fg">
                 Reset
               </button>
             )}

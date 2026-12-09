@@ -74,7 +74,7 @@ export function Policies({
                   return (
                     <tr key={p.id} className="border-b border-line align-top last:border-0">
                       <td className="max-w-64 px-5 py-2.5">
-                        <button title={p.id} onClick={() => setEditing(p)} className="block max-w-full truncate text-left font-mono text-[12px] hover:underline">
+                        <button title={p.id} onClick={() => setEditing(p)} className="block max-w-full truncate text-left font-mono text-[12px] leading-6 hover:underline">
                           {p.id}
                         </button>
                         <div className="truncate font-mono text-[11px] text-subtle">
@@ -120,7 +120,7 @@ export function Policies({
                               })
                             }
                             disabled={busy !== null}
-                            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] text-muted transition hover:text-fg disabled:opacity-40"
+                            className="inline-flex items-center gap-1 inline-flex min-h-6 items-center rounded-md px-1.5 py-0.5 text-[12px] text-muted transition hover:text-fg disabled:opacity-40"
                             title="Take the policy's snapshot now"
                           >
                             {busy === `run:${p.id}` ? <span className="shimmer">Running…</span> : <><Play className="size-3.5" /> Run now</>}

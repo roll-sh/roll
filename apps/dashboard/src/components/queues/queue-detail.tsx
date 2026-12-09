@@ -144,7 +144,7 @@ export function QueueDetail({ vhost, name }: { vhost: string; name: string }) {
       {notice && (
         <p className="rise flex items-center justify-between rounded-lg border border-line bg-panel px-3 py-2 text-[13px]">
           {notice}
-          <button onClick={() => setNotice(null)} className="text-[12px] text-subtle hover:text-fg">
+          <button onClick={() => setNotice(null)} className="min-h-6 text-[12px] text-subtle hover:text-fg">
             Dismiss
           </button>
         </p>

@@ -683,7 +683,7 @@ function TopicView({ streamId, name, busy, run }: { streamId: string; name: stri
             onClick={async () => {
               if ((await confirmAction(`Delete topic ${name} and its data?`))) run("delete-topic", () => streams.deleteTopic(streamId, name));
             }}
-            className="inline-flex items-center gap-1.5 text-[12px] text-subtle hover:text-danger"
+            className="inline-flex min-h-6 items-center gap-1.5 text-[12px] text-subtle hover:text-danger"
           >
             <Trash2 className="size-3.5" /> Delete
           </button>

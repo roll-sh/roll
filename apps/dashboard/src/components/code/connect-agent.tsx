@@ -172,7 +172,7 @@ export function AccessTokens({ owner, reload }: { owner: string; reload: number 
                   type="button"
                   onClick={() => revoke(t)}
                   disabled={revoking !== null}
-                  className="p-1 text-subtle transition hover:text-fg"
+                  className="inline-flex min-h-6 min-w-6 items-center justify-center text-subtle transition hover:text-fg"
                   aria-label={`Revoke ${t.name}`}
                 >
                   {revoking === t.id ? <span className="shimmer text-[11px]">Revoking…</span> : <Trash2 className="size-3.5" />}

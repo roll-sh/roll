@@ -157,7 +157,8 @@ function ThroughputChart({
           <button
             key={m.key}
             onClick={() => setMetric(m.key)}
-            className={`text-[12px] transition ${metric === m.key ? "text-fg" : "text-subtle hover:text-muted"}`}
+            aria-pressed={metric === m.key}
+            className={`min-h-6 text-[12px] transition ${metric === m.key ? "text-fg" : "text-subtle hover:text-muted"}`}
           >
             {m.label}
             <span className="ml-1 font-mono text-[10px] tabular-nums">{usage ? formatCount(usage.total[m.key]) : ""}</span>
