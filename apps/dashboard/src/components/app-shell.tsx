@@ -1,6 +1,6 @@
 import { LucideProvider, Menu, X } from "lucide-react";
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { WaitingApprovals } from "./access/waiting";
 import { AgentsControl } from "./agents/agents-control";
 import { ShellDialogSheet as DialogSheet } from "./lazy-dialogs";
@@ -20,7 +20,7 @@ import { ROLL_API } from "@/lib/roll-api";
 import { ConfirmHost } from "./confirm-dialog";
 import { NewProjectHost } from "./workspace/new-project-open";
 import { NewBotHost } from "./bots/new-bot-open";
-import { PaletteAsk } from "./palette-ask";
+import { onDemand, useWarm } from "./on-demand";
 import { Sidebar } from "./workspace/sidebar";
 
 /**
@@ -32,6 +32,11 @@ import { Sidebar } from "./workspace/sidebar";
  * side-by-side panels needs (Home); `full` gives it the panel's whole width, gutters kept
  * (repositories: file lists, READMEs and diffs read better with the room).
  */
+/** The ⌘K palette's contents (bots, places, asking roll): loaded when it first opens, or once the
+ *  page is idle, not with every dashboard page. */
+const PaletteAsk = onDemand(() => import("./palette-ask").then((m) => m.PaletteAsk));
+const PALETTE = [PaletteAsk];
+
 export function AppShell({
   crumb,
   actions,
@@ -48,6 +53,8 @@ export function AppShell({
   children: ReactNode;
 }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
+  // Its code warms once the page is idle, so ⌘K opens at once.
+  useWarm(PALETTE, true);
   // What opened ⌘K, so closing it gives focus back there (its field takes focus before Base UI
   // notes what had it, which then lands on the page's body).
   const opener = useRef<HTMLElement | null>(null);
@@ -182,7 +189,9 @@ export function AppShell({
           <button onClick={() => setPaletteOpen(false)} aria-label="Close" className="absolute -top-9 right-0 text-subtle hover:text-fg">
             <X className="size-5" />
           </button>
-          <PaletteAsk onClose={() => setPaletteOpen(false)} />
+          <Suspense fallback={<div aria-busy="true" className="h-12 rounded-xl border border-line-2 bg-panel" />}>
+            <PaletteAsk onClose={() => setPaletteOpen(false)} />
+          </Suspense>
         </DialogSheet>
       </div>
       </PanelLinks.Provider>
