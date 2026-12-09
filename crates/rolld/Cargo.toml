@@ -131,7 +131,8 @@ fleet-e2e = ["dep:rdkafka"]
 # A FIPS build (docs/secrets.md, "A FIPS build"): TLS, roll secrets' keys and roll-crypto (every other
 # product's cryptography) on aws-lc's FIPS 140-3
 # module, checked at startup. Building it needs CMake and Go.
-fips = ["roll-tls/fips", "roll-secrets/fips"]
+# instant-acme (ACME accounts) goes to aws-lc too, which it prefers; roll-secrets' takes rcgen.
+fips = ["roll-tls/fips", "roll-secrets/fips", "instant-acme/fips"]
 
 [dev-dependencies]
 roll-gateway = { workspace = true, features = ["agent"] }

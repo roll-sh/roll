@@ -28,6 +28,7 @@ roll-net.workspace = true
 roll-oidc.workspace = true
 rustls-pki-types.workspace = true
 rustls-webpki.workspace = true
+roll-tls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

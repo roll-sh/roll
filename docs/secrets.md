@@ -1387,8 +1387,9 @@ roll secrets unseal                                   # each holder: their share
     aws-lc-rs's FIPS 140-3 validated module (AES-256-GCM, HKDF-SHA256, SHA-2, HMAC, ECDSA P-256),
     and TLS goes through rustls on that module. What the module can't do is refused, never done
     another way. X25519 sealed resolves, for example, use a P-256 ECDH box in a FIPS build, and
-    the clients learn that from the answer. (Step 1 built: TLS, roll secrets' own keys and the
-    startup check; see "A FIPS build" below for what's left and the open questions.)
+    the clients learn that from the answer. (Steps 1 and 2 built: TLS, roll secrets' own keys, the
+    startup check, and every other product's cryptography through roll-crypto; see "A FIPS build"
+    below for what's decided and what's left.)
   - **Why this order:** customers ask first for their own cloud's KMS (Infisical, Doppler and 1Password
     each offer AWS, GCP and Azure), then for HSM custody when an audit asks for it. A FIPS build is
     a packaging choice that changes no format for anyone who doesn't use it.
@@ -1413,7 +1414,8 @@ rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) a
   keys") are made, sign, verify and encrypt (RSA-OAEP) on aws-lc in every build, so in a FIPS build
   on the module: RSA key generation at 2048, 3072 and 4096 bits, PKCS#1 v1.5 and PSS over SHA-256,
   SHA-384 and SHA-512, OAEP with SHA-256, and ECDSA P-256 with SHA-256 are all approved there, and
-  none of these key types is refused. (An AES key's Ed25519 signatures are the open question below.)
+  none of these key types is refused. (An AES key's Ed25519 signatures are on the module too:
+  Decided 3.)
 - **The startup check.** rolld (and roll) installs the FIPS provider before anything else and
   refuses to start unless aws-lc's module is in FIPS mode (its power-on self-tests passed) and the
   process's TLS provider is FIPS end to end. `GET /v1/secrets/health` then answers `"fips": true`
@@ -1426,24 +1428,86 @@ rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) a
   builds the module. CI builds the ordinary build only; the FIPS build is gated locally (Go from
   the `golang:1.25` image).
 
-**Not covered yet.** Everything else's cryptography. Of the crates rolld and roll link, `sha2` is
-used directly by 40, `hmac` by 22, `ring` by 14, `aes-gcm` by 10, `rsa` by 9, `jsonwebtoken` and
-`hkdf` by 5, `p256` and `pbkdf2` by 3, `blake2` and `ed25519-dalek` by 2, `crypto_box` by 1. The
-AWS SDK also makes its own TLS config (aws-lc-rs, the FIPS module in a FIPS build but its own cipher
-suites). Moving these is the next steps' work, except where an open question below decides it.
+- **Everything else's cryptography** (step 2) goes through one crate, `crates/roll-crypto`. It was
+  chosen over a feature in each of the 40-odd crates: there's one place to read, and its `fips`
+  feature unifies across the build like roll-tls's (roll-tls's `fips` turns it on), so no product
+  can stay behind. In an ordinary build each primitive is the crate roll always used, unchanged, so
+  an ordinary build writes byte for byte what it wrote before. In a FIPS build the same calls go to
+  aws-lc-rs on the module:
+  - `sha2` and `hmac`: `roll_crypto::sha2` and `roll_crypto::hmac` keep RustCrypto's `Digest` and
+    `Mac` traits on the module's SHA-2 and HMAC, so every caller reads the same.
+  - ring (signatures, HMAC, digests, AEAD, randomness): `roll_crypto::ring` is ring in an ordinary
+    build and aws-lc-rs, which mirrors ring's API, in a FIPS build.
+  - HKDF-SHA256, PBKDF2 (Kafka's and MongoDB's SCRAM, Elasticsearch's password hashes),
+    AES-256-GCM (every product's sealed values: roll apps, roll code's provider keys, roll accounts'
+    TOTP seeds, the edge's certificates, roll search, S3's session tokens and local SSE-C,
+    the CLI's fallback files and shares), ECDSA P-256 (roll apps' provenance, cosign checks and
+    visitors' tokens), Ed25519, and RSA keys roll makes (its OIDC issuer, Snowflake key pairs:
+    parsing and encoding them stays `rsa`'s, which does no cryptography with them).
+  - jsonwebtoken: its aws-lc provider (feature `aws_lc_rs`), installed at startup.
+  - rcgen and instant-acme (certificates' keys and signatures, ACME accounts) use aws-lc, which
+    both prefer when they have it. A passkey's attestation chain is checked with the FIPS
+    provider's algorithms.
+  - The AWS SDK's TLS: its connector takes rustls' aws-lc provider and cuts it to its own list of
+    suites. With rustls' `fips` on (unified across the build), that provider is the FIPS one, whose
+    suites and key exchanges are only the module's approved ones, so the SDK's list is too. A
+    roll-tls test checks it.
 
-**Open questions** (for the user; nothing changes for them until they're decided):
-- **MD5 and SHA-1, which protocols require.** S3's `Content-MD5` and ETags need MD5 (`md-5` in 7
-  crates: s3-api, s3-proto, s3-server, s3-store, mq-stomp, nosql-engine, search-es). git object ids,
-  Redis scripts and Painless need SHA-1 (`sha1` in 8). FIPS usually allows them for non-security
-  uses. Does a FIPS build keep them there, or refuse those features?
-- **argon2 password hashes** (roll-accounts, S3 IAM users, roll apps): argon2 isn't approved. Does a
-  FIPS build hash new passwords with PBKDF2 and still verify argon2, or refuse argon2 hashes?
-- **Ed25519** (roll-access, roll-secrets): FIPS 186-5 approves it. Does a FIPS build keep it, or move
-  to ECDSA P-256?
-- **The X25519 sealed box** (`roll-seal-v1`: roll-secrets, roll-cli, agent-proto, agent-host, and
-  the six runtime clients): the decision above says a P-256 ECDH box in a FIPS build. Do all six
-  clients get it in the same step?
+  roll-crypto's tests check the moved primitives against the standards' known answers and that a
+  FIPS build's types are the module's; roll-tls's test checks the AWS SDK's provider.
+
+**Decided** (2026-12-09; the user asked for what's best for the project):
+1. **MD5 and SHA-1 only where they protect nothing.** `roll_crypto::legacy` is the one place roll
+   uses them, and every use names why. A FIPS build keeps the uses that aren't security
+   (`legacy::Use`): S3's `Content-MD5`, ETags and checksums (`x-amz-checksum-sha1`, BitTorrent
+   pieces), git object ids, Redis scripts' SHA-1 and `DEBUG DIGEST`, Painless, ES|QL and ingest
+   processors' `md5`/`sha1`, CQL's name-based UUIDs and statement ids, STOMP's destination hashing,
+   and identifiers a protocol makes of a key or certificate (IAM's SSH key fingerprints, `x5t`,
+   OCSP's CertID, AWS's SAML `namequalifier`). It never uses them for anything that protects data
+   (`legacy::Protects`), and refuses those, saying why:
+   - S3's signature version 2 (HMAC-SHA1): sign with SigV4.
+   - TOTP over HMAC-SHA1: a FIPS build makes SHA-256 seeds (`algorithm=SHA256`) for roll accounts'
+     authenticator apps and IAM's virtual MFA devices, kept with their algorithm. A seed an
+     ordinary build made is SHA-1, so its person signs in with a recovery code and sets the app up
+     again. A roll secrets TOTP secret with `algorithm=SHA1` is refused.
+   - SAML responses signed with RSA-SHA1 or with SHA-1 digests.
+   - MD5-crypt (`$1$`) password hashes in roll nosql, and CQL's `mask_hash` with MD2, MD5 or SHA-1.
+
+   A test (`md5_and_sha1_only_through_legacy`) fails on MD5 or SHA-1 anywhere else in the crates.
+2. **Passwords: PBKDF2 in a FIPS build.** `roll_crypto::password` hashes new passwords with
+   PBKDF2-HMAC-SHA256 at 600,000 iterations (OWASP's Password Storage Cheat Sheet) and a 16-byte
+   salt (`$pbkdf2-sha256$i=600000,l=32$…`); an ordinary build keeps argon2id, unchanged. Both
+   builds verify both kinds, so neither locks out what the other wrote. At the next successful
+   sign-in, a FIPS build moves an argon2id hash to PBKDF2: an IAM user's console password, and a
+   roll apps environment's password (that environment's other visitors sign in again once, as
+   after a new password). roll accounts' email codes are used once, so nothing is moved there.
+   Secrets shorter than 14 bytes (a six-digit code) are hashed the same way, though SP 800-132's
+   approval starts at 14. No password or hash is logged or echoed.
+3. **Ed25519 stays** (FIPS 186-5 approves it). aws-lc's FIPS 3.0 module has it inside its
+   boundary (`crypto/fipsmodule/curve25519`, with its service indicator and self-test), so in a
+   FIPS build roll-access's (the audit chain, the events key) and roll secrets' (the audit key,
+   SSH CAs) sign and verify on the module. Ed25519 is deterministic, so the signatures are the
+   same.
+4. **The sealed box: a P-256 ECDH box in all six clients at once.** It's its own step, apart from
+   this one.
+
+**Left** (each with why):
+- **The X25519 sealed box** (`roll-seal-v1`: roll secrets, roll, agent-proto, agent-host and the
+  six clients): decision 4's step.
+- **SigV4a** (s3-proto, s3-server): its key is derived from the secret with P-256 scalar arithmetic
+  and its key types run through s3-proto's API, so its ECDSA stays `p256`'s for now.
+- **Nonces a format fixes.** S3's session tokens (the nonce is inside the header, which is the
+  associated data) and local SSE-C chunks (a counter under each segment's own key) are sealed in
+  the module, but outside its approved GCM, which wants the module to make the nonce (IG C.H).
+  Changing either format is a later step.
+- **Formats other products' clients write**: bcrypt (a Cassandra link's roles in roll secrets,
+  roll search's users, roll nosql's roles), SHA-crypt (roll nosql) and BLAKE2b (OpenSearch's
+  masked fields) aren't approved algorithms, and refusing them would break those products'
+  clients and stored users.
+- **SHA-512/224 and SHA-3** (CQL's `mask_hash`, roll nosql's own SHA-3): aws-lc-rs has no
+  SHA-512/224, and the SHA-3 is roll nosql's own.
+- **GitHub's Actions secrets** take only libsodium's sealed box (X25519, XSalsa20-Poly1305), which
+  the module doesn't have: a FIPS build refuses to set them.
 
 ## Model
 

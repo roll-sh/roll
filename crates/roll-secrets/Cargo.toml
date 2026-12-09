@@ -9,8 +9,9 @@ publish.workspace = true
 [features]
 # A FIPS build (docs/secrets.md, "A FIPS build"): the deployment key's, data keys' and values'
 # cryptography on aws-lc's FIPS 140-3 module (crypto.rs, `prim`, on roll-crypto), and Transit's
-# asymmetric keys' aws-lc. rolld's `fips` turns it on.
-fips = ["aws-lc-rs/fips", "roll-crypto/fips"]
+# asymmetric keys' aws-lc, and rcgen's (certificates' keys and signatures; it prefers aws-lc when it
+# has it). rolld's `fips` turns it on.
+fips = ["aws-lc-rs/fips", "roll-crypto/fips", "rcgen/aws_lc_rs"]
 
 [dependencies]
 roll-crypto.workspace = true

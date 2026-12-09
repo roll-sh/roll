@@ -108,6 +108,11 @@ The product should feel alive: dots react to the cursor and the marks "think". E
   - A TLS config takes its provider from `roll_tls::provider(<the one you'd use>)`, never one made
     in place: a FIPS build (`--features fips` on rolld and roll, docs/secrets.md "A FIPS build")
     swaps it for aws-lc's FIPS module there, and a roll-tls test fails on any other.
+  - Cryptography outside TLS comes from `roll-crypto` (`roll_crypto::sha2`, `hmac`, `ring`, `kdf`,
+    `aead`, `ecdsa`, `ed25519`, `rsa`, `password`, `jwt`), not the primitive's own crate: a FIPS
+    build puts it on aws-lc's module (docs/secrets.md "A FIPS build" lists what's left). MD5 and
+    SHA-1 only through `roll_crypto::legacy`, naming the use (a test fails on any other; a FIPS
+    build refuses the uses that protect something).
   - `crates/pg-proxy` is the Postgres wire proxy; its transaction pooling is roll apps' thread's to build (docs/postgres/pooled-url.md, "Decided"). `crates/pg-control` is the control plane. `rolld` is the daemon and `roll-cli` is the `roll` CLI.
   - Run `cargo build`, `cargo test` and `cargo clippy` before you finish.
   - rolld runs the products in `ROLL_PRODUCTS` (`crates/rolld/src/products.rs` decides; the old

@@ -182,7 +182,10 @@ pub(crate) fn verify_packed(stmt: &Cbor, auth_data: &[u8], client_hash: &[u8; 32
     let intermediates: Vec<rustls_pki_types::CertificateDer<'_>> = chain[1..].iter().map(|d| rustls_pki_types::CertificateDer::from(d.as_slice())).collect();
     let ee = webpki::EndEntityCert::try_from(&leaf_der).map_err(|_| Refused("the attestation certificate isn't one webpki reads"))?;
     let now = rustls_pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(now_s));
-    ee.verify_for_usage(webpki::ALL_VERIFICATION_ALGS, &anchors, &intermediates, now, AnyUsage, None, None)
+    // A FIPS build checks the chain with the FIPS provider's algorithms only (the module's), not
+    // webpki's ring ones beside them.
+    let algs = if roll_tls::FIPS { roll_tls::provider(roll_tls::rustls::crypto::ring::default_provider).signature_verification_algorithms.all } else { webpki::ALL_VERIFICATION_ALGS };
+    ee.verify_for_usage(algs, &anchors, &intermediates, now, AnyUsage, None, None)
         .map_err(|_| Refused("the attestation certificate isn't from this model's maker (its chain doesn't reach the roots your company listed)"))?;
     Ok(())
 }
