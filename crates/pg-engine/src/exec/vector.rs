@@ -1228,7 +1228,7 @@ pub enum AggArg {
     Num(VN),
     /// A float aggregate's column (float4 or float8): its values, in row order.
     Float(usize),
-    /// min / max of an integer, date or float column (and its type).
+    /// min / max of an integer, date, float or string column (and its type).
     Best(usize, DataType),
 }
 
@@ -1291,7 +1291,19 @@ impl AggPlan {
                             && !b.bpchar
                             && matches!(
                                 types.get(*c),
-                                Some(DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Date | DataType::Float4 | DataType::Float8)
+                                // (Strings too: a `Best` is min / max by the values' own
+                                // order, a string's bytes'; one under a collation that
+                                // doesn't sort by bytes has an operator and isn't a `Best`.)
+                                Some(
+                                    DataType::Int2
+                                        | DataType::Int4
+                                        | DataType::Int8
+                                        | DataType::Date
+                                        | DataType::Float4
+                                        | DataType::Float8
+                                        | DataType::Text
+                                        | DataType::Varchar(_)
+                                )
                             ) =>
                     {
                         AggArg::Best(*c, types[*c].clone())
@@ -1339,5 +1351,35 @@ impl AggPlan {
             _ => return false,
         };
         probe.built.int_span(x).is_some_and(|s| s.1 == 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::partial::{Best, Partial, Spec};
+
+    /// A min / max is a batch's argument over a column the batch compares as the row path
+    /// does: an integer, a string by its bytes. Not a bpchar's, whose equal values differ in
+    /// their trailing spaces and whose first is kept: the whole plan is given up, and the row
+    /// path aggregates.
+    #[test]
+    fn a_batch_takes_a_min_max_over_strings_but_not_bpchar() {
+        let plan = |ty: DataType, bpchar: bool| {
+            let best = Partial::Best(Best { best: None, max: true, bpchar, keep_old: bpchar });
+            let spec = Spec::new(Vec::new(), Vec::new(), vec![(Some(K::Col(0)), true, best)], false, false, &[]);
+            AggPlan::compile(&[ty], None, false, Some(&spec), None)
+        };
+        for ty in [DataType::Int4, DataType::Date, DataType::Text, DataType::Varchar(-1), DataType::Varchar(20)] {
+            let p = plan(ty.clone(), false).unwrap_or_else(|| panic!("{ty:?}: a batch argument"));
+            assert!(matches!(p.args[..], [AggArg::Best(0, _)]), "{ty:?}");
+            assert_eq!(p.need, [true], "{ty:?}");
+        }
+        assert!(plan(DataType::Bpchar(-1), true).is_none(), "bpchar");
+        assert!(plan(DataType::Bpchar(4), true).is_none(), "char(4)");
+        // (Its state's rule and its column's type each keep it out.)
+        assert!(plan(DataType::Bpchar(-1), false).is_none(), "a bpchar column");
+        assert!(plan(DataType::Text, true).is_none(), "a state that keeps the first of equal values");
+        assert!(plan(DataType::Numeric(-1), false).is_none(), "numeric");
     }
 }

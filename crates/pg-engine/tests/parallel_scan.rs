@@ -1712,6 +1712,78 @@ fn vector_batches_match_rows() {
     on_session_thread(vector_batches_match_rows_inner);
 }
 
+/// min / max over a text or varchar column goes through column batches (`partial::best_rows`
+/// over the strings' bytes where they lie), and gives what the row path gives: columns of few
+/// values and of many (a column block's two string layouts), NULLs, a column added with a
+/// default after the rows were stored, beside sums and counts, grouped by a column, filtered.
+/// A bpchar column's stays on the row path (its ties keep the first value) and agrees too.
+/// The batches are asserted while every row lies in the last level: once a row of the table
+/// was updated or deleted a min / max scan (an integer's as well) took no batch at all in
+/// this setup, before this change as after (`count` and `sum` still did); the statements
+/// after the UPDATE and DELETE below are compared for their results alone.
+#[test]
+fn text_min_max_in_batches() {
+    on_session_thread(|| pg_engine::exec::sizing::with_max_versions(10_000, text_min_max_in_batches_body));
+}
+
+fn text_min_max_in_batches_body() {
+    use pg_engine::exec::parscan::{RUN_ROWS, without_vectors};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("CREATE TABLE m (id int, g int, few text, many varchar(20), nul text, c char(4), n int)").unwrap();
+    for part in 0..4 {
+        s.query(&format!(
+            "INSERT INTO m SELECT i, i % 5, (ARRAY['apple', 'Banana', 'cherry', 'Zed', 'a', ''])[1 + i % 6], 'v' || (i * 7919 % 9973), \
+             CASE WHEN i % 3 = 0 THEN NULL ELSE 'n' || (i % 50) END, CASE i % 3 WHEN 0 THEN 'ab' WHEN 1 THEN 'ab  ' ELSE 'zz' END, i % 1000 \
+             FROM generate_series({}, {}) i",
+            part * 10_000 + 1,
+            (part + 1) * 10_000
+        ))
+        .unwrap();
+    }
+    last_level_only(&s);
+    s.query("ALTER TABLE m ADD COLUMN late text DEFAULT 'ldef'").unwrap();
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    // (Every row in the last level: whole batches. Not over `late`, added since: a batch has
+    // no column of it, and its rows go one by one.)
+    for q in ["SELECT max(few), min(few) FROM m", "SELECT max(many), min(many), max(nul), min(nul) FROM m", "SELECT sum(n), count(nul), max(few) FROM m"] {
+        let before = RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+        let batched = out(&mut s, q);
+        assert!(RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed) > before, "{q}: aggregated a batch at a time");
+        assert_eq!(batched, without_vectors(|| out(&mut s, q)), "{q}");
+    }
+    let q = "SELECT max(late), min(late), max(few) FROM m";
+    assert_eq!(out(&mut s, q), without_vectors(|| out(&mut s, q)), "{q}");
+    s.query("INSERT INTO m SELECT i, i % 5, 'new', 'w' || i, NULL, 'q', i % 1000, 'l' || (i % 7) FROM generate_series(40001, 45000) i").unwrap();
+    s.query("UPDATE m SET few = 'zzz' || id, late = NULL WHERE id % 4001 = 0").unwrap();
+    s.query("DELETE FROM m WHERE id % 997 = 0").unwrap();
+    const QUERIES: &[&str] = &[
+        "SELECT max(few), min(few) FROM m",
+        "SELECT max(many), min(many), max(nul), min(nul), max(late), min(late) FROM m",
+        "SELECT sum(n), count(nul), max(few), count(*) FROM m",
+        "SELECT g, max(few), min(many), max(nul), min(late), count(*) FROM m GROUP BY g ORDER BY g",
+        "SELECT max(few), min(many), count(*) FROM m WHERE n < 100",
+        "SELECT max(nul), min(nul), count(*) FROM m WHERE id % 3 = 0",
+        "SELECT max(few), min(late) FROM m WHERE id < 0",
+        "SELECT g, n % 2, max(many), min(few) FROM m WHERE n > 500 GROUP BY g, n % 2 ORDER BY 1, 2",
+        "SELECT max(c), min(c), octet_length(max(c)) FROM m",
+        "SELECT g, max(c), min(c), max(few) FROM m GROUP BY g ORDER BY g",
+    ];
+    let run = |s: &mut Session| QUERIES.iter().map(|q| out(s, q)).collect::<Vec<_>>();
+    let rows = without_vectors(|| run(&mut s));
+    let batched = run(&mut s);
+    for ((q, a), b) in QUERIES.iter().zip(&rows).zip(&batched) {
+        assert_eq!(a, b, "{q}");
+    }
+    let serial = pg_engine::exec::parscan::without_serial_inline(|| run(&mut s));
+    for ((q, a), b) in QUERIES.iter().zip(&serial).zip(&batched) {
+        assert_eq!(a, b, "{q}: serial");
+    }
+    // (And what they are: the strings' bytes' order.)
+    assert_eq!(batched[0], out(&mut s, "SELECT (SELECT few FROM m ORDER BY few COLLATE \"C\" DESC LIMIT 1), (SELECT few FROM m ORDER BY few COLLATE \"C\" LIMIT 1)"));
+}
+
 fn vector_batches_match_rows_inner() {
     pg_engine::exec::sizing::with_max_versions(10_000, vector_batches_body)
 }
