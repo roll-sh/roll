@@ -765,10 +765,11 @@ impl Secrets {
         Ok(())
     }
 
-    /// The project's keys whose scheduled rotation failed last time (health): `(name, why, next try)`.
+    /// The project's keys whose scheduled rotation failed last time and still rotate on a schedule
+    /// (health): `(name, why, next try)`.
     pub(crate) fn transit_rotations_failing(&self, project: &str) -> Result<Vec<(String, String, i64)>> {
         Ok(self.db.read(|c| {
-            c.query("SELECT name, rotate_error, COALESCE(next_rotation, 0) FROM transit_keys WHERE project_id = ? AND rotate_error IS NOT NULL ORDER BY name", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            c.query("SELECT name, rotate_error, COALESCE(next_rotation, 0) FROM transit_keys WHERE project_id = ? AND rotate_error IS NOT NULL AND next_rotation IS NOT NULL ORDER BY name", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         })?)
     }
 

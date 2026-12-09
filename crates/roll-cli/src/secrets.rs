@@ -7409,14 +7409,21 @@ async fn render_watch(c: &Client<'_>, env: &str, file: &str, tpl: &str, out: &st
     loop {
         let at = retry.as_ref().map_or_else(tokio::time::Instant::now, |r| r.1);
         let due = renewals.next();
+        // A lease that can't be renewed: read again for a new credential, the digest unmoved.
+        let mut reread = false;
         let now = tokio::select! {
             _ = tokio::signal::ctrl_c() => return Ok(()),
-            _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
-                if let Err(e) = renewals.renew_due(c, "roll secrets render").await {
-                    refused_ends_watch(&e)?;
+            _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => match renewals.renew_due(c, "roll secrets render").await {
+                Ok(true) => {
+                    reread = true;
+                    last.clone()
                 }
-                continue;
-            }
+                Ok(false) => continue,
+                Err(e) => {
+                    refused_ends_watch(&e)?;
+                    continue;
+                }
+            },
             _ = tokio::time::sleep_until(at), if retry.is_some() => retry.take().map(|r| r.0).unwrap_or_default(),
             now = next_digests(c, &follow, &last, every), if retry.is_none() => match now {
                 Ok(d) if d != last => d,
@@ -7428,14 +7435,14 @@ async fn render_watch(c: &Client<'_>, env: &str, file: &str, tpl: &str, out: &st
                 }
             },
         };
-        let which = moved(c, &last, &now);
+        let which = if reread { "a lease that can't be renewed".to_string() } else { format!("{} changed", moved(c, &last, &now)) };
         // `last` moves only once the read worked: a failed one is tried again.
         let (next, next_leases, next_follow) = match render_env(c, env, file, tpl, true).await {
             Ok(r) => r,
             Err(e) => {
                 refused_ends_watch(&e)?;
                 let wait = backoff.next();
-                eprintln!("roll secrets render: {which} changed, but {e}; {out} stays as it is, trying again in {}", secs(wait));
+                eprintln!("roll secrets render: {which}, but {e}; {out} stays as it is, trying again in {}", secs(wait));
                 retry = Some((now, tokio::time::Instant::now() + wait));
                 continue;
             }
@@ -7450,7 +7457,7 @@ async fn render_watch(c: &Client<'_>, env: &str, file: &str, tpl: &str, out: &st
         }
         replace_private(out, &next)?;
         text = next;
-        eprintln!("roll secrets render: {which} changed, wrote {out}");
+        eprintln!("roll secrets render: {which}, wrote {out}");
         if let Some(cmd) = exec {
             #[cfg(windows)]
             let mut c = tokio::process::Command::from(crate::sys::shell(cmd));
@@ -8675,6 +8682,8 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
         loop {
             let deadline = retry.as_ref().map_or_else(tokio::time::Instant::now, |r| r.1);
             let due = renewals.next();
+            // A lease that can't be renewed: read again for a new credential, the digest unmoved.
+            let mut reread = false;
             let now = tokio::select! {
                 status = run.child.wait() => {
                     let status = status?;
@@ -8689,12 +8698,17 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
                     run.signal(sig);
                     continue;
                 }
-                _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
-                    if let Err(e) = renewals.renew_due(c, "roll run").await {
-                        refused!(&e);
+                _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => match renewals.renew_due(c, "roll run").await {
+                    Ok(true) => {
+                        reread = true;
+                        last.clone()
                     }
-                    continue;
-                }
+                    Ok(false) => continue,
+                    Err(e) => {
+                        refused!(&e);
+                        continue;
+                    }
+                },
                 _ = tokio::time::sleep_until(deadline), if retry.is_some() => retry.take().map(|r| r.0).unwrap_or_default(),
                 now = next_digests(c, &follow, &last, every), if retry.is_none() => match now {
                     Ok(d) if d != last => d,
@@ -8706,7 +8720,7 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
                     }
                 },
             };
-            let which = moved(c, &last, &now);
+            let which = if reread { "a lease that can't be renewed".to_string() } else { format!("{} changed", moved(c, &last, &now)) };
             // A repo-chosen environment that became protected while this ran: its values stop
             // reaching the command, as a new `roll run` would refuse them, and the command's group
             // is stopped. A check that fails is tried again as a failed read is.
@@ -8725,7 +8739,7 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
                     Err(e) => {
                         refused!(&e);
                         let wait = backoff.next();
-                        eprintln!("roll run: {which} changed, but couldn't check whether {} is protected ({e}); keeping the running command, trying again in {}", at.env, secs(wait));
+                        eprintln!("roll run: {which}, but couldn't check whether {} is protected ({e}); keeping the running command, trying again in {}", at.env, secs(wait));
                         retry = Some((now, tokio::time::Instant::now() + wait));
                         continue;
                     }
@@ -8734,7 +8748,7 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
             // `last` moves only once the read worked: a failed one is tried again.
             match run_env(c, at, r, &mut held).await {
                 Ok((next, next_leases, next_follow)) => {
-                    eprintln!("roll run: {which} changed, restarting {}", r.command[0]);
+                    eprintln!("roll run: {which}, restarting {}", r.command[0]);
                     backoff.reset();
                     env = next;
                     // The command that held the old credentials is stopped before they're ended.
@@ -8754,7 +8768,7 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
                 Err(e) => {
                     refused!(&e);
                     let wait = backoff.next();
-                    eprintln!("roll run: {which} changed, but {e}; keeping the running command, trying again in {}", secs(wait));
+                    eprintln!("roll run: {which}, but {e}; keeping the running command, trying again in {}", secs(wait));
                     retry = Some((now, tokio::time::Instant::now() + wait));
                 }
             }

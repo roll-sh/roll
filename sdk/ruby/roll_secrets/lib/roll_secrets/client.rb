@@ -241,6 +241,9 @@ module RollSecrets
       # watch holds (+…/resolve+ has no delta route, so a consumer resolves the folder).
       answer = Held.empty
       failures = 0 # rounds that failed in a row: the wait after one grows with them
+      # A lease that can't be renewed: the next round reads again for a new credential, whatever
+      # the digest says.
+      reread = false
       until stop.set?
         again = false
         pause = every
@@ -248,12 +251,12 @@ module RollSecrets
           asked = monotonic
           # A long poll never outlasts the next renewal.
           soonest = due.values.map { |d| d[1] }.min
-          wait = last ? ((soonest || (asked + LONG_POLL)) - asked).clamp(1.0, LONG_POLL.to_f) : 0
+          wait = last && !reread ? ((soonest || (asked + LONG_POLL)) - asked).clamp(1.0, LONG_POLL.to_f) : 0
           v = nil
           begin
             now = digest(env, path: path, since: last, wait: wait)
             break if stop.set? # stopped while the poll was held: nothing more is called back
-            if now != last
+            if now != last || reread
               v = consumer ? resolve(env, consumer, path: path) : delta_values(env, path, answer)
               # A read that failed: +last+ stays, so it's read again after the backoff, whether or
               # not the digest moves again (it may not when a link recovers), as +roll run --watch+.
@@ -270,6 +273,7 @@ module RollSecrets
           # that were read.
           again = !last.nil? && monotonic - asked >= 1
           if v
+            reread = false
             before = last
             last = now
             # The next poll is a long one, held until the next change.
@@ -307,7 +311,7 @@ module RollSecrets
         pause = [pause, [soonest - monotonic, 0.0].max].min if soonest
         break if !again && pause.positive? && stop.wait(pause)
 
-        renew_due(due, every_ms, now_ms, fail_with) unless stop.set?
+        reread = true if !stop.set? && renew_due(due, every_ms, now_ms, fail_with)
       end
       handed.each do |lease|
         revoke(lease)
@@ -318,8 +322,10 @@ module RollSecrets
     end
 
     # Renews each of a watch's leases that's due, and schedules it again from what the answer says
-    # (+due+: lease => [end, at, failures]). :nodoc:
+    # (+due+: lease => [end, at, failures]). True when one can't be renewed, for the watch to read
+    # again for a new credential. :nodoc:
     def renew_due(due, every_ms, now_ms, fail_with)
+      reread = false
       due.keys.each do |lease|
         d = due[lease]
         next if d[1] > monotonic
@@ -335,6 +341,7 @@ module RollSecrets
           status = e.is_a?(SecretsError) ? e.status : 0
           after = e.is_a?(SecretsError) && e.retry_after ? [e.retry_after, 3600].min * 1000 : nil
           wait = Leases.retryable?(status) ? Leases.retry_in(d[2], d[0], now_ms.call, after, rand) : nil
+          reread ||= wait.nil? && Leases.rereads?(status)
         end
         if wait
           d[1] = monotonic + wait / 1000.0
@@ -342,6 +349,7 @@ module RollSecrets
           due.delete(lease)
         end
       end
+      reread
     end
 
     # How long a watch waits after a round that failed (+failures+ in a row), as @roll/secrets

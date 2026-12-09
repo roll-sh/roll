@@ -440,7 +440,7 @@ impl Secrets {
         let at = self.db.now_ms()?;
         self.db.write(|c| match turn {
             Turn::Stuck(why) => {
-                let failures: i64 = c.query_row("SELECT COALESCE(rekey_failures, 0) FROM projects WHERE project_id = ? AND rekey_claim = ?", [project, token], |r| r.get(0)).optional()?.unwrap_or(0);
+                let failures: i64 = c.query_row("SELECT COALESCE(rekey_failures, 0) FROM projects WHERE project_id = ? AND rekey_claim = ?", [project, &token], |r| r.get(0)).optional()?.unwrap_or(0);
                 let wait = STUCK_FIRST_MS.saturating_mul(1 << failures.clamp(0, 10)).min(STUCK_MAX_MS);
                 c.execute(
                     "UPDATE projects SET rekey_claim = NULL, rekey_claimed_at = NULL, rekey_turn_at = ?, rekey_failures = ?, rekey_retry_at = ?, rekey_stuck = ? WHERE project_id = ? AND rekey_claim = ?",
@@ -483,7 +483,11 @@ impl Secrets {
                 }
                 // Rows that don't open keep the older keys: say how many, and wait for a change.
                 let (wait, broken) = (!cur.dirty, cur.broken);
-                cur = Cursor { started: self.db.now_ms()?, last_broken: broken, ..Default::default() };
+                // A clean round before the grace ends: the next one isn't read before it (its turn
+                // waits), so that's when it begins.
+                let now = self.db.now_ms()?;
+                let started = if wait && broken == 0 { now.max(grace) } else { now };
+                cur = Cursor { started, last_broken: broken, ..Default::default() };
                 if wait {
                     // Nothing more to move until the grace passes, or a row that doesn't open is
                     // written again: the next round starts then (a stuck one after its backoff).
