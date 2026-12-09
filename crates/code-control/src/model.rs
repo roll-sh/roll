@@ -837,21 +837,21 @@ pub struct PreviewPageReview {
 }
 
 impl PreviewVisualReview {
-    /// A failed flow's checkpoint nobody accepted: its flow's name and what it says.
-    /// The flow is named with the engine it failed in, when not Chromium ("checkout in Firefox").
-    pub fn flow_failed(&self) -> Option<(String, &str)> {
+    /// A failed flow's checkpoint nobody accepted: its flow's name, the engine it failed in when
+    /// not Chromium (" in Firefox", said after the name, never inside a code span) and what it says.
+    pub fn flow_failed(&self) -> Option<(&str, String, &str)> {
         self.pages.iter().filter(|p| p.by.is_none()).find_map(|p| {
             let key = p.path.strip_prefix("flow:")?;
             let (key, engine) = key.split_once('@').map_or((key, None), |(k, e)| (k, Some(e)));
             let name = key.rsplit_once('.')?.0;
-            let named = match engine {
-                Some("firefox") => format!("{name} in Firefox"),
-                Some("webkit") => format!("{name} in WebKit"),
-                Some("webkit-phone") => format!("{name} in WebKit at a phone's size"),
-                Some(e) => format!("{name} in {e}"),
-                None => name.to_string(),
+            let inn = match engine {
+                Some("firefox") => " in Firefox".to_string(),
+                Some("webkit") => " in WebKit".to_string(),
+                Some("webkit-phone") => " in WebKit at a phone's size".to_string(),
+                Some(e) => format!(" in {e}"),
+                None => String::new(),
             };
-            Some((named, p.failed.as_deref()?))
+            Some((name, inn, p.failed.as_deref()?))
         })
     }
 

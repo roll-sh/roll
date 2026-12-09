@@ -221,7 +221,7 @@ export function Chips({ items, onPick }: { items: { key: string; title?: string 
           type="button"
           title={s.title}
           onClick={() => onPick(s.key)}
-          className="rounded-full border border-line px-2 py-0.5 font-mono text-[10px] text-muted transition hover:border-line-2 hover:text-fg"
+          className="min-h-6 rounded-full border border-line px-2 py-0.5 font-mono text-[10px] text-muted transition hover:border-line-2 hover:text-fg"
         >
           + {s.key}
         </button>

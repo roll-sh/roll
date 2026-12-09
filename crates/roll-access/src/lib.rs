@@ -2096,6 +2096,19 @@ pub struct Policy {
     /// are a risk with nothing to show for it.
     #[serde(default)]
     pub max_idle_days: Option<u32>,
+    /// The most requests a minute a grant made or changed from now on may make: its
+    /// `rate_per_minute` must be at or below it (`None`: no cap). A token or machine client asked
+    /// for without one, or with more, is refused; a consent's connection, a step-up, an exchanged
+    /// child and a product's own token get it set instead ([`Access::within_rate`]). Rate limits
+    /// are per grant, so this and `max_tokens_per_person` bound what one person's grants make in
+    /// all (docs/permissions.md, "Caps per person").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rate_per_minute: Option<u32>,
+    /// The most live tokens and connections one person holds (1 to [`store::USER_MAX_GRANTS`],
+    /// roll's own cap, which applies when it's `None`), counted in the write that makes one: past
+    /// it, a 409 naming the cap and how many they have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens_per_person: Option<u32>,
     /// A person's token whose rules reach any of these (or ask for anything else) waits for an
     /// admin's approval, as GitHub's organizations approve fine-grained tokens.
     #[serde(default)]
@@ -2408,6 +2421,12 @@ impl Policy {
         if self.reviews.as_ref().is_some_and(|r| !(1..=365).contains(&r.every_days)) {
             return Some("reviews.every_days is 1 to 365".into());
         }
+        if self.max_rate_per_minute.is_some_and(|r| !(1..=rate::MAX_RATE).contains(&r)) {
+            return Some(format!("max_rate_per_minute is 1 to {} (or null for no cap)", rate::MAX_RATE));
+        }
+        if self.max_tokens_per_person.is_some_and(|n| n == 0 || n as usize > store::USER_MAX_GRANTS) {
+            return Some(format!("max_tokens_per_person is 1 to {} (or null for roll's own cap, {})", store::USER_MAX_GRANTS, store::USER_MAX_GRANTS));
+        }
         if self.approval_wait_minutes.is_some_and(|m| !(1..=MAX_WAIT_MINUTES).contains(&m)) {
             return Some(format!("approval_wait_minutes is 1 to {MAX_WAIT_MINUTES}"));
         }
@@ -2518,14 +2537,26 @@ impl Access {
         self.policy()
     }
 
-    /// Whether a grant with `rules` expiring at `expires_at` meets the policy as it is now: roll's
-    /// token policy (`max_days`, `require_expiry`; a 400) and each product's own cap on grants
-    /// that reach it ([`Access::lifetime_cap`]; a 403 naming that product's policy). Every path
-    /// that writes a grant's rules or lifetime, or issues a grant a new secret, asks this
-    /// (tests/policy_callers.rs lists them).
-    pub fn meets_policy(&self, rules: &roll_auth::scope::Scope, expires_at: Option<i64>) -> Result<()> {
-        self.check_policy(expires_at)?;
+    /// Whether a grant with `rules` expiring at `expires_at`, limited to `rate` requests a minute,
+    /// meets the policy as it is now: roll's token policy (`max_days`, `require_expiry`,
+    /// `max_rate_per_minute`; a 400) and each product's own cap on grants that reach it
+    /// ([`Access::lifetime_cap`]; a 403 naming that product's policy). Every path that writes a
+    /// grant's rules or lifetime, or issues a grant a new secret, asks this
+    /// (tests/policy_callers.rs lists them). The policy's other cap, `max_tokens_per_person`, is a
+    /// count, so the store's write that makes a grant checks it (`store::check_room`).
+    pub fn meets_policy(&self, rules: &roll_auth::scope::Scope, expires_at: Option<i64>, rate: Option<u32>) -> Result<()> {
+        self.check_policy(expires_at, rate)?;
         self.check_lifetime_cap(rules, expires_at)
+    }
+
+    /// `rate` brought within the policy's `max_rate_per_minute`: what a person connects (a
+    /// consent, a step-up), an exchanged child and a product's own token get the cap instead of
+    /// being refused, as [`Access::within_cap`] does for lifetimes. Unchanged when there's no cap.
+    pub fn within_rate(&self, rate: Option<u32>) -> Option<u32> {
+        match self.policy().max_rate_per_minute {
+            Some(cap) => Some(rate.map_or(cap, |r| r.min(cap))),
+            None => rate,
+        }
     }
 
     /// `expires_at` brought within each product's own cap on grants with `rules`
@@ -2571,8 +2602,13 @@ impl Access {
         }
     }
 
-    fn check_policy(&self, expires_at: Option<i64>) -> Result<()> {
+    fn check_policy(&self, expires_at: Option<i64>, rate: Option<u32>) -> Result<()> {
         let p = self.policy();
+        if let Some(cap) = p.max_rate_per_minute
+            && rate.is_none_or(|r| r > cap)
+        {
+            return Err(Error::BadRequest(format!("roll's policy: a token makes at most {cap} requests a minute; set rate_per_minute to {cap} or less")));
+        }
         match (expires_at, p.max_days) {
             (None, Some(d)) => Err(Error::BadRequest(format!("roll's policy: a token lives at most {d} days; set expires_at"))),
             (None, None) if p.require_expiry => Err(Error::BadRequest("roll's policy: every token expires; set expires_at".into())),

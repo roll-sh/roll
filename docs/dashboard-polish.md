@@ -626,14 +626,48 @@ desktop.
 - Recipe: `pv-restart-billing.sh` (it needs `ROLL_MACHINES_IMAGE`), plus the stand-in with
   `ROLL_URL` set to the e2e rolld. Usage comes from `POST :12112/fake/usage`.
 
+## The data products on a phone (#2229)
+
+Every tab of the e2e project's Redis, NoSQL, search cluster, bucket, tasks, streams, queues and
+databases at 390 px, the whole page (the check had looked at the first screen only).
+
+- **A bucket's path slid under its filter:** the path's nav could shrink below its text. On a
+  phone it's a row of its own.
+- **Small targets below the fold came from a few shared class strings:** icon buttons
+  (`rounded-md p-1 …`, 22 px), chips (`rounded-full … py-0.5 text-[11px]`, 23 px), quiet text
+  buttons (`text-[12px] text-subtle hover:text-fg`, 18 px) and panel-header links. They were
+  changed inside `<button>`, `<a>` and `<Link>` tags only (42 files). A codemod's tag regex must
+  allow `=>` (`(?:=>|[^>])*`), or it stops at `onClick={() =>`.
+- The tasks chart's series say which is shown (`aria-pressed`), and a bucket's filter has a name.
+- Recipe: `/tmp/polish-tour/data-all.mjs <path#tab…>` checks whole pages (`data-cls.mjs` prints
+  each flagged control's class, to find it in the source). Products pick their tab from the hash.
+
+## Controls at 24 px, kept (#2233)
+
+`conventions.test.ts` fails on a `button`, `a`, `Link` or `SureButton` sized only by a small
+padding (`p-1`, `p-0.5`, `py-0.5`…) with nothing setting its height, and says what to add. With
+main's `access/builder.tsx` put back it failed at its five chips. A TypeScript AST codemod fixed
+the 75 it found (32 icons, 43 chips) by adding `min-h-6` (`min-w-6` for an icon; a link also needs
+`inline-flex items-center`). Not ruled: text buttons with no padding (74), many inside sentences,
+which WCAG exempts.
+
+## A label holds one control (#2241)
+
+Driving previews' "Flows in other browsers" (#2210) on the e2e rolld rebuilt from main: its
+Firefox and WebKit checkboxes were both named "Flows in other browsers", because a settings `Field`
+is a `<label>` around its children, and a label around labels names every control after the field.
+The screenshots' "Other browsers" had the same bug. Both are `<Field group>`, a group is a named
+`role=group`, and `conventions.test.ts` fails on a `<label>` (or a `Field` without `group`) holding
+a `<label>`. Real Firefox and WebKit runs weren't seen: main's preview was asleep, and waking it
+takes a push and three runs in Docker. #2210's tests cover the results.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The data products on a phone.** A bucket's files (upload, preview, share), Redis keys and
-   its console, a search cluster's query and index pages, NoSQL tables and console, and a queue,
-   at 390 px. The e2e rolld has one of each in prj_lnjirtl7runt. Vercel's Blob and Upstash's
-   consoles are the bar.
+1. **The access pages on a phone.** The overview and its policy (with #2230's caps per person),
+   tokens, a token's page, MCP servers and connected apps, every tab with the whole-page check
+   (`/tmp/polish-tour/data-all.mjs`), and a cap set and saved.
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.

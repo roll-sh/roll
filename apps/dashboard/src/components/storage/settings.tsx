@@ -245,7 +245,7 @@ function LimitsPanel({ bucket, busy, run }: { bucket: Bucket; busy: string | nul
                   <button
                     type="button"
                     onClick={() => setTypes((x) => x.filter((y) => y !== t))}
-                    className="rounded p-0.5 text-subtle transition hover:text-fg"
+                    className="min-h-6 min-w-6 rounded p-0.5 text-subtle transition hover:text-fg"
                     aria-label={`Remove ${t}`}
                   >
                     <X className="size-3.5" strokeWidth={1.5} />

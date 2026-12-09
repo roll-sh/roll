@@ -3549,7 +3549,9 @@ impl Runtime {
         args.extend(["--env".into(), format!("FLOWS={}", serde_json::to_string(&flows_env(opts))?), "--env".into(), "OUT=/tmp/f".into(), "--env".into(), "LOGIN_FILE=/tmp/login.json".into()]);
         let hide: Vec<&String> = opts.hide.iter().filter(|s| crate::settings::selector_ok(s)).take(crate::settings::MAX_HIDE).collect();
         args.extend(["--env".into(), format!("HIDE={}", serde_json::to_string(&hide)?)]);
-        // What its pages said, then their PNGs a line each, as Chromium's run writes them.
+        // What its pages said, then their PNGs a line each, as Chromium's run writes them, then
+        // what its pages served (looked through for the preview's secrets, as Chromium's are).
+        let png_lines = pages.len().max(1);
         args.extend([
             "--env".into(),
             format!("ROLL_BROWSERS_JS={BROWSERS_JS}"),
@@ -3557,15 +3559,15 @@ impl Runtime {
             "sh".into(),
             "-c".into(),
             format!(
-                "IFS= read -r L; printf '%s' \"$L\" > /tmp/login.json; L=; node -e \"$ROLL_BROWSERS_JS\" >/dev/null 2>&1; (cat /tmp/f.pages.json 2>/dev/null || true); for n in {}; do echo; base64 -w0 /tmp/f.$n.png 2>/dev/null || true; done",
-                (0..pages.len().max(1)).map(|n| n.to_string()).collect::<Vec<_>>().join(" ")
+                "IFS= read -r L; printf '%s' \"$L\" > /tmp/login.json; L=; node -e \"$ROLL_BROWSERS_JS\" >/dev/null 2>&1; (cat /tmp/f.pages.json 2>/dev/null || true); for n in {}; do echo; base64 -w0 /tmp/f.$n.png 2>/dev/null || true; done; echo; (cat /tmp/f.bodies.json 2>/dev/null || true)",
+                (0..png_lines).map(|n| n.to_string()).collect::<Vec<_>>().join(" ")
             ),
         ]);
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
         // As long as Chromium's flows' run may take for as many checkpoints.
         let within = Duration::from_secs(90 + 55 * pages.len() as u64);
         let within = opts.within_ms.map_or(within, |ms| within.min(Duration::from_millis(ms)));
-        let max = said_max(opts) + pages.len() * (SCREENSHOT_MAX * 4 / 3 + 1) + 4096;
+        let max = said_max(opts) + pages.len() * (SCREENSHOT_MAX * 4 / 3 + 1) + BODIES_LINE_MAX + 4096;
         let started = std::time::Instant::now();
         let out = match tokio::time::timeout(within, docker_with_input(&argv, login_line(opts)?, max)).await {
             Ok(Ok(out)) => out,
@@ -3580,9 +3582,11 @@ impl Runtime {
         };
         let mut lines = out.split('\n');
         let said = lines.next().filter(|l| l.len() <= said_max(opts)).unwrap_or("");
-        let pages = page_shots(&pages, said, lines);
+        let pngs: Vec<&str> = lines.by_ref().take(png_lines).collect();
+        let pages = page_shots(&pages, said, pngs.into_iter());
+        let bodies = served_bodies(lines.next());
         tracing::info!(container = name, engine, pages = pages.len(), run_ms = started.elapsed().as_millis() as u64, "previews: a flows' run in another engine");
-        Ok(crate::ports::Shot { png: Vec::new(), speed: None, health: None, a11y: None, text: None, links: None, api: None, phone: None, pages, crops: Vec::new(), bodies: Vec::new(), login: None, skipped: crate::Skipped { pages: cut, ..Default::default() }, container_ms: started.elapsed().as_millis() as u64 })
+        Ok(crate::ports::Shot { png: Vec::new(), speed: None, health: None, a11y: None, text: None, links: None, api: None, phone: None, pages, crops: Vec::new(), bodies, login: None, skipped: crate::Skipped { pages: cut, ..Default::default() }, container_ms: started.elapsed().as_millis() as u64 })
     }
 
     /// The other browsers' image (`BROWSERS_IMAGE`), built once from the screenshot image; a failed

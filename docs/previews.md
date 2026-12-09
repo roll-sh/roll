@@ -665,13 +665,16 @@ behind the `Apps` trait:
     (`null`: none), `untrusted` (the code is a fork's) and its webhook URLs (`webhooks`). Hashes
     only, never a secret (`Target::apps_access`).
   - Every deploy also says `untrusted` at the top, whatever the preview's access: a public
-    preview sends no `access`, and roll apps treats a `pv-` environment that was never told as
-    untrusted (a fork's: no OIDC tokens from roll's issuer, no service worker, no data seeded from
-    production). A roll apps that predates the field refuses it (`unknown field untrusted`), and
-    the environment is made without it, as for `report`, `preview_host`, `closed_by` and
-    `scheduled` (`droppable`, which reads roll apps' refusal whatever else it lists). A change
-    whose trust drops at the same head (still approved to run) is deployed again at once saying
-    so: its trust is part of what a deploy to roll apps compares, and the discover pass wakes it.
+    preview sends no `access`, and roll apps (since its #2176) treats a `pv-` environment that was
+    never told as untrusted (a fork's: no OIDC tokens from roll's issuer, no service worker, every
+    restore into it refused, and what was seeded deleted when it turns untrusted). A roll apps
+    that predates the field refuses it (`unknown field untrusted`, as on a fleet's node not yet
+    upgraded): the repo's own code is deployed again without it, as for `report`, `preview_host`,
+    `closed_by` and `scheduled` (`droppable`, which reads roll apps' refusal whatever else it
+    lists), but a fork's deploy fails there, saying why, so its environment never looks like the
+    repo's own. A change whose trust drops at the same head (still approved to run) is deployed
+    again at once saying so: its key is derived from its trust (a deploy's variables change), and
+    the pass that noticed wakes it rather than leaving it to its next converge.
   - Every variable of a link to a branched resource comes from the branch, under roll apps'
     names (a stream's `KAFKA_BROKERS`/`KAFKA_USERNAME`/`KAFKA_PASSWORD`, a bucket's
     `AWS_ENDPOINT_URL`, a search cluster's `ELASTICSEARCH_API_KEY` or `OPENSEARCH_URL`/
@@ -1321,7 +1324,8 @@ thirty-fourth review found them in the clear.
   read by whoever opens it (a public one by anyone), and its code can put what it was given in
   them: a server-rendered page, a bundle built with a server variable, an API answer. The first
   page's screenshot run keeps what its pages served (documents, the origin's own scripts, fetch
-  and XHR answers, each path once and never its query; 40 bodies, 2 MiB each, 8 MiB in all) and
+  and XHR answers, each path once and never its query; 40 bodies, 2 MiB each, 8 MiB in all), as
+  do its flows' runs in Chromium and in each other engine ("In Firefox and WebKit too"), and
   hands it to roll, which looks in it for the preview's secret values: roll secrets' values (a
   `plain` one's URL password only), its branches' credentials, and its own variables named like
   a credential. A value meant for the browser (`NEXT_PUBLIC_`, `VITE_`, `PUBLIC_`, `REACT_APP_`,
@@ -3544,7 +3548,12 @@ service's: "Notes on every preview", below).
       only then cuts it to a note's error line (`notes::page_line`: 200 characters), so a value
       past the cut (`console.error("auth failed " + token)` after 188 characters of words) goes
       whole, never leaving its start at the line's end; a recording keeps the last 20
-      (`recording::LOG_ERRORS`). A note's recording carries them too, cut the same.
+      (`recording::LOG_ERRORS`). A note's recording carries them too, masked and cut the same,
+      and the paths of the pages it went to masked as a kept session's are
+      (`recording::for_note`); with the masks unreadable it keeps none of either. Until
+      2026-12-09 a note's recording cut its error lines without masking them, and kept its page
+      paths as the page sent them, so a token in a line or an address reached whoever read the
+      note (`a_notes_session_replay_is_kept_sealed_and_masked_for_its_readers`).
     - **Its page's console** (LogRocket's console tab, PostHog's console logs): `console.error`
       and `console.warn` (`{k: "console", t, l, m}`; `l` is `error` or `warn`), heard only where
       the page's sessions can be kept (the recorder is told, `logs`): those two methods are
@@ -3901,17 +3910,30 @@ service's: "Notes on every preview", below).
       value and fires `input` and `change` as `shot.js` does, a key is the engine's own key press,
       and `present` is "some match has a box", Chromium's rule. It takes the picture and none of
       the checks (accessibility, links, words): those are Chromium's run's, so a given value is
-      never in another engine's report.
+      never in another engine's report. What its pages served (documents, the origin's own
+      scripts, fetch and XHR answers: 40 bodies, 2 MiB each and 8 MiB in all, each path once, as
+      `shot.js` keeps them) comes back with its pictures and is looked through for the preview's
+      secret values with Chromium's (`check_served`): before 2026-12-09 only Chromium's were.
     - **Not on the preview's own data.** Where a service's flows ran on its own data (roll apps,
       a branch that can't be copied), no other engine replays them: it would write into what
       people use once an engine more. The activity says so.
     - **Best effort.** A copy that fails or a browser that breaks in another engine leaves
       Chromium's results standing, said in the activity ("its flows on web couldn't be replayed
       in Firefox: …"); that engine's checkpoints from an earlier push are dropped rather than
-      compared as this one's.
-    - Turning an engine on replays main's flows there at once, at the head main serves (main
-      keeps which engines it last replayed in, `flows_engines`), so the changes' next pushes have
-      main's to be compared with.
+      compared as this one's. Its containers' time until it broke is charged as Chromium's is.
+    - Turning an engine on replays main's flows there at once, at the head main serves, so the
+      changes' next pushes have main's to be compared with. Main keeps how each engine went at its
+      head and flows (`flows_engines`): one that came back with its checkpoints (or can't run
+      there: on the preview's own data, copies a product can't make) is done; one whose run broke,
+      ran out of its time or brought back none of its checkpoints is asked once more at the same
+      head, as a failed screenshot run is, and then waits for the head or the flows to change.
+      Until 2026-12-09 it kept only which engines it was asked for, before any ran: an engine
+      whose first run broke was never replayed again at that head, so main had no checkpoint
+      there and a change failing the way main does showed as `failed`, held under `required`,
+      instead of `broken_on_main` (`mains_run_in_another_engine_that_broke_is_asked_once_more`).
+      With runs side by side ("Hundreds of flows, side by side"), an engine is done only when
+      every one of its runs (each share, on each service) came back with its checkpoints: one
+      share's broken or stopped run asks the engine once more.
     - **At a phone's size** (`webkit-phone`: WebKit at 390 by 844 px, twice the density, touch on,
       as `github.browsers`' `webkit-phone` takes the first page). Flows are recorded at a desktop's
       width, so a step's element is the first match shown there (a box: a menu hidden at that
@@ -4136,9 +4158,12 @@ service's: "Notes on every preview", below).
     reads the project's previews lists them.
   - **On the dashboard.** Under a session's or a note's player, "Make a flow from this" asks for
     a name and makes it, saying what the recording gave ("6 steps; 1 typed value to give"). The
-    project's previews settings list its flows (name, page, steps, values still to give, last
-    run), each opening its steps: give a typed step's value, put a checkpoint after a step, take
-    a step out, rename it, delete it. A flow's checkpoints show in the visual review as
+    project's previews settings list its flows (name, the service it runs on and its page
+    (`admin:/users`), steps, values still to give, last run) under how many of the project's 200
+    checkpoints they take ("199 of 200 checkpoints"), each opening its steps: give a typed step's
+    value, put a checkpoint after a step, take a step out, rename it, delete it. A checkpoint
+    past the project's 200 can't be put in (the editor says how many the other flows take), rather
+    than being refused by the save's 409. A flow's checkpoints show in the visual review as
     "checkout flow · 1", with the step it stopped at, in the sheet's States row. A flow whose last
     run was on the preview's own data says so under it in the list, and why. A flow's last run
     says "passed" or "failed at step 3: …" in the list, and the editor marks that step. The
@@ -4513,7 +4538,7 @@ every route rolld serves under `/v1/previews` with one.
 | `DELETE /v1/previews/projects/{project}/hooks/{hook}` | | 204 |
 | `GET /v1/previews/projects/{project}/flows` | | `{flows: [{id, name, page, steps, recorded, from: {preview, repo?, service?, session?, note?}, by, at, changed_by, changed_at, version, to_give, last_run?: {preview, head, at, failed?: {step, why}, checkpoints: [{page, step?}], on_copy, own_data?, retried?: {step, why}, recent?: ("passed" | "failed" | "stopped" | "flaky")[], recent_changes?: ("passed" | "failed" | "stopped" | "flaky")[], engines?: [{engine: "firefox" | "webkit" | "webkit-phone", failed?: {step, why}, retried?: {step, why}}]}}], log: [{flow, name, what, by, at, version}]}` ("Flows: recorded sessions as regression tests"): the project's flows by name, and the latest 50 makes, changes and deletes (`what`: `made`, `changed` or `deleted`). A typed step's given value is only said to be (`{"type": [selector, {"set": true}]}`). `from.repo` and `from.service`: where it runs, any of the preview's services (none on a flow made before they were kept: every preview's first service). `to_give`: its typed steps still without a value. `last_run.failed`: the step it failed at (1 on, checkpoints counted) and why, none when it passed or roll stopped it before a value to give. `last_run.on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the preview's own data instead, where what it wrote stays (neither on a run from before flows ran on copies). `last_run.retried`: its first try failed so on timing and it was replayed once more (without `failed`, it passed then: flaky); `recent`: its last 20 runs' outcomes on main's previews since its steps last changed, oldest first, and `recent_changes` the same on the others ("A flow that fails only on timing is replayed once more", "How often"). `last_run.engines`: how it went in each other engine it replayed in (`github.flow_browsers`, "In Firefox and WebKit too"); the fields beside it are Chromium's. Read as the project's previews are. MCP: `previews_list_flows` |
 | `GET /v1/previews/projects/{project}/flows/{flow}` | | `{flow}`: one flow as the list has it, with its typed steps' values, for its editor. 404 for a flow the project hasn't. The project's admins only (roll-access `admin`), as editing it is. No MCP tool: a person's, in the dashboard |
-| `POST /v1/previews/projects/{project}/flows` | `{name, preview, session}` or `{name, preview, note}` (a kept session's `pvs_…` id, or a note with a session replay, on one of the project's previews) | 201 `{flow, said}`: the flow derived from that recording on the server (`said`: what it left out, in words: clicks it couldn't name, a password field it stopped at, steps past 30). 400 for a recording of a fork's preview, a guest's, or a service the preview no longer has, and a name outside `a-z 0-9 -`; 404 for a session or note that isn't the preview's or has no replay; 409 for a name the project has, a 21st flow, or a checkpoint past the project's 40. The project's admins only (roll-access `admin`). No MCP tool: a person's step from a replay they watched |
+| `POST /v1/previews/projects/{project}/flows` | `{name, preview, session}` or `{name, preview, note}` (a kept session's `pvs_…` id, or a note with a session replay, on one of the project's previews) | 201 `{flow, said}`: the flow derived from that recording on the server (`said`: what it left out, in words: clicks it couldn't name, a password field it stopped at, steps past 30). 400 for a recording of a fork's preview, a guest's, or a service the preview no longer has, and a name outside `a-z 0-9 -`; 404 for a session or note that isn't the preview's or has no replay; 409 for a name the project has, a 101st flow, or a checkpoint past the project's 200. The project's admins only (roll-access `admin`). No MCP tool: a person's step from a replay they watched |
 | `PUT /v1/previews/projects/{project}/flows/{flow}` | `{name?, steps?, version?}` | `{flow}`: renamed, or its steps replaced whole, within what its recording gave (steps taken out, typed values given, waits, checkpoints and assertions (`{"text"}`, `{"present"}`, `{"absent"}`, `{"path"}`, bounded as "What a flow holds" says) added; a click, typing or key on an element the recording didn't name, or an assertion after the last checkpoint, is a 400; more than 5 checkpoints is a 400); its `version` raised. 409 when `version` isn't the flow's, or its checkpoints would take the project's past 40. The project's admins only. No MCP tool: a person's edit in the flow's editor |
 | `DELETE /v1/previews/projects/{project}/flows/{flow}` | | 204; its checkpoints leave the visual review at each preview's next screenshot run. The project's admins only. No MCP tool: a person's call |
 | `POST /v1/previews/hooks/{secret}` | any (ignored: a CMS's own payload) | 202 `{rebuilt: [preview ids], coalesced}`: every active preview of the hook's project whose branch a glob matches is built again at its head with nothing cached (roll apps' `no_cache`; the runtime builds at each start), each said in its activity with the caller's address. At most once a minute per hook (`coalesced: true`, nothing done). No token: the secret is the credential (rolld's gate lets `/v1/previews/hooks` through); anything but a live hook is a 404, one whose maker may no longer open the project's previews included (it's deleted at that call). A leaked `rlb_` secret is revoked like a token (`Access::on_leaked`) |
@@ -5972,6 +5997,24 @@ flow sends to another host now refuses the retry. "Timing" was too broad: only t
 requests from the failing step and the two before it count now, so a long poll from the page's
 load doesn't make a missing element timing.
 
+Ranked again on 2026-12-09, after a twenty-ninth review of #2178, #2181 and #2210 (flows in
+Firefox and WebKit, on every service, 20 flows and 40 checkpoints), and the product against the
+same competitors. Landed since the last ranking: the twenty-eighth review's fixes (#2163); every
+roll apps deploy saying `untrusted`, and an older roll apps' refusal of a newer field read again
+(#2178); a teammate who isn't the project's owner opening a team preview again (#2181); and the
+flows in other engines and on other services (#2210). The review found no way past the copies'
+lockdown or the sessions' access. It found three medium bugs and five low ones, all fixed in this
+round's pull request but one, which waits on roll apps: main never replayed an engine again at a
+head where its first run there broke, so its changes' failures that main shares held them as
+their own; `untrusted` at the top is refused by today's roll apps, so what the docs promised of a
+public fork's environment holds only once roll apps' #2176 lands (said now, and a refused
+`untrusted: true` fails the deploy from then); a note's recording kept its page's error lines and
+paths without the preview's masks; and, low, another engine's copies that couldn't be made said
+nothing, its broken run's container time wasn't charged, what it served wasn't looked through for
+secrets, the pull request comment put "in Firefox" inside the flow's name's code span, and the
+flows' settings didn't show where each flow runs or refuse a checkpoint past the project's 40
+before saving.
+
 Since then: hundreds of flows. A project's flows hold 200 checkpoints, shared out in runs of 40
 that go side by side, each engine's beside Chromium's, within a 10-minute stage; a change's push
 replays only the runs whose inputs changed (a service of another repo keeps its result); and flows
@@ -5984,18 +6027,24 @@ replay in WebKit at a phone's size, where a step on what only a desktop shows fa
    repo's paths through the build's source maps) kept per flow and per head; a flow whose covered
    paths a push didn't touch would then keep its result too. Until then a project's 200
    checkpoints run side by side, about 90 s a push.
-2. **A flow that flakes on main set aside** (Cypress Cloud's and Buildkite's flaky-test
-   management): a change's flake where main never flaked is said and not held (#2163), but a flow
-   flaky on main itself still runs at every head and can still hold a change when it fails twice.
-3. **Fonts that weren't inlined and pictures over 256 KiB in replays** still show as the page's
+2. **Sign-in for flows on other services** (Meticulous, Cypress): `github.login` signs in only on
+   the first service. A flow recorded on a signed-in admin or API service fails on main too, so
+   it shows as `broken_on_main`, holds nothing, and says nothing.
+3. **A flow that flakes on main set aside, per engine** (Cypress Cloud's and Buildkite's flaky-test
+   management): `recent` counts only Chromium's runs.
+4. **Saying on the change when an engine didn't run this push** (Percy's "browser not captured"):
+   in the sheet and the pull request comment, not only the activity.
+5. **Flows exported as Playwright tests, and made from them** (Meticulous, Chromatic's interaction
+   tests).
+6. **Fonts that weren't inlined and pictures over 256 KiB in replays** still show as the page's
    fallback and grey boxes.
-4. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
+7. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
    without a note.
-5. **Searching sessions' console lines** (LogRocket, PostHog): `q` reaches the page, the errors'
+8. **Searching sessions' console lines** (LogRocket, PostHog): `q` reaches the page, the errors'
    words and the requests' paths, not what the console said.
-6. **Funnels of more than two steps, and saved filters** (PostHog): `did` and `then` are two steps,
+9. **Funnels of more than two steps, and saved filters** (PostHog): `did` and `then` are two steps,
    and a filter lives only in its address.
-7. **Requests to other hosts and their timing phases in the waterfall** (LogRocket, a browser's
+10. **Requests to other hosts and their timing phases in the waterfall** (LogRocket, a browser's
    network tab): roll sees only what its proxy answered, as one span each, with no DNS, connect or
    first-byte split.
 

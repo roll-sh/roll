@@ -383,7 +383,7 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
           <Download className="size-3.5" strokeWidth={1.5} /> Export
         </button>
         {exportingElsewhere && (
-          <Link href={`/app/search/${encodeURIComponent(exportingElsewhere.id)}#discover`} className="rounded-md border border-line px-2 py-0.5 text-[11px] text-muted transition hover:text-fg" title="Its progress and Cancel are on that cluster's Discover">
+          <Link href={`/app/search/${encodeURIComponent(exportingElsewhere.id)}#discover`} className="inline-flex items-center min-h-6 rounded-md border border-line px-2 py-0.5 text-[11px] text-muted transition hover:text-fg" title="Its progress and Cancel are on that cluster's Discover">
             Export running on {exportingElsewhere.name}
           </Link>
         )}
@@ -870,7 +870,7 @@ function FieldList({
                 <button
                   type="button"
                   onClick={() => onToggleColumn(x.name)}
-                  className={`rounded p-1 transition hover:text-fg ${state.columns.includes(x.name) ? "text-accent" : "text-subtle opacity-0 group-hover:opacity-100 focus:opacity-100 [@media(hover:none)]:opacity-100"}`}
+                  className={`min-h-6 min-w-6 rounded p-1 transition hover:text-fg ${state.columns.includes(x.name) ? "text-accent" : "text-subtle opacity-0 group-hover:opacity-100 focus:opacity-100 [@media(hover:none)]:opacity-100"}`}
                   aria-label={state.columns.includes(x.name) ? `Remove column ${x.name}` : `Add column ${x.name}`}
                   title={state.columns.includes(x.name) ? "Remove the column" : "Add a column"}
                 >
@@ -940,7 +940,7 @@ function TopValues({
           Top values in {formatCount(values.sampled)} sampled documents{isDate ? ` (${zone})` : ""}
         </span>
         {chartable && (
-          <button type="button" onClick={() => onVisualize(field)} className={`flex items-center gap-1 rounded px-1 py-0.5 transition hover:text-fg ${charted ? "text-accent" : ""}`} aria-pressed={charted} title="Draw it over the whole range">
+          <button type="button" onClick={() => onVisualize(field)} className={`min-h-6 flex items-center gap-1 rounded px-1 py-0.5 transition hover:text-fg ${charted ? "text-accent" : ""}`} aria-pressed={charted} title="Draw it over the whole range">
             <ChartColumn className="size-3.5" strokeWidth={1.5} /> Visualize
           </button>
         )}
@@ -953,10 +953,10 @@ function TopValues({
               {isDate ? localTime(v.value, zone) : String(v.value)}
             </span>
             <span className="font-mono text-subtle tabular-nums">{values.sampled ? `${Math.round((100 * v.count) / values.sampled)}%` : formatCount(v.count)}</span>
-            <button type="button" onClick={() => onFilter(on, v.value, false)} className="rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter for ${field}: ${v.value}`}>
+            <button type="button" onClick={() => onFilter(on, v.value, false)} className="min-h-6 min-w-6 rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter for ${field}: ${v.value}`}>
               <Plus className="size-3.5" strokeWidth={1.5} />
             </button>
-            <button type="button" onClick={() => onFilter(on, v.value, true)} className="rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter out ${field}: ${v.value}`}>
+            <button type="button" onClick={() => onFilter(on, v.value, true)} className="min-h-6 min-w-6 rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter out ${field}: ${v.value}`}>
               <Minus className="size-3.5" strokeWidth={1.5} />
             </button>
           </li>

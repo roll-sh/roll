@@ -434,7 +434,7 @@ export function PreviewSheet({
                         {r.error && <p className="mt-0.5 text-[11px] break-words whitespace-pre-line text-danger">{r.error}</p>}
                       </div>
                       {!gone && r.ref && r.kind === "postgres" && r.state === "ready" && (
-                        <button onClick={() => setBrowsing(browsing === id ? null : id)} aria-expanded={browsing === id} className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-fg/[0.06] hover:text-fg">
+                        <button onClick={() => setBrowsing(browsing === id ? null : id)} aria-expanded={browsing === id} className="min-h-6 shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-fg/[0.06] hover:text-fg">
                           Tables
                         </button>
                       )}
@@ -2380,7 +2380,7 @@ function RestorePoints({ previewId, busy, run }: { previewId: string; busy: stri
               disabled={busy !== null || working !== null}
               onClick={() => run(`restore:${pt.id}`, () => previewsApi.restorePoint(previewId, pt.id))}
               title="Put the data back as this point left it: its services sleep meanwhile, and the seed doesn't run again"
-              className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
+              className="min-h-6 shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
             >
               {busy === `restore:${pt.id}` ? <span className="shimmer">Putting back…</span> : "Restore"}
             </button>
@@ -2413,7 +2413,7 @@ function RestorePoints({ previewId, busy, run }: { previewId: string; busy: stri
             aria-label="Restore point label"
             className="h-6 min-w-0 flex-1 bg-transparent text-[11.5px] outline-none placeholder:text-subtle"
           />
-          <button type="submit" disabled={full || working !== null || !points} className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40">
+          <button type="submit" disabled={full || working !== null || !points} className="min-h-6 shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40">
             {working === "save" ? <span className="shimmer">Saving…</span> : "Save now"}
           </button>
         </form>

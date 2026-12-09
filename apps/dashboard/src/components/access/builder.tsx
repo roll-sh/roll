@@ -221,7 +221,7 @@ function Matrix({
                     type="button"
                     onClick={() => setOpen(open === p ? null : p)}
                     aria-expanded={open === p}
-                    className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-muted hover:bg-fg/[0.04] hover:text-fg"
+                    className="min-h-6 flex items-center gap-1 rounded-md px-1.5 py-0.5 text-muted hover:bg-fg/[0.04] hover:text-fg"
                   >
                     <ChevronRight className={`size-3.5 transition-transform duration-150 ${open === p ? "rotate-90" : ""}`} />
                     {draft.ids[p]?.length ? `${draft.ids[p].length} chosen` : draft.project ? "the project" : "all"}
@@ -309,7 +309,7 @@ function Pick({ product, chosen, known, onChange }: { product: string; chosen: s
         }}
       >
         {extra.map((id) => (
-          <button key={id} type="button" onClick={() => toggle(id)} className="rounded-md border border-fg/40 px-2 py-0.5 font-mono text-[11px] text-fg" title="Remove">
+          <button key={id} type="button" onClick={() => toggle(id)} className="min-h-6 rounded-md border border-fg/40 px-2 py-0.5 font-mono text-[11px] text-fg" title="Remove">
             {id} ×
           </button>
         ))}
@@ -362,7 +362,7 @@ function Hours({ hours, onChange }: { hours: HoursT | undefined; onChange: (hour
                   aria-pressed={on}
                   disabled={on && days.length === 0}
                   onClick={() => onChange({ ...hours, days: days.length === DAYS.length ? undefined : days })}
-                  className={`rounded-full border px-2 py-0.5 text-[11px] transition-colors duration-150 ${on ? "border-fg text-fg" : "border-line text-muted hover:border-line-2"}`}
+                  className={`min-h-6 rounded-full border px-2 py-0.5 text-[11px] transition-colors duration-150 ${on ? "border-fg text-fg" : "border-line text-muted hover:border-line-2"}`}
                 >
                   {d}
                 </button>
@@ -424,7 +424,7 @@ function Keys({ keys, onChange }: { keys: string[]; onChange: (keys: string[]) =
     >
       <span className="text-[11px] text-subtle">{keys.length ? "Only these keys:" : "Every key of the folders it reaches. Name keys to narrow it:"}</span>
       {keys.map((k) => (
-        <button key={k} type="button" onClick={() => onChange(keys.filter((x) => x !== k))} className="rounded-md border border-fg/40 px-2 py-0.5 font-mono text-[11px] text-fg" title="Remove">
+        <button key={k} type="button" onClick={() => onChange(keys.filter((x) => x !== k))} className="min-h-6 rounded-md border border-fg/40 px-2 py-0.5 font-mono text-[11px] text-fg" title="Remove">
           {k} ×
         </button>
       ))}
@@ -533,7 +533,7 @@ function Values({ of, tool, arg, chosen, toggle }: { of: { id: string; name: str
         <span className="font-mono">{tool}</span> {mine.length ? `only for ${arg}:` : `takes a ${arg}. Name values to allow only those:`}
       </span>
       {mine.map((c) => (
-        <button key={c} type="button" onClick={() => toggle(c)} className="rounded-md border border-fg/40 px-2 py-0.5 font-mono text-[11px] text-fg" title="Remove">
+        <button key={c} type="button" onClick={() => toggle(c)} className="min-h-6 rounded-md border border-fg/40 px-2 py-0.5 font-mono text-[11px] text-fg" title="Remove">
           {c.slice(prefix.length)} ×
         </button>
       ))}

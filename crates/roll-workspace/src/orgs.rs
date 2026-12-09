@@ -268,13 +268,13 @@ impl Namespace {
 /// An org's roll code owner, kept by roll code (rolld answers). Each is called outside the
 /// workspace's write; a refusal is answered as it is.
 pub trait OrgOwners: Send + Sync {
-    /// Whether `name` may be a new org's: a valid owner name, not reserved, not a person's handle,
-    /// not another roll code owner's.
-    fn check_name(&self, name: &str) -> std::result::Result<(), Refusal>;
+    /// Whether `name` may be a new org's: a valid owner name, not reserved (roll's own names are
+    /// the `operator`'s), not a person's handle, not another roll code owner's.
+    fn check_name(&self, name: &str, operator: bool) -> std::result::Result<(), Refusal>;
     /// Make the org's roll code owner (kind `org`): its id.
-    fn create(&self, name: &str, display_name: &str) -> std::result::Result<String, Refusal>;
+    fn create(&self, name: &str, display_name: &str, operator: bool) -> std::result::Result<String, Refusal>;
     /// Rename it (its old name redirects).
-    fn rename(&self, code_owner: &str, name: &str) -> std::result::Result<(), Refusal>;
+    fn rename(&self, code_owner: &str, name: &str, operator: bool) -> std::result::Result<(), Refusal>;
     /// How many repositories it holds.
     fn repos(&self, code_owner: &str) -> std::result::Result<u64, Refusal>;
     /// Delete it (it holds no repositories).
@@ -647,9 +647,9 @@ impl Workspace {
             Ok(())
         })?;
         if let Some(h) = &hook {
-            h.check_name(&name).map_err(Error::Refused)?;
+            h.check_name(&name, actor.is_operator()).map_err(Error::Refused)?;
         }
-        let code_owner = hook.as_ref().map(|h| h.create(&name, &display)).transpose().map_err(Error::Refused)?;
+        let code_owner = hook.as_ref().map(|h| h.create(&name, &display, actor.is_operator())).transpose().map_err(Error::Refused)?;
         let id = format!("org_{}", random(12));
         let made = self.db.write(|c| {
             if c.query_row("SELECT 1 FROM orgs WHERE name = ?", [name.as_str()], |r| r.get::<_, i64>(0)).optional()?.is_some() {
@@ -703,8 +703,8 @@ impl Workspace {
                 return Err(Error::Conflict(format!("{n} is taken")));
             }
             if let (Some(h), Some(o)) = (&hook, &code_owner) {
-                h.check_name(n).map_err(Error::Refused)?;
-                h.rename(o, n).map_err(Error::Refused)?;
+                h.check_name(n, actor.is_operator()).map_err(Error::Refused)?;
+                h.rename(o, n, actor.is_operator()).map_err(Error::Refused)?;
             }
         }
         let now = self.db.now_ms()?;
@@ -741,7 +741,7 @@ impl Workspace {
         });
         if done.is_err()
             && let (Some(_), Some(h), Some(o)) = (&rename, &hook, &code_owner)
-            && let Err(e) = h.rename(o, &old)
+            && let Err(e) = h.rename(o, &old, true)
         {
             tracing::warn!(code_owner = %o, error = %e.message, "workspace: an org's rename failed after its roll code owner's; it keeps the new name");
         }

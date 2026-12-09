@@ -233,7 +233,7 @@ export function ConnectPanel({ token }: { token?: string }) {
                     type="button"
                     aria-pressed={on}
                     onClick={() => setPicked(on ? picked.filter((x) => x !== p && !x.startsWith(`${p}.`)) : [...picked, p])}
-                    className={`rounded-full border px-2.5 py-0.5 text-[12px] transition-colors duration-150 ${on ? "border-fg text-fg" : "border-line text-muted hover:border-line-2"}`}
+                    className={`min-h-6 rounded-full border px-2.5 py-0.5 text-[12px] transition-colors duration-150 ${on ? "border-fg text-fg" : "border-line text-muted hover:border-line-2"}`}
                   >
                     {productName(p)}
                   </button>
@@ -254,7 +254,7 @@ export function ConnectPanel({ token }: { token?: string }) {
                         type="button"
                         aria-pressed={on}
                         onClick={() => setPicked(pickArea(picked, p, a))}
-                        className={`rounded-full border px-2.5 py-0.5 text-[12px] transition-colors duration-150 ${on ? "border-fg text-fg" : "border-line text-muted hover:border-line-2"}`}
+                        className={`min-h-6 rounded-full border px-2.5 py-0.5 text-[12px] transition-colors duration-150 ${on ? "border-fg text-fg" : "border-line text-muted hover:border-line-2"}`}
                       >
                         {a === null ? "All" : a[0].toUpperCase() + a.slice(1)}
                       </button>
@@ -714,13 +714,13 @@ export function GrantRow({ g, refresh, linked = true, kindLabel }: { g: Grant; r
     <li className={`px-5 py-3.5 ${status === "active" ? "" : "opacity-60"}`}>
       {/* On a phone the actions take their own line under the token, so the row never scrolls sideways. */}
       <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
-        <button onClick={() => setOpen((o) => !o)} className="mt-0.5 text-subtle hover:text-fg" aria-expanded={open} aria-label={open ? "Hide rules" : "Show rules"}>
+        <button onClick={() => setOpen((o) => !o)} className="inline-flex size-6 shrink-0 items-center justify-center text-subtle hover:text-fg" aria-expanded={open} aria-label={open ? "Hide rules" : "Show rules"}>
           <ChevronRight className={`size-3.5 transition-transform duration-150 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} />
         </button>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             {linked ? (
-              <Link title={g.name} href={`/app/access/tokens/${encodeURIComponent(g.id)}`} className="truncate text-[14px] font-medium hover:underline">
+              <Link title={g.name} href={`/app/access/tokens/${encodeURIComponent(g.id)}`} className="block truncate text-[14px] leading-6 font-medium hover:underline">
                 {g.name}
               </Link>
             ) : (
@@ -998,6 +998,8 @@ function PolicyPanel({ removesGuardrails }: { removesGuardrails: boolean }) {
   const [p, setP] = useState<Policy | null>(null);
   const [days, setDays] = useState("");
   const [idle, setIdle] = useState("");
+  const [rate, setRate] = useState("");
+  const [perPerson, setPerPerson] = useState("");
   const [wait, setWait] = useState("");
   useEffect(() => {
     accessApi
@@ -1006,6 +1008,8 @@ function PolicyPanel({ removesGuardrails }: { removesGuardrails: boolean }) {
         setP(v);
         setDays(v.max_days ? String(v.max_days) : "");
         setIdle(v.max_idle_days ? String(v.max_idle_days) : "");
+        setRate(v.max_rate_per_minute ? String(v.max_rate_per_minute) : "");
+        setPerPerson(v.max_tokens_per_person ? String(v.max_tokens_per_person) : "");
         setWait(v.approval_wait_minutes ? String(v.approval_wait_minutes) : "");
       })
       .catch(() => setP(null));
@@ -1022,6 +1026,8 @@ function PolicyPanel({ removesGuardrails }: { removesGuardrails: boolean }) {
   const reset = (v: Policy) => {
     setDays(v.max_days ? String(v.max_days) : "");
     setIdle(v.max_idle_days ? String(v.max_idle_days) : "");
+    setRate(v.max_rate_per_minute ? String(v.max_rate_per_minute) : "");
+    setPerPerson(v.max_tokens_per_person ? String(v.max_tokens_per_person) : "");
     setWait(v.approval_wait_minutes ? String(v.approval_wait_minutes) : "");
   };
   // Every edit goes through the review first (what it changes, and its what-if): saved only from
@@ -1084,6 +1090,12 @@ function PolicyPanel({ removesGuardrails }: { removesGuardrails: boolean }) {
         <PolicyRow title="Unused tokens stop" note="A token nobody used for this long stops working.">
           {days_(idle, setIdle, (v) => void save({ ...p, max_idle_days: v }), "Days unused before a token stops")}
           <span className="text-muted">days unused</span>
+        </PolicyRow>
+        <PolicyRow title="Caps per person" note="For tokens made or changed from now on; the checkup names older ones past them.">
+          {days_(perPerson, setPerPerson, (v) => void save({ ...p, max_tokens_per_person: v }), "Tokens and connections a person may hold", "100")}
+          <span className="text-muted">tokens each, at most</span>
+          {days_(rate, setRate, (v) => void save({ ...p, max_rate_per_minute: v }), "Requests a minute a token may make")}
+          <span className="text-muted">requests a minute</span>
         </PolicyRow>
         <PolicyRow title="People's tokens need your approval" note="When they can do any of these.">
           {APPROVABLE.map((act) => {
@@ -1202,7 +1214,7 @@ function AgentAsks({ rules, save }: { rules: AskRule[]; save: (next: AskRule[]) 
           </button>
         </span>
       ) : (
-        <button onClick={() => setAdding(true)} className="text-accent hover:underline">
+        <button onClick={() => setAdding(true)} className="min-h-6 text-accent hover:underline">
           Make agents ask before…
         </button>
       )}
@@ -1275,7 +1287,7 @@ function Guardrails({ list, save, removes }: { list: Never[]; save: (next: Never
           </button>
         </span>
       ) : (
-        <button onClick={() => setAdding(true)} className="text-accent hover:underline">
+        <button onClick={() => setAdding(true)} className="min-h-6 text-accent hover:underline">
           Add a guardrail…
         </button>
       )}
@@ -1384,7 +1396,7 @@ function ApprovalRules({ rules, save }: { rules: ApprovalRule[]; save: (next: Ap
           </button>
         </span>
       ) : (
-        <button onClick={() => setAdding(true)} className="text-accent hover:underline">
+        <button onClick={() => setAdding(true)} className="min-h-6 text-accent hover:underline">
           Require several approvers…
         </button>
       )}

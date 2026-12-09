@@ -295,8 +295,8 @@ async fn info(
     })))
 }
 
-async fn check_name(State(code): S, Path(name): Path<String>) -> Result<Json<Value>> {
-    Ok(Json(code.check_name(&name)?))
+async fn check_name(State(code): S, caller: Caller, Path(name): Path<String>) -> Result<Json<Value>> {
+    Ok(Json(code.check_name(&caller, &name)?))
 }
 
 async fn check_repo_name(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Value>> {

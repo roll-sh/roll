@@ -320,7 +320,7 @@ impl Code {
                         Some(Blocker::new("visual", format!("{n} {} it touched {} taken by its preview's run: someone must accept {} as not taken", if n == 1 { "story" } else { "stories" }, if n == 1 { "wasn't" } else { "weren't" }, if n == 1 { "it" } else { "them" })))
                     }
                     // A flow that failed where main's same steps didn't: a broken flow, not a picture.
-                    "changed" if let Some((flow, failed)) = v.flow_failed() => Some(Blocker::new("visual", format!("its flow {flow} failed at {failed}, where main's doesn't: fix it, or someone else accepts it on its preview"))),
+                    "changed" if let Some((flow, inn, failed)) = v.flow_failed() => Some(Blocker::new("visual", format!("its flow {flow}{inn} failed at {failed}, where main's doesn't: fix it, or someone else accepts it on its preview"))),
                     "changed" => Some(Blocker::new("visual", format!("its pages differ from {} by {:.1}%: someone must accept them on its preview", v.branch, v.percent.max(0.1)))),
                     "accepted" if own(v.by.as_deref()) => Some(Blocker::new("visual", "its visual change was accepted by its own author: someone else must accept it")),
                     "refused" => Some(Blocker::new("visual", format!("{} refused its visual change: push again, or someone accepts it on its preview", v.by.as_deref().unwrap_or("someone")))),

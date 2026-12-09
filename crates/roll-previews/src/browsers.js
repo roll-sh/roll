@@ -241,11 +241,35 @@ const flowsIn = async (name) => {
   const origin = new URL(process.env.URL).origin;
   const out = process.env.OUT || "/tmp/f";
   const said = [];
+  // What the pages served (documents, the origin's own scripts, fetch and XHR answers), for roll to
+  // look for the preview's secret values in, as shot.js keeps them: at most 40 bodies, 2 MiB each
+  // and 8 MiB in all, each path once, to $OUT.bodies.json. Paths only, never a query.
+  const served = [];
+  let servedBytes = 0;
+  const reading = [];
   let browser = null;
   try {
     const phone = name === "webkit-phone";
     browser = await pw[phone ? "webkit" : name].launch();
     const context = await browser.newContext(phone ? PHONE : { viewport: { width: 1280, height: 800 } });
+    context.on("response", (r) => {
+      let path = null;
+      try {
+        const u = new URL(r.url());
+        if (u.origin === origin && r.status() < 400 && ["document", "script", "xhr", "fetch"].includes(r.request().resourceType())) path = u.pathname.slice(0, 200);
+      } catch {}
+      if (!path || served.length >= 40 || servedBytes >= 8 << 20 || served.some((x) => x.path === path)) return;
+      reading.push(
+        r.body().then(
+          (bytes) => {
+            if (bytes.length > 2 << 20 || served.length >= 40 || servedBytes + bytes.length > 8 << 20 || served.some((x) => x.path === path)) return;
+            servedBytes += bytes.length;
+            served.push({ path, b64: bytes.toString("base64") });
+          },
+          () => {},
+        ),
+      );
+    });
     // What's still out, by request: when it was sent, by which document (`doc`: a main-frame
     // navigation starts another) and during which step (shot.js's `unanswered`, as Playwright
     // sees it); what was written to another origin (`elsewhere`); what went wrong (`errors`).
@@ -477,6 +501,8 @@ const flowsIn = async (name) => {
     console.error(`${name}: ${e.message}`);
   } finally {
     fs.writeFileSync(`${out}.pages.json`, JSON.stringify(said));
+    await Promise.race([Promise.all(reading), sleep(5000)]);
+    fs.writeFileSync(`${out}.bodies.json`, JSON.stringify(served));
     if (browser) await browser.close().catch(() => null);
   }
 };

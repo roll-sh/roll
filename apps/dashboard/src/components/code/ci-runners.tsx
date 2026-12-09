@@ -188,7 +188,7 @@ function OwnerRunnerRow({ owner, runner: r, revoked, onRevoked }: { owner: strin
                   <Link
                     key={full}
                     href={`/${full}/settings#runners`}
-                    className="rounded-md border border-line-2 px-1.5 py-0.5 font-mono text-[11px] text-muted transition-colors hover:border-line-3 hover:text-fg"
+                    className="inline-flex items-center min-h-6 rounded-md border border-line-2 px-1.5 py-0.5 font-mono text-[11px] text-muted transition-colors hover:border-line-3 hover:text-fg"
                   >
                     {full}
                   </Link>

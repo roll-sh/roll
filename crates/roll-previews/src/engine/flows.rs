@@ -3,8 +3,9 @@
 //! preview whose head may run them, on a copy of its data ("On a copy of its data"): the service
 //! the flow was recorded on run again as `<name>@flows` on copy-on-write copies of every branch,
 //! deleted after, so a flow's writes never reach what the preview serves and the next run starts
-//! from the same data. One run a service with flows, and one more in each other engine the project
-//! asks for (`github.flow_browsers`), each on fresh copies of its own.
+//! from the same data. A service's flows go in runs of 40 checkpoints at most, in Chromium and in
+//! each other engine the project asks for (`github.flow_browsers`), side by side, each on fresh
+//! copies of its own.
 
 use super::*;
 use crate::flows::{Flow, FlowFrom, FlowRun, FlowStep};
@@ -33,6 +34,11 @@ pub(super) struct FlowsTaken {
     pub kept: Vec<String>,
     /// The runs that passed whole at this head or are kept from one ([`FLOWS_PASSED`]).
     pub inputs: Vec<FlowsPassed>,
+    /// The other engines one of whose runs (on some service, of some share) broke, ran out of its
+    /// time or brought back none of its checkpoints: not replayed there ([`EnginesRan`]).
+    pub failed: Vec<String>,
+    /// What the runs that broke took (ms): their containers' time is charged as any run's.
+    pub failed_ms: u64,
 }
 
 impl FlowsTaken {
@@ -49,9 +55,65 @@ impl FlowsTaken {
     }
 }
 
-/// The runtime fact a screenshot run leaves beside [`FLOWS_RAN`]: the other engines it was asked
-/// to replay the flows in (`github.flow_browsers`), so turning one on replays main's at once.
+/// The runtime fact a screenshot run leaves beside [`FLOWS_RAN`]: how the other engines it replayed
+/// the flows in (`github.flow_browsers`) went, at its head ([`EnginesRan`]), so turning one on
+/// replays main's at once and one that broke is asked once more.
 pub(super) const FLOWS_ENGINES: &str = "flows_engines";
+
+/// How a preview's flows went in the other engines at `head` with the flows of digest `flows`:
+/// `done` came back with their checkpoints (or can't run there: on the preview's own data, copies
+/// a product can't make), or were asked twice; `tried` were asked once and didn't come back (a run
+/// that broke or ran out of its time), so they're asked once more at the same head, as a failed
+/// screenshot run is. Without that, main kept no checkpoint in an engine whose first run broke,
+/// until its head or its flows changed, and its changes' same failures held them as their own.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct EnginesRan {
+    head: String,
+    flows: String,
+    done: Vec<String>,
+    tried: Vec<String>,
+}
+
+impl EnginesRan {
+    /// A run at `head` of `flows` in `engines` starting, after `before`: each engine asked once at
+    /// this head already is on its last try (done, whatever comes of it), the others tried once.
+    pub(super) fn start(before: Option<Self>, head: &str, flows: &[FlowRun], engines: &[String]) -> Self {
+        let digest = flows_digest(flows);
+        let mut ran = before.filter(|b| b.head == head && b.flows == digest).unwrap_or_else(|| Self { head: head.to_string(), flows: digest, ..Default::default() });
+        for e in engines {
+            if ran.done.contains(e) {
+                continue;
+            }
+            if ran.tried.contains(e) {
+                ran.tried.retain(|t| t != e);
+                ran.done.push(e.clone());
+            } else {
+                ran.tried.push(e.clone());
+            }
+        }
+        ran
+    }
+
+    /// The run kept: the engines tried that didn't fail (`failed`) are done. Those still to be
+    /// asked once more.
+    pub(super) fn finish(&mut self, failed: &[String]) -> Vec<String> {
+        let (again, done): (Vec<String>, Vec<String>) = std::mem::take(&mut self.tried).into_iter().partition(|e| failed.contains(e));
+        self.done.extend(done);
+        self.tried = again;
+        self.tried.clone()
+    }
+
+    /// Whether every engine of `engines` is done at `head` with `flows`.
+    fn settled(&self, head: &str, flows: &[FlowRun], engines: &[String]) -> bool {
+        engines.is_empty() || (self.head == head && self.flows == flows_digest(flows) && engines.iter().all(|e| self.done.contains(e)))
+    }
+}
+
+/// What `flows` replay, as a digest (never their given values).
+fn flows_digest(flows: &[FlowRun]) -> String {
+    use sha2::Digest as _;
+    hex::encode(&sha2::Sha256::digest(serde_json::to_vec(flows).unwrap_or_default())[..12])
+}
 
 /// The runtime fact a screenshot run leaves as it starts: the flows it was asked to replay,
 /// whatever it then did (a run that fails, or takes nothing, isn't asked for again until the
@@ -144,15 +206,17 @@ impl Engine {
     }
 
     /// Whether `r`, main's preview, was last asked to replay other flows than it would now (one
-    /// made or changed since): its screenshots are taken again at the same head.
+    /// made or changed since), or hasn't replayed them at its head in an engine the project asks
+    /// for (turned on since, or its run broke once: [`EnginesRan`]): its screenshots are taken
+    /// again at the same head.
     pub(super) async fn flows_due(&self, r: &Row) -> bool {
         if !self.is_main(r).await {
             return false;
         }
         let ran = self.store.runtime_fact::<Vec<FlowRun>>(&r.id, FLOWS_RAN).ok().flatten().unwrap_or_default();
-        let engines = self.store.runtime_fact::<Vec<String>>(&r.id, FLOWS_ENGINES).ok().flatten().unwrap_or_default();
+        let engines = self.store.runtime_fact::<EnginesRan>(&r.id, FLOWS_ENGINES).ok().flatten().unwrap_or_default();
         let now = self.flow_engines(r);
-        self.flows_for_run(r).is_ok_and(|flows| flows != ran || (!flows.is_empty() && now != engines))
+        self.flows_for_run(r).is_ok_and(|flows| flows != ran || (!flows.is_empty() && !engines.settled(r.build(), &flows, &now)))
     }
 
     /// The engines the project's flows replay in besides Chromium (`github.flow_browsers`), as
@@ -183,7 +247,7 @@ impl Engine {
         use futures::StreamExt as _;
         let until = std::time::Instant::now() + crate::flows::FLOWS_STAGE;
         let services = self.store.services(&r.id)?;
-        let mut taken = FlowsTaken { shot: None, data: Vec::new(), kept: Vec::new(), inputs: Vec::new() };
+        let mut taken = FlowsTaken { shot: None, data: Vec::new(), kept: Vec::new(), inputs: Vec::new(), failed: Vec::new(), failed_ms: 0 };
         let shares = crate::flows::shares(ran);
         let mut units: Vec<FlowsUnit> = Vec::new();
         for (i, svc) in services.iter().enumerate() {
@@ -256,6 +320,13 @@ impl Engine {
                     if d.whole {
                         taken.inputs.push(FlowsPassed { run: u.key(), inputs: fp.clone(), head: r.build().to_string() });
                     }
+                    // An engine is done only when every one of its runs came back.
+                    if let Some(engine) = u.engine.as_ref().filter(|_| d.failed)
+                        && !taken.failed.contains(engine)
+                    {
+                        taken.failed.push(engine.clone());
+                    }
+                    taken.failed_ms += d.failed_ms;
                     if let Some(shot) = d.shot {
                         taken.add(shot);
                     }
@@ -298,11 +369,14 @@ impl Engine {
         let login = if u.first { base.login.clone() } else { None };
         let opts = crate::ports::ShotOptions { pages: flows.iter().flat_map(|f| f.pages_in(engine)).collect(), flows: flows.clone(), hide: base.hide.clone(), login, pages_only: true, engine: u.engine.clone(), ..Default::default() };
         let n = crate::flows::run_index(u.share, engine);
-        let mut out = UnitTaken { shot: None, on_copy: false, own_data: None, own: false, late: false, whole: false };
+        let mut out = UnitTaken { shot: None, on_copy: false, own_data: None, own: false, late: false, whole: false, failed: false, failed_ms: 0 };
+        let started = std::time::Instant::now();
         let mut run = match self.flows_try(r, svc, n, &opts, own, until).await {
             Ok(run) => run,
-            // Another engine's run is best effort.
+            // Another engine's run is best effort: one that broke is asked once more at the same
+            // head on main ([`EnginesRan`]), and its containers' time is charged as any run's.
             Err(e) if engine.is_some() && std::time::Instant::now() < until => {
+                (out.failed, out.failed_ms) = (true, started.elapsed().as_millis() as u64);
                 self.store.log(&r.id, &format!("its flows on {} couldn't be replayed{}: {e:#}", svc.name, crate::flows::in_engine(engine)))?;
                 return Ok(out);
             }
@@ -314,6 +388,9 @@ impl Engine {
         };
         (out.on_copy, out.own_data, out.late) = (run.on_copy, run.own_data.clone(), run.late);
         if run.late {
+            // Stopped by the flows' time (or never started): what it ran is charged, and an
+            // engine's run that didn't come back is asked once more on main.
+            (out.failed, out.failed_ms) = (engine.is_some(), started.elapsed().as_millis() as u64);
             let why = format!("its run got no time: the preview's flows have {} min a screenshot run", crate::flows::FLOWS_STAGE.as_secs() / 60);
             let pages = untaken_checkpoints(flows, &[], engine, &why);
             out.shot = Some(crate::ports::Shot { png: Vec::new(), speed: None, health: None, a11y: None, text: None, links: None, api: None, phone: None, pages, crops: Vec::new(), bodies: Vec::new(), login: None, skipped: Default::default(), container_ms: 0 });
@@ -324,6 +401,8 @@ impl Engine {
             out.own = engine.is_some() && !run.on_copy;
             return Ok(out);
         };
+        // Another engine's run that brought back none of its checkpoints didn't come back.
+        out.failed = engine.is_some() && !opts.pages.is_empty() && !shot.pages.iter().any(|p| opts.pages.contains(&p.path));
         self.flows_again(r, svc, n, &opts, run.on_copy, &mut shot, own, until).await;
         shot.pages.extend(untaken_checkpoints(flows, &shot.pages, engine, "its checkpoint wasn't taken: the browser's run brought back nothing of it"));
         // On the preview's own data what the flows wrote stays: the next run never starts from the same.
@@ -376,9 +455,12 @@ impl Engine {
             return;
         }
         let again = crate::ports::ShotOptions { pages: flows.iter().flat_map(|f| f.pages_in(engine)).collect(), flows, ..opts.clone() };
+        let started = std::time::Instant::now();
         let second = match self.flows_try(r, svc, n, &again, own, until).await {
             Ok(FlowsShot { shot: Some(second), on_copy: true, .. }) => second,
             Ok(FlowsShot { late: true, .. }) => {
+                // Stopped by the flows' time: its containers ran until then, charged as any run's.
+                shot.container_ms += started.elapsed().as_millis() as u64;
                 let _ = self.store.log(&r.id, &format!("its flows {names} failed on timing{inn} and couldn't be tried again: the preview's flows' time was up"));
                 return;
             }
@@ -387,6 +469,8 @@ impl Engine {
                 return;
             }
             Err(e) => {
+                // Its containers ran until it broke: charged as any run's.
+                shot.container_ms += started.elapsed().as_millis() as u64;
                 let _ = self.store.log(&r.id, &format!("its flows {names} failed on timing{inn} and couldn't be tried again: {e:#}"));
                 return;
             }
@@ -613,6 +697,11 @@ struct UnitTaken {
     late: bool,
     /// It ran on copies, came back and none of its flows failed: what a later head may keep.
     whole: bool,
+    /// Another engine's run that broke, ran out of the flows' time or brought back none of its
+    /// checkpoints: its engine isn't done at this head ([`EnginesRan`]).
+    failed: bool,
+    /// What a run that broke or was stopped took (ms): charged as any run's.
+    failed_ms: u64,
 }
 
 /// A flows' run that passed whole on a change's preview, and what it started from
