@@ -51,6 +51,10 @@ pub struct ClusterConfig {
     pub connect_timeout: Duration,
     /// The longest a forwarder waits before its one retry (1 s).
     pub max_retry_wait: Duration,
+    /// Join held: a member every node sees, but one no node places a key on and that takes
+    /// none, until [`crate::Cluster::serve`] (a process started beside the one it takes over
+    /// from, before it can answer). Off by default.
+    pub held: bool,
 }
 
 impl std::fmt::Debug for ClusterConfig {
@@ -74,6 +78,7 @@ impl std::fmt::Debug for ClusterConfig {
             .field("forward_buffer", &self.forward_buffer)
             .field("connect_timeout", &self.connect_timeout)
             .field("max_retry_wait", &self.max_retry_wait)
+            .field("held", &self.held)
             .finish()
     }
 }
@@ -104,6 +109,7 @@ impl ClusterConfig {
             forward_buffer: 4 << 20,
             connect_timeout: ms(2000),
             max_retry_wait: ms(1000),
+            held: false,
         }
     }
 

@@ -191,7 +191,8 @@ export type CompareRow = { key: string; status: CompareStatus; from: number | nu
 export type Compare = { from: string; to: string; path: string; rows: CompareRow[] };
 /** One key a promote would add or change (`what`: `added`, or `changed`, `comment`, `tags`, `link`, `expiry`), by fingerprint (the target's now → the one it would get; null where the caller may not reveal it there).
  * `per_environment`: why the key probably differs between the two environments by design (the target's own linked credential, a link to the source's resource, a credential's or an address's name); clients leave it unticked. */
-export type PromoteRow = Item & { per_environment?: string };
+/** `source_stamp`: the source key as the plan saw it; send it back in the promote's `expect` so the apply copies what was reviewed (409 `stale` if it moved). */
+export type PromoteRow = Item & { per_environment?: string; source_stamp: string };
 /** `POST …/promote` with `dry_run: true`: what it would do, writing nothing. `request`: the target takes changes only through approvals, so promoting opens a change request. A promote never removes a key. */
 export type PromotePlan = { from: string; to: string; path: string; request: boolean; rows: PromoteRow[] };
 export type RequestState = "open" | "approved" | "rejected" | "applied" | "closed" | "stale";
@@ -719,7 +720,8 @@ export type KubernetesCluster = { id: string; name: string; api_url: string; has
 /** `token`: a service account token that may create tokens; `ca_pem`: the cluster's CA, when it isn't publicly trusted; `cluster_wide`: links' roles may be cluster-wide (default not). */
 export type NewKubernetesCluster = { name: string; api_url: string; ca_pem?: string; token: string; namespaces: string[]; cluster_wide?: boolean };
 /** A project admin's change to where a cluster's links may reach; one registered before allowlists needs `namespaces`. */
-export type KubernetesClusterChange = { namespaces?: string[]; cluster_wide?: boolean };
+/** `token`: a new admin token, checked with the API server first; the cluster is then the caller's. */
+export type KubernetesClusterChange = { namespaces?: string[]; cluster_wide?: boolean; token?: string };
 /** `personal`: the caller can own personal values (a signed-in person, or a client they signed in as themselves). */
 export type WhoAmI = { principal: string; project?: string | null; scopes?: unknown; personal?: boolean };
 

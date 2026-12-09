@@ -622,11 +622,50 @@ fn with_project(e: &Json, project: &str) -> Json {
 
 /// Audit sinks' deliveries (roll_secrets::sinks): the same client, signature and guards.
 /// The products' routes too: a sink can be a roll bucket (`bucket:<name>`).
-pub struct AuditDeliver(Hooks, Api);
+pub struct AuditDeliver(Hooks, Api, Arc<Trusting>);
 
 impl AuditDeliver {
     pub fn new(allow_private: bool, api: Api) -> AuditDeliver {
-        AuditDeliver(Hooks::new(allow_private), api)
+        AuditDeliver(Hooks::new(allow_private), api, Arc::default())
+    }
+}
+
+/// Clients that trust one Kubernetes cluster's own CA ([`AuditDeliver::request_trusting`]), by
+/// the CA's PEM digest: one per CA on this node, reused across calls (its connections and TLS
+/// sessions with it), so a lease's seven calls make one handshake, not seven. Each trusts only its
+/// own CA, as one built per call did. Dropped once unused for [`TRUSTING_IDLE`]; [`TRUSTING_MAX`]
+/// at most (the least recently used goes first).
+#[derive(Default)]
+pub(crate) struct Trusting(std::sync::Mutex<std::collections::HashMap<[u8; 32], (reqwest::Client, std::time::Instant)>>);
+
+const TRUSTING_IDLE: Duration = Duration::from_secs(10 * 60);
+const TRUSTING_MAX: usize = 64;
+
+impl Trusting {
+    /// The client for `pem`, built by `build` when there's none (an error is never kept).
+    fn client(&self, pem: &str, build: impl FnOnce() -> Result<reqwest::Client>) -> Result<reqwest::Client> {
+        use sha2::Digest as _;
+        let key: [u8; 32] = sha2::Sha256::digest(pem.as_bytes()).into();
+        let now = std::time::Instant::now();
+        let mut m = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        m.retain(|_, (_, used)| now.duration_since(*used) < TRUSTING_IDLE);
+        if let Some((client, used)) = m.get_mut(&key) {
+            *used = now;
+            return Ok(client.clone());
+        }
+        let client = build()?;
+        if m.len() >= TRUSTING_MAX
+            && let Some(oldest) = m.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| *k)
+        {
+            m.remove(&oldest);
+        }
+        m.insert(key, (client.clone(), now));
+        Ok(client)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 }
 
@@ -729,18 +768,22 @@ impl roll_secrets::Deliver for AuditDeliver {
     }
 
     /// A Kubernetes API server (roll_secrets::kubernetes): with its own CA, [`Self::request`]
-    /// through a client of its own that trusts only that CA, with the same guards (HTTPS, public,
-    /// no redirects, the timeout, a bounded answer). Nothing else's calls trust it.
+    /// through a client of its own that trusts only that CA (kept for the next call: [`Trusting`]),
+    /// with the same guards (HTTPS, public, no redirects, the timeout, a bounded answer). Nothing
+    /// else's calls trust it.
     fn request_trusting(&self, ca: Option<&str>, method: &str, url: &str, headers: &[(&str, &Value)], body: Option<(&str, &Value)>, limit: usize) -> Result<(u16, zeroize::Zeroizing<Vec<u8>>)> {
         let Some(pem) = ca else { return self.request(method, url, headers, body, limit) };
         let host = self.0.url(url)?.host_str().unwrap_or_default().to_string();
-        let roots = reqwest::Certificate::from_pem_bundle(pem.as_bytes()).ok().filter(|c| !c.is_empty()).ok_or_else(|| bad(format!("the CA for {host} isn't PEM certificates")))?;
-        let mut b = reqwest::Client::builder().timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).user_agent("roll-secrets-sync").tls_certs_only(roots);
-        if !self.0.allow_private {
-            b = b.dns_resolver(roll_net::PublicOnly).no_proxy();
-        }
-        let client = b.build().map_err(|_| bad(format!("the CA for {host} isn't one roll can use")))?;
-        AuditDeliver(Hooks { client, allow_private: self.0.allow_private, sync: false }, self.1.clone()).request(method, url, headers, body, limit)
+        let allow_private = self.0.allow_private;
+        let client = self.2.client(pem, || {
+            let roots = reqwest::Certificate::from_pem_bundle(pem.as_bytes()).ok().filter(|c| !c.is_empty()).ok_or_else(|| bad(format!("the CA for {host} isn't PEM certificates")))?;
+            let mut b = reqwest::Client::builder().timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).user_agent("roll-secrets-sync").tls_certs_only(roots);
+            if !allow_private {
+                b = b.dns_resolver(roll_net::PublicOnly).no_proxy();
+            }
+            b.build().map_err(|_| bad(format!("the CA for {host} isn't one roll can use")))
+        })?;
+        AuditDeliver(Hooks { client, allow_private, sync: false }, self.1.clone(), self.2.clone()).request(method, url, headers, body, limit)
     }
 
     /// A rotator's call: the same guards and signature, and its answer. Each call is its own
@@ -1067,15 +1110,17 @@ mod cluster_ca_tests {
         // Private addresses allowed: the server is on localhost.
         let d = AuditDeliver::new(true, Api::default());
         let url = format!("https://localhost:{port}/api");
-        let (own, with_other, with_roots) = tokio::task::spawn_blocking(move || {
+        let (own, with_other, with_roots, again, clients) = tokio::task::spawn_blocking(move || {
             let call = |ca: Option<&str>| d.request_trusting(ca, "GET", &url, &[], None, 1024).map(|(s, b)| (s, b.to_vec()));
-            (call(Some(&ca)), call(Some(&other)), call(None))
+            (call(Some(&ca)), call(Some(&other)), call(None), call(Some(&ca)), d.2.len())
         })
         .await
         .unwrap();
         assert_eq!(own.unwrap(), (200, b"{}".to_vec()));
         assert!(with_other.is_err(), "another CA");
         assert!(with_roots.is_err(), "the system roots");
+        // Its client is kept for the next call (one per CA), and still trusts only its own.
+        assert_eq!((again.unwrap(), clients), ((200, b"{}".to_vec()), 2));
     }
 }
 

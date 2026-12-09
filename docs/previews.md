@@ -665,20 +665,16 @@ behind the `Apps` trait:
     (`null`: none), `untrusted` (the code is a fork's) and its webhook URLs (`webhooks`). Hashes
     only, never a secret (`Target::apps_access`).
   - Every deploy also says `untrusted` at the top, whatever the preview's access: a public
-    preview sends no `access`. Once roll apps takes the field (its #2176, not on main on
-    2026-12-09), it treats a `pv-` environment that was never told as untrusted (a fork's: no OIDC
-    tokens from roll's issuer, no service worker, no data seeded from production). Until then
-    those guarantees don't hold for a public preview of a fork: today's roll apps refuses the
-    field (`unknown field untrusted`, its environment route's `only_fields`), so every deploy is
-    refused once and sent again without it, as for `report`, `preview_host`, `closed_by` and
-    `scheduled` (`droppable`, which reads roll apps' refusal whatever else it lists), and an
-    environment without `access` is told nothing of its trust. A private preview's
-    `access.untrusted` (above) is taken today: its fork registers no service worker and gets the
-    fork's page lockdown. Decided (2026-12-09): once #2176 is on main, a refused
-    `untrusted: true` fails the deploy instead of being dropped, so a fork's environment never
-    looks trusted on an older node; only `untrusted: false` stays droppable ("Next"). A change
-    whose trust drops at the same head (still approved to run) is deployed again at once saying
-    so: its trust is part of what a deploy to roll apps compares, and the discover pass wakes it.
+    preview sends no `access`, and roll apps (since its #2176) treats a `pv-` environment that was
+    never told as untrusted (a fork's: no OIDC tokens from roll's issuer, no service worker, every
+    restore into it refused, and what was seeded deleted when it turns untrusted). A roll apps
+    that predates the field refuses it (`unknown field untrusted`, as on a fleet's node not yet
+    upgraded): the repo's own code is deployed again without it, as for `report`, `preview_host`,
+    `closed_by` and `scheduled` (`droppable`, which reads roll apps' refusal whatever else it
+    lists), but a fork's deploy fails there, saying why, so its environment never looks like the
+    repo's own. A change whose trust drops at the same head (still approved to run) is deployed
+    again at once saying so: its key is derived from its trust (a deploy's variables change), and
+    the pass that noticed wakes it rather than leaving it to its next converge.
   - Every variable of a link to a branched resource comes from the branch, under roll apps'
     names (a stream's `KAFKA_BROKERS`/`KAFKA_USERNAME`/`KAFKA_PASSWORD`, a bucket's
     `AWS_ENDPOINT_URL`, a search cluster's `ELASTICSEARCH_API_KEY` or `OPENSEARCH_URL`/
@@ -5954,18 +5950,15 @@ before saving.
    in the sheet and the pull request comment, not only the activity.
 5. **Flows exported as Playwright tests, and made from them** (Meticulous, Chromatic's interaction
    tests).
-6. **`untrusted` refused, once roll apps' #2176 is on main**: a refused `untrusted: true` fails
-   the deploy instead of being dropped (decided 2026-12-09); only `untrusted: false` stays
-   droppable.
-7. **Fonts that weren't inlined and pictures over 256 KiB in replays** still show as the page's
+6. **Fonts that weren't inlined and pictures over 256 KiB in replays** still show as the page's
    fallback and grey boxes.
-8. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
+7. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
    without a note.
-9. **Searching sessions' console lines** (LogRocket, PostHog): `q` reaches the page, the errors'
+8. **Searching sessions' console lines** (LogRocket, PostHog): `q` reaches the page, the errors'
    words and the requests' paths, not what the console said.
-10. **Funnels of more than two steps, and saved filters** (PostHog): `did` and `then` are two steps,
+9. **Funnels of more than two steps, and saved filters** (PostHog): `did` and `then` are two steps,
    and a filter lives only in its address.
-11. **Requests to other hosts and their timing phases in the waterfall** (LogRocket, a browser's
+10. **Requests to other hosts and their timing phases in the waterfall** (LogRocket, a browser's
    network tab): roll sees only what its proxy answered, as one span each, with no DNS, connect or
    first-byte split.
 

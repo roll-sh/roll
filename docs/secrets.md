@@ -2228,7 +2228,12 @@ project.
   the target's own, so only a changed key counts), or, for a key the target already has, a name that
   says it's an address (`*_URL`, `_URI`, `_DSN`, `_HOST`, `_HOSTNAME`, `_ENDPOINT`, `_DOMAIN`,
   `_ORIGIN`) or a credential (a word `strength.rs` counts: `SECRET`, `PASSWORD`, `TOKEN`, `API_KEY`…).
-  A key the target lacks is what promoting is for, so its name never does. Doppler and Infisical
+  A key the target lacks is what promoting is for, so its name never does. Each row's
+  `source_stamp` is the source key as the plan saw it (a digest of its version, comment, tags, link
+  and expiry; never of a value). The apply sends the reviewed keys back as `expect: {KEY: stamp}`,
+  and then copies exactly what was reviewed: a source key written since (by a person, a rotation
+  or a sync), gone, or another that now differs is 409 `stale` naming them, and nothing moves.
+  Without `expect` the apply copies what the source holds when it runs. Doppler and Infisical
   don't copy across environments blind either: Doppler's change requests show "the sets of secret
   changes presented in a diff format" before anything merges
   (<https://docs.doppler.com/docs/change-requests>), and Infisical's overview compares environments
@@ -2239,11 +2244,13 @@ project.
     with their fingerprints. A row's values are masked until its reveal, which reads both sides
     through `…/secrets/{key}/value` (audited, so only for whoever may reveal them). Promoting
     takes a confirm naming the target ("Promote 3 keys into Staging", or "Open a change request in
-    Production"). A folder's own Promote opens the same review with its selection ticked.
+    Production") and sends the ticked rows' stamps. A folder's own Promote opens the same review
+    with its selection ticked.
   - **CLI:** `roll secrets promote` with no keys takes the keys without a `per_environment`
     (`--all` takes those too; named keys are taken as named), prints them (`+` added, `~` changed,
     fingerprints, then what it left out and why) and asks on a terminal. With no terminal it
-    refuses unless `--yes`. `--dry-run` only prints (`--json`: the plan).
+    refuses unless `--yes`. `--dry-run` only prints (`--json`: the plan). The apply sends the
+    printed keys' stamps, so a source that moved after the listing is refused, never promoted unseen.
 
 ## Links
 
@@ -3296,6 +3303,11 @@ Registering binds once, outside any transaction, and finds every account, group 
 base search for each): a refusal is a 400 with the server's reason, never the password. One project
 can't register the same account on one host twice (the two would undo each other's passwords).
 
+The bind password is replaced in place (`PATCH …/directories/{id} {bind_password}`, `admin`;
+`roll secrets directories replace ID`, the password on stdin): change it in the directory first,
+then here. roll binds with it and finds the accounts, groups and base again before keeping it.
+The registration is then the replacer's (its `created_by`, so its links act at their rights from then on; the audit row names both, and a workload identity's login can't replace it), as for a SaaS rotator's credential; a refused one is a 400 that changes nothing, and links keep working through it.
+
 It's the link kind `directory`, with fields `username` (the account's DN) and `password`, one
 credential (`login`), `managed` or `dynamic`; the dashboard suggests `LDAP_BIND_DN` and
 `LDAP_PASSWORD`. An Active Directory login also has `upn` (`LDAP_UPN`: its `userPrincipalName`,
@@ -3548,6 +3560,10 @@ dashboard, next to directories):
   project's data key, bound to the account's row, and never returned, logged or audited. Only its
   public fingerprint is shown (`admin_key_fp`, as `DESC USER` shows `RSA_PUBLIC_KEY_FP`).
   `admin_role` is the role statements run as (default: the admin user's default role).
+  The key is replaced in place (`PATCH …/snowflake-accounts/{id} {admin_private_key}`, `admin`;
+  `roll secrets snowflake replace ID --key FILE|-`), with no downtime: set the new public key as
+  the admin user's `RSA_PUBLIC_KEY_2`, replace it here (roll signs in with it and finds the managed
+  user and the roles first), then unset the old one. The registration is then the replacer's (its `created_by`, so its links act at their rights from then on; the audit row names both, and a workload identity's login can't replace it), as for a SaaS rotator's credential; a refused one is a 400 that changes nothing, and links keep working through it.
 - `auth` is how the credentials roll hands out sign in: `key_pair` (the default) or `password`, for
   users that can't use keys.
 - `managed_user` is the user managed links rotate. It can't be the admin user, because rotating it
@@ -3662,7 +3678,10 @@ dashboard, next to Snowflake):
 - `group_id` is the Atlas project's id (24 hex digits; the Admin API calls it `groupId`).
 - `client_id` and `client_secret` are an organization service account's (`mdb_sa_id_…`,
   `mdb_sa_sk_…`). The secret is sealed with the project's data key, bound to the registration's row,
-  and never returned, logged or audited. Answers show only the client id.
+  and never returned, logged or audited. Answers show only the client id. A new secret of the same
+  service account replaces it in place (`PATCH …/atlas-projects/{id} {client_secret}`, `admin`;
+  `roll secrets atlas replace ID`, the secret on stdin): roll takes a token with it and finds the
+  managed users first; revoke the old secret at Atlas after. The registration is then the replacer's (its `created_by`, so its links act at their rights from then on; the audit row names both, and a workload identity's login can't replace it), as for a SaaS rotator's credential; a refused one is a 400 that changes nothing, and links keep working through it.
 - `managed_users` are two database users (password users on `admin`) that managed links rotate in
   turn. Both must exist when the project is registered.
 - `roles` are what dynamic users get, as the Atlas CLI writes them: `role@db` or
@@ -3771,6 +3790,11 @@ ceiling first, and revokes it at once, so a wrong id, key or a ceiling wider tha
 is refused with GitHub's own reason. `api_base` names a GitHub
 Enterprise Server's API (`https://github.example.com/api/v3`); rolld reaches it as it does every
 URL a tenant chose (public addresses only, no redirects, at most 64 KiB read).
+
+The private key is replaced in place (`PATCH …/github-apps/{id} {private_key}`, `admin`; `roll
+secrets github-apps replace ID < new-key.pem`): generate a second key in the App's settings,
+replace it here (roll gets a token for the ceiling with it and revokes it at once), then delete the
+old one at GitHub. Tokens already out keep working until they end. The registration is then the replacer's (its `created_by`, so its links act at their rights from then on; the audit row names both, and a workload identity's login can't replace it), as for a SaaS rotator's credential; a refused one is a 400 that changes nothing, and links keep working through it.
 
 A key links to it `dynamic`, with field `token`. `options.repositories` names some of the App's
 repositories (`["web"]`; none: all of the App's), and `options.permissions` maps permission names
@@ -3946,6 +3970,9 @@ that never expires.
   - `PATCH …/kubernetes/{id} {namespaces?, cluster_wide?}` (`admin` on the project, as registering
     is; `roll secrets kubernetes-clusters set ID [--namespace NS…] [--cluster-wide true|false]`)
     changes them; `namespaces` replaces the whole list.
+  - `PATCH …/kubernetes/{id} {token}` (`roll secrets kubernetes-clusters replace ID`, the token on
+    stdin) replaces the admin token in place, before the old one expires: the API server's
+    discovery takes it first. The registration is then the replacer's (its `created_by`, so its links act at their rights from then on; the audit row names both, and a workload identity's login can't replace it), as for a SaaS rotator's credential; a refused one is a 400 that changes nothing, and links keep working through it.
   - A cluster registered before allowlists (`namespaces: null`) still reaches any namespace,
     cluster-wide too, so the deploys that use it keep working; health flags it
     (`kubernetes_unscoped`) until a project admin sets its namespaces, which also sets
@@ -4088,7 +4115,10 @@ TLS certificates for services (mTLS between them), with no CA to run.
   years. The key is sealed with the project's data key, bound to the CA, and never leaves roll; the
   certificate (`GET …/cas`, `roll secrets cas cert NAME`) is what clients trust. It carries name
   constraints: only its domains, and IP addresses only where allowed (otherwise excluded), so a
-  client that trusts it trusts nothing else.
+  client that trusts it trusts nothing else. A domain is one of the project's own, never a
+  top-level domain or a public suffix (`com`, `co.uk`, `github.io`: 400, as an SSH CA's
+  `host_domains`): a CA for `com` would sign `github.com` for whoever installs it. A restore asks
+  the same of each CA in the backup.
 - The link kind `pki` has `certificate`, `private_key`, `ca` and `ca_chain` (one credential, PEM; `ca_chain`
   is the issuing CA's certificate and every one above it up to the root), with the
   certificate's names in `options.names` (a list, or comma-separated; the dashboard's Link dialog
@@ -4666,7 +4696,11 @@ the names with dns-01, renews them, and keys link to the result.
   maker. A workload identity's login can't replace it (400: a registration's credential is replaced
   by a person, a token or the operator), as for SaaS and outside rotators. The CA and the
   DNS provider never change in place: a new one is another registration. `DELETE` is refused while a
-  key links to it. Its certificates stay valid until they end.
+  key links to it, and while a leak's revocation of one of its certificates is held for an admin
+  (409 `in_use`, naming the serial): only `…/revoke` on the registration sends a held one, so
+  deleting it first would leave a leaked, publicly trusted certificate valid at the CA. Send it,
+  then delete. Its certificates stay valid until they end; a revocation the CA hasn't taken yet
+  (`pending`) is still retried after the delete.
 - **Never answered or logged:** the DNS credential, the EAB key, the account's key and the
   certificate's private key. The list shows the CA, names, the DNS provider (and Route 53's
   `aws_role` or RFC 2136's `rfc2136`), status, serial and dates, and the renewal caps: `renewals_asked` in the last 7 days
@@ -9482,7 +9516,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/changes/{seq}?state=` | | `ChangeDetail` (a personal value's item only for its owner; 404 for a change that only wrote another person's; fingerprints only where the caller may reveal the key: `null` in an item, `""` in `state`) |
 | `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?, reason?}` (`reason` required with `bypass`, audited; `bypass` is a standing admin's from their signed-in session or the operator: an elevation 403, any other token or a call through roll's MCP server 403 `needs_session`) | 201 `Applied` (shared keys and the caller's own personal values) |
 | `GET /compare?from=&to=&path=` | | `Compare` |
-| `POST /environments/{env}/promote?from=` | `{path?, keys?, message?, dry_run?}` | 201 `Applied`; with `dry_run`, 200 `PromotePlan` and nothing written |
+| `POST /environments/{env}/promote?from=` | `{path?, keys?, message?, dry_run?, expect?}` | 201 `Applied`; with `dry_run`, 200 `PromotePlan` and nothing written; with `expect` (each reviewed key's `source_stamp`, by key), 409 `stale` (naming the keys) when the source moved since the plan |
 | `GET /environments/{env}/requests?state=&limit=&before=` | | `Request[]`, newest first (200 at most); with `limit` (1-200) or `before`: `{requests: Request[], next?}`, `next` the next page's `before` while more may follow (`state` filters in SQL, one of `Request.state`'s or a 400, folder reach after it: a page is read again, 10 times at most, until it's full) |
 | `POST /environments/{env}/requests` | `Batch` | 201 `Request` of the shared ops (the caller's `type: "personal"` ops are written with it, needing no approval; 400 when there are no others) |
 | `GET /environments/{env}/requests/{id}` | | `Request` |
@@ -9576,7 +9610,7 @@ isn't in the workspace is 404.
 | `PATCH /public-certs/{id}` | `PublicCertChange` | `PublicCert` (`admin`; new `domains`, `dns_credential`, `aws_role` or `rfc2136`, checked as adding one checks it, order a new certificate at once; `rotate_days` over the current certificate's lifetime less 14 days is a 400; a new `dns_credential` makes the caller the registration's `created_by`, as for `PATCH /saas/{id}`) |
 | `POST /public-certs/{id}/renew` | | 202 `PublicCert` (`write`; ordered in the background, linked keys rotate once it's issued); 429 `rate_limited` past one an hour or three a week, saying when |
 | `POST /public-certs/{id}/revoke` | `{serial?, reason?}` | `PublicCert` (`admin`; `serial` `current`, the default, also orders a replacement, or `previous`; `reason` RFC 5280's, default `unspecified`); 502 when the CA refused (pending: roll asks again) |
-| `DELETE /public-certs/{id}` | | 204; 409 while a key links to it (`admin`) |
+| `DELETE /public-certs/{id}` | | 204; 409 while a key links to it, or while a leak's revocation of one of its certificates is held for an admin (`in_use`, naming the serial: `POST …/revoke` sends it) (`admin`) |
 | `GET /outside-databases` | | `OutsideDatabase[]` (`read` on the project; never the URL) |
 | `POST /outside-databases` | `{name, url, roles?: [a, b], group?, ca?, gateway?}` | 201 `OutsideDatabase` (`admin`; connects and checks the roles first: 400 with the server's reason) |
 | `DELETE /outside-databases/{id}` | | 204; 409 while a key links to it or a retired password waits (`admin`) |
@@ -9584,12 +9618,15 @@ isn't in the workspace is 404.
 | `POST /outside-databases/{id}/rotate-admin` | | `OutsideDatabase` (`admin`; 400 when the server refuses, 409 while another rotation runs, 502 when the new password was kept but doesn't log in) |
 | `GET /directories` | | `Directory[]` (`read` on the project; never the bind password) |
 | `POST /directories` | `{name, url, bind_dn, bind_password, flavor: "openldap" \| "active_directory", user_base_dn?, managed_accounts?: [dn, dn?], groups?: [dn], ca?, gateway?}` | 201 `Directory` (`admin`; binds once and finds the accounts, groups and base first: 400 with the server's reason) |
+| `PATCH /directories/{id}` | `{bind_password}` | `Directory` (`admin`; binds with it and finds the accounts, groups and base first: a refused one is a 400 that changes nothing; a new credential makes the caller the registration's `created_by`, as for `PATCH /saas/{id}`; never the credential) |
 | `DELETE /directories/{id}` | | 204; 409 while a key links to it, or a retired password or a dynamic user waits (`admin`) |
 | `GET /snowflake-accounts` | | `SnowflakeAccount[]` (`read` on the project; never the admin key, only its fingerprint) |
 | `POST /snowflake-accounts` | `{name, account, privatelink?, admin_user, admin_role?, admin_private_key, auth?: "key_pair" \| "password", managed_user?, roles?: [role]}` | 201 `SnowflakeAccount` (`admin`; signs in once and finds the managed user and the roles first: 400 with Snowflake's reason) |
+| `PATCH /snowflake-accounts/{id}` | `{admin_private_key}` | `SnowflakeAccount` (`admin`; signs in with it and finds the managed user and the roles first: a refused one is a 400 that changes nothing; `admin_key_fp` is the new key's; a new credential makes the caller the registration's `created_by`, as for `PATCH /saas/{id}`; never the credential) |
 | `DELETE /snowflake-accounts/{id}` | | 204; 409 while a key links to it, or a retired key or a dynamic user waits (`admin`) |
 | `GET /atlas-projects` | | `AtlasProject[]` (`read` on the project; the client id, never the secret) |
 | `POST /atlas-projects` | `{name, group_id, client_id, client_secret, managed_users?: [a, b], roles?: ["role@db"]}` | 201 `AtlasProject` (`admin`; takes a token and finds the managed users first: 400 with Atlas's status and error code) |
+| `PATCH /atlas-projects/{id}` | `{client_secret}` | `AtlasProject` (`admin`; a new secret of the same service account: takes a token with it and finds the managed users first, a refused one is a 400 that changes nothing; a new credential makes the caller the registration's `created_by`, as for `PATCH /saas/{id}`; never the credential) |
 | `DELETE /atlas-projects/{id}` | | 204; 409 while a key links to it, or a retired password or a dynamic user waits (`admin`) |
 | `GET /gateways` | | `Gateway[]` (`read` on the project), each with its link's status |
 | `POST /gateways` | `{name, token?: false}` | 201 `{gateway: Gateway, token?: "rlt_…"}` (`admin`; the token is shown once, and made only for a person or the operator) |
@@ -9600,10 +9637,11 @@ isn't in the workspace is 404.
 | `DELETE /cloud-accounts/{id}` | | 204; 409 while a key links to it (`admin`) |
 | `GET /kubernetes` | | `KubernetesCluster[]` (`read` on the project; never the token or the CA) |
 | `POST /kubernetes` | `{name, api_url, ca_pem?, token, namespaces, cluster_wide?}` | 201 `KubernetesCluster` (`admin`; calls `GET /api` with the token first: 400 with the host and status) |
-| `PATCH /kubernetes/{id}` | `{namespaces?, cluster_wide?}` | `KubernetesCluster` (`admin`; one registered before allowlists needs `namespaces`, and its `cluster_wide` is then `false` unless given) |
+| `PATCH /kubernetes/{id}` | `{namespaces?, cluster_wide?, token?}` | `KubernetesCluster` (`admin`; one registered before allowlists needs `namespaces`, and its `cluster_wide` is then `false` unless given; a new admin `token` is checked with the API server first, a refused one is a 400 that changes nothing, and it makes the caller the cluster's `created_by`, as for `PATCH /saas/{id}`; never the token) |
 | `DELETE /kubernetes/{id}` | | 204; 409 while a key links to it or a lease is live (`admin`) |
 | `GET /github-apps` | | `GitHubApp[]` (`read` on the project; never the key) |
 | `POST /github-apps` | `{name, app_id, installation_id, private_key, repositories, permissions, api_base?}` | 201 `GitHubApp` (`admin`; gets and revokes a token first: 400 with GitHub's reason) |
+| `PATCH /github-apps/{id}` | `{private_key}` | `GitHubApp` (`admin`; gets and revokes a token for the App's ceiling with it first: a refused one is a 400 that changes nothing; tokens already out keep working until they end; a new credential makes the caller the registration's `created_by`, as for `PATCH /saas/{id}`; never the credential) |
 | `DELETE /github-apps/{id}` | | 204; 409 while a key links to it or a lease holds a token (`admin`) |
 | `GET /v1/secrets/oidc/.well-known/openid-configuration` | | roll's issuer's discovery document (public) |
 | `GET /v1/secrets/oidc/jwks` | | roll's issuer's public keys (public; served without clouds too, for the audit log's legacy digests): the key signing, the next one before it signs, the one it replaced until that one's tokens expire |
@@ -9773,7 +9811,7 @@ type Compare = { from: string; to: string; path: string; rows: { key: string; st
 type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number }[]; approvals: number; approvals_needed: number; applied_seq: number | null };
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to"; from: number | null; to: number | null }[] };
 type Request = { id: string; environment: string; path: string; message: string; by: string /* usr_… for an admin's session, token:… */; author: string /* the person it counts as on approvals */; yours: boolean /* the caller opened it: no Approve */; waiting_on_you: boolean /* a gate the caller may approve still needs approvals, and they haven't */; may_review: boolean /* the caller may approve or reject it now, on their standing role */; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[]; person?: string /* the person behind by: a session and their own tokens are one approver */ }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approval_ttl_days: number; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
-type PromotePlan = { from: string; to: string; path: string; request: boolean /* it would open a change request */; rows: (Item & { per_environment?: string /* why it probably differs by design: left unticked */ })[] }; // POST …/promote with dry_run
+type PromotePlan = { from: string; to: string; path: string; request: boolean /* it would open a change request */; rows: (Item & { per_environment?: string /* why it probably differs by design: left unticked */; source_stamp: string /* the source key as the plan saw it: back in `expect` */ })[] }; // POST …/promote with dry_run
 type FolderPolicy = { path: string; approvals: number; approvers: string[]; approval_ttl_days: number; created_at: number; created_by: string };
 type LinkTarget = { kind: string; ref: string; name: string; fields: { field: string; label: string; modes: Link["mode"][]; secret: boolean; suggest: string; credential?: string }[] };
 type Lease = { id: string; environment: string; path: string; key: string; kind: "dynamic" | "retired"; link: Link | null; consumer: string; issued_at: number; expires_at: number; revoked_at: number | null };
