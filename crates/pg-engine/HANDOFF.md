@@ -10638,6 +10638,44 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## The flush thread: fewer compactions by letting L0's merge go further, probed and dropped (agent 351)
+
+`cand/a351-39`: this section and BENCH's, no code. The probe build (`b3c7031eed`, branch
+`a351-probe-l0b`, not for landing) is origin's `b210741bcb` with two environment knobs on
+`Store::merge_l0`'s declines:
+- `ROLL_PROBE_L0_CAP_DIV`: L0 merged while its bytes stay under `target / div` (now 2);
+- `ROLL_PROBE_L0_MERGE_RATIO`: and while they times the ratio stay under L1's bytes (now
+  `L0_MERGE_RATIO = 2`).
+
+**The idea.** With L0 written with LZ4 (cand/a351-38), L0's merge costs about half what it did.
+The compaction into L1 is then most of TPC-B's flush thread (16.7k of ~25k a transaction at 32
+clients): one per 480,000 transactions, rewriting accounts' whole L1, about 8 G instructions.
+Letting L0's merge run longer before a compaction would compact less often.
+
+**What happened.** The compactions do drop: 3 → 2 → 1 in 1,440,000 transactions. The flush
+thread's instructions a transaction don't: 34.5k → 35.9k → 35.8k, inside a run's spread.
+- `merge_l0` rewrites all of L0 into one file each time. Letting L0 grow makes every later merge
+  rewrite more:
+  - L0 bytes rewritten: 143 → 255 → 496 MB;
+  - merges: 7 → 10 → 12.
+- So the compactions saved are paid back in merges.
+- Bytes written fall at most 7% (the full cap at 1.44M, one run). Peak disk and anon memory move
+  within their spread.
+
+**The structural alternative, not sized or built: tiered L0 merges.**
+- Merge only the newest L0 files of about the same size (as size-tiered compaction does), not
+  all of L0. Each row is then rewritten once a tier in L0, and how long compaction waits no longer
+  sets how much each merge rewrites.
+- It would change:
+  - L0's shape (several merged files, one per tier, instead of one merged file);
+  - how many L0 files a read meets: point reads check each file's filter, range reads merge them;
+  - `maybe_compact`'s trigger, which counts files;
+  - the compaction's inputs.
+- What a read pays for more L0 files (l0probe, the point and range selects), and the policy's
+  worst cases, are the questions it would need answered first.
+
+**Lines replaced:** none; nothing in code.
+
 ## The flush thread: L0 files written with LZ4 (agent 351)
 
 `cand/a351-38`: one code commit on origin's `717eedf7dc` and this section. It was measured as
@@ -31458,6 +31496,101 @@ build side first: no query was found that makes it so, and no test covers the or
 part's processes each run once were not measured on PostgreSQL and are not counted a process;
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
+
+## Sorts and groupings, round 38: the row path told of min / max's strings and count's columns in place; the wide scan and q1 by their parts (`cand/a362-31`, agent 362)
+
+`cand/a362-31`: one code commit and this section; BENCH "Sorts and groupings, round 38" has
+the tables. The coordinator's item: the wide scan's aggregation path (`SELECT sum(c37),
+count(c50), max(c2) FROM wide`: 0.923 G where PostgreSQL 18.6 takes 0.559 and pgrust 0.331),
+profiled before anything was built.
+
+**The wide scan by its parts** (200,000 rows of 50 columns; round 37's build): alone,
+`sum(c37)` takes 0.269 G and `count(c50)` 0.343 G, in batches (`Pre::decode`, the lanes);
+`max(c2)` alone takes 0.419 G though it reads the second column only, and the three together
+0.923 G. **One aggregate the batch kernels don't take, a max over text, puts the whole scan
+on the row path** (`parscan::partial_row`): there `LazyBuf::read` was 0.424 G (agent 356's
+`wanted` walk, landed since: the scan 0.762 G), `Partials::row` inlined 0.171 (855
+instructions a row for three aggregates), and values made only to be looked at about 0.2.
+
+**TPC-H q1 is not on that path** (5.914 G, 985 instructions a row, all under
+`partial_chunk`'s batches): `Pre::decode` 2.08 G (about 30 instructions a column walked, to
+l_shipdate), `Lanes::eval` and `VB::eval` 1.13, `Block::run_values` 0.76,
+`partial::pack_bytes1` 0.74 (the two one-character keys, 123 instructions a row), `batch_run`
+and the group bookkeeping 0.79.
+
+**What changed** (`exec/partial.rs`, `exec/kernel.rs`, `exec/parscan.rs`). On the row path,
+for an aggregate whose argument is a plain column, the pass that checks whether each state
+can take its value now asks once where the row is stored:
+- min / max: `Cols::text_bytes` gives a string's bytes as they lie (not checked for UTF-8:
+  `Best` compares bytes) and `Best::changed_by` says whether they would change the group's
+  best, by `replaces`'s rule (bpchar without trailing spaces, keeping the first of equal
+  values; a string the same as the best byte for byte changes nothing). A value is made only
+  of a string that does. Only for `Partial::Best`, min / max without an ordering operator of
+  its own: a column under a collation that doesn't sort by bytes has one and isn't
+  aggregated in parts at all.
+- count over a column: `Cols::null` tells a NULL from the value's tag; a non-NULL is
+  counted without its value. (It made the text value of c50 only to see it wasn't NULL.)
+- `Cols::has`: whether the row has the column, without reading it.
+- The three are defaulted on `kernel::Cols` (`text` / `col` as before, for every other row
+  kind) and answered in place by `parscan::Lazy` behind the guards `text` and `num` have
+  (`i < upto && needed(i) && offs[i] != u32::MAX`: what `LazyBuf::read`'s walk stored for
+  this row). Agents 351 (the trait) and 356 (`Lazy`, storage format 5: a row reaching it is
+  in row layout) read the lines.
+- `Partials::told_any`: a spec with no such aggregate takes its rows as before.
+
+**Two variants measured and replaced** (BENCH). (1) The string read through `Cols::text`,
+twice a row an aggregate: its UTF-8 check costs more than making a short value once, which
+two aggregates over one column share: `max(b), min(b)` +12.8%, the wide scan only -2.5%.
+The first size given for this lever (-18%) had counted `count(c50)`'s value as max's. (2)
+Bytes read once and the NULL test, asked of every aggregate of every row: the cells as
+below, but a join's rows under two sums paid for the asking, TPC-H q14 +0.9% in both builds
+(a profile pair could not place it). Decided once a spec, q14 is level.
+
+**Checks.** Golden `a362_minmax_text`, recorded from PostgreSQL 18.6: min / max over text
+and varchar, an unbounded bpchar whose tie rule shows (`'zz '` of 3 bytes kept, `'zz'` once
+its row is filtered out; one row's value ending in a tab, below the space the rule trims
+off), strings that differ in their last byte alone with the largest coming last, a deterministic and a nondeterministic ICU column, beside sums and
+counts, grouped, filtered, NULLs alone, FILTER, expressions, after updates and deletes,
+columns added after the rows were stored (with a default, without one) and a column dropped
+between two read ones (agent 356's case). PostgreSQL, the base and the change agree on its
+52 lines of results: the change is to how, not what. Unit test
+`a_string_in_place_changes_the_best_as_its_value_would` (`changed_by` against `replaces`
+over every pair of fourteen strings, min and max, bpchar or not). Checked quick-check on
+`fd1ba851ea` (this code with the golden's first version, on origin `cf68687ee1`), compiled
+in its own run (653 s): all ok (460 tests in 10 binaries, the same under `verify-checked`,
+regress 51148/51150 with none newly differing, isolation 1647/1648, pg_dump 14609). The
+golden's table and the unit test's strings changed after it, for the mutants (below); the
+code did not. Mutants, each failing the golden: a smaller string not changing min's best; a
+larger one not changing max's; bpchar compared with its trailing spaces; no string changing
+a best once there is one; a stored NULL told as a value to count; a value told in place not
+counted; the bytes told in place one short.
+
+**What the mutants taught about this change.** Its in-place answer may err only one way: to
+"make the value", and the value path then decides by the rule it had. So a mutant that
+makes it say so more often changes nothing a test can see, and two were dropped for that (a
+bpchar tie told as a change; a NULL told to min / max as an empty string). And a scan is
+aggregated a chunk at a time, the chunks' bests merged by the values' rule: a wrong answer
+inside one chunk is put right when another chunk has the right best. The trailing-space
+mutant passed twice for that: while 'zz' with a tab was in many rows some chunk met it
+first. It is in one row now, the third, after the 'zz ' it must beat.
+
+**Measured** (BENCH; plain dist b42 = `d63f72b086` against n44). The wide scan 0.7617 ->
+0.6249 G (-18.0%; PostgreSQL 0.559), `max(b), min(b)` over 1M rows -21.3%, beside a sum
+and a count -18.7%, grouped -11.0% and -11.2%, filtered -0.06%, text sort and groupings
+level, TPC-H SF1's 22 65.168 -> 65.160 G with every hash equal.
+
+**Left: the levers by size.**
+1. **A scan stays in batches when one aggregate must be done another way** (min / max of a
+   by-reference type in the batch path, or that aggregate alone row by row over the decoded
+   batch): the wide scan to about 0.36 to 0.40 G. Not sized as work: `Pre` and vector.rs
+   need a reading first. A text max under a collation that doesn't sort by bytes, and
+   `Best`'s tie rules, bound what a kernel may do.
+2. `Partials::row`'s protocol: three passes over the aggregates a row with vectors cleared
+   and refilled, then the check pass, then the apply: one pass when every argument is a
+   plain column, about -0.10 G on the wide scan.
+3. q1: `pack_bytes1` for single-byte keys (about -0.5 G, -8% of q1) and the walk in
+   `Pre::decode` (an unread column at 10 instructions, not 30: about -0.6 G on q1, and every
+   batched scan pays it; `storage/cols.rs::skip_cols` is shared with agents 356 and 360).
 
 ## Sorts and groupings, round 37: a HashAggregate's memory follows the states that grow (`cand/a362-30`, agent 362)
 
