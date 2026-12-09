@@ -702,11 +702,22 @@ impl Secrets {
                 let unconstrained = r.columns.get("unconstrained").and_then(Json::as_i64).is_some_and(|n| n != 0);
                 let text = |c: &str| Some(r.text(c)).filter(|t| !t.is_empty());
                 let a = crate::pki::admit_archived(text("certificate"), text("csr"), text("chain"), unconstrained, policy, r.sealed["private_key"].expose())?;
+                // A root renewed with a new key: its number, and its older keys while they last.
+                let generation = r.columns.get("generation").and_then(Json::as_i64).unwrap_or(1);
+                let root = a.chain.is_none() && !a.certificate.is_empty();
+                if !(1..=10_000).contains(&generation) || (!root && (generation != 1 || !r.older.is_empty())) {
+                    return bad("its keys' numbers aren't ones roll takes");
+                }
+                let generation = generation as u32;
+                let older: Vec<crate::pki::Older<'_>> = r.older.iter().map(|o| (o.generation, o.certificate.as_str(), o.key.expose(), o.cross_signed.as_deref())).collect();
+                let (_, cross) = if older.is_empty() && generation == 1 { (vec![], false) } else { crate::pki::admit_older(&a.certificate, r.sealed["private_key"].expose(), generation, &older, text("cross_signed"))? };
                 Ok(vec![
                     ("certificate", Cell::Text(a.certificate)),
                     ("chain", a.chain.map_or(Cell::Null, Cell::Text)),
                     ("policy", Cell::Text(serde_json::to_string(&a.policy).expect("JSON"))),
                     ("unconstrained", Cell::Int(i64::from(a.unconstrained))),
+                    ("generation", Cell::Int(i64::from(generation))),
+                    ("cross_signed", if cross { text("cross_signed").map_or(Cell::Null, |c| Cell::Text(c.to_string())) } else { Cell::Null }),
                 ])
             }
             "ssh_cas" => {

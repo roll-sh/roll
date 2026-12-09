@@ -292,6 +292,12 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tower::ServiceExt;
 
+    /// A signed-in person's session grant, as rolld's gate puts it beside their request on a
+    /// route roll-access decides (every one but the ticket's).
+    fn session_grant(who: &str) -> roll_auth::Grant {
+        roll_auth::Grant { id: "ses_1".into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(roll_auth::scope::Scope(Vec::new())), user: Some(format!("usr_{who}").into()), ask_otherwise: false, consented: false }
+    }
+
     /// roll code, with no changes; `github`: the GitHub repository acme/web mirrors through a
     /// connected link, as a test sets it.
     #[derive(Default)]
@@ -371,7 +377,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
         let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
-        let project = ws.create("usr_ada", "shop", "", None).unwrap().id;
+        // Ada is a developer of someone else's project, as a teammate is: the ticket's route has no
+        // role decided (roll-access has no row for a person's browser session), and still finds it.
+        let project = ws.create("usr_owner", "shop", "", None).unwrap().id;
+        struct Addresses;
+        impl roll_workspace::People for Addresses {
+            fn person(&self, user: &str) -> Option<roll_workspace::Person> {
+                let h = user.strip_prefix("usr_")?;
+                Some(roll_workspace::Person { handle: h.into(), email: Some(format!("{h}@example.com")), admin: false })
+            }
+        }
+        ws.set_people(Arc::new(Addresses));
+        let (_, invite) = ws.invite(&roll_workspace::Actor::operator(), &project, "ada@example.com", "developer", None).unwrap();
+        ws.accept("usr_ada", invite.split("token=").nth(1).unwrap(), None).unwrap();
         let new = crate::store::New {
             project_id: project.clone(),
             key: "pr1".into(),
@@ -558,6 +576,8 @@ mod tests {
         let attach = |who: &str, through: &str| {
             let mut req = Request::post(format!("/v1/previews/{id}/notes/rev_1/requests")).header(header::CONTENT_TYPE, "application/json").body(axum::body::Body::from(serde_json::json!({ "through": through }).to_string())).unwrap();
             req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            // As rolld's gate sends it: roll-access decided this route by their role.
+            req.extensions_mut().insert(session_grant(who));
             send(req)
         };
         assert!(matches!(engine.attach_requests(&id, "rev_1", &through, Some(&["bob".to_string()])).await, Err(crate::Error::Forbidden(_))), "someone else's note");

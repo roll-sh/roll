@@ -87,6 +87,8 @@ const SEALED: &[Sealed] = &[
     Sealed { table: "environments", column: "notify_url", order: &["id"], with: &[], form: Form::Bytes(|p, r| crate::notices::notify_aad(p, text(r, 0))) },
     Sealed { table: "value_requests", column: "seal_key", order: &["id"], with: &[], form: Form::Bytes(|p, r| crate::value_requests::key_aad(p, text(r, 0))) },
     Sealed { table: "cas", column: "private_key", order: &["id"], with: &[], form: Form::Bytes(|p, r| crate::pki::aad(p, text(r, 0))) },
+    // A root's older keys, while their certificates last (a renewal with a new key).
+    Sealed { table: "ca_previous", column: "private_key", order: &["ca_id", "generation"], with: &[], form: Form::Bytes(|p, r| crate::pki::previous_aad(p, text(r, 0), int(r, 1) as u32)) },
     Sealed { table: "ssh_cas", column: "private_key", order: &["id"], with: &[], form: Form::Bytes(|p, r| crate::ssh::aad(p, text(r, 0))) },
     Sealed { table: "acme_bindings", column: "hmac", order: &["id"], with: &[], form: Form::Bytes(|p, r| crate::acme::bindings::eab_aad(p, text(r, 0))) },
     Sealed { table: "saas_rotators", column: "credential", order: &["id"], with: &["vendor", "target"], form: Form::Bytes(|p, r| crate::saas::aad(p, text(r, 0), text(r, 1), text(r, 2))) },
@@ -525,33 +527,51 @@ fn page(c: &code_sql::Conn<'_>, s: &Sealed, project: &str, after: &[Cell], limit
 
 #[cfg(test)]
 mod tests {
-    /// Every file that seals with a project's data key has its columns in [`super::SEALED`]: a new
-    /// sealed column without a row there would keep an older key alive forever (its rows never
-    /// re-encrypted) or, worse, be unreadable once it's destroyed. A file listed here seals only
-    /// what's listed (or with a data key of its own: the issuer's and digest keys').
+    /// Every column sealed with a project's data key has a row in [`super::SEALED`]: a new sealed
+    /// column without one would keep an older key alive forever (its rows never re-encrypted) or,
+    /// worse, be unreadable once it's destroyed. Each `dek.seal(&<aad>(…` names the function that
+    /// binds what it seals; that function must be one this file re-encrypts with. A file already
+    /// listed gains no new column unnoticed (#2175's `ca_previous` did, under a file-level check).
     #[test]
     fn every_seal_with_a_project_data_key_is_re_encrypted() {
-        const KNOWN: &[&str] = &[
-            "acme/bindings.rs", "atlas.rs", "audit_key.rs", "backup.rs", "backup_rows.rs", "directories.rs", "envs.rs", "github_app.rs", "issuer.rs", "kubernetes.rs", "outside.rs", "pki.rs", "public_certs.rs", "requests.rs",
-            "rotators.rs", "saas.rs", "sinks.rs", "snowflake.rs", "ssh.rs", "syncs.rs", "transit.rs", "value_requests.rs", "write.rs",
+        // Seals that aren't a project data key's columns, and why.
+        const NOT_HERE: &[(&str, &str)] = &[
+            ("audit_key::aad", "the digest keys have a data key of their own"),
+            ("issuer::aad", "the issuer's keys have a data key of their own"),
+            ("backup_rows::aad", "a restore seals a carried column with its table's own function, each listed"),
+            ("write::format!", "a managed credential's parts: `credential_parts` reads them inside link_state"),
         ];
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut sealing = vec![];
+        let here = std::fs::read_to_string(src.join("data_keys.rs")).unwrap();
+        let here = &here[..here.find("#[cfg(test)]").unwrap()];
+        let seal = regex::Regex::new(r"dek\.seal\(\s*&\s*((?:crate::)?[\w:]+!?)\(").unwrap();
+        let mut unknown = vec![];
         for dir in [src.clone(), src.join("acme")] {
             for e in std::fs::read_dir(&dir).unwrap() {
                 let path = e.unwrap().path();
-                if path.extension().is_none_or(|x| x != "rs") {
+                let name = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                if path.extension().is_none_or(|x| x != "rs") || name == "crypto.rs" || name == "data_keys.rs" {
                     continue;
                 }
-                let name = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                let module = name.trim_end_matches(".rs").trim_end_matches("/mod").replace('/', "::");
                 let body = std::fs::read_to_string(&path).unwrap();
-                if name != "crypto.rs" && name != "data_keys.rs" && body.contains("dek.seal(") {
-                    sealing.push(name);
+                for m in seal.captures_iter(&body) {
+                    let f = &m[1];
+                    // Where the function is: its own path, a `use crate::…` of it, or this file.
+                    let path = match f.strip_prefix("crate::") {
+                        Some(p) => p.to_string(),
+                        None => regex::Regex::new(&format!(r"use crate::([\w:]+)::(?:\{{[^}}]*\b{f}\b|{f}\b)", f = regex::escape(f)))
+                            .unwrap()
+                            .captures(&body)
+                            .map_or_else(|| format!("{module}::{f}"), |u| format!("{}::{f}", &u[1])),
+                    };
+                    let listed = here.contains(&format!("crate::{path}(")) || NOT_HERE.iter().any(|(p, _)| *p == path);
+                    if !listed && !unknown.contains(&path) {
+                        unknown.push(path);
+                    }
                 }
             }
         }
-        sealing.sort();
-        let unknown: Vec<_> = sealing.iter().filter(|n| !KNOWN.contains(&n.as_str())).collect();
-        assert!(unknown.is_empty(), "{unknown:?} seal with a data key: add their columns to SEALED (data_keys.rs) and the file here");
+        assert!(unknown.is_empty(), "{unknown:?} seal with a project's data key: add their columns to SEALED (data_keys.rs), or the function to NOT_HERE with why");
     }
 }
