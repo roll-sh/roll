@@ -774,7 +774,7 @@ async fn an_export_pushes_metrics_slow_logs_and_audit_over_otlp() {
     let id = c["id"].as_str().unwrap().to_string();
     let (user, pw) = creds(&c);
     let path = format!("/v1/search/clusters/{id}/export");
-    assert_eq!(e.get(&path).await, json!({ "export": null }));
+    assert_eq!(e.get(&path).await, json!({ "export": null, "targets": [], "max_targets": 4 }));
 
     // A stranger neither sees nor sets it.
     let set = json!({ "url": format!("{base}?tenant=a-query-secret"), "headers": { "Authorization": KEY, "X-Scope-OrgID": "tenant-1" } });
@@ -888,7 +888,7 @@ async fn an_export_pushes_metrics_slow_logs_and_audit_over_otlp() {
 
     // Stopped: its places go with it.
     assert_eq!(e.call(Method::DELETE, &path, None).await.0, 204);
-    assert_eq!(e.get(&path).await, json!({ "export": null }));
+    assert_eq!(e.get(&path).await, json!({ "export": null, "targets": [], "max_targets": 4 }));
     assert_eq!(e.call(Method::POST, &format!("{path}/test"), None).await.0, 404);
 }
 
@@ -1225,7 +1225,7 @@ async fn an_export_to_a_private_address_is_refused() {
         assert_eq!(s, 400, "{url}: {v}");
         assert!(!v.to_string().contains("pw-secret") && !v.to_string().contains("a-datadog-key"), "{v}");
     }
-    assert_eq!(e.get(&path).await, json!({ "export": null }));
+    assert_eq!(e.get(&path).await, json!({ "export": null, "targets": [], "max_targets": 4 }));
 }
 
 /// The samples of an OpenMetrics 1.0 text exposition, by name and labels (less `cluster_id`),

@@ -325,8 +325,8 @@ command with no test says **gap**.
 | `roll search alerts delete` | **gap** |
 | `roll search alerts test` | **gap** |
 | `roll search alerts deliveries` | **gap** |
-| `roll search export get` | `export_pushes_to_a_collector_and_skips_a_refused_batch` (every target listed) |
-| `roll search export set` | `export_pushes_to_a_collector_and_skips_a_refused_batch` (`--target`, `--exact`) |
+| `roll search export get` | `export_pushes_to_a_collector_and_skips_a_refused_batch` |
+| `roll search export set` | `export_pushes_to_a_collector_and_skips_a_refused_batch` |
 | `roll search export test` | `export_pushes_to_a_collector_and_skips_a_refused_batch` |
 | `roll search export skip` | `export_pushes_to_a_collector_and_skips_a_refused_batch` |
 | `roll search export delete` | `export_pushes_to_a_collector_and_skips_a_refused_batch` |
