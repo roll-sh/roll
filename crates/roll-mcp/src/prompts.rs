@@ -17,6 +17,8 @@ type Args<'a> = &'a dyn Fn(&str) -> String;
 struct Prompt {
     name: &'static str,
     title: &'static str,
+    /// How a person asks for it, in their words: what `roll_find_tools` matches besides the title.
+    asks: &'static str,
     description: &'static str,
     args: &'static [Arg],
     /// Tools the workflow uses: offered only when the connection has every one.
@@ -46,6 +48,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "what_needs_me",
         title: "What needs my attention?",
+        asks: "what's going on, anything broken or urgent, what should I look at today, status overview",
         description: "Across roll, what's waiting on you now, most urgent first: approvals, failing services, exposed secrets, previews that failed or wait for a person, dead letters, risky tokens. Changes nothing.",
         args: &[],
         // Offered to every connection: it reads with whichever of its tools the connection has.
@@ -67,6 +70,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "what_can_i_do",
         title: "What can this connection do?",
+        asks: "my permissions, what am I allowed to do, which access and tools I have",
         description: "What roll lets this connection do, in words, and how to ask for more.",
         args: &[],
         needs: &["access_whoami"],
@@ -81,6 +85,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "check_diff_for_secrets",
         title: "Check a diff for secrets",
+        asks: "before I commit, a credential or api key in my code or staged changes",
         description: "Before committing: whether any value in a diff is one of a project's stored secrets.",
         args: &[Arg { name: "project", description: "Workspace project whose secrets to check against", required: true }],
         needs: &["secrets_scan"],
@@ -98,6 +103,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "respond_to_leaked_secret",
         title: "Respond to a leaked secret",
+        asks: "a key leaked or was exposed, rotate a compromised credential, pushed a password to github",
         description: "A secret that may have leaked: whether it's live, who and what reaches it, a plan to rotate it and redeploy what reads it (asking first), and a check that it's closed.",
         args: &[
             Arg { name: "project", description: "Workspace project", required: true },
@@ -132,6 +138,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "fix_secrets_health",
         title: "Fix a project's secrets health",
+        asks: "secrets problems, expired missing or weak secrets and environment variables, clean them up",
         description: "What needs fixing in a project's secrets, most urgent first, with the fix for each.",
         args: &[Arg { name: "project", description: "Workspace project", required: true }],
         needs: &["secrets_health"],
@@ -148,6 +155,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "try_migration_on_branch",
         title: "Try a migration on a branch",
+        asks: "change the database schema, run a migration safely, add a column, alter a table",
         description: "A schema change tried on a copy-on-write branch of a Postgres project first, then applied to main only when it works and you say so.",
         args: &[Arg { name: "project", description: "Postgres project", required: true }],
         needs: &["postgres_get_project", "postgres_create_branch", "postgres_describe_schema", "postgres_execute", "postgres_delete_branch"],
@@ -166,6 +174,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "tune_slow_query",
         title: "Tune a slow query",
+        asks: "a slow database query, add an index, speed up sql, query performance",
         description: "A slow Postgres query made faster on a branch first (Neon's query tuning): its plan, an index tried on a copy, the plans compared, then main only when you say so.",
         args: &[Arg { name: "project", description: "Postgres project", required: true }],
         needs: &["postgres_get_project", "postgres_slow_queries", "postgres_explain", "postgres_create_branch", "postgres_execute", "postgres_delete_branch"],
@@ -185,6 +194,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "compare_branch_schemas",
         title: "Compare a branch's schema with main",
+        asks: "schema diff, what changed in a database branch",
         description: "What a Postgres branch changed in the schema against main (tables and columns added, removed or changed), and what's worth fixing there: nothing is changed.",
         args: &[Arg { name: "project", description: "Postgres project", required: true }, Arg { name: "branch", description: "The branch to compare with main", required: true }],
         needs: &["postgres_get_project", "postgres_describe_schema", "postgres_advisors"],
@@ -202,6 +212,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "security_checkup",
         title: "Security checkup",
+        asks: "security audit, risky tokens, what's exposed or public, hardening",
         description: "What needs attention in roll's tokens, most serious first, with a narrower rule set for each over-broad one, then what's open to the internet; changes nothing.",
         args: &[],
         needs: &["access_checkup", "access_tighten_token", "access_token_networks"],
@@ -230,6 +241,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "debug_failing_service",
         title: "Debug a failing service",
+        asks: "my app is down, crashing, 500 errors, a broken deploy, outage, not working, roll back",
         description: "Why an app service's environment is failing: its last deploys, errors and metrics, then a fix or a rollback.",
         args: &[
             Arg { name: "service", description: "App service id", required: true },
@@ -258,6 +270,7 @@ const PROMPTS: &[Prompt] = &[
     },    Prompt {
         name: "debug_failed_run",
         title: "Debug a failed background run",
+        asks: "a background job or function failed, a task crashed, why did my job fail",
         description: "Why a roll tasks run failed: the step that failed and its error, the event that started it, whether it's one run or a pattern, then a fix and a rerun (asking first).",
         args: &[Arg { name: "run", description: "The run (run_…), if you know which (else the latest failed ones are looked at)", required: false }],
         needs: &["tasks_get_run", "tasks_list_runs", "tasks_get_event", "tasks_get_function", "tasks_rerun"],
@@ -279,6 +292,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "hand_to_agent",
         title: "Hand a problem to a coding agent",
+        asks: "have a coding agent fix a bug, delegate a fix, open a work item for it",
         description: "Turn a problem (an error, a slow query, a bug you describe) into a work item, hand it to a coding agent on one of your machines, and bring its change back for review before the merge queue.",
         args: &[
             Arg { name: "owner", description: "roll code owner of the repository", required: true },
@@ -318,6 +332,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "ship_a_service",
         title: "Ship a new service",
+        asks: "deploy my app, launch, go live, host a service, release it and check it's healthy and running",
         description: "A new app service from a repo, a Git URL or an image: what its project file would make, what it would cost a month (you say go), the service with its links and variables, a deploy outside production first, checked, and production only when you say.",
         args: &[Arg { name: "project", description: "Workspace project to put it in", required: true }],
         needs: &["apps_quote", "apps_create_service", "apps_deploy", "apps_wait_deploy", "apps_get_environment", "apps_logs"],
@@ -342,6 +357,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "ship_from_chat",
         title: "Ship an app from this chat",
+        asks: "build me an app or website from scratch, no repo, create and put it online",
         description: "An app built from what you describe here and put live, with no git on your side: a new roll code repo, its files landed, what the service would cost a month (you say go), the service deploying from it, a failed build fixed from its logs, and its URL.",
         args: &[
             Arg { name: "project", description: "Workspace project to put it in", required: true },
@@ -377,6 +393,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "tune_slow_search",
         title: "Tune a slow search",
+        asks: "slow elasticsearch, search latency, speed up search queries",
         description: "Why a search cluster answers slowly: its slowest requests, where their time goes, the usual causes in mapping and query, and a fix tried on a branch before the cluster.",
         args: &[Arg { name: "cluster", description: "Search cluster", required: true }],
         needs: &["search_slowlog", "search_cluster_metrics", "search_get_mapping", "search_query"],
@@ -398,6 +415,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "set_up_semantic_search",
         title: "Set up semantic search",
+        asks: "vector search, embeddings, search by meaning, ai search, rag, similarity",
         description: "Search an index by meaning: roll's own embeddings or a provider keyed by a roll secret, a semantic_text field fed from the text, the documents embedded, and hybrid results checked against keyword search.",
         args: &[
             Arg { name: "cluster", description: "Search cluster", required: true },
@@ -442,6 +460,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "review_preview",
         title: "Review a preview",
+        asks: "is my pull request ready, check a change's preview, review before merging",
         description: "Whether a change's preview is ready to land: its schema changes, new errors, routes slower than main, its pages against the base and as they answer, and people's notes.",
         args: &[Arg { name: "preview", description: "Preview id", required: true }],
         needs: &["previews_wait", "previews_get", "previews_logs", "previews_errors", "previews_routes", "previews_screenshot", "previews_list_notes"],
@@ -476,6 +495,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "recover_deleted_objects",
         title: "Recover deleted objects",
+        asks: "undelete or restore files deleted by accident, s3 trash",
         description: "Objects deleted from a bucket by mistake: which ones are still in its trash, and each brought back once you say.",
         args: &[Arg { name: "bucket", description: "Bucket", required: true }],
         needs: &["storage_list_trash", "storage_restore_object", "storage_head_object"],
@@ -494,6 +514,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "try_cql_change_on_branch",
         title: "Try a CQL change on a branch",
+        asks: "cassandra or scylla schema change, alter a nosql table, cql migration",
         description: "A NoSQL schema or data change tried on a branch first: applied there, checked against its parent, then on the database only when you say.",
         args: &[Arg { name: "database", description: "NoSQL database", required: true }],
         needs: &["nosql_schema", "nosql_create_branch", "nosql_cql", "nosql_diff"],
@@ -514,6 +535,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "find_redis_memory_hogs",
         title: "Find what fills a Redis database",
+        asks: "redis out of memory, big keys, cache full, eviction",
         description: "What uses a Redis database's memory: its totals, a sample of keys by size, type and TTL grouped by prefix, and what to change, reading only.",
         args: &[Arg { name: "database", description: "Redis database", required: true }],
         needs: &["redis_usage", "redis_command"],
@@ -534,6 +556,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "clear_task_backlog",
         title: "Clear a tasks backlog",
+        asks: "messages stuck or not delivered, retries, dead letters, a webhook failing",
         description: "Why roll tasks' messages pile up or fail: paused or limited queues, dead letters and each delivery's error, then a retry once the cause is fixed.",
         args: &[],
         needs: &["tasks_stats", "tasks_list_queues", "tasks_get_queue", "tasks_list_dead_letters", "tasks_get_message"],
@@ -552,6 +575,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "drain_queue",
         title: "Drain a queue that's backing up",
+        asks: "rabbitmq queue backing up, messages not consumed, amqp queue growing",
         description: "Why a RabbitMQ-compatible queue backs up: its consumers, their prefetch and acknowledgements, rates, and what its dead-letter queue holds.",
         args: &[
             Arg { name: "vhost", description: "Virtual host", required: true },
@@ -577,6 +601,7 @@ const PROMPTS: &[Prompt] = &[
     Prompt {
         name: "find_consumer_lag",
         title: "Find why a consumer group lags",
+        asks: "kafka consumer behind, lag, slow consumers, a stuck stream",
         description: "Why a stream's consumer group falls behind: lag per partition, its members against the partitions, throughput, and a record that stops it.",
         args: &[
             Arg { name: "stream", description: "Stream", required: true },
@@ -601,6 +626,7 @@ const PROMPTS: &[Prompt] = &[
     },    Prompt {
         name: "review_costs",
         title: "Review a project's costs",
+        asks: "how much am I spending, bill too high, reduce costs, usage this month",
         description: "Where a project's money goes this month, most first, against last month and its limits, and what would cost less; changes nothing without asking.",
         args: &[Arg { name: "project", description: "Workspace project", required: true }],
         needs: &["apps_project_usage", "apps_limits", "previews_usage", "previews_settings"],
@@ -750,6 +776,11 @@ pub(crate) fn workflows(tools: &[String]) -> Vec<Workflow> {
             Workflow { name: p.name, title: p.title, description: p.description, text, args: p.args.iter().map(|a| (a.name, a.description)).collect(), tools: p.needs }
         })
         .collect()
+}
+
+/// How a person asks for prompt `name` (empty for one roll doesn't have).
+pub(crate) fn asks(name: &str) -> &'static str {
+    PROMPTS.iter().find(|p| p.name == name).map_or("", |p| p.asks)
 }
 
 /// Whether prompt `name` is offered to a connection with `tools`.
