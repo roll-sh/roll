@@ -2137,6 +2137,11 @@ struct Want {
     /// ec_collation): an index ordering by another one is no merge join's (None, or none
     /// given: not collatable, or not known).
     merge_coll: Vec<Option<String>>,
+    /// `merge` are a grouping's or a DISTINCT's keys: an index that orders one under the
+    /// key's own collation (`merge_coll`) has its groups together, whatever that collation
+    /// sorts by. (A merge join's keys are compared by their bytes: only an order by bytes
+    /// is its.)
+    group: bool,
 }
 
 impl Want {
@@ -3394,7 +3399,7 @@ fn index_pathkeys(rel: &Rel, ii: &IndexInfo, backward: bool, w: &Want) -> Vec<Pa
                 .iter()
                 .find(|x| x.matches(&k.expr, k.ident.as_deref()))
                 .is_some_and(|x| x.desc);
-            k.cmp == 0 && k.coll == 0 && k.desc == right_desc && w.merges(&k.expr, k.ident.as_deref())
+            k.cmp == 0 && (k.coll == 0 || w.group) && k.desc == right_desc && w.merges(&k.expr, k.ident.as_deref())
         })
         .count();
     keys.truncate(ordering.max(merging));
@@ -5213,6 +5218,7 @@ pub(crate) type GroupDirs = (Vec<(usize, bool, bool)>, Vec<(usize, bool, bool)>)
 fn sort_group_dirs(input: &Plan, keys: &[SortKey]) -> Option<GroupDirs> {
     let mut exprs: Vec<Expr> = keys.iter().map(|k| k.expr.clone()).collect();
     let mut cur = input;
+    let mut apart = false;
     let groups = loop {
         match cur {
             Plan::Project { input, exprs: px } => {
@@ -5225,19 +5231,35 @@ fn sort_group_dirs(input: &Plan, keys: &[SortKey]) -> Option<GroupDirs> {
                     .collect();
                 cur = input;
             }
-            Plan::Agg { groups, sets: None, .. } => break groups,
-            // (Through a HAVING, and a FROM subquery planned apart.)
+            Plan::Agg { groups, input, sets: None, .. } => break (groups, input),
+            // (Through a HAVING, and a FROM subquery planned apart: that one's grouping keeps
+            // its own ascending pathkeys, so only the leading plain ascending keys of the
+            // ORDER BY above are its order, `explain::sort_group_order`.)
             Plan::Filter { input, .. } if matches!(&**input, Plan::Agg { .. }) => cur = input,
-            Plan::Barrier { input, secure: false, .. } => cur = input,
+            Plan::Barrier { input, secure: false, .. } => {
+                apart = true;
+                cur = input
+            }
             _ => return None,
         }
+    };
+    let (groups, agg_input) = groups;
+    // (A key ordered under its group key's own collation is the GROUP BY's own operator, in
+    // that direction: `explain::sort_group_order` reads it so.)
+    let own = |k: &SortKey, i: usize| {
+        k.using.as_ref().is_none_or(|u| {
+            matches!(u.name, "<" | ">")
+                && u.coll.as_ref().is_some_and(|c| {
+                    crate::sql::explain::group_key_collation(agg_input, &groups[i]).as_deref() == Some(c.name.as_str())
+                })
+        })
     };
     let mut out = Vec::new();
     let mut all: Vec<(usize, bool, bool)> = Vec::new();
     let mut prefix = true;
     for (e, k) in exprs.iter().zip(keys) {
         match e {
-            Expr::Col(i, _) if *i < groups.len() && k.using.is_none() => {
+            Expr::Col(i, _) if *i < groups.len() && own(k, *i) && !(apart && (k.desc || k.nulls_first)) => {
                 if prefix {
                     out.push((*i, k.desc, k.nulls_first));
                 }
@@ -5997,6 +6019,7 @@ impl Planner<'_, '_> {
                     keys: Vec::new(),
                     limit: lim,
                     merge: Vec::new(),
+                    group: false,
                 };
                 self.plan_scan(s, needed, &want, 0);
             }
@@ -6520,10 +6543,14 @@ impl Planner<'_, '_> {
             return Vec::new();
         }
         let want = Want {
-            merge_coll: Vec::new(),
+            // (Each key's own collation, as `hinted_scan`: an index keyed under another is no
+            // order of the grouping's. Not `group`: the query above reads a variant's order
+            // as one by bytes, a merge join's too, `subquery_alt_paths`.)
+            merge_coll: merge.iter().map(|e| derived_collation(&s.table, e)).collect(),
             keys: Vec::new(),
             limit: None,
             merge,
+            group: false,
         };
         let Some(rel) = self.rel(s, &needed) else {
             return Vec::new();
@@ -6643,7 +6670,10 @@ impl Planner<'_, '_> {
         } else {
             Vec::new()
         };
-        let want = Want { keys, limit: None, merge, merge_coll: Vec::new() };
+        // (Each key's own collation: an index keyed under it groups the key, one under
+        // another is no pathkey of the grouping's, build_index_pathkeys.)
+        let merge_coll = merge.iter().map(|e| derived_collation(&s.table, e)).collect();
+        let want = Want { keys, limit: None, merge, merge_coll, group: true };
         let Some(rel) = self.rel(s, &scan_needed) else {
             return false;
         };
@@ -6666,8 +6696,11 @@ impl Planner<'_, '_> {
         let list = if agg_cols.is_empty() {
             self.paths(&rel, &want)
         } else {
+            // (With the aggregates' own sort keys: an order by bytes alone, as their sorts are.)
             let mut w = want.clone();
             w.merge.extend(agg_cols.iter().cloned());
+            w.merge_coll.extend(agg_cols.iter().map(|_| None));
+            w.group = false;
             self.paths(&rel, &w)
         };
         let Some(c) = cheapest(&list).cloned() else {
@@ -6978,6 +7011,19 @@ impl Planner<'_, '_> {
         !want.keys.is_empty() && !matches!(path.kind, PathKind::Sort(..))
     }
 
+    /// The "<" a DISTINCT's own sort orders column `j` of `x` by where the column's collation
+    /// doesn't sort by bytes (None: the type's own order), as the binder gives an ORDER BY
+    /// key of that column.
+    fn column_lt(&self, x: &Plan, j: usize, ty: &DataType) -> Option<Arc<crate::sql::func::FuncDef>> {
+        if !ty.collatable() {
+            return None;
+        }
+        let name = crate::sql::binder::optimize::output_collation(x, j)?;
+        let c = crate::types::collation::by_name(&self.cat, &name).filter(|c| !c.bytewise())?;
+        let lt = crate::sql::func::resolve_binop("<", ty, ty).ok()?.def;
+        Some(Arc::new(crate::sql::func::FuncDef { coll: Some(c), ..(*lt).clone() }))
+    }
+
     /// transformDistinctClause: an ORDER BY of DISTINCT's columns leads its sort (with its
     /// directions), the other columns after it; an index read in that order makes the
     /// distinct rows come out in the ORDER BY's order (no sort above). Whether `p` was
@@ -6990,10 +7036,18 @@ impl Planner<'_, '_> {
             return false;
         };
         let w = crate::sql::binder::plan_width(x);
+        // (A key ordered under its column's own collation is the column's still: the
+        // distinct step sorts the column so, `column_lt`.)
+        let own_order = |k: &SortKey, j: usize| {
+            k.using.as_ref().is_none_or(|u| {
+                matches!(u.name, "<" | ">")
+                    && u.coll.as_ref().is_some_and(|c| crate::sql::binder::optimize::output_collation(x, j).as_deref() == Some(c.name.as_str()))
+            })
+        };
         let mut cols = Vec::new();
         for k in keys {
             match &k.expr {
-                Expr::Col(j, _) if k.using.is_none() && *j < w && !cols.contains(j) => cols.push(*j),
+                Expr::Col(j, _) if own_order(k, *j) && *j < w && !cols.contains(j) => cols.push(*j),
                 _ => return false,
             }
         }
@@ -7006,12 +7060,8 @@ impl Planner<'_, '_> {
         let mut k2 = keys.clone();
         for j in 0..w {
             if !cols.contains(&j) {
-                k2.push(SortKey {
-                    expr: Expr::Col(j, types.get(j).cloned().unwrap_or(DataType::Unknown)),
-                    desc: false,
-                    nulls_first: false,
-                    using: None,
-                });
+                let ty = types.get(j).cloned().unwrap_or(DataType::Unknown);
+                k2.push(SortKey { using: self.column_lt(x, j, &ty), expr: Expr::Col(j, ty), desc: false, nulls_first: false });
             }
         }
         let mut tmp = Plan::Sort {
@@ -7218,6 +7268,7 @@ impl Planner<'_, '_> {
         let want = Want {
             merge_coll: Vec::new(),
             merge: Vec::new(),
+            group: false,
             keys: mapped
                 .into_iter()
                 .zip(dirs)

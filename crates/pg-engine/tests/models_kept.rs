@@ -186,6 +186,45 @@ fn kept_models_match_models_never_restarted() {
     assert_eq!(reopened(kept.path()), last);
 }
 
+/// Past the model (its limit 5,000 versions here, 20,000 rows), the pages updates changed
+/// (`estpages`) are kept across a clean restart: an update after it stays on its own page
+/// where a prune made room, and the rows inserted next go where PostgreSQL 18.6 puts them
+/// (the same statements in psql sessions with a clean restart of 18.6 between them,
+/// `~/.cache/a351/probes/pastmodel.sh`). After a crash the record starts empty, as before
+/// it was kept: those updates go to the table's end.
+#[test]
+fn pages_past_the_model_kept_across_a_clean_restart() {
+    pg_engine::exec::sizing::with_max_versions(5000, || {
+        for clean in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let eng = open(dir.path());
+                let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+                exec(&mut s, "CREATE TABLE pm (id int PRIMARY KEY, v int, pad text) WITH (autovacuum_enabled = off);
+                    INSERT INTO pm SELECT i, i, repeat('x', 80) FROM generate_series(1, 20000) i;
+                    UPDATE pm SET v = v + 1 WHERE id % 50 = 0");
+                drop(s);
+                if clean {
+                    eng.shutdown();
+                }
+            }
+            let eng = open(dir.path());
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            exec(&mut s, "UPDATE pm SET v = v + 1 WHERE id % 70 = 0;
+                INSERT INTO pm SELECT i, i, repeat('y', 80) FROM generate_series(20001, 20100) i");
+            let ctids = rows(&mut s, "SELECT string_agg(ctid::text || '=' || id, ' ' ORDER BY id) FROM pm WHERE id IN (50, 70, 140, 350, 20001, 20100)");
+            let tail = rows(&mut s, "SELECT string_agg(id::text, ',') FROM (SELECT id FROM pm OFFSET 19990 LIMIT 10) s");
+            let (want_ctids, want_tail) = if clean {
+                ("(307,46)=50 (1,66)=70 (2,66)=140 (307,66)=350 (314,47)=20001 (316,16)=20100", "16800,17150,17500,17850,18200,18550,18900,19250,19600,19950")
+            } else {
+                ("(307,46)=50 (313,56)=70 (313,57)=140 (313,60)=350 (318,16)=20001 (319,50)=20100", "19320,19390,19460,19530,19600,19670,19740,19810,19880,19950")
+            };
+            assert_eq!(ctids, [format!("[Text({want_ctids:?})]")], "clean: {clean}");
+            assert_eq!(tail, [format!("[Text({want_tail:?})]")], "clean: {clean}");
+        }
+    });
+}
+
 /// After a crash nothing kept is used: the models are laid out from the rows, every row at
 /// its stored TID, and what they decide about the rows' places is the same.
 #[test]

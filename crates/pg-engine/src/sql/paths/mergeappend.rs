@@ -112,6 +112,7 @@ impl Planner<'_, '_> {
         // (Less the keys a clause of the member equates with a constant: redundant.)
         let want = Want {
             merge_coll: Vec::new(),
+            group: false,
             keys: keys
                 .iter()
                 .zip(dirs.iter().zip(colls))
@@ -199,6 +200,7 @@ impl Planner<'_, '_> {
                 keys: Vec::new(),
                 limit: None,
                 merge: Vec::new(),
+                group: false,
             };
             let list = self.paths(rel, &plain);
             let Some(c) = cheapest(&list) else {

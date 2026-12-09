@@ -706,7 +706,7 @@ impl SstWriter {
     /// Write its blocks of a table's rows as column blocks where they fit one (format 5,
     /// `storage::colblock`): an L1 writer of a store that has them switched on, before its
     /// first entry. A zstd one with a dictionary (a compaction's), or one of LZ4 or none (a
-    /// bulk DELETE's rewrite, `Store::rewrite_writer`; a store that doesn't compress): its
+    /// store that doesn't compress; `Store::rewrite_writer`'s LZ4 writer doesn't ask): its
     /// file is format 5 with a dictionary's offset and length 0, which no compressing store's
     /// compaction copies blocks of (`Copies::new`, `can_copy_from`). Not a file of plain
     /// blocks (`plain_blocks`: L0's, a transaction's runs).
@@ -3101,9 +3101,12 @@ impl Block {
     /// rows of one), or past the block's end. When it took a row, the last one's user key and
     /// version go into `decided` and `decided_ts`, as `position` leaves a key: its older
     /// versions at the next block's start are passed there.
+    /// A column block's rows are counted the same way (`Scan::fill_count_cols`): it keeps a row
+    /// block's entries, restarts and trailer as they are, and every entry is a stored row (no
+    /// deletion, no value stored out of line: `vf` is never 0 there).
     #[inline(never)]
     pub(crate) fn run_count(&self, pos: &mut BlockPos, ts: u64, max: usize, decided: &mut Vec<u8>, decided_ts: &mut u64) -> usize {
-        debug_assert!(!self.is_cols() && pos.i < self.len);
+        debug_assert!(pos.i < self.len);
         let hk = pos.key();
         if hk.len() < 8 {
             self.step(pos);

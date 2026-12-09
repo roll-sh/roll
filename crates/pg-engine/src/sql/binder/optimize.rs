@@ -1223,6 +1223,14 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
                 let i = Arc::try_unwrap(input).unwrap_or_else(|a| (*a).clone());
                 Arc::new(if secure { add_filter(cat, i, Expr::And(down)) } else { push_into_level(cat, i, down) })
             };
+            // (The clauses that stay are its Subquery Scan's quals, checked in the order a
+            // scan checks its own, order_qual_clauses: cheapest first, an equivalence class's
+            // equality (`k % 97 = 0`) coming back after the other quals of its cost. A
+            // security barrier's keep the order their security levels give them.)
+            let mut up = up;
+            if !secure && up.len() > 1 {
+                order_quals(&mut up);
+            }
             let b = Plan::Barrier { input, alias, cols, secure, sorted, path, rti, copies };
             match and_all(up) {
                 Some(p) => Plan::Filter {
@@ -1399,8 +1407,74 @@ fn grouping_level(p: &Plan) -> bool {
     }
 }
 
+/// The collation a set operation's output column `c` has, of its arms' (`left`, `right`), with
+/// whether it was written (select_common_collation): a written COLLATE beats a column's
+/// collation, and a column's own beats the default (a literal's, an expression's with no
+/// column of another). Two columns' different collations leave none (the binder raised
+/// already where the rows are compared).
+fn setop_collation(left: &Plan, right: &Plan, c: usize) -> Option<(String, bool)> {
+    fn arm(p: &Plan, c: usize) -> Option<(String, bool)> {
+        match p {
+            Plan::Project { input, exprs } => match exprs.get(c)? {
+                Expr::Col(j, _) => arm(input, *j),
+                Expr::Collate(_, name, loc) => Some((name.clone(), *loc >= 0)),
+                Expr::Relabel(x, _) => match &**x {
+                    Expr::Col(j, _) => arm(input, *j),
+                    _ => None,
+                },
+                _ => None,
+            },
+            Plan::SetOp { left, right, .. } => setop_collation(left, right, c),
+            Plan::Sort { input, .. }
+            | Plan::Filter { input, .. }
+            | Plan::Distinct { input, .. }
+            | Plan::Limit { input, .. }
+            | Plan::LockRows { input, .. }
+            | Plan::Barrier { input, .. }
+            | Plan::Context { input, .. } => arm(input, c),
+            p => output_collation(p, c).map(|n| (n, false)),
+        }
+    }
+    common_collation(arm(left, c), arm(right, c))
+}
+
+/// select_common_collation of two derivations (a collation's name, and whether it was
+/// written).
+fn common_collation(a: Option<(String, bool)>, b: Option<(String, bool)>) -> Option<(String, bool)> {
+    let own = |x: Option<(String, bool)>| x.filter(|(n, _)| n != "default");
+    match (own(a), own(b)) {
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (Some((a, ea)), Some((b, eb))) => match (ea, eb) {
+            _ if a == b => Some((a, ea || eb)),
+            (true, false) => Some((a, true)),
+            (false, true) => Some((b, true)),
+            // (Two written ones that differ: an error the binder raised. Two columns' own:
+            // no collation to sort by.)
+            (true, true) => Some((a, true)),
+            (false, false) => None,
+        },
+        (None, None) => None,
+    }
+}
+
+/// The collation column `c` of a set operation over `arms` sorts under (`setop_collation`
+/// over all of them, a UNION's arms as EXPLAIN flattens them).
+pub(crate) fn arms_collation(arms: &[&Arc<Plan>], c: usize) -> Option<String> {
+    let mut it = arms.iter();
+    let first = it.next()?;
+    let unit = Plan::One;
+    // (An arm alone: its own derivation, through the same rule.)
+    let mut acc = setop_collation(first, &unit, c);
+    for a in it {
+        acc = common_collation(acc, setop_collation(a, &unit, c));
+    }
+    acc.map(|x| x.0)
+}
+
 /// The collation of output column `c` of a query level, as far as it is a column's
-/// (through projections of it, the grouping, set operations' first arm, a scan).
+/// (through projections of it, the grouping, a set operation's arms by
+/// select_common_collation's rule, a scan).
 pub(crate) fn output_collation(p: &Plan, c: usize) -> Option<String> {
     match p {
         Plan::Project { input, exprs } => match exprs.get(c)? {
@@ -1425,7 +1499,7 @@ pub(crate) fn output_collation(p: &Plan, c: usize) -> Option<String> {
             Expr::Collate(_, name, _) => Some(name.clone()),
             _ => None,
         },
-        Plan::SetOp { left, .. } => output_collation(left, c),
+        Plan::SetOp { left, right, .. } => setop_collation(left, right, c).map(|x| x.0),
         Plan::Append { inh: None, inputs, .. } => output_collation(inputs.first()?, c),
         Plan::Join { left, right, nleft, .. } => {
             if c < *nleft {

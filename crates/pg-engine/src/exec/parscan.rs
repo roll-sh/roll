@@ -2059,9 +2059,10 @@ impl<'c> Reader<'c> {
     }
 
     /// Whether `next_count` may give the next runs: a fill read a batch at a time, all of it
-    /// taken, by no key and with no rows left unmade.
+    /// taken, by no key and with no rows left unmade (of column blocks too: `Scan::
+    /// fill_count_cols`).
     fn can_count(&self) -> bool {
-        matches!(self.src, Source::Fill(_)) && self.lazy.is_none() && self.want.is_none() && self.batch.remaining() == 0
+        matches!(self.src, Source::Fill(_)) && self.lazy.as_deref().is_none_or(|l| l.is_empty()) && self.want.is_none() && self.batch.remaining() == 0
     }
 
     /// `next_run` for a reader that reads nothing of the rows (`Pre::counts`): how many, none
@@ -3174,6 +3175,37 @@ impl super::kernel::Cols for Lazy<'_> {
         }
     }
 
+    fn text_bytes(&self, i: usize) -> Option<Option<&[u8]>> {
+        use crate::storage::row::tag;
+        let cell = self.buf.cells.get(i)?;
+        if cell.get().is_none() && i < self.buf.upto && self.needed(i) && self.buf.offs[i] != u32::MAX && !self.ext {
+            let p = self.buf.offs[i] as usize;
+            match self.data.get(p) {
+                Some(&tag::NULL) => return Some(None),
+                Some(&tag::TEXT) => {
+                    let mut q = p + 1;
+                    let n = crate::storage::sst::get_varint(self.data, &mut q).ok()? as usize;
+                    return self.data.get(q..q + n).map(Some);
+                }
+                _ => {}
+            }
+        }
+        self.text(i).map(|t| t.map(str::as_bytes))
+    }
+
+    fn null(&self, i: usize) -> Option<bool> {
+        let cell = self.buf.cells.get(i)?;
+        if cell.get().is_none() && i < self.buf.upto && self.needed(i) && self.buf.offs[i] != u32::MAX {
+            // (A value stored out of line has its pointer here: not NULL.)
+            return self.data.get(self.buf.offs[i] as usize).map(|&t| t == crate::storage::row::tag::NULL);
+        }
+        self.col(i).map(Value::is_null)
+    }
+
+    fn has(&self, i: usize) -> bool {
+        i < self.buf.cells.len()
+    }
+
     fn num(&self, i: usize) -> Option<Option<(i128, u32)>> {
         let cell = self.buf.cells.get(i)?;
         if cell.get().is_none()
@@ -3278,6 +3310,53 @@ impl super::kernel::Cols for ColLazy<'_> {
             Value::Text(s) => Some(Some(s)),
             _ => None,
         }
+    }
+
+    /// A text column's bytes as they lie in the block (`ColDir::text_bytes`: a text's span or
+    /// its dictionary entry), the NULL bitmap read for a NULL; else as `text` gives them.
+    fn text_bytes(&self, i: usize) -> Option<Option<&[u8]>> {
+        let cell = self.buf.cells.get(i)?;
+        if cell.get().is_none() && i < self.buf.upto && i < self.dir.ncols as usize && self.needed(i) {
+            if self.stored_null(i) {
+                return Some(None);
+            }
+            if let Some(b) = self.dir.text_bytes(self.data, i, self.row) {
+                return Some(Some(b));
+            }
+        }
+        self.text(i).map(|t| t.map(str::as_bytes))
+    }
+
+    /// Whether column `i` is NULL, from the block's NULL bitmap where the column's layout keeps
+    /// every NULL there (not a boolean's or a value stored as the row stores it, whose byte can be
+    /// a NULL's tag: those decoded). A column the block's rows were stored without: its `missing`
+    /// value's, through `col`.
+    fn null(&self, i: usize) -> Option<bool> {
+        use crate::storage::colblock::Kind;
+        let cell = self.buf.cells.get(i)?;
+        if cell.get().is_none() && i < self.buf.upto && i < self.dir.ncols as usize && self.needed(i) {
+            if self.stored_null(i) {
+                return Some(true);
+            }
+            if matches!(self.dir.cols[i].kind, Kind::Fixed { .. } | Kind::Num { .. } | Kind::Str { .. } | Kind::Dict { .. }) {
+                return Some(false);
+            }
+        }
+        self.col(i).map(Value::is_null)
+    }
+
+    fn has(&self, i: usize) -> bool {
+        i < self.buf.cells.len()
+    }
+}
+
+impl ColLazy<'_> {
+    /// Whether the block marks column `i` (one it stores) NULL in this row: its NULL bitmap, or
+    /// a column NULL in every row (`ColDir::decoded`'s first test).
+    fn stored_null(&self, i: usize) -> bool {
+        use crate::storage::colblock::{Kind, is_null};
+        let col = &self.dir.cols[i];
+        col.kind == Kind::Null || is_null(self.data, col.nulls, self.row)
     }
 }
 
@@ -4302,11 +4381,7 @@ fn partial_chunk<'d>(
         }
         // (The row path below, a column block's row left unmade read from its columns.)
         if col_rows {
-            let r = scan.next_col_proj(&mut |blk, row| {
-                col_read += 1;
-                partial_col_row(d, &mut pa, &mut serial, scratch, lazy, top, &[], blk, row)
-            });
-            let Some(r) = r else {
+            let Some(made) = partial_col_next(scan, d, &mut pa, &mut serial, scratch, lazy, top, &mut col_read) else {
                 scan.credit_all();
                 read += fill_passed.take();
                 COL_PART_ROWS.fetch_add(col_read, std::sync::atomic::Ordering::Relaxed);
@@ -4317,11 +4392,6 @@ fn partial_chunk<'d>(
                 return (false, pa);
             }
             read += 1 + fill_passed.take();
-            let made = match r {
-                Ok((k, Some(v))) => partial_row(d, &mut pa, &mut serial, scratch, lazy, top, k, v, false),
-                Ok((_, None)) => Ok(()),
-                Err(e) => Err(e),
-            };
             if let Err(e) = made {
                 return (send_part(&mut pa, &mut read) && out.send(Msg::Err(e)).is_ok(), pa);
             }
@@ -4513,6 +4583,33 @@ fn partial_row(
 /// Rows of column blocks an aggregating scan's row path read from the blocks' columns
 /// (`partial_col_row`; tests: which path ran).
 pub static COL_PART_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `partial_chunk`'s row path over a reader of column blocks (storage format 5): its next row,
+/// a column block's row left unmade read from the block's columns (`partial_col_row`), any other
+/// through `partial_row`. None: the reader's end. (Out of line: in `partial_chunk` it changed the
+/// form of the batch path's loop, `vector::Lanes::eval` inlined there: a `sum(a)` +0.3%.)
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn partial_col_next(
+    scan: &mut Reader<'_>,
+    d: &Decode,
+    pa: &mut super::partial::Partials,
+    serial: &mut Vec<(Row, u8, bool)>,
+    scratch: &mut super::pipe::Scratch,
+    lazy: &mut LazyBuf,
+    top: u8,
+    col_read: &mut u64,
+) -> Option<Result<()>> {
+    let r = scan.next_col_proj(&mut |blk, row| {
+        *col_read += 1;
+        partial_col_row(d, pa, serial, scratch, lazy, top, &[], blk, row)
+    })?;
+    Some(match r {
+        Ok((k, Some(v))) => partial_row(d, pa, serial, scratch, lazy, top, k, v, false),
+        Ok((_, None)) => Ok(()),
+        Err(e) => Err(e),
+    })
+}
 
 /// `partial_row` of a column block's row left unmade (storage format 5): read from the block's
 /// columns (`LazyBuf::read_col`), the columns the scan reads alone, where `partial_row` reads

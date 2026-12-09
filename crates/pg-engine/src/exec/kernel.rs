@@ -315,6 +315,23 @@ pub trait Cols {
             _ => None,
         }
     }
+
+    /// `text`'s bytes, for what compares strings by them (min / max: `partial::Best`). A
+    /// stored row read in place gives them as they lie, not checked for UTF-8.
+    fn text_bytes(&self, i: usize) -> Option<Option<&[u8]>> {
+        self.text(i).map(|t| t.map(str::as_bytes))
+    }
+
+    /// Whether column `i` is NULL (None: absent). A stored row read in place tells by the
+    /// value's tag, no value made.
+    fn null(&self, i: usize) -> Option<bool> {
+        self.col(i).map(Value::is_null)
+    }
+
+    /// Whether the row has a column `i` (`col` gives one).
+    fn has(&self, i: usize) -> bool {
+        self.col(i).is_some()
+    }
 }
 
 impl Cols for [Value] {

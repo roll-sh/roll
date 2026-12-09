@@ -1,0 +1,429 @@
+> CREATE COLLATION a361x_ci (provider = icu, locale = '@colStrength=secondary', deterministic = false)
+NOTICE 00000: using standard form "und-u-ks-level2" for ICU locale "@colStrength=secondary"
+-- CREATE COLLATION
+
+> CREATE TABLE a361x_t (id int, y text COLLATE "en-x-icu", c text COLLATE "C", d text, n text COLLATE a361x_ci, z text COLLATE "en-x-icu") WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361x_t SELECT i, (ARRAY['b','A','a','B','c','C'])[1 + i % 6] || (i % 40), 'B' || (i % 9), 'd' || (i % 50), (ARRAY['ab','AB','Ab','cd','CD','ef'])[1 + i % 6] || (i % 7), (ARRAY['q','Q','r','R'])[1 + i % 4] || (i % 11) FROM generate_series(1, 3000) i
+-- INSERT 0 3000
+
+> CREATE INDEX a361x_t_y ON a361x_t (y)
+-- CREATE INDEX
+
+> CREATE INDEX a361x_t_c ON a361x_t (c)
+-- CREATE INDEX
+
+> CREATE INDEX a361x_t_dc ON a361x_t (d COLLATE "C")
+-- CREATE INDEX
+
+> CREATE INDEX a361x_t_n ON a361x_t (n)
+-- CREATE INDEX
+
+> CREATE INDEX a361x_t_zc ON a361x_t (z COLLATE "C")
+-- CREATE INDEX
+
+> ANALYZE a361x_t
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SET enable_hashagg = off
+-- SET
+
+> EXPLAIN SELECT DISTINCT y FROM a361x_t
+QUERY PLAN:text
+Unique  (cost=0.28..152.77 rows=120 width=3)
+  ->  Index Only Scan using a361x_t_y on a361x_t  (cost=0.28..145.27 rows=3000 width=3)
+-- EXPLAIN
+
+> SELECT md5(string_agg(y, ',')) FROM (SELECT DISTINCT y FROM a361x_t) s
+md5:text
+beb1c7b8496a05581cb8c5462210c681
+-- SELECT 1
+
+> SELECT DISTINCT y FROM a361x_t LIMIT 6
+y:text
+A1
+A11
+A13
+a0
+a10
+a12
+-- SELECT 6
+
+> EXPLAIN SELECT DISTINCT y FROM a361x_t ORDER BY y
+QUERY PLAN:text
+Unique  (cost=0.28..152.77 rows=120 width=3)
+  ->  Index Only Scan using a361x_t_y on a361x_t  (cost=0.28..145.27 rows=3000 width=3)
+-- EXPLAIN
+
+> SELECT md5(string_agg(y, ',')) FROM (SELECT DISTINCT y FROM a361x_t ORDER BY y) s
+md5:text
+beb1c7b8496a05581cb8c5462210c681
+-- SELECT 1
+
+> EXPLAIN SELECT DISTINCT y FROM a361x_t ORDER BY y DESC
+QUERY PLAN:text
+Unique  (cost=0.28..152.77 rows=120 width=3)
+  ->  Index Only Scan Backward using a361x_t_y on a361x_t  (cost=0.28..145.27 rows=3000 width=3)
+-- EXPLAIN
+
+> SELECT md5(string_agg(y, ',')) FROM (SELECT DISTINCT y FROM a361x_t ORDER BY y DESC) s
+md5:text
+cc09e6a423786d99f392e69bf7e581de
+-- SELECT 1
+
+> EXPLAIN SELECT y, count(*) FROM a361x_t GROUP BY y
+QUERY PLAN:text
+GroupAggregate  (cost=0.28..161.47 rows=120 width=11)
+  Group Key: y
+  ->  Index Only Scan using a361x_t_y on a361x_t  (cost=0.28..145.27 rows=3000 width=3)
+-- EXPLAIN
+
+> SELECT md5(string_agg(y || k::text, ',')) FROM (SELECT y, count(*) AS k FROM a361x_t GROUP BY y) s
+md5:text
+6757a2efd1e403ca3d968a8085e1afba
+-- SELECT 1
+
+> EXPLAIN SELECT y, count(*) FROM a361x_t GROUP BY y ORDER BY y DESC
+QUERY PLAN:text
+GroupAggregate  (cost=0.28..161.47 rows=120 width=11)
+  Group Key: y
+  ->  Index Only Scan Backward using a361x_t_y on a361x_t  (cost=0.28..145.27 rows=3000 width=3)
+-- EXPLAIN
+
+> SELECT md5(string_agg(y || k::text, ',')) FROM (SELECT y, count(*) AS k FROM a361x_t GROUP BY y ORDER BY y DESC) s
+md5:text
+56bc32aa5d980babc3d26d51fd07607c
+-- SELECT 1
+
+> SELECT y, count(*) FROM a361x_t GROUP BY y ORDER BY y DESC LIMIT 5
+y:text | count:int8
+C9 | 25
+c8 | 25
+C7 | 25
+c6 | 25
+C5 | 25
+-- SELECT 5
+
+> EXPLAIN SELECT y, count(*), min(id) FROM a361x_t WHERE y > 'b' GROUP BY y
+QUERY PLAN:text
+GroupAggregate  (cost=0.28..146.82 rows=120 width=15)
+  Group Key: y
+  ->  Index Scan using a361x_t_y on a361x_t  (cost=0.28..130.82 rows=1974 width=7)
+        Index Cond: (y > 'b'::text)
+-- EXPLAIN
+
+> SELECT md5(string_agg(y || k::text || m::text, ',')) FROM (SELECT y, count(*) AS k, min(id) AS m FROM a361x_t WHERE y > 'b' GROUP BY y) s
+md5:text
+202525409345b181d0a663941ce83fd3
+-- SELECT 1
+
+> EXPLAIN SELECT DISTINCT y, id FROM a361x_t LIMIT 5
+QUERY PLAN:text
+Limit  (cost=2.07..2.52 rows=5 width=7)
+  ->  Unique  (cost=2.07..269.83 rows=3000 width=7)
+        ->  Incremental Sort  (cost=2.07..254.83 rows=3000 width=7)
+              Sort Key: y COLLATE "en-x-icu", id
+              Presorted Key: y
+              ->  Index Scan using a361x_t_y on a361x_t  (cost=0.28..145.27 rows=3000 width=7)
+-- EXPLAIN
+
+> SELECT DISTINCT y, id FROM a361x_t ORDER BY y, id LIMIT 5
+y:text | id:int4
+a0 | 80
+a0 | 200
+a0 | 320
+a0 | 440
+a0 | 560
+-- SELECT 5
+
+> EXPLAIN SELECT y, id, count(*) FROM a361x_t GROUP BY y, id ORDER BY y, id LIMIT 5
+QUERY PLAN:text
+Limit  (cost=2.07..2.58 rows=5 width=15)
+  ->  GroupAggregate  (cost=2.07..307.33 rows=3000 width=15)
+        Group Key: y, id
+        ->  Incremental Sort  (cost=2.07..254.83 rows=3000 width=7)
+              Sort Key: y COLLATE "en-x-icu", id
+              Presorted Key: y
+              ->  Index Scan using a361x_t_y on a361x_t  (cost=0.28..145.27 rows=3000 width=7)
+-- EXPLAIN
+
+> SELECT y, id, count(*) FROM a361x_t GROUP BY y, id ORDER BY y, id LIMIT 5
+y:text | id:int4 | count:int8
+a0 | 80 | 1
+a0 | 200 | 1
+a0 | 320 | 1
+a0 | 440 | 1
+a0 | 560 | 1
+-- SELECT 5
+
+> EXPLAIN SELECT DISTINCT c FROM a361x_t
+QUERY PLAN:text
+Unique  (cost=0.28..152.08 rows=9 width=3)
+  ->  Index Only Scan using a361x_t_c on a361x_t  (cost=0.28..144.58 rows=3000 width=3)
+-- EXPLAIN
+
+> SELECT DISTINCT c FROM a361x_t
+c:text
+B0
+B1
+B2
+B3
+B4
+B5
+B6
+B7
+B8
+-- SELECT 9
+
+> EXPLAIN SELECT c, count(*) FROM a361x_t GROUP BY c
+QUERY PLAN:text
+GroupAggregate  (cost=0.28..159.67 rows=9 width=11)
+  Group Key: c
+  ->  Index Only Scan using a361x_t_c on a361x_t  (cost=0.28..144.58 rows=3000 width=3)
+-- EXPLAIN
+
+> SELECT c, count(*) FROM a361x_t GROUP BY c
+c:text | count:int8
+B0 | 333
+B1 | 334
+B2 | 334
+B3 | 334
+B4 | 333
+B5 | 333
+B6 | 333
+B7 | 333
+B8 | 333
+-- SELECT 9
+
+> EXPLAIN SELECT DISTINCT d FROM a361x_t
+QUERY PLAN:text
+Unique  (cost=223.26..238.26 rows=50 width=3)
+  ->  Sort  (cost=223.26..230.76 rows=3000 width=3)
+        Sort Key: d
+        ->  Seq Scan on a361x_t  (cost=0.00..50.00 rows=3000 width=3)
+-- EXPLAIN
+
+> SELECT md5(string_agg(d, ',')) FROM (SELECT DISTINCT d FROM a361x_t) s
+md5:text
+cdafc093c521c9c29457bdb7d8c66852
+-- SELECT 1
+
+> EXPLAIN SELECT d, count(*) FROM a361x_t GROUP BY d
+QUERY PLAN:text
+GroupAggregate  (cost=223.26..246.26 rows=50 width=11)
+  Group Key: d
+  ->  Sort  (cost=223.26..230.76 rows=3000 width=3)
+        Sort Key: d
+        ->  Seq Scan on a361x_t  (cost=0.00..50.00 rows=3000 width=3)
+-- EXPLAIN
+
+> SELECT md5(string_agg(d || k::text, ',')) FROM (SELECT d, count(*) AS k FROM a361x_t GROUP BY d) s
+md5:text
+99797638a73afbcee9983be57421897d
+-- SELECT 1
+
+> EXPLAIN SELECT DISTINCT z FROM a361x_t
+QUERY PLAN:text
+Unique  (cost=223.26..238.26 rows=44 width=3)
+  ->  Sort  (cost=223.26..230.76 rows=3000 width=3)
+        Sort Key: z COLLATE "en-x-icu"
+        ->  Seq Scan on a361x_t  (cost=0.00..50.00 rows=3000 width=3)
+-- EXPLAIN
+
+> SELECT md5(string_agg(z, ',')) FROM (SELECT DISTINCT z FROM a361x_t) s
+md5:text
+9b6ae8a2103f60be4b9824ed4ad1317d
+-- SELECT 1
+
+> EXPLAIN SELECT z, count(*) FROM a361x_t GROUP BY z
+QUERY PLAN:text
+GroupAggregate  (cost=223.26..246.20 rows=44 width=11)
+  Group Key: z
+  ->  Sort  (cost=223.26..230.76 rows=3000 width=3)
+        Sort Key: z COLLATE "en-x-icu"
+        ->  Seq Scan on a361x_t  (cost=0.00..50.00 rows=3000 width=3)
+-- EXPLAIN
+
+> SELECT md5(string_agg(z || k::text, ',')) FROM (SELECT z, count(*) AS k FROM a361x_t GROUP BY z) s
+md5:text
+53043100decabb22808ba9414bfb6ff7
+-- SELECT 1
+
+> SET enable_seqscan = off
+-- SET
+
+> EXPLAIN SELECT DISTINCT d FROM a361x_t
+QUERY PLAN:text
+Unique  (cost=259.29..274.29 rows=50 width=3)
+  ->  Sort  (cost=259.29..266.79 rows=3000 width=3)
+        Sort Key: d
+        ->  Bitmap Heap Scan on a361x_t  (cost=36.03..86.03 rows=3000 width=3)
+              ->  Bitmap Index Scan on a361x_t_dc  (cost=0.00..35.28 rows=3000 width=0)
+-- EXPLAIN
+
+> EXPLAIN SELECT d, count(*) FROM a361x_t GROUP BY d
+QUERY PLAN:text
+GroupAggregate  (cost=259.29..282.29 rows=50 width=11)
+  Group Key: d
+  ->  Sort  (cost=259.29..266.79 rows=3000 width=3)
+        Sort Key: d
+        ->  Bitmap Heap Scan on a361x_t  (cost=36.03..86.03 rows=3000 width=3)
+              ->  Bitmap Index Scan on a361x_t_dc  (cost=0.00..35.28 rows=3000 width=0)
+-- EXPLAIN
+
+> EXPLAIN SELECT DISTINCT z FROM a361x_t
+QUERY PLAN:text
+Unique  (cost=259.29..274.29 rows=44 width=3)
+  ->  Sort  (cost=259.29..266.79 rows=3000 width=3)
+        Sort Key: z COLLATE "en-x-icu"
+        ->  Bitmap Heap Scan on a361x_t  (cost=36.03..86.03 rows=3000 width=3)
+              ->  Bitmap Index Scan on a361x_t_zc  (cost=0.00..35.28 rows=3000 width=0)
+-- EXPLAIN
+
+> EXPLAIN SELECT z, count(*) FROM a361x_t GROUP BY z
+QUERY PLAN:text
+GroupAggregate  (cost=259.29..282.23 rows=44 width=11)
+  Group Key: z
+  ->  Sort  (cost=259.29..266.79 rows=3000 width=3)
+        Sort Key: z COLLATE "en-x-icu"
+        ->  Bitmap Heap Scan on a361x_t  (cost=36.03..86.03 rows=3000 width=3)
+              ->  Bitmap Index Scan on a361x_t_zc  (cost=0.00..35.28 rows=3000 width=0)
+-- EXPLAIN
+
+> SELECT md5(string_agg(z || k::text, ',')) FROM (SELECT z, count(*) AS k FROM a361x_t GROUP BY z) s
+md5:text
+53043100decabb22808ba9414bfb6ff7
+-- SELECT 1
+
+> RESET enable_seqscan
+-- RESET
+
+> SELECT count(*), md5(string_agg(lower(n), ',')) FROM (SELECT DISTINCT n FROM a361x_t) s
+count:int8 | md5:text
+21 | 407c21ad31608622d9faad3880b26115
+-- SELECT 1
+
+> SELECT count(*), md5(string_agg(lower(n) || k::text, ',')) FROM (SELECT n, count(*) AS k FROM a361x_t GROUP BY n) s
+count:int8 | md5:text
+21 | d5d8670eac23f00d64e16ff2dae5df3c
+-- SELECT 1
+
+> SELECT lower(n), count(*) FROM (SELECT n FROM a361x_t GROUP BY n ORDER BY n DESC) s GROUP BY 1 ORDER BY 1 LIMIT 4
+lower:text | count:int8
+ab0 | 1
+ab1 | 1
+ab2 | 1
+ab3 | 1
+-- SELECT 4
+
+> CREATE INDEX a361x_t_z ON a361x_t (z)
+-- CREATE INDEX
+
+> EXPLAIN SELECT DISTINCT z FROM a361x_t
+QUERY PLAN:text
+Unique  (cost=0.28..152.75 rows=44 width=3)
+  ->  Index Only Scan using a361x_t_z on a361x_t  (cost=0.28..145.25 rows=3000 width=3)
+-- EXPLAIN
+
+> EXPLAIN SELECT z, count(*) FROM a361x_t GROUP BY z ORDER BY z DESC
+QUERY PLAN:text
+GroupAggregate  (cost=0.28..160.69 rows=44 width=11)
+  Group Key: z
+  ->  Index Only Scan Backward using a361x_t_z on a361x_t  (cost=0.28..145.25 rows=3000 width=3)
+-- EXPLAIN
+
+> SELECT md5(string_agg(z || k::text, ',')) FROM (SELECT z, count(*) AS k FROM a361x_t GROUP BY z ORDER BY z DESC) s
+md5:text
+b7eef7ed8c6524e4fdf8de84d7c446d9
+-- SELECT 1
+
+> RESET enable_hashagg
+-- RESET
+
+> EXPLAIN SELECT DISTINCT y FROM a361x_t
+QUERY PLAN:text
+HashAggregate  (cost=57.50..58.70 rows=120 width=3)
+  Group Key: y
+  ->  Seq Scan on a361x_t  (cost=0.00..50.00 rows=3000 width=3)
+-- EXPLAIN
+
+> EXPLAIN SELECT y, count(*) FROM a361x_t GROUP BY y
+QUERY PLAN:text
+HashAggregate  (cost=65.00..66.20 rows=120 width=11)
+  Group Key: y
+  ->  Seq Scan on a361x_t  (cost=0.00..50.00 rows=3000 width=3)
+-- EXPLAIN
+
+> EXPLAIN SELECT y, count(*) FROM a361x_t GROUP BY y ORDER BY y
+QUERY PLAN:text
+Sort  (cost=70.34..70.64 rows=120 width=11)
+  Sort Key: y COLLATE "en-x-icu"
+  ->  HashAggregate  (cost=65.00..66.20 rows=120 width=11)
+        Group Key: y
+        ->  Seq Scan on a361x_t  (cost=0.00..50.00 rows=3000 width=3)
+-- EXPLAIN
+
+> EXPLAIN SELECT y, count(*) FROM a361x_t GROUP BY y ORDER BY y LIMIT 3
+QUERY PLAN:text
+Limit  (cost=0.28..4.31 rows=3 width=11)
+  ->  GroupAggregate  (cost=0.28..161.47 rows=120 width=11)
+        Group Key: y
+        ->  Index Only Scan using a361x_t_y on a361x_t  (cost=0.28..145.27 rows=3000 width=3)
+-- EXPLAIN
+
+> EXPLAIN SELECT y, c FROM (SELECT y, count(*) AS c FROM a361x_t GROUP BY y) s ORDER BY y
+QUERY PLAN:text
+Sort  (cost=70.34..70.64 rows=120 width=11)
+  Sort Key: a361x_t.y COLLATE "en-x-icu"
+  ->  HashAggregate  (cost=65.00..66.20 rows=120 width=11)
+        Group Key: a361x_t.y
+        ->  Seq Scan on a361x_t  (cost=0.00..50.00 rows=3000 width=3)
+-- EXPLAIN
+
+> SELECT y, c FROM (SELECT y, count(*) AS c FROM a361x_t GROUP BY y) s ORDER BY y LIMIT 4
+y:text | c:int8
+a0 | 25
+A1 | 25
+a10 | 25
+A11 | 25
+-- SELECT 4
+
+> SET enable_hashagg = off
+-- SET
+
+> EXPLAIN SELECT y, c FROM (SELECT y, count(*) AS c FROM a361x_t GROUP BY y) s ORDER BY y
+QUERY PLAN:text
+GroupAggregate  (cost=0.28..161.47 rows=120 width=11)
+  Group Key: a361x_t.y
+  ->  Index Only Scan using a361x_t_y on a361x_t  (cost=0.28..145.27 rows=3000 width=3)
+-- EXPLAIN
+
+> EXPLAIN SELECT y, c FROM (SELECT y, count(*) AS c FROM a361x_t GROUP BY y OFFSET 0) s WHERE c > 20 ORDER BY y
+QUERY PLAN:text
+Subquery Scan on s  (cost=0.28..162.97 rows=40 width=11)
+  Filter: (s.c > 20)
+  ->  GroupAggregate  (cost=0.28..161.47 rows=120 width=11)
+        Group Key: a361x_t.y
+        ->  Index Only Scan using a361x_t_y on a361x_t  (cost=0.28..145.27 rows=3000 width=3)
+-- EXPLAIN
+
+> RESET enable_hashagg
+-- RESET
+
+> SELECT DISTINCT y FROM a361x_t ORDER BY y LIMIT 3
+y:text
+a0
+A1
+a10
+-- SELECT 3
+
+> DROP TABLE a361x_t
+-- DROP TABLE
+
+> DROP COLLATION a361x_ci
+-- DROP COLLATION
+

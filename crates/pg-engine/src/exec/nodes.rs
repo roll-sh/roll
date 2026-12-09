@@ -5577,25 +5577,55 @@ fn hashed_input<K: DistinctKey + 'static>(
     Ok(Some(Box::new(d)))
 }
 
-/// Rows sorted ascending on columns `cols` (a Unique's input order).
-fn sort_rows_by(rows: &mut [Row], cols: &[usize], ctx: &ExecCtx) -> Result<()> {
-    let key = SortKey {
+/// Rows sorted ascending on columns `cols` (a Unique's input order), the output columns of
+/// `plan` (the DISTINCT or set operation whose rows they are): each under its column's
+/// collation where that doesn't sort by bytes, an enum by its labels' places (`agg::coll_lt`,
+/// asked once a column here), as the Sort PostgreSQL puts under the Unique or SetOp orders
+/// them.
+fn sort_rows_by(rows: &mut [Row], cols: &[usize], plan: &Plan, ctx: &ExecCtx) -> Result<()> {
+    // (A set operation's columns are its first arm's.)
+    let mut typed = plan;
+    while let Plan::SetOp { left, .. } = typed {
+        typed = left;
+    }
+    let types = row_types(typed);
+    let keys: Vec<SortKey> = cols
+        .iter()
+        .map(|&c| {
+            let expr = Expr::Col(c, types.get(c).cloned().unwrap_or(crate::types::DataType::Unknown));
+            SortKey { using: super::agg::coll_lt(&expr, Some(plan), ctx), expr, desc: false, nulls_first: false }
+        })
+        .collect();
+    // (No column with an order of its own, the usual case: one key for every column, fixed
+    // in the comparison, as before the columns had theirs.)
+    let plain = SortKey {
         expr: Expr::Col(0, crate::types::DataType::Unknown),
         desc: false,
         nulls_first: false,
         using: None,
     };
-    // (Postgres's quicksort: rows with equal keys in the order its Sort leaves them.)
-    let mut f = |a: &Row, b: &Row| -> Result<Ordering> {
+    let mut by_value = |a: &Row, b: &Row| -> Result<Ordering> {
         for &c in cols {
-            match compare_values(&a[c], &b[c], &key, ctx)? {
+            match compare_values(&a[c], &b[c], &plain, ctx)? {
                 Ordering::Equal => {}
                 o => return Ok(o),
             }
         }
         Ok(Ordering::Equal)
     };
-    let mut cmp = super::pgsort::Cmp::new(&mut f);
+    let mut by_key = |a: &Row, b: &Row| -> Result<Ordering> {
+        for (&c, key) in cols.iter().zip(&keys) {
+            match compare_values(&a[c], &b[c], key, ctx)? {
+                Ordering::Equal => {}
+                o => return Ok(o),
+            }
+        }
+        Ok(Ordering::Equal)
+    };
+    // (Postgres's quicksort: rows with equal keys in the order its Sort leaves them.)
+    let f: &mut dyn FnMut(&Row, &Row) -> Result<Ordering> =
+        if keys.iter().all(|k| k.using.is_none()) { &mut by_value } else { &mut by_key };
+    let mut cmp = super::pgsort::Cmp::new(f);
     super::pgsort::pg_qsort(rows, &mut cmp);
     match cmp.err {
         Some(e) => Err(e),
@@ -5675,7 +5705,7 @@ impl Node for DistinctNode {
                 let mut out: Vec<Row> = Vec::new();
                 if ties {
                     let mut all = all(&mut next)?;
-                    sort_rows_by(&mut all, &cols, ctx)?;
+                    sort_rows_by(&mut all, &cols, &plan, ctx)?;
                     for r in all {
                         if seen.insert(whole(&r), ()).is_none() {
                             out.push(r);
@@ -5687,7 +5717,7 @@ impl Node for DistinctNode {
                             out.push(r);
                         }
                     }
-                    sort_rows_by(&mut out, &cols, ctx)?;
+                    sort_rows_by(&mut out, &cols, &plan, ctx)?;
                 }
                 out
             } else {
@@ -5790,10 +5820,14 @@ impl UniqueNode {
         if covered.contains(&false) {
             return Ok(None);
         }
-        // (The comparisons `sort_rows_by` makes.)
+        // (The comparisons `sort_rows_by` makes: each column under its collation, an enum by
+        // its labels' places.)
         let keys = cols
             .iter()
-            .map(|&c| SortKey { expr: Expr::Col(c, types[c].clone()), desc: false, nulls_first: false, using: None })
+            .map(|&c| {
+                let expr = Expr::Col(c, types[c].clone());
+                SortKey { using: super::agg::coll_lt(&expr, Some(&**plan), ctx), expr, desc: false, nulls_first: false }
+            })
             .collect();
         let norms = types
             .iter()
@@ -6333,8 +6367,8 @@ impl SetOpNode {
                         out.push(r);
                     }
                 }
-                if let Some(cols) = sorted {
-                    sort_rows_by(&mut out, &cols, ctx)?;
+                if let (Some(cols), Some(plan)) = (sorted, self.plan.as_ref()) {
+                    sort_rows_by(&mut out, &cols, plan, ctx)?;
                 }
                 return Ok(out);
             }
@@ -6387,7 +6421,7 @@ impl SetOpNode {
                 if let Some(plan) = &self.plan
                     && let Some(cols) = crate::sql::explain::distinct_order(plan, ctx)
                 {
-                    sort_rows_by(&mut out, &cols, ctx)?;
+                    sort_rows_by(&mut out, &cols, plan, ctx)?;
                 }
             }
         }
@@ -8058,6 +8092,8 @@ struct HashJoinNode {
     rnorm: Vec<super::pipe::Norm>,
     /// The joined rows' columns anything reads, the condition's too (None: all).
     keep: Option<Box<[bool]>>,
+    /// `keep` reads none of them (`reads_none`, asked once): its rows are of no columns.
+    none: bool,
     /// Its probes run in a parallel scan's workers below (`pipe`): the level of its rows
     /// (`pipe::ALL`: not).
     level: u8,
@@ -8239,6 +8275,17 @@ fn whole_index_as_seq(p: &Arc<Plan>) -> Option<Arc<Plan>> {
     Some(Arc::new(Plan::Scan(Box::new(crate::sql::plan::ScanPlan { index: None, reverse: false, access: Access::Seq, ..(**sp).clone() }))))
 }
 
+/// Whether `keep` reads none of a joined row's columns (nothing above the join reads them: a
+/// count(*) over it). A hash join's rows are then of no columns, not a NULL for each, made and
+/// dropped again above: a chain of nine joins' top join made 21 for each of its 294,738 rows.
+/// Asked once, when the node is made (`HashJoinNode::none`). Asked of `keep` for each joined
+/// row it cost TPC-H q07 and q08 0.2-0.4%; a flag tested for each row in the pipeline's copies
+/// as well cost q10 0.3% (and bought nothing: a pipeline's last stage hands a count(*) its
+/// rows unmade).
+fn reads_none(keep: Option<&[bool]>) -> bool {
+    keep.is_some_and(|k| !k.contains(&true))
+}
+
 /// What a join's output needs copied: `need` and the columns its condition reads.
 fn join_keep(need: Option<&[bool]>, cond: Option<&Expr>, width: usize) -> Option<Box<[bool]>> {
     let mut k: Vec<bool> = need?.to_vec();
@@ -8267,8 +8314,10 @@ impl HashJoinNode {
         need: Option<&[bool]>,
     ) -> Self {
         let (lnorm, rnorm) = super::pipe::norms(&lkeys, &rkeys);
+        let keep = join_keep(need, cond.as_ref(), nleft + nright);
         HashJoinNode {
-            keep: join_keep(need, cond.as_ref(), nleft + nright),
+            none: reads_none(keep.as_deref()),
+            keep,
             above: need.map(|n| (nleft..nleft + nright).map(|i| n.get(i).copied().unwrap_or(false)).collect()),
             carried: meta.hash_carried.clone(),
             lnorm,
@@ -9312,10 +9361,17 @@ impl HashJoinNode {
             }
             let (l, span, i, matched) = self.cur.as_mut().unwrap();
             let t = self.table.as_ref().unwrap();
+            // (Read once: the loop writes `self.matched`, so a field read in it is read again for
+            // each candidate.)
+            let none = self.none;
             while *i < span.1 {
                 let j = t.cand(*span, *i);
                 *i += 1;
-                let combined = super::pipe::joined(l, t.inner(j), self.keep.as_deref(), 0);
+                // (Nothing above reads the joined row: one of no columns, `reads_none`.)
+                let combined = match none {
+                    true => Vec::new(),
+                    false => super::pipe::joined(l, t.inner(j), self.keep.as_deref(), 0),
+                };
                 if let Some(c) = &self.cond
                     && !eval_bool(c, &combined, ctx)?
                 {
