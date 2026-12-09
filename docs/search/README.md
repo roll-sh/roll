@@ -1979,13 +1979,16 @@ Ranked; the top item is in progress. Updated as work lands (the watchdog reads t
 Working order (2026-12-07; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
 on the watchdog's machine, are folded in):
 - **what the size ceiling's scale runs found** (gap 5; [benchmarks, "The scale runs"](../benchmarks/search.md#the-scale-runs-2026-12-07)):
-  - BP on the largest merges of a small node: since the merge memory keeps room for small
-    merges, a natural merge whose BP phase doesn't fit seven eighths of it is written in merge
-    order (448 MiB with a 4 GiB node budget, about 2M access-log documents; [benchmarks, "Small
-    merges beside a large one"](../benchmarks/search.md#small-merges-beside-a-large-one)).
-    Halve BP's forward index (built in two passes over the postings, 4 bytes a posting instead
-    of 8), or keep it on disk as Lucene's `BPIndexReorderer` does, and measure the largest
-    merges' query speed with and without BP;
+  - BP on the largest merges of a small node: BP's forward index is now built in two passes
+    over the postings, 4 bytes a posting instead of 10 in the reservation (#2169), so with a
+    4 GiB node budget BP fits merges of about 4.1M access-log documents in the 448 MiB a large
+    merge may reserve, where it fitted about 2M. Those merges now pay BP's price (about twice
+    the merge time); with BP the largest merge's filters and term queries are 15–20% faster,
+    and a date histogram over every document is 5% slower ([benchmarks, "BP's forward index at
+    half the cost"](../benchmarks/search.md#bps-forward-index-at-half-the-cost)). Left: a
+    natural merge past that is still written in merge order. Keeping the forward index on
+    disk, as Lucene's `BPIndexReorderer` does, would lift the limit, at the cost of reading
+    the index back on every iteration;
   - a cluster on the fleet runs one write at a time, so one tenant alone indexed 47,000 docs/s
     with half the node idle (four tenants together: 24,000 each, fairly shared). Whether a
     cluster's write pool should follow its plan or the node's idle CPU is a pricing and

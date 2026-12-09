@@ -368,6 +368,7 @@ search-test-support = { path = "crates/search-test-support" }
 # kafka-protocol 0.18.0 sizes decode buffers from peer-supplied counts; see vendor/kafka-protocol/ROLL.md.
 [patch.crates-io]
 kafka-protocol = { path = "vendor/kafka-protocol" }
+russh = { path = "vendor/russh" }
 
 # The `Debug` canary's source scan reads every credential-holding crate's sources in tests;
 # unoptimised, it was half a second of the merge gate's secrets job.

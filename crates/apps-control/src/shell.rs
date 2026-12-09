@@ -502,6 +502,8 @@ pub struct Session {
     last_used: parking_lot::Mutex<std::time::Instant>,
     closed: tokio_util::sync::CancellationToken,
     _target: Target,
+    /// Closed when the person who opened it is cut off.
+    _person: Option<crate::cut_off::PersonHold>,
 }
 
 impl Session {
@@ -511,7 +513,7 @@ impl Session {
 }
 
 impl Apps {
-    pub async fn open_session(self: &Arc<Self>, service: &str, env: &str, instance: Option<&str>, console: Option<ConsoleAsk>, cols: u16, rows: u16) -> Result<String> {
+    pub async fn open_session(self: &Arc<Self>, service: &str, env: &str, instance: Option<&str>, console: Option<ConsoleAsk>, (cols, rows): (u16, u16), person: Option<(&str, i64)>) -> Result<String> {
         let open = self.sessions.lock().values().filter(|s| s.service == service && s.env == env).count();
         let ws = self.ws_shells.lock().get(&crate::env_key(service, env)).map_or(0, |c| c.load(Ordering::SeqCst));
         if open + ws >= MAX_SESSIONS {
@@ -525,6 +527,7 @@ impl Apps {
         let id = crate::model::new_id("sh");
         let (keys_tx, mut keys) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         let (screen, _) = tokio::sync::broadcast::channel(256);
+        let closed = tokio_util::sync::CancellationToken::new();
         let s = Arc::new(Session {
             service: service.to_string(),
             env: env.to_string(),
@@ -533,7 +536,8 @@ impl Apps {
             screen: screen.clone(),
             scrollback: parking_lot::Mutex::new(std::collections::VecDeque::new()),
             last_used: parking_lot::Mutex::new(std::time::Instant::now()),
-            closed: tokio_util::sync::CancellationToken::new(),
+            _person: person.map(|(p, asked)| self.hold_person(p, asked, closed.clone())),
+            closed,
             _target: target,
         });
         {
