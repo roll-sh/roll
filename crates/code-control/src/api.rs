@@ -171,6 +171,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/github/installations", get(github_installations))
         .route("/v1/code/github/me", get(github_me).delete(github_disconnect))
         .route("/v1/code/github/me/authorize", post(github_authorize))
+        .route("/v1/code/github/me/install", post(github_install))
         .route("/v1/code/github/me/repos", get(github_my_repos))
         .route("/v1/code/github/callback", get(github_callback))
         // GitHub sends payloads up to 25 MB (a push with many commits); axum's default is 2 MB.
@@ -1203,6 +1204,10 @@ async fn github_authorize(State(code): S, caller: Caller, Body(b): Body) -> Resu
     crate::github::people::authorize(&code, &caller, &b).await
 }
 
+async fn github_install(State(code): S, caller: Caller, Body(b): Body) -> Result<Response> {
+    crate::github::people::install(&code, &caller, &b).await
+}
+
 async fn github_disconnect(State(code): S, caller: Caller, Q(q): Q<GitHubMeQuery>) -> Result<StatusCode> {
     crate::github::people::disconnect(&code, &caller, q.owner.as_deref()).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -1222,8 +1227,8 @@ async fn github_webhook(State(code): S, headers: axum::http::HeaderMap, body: ax
     crate::github::webhook(code, headers, body).await
 }
 
-/// The App's setup URL: back to the dashboard after installing it on GitHub.
-async fn github_setup(State(code): S) -> Response {
-    let to = format!("{}/app/code?github=installed", code.config.web_url.trim_end_matches('/'));
-    (StatusCode::FOUND, [(header::LOCATION, to)]).into_response()
+/// The App's setup URL: back to the dashboard after installing it on GitHub, where the trip
+/// started. No caller (the state and the browser's cookie say where).
+async fn github_setup(State(code): S, Q(q): Q<crate::github::people::Setup>, headers: axum::http::HeaderMap) -> Result<Response> {
+    crate::github::people::setup(&code, q, &headers).await
 }

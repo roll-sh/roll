@@ -2353,7 +2353,12 @@ GET  /v1/code/github → {configured, app_slug: string | null, install_url: stri
 GET  /v1/code/github/installations → [{id, account, account_type: "User" | "Organization",
        repos: [{owner, name, full_name, private, default_branch, connected_repo: "owner/name" | null}]}]
 POST /v1/code/github/webhook          X-Hub-Signature-256 verified; 401 on a bad signature, 202 when processing outlives GitHub's timeout
-GET  /v1/code/github/setup            the App's setup URL: 302 to {web}/app/code?github=installed
+GET  /v1/code/github/setup?installation_id&setup_action&state   no caller: the App's setup URL (GitHub's redirect after an install, or an
+                                 update with "Redirect on update"). 302 to {web}{return_to} of the trip it ends (POST …/me/install or the
+                                 callback's): the one its state names, with this browser's cookie, else this browser's newest (an
+                                 installation's own settings page drops the state); single-use. github=installed, or github=requested
+                                 (setup_action=request: an organisation's owners approve it). No trip: {web}/app/code?github=installed.
+                                 Nothing is kept: the person's own token says what the App reaches.
 
 # A person's own GitHub authorization, per roll owner: the owner's own sign-in or token, or the
 # admin (Code::manages); 401 anonymous, 403 agent tokens, review apps and other owners, 404 no
@@ -2363,12 +2368,19 @@ GET    /v1/code/github/me?owner= → {connected: false, enabled: boolean}
                                  | {connected: true, enabled: true, login, id, avatar_url: string | null,
                                     expires_at: number | null /* unix s: the refresh token's expiry (it lapses unless used); null: never */}
 POST   /v1/code/github/me/authorize {owner, return_to} → {url}   /* GitHub's authorize URL (client_id, state, redirect_uri={api}/v1/code/github/callback) */
-                                 also sets the cookie roll_github_oauth (HttpOnly, SameSite=Lax, Secure on https, Path=/v1/code/github/callback, 10 min);
+                                 also sets the cookie roll_github_oauth (HttpOnly, SameSite=Lax, Secure on https, Path=/v1/code/github, 10 min);
                                  send it with credentials. 400 a return_to that isn't a dashboard path (/…, not //… or /\…)
+POST   /v1/code/github/me/install {owner, return_to} → {url}   /* GitHub's install page ({web}/apps/{slug}/installations/new?state=…): install the
+                                 App, or change what an installation reaches; back through the setup URL to return_to */
+                                 the same cookie and trip as authorize; needs only the App (404 without it), not its client id and secret. Same callers.
 GET    /v1/code/github/callback?code=&state=   no caller: GitHub's redirect. The state is single-use, lives 10 minutes and must come with the
                                  cookie of the browser that started it. 302 to {web}{return_to} with github=connected, or
                                  github=error&reason=state (unknown, used, expired or another browser's) | denied | github (the code refused) | sealing;
-                                 the cookie cleared. Never a token in a URL or a log.
+                                 the cookie cleared. When the App is installed nowhere the person's new token reaches, 302 on to GitHub's install
+                                 page instead (a new state for the same trip, the cookie kept), which comes back through the setup URL.
+                                 With setup_action (the App's "Request user authorization during installation"): github=installed or requested;
+                                 the code is kept only with roll's state, and without one this browser's newest trip only says where to go back to.
+                                 Never a token in a URL or a log.
 GET    /v1/code/github/me/repos?owner=&q= → {installations: [{id, account, account_type: "User" | "Organization"}],
                                  repos: [{owner, name, full_name, private, default_branch, pushed_at: number | null /* unix s */,
                                           installation_id, can_import /* the person can push to it */, connected_repo: "owner/name" | null}],
