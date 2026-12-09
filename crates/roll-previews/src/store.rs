@@ -4958,9 +4958,12 @@ impl Store {
                 }
             }
             if let Some(sealed) = &sealed {
-                c.execute("INSERT INTO replay_assets (preview_id, digest, kind, size, stored, sealed, at) VALUES (?, ?, ?, ?, ?, ?, ?)", params![id, digest, kind, bytes.len() as i64, sealed.len() as i64, sealed, now])?;
+                c.execute(
+                    "INSERT INTO replay_assets (preview_id, digest, kind, size, stored, sealed, at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (preview_id, digest) DO NOTHING",
+                    params![id, digest, kind, bytes.len() as i64, sealed.len() as i64, sealed, now],
+                )?;
             }
-            c.execute("INSERT INTO replay_asset_uses (preview_id, rec, slot, digest) VALUES (?, ?, ?, ?)", params![id, rec, slot, digest])?;
+            c.execute("INSERT INTO replay_asset_uses (preview_id, rec, slot, digest) VALUES (?, ?, ?, ?) ON CONFLICT (preview_id, rec, slot) DO NOTHING", params![id, rec, slot, digest])?;
             Ok(if stored.is_some() { AssetKept::Shared } else { AssetKept::New })
         })
     }
@@ -5025,7 +5028,10 @@ impl Store {
                 params![id, token, kept.service, json.len() as i64, sealed, now, note],
             )?;
             // It shows what the session shows: the same assets, kept once.
-            c.execute("INSERT INTO replay_asset_uses (preview_id, rec, slot, digest) SELECT preview_id, ?1, slot, digest FROM replay_asset_uses WHERE preview_id = ?2 AND rec = ?3", params![token, id, session])?;
+            c.execute(
+                "INSERT INTO replay_asset_uses (preview_id, rec, slot, digest) SELECT preview_id, ?1, slot, digest FROM replay_asset_uses WHERE preview_id = ?2 AND rec = ?3 ON CONFLICT (preview_id, rec, slot) DO NOTHING",
+                params![token, id, session],
+            )?;
             c.execute(
                 "DELETE FROM note_recordings WHERE preview_id = ?1 AND note_id <> '' AND token NOT IN (SELECT token FROM note_recordings WHERE preview_id = ?1 AND note_id <> '' ORDER BY at DESC, token LIMIT ?2)",
                 params![id, crate::recording::KEPT as i64],
