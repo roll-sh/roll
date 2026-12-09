@@ -42,7 +42,7 @@ export function LastChangeBar({
         <>
           <Portrait name={last.author.name} size={20} />
           <span className="shrink-0 font-medium">{last.author.name}</span>
-          <Link href={changesetHref(repo, last.id)} className="min-w-0 truncate text-muted outline-none hover:text-fg focus-visible:text-fg">
+          <Link href={changesetHref(repo, last.id)} className="block min-w-0 truncate leading-6 text-muted outline-none hover:text-fg focus-visible:text-fg">
             {firstLine(last.message) || "(no message)"}
           </Link>
           <Link href={changesetHref(repo, last.id)} className="ml-auto shrink-0 font-mono text-[11.5px] text-subtle outline-none hover:text-fg focus-visible:text-fg max-sm:hidden">
