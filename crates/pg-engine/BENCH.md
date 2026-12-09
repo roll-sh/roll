@@ -2062,6 +2062,72 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## The flush thread: L0 files written with LZ4 (2026-12-09, agent 351)
+
+HANDOFF "The flush thread: L0 files written with LZ4" has the change. Plain dist builds:
+- **b37**: `d39153837a`.
+- **n72**: `1061c13a1e` on it (L0 written with LZ4, its rules counting four fifths of L0's bytes).
+
+### TPC-B-like (B/N/N/B; exact instructions a transaction; peak disk sampled every 2 s)
+
+| | b37 | n72 | n72 | b37 |
+|---|---:|---:|---:|---:|
+| 32 clients, 480,000 seeded: flush thread | 38,154 | 29,385 | 29,772 | 42,936 |
+| connection threads | 271,884 | 269,608 | 270,164 | 271,738 |
+| tps | 7,783 | 8,113 | 7,655 | 7,615 |
+| bytes written a transaction | 4,972 | 5,211 | 5,138 | 5,178 |
+| peak disk MB | 133 | 147 | 132 | 139 |
+| peak anon MB | 725.9 | 640.8 | 696.0 | 733.5 |
+| compactions | 1 | 1 | 1 | 1 |
+| 1 client, 40,000: flush thread | 13,521 | 9,102 | 8,970 | 13,312 |
+| connection threads | 368,723 | 352,721 | 357,242 | 363,954 |
+| tps | 2,938 | 2,992 | 3,124 | 3,005 |
+| bytes written a transaction | 9,383 | 9,414 | 9,380 | 9,325 |
+| peak anon MB | 561.0 | 569.8 | 504.5 | 568.5 |
+
+LBR, 32 clients, 480,000 (the flush thread on the lane's CPUs, a transaction):
+
+| | b37 | n72 |
+|---|---:|---:|
+| memtable flush | 8,525 (zstd 5,808) | 4,683 (LZ4 2,042) |
+| L0's merge | 8,200 (compress 3,275, decompress 1,108) | 3,867 (compress 850) |
+| compaction into L1 | 17,108 (zstd 8,208) | 16,717 (zstd 7,792) |
+| connection threads' decompression | 3,067 | 1,892 |
+
+A discarded first pass (m148, L0's bytes counted whole) put n71's flush thread at 45,858 against
+b37's 38,348: two compactions against one (the merge declined at 35.1 MB of L0 against 32.4 of
+L1). Crash-binary runs overlapped that pass.
+
+### LZ4 / zstd (no dictionary, level 1), every block of a kept store (`l0_codec_ratio`)
+
+| store (b37) | blocks | raw MB | zstd MB | LZ4 MB | LZ4 / zstd |
+|---|---:|---:|---:|---:|---:|
+| TPC-B, 32 clients, 160,000 | 78,361 | 429.6 | 52.8 | 82.5 | 1.564 |
+| TPC-H SF 0.1 | 36,923 | 155.0 | 66.1 | 85.0 | 1.285 |
+| the bulk script to VACUUM | 25,499 | 114.6 | 41.8 | 60.3 | 1.444 |
+
+TPC-B's L0 files themselves (the server's merged-L0 log): 17.54 MB (LZ4) against 13.96 (zstd), 1.26.
+
+### Reads, TPC-H and the bulk script
+
+- **l0probe** (lane B; user instructions a read, b37 / n72 two runs each), the L0-file phase:
+  point 33,021 / 33,117 against 33,010 / 33,019; range100 270,977 / 270,591 against
+  270,633 / 270,485; range1k 1,710,832 / 1,710,698 against 1,710,930 / 1,711,175. The memtable
+  and nothing-above phases, and the cold point selects, are within 0.3% too.
+- **TPC-H SF 0.1, the 22 once** (G, B/N/N/B):
+  - plain: 11.3946 / 11.3898 / 11.3963 / 11.3941;
+  - with `ROLL_COLBLOCKS=1`: 11.4923 / 11.4366 / 11.4458 / 11.4316.
+  - Hashes equal.
+- **The bulk script with `ROLL_COLBLOCKS=1`** (G a step, b37 / n72 two runs each):
+  - copy_in 6.285 / 6.285;
+  - create_index 2.211-2.228 / 2.229-2.250;
+  - update_half 9.742-9.748 / 9.742;
+  - delete_quarter 4.288 / 4.288;
+  - copy_pk 17.810-17.815 / 17.802-17.805;
+  - copy_sx 12.612-12.616 / 12.611-12.612;
+  - the rest equal.
+  - Bytes written equal, but for one n72 copy_pk (116 MB against 52).
+
 ## A transaction's locks released without sorting their keys (2026-12-09, agent 351)
 
 HANDOFF "A transaction's locks released without sorting their keys" has the change and the

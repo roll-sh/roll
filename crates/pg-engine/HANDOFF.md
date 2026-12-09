@@ -10638,6 +10638,110 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## The flush thread: L0 files written with LZ4 (agent 351)
+
+`cand/a351-38`: one code commit on origin's `717eedf7dc` and this section. It was measured as
+`1061c13a1e` on `d39153837a`: the same changed lines. The only storage commit in between is
+cand/a352-21's skiplist release, in the memtable. BENCH "The flush thread: L0 files written with
+LZ4" has the runs.
+
+**Where the flush thread's time went** (TPC-B-like, 32 clients, 480,000 seeded with its one
+compaction, LBR, b37 = `d39153837a`), per transaction:
+
+| part | instructions | of it zstd compression |
+|---|---:|---:|
+| the memtable's flush | 8.5k | 5.8k |
+| L0's merge | 8.2k | 3.3k (plus 1.1k decompression) |
+| the compaction into L1 | 17.1k | 8.2k |
+
+Every row was compressed three times with zstd: at the flush, at L0's merge and at the compaction.
+L0's files are written again by the merge or the compaction that follows.
+
+**What changed.**
+- **The L0 writer.** `Store::l0_writer` (a flush, L0's merge) writes LZ4 blocks (`Codec::Lz4`,
+  tag 2) where the store compresses. It writes no dictionary, as before (`plain_blocks`).
+- **L1 is unchanged.** The compaction into L1 writes zstd with the file's dictionary.
+- **Format 5:** it writes no column blocks in L0 (`plain_blocks` turns them off), so nothing
+  changes for it.
+- **The cost.** LZ4 compresses for about a third of zstd's instructions and decompresses for a
+  third (the rewrite's measurement, cand/a351-9). Its files are larger:
+
+  | data | LZ4 against zstd without a dictionary |
+  |---|---:|
+  | TPC-B's L0 files before a merge (the server's log: 17.54 against 13.96 MB) | 1.26x |
+  | TPC-H SF 0.1, every block (`l0_codec_ratio`) | 1.285x |
+  | the bulk script to its VACUUM | 1.444x |
+  | TPC-B's whole store, its older L1 versions in it | 1.564x |
+
+**L0's rules count four fifths of its bytes** (`Store::l0_counted`).
+- `merge_l0` declines when L0's bytes reach `target / 2`, or twice them reach L1's. The small-L0
+  rule in `maybe_compact` compares them with `target / 64`. Those thresholds were set for zstd's
+  files.
+- With LZ4 counted whole, TPC-B's first merge was declined (35.1 MB against L1's 32.4 MB), and a
+  compaction ran in its place. The flush thread went up from 38.3k to 45.9k, and that run was
+  discarded.
+- At four fifths, merges and compactions come as before: one compaction in every 480,000-
+  transaction run on both arms.
+- **The factor is TPC-B's fit.**
+  - TPC-H's blocks (1.285x) count at about 1.03x zstd's.
+  - The bulk script's (1.444x) count at 1.16x, so its L0 merges are declined somewhat earlier.
+    Its steps measured level on both arms, one `copy_pk` aside (below).
+- Uncompressed bytes aren't recorded anywhere (the manifest has a file's stored size and
+  entries, the index each block's stored length), and the thresholds are in compressed bytes
+  against `target_file_bytes`. A rule over uncompressed bytes would need its own thresholds.
+- An L0 file a build before this one wrote with zstd is counted at four fifths too, until its
+  first merge.
+- Only those two rules read L0 files' bytes:
+  - `alone_at_bottom` takes an ingested commit's files, which are written raw and must be
+    compressed to go;
+  - `mark_dead` reads L1's files.
+
+**Mixed binaries.** Block tag 2 is read by every build since cand/a351-9 (the bulk DELETE's
+rewrite writes it). An older binary opening a store this one wrote reads its LZ4 L0 files, and
+its next compaction writes them to L1 with zstd.
+
+**Results** (b37 = `d39153837a`, n72 = `1061c13a1e`, plain dist, B/N/N/B, foreign load 0.7-1.5
+cores; BENCH has every run):
+- **The flush thread, exact, a transaction:**
+  - 32 clients: 40,545 → 29,579 (−27%);
+  - 1 client: 13,417 → 9,036 (−33%).
+- **LBR (32 clients):**
+  - flush 8.5 → 4.7k;
+  - L0's merge 8.2 → 3.9k;
+  - compaction 17.1 → 16.7k (its L0 inputs read cheaper);
+  - the connection threads' decompression 3.1 → 1.9k.
+- **TPC-B:**
+  - 32 clients: 7,699 → 7,884 tps (+2.4%); connection threads 271,811 → 269,886.
+  - 1 client: 2,972 → 3,058 tps (+2.9%); connection threads 366,339 → 354,982.
+- **Bytes written a transaction:** +2.0% at 32 clients, +0.4% at 1.
+- **Peak disk:** 136 → 139.5 MB (+2.6%).
+- **Peak anon:**
+  - 32 clients: 729.7 → 668.4 MB;
+  - 1 client: 564.8 → 537.2 MB.
+  - The block cache holds decompressed blocks (`SstReader::block_with` caches what
+    `raw_block_in` returns), so L0's codec doesn't change what it holds.
+- **l0probe** (lane B, two runs an arm): every cell within 0.3%. That covers point, range100 and
+  range1k over an L0 file and over the memtable, and the cold point selects.
+- **TPC-H's 22:** level, plain and with `ROLL_COLBLOCKS=1` (agent 356's check: reads of L0 row
+  blocks before compaction). Hashes equal.
+- **The bulk script with `ROLL_COLBLOCKS=1`:** every step level.
+  - One n72 `copy_pk` wrote 116 MB against 52 in the other three runs; its instructions are
+    level.
+
+Verification:
+- The storage lib tests, 81 of 81. `ingested_commits_and_crash_recovery` now checks L0's and
+  L1's codecs every round and that a crash came with LZ4 blocks in L0.
+- `crash_random power_cut_at_every_point`: ok.
+- crash-binary against n71 and n72: seeds 1-3, `--power drop` 1-3 and `--power keep --set
+  synchronous_commit=off` 1-3, all ok. They ran before or after the measurements, never during.
+  - One earlier pass (m148) overlapped them; it was discarded for the merge-rule issue above.
+
+**Lines replaced** (for the push guard):
+- in `storage/mod.rs`, two lines of `f7c7a5d720` (2026-11-29, agents 305 / 306 / 313 / 322's
+  `merge_l0`): its `l0_bytes` sum and its log line;
+- the rest are from 2026-11-13 to 11-17: `l0_writer`'s comment and writer, `maybe_compact`'s
+  L0 sum, `ZSTD_LEVEL` made `pub(crate)`.
+
 ## A transaction's locks released without sorting their keys (agent 351)
 
 `cand/a351-37`: one code commit on origin's `c889303f2a` and this section. Measured as `d0aacf78d1`
