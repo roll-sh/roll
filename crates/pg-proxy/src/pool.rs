@@ -52,35 +52,36 @@ impl Default for Limits {
 
 /// An endpoint's bytes in rolld, its clients' together: what their [`Ledger`]s hold.
 pub struct Budget {
-    used: std::sync::atomic::AtomicUsize,
     limit: usize,
+    /// Everything its ledgers hold.
+    used: Counter,
+    /// Of that, statements kept (at most three quarters of the limit, so the rest is always room
+    /// for messages), and whole messages admitted (at most a quarter, so a few connections'
+    /// half-sent statements can't take the room everyone's reads need).
+    kept: Counter,
+    admitted: Counter,
 }
 
-impl Budget {
-    pub fn new(limit: usize) -> Arc<Budget> {
-        Arc::new(Budget { used: Default::default(), limit })
-    }
+/// A count of bytes that's taken against a ceiling and given back.
+#[derive(Default)]
+struct Counter(std::sync::atomic::AtomicUsize);
 
-    /// Take `n` if the total stays at or under `ceiling` (at most the limit).
+impl Counter {
     fn take(&self, n: usize, ceiling: usize) -> bool {
-        self.change(|u| u.checked_add(n).filter(|t| *t <= ceiling.min(self.limit)))
+        self.change(|u| u.checked_add(n).filter(|t| *t <= ceiling))
     }
-
     fn give(&self, n: usize) {
         self.change(|u| Some(u.saturating_sub(n)));
     }
-
-    /// Count `n` whatever the limit: what was read into room reserved for it.
     fn force(&self, n: usize) {
         self.change(|u| Some(u.saturating_add(n)));
     }
-
     fn change(&self, f: impl Fn(usize) -> Option<usize>) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        let mut u = self.used.load(Relaxed);
+        let mut u = self.0.load(Relaxed);
         loop {
             let Some(next) = f(u) else { return false };
-            match self.used.compare_exchange_weak(u, next, Relaxed, Relaxed) {
+            match self.0.compare_exchange_weak(u, next, Relaxed, Relaxed) {
                 Ok(_) => return true,
                 Err(now) => u = now,
             }
@@ -88,26 +89,41 @@ impl Budget {
     }
 }
 
+impl Budget {
+    pub fn new(limit: usize) -> Arc<Budget> {
+        Arc::new(Budget { limit, used: Counter::default(), kept: Counter::default(), admitted: Counter::default() })
+    }
+
+    /// What's charged now.
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> usize {
+        self.used.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// One connection's bytes in rolld, all of them (docs/postgres/pooled-url.md, "Built (phase 2)",
 /// invariant A), charged here and to the endpoint's [`Budget`]:
 /// - `kept`: what outlives a message, its statements' names and texts (each with a fixed cost).
-///   Past half the connection's cap, or three quarters of the endpoint's budget, a statement is
-///   refused (`54000`): the rest is always room for the client's messages, a `Close` among them.
+///   Past half the connection's cap, or past three quarters of the endpoint's budget in kept
+///   statements, a statement is refused (`54000`): the rest is always room for the client's
+///   messages, a `Close` among them.
 /// - `flow`: its buffers both ways, the backend's it holds, and the answers it's owed. Room for a
 ///   client's read is reserved before the read; with none, the proxy stops reading the client
-///   (backpressure), and never ends it for that. A backend's read is never held back (only its
-///   answers drain what's owed): what it adds is counted after, at most `AHEAD` plus one whole
-///   message of 64 KiB per held backend.
+///   (backpressure, looking again shortly), and never ends it for that. A message read whole is
+///   admitted with its whole room, at most a quarter of the endpoint's budget in admissions
+///   together. A backend's read is never held back (only its answers drain what's owed): what it
+///   adds is counted after.
 pub(crate) struct Ledger {
     budget: Arc<Budget>,
     cap: usize,
     kept: usize,
     flow: usize,
+    admitted: usize,
 }
 
 impl Ledger {
     pub fn new(budget: Arc<Budget>, cap: usize) -> Ledger {
-        Ledger { budget, cap, kept: 0, flow: 0 }
+        Ledger { budget, cap, kept: 0, flow: 0, admitted: 0 }
     }
 
     /// What's kept now.
@@ -118,7 +134,12 @@ impl Ledger {
 
     /// Keep `n` more bytes past this message, if they fit.
     pub fn keep(&mut self, n: usize) -> bool {
-        if self.kept + n > self.cap / 2 || !self.budget.take(n, self.budget.limit / 4 * 3) {
+        let b = &self.budget;
+        if self.kept + n > self.cap / 2 || !b.kept.take(n, b.limit / 4 * 3) {
+            return false;
+        }
+        if !b.used.take(n, b.limit) {
+            b.kept.give(n);
             return false;
         }
         self.kept += n;
@@ -128,7 +149,8 @@ impl Ledger {
     pub fn unkeep(&mut self, n: usize) {
         let n = n.min(self.kept);
         self.kept -= n;
-        self.budget.give(n);
+        self.budget.kept.give(n);
+        self.budget.used.give(n);
     }
 
     /// Whether a message of `n` bytes could ever be held whole, beside what's kept.
@@ -138,19 +160,42 @@ impl Ledger {
 
     /// Room for `n` more bytes of flow (a read), if there is some.
     pub fn reserve(&mut self, n: usize) -> bool {
-        if self.kept + self.flow + n > self.cap || !self.budget.take(n, usize::MAX) {
+        if self.kept + self.flow + n > self.cap || !self.budget.used.take(n, self.budget.limit) {
             return false;
         }
         self.flow += n;
         true
     }
 
+    /// Admit a message of `need` bytes to be read whole: its room (past `have`, what the
+    /// connection holds of it already) is reserved now, within the endpoint's share for
+    /// admissions. `false`: not now (it waits, unread).
+    pub fn admit(&mut self, need: usize, have: usize) -> bool {
+        let extra = need.saturating_sub(self.admitted);
+        let b = self.budget.clone();
+        if !b.admitted.take(extra, b.limit / 4) {
+            return false;
+        }
+        if !self.reserve(need.saturating_sub(have)) {
+            b.admitted.give(extra);
+            return false;
+        }
+        self.admitted += extra;
+        true
+    }
+
+    /// The admitted message has arrived (or gone): its share for admissions is given back (its
+    /// bytes are flow now).
+    pub fn unadmit(&mut self) {
+        self.budget.admitted.give(std::mem::take(&mut self.admitted));
+    }
+
     /// The flow as it is now: what a reservation didn't use goes back.
     pub fn settle(&mut self, flow: usize) {
         if flow >= self.flow {
-            self.budget.force(flow - self.flow);
+            self.budget.used.force(flow - self.flow);
         } else {
-            self.budget.give(self.flow - flow);
+            self.budget.used.give(self.flow - flow);
         }
         self.flow = flow;
     }
@@ -158,7 +203,9 @@ impl Ledger {
 
 impl Drop for Ledger {
     fn drop(&mut self) {
-        self.budget.give(self.kept + self.flow);
+        self.budget.used.give(self.kept + self.flow);
+        self.budget.kept.give(self.kept);
+        self.budget.admitted.give(self.admitted);
     }
 }
 

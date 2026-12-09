@@ -591,13 +591,18 @@ impl<R: Router> Proxy<R> {
         // When bytes last moved either way.
         let mut quiet = tokio::time::Instant::now();
         let idle_limit = pooler.limits.idle_in_transaction;
+        // The client went (Terminate, or its side closed), rather than the proxy ending it.
+        let mut client_left = false;
         let last: Option<BytesMut> = loop {
             if doomed.is_some() && !relay.cin.is_empty() {
                 break doomed;
             }
             let flow = match relay.client() {
                 Ok(f) => f,
-                Err(Close(m)) => break m,
+                Err(Close(m)) => {
+                    client_left = m.is_none();
+                    break m;
+                }
             };
             if let Err(Close(m)) = relay.backend() {
                 break m;
@@ -611,12 +616,10 @@ impl<R: Router> Proxy<R> {
             if flow == Flow::NeedBackend && relay.held.is_none() && acquiring.is_none() && verdict.is_none() && doomed.is_none() {
                 acquiring = Some(Box::pin(self.acquire(pooler, endpoint, key)));
             }
-            let (read_client, read_backend) = relay.read_rooms();
-            // Invariant B: a held backend that owes nothing waits on the client, under the proxy's
-            // own limit whatever the client set `idle_in_transaction_session_timeout` to; except
-            // while the backend isn't taking what's queued for it.
-            let waits_on_client = relay.held.as_ref().is_some_and(|h| h.bout.len() < crate::relay::AHEAD) && !relay.backend_owes();
-            let awaiting_room = relay.awaiting_room();
+            // Both invariants, decided by the relay (`Relay::plan`): what to read, whether the idle
+            // limit runs (invariant B), whether to look again shortly (room that may free).
+            let plan = relay.plan();
+            let (read_client, read_backend, waits_on_client, awaiting_room) = (plan.client, plan.backend, plan.timer, plan.retry);
             let event = tokio::select! {
                 r = client_io(&mut cr, &mut cw, &mut relay.cin, &relay.cout, read_client) => match r {
                     Ok(e) => e,
@@ -637,7 +640,10 @@ impl<R: Router> Proxy<R> {
                 quiet = tokio::time::Instant::now();
             }
             match event {
-                Event::ClientRead(0) => break None,
+                Event::ClientRead(0) => {
+                    client_left = true;
+                    break None;
+                }
                 Event::ClientRead(_) => {}
                 Event::ClientWrote(n) => relay.cout.advance(n),
                 // The backend went away: the client is told what it said last, as directly.
@@ -661,6 +667,10 @@ impl<R: Router> Proxy<R> {
                     verdict = None;
                     doomed = v;
                 }
+                Event::Idle if quiet.elapsed() >= idle_limit && relay.held.is_none() => {
+                    let text = format!("a message stopped arriving for {}s: the pooled URL ends the connection", idle_limit.as_secs());
+                    break Some(error_response("08P01", &text));
+                }
                 Event::Idle if quiet.elapsed() >= idle_limit => {
                     let text = format!("terminating connection due to idle-in-transaction timeout (the pooled URL's, {}s)", idle_limit.as_secs());
                     break Some(error_response("25P03", &text));
@@ -678,10 +688,21 @@ impl<R: Router> Proxy<R> {
                 }
                 false => {
                     shared.current.lock().unwrap().target = None;
-                    // What the client sent before it went (a COMMIT, then Terminate) reaches
-                    // Postgres before the backend's socket closes, as it would directly.
-                    if let Some(h) = relay.held.as_ref().filter(|h| !h.bout.is_empty()) {
-                        let _ = tokio::time::timeout(Duration::from_secs(5), i.w.write_all(&h.bout)).await;
+                    // What a client that went sent before it did (a COMMIT, then Terminate) reaches
+                    // Postgres, then a Terminate of the proxy's own, as directly; the proxy waits for
+                    // Postgres to close, so the socket's close discards nothing unsent. Not when the
+                    // proxy ended the client: what an administrator stopped isn't run.
+                    if client_left && let Some(h) = relay.held.as_ref() {
+                        let mut last = h.bout.clone();
+                        last.extend_from_slice(&message(b'X', &[]));
+                        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                            i.w.write_all(&last).await?;
+                            i.w.shutdown().await?;
+                            let mut sink = [0u8; 4096];
+                            while i.r.read(&mut sink).await? > 0 {}
+                            Ok::<_, io::Error>(())
+                        })
+                        .await;
                     }
                 }
             }
