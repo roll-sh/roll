@@ -119,6 +119,21 @@ server.
    everything else may use any free slot. So a node indexing as fast as its clients send
    neither stalls a search's request nor makes it wait for writes' turns, and writes can't take
    the whole node (docs/benchmarks/search.md, "Searches ahead of bulk").
+
+   **Thread pools on a shared node.** A cluster on the fleet reports one processor
+   (`allocated_processors` 1, synthetic node stats), and its `search`, `get` and `analyze` pools
+   are sized for it as Elasticsearch sizes them. Its `write` pool is sized for the writes' share
+   of the node's slots instead (`ClusterConfig::write_processors`, `cores` on a node of
+   `2 × cores` slots), so writes are work-conserving: a cluster alone indexes on the node's idle
+   CPU, and when several write, the writes' `FairScheduler` hands out the share round-robin by
+   cluster, so each gets an even part. CPU is metered per request, so a tenant pays for what it
+   uses. `_cat/thread_pool` and `_nodes` report the write pool's real size, which can exceed the
+   one processor the node reports (Elasticsearch caps `thread_pool.write.size` at processors +
+   1; roll's pools gate requests rather than own threads). `thread_pool.write.size` still
+   overrides it. Several bulks on one shard run at once (the shard's writes share its state
+   lock and each takes a buffer of its own; seq_nos come from the shard, operations on one `_id`
+   are serialized by its version-map stripe, and a bulk's items to one shard apply in order), so
+   the gain shows on one-shard indices too (docs/benchmarks/search.md, "Writes on idle CPU").
 5. **Flush** writes refreshed segments to the local cache and object storage, writes the shard
    manifest (the commit point: segments, live-docs generations, max seq_no, mapping version) and
    trims the WAL. It runs when the WAL holds `index.translog.flush_threshold_size` (512 MiB) for
