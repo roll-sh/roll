@@ -1,4 +1,5 @@
 import { HorizonMark } from "@roll/brand";
+import { ProjectCrumb } from "@/components/workspace/project-crumb";
 import { useTitle } from "@/lib/use-title";
 import { ArrowLeft, CloudDownload, Database, FileUp, GitBranch, History, KeyRound, Moon, Plus, RefreshCw, Trash2, Undo2 } from "lucide-react";
 import { Link } from "@/components/link";
@@ -101,6 +102,7 @@ export function SearchClusterPage({ id }: { id: string }) {
   useTitle(cluster && `${cluster.name} · Search`);
   const crumb = (
     <>
+      <ProjectCrumb kind="search" refId={id} />
       <Link href="/app/search" className="text-muted hover:text-fg">
         Search
       </Link>{" "}
