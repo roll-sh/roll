@@ -5238,10 +5238,10 @@ impl TxnState {
             self.lock_journal.clear();
             return;
         }
-        // (A key held in several modes is released once.)
+        // (A key held in several modes comes once for each: `release_with_rows` releases all
+        // of the owner's holds of a key at its first, and finds none at the next. The keys are
+        // gathered before the lock manager's mutex is taken.)
         let mut keys: smallvec::SmallVec<[LockKey; 8]> = self.locks_held.drain().map(|((k, _), _)| k).collect();
-        keys.sort_unstable();
-        keys.dedup();
         keys.extend(self.xact_locks.drain(..).map(|x| LockKey::from_slice(&locks::xact_key_bytes(x))));
         self.lock_journal.clear();
         self.db.locks.release_with_rows(self.id, keys, self.row_locks.drain(..).map(|(k, _)| k));

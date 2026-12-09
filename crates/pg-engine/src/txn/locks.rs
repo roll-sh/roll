@@ -1345,7 +1345,8 @@ impl LockManager {
     }
 
     /// A transaction ending: its row locks on `rows`, then its heavyweight locks (its
-    /// transaction locks among them, so waiters see the rows free when they wake).
+    /// transaction locks among them, so waiters see the rows free when they wake). A key may
+    /// come more than once: its first releases every hold `owner` has of it.
     pub fn release_with_rows(
         &self,
         owner: u64,
