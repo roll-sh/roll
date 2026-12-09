@@ -3776,38 +3776,7 @@ impl AggNode {
                     }
                     ok.then_some(cols)
                 })();
-                // (The Sort's tuple in PostgreSQL's plan, make_group_input_target: the grouping
-                // keys as they are computed, then the columns the aggregates read. A column
-                // only a computed key reads is none of it, and a tuple of one column is sorted
-                // as a datum: `ExtSort::layout`. Kept on the node, this runs once a row of an
-                // enclosing query; None where the list is the held columns as they are, which
-                // is what the sort counts without it.)
-                let target = self
-                    .sort_target
-                    .get_or_init(|| {
-                        use crate::sql::expr::Expr as E;
-                        let held = held.as_ref()?;
-                        let mut t: Vec<E> = Vec::new();
-                        for k in keys {
-                            if !t.iter().any(|x| x.same_as(&k.expr)) {
-                                t.push(k.expr.clone());
-                            }
-                        }
-                        for a in &self.aggs {
-                            for e in a.direct.iter().chain(&a.args).chain(a.order_by.iter().map(|k| &k.expr)).chain(a.filter.iter()) {
-                                e.walk(&mut |x| {
-                                    if let E::Col(i, _) = x
-                                        && !t.iter().any(|y| matches!(y, E::Col(j, _) if j == i))
-                                    {
-                                        t.push(x.clone());
-                                    }
-                                });
-                            }
-                        }
-                        let as_held = t.len() == held.len() && t.iter().zip(held).all(|(e, c)| matches!(e, E::Col(j, _) if j == c));
-                        (!as_held).then_some(t)
-                    })
-                    .as_deref();
+                let target = self.sort_tuple(keys, held.as_deref());
                 let types = self.input_types(plan_in);
                 let counted = ctx.instrumented().then_some(Arc::as_ptr(plan_in) as usize);
                 input = super::nodes::sort_all_as(input, keys, types, held, target, counted, ctx)?;
@@ -4914,7 +4883,9 @@ impl AggNode {
         let types = self.input_types(plan_in);
         // (EXPLAIN shows that Sort with its input's key: the tuplesort's figures go there.)
         let counted = ctx.instrumented().then_some(Arc::as_ptr(plan_in) as usize);
-        let input = super::nodes::sort_all(input, &keys, types, self.sort_held(), counted, ctx)?;
+        let held = self.sort_held();
+        let target = self.sort_tuple(&keys, held.as_deref());
+        let input = super::nodes::sort_all_as(input, &keys, types, held, target, counted, ctx)?;
         let share = shared_with(&self.aggs, |j| presorted.contains(&j));
         // (No groups: the one group open from the start, so empty input still makes its row.)
         let open = if n == 0 { Some((Vec::new(), self.stream_states(&[], &presorted, ctx)?)) } else { None };
@@ -4985,6 +4956,42 @@ impl AggNode {
             keys
         });
         (presort, presorted_agg)
+    }
+
+    /// The tuple of the Sort PostgreSQL's plan has below this grouping, make_group_input_target's
+    /// list: the sort's keys as they are computed (the grouping keys; a presorted aggregate's
+    /// after them), then the columns the aggregates read. A column only a computed key reads
+    /// is none of it, and a tuple of one column is sorted as a datum (`ExtSort::layout`: what
+    /// the tuplesort counts of a tuple, and so where it leaves work_mem). `held`: the columns
+    /// the sort holds (`sort_held`). Kept on the node (`run` runs once a row of an enclosing
+    /// query); None where the list is the held columns as they are, which is what the sort
+    /// counts without it.
+    fn sort_tuple(&self, keys: &[SortKey], held: Option<&[usize]>) -> Option<&[crate::sql::expr::Expr]> {
+        use crate::sql::expr::Expr as E;
+        self.sort_target
+            .get_or_init(|| {
+                let held = held?;
+                let mut t: Vec<E> = Vec::new();
+                for k in keys {
+                    if !t.iter().any(|x| x.same_as(&k.expr)) {
+                        t.push(k.expr.clone());
+                    }
+                }
+                for a in &self.aggs {
+                    for e in a.direct.iter().chain(&a.args).chain(a.order_by.iter().map(|k| &k.expr)).chain(a.filter.iter()) {
+                        e.walk(&mut |x| {
+                            if let E::Col(i, _) = x
+                                && !t.iter().any(|y| matches!(y, E::Col(j, _) if j == i))
+                            {
+                                t.push(x.clone());
+                            }
+                        });
+                    }
+                }
+                let as_held = t.len() == held.len() && t.iter().zip(held).all(|(e, c)| matches!(e, E::Col(j, _) if j == c));
+                (!as_held).then_some(t)
+            })
+            .as_deref()
     }
 
     /// The columns a Sort below this grouping holds, as make_group_input_target lists them:
