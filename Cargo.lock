@@ -337,11 +337,9 @@ dependencies = [
 name = "apps-control"
 version = "0.1.0"
 dependencies = [
- "aes-gcm 0.10.3",
  "aho-corasick",
  "anyhow",
  "apps-build",
- "argon2 0.5.3",
  "async-trait",
  "aws-config",
  "aws-credential-types",
@@ -2320,7 +2318,6 @@ dependencies = [
 name = "code-review"
 version = "0.1.0"
 dependencies = [
- "aes-gcm 0.10.3",
  "anyhow",
  "async-trait",
  "axum",
@@ -4782,6 +4779,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f05ad37c421b962354c358d347d4a6130151df9407978372d3ad7f0c8f71a64"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "base64 0.22.1",
  "bytes",
  "http 1.5.0",
@@ -7757,6 +7755,7 @@ version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
 dependencies = [
+ "aws-lc-rs",
  "pem 4.0.0",
  "ring",
  "rustls-pki-types",
@@ -8084,9 +8083,7 @@ dependencies = [
 name = "roll-accounts"
 version = "0.1.0"
 dependencies = [
- "aes-gcm 0.10.3",
  "anyhow",
- "argon2 0.5.3",
  "async-trait",
  "aws-config",
  "aws-sdk-sesv2",
@@ -8107,6 +8104,7 @@ dependencies = [
  "roll-keyring",
  "roll-net",
  "roll-oidc",
+ "roll-tls",
  "roll-workspace",
  "rustls-pki-types",
  "rustls-webpki 0.103.15",
@@ -8295,6 +8293,7 @@ dependencies = [
  "hmac 0.12.1",
  "jsonwebtoken",
  "md-5",
+ "p256 0.13.2",
  "pbkdf2 0.12.2",
  "rand 0.8.8",
  "ring",
@@ -8321,7 +8320,6 @@ dependencies = [
 name = "roll-edge"
 version = "0.1.0"
 dependencies = [
- "aes-gcm 0.10.3",
  "anyhow",
  "aws-credential-types",
  "aws-sigv4",
@@ -8580,6 +8578,7 @@ dependencies = [
  "s3-proto",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -8636,6 +8635,7 @@ name = "roll-tls"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "roll-crypto",
  "tokio-rustls 0.26.6",
 ]
 
@@ -8724,7 +8724,6 @@ dependencies = [
  "object_store",
  "packages-control",
  "parking_lot",
- "pbkdf2 0.12.2",
  "pg-control",
  "pg-proxy",
  "pg-storage",
@@ -9285,7 +9284,6 @@ name = "s3-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "argon2 0.5.3",
  "aws-config",
  "aws-sdk-s3",
  "aws-sdk-s3control",
@@ -9336,7 +9334,6 @@ dependencies = [
 name = "s3-store"
 version = "0.1.0"
 dependencies = [
- "aes-gcm 0.10.3",
  "anyhow",
  "async-trait",
  "aws-config",
@@ -9653,7 +9650,6 @@ dependencies = [
 name = "search-es"
 version = "0.1.0"
 dependencies = [
- "aes-gcm 0.10.3",
  "anyhow",
  "async-trait",
  "aws-credential-types",
@@ -9673,14 +9669,12 @@ dependencies = [
  "futures",
  "futures-util",
  "hickory-resolver",
- "hkdf 0.12.4",
  "html5ever",
  "indexmap",
  "itoa",
  "libc",
  "memchr",
  "parking_lot",
- "pbkdf2 0.12.2",
  "psl",
  "quick-xml",
  "rand 0.8.8",
@@ -10439,7 +10433,6 @@ dependencies = [
  "libc",
  "libmimalloc-sys",
  "mimalloc",
- "pbkdf2 0.12.2",
  "pg-storage",
  "rcgen",
  "rdkafka",
@@ -12095,6 +12088,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
 dependencies = [
  "asn1-rs",
+ "aws-lc-rs",
  "data-encoding",
  "der-parser",
  "lazy_static",

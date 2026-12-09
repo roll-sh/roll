@@ -312,8 +312,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn str_sha1(_: &mut Vm, a: &mut [Value]) -> VR {
-    use sha1::Digest;
-    Ok(Value::string(hex(&sha1::Sha1::digest(a[0].to_java_string().as_bytes()))))
+    Ok(Value::string(hex(&roll_crypto::legacy::sha1(roll_crypto::legacy::Use::Search, a[0].to_java_string().as_bytes()))))
 }
 
 fn str_sha256(_: &mut Vm, a: &mut [Value]) -> VR {
