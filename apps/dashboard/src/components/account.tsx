@@ -82,6 +82,11 @@ export function AccountPage() {
         </div>
       ) : !user ? null : (
         <div className="mx-auto max-w-3xl space-y-10">
+          {/* The page's title: on a phone the header's crumb doesn't show. */}
+          <div>
+            <h1 className="text-2xl font-semibold tracking-[-0.04em]">Account</h1>
+            <p className="text-[13px] text-muted">{user.admin ? "How you sign in, your sessions and your data, then this install's people and sign-in rules." : "How you sign in, your sessions and your data."}</p>
+          </div>
           <Profile user={user} onChange={setUser} />
           <Methods user={user} />
           <TwoFactor user={user} onChange={reload} />
@@ -91,7 +96,6 @@ export function AccountPage() {
           <PreviewMail />
           <RecentActivity me={user.id} />
           <YourData handle={user.handle} />
-          <DeleteAccount user={user} />
           {user.admin && <Resets me={user.id} />}
           {user.admin && <Users me={user.id} />}
           {user.admin && (
@@ -102,6 +106,8 @@ export function AccountPage() {
           {user.admin && <HardwareKeys />}
           {user.admin && <EveryoneSecondFactor />}
           {user.admin && <Networks />}
+          {/* Last, after an admin's sections too: the one that can't be undone. */}
+          <DeleteAccount user={user} />
         </div>
       )}
     </AppShell>
@@ -124,7 +130,7 @@ function Profile({ user, onChange }: { user: User; onChange: (u: User) => void }
           <div>
             <span className="text-subtle">Email</span> {user.email}{" "}
             {!moving && (
-              <button onClick={() => setMoving(true)} className="ml-1 text-accent hover:underline">
+              <button onClick={() => setMoving(true)} className="ml-1 min-h-6 text-accent hover:underline">
                 Change
               </button>
             )}
@@ -514,8 +520,8 @@ function Passkeys() {
             </div>
           ))
         )}
-        <div className="flex items-center gap-3 border-t border-line px-4 py-3 first:border-t-0">
-          <button disabled={busy || on === null} onClick={add} className={primary}>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-line px-4 py-3 first:border-t-0">
+          <button disabled={busy || on === null} onClick={add} className={`${primary} shrink-0 whitespace-nowrap`}>
             Add a passkey
           </button>
           <span className="text-[11.5px] text-subtle">{list?.length ? "With one, you can skip the authenticator app's code too." : "Your browser or phone keeps it, synced if you use iCloud Keychain or Google Password Manager."}</span>
