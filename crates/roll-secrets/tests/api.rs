@@ -3231,6 +3231,30 @@ async fn values_are_sealed_for_services_and_never_appear_in_the_audit_log() {
     assert_eq!((r["items"][0]["key"].as_str(), r["items"][0]["what"][0].as_str()), (Some("PORT"), Some("deleted")));
 }
 
+/// A P-256 seal key (`roll-seal-v2-p256`, what a FIPS build seals with) gets a `v: 2` box that
+/// opens only with that key, for what was asked; a key of neither format is refused before
+/// anything is read.
+#[tokio::test]
+async fn a_resolve_sealed_to_a_p256_key_opens_with_it() {
+    let api = Api::new().await;
+    api.ok(Method::POST, "/environments/production/import", Some(json!({ "dotenv": "STRIPE_KEY=sk_live_123\n" }))).await;
+    let sk = [7u8; 32];
+    let public = roll_secrets::crypto::public_key_in(roll_secrets::crypto::SealFormat::P256, &sk);
+    let r = api.ok(Method::POST, "/environments/production/resolve", Some(json!({ "consumer": "app:web", "path": "/", "seal_to": public, "seal_version": 2 }))).await;
+    assert!(!r.to_string().contains("sk_live_123"));
+    assert_eq!(r["context"], format!("roll-secrets:v2:{}:production:/:app:web", api.project));
+    let sealed: roll_secrets::crypto::Sealed = serde_json::from_value(r["sealed"].clone()).unwrap();
+    assert_eq!((sealed.v, sealed.epk.len()), (2, 87));
+    let plain = roll_secrets::crypto::open_sealed(&sk, r["context"].as_str().unwrap(), &sealed).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&plain).unwrap()["STRIPE_KEY"], "sk_live_123");
+    assert!(roll_secrets::crypto::open_sealed(&[8u8; 32], r["context"].as_str().unwrap(), &sealed).is_err(), "another key");
+    // A compressed point is neither format: refused, and nothing was read for it.
+    let (status, _) = api.call(Method::POST, "/environments/production/resolve", Some(json!({ "consumer": "app:web", "seal_to": &public[..44] }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let audit = api.ok(Method::GET, "/audit", None).await;
+    assert_eq!(audit.as_array().unwrap().iter().filter(|a| a["action"] == "secrets.resolve").count(), 1);
+}
+
 #[tokio::test]
 async fn nothing_reaches_an_environment_its_caller_cannot_read() {
     let api = Api::new().await;

@@ -38,7 +38,7 @@ String dotenv = c.export("production", "", "dotenv");
 Values written = c.values("production", "", true, false);              // ?resolve=false
 
 // What a running service gets, sealed to a key only this process holds.
-SealKey key = SealKey.generate();
+SealKey key = SealKey.generate(); // SealKey.generate(true): P-256, for a FIPS build of rolld
 v = c.resolveSealed("production", "", "app:web", key);
 
 // Reload when the environment changes (a long poll: within a second or two); each dynamic
@@ -92,6 +92,12 @@ are left out and named in `dynamic()`).
 
 Spring Boot apps import an environment with one line instead (`spring.config.import=roll-secrets:production/api`):
 see `sdk/java/secrets-spring`.
+
+A sealed resolve's key is X25519 (`roll-seal-v1`) unless `SealKey.generate(true)` makes a P-256
+one (`roll-seal-v2-p256`), which a FIPS build of rolld needs (it refuses X25519); `open` opens
+either box, each only with a key of its curve (docs/secrets.md, "Sealed boxes"). A saved P-256 key
+comes back with `SealKey.fromP256(scalar, publicKey)`: the JDK can't derive the public key, so it
+is given and checked.
 
 Tests: `mvn -B -q test` here (CI's `java` job), or without Java installed:
 `docker run --rm -v "$PWD":/src -w /src maven:3.9-eclipse-temurin-17 mvn -B -q test`.
