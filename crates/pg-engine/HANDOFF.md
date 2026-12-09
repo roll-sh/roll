@@ -29767,6 +29767,90 @@ rounds, `power_cut_at_every_point` and `power_cut_after_a_full_disk_at_every_poi
 count's walk is ~144 instructions a row in `run_rows_to` (n36, Intel PT) for an 8-byte value: varint decodes of shared / unshared /
 value length, the visibility test, the batch push (32 key bytes and a 16-byte entry a row).
 
+## Analytic CPU, round 35: a batch's keys sorted as numbers; two levers measured and dropped (agent 360)
+
+BENCH "Analytic CPU, round 35" has the tables. Measured on origin's `b83a346ff4`, handed in as `cand/a360-16` on
+`c889303f2a`. Between them landed agent 362's sequential scan batches for aggregations, agent 361's parallel aggregate
+startup, equivalence-class and ordered-grouping work, agent 356's format-5 unique index entries and agent 351's
+insertion-target, lock and name-lookup tests; none of them changes `exec/lookup.rs`.
+
+Round 34's design note found where TPC-H q05 spends its instructions when it runs PostgreSQL's parallel tree (agent
+361's held par_alt patch): `Lookup::batch` 79.6%, of it `multi_get` 46% and its row keys' sort ~7.5% (quicksort,
+ipnsort, insertion and drift sorts), `EntryWalk::range` 14.4%, `Block::read` 6.6%, the fetched rows' filter 4.9%.
+This round took three levers from it, each measured on its own against the base.
+
+**What changed: a batch's keys sorted as numbers** (`exec/lookup.rs`: `packed_sort`, `PACK_MIN`, `BatchBufs::packs`).
+
+- `Lookup::batch` sorts a batch's outer index keys, and the multi-get its entries' row keys, before reading. Keys of
+  one length of 16 to 32 bytes were sorted as their places in `order` by a pair of words each (`span_words`): every
+  comparison loaded two pairs through `words`.
+- A batch's keys mostly differ in a few bytes (an `o_orderkey`'s, a `ps_partkey`'s). `packed_sort` finds the bytes
+  that differ (an OR of XORs against the first key, in both words). When they and a place's bits fit in a u64, it
+  sorts those numbers: the same order, equal keys in their places' order (a stable sort's). Otherwise the sort by
+  words runs as before.
+- It packs only an out-of-order batch of `PACK_MIN` (32) keys or more. A batch already in order is found first, by a
+  pass that does nothing else and stops at the first key out of order. While gathering the differing bytes it checks
+  every 8 keys whether they still fit, and leaves a batch that can't be packed to the sort by words at once (the
+  bytes only grow, so that answer is the whole pass's).
+- Its forms, each measured against the base (the 22 on the serial tree unless named):
+  1. packing every batch: q07 / q08 / q09 -1.3% / -1.2% / -1.5%, but q20 +0.78%, q03 +0.65%, q05 +0.36%, q02
+     +0.31%, q11 +0.30%;
+  2. leaving a batch already in order (found in the pass that gathered the differing bytes): q20 +0.50%, q03
+     +0.54%;
+  3. leaving batches under 32 keys to the sort (an insertion sort there): q20 +0.10%, q03 still +0.53% (the
+     parallel tree: q05 -2.76%, q03 +0.54%). q03's batches, orders looked up from lineitem's rows in key order, are
+     all in order; the pass that also gathered the differing bytes took 12 instructions a key where the sort's own
+     check takes 7 (39.8 M a run against 22.7 M, perf record of 40 runs);
+  4. the in-order check a pass of its own: no query above +0.15% on either tree; q05 -3.49% on the parallel tree.
+     lsm-states' `keyed_single_io` (an index-only join of lineitem to partsupp's two-column key) +0.24% / +0.29%:
+     its batches are out of order and differ in too many bytes, and the gathering pass ran over every key before
+     declining (~25 instructions a key);
+  5. declining after the 8 keys that show it (the hand-in): `keyed_single_io` +0.04% / -0.03%.
+
+**Tried and dropped.**
+
+- **L3, a stored row's filter keeping no column places** (`StoredCmps::passes_any` const-generic over the places it
+  keeps; 128 zeroed bytes a filtered row, 0.26% of q05 on the parallel tree). The 22 -0.01%, no query beyond ±0.23% (q21
+  +0.21%, q13 -0.23%).
+- **L2, a block entry's few new key bytes copied as an array** (`sst::extend_short` as a match on 0-4 bytes; agent 352
+  OK'd it with code-size gates). The 22 -0.01%, no query beyond ±0.24% (q11 -0.24%, q03 +0.08% the most up). LLVM put
+  the new body out of line (a 471-byte `extend_short`, two callers), and `Block::read` called it for every entry (1,297
+  -> 1,008 bytes), which agent 352's gate forbids.
+
+**Tests.** `packed_sort_is_the_sort_by_words`: 3,000 random batches of every key length it takes, 1 to 300 keys whose
+varying bytes are a run of 1 to 12 at any place, with repeats, a third already in order, every other place left out in
+half of them; the order against the sort by words, and `order` untouched where it declines.
+
+**Measured** (BENCH has the tables; plain dist builds, the arms alternated in both orders; hashes equal in every pass):
+
+- **PostgreSQL's parallel tree** (agent 361's held patch on both arms, local only): q05 2.0707 -> 2.0006 G
+  (-3.39%), q07 -1.86%, q08 -1.42%, q09 -1.55%, q19 -0.50%; the 22 65.514 -> 65.290 G (-0.34%); no query above
+  +0.16%. 5 runs a window: q05 -3.40%, q20 +0.11% (the most).
+- **The serial tree:** q07 -1.87%, q08 -1.24%, q09 -1.56%, q19 -0.59%, q05 -0.07%; the 22 65.360 -> 65.190 G
+  (-0.26%). q20 +0.20% on the passes, +0.13% on 5 runs a window (the most).
+- **Keyed reads** (form 4, the same code for these reads; lsm-states also with form 5):
+  - pgbench S8 point selects and the 100- / 1,000-row range reads: inside the spread one binary shows run to run
+    (2-6%); they don't reach `Lookup::batch`.
+  - l0probe: every point and range cell within ±0.3% on two runs an arm (point_cold, the noisy one, apart).
+  - lsm-states tpch (states a and b, two runs an arm), form 5: the 22 -0.30% / -0.26%, q07 / q08 / q09 as on the
+    passes, the keyed forms within ±0.08%. q13 +0.42% in state b, one run +0.7% and its pair +0.15%: q13's own
+    spread; it doesn't reach the sort.
+- **Checks:** `crash-binary.py` seeds 1-3 and `--power drop` seed 1 against c20l1e: ok. `quick-check.sh` with
+  `QC_CHECKED=1` on this head: see the hand-in report.
+
+**Thread placement.** The gate counts every thread's user instructions, so it can't see where work runs. q05 on the
+parallel tree runs 0.137 G on the session thread and 1.947 G in the scan workers (round 34's design note); this
+round's saving is in the workers' `multi_get`.
+
+**Left.**
+
+- **(a) A batched hash join's probe in the scan's workers** (next). `probe_stage` refuses a batched table; a
+  worker can probe batch 0 and append the other batches' rows to the same file per batch, as the serial join does,
+  so temp_files / temp_bytes / log_temp_files stay PostgreSQL's.
+- **q05 on the parallel tree:** `EntryWalk::range` 14.4% and `Block::read` 6.6% are the key decode itself; the
+  multi-get's walk (`seek_from`, `head_word`) ~8%.
+- **par_alt C** (agent 361's held tree) is handed in after this round, measured again.
+
 ## Analytic CPU, round 34: spilled rows decoded in line; a batched join's outer rows decoded into one vector (agent 360)
 
 BENCH "Analytic CPU, round 34" has the tables. The cells are agent 362's join (round 32's), at work_mem 4 MB (8
