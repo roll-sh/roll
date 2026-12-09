@@ -2062,6 +2062,30 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## A transaction's locks released without sorting their keys (2026-12-09, agent 351)
+
+HANDOFF "A transaction's locks released without sorting their keys" has the change and the
+standard it is judged by. Plain dist builds, lane A:
+- **b36**: `a17f156bfc`.
+- **n70**: `d0aacf78d1` on it.
+
+Exact connection-thread instructions a transaction:
+
+| | runs (B/N/N/B) | means | foreign cores |
+|---|---|---|---|
+| 32 clients, 480,000 seeded | b36 264,887, n70 265,909, n70 268,625, b36 266,779 | b36 265,833, n70 267,267 | 2.3-2.9 |
+| 1 client, 40,000 | b36 336,397, n70 347,953, n70 347,520, b36 340,019 | b36 338,208, n70 347,737 | n70 3.2-3.3, b36 2.5-2.9 |
+| 1 client again (twice) | b36 343,781 / 337,129 / 339,658 / 339,645; n70 338,097 / 335,381 / 346,926 / 336,966 | b36 340,053, n70 339,343 | 2.7-3.0 |
+
+LBR, a transaction (32 clients 160,000; 1 client 40,000):
+
+| | 32: b36 | n70 | 1: b36 | n70 |
+|---|---:|---:|---:|---:|
+| `TxnState::release_locks` | 4,850 | 3,550 | 4,600 | 3,525 |
+| of it the key sort | 1,200 | 0 | 925 | 0 |
+| `IdleRead` | | | 58,425 | 60,125 |
+| profiled run, connection threads | 261,505 | 260,023 | 352,685 | 354,939 |
+
 ## A statement's names kept by the session (2026-12-09, agent 351)
 
 HANDOFF "A statement's names kept by the session, measured and dropped" has the change and why.

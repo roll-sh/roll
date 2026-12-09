@@ -10638,6 +10638,63 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## A transaction's locks released without sorting their keys (agent 351)
+
+`cand/a351-37`: one code commit on origin's `c889303f2a` and this section. Measured as `d0aacf78d1`
+on `a17f156bfc` (the same change; nothing between touches `txn/`). BENCH "A transaction's locks
+released without sorting their keys" has the runs.
+
+**What changed.**
+- `TxnState::release_locks` collected the keys of the heavyweight locks the transaction held and
+  sorted and deduplicated them: a key held in two modes (AccessShare and RowExclusive on a table
+  read, then updated) is in `locks_held` once for each.
+- The sort, an insertion sort of `SmallVec` keys, was 1.2k instructions a TPC-B transaction (LBR,
+  32 clients). The dedup was there only for keys held in more than one mode.
+- They go:
+  - `LockManager::release_with_rows` removes all of an owner's holds of a key at the key's first
+    occurrence (`holds.retain(|h| h.owner != owner)`) and finds none at the next;
+  - `wakeup` grants only what no longer conflicts, so calling it again changes nothing.
+- The keys are still gathered before the lock manager's mutex is taken, so its critical section
+  is unchanged.
+
+**Standard** (the coordinator's, for levers below the pairs' resolution):
+- The changed function's attributed instructions drop by about the expected amount.
+- Nothing else attributed rises beyond its own spread (two base profiles against each other).
+- The four-run pairs read level or better.
+
+**Results** (b36 = `a17f156bfc`, n70 = `d0aacf78d1`; exact connection-thread instructions a
+transaction; LBR one sample ≈ 25 instructions a transaction):
+- **`release_locks`:**
+  - 4,850 → 3,550 at 32 clients (the sort 1,200 → 0, its own work +300);
+  - 4,600 → 3,525 at 1 client.
+- **Other functions:** the largest rise at 32 clients is `mi_malloc_aligned` +1,000, inside
+  b36's own spread between two profiles (+1,375). At 1 client, `IdleRead` +1.7k under the same
+  foreign load: polling, not this change.
+- **Pairs, 32 clients (480,000 seeded):** b36 264,887 / 266,779, n70 265,909 / 268,625 (+1.4k on
+  the means, inside the arms' 1.9k / 2.7k).
+- **Pairs, 1 client (40,000):**
+  - The first B/N/N/B read +9.5k: n70 ran at 3.2-3.3 foreign cores, b36 at 2.5-2.9, and the
+    idle reads' polling follows that load.
+  - Repeated twice at even load (2.7-3.0): b36 340,053 and n70 339,343 on the means (−0.7k).
+
+**Test** (`tests/isolation/specs/roll-release-two-modes.spec`, against PostgreSQL 18.6, 2
+permutations, 23 of 23 steps):
+- A transaction holds a table in AccessShare and RowExclusive, takes RowExclusive again in a
+  released savepoint, and takes SHARE in a savepoint it rolls back.
+- At COMMIT, a waiting AccessExclusive gets the lock. At ROLLBACK, a waiting SHARE (which
+  conflicts with RowExclusive alone) gets it.
+- pg_locks then shows none of the first transaction's locks.
+
+Verification (on the measured code, `d0aacf78d1`'s change at `e4448538b9`):
+- the spec against 18.6 (above);
+- `cargo test --lib txn::` 8 of 8, and `compact_locks` 4 of 4;
+- clippy: no warning in `txn/`.
+
+The train runs regress, the whole isolation suite with the engine's own specs, and the rest.
+
+**Lines replaced** (for the push guard): in `txn/mod.rs`, the sort, the dedup and their comment
+(2026-11-12 and 2026-10-25); in `txn/locks.rs`, one doc line (2026-10-25). None is recent.
+
 ## A statement's names kept by the session, measured and dropped; name resolution kept as a golden (agent 351)
 
 `cand/a351-35`: the golden `a351_exec_names` and this section. No engine code.
