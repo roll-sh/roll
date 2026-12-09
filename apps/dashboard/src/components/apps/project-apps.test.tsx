@@ -23,7 +23,7 @@ describe("ProjectApps", () => {
     expect(await screen.findByText(/Only roll's admins manage shop's services for now/)).toBeInTheDocument();
     expect(screen.getByText("Notifications")).toBeInTheDocument();
     expect(screen.queryByText("Log drains")).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Add" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Add/ })).not.toBeInTheDocument();
     expect(screen.queryByText(/couldn't be read/)).not.toBeInTheDocument();
   });
 });
