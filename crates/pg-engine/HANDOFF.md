@@ -10638,6 +10638,69 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## A statement's names kept by the session, measured and dropped; name resolution kept as a golden (agent 351)
+
+`cand/a351-33`: the golden `a351_exec_names` and this section, on `cand/a351-31`. No engine code.
+BENCH "A statement's names kept by the session" has the runs.
+
+**What was tried** (`6f00caf4ec`, branch `a351-32`). TPC-B's connection threads spend about 4.3k
+instructions a transaction in `ExecCtx::with_search_path` and 2.0k in the context's drop (32
+clients, LBR).
+- The lever kept the last statement's usable search path, its role and its `CatalogNames` in the
+  session (`exec_names`). They were used again while four things stayed the same:
+  - the catalog and the path asked for, both held in the memo, so neither address could be
+    reused;
+  - the settings generation (SET search_path, ROLE, SESSION AUTHORIZATION);
+  - the SECURITY DEFINER role.
+- At a transaction's end the memo was dropped if the database's catalog had moved on
+  (`forget_stale_names`).
+- **Memory it pinned:** an idle session kept at most one old catalog version, the one current at
+  its last transaction's end, until its next message.
+  - Measured with a 200-table schema (10 columns, a primary key and one index each) and 90 idle
+    sessions, each pinning a different version (`~/.cache/a351/probes/pinmem.py`): 1.45-1.58 MB
+    of growth against 0.81 MB on base. That is about 7-9 KB a version, since only what a DDL
+    changed is unique to it.
+  - Worst case: about 8 KB per idle session for such a schema.
+
+**Why it gained nothing worth keeping.**
+- `usable_path` was already memoized. What it cost (0.6-0.9k) was finding the role, superuser
+  and database owner. The new check (a settings borrow and generation, a definer borrow, two
+  pointer compares) costs about 0.3k.
+- The `CatalogNames` allocation was a small part of `with_search_path`'s allocations: the
+  context's two `Rc`s (TempCleanup, txn_time) stay.
+- The changed functions:
+
+  | | 32 clients | 1 client |
+  |---|---:|---:|
+  | net change in the changed functions | −1.1k | +0.05k |
+
+  That is a few hundred instructions at most, below the ~1.5k expected, so not worth a pinned
+  catalog per idle session.
+
+**Kept: golden `a351_exec_names`** (PostgreSQL 18.6). It checks which table an unqualified name
+finds as each of these changes:
+- SET and SET LOCAL search_path;
+- SET ROLE, and SET LOCAL ROLE rolled back (a schema the role may not use is left out of the path);
+- SET SESSION AUTHORIZATION;
+- a SECURITY DEFINER function's entry and exit, with and without its own SET search_path;
+- a table created in an earlier schema of the path, in a transaction that rolls back, committed,
+  then dropped, read as a table and as a regclass;
+- USAGE on a schema granted to the role, then revoked.
+
+Base matches it. With the lever's catalog check removed it failed: `'t'::regclass` read the old
+catalog's `CatalogNames` after `CREATE TABLE` in the same transaction. Without the regclass
+reads it passed, because table lookups use the transaction's catalog and a committed change
+rebuilds the session's path.
+
+Verification:
+- The golden through golden, golden_wire and golden_shuffled on this candidate's code (no engine
+  code): 3 of 3.
+- Recorded from 18.6. The lever (`71be6fac80`'s code) matched it, and the lever without its catalog
+  check failed it.
+- No Rust file changed, so clippy finds nothing new. The train runs the rest.
+
+**Lines replaced** (for the push guard): none; lines are only added.
+
 ## Relation locks found without hashing, measured and dropped; pg_locks after each release kept as a golden (agent 351)
 
 `cand/a351-31`: the golden `a351_rel_locks` and this section, on `cand/a351-28b`. No engine code.

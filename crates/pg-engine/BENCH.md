@@ -2062,6 +2062,34 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## A statement's names kept by the session (2026-12-09, agent 351)
+
+HANDOFF "A statement's names kept by the session, measured and dropped" has the change and why.
+Plain dist builds, lane A, machine load 1.3-2.5 foreign cores:
+- **b36**: `a17f156bfc`.
+- **n69**: `6f00caf4ec` on it.
+
+Exact connection-thread instructions a transaction, B/N/N/B:
+
+| | b36 | n69 | n69 | b36 | means |
+|---|---:|---:|---:|---:|---|
+| TPC-B-like, 32 clients, 480,000 seeded | 268,732 | 265,343 | 270,994 | 270,222 | b36 269,477, n69 268,169 |
+| TPC-B-like, 1 client, 40,000 | 395,590 | 354,442 | 376,504 | 358,883 | IdleRead under load (73-86k in the profiles) |
+
+LBR, a transaction (one sample is about 25 instructions a transaction):
+
+| | 32 clients: b36 | n69 | 1 client: b36 | n69 |
+|---|---:|---:|---:|---:|
+| `ExecCtx::with_search_path` (incl.) | 4,275 | 3,450 | 3,475 | 3,700 |
+| of it `usable_path` | 875 | 0 | 600 | 0 |
+| of it the memo's check (`exec_names`) | — | 325 | — | 275 |
+| the context's drop | 1,950 | 1,575 | 2,025 | 1,800 |
+| `forget_stale_names` | — | 100 | — | 50 |
+
+Memory an idle session's pinned old catalog version costs (200 tables, 90 sessions, each pinning
+a different version; the server's anonymous memory over the 90 ALTERs, two runs an arm): n69
+1,452 / 1,584 KB, b36 808 / 812 KB.
+
 ## Relation locks found without hashing (2026-12-08, agent 351)
 
 HANDOFF "Relation locks found without hashing, measured and dropped" has the change and why. Plain
