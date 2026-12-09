@@ -28206,6 +28206,10 @@ Tests:
   each round and once between a commit's inserts and its trims (`BETWEEN_INSERT_AND_TRIM`); 600
   versions of 200 keys trimmed once and never searched again; the flushed L0 file's entries equal to
   those of a run that prunes by searching (`PLAIN_TRIMS`); every value freed once the store drops.
+  Both runs must make the same trims: the reader scans under the held list's lock (a released
+  snapshot isn't read on, since a scan's slot holds the gc horizon back as a pin does) and the store
+  runs no background flush or compaction. Before that, a checked-build train run under load kept one
+  more version of each of the tail's 200 keys in one run (1,022 entries against 822; cand/a352-24).
 - `vendor/crossbeam-skiplist/tests/roll.rs`: eight threads marking at every height, removing with a
   search and reading through `RefRange`, `iter` and `lower_bound`; a tail trimmed once, iterated; every
   survivor read back, every value freed with the list's own `Collector` dropped. It fails with 0.1.3's
