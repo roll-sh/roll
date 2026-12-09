@@ -2062,6 +2062,72 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## The flush thread: L0 files written with LZ4 (2026-12-09, agent 351)
+
+HANDOFF "The flush thread: L0 files written with LZ4" has the change. Plain dist builds:
+- **b37**: `d39153837a`.
+- **n72**: `1061c13a1e` on it (L0 written with LZ4, its rules counting four fifths of L0's bytes).
+
+### TPC-B-like (B/N/N/B; exact instructions a transaction; peak disk sampled every 2 s)
+
+| | b37 | n72 | n72 | b37 |
+|---|---:|---:|---:|---:|
+| 32 clients, 480,000 seeded: flush thread | 38,154 | 29,385 | 29,772 | 42,936 |
+| connection threads | 271,884 | 269,608 | 270,164 | 271,738 |
+| tps | 7,783 | 8,113 | 7,655 | 7,615 |
+| bytes written a transaction | 4,972 | 5,211 | 5,138 | 5,178 |
+| peak disk MB | 133 | 147 | 132 | 139 |
+| peak anon MB | 725.9 | 640.8 | 696.0 | 733.5 |
+| compactions | 1 | 1 | 1 | 1 |
+| 1 client, 40,000: flush thread | 13,521 | 9,102 | 8,970 | 13,312 |
+| connection threads | 368,723 | 352,721 | 357,242 | 363,954 |
+| tps | 2,938 | 2,992 | 3,124 | 3,005 |
+| bytes written a transaction | 9,383 | 9,414 | 9,380 | 9,325 |
+| peak anon MB | 561.0 | 569.8 | 504.5 | 568.5 |
+
+LBR, 32 clients, 480,000 (the flush thread on the lane's CPUs, a transaction):
+
+| | b37 | n72 |
+|---|---:|---:|
+| memtable flush | 8,525 (zstd 5,808) | 4,683 (LZ4 2,042) |
+| L0's merge | 8,200 (compress 3,275, decompress 1,108) | 3,867 (compress 850) |
+| compaction into L1 | 17,108 (zstd 8,208) | 16,717 (zstd 7,792) |
+| connection threads' decompression | 3,067 | 1,892 |
+
+A discarded first pass (m148, L0's bytes counted whole) put n71's flush thread at 45,858 against
+b37's 38,348: two compactions against one (the merge declined at 35.1 MB of L0 against 32.4 of
+L1). Crash-binary runs overlapped that pass.
+
+### LZ4 / zstd (no dictionary, level 1), every block of a kept store (`l0_codec_ratio`)
+
+| store (b37) | blocks | raw MB | zstd MB | LZ4 MB | LZ4 / zstd |
+|---|---:|---:|---:|---:|---:|
+| TPC-B, 32 clients, 160,000 | 78,361 | 429.6 | 52.8 | 82.5 | 1.564 |
+| TPC-H SF 0.1 | 36,923 | 155.0 | 66.1 | 85.0 | 1.285 |
+| the bulk script to VACUUM | 25,499 | 114.6 | 41.8 | 60.3 | 1.444 |
+
+TPC-B's L0 files themselves (the server's merged-L0 log): 17.54 MB (LZ4) against 13.96 (zstd), 1.26.
+
+### Reads, TPC-H and the bulk script
+
+- **l0probe** (lane B; user instructions a read, b37 / n72 two runs each), the L0-file phase:
+  point 33,021 / 33,117 against 33,010 / 33,019; range100 270,977 / 270,591 against
+  270,633 / 270,485; range1k 1,710,832 / 1,710,698 against 1,710,930 / 1,711,175. The memtable
+  and nothing-above phases, and the cold point selects, are within 0.3% too.
+- **TPC-H SF 0.1, the 22 once** (G, B/N/N/B):
+  - plain: 11.3946 / 11.3898 / 11.3963 / 11.3941;
+  - with `ROLL_COLBLOCKS=1`: 11.4923 / 11.4366 / 11.4458 / 11.4316.
+  - Hashes equal.
+- **The bulk script with `ROLL_COLBLOCKS=1`** (G a step, b37 / n72 two runs each):
+  - copy_in 6.285 / 6.285;
+  - create_index 2.211-2.228 / 2.229-2.250;
+  - update_half 9.742-9.748 / 9.742;
+  - delete_quarter 4.288 / 4.288;
+  - copy_pk 17.810-17.815 / 17.802-17.805;
+  - copy_sx 12.612-12.616 / 12.611-12.612;
+  - the rest equal.
+  - Bytes written equal, but for one n72 copy_pk (116 MB against 52).
+
 ## A transaction's locks released without sorting their keys (2026-12-09, agent 351)
 
 HANDOFF "A transaction's locks released without sorting their keys" has the change and the
@@ -3718,6 +3784,65 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## An index under a key's own collation for a DISTINCT and a grouping; what an Index Only Scan through a whole index costs (2026-12-09, agent 361)
+
+HANDOFF "An index under a key's own collation orders a grouping and a DISTINCT; one under another collation
+doesn't" has the change. Plain dist builds (`tools/dist.sh`): **b44** = `e957b7976f` (cand/a361-22's head),
+**n45** = `7d5c4a9ee9` (the change on it; cand/a361-23 is the same patch on origin `9a392ee3f4`).
+
+`a361c_t`: 300,000 rows of `(id, y, k, m)`: `y` an md5 text (all distinct) and `k` a text of 1,000 values,
+both of "en-x-icu"; `m` an int of 1,000 values; an index on each; VACUUM ANALYZE (Heap Fetches: 0 in both
+servers). No workers, hashing off, work_mem 256MB. M user instructions of the server a statement (`pinstr.sh`,
+perf stat around three runs; two server starts an arm).
+
+| | PostgreSQL 18.6 | b44 | n45 |
+|---|---|---|---|
+| `SELECT DISTINCT y` | 467.1 | 4,286.3, 4,286.3 | 1,967.5, 1,926.3 (-55%) |
+| `SELECT DISTINCT k` | 222.4 | 2,049.0, 2,063.6 | 2,054.0, 2,037.9 |
+| `SELECT k, count(*) ... GROUP BY k` | 258.7 | 2,144.5, 2,159.2 | 2,145.4, 2,128.2 |
+| `SELECT m, count(*) ... GROUP BY m` | 202.8 | 2,064.8, 2,080.4 | 2,068.1, 2,051.0 |
+| `SELECT DISTINCT m` | 166.6 | 1,936.2, 1,950.7 | 1,942.9, 1,925.8 |
+
+`DISTINCT y` is the one statement of the five whose plan changes: b44 sorts a Seq Scan (the index's order
+wasn't the DISTINCT's, and the scan of the wide index isn't the cheapest input either), n45 has PostgreSQL's
+Unique over the Index Only Scan, costs equal (0.42..6266.42 for the `k` twin; all six plans of
+`dc-explain2.sql` equal PostgreSQL's with costs in both builds). The other four read the Index Only Scan in
+both builds: for `k` b44 took it as the cheapest input of its sort and EXPLAIN showed its order as the
+Unique's. They are level between the builds (a server start's level is 0.7% wide here).
+
+### An Index Only Scan through a whole index: about 6,700 instructions a row, ten times PostgreSQL's
+
+Read off the table above and its twins with index scans off (n43 = cand/a361-22 before its rebase, the same
+code on this path as b44):
+
+| | PostgreSQL 18.6 | roll |
+|---|---|---|
+| `GROUP BY m`, Index Only Scan (both planners' choice) | 202.8 | 2,054 |
+| `GROUP BY m`, index scans off (Seq Scan, Sort) | 381.8 | 275.8 |
+| `SELECT DISTINCT m`, Index Only Scan (both planners' choice) | 166.6 | 1,926 |
+| `SELECT DISTINCT m`, index scans off | 345.2 | 566.7 |
+| `GROUP BY k` (ICU text), index scans off | | 293.2 |
+
+The plan both planners pick runs 7.4 times roll's own Seq Scan run for the grouping and 3.4 times for the
+DISTINCT; in PostgreSQL it is the cheaper of the two. (2,054 - about 30 for the grouping) / 300,000 rows is
+about 6,700 instructions a row of the scan against about 600 in PostgreSQL. EXPLAIN (ANALYZE) shows the tree
+run as shown, Heap Fetches: 0. Not this candidate's (int and text keys alike, before and after it): routed to
+agent 352 by the coordinator. Setup and statements: `~/.cache/a361/dc-setup.sql`, `pi-dmg.sql`,
+`pi-dmg-seq.sql`, `pi-dmd.sql`, `pi-dmd-seq.sql`.
+
+### Level checks, b44 / n45
+
+TPC-H SF1, the 22 (lane C, two passes each; hashes equal in every pass; the 582 plan lines of EXPLAIN with
+costs all the same): 65.157 -> 65.169 G (+0.02%); the largest moves q11 +0.13%, q10 +0.12%, q13 +0.11%, q14
++0.08%, q02 +0.07% (two passes: inside those queries' pass-to-pass spread, BENCH's sections before). The
+default-collation sorts of the section below: a sorted DISTINCT over 1,000,000 texts 5,875.9 and 5,875.6 ->
+5,875.75 and 5,875.73; a UNION of two sets of 500,000 11,267.9 -> 11,267.7 and 11,267.8. Point select,
+pipelined (instructions a statement, five readings): prepared 25,821 to 25,824 -> 25,824 to 25,828; planned
+each time 43,156 to 43,158 -> 43,154 to 43,158 (43,078 once). Agent 362's join (M instructions, four
+readings): no workers 8,256.0 to 8,256.4 (8,262.6 once) -> 8,256.1 to 8,256.5 (8,262.7 once); two workers,
+work_mem 4MB 6,970.3 to 6,972.4 -> 6,970.8 to 6,972.4; two workers, 1MB 7,125.9 to 7,127.8 -> 7,125.7 to
+7,127.6.
+
 ## A sorted DISTINCT's and a set operation's sorts under their columns' collations: the default path level (2026-12-09, agent 361)
 
 HANDOFF "A sorted DISTINCT's and a set operation's sorts order each column under its collation" has the
@@ -4760,6 +4885,54 @@ instructions a statement (the mean of the two passes):
 The point cells take no range step; their spread is each arm's own (l0mem point's b108 passes are 34,427 and 33,620).
 none/point_cold (a cold first read) is 67,472 -> 49,458 in both of n108's passes: no range step either, so not this
 change's.
+
+## A hot key's commit marks the versions its chain drops: TPC-B and the commit path (2026-12-09, agent 352)
+
+HANDOFF "A hot key's commit marks the versions its chain drops where its new version lies" has what
+changed. Plain dist builds (`tools/dist.sh`) on origin `99bfd432a8`: **b107** = origin, **n107** = the
+one-level-only variant (`4d0ea0d180`, dropped), **n107f** = this candidate's code (`b78fcebc86`; replayed
+onto origin `717eedf7dc`, after cand/a352-21, with the same lines but the drop's port moved onto raw
+pointers, a free path no transaction meets). Both changed builds carry cand/a352-21's `RefRange` fix. TPC-B
+(`pgbench -M prepared`, scale 32, `-c enable_seqscan=off`), lane A, user instructions a transaction
+counted exactly per thread; `commit_grouped`'s and the trims' (`apply_hot` + `trim_after`) shares from
+an LBR call graph of the same run (inclusive, `-c 1000003`), times the run's total.
+
+32 clients, 160,000 warmed + 480,000 counted. meas107, B / H / F / F / H / B (origin's second run
+recorded no samples):
+
+| run | a transaction | `commit_grouped` | the trims |
+|---|---:|---:|---:|
+| b107 | 330,264 | 28,964 (8.77%) | 6,374 |
+| n107 | 327,528 | 28,429 | 5,437 |
+| n107f | 321,794 | 26,516 (8.24%) | 3,958 |
+| n107f | 322,319 | 26,688 | 3,932 |
+| n107 | 324,653 | 29,219 | 6,428 |
+| b107 | 318,718 | - | - |
+
+meas107b, B / F / F / B (its shares higher on both arms; foreign load 4.3-5.3 cores):
+
+| run | a transaction | `commit_grouped` | the trims |
+|---|---:|---:|---:|
+| b107 | 318,144 | 29,842 (9.38%) | 7,890 |
+| n107f | 316,829 | 26,899 | 4,689 |
+| n107f | 313,091 | 27,333 | 5,385 |
+| b107 | 324,572 | 28,335 | 6,199 |
+
+1 client, 20,000 warmed + 60,000 counted, meas107c, B / F / F / B:
+
+| run | a transaction | `commit_grouped` | the trims |
+|---|---:|---:|---:|
+| b107 | 372,112 | 30,402 | 7,219 |
+| n107f | 367,726 | 26,697 | 3,677 |
+| n107f | 355,794 | 26,613 | 3,700 |
+| b107 | 365,599 | 31,222 | 7,385 |
+
+`commit_grouped`, the commit lock's path: 28.3-29.8k a transaction on origin, 26.5-27.3k with marks, no
+overlap in seven profiles at 32 clients, -7 to -8%; at one client 30.4/31.2k -> 26.7/26.6k, -14%. A
+transaction's total: -0.75% (meas107's means, 324,491 -> 322,056) and -1.99% (meas107b's, 321,358 ->
+314,960) at 32 clients, -1.92% at one; origin's own runs spread 3.6% (contention: the totals moved with
+the lane's load over the session, 1,394 to 4,417 tps), so the totals' ranges overlap. The one-level
+variant: 327,528 / 324,653, its trims 5.4k / 6.4k against origin's 6.4k, no clear win.
 
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
@@ -9077,6 +9250,41 @@ Exact counts with format 5 (three runs each, alternating, G): q11 r31 1.6362, 1.
 17,618; `roll-flush` 20,906 / 27,051. In `roll-flush`: `encode_in` 0 / 3,562, `rows_into` 0 /
 1,290, its header closure 0 / 262, `put_ints` 0 / 296, `encode_lens` 0 / 285, `add_from` 2,601 /
 2,872, LZ4 `compress_internal` 4,460 / 3,456.
+
+## Storage format 5, cand/a356-19: a column block's rows' projected columns into flat batches (2026-12-09, agent 356)
+
+HANDOFF "Storage format 5: a hash join's build side (and every projecting parallel scan) takes its
+columns from the blocks into flat batches". Plain dist on `9538b9b509`: **h25** that head, **r48**
+the candidate.
+
+**TPC-H q14, exact counts** (`tpch/cnt2.sh`: user instructions of the engine for 3 runs of the
+query after a warm-up of the 22; alternating):
+
+| | h25 | r48 | |
+|---|---|---|---|
+| format 4 (switch off) | 2,912,807,393 / 2,912,744,320 / 2,912,251,556 | 2,908,254,934 / 2,907,549,087 / 2,907,491,201 | **-0.17%** |
+| format 5 | 3,476,207,603 / 3,474,623,260 | 2,922,660,763 / 2,924,736,718 | **-15.88%** |
+
+The forms before it, the same counts:
+- r46 (on `d39153837a` against h24): format 4 **+0.85%**. `Decode::proj_into` and `Strings::get`,
+  inlined into `run_rows_proj` while it was their one caller, were called once the new path called
+  them too.
+- r47 (`#[inline(always)]` on both): format 4 **+0.49%**. `row::decode_cols_with`, specialised for
+  `proj_into`'s closure, was still called: `run_rows_proj` was 0xd32 bytes against h25's 0x177b.
+- r48 gives the new path its own `Decode::proj_made_into`. `run_rows_proj` is 0x1633 bytes, with
+  `proj_into` and its `decode_cols_with` inlined as in h25.
+
+**gate2** (h25 against r48, two alternating pairs):
+- Switch off: q14 -0.21 / -0.19%; the 22 and the bulk script level; TPC-H-data reads +0.07 /
+  +0.10%, +0.08 / -0.13%, -0.18 / -1.66% (point, foreign 3.1 cores in pair 2).
+- Format 5:
+  - q14 **-15.86 / -15.91%** (1.155 -> 0.972 G);
+  - q13 **-3.36 / -2.33%**;
+  - the 22 **-0.51 / -0.49%** (58.06 -> 57.76 G);
+  - `create_index` -0.62 / -1.21%;
+  - the rest within +-0.4%.
+- Format 5's q14 against format 4's on r48: 0.972 against 0.966 G (+0.6%). The flip table had
+  +20.7%.
 
 ## A wide row's columns found in place, cand/a356-18 (2026-12-09, agent 356)
 

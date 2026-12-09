@@ -636,6 +636,12 @@ where
         let guard = &epoch::pin();
         self.inner.remove(guard)
     }
+
+    /// roll: `base::RefEntry::mark_removed` (the entry removed, its unlinking left to the next
+    /// search or iteration passing it, or to the list's drop).
+    pub fn mark_removed(&self) -> bool {
+        self.inner.mark_removed()
+    }
 }
 
 impl<K, V> Clone for Entry<'_, K, V> {

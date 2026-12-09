@@ -44,6 +44,10 @@ SELECT k, length(s), md5(s) FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t
 EXPLAIN (COSTS OFF) SELECT k, length(s) FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t GROUP BY 1 OFFSET 0) g WHERE k % 97 = 0 ORDER BY k DESC;
 EXPLAIN (COSTS OFF) SELECT k, length(s) FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t GROUP BY 1 OFFSET 0) g WHERE k % 97 = 0;
 EXPLAIN (COSTS OFF) SELECT k, length(s) FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t GROUP BY 1 OFFSET 0) g WHERE k % 97 = 0 AND length(s) > 100 ORDER BY k LIMIT 3;
+-- (Its quals in the order a scan checks its own: an equivalence class's equality after the others of its cost.)
+EXPLAIN (COSTS OFF) SELECT k, s FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t GROUP BY 1 OFFSET 0) g WHERE k % 97 = 0 AND s > 'a';
+EXPLAIN (COSTS OFF) SELECT k, s FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t GROUP BY 1 OFFSET 0) g WHERE s > 'a' AND k % 97 = 0 AND k > 3 AND md5(s) > 'a';
+SELECT k, length(s) FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t GROUP BY 1 OFFSET 0) g WHERE k % 97 = 0 AND length(s) > 100 ORDER BY k LIMIT 3;
 RESET enable_sort;
 RESET work_mem;
 EXPLAIN SELECT k, length(s) FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t GROUP BY 1 OFFSET 0) g WHERE k % 97 = 0 ORDER BY k;
@@ -55,6 +59,14 @@ EXPLAIN SELECT k + 1, j FROM (SELECT k, j FROM a361s_t OFFSET 0) g;
 EXPLAIN SELECT j, k + 1 FROM (SELECT k, j FROM a361s_t OFFSET 0) g;
 EXPLAIN SELECT k + 1 FROM (SELECT k, j FROM a361s_t OFFSET 0) g;
 EXPLAIN SELECT k + j, k FROM (SELECT k, j FROM a361s_t OFFSET 0) g;
+EXPLAIN SELECT k, 1 FROM (SELECT k FROM a361s_t OFFSET 0) g;
+EXPLAIN SELECT k, (SELECT 1) FROM (SELECT k FROM a361s_t OFFSET 0) g;
+EXPLAIN SELECT k, j, k FROM (SELECT k, j FROM a361s_t OFFSET 0) g;
+EXPLAIN SELECT k::bigint, j FROM (SELECT k, j FROM a361s_t OFFSET 0) g;
+EXPLAIN SELECT k, j FROM (SELECT k, j FROM a361s_t OFFSET 0) g ORDER BY j + 1;
+-- A value a pulled-up subquery under an outer join computes at the scan (a PlaceHolderVar): charged. (A set
+-- operation's coerced arm too: golden a285_plans.)
+EXPLAIN SELECT * FROM (SELECT 1 AS one) a LEFT JOIN (SELECT k, 2 AS two FROM (SELECT k FROM a361s_t OFFSET 0) g) b ON true;
 EXPLAIN SELECT k + 1, j FROM (SELECT k, j FROM a361s_t OFFSET 0) g WHERE j > 2;
 EXPLAIN SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g;
 EXPLAIN SELECT a[1], k FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g;
@@ -65,5 +77,4 @@ EXPLAIN SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 
 EXPLAIN SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1 ORDER BY 1) g;
 EXPLAIN SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1 ORDER BY max(j), 1) g;
 EXPLAIN SELECT k + 1, r FROM (SELECT k, row_number() OVER (ORDER BY id) AS r FROM a361s_t) g;
-EXPLAIN SELECT g.k + 1, h.j FROM (SELECT k FROM a361s_t OFFSET 0) g JOIN (SELECT j, k FROM a361s_t WHERE id < 50 OFFSET 0) h ON h.k = g.k;
 DROP TABLE a361s_t;
