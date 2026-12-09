@@ -51,7 +51,7 @@ function PointInTime({ db, value, onChange }: { db: NosqlDb; value: number; onCh
             key={p.s}
             type="button"
             onClick={() => onChange(now() - p.s)}
-            className="rounded-full border border-line px-2.5 py-0.5 text-[11px] text-muted transition hover:border-line-2 hover:text-fg"
+            className="inline-flex min-h-6 items-center rounded-full border border-line px-2.5 py-0.5 text-[11px] text-muted transition hover:border-line-2 hover:text-fg"
           >
             {p.label}
           </button>

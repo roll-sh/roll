@@ -671,7 +671,7 @@ function storyLabel(id: string): string {
 }
 
 export const pageLabel = (path: string) =>
-  flowPage(path) ? `${flowPage(path)?.name} flow · ${flowPage(path)?.n}` : /^@\d+$/.test(path) ? `${path.slice(1)} px` : path.startsWith("mode:") ? `${path.slice(5)} mode` : path.startsWith("story:") ? storyLabel(path.slice(6)) : path.startsWith("snap:") ? `${path.slice(5)} (your tests)` : path === "browser:firefox" ? "Firefox" : path === "browser:webkit" ? "WebKit" : path === "browser:webkit-phone" ? "WebKit, phone" : path || "/";
+  flowPage(path) ? `${flowPage(path)?.name} flow · ${flowPage(path)?.n}${inEngine(flowPage(path)?.engine)}` : /^@\d+$/.test(path) ? `${path.slice(1)} px` : path.startsWith("mode:") ? `${path.slice(5)} mode` : path.startsWith("story:") ? storyLabel(path.slice(6)) : path.startsWith("snap:") ? `${path.slice(5)} (your tests)` : path === "browser:firefox" ? "Firefox" : path === "browser:webkit" ? "WebKit" : path === "browser:webkit-phone" ? "WebKit, phone" : path || "/";
 
 /** "1.2 s" or "380 ms". */
 export const duration = (ms: number) => (ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`);
@@ -703,7 +703,7 @@ export interface PreviewSettings {
   secrets: { base: string; allow_production: boolean };
   /** A patch replaces the whole map. */
   env: Record<string, string>;
-  github: { comment: boolean; status: boolean; deployment: boolean; screenshot?: boolean; baseline?: boolean; pages?: string[]; hide?: string[]; budget?: SpeedBudget; visual_threshold?: number; widths?: number[]; openapi?: string | null; endpoints?: string[]; states?: PageState[]; browsers?: ("firefox" | "webkit" | "webkit-phone")[]; storybook?: string | null; /** How many containers take the stories side by side, each up to 40 (1 to 4). */ story_runs?: number; modes?: { name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string }[] };
+  github: { comment: boolean; status: boolean; deployment: boolean; screenshot?: boolean; baseline?: boolean; pages?: string[]; hide?: string[]; budget?: SpeedBudget; visual_threshold?: number; widths?: number[]; openapi?: string | null; endpoints?: string[]; states?: PageState[]; browsers?: ("firefox" | "webkit" | "webkit-phone")[]; /** More engines the flows replay in besides Chromium, each on copies of its own. */ flow_browsers?: FlowEngine[]; storybook?: string | null; /** How many containers take the stories side by side, each up to 40 (1 to 4). */ story_runs?: number; modes?: { name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string }[] };
   /** "link": a preview's URLs need its link (its access token once, then a cookie). "team": only people signed in to roll who may open the project (they sign in on the way; the link's token lets nobody in). */
   access: "link" | "team" | "public";
   /** Chromatic's UI Review: `check` posts `roll/visual`; `required` also keeps a change waiting for one from landing in roll. */
@@ -1017,6 +1017,8 @@ export interface FlowFailure {
  * many of main's runs of its steps there are (none flaky; said, never held). */
 export interface FlowResult {
   name: string;
+  /** The engine it replayed in, when not Chromium (`github.flow_browsers`): a result of its own. */
+  engine?: FlowEngine | null;
   state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky";
   failed?: FlowFailure | null;
   page?: string | null;
@@ -1059,7 +1061,17 @@ export interface PreviewFlow {
     retried?: FlowFailure | null;
     recent?: ("passed" | "failed" | "stopped" | "flaky")[];
     recent_changes?: ("passed" | "failed" | "stopped" | "flaky")[];
+    /** How it went in the project's other engines (`github.flow_browsers`); the fields above are Chromium's. */
+    engines?: { engine: FlowEngine; failed?: FlowFailure | null; retried?: FlowFailure | null }[];
   } | null;
+}
+
+/** The engines flows may replay in besides Chromium (`github.flow_browsers`). */
+export type FlowEngine = "firefox" | "webkit";
+
+/** How an engine is named in a sentence: "" for Chromium. */
+export function inEngine(engine?: FlowEngine | null): string {
+  return engine === "firefox" ? " in Firefox" : engine === "webkit" ? " in WebKit" : "";
 }
 
 /** A make, change or delete of a project's flow. */
@@ -1072,10 +1084,11 @@ export interface FlowLogEntry {
   version: number;
 }
 
-/** A flow checkpoint's page (`flow:checkout.2`): its flow and which checkpoint, else `null`. */
-export function flowPage(path: string): { name: string; n: number } | null {
-  const m = /^flow:([a-z0-9-]{1,40})\.([1-3])$/.exec(path);
-  return m ? { name: m[1], n: Number(m[2]) } : null;
+/** A flow checkpoint's page (`flow:checkout.2`, `flow:checkout.2@firefox` in another engine): its
+ * flow, which checkpoint and the engine, else `null`. */
+export function flowPage(path: string): { name: string; n: number; engine: FlowEngine | null } | null {
+  const m = /^flow:([a-z0-9-]{1,40})\.([1-5])(?:@(firefox|webkit))?$/.exec(path);
+  return m ? { name: m[1], n: Number(m[2]), engine: (m[3] as FlowEngine | undefined) ?? null } : null;
 }
 
 /** `GET …/sessions/{session}`. */

@@ -779,10 +779,10 @@ function FilterPills({ filters, onChange }: { filters: DiscoverFilter[]; onChang
             {f.negate && <span className="text-subtle">NOT </span>}
             {f.field}: {String(f.value)}
           </span>
-          <button type="button" onClick={() => onChange(filters.map((x, j) => (j === i ? { ...x, negate: !x.negate } : x)))} className="rounded p-1 text-subtle transition hover:text-fg" aria-label={`Invert ${text(f)}`} title={f.negate ? "Keep these instead" : "Leave these out instead"}>
+          <button type="button" onClick={() => onChange(filters.map((x, j) => (j === i ? { ...x, negate: !x.negate } : x)))} className="inline-flex min-h-6 min-w-6 items-center justify-center rounded text-subtle transition hover:text-fg" aria-label={`Invert ${text(f)}`} title={f.negate ? "Keep these instead" : "Leave these out instead"}>
             <ArrowLeftRight className="size-3.5" strokeWidth={1.5} />
           </button>
-          <button type="button" onClick={() => onChange(filters.filter((_, j) => j !== i))} className="rounded p-1 text-subtle transition hover:text-fg" aria-label={`Remove ${text(f)}`}>
+          <button type="button" onClick={() => onChange(filters.filter((_, j) => j !== i))} className="inline-flex min-h-6 min-w-6 items-center justify-center rounded text-subtle transition hover:text-fg" aria-label={`Remove ${text(f)}`}>
             <X className="size-3.5" strokeWidth={1.5} />
           </button>
         </li>

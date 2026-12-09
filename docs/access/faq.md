@@ -118,7 +118,10 @@ and checks first with `roll access simulate --policy`. Rules:
 
 > refused by roll's flow guard: this token read outside text (<…>) and private data (<…>) in the last hour; this call sends data out (<…>). roll's policy refuses such calls (flow_guard: refuse)
 
-An agent that read text from outside roll and private data tried to send data out. Start a new
+An agent that read text from outside roll and private data tried to send data out. A product's
+data counts as both (`postgres_query, data from the user's systems`): anyone may have written a
+row. The same reason comes with an approval when the policy asks (the default) rather than
+refuses. Start a new
 agent session, or have a person do it. Rules: [mcp.md, "Flow guard"](../mcp.md#flow-guard).
 
 ### `needs_session`

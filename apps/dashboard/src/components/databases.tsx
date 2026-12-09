@@ -623,7 +623,7 @@ function BranchSettings({
             onClick={async () => {
               if ((await confirmAction(`Delete branch ${branch.name}?`))) run("delete-branch", () => api.deleteBranch(project.id, branch.id));
             }}
-            className="inline-flex items-center gap-1.5 text-[12px] text-subtle hover:text-danger"
+            className="inline-flex min-h-6 items-center gap-1.5 text-[12px] text-subtle hover:text-danger"
           >
             <Trash2 className="size-3.5" /> Delete branch
           </button>
@@ -673,7 +673,7 @@ function SqlConsole({ branch }: { branch: Branch }) {
         <h2 className="text-[15px] font-medium">SQL</h2>
         <div className="flex gap-1">
           {EXAMPLES.slice(1).map((e, i) => (
-            <button key={e} onClick={() => setSql(e)} className="rounded px-1.5 font-mono text-[11px] text-subtle hover:text-fg">
+            <button key={e} onClick={() => setSql(e)} className="inline-flex min-h-6 items-center rounded px-1.5 font-mono text-[11px] text-subtle hover:text-fg">
               {["tables", "size"][i]}
             </button>
           ))}

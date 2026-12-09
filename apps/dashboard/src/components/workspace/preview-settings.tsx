@@ -755,6 +755,22 @@ function Form({
         )}
         {s.github.screenshot && <Flows projectId={projectId} />}
         {s.github.screenshot && (
+          <Field label="Flows in other browsers" note="Each flow replayed in Firefox and WebKit too, each in a run of its own on a fresh copy of the data, its checkpoints compared with main's in that browser. Each browser is one more run: about as long again.">
+            <div className="flex gap-4">
+              {(["firefox", "webkit"] as const).map((b) => (
+                <label key={b} className="flex items-center gap-1.5 text-[12px] text-soft">
+                  <input
+                    type="checkbox"
+                    checked={(s.github.flow_browsers ?? []).includes(b)}
+                    onChange={(e) => set("github", { ...s.github, flow_browsers: e.target.checked ? [...(s.github.flow_browsers ?? []).filter((x) => x !== b), b] : (s.github.flow_browsers ?? []).filter((x) => x !== b) })}
+                  />
+                  {b === "firefox" ? "Firefox" : "WebKit"}
+                </label>
+              ))}
+            </div>
+          </Field>
+        )}
+        {s.github.screenshot && (
           <Field label="Hidden in screenshots" note="CSS selectors blanked before each screenshot (a clock, an ad), one per line; animations always stop first.">
             <textarea value={hide} onChange={(e) => setHide(e.target.value)} rows={2} placeholder=".clock" className={`${field} w-full py-1.5 font-mono text-[12px]`} spellCheck={false} />
           </Field>

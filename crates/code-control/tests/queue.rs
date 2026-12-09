@@ -647,6 +647,11 @@ async fn blockers_keep_changes_out_of_the_queue() {
     a.code.report_environment(&id(&c), Some(&failed)).unwrap();
     let v = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
     assert_eq!(v["blockers"][0]["message"], "its flow checkout failed at step 1: click #add: nothing matched, where main's doesn't: fix it, or someone else accepts it on its preview");
+    // In another engine only: the engine named.
+    failed.environment.as_mut().unwrap().visual_review.as_mut().unwrap().pages[0].path = "flow:checkout.1@webkit".into();
+    a.code.report_environment(&id(&c), Some(&failed)).unwrap();
+    let v = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
+    assert_eq!(v["blockers"][0]["message"], "its flow checkout in WebKit failed at step 1: click #add: nothing matched, where main's doesn't: fix it, or someone else accepts it on its preview");
     // Its own author's acceptance doesn't count; someone else's does.
     let author = v["author"].as_str().unwrap().to_string();
     a.code.report_environment(&id(&c), Some(&preview("accepted", Some(&author)))).unwrap();

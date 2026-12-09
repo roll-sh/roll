@@ -198,9 +198,9 @@ impl Tool {
     }
 
     /// What it answers is data that isn't public (the flow guard's private mark): a product's data
-    /// ([`reads_data`]) or a revealed value.
+    /// ([`answers_data`]) or a revealed value.
     pub fn private(&self) -> bool {
-        reads_data(self.name) || self.actions().contains(&Action::Reveal)
+        answers_data(self.name) || self.actions().contains(&Action::Reveal)
     }
 
     /// Its MCP definition, as `tools/list` shows it.
@@ -2246,6 +2246,7 @@ const PKG_DIGEST: P = req("digest", "A version's digest (sha256:…)");
 pub const DATA: &[&str] = &[
     "apps_check_screenshot", "apps_cron_run_logs", "apps_csp_reports", "apps_deploy_logs", "apps_deploy_output", "apps_deploy_source", "apps_errors", "apps_events", "apps_fetch",
     "apps_form_submissions", "apps_get_trace", "apps_job_logs", "apps_logs", "apps_visitors", "apps_wait_cron_run",
+    "nosql_diff",
     "postgres_query",
     "previews_connect", "previews_env", "previews_errors", "previews_fetch", "previews_get_trace", "previews_list_mail", "previews_logs", "previews_note_crop", "previews_read_mail", "previews_screenshot",
     "previews_tables", "previews_try_screenshot",
@@ -2261,6 +2262,19 @@ pub const DATA: &[&str] = &[
 /// rolld fronts them (`search_code` is `code_search`; `search` and `fetch` keep their names for
 /// ChatGPT; rolld's `access.rs` test keeps these real).
 pub const CODE_DATA: &[&str] = &["code_read_file", "code_search", "code_blame", "code_compare", "code_get_changeset", "code_log", "search", "fetch"];
+
+/// Tools that change things and answer what they read as well: the rows a statement returns
+/// (`RETURNING`, a `SELECT` through the tool that also writes) and a Redis command's values.
+/// Read-only connections don't list them, so they aren't in [`DATA`]; their answers are customer
+/// data all the same ([`answers_data`]).
+pub const WRITES_DATA: &[&str] = &["nosql_cql", "postgres_execute", "redis_command"];
+
+/// Whether `name` is roll's own tool whose answer is customer data ([`DATA`], [`WRITES_DATA`]):
+/// what it read comes back inside a per-call boundary (`text::fence`), and marks the grant both
+/// untrusted and private for the flow guard (docs/mcp.md, "Customer data is data").
+pub fn answers_data(name: &str) -> bool {
+    DATA.contains(&name) || WRITES_DATA.contains(&name)
+}
 
 /// Whether a metadata-only connection keeps `name` from the model ([`DATA`], [`CODE_DATA`]).
 pub fn reads_data(name: &str) -> bool {
@@ -3294,6 +3308,9 @@ mod tests {
         let ro = |t: &Tool| t.definition()["annotations"]["readOnlyHint"] == true;
         for n in DATA {
             assert!(all().iter().any(|t| t.name == *n && ro(t)), "{n} in DATA isn't a read-only tool");
+        }
+        for n in WRITES_DATA {
+            assert!(all().iter().any(|t| t.name == *n && !ro(t)), "{n} in WRITES_DATA isn't a tool that writes");
         }
         // A read-only tool that reveals (a value, a credential) is decided too, whatever its name.
         let undecided: Vec<&str> = all()
