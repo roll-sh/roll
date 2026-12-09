@@ -709,6 +709,8 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
         Plan::Sort { input, keys } => {
             let bound = ctx.sort_bound.take();
             let target = ctx.sort_target.take();
+            // (A grouping below runs in the form this Sort's plan has of it.)
+            super::pghash::note_order_grouping(plan, input, ctx);
             // (A grouping's rows in the sort's order already, as they're made: PostgreSQL's
             // plan has no Sort, and its rows go up as the grouping makes them.)
             if super::pghash::sort_elided(plan, ctx) {
@@ -790,6 +792,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                     match &**q {
                         Plan::Agg { sets: None, .. } => super::pghash::note_limit_grouping(plan, q, ctx),
                         Plan::Distinct { on: None, .. } => super::pghash::note_limit_distinct(plan, q, ctx),
+                        Plan::Sort { .. } => super::pghash::note_order_grouping(plan, q, ctx),
                         _ => {}
                     }
                 }

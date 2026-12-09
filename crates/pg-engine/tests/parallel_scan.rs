@@ -717,6 +717,52 @@ fn dense_fetches_match_a_scan_inner() {
 }
 
 #[test]
+fn wide_rows_read_in_place_match_serial() {
+    on_session_thread(wide_rows_read_in_place_match_serial_inner);
+}
+
+/// A wide table's rows read in place by the workers (`parscan::LazyBuf::read`) where a scan
+/// reads few of its columns: only those are found in the row, the ones between stepped over
+/// a run at a time. The rows and values are the serial scan's: through a partial aggregate
+/// (`partial_row`), a grouped one and a filter (`run_rows_in`), with a column added after
+/// rows were stored (rows of two stored widths, the older ones' value the column's default)
+/// and long strings in a column the scans read. (Values stored out of line never reach the
+/// workers: a table that may hold them is read serially, `sizing::reads_tracked`.)
+fn wide_rows_read_in_place_match_serial_inner() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    // (c1 the row's number; then integers and strings alternately, as 362's wide_scan.)
+    let cols: Vec<String> = (2..=30)
+        .map(|i| if i % 2 == 1 { format!("g % {} AS c{i}", i * 7 + 3) } else { format!("'v' || (g % {}) AS c{i}", i * 13 + 5) })
+        .collect();
+    s.query(&format!("CREATE TABLE w AS SELECT g AS c1, {} FROM generate_series(1, 70000) g", cols.join(", "))).unwrap();
+    s.query("ALTER TABLE w ADD COLUMN extra int DEFAULT 7").unwrap();
+    s.query(&format!("INSERT INTO w SELECT g AS c1, {}, g % 11 FROM generate_series(70001, 80000) g", cols.join(", "))).unwrap();
+    s.query("UPDATE w SET c10 = repeat(md5(c1::text), 20) WHERE c1 % 9973 = 0").unwrap();
+    s.query("VACUUM ANALYZE w").unwrap();
+    const WIDE_QUERIES: &[&str] = &[
+        "SELECT sum(c17), count(c28), max(c2), sum(extra), count(*) FROM w",
+        "SELECT max(length(c10)), sum(c27), min(c30) FROM w",
+        "SELECT c4, count(*), max(c29), sum(extra) FROM w GROUP BY c4 ORDER BY c4",
+        "SELECT c1, c3, c26, extra FROM w WHERE c5 % 7 = 1 AND c28 LIKE 'v1%' ORDER BY c1",
+        "SELECT c1, length(c10), extra FROM w WHERE c25 = 3 OR c1 % 9973 = 0 ORDER BY c1",
+    ];
+    let run = |s: &mut Session| -> Vec<Vec<String>> { WIDE_QUERIES.iter().map(|q| out(s, q)).collect() };
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    let serial = run(&mut s);
+    s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+    let before = pg_engine::exec::parscan::started();
+    let parallel = run(&mut s);
+    assert!(pg_engine::exec::parscan::started() > before, "the scans ran in parallel");
+    for ((q, a), b) in WIDE_QUERIES.iter().zip(&serial).zip(&parallel) {
+        assert_eq!(a, b, "{q}");
+    }
+    assert!(serial[1][0].contains("640"), "the long strings read: {:?}", serial[1]);
+    assert!(serial[3].len() > 100 && serial[4].iter().any(|r| r.contains("640")), "{} {:?}", serial[3].len(), serial[4].len());
+}
+
+#[test]
 fn flat_batches_of_column_blocks_match_serial() {
     on_session_thread(flat_batches_of_column_blocks_match_serial_inner);
 }
@@ -726,7 +772,9 @@ fn flat_batches_of_column_blocks_match_serial() {
 /// `ParScan::next_flat`), over a table whose rows a compaction put in column blocks in a store
 /// writing them (`run_rows_proj_cols`), with a column added after rows were stored (its value
 /// the default where a block's rows lack it): the serial scan's rows and values, in memory and
-/// with the aggregation spilling (agent 362's `a362_agg_batches`' statements).
+/// with the aggregation spilling (agent 362's `a362_agg_batches`' statements). (The floats are
+/// whole numbers and eighths, so a sum doesn't depend on the order of its terms where the
+/// parallel plan adds in parts; `string_agg` shows the rows' order.)
 fn flat_batches_of_column_blocks_match_serial_inner() {
     use std::sync::atomic::Ordering::Relaxed;
     let dir = tempfile::tempdir().unwrap();
@@ -734,14 +782,14 @@ fn flat_batches_of_column_blocks_match_serial_inner() {
     let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
     s.query(
         "CREATE TABLE fb (id int, k int, f float8, d date, t text, pad text); \
-         INSERT INTO fb SELECT i, CASE WHEN i % 41 = 0 THEN NULL ELSE (i * 7919) % 5000 END, \
-           CASE WHEN i % 61 = 0 THEN 1e15::float8 / i ELSE (i % 13) / 8.0 END, \
-           DATE '2021-03-01' + (i % 9), 't' || (i % 11), repeat('p', 30) FROM generate_series(1, 80000) i",
+         INSERT INTO fb SELECT i, CASE WHEN i % 41 = 0 THEN NULL ELSE ((i::bigint * 7919) % 5000)::int END, \
+           CASE WHEN i % 61 = 0 THEN 1e9::float8 * (i % 7) ELSE (i % 13) / 8.0 END, \
+           DATE '2021-03-01' + (i % 9), 't' || (i % 11), repeat('p', 30) FROM generate_series(1, 300000) i",
     )
     .unwrap();
     last_level_only(&s);
     s.query("ALTER TABLE fb ADD COLUMN e int DEFAULT 5").unwrap();
-    s.query("INSERT INTO fb SELECT i, i % 5000, i / 3.0, DATE '2021-04-01', 'n' || (i % 7), 'q', i % 17 FROM generate_series(80001, 84000) i").unwrap();
+    s.query("INSERT INTO fb SELECT i, i % 5000, (i % 9) / 4.0, DATE '2021-04-01', 'n' || (i % 7), 'q', i % 17 FROM generate_series(300001, 315000) i").unwrap();
     s.query("ANALYZE fb").unwrap();
     s.query("SET enable_sort = off").unwrap();
     const FLAT_QUERIES: &[&str] = &[
@@ -749,16 +797,29 @@ fn flat_batches_of_column_blocks_match_serial_inner() {
         "SELECT k % 7 AS m, count(*), sum(f), sum(id / 7.0::float8), sum(e), md5(string_agg(id::text, ',')) FROM fb GROUP BY 1",
         "SELECT k % 5 AS m, d, count(*), md5(string_agg(t || id || e, ',')) FROM fb GROUP BY 1, 2",
         "SELECT sum(f), md5(string_agg(t, '')), max(d), count(k), sum(e) FROM fb",
-        "SELECT k, count(*), md5(string_agg(id::text, ',')) FROM fb GROUP BY k LIMIT 8",
+        "SELECT k, count(*), md5(string_agg(id::text, ',')) FROM fb GROUP BY k",
         "SET work_mem = '64kB'",
-        "SELECT k, count(*), sum(f), sum(e) FROM fb GROUP BY k LIMIT 12",
+        "SELECT k, count(*), sum(f), sum(e) FROM fb GROUP BY k",
         "SELECT count(*), sum(c), sum(s) FROM (SELECT k, count(*) AS c, sum(id) AS s FROM fb GROUP BY k) g",
-        "SELECT k % 1000 AS m, id % 3 AS l, count(*), md5(string_agg(id::text, ',')) FROM fb GROUP BY 1, 2 LIMIT 10",
+        "SELECT k % 1000 AS m, id % 3 AS l, count(*), md5(string_agg(id::text, ',')) FROM fb GROUP BY 1, 2",
         "RESET work_mem",
         "RESET enable_sort",
         "SELECT id, t, e FROM fb ORDER BY f DESC, id LIMIT 30",
     ];
-    let run = |s: &mut Session| -> Vec<Vec<String>> { FLAT_QUERIES.iter().map(|q| out(s, q)).collect() };
+    // (Groups come in a hash table's order, which isn't the serial plan's where the parallel one
+    // aggregates in parts: compared as sets. A group's string_agg shows its rows' order.)
+    let run = |s: &mut Session| -> Vec<Vec<String>> {
+        FLAT_QUERIES
+            .iter()
+            .map(|q| {
+                let mut rows = out(s, q);
+                if !q.contains("ORDER BY") {
+                    rows.sort();
+                }
+                rows
+            })
+            .collect()
+    };
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
     let serial = run(&mut s);
     s.query("SET enable_sort = off; SET max_parallel_workers_per_gather = 2").unwrap();
@@ -768,10 +829,11 @@ fn flat_batches_of_column_blocks_match_serial_inner() {
     for ((q, a), b) in FLAT_QUERIES.iter().zip(&serial).zip(&parallel) {
         assert_eq!(a, b, "{q}");
     }
-    assert!(serial[0][0].starts_with("[Int8(84000)"), "every row joined: {:?}", serial[0]);
+    assert!(serial[0][0].starts_with("[Int8(315000)"), "every row joined: {:?}", serial[0]);
     if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
         let p = pg_engine::exec::parscan::PROJ_COL_ROWS.load(Relaxed) - p0;
-        assert!(p > 80_000, "rows taken from the blocks' columns into flat batches: {p}");
+        // (Rows of the blocks the compaction wrote as column blocks: not every block is one.)
+        assert!(p > 50_000, "rows taken from the blocks' columns into flat batches: {p}");
     }
 }
 

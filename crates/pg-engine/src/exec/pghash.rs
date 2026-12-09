@@ -748,6 +748,10 @@ pub fn agg_estimate(plan: &std::sync::Arc<crate::sql::plan::Plan>, ctx: &super::
     if let Some(e) = ctx.agg_estimates.borrow().get(&key) {
         return e.clone();
     }
+    // (Under an ORDER BY whose plan decides its form: `note_order_grouping`.)
+    if let Some(e) = estimate_above(plan, false, ctx) {
+        return e;
+    }
     let e = crate::sql::explain::estimate(plan, ctx);
     let made = std::rc::Rc::new(agg_estimate_of(e, plan, ctx));
     ctx.agg_estimates.borrow_mut().insert(key, made.clone());
@@ -767,6 +771,11 @@ pub fn note_limit_grouping(
     if ctx.agg_estimates.borrow().contains_key(&key) {
         return;
     }
+    // (A Sort above this LIMIT, an ORDER BY over the subquery this LIMIT is in, whose plan
+    // decides the grouping's form: `note_order_grouping`.)
+    if estimate_above(agg, true, ctx).is_some() {
+        return;
+    }
     let own = crate::sql::explain::estimate(agg, ctx);
     // (Only a grouping with such a form beside its cheapest.)
     let e = match own.has_alt.then(|| crate::sql::explain::grouping_under_limit(limit, ctx)).flatten() {
@@ -776,6 +785,119 @@ pub fn note_limit_grouping(
     let mut made = agg_estimate_of(e, agg, ctx);
     made.under_limit = true;
     ctx.agg_estimates.borrow_mut().insert(key, std::rc::Rc::new(made));
+}
+
+/// Before the Sort `top` (or the LIMIT over a Sort) is opened: the grouping below it (`from`
+/// down, through projections, a HAVING, and subqueries planned apart with their own ORDER BY
+/// or LIMIT) is to run in the form `top`'s plan has of it. The grouping's node estimated
+/// alone (`agg_estimate`) doesn't see the ORDER BY above: where PostgreSQL's plan is a
+/// GroupAggregate over a Sort because the groups then come in the ORDER BY's order, the
+/// node alone hashed (its cheapest form) and a Sort was run over it, so an aggregate that
+/// depends on its input's order (a float sum, string_agg, array_agg) saw each group's rows
+/// in the table's order, not the sort's.
+///
+/// Nothing is built here: the grouping is noted with the node above it (`ABOVE`, for the
+/// plan), and its estimate, when something asks for it (`agg_estimate`,
+/// `note_limit_grouping`), is read off one build of that node's level
+/// (`explain::grouping_below`) in place of the build of the grouping's node alone. A
+/// grouping nothing asks about costs no build, as before.
+pub fn note_order_grouping(
+    top: &std::sync::Arc<crate::sql::plan::Plan>,
+    from: &std::sync::Arc<crate::sql::plan::Plan>,
+    ctx: &super::ExecCtx,
+) {
+    use crate::sql::plan::Plan;
+    let mut chain = vec![std::sync::Arc::as_ptr(top) as usize];
+    // (Right under a LIMIT, through projections and a HAVING: `AggEstimate::under_limit`.)
+    let mut under_limit = false;
+    let mut q = from;
+    let agg = loop {
+        chain.push(std::sync::Arc::as_ptr(q) as usize);
+        match &**q {
+            Plan::Agg { sets: None, groups, .. } if !groups.is_empty() => break q,
+            Plan::Project { input, .. } | Plan::Filter { input, .. } => q = input,
+            Plan::Limit { input, .. } => {
+                under_limit = true;
+                q = input;
+            }
+            Plan::Barrier { input, .. } | Plan::Sort { input, .. } => {
+                under_limit = false;
+                q = input;
+            }
+            _ => return,
+        }
+    };
+    let key = std::sync::Arc::as_ptr(agg) as usize;
+    // (Noted for the plan already, by its outermost such node: the LIMIT over this Sort, or
+    // an earlier execution.)
+    if ABOVE.with_borrow(|m| m.get(&key).is_some_and(|a| a.agg.strong_count() > 0)) {
+        return;
+    }
+    // (Not a key under a nondeterministic collation: the sorted form's sort of the input
+    // (`agg.rs`: its keys carry no collation) orders the values such a collation finds equal
+    // by their bytes, where PostgreSQL's sort leaves them as they came, so the group's first
+    // row, the value it shows, would be another: 'ABC' for 'abc'. Such a grouping runs as
+    // its node alone says, as before, until that sort compares under the key's collation.)
+    let mut level = Some(std::sync::Arc::downgrade(top));
+    if let Plan::Agg { groups, .. } = &**agg {
+        let cat = ctx.catalog();
+        let loose = |g: &crate::sql::expr::Expr| {
+            matches!(g, crate::sql::expr::Expr::Collate(_, name, _)
+                if crate::types::collation::by_name(&cat, name).is_some_and(|c| !c.deterministic))
+        };
+        if groups.iter().any(loose) {
+            level = None;
+        }
+    }
+    ABOVE.with_borrow_mut(|m| {
+        if m.len() >= PRESORTED_MAX {
+            m.retain(|_, a| a.agg.strong_count() > 0);
+            if m.len() >= PRESORTED_MAX {
+                m.clear();
+            }
+        }
+        m.insert(key, Above { agg: std::sync::Arc::downgrade(agg), top: level, chain, under_limit });
+    });
+}
+
+/// The estimate of grouping `agg` as the node noted above it has it (`note_order_grouping`),
+/// kept for the statement; `under_limit`: asked by the LIMIT right over it. None: none noted,
+/// or that node's level shows no grouping of the chain (remembered for the plan: the level
+/// isn't built for nothing again).
+fn estimate_above(
+    agg: &std::sync::Arc<crate::sql::plan::Plan>,
+    under_limit: bool,
+    ctx: &super::ExecCtx,
+) -> Option<std::rc::Rc<AggEstimate>> {
+    let key = std::sync::Arc::as_ptr(agg) as usize;
+    let (top, chain, limited) = ABOVE.with_borrow(|m| {
+        let a = m.get(&key).filter(|a| a.agg.strong_count() > 0)?;
+        Some((a.top.as_ref()?.upgrade()?, a.chain.clone(), a.under_limit))
+    })?;
+    let Some(e) = crate::sql::explain::grouping_below(&top, &chain, ctx) else {
+        ABOVE.with_borrow_mut(|m| {
+            if let Some(a) = m.get_mut(&key) {
+                a.top = None;
+            }
+        });
+        return None;
+    };
+    let mut made = agg_estimate_of(e, agg, ctx);
+    made.under_limit = limited || under_limit;
+    let made = std::rc::Rc::new(made);
+    ctx.agg_estimates.borrow_mut().insert(key, made.clone());
+    Some(made)
+}
+
+/// A grouping and the node above it whose plan decides its form (`note_order_grouping`).
+struct Above {
+    agg: std::sync::Weak<crate::sql::plan::Plan>,
+    /// The Sort (or the LIMIT over it); None: its level shows no form of the grouping to
+    /// take (or the grouping isn't to take one).
+    top: Option<std::sync::Weak<crate::sql::plan::Plan>>,
+    /// The plan nodes from `top` down to the grouping.
+    chain: Vec<usize>,
+    under_limit: bool,
 }
 
 /// Before the plain DISTINCT `distinct` right under the LIMIT `limit` is opened: when the
@@ -1004,6 +1126,10 @@ pub fn sort_elided(plan: &std::sync::Arc<crate::sql::plan::Plan>, ctx: &super::E
 }
 
 thread_local! {
+    /// `note_order_grouping`'s notes by grouping node, decided once for a plan (held weakly,
+    /// as in `PRESORTED`).
+    static ABOVE: std::cell::RefCell<std::collections::HashMap<usize, Above>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
     /// `sort_elided` by Sort node (held weakly, as in `PRESORTED`).
     static ELIDED: std::cell::RefCell<std::collections::HashMap<usize, (std::sync::Weak<crate::sql::plan::Plan>, bool)>> =
         std::cell::RefCell::new(std::collections::HashMap::new());

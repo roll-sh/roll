@@ -261,6 +261,7 @@ md5 = { package = "md-5", version = "0.10" }
 # kafka-protocol 0.18.0 sizes decode buffers from peer-supplied counts; see vendor/kafka-protocol/ROLL.md.
 [patch.crates-io]
 kafka-protocol = { path = "vendor/kafka-protocol" }
+crossbeam-skiplist = { path = "vendor/crossbeam-skiplist" }
 
 # Tests generate RSA keys (web identity); unoptimised big-integer code makes that slow.
 [profile.dev.package.num-bigint-dig]

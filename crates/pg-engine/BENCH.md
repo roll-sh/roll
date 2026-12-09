@@ -2062,6 +2062,87 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## A statement's names kept by the session (2026-12-09, agent 351)
+
+HANDOFF "A statement's names kept by the session, measured and dropped" has the change and why.
+Plain dist builds, lane A, machine load 1.3-2.5 foreign cores:
+- **b36**: `a17f156bfc`.
+- **n69**: `6f00caf4ec` on it.
+
+Exact connection-thread instructions a transaction, B/N/N/B:
+
+| | b36 | n69 | n69 | b36 | means |
+|---|---:|---:|---:|---:|---|
+| TPC-B-like, 32 clients, 480,000 seeded | 268,732 | 265,343 | 270,994 | 270,222 | b36 269,477, n69 268,169 |
+| TPC-B-like, 1 client, 40,000 | 395,590 | 354,442 | 376,504 | 358,883 | IdleRead under load (73-86k in the profiles) |
+
+LBR, a transaction (one sample is about 25 instructions a transaction):
+
+| | 32 clients: b36 | n69 | 1 client: b36 | n69 |
+|---|---:|---:|---:|---:|
+| `ExecCtx::with_search_path` (incl.) | 4,275 | 3,450 | 3,475 | 3,700 |
+| of it `usable_path` | 875 | 0 | 600 | 0 |
+| of it the memo's check (`exec_names`) | — | 325 | — | 275 |
+| the context's drop | 1,950 | 1,575 | 2,025 | 1,800 |
+| `forget_stale_names` | — | 100 | — | 50 |
+
+Memory an idle session's pinned old catalog version costs (200 tables, 90 sessions, each pinning
+a different version; the server's anonymous memory over the 90 ALTERs, two runs an arm): n69
+1,452 / 1,584 KB, b36 808 / 812 KB.
+
+## Relation locks found without hashing (2026-12-08, agent 351)
+
+HANDOFF "Relation locks found without hashing, measured and dropped" has the change and why. Plain
+dist builds, lane A, machine load 36-41:
+- **b35**: `b5e5fa4cad`.
+- **n68**: `123d094d95` on it.
+
+Exact connection-thread instructions a transaction, B/N/N/B:
+
+| | b35 | n68 | n68 | b35 | means |
+|---|---:|---:|---:|---:|---|
+| TPC-B-like, 32 clients, 480,000 seeded | 270,070 | 274,474 | 271,158 | 275,303 | b35 272,687, n68 272,816 |
+| TPC-B-like, 1 client, 40,000 | 362,569 | 362,359 | 358,645 | 359,782 | b35 361,176, n68 360,502 |
+
+Level: each arm's own runs differ by 2.8-5.2k. One n68 run at 32 clients ran at 2,271 tps (the
+others 3,598-4,985).
+
+LBR, a transaction (32 clients, 160,000; b34 = `99bfd432a8` for the base, n68):
+
+| | b34 | n68 |
+|---|---:|---:|
+| `perms::lock_some` | 7,600 | 8,650 |
+| `TxnState::lock` under it | 6,075 | 5,175 |
+| its `locks_held` lookup | 1,950 | 850 |
+| `lock_relation`'s own work (out of line) | inlined | 1,325 |
+| the held map's insert | 750 | 1,025 (`HeldLocks::insert`, out of line) |
+| `TxnState::release_locks` | 5,000 | 4,300 |
+
+## A session's insertion target after DDL (2026-12-08, agent 351)
+
+HANDOFF "A session's insertion target forgotten when its table's relcache entry is rebuilt" has
+PostgreSQL 18.6's rule and what changed. A correctness change. Plain dist builds:
+- **b34**: `99bfd432a8`.
+- **n67**: the commit on it.
+
+| | b34 | n67 |
+|---|---:|---:|
+| TPC-B-like, 32 clients, 480,000 seeded, exact connection instructions a transaction | 270,688 / 265,985 | 267,415 / 265,442 |
+| end state, failed transactions | equal, 0 | equal, 0 |
+| bulk script: UPDATE half (B/N/N/B) | 9.757 / 9.757 | 9.757 / 9.758 |
+| bulk script: ctids, xmins, upd/hot/newpage, sizes, row check | equal | equal |
+| TPC-H's 22 once (two runs an arm) | 11.4071 / 11.3972 | 11.3950 / 11.3989 |
+
+OLTP (one client, 40,000 operations, user instructions an operation over the server's cgroup):
+
+| Case | b34 | n67 |
+|---|---:|---:|
+| point_select | 62,491 / 69,830 | 69,277 / 63,498 |
+| range_scan_100 | 270,834 / 276,053 | 274,089 / 272,204 |
+| secondary_lookup | 227,533 / 228,472 | 228,176 / 227,959 |
+| insert | 80,621 / 81,698 | 81,488 / 81,813 |
+| update_indexed | 81,807 / 81,126 | 81,378 / 81,749 |
+
 ## The heap model takes the statement's fillfactor (2026-12-07, agent 351)
 
 HANDOFF "The heap model takes the statement's fillfactor" has what changed and the two gaps found
@@ -3613,6 +3694,118 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A grouping under an ORDER BY: the plain dist pairs (2026-12-08, agent 361)
+
+HANDOFF "A grouping under an ORDER BY runs in the form its plan has" has what changed. Plain dist builds
+(`tools/dist.sh`): **n32** = `550b060675` (cand/a361-19's code on origin `99bfd432a8`), **n35** = `0bac031139`
+(cand/a361-20's code on it), and the two versions dropped before it, **n33** = `07903e26fc` and **n34** =
+`27bfca7e28`. Foreign load on the lanes 0.9 to 3 cores: user instructions only. The baseline's passes are
+pooled over the three sessions (8 of n32 in the last table, 6 and 4 in the earlier ones).
+
+### cand/a361-20: TPC-H SF1, the 22 (lane C; hashes equal in every pass; all 582 EXPLAIN lines equal)
+
+| | n32 -> n35, G user instructions | passes |
+|---|---|---|
+| q01 | 6.0598 -> 6.0599 (+0.00%) | 8 / 2 |
+| q02 | 1.5358 -> 1.5335 (-0.15%) | 8 / 2 |
+| q03 | 3.2291 -> 3.2291 (-0.00%) | 8 / 2 |
+| q04 | 0.9215 -> 0.9216 (+0.01%) | 8 / 2 |
+| q05 | 1.7830 -> 1.7834 (+0.02%) | 8 / 2 |
+| q06 | 2.6919 -> 2.6920 (+0.00%) | 8 / 2 |
+| q07 | 2.2120 -> 2.2123 (+0.01%) | 8 / 2 |
+| q08 | 1.0093 -> 1.0094 (+0.02%) | 8 / 2 |
+| q09 | 6.8864 -> 6.8870 (+0.01%) | 8 / 2 |
+| q10 | 4.2429 -> 4.2440 (+0.03%) | 8 / 2 |
+| q11 | 0.4797 -> 0.4810 (+0.28%) | 8 / 2 |
+| q12 | 5.7077 -> 5.7077 (+0.00%) | 8 / 2 |
+| q13 | 3.5154 -> 3.5276 (+0.34%) | 8 / 2 |
+| q14 | 0.9689 -> 0.9689 (-0.00%) | 8 / 2 |
+| q15 | 1.0575 -> 1.0573 (-0.02%) | 8 / 2 |
+| q16 | 1.9598 -> 1.9590 (-0.04%) | 8 / 2 |
+| q17 | 1.3202 -> 1.3195 (-0.05%) | 8 / 2 |
+| q18 | 13.8857 -> 13.9041 (+0.13%) | 8 / 2 |
+| q19 | 0.3620 -> 0.3620 (-0.00%) | 8 / 2 |
+| q20 | 0.5387 -> 0.5390 (+0.05%) | 8 / 2 |
+| q21 | 4.6969 -> 4.6969 (+0.00%) | 8 / 2 |
+| q22 | 0.4455 -> 0.4455 (-0.01%) | 8 / 2 |
+| sum | 65.510 -> 65.540 (+0.05%) | |
+hashes: equal in every pass
+
+q18 and q13 read at two levels on one binary: q18's eight n32 passes are 13.8823, 13.8794, 13.8819, 13.8810,
+13.9029, 13.8969, 13.8802, 13.8811 G and n35's two 13.9029 and 13.9054; q13's n32 passes span 3.5031 to
+3.5443. q11: n32 0.4784 to 0.4820, n35 0.4807 and 0.4813.
+
+Agent 362's join (`bench/joinlane.sh`, M a run, n32 / n35): serial 4 MB 8,592.9 / 8,592.9; 2 workers 4 MB
+7,294.9 to 7,298.8 / 7,296.7 to 7,298.0; 2 workers 1 MB 7,490.7 to 7,491.9 / 7,490.3 to 7,491.2. Point select,
+pipelined (instructions a statement): prepared 25,866 to 25,867 / 25,866 to 25,871; parsed and planned each
+time 43,096 to 43,117 / 43,097 to 43,123.
+
+### Dropped, first version (n33): the level built when the Sort opens, thrown away for a parallel plan
+
+| | n32 -> n33, G user instructions | passes |
+|---|---|---|
+| q01 | 6.0598 -> 6.0607 (+0.02%) | 4 / 2 |
+| q02 | 1.5341 -> 1.5341 (-0.00%) | 4 / 2 |
+| q03 | 3.2290 -> 3.2387 (+0.30%) | 4 / 2 |
+| q04 | 0.9215 -> 0.9234 (+0.20%) | 4 / 2 |
+| q05 | 1.7828 -> 1.7924 (+0.53%) | 4 / 2 |
+| q06 | 2.6920 -> 2.6918 (-0.00%) | 4 / 2 |
+| q07 | 2.2120 -> 2.2191 (+0.32%) | 4 / 2 |
+| q08 | 1.0093 -> 1.0246 (+1.52%) | 4 / 2 |
+| q09 | 6.8869 -> 6.8913 (+0.06%) | 4 / 2 |
+| q10 | 4.2414 -> 4.2669 (+0.60%) | 4 / 2 |
+| q11 | 0.4791 -> 0.4817 (+0.55%) | 4 / 2 |
+| q12 | 5.7086 -> 5.7093 (+0.01%) | 4 / 2 |
+| q13 | 3.5228 -> 3.5233 (+0.01%) | 4 / 2 |
+| q14 | 0.9691 -> 0.9695 (+0.05%) | 4 / 2 |
+| q15 | 1.0577 -> 1.0573 (-0.04%) | 4 / 2 |
+| q16 | 1.9604 -> 1.9643 (+0.20%) | 4 / 2 |
+| q17 | 1.3203 -> 1.3196 (-0.05%) | 4 / 2 |
+| q18 | 13.8811 -> 13.8995 (+0.13%) | 4 / 2 |
+| q19 | 0.3620 -> 0.3621 (+0.03%) | 4 / 2 |
+| q20 | 0.5387 -> 0.5386 (-0.02%) | 4 / 2 |
+| q21 | 4.6958 -> 4.6984 (+0.05%) | 4 / 2 |
+| q22 | 0.4455 -> 0.4470 (+0.34%) | 4 / 2 |
+| sum | 65.510 -> 65.613 (+0.16%) | |
+hashes: equal in every pass
+
+The moves are EXPLAIN builds, a fixed few M a query: a parallel plan's level was built and discarded and the
+grouping's own estimate built after it as before (q08 +15 M, q05 +10 M), twice under a LIMIT (q10 +25 M,
+q03 +10 M).
+
+### Dropped, second version (n34): that build kept for parallel plans, still made when the Sort opens
+
+| | n32 -> n34, G user instructions | passes |
+|---|---|---|
+| q01 | 6.0598 -> 6.0598 (-0.00%) | 6 / 2 |
+| q02 | 1.5361 -> 1.5338 (-0.15%) | 6 / 2 |
+| q03 | 3.2291 -> 3.2294 (+0.01%) | 6 / 2 |
+| q04 | 0.9215 -> 0.9216 (+0.01%) | 6 / 2 |
+| q05 | 1.7829 -> 1.7833 (+0.03%) | 6 / 2 |
+| q06 | 2.6920 -> 2.6920 (+0.00%) | 6 / 2 |
+| q07 | 2.2121 -> 2.2123 (+0.01%) | 6 / 2 |
+| q08 | 1.0092 -> 1.0091 (-0.02%) | 6 / 2 |
+| q09 | 6.8864 -> 6.8866 (+0.00%) | 6 / 2 |
+| q10 | 4.2429 -> 4.2462 (+0.08%) | 6 / 2 |
+| q11 | 0.4798 -> 0.4819 (+0.43%) | 6 / 2 |
+| q12 | 5.7080 -> 5.7105 (+0.04%) | 6 / 2 |
+| q13 | 3.5181 -> 3.5248 (+0.19%) | 6 / 2 |
+| q14 | 0.9690 -> 0.9688 (-0.03%) | 6 / 2 |
+| q15 | 1.0576 -> 1.0574 (-0.02%) | 6 / 2 |
+| q16 | 1.9600 -> 1.9648 (+0.25%) | 6 / 2 |
+| q17 | 1.3204 -> 1.3198 (-0.04%) | 6 / 2 |
+| q18 | 13.8874 -> 13.8798 (-0.05%) | 6 / 2 |
+| q19 | 0.3620 -> 0.3620 (+0.02%) | 6 / 2 |
+| q20 | 0.5387 -> 0.5386 (-0.02%) | 6 / 2 |
+| q21 | 4.6968 -> 4.6972 (+0.01%) | 6 / 2 |
+| q22 | 0.4455 -> 0.4456 (+0.02%) | 6 / 2 |
+| sum | 65.516 -> 65.525 (+0.01%) | |
+hashes: equal in every pass
+
+q16 (+4 M in both versions: its two n34 passes 1.9661 and 1.9636 against n32's 1.9573 to 1.9613) is a grouping
+of `count(DISTINCT ...)` alone, which never asks for its estimate: a build where there was none. cand/a361-20
+builds the level only when the estimate is asked for.
+
 ## Small figures: the plain dist pair (2026-12-08, agent 361)
 
 HANDOFF "Small figures: a plain parallel aggregate's startup, an equivalence class's first member" has what
@@ -4396,6 +4589,29 @@ lineitem 607.87 / 607.87 against the same base. HANDOFF says why, and what this 
 | none | range1k | 1,670,425 | 1,665,228 (-0.31%) |
 
 none/point_cold is a cold read: n105's own passes are 43,012 and 43,859.
+
+## crossbeam-skiplist's RefRange fix: l0probe (2026-12-09, agent 352)
+
+HANDOFF "A memtable version trimmed after a range scan passed it is freed" has what changed. Plain dist builds
+(`tools/dist.sh`): **b108** = origin `b5e5fa4cad`, **n108** = the fix on it (`97c02b56b4`; replayed onto origin
+`d39153837a` with the same lines). l0probe (`tools/bench/l0probe.sh`), lane B, b108 / n108 / n108 / b108, user
+instructions a statement (the mean of the two passes):
+
+| state | cell | b108 | n108 |
+|---|---|---:|---:|
+| none | point | 33,618 | 33,711 (+0.28%) |
+| none | range100 | 264,104 | 264,847 (+0.28%) |
+| none | range1k | 1,670,899 | 1,671,321 (+0.03%) |
+| l0mem | point | 34,024 | 34,779 (+2.22%) |
+| l0mem | range100 | 277,490 | 277,728 (+0.09%) |
+| l0mem | range1k | 1,755,979 | 1,755,647 (-0.02%) |
+| l0_30 | point | 35,100 | 35,504 (+1.15%) |
+| l0_30 | range100 | 271,356 | 272,739 (+0.51%) |
+| l0_30 | range1k | 1,711,613 | 1,711,378 (-0.01%) |
+
+The point cells take no range step; their spread is each arm's own (l0mem point's b108 passes are 34,427 and 33,620).
+none/point_cold (a cold first read) is 67,472 -> 49,458 in both of n108's passes: no range step either, so not this
+change's.
 
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
@@ -8390,6 +8606,76 @@ Exact counts with format 5 (three runs each, alternating, G): q11 r31 1.6362, 1.
 17,618; `roll-flush` 20,906 / 27,051. In `roll-flush`: `encode_in` 0 / 3,562, `rows_into` 0 /
 1,290, its header closure 0 / 262, `put_ints` 0 / 296, `encode_lens` 0 / 285, `add_from` 2,601 /
 2,872, LZ4 `compress_internal` 4,460 / 3,456.
+
+## A wide row's columns found in place, cand/a356-18 (2026-12-09, agent 356)
+
+HANDOFF "A parallel scan's rows read in place find only the columns the scan reads". Plain dist on
+`b83a346ff4`: **h23** that head, **r45** the candidate. Lane A. Exact `instructions:u` of the
+server's cgroup per statement (`~/.cache/a356/s344/bench/wide.sh`: a fresh server, the
+statement 20 times in one message after a warm-up; 5 times for the narrow cell). Two
+alternating pairs:
+
+| cell | h23 | r45 | |
+|---|---|---|---|
+| `wide_scan` (362's: `SELECT sum(c37), count(c50), max(c2) FROM wide`, 50 columns, 200,000 rows) | 922,824,634 / 922,710,830 | 750,215,522 / 750,217,693 | **-18.70 / -18.69%** |
+| narrow (`SELECT count(id), sum(a), max(b), sum(c) FROM narrow`, every column of 4, 1,000,000 rows) | 2,983,735,393 / 2,983,740,607 | 2,992,700,557 / 2,992,692,543 | +0.30 / +0.30% |
+
+- The first form, with the wanted walk inline in `read` (r43): -20.51% / +0.60%.
+- Before (h22, 200,000 rows): roll 0.923 G, PostgreSQL 0.559 G, pgrust 0.331 G (362's
+  `scout-20261205`: 0.934 / 0.559 / 0.331).
+- Format 5 on the same query at 1,000,000 rows, loaded by 20 inserts so a compaction writes
+  column blocks: 4.669 G against format 4's 4.566 G (+2.3%). The partial aggregate's reader makes
+  whole rows from the columns (`ColDir::rows_into`), then walks them. A `CREATE TABLE AS` of the
+  same rows never reaches column blocks.
+
+**gate2** (h23 against r45, two alternating pairs):
+- Switch off: the 22 level, q21 -0.37 / -0.44%; the bulk steps within their spread; TPC-H-data
+  reads +0.02 / -0.02%, -0.01 / +0.03%, -0.00 / +0.02%.
+- Switch on: the 22 -0.03 / -0.07%, the bulk steps within +-0.4%, except `create_index` +0.70 /
+  +1.17%. Three more alternating runs of `copy_in` and `create_index`: h23 2.954051 / 2.966551 /
+  2.928077 G, r45 2.950565 / 2.966536 / 2.944250 G (+0.14% on the means; earlier gates' range of
+  this step on unchanged code: 2.900-2.975 G).
+
+## The connection's socket wait, measured (2026-12-09, agent 356)
+
+HANDOFF "The connection's socket wait: a pause between the spin's looks, measured and dropped".
+Select-only (`pgbench -S -M prepared`, scale 32, 15 s), `~/.cache/a356/s344/bench/polls.sh`,
+lane A, perf stat over the server's cgroup.
+
+roll (h22, plain dist on `b083147586`) against PostgreSQL 18.6, two alternating runs:
+
+| | roll 1 client | PG 1 client | roll 8 clients | PG 8 clients |
+|---|---|---|---|---|
+| tps | 24,118 / 26,366 | 9,201 / 11,726 | 67,265 / 104,504 | 64,840 / 66,141 |
+| CPU / txn (µs) | 41.2 / 35.4 | 73.1 / 64.0 | 39.2 / 32.4 | 55.2 / 55.7 |
+| user instructions / txn | 43.9k / 43.5k | 44.8k / 44.8k | 34.9k / 32.2k | 44.6k / 44.6k |
+| kernel instructions / txn | 72.9k / 86.4k | 61.0k / 58.6k | 28.0k / 27.1k | 58.7k / 59.0k |
+| recvfrom / txn | 33.4 / 42.1 | 2.0 / 2.0 | 1.4 / 1.2 | 2.0 / 2.0 |
+
+roll's 1-client cycles (`-c 4000003`, user and kernel), the polling's share:
+- syscall entry and exit: `clear_bhb_loop` 5.0%, `entry_SYSCALL_64` 2.7%, `do_syscall_64`
+  1.4%, the returns about 1.9%;
+- the recv path: `__sys_recvfrom` 3.1%, `tcp_recvmsg` 3.8%, socket locks 4.6%, `fdget`/`fput`
+  3.0%;
+- per call: seccomp 1.65%, AppArmor 0.95%;
+- `IdleRead::read` 2.4%, `clock_gettime` 2.4%.
+
+That's about a third of the cycles.
+
+h23 (`b83a346ff4`) against r44 (h23 + a 1 µs pause between `recv`s), two alternating pairs:
+
+| select-only, 1 client | pair 1 | pair 2 |
+|---|---|---|
+| recvfrom / txn | 44.4 -> 14.3 | 30.5 -> 11.1 |
+| kernel instructions / txn | 89.3k -> 42.1k | 67.9k -> 37.1k |
+| user instructions / txn | 44.4k -> 56.9k | 43.5k -> 52.3k |
+| CPU / txn (µs) | 41.9 -> 43.7 | 51.7 -> 45.5 |
+| p50 / p99 (µs) | 38 / 87 -> 41 / 103 | 50 / 107 -> 43 / 82 |
+| foreign load (cores) | 0.7-0.9 | about 2 |
+
+- Select-only at 8 clients: within noise.
+- TPC-B-like (agent 333's measure), connection threads' exact instructions a transaction: 1
+  client 392,256 -> 482,978; 8 clients 255,959 -> 259,370; 32 clients 263,120 -> 259,111.
 
 ## Storage format 5, cand/a356-17: distinct entries not compared, the lazy rows' run kept (2026-12-08, agent 356)
 

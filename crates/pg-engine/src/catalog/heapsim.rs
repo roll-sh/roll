@@ -1437,9 +1437,16 @@ impl Heap {
         })
     }
 
-    /// A relcache invalidation: the cached insertion targets are forgotten.
+    /// A relcache invalidation every session has taken (a commit's): the cached insertion
+    /// targets are forgotten.
     pub fn invalidate(&mut self) {
         self.targets.clear();
+    }
+
+    /// The running session's insertion target forgotten: its own relcache entry was rebuilt
+    /// (its DDL's command end, its transaction's end).
+    pub fn forget_target(&mut self) {
+        self.targets.remove(&session_key());
     }
 
     /// The running session's insertion target.

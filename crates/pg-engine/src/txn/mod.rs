@@ -575,6 +575,7 @@ impl Database {
             catalog: None,
             catalog_base: None,
             catalog_base_cat: None,
+            relcache: Vec::new(),
             stmt_catalog: None,
             read_catalog: None,
             locks_held: room.held,
@@ -1159,6 +1160,10 @@ pub struct TxnState {
     catalog_base: Option<u64>,
     /// That catalog (what a commit after other DDL merges from: `catmerge`).
     catalog_base_cat: Option<Arc<Catalog>>,
+    /// The tables whose relcache entry this transaction's DDL invalidated
+    /// (`catalog::relcache_changes`): each session's insertion target for them is forgotten
+    /// when it commits, this session's at once and when it ends either way.
+    relcache: Vec<u32>,
     /// The database's catalog as the running statement began: no newer than any catalog the
     /// statement's DDL is made from, so it can stand as that DDL's base (a newer one would
     /// take what other DDL committed meanwhile for this DDL's removals).
@@ -2125,6 +2130,16 @@ impl TxnState {
             self.catalog_base_cat = Some(base);
         }
         c.unview();
+        // The tables this change invalidates the relcache entries of: this session forgets its
+        // insertion targets for them now (its command's end), every session at commit.
+        if let Some(prev) = self.catalog.clone().or_else(|| self.catalog_base_cat.clone()) {
+            for t in crate::catalog::relcache_changes(&prev, &c) {
+                crate::exec::sizing::forget_own_target(t, &self.db);
+                if !self.relcache.contains(&t) {
+                    self.relcache.push(t);
+                }
+            }
+        }
         c.bump();
         // (A stand-in: the commit writes the records of what changed, `catalog_writes`.)
         self.buffer(CATALOG_KEY.to_vec(), Some(Bytes::new()));
@@ -4589,6 +4604,12 @@ impl TxnState {
 
     /// ROLLBACK TO SAVEPOINT: undo writes after it; the savepoint stays.
     pub fn rollback_to(&mut self, name: &str) -> Result<()> {
+        // (The subtransaction's abort rebuilds this session's relcache entries its DDL changed;
+        // the transaction's own stay listed, as PostgreSQL keeps a subtransaction's from before
+        // the savepoint.)
+        for &t in &self.relcache {
+            crate::exec::sizing::forget_own_target(t, &self.db);
+        }
         self.derived.clear();
         // (A rewrite starts with no savepoint open: one from before it isn't here.)
         self.rewrite = None;
@@ -5089,6 +5110,14 @@ impl TxnState {
             crate::repl::log::committed(&self.db.log, lsn);
         }
         self.finish_xid(result.is_ok());
+        // (Every session takes the committed DDL's relcache invalidations; this one alone those
+        // of DDL that didn't commit.)
+        for t in std::mem::take(&mut self.relcache) {
+            match &result {
+                Ok(_) => crate::exec::sizing::invalidated(t, &self.db),
+                Err(_) => crate::exec::sizing::forget_own_target(t, &self.db),
+            }
+        }
         // (Again for a commit that published no catalog, where `publish_catalog` didn't run.)
         if let Ok(ts) = &result
             && !fresh.is_empty()
@@ -5135,6 +5164,10 @@ impl TxnState {
     }
 
     pub(crate) fn rollback_in(&mut self) {
+        // (An abort rebuilds this session's relcache entries its DDL changed.)
+        for t in std::mem::take(&mut self.relcache) {
+            crate::exec::sizing::forget_own_target(t, &self.db);
+        }
         self.finish_xid(false);
         self.release_locks();
         self.ssi_finish(false, 0);
