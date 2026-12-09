@@ -4975,6 +4975,53 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// A DISTINCT's or set operation's own sort key `k`, output column `col` of `input`, with
+    /// the collation it sorts under where that isn't its type's default
+    /// (show_sortorder_options: `Sort Key: y COLLATE "en-x-icu"`): the column's, or the one a
+    /// computed entry derives. The Sort below a Unique or SetOp orders by it, so the node's
+    /// order is named with it too (an ORDER BY of the same column above reads it). A written
+    /// COLLATE and a value computed from a `name` are shown by their own rules.
+    fn sort_collated(&self, input: &Plan, k: &str, col: usize) -> String {
+        if k.contains(" COLLATE ") {
+            return k.to_string();
+        }
+        let types = crate::sql::paths::analyzejoins::col_types(input);
+        let Some(ty) = types.get(col).filter(|t| t.collatable()) else { return k.to_string() };
+        let e = Expr::Col(col, ty.clone());
+        let x = key_expr(input, &e);
+        if matches!(x, Expr::Collate(_, _, loc) if *loc >= 0) || name_derived_c(x) {
+            return k.to_string();
+        }
+        let own = if *ty == DataType::Name { "C" } else { "default" };
+        match key_collation(input, &e).filter(|n| n != own) {
+            Some(n) => {
+                let base = presorted_name(k);
+                format!("{base} COLLATE {}{}", quote_ident(&n), &k[base.len()..])
+            }
+            None => k.to_string(),
+        }
+    }
+
+    /// `sort_collated` for column `col` of a set operation over `arms`: under the collation
+    /// its arms' columns have in common (`optimize::arms_collation`), which every arm's sort
+    /// orders by.
+    fn sort_collated_arms(&self, arms: &[&Arc<Plan>], k: &str, col: usize) -> String {
+        if k.contains(" COLLATE ") {
+            return k.to_string();
+        }
+        let Some(first) = arms.first() else { return k.to_string() };
+        let types = crate::sql::paths::analyzejoins::col_types(first);
+        let Some(ty) = types.get(col).filter(|t| t.collatable()) else { return k.to_string() };
+        let own = if *ty == DataType::Name { "C" } else { "default" };
+        match crate::sql::binder::optimize::arms_collation(arms, col).filter(|n| n != own) {
+            Some(n) => {
+                let base = presorted_name(k);
+                format!("{base} COLLATE {}{}", quote_ident(&n), &k[base.len()..])
+            }
+            None => k.to_string(),
+        }
+    }
+
     /// A sort's keys as shown: a column by the first entry of its input's target list
     /// (`exported`) that is in its equivalence class, where the joins under `input` wrote
     /// the class's equalities (prepare_sort_from_pathkeys takes the first tlist item found
@@ -9158,10 +9205,11 @@ impl Builder<'_, '_> {
                         merged = Some(ma);
                     }
                     let common = ord.len();
-                    let rest: Vec<String> = names
+                    // (The keys it sorts itself: each under its column's collation.)
+                    let rest: Vec<String> = named
                         .iter()
-                        .filter(|k| !ord.iter().any(|o| presorted_name(o) == **k))
-                        .cloned()
+                        .filter(|(_, k)| !ord.iter().any(|o| presorted_name(o) == *k))
+                        .map(|(i, k)| self.sort_collated(input, k, *i))
                         .collect();
                     ord.extend(rest);
                     let g = crate::sql::paths::Gucs::read(self.ctx);
@@ -9411,7 +9459,13 @@ impl Builder<'_, '_> {
                 let types = crate::sql::paths::analyzejoins::col_types(arms[0]);
                 let can_hash = all_hashable(self.ctx, &types);
                 let can_sort = types.iter().all(setop_sortable);
-                let names: Vec<String> = app.exported.iter().map(|k| self.pick(k, Cx::Upper)).collect();
+                // (Each column under its collation: the first arm's.)
+                let names: Vec<String> = app
+                    .exported
+                    .iter()
+                    .enumerate()
+                    .map(|(j, k)| self.sort_collated_arms(&arms, &self.pick(k, Cx::Upper), j))
+                    .collect();
                 let mut best: Option<ExNode> = None;
                 if can_sort {
                     // (No columns: no sort.)
@@ -9447,8 +9501,11 @@ impl Builder<'_, '_> {
                         let mut kids = Vec::new();
                         let (mut startup, mut total, mut rows) = (0.0, 0.0, 0.0);
                         for k in kids_in {
-                            let kn: Vec<String> = k.out_names.clone();
-                            let presorted = !kn.is_empty() && k.order.len() >= kn.len() && k.order[..kn.len()] == kn[..];
+                            let plain: Vec<String> = k.out_names.clone();
+                            let kn: Vec<String> = plain.iter().enumerate().map(|(j, x)| self.sort_collated_arms(&arms, x, j)).collect();
+                            let presorted = !kn.is_empty()
+                                && k.order.len() >= kn.len()
+                                && (k.order[..kn.len()] == kn[..] || k.order[..kn.len()] == plain[..]);
                             let kid = if presorted {
                                 k
                             } else {
@@ -9582,9 +9639,13 @@ impl Builder<'_, '_> {
                 let can_sort = types.iter().all(setop_sortable);
                 let entry = ((n.width as f64 / 8.0).ceil() * 8.0) + 16.0;
                 n.disabled = !g.hashagg || entry * groups > g.work_mem * g.hash_mem_multiplier * 1024.0;
-                let sorted_in = |b: &mut Self, c: &Built, key: usize| -> ExNode {
-                    let names: Vec<String> = c.exported.iter().map(|k| b.pick(k, Cx::Upper)).collect();
-                    if c.node.order.len() >= names.len() && c.node.order[..names.len()] == names[..] {
+                let sorted_in = |b: &mut Self, c: &Built, key: usize, sides: &[&Arc<Plan>]| -> ExNode {
+                    let plain: Vec<String> = c.exported.iter().map(|k| b.pick(k, Cx::Upper)).collect();
+                    // (Each column under its collation.)
+                    let names: Vec<String> = plain.iter().enumerate().map(|(j, k)| b.sort_collated_arms(sides, k, j)).collect();
+                    if c.node.order.len() >= names.len()
+                        && (c.node.order[..names.len()] == names[..] || c.node.order[..names.len()] == plain[..])
+                    {
                         return c.node.clone();
                     }
                     let mut sn = ExNode::new("Sort");
@@ -9600,8 +9661,8 @@ impl Builder<'_, '_> {
                     sn.children.push(c.node.clone().child("Outer"));
                     sn
                 };
-                let sl = sorted_in(self, &l, lkey);
-                let sr = sorted_in(self, &r, rkey);
+                let sl = sorted_in(self, &l, lkey, &[left, right]);
+                let sr = sorted_in(self, &r, rkey, &[left, right]);
                 let mut so = n.clone();
                 so.strategy = Some("Sorted");
                 so.title = format!("SetOp {cmd}");
@@ -11535,7 +11596,9 @@ impl Builder<'_, '_> {
         // Or a Unique over the Append sorted on the columns (then sorted for the ORDER BY
         // when that isn't its order).
         if types.iter().all(setop_sortable) && ncols > 0 {
-            let names: Vec<String> = exported.iter().map(|k| self.pick(k, Cx::Upper)).collect();
+            // (Each column under its collation: the first arm's.)
+            let names: Vec<String> =
+                exported.iter().enumerate().map(|(j, k)| self.sort_collated_arms(&arms, &self.pick(k, Cx::Upper), j)).collect();
             let mut us = ExNode::new("Sort");
             us.details.push(Detail::List("Sort Key", names.clone()));
             us.details.push(Detail::SortInfo);
@@ -11597,7 +11660,14 @@ impl Builder<'_, '_> {
                         })
                         .unzip()
                 } else {
-                    c.exported.iter().enumerate().map(|(j, x)| (self.pick(x, Cx::Upper), Some(j))).unzip()
+                    c.exported
+                        .iter()
+                        .enumerate()
+                        .map(|(j, x)| {
+                            let name = self.pick(x, Cx::Upper);
+                            (self.sort_collated_arms(&arms, &name, j), Some(j))
+                        })
+                        .unzip()
                 };
                 if i == 0 {
                     arm_list = alist.clone();
@@ -11640,7 +11710,7 @@ impl Builder<'_, '_> {
                 let names: Vec<String> = if covers {
                     list.clone()
                 } else {
-                    exported.iter().map(|k| self.pick(k, Cx::Upper)).collect()
+                    exported.iter().enumerate().map(|(j, k)| self.sort_collated_arms(&arms, &self.pick(k, Cx::Upper), j)).collect()
                 };
                 ma.details.push(Detail::List("Sort Key", arm_list));
                 ma.rows = rows;

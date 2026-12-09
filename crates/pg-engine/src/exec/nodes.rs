@@ -5577,25 +5577,55 @@ fn hashed_input<K: DistinctKey + 'static>(
     Ok(Some(Box::new(d)))
 }
 
-/// Rows sorted ascending on columns `cols` (a Unique's input order).
-fn sort_rows_by(rows: &mut [Row], cols: &[usize], ctx: &ExecCtx) -> Result<()> {
-    let key = SortKey {
+/// Rows sorted ascending on columns `cols` (a Unique's input order), the output columns of
+/// `plan` (the DISTINCT or set operation whose rows they are): each under its column's
+/// collation where that doesn't sort by bytes, an enum by its labels' places (`agg::coll_lt`,
+/// asked once a column here), as the Sort PostgreSQL puts under the Unique or SetOp orders
+/// them.
+fn sort_rows_by(rows: &mut [Row], cols: &[usize], plan: &Plan, ctx: &ExecCtx) -> Result<()> {
+    // (A set operation's columns are its first arm's.)
+    let mut typed = plan;
+    while let Plan::SetOp { left, .. } = typed {
+        typed = left;
+    }
+    let types = row_types(typed);
+    let keys: Vec<SortKey> = cols
+        .iter()
+        .map(|&c| {
+            let expr = Expr::Col(c, types.get(c).cloned().unwrap_or(crate::types::DataType::Unknown));
+            SortKey { using: super::agg::coll_lt(&expr, Some(plan), ctx), expr, desc: false, nulls_first: false }
+        })
+        .collect();
+    // (No column with an order of its own, the usual case: one key for every column, fixed
+    // in the comparison, as before the columns had theirs.)
+    let plain = SortKey {
         expr: Expr::Col(0, crate::types::DataType::Unknown),
         desc: false,
         nulls_first: false,
         using: None,
     };
-    // (Postgres's quicksort: rows with equal keys in the order its Sort leaves them.)
-    let mut f = |a: &Row, b: &Row| -> Result<Ordering> {
+    let mut by_value = |a: &Row, b: &Row| -> Result<Ordering> {
         for &c in cols {
-            match compare_values(&a[c], &b[c], &key, ctx)? {
+            match compare_values(&a[c], &b[c], &plain, ctx)? {
                 Ordering::Equal => {}
                 o => return Ok(o),
             }
         }
         Ok(Ordering::Equal)
     };
-    let mut cmp = super::pgsort::Cmp::new(&mut f);
+    let mut by_key = |a: &Row, b: &Row| -> Result<Ordering> {
+        for (&c, key) in cols.iter().zip(&keys) {
+            match compare_values(&a[c], &b[c], key, ctx)? {
+                Ordering::Equal => {}
+                o => return Ok(o),
+            }
+        }
+        Ok(Ordering::Equal)
+    };
+    // (Postgres's quicksort: rows with equal keys in the order its Sort leaves them.)
+    let f: &mut dyn FnMut(&Row, &Row) -> Result<Ordering> =
+        if keys.iter().all(|k| k.using.is_none()) { &mut by_value } else { &mut by_key };
+    let mut cmp = super::pgsort::Cmp::new(f);
     super::pgsort::pg_qsort(rows, &mut cmp);
     match cmp.err {
         Some(e) => Err(e),
@@ -5675,7 +5705,7 @@ impl Node for DistinctNode {
                 let mut out: Vec<Row> = Vec::new();
                 if ties {
                     let mut all = all(&mut next)?;
-                    sort_rows_by(&mut all, &cols, ctx)?;
+                    sort_rows_by(&mut all, &cols, &plan, ctx)?;
                     for r in all {
                         if seen.insert(whole(&r), ()).is_none() {
                             out.push(r);
@@ -5687,7 +5717,7 @@ impl Node for DistinctNode {
                             out.push(r);
                         }
                     }
-                    sort_rows_by(&mut out, &cols, ctx)?;
+                    sort_rows_by(&mut out, &cols, &plan, ctx)?;
                 }
                 out
             } else {
@@ -5790,10 +5820,14 @@ impl UniqueNode {
         if covered.contains(&false) {
             return Ok(None);
         }
-        // (The comparisons `sort_rows_by` makes.)
+        // (The comparisons `sort_rows_by` makes: each column under its collation, an enum by
+        // its labels' places.)
         let keys = cols
             .iter()
-            .map(|&c| SortKey { expr: Expr::Col(c, types[c].clone()), desc: false, nulls_first: false, using: None })
+            .map(|&c| {
+                let expr = Expr::Col(c, types[c].clone());
+                SortKey { using: super::agg::coll_lt(&expr, Some(&**plan), ctx), expr, desc: false, nulls_first: false }
+            })
             .collect();
         let norms = types
             .iter()
@@ -6333,8 +6367,8 @@ impl SetOpNode {
                         out.push(r);
                     }
                 }
-                if let Some(cols) = sorted {
-                    sort_rows_by(&mut out, &cols, ctx)?;
+                if let (Some(cols), Some(plan)) = (sorted, self.plan.as_ref()) {
+                    sort_rows_by(&mut out, &cols, plan, ctx)?;
                 }
                 return Ok(out);
             }
@@ -6387,7 +6421,7 @@ impl SetOpNode {
                 if let Some(plan) = &self.plan
                     && let Some(cols) = crate::sql::explain::distinct_order(plan, ctx)
                 {
-                    sort_rows_by(&mut out, &cols, ctx)?;
+                    sort_rows_by(&mut out, &cols, plan, ctx)?;
                 }
             }
         }
