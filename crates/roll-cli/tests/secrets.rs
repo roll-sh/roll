@@ -284,6 +284,24 @@ async fn start_with(logins: bool) -> Server {
 }
 
 #[tokio::test]
+async fn edit_sends_only_what_changed_and_keeps_a_sensitive_key_it_never_showed() {
+    let Server { api, .. } = start().await;
+    let at = ["secrets", "-p", "shop", "-e", "staging"];
+    ok(&api, &[], &[&at[..], &["set", "LOG_LEVEL=info", "OLD_FLAG=on"]].concat(), None).await;
+    ok(&api, &[], &[&at[..], &["set", "FAKE_STRIPE_KEY=sk_test_fake", "--tag", "sensitive"]].concat(), None).await;
+    // The editor changes one line and removes another; the sensitive key isn't in the file at all.
+    let editor = "sed -i -e s/^LOG_LEVEL=info/LOG_LEVEL=debug/ -e /^OLD_FLAG=/d -e s/sk_test_fake/leaked/";
+    let out = ok(&api, &[("VISUAL", editor), ("EDITOR", editor)], &[&at[..], &["edit"]].concat(), None).await;
+    assert!(out.contains("LOG_LEVEL") && out.contains("OLD_FLAG") && !out.contains("FAKE_STRIPE_KEY"), "{out}");
+    let listed: serde_json::Value = serde_json::from_str(&ok(&api, &[], &[&["--json"][..], &at[..], &["ls"]].concat(), None).await).unwrap();
+    let version = |k: &str| listed.as_array().unwrap().iter().find(|s| s["key"] == k).map(|s| s["version"].clone());
+    assert_eq!(version("FAKE_STRIPE_KEY"), Some(serde_json::json!(1)), "the sensitive key is as it was: {listed}");
+    assert_eq!(version("OLD_FLAG"), None, "{listed}");
+    let got = ok(&api, &[], &[&at[..], &["get", "LOG_LEVEL", "--raw"]].concat(), None).await;
+    assert_eq!(got.trim(), "debug");
+}
+
+#[tokio::test]
 async fn roll_run_injects_an_environments_secrets_and_refuses_unresolved_references() {
     let Server { api, projects, _dir: dir, .. } = start().await;
     let at = ["secrets", "-p", "shop", "-e", "production"];
@@ -509,7 +527,12 @@ async fn roll_run_injects_an_environments_secrets_and_refuses_unresolved_referen
     let (key, file) = (key.to_str().unwrap(), file.to_str().unwrap());
     let public = ok(&api, &[], &["secrets", "keygen", "--out", key], None).await;
     ok(&api, &[], &["secrets", "-p", "shop", "backup", "--to", public.trim(), "--out", file], None).await;
-    assert!(!std::fs::read_to_string(file).unwrap().contains("s3cret"), "sealed at rest");
+    let sealed = std::fs::read_to_string(file).unwrap();
+    assert!(!sealed.contains("s3cret"), "sealed at rest");
+    // Run again over it: the last good backup isn't replaced unless --force says so.
+    let again = roll(&api, &[], &["secrets", "-p", "shop", "backup", "--to", public.trim(), "--out", file], None).await;
+    assert!(again.code != Some(0) && again.stderr.contains("exists: pass --force") && std::fs::read_to_string(file).unwrap() == sealed, "{}", again.stderr);
+    ok(&api, &[], &["secrets", "-p", "shop", "backup", "--to", public.trim(), "--out", file, "--force"], None).await;
     // Its key split 2 of 3 and the key file gone: two holders' shares recover it.
     let shares = ok(&api, &[], &["secrets", "key", "split", "--shares", "3", "--threshold", "2", "--file", key], None).await;
     let shares: Vec<&str> = shares.lines().collect();
