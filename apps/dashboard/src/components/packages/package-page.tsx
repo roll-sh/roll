@@ -28,7 +28,7 @@ export const packageTabs = (pkg: Pick<Package, "viewer">): PackageTab[] => (pkg.
 export function PackageCrumb({ pkg, org }: { pkg: Package; org: boolean }) {
   return (
     <>
-      <Link href={`/${pkg.owner}?tab=packages`} className="flex min-w-0 items-center gap-2 text-muted outline-none transition-colors duration-150 hover:text-fg focus-visible:text-fg">
+      <Link href={`/${pkg.owner}?tab=packages`} aria-label={`${pkg.owner}'s packages`} className="flex min-w-0 items-center gap-2 text-muted outline-none transition-colors duration-150 hover:text-fg focus-visible:text-fg">
         <Portrait name={pkg.owner} size={22} org={org} />
         <span className="truncate max-sm:hidden">{pkg.owner}</span>
       </Link>

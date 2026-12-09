@@ -27,7 +27,7 @@ const raised =
 export function RepoCrumb({ repo }: { repo: Pick<Repo, "owner" | "owner_kind" | "name" | "full_name" | "visibility" | "remote"> }) {
   return (
     <>
-      <Link href={`/${repo.owner}`} className="flex min-w-0 shrink items-center gap-2 text-muted transition-colors hover:text-fg">
+      <Link href={`/${repo.owner}`} aria-label={repo.owner} className="flex min-w-0 shrink items-center gap-2 text-muted transition-colors hover:text-fg">
         <Portrait name={repo.owner} size={22} org={repo.owner_kind === "org"} />
         <span className="truncate max-sm:hidden">{repo.owner}</span>
       </Link>
@@ -153,7 +153,7 @@ function NewChange({ repo }: { repo: Repo }) {
         <CopyBlock text={`git switch -c ${branch}\nroll commit -m "Describe it"\nroll push`} />
       </div>
       <p className="mt-3 text-[12px] text-subtle">
-        Or <span className="font-mono">POST …/changes</span>, or hand it to an agent from{" "}
+        Or hand it to an agent from{" "}
         <Link href={`/${repo.full_name}/work`} className="text-accent hover:underline">
           Issues
         </Link>
