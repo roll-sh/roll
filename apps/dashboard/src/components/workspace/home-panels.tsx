@@ -261,7 +261,7 @@ function EstimatedMonthPanel({ ws, projects, known, ready }: { ws: WorkspaceStat
 // ── every resource, by product ──
 
 /** Every resource this rolld has, by state and by product; a product's row opens its own page. */
-export function FleetPanel({ ws, inventory }: { ws: WorkspaceState; inventory: WorkspaceState["inventory"] }) {
+export function FleetPanel({ ws, inventory, branches = 0 }: { ws: WorkspaceState; inventory: WorkspaceState["inventory"]; /** Of them, branches of a project's resource (previews' copies). */ branches?: number }) {
   const all = tally(inventory.values());
   const rows = fleet(inventory, ws.kinds);
   return (
@@ -273,6 +273,11 @@ export function FleetPanel({ ws, inventory }: { ws: WorkspaceState; inventory: W
           ))}
         </div>
         <div className="mt-2 min-h-[18px] text-[11.5px] text-muted">{all.total ? <TallyWords t={all} /> : <span className="text-subtle">Nothing made yet</span>}</div>
+        {branches > 0 && (
+          <p className="mt-0.5 text-[11.5px] text-subtle">
+            {branches} of them {branches === 1 ? "is a branch" : "are branches"} of your projects&apos; resources: previews&apos; copies and dev branches
+          </p>
+        )}
       </div>
       <ul className="mt-2.5 grid grid-cols-2 gap-px border-t border-line p-1.5">
         {rows.map(({ kind, tally: t }) => (

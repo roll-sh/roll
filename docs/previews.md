@@ -2019,7 +2019,11 @@ thirty-fourth review found them in the clear.
       is a 401. The preview's host never sees roll's session cookie (another site), so the
       dashboard asks `POST /v1/previews/{id}/visit {to}` as the person for a one-use ticket (a
       minute) to the page they wanted: only for a URL at one of the preview's own service
-      hosts, and only for a person's session, never a token.
+      hosts, and only for a person's session, never a token. roll-access decides no role on
+      that route (it has no row: a browser session, never a token's), so the person finds the
+      previews of every project they're a member of there, and their role decides the ticket
+      (`may_open`). Elsewhere a request with no role decided reaches only the projects they own;
+      the ticket's route once did too, which turned away every teammate who wasn't an owner.
     - *A session of its own.* The ticket goes back to the preview's host (`/__roll/visit`),
       which trades it for a host-only `HttpOnly`, `SameSite=Lax` cookie, `roll_visit_<preview>`
       (`__Host-` over HTTPS; only on a top-level navigation, above),

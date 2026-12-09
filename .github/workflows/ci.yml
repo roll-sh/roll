@@ -99,6 +99,19 @@ jobs:
           filter: dashboard...
       - run: pnpm --filter dashboard exec vitest run --shard=${{ matrix.shard }}/3
 
+  # The dashboard's first loads against their budget (apps/dashboard/weight-budget.json): a build,
+  # and the entry's and Home's chunks summed. A pull request that grows either past it fails here
+  # with the largest chunks (docs/dashboard-polish.md, "Loading").
+  dashboard-weight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-web
+        with:
+          filter: dashboard...
+      - run: pnpm --filter dashboard weight
+
   # roll secrets' Go, Python and Ruby clients (sdk/): the same surface as @roll/secrets; the Ansible
   # collection on the Python one.
   # roll secrets' Go clients: the client (sdk/go/secrets), and the Kubernetes operator, the CSI
@@ -250,7 +263,7 @@ jobs:
           fi
 
   ci:
-    needs: [rust, web, dashboard, sdk, sdk-go, java, dotnet, scripts, terraform]
+    needs: [rust, web, dashboard, dashboard-weight, sdk, sdk-go, java, dotnet, scripts, terraform]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2

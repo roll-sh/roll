@@ -5,6 +5,7 @@
  * the same rate carried to its end.
  */
 
+import { resourceKey } from "./resource-key";
 import type { Upstream } from "./mcp-gateway-api";
 import { upstreamsApi } from "./mcp-upstreams";
 import type { Service, TrafficEdge } from "./apps-api";
@@ -32,6 +33,8 @@ export interface ResourceView {
   kind: ResourceKind;
   ref: string;
   name: string;
+  /** A branch's parent (its `ref`, of the same kind): a preview's copy, a dev branch. */
+  parent?: string;
   /** The line under the name: an address, an engine. */
   sub: string;
   state: ResourceState;
@@ -86,7 +89,7 @@ const KIND_PRODUCT: Record<ResourceKind, Product | "mcp"> = {
 };
 
 const key = (kind: ResourceKind, ref: string) => `${kind}:${ref}`;
-export const resourceKey = (r: { kind: ResourceKind; ref: string }) => key(r.kind, r.ref);
+export { resourceKey };
 
 const maskRedis = (url: string) => url.replace(/(rediss?:\/\/[^:]*:)[^@]+@/, "$1••••••••@");
 
@@ -129,6 +132,7 @@ function redis(d: RedisDb): ResourceView {
     kind: "redis",
     ref: d.id,
     name: d.name,
+    parent: d.parent_id ?? undefined,
     sub: `${d.host}:${d.port}`,
     state: active ? "online" : "idle",
     stateLabel: active ? "Active" : "Scaled to zero",
@@ -182,6 +186,7 @@ function bucket(b: Bucket): ResourceView {
     kind: "bucket",
     ref: b.name,
     name: b.name,
+    parent: b.parent?.name,
     sub: b.endpoint,
     state: "online",
     stateLabel: b.public ? "Public" : "Private",
@@ -210,6 +215,7 @@ function nosql(d: NosqlDb): ResourceView {
     kind: "nosql",
     ref: d.id,
     name: d.name,
+    parent: d.parent_id ?? undefined,
     sub: `${DIALECT_LABEL[d.dialect]} · ${d.endpoints.cql}`,
     state: running ? "online" : "idle",
     stateLabel: running ? "Running" : "Scaled to zero",
@@ -237,6 +243,7 @@ function search(c: SearchCluster): ResourceView {
     kind: "search",
     ref: c.id,
     name: c.name,
+    parent: c.parent_id ?? undefined,
     sub: `${engine} · ${c.host}:${c.port}`,
     state: loaded ? "online" : "idle",
     stateLabel: loaded ? "Loaded" : "Scaled to zero",
@@ -470,7 +477,30 @@ export async function loadInventory(): Promise<Inventory> {
     // Only a project's upstreams are its resources: the deployment's stay the operator's registry.
     upstreamsApi.upstreams().then((l) => l.filter((u) => u.project).map(mcpUpstream), () => []),
   ]);
-  return { views: new Map(lists.flat().map((v) => [resourceKey(v), v])), kinds, refused };
+  const views = lists.flat();
+  // Previews' own copies of a project's resources, of every kind: a preview lists its copies with
+  // their parents, and an earlier push's copy carries the preview's name (`pv-<id>-<revision>`).
+  // Only the previews the caller reads; a list refused or off says nothing.
+  if (on("repo")) await callQuiet<{ id: string; resources?: { kind: string; parent: string; ref: string | null }[] }[]>("/v1/previews").then((list) => copiesOf(views, list), () => {});
+  return { views: new Map(views.map((v) => [resourceKey(v), v])), kinds, refused };
+}
+
+/** Sets `parent` on the views that are a preview's copies, from the previews list (see `loadInventory`). */
+export function copiesOf(views: ResourceView[], previews: { id: string; resources?: { kind: string; parent: string; ref: string | null }[] }[]) {
+  const listed = new Map<string, string>();
+  const byPreview = new Map<string, Map<string, string>>();
+  for (const p of previews)
+    for (const r of p.resources ?? []) {
+      if (r.ref) listed.set(`${r.kind}:${r.ref}`, r.parent);
+      const kinds = byPreview.get(p.id.replace(/^pv_/, "")) ?? new Map<string, string>();
+      kinds.set(r.kind, r.parent);
+      byPreview.set(p.id.replace(/^pv_/, ""), kinds);
+    }
+  for (const v of views) {
+    if (v.parent) continue;
+    const named = v.name.match(/^pv-([a-z2-7]+)(?:-[0-9a-f]+)?$/);
+    v.parent = listed.get(`${v.kind}:${v.ref}`) ?? (named ? byPreview.get(named[1])?.get(v.kind) : undefined);
+  }
 }
 
 /** A product's resources as rules name them (their ids), with their names: the token builder's picker. */

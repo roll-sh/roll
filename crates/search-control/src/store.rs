@@ -889,20 +889,47 @@ impl Store {
         // When each tenant's delivery was last claimed: the one served longest ago goes next.
         db.ensure_schema("CREATE TABLE IF NOT EXISTS search_alert_tenants (tenant TEXT PRIMARY KEY, served_at INTEGER NOT NULL)")?;
         db.ensure_schema("CREATE INDEX IF NOT EXISTS search_alert_deliveries_rule ON search_alert_deliveries (rule_id, created_at)")?;
-        // Exports to a collector (`crate::exports`): one per cluster, its headers sealed, and each
-        // stream's read position and state.
+        // Exports to collectors (`crate::exports`): a cluster's targets, each with its headers
+        // sealed, and each target's streams' read positions and state (`paused`: why the target
+        // is; `held_cursor` and `held_records`: where a stream's refused batch ends, what a skip
+        // moves past; `batch_limit`: the smaller batch size after a collector's 413).
         db.ensure_schema(
-            "CREATE TABLE IF NOT EXISTS search_exports (cluster_id TEXT PRIMARY KEY, url TEXT NOT NULL, headers TEXT, header_names TEXT NOT NULL, streams TEXT NOT NULL, made_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, test_asked INTEGER, test TEXT)",
+            "CREATE TABLE IF NOT EXISTS search_export_targets (cluster_id TEXT NOT NULL, name TEXT NOT NULL, url TEXT NOT NULL, exact INTEGER NOT NULL, headers TEXT, header_names TEXT NOT NULL, streams TEXT NOT NULL, made_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, test_asked INTEGER, test TEXT, paused TEXT, PRIMARY KEY (cluster_id, name))",
         )?;
         db.ensure_schema(
-            "CREATE TABLE IF NOT EXISTS search_export_streams (cluster_id TEXT NOT NULL, signal TEXT NOT NULL, cursor TEXT NOT NULL, state TEXT NOT NULL, error TEXT, error_at INTEGER, delivered_at INTEGER, failures INTEGER NOT NULL, retry_at INTEGER NOT NULL, running_until INTEGER NOT NULL, records INTEGER NOT NULL, bytes INTEGER NOT NULL, rejected INTEGER NOT NULL, PRIMARY KEY (cluster_id, signal))",
+            "CREATE TABLE IF NOT EXISTS search_export_target_streams (cluster_id TEXT NOT NULL, target TEXT NOT NULL, stream TEXT NOT NULL, cursor TEXT NOT NULL, state TEXT NOT NULL, error TEXT, error_at INTEGER, delivered_at INTEGER, failures INTEGER NOT NULL, retry_at INTEGER NOT NULL, running_until INTEGER NOT NULL, records INTEGER NOT NULL, bytes INTEGER NOT NULL, rejected INTEGER NOT NULL, held_cursor TEXT, held_records INTEGER, batch_limit INTEGER, PRIMARY KEY (cluster_id, target, stream))",
         )?;
-        // Why an export is paused; where a stream's refused batch ends (what a skip moves past)
-        // and its records; the smaller batch size after a collector's 413.
-        db.add_column("search_exports", "paused", "TEXT")?;
-        db.add_column("search_export_streams", "held_cursor", "TEXT")?;
-        db.add_column("search_export_streams", "held_records", "INTEGER")?;
-        db.add_column("search_export_streams", "batch_limit", "INTEGER")?;
+        // An export set before targets (one per cluster, `search_exports` and
+        // `search_export_streams`) becomes the cluster's `default` target, positions, claims and
+        // held batches kept (its headers' sealing is the default target's). Moved on every start,
+        // so what a node of the version before writes during a rolling upgrade moves too: a row it
+        // set after the move replaces the moved one (the newer `updated_at` wins), and its
+        // streams keep the places already moved, adding any it turned on.
+        if db.has_column("search_exports", "cluster_id")? {
+            db.add_column("search_exports", "paused", "TEXT")?;
+            for c in ["held_cursor TEXT", "held_records INTEGER", "batch_limit INTEGER"] {
+                let (name, decl) = c.split_once(' ').unwrap_or((c, ""));
+                db.add_column("search_export_streams", name, decl)?;
+            }
+            db.write(|x| {
+                x.execute(
+                    "INSERT INTO search_export_targets (cluster_id, name, url, exact, headers, header_names, streams, made_by, created_at, updated_at, test_asked, test, paused)
+                     SELECT cluster_id, 'default', url, 0, headers, header_names, streams, made_by, created_at, updated_at, test_asked, test, paused FROM search_exports WHERE 1 = 1
+                     ON CONFLICT (cluster_id, name) DO UPDATE SET url = excluded.url, exact = 0, headers = excluded.headers, header_names = excluded.header_names,
+                       streams = excluded.streams, made_by = excluded.made_by, updated_at = excluded.updated_at, test_asked = excluded.test_asked, test = excluded.test, paused = excluded.paused
+                     WHERE excluded.updated_at > search_export_targets.updated_at",
+                    params![],
+                )?;
+                x.execute(
+                    "INSERT INTO search_export_target_streams (cluster_id, target, stream, cursor, state, error, error_at, delivered_at, failures, retry_at, running_until, records, bytes, rejected, held_cursor, held_records, batch_limit)
+                     SELECT cluster_id, 'default', signal, cursor, state, error, error_at, delivered_at, failures, retry_at, running_until, records, bytes, rejected, held_cursor, held_records, batch_limit FROM search_export_streams WHERE 1 = 1
+                     ON CONFLICT (cluster_id, target, stream) DO NOTHING",
+                    params![],
+                )?;
+                x.execute("DELETE FROM search_export_streams", params![])?;
+                x.execute("DELETE FROM search_exports", params![])
+            })?;
+        }
         // Browser keys' usage, in the metrics' rings (`record_browser_usage`).
         db.ensure_schema(
             "CREATE TABLE IF NOT EXISTS search_browser_usage (cluster_id TEXT NOT NULL, key_id TEXT NOT NULL, res INTEGER NOT NULL, slot INTEGER NOT NULL, at INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (cluster_id, key_id, res, slot))",
@@ -1633,8 +1660,8 @@ impl Store {
             x.execute("DELETE FROM search_alert_rules WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_alert_deliveries WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_saved_searches WHERE cluster_id = ?1", params![id])?;
-            x.execute("DELETE FROM search_exports WHERE cluster_id = ?1", params![id])?;
-            x.execute("DELETE FROM search_export_streams WHERE cluster_id = ?1", params![id])?;
+            x.execute("DELETE FROM search_export_targets WHERE cluster_id = ?1", params![id])?;
+            x.execute("DELETE FROM search_export_target_streams WHERE cluster_id = ?1", params![id])?;
             Ok(true)
         })?)
     }
@@ -1833,8 +1860,8 @@ impl Store {
                 params![id, now],
             )?;
             x.execute("DELETE FROM search_clusters WHERE id = ?1", params![id])?;
-            x.execute("DELETE FROM search_exports WHERE cluster_id = ?1", params![id])?;
-            x.execute("DELETE FROM search_export_streams WHERE cluster_id = ?1", params![id])?;
+            x.execute("DELETE FROM search_export_targets WHERE cluster_id = ?1", params![id])?;
+            x.execute("DELETE FROM search_export_target_streams WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_alert_rules WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_alert_deliveries WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_metrics WHERE cluster_id = ?1", params![id])?;

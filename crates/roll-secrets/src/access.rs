@@ -927,8 +927,13 @@ impl Caller {
     /// dashboard's `can`, so it shows only actions that won't be refused. A rule limited to some
     /// keys counts (it reaches those). Never a check: every request is asked again.
     pub fn can(&self, project: &str, env: &str, path: &str) -> Vec<&'static str> {
-        let at = Scope::at(project, env, path).by_key();
-        [Action::Read, Action::Reveal, Action::Write, Action::Delete, Action::Admin].into_iter().filter(|a| self.grants.offers(*a, &at)).map(Action::as_str).collect()
+        self.can_at(&Scope::at(project, env, path).by_key())
+    }
+
+    /// As [`Caller::can`], over a whole scope: the environment (`Scope::env`) for what acts on all
+    /// of it (a rollback), the project (`Scope::whole`) for what's the project's (a decoy, reach).
+    pub fn can_at(&self, at: &Scope<'_>) -> Vec<&'static str> {
+        [Action::Read, Action::Reveal, Action::Write, Action::Delete, Action::Admin].into_iter().filter(|a| self.grants.offers(*a, at)).map(Action::as_str).collect()
     }
 
     /// As [`Caller::need`], for encryption key `name` of `project`: a grant limited to that key

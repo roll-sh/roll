@@ -266,7 +266,7 @@ export function PreviewSheet({
                       {s.deployed && <span className="ml-auto font-mono text-[10.5px] text-subtle">{s.deployed.slice(0, 8)}</span>}
                     </div>
                     <div className="mt-0.5 flex items-center gap-2">
-                      <a href={openUrl(s)} target="_blank" rel="noreferrer" className="flex min-w-0 items-center gap-1 font-mono text-[11px] text-accent hover:underline">
+                      <a href={openUrl(s)} target="_blank" rel="noreferrer" className="flex min-h-6 min-w-0 items-center gap-1 font-mono text-[11px] text-accent hover:underline">
                         <span className="truncate">{host(s.url)}</span>
                         <ExternalLink className="size-3.5 shrink-0" />
                       </a>
@@ -276,7 +276,8 @@ export function PreviewSheet({
                         aria-pressed={phoneFor === s.name}
                         aria-label={`Open ${s.name} on a phone`}
                         title="Open it on a phone: scan the code"
-                        className="ml-auto shrink-0 text-muted hover:text-fg aria-pressed:text-fg"
+                        // On a phone already, its link is the way: the code is for another one.
+                        className="ml-auto grid size-6 shrink-0 place-items-center rounded-md text-muted hover:text-fg aria-pressed:text-fg max-sm:hidden"
                       >
                         <Smartphone className="size-3.5" strokeWidth={1.5} />
                       </button>

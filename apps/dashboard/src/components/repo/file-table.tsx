@@ -42,7 +42,7 @@ export function FileTable({ repo, rev, tree, now, header, flat = false }: { repo
                   <span className="flex min-w-0 items-center gap-2.5">
                     <EntryIcon kind={e.kind} name={e.name} />
                     {href ? (
-                      <Link title={e.name} href={href} className="truncate hover:underline">
+                      <Link title={e.name} href={href} className="block truncate leading-6 hover:underline">
                         {e.name}
                       </Link>
                     ) : (
@@ -54,7 +54,7 @@ export function FileTable({ repo, rev, tree, now, header, flat = false }: { repo
                   {e.last_change && (
                     <Link
                       href={changesetHref(repo, e.last_change.changeset)}
-                      className="truncate hover:text-fg"
+                      className="block truncate leading-6 hover:text-fg"
                       title={`${shortId(e.last_change.changeset)} — ${firstLine(e.last_change.message)}`}
                     >
                       {firstLine(e.last_change.message) || "(no message)"}
