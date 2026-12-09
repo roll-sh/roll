@@ -3086,6 +3086,9 @@ pub struct AggNode {
     /// thousands of times (TPC-H q20: 8,332; made anew each run, +3.5% of the query).
     read_cols: std::cell::OnceCell<Option<Box<[u32]>>>,
     narrow_in: std::cell::OnceCell<Option<std::rc::Rc<NarrowIn>>>,
+    /// The tuple of the Sort PostgreSQL's plan has below this grouping, where it isn't the
+    /// columns the pre-sort holds as they are (`run`: a computed key).
+    sort_target: std::cell::OnceCell<Option<Vec<crate::sql::expr::Expr>>>,
     /// By column of the input: the "less than" a sort on it orders by (`coll_lt`), found
     /// once and kept for the next runs (`lt_of`). Found at every run, a correlated SubPlan's
     /// grouping with an ordered aggregate took 1,200 instructions a run more (+2.5%).
@@ -3118,6 +3121,7 @@ impl AggNode {
             whole_tried: std::cell::Cell::new(false),
             read_cols: std::cell::OnceCell::new(),
             narrow_in: std::cell::OnceCell::new(),
+            sort_target: std::cell::OnceCell::new(),
             col_lts: Default::default(),
             narrow: None,
         }
@@ -3775,28 +3779,35 @@ impl AggNode {
                 // (The Sort's tuple in PostgreSQL's plan, make_group_input_target: the grouping
                 // keys as they are computed, then the columns the aggregates read. A column
                 // only a computed key reads is none of it, and a tuple of one column is sorted
-                // as a datum: `ExtSort::layout`.)
-                let target = held.as_ref().map(|_| {
-                    use crate::sql::expr::Expr as E;
-                    let mut t: Vec<E> = Vec::new();
-                    for k in keys {
-                        if !t.iter().any(|x| x.same_as(&k.expr)) {
-                            t.push(k.expr.clone());
+                // as a datum: `ExtSort::layout`. Kept on the node, this runs once a row of an
+                // enclosing query; None where the list is the held columns as they are, which
+                // is what the sort counts without it.)
+                let target = self
+                    .sort_target
+                    .get_or_init(|| {
+                        use crate::sql::expr::Expr as E;
+                        let held = held.as_ref()?;
+                        let mut t: Vec<E> = Vec::new();
+                        for k in keys {
+                            if !t.iter().any(|x| x.same_as(&k.expr)) {
+                                t.push(k.expr.clone());
+                            }
                         }
-                    }
-                    for a in &self.aggs {
-                        for e in a.direct.iter().chain(&a.args).chain(a.order_by.iter().map(|k| &k.expr)).chain(a.filter.iter()) {
-                            e.walk(&mut |x| {
-                                if let E::Col(i, _) = x
-                                    && !t.iter().any(|y| matches!(y, E::Col(j, _) if j == i))
-                                {
-                                    t.push(x.clone());
-                                }
-                            });
+                        for a in &self.aggs {
+                            for e in a.direct.iter().chain(&a.args).chain(a.order_by.iter().map(|k| &k.expr)).chain(a.filter.iter()) {
+                                e.walk(&mut |x| {
+                                    if let E::Col(i, _) = x
+                                        && !t.iter().any(|y| matches!(y, E::Col(j, _) if j == i))
+                                    {
+                                        t.push(x.clone());
+                                    }
+                                });
+                            }
                         }
-                    }
-                    t
-                });
+                        let as_held = t.len() == held.len() && t.iter().zip(held).all(|(e, c)| matches!(e, E::Col(j, _) if j == c));
+                        (!as_held).then_some(t)
+                    })
+                    .as_deref();
                 let types = self.input_types(plan_in);
                 let counted = ctx.instrumented().then_some(Arc::as_ptr(plan_in) as usize);
                 input = super::nodes::sort_all_as(input, keys, types, held, target, counted, ctx)?;

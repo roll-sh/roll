@@ -4692,7 +4692,7 @@ pub(super) fn sort_all_as(
     keys: &[SortKey],
     types: Vec<crate::types::DataType>,
     held: Option<Vec<usize>>,
-    target: Option<Vec<Expr>>,
+    target: Option<&[Expr]>,
     counted: Option<usize>,
     ctx: &ExecCtx,
 ) -> Result<BoxNode> {
@@ -4705,7 +4705,7 @@ fn sort_counted(
     keys: &[SortKey],
     types: Vec<crate::types::DataType>,
     held: Option<Vec<usize>>,
-    target: Option<Vec<Expr>>,
+    target: Option<&[Expr]>,
     counted: Option<usize>,
     ctx: &ExecCtx,
 ) -> Result<BoxNode> {
@@ -4757,7 +4757,7 @@ fn sort_counted(
                     _ => super::extsort::ExtSort::new(keys, types.clone(), None, None, false, ctx),
                 });
                 // (The tuple as the plan's target list has it, over the rows as they are held.)
-                if let Some(t) = &target {
+                if let Some(t) = target {
                     match fits {
                         true => s.layout(&t.iter().map(|e| e.clone().remap_cols(&|i| place[i])).collect::<Vec<_>>()),
                         false => s.layout(t),
