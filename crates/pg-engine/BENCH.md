@@ -7341,6 +7341,45 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## Sorts and groupings, round 39: min / max over a string in the batch path (2026-12-09, agent 362)
+
+HANDOFF "Sorts and groupings, round 39" has what it means. Plain dist builds, G user
+instructions a statement, alternated twice in one hold, lane C at 6.9 foreign cores: **b45**
+`cand/a362-31`'s tip (`85f17d612c`), **n46** the change on it. Results equal in every cell.
+Tables as loaded, no row updated since.
+
+| statement | b45 | n46 | |
+|---|---|---|---|
+| the wide scan (`sum(c37), count(c50), max(c2)`, 200k rows of 50 columns) | 0.6250 | 0.3821 | -38.86% |
+| `SELECT max(b), min(b) FROM bulk` (1M rows) | 1.5193 | 0.5335 | -64.89% |
+| `SELECT sum(a), count(c), max(b) FROM bulk` | 2.0628 | 0.5262 | -74.49% |
+| `max(b), min(b), count(*) WHERE c > 0.5 AND b LIKE 'value 1%'` | 1.5555 | 0.7520 | -51.65% |
+| `a % 1000, max(b), min(b)` grouped (the row path's) | 2.7774 | 2.7780 | +0.02% |
+| `a % 1000, max(b), count(*)` grouped | 2.3799 | 2.3804 | +0.02% |
+| `SELECT b ... ORDER BY b OFFSET 999999` | 3.6713 | 3.6713 | -0.00% |
+| the 100,000 groups | 1.4462 | 1.4462 | +0.00% |
+| groups by a text column (calls none of the change) | 0.8607 | 0.8568 | -0.46% |
+
+TPC-H SF1's 22 (a warm-up pass, each query in its own window): 65.147 -> 65.154 G
+(+0.01%), every result hash equal; q13 +0.26%, q20 +0.15%, q11 -0.14%, the rest within
+0.13%.
+
+**The variant before it** (n45: `best_rows` given the batch's buffers as an argument): the
+same cells within 0.4% of n46's, but groups by a text column +0.24% (0.8607 -> 0.8628) and
+the 22 -0.04%.
+
+**A serial scan's min / max after one UPDATE** (wall time, 1M rows, n45; HANDOFF has the
+cause; `cand/a362-33`):
+
+| statement | workers off, before | workers off, after | 2 workers, before | after |
+|---|---|---|---|---|
+| `max(a), min(a)` (int) | 53 ms | 683 ms | 24 ms | 18 ms |
+| `max(b), min(b)` (text) | 79 ms | 650 ms | 35 ms | 27 ms |
+| `count(*), sum(a)` | 48 ms | 48 ms | 25 ms | 23 ms |
+
+Against PostgreSQL 18.6 and pgrust (round 31's scouting numbers): the wide scan 0.382
+against 0.559 and 0.331.
+
 ## Sorts and groupings, round 38: the row path told of min / max's strings and count's columns in place (2026-12-09, agent 362)
 
 HANDOFF "Sorts and groupings, round 38" has what it means. Plain dist builds, G user

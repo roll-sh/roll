@@ -31605,6 +31605,106 @@ part's processes each run once were not measured on PostgreSQL and are not count
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
 
+## Sorts and groupings, round 39: min / max over a string in the batch path; a serial scan's min / max after an UPDATE (`cand/a362-32`, agent 362)
+
+`cand/a362-32`: one code commit and this section; BENCH "Sorts and groupings, round 39" has
+the tables. Round 38's first lever: a scan stays in batches when it has a min / max over a
+string. It was sized as a reading day in `Pre` and vector.rs; it took an hour, because the
+batch path had min / max already and only refused strings.
+
+**What was there.** `vector::AggPlan::compile` made a min / max (`Partial::Best`) a batch
+argument (`AggArg::Best`) only over an int2, int4, int8, date or float column, and gave up
+the whole plan for any other: the scan then went to the row path with all its aggregates
+(the wide scan's `sum(c37), count(c50)`, 0.36 G in batches, 0.62 G beside a `max(c2)` over
+text). For those types `partial::best_rows` finds each group's best row of a batch in the
+typed column and `run_commit` makes one value a group a batch. A string column is decoded
+into a batch as byte ranges into the block's buffers (`ColData::Bytes`, what grouping keys
+read), and `Col::value` makes a text value of one.
+
+**What changed** (`exec/vector.rs`, `exec/partial.rs`; nothing in `parscan.rs`, `Pre` or
+`storage/cols.rs`).
+- `AggPlan::compile`: `Text | Varchar(_)` columns too. The arm's guards stay (`!keep_old &&
+  !bpchar`: a bpchar's min / max, whose equal values differ and whose first is kept, stays
+  on the row path), and a `Best` exists only for a min / max by the values' own order: a
+  string under a collation that doesn't sort by bytes, a column's or the database's
+  default, has an ordering operator and is not aggregated in parts at all.
+- `Partials::batch_run`: a `Bytes` column allowed for a `Best`.
+- `best_rows`: one more arm, two rows' bytes compared where they lie, by the `pick` loop and
+  tie rule of the typed columns (a later equal row replaces: equal strings are the same
+  bytes). It takes the batch and the column's index now: see the cost below.
+- Rows a batch can't take go to the row path as for every batched aggregate, where round
+  38's in-place comparison serves them. A column added after the rows were stored is not in
+  a batch, and an aggregate over it sends its rows one by one as before.
+
+**Storage format 5.** The batch is built by `decode_lazy*` there (agent 356's), from a
+column block's two string layouts; whether every `Bytes` range is one slice of one buffer
+was not known to either of us, so the test runs under `ROLL_COLBLOCKS=1` too (a column of
+six values, one of ten thousand, NULLs, a column added after the blocks): it passes.
+
+**A serial scan's min / max over a table whose rows aren't in key order: found here,
+fixed in `cand/a362-33`.** These numbers are for tables loaded once and not changed since.
+An UPDATE or a DELETE puts rows out of key order, and so do INSERTs of rows of different
+widths (later rows go into earlier pages' free space). Writing the test, a min / max took no
+batch at all once the table had seen an UPDATE or a DELETE, an integer's as much as a
+string's, while `count(*), sum(n)` kept its batches. Two gates meet: `AggNode::
+parts_unordered` counted no min / max as exact whatever the rows' order ("which keep one of
+equal values": true of a float's 0 and -0, a numeric's 1.0 and 1.00, a bpchar; not of an
+integer, a date or a string by its bytes), and `ScanNode::start_parallel` refuses a serial
+aggregating scan its parts when the table is past the model's size, its rows are out of key
+order (`sizing::EstOrder::Placed`, which one UPDATE makes them) and the spec isn't
+unordered, so a float sum sees PostgreSQL's heap order. The rows then go through `next` one
+at a time. Over 1M rows with workers off: `max(a), min(a)` 53 ms before one `UPDATE ..
+WHERE id = 500000` and 683 ms after; `max(b), min(b)` 79 and 650; `count(*), sum(a)` 48
+and 48; with two workers 24 and 18 (a parallel plan is not refused). `cand/a362-33` makes a
+min / max over a type whose equal values are identical unordered.
+
+**Checks.** `tests/parallel_scan.rs::text_min_max_in_batches`: whole batches asserted
+(`RUN_ROWS`) for min / max over a text of few values, a varchar of many, a column with a
+third NULLs, beside a sum and a count; results against the row path (`without_vectors`) and
+the serial plan, plain, grouped, filtered, over a column added with a default, before and
+after an UPDATE and a DELETE; a char(4) as the control that stays on the row path. Both storage formats.
+Unit test `vector::tests::a_batch_takes_a_min_max_over_strings_but_not_bpchar`: `AggPlan::
+compile` gives a batch argument over an int4, date, text or varchar column, and no plan for
+a bpchar column or a state that keeps the first of equal values. `tests/locale/minmax_batches.sql`, recorded from
+PostgreSQL 18.6: the statements in a database whose default collation is ICU (min / max
+follow the collation: `Zed` and `a`, where the bytes give `cherry` and `Apple`; a column
+COLLATE "C" there by bytes) and in a C database (an ICU column there by its collation).
+Golden `a362_minmax_text` unchanged. Checked quick-check on `8d9e142c6c` (this
+code on `cand/a362-31`'s tip, before the unit test), compiled in its own run (1153 s): all
+ok (474 tests in 13 binaries, the same under `verify-checked`, regress 51148/51150 with none
+newly differing, isolation 1647/1648, pg_dump 14609). On the commit replayed onto origin
+`817aad1e89`, not quick-checked again: the unit test, the batch test in both formats, the
+golden and the locale test pass; `partial.rs` is the quick-checked file, `vector.rs` gained
+its test module. Mutants: two strings compared the other way round; by their lengths; read
+from the batch's first buffer always; a string column refused by the batch: each failing
+the batch test. A bpchar column taken by the batch: failing the unit test. It had passed
+the batch test, whose bpchar control was a char(4), every value padded to one length. An
+unbounded bpchar column added to that test's table to show it turned the batches off for
+the whole table, columns it had nothing to do with: rows of two widths loaded by four
+INSERTs, later ones put in earlier pages' free space, the heap's order no longer the keys'
+(the gate below, with no UPDATE at all). The rule is tested where it is decided instead.
+
+**Measured** (BENCH; plain dist b45 = `cand/a362-31`'s tip against n46). The wide scan
+0.6250 -> 0.3821 G (-38.9%; PostgreSQL 0.559, pgrust 0.331; 0.923 before round 38 and agent
+356's walk), `max(b), min(b)` over 1M rows -64.9%, `sum(a), count(c), max(b)` -74.5%, the
+same filtered -51.7% (the batch takes the filter too); grouped by a computed key (`a %
+1000`: the row path's, the batch plan wants plain key columns) +0.02%; text sort and the
+100,000 groups level; TPC-H SF1's 22 65.147 -> 65.154 G (+0.01%) with every hash equal.
+**A text-key grouping that calls none of this** read +0.24% with `best_rows` given the
+batch's buffers as one more argument (n45), and -0.46% with the batch and the column's
+index (n46): only three functions differ between the base's binary and n45's (`AggPlan::
+compile`, `best_rows`, and `Partials::batch_run`, 27 kB with its steps inlined, +171
+bytes), so it is `batch_run`'s code as the compiler lays it out, 2 instructions a row
+either way.
+
+**Left.**
+- `cand/a362-33`, above.
+- A grouping by a computed key with a min / max stays on the row path (`AggPlan` takes
+  plain key columns): the grouped cells didn't move.
+- bpchar's min / max in batches (trim and keep the first), and a min / max over a column
+  added after the rows (`missing`'s default as a batch column).
+- `Partials::row` in one pass; q1's `pack_bytes1` and the walk in `Pre::decode` (round 38).
+
 ## Sorts and groupings, round 38: the row path told of min / max's strings and count's columns in place; the wide scan and q1 by their parts (`cand/a362-31`, agent 362)
 
 `cand/a362-31`: one code commit and this section; BENCH "Sorts and groupings, round 38" has
