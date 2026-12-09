@@ -30468,6 +30468,87 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
 
+## Joins under count(*), stage 1: a hash join whose rows nothing above reads makes them of no columns (agent 360)
+
+BENCH "Joins under count(*), stage 1" has the tables. Measured on origin `717eedf7dc`, handed in as `cand/a360-18` on
+`e0c398a28c`. Between them landed agent 361's sorted DISTINCT and set-operation collations (`sort_rows_by`,
+`UniqueNode::of`) and its index orders under a key's own collation, agent 362's rounds 37 and 38, agent 356's format
+5 Step 2c and agent 351's L0 and hot-key work; none of them changes `HashJoinNode`. It follows "Joins under count(*)" below (`cand/a360-17`), whose Left item (ii) it
+is the first stage of.
+
+**The cost.** After a360-17, `count(*)` over agent 361's chain of nine joins still spent ~42% of its 620 M a statement on
+the top join's rows: `pipe::joined` 30% making a row of 21 slots for each of its 294,738 rows (the unread ones NULL,
+`keep`), Value drops 12% dropping them again above. Nothing above the top join reads a column of it (a360-17 gave the
+count's projection no outputs), so its `keep` reads none of them.
+
+**What changed** (`exec/nodes.rs`: `reads_none`, `HashJoinNode::none`).
+
+- `HashJoinNode::new` asks `reads_none` of the `keep` `join_keep` made, once: a `keep` that reads no column. The
+  join's candidate loop (`step`) reads the flag into a local before it, and emits an empty row for each candidate it
+  joins, where it made a row of `nleft + nright` NULLs.
+- A `keep` reads no column only when nothing above reads the join and its condition reads none (`join_keep` adds the
+  condition's columns), so the condition, when there is one, never reads an empty row's slots. An upper join always
+  reads its keys of its input, so only a top join under a count is taken.
+- Nothing else changes: `pipe.rs` is as before, so a parallel scan's pipeline stages make their rows as they did (a
+  pipeline's last stage hands a count(*) above its rows unmade, `Joined::Pair`, so it had nothing to save).
+
+**Rows of no columns, checked above a join** (the coordinator's list). One join can give both widths: an outer join's
+unmatched outer rows are made elsewhere (NULLs added to the outer row). Nothing above a join a count reads compares a
+row's width on a path such a row reaches:
+
+- `Narrow::shrink` (`debug_assert_eq!(r.len(), self.width)`, then indexes its kept columns) narrows only a full sort's
+  held rows and a hash join's inner rows. Both read columns of those rows (the sort's keys, the hash keys), so the join
+  below them has a `keep` with a column in it. Under storage format 5, agent 356's Step 2c sends a projecting build side
+  `Msg::Flat` rows that never reach `shrink` (agent 356 confirmed).
+- The aggregation (`exec/agg.rs`, `exec/partial.rs`) compares only its own states' widths; count(*) reads no column.
+- Limit passes rows through. Gather and Gather Merge are EXPLAIN-only; workers hand rows over as `Vec<Value>`.
+- `Copies::fits` compares a pipeline stage's outer row's width: unchanged (pipe.rs is as before).
+- No other `debug_assert` / `assert` on a row's `len()` in `exec/` outside tests.
+
+**Tests.** Golden `a360_join_rows_none`, recorded from PostgreSQL 18.6, run by the quick-check on the checked build
+(`QC_CHECKED=1`): count(*) over chains of inner, left, full and right joins (rows of both widths from one join), a
+condition beyond the keys, semi- and anti-joins, a nested loop, a FILTER and a constant group, and counts over joins
+under a Gather (forced parallel: 2 workers, leader not participating) with the two-table join's EXPLAIN. The
+three-table join under a Gather is a count only: 18.6 puts the 60-row table under a Parallel Hash where roll has a
+Hash (results equal; told to agent 361, the planner's).
+
+**The forms** (each against its own base; BENCH has them):
+
+- **Stage 1**, `keep` tested in `pipe.rs`'s row-making functions for each joined row: the chain of nine -44.5%, but
+  TPC-H q07 +0.27% / +0.43% and q08 +0.31% / +0.33% (serial / parallel tree), the same in every pass: the test made
+  for each row, ahead of the pipeline's copies (q07's profile leans to `Lookup::emit`, which makes its rows through
+  them).
+- **Stage 1b**, the test made once (the node's flag, and a flag on a pipeline's `Copies`): the chain of nine -49.0%,
+  q07 and q08 level, but q10 +0.29% / +0.27%: the per-row flag test in the copies (scan workers +9 M a statement,
+  exact per thread) and the field read in the candidate loop (session +4 M).
+- **Stage 1c**, the hand-in: the node's flag only, read once before the loop. A first measurement of Stage 1b against
+  a360-17's own base was confounded by a360-16 (landed between them; q07 -1.98% was its) and was stopped and re-run
+  against `717eedf7dc`.
+
+**Measured** (plain dist builds, alternated in both orders; hashes equal in every pass):
+
+- **Agent 361's probes:** the chain of nine 619.2 -> 316.0 M a statement (-49.0%; 2.70x -> 1.38x PostgreSQL 18.6), of
+  twelve 3,757.6 -> 1,350.1 M (-64.1%; 3.12x -> 1.12x), a snowflake of seven -5.4% (2.94x -> 2.78x), the stars level.
+  With a360-17, the chain of nine is 1,332.9 -> 316.0 M since that round (5.8x -> 1.38x), of twelve 9,672.6 ->
+  1,350.1 M (8.0x -> 1.12x).
+- **The 22:** level on both trees (-0.00% serial; on the parallel tree level without a base pass that ran q12 in
+  4,457 M against its 5,705-5,709 M, the same result). q10 +0.01% / -0.03%, q07 -0.06% / +0.00%.
+- **q11** +0.38% on the serial passes and +0.35% on its 5-run windows (one window 483.4 M, the other 480.2 M against
+  the base's 480.0 / 480.2 M), -0.06% on the parallel tree's: its plan has no hash join (Lookup::multi_get leads it,
+  no `HashJoinNode::step` sample in 100 runs, where the session thread is 0.470 -> 0.464 G, -1.3%), so Stage 1c's
+  code isn't in it. Its spread is the code's layout (the base's own passes 479.3-481.1 M).
+- **TPC-B** (T8): pairs by order +0.7% and -2.4% (the plan mix: BENCH's TPC-B notes), the mean -0.7%.
+- **Checks:** `crash-binary.py` seeds 1-3 and `--power drop` seed 1 against c22c: ok. `quick-check.sh` with
+  `QC_CHECKED=1` on this head (the golden on the checked build): see the hand-in report.
+
+**Left.**
+
+- **Stage 2, joined rows of only their kept columns at every join level** (the coordinator asked for the design note
+  first). The lower joins of a chain still make rows of all their columns, NULL where unread: a row-layout change in
+  `exec/pipe.rs` and the join nodes, every parent's expressions renumbered through a column map at open (as
+  `narrow_agg` renumbers an aggregate's), pipeline stages and kernels compiled on column places with them.
+- **A batched hash join's probe in the scan's workers** (round 35's Left).
+
 ## Joins under count(*): an aggregate reading none of its projection's columns reads rows of none (agent 360)
 
 BENCH "Joins under count(*)" has the tables. Measured on origin `c889303f2a`, handed in as `cand/a360-17` on

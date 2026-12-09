@@ -6151,6 +6151,141 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
 
+## Joins under count(*), stage 1: a hash join whose rows nothing above reads makes them of no columns (2026-12-09, agent 360)
+
+HANDOFF "Joins under count(*), stage 1" has what it means.
+- **Plain dist builds on `717eedf7dc`:** **c23b** = the base (origin), **c22c** = + `HashJoinNode::none`
+  (`cand/a360-18`'s code); **c23pb** / **c22pc** = the same with agent 361's held par_alt patch, local only.
+- **The earlier forms:** Stage 1 (c22n, on a360-17's `1d9471907f`, against c22b = it), Stage 1b (c22m, against c23b).
+- **The probes:** agent 361's, through `bench/pi.sh` (round "Joins under count(*)" has the method).
+
+### Agent 361's join probes (M user instructions a statement; c23b / c22c / c22c / c23b; outputs hashed, one hash a probe)
+
+| probe | c23b runs | c22c runs | change | PostgreSQL 18.6 (361) | roll / 18.6 |
+|---|---:|---:|---:|---:|---|
+| chain of nine (40 statements) | 619.19 / 619.19 | 316.02 / 316.01 | -48.96% | 229 | 2.70x -> 1.38x |
+| chain of twelve (20) | 3757.64 / 3757.64 | 1350.09 / 1350.09 | -64.07% | 1206 | 3.12x -> 1.12x |
+| snowflake of seven (60) | 96.37 / 96.37 | 91.21 / 91.21 | -5.35% | 32.8 | 2.94x -> 2.78x |
+| star of eight (10) | 99.61 / 99.63 | 99.57 / 99.55 | -0.06% |  |  |
+| star of ten (3) | 760.35 / 760.55 | 760.39 / 760.25 | -0.02% |  |  |
+
+### TPC-H SF1, the 22, serial tree (lane C, alternated in both orders; hashes equal in every pass)
+
+| | c23b -> c22c, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9138 -> 5.9140 (+0.00%) | 4 / 2 |
+| q02 | 1.5340 -> 1.5354 (+0.09%) | 4 / 2 |
+| q03 | 3.2241 -> 3.2239 (-0.01%) | 4 / 2 |
+| q04 | 0.9189 -> 0.9194 (+0.05%) | 4 / 2 |
+| q05 | 1.7797 -> 1.7799 (+0.01%) | 4 / 2 |
+| q06 | 2.6920 -> 2.6921 (+0.00%) | 4 / 2 |
+| q07 | 2.1703 -> 2.1691 (-0.06%) | 4 / 2 |
+| q08 | 0.9967 -> 0.9972 (+0.05%) | 4 / 2 |
+| q09 | 6.7821 -> 6.7806 (-0.02%) | 4 / 2 |
+| q10 | 4.2402 -> 4.2408 (+0.01%) | 4 / 2 |
+| q11 | 0.4802 -> 0.4821 (+0.38%) | 4 / 2 |
+| q12 | 5.7051 -> 5.7049 (-0.00%) | 4 / 2 |
+| q13 | 3.5111 -> 3.5050 (-0.17%) | 4 / 2 |
+| q14 | 0.9688 -> 0.9691 (+0.03%) | 4 / 2 |
+| q15 | 1.0574 -> 1.0573 (-0.01%) | 4 / 2 |
+| q16 | 1.9600 -> 1.9612 (+0.06%) | 4 / 2 |
+| q17 | 1.3197 -> 1.3194 (-0.02%) | 4 / 2 |
+| q18 | 13.8936 -> 13.8946 (+0.01%) | 4 / 2 |
+| q19 | 0.3598 -> 0.3598 (+0.00%) | 4 / 2 |
+| q20 | 0.5395 -> 0.5395 (-0.00%) | 4 / 2 |
+| q21 | 4.6754 -> 4.6770 (+0.03%) | 4 / 2 |
+| q22 | 0.4450 -> 0.4450 (+0.00%) | 4 / 2 |
+| sum | 65.168 -> 65.167 (-0.00%) | |
+
+### TPC-H SF1, the 22, PostgreSQL's parallel tree (agent 361's held par_alt patch on both arms) (lane C, alternated in both orders; hashes equal in every pass)
+
+| | c23pb -> c22pc, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9138 -> 5.9139 (+0.00%) | 4 / 2 |
+| q02 | 1.5332 -> 1.5333 (+0.01%) | 4 / 2 |
+| q03 | 3.2243 -> 3.2241 (-0.01%) | 4 / 2 |
+| q04 | 0.9189 -> 0.9198 (+0.09%) | 4 / 2 |
+| q05 | 1.9994 -> 1.9998 (+0.02%) | 4 / 2 |
+| q06 | 2.6920 -> 2.6921 (+0.00%) | 4 / 2 |
+| q07 | 2.1696 -> 2.1697 (+0.00%) | 4 / 2 |
+| q08 | 0.8516 -> 0.8521 (+0.06%) | 4 / 2 |
+| q09 | 6.7800 -> 6.7796 (-0.01%) | 4 / 2 |
+| q10 | 4.2363 -> 4.2352 (-0.03%) | 4 / 2 |
+| q11 | 0.4811 -> 0.4815 (+0.08%) | 4 / 2 |
+| q12 | 5.3951 -> 5.7082 (+5.80%) | 4 / 2 |
+| q13 | 3.5312 -> 3.5080 (-0.66%) | 4 / 2 |
+| q14 | 0.9685 -> 0.9681 (-0.04%) | 4 / 2 |
+| q15 | 1.0574 -> 1.0574 (-0.00%) | 4 / 2 |
+| q16 | 1.9605 -> 1.9609 (+0.02%) | 4 / 2 |
+| q17 | 1.3199 -> 1.3194 (-0.04%) | 4 / 2 |
+| q18 | 13.8938 -> 13.8868 (-0.05%) | 4 / 2 |
+| q19 | 0.3598 -> 0.3598 (-0.02%) | 4 / 2 |
+| q20 | 0.5397 -> 0.5395 (-0.03%) | 4 / 2 |
+| q21 | 4.6760 -> 4.6745 (-0.03%) | 4 / 2 |
+| q22 | 0.4450 -> 0.4451 (+0.02%) | 4 / 2 |
+| sum | 64.947 -> 65.229 (+0.43%) | |
+
+The bases' columns pool their passes of the corrected Stage 1b gate and this one (one binary, the same data). On the
+parallel tree one base pass ran q12 in 4,457 M (its other three 5,705-5,709 M, the same result hash): without it q12 is
+level (c22pc 5,707.6 / 5,708.9 M) and the sum about 0.0%.
+
+### 5 runs a window, serial tree, both orders
+
+| | c23b -> c22c, G user instructions | passes |
+|---|---|---|
+| q04 | 0.9193 -> 0.9195 (+0.01%) | 2 / 2 |
+| q05 | 1.7793 -> 1.7793 (-0.00%) | 2 / 2 |
+| q07 | 2.1782 -> 2.1783 (+0.01%) | 2 / 2 |
+| q08 | 1.0089 -> 1.0090 (+0.01%) | 2 / 2 |
+| q10 | 4.2416 -> 4.2425 (+0.02%) | 2 / 2 |
+| q11 | 0.4801 -> 0.4818 (+0.35%) | 2 / 2 |
+| q13 | 3.5197 -> 3.5240 (+0.12%) | 2 / 2 |
+| q16 | 1.9601 -> 1.9607 (+0.03%) | 2 / 2 |
+| q21 | 4.6682 -> 4.6687 (+0.01%) | 2 / 2 |
+| q22 | 0.4445 -> 0.4446 (+0.02%) | 2 / 2 |
+| sum | 21.200 -> 21.208 (+0.04%) | |
+
+### 5 runs a window, parallel tree, both orders
+
+| | c23pb -> c22pc, G user instructions | passes |
+|---|---|---|
+| q04 | 0.9207 -> 0.9196 (-0.12%) | 2 / 2 |
+| q05 | 2.0003 -> 2.0004 (+0.00%) | 2 / 2 |
+| q07 | 2.1769 -> 2.1765 (-0.02%) | 2 / 2 |
+| q08 | 0.8642 -> 0.8644 (+0.03%) | 2 / 2 |
+| q10 | 4.2385 -> 4.2392 (+0.02%) | 2 / 2 |
+| q11 | 0.4806 -> 0.4803 (-0.06%) | 2 / 2 |
+| q13 | 3.5214 -> 3.5055 (-0.45%) | 2 / 2 |
+| q16 | 1.9601 -> 1.9604 (+0.02%) | 2 / 2 |
+| q21 | 4.6723 -> 4.6685 (-0.08%) | 2 / 2 |
+| q22 | 0.4445 -> 0.4445 (-0.00%) | 2 / 2 |
+| sum | 21.279 -> 21.259 (-0.09%) | |
+
+### TPC-B (`bench/oltp.sh` T8; user instructions a transaction, runs c23b / c22c / c22c / c23b)
+
+| run | c23b | c22c | c22c | c23b |
+|---|---:|---:|---:|---:|
+| iu | 381696 | 384422 | 305891 | 313424 |
+
+The two orders' pairs differ by the plan mix (BENCH's TPC-B notes): +0.7% and -2.4%, the mean -0.7%.
+
+### The forms, each against its own base
+
+| | Stage 1 (c22b -> c22n) | Stage 1b (c23b -> c22m) | Stage 1c, the hand-in (c23b -> c22c) |
+|---|---:|---:|---:|
+| chain of nine | 619.2 -> 343.5 M (-44.5%) | 619.2 -> 315.6 M (-49.0%) | 619.2 -> 316.0 M (-49.0%) |
+| chain of twelve | 3755.8 -> 1582.7 M (-57.9%) | 3757.0 -> 1346.4 M (-64.2%) | 3757.6 -> 1350.1 M (-64.1%) |
+| q07, serial | +0.27% | -0.05% | -0.06% |
+| q07, parallel tree | +0.43% | -0.07% | +0.00% |
+| q08, serial | +0.31% | -0.04% | +0.05% |
+| q08, parallel tree | +0.33% | -0.02% | +0.06% |
+| q10, serial | +0.24% | +0.23% | +0.01% |
+| q10, parallel tree | +0.25% | +0.26% | -0.03% |
+| q11, serial | +0.06% | +0.20% | +0.38% |
+| q11, parallel tree | +0.16% | -0.07% | +0.08% |
+
+The forms' 22 cells pool each arm's passes (Stage 1b's also those of its stopped first gate).
+
 ## Joins under count(*): an aggregate reading none of its projection's columns reads rows of none (2026-12-09, agent 360)
 
 HANDOFF "Joins under count(*)" has what it means.
