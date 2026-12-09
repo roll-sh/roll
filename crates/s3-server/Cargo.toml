@@ -45,6 +45,7 @@ roll-cluster.workspace = true
 tower.workspace = true
 
 [dev-dependencies]
+md-5.workspace = true
 # Tests only: SHA-1 SAML signatures and BitTorrent pieces to check against.
 sha1 = { workspace = true, features = ["oid"] }
 aws-sdk-s3control.workspace = true
