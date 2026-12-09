@@ -118,11 +118,30 @@ impl Secrets {
                 return Ok((Arc::new(OcspResponse::try_later().to_der().map_err(|e| Error::Internal(e.to_string()))?), false));
             }
         }
-        let crate::pki::Opened { certificate: ca_pem, key: ca_key, .. } = self.pki()?.open(id).map_err(|_| Error::NotFound(format!("no CA {id}")))?;
-        let (_, pem) = x509_parser::pem::parse_x509_pem(ca_pem.as_bytes()).map_err(|_| Error::Internal("the CA's certificate doesn't parse".into()))?;
-        let ca = x509_cert::Certificate::from_der(&pem.contents).map_err(|_| Error::Internal("the CA's certificate doesn't parse".into()))?;
-        let name = ca.tbs_certificate.subject.to_der().map_err(|e| Error::Internal(e.to_string()))?;
-        let key_bits = ca.tbs_certificate.subject_public_key_info.subject_public_key.raw_bytes().to_vec();
+        let opened = self.pki()?.open(id).map_err(|_| Error::NotFound(format!("no CA {id}")))?;
+        // The key the request names (a root renewed with a new key keeps its previous one while
+        // that one's leaves last), else the current: an answer is signed by the issuer asked about.
+        let parsed = |pem: &str| -> Result<(Vec<u8>, Vec<u8>)> {
+            let (_, pem) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).map_err(|_| Error::Internal("the CA's certificate doesn't parse".into()))?;
+            let ca = x509_cert::Certificate::from_der(&pem.contents).map_err(|_| Error::Internal("the CA's certificate doesn't parse".into()))?;
+            Ok((ca.tbs_certificate.subject.to_der().map_err(|e| Error::Internal(e.to_string()))?, ca.tbs_certificate.subject_public_key_info.subject_public_key.raw_bytes().to_vec()))
+        };
+        let first = &req.tbs_request.request_list[0].req_cert;
+        let mut chosen = None;
+        for (pem, key) in opened.signers() {
+            let (name, bits) = parsed(pem)?;
+            if digest(&first.hash_algorithm.oid, &bits).is_some_and(|h| h == first.issuer_key_hash.as_bytes()) {
+                chosen = Some((name, bits, key));
+                break;
+            }
+        }
+        let (name, key_bits, ca_key) = match chosen {
+            Some(c) => c,
+            None => {
+                let (name, bits) = parsed(&opened.certificate)?;
+                (name, bits, &opened.key)
+            }
+        };
         let mut responses = vec![];
         for r in &req.tbs_request.request_list {
             let cid = &r.req_cert;

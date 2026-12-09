@@ -83,7 +83,7 @@ export function SecretField({
       {masked !== value && (
         <button
           onClick={() => setReveal((r) => !r)}
-          className="p-1 text-subtle hover:text-fg"
+          className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg"
           title={reveal ? "Hide" : "Reveal"}
           aria-label={reveal ? "Hide" : "Reveal"}
         >
@@ -107,7 +107,7 @@ export function CopyButton({
   onCopy: (key: string, text: string) => void;
 }) {
   return (
-    <button onClick={() => onCopy(id, text)} className="p-1 text-subtle hover:text-fg" title="Copy" aria-label="Copy">
+    <button onClick={() => onCopy(id, text)} className="inline-flex size-6 shrink-0 items-center justify-center text-subtle hover:text-fg" title="Copy" aria-label="Copy">
       {copied === id ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
     </button>
   );

@@ -27,7 +27,7 @@ export const Route = createFileRoute("/$owner/$repo/changes/")({
 });
 
 function Changes() {
-  const repo = Route.useRouteContext().repo.full_name;
+  const { full_name: repo, default_branch: main } = Route.useRouteContext().repo;
   const { state } = Route.useSearch();
   const { changes, now } = Route.useLoaderData();
   const filter = FILTERS.find((f) => f.key === state) ?? FILTERS[0];
@@ -49,7 +49,7 @@ function Changes() {
           );
         })}
         <p className="ml-auto text-[12px] text-subtle">
-          Open one by pushing a branch, or <span className="font-mono">POST …/changes</span>.
+          Push any branch but <span className="font-mono">{main}</span> to open a pull request: <span className="font-mono">roll push</span> or <span className="font-mono">git push</span>.
         </p>
       </nav>
       {shown.length === 0 ? (

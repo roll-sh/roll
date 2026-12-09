@@ -1,4 +1,5 @@
 import { DotField, HorizonMark } from "@roll/brand";
+import { useTitle } from "@/lib/use-title";
 import { Check, Copy, KeyRound, Pause, Play, Plus, Send, Trash2 } from "lucide-react";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -101,6 +102,7 @@ export function Streams() {
   const [secret, setSecret] = useState<Connect | null>(null);
 
   const stream = pickStream(list, streamId);
+  useTitle(stream && streamId ? `${stream.name} · Streams` : null);
   const sid = stream?.id;
   const throughput = useThroughput(stream);
   const topic = detail?.topic_list.find((t) => t.name === topicName) ?? detail?.topic_list[0] ?? null;
@@ -494,7 +496,7 @@ function ConnectPanel({ detail, busy, run, onSecret }: { detail: StreamDetail; b
             <p className="text-[12px] text-subtle">{r.label}</p>
             <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-2">
               <code title={r.value} className="min-w-0 flex-1 truncate font-mono text-[11px]">{r.value}</code>
-              <button onClick={() => copy(r.key, r.value)} className="p-1 text-subtle hover:text-fg" title="Copy">
+              <button onClick={() => copy(r.key, r.value)} className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg" title="Copy">
                 {copied === r.key ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
               </button>
             </div>
@@ -524,7 +526,7 @@ function ConnectPanel({ detail, busy, run, onSecret }: { detail: StreamDetail; b
                     run("delete-key", () => streams.deleteKey(detail.id, k.username));
                   }
                 }}
-                className="p-0.5 text-subtle opacity-0 transition group-hover:opacity-100 hover:text-danger"
+                className="min-h-6 min-w-6 p-0.5 text-subtle opacity-0 transition group-hover:opacity-100 hover:text-danger"
                 title="Revoke"
               >
                 <Trash2 className="size-3.5" />
@@ -681,7 +683,7 @@ function TopicView({ streamId, name, busy, run }: { streamId: string; name: stri
             onClick={async () => {
               if ((await confirmAction(`Delete topic ${name} and its data?`))) run("delete-topic", () => streams.deleteTopic(streamId, name));
             }}
-            className="inline-flex items-center gap-1.5 text-[12px] text-subtle hover:text-danger"
+            className="inline-flex min-h-6 items-center gap-1.5 text-[12px] text-subtle hover:text-danger"
           >
             <Trash2 className="size-3.5" /> Delete
           </button>

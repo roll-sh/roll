@@ -190,7 +190,7 @@ export function Deployments({
               <li key={d.id}>
                 {/* The whole row opens it for a pointer; its message is the button keyboards and screen
                     readers use (a row holding buttons can't itself be one). */}
-                <div {...pressable(() => setOpen(d.id))} className={`group flex cursor-pointer items-start gap-3 px-4 py-3 transition-colors focus-within:bg-fg/[0.04] ${selected ? "bg-fg/[0.05]" : "hover:bg-fg/[0.03]"}`}>
+                <div {...pressable(() => setOpen(d.id))} className={`group flex cursor-pointer items-start gap-3 px-4 py-3 transition-colors max-sm:flex-col max-sm:gap-2 focus-within:bg-fg/[0.04] ${selected ? "bg-fg/[0.05]" : "hover:bg-fg/[0.03]"}`}>
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                       <DeployBadge status={d.status} />
@@ -201,10 +201,11 @@ export function Deployments({
                       </span>
                       {d.revision && <span className="font-mono text-[11.5px] text-muted">{shortSha(d.revision)}</span>}
                     </div>
-                    <button type="button" aria-pressed={selected} onClick={() => setOpen(d.id)} className="mt-1 block w-full truncate text-left text-[13px] outline-none focus-visible:underline">
+                    <button type="button" aria-pressed={selected} onClick={() => setOpen(d.id)} className="mt-1 block min-h-6 w-full truncate text-left text-[13px] outline-none focus-visible:underline">
                       {d.message || (d.rollback_of ? `Roll back to ${d.rollback_of}` : <span className="text-muted">No message</span>)}
                     </button>
-                    <p className="mt-0.5 flex gap-2 font-mono text-[11px] text-subtle">
+                    {/* One line that wraps between figures, never inside one ("ready in 2.3 s"). */}
+                    <p className="mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5 font-mono text-[11px] text-subtle [&>span]:whitespace-nowrap">
                       <span title={clock(d.created_at, true)}>{since(d.created_at, now)}</span>
                       {d.ready_ms != null && <span>ready in {formatMs(d.ready_ms)}</span>}
                       {d.image_bytes != null && (
@@ -217,7 +218,7 @@ export function Deployments({
                           {worst(d.vulnerabilities)}
                         </span>
                       )}
-                      <span title={d.id} className="truncate">{d.id}</span>
+                      <span title={d.id} className="min-w-0 truncate">{d.id}</span>
                     </p>
                     {waiting && (
                       <p className="mt-1 text-[12px] text-muted" title={`It goes live once ${waiting.leader_name}'s deployment ${waiting.leader} has passed its pre-deploy and gone live`}>

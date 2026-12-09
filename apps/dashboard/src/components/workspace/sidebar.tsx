@@ -5,7 +5,7 @@ import { Link } from "@/components/link";
 import { requestSignIn } from "@/lib/code-token";
 import { hideAgents, showAgents, useAgentsSurface } from "@/lib/agents-surface";
 import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
-import type { WorkspaceProject } from "@/lib/workspace-api";
+import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
 import { loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
 import { projectInScope, useOrgs } from "@/lib/org-scope";
 import { formatUsd, type BillingSummary } from "@/lib/billing-api";
@@ -46,7 +46,7 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
   return (
     <div className="flex h-full flex-col px-2.5 pt-3 pb-2.5">
       <div className="relative flex items-center gap-1.5 pb-2.5 pl-1.5">
-        <Link href="/app" aria-label="roll home" className="shrink-0 py-0.5">
+        <Link href="/app" aria-label="roll home" className="inline-flex items-center min-h-6 shrink-0 py-0.5">
           <MarkLogo size={17} />
         </Link>
         <span aria-hidden className="text-[13px] text-line-3 select-none">
@@ -206,8 +206,21 @@ function AgentsLink({ open }: { open: boolean }) {
   );
 }
 
+/** The resource a page in the dashboard shows, from its address: a product's page for one of them. */
+export function resourceAt(pathname: string, stream?: string): { kind: ResourceKind; ref: string } | null {
+  const m = pathname.match(/^\/app\/(redis|nosql|search|storage|apps)\/([^/]+)\/?$/);
+  if (m) {
+    const kind = ({ redis: "redis", nosql: "nosql", search: "search", storage: "bucket", apps: "service" } as const)[m[1] as "redis" | "nosql" | "search" | "storage" | "apps"];
+    const ref = decodeURIComponent(m[2]);
+    return ["visit", "alerts"].includes(ref) && kind === "service" ? null : { kind, ref };
+  }
+  return pathname === "/app/streams" && stream ? { kind: "stream", ref: stream } : null;
+}
+
 /** `covered`: the agents are open over the page, so no project's row is the current one. */
 function Projects({ pathname, covered }: { pathname: string; covered: boolean }) {
+  const stream = useLocation({ select: (l) => (l.search as { stream?: unknown }).stream });
+  const here = resourceAt(pathname, typeof stream === "string" ? stream : undefined);
   const ws = useWorkspace();
   const { scope } = useOrgs();
   const projects = ws.projects.filter((p) => projectInScope(p, scope));
@@ -244,7 +257,8 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
         {ws.status === "loading" && <ProjectRowsSkeleton />}
         {projects.map((p) => {
           const base = `/app/projects/${p.id}`;
-          const inside = pathname === base || pathname.startsWith(`${base}/`);
+          // Its own pages, or the page of a resource it holds (a Redis database, a bucket, a service).
+          const inside = pathname === base || pathname.startsWith(`${base}/`) || (!!here && p.resources.some((r) => r.kind === here.kind && r.ref === here.ref));
           const active = !covered && pathname === base;
           const spend = spendOf(ws, p.resources);
           const staged = ws.staged[p.id] ?? [];

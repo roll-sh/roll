@@ -584,6 +584,7 @@ class TheRenewalScheduleTest < Minitest::Test
     cases["renew"].each { |c| same.call(c["in"], RollSecrets::Leases.renew_in(c["end"], c["now"]), c) }
     cases["retry"].each { |c| same.call(c["in"], RollSecrets::Leases.retry_in(c["failures"], c["end"], c["now"], c["retry_after"], c["random"]), c) }
     cases["retryable"].each { |c| assert_equal c["retry"], RollSecrets::Leases.retryable?(c["status"]), c.inspect }
+    cases["retryable"].each { |c| assert_equal c["reread"], RollSecrets::Leases.rereads?(c["status"]), c.inspect }
   end
 end
 

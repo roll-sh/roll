@@ -539,8 +539,8 @@ pub struct ShotOptions {
     pub endpoints: Vec<String>,
     /// The first service's page states (`github.states`), by name: `state:<name>` in `pages`.
     pub states: Vec<crate::settings::StateRule>,
-    /// The project's flows, replayed in the first service's run: each checkpoint a page,
-    /// `flow:<name>.<n>` in `pages`.
+    /// The project's flows on this service, replayed in a flows' run: each checkpoint a page,
+    /// `flow:<name>.<n>` in `pages` (`@<engine>` after it in another engine).
     pub flows: Vec<crate::flows::FlowRun>,
     /// More browsers the first page is taken in (`github.browsers`): `browser:<name>` pages.
     pub browsers: Vec<String>,
@@ -570,6 +570,10 @@ pub struct ShotOptions {
     /// copy of the data, beside the run that takes them).
     #[serde(default)]
     pub pages_only: bool,
+    /// The engine a flows' run replays its flows in, when not Chromium (`github.flow_browsers`:
+    /// `firefox`, `webkit`): its pages are `flow:<name>.<n>@<engine>`, and nothing else is taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
 }
 
 /// A screenshot run's sign-in (`github.login`) with its `$NAME`s in place: it may hold a

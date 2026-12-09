@@ -9,6 +9,9 @@ Every config below uses `?tools=search`: a few tools that find and run the other
 of the agent's context, not the whole list (more than VS Code's and Cursor's tool limits). Add
 `--all-tools` to a `roll mcp` command for the whole list. Rules:
 [mcp.md, "Search mode"](../mcp.md#search-mode).
+Either way the agent finds roll's workflows (ship a service, debug a failing one, try a migration
+on a branch) with `roll_find_tools` and reads their steps itself, not only as slash commands:
+[mcp.md, "Prompts"](../mcp.md#prompts).
 
 ## Every client on this machine at once
 

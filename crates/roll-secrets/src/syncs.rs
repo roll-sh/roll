@@ -46,10 +46,21 @@ CREATE TABLE IF NOT EXISTS syncs (
 CREATE INDEX IF NOT EXISTS syncs_project ON syncs (project_id, created_at);
 ";
 
-/// How long a claimed push may take before another node may take the sync over.
-const HOLD_MS: i64 = 5 * 60_000;
-/// How long a failed push waits before the sweeper tries it again.
+/// How long a claimed push holds its sync before another node may take it over. A push renews
+/// its hold every fifth of it while it runs ([`Secrets::push_sync`]), so only a node that stopped
+/// is overtaken.
+pub(crate) const HOLD_MS: i64 = 5 * 60_000;
+/// How long the first failed push waits before it's tried again; each failure after it doubles
+/// the wait, up to [`RETRY_MAX_MS`] (a target that asked for longer, `Retry-After`, gets that).
 const RETRY_MS: i64 = 5 * 60_000;
+const RETRY_MAX_MS: i64 = 6 * 3_600_000;
+/// How long a sync may keep failing before it's paused, for an admin to resume once it's fixed.
+const FAILING_PAUSE_MS: i64 = 24 * 3_600_000;
+/// The error code of a credential its sync won't push with ([`Secrets::sync_credentials`]): the
+/// sync pauses instead of retrying.
+const CREDENTIAL_CHANGED: &str = "sync_credential";
+/// What every reason roll pauses a sync for itself ends with (health's `sync_stopped`).
+pub(crate) const ADMIN_RESUMES: &str = "an admin resumes it";
 /// Syncs a project may have.
 pub(crate) const PER_PROJECT: i64 = 50;
 /// Pushes one sweep makes (the rest wait for the next one).
@@ -102,6 +113,22 @@ pub struct Push<'a> {
     pub cloud_token: Option<&'a Value>,
     /// The names this sync made at the target, for kinds that touch only those.
     pub owned: &'a Owned,
+    /// What a kind that marks its objects (`managed-by=roll-secrets`) writes beside that mark as
+    /// [`SYNC_MARK`]: this sync's project and place ([`sync_mark`]), so two syncs never take each
+    /// other's objects for their own ([`Push::claims`]).
+    pub mark: &'a str,
+}
+
+/// The tag, label or metadata key a marking kind writes [`Push::mark`] under.
+pub const SYNC_MARK: &str = "roll-sync";
+
+/// A sync's [`Push::mark`]: 32 hex digits of its project and place ([`SyncTarget::place`], with
+/// its kind, environment and folder), fit for a Kubernetes or Google label. A sync made again at
+/// the same place, or one edited back to it, has the same mark, as it adopts the same tombstone.
+pub fn sync_mark(project: &str, place: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(format!("roll-secrets:sync-mark\0{project}\0{place}"));
+    h[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Push<'_> {
@@ -127,6 +154,19 @@ impl Push<'_> {
     /// The removed names this push may delete at the target: only those the sync made.
     pub fn deletable(&self) -> Vec<&String> {
         self.removed.iter().filter(|n| self.owned.owns(n)).collect()
+    }
+
+    /// Whether an object a marking kind found at the target is this sync's: `managed` (it carries
+    /// `managed-by=roll-secrets`) and its [`SYNC_MARK`], if any. `Err`: why it isn't (never a
+    /// value), for [`Owned::refuse`] or, for a kind that writes one object, its error. One with
+    /// the old mark alone (made before [`SYNC_MARK`]) counts as the sync's that writes it, as
+    /// before; a kind that rewrites its marks on each write gives it this sync's then.
+    pub fn claims(&self, managed: bool, mark: Option<&str>) -> std::result::Result<(), String> {
+        match mark {
+            _ if !managed => Err("exists and roll didn't create it (no managed-by=roll-secrets mark): roll never writes to it".into()),
+            Some(m) if m != self.mark => Err(format!("exists and another roll sync made it (its {SYNC_MARK} is another project's, environment's, folder's or target's): roll never writes to another sync's")),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -445,6 +485,10 @@ pub struct SecretSync {
     /// an admin resumes it (`PATCH …/syncs/{id}`).
     pub paused_at: Option<i64>,
     pub paused_why: Option<String>,
+    /// A run `POST …/syncs/{id}/run` queued that hasn't pushed yet: the 2-second pass pushes every
+    /// key, then `last_synced_at` (or `error`) says how it went.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
     /// A certificate kind's: what the target calls what it pushed (an ACM certificate's ARN, a
     /// Key Vault certificate's latest version, a Cloudflare custom certificate's id).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -479,6 +523,7 @@ impl std::fmt::Debug for SecretSync {
             .field("created_by", &self.created_by)
             .field("paused_at", &self.paused_at)
             .field("paused_why", &self.paused_why)
+            .field("queued", &self.queued)
             .field("remote_id", &self.remote_id)
             .field("subject", &self.subject)
             .field("signing_secret", &crate::crypto::redacted(&self.signing_secret))
@@ -593,6 +638,32 @@ pub struct SyncChange {
     pub paused: bool,
 }
 
+/// `PUT …/syncs/{id}`: a sync's target and options, edited under its id, so its subject (which a
+/// cloud's trust names) and its audit trail stay. Its kind, environment and folder stay too. A URL
+/// shown by host only (`https://hooks.example.com/…`) stands for the one the sync has.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncEdit {
+    pub target: Json,
+    #[serde(default)]
+    pub keys: Option<Vec<String>>,
+    #[serde(default)]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    pub template: Option<String>,
+    #[serde(default)]
+    pub keep_removed: bool,
+}
+
+/// A sync's definition, checked as making it checks it ([`Secrets::checked_sync`]).
+struct Definition {
+    path: String,
+    keys: Option<Vec<String>>,
+    prefix: String,
+    template: Option<String>,
+    stored_cloud_key: Option<&'static str>,
+}
+
 /// A kind the server offers (`GET …/syncs`).
 #[derive(Debug, Serialize)]
 pub struct SyncKind {
@@ -611,9 +682,16 @@ struct Row {
     project: String,
     state: BTreeMap<String, String>,
     sealed: Option<Vec<u8>>,
+    /// Which version of each credential key it pushes with (`cred_pins`; `None` from before them).
+    pins: Option<BTreeMap<String, String>>,
+    /// Failed pushes in a row, and since when.
+    failures: i64,
+    failing_since: Option<i64>,
 }
 
-const COLUMNS: &str = "s.id, e.slug, s.path, s.kind, s.target, s.keys, s.prefix, s.secret, s.status, s.error, s.last_digest, s.state, s.last_synced_at, s.created_at, s.created_by, s.project_id, s.paused_at, s.paused_why, s.remote_id, s.template, s.keep_removed";
+const COLUMNS: &str = "s.id, e.slug, s.path, s.kind, s.target, s.keys, s.prefix, s.secret, s.status, s.error, s.last_digest, s.state, s.last_synced_at, s.created_at, s.created_by, s.project_id, s.paused_at, s.paused_why, s.remote_id, s.template, s.keep_removed, s.forced, s.cred_pins, s.failures, s.failing_since";
+/// The column after [`COLUMNS`].
+const AFTER: usize = 25;
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
     let state: BTreeMap<String, String> = from_json(&r.get::<_, String>(11)?);
@@ -639,6 +717,7 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
             created_by: r.get(14)?,
             paused_at: r.get(16)?,
             paused_why: r.get(17)?,
+            queued: r.get::<_, i64>(21)? != 0,
             remote_id: r.get(18)?,
             subject: None,
             signing_secret: None,
@@ -646,6 +725,9 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
         project: r.get(15)?,
         state,
         sealed,
+        pins: r.get::<_, Option<String>>(22)?.map(|p| from_json(&p)),
+        failures: r.get(23)?,
+        failing_since: r.get(24)?,
     })
 }
 
@@ -748,6 +830,8 @@ struct Outcome {
     problems: Option<String>,
     /// What a certificate kind's target calls what it pushed.
     remote: Option<String>,
+    /// The credential versions it pushed with, pinned for the next push (`None`: it read none).
+    pins: Option<BTreeMap<String, String>>,
 }
 
 impl Secrets {
@@ -792,7 +876,10 @@ impl Secrets {
             })
         })?;
         let all_creds: BTreeSet<String> = others.iter().filter_map(|(k, t)| self.syncs.get(k).ok().map(|tg| tg.credentials(t))).flatten().chain(creds.iter().cloned()).collect();
-        let have: BTreeSet<String> = self.view(project, &n.environment, &path, caller, true, Action::Read)?.into_iter().filter(|e| e.row.owner.is_empty()).map(|e| e.row.key).collect();
+        let view: Vec<_> = self.view(project, &n.environment, &path, caller, true, Action::Read)?.into_iter().filter(|e| e.row.owner.is_empty()).collect();
+        // A credential is only ever the folder's own key (`sync_credentials`).
+        let own: BTreeSet<String> = view.iter().filter(|e| e.source == crate::read::Source::Own).map(|e| e.row.key.clone()).collect();
+        let have: BTreeSet<String> = view.into_iter().map(|e| e.row.key).collect();
         let prefix = n.prefix.clone().unwrap_or_default();
         let names: Vec<String> = have.iter().filter(|k| !all_creds.contains(*k) && n.keys.as_ref().is_none_or(|ks| ks.contains(k))).map(|k| render(template, &prefix, &n.environment, k)).collect();
         if let Some(why) = names.iter().find_map(|n| target.refuses(n)) {
@@ -802,7 +889,7 @@ impl Secrets {
             return Err(collision(&*target, pair));
         }
         let unknown_keys = n.keys.iter().flatten().filter(|k| !have.contains(*k)).cloned().collect();
-        let missing_credentials = creds.iter().filter(|k| !have.contains(*k)).cloned().collect();
+        let missing_credentials = creds.iter().filter(|k| !own.contains(*k)).cloned().collect();
         Ok(SyncPreview { names, credentials: creds.into_iter().collect(), missing_credentials, unknown_keys })
     }
 
@@ -826,7 +913,11 @@ impl Secrets {
         }
     }
 
-    fn make_sync(&self, project: &str, n: NewSync, caller: &Caller, internal: bool) -> Result<SecretSync> {
+    /// A sync's definition checked, as making or editing one checks it: who may (`sync_needs`
+    /// there), its target (the kind's own check, its cloud's trust, an untrusted environment), its
+    /// keys, prefix and template, and the names it would push (the platform's own rules, two that
+    /// are one there).
+    fn checked_sync(&self, project: &str, n: &NewSync, caller: &Caller, internal: bool) -> Result<Definition> {
         let path = names::path(n.path.as_deref().unwrap_or("/"))?;
         let target = self.syncs.get(&n.kind)?.clone();
         match (target.internal(), internal) {
@@ -835,11 +926,11 @@ impl Secrets {
             _ => {}
         }
         caller.need(self.sync_needs(&n.kind), &Scope::at(project, &n.environment, &path))?;
-        let dek = self.project(project)?;
+        self.project(project)?;
         if !n.target.is_object() || json(&n.target).len() > TARGET_MAX {
             return Err(Error::BadRequest(format!("target is a JSON object of at most {TARGET_MAX} bytes")));
         }
-        let keys = match n.keys {
+        let keys = match n.keys.clone() {
             Some(k) if k.is_empty() => {
                 return Err(Error::BadRequest("keys lists at least one key (leave it out to sync every key)".into()));
             }
@@ -852,7 +943,7 @@ impl Secrets {
             }
             None => None,
         };
-        let prefix = n.prefix.unwrap_or_default();
+        let prefix = n.prefix.clone().unwrap_or_default();
         if prefix.len() > 64 || !prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return Err(Error::BadRequest("prefix is at most 64 characters of [A-Za-z0-9_]".into()));
         }
@@ -894,6 +985,25 @@ impl Secrets {
         if let Some(pair) = folded_pair(&*target, &rendered) {
             return Err(collision(&*target, pair));
         }
+        // A product's own syncs aren't a project's choice: roll secrets' policy covers the rest.
+        Ok(Definition { path, keys, prefix, template, stored_cloud_key: target.stored_cloud_key(&n.target) })
+    }
+
+    /// The versions of a sync's credential keys in its folder now (its own keys only), pinned as
+    /// what `caller`, who may make the sync, chose: when it's made, edited or resumed.
+    fn credential_pins(&self, project: &str, slug: &str, path: &str, creds: &[String], caller: &Caller) -> Result<BTreeMap<String, String>> {
+        if creds.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let entries = self.view(project, slug, path, caller, true, Action::Read)?;
+        Ok(entries.iter().filter(|e| e.row.owner.is_empty() && e.source == crate::read::Source::Own && creds.contains(&e.row.key)).map(|e| (e.row.key.clone(), format!("{}:{}", e.row.id, e.row.version))).collect())
+    }
+
+    fn make_sync(&self, project: &str, n: NewSync, caller: &Caller, internal: bool) -> Result<SecretSync> {
+        let Definition { path, keys, prefix, template, stored_cloud_key } = self.checked_sync(project, &n, caller, internal)?;
+        let target = self.syncs.get(&n.kind)?.clone();
+        let dek = self.project(project)?;
+        let pins = self.credential_pins(project, &n.environment, &path, &target.credentials(&n.target), caller)?;
         let by = self.maker_of(caller)?;
         let id = names::new_id("syn", 16);
         let secret = target.signed().then(|| Value::new(names::new_id("whsec", 40)));
@@ -903,8 +1013,6 @@ impl Secrets {
         let urls = take_urls(&mut stored);
         let urls = (!urls.is_empty()).then(|| dek.seal(&urls_aad(project, &id), &Value::new(json(&urls))));
         let now = self.db.now_ms()?;
-        // A product's own syncs aren't a project's choice: roll secrets' policy covers the rest.
-        let stored_cloud_key = target.stored_cloud_key(&n.target);
         self.db.write(|c| {
             if !internal {
                 crate::guardrails::read(c)?.sync(&n.kind, stored_cloud_key)?;
@@ -915,9 +1023,9 @@ impl Secrets {
                 return Err(Error::Conflict("conflict", format!("a project has at most {PER_PROJECT} syncs")));
             }
             c.execute(
-                "INSERT INTO syncs (id, project_id, env_id, path, kind, target, keys, prefix, secret, status, error, last_digest, state, last_synced_at, running_until, retry_at, created_at, created_by, urls, template, keep_removed, made)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, '{}', NULL, 0, 0, ?, ?, ?, ?, ?, '[]')",
-                params![id, project, env.id, path, n.kind, json(&stored), keys.as_ref().map(json), prefix, sealed, now, by, urls, template, i64::from(n.keep_removed)],
+                "INSERT INTO syncs (id, project_id, env_id, path, kind, target, keys, prefix, secret, status, error, last_digest, state, last_synced_at, running_until, retry_at, created_at, created_by, urls, template, keep_removed, made, cred_pins)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, '{}', NULL, 0, 0, ?, ?, ?, ?, ?, '[]', ?)",
+                params![id, project, env.id, path, n.kind, json(&stored), keys.as_ref().map(json), prefix, sealed, now, by, urls, template, i64::from(n.keep_removed), json(&pins)],
             )?;
             audit::record(c, self.keys()?, project, caller, "sync.create", Some(&n.environment), Some(&path), keys.as_deref().unwrap_or_default(), &format!("created {} sync {id}", n.kind), now)
         })?;
@@ -941,6 +1049,7 @@ impl Secrets {
             created_by: by,
             paused_at: None,
             paused_why: None,
+            queued: false,
             remote_id: None,
             subject: None,
             signing_secret: secret.map(|s| s.expose().to_string()),
@@ -1054,7 +1163,7 @@ impl Secrets {
                 let all: Vec<_> = self.view(project, env, path, &caller, true, Action::Reveal)?.into_iter().filter(|e| e.row.owner.is_empty()).collect();
                 let mut resolver = Resolver::new(self, project, env, &dek, &caller, true, &caller.principal)?;
                 resolver.no_dynamic = true;
-                let credentials = sync_credentials(&mut resolver, &all, &creds, r)?;
+                let (credentials, _) = self.sync_credentials(&mut resolver, &dek, &all, &creds, r)?;
                 resolver.finish(env)?;
                 credentials
             }
@@ -1077,6 +1186,7 @@ impl Secrets {
             aws: session.as_ref(),
             cloud_token: cloud_token.as_ref(),
             owned: &Owned::default(),
+            mark: &sync_mark(project, &tomb_place(&*target, env, path, &r.info.target)),
         };
         target.remove_certificate(&r.info.target, &push, remote)
     }
@@ -1102,6 +1212,9 @@ impl Secrets {
         // One restored from a backup has no maker: whoever resumes it (an admin, as it's paused
         // with a reason) becomes it (backup.rs).
         let maker = if !change.paused && r.info.created_by.is_empty() { self.maker_of(caller)? } else { String::new() };
+        // Resuming is choosing its credentials as they are now: whoever resumes may make the sync.
+        let creds = self.syncs.get(&r.info.kind).map(|t| t.credentials(&r.info.target)).unwrap_or_default();
+        let pins = if change.paused { None } else { Some(self.credential_pins(project, &r.info.environment, &r.info.path, &creds, caller)?) };
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             let what = match change.paused {
@@ -1110,7 +1223,10 @@ impl Secrets {
                     "paused"
                 }
                 false => {
-                    c.execute("UPDATE syncs SET paused_at = NULL, paused_why = NULL, checked_at = NULL, retry_at = 0, created_by = CASE WHEN created_by = '' THEN ? ELSE created_by END WHERE id = ?", params![maker, id])?;
+                    c.execute(
+                        "UPDATE syncs SET paused_at = NULL, paused_why = NULL, checked_at = NULL, retry_at = 0, failures = 0, failing_since = NULL, cred_pins = ?, created_by = CASE WHEN created_by = '' THEN ? ELSE created_by END WHERE id = ?",
+                        params![pins.as_ref().map(json), maker, id],
+                    )?;
                     "resumed"
                 }
             };
@@ -1119,7 +1235,10 @@ impl Secrets {
         Ok(self.shown(project, masked(self.sync_row(project, id)?.info)))
     }
 
-    /// Push every key now, whatever the digest says. 409 `running` while another push holds it.
+    /// Queue a push of every key, whatever the digest says (`POST …/syncs/{id}/run`, 202): the
+    /// 2-second pass pushes it (on any node), so a slow target never holds the request. The sync
+    /// answers `queued: true` until then; its `last_synced_at` or `error` then says how it went. A
+    /// failing sync's wait ends too. One already queued stays queued once.
     pub fn run_sync(&self, project: &str, id: &str, caller: &Caller) -> Result<SecretSync> {
         caller.need(Action::Read, &Scope::project(project))?;
         self.project(project)?;
@@ -1128,9 +1247,106 @@ impl Secrets {
         if r.info.paused_at.is_some() {
             return Err(Error::Conflict("paused", format!("sync {id} is paused: resume it first")));
         }
-        let claim = self.claim_sync(id, r.info.last_digest.as_deref())?.ok_or_else(|| Error::Conflict("running", format!("sync {id} is being pushed right now")))?;
-        self.push_sync(r, claim, None, true);
-        Ok(self.shown(project, self.sync_row(project, id)?.info))
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            c.execute("UPDATE syncs SET forced = 1, checked_at = NULL, retry_at = 0 WHERE id = ?", [id])?;
+            audit::record(c, self.keys()?, project, caller, "sync.run", Some(&r.info.environment), Some(&r.info.path), &[], &format!("queued a push of every key of {} sync {id}", r.info.kind), now)
+        })?;
+        Ok(self.shown(project, masked(self.sync_row(project, id)?.info)))
+    }
+
+    /// Edit a sync's target and options under its id (`PUT …/syncs/{id}`), checked as making it
+    /// is, by whoever may make it (`reveal` too, for a kind that pushes values): its subject and
+    /// audit trail stay. Choosing where it pushes is making it: the editor becomes its maker, so it
+    /// pushes at their rights from then on, never the previous maker's to a target they didn't
+    /// choose. A target that writes somewhere else leaves what the sync made at the old place as a
+    /// deleted sync would (a tombstone, which a sync there adopts), and starts afresh at the new
+    /// one. Its credentials are pinned as they are now. 409 `running` while a push holds it. It's
+    /// due at once.
+    pub fn edit_sync(&self, project: &str, id: &str, edit: SyncEdit, caller: &Caller) -> Result<SecretSync> {
+        caller.need(Action::Read, &Scope::project(project))?;
+        self.project(project)?;
+        let r = self.sync_row(project, id)?;
+        let target = self.syncs.get(&r.info.kind)?.clone();
+        if target.internal() {
+            return Err(Error::BadRequest(format!("{} syncs are edited by the product they push to: make it again there", r.info.kind)));
+        }
+        if r.info.paused_why.as_deref() == Some(NO_CREDENTIAL) {
+            return Err(Error::Conflict("conflict", format!("sync {id} was {NO_CREDENTIAL}")));
+        }
+        // A URL shown by host only stands for the sync's own (opened from `urls`).
+        let mut wanted = edit.target;
+        if let (Some(o), Some(old)) = (wanted.as_object_mut(), r.info.target.as_object()) {
+            for (k, v) in o.iter_mut() {
+                if (k == "url" || k.ends_with("_url"))
+                    && v.as_str().is_some_and(is_masked)
+                    && let Some(u) = old.get(k)
+                {
+                    *v = u.clone();
+                }
+            }
+        }
+        let n = NewSync { environment: r.info.environment.clone(), path: Some(r.info.path.clone()), kind: r.info.kind.clone(), target: wanted, keys: edit.keys, prefix: edit.prefix, template: edit.template, keep_removed: edit.keep_removed };
+        let Definition { path, keys, prefix, template, stored_cloud_key } = self.checked_sync(project, &n, caller, false)?;
+        // It pushes what its maker may reveal: the editor, who must be able to.
+        if target.values() {
+            caller.need(Action::Reveal, &Scope::at(project, &n.environment, &path))?;
+        }
+        let by = self.maker_of(caller)?;
+        let dek = self.project(project)?;
+        let pins = self.credential_pins(project, &n.environment, &path, &target.credentials(&n.target), caller)?;
+        let (was, now_at) = (tomb_place(&*target, &n.environment, &path, &r.info.target), tomb_place(&*target, &n.environment, &path, &n.target));
+        let mut stored = n.target.clone();
+        let urls = take_urls(&mut stored);
+        let urls = (!urls.is_empty()).then(|| dek.seal(&urls_aad(project, id), &Value::new(json(&urls))));
+        let mut what = vec![];
+        if was != now_at {
+            what.push("its target".to_string());
+        }
+        for (field, changed) in [("keys", keys != r.info.keys), ("prefix", prefix != r.info.prefix), ("template", template != r.info.template), ("keep_removed", n.keep_removed != r.info.keep_removed)] {
+            if changed {
+                what.push(field.to_string());
+            }
+        }
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            crate::guardrails::read(c)?.sync(&n.kind, stored_cloud_key)?;
+            let running: Option<i64> = c.query_row("SELECT running_until FROM syncs WHERE id = ? AND project_id = ?", [id, project], |x| x.get(0)).optional()?;
+            match running {
+                None => return Err(Error::NotFound(format!("no sync {id}"))),
+                Some(until) if until > now => return Err(Error::Conflict("running", format!("sync {id} is being pushed right now: try again in a moment"))),
+                Some(_) => {}
+            }
+            let mut kept = String::new();
+            if was != now_at {
+                // As deleting it would: what it made at the old place waits there for a sync made
+                // again to it, and it starts with nothing of its own at the new one.
+                let made: Option<String> = c.query_row("SELECT made FROM syncs WHERE id = ?", [id], |x| x.get(0)).optional()?.flatten();
+                let names = made.map_or_else(|| r.state.keys().cloned().collect(), |j| from_json::<BTreeSet<String>>(&j));
+                if !names.is_empty() {
+                    c.execute(
+                        "INSERT INTO sync_tombstones (project_id, place, sync_id, names, deleted_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (project_id, place, sync_id) DO UPDATE SET names = excluded.names, deleted_at = excluded.deleted_at",
+                        params![project, was, id, json(&names), now],
+                    )?;
+                    kept = format!("; the {} it made at the old target wait {TOMBSTONE_DAYS} days for a sync made again there", crate::write::plural(names.len(), "name"));
+                }
+                c.execute("UPDATE syncs SET made = '[]', state = '{}', notes = NULL, remote_id = NULL, last_digest = NULL WHERE id = ?", [id])?;
+            }
+            c.execute(
+                "UPDATE syncs SET target = ?, keys = ?, prefix = ?, template = ?, keep_removed = ?, urls = ?, cred_pins = ?, created_by = ?, checked_at = NULL, retry_at = 0, failures = 0, failing_since = NULL WHERE id = ?",
+                params![json(&stored), keys.as_ref().map(json), prefix, template, i64::from(n.keep_removed), urls, json(&pins), by, id],
+            )?;
+            let maker = match r.info.created_by == by {
+                true => String::new(),
+                false => format!("; its maker is now {by} (was {})", if r.info.created_by.is_empty() { "nobody" } else { &r.info.created_by }),
+            };
+            let summary = match what.is_empty() {
+                true => format!("edited {} sync {id}: nothing changed but its credentials' versions, pinned again{maker}", n.kind),
+                false => format!("edited {} sync {id}: {}{kept}{maker}", n.kind, what.join(", ")),
+            };
+            audit::record(c, self.keys()?, project, caller, "sync.update", Some(&n.environment), Some(&path), keys.as_deref().unwrap_or_default(), &summary, now)
+        })?;
+        Ok(self.shown(project, masked(self.sync_row(project, id)?.info)))
     }
 
     /// Claim a sync for one push: `Some` when this caller won it.
@@ -1140,11 +1356,12 @@ impl Secrets {
     /// hold, and was overtaken, never overwrites the newer push's record.
     fn claim_sync(&self, id: &str, read_digest: Option<&str>) -> Result<Option<Claim>> {
         let now = self.db.now_ms()?;
-        let hold = now + HOLD_MS;
+        let hold = now + self.sync_hold_ms();
         let seen = read_digest.unwrap_or("");
         self.db.write(|c| {
+            // A queued run is this push's now (a failure queues it again).
             let n = c.execute(
-                "UPDATE syncs SET running_until = ?, generation = generation + 1 WHERE id = ? AND paused_at IS NULL AND running_until <= ? AND COALESCE(last_digest, '') = ?",
+                "UPDATE syncs SET running_until = ?, generation = generation + 1, forced = 0 WHERE id = ? AND paused_at IS NULL AND running_until <= ? AND COALESCE(last_digest, '') = ?",
                 params![hold, id, now, seen],
             )?;
             if n != 1 {
@@ -1153,6 +1370,17 @@ impl Secrets {
             let (generation, lost, lost_seen): (i64, i64, i64) = c.query_row("SELECT generation, lost, lost_seen FROM syncs WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             Ok::<_, Error>(Some(Claim { generation, lost, full: lost > lost_seen }))
         })
+    }
+
+    /// How long a push holds its sync ([`HOLD_MS`]), shorter in tests of the hold.
+    fn sync_hold_ms(&self) -> i64 {
+        self.sync_hold_ms.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Tests: how long a push holds its sync before another node may take it over.
+    #[doc(hidden)]
+    pub fn set_sync_hold_ms(&self, ms: i64) {
+        self.sync_hold_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Who a sync resolves as: its maker's access, looked up now ([`Secrets::maker_caller`]),
@@ -1213,7 +1441,7 @@ impl Secrets {
                 let rows = c.query(
                     &format!("SELECT {COLUMNS}, s.checked_at, CASE WHEN s.lost > s.lost_seen THEN 1 ELSE 0 END FROM syncs s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.paused_at IS NULL AND {live} AND s.running_until <= ? AND s.retry_at <= ? AND COALESCE(s.checked_at, 0) < ?{marked} ORDER BY COALESCE(s.checked_at, 0), s.id LIMIT {CLAIM}"),
                     params![now, now, now],
-                    |r| Ok((row(r)?, r.get::<_, Option<i64>>(21)?, r.get::<_, i64>(22)? != 0)),
+                    |r| Ok((row(r)?, r.get::<_, Option<i64>>(AFTER)?, r.get::<_, i64>(AFTER + 1)? != 0)),
                 )?;
                 for (r, ..) in &rows {
                     c.execute("UPDATE syncs SET checked_at = ? WHERE id = ?", params![now, r.info.id])?;
@@ -1233,17 +1461,20 @@ impl Secrets {
                 // Only a sync whose environment changed, or that never ran. One whose creator lost
                 // access fails here, and waits out `retry_at` like any failed push.
                 let digest = self.sync_caller(&r).and_then(|c| self.digest(&r.project, &r.info.environment, &r.info.path, &c));
-                // Unchanged, unless an overtaken push may have left older values at the target.
+                // Unchanged, unless an overtaken push may have left older values at the target, or
+                // a run was queued (`…/run`: every key).
+                let forced = r.info.queued;
                 if let Ok(d) = &digest
                     && r.info.last_digest.as_deref() == Some(d.as_str())
                     && !overtaken
+                    && !forced
                 {
                     continue;
                 }
                 let Some(claim) = self.claim_sync(&r.info.id, r.info.last_digest.as_deref())? else {
                     continue;
                 };
-                match self.push_sync(r, claim, digest.ok(), false) {
+                match self.push_sync(r, claim, digest.ok(), forced) {
                     true => pushed += 1,
                     false => failed += 1,
                 }
@@ -1310,9 +1541,30 @@ impl Secrets {
                 return false;
             }
         };
-        let outcome = caller.and_then(|caller| self.push_once(&r, &caller, digest, force, claim.full, &owned));
+        let mark = sync_mark(&r.project, place.as_deref().unwrap_or_default());
+        let outcome = self.while_held(&r.info.id, claim, || caller.and_then(|caller| self.push_once(&r, &caller, digest, force, claim.full, &owned, &mark)));
         let now = self.db.now_ms().unwrap_or_default();
         let (project, id, env, path) = (r.project.as_str(), r.info.id.as_str(), r.info.environment.as_str(), r.info.path.as_str());
+        // A failure: what it says, and whether it's news (the first, or another error than the
+        // last), which alone is audited and sent as `sync.failed`; the next try waits longer each
+        // time, and a sync failing for a day pauses. A credential it won't push with pauses it now.
+        let failed = outcome.as_ref().err().map(|e| {
+            let error = clip(e.to_string());
+            let failures = r.failures + 1;
+            let since = r.failing_since.unwrap_or(now);
+            let wait = RETRY_MS.saturating_mul(1 << (failures - 1).clamp(0, 20)).min(RETRY_MAX_MS);
+            let wait = match e {
+                Error::Throttled(_, asked) => wait.max(*asked),
+                _ => wait,
+            };
+            let pause = match e {
+                Error::Conflict(CREDENTIAL_CHANGED, why) => Some(clip(format!("{why}: {ADMIN_RESUMES} to push with it"))),
+                _ if now - since >= FAILING_PAUSE_MS => Some(clip(format!("failing since {}: {error}; {ADMIN_RESUMES} once it's fixed", crate::deleted::utc(since)))),
+                _ => None,
+            };
+            let news = pause.is_some() || r.info.status != "error" || r.info.error.as_deref() != Some(error.as_str());
+            (error, failures, since, now + wait, pause, news)
+        });
         let actor = Caller::acting(format!("sync:{id}"), Arc::new(Everything));
         let ok = outcome.is_ok();
         crate::metrics::Counters::add(if ok { &self.counters.syncs_pushed } else { &self.counters.sync_failures }, 1);
@@ -1342,16 +1594,34 @@ impl Secrets {
             if let Some(notes) = owned.notes_now() {
                 c.execute("UPDATE syncs SET notes = ? WHERE id = ?", params![json(&notes), id])?;
             }
-            let ours = match &outcome {
-                Ok(o) => c.execute(
-                    "UPDATE syncs SET status = ?, error = ?, last_digest = ?, state = ?, last_synced_at = ?, running_until = 0, retry_at = 0, lost_seen = ? WHERE id = ? AND generation = ?",
-                    params![if o.problems.is_some() { "error" } else { "ok" }, o.problems, o.digest, json(&o.state), now, claim.lost, id, claim.generation],
-                )?,
-                // Never a value: target errors name keys and the target.
-                Err(e) => c.execute(
-                    "UPDATE syncs SET status = 'error', error = ?, running_until = 0, retry_at = ? WHERE id = ? AND generation = ?",
-                    params![clip(e.to_string()), now + RETRY_MS, id, claim.generation],
-                )?,
+            // Plain binds only (each statement runs on Postgres too): what's optional is a statement
+            // of its own, fenced by the same generation.
+            let ours = match (&outcome, &failed) {
+                (Ok(o), _) => {
+                    let n = c.execute(
+                        "UPDATE syncs SET status = ?, error = ?, last_digest = ?, state = ?, last_synced_at = ?, running_until = 0, retry_at = 0, lost_seen = ?, failures = 0, failing_since = NULL WHERE id = ? AND generation = ?",
+                        params![if o.problems.is_some() { "error" } else { "ok" }, o.problems, o.digest, json(&o.state), now, claim.lost, id, claim.generation],
+                    )?;
+                    if let Some(pins) = o.pins.as_ref().filter(|_| n == 1) {
+                        c.execute("UPDATE syncs SET cred_pins = ? WHERE id = ? AND generation = ?", params![json(pins), id, claim.generation])?;
+                    }
+                    n
+                }
+                // Never a value: target errors name keys and the target. A queued run stays queued.
+                (Err(_), Some((error, failures, since, retry, pause, _))) => {
+                    let n = c.execute(
+                        "UPDATE syncs SET status = 'error', error = ?, running_until = 0, retry_at = ?, failures = ?, failing_since = ? WHERE id = ? AND generation = ?",
+                        params![error, retry, failures, since, id, claim.generation],
+                    )?;
+                    if n == 1 && force {
+                        c.execute("UPDATE syncs SET forced = 1 WHERE id = ? AND generation = ?", params![id, claim.generation])?;
+                    }
+                    if let Some(why) = pause.as_ref().filter(|_| n == 1) {
+                        c.execute("UPDATE syncs SET paused_at = ?, paused_why = ? WHERE id = ? AND generation = ?", params![now, why, id, claim.generation])?;
+                    }
+                    n
+                }
+                (Err(_), None) => 0,
             } == 1;
             // Overtaken (it outlived its hold, and a newer push claimed the sync): its record is
             // the newer push's, but its values may have reached the target after the newer one's.
@@ -1360,14 +1630,24 @@ impl Secrets {
                 c.execute("UPDATE syncs SET lost = lost + 1, checked_at = NULL WHERE id = ?", [id])?;
             }
             // The audit row whether or not the hold was still ours: values went out either way.
-            match &outcome {
-                Ok(o) if !o.keys.is_empty() || force => audit::record(c, self.keys()?, project, &actor, "sync.push", Some(env), Some(path), &o.keys, &o.summary, now)?,
-                Ok(_) => {}
-                // Which keys reached the target before it failed isn't known: the row says so.
-                Err(e) => {
-                    let event = crate::events::Event::new(crate::events::Kind::SyncFailed, serde_json::json!({ "sync": id, "target": r.info.kind, "reason": clip(e.to_string()) }));
-                    audit::record_event(c, self.keys()?, project, &actor, "sync.push", Some(env), Some(path), &[], &clip(format!("{} sync failed (values may have reached the target in part): {e}", r.info.kind)), now, event)?
+            match (&outcome, &failed) {
+                (Ok(o), _) if !o.keys.is_empty() || force => audit::record(c, self.keys()?, project, &actor, "sync.push", Some(env), Some(path), &o.keys, &o.summary, now)?,
+                (Ok(_), _) => {}
+                // Which keys reached the target before it failed isn't known: the row says so. Only
+                // news is: a sync failing the same way again is counted (`failures`), not repeated.
+                (Err(e), Some((error, failures, _, retry, pause, true))) => {
+                    let event = crate::events::Event::new(crate::events::Kind::SyncFailed, serde_json::json!({ "sync": id, "target": r.info.kind, "reason": error, "paused": pause.is_some() }));
+                    let next = match pause {
+                        Some(why) => format!("; paused: {why}"),
+                        None => format!("; tried again at {} (failure {failures} in a row)", crate::deleted::utc(*retry)),
+                    };
+                    let parts = match e {
+                        Error::Conflict(CREDENTIAL_CHANGED, _) => "",
+                        _ => " (values may have reached the target in part)",
+                    };
+                    audit::record_event(c, self.keys()?, project, &actor, "sync.push", Some(env), Some(path), &[], &clip(format!("{} sync failed{parts}: {e}{next}", r.info.kind)), now, event)?
                 }
+                (Err(_), _) => {}
             }
             Ok::<_, Error>(())
         });
@@ -1380,7 +1660,33 @@ impl Secrets {
         ok
     }
 
-    fn push_once(&self, r: &Row, caller: &Caller, digest: Option<String>, force: bool, full: bool, owned: &Owned) -> Result<Outcome> {
+    /// Run `push` while renewing `claim`'s hold every fifth of it (a compare-and-swap on its
+    /// generation), so a push that takes longer than one hold is never overtaken while it runs;
+    /// one whose node stops is, once its last hold ends. Renewing stops once the sync isn't this
+    /// push's any more.
+    fn while_held<T>(&self, id: &str, claim: Claim, push: impl FnOnce() -> T) -> T {
+        let hold = self.sync_hold_ms();
+        let every = std::time::Duration::from_millis(u64::try_from(hold / 5).unwrap_or(1).max(1));
+        std::thread::scope(|s| {
+            let (stop, stopped) = std::sync::mpsc::channel::<()>();
+            s.spawn(move || {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
+                    let renewed = self.db.now_ms().map_err(Error::from).and_then(|now| Ok(self.db.write(|c| c.execute("UPDATE syncs SET running_until = ? WHERE id = ? AND generation = ?", params![now + hold, id, claim.generation]))?));
+                    match renewed {
+                        Ok(1) => {}
+                        Ok(_) => break,
+                        Err(e) => tracing::warn!(sync = %id, "renewing a push's hold failed: {e}"),
+                    }
+                }
+            });
+            let out = push();
+            drop(stop);
+            out
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_once(&self, r: &Row, caller: &Caller, digest: Option<String>, force: bool, full: bool, owned: &Owned, mark: &str) -> Result<Outcome> {
         let (project, env, path) = (r.project.as_str(), r.info.environment.as_str(), r.info.path.as_str());
         let target = self.syncs.get(&r.info.kind)?.clone();
         // A kind that takes no values (`notify`) resolves and reveals nothing: its maker needs
@@ -1461,9 +1767,9 @@ impl Secrets {
         let refused = target.certificate() && r.info.keys.as_ref().and_then(|k| k.first()).is_some_and(|k| skipped.contains(&name(k)));
         if (changed.is_empty() && removed.is_empty() && !force) || refused {
             resolver.finish(env)?;
-            return Ok(Outcome { digest, state, keys: vec![], summary: String::new(), problems: not_synced(&problems), remote: None });
+            return Ok(Outcome { digest, state, keys: vec![], summary: String::new(), problems: not_synced(&problems), remote: None, pins: None });
         }
-        let credentials = sync_credentials(&mut resolver, &all, &creds, r)?;
+        let (credentials, pins) = self.sync_credentials(&mut resolver, &dek, &all, &creds, r)?;
         // Dynamic links are refused, so nothing is issued; record anything that was.
         resolver.finish(env)?;
         let secret = r.sealed.as_ref().map(|ct| dek.open(&secret_aad(project, &r.info.id), ct)).transpose()?;
@@ -1491,6 +1797,7 @@ impl Secrets {
             aws: session.as_ref(),
             cloud_token: cloud_token.as_ref(),
             owned,
+            mark,
         };
         let remote = match &cert {
             Some(cert) => Some(target.push_certificate(&r.info.target, &push, cert, r.info.remote_id.as_deref())?),
@@ -1520,7 +1827,7 @@ impl Secrets {
         };
         let summary = if removed.is_empty() { summary } else { format!("{summary}, removed {}", removed.len()) };
         let keys = changed.iter().chain(&removed).map(key_of).collect();
-        Ok(Outcome { digest, state, keys, summary, problems: not_synced(&problems), remote })
+        Ok(Outcome { digest, state, keys, summary, problems: not_synced(&problems), remote, pins: Some(pins) })
     }
 
     /// Syncs whose target still holds a key tagged `sensitive` since (pushed before it was), for
@@ -1547,6 +1854,79 @@ impl Secrets {
             }
         }
         Ok(out)
+    }
+
+    /// The platform's own credentials a sync names, resolved, and the version of each it pushes
+    /// with (pinned for the next push, `cred_pins`).
+    ///
+    /// A credential decides where a sync's values go (whose AWS account, which Vercel team, which
+    /// CA its TLS trusts), so it's only what whoever may make the sync chose:
+    /// - a key of the sync's own environment and folder, set as a value: never imported (another
+    ///   project's export included), inherited from a base, or a reference, which whoever writes
+    ///   there would choose;
+    /// - in the version pinned when the sync was made, edited or resumed (for a sync from before
+    ///   pins, or a credential set after it was made, one written before the sync), or one written
+    ///   since by a person, token or the operator that may make the sync now ([`Secrets::may_make_sync`]:
+    ///   `admin` there), or linked by one (a link's rotations are its linker's choice).
+    ///
+    /// Any other version (a `write`-only token's, a key-scoped rule's, an answer to a secret
+    /// request) could point the sync at its writer's own account: nothing is pushed with it, and
+    /// the sync pauses ([`CREDENTIAL_CHANGED`]) until an admin resumes it, which pins what's there.
+    fn sync_credentials(&self, resolver: &mut Resolver<'_>, dek: &crate::crypto::Dek, all: &[crate::read::Entry], creds: &[String], r: &Row) -> Result<(BTreeMap<String, Value>, BTreeMap<String, String>)> {
+        use crate::read::Source;
+        let (project, env, path, kind) = (r.project.as_str(), &r.info.environment, &r.info.path, &r.info.kind);
+        let mut credentials = BTreeMap::new();
+        let mut pins = BTreeMap::new();
+        for k in creds {
+            let e = all.iter().find(|e| e.row.key == *k).ok_or_else(|| Error::BadRequest(format!("{k} (the {kind} sync's credential) isn't set in {env}:{path}")))?;
+            let from = match &e.source {
+                Source::Own => None,
+                Source::Import { environment, path, project: Some(p) } => Some(format!("project {p}'s {environment}:{path}, which this folder imports")),
+                Source::Import { environment, path, project: None } => Some(format!("{environment}:{path}, which this folder imports")),
+                Source::Base { environment } => Some(format!("{environment}, this environment's base")),
+            };
+            if let Some(from) = from {
+                return Err(Error::BadRequest(format!("{k} (the {kind} sync's credential) comes from {from}: a sync's credential is a key of its own environment and folder, so nobody writing elsewhere chooses where it pushes; set {k} in {env}:{path}")));
+            }
+            if !e.row.references(dek, project).is_empty() {
+                return Err(Error::BadRequest(format!("{k} (the {kind} sync's credential) is a reference: a sync's credential is a value set in {env}:{path} itself, so nobody writing where it points chooses where it pushes")));
+            }
+            let pin = format!("{}:{}", e.row.id, e.row.version);
+            let pinned = match r.pins.as_ref().and_then(|p| p.get(k)) {
+                Some(p) => *p == pin,
+                None => e.row.updated_at <= r.info.created_at,
+            };
+            let by = if e.row.link.is_some() { &e.row.linked_by } else { &e.row.updated_by };
+            if !pinned && !self.may_make_sync(r, by)? {
+                return Err(Error::Conflict(CREDENTIAL_CHANGED, format!("{k}, the {kind} sync's credential, was changed by {by}, who may not make this sync (admin on {env}:{path}), so it isn't pushed with")));
+            }
+            match resolver.entry(e) {
+                (v, None) if !v.expose().is_empty() => credentials.insert(k.clone(), v),
+                (_, None) => {
+                    return Err(Error::BadRequest(format!("{k} (the {kind} sync's credential) is empty in {env}:{path}")));
+                }
+                (_, Some(p)) => {
+                    return Err(Error::BadRequest(format!("{k} (the {kind} sync's credential): {p}")));
+                }
+            };
+            pins.insert(k.clone(), pin);
+        }
+        Ok((credentials, pins))
+    }
+
+    /// Whether `by` (who wrote or linked a credential: `secrets.updated_by`, `linked_by`) may make
+    /// sync `r` now: a person, a token or the operator whose access now includes what making it
+    /// takes on its folder. roll's own writers (an answer to a secret request, a share's opener)
+    /// never are.
+    fn may_make_sync(&self, r: &Row, by: &str) -> Result<bool> {
+        if by != "operator" && !crate::access::is_person(by) && !by.starts_with("token:") {
+            return Ok(false);
+        }
+        match self.maker_caller(by, &format!("sync:{}", r.info.id)) {
+            Ok(c) => Ok(c.allows(self.sync_needs(&r.info.kind), &Scope::at(&r.project, &r.info.environment, &r.info.path))),
+            Err(Error::Forbidden(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// A sync as the API shows it: a federated one's subject.
@@ -1652,25 +2032,6 @@ pub(crate) struct HeldSensitive {
     pub kind: String,
     /// Each key, and its name at the target.
     pub held: Vec<(String, String)>,
-}
-
-/// The platform's own credentials a sync names, from its environment and folder.
-fn sync_credentials(resolver: &mut Resolver<'_>, all: &[crate::read::Entry], creds: &[String], r: &Row) -> Result<BTreeMap<String, Value>> {
-    let (env, path) = (&r.info.environment, &r.info.path);
-    let mut credentials = BTreeMap::new();
-    for k in creds {
-        let e = all.iter().find(|e| e.row.key == *k).ok_or_else(|| Error::BadRequest(format!("{k} (the {} sync's credential) isn't set in {env}:{path}", r.info.kind)))?;
-        match resolver.entry(e) {
-            (v, None) if !v.expose().is_empty() => credentials.insert(k.clone(), v),
-            (_, None) => {
-                return Err(Error::BadRequest(format!("{k} (the {} sync's credential) is empty in {env}:{path}", r.info.kind)));
-            }
-            (_, Some(p)) => {
-                return Err(Error::BadRequest(format!("{k} (the {} sync's credential): {p}", r.info.kind)));
-            }
-        };
-    }
-    Ok(credentials)
 }
 
 /// A key a certificate sync pushes: the folder's own, linked `managed` to a project CA or to a

@@ -323,6 +323,7 @@ impl CodeSource {
                         .iter()
                         .map(|f| code_control::model::PreviewFlowResult {
                             name: f.name.clone(),
+                            engine: f.engine.clone(),
                             state: serde_json::to_value(f.state).ok().and_then(|s| s.as_str().map(str::to_string)).unwrap_or_default(),
                             step: f.failed.as_ref().map(|x| x.step),
                             why: f.failed.as_ref().map(|x| x.why.clone()).or_else(|| f.stop.clone()),

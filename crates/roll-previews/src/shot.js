@@ -209,9 +209,9 @@ const SEO = `JSON.stringify({
 // pictured (its sign-in and cookies are the pages'), but none of its checks or its phone width
 // are taken, which the screenshot run beside it takes.
 const PAGES_ONLY = process.env.PAGES_ONLY === "1";
-// The most other pages a run takes: 10, or a flows' run's every checkpoint (5 flows of 3: roll's
-// `runtime::pages_budget`, which reads as many back).
-const MAX_PAGES = PAGES_ONLY ? 15 : 10;
+// The most other pages a run takes: 10, or a flows' run's every checkpoint (a project's flows
+// hold 40 in all: roll's `runtime::pages_budget`, which reads as many back).
+const MAX_PAGES = PAGES_ONLY ? 40 : 10;
 // How long one of them may take: past it (a page whose script never yields, a renderer that
 // stopped answering) it's said as broken and the run goes on to the next.
 const PAGE_MS = 90000;
@@ -1185,7 +1185,7 @@ const tryIt = async (sessionId) => {
     return { page, png: shot.data };
   };
   for (const [n, path] of (Array.isArray(asked) ? asked : []).slice(0, MAX_PAGES).entries()) {
-    const flowAt = typeof path === "string" ? /^flow:([a-z0-9-]{1,40})\.([1-3])$/.exec(path) : null;
+    const flowAt = typeof path === "string" ? /^flow:([a-z0-9-]{1,40})\.([1-5])$/.exec(path) : null;
     let timer = null;
     try {
       const took = await Promise.race([takePage(path, flowAt), new Promise((_, fail) => (timer = setTimeout(() => fail(new Error(`it took over ${PAGE_MS / 1000} s`)), PAGE_MS)))]);

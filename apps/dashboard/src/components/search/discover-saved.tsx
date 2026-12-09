@@ -126,10 +126,10 @@ export function SavedSearches({
                   }}
                 >
                   <input aria-label={`New name for ${s.name}`} autoFocus value={renaming.name} onChange={(e) => setRenaming({ id: s.id, name: e.target.value })} maxLength={128} className={`${input} min-w-0 flex-1 py-1 text-[12px]`} />
-                  <button type="submit" disabled={busy || !renaming.name.trim()} className="rounded p-1 text-subtle transition hover:text-fg" aria-label="Rename">
+                  <button type="submit" disabled={busy || !renaming.name.trim()} className="inline-flex min-h-6 min-w-6 items-center justify-center rounded text-subtle transition hover:text-fg" aria-label="Rename">
                     <Check className="size-3.5" strokeWidth={1.5} />
                   </button>
-                  <button type="button" onClick={() => setRenaming(null)} className="rounded p-1 text-subtle transition hover:text-fg" aria-label="Cancel the rename">
+                  <button type="button" onClick={() => setRenaming(null)} className="inline-flex min-h-6 min-w-6 items-center justify-center rounded text-subtle transition hover:text-fg" aria-label="Cancel the rename">
                     <X className="size-3.5" strokeWidth={1.5} />
                   </button>
                 </form>
@@ -146,7 +146,7 @@ export function SavedSearches({
                   <button type="button" onClick={() => remove(s.id)} disabled={busy} className={`${btn} py-0.5 text-danger`}>
                     Delete {s.name}
                   </button>
-                  <button type="button" onClick={() => setDeleting(null)} className="rounded p-1 text-subtle transition hover:text-fg" aria-label="Keep it">
+                  <button type="button" onClick={() => setDeleting(null)} className="inline-flex min-h-6 min-w-6 items-center justify-center rounded text-subtle transition hover:text-fg" aria-label="Keep it">
                     <X className="size-3.5" strokeWidth={1.5} />
                   </button>
                 </span>
@@ -156,10 +156,10 @@ export function SavedSearches({
                     <span className="mr-1 hidden font-mono text-[11px] text-subtle sm:inline" title={`Last saved${s.updated_by ? ` by ${s.updated_by}` : ""} (${zone})`}>
                       {localTime(s.updated_at * 1000, zone).slice(0, 16)}
                     </span>
-                    <button type="button" onClick={() => setRenaming({ id: s.id, name: s.name })} className="rounded p-1 text-subtle opacity-0 transition group-hover:opacity-100 hover:text-fg focus:opacity-100 [@media(hover:none)]:opacity-100" aria-label={`Rename ${s.name}`}>
+                    <button type="button" onClick={() => setRenaming({ id: s.id, name: s.name })} className="min-h-6 min-w-6 rounded p-1 text-subtle opacity-0 transition group-hover:opacity-100 hover:text-fg focus:opacity-100 [@media(hover:none)]:opacity-100" aria-label={`Rename ${s.name}`}>
                       <Pencil className="size-3.5" strokeWidth={1.5} />
                     </button>
-                    <button type="button" onClick={() => setDeleting(s.id)} className="rounded p-1 text-subtle opacity-0 transition group-hover:opacity-100 hover:text-fg focus:opacity-100 [@media(hover:none)]:opacity-100" aria-label={`Delete ${s.name}`}>
+                    <button type="button" onClick={() => setDeleting(s.id)} className="min-h-6 min-w-6 rounded p-1 text-subtle opacity-0 transition group-hover:opacity-100 hover:text-fg focus:opacity-100 [@media(hover:none)]:opacity-100" aria-label={`Delete ${s.name}`}>
                       <Trash2 className="size-3.5" strokeWidth={1.5} />
                     </button>
                   </span>

@@ -8,7 +8,7 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 import type { SessionState, SignInAnswer } from "./accounts-api";
-import { forgetOperatorToken, getToken, notifyTokenChanged, operatorHeaders, setCsrf, setSignedInCheck, withSession } from "./code-token";
+import { forgetOperatorToken, getToken, notifyTokenChanged, operatorHeaders, setCsrf, setSignedInCheck, withSession, setSessionLoader } from "./code-token";
 import { writeHint } from "./signed-in-hint";
 import { withReauth } from "./reauth";
 import { apiUrl } from "./roll-api";
@@ -91,6 +91,9 @@ export function refreshSession(): Promise<void> {
     .finally(() => (loading = null));
   return loading;
 }
+
+// A write waits for the session's first answer (its CSRF token), asking it if nothing has yet.
+setSessionLoader(() => (state.status === "loading" ? refreshSession() : Promise.resolve()));
 
 // A 401 sends to sign-in only when nobody is signed in now (`requestSignIn`).
 setSignedInCheck(() => refreshSession().then(() => state.status === "signed_in"));

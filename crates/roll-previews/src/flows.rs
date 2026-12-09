@@ -6,13 +6,32 @@
 use crate::recording::{FLOW_KEYS, selector_ok};
 use serde::{Deserialize, Serialize};
 
-/// The most flows a project keeps, steps in one, and checkpoints in one.
-pub const MAX_FLOWS: usize = 5;
+/// The most flows a project keeps, steps in one, and checkpoints in one (docs/previews.md,
+/// "Bounds": picked from a flows' run measured at 1.75 s a checkpoint).
+pub const MAX_FLOWS: usize = 20;
 pub const MAX_FLOW_STEPS: usize = 30;
-pub const MAX_CHECKPOINTS: usize = 3;
-/// The pages a flows' run takes: every checkpoint of a project's flows at their limits, so none
-/// is ever cut (a screenshot run's other pages are 10, `settings::MAX_PAGES`).
-pub const MAX_FLOW_PAGES: usize = MAX_FLOWS * MAX_CHECKPOINTS;
+pub const MAX_CHECKPOINTS: usize = 5;
+/// The checkpoints a project's flows hold in all (a make or an edit past it is a 409), and so the
+/// pages one flows' run takes, a hard budget: every checkpoint, none ever cut (a screenshot run's
+/// other pages are 10, `settings::MAX_PAGES`). One run is one service's flows in one engine.
+pub const MAX_FLOW_PAGES: usize = 40;
+/// The engines a project's flows may replay in besides Chromium (`github.flow_browsers`), each
+/// checkpoint a page of its own there (`flow:<name>.<n>@<engine>`).
+pub const FLOW_BROWSERS: [&str; 2] = ["firefox", "webkit"];
+
+/// How a run in `engine` is said: "" in Chromium, " in Firefox", " in WebKit".
+pub fn in_engine(engine: Option<&str>) -> &'static str {
+    match engine {
+        Some("firefox") => " in Firefox",
+        Some("webkit") => " in WebKit",
+        _ => "",
+    }
+}
+
+/// How many checkpoints `steps` takes (a replay takes [`MAX_CHECKPOINTS`] at most).
+pub fn checkpoints(steps: &[FlowStep]) -> usize {
+    steps.iter().filter(|s| **s == FlowStep::Shot).count().min(MAX_CHECKPOINTS)
+}
 /// The furthest a `scroll` step goes, and the longest `wait`.
 const MAX_SCROLL: u32 = 100_000;
 const MAX_WAIT: u32 = 5000;
@@ -120,6 +139,21 @@ pub struct LastRun {
     /// code is its own, so they're never counted with main's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_changes: Vec<FlowState>,
+    /// How it went in the project's other engines (`github.flow_browsers`), where it replayed
+    /// there: the fields above are Chromium's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engines: Vec<EngineRun>,
+}
+
+/// A flow's last run in another engine than Chromium: whether it failed there and where, and how
+/// its first try failed where it was tried twice.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EngineRun {
+    pub engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<FlowFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retried: Option<FlowFailure>,
 }
 
 /// How many of a flow's runs its last run's `recent` and `recent_changes` keep, each.
@@ -172,6 +206,10 @@ pub enum FlowState {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FlowResult {
     pub name: String,
+    /// The engine it replayed in, when not Chromium (`github.flow_browsers`): each engine's
+    /// replay is a result of its own, compared only with main's in the same engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
     pub state: FlowState,
     /// Failed (or broken on main): where and why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,10 +240,10 @@ pub struct CheckpointRun {
 }
 
 impl LastRun {
-    /// Its failure: the first checkpoint's whose replay failed (a step it stopped at that wasn't
-    /// roll's stop).
-    pub fn failure(pages: &[crate::ports::PageShot], of: &FlowRun) -> Option<FlowFailure> {
-        failing(pages, of).and_then(|p| FlowFailure::of(&p.report))
+    /// Its failure in `engine` (`None`: Chromium): the first checkpoint's whose replay failed (a
+    /// step it stopped at that wasn't roll's stop).
+    pub fn failure(pages: &[crate::ports::PageShot], of: &FlowRun, engine: Option<&str>) -> Option<FlowFailure> {
+        failing(pages, of, engine).and_then(|p| FlowFailure::of(&p.report))
     }
 
     /// How it went, main aside: failed, stopped by roll, passed on its second try, or passed.
@@ -219,16 +257,16 @@ impl LastRun {
     }
 }
 
-/// `of`'s first checkpoint in `pages` whose replay failed.
-fn failing<'a>(pages: &'a [crate::ports::PageShot], of: &FlowRun) -> Option<&'a crate::ports::PageShot> {
-    of.pages().iter().find_map(|page| pages.iter().find(|p| p.path == *page).filter(|p| FlowFailure::of(&p.report).is_some()))
+/// `of`'s first checkpoint in `pages` in `engine` whose replay failed.
+fn failing<'a>(pages: &'a [crate::ports::PageShot], of: &FlowRun, engine: Option<&str>) -> Option<&'a crate::ports::PageShot> {
+    of.pages_in(engine).iter().find_map(|page| pages.iter().find(|p| p.path == *page).filter(|p| FlowFailure::of(&p.report).is_some()))
 }
 
-/// The flows of `ran` (a flows' run, in its order) whose replay failed on timing at its first
-/// failure (`timing`: a wait or its 20 s ran out while the page was still loading), each with how:
-/// what a second run replays once more. A step that can't run never is.
-pub fn timed_out<'a>(ran: &'a [FlowRun], pages: &[crate::ports::PageShot]) -> Vec<(&'a FlowRun, FlowFailure)> {
-    ran.iter().filter_map(|f| failing(pages, f).filter(|p| p.report.timing).and_then(|p| Some((f, FlowFailure::of(&p.report)?)))).collect()
+/// The flows of `ran` (a flows' run in `engine`, in its order) whose replay failed on timing at
+/// its first failure (`timing`: a wait or its 20 s ran out while the page was still loading), each
+/// with how: what a second run replays once more. A step that can't run never is.
+pub fn timed_out<'a>(ran: &'a [FlowRun], pages: &[crate::ports::PageShot], engine: Option<&str>) -> Vec<(&'a FlowRun, FlowFailure)> {
+    ran.iter().filter_map(|f| failing(pages, f, engine).filter(|p| p.report.timing).and_then(|p| Some((f, FlowFailure::of(&p.report)?)))).collect()
 }
 
 /// A project's flow, as the API answers it.
@@ -262,10 +300,17 @@ impl Flow {
         })
     }
 
-    /// Whether it runs on a preview of `repo` whose first service is `service`: the repo and
-    /// service its recording came from.
-    pub fn runs_on(&self, repo: &str, service: &str) -> bool {
-        self.from.repo.as_deref().is_none_or(|r| r == repo) && self.from.service.as_deref().is_none_or(|s| s == service)
+    /// Which of `services` (a preview of `repo`'s, by name, in order) it replays on: the repo and
+    /// service its recording came from (a flow made before they were kept, the first). None on
+    /// another repo's preview, or one without that service.
+    pub fn service_in<'a>(&self, repo: &str, services: &'a [String]) -> Option<&'a str> {
+        if self.from.repo.as_deref().is_some_and(|r| r != repo) {
+            return None;
+        }
+        match self.from.service.as_deref() {
+            Some(s) => services.iter().find(|x| *x == s).map(String::as_str),
+            None => services.first().map(String::as_str),
+        }
     }
 
     /// As anyone who reads the project's previews lists it: a typed step's value, when one was
@@ -394,11 +439,31 @@ pub fn check_edit(recorded: &[FlowStep], steps: &[FlowStep]) -> Result<(), Strin
 }
 
 
-/// A flow checkpoint's page entry (`flow:checkout.2`): its flow's name and the checkpoint.
+/// A flow checkpoint's page entry (`flow:checkout.2`, or `flow:checkout.2@firefox` in another
+/// engine): its flow's name and the checkpoint.
 pub fn flow_entry(e: &str) -> Option<(&str, usize)> {
-    let (name, k) = e.strip_prefix("flow:")?.rsplit_once('.')?;
+    flow_key(e).map(|f| (f.name, f.k))
+}
+
+/// A flow checkpoint's page entry read whole: its flow, the checkpoint, and the engine (`None`:
+/// Chromium).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowKey<'a> {
+    pub name: &'a str,
+    pub k: usize,
+    pub engine: Option<&'a str>,
+}
+
+pub fn flow_key(e: &str) -> Option<FlowKey<'_>> {
+    let rest = e.strip_prefix("flow:")?;
+    let (rest, engine) = match rest.split_once('@') {
+        Some((rest, b)) if FLOW_BROWSERS.contains(&b) => (rest, Some(b)),
+        Some(_) => return None,
+        None => (rest, None),
+    };
+    let (name, k) = rest.rsplit_once('.')?;
     let k: usize = k.parse().ok().filter(|k| (1..=MAX_CHECKPOINTS).contains(k))?;
-    crate::settings::state_name_ok(name).then_some((name, k))
+    crate::settings::state_name_ok(name).then_some(FlowKey { name, k, engine })
 }
 
 /// What a screenshot run replays of a flow: its page, its steps up to the first it can't replay
@@ -412,20 +477,31 @@ pub struct FlowRun {
     pub stop: Option<String>,
     /// Its checkpoints, all of them: one cut short is taken where its replay stopped.
     pub checkpoints: usize,
+    /// The service it replays on, when it isn't the preview's first (whose run it was until
+    /// flows ran on every service).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
 }
 
 impl FlowRun {
     /// Its checkpoints' pages in the visual review: `flow:<name>.1` on.
     pub fn pages(&self) -> Vec<String> {
-        (1..=self.checkpoints).map(|k| format!("flow:{}.{k}", self.name)).collect()
+        self.pages_in(None)
+    }
+
+    /// Its checkpoints' pages in `engine` (`None`: Chromium; `flow:<name>.1@firefox` on).
+    pub fn pages_in(&self, engine: Option<&str>) -> Vec<String> {
+        let at = engine.map(|b| format!("@{b}")).unwrap_or_default();
+        (1..=self.checkpoints).map(|k| format!("flow:{}.{k}{at}", self.name)).collect()
     }
 
     /// What its `k`th checkpoint's picture shows, as a digest: its page and the steps replayed
     /// up to it (where it stops short, why), the flows replayed before it in the same run (`before`,
-    /// whole: the data it starts on is what they left), and whether it ran on a copy of the data.
+    /// whole: the data it starts on is what they left), whether it ran on a copy of the data, and
+    /// the engine (`None`: Chromium, whose digests stay as they were before other engines).
     /// A change's checkpoint is compared only with main's of the same digest; a step edited after
     /// it, a flow renamed, or one before it added, edited or taken out, isn't the change's.
-    pub fn digest(&self, k: usize, before: &[FlowRun], on_copy: bool) -> String {
+    pub fn digest(&self, k: usize, before: &[FlowRun], on_copy: bool, engine: Option<&str>) -> String {
         use sha2::Digest as _;
         let mut shots = 0;
         let upto: Vec<&FlowStep> = self
@@ -440,8 +516,11 @@ impl FlowRun {
             .collect();
         let stop = (shots < k).then_some(self.stop.as_deref()).flatten();
         let earlier: Vec<_> = before.iter().map(|f| (&f.page, &f.steps, &f.stop, f.checkpoints)).collect();
-        let json = serde_json::to_string(&(&self.page, upto, stop, earlier, on_copy)).unwrap_or_default();
-        hex::encode(&sha2::Sha256::digest(json.as_bytes())[..12])
+        let json = match engine {
+            None => serde_json::to_string(&(&self.page, upto, stop, earlier, on_copy)),
+            Some(b) => serde_json::to_string(&(&self.page, upto, stop, earlier, on_copy, b)),
+        };
+        hex::encode(&sha2::Sha256::digest(json.unwrap_or_default().as_bytes())[..12])
     }
 
     pub fn of(name: &str, page: &str, steps: &[FlowStep]) -> FlowRun {
@@ -452,8 +531,7 @@ impl FlowRun {
     /// fork's: its code would get what's typed, as `github.login` signs a fork's run in with
     /// nothing): it stops before a typed step with a value too.
     pub fn replayed(name: &str, page: &str, steps: &[FlowStep], given: bool) -> FlowRun {
-        let checkpoints = steps.iter().filter(|s| **s == FlowStep::Shot).count().min(MAX_CHECKPOINTS);
-        let mut run = FlowRun { name: name.to_string(), page: page.to_string(), steps: Vec::new(), stop: None, checkpoints };
+        let mut run = FlowRun { name: name.to_string(), page: page.to_string(), steps: Vec::new(), stop: None, checkpoints: checkpoints(steps), service: None };
         for s in steps.iter().filter(|s| s.ok()) {
             match s {
                 FlowStep::Type(sel, None) => run.stop = Some(format!("type {sel}: its value wasn't kept; give one in the flow")),
@@ -486,33 +564,35 @@ impl FlowRun {
 }
 
 /// Each flow's result on a change's preview, from its checkpoints' pages (`flow:<name>.<n>`, as
-/// [`crate::store::Store::page_checks`] reads them), by name: failed at its first checkpoint whose
-/// replay failed, unless main's replay of the same steps failed there at the same step the same
-/// way (broken on main); stopped where roll stopped it; flaky where it passed on a second try
-/// after failing on timing; else passed.
+/// [`crate::store::Store::page_checks`] reads them), by name and engine (each engine's replay a
+/// result of its own, Chromium's first): failed at its first checkpoint whose replay failed, unless
+/// main's replay of the same steps in the same engine failed there at the same step the same way
+/// (broken on main); stopped where roll stopped it; flaky where it passed on a second try after
+/// failing on timing; else passed.
 pub fn results(pages: &[crate::PageCheck]) -> Vec<FlowResult> {
-    let mut by: std::collections::BTreeMap<&str, Vec<(usize, &crate::PageCheck)>> = Default::default();
+    type ByFlow<'a> = std::collections::BTreeMap<(&'a str, Option<&'a str>), Vec<(usize, &'a crate::PageCheck)>>;
+    let mut by: ByFlow = Default::default();
     for p in pages {
-        if let Some((name, k)) = flow_entry(&p.path) {
-            by.entry(name).or_default().push((k, p));
+        if let Some(f) = flow_key(&p.path) {
+            by.entry((f.name, f.engine)).or_default().push((f.k, p));
         }
     }
     by.into_iter()
-        .map(|(name, mut checkpoints)| {
+        .map(|((name, engine), mut checkpoints)| {
             checkpoints.sort_by_key(|(k, _)| *k);
             let failing = checkpoints.iter().find_map(|(_, p)| Some((p, FlowFailure { step: p.step_at?, why: p.step.clone()? })));
             let stopped = checkpoints.iter().find(|(_, p)| p.step.is_some());
             // Every checkpoint of a flow tried twice says so: the second try's pictures.
             let retried = checkpoints.iter().find_map(|(_, p)| p.retried.clone());
-            let name = name.to_string();
+            let result = |state, failed, page, stop, retried| FlowResult { name: name.to_string(), engine: engine.map(str::to_string), state, failed, page, stop, retried, steady_on_main: None };
             match (failing, stopped) {
                 (Some((p, failure)), _) => {
                     let on_main = p.against.as_ref().and_then(|a| a.flow_main.as_ref()).is_some_and(|main| main.as_ref() == Some(&failure));
-                    FlowResult { name, state: if on_main { FlowState::BrokenOnMain } else { FlowState::Failed }, failed: Some(failure), page: Some(p.path.clone()), stop: None, retried, steady_on_main: None }
+                    result(if on_main { FlowState::BrokenOnMain } else { FlowState::Failed }, Some(failure), Some(p.path.clone()), None, retried)
                 }
-                (None, Some((_, p))) => FlowResult { name, state: FlowState::Stopped, failed: None, page: Some(p.path.clone()), stop: p.step.clone(), retried, steady_on_main: None },
-                (None, None) if retried.is_some() => FlowResult { name, state: FlowState::Flaky, failed: None, page: None, stop: None, retried, steady_on_main: None },
-                (None, None) => FlowResult { name, state: FlowState::Passed, failed: None, page: None, stop: None, retried: None, steady_on_main: None },
+                (None, Some((_, p))) => result(FlowState::Stopped, None, Some(p.path.clone()), p.step.clone(), retried),
+                (None, None) if retried.is_some() => result(FlowState::Flaky, None, None, None, retried),
+                (None, None) => result(FlowState::Passed, None, None, None, None),
             }
         })
         .collect()

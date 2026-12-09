@@ -292,6 +292,22 @@ impl Slots {
         admits
     }
 
+    /// Whether a waiter's scheduler should call [`Slots::take`] now: a slot would be `key`'s, or
+    /// `key` holds no place in the queue. Only a take queues a cluster with its wake, so one that
+    /// is refused before it has a place would never be woken when a slot frees.
+    pub fn should_take(&self, key: &str, owner: &str) -> bool {
+        let (should, pruned) = {
+            let mut st = self.state.lock();
+            let pruned = self.prune(&mut st);
+            let queued = st.waiting.iter().any(|w| w.is(key, owner, false));
+            (!queued || self.refusal(&mut st, key, owner, false).is_none(), pruned)
+        };
+        if pruned {
+            self.wake_next();
+        }
+        should
+    }
+
     /// A slot for `key` (of `owner`) when it's its turn; otherwise `key` waits in the queue
     /// (once), and `wake` is called when a slot may be its.
     pub fn take(self: &Arc<Self>, key: &str, owner: &str, alive: Check, wake: Wake) -> Option<Permit> {

@@ -313,6 +313,11 @@ the agents' header pieces counted above, and the products' clients that Home's r
 - **The figures (`Stats`) wrap instead of clipping** below `sm`: two share a row at 390 px, and a
   word value ("scaled to zero") or its sub-line ("wakes on the first connection") was cut off with
   no tooltip. The value is 18 px there (20 px from `sm`) and both lines wrap.
+- **A service's deployments read on a phone** (#2206): each row's figures broke inside phrases
+  ("ready / in / 2.3 s") in the column beside its buttons. They're one line that wraps between
+  figures, and below 640 px the buttons go under the row. Its addresses and a deployment's message
+  are 24 px targets. Driven on a real nginx service: Roll back's two-step works at 390 px, and so
+  does a preview note's reply.
 
 ## Keys (`components/go-keys.tsx`)
 
@@ -536,20 +541,131 @@ Left, in the agents canvas's own design: a view's options button inside the view
 draggable cards (`role="button"`) holding buttons of their own. Both work by keyboard; fixing them
 means a different structure, not a label.
 
+## A service's alerts (#2208)
+
+Driven on the e2e rolld with roll apps on. An nginx service's log alert fired from requests, then
+was acknowledged, silenced and left to clear, on a desktop and at 390 px.
+
+- **The service's page shows its open alerts.** While one fired, the page said "Running" in green
+  and nothing else: the alert was only in the project settings sheet's Apps tab. Each open alert in
+  the shown environment is a line in the strip that holds its conditions: what fired, since when,
+  Acknowledge, and a button to the tab that shows why (Logs or Metrics). An open silence is a line
+  there too.
+- On a phone, a strip line's buttons go under its text. Alert rows wrap instead of cutting what
+  fired ("its log s…" on the alert link's page), "Ack" says Acknowledge, and a silence's End now is
+  a 24 px target.
+- Recipe: PATCH `run.alerts.log_match`, then deploy again (alerts read the live deployment's
+  settings), then curl the service with its `Host`. It opens within a minute and resolves about
+  five minutes after the requests stop, asleep or not.
+
+## A project's notifications (#2214)
+
+Driven with roll apps on, delivering only on the machine: a webhook to a local receiver
+(`ROLL_APPS_ALLOW_PRIVATE=1`) and email to the accounts outbox. A real log alert's email reached
+the members with its Open and Acknowledge links.
+
+- **A target's Test says what it got back** under the target ("Test sent: it answered 200.", or
+  why it didn't arrive). A successful test showed nothing, and Deliveries still said "Nothing sent
+  yet" (a test isn't a delivery).
+- **A target reads "30 events · every service · every environment"**, with the list on hover,
+  not five lines of event names. Once there's a target, the add form (about 50 checkboxes) is
+  behind "Add a target".
+- **The sheet's three "Add" buttons name what they add** (target, drain, domain). On a phone a
+  target's buttons wrap (Remove ran off the sheet, clipped), and an open alert's time and
+  Acknowledge go under what fired. `CopyButton` and Redeliver are 24 px targets.
+- roll apps': an email target's Test by the operator's token says "the project's owners has no
+  one who can sign in" for a target set to members (`notify.rs`); in #2214's description.
+
+## Making an organisation, on a phone (#2218)
+
+Driven at 390 px. Ada made an org and invited bea by email. Bea got a roll account from the
+operator's invite. Then, signed out, she opened the org's invite link, signed in and accepted.
+
+- **An invite link opened signed out waits while its person signs in.** The page takes the link's
+  token out of the address bar, and its Sign in came back to `/app/invites` without it. A
+  project's invite, which only its link answers, was lost: "No invites waiting". The tokens wait
+  in the tab's `sessionStorage` (never the address bar), are offered once on return, then are
+  forgotten.
+- **Without a roll account there's no way in** (roll is invite-only). The signed-out page says to
+  ask for an invite to roll, and so does the inviter's link note.
+- A pending invite's address is whole above Resend and Revoke on a phone. "2 members",
+  "Customise pins", "Manage" and the People tab's names are 24 px targets.
+- Left: a member sees "Customise pins" on the e2e rolld because it requires no auth
+  (`auth.required: false`: everyone is roll code's admin). Member-only UI can't be checked there.
+
+## A service's tabs on a phone (#2223)
+
+Driven at 390 px with roll apps on: Logs, Metrics, Events, Variables, Domains, Usage, Jobs and
+Settings, on an nginx service with traffic and 404s.
+
+- **A log line's time, source and level are a row above its text** on a phone: beside it, the
+  text had a third of the width, and an nginx error took twenty lines. "context" shows on touch,
+  and the Filter field has a name.
+- **An event names 8 and "and N more"** (all on hover; a variables change named 92), and
+  `deploy.vulnerable` is a sentence. On a phone, an event's time is above it.
+- The quiet icon button (`p-1 text-subtle hover:text-fg`, 22 px, in 18 files) is at least 24 px
+  (`min-h-6 min-w-6`: `SureButton` says "Sure? Remove" in the same element). Domains' links and
+  variable values are 24 px too.
+- `highlight.test.ts` flaked under load: shiki's 500 ms per-line `tokenizeTimeLimit` ran out
+  while the grammar first compiled. The test warms the grammar first.
+
+## Billing turned on (#2226)
+
+Driven against `scripts/billing-fakes.mjs` (no call to Stripe): Free to Pro through the stand-in's
+Checkout, $27.77 of machines against $20 included, then a failed payment, on a phone and a
+desktop.
+
+- **On a phone each plan is a card.** The compare table's sticky labels left a plan and a third:
+  Team, Scale and Enterprise were off the edge, and Choose Pro was cut. `useNarrow` picks one
+  layout, so only one is in the DOM.
+- **Back from Checkout the page says where the plan stands.** It said nothing, and Stripe's
+  webhook can land after the person: "Payment taken…" while it reads the account again (2 s, 15
+  times), then "You're on Pro now."
+- Fine as they were: overage and the projection to the cap, spend by machine, the failed
+  payment's banner and the cap.
+- Recipe: `pv-restart-billing.sh` (it needs `ROLL_MACHINES_IMAGE`), plus the stand-in with
+  `ROLL_URL` set to the e2e rolld. Usage comes from `POST :12112/fake/usage`.
+
+## The data products on a phone (#2229)
+
+Every tab of the e2e project's Redis, NoSQL, search cluster, bucket, tasks, streams, queues and
+databases at 390 px, the whole page (the check had looked at the first screen only).
+
+- **A bucket's path slid under its filter:** the path's nav could shrink below its text. On a
+  phone it's a row of its own.
+- **Small targets below the fold came from a few shared class strings:** icon buttons
+  (`rounded-md p-1 …`, 22 px), chips (`rounded-full … py-0.5 text-[11px]`, 23 px), quiet text
+  buttons (`text-[12px] text-subtle hover:text-fg`, 18 px) and panel-header links. They were
+  changed inside `<button>`, `<a>` and `<Link>` tags only (42 files). A codemod's tag regex must
+  allow `=>` (`(?:=>|[^>])*`), or it stops at `onClick={() =>`.
+- The tasks chart's series say which is shown (`aria-pressed`), and a bucket's filter has a name.
+- Recipe: `/tmp/polish-tour/data-all.mjs <path#tab…>` checks whole pages (`data-cls.mjs` prints
+  each flagged control's class, to find it in the source). Products pick their tab from the hash.
+
+## Controls at 24 px, kept (#2233)
+
+`conventions.test.ts` fails on a `button`, `a`, `Link` or `SureButton` sized only by a small
+padding (`p-1`, `p-0.5`, `py-0.5`…) with nothing setting its height, and says what to add. With
+main's `access/builder.tsx` put back it failed at its five chips. A TypeScript AST codemod fixed
+the 75 it found (32 icons, 43 chips) by adding `min-h-6` (`min-w-6` for an icon; a link also needs
+`inline-flex items-center`). Not ruled: text buttons with no padding (74), many inside sentences,
+which WCAG exempts.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Other threads' dashboard work as it lands**: code hosting's runner settings for people's own
-   machines (after #2082), previews' next session work, apps' review 19. On the e2e's kept rolld
-   (rebuild it from main first: it predates #2130's `did`/`then`): `pv-restart.sh`, then
-   `review-1206/flows-real.py`; keyboard sweeps are `review-1206/focus-real.mjs` and `focus-return.mjs`.
-2. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+1. **Previews' flows in Firefox and WebKit (#2210)**, driven: the flow settings' browsers, a flow's
+   results per browser, on a desktop and a phone.
+2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+   `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
+   dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
+3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-3. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
@@ -989,6 +1105,63 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   waiting, not the link's `for=`, and warns a runner gets secret values) and secrets' 75th review
   (#2147; a revealed value is text the toggle describes, read out by a screen reader). Nothing to
   change; the e2e rolld runs without secrets, so #2147 wasn't driven.
+- A page-by-page pass against Linear and Vercel on the e2e's kept rolld (2026-12-08, every product
+  with data, a change with reviews, a team-access preview). The project canvas showed one card of
+  ten: everything added through the API, the CLI or an agent is stored at (0, 0), and the canvas drew
+  cards where they're kept, nine under the tenth. Cards that cover an earlier one, or share a spot
+  exactly, are drawn in the next free cell of the grid now (`untangle`, nothing saved), #2167.
+  Opening a team-access preview as a signed-in person failed at once: the visit page writes as it
+  opens, after a redirect, before the session's CSRF token is known. A page's first write waits for
+  it now (`readyToWrite`), and `session-fetch.test.ts` checks `apiUrl`'s fetches again (it matched
+  nothing after #2156), #2179. Past it, previews' router answers that person 404 for the visit
+  (`Visible` on a POST route); with the previews thread.
+- The e2e rolld left up after that drive spun for 21 hours at 3+ cores (6.9 GB over its unit's 6 GB
+  `MemoryHigh`, the kernel reclaiming nonstop) and starved every thread's builds until the watchdog
+  caught it. It's stopped at the end of each drive now.
+- Tabs name what's open: "shop · roll", "Previews · shop · roll", "cache · Redis · roll",
+  "assets · Storage · roll", "catalog · Search · roll", "clicks · Streams · roll". A bucket's route
+  says it from its address; the rest set it once their data is in (`lib/use-title.ts`), held over
+  the router's own title while the page is up (it writes it again whenever a loader settles: a
+  deferred set lost to the project's Logs tab), and let go on leaving (#2183).
+- Home's "Not in a project" listed 27 resources, almost all previews' copies of the project's
+  databases and buckets. A branch whose parent (or its parent's) a project holds is counted, not
+  listed ("16 of them are branches of your projects' resources"): 11 left (#2184).
+- A resource's page keeps its project: "shop / Redis / cache" in the crumb, linked to its canvas
+  (Redis, NoSQL, search, buckets; a service's did already), and the project's row lit in the
+  sidebar on the page of anything it holds (#2186).
+- The pull-request hints said "POST …/changes" (an API path in a person's hint): `roll push` or
+  `git push` from any branch but the default one, named (#2188).
+- Previews' copies of streams, queue vhosts and tasks tenants are their project's too: the previews
+  list says whose copy each is, and an earlier push's carries the preview's name. Home's strays went
+  from 11 to the 3 that really are (#2191). An idle e2e rolld with every product on held
+  250–480 MiB over 8 minutes, not growing: the 6.9 GB of 12-08 built up over a long run with drives.
+- Every page at 390 px, both schemes: nothing wider than the screen, but axe found controls with no
+  name there (Home's New project, a repo's and a package's owner link, a bot's Shrink: their words
+  hide on a phone) and Redis's and NoSQL's quickstart out of the keyboard's reach. A conventions rule
+  now fails on a control whose only words hide under 640 px (#2192).
+- Left as they are: the Account page's narrow column (a long settings form, as Vercel's and
+  Linear's are; the full-width request was roll code's pages) and the tasks overview's AWS cost
+  estimate (search shows the same panel: what roll costs to run, the operator's view, a product
+  decision rather than polish).
+- Phones, used rather than read (390 px, touch): a preview's sheet covers the screen there, so it's a
+  modal dialog on a phone (focus in, back to its row), the non-modal peek on a desktop (#2195);
+  targets are 24 px (a preview's service links, secrets' set-in-several button, which was also
+  invisible without hover, its environment headers, a repo's crumb and file list, #2195 #2197).
+- First loads, again, two days after #2161: every page's entry had grown from 436 to 534 KiB by
+  source and Home from 745 to 895. The bots' teammate panel host was imported by the root route,
+  bringing the workspace's every-product client through `org-scope` (a one-line `resourceKey`): it
+  loads when a dashboard frame appears now, and the entry rule starts from the root (459 KiB,
+  #2198). Home carried the ⌘K palette's contents and the automations' UI for one `cronText`: on
+  demand, and in `cron-text.ts` (841 KiB, #2199). The bots' sidebar roster is on every dashboard
+  page by its design and stays.
+- A weight budget the merge gate checks (#2201): `pnpm --filter dashboard weight` builds with a
+  manifest, sums the entry's and Home's first-load chunks, and fails over
+  `apps/dashboard/weight-budget.json` (entry 500 KiB, Home 920; 476 and 879 at landing) with the
+  largest chunks. Its own CI job, `dashboard-weight`. With #2198's root route put back it fails
+  (552 KiB of 500).
+- Answering a note on a phone works (the Reply box mid-screen, in reach); a preview sheet's service
+  address is a 24 px target and its "open on a phone" code hides on a phone, where the link is the
+  way (#2202).
 - Read and nothing to change: roll CI's follow-up (an outside reporter's link http(s) only, why a
   log is incomplete), access's checkup saying when its scan looked (#2084), and the cut-off naming
   code tokens and machine links (#2093).

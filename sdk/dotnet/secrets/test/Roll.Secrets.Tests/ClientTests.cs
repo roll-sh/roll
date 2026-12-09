@@ -84,7 +84,20 @@ public class ClientTests
         using var follows = new HttpClient();
         using var c = new RollSecretsClient(new RollSecretsOptions { Api = apiUrl, Token = "rlt_fake", Project = "prj_a", HttpClient = follows, Retries = 0 }, _ => null);
         Assert.Equal("redirect", (await Assert.ThrowsAsync<RollSecretsException>(() => c.ValuesAsync("staging"))).Code);
+        int before = reached;
+
+        // A caller's handler that would follow them, behind one of their own: the client turns that
+        // off, so nothing goes where the redirect points.
+        using var sockets = new SocketsHttpHandler { AllowAutoRedirect = true };
+        using var theirs = new RollSecretsClient(new RollSecretsOptions { Api = apiUrl, Token = "rlt_fake", Project = "prj_a", Handler = new Passing(sockets), Retries = 0 }, _ => null);
+        var h = await Assert.ThrowsAsync<RollSecretsException>(() => theirs.ValuesAsync("staging"));
+        Assert.Equal((307, "redirect"), (h.Status, h.Code));
+        Assert.Equal(before, reached);
+        Assert.False(sockets.AllowAutoRedirect);
     }
+
+    /// <summary>A caller's own handler in front of the one that sends.</summary>
+    private sealed class Passing(HttpMessageHandler inner) : DelegatingHandler(inner);
 
     /// <summary>
     /// A workload identity's login, a sealed resolve, a watch whose long poll brings a change at

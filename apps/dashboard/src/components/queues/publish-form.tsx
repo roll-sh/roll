@@ -109,7 +109,7 @@ export function PublishForm({
           <span className="text-[11px] text-subtle">Payload</span>
           <div className="flex items-center gap-2">
             {encoding === "utf8" && (
-              <button type="button" onClick={prettify} className="text-[11px] text-subtle hover:text-fg">
+              <button type="button" onClick={prettify} className="min-h-6 text-[11px] text-subtle hover:text-fg">
                 Format JSON
               </button>
             )}
@@ -141,7 +141,7 @@ export function PublishForm({
           ))}
         </select>
         <Toggle checked={persistent} onChange={setPersistent} label="Persistent" />
-        <button type="button" onClick={() => setMore((m) => !m)} className="text-[12px] text-subtle hover:text-fg">
+        <button type="button" onClick={() => setMore((m) => !m)} className="min-h-6 text-[12px] text-subtle hover:text-fg">
           {more ? "Fewer properties" : "More properties"}
         </button>
       </div>

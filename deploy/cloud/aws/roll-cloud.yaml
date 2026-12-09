@@ -503,6 +503,14 @@ Resources:
             Prefix: code/runs/
             ExpirationInDays: 1
             NoncurrentVersionExpiration: { NoncurrentDays: 1 }
+          # The dashboard's assets of each build, which a node on an older build serves to a
+          # newer build's pages while a deploy rolls (apps/dashboard/assets.mjs). deploy.sh
+          # uploads a build's again when its list is 25 days old.
+          - Id: dashboard-30-days
+            Status: Enabled
+            Prefix: dashboard/
+            ExpirationInDays: 30
+            NoncurrentVersionExpiration: { NoncurrentDays: 1 }
       OwnershipControls:
         Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
       PublicAccessBlockConfiguration:
@@ -672,13 +680,17 @@ Resources:
       Description: ROLL_ACCOUNTS_GOOGLE_CLIENT_SECRET, the Google OAuth client's secret. Put the real value before setting GoogleOAuthClientId.
       KmsKeyId: !Ref Key
       SecretString: unset
-  # Mail for sign-in codes and invites: the domain as an SES identity (Easy DKIM; the three
-  # CNAMEs are in the outputs). A new account's SES is in the sandbox until AWS lifts it.
+  # Mail for sign-in codes and invites: the domain as an SES identity, made even while MailFrom
+  # is empty, so DKIM is verified and SES's production access granted (a new account's SES is in
+  # the sandbox until AWS reviews a request) before mail turns on. Easy DKIM, bounces from
+  # mail.<Domain> (the records are in the outputs; deploy/cloud/README.md, "Mail").
   MailIdentity:
     Type: AWS::SES::EmailIdentity
-    Condition: HasMail
     Properties:
       EmailIdentity: !Ref Domain
+      MailFromAttributes:
+        MailFromDomain: !Sub mail.${Domain}
+        BehaviorOnMxFailure: USE_DEFAULT_VALUE
 
   # ── images ──
   Repository:
@@ -1300,6 +1312,10 @@ Resources:
             - { Name: ROLL_API_URL, Value: "http://127.0.0.1:7070" }
             - { Name: DASHBOARD_HOST, Value: 127.0.0.1 }
             - { Name: DASHBOARD_PORT, Value: "3000" }
+            # Another build's assets during a roll: deploy.sh uploads each build's under
+            # dashboard/assets/ before it rolls, read with the task role (apps/dashboard/assets.mjs).
+            - { Name: ROLL_DASHBOARD_ASSETS_BUCKET, Value: !Ref DataBucket }
+            - { Name: AWS_REGION, Value: !Ref AWS::Region }
           HealthCheck:
             Command: [CMD, /usr/local/bin/roll-health, dashboard]
             Interval: 15
@@ -2073,6 +2089,17 @@ Resources:
                 Action: iam:PassRole
                 Resource: [!GetAtt TaskRole.Arn, !GetAtt ExecutionRole.Arn]
                 Condition: { StringEquals: { iam:PassedToService: ecs-tasks.amazonaws.com } }
+              # Each build's dashboard assets, uploaded before it rolls (deploy.sh, "the
+              # dashboard's assets in the bucket"); nothing else in the bucket.
+              - Sid: DashboardAssets
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub "${DataBucket.Arn}/dashboard/*"
+              - Sid: DashboardAssetsKey
+                Effect: Allow
+                Action: [kms:GenerateDataKey, kms:Decrypt]
+                Resource: !GetAtt Key.Arn
+                Condition: { StringEquals: { kms:ViaService: !Sub "s3.${AWS::Region}.amazonaws.com" } }
               - Sid: Watch
                 Effect: Allow
                 Action: [cloudwatch:DescribeAlarms, cloudwatch:GetMetricData]
@@ -2126,13 +2153,18 @@ Outputs:
     Description: Secrets to fill in after creation (deploy/cloud/README.md); the OAuth ones before turning their sign-in on, agent37's before naming its template, the GitHub App's before setting GitHubAppId (its client secret before GitHubAppClientId), the Slack app's before setting SlackClientId.
     Value: !Join [",", [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret]]
   MailDkimRecords:
-    Condition: HasMail
     Description: The CNAMEs SES's Easy DKIM needs in the domain's DNS (name=value).
     Value: !Join
       - ","
       - - !Join ["=", [!GetAtt MailIdentity.DkimDNSTokenName1, !GetAtt MailIdentity.DkimDNSTokenValue1]]
         - !Join ["=", [!GetAtt MailIdentity.DkimDNSTokenName2, !GetAtt MailIdentity.DkimDNSTokenValue2]]
         - !Join ["=", [!GetAtt MailIdentity.DkimDNSTokenName3, !GetAtt MailIdentity.DkimDNSTokenValue3]]
+  MailFromRecords:
+    Description: The records mail.<Domain> needs, SES's MAIL FROM domain for bounces (name type value).
+    Value: !Join
+      - ","
+      - - !Sub "mail.${Domain} MX 10 feedback-smtp.${AWS::Region}.amazonses.com"
+        - !Sub "mail.${Domain} TXT v=spf1 include:amazonses.com ~all"
   NodeLogGroup:
     Value: !Ref NodeLogs
   RunnerLogGroup:
