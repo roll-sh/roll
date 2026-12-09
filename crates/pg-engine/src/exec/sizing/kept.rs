@@ -23,6 +23,21 @@ const MARKER: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 0x24];
 /// The pages updates past the model changed (`estpages::Record`), kept with the models: valid
 /// only with the marker, as they are.
 const PAGES: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 0x2b];
+
+thread_local! {
+    /// A database opened on this thread drops the pages record its last clean close kept, as
+    /// a crash leaves none (`with_kept_pages_dropped`).
+    static DROP_PAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For tests: `f` with every database it opens on this thread dropping the pages record
+/// (`estpages`) its last clean close kept, as after a crash, the kept models used as ever:
+/// a crash's restore compared with a clean restart's.
+#[doc(hidden)]
+pub fn with_kept_pages_dropped<R>(f: impl FnOnce() -> R) -> R {
+    let _g = crate::scoped::set(&DROP_PAGES, true, "kept::DROP_PAGES");
+    f()
+}
 /// 2: the heap's shape and each btree's pages (1: each btree's keys per row).
 const VERSION: u8 = 2;
 /// A record's first byte: the rest as it is, or compressed (zstd).
@@ -114,7 +129,7 @@ pub fn open(db: &Database, reset: &[u32]) -> Result<()> {
         Some(m) => {
             stored.extend(m.as_chunks::<4>().0.iter().map(|o| u32::from_be_bytes(*o)));
             gone.push((MARKER.to_vec(), None));
-            pages = store.get(PAGES, ts)?.and_then(|b| super::estpages::Record::decode(&b));
+            pages = store.get(PAGES, ts)?.filter(|_| !DROP_PAGES.with(std::cell::Cell::get)).and_then(|b| super::estpages::Record::decode(&b));
         }
         None => {
             for r in store.scan(PREFIX, &prefix_end(PREFIX), ts) {
