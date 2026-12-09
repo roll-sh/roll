@@ -6807,7 +6807,7 @@
               }
             }
           },
-          "description": "`{ from?: string }` (another environment of the service, whose backup `bid` is: seeding staging from production; 404 for one it doesn't have). `bid` `latest`: its newest. A template's preview (README, \"Templates in previews\") is never seeded from another environment while its preview runs code from outside the repo (403)"
+          "description": "`{ from?: string }` (another environment of the service, whose backup `bid` is: seeding staging from production; 404 for one it doesn't have). `bid` `latest`: its newest. Into a `pv-` environment, whatever the source, its own backups included: 403 unless roll previews said its preview is the repo's own code (README, \"Templates in previews\"); recorded, so `untrusted: true` deletes it later. A template preview, or a `pv-` environment ever seeded, has no backups to restore from (409), and a template preview where the node makes none (`ROLL_APPS_TEMPLATE_PREVIEWS=0`) none restored into (409)"
         },
         "responses": {
           "200": {
