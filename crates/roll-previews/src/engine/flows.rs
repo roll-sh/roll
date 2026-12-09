@@ -73,7 +73,10 @@ impl EnginesRan {
     pub(super) fn start(before: Option<Self>, head: &str, flows: &[FlowRun], engines: &[String]) -> Self {
         let digest = flows_digest(flows);
         let mut ran = before.filter(|b| b.head == head && b.flows == digest).unwrap_or_else(|| Self { head: head.to_string(), flows: digest, ..Default::default() });
-        for e in engines.iter().filter(|e| !ran.done.contains(e)) {
+        for e in engines {
+            if ran.done.contains(e) {
+                continue;
+            }
             if ran.tried.contains(e) {
                 ran.tried.retain(|t| t != e);
                 ran.done.push(e.clone());

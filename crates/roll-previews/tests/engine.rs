@@ -3681,16 +3681,14 @@ async fn a_timing_failure_in_another_engine_is_retried_there_unless_it_wrote_els
     let runs = || e.apps.flow_runs.lock().iter().filter(|(p, _, engine, _)| *p == id && engine.as_deref() == Some("firefox")).count();
     // `head`'s push, its flows' runs saying `tries` in turn (Chromium's first): Firefox's result,
     // and how many Firefox runs it took.
-    let push = |head: &'static str, tries: Vec<std::collections::HashMap<String, roll_previews::PageReport>>| {
-        let (e, id) = (&e, id.clone());
-        async move {
-            let before = runs();
-            e.apps.flow_reports.lock().insert(id.clone(), tries.into());
-            e.code.edit("chg_ffr", |c| c.head = head.into());
-            let result = || e.engine.store.preview(&id).unwrap().visual_review.filter(|v| v.head == head).and_then(|v| v.flows.into_iter().find(|f| f.engine.as_deref() == Some("firefox")));
-            passes_until(e, "the change's Firefox result", || shot_at(e, &id, head) && result().is_some()).await;
-            (result().unwrap(), runs() - before)
-        }
+    let (env, at) = (&e, id.as_str());
+    let push = move |head: &'static str, tries: Vec<std::collections::HashMap<String, roll_previews::PageReport>>| async move {
+        let before = runs();
+        env.apps.flow_reports.lock().insert(at.to_string(), tries.into());
+        env.code.edit("chg_ffr", |c| c.head = head.into());
+        let result = || env.engine.store.preview(at).unwrap().visual_review.filter(|v| v.head == head).and_then(|v| v.flows.into_iter().find(|f| f.engine.as_deref() == Some("firefox")));
+        passes_until(env, "the change's Firefox result", || shot_at(env, at, head) && result().is_some()).await;
+        (result().unwrap(), runs() - before)
     };
     let (result, took) = push("cs_ffr2", vec![std::collections::HashMap::new(), [(firefox.clone(), slow.clone())].into(), std::collections::HashMap::new()]).await;
     assert_eq!(took, 2, "replayed once more in Firefox");
