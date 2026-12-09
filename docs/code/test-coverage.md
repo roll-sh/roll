@@ -1434,6 +1434,7 @@ a message without Docker). The rest is backend-independent and runs in-process.
 | a dead node's keys move to their preferred live nodes with a new epoch, never while it could still act on them | `roll-cluster/tests/suite.rs::a_dead_nodes_keys_move_to_their_preferred_live_node` |
 | self-fencing: a node cut off from the backend emits `Lost` and fails health before anyone takes its key, and gets it back after | `roll-cluster/tests/suite.rs::a_node_cut_off_from_the_backend_fences_itself_first_and_recovers` |
 | draining hands every key to its new preferred node at once (not after a lease's length) | `roll-cluster/tests/suite.rs::draining_hands_everything_over` |
+| a node that joins held is placed nothing and takes nothing until it serves, then takes the keys it's preferred for | `roll-cluster/tests/suite.rs::a_held_node_takes_nothing_until_it_serves` |
 | a pinned node id waits for its previous incarnation; the replaced process owns nothing | `roll-cluster/tests/suite.rs::a_pinned_node_id_waits_for_its_previous_incarnation` |
 | a joining node gets its keys by handoff; a guard holds a handoff back until dropped, or until the handoff timeout | `roll-cluster/tests/core.rs::a_joining_node_gets_its_keys_by_handoff_and_a_guard_holds_one_back`, `roll-cluster/tests/core.rs::a_handoff_goes_ahead_after_its_timeout` |
 | a singleton has one holder at a time and moves when it dies | `roll-cluster/tests/core.rs::a_singleton_has_one_holder_and_moves_when_it_dies` |
