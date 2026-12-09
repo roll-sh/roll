@@ -263,7 +263,7 @@ impl Client<'_> {
         let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
         let claims = json!({ "iss": format!("{who}.{}", self.fp), "sub": who, "iat": now.saturating_sub(60), "exp": now + 540 });
         let signed = format!("{}.{}", b64(json!({ "alg": "RS256", "typ": "JWT" }).to_string().as_bytes()), b64(claims.to_string().as_bytes()));
-        let mut sig = vec![0u8; pair.public().modulus_len()];
+        let mut sig = vec![0u8; roll_crypto::ring::rsa_modulus_len(&pair)];
         pair.sign(&roll_crypto::ring::signature::RSA_PKCS1_SHA256, &roll_crypto::ring::rand::SystemRandom::new(), signed.as_bytes(), &mut sig).map_err(|_| Error::Internal("signing failed".into()))?;
         Ok(Zeroizing::new(format!("{signed}.{}", b64(&sig))))
     }

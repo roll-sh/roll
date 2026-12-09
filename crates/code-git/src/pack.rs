@@ -200,7 +200,7 @@ pub struct Parser {
     limits: Limits,
     meter: Box<dyn Meter>,
     verify: bool,
-    hasher: Sha1,
+    hasher: roll_crypto::legacy::Sha1,
     /// Input not consumed yet.
     pending: Vec<u8>,
     /// Pack offset of the next input byte to consume.
@@ -759,7 +759,7 @@ pub fn entry_bound(len: usize) -> usize {
 
 /// Writes a pack entry by entry, so it can be streamed.
 pub struct Writer {
-    hasher: Sha1,
+    hasher: roll_crypto::legacy::Sha1,
     level: Compression,
 }
 

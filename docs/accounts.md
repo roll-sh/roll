@@ -109,11 +109,11 @@ account_offboarding_hooks(user_id TEXT, hook TEXT,                   -- hooks th
 | --- | --- | --- |
 | session token (`rls_` + 64 hex) | sha256 | 30 days, 7 days idle; 10 minutes while a second factor is owed |
 | invite token (`rli_` + 64 hex) | sha256 | 7 days, single use |
-| email code (6 digits) | argon2id (19 MiB, 2 passes), salted | 10 minutes, single use, 5 tries |
+| email code (6 digits) | argon2id (19 MiB, 2 passes), salted; PBKDF2-HMAC-SHA256 in a FIPS build | 10 minutes, single use, 5 tries |
 | sign-in link token (`rll_` + 64 hex) | sha256 | 10 minutes, single use, spent with its code |
 | sign-in mail's browser binding (cookie `__Host-roll_email`) | sha256 | 10 minutes |
 | recovery code (16 base32, `xxxx-xxxx-xxxx-xxxx`) | sha256 | until used or replaced |
-| TOTP seed (20 bytes) | AES-256-GCM under `ROLL_SECRET_KEY`, the user id as associated data | until disabled |
+| TOTP seed (20 bytes; HMAC-SHA1, or HMAC-SHA256 when a FIPS build made it, which accepts no SHA-1 codes) | AES-256-GCM under `ROLL_SECRET_KEY`, the user id as associated data | until disabled |
 | SSO client secret | AES-256-GCM under a key of its own from `ROLL_SECRET_KEY`, the connection's id as associated data | until changed or removed |
 | an SSO provider's refresh and ID tokens (connections with enterprise-managed authorization on) | AES-256-GCM under a key of its own from `ROLL_SECRET_KEY`, on the session's row, the session, person and connection as associated data | the session; dropped when the toggle goes off or the connection is removed |
 | OAuth state, browser nonce | sha256 | 10 minutes, single use |

@@ -28,7 +28,6 @@ pub fn generate_pkcs8() -> Zeroizing<Vec<u8>> {
     }
     #[cfg(feature = "fips")]
     {
-        use aws_lc_rs::encoding::AsDer as _;
         let pair = aws_lc_rs::signature::EcdsaKeyPair::generate(&aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1_SIGNING).expect("making a P-256 key");
         Zeroizing::new(pair.to_pkcs8v1().expect("a P-256 key encodes").as_ref().to_vec())
     }

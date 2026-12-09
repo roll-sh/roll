@@ -26,9 +26,9 @@ pub fn v3(name: &[u8]) -> [u8; 16] {
 /// An RFC 4122 version 5 (SHA-1) UUID of `name` in `namespace`.
 pub fn v5(namespace: &[u8; 16], name: &[u8]) -> [u8; 16] {
     let mut h = roll_crypto::legacy::Sha1::new(roll_crypto::legacy::Use::Cql);
-    sha1::Digest::update(&mut h, namespace);
-    sha1::Digest::update(&mut h, name);
-    let d = sha1::Digest::finalize(h);
+    h.update(namespace);
+    h.update(name);
+    let d = h.finalize();
     let mut b = [0u8; 16];
     b.copy_from_slice(&d[..16]);
     stamp(b, 5)

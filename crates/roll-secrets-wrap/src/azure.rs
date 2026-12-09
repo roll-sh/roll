@@ -352,7 +352,7 @@ fn client_assertion(client: &str, cert: &[u8], key: &[u8], pkcs8: bool, audience
     let header = json!({ "alg": "RS256", "typ": "JWT", "x5t": B64.encode(sha1), "x5t#S256": B64.encode(sha256) });
     let claims = json!({ "aud": audience, "iss": client, "sub": client, "jti": B64.encode(jti), "nbf": now, "iat": now, "exp": now + 600 });
     let signing = format!("{}.{}", B64.encode(header.to_string()), B64.encode(claims.to_string()));
-    let mut sig = vec![0; pair.public().modulus_len()];
+    let mut sig = vec![0; roll_crypto::ring::rsa_modulus_len(&pair)];
     pair.sign(&roll_crypto::ring::signature::RSA_PKCS1_SHA256, &rng, signing.as_bytes(), &mut sig).map_err(|_| "signing the token request failed".to_string())?;
     Ok(format!("{signing}.{}", B64.encode(sig)))
 }

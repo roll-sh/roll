@@ -4073,7 +4073,7 @@ async fn a_password_lets_visitors_in() {
     assert_eq!(call(&w.api, "PUT", &base, Some(json!({"access": {"password": "short"}}))).await.0, StatusCode::BAD_REQUEST);
     let (st, env) = call(&w.api, "PUT", &base, Some(json!({"access": {"password": "correct horse"}}))).await;
     assert_eq!((st, env["private"].as_bool(), env["password"].as_bool()), (StatusCode::OK, Some(true), Some(true)), "{env}");
-    assert!(!env.to_string().contains("argon2"), "never returned: {env}");
+    assert!(!env.to_string().contains("argon2") && !env.to_string().contains("pbkdf2"), "never returned: {env}");
     let h = host(&env["url"]);
     let send = |method: &'static str, path: &'static str, cookie: Option<String>, body: Option<String>, ip: &'static str| {
         let mut r = Request::builder().method(method).uri(path).header("host", h.clone());

@@ -2,16 +2,17 @@ use super::*;
 use crate::hmac::Mac as _;
 use crate::sha2::Digest as _;
 
-/// An ordinary build's argon2id hash of `correct horse battery staple` (as roll accounts, IAM users
-/// and roll apps stored them before a FIPS build).
-const ARGON2: &str = "$argon2id$v=19$m=19456,t=2,p=1$AAECAwQFBgcICQoLDA0ODw$Bb4fy0pUZbhJAf+k0cNFz7WKUt6zjoVuxEDehMRwFJ0";
-
 #[test]
 fn an_argon2_hash_verifies_and_a_fips_build_rehashes_it_to_pbkdf2() {
+    // An argon2id hash as an ordinary build makes them (and roll accounts, IAM users and roll
+    // apps stored them before a FIPS build).
+    use argon2::password_hash::{PasswordHasher, SaltString};
     let pw = b"correct horse battery staple";
-    let old = password::verify(pw, ARGON2);
+    let argon2id = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, argon2::Params::new(19_456, 2, 1, None).unwrap());
+    let old_hash = argon2id.hash_password(pw, &SaltString::encode_b64(&[7u8; 16]).unwrap()).unwrap().to_string();
+    let old = password::verify(pw, &old_hash);
     assert!(old.matches);
-    assert!(!password::verify(b"correct horse battery stapler", ARGON2).matches);
+    assert!(!password::verify(b"correct horse battery stapler", &old_hash).matches);
     assert_eq!(old.rehash, FIPS, "only a FIPS build moves argon2 hashes");
     let new = password::hash(pw).unwrap();
     assert!(new.starts_with(if FIPS { "$pbkdf2-sha256$i=600000,l=32$" } else { "$argon2id$v=19$m=19456,t=2,p=1$" }), "{new}");
@@ -77,7 +78,7 @@ fn the_moved_primitives_are_the_modules_and_give_the_known_answers() {
     // An RSA key the build made signs with it, through ring's API.
     let der = rsa::generate_pkcs8(2048).unwrap();
     let pair = ring::signature::RsaKeyPair::from_pkcs8(&der).unwrap();
-    let mut s = vec![0u8; pair.public().modulus_len()];
+    let mut s = vec![0u8; ring::rsa_modulus_len(&pair)];
     pair.sign(&ring::signature::RSA_PKCS1_SHA256, &ring::rand::SystemRandom::new(), b"m", &mut s).unwrap();
 }
 
@@ -134,11 +135,3 @@ fn md5_and_sha1_only_through_legacy() {
     assert!(found.is_empty(), "MD5 or SHA-1 outside roll_crypto::legacy (name the use there; a FIPS build refuses what protects something): {found:#?}");
 }
 
-#[test]
-#[ignore]
-fn print_vectors() {
-    use argon2::password_hash::{PasswordHasher, SaltString};
-    let salt = SaltString::encode_b64(&(0u8..16).collect::<Vec<_>>()).unwrap();
-    let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, argon2::Params::new(19_456, 2, 1, None).unwrap());
-    println!("ARGON2 {}", a.hash_password(b"correct horse battery staple", &salt).unwrap());
-}

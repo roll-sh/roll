@@ -471,7 +471,7 @@ pub fn sign(kid: &str, key: &roll_crypto::ring::signature::Ed25519KeyPair, d: &D
 /// digest key (tests of the legacy path).
 pub fn sign_rs256(kid: &str, key: &roll_crypto::ring::signature::RsaKeyPair, d: &Digest) -> Result<String, roll_crypto::ring::error::Unspecified> {
     let signed = signing_input("RS256", kid, d);
-    let mut sig = vec![0u8; key.public().modulus_len()];
+    let mut sig = vec![0u8; roll_crypto::ring::rsa_modulus_len(&key)];
     key.sign(&roll_crypto::ring::signature::RSA_PKCS1_SHA256, &roll_crypto::ring::rand::SystemRandom::new(), signed.as_bytes(), &mut sig)?;
     Ok(format!("{signed}.{}", b64(&sig)))
 }

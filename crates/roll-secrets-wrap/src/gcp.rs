@@ -579,7 +579,7 @@ fn assertion(email: &str, der: &[u8], audience: &str) -> Result<String, String> 
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| "the clock is before 1970".to_string())?.as_secs();
     let claims = json!({ "iss": email, "scope": SCOPE, "aud": audience, "iat": now, "exp": now + 3600 });
     let signing = format!("{}.{}", URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#), URL_SAFE_NO_PAD.encode(claims.to_string()));
-    let mut sig = vec![0; pair.public().modulus_len()];
+    let mut sig = vec![0; roll_crypto::ring::rsa_modulus_len(&pair)];
     pair.sign(&roll_crypto::ring::signature::RSA_PKCS1_SHA256, &roll_crypto::ring::rand::SystemRandom::new(), signing.as_bytes(), &mut sig).map_err(|_| "signing the token request failed".to_string())?;
     Ok(format!("{signing}.{}", URL_SAFE_NO_PAD.encode(sig)))
 }

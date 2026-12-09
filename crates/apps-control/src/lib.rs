@@ -3262,7 +3262,7 @@ impl Apps {
                     Some(Value::Bool(b)) => *b,
                     Some(_) => return Err(Error::BadRequest("access.signed_in is a boolean".into())),
                 };
-                // A password visitors type (Vercel's password protection): its argon2id hash only.
+                // A password visitors type (Vercel's password protection): its hash only (argon2id; PBKDF2 in a FIPS build).
                 let password = match a.get("password") {
                     None | Some(Value::Null) => None,
                     Some(Value::String(p)) if (8..=200).contains(&p.chars().count()) => Some(p.as_str()),

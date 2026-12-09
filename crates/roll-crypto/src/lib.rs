@@ -36,6 +36,22 @@ pub mod ring {
     pub use aws_lc_rs::*;
     #[cfg(not(feature = "fips"))]
     pub use ::ring::*;
+
+    /// An RSA key's modulus length in bytes (a signature's), named differently by each.
+    pub fn rsa_modulus_len(pair: &signature::RsaKeyPair) -> usize {
+        #[cfg(feature = "fips")]
+        return pair.public_modulus_len();
+        #[cfg(not(feature = "fips"))]
+        pair.public().modulus_len()
+    }
+
+    /// `EcdsaKeyPair::from_pkcs8`, whose arguments differ (ring's takes a random source too).
+    pub fn ecdsa_from_pkcs8(alg: &'static signature::EcdsaSigningAlgorithm, pkcs8: &[u8]) -> Result<signature::EcdsaKeyPair, error::KeyRejected> {
+        #[cfg(feature = "fips")]
+        return signature::EcdsaKeyPair::from_pkcs8(alg, pkcs8);
+        #[cfg(not(feature = "fips"))]
+        signature::EcdsaKeyPair::from_pkcs8(alg, pkcs8, &rand::SystemRandom::new())
+    }
 }
 
 #[cfg(feature = "jwt")]

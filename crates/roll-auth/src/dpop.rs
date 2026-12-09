@@ -48,7 +48,7 @@ impl Key {
     }
 
     fn from_der(der: &[u8]) -> Result<Key, String> {
-        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, der, &SystemRandom::new()).map_err(|_| "not a P-256 DPoP key".to_string())?;
+        let pair = roll_crypto::ring::ecdsa_from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, der).map_err(|_| "not a P-256 DPoP key".to_string())?;
         Ok(Key { pair, pkcs8: der.to_vec() })
     }
 

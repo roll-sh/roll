@@ -503,7 +503,7 @@ impl Issuer {
             c.extend(extra);
         }
         let signed = format!("{}.{}", b64(header.to_string().as_bytes()), b64(claims.to_string().as_bytes()));
-        let mut sig = vec![0u8; pair.public().modulus_len()];
+        let mut sig = vec![0u8; roll_crypto::ring::rsa_modulus_len(&pair)];
         pair.sign(&roll_crypto::ring::signature::RSA_PKCS1_SHA256, &roll_crypto::ring::rand::SystemRandom::new(), signed.as_bytes(), &mut sig).map_err(|_| Error::Internal("signing failed".into()))?;
         Ok(Value::new(format!("{signed}.{}", b64(&sig))))
     }

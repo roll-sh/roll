@@ -420,7 +420,7 @@ pub struct Access {
     pub token_hash: Option<String>,
     pub bypass_hash: Option<String>,
     pub signed_in: bool,
-    /// Its password's argon2id hash ([`crate::password`]), never returned.
+    /// Its password's hash ([`crate::password`]: argon2id, PBKDF2 in a FIPS build), never returned.
     pub password_hash: Option<String>,
     /// People a provider vouches for, who needn't be roll's ([`Sso`]).
     pub sso: Option<Sso>,

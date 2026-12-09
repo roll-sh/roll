@@ -28,7 +28,8 @@ pub fn sha256_verify(key: &[u8], msg: &[u8], tag: &[u8]) -> bool {
 #[cfg(feature = "fips")]
 mod fips {
     use crate::sha2::ModuleHash;
-    use ::hmac::digest::{self, FixedOutput, FixedOutputReset, InvalidLength, Key, KeyInit, KeySizeUser, MacMarker, Output, OutputSizeUser, Reset, Update};
+    use ::hmac::digest::crypto_common::KeySizeUser;
+    use ::hmac::digest::{self, FixedOutput, FixedOutputReset, InvalidLength, Key, KeyInit, MacMarker, Output, OutputSizeUser, Reset, Update};
     use std::marker::PhantomData;
 
     /// HMAC over one of the module's hashes.

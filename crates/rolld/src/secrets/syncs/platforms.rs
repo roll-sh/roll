@@ -837,7 +837,7 @@ impl GoogleSecrets {
         let now = chrono::Utc::now().timestamp();
         let claims = json!({ "iss": email, "scope": "https://www.googleapis.com/auth/cloud-platform", "aud": self.0.google_token, "iat": now, "exp": now + 3600 });
         let signing = format!("{}.{}", b64.encode(br#"{"alg":"RS256","typ":"JWT"}"#), b64.encode(claims.to_string()));
-        let mut sig = vec![0; pair.public().modulus_len()];
+        let mut sig = vec![0; roll_crypto::ring::rsa_modulus_len(&pair)];
         pair.sign(&roll_crypto::ring::signature::RSA_PKCS1_SHA256, &roll_crypto::ring::rand::SystemRandom::new(), signing.as_bytes(), &mut sig).map_err(|_| Error::Internal("signing the token request failed".into()))?;
         let jwt = format!("{signing}.{}", b64.encode(sig));
         let form = format!("grant_type={}&assertion={jwt}", urlencoding::encode("urn:ietf:params:oauth:grant-type:jwt-bearer"));

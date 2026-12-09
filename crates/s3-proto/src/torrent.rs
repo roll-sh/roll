@@ -15,7 +15,7 @@ pub const PIECE_LENGTH: u64 = 256 * 1024;
 /// SHA-1 of each `piece_length` piece of a stream of bytes, fed in any chunks.
 pub struct PieceHasher {
     piece_length: u64,
-    current: Sha1,
+    current: roll_crypto::legacy::Sha1,
     filled: u64,
     pieces: Vec<u8>,
     total: u64,

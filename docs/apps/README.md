@@ -5537,7 +5537,8 @@ whose form posts to `/__roll/password` on the environment's host. The right pass
 host-only `HttpOnly; SameSite=Lax` cookie, `roll_pass_<env>`, signed for seven days under a key
 every node shares and over the password's hash, so a new password ends every session; the cookie
 is taken out of what the app sees, as the access token's is. Only an argon2id hash is kept (the
-same parameters as roll storage's IAM passwords), never returned: the environment says only
+same parameters as roll storage's IAM passwords; PBKDF2-HMAC-SHA256 in a FIPS build, which moves
+an argon2id hash at its next right password: docs/secrets.md, "A FIPS build"), never returned: the environment says only
 `password: true`. Each client gets ten tries every ten minutes per environment (then a 429 with
 `Retry-After`); the right one clears its count. The token link, signing in and the bypass secret
 still let in whoever they let in; a request that isn't a page load gets the plain 401.
