@@ -28450,6 +28450,64 @@ Logs: `~/.cache/a352/miri3/` (agent 352's machine), the summary script `~/.cache
 roll) in release and debug, the lib tests, quick-check with `QC_CHECKED=1`, crash-binary. Agent 351
 reviewed the commit path's lines (its own parked design), `mark_removed` and the drop's port.
 
+## A modelled table's serial index-only scan makes its rows from the index entries (agent 352)
+
+An Index Only Scan read through a whole index on a table the heap model covers (under about 400k
+versions) cost roll about 6,700 user instructions a row against PostgreSQL 18.6's ~600, and both
+planners choose it at default settings (agent 361's report). The serial scan took entries as rows
+(`ios_cols`) only for a table past the model (`index_only_columns` asked `index_only_columns_of(s,
+false, …)`), so on a modelled one it fetched each row (`fetch_entries` → `fetch_rows`, 37.7% of the
+statement), decoded it whole (`emit`, 20.2%) and put each run of equal keys in the model's heap order
+(`heap_order` → `sizing::row_roots` → `KeyMap::find`, 22.5%); the index read itself was 2.8%.
+cand/a352-25.
+
+**What changed** (`exec/scan.rs`).
+
+- `index_only_columns` takes a modelled heap's tables too (`index_only_columns_of(s, true, …)`, the
+  parallel path's gate): rows are made from the entries (`index_row`), as for a table past the model.
+- Each row still goes through the model in `emit`'s index-only branch, as before: a heap fetch counted
+  (idx_tup_fetch, Heap Fetches) only where its page isn't all-visible, the page reached and pruned
+  (`note_fetch`). An entry-made row has no stored TID, so `ScanNode::ios_location` finds it in the
+  model once (`sizing::row_locations`: its TID and its page's visibility) for both; every page
+  all-visible, no lookup. (Without it a heap not all-visible was looked up twice a row: agent 362's
+  correlated cells, an index-only outer side on a table never vacuumed, +1.0-1.5%.)
+- A run of equal keys skips the model's heap order (`ios_any_order`) only where its order can't be
+  seen: rows from the entries (identical: decoded from the same key bytes, of types whose encoding
+  gives the value back), no key asked, every page all-visible; otherwise the order is today's.
+- A scan whose filter reads a column the index doesn't hold keeps fetching its rows
+  (`index_only_columns_of`): a partial index's implied predicate PostgreSQL drops from the plan and
+  roll keeps (regress `select`'s `onek2_u2_prtl`, `stringu1 < 'B'`), an entry's row having NULL
+  there. A table past the model took that plan's rows from its entries before this too (not run
+  here); the same check covers it.
+- The EXPLAIN ANALYZE path (`ios_entries`), the point path and every index scan that isn't index-only
+  are as they were. INCLUDE indexes are still refused.
+
+Tests: golden `a352_ios_modelled` (from 18.6: GROUP BY, DISTINCT and backward scans of a 20,000-row
+modelled table, Heap Fetches / idx_tup_fetch / idx_scan after VACUUM, an UPDATE, a DELETE and an
+uncommitted DELETE, an unbounded bpchar whose values differ by trailing spaces, agent 362's numeric
+1.0 / 1.00 / 1.000), isolation spec `roll-ios-modelled-fetches` (another session's UPDATE committed
+while a cursor's index-only scan is part way, and before it: rows, idx_tup_read / idx_tup_fetch and
+Heap Fetches as 18.6's).
+
+**Measured** (BENCH "A modelled table's serial index-only scan: the plain dist pair"): 361's GROUP BY
+over the index 2,039 -> 751 M user instructions a statement (-63%), DISTINCT 1,900 -> 795 M (-58%);
+agent 362's correlated cells -0.6% / -1.1%; the 22, l0probe and TPC-B level.
+
+**Left.** 751 M is still 3.7x PostgreSQL's 202 M and 2.4x roll's own Seq Scan (307 M): a follow-up.
+A partial index's implied qual stays in the scan's filter: `SELECT unique2 FROM onek2 WHERE unique2 = 11
+AND stringu1 < 'B'` over `onek2_u2_prtl` (`WHERE stringu1 < 'B'`) shows the plan 18.6 shows (Index
+Only Scan, `Index Cond: (unique2 = 11)`, no Filter line), but its executor still evaluates
+`stringu1 < 'B'` on each row, which PostgreSQL drops at planning (create_indexscan_plan,
+predicate_implied_by): a qual a row for nothing, and with this change such a scan fetches its rows
+(the filter reads a column the index doesn't hold) where it could take them from the entries.
+Two differences from 18.6 the golden found, the same without this change and left out of it: an
+index's idx_tup_read after a HOT update (about one scan's entries more; agent 352's next item), and
+the order of a numeric key's equal values after an UPDATE that only changes the scale (PostgreSQL
+decides HOT by the datums' bytes; routed to agent 351).
+
+**Checks** (on the code commit): the golden and the isolation spec against 18.6, the lib tests,
+quick-check with `QC_CHECKED=1`, crash-binary. Agents 356 and 362 told the scan.rs lines first.
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the

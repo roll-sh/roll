@@ -5022,6 +5022,33 @@ transaction's total: -0.75% (meas107's means, 324,491 -> 322,056) and -1.99% (me
 the lane's load over the session, 1,394 to 4,417 tps), so the totals' ranges overlap. The one-level
 variant: 327,528 / 324,653, its trims 5.4k / 6.4k against origin's 6.4k, no clear win.
 
+## A modelled table's serial index-only scan: the plain dist pair (2026-12-09, agent 352)
+
+HANDOFF "A modelled table's serial index-only scan makes its rows from the index entries" has what
+changed. Plain dist builds (`tools/dist.sh`): **b111** = origin `b210741bcb`, **n114** = this
+candidate's code on it (`8024ed7341`; replayed onto origin `0a5a5a91ed` with the same lines). User
+instructions a statement, counted exactly, lane A, B / N / N / B, no parallel workers.
+
+Agent 361's repro (t: id int, y text md5, k text of 1,000 values, m int of 1,000 values; 300,000 rows,
+an index on each, VACUUM ANALYZE), 10 executions a pass:
+
+| statement | PostgreSQL 18.6 | b111 | n114 |
+|---|---:|---:|---:|
+| `SELECT m, count(*) FROM t GROUP BY m`, Index Only Scan | 202 M | 2,050 / 2,028 M | 740 / 762 M (-63%) |
+| the same, Seq Scan | 342 M | 307 / 307 M | 307 / 307 M |
+| `SELECT DISTINCT m FROM t`, Index Only Scan | 166 M | 1,900 / 1,900 M | 788 / 802 M (-58%) |
+| the same, Seq Scan | 328 M | 916 / 766 M | 919 / 919 M |
+
+Agent 362's correlated cells (`scout4.sh`'s, rebuilt: kv 100,000 rows, a primary key, never
+vacuumed; an index-only outer side, a point index scan inside, 20,000 runs): corr_group 951.0 / 951.3
+-> 945.7 / 945.1 M (-0.6%), corr_ordagg 1,026.8 / 1,026.9 -> 1,016.0 / 1,015.9 M (-1.1%). (The first
+build, without `ios_location`, looked each row up in the model twice there: +1.5% / +1.0%.)
+
+TPC-H SF1, the 22 (lane C, b111 / n114 / n114 / b111, hashes equal): 65.168 -> 65.165 G; q13 3.530 /
+3.503 -> 3.503 / 3.507 G, inside b111's own spread. l0probe (on the first build, n112): every cell
+within ±0.1% but none/point_cold (-4.7%, its b111 passes spread 7.1%). TPC-B, 32 clients (n112):
+310,690 / 306,457 -> 310,050 / 305,281 user instructions a transaction.
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds
