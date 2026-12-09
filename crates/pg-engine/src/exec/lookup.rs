@@ -183,6 +183,8 @@ struct BatchBufs {
     slot: Vec<u32>,
     /// The keys a sort orders, as words (`span_words`).
     words: Vec<(u128, u128)>,
+    /// The same keys as numbers, each with its place (`packed_sort`).
+    packs: Vec<u64>,
 }
 
 /// Each span's (of `bytes`) first and last 16 bytes as numbers, big-endian, into `words` at its
@@ -219,6 +221,87 @@ fn span_words_c(bytes: &[u8], n: usize, spans: impl Iterator<Item = (usize, (u32
         len = s.len();
         let w = |j: usize| u128::from_be_bytes(s[j..j + 16].try_into().unwrap());
         words[i] = (w(0), w(len - 16));
+    }
+    true
+}
+
+/// The fewest keys `packed_sort` packs: a sort of fewer is an insertion sort, cheaper than the
+/// passes packing them takes (TPC-H q20's batches of a few row keys, +0.49% packed).
+const PACK_MIN: usize = 32;
+
+/// `order` (ascending places of `words`, `span_words` of keys `len` bytes long) sorted by its
+/// places' words, when the keys differ only in bytes the bits left by a place hold: each place
+/// as one number of those bytes and the place, the numbers sorted (equal keys keep `order`'s
+/// order). False: fewer than `PACK_MIN` keys, or the bytes that differ are too many or not in
+/// one word; `order` untouched.
+/// (The sort by words compared two pairs of words through `words` each time: 5% of TPC-H
+/// q05's instructions with PostgreSQL's parallel tree, sorting a batch's row keys.)
+#[inline(never)]
+fn packed_sort(words: &[(u128, u128)], len: usize, order: &mut [u32], packs: &mut Vec<u64>) -> bool {
+    if order.len() < PACK_MIN {
+        return false;
+    }
+    // (Keys already in order, as a run of row keys often is, are left as they are, found by
+    // a pass that does nothing else and stops at the first key out of order: TPC-H q03's
+    // batches of lineitem's orders are all in order, and a pass that also gathered the
+    // bytes that differ took 12 instructions a key where a sort's own check takes 7.)
+    let mut prev = words[order[0] as usize];
+    if order[1..].iter().all(|&i| {
+        let w = words[i as usize];
+        let up = prev <= w;
+        prev = w;
+        up
+    }) {
+        return true;
+    }
+    // (A place's bits: places are below `words.len()`, at least `PACK_MIN`.)
+    let ib = u32::BITS - (words.len() as u32 - 1).leading_zeros();
+    // Where the bytes that differ (`d0`, `d1`: the first word holds bytes 0..16, the last
+    // len-16..len) are, when the bits left by a place hold them: (in the last word, its bytes
+    // past them, their count).
+    let place = |d0: u128, d1: u128| {
+        let bytes = |d: u128, at: usize| (d != 0).then(|| (at + d.leading_zeros() as usize / 8, at + 15 - d.trailing_zeros() as usize / 8));
+        let (lo, hi) = match (bytes(d0, 0), bytes(d1, len - 16)) {
+            (None, None) => (0, 0),
+            (Some(r), None) | (None, Some(r)) => r,
+            (Some(a), Some(b)) => (a.0.min(b.0), a.1.max(b.1)),
+        };
+        let wb = hi - lo + 1;
+        if wb * 8 + ib as usize > 64 {
+            None
+        } else if hi < 16 {
+            Some((false, 15 - hi, wb))
+        } else if lo >= len - 16 {
+            Some((true, len - 1 - hi, wb))
+        } else {
+            None
+        }
+    };
+    // (Checked every 8 keys: a batch whose keys differ in too many bytes is left to the sort
+    // by words after a few, not after a pass over all of them, as an index-only join of
+    // lineitem to partsupp's two-column key is: +0.25% of it gathered whole.)
+    let (a0, a1) = words[order[0] as usize];
+    let (mut d0, mut d1) = (0u128, 0u128);
+    for (j, &i) in order.iter().enumerate() {
+        let (x, y) = words[i as usize];
+        d0 |= x ^ a0;
+        d1 |= y ^ a1;
+        if j % 8 == 7 && place(d0, d1).is_none() {
+            return false;
+        }
+    }
+    let Some((second, past, wb)) = place(d0, d1) else { return false };
+    let mask = (1u128 << (wb * 8)) - 1;
+    packs.clear();
+    packs.extend(order.iter().map(|&i| {
+        let (x, y) = words[i as usize];
+        let w = if second { y } else { x };
+        ((((w >> (past * 8)) & mask) as u64) << ib) | i as u64
+    }));
+    packs.sort_unstable();
+    let pm = (1u64 << ib) - 1;
+    for (o, &p) in order.iter_mut().zip(packs.iter()) {
+        *o = (p & pm) as u32;
     }
     true
 }
@@ -1142,7 +1225,7 @@ impl Lookup {
             _ => None,
         };
         let mut b = std::mem::take(&mut sc.batch);
-        let BatchBufs { starts, wants, order, ekeys, espans, sorted, slot, words } = &mut b;
+        let BatchBufs { starts, wants, order, ekeys, espans, sorted, slot, words, packs } = &mut b;
         starts.clear();
         wants.clear();
         order.clear();
@@ -1172,7 +1255,10 @@ impl Lookup {
         let span = |s: &(u32, u32)| s.0 as usize..s.1 as usize;
         order.extend((0..wants.len() as u32).filter(|&i| wants[i as usize].how == How::Batch));
         if span_words(starts, wants.len(), order.iter().map(|&i| (i as usize, wants[i as usize].key)), words) {
-            order.sort_by_key(|&i| words[i as usize]);
+            let len = order.first().map_or(16, |&i| (wants[i as usize].key.1 - wants[i as usize].key.0) as usize);
+            if !packed_sort(words, len, order, packs) {
+                order.sort_by_key(|&i| words[i as usize]);
+            }
         } else {
             order.sort_by(|&x, &y| starts[span(&wants[x as usize].key)].cmp(&starts[span(&wants[y as usize].key)]));
         }
@@ -1201,7 +1287,7 @@ impl Lookup {
         // Every entry's row, by one multi-get.
         let mut rows: Vec<Option<bytes::Bytes>> = Vec::new();
         if ok && !espans.is_empty() {
-            ok = self.multi_get(ekeys, espans, order, sorted, slot, words, &mut rows, sc);
+            ok = self.multi_get(ekeys, espans, order, sorted, slot, words, packs, &mut rows, sc);
         }
         // Each outer row's rows, in turn.
         let mut one = Vec::new();
@@ -1444,7 +1530,7 @@ impl Lookup {
             _ => None,
         };
         let mut b = std::mem::take(&mut sc.batch);
-        let BatchBufs { starts, wants, order, ekeys, espans, sorted, slot, words } = &mut b;
+        let BatchBufs { starts, wants, order, ekeys, espans, sorted, slot, words, packs } = &mut b;
         starts.clear();
         wants.clear();
         order.clear();
@@ -1474,7 +1560,10 @@ impl Lookup {
         let span = |s: &(u32, u32)| s.0 as usize..s.1 as usize;
         order.extend((0..wants.len() as u32).filter(|&i| wants[i as usize].how == How::Batch));
         if span_words_c(starts, wants.len(), order.iter().map(|&i| (i as usize, wants[i as usize].key)), words) {
-            order.sort_by_key(|&i| words[i as usize]);
+            let len = order.first().map_or(16, |&i| (wants[i as usize].key.1 - wants[i as usize].key.0) as usize);
+            if !packed_sort(words, len, order, packs) {
+                order.sort_by_key(|&i| words[i as usize]);
+            }
         } else {
             order.sort_by(|&x, &y| starts[span(&wants[x as usize].key)].cmp(&starts[span(&wants[y as usize].key)]));
         }
@@ -1503,7 +1592,7 @@ impl Lookup {
         // Every entry's row, by one multi-get.
         let mut rows: Vec<Option<Found>> = Vec::new();
         if ok && !espans.is_empty() {
-            ok = self.multi_get_found(ekeys, espans, order, sorted, slot, words, &mut rows, sc);
+            ok = self.multi_get_found(ekeys, espans, order, sorted, slot, words, packs, &mut rows, sc);
         }
         // Each outer row's rows, in turn.
         let (mut one, mut buf) = (Vec::new(), Vec::new());
@@ -1685,6 +1774,7 @@ impl Lookup {
         sorted: &mut Vec<(u32, u32)>,
         slot: &mut Vec<u32>,
         words: &mut Vec<(u128, u128)>,
+        packs: &mut Vec<u64>,
         rows: &mut Vec<Option<bytes::Bytes>>,
         sc: &mut LookupScratch,
     ) -> bool {
@@ -1693,7 +1783,10 @@ impl Lookup {
         order.extend(0..espans.len() as u32);
         let by_words = span_words(ekeys, espans.len(), espans.iter().copied().enumerate(), words);
         if by_words {
-            order.sort_unstable_by_key(|&x| words[x as usize]);
+            let len = espans.first().map_or(16, |s| (s.1 - s.0) as usize);
+            if !packed_sort(words, len, order, packs) {
+                order.sort_unstable_by_key(|&x| words[x as usize]);
+            }
         } else {
             order.sort_unstable_by(|&x, &y| span(&espans[x as usize]).cmp(span(&espans[y as usize])));
         }
@@ -1763,6 +1856,7 @@ impl Lookup {
         sorted: &mut Vec<(u32, u32)>,
         slot: &mut Vec<u32>,
         words: &mut Vec<(u128, u128)>,
+        packs: &mut Vec<u64>,
         rows: &mut Vec<Option<Found>>,
         sc: &mut LookupScratch,
     ) -> bool {
@@ -1771,7 +1865,10 @@ impl Lookup {
         order.extend(0..espans.len() as u32);
         let by_words = span_words_c(ekeys, espans.len(), espans.iter().copied().enumerate(), words);
         if by_words {
-            order.sort_unstable_by_key(|&x| words[x as usize]);
+            let len = espans.first().map_or(16, |s| (s.1 - s.0) as usize);
+            if !packed_sort(words, len, order, packs) {
+                order.sort_unstable_by_key(|&x| words[x as usize]);
+            }
         } else {
             order.sort_unstable_by(|&x, &y| span(&espans[x as usize]).cmp(span(&espans[y as usize])));
         }
@@ -2159,5 +2256,58 @@ mod tests {
         let mut sc = super::LookupScratch::default();
         super::entry_keys(&store, store.visible_ts(), true, &key, &mut sc).unwrap();
         assert!(sc.dkeys.contains(&live), "the visible row's entry is read: {:?}", sc.dkeys);
+    }
+
+    /// `packed_sort` orders a batch's keys as the sort by their words does, equal keys in
+    /// their places' order, or leaves them to it: keys of each length it takes, differing in
+    /// the first word, the last, both, in one byte or in many, with repeats, in order or not.
+    #[test]
+    fn packed_sort_is_the_sort_by_words() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut packs, mut words, mut packed) = (Vec::new(), Vec::new(), 0);
+        for round in 0..3000 {
+            let len = 16 + (next() % 17) as usize;
+            let n = 1 + (next() % 300) as usize;
+            // (The bytes that vary: a run of 1 to 12 at some place, of few values.)
+            let width = 1 + (next() % 12) as usize;
+            let at = (next() as usize) % (len - width.min(len) + 1);
+            let base: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let values = 1 + next() % 50;
+            let mut keys: Vec<Vec<u8>> = (0..n)
+                .map(|_| {
+                    let mut k = base.clone();
+                    let mut v = next() % values;
+                    for b in k[at..at + width].iter_mut() {
+                        *b = b.wrapping_add(v as u8);
+                        v = v.rotate_left(13) ^ (round as u64);
+                    }
+                    k
+                })
+                .collect();
+            // (A run already in order, as row keys often come.)
+            if round % 3 == 0 {
+                keys.sort();
+            }
+            let bytes = keys.concat();
+            let spans = (0..n).map(|i| (i, ((i * len) as u32, ((i + 1) * len) as u32)));
+            assert!(super::span_words(&bytes, n, spans, &mut words));
+            // (Every other place, as `batch` reads only some of its outer rows.)
+            let mut order: Vec<u32> = (0..n as u32).filter(|i| round % 2 == 0 || i % 2 == 0).collect();
+            let mut want = order.clone();
+            want.sort_by_key(|&i| words[i as usize]);
+            if super::packed_sort(&words, len, &mut order, &mut packs) {
+                packed += 1;
+                assert_eq!(order, want, "round {round}: len {len}, bytes {at}..{}", at + width);
+            } else {
+                assert_eq!(order, (0..n as u32).filter(|i| round % 2 == 0 || i % 2 == 0).collect::<Vec<_>>());
+            }
+        }
+        assert!(packed > 500, "many rounds are packed: {packed}");
     }
 }

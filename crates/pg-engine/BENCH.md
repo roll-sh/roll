@@ -3718,6 +3718,46 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A sorted DISTINCT's and a set operation's sorts under their columns' collations: the default path level (2026-12-09, agent 361)
+
+HANDOFF "A sorted DISTINCT's and a set operation's sorts order each column under its collation" has the
+change (a correctness fix, measured for what it costs the columns it doesn't concern). Plain dist builds
+(`tools/dist.sh`): **b41** = origin `50fa100ecc`, **n43** = `49e6479754` (cand/a361-22); **n42** = `d88a701170`,
+the candidate before its default path got its fixed key back.
+
+### Sorts of default-collation text (M user instructions of the server a statement; `pinstr.sh`, perf stat around three runs, two readings each)
+
+`a361m_t`: 1,000,000 rows, `s` an md5 text (all distinct), `k` a text of 1,000 values; hashing off, work_mem
+256MB, no workers.
+
+| | b41 | n42 | n43 | b41 -> n43 |
+|---|---|---|---|---|
+| `SELECT DISTINCT s` (1M distinct) | 5,875.12, 5,875.11 | 5,875.16, 5,875.16 | 5,875.14, 5,875.15 | +0.00% |
+| `SELECT DISTINCT k` (1,000 values) | 4,943.94, 4,943.83 | 4,943.96, 4,943.95 | 4,943.85, 4,943.84 | -0.00% |
+| `s ... UNION s ...` (two sets of 500k) | 11,270.26, 11,270.18 | 11,309.62, 11,309.56 | 11,267.33, 11,267.33 | -0.03% |
+
+The collation is looked up once a column a sort (`agg::coll_lt` where the keys are built), never a row. The
+sorted DISTINCTs go through `UniqueNode` (its keys had the column's type already). The UNION sorts in
+`sort_rows_by`: with a key a column read in the comparison (n42) it cost +0.35%, about 2 instructions a
+comparison (the key loaded, its `using` and direction tested, where one fixed key had been folded in). n43
+picks the comparison once a sort: the old closure with its fixed key when no column has an order of its own,
+the keyed one otherwise.
+
+### Level checks, b41 / n43
+
+TPC-H SF1, the 22 (lane C; b41 seven passes, n43 five; hashes equal in every pass; the plan lines file, 582
+lines of EXPLAIN with costs: every line the same):
+
+| | b41 -> n43, G user instructions |
+|---|---|
+| sum of the 22 | 65.335 -> 65.337 (+0.00%) |
+| largest moves | q11 +0.09%, q21 -0.07%, q18 +0.06% (b41 13.883 to 13.887 over its passes, n43 13.883 to 13.910; n42, the same code on q18's path, 13.884 and 13.886), q07 +0.04%, q13 -0.04% (b41 3.502 to 3.537, n43 3.503 to 3.549: its two levels) |
+
+Point select, pipelined (instructions a statement, five readings): prepared b41 25,851 to 25,854, n43 25,850
+to 25,856; planned each time b41 43,083 to 43,090, n43 43,085 to 43,093 (one server start each). Agent 362's
+join (M instructions; four readings): no workers 8,252.1 (8,259.2 once) both; two workers, work_mem 4MB b41
+6,958.4 to 6,959.8, n43 6,956.7 to 6,959.0; two workers, 1MB b41 7,111.8 to 7,114.3, n43 7,112.5 to 7,113.8.
+
 ## Planning time, fourth part: the plain dist builds, and what a run of the planning statements costs (2026-12-09, agent 361)
 
 HANDOFF "Planning time, fourth part: a WHERE's way down a FROM list without column lists or unneeded pairs;
@@ -3751,6 +3791,9 @@ chain-of-nine run on n38 (13,000 samples): `sql::expr::eval_here` 33.3%, `exec::
 `exec::eval_all` 14.2%, Value drops 10.8%, `AggNode::run` 5.8%, `HashJoinNode::step` 3.9%, `ProjectNode::next`
 2.4%: a 21-column projection of NULLs made and dropped for each of the top join's 294,738 rows under a
 count(*) (HANDOFF; with agent 360).
+
+The star of eight's run, split: of its 99.6 M, planning (the join search) is 74.6 M, 1.07 times PostgreSQL
+18.6's 70.06 M, and execution 25 M against PostgreSQL's about 5 M of 75.2 M.
 
 ### Where an EXPLAIN of the chain of nine goes (n38; `perf script` stacks, 4,583 samples of 2,400 EXPLAINs)
 
@@ -5636,6 +5679,189 @@ The first point cell is the noisy one in every run (round 22, round 3 of the ran
 | range100 | 275,040 | 277,332 | 273,390 (-0.6%) | 275,911 (-0.5%) |
 | range1k | 1,730,742 | 1,733,947 | 1,723,776 (-0.4%) | 1,726,997 (-0.4%) |
 
+## Analytic CPU, round 35: a batch's keys sorted as numbers; two levers measured and dropped (2026-12-09, agent 360)
+
+HANDOFF "Analytic CPU, round 35" has what it means.
+- **Plain dist builds on `b83a346ff4`:** **c20b** = the base; **c20l1** .. **c20l1e** = `packed_sort`'s forms 1-5
+  (c20l1e = `cand/a360-16`'s code); **c20l3** = L3, **c20l2** = L2 (both dropped). **c20pb**, **c20p1c** / **c20p1d**
+  / **c20p1e** = the same with agent 361's held par_alt patch (PostgreSQL's parallel tree), local only.
+- The base's columns pool every pass it ran in this round's gates (6 against the candidate's 2): one binary, the same
+  data, its passes within ±0.1% of each other.
+
+### The hand-in, PostgreSQL's parallel tree (the 22, lane C, alternated in both orders; hashes equal in every pass)
+
+| | c20pb -> c20p1e, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9137 -> 5.9137 (+0.00%) | 6 / 2 |
+| q02 | 1.5349 -> 1.5358 (+0.06%) | 6 / 2 |
+| q03 | 3.2291 -> 3.2249 (-0.13%) | 6 / 2 |
+| q04 | 0.9217 -> 0.9214 (-0.03%) | 6 / 2 |
+| q05 | 2.0707 -> 2.0006 (-3.39%) | 6 / 2 |
+| q06 | 2.6919 -> 2.6919 (-0.00%) | 6 / 2 |
+| q07 | 2.2120 -> 2.1708 (-1.86%) | 6 / 2 |
+| q08 | 0.8634 -> 0.8512 (-1.42%) | 6 / 2 |
+| q09 | 6.8867 -> 6.7796 (-1.55%) | 6 / 2 |
+| q10 | 4.2435 -> 4.2398 (-0.09%) | 6 / 2 |
+| q11 | 0.4801 -> 0.4786 (-0.30%) | 6 / 2 |
+| q12 | 5.7096 -> 5.7085 (-0.02%) | 6 / 2 |
+| q13 | 3.5169 -> 3.5190 (+0.06%) | 6 / 2 |
+| q14 | 0.9690 -> 0.9691 (+0.01%) | 6 / 2 |
+| q15 | 1.0573 -> 1.0573 (-0.00%) | 6 / 2 |
+| q16 | 1.9601 -> 1.9608 (+0.04%) | 6 / 2 |
+| q17 | 1.3201 -> 1.3207 (+0.05%) | 6 / 2 |
+| q18 | 13.8925 -> 13.9059 (+0.10%) | 6 / 2 |
+| q19 | 0.3619 -> 0.3601 (-0.50%) | 6 / 2 |
+| q20 | 0.5385 -> 0.5394 (+0.16%) | 6 / 2 |
+| q21 | 4.6950 -> 4.6950 (+0.00%) | 6 / 2 |
+| q22 | 0.4457 -> 0.4456 (-0.03%) | 6 / 2 |
+| sum | 65.514 -> 65.290 (-0.34%) | |
+
+5 runs a window, both orders:
+
+| | c20pb -> c20p1e, G user instructions | passes |
+|---|---|---|
+| q02 | 1.5270 -> 1.5267 (-0.02%) | 2 / 2 |
+| q03 | 3.2299 -> 3.2252 (-0.15%) | 2 / 2 |
+| q05 | 2.0730 -> 2.0026 (-3.40%) | 2 / 2 |
+| q07 | 2.2187 -> 2.1771 (-1.87%) | 2 / 2 |
+| q08 | 0.8765 -> 0.8638 (-1.45%) | 2 / 2 |
+| q09 | 6.9004 -> 6.7917 (-1.58%) | 2 / 2 |
+| q11 | 0.4788 -> 0.4780 (-0.16%) | 2 / 2 |
+| q20 | 0.5373 -> 0.5379 (+0.11%) | 2 / 2 |
+| sum | 17.842 -> 17.603 (-1.34%) | |
+
+### The hand-in, the serial tree (the 22, lane C, alternated in both orders; hashes equal in every pass)
+
+| | c20b -> c20l1e, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9136 -> 5.9137 (+0.00%) | 10 / 2 |
+| q02 | 1.5338 -> 1.5338 (-0.00%) | 10 / 2 |
+| q03 | 3.2290 -> 3.2249 (-0.13%) | 10 / 2 |
+| q04 | 0.9215 -> 0.9215 (-0.00%) | 10 / 2 |
+| q05 | 1.7823 -> 1.7810 (-0.07%) | 10 / 2 |
+| q06 | 2.6921 -> 2.6920 (-0.00%) | 10 / 2 |
+| q07 | 2.2121 -> 2.1708 (-1.87%) | 10 / 2 |
+| q08 | 1.0088 -> 0.9963 (-1.24%) | 10 / 2 |
+| q09 | 6.8863 -> 6.7791 (-1.56%) | 10 / 2 |
+| q10 | 4.2434 -> 4.2466 (+0.08%) | 10 / 2 |
+| q11 | 0.4781 -> 0.4777 (-0.07%) | 10 / 2 |
+| q12 | 5.7075 -> 5.7077 (+0.00%) | 10 / 2 |
+| q13 | 3.5137 -> 3.5125 (-0.03%) | 10 / 2 |
+| q14 | 0.9690 -> 0.9691 (+0.01%) | 10 / 2 |
+| q15 | 1.0572 -> 1.0572 (-0.00%) | 10 / 2 |
+| q16 | 1.9596 -> 1.9605 (+0.05%) | 10 / 2 |
+| q17 | 1.3198 -> 1.3202 (+0.03%) | 10 / 2 |
+| q18 | 13.8903 -> 13.8835 (-0.05%) | 10 / 2 |
+| q19 | 0.3620 -> 0.3599 (-0.59%) | 10 / 2 |
+| q20 | 0.5386 -> 0.5396 (+0.20%) | 10 / 2 |
+| q21 | 4.6956 -> 4.6969 (+0.03%) | 10 / 2 |
+| q22 | 0.4456 -> 0.4456 (+0.01%) | 10 / 2 |
+| sum | 65.360 -> 65.190 (-0.26%) | |
+
+5 runs a window, both orders:
+
+| | c20b -> c20l1e, G user instructions | passes |
+|---|---|---|
+| q02 | 1.5261 -> 1.5257 (-0.03%) | 2 / 2 |
+| q03 | 3.2285 -> 3.2235 (-0.15%) | 2 / 2 |
+| q05 | 1.7844 -> 1.7833 (-0.06%) | 2 / 2 |
+| q07 | 2.2185 -> 2.1768 (-1.88%) | 2 / 2 |
+| q08 | 1.0209 -> 1.0088 (-1.19%) | 2 / 2 |
+| q09 | 6.8977 -> 6.7912 (-1.54%) | 2 / 2 |
+| q11 | 0.4781 -> 0.4781 (-0.00%) | 2 / 2 |
+| q20 | 0.5372 -> 0.5379 (+0.13%) | 2 / 2 |
+| sum | 17.691 -> 17.525 (-0.94%) | |
+
+### Every form against the base (the 22, change of G user instructions a run)
+
+| query | 1. every batch | 2. + in order left | 3. + 32 keys or more | 4. + in-order pass | 5. + early decline (hand-in) | L3 (dropped) | L2 (dropped) | parallel: 3 | parallel: 4 | parallel: 5 (hand-in) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| q01 | -0.00% | +0.00% | +0.00% | +0.00% | +0.00% | -0.00% | +0.01% | +0.00% | -0.00% | +0.00% |
+| q02 | +0.32% | +0.31% | +1.05% | +0.05% | -0.00% | -0.13% | -0.10% | +0.15% | -0.04% | +0.06% |
+| q03 | +0.65% | +0.54% | +0.52% | -0.09% | -0.13% | -0.22% | +0.08% | +0.54% | -0.09% | -0.13% |
+| q04 | -0.00% | -0.01% | +0.05% | -0.00% | -0.00% | +0.19% | +0.06% | -0.03% | +0.03% | -0.03% |
+| q05 | +0.36% | +0.28% | +0.30% | -0.05% | -0.07% | -0.01% | +0.03% | -2.76% | -3.49% | -3.39% |
+| q06 | -0.00% | -0.00% | -0.00% | +0.00% | -0.00% | -0.00% | +0.02% | -0.00% | +0.01% | -0.00% |
+| q07 | -1.26% | -1.05% | -1.05% | -1.90% | -1.87% | -0.09% | -0.11% | -1.05% | -1.89% | -1.86% |
+| q08 | -1.18% | -0.95% | -1.02% | -1.28% | -1.24% | -0.05% | -0.09% | -1.14% | -1.48% | -1.42% |
+| q09 | -1.49% | -1.18% | -1.26% | -1.54% | -1.56% | -0.11% | -0.07% | -1.26% | -1.64% | -1.55% |
+| q10 | +0.11% | +0.06% | -0.12% | +0.03% | +0.08% | +0.07% | +0.02% | -0.00% | +0.02% | -0.09% |
+| q11 | +0.29% | +0.34% | +0.39% | +0.10% | -0.07% | -0.05% | -0.24% | +0.22% | -0.33% | -0.30% |
+| q12 | +0.01% | +0.03% | +0.04% | +0.03% | +0.00% | +0.01% | +0.00% | +0.03% | -0.01% | -0.02% |
+| q13 | +0.16% | +0.11% | -0.11% | -0.16% | -0.03% | -0.23% | -0.08% | +0.29% | -0.15% | +0.06% |
+| q14 | +0.03% | -0.06% | +0.05% | +0.09% | +0.01% | +0.03% | -0.13% | +0.01% | +0.00% | +0.01% |
+| q15 | -0.01% | +0.00% | +0.01% | -0.00% | -0.00% | -0.00% | +0.01% | -0.00% | -0.01% | -0.00% |
+| q16 | -0.02% | +0.04% | -0.09% | -0.02% | +0.05% | -0.01% | -0.06% | -0.03% | -0.02% | +0.04% |
+| q17 | -0.01% | +0.03% | -0.02% | -0.02% | +0.03% | -0.18% | +0.01% | -0.03% | -0.03% | +0.05% |
+| q18 | -0.00% | -0.04% | -0.04% | -0.04% | -0.05% | +0.09% | +0.01% | -0.07% | -0.00% | +0.10% |
+| q19 | -0.68% | -0.51% | -0.49% | -0.63% | -0.59% | +0.01% | -0.08% | -0.49% | -0.65% | -0.50% |
+| q20 | +0.77% | +0.49% | +0.09% | +0.12% | +0.20% | -0.17% | -0.20% | +0.11% | +0.09% | +0.16% |
+| q21 | +0.02% | +0.03% | +0.10% | +0.02% | +0.03% | +0.21% | +0.07% | +0.04% | +0.03% | +0.00% |
+| q22 | -0.02% | +0.02% | +0.04% | -0.01% | +0.01% | -0.03% | -0.13% | -0.01% | -0.02% | -0.03% |
+| sum | -0.15% | -0.12% | -0.14% | -0.26% | -0.26% | -0.01% | -0.01% | -0.24% | -0.38% | -0.34% |
+
+### `tools/bench/lsm-states.sh tpch` (lane C; a = freshly loaded, b = one small L0 file of another table; two runs an arm, both orders; hashes equal)
+
+The hand-in (form 5):
+
+| read | state a: c20b -> c20l1e | state b |
+|---|---:|---:|
+| q05 | 1.7902 -> 1.7889 G (-0.07%) | 1.7940 -> 1.7925 G (-0.09%) |
+| q07 | 2.2281 -> 2.1864 G (-1.87%) | 2.2378 -> 2.1964 G (-1.85%) |
+| q08 | 1.0081 -> 0.9961 G (-1.18%) | 1.0152 -> 1.0023 G (-1.27%) |
+| q09 | 6.8982 -> 6.7929 G (-1.53%) | 6.9491 -> 6.8423 G (-1.54%) |
+| q13 | 3.5226 -> 3.5063 G (-0.46%) | 3.5079 -> 3.5227 G (+0.42%) |
+| q20 | 0.5383 -> 0.5389 G (+0.11%) | 0.5405 -> 0.5411 G (+0.11%) |
+| keyed_batch | 0.1942 -> 0.1941 G (-0.07%) | 0.1944 -> 0.1942 G (-0.06%) |
+| keyed_batch_io | 0.1776 -> 0.1775 G (-0.07%) | 0.1777 -> 0.1776 G (-0.08%) |
+| keyed_single | 0.9916 -> 0.9916 G (+0.00%) | 1.0004 -> 1.0003 G (-0.01%) |
+| keyed_single_io | 0.4406 -> 0.4408 G (+0.04%) | 0.4461 -> 0.4460 G (-0.03%) |
+| the 22 | 65.400 -> 65.206 G (-0.30%) | 65.541 -> 65.373 G (-0.26%) |
+
+Form 4, where `keyed_single_io` was over the gate:
+
+| read | state a: c20b -> c20l1d | state b |
+|---|---:|---:|
+| q05 | 1.7899 -> 1.7894 G (-0.03%) | 1.7938 -> 1.7932 G (-0.03%) |
+| q07 | 2.2279 -> 2.1858 G (-1.89%) | 2.2378 -> 2.1959 G (-1.87%) |
+| q08 | 1.0088 -> 0.9956 G (-1.31%) | 1.0149 -> 1.0019 G (-1.28%) |
+| q09 | 6.8985 -> 6.7856 G (-1.64%) | 6.9482 -> 6.8384 G (-1.58%) |
+| q13 | 3.5057 -> 3.5280 G (+0.64%) | 3.5059 -> 3.5090 G (+0.09%) |
+| q20 | 0.5382 -> 0.5393 G (+0.21%) | 0.5404 -> 0.5411 G (+0.13%) |
+| keyed_batch | 0.1942 -> 0.1942 G (+0.00%) | 0.1944 -> 0.1943 G (-0.03%) |
+| keyed_batch_io | 0.1776 -> 0.1776 G (+0.01%) | 0.1777 -> 0.1777 G (-0.01%) |
+| keyed_single | 0.9916 -> 0.9916 G (-0.00%) | 0.9999 -> 1.0003 G (+0.04%) |
+| keyed_single_io | 0.4406 -> 0.4417 G (+0.24%) | 0.4458 -> 0.4471 G (+0.29%) |
+| the 22 | 65.369 -> 65.226 G (-0.22%) | 65.533 -> 65.356 G (-0.27%) |
+
+### Keyed reads, form 4 (`bench/oltp.sh`: pgbench -s 32, 8 clients; user instructions a read, each run with its LSM state)
+
+| cell | c20b | c20l1d |
+|---|---|---|
+| S8 | 34087 (l0=0), 36516 (l0=3) | 36480 (l0=3), 34440 (l0=0) |
+| r100 | 274439 (l0=0), 274225 (l0=0) | 269562 (l0=0), 279020 (l0=0) |
+| r1000 | 1731204 (l0=0), 1738121 (l0=3) | 1781584 (l0=0), 1737629 (l0=0) |
+
+One binary's own runs of these cells have moved 2-6% in earlier rounds (S8: b13 35,795 and 33,742; r1000: b20
+1,717,169 and 1,823,566).
+
+### `tools/bench/l0probe.sh`, form 4 (lane B; user instructions a read, the mean of two runs an arm, both orders)
+
+| phase | read | c20b | c20l1d |
+|---|---|---:|---:|
+| none | point_cold | 39,927 | 41,606 (+4.21%) |
+| none | point | 32,434 | 32,410 (-0.07%) |
+| none | range100 | 264,093 | 264,040 (-0.02%) |
+| none | range1k | 1,670,579 | 1,670,406 (-0.01%) |
+| l0_30 | point | 33,012 | 33,056 (+0.13%) |
+| l0_30 | range100 | 270,856 | 270,774 (-0.03%) |
+| l0_30 | range1k | 1,711,238 | 1,711,010 (-0.01%) |
+| l0mem | point | 33,214 | 33,118 (-0.29%) |
+| l0mem | range100 | 276,754 | 276,684 (-0.03%) |
+| l0mem | range1k | 1,755,194 | 1,755,076 (-0.01%) |
+
+point_cold is the first read of a fresh server, the noisy cell in every round.
+
 ## Analytic CPU, round 34: spilled rows decoded in line; a batched join's outer rows decoded into one vector (2026-12-07, agent 360)
 
 HANDOFF "Analytic CPU, round 34" has what it means.
@@ -5700,6 +5926,76 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
+
+## Joins under count(*): an aggregate reading none of its projection's columns reads rows of none (2026-12-09, agent 360)
+
+HANDOFF "Joins under count(*)" has what it means.
+- **Plain dist builds on `c889303f2a`:** **c21b** = the base (origin), **c21n** = + `narrow_agg` taking an
+  Aggregate that reads none of its Project's plain columns (`cand/a360-17`'s code).
+- **The probes:** agent 361's (`pi-run-chain9.sql` and the others, on a copy of its probe data, tables a361_a..e),
+  through `bench/pi.sh`: the file once to warm, then once inside a perf stat window of the server's cgroup.
+  PostgreSQL 18.6's figures are agent 361's, on the same data.
+
+### Agent 361's join probes (M user instructions a statement, two runs an arm, c21b / c21n / c21n / c21b; outputs hashed)
+
+| probe | c21b runs | c21n runs | change | PostgreSQL 18.6 (361) | roll / 18.6 |
+|---|---:|---:|---:|---:|---|
+| chain of nine (40 statements) | 1332.89 / 1332.89 | 620.22 / 620.22 | -53.47% | 229 | 5.8x -> 2.7x |
+| chain of twelve (20) | 9675.35 / 9669.75 | 3762.35 / 3762.36 | -61.10% | 1206 | 8.0x -> 3.1x |
+| snowflake of seven (60) | 108.47 / 108.47 | 96.41 / 96.41 | -11.12% | 32.8 | 3.3x -> 2.9x |
+| star of eight (10) | 99.95 / 99.87 | 99.77 / 99.77 | -0.14% |  |  |
+| star of ten (3) | 760.81 / 760.69 | 760.59 / 760.55 | -0.02% |  |  |
+
+One hash a probe across all four runs.
+
+### TPC-H SF1, the 22 (lane C, c21b / c21n / c21n / c21b)
+
+| | c21b -> c21n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9138 -> 5.9139 (+0.00%) | 2 / 2 |
+| q02 | 1.5345 -> 1.5338 (-0.04%) | 2 / 2 |
+| q03 | 3.2296 -> 3.2293 (-0.01%) | 2 / 2 |
+| q04 | 0.9217 -> 0.9216 (-0.01%) | 2 / 2 |
+| q05 | 1.7832 -> 1.7835 (+0.02%) | 2 / 2 |
+| q06 | 2.6921 -> 2.6921 (+0.00%) | 2 / 2 |
+| q07 | 2.2124 -> 2.2131 (+0.03%) | 2 / 2 |
+| q08 | 1.0091 -> 1.0099 (+0.08%) | 2 / 2 |
+| q09 | 6.8858 -> 6.8866 (+0.01%) | 2 / 2 |
+| q10 | 4.2461 -> 4.2486 (+0.06%) | 2 / 2 |
+| q11 | 0.4828 -> 0.4811 (-0.34%) | 2 / 2 |
+| q12 | 5.7072 -> 5.7101 (+0.05%) | 2 / 2 |
+| q13 | 3.5167 -> 3.5426 (+0.73%) | 2 / 2 |
+| q14 | 0.9690 -> 0.9692 (+0.02%) | 2 / 2 |
+| q15 | 1.0573 -> 1.0574 (+0.01%) | 2 / 2 |
+| q16 | 1.9596 -> 1.9595 (-0.01%) | 2 / 2 |
+| q17 | 1.3196 -> 1.3207 (+0.08%) | 2 / 2 |
+| q18 | 13.8962 -> 13.8844 (-0.09%) | 2 / 2 |
+| q19 | 0.3620 -> 0.3621 (+0.04%) | 2 / 2 |
+| q20 | 0.5385 -> 0.5388 (+0.05%) | 2 / 2 |
+| q21 | 4.6965 -> 4.6952 (-0.03%) | 2 / 2 |
+| q22 | 0.4457 -> 0.4456 (-0.02%) | 2 / 2 |
+| sum | 65.379 -> 65.399 (+0.03%) | |
+
+q13's passes: c21b 3,502.9 / 3,530.6 M, c21n 3,537.2 / 3,547.9 M; its 5-run windows below are level.
+
+### 5 runs a window, both orders
+
+| | c21b -> c21n, G user instructions | passes |
+|---|---|---|
+| q04 | 0.9206 -> 0.9204 (-0.02%) | 2 / 2 |
+| q11 | 0.4840 -> 0.4837 (-0.06%) | 2 / 2 |
+| q13 | 3.5166 -> 3.5151 (-0.04%) | 2 / 2 |
+| q16 | 1.9582 -> 1.9582 (+0.00%) | 2 / 2 |
+| q21 | 4.6903 -> 4.6901 (-0.00%) | 2 / 2 |
+| q22 | 0.4467 -> 0.4467 (-0.01%) | 2 / 2 |
+| sum | 12.016 -> 12.014 (-0.02%) | |
+
+### TPC-B (`bench/oltp.sh` T8: 160,000 transactions, 8 clients; user instructions a transaction)
+
+| run | c21b | c21n |
+|---|---:|---:|
+| runs | 394039 / 394248 | 393845 / 394415 |
+| mean | 394143 | 394130 (-0.003%) |
 
 ## Analytic CPU, round 33: the multi-batch hash join's build through the scan's workers; a fixed-width tuple's length kept (2026-12-07, agent 360)
 
@@ -6820,6 +7116,46 @@ Level: each cell's pairs cross or follow the order (the second server of a hold 
 read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
+
+## Sorts and groupings, round 37: a HashAggregate's memory follows the states that grow (2026-12-09, agent 362)
+
+HANDOFF "Sorts and groupings, round 37" has what it means: a correctness fix (EXPLAIN
+ANALYZE's Memory Usage, and when a HashAggregate spills), measured for its cost. Plain dist
+builds, G user instructions a statement, the bulk script's 1M rows, alternated twice in one
+hold: **b41** `cand/a362-29`'s tip (`d052567967`), **n41** the fix on it.
+
+Lane C at 2.5 foreign cores. Results equal in every cell.
+
+| statement | b41 | n41 | |
+|---|---|---|---|
+| `a % 1000, string_agg(b, ',')` hashed, 1M rows | 2.1685 | 2.1697 | +0.06% |
+| `a % 1000, array_agg(id)` hashed | 1.2157 | 1.2138 | -0.16% |
+| `a % 1000, max(b), count(*)` hashed (a kept value, as before) | 2.6564 | 2.6560 | -0.02% |
+| the 100,000 groups | 1.4463 | 1.4462 | -0.01% |
+| groups by a text column | 0.8607 | 0.8607 | +0.00% |
+| `count(DISTINCT b)` | 5.2363 | 5.2363 | +0.00% |
+| `SELECT a ... ORDER BY a OFFSET 999999` | 2.2181 | 2.2181 | +0.00% |
+
+TPC-H SF1's 22 (a warm-up pass, each query in its own window): 65.357 -> 65.371 G (+0.02%),
+every result hash equal; q11 -1.30%, q19 +0.23%, q10 +0.19%, the rest within 0.15%.
+
+**Memory Usage against PostgreSQL 18.6** (30,000 rows, `EXPLAIN (ANALYZE, ..)`, work_mem 4MB
+unless said):
+
+| statement | 18.6 | before | now |
+|---|---|---|---|
+| `k % 8, string_agg(id::text, ',')` (8 groups of 3,750) | 553kB | 57kB | 553kB |
+| `k % 8, string_agg(t, ','), string_agg(id::text, '')` | 1065kB | 72kB | 1065kB |
+| `k % 8, array_agg(id)` | 553kB | 49kB | 553kB |
+| `k, array_agg(id)` (1,000 groups of 30) | 881kB | 369kB | 881kB |
+| `k % 8, array_agg(t)` | 1321kB | 49kB | 1321kB |
+| `k % 8, json_agg(id)` | 553kB | 57kB | 553kB |
+| `k % 8, jsonb_agg(id)` (not followed) | 2089kB | 113kB | 113kB |
+| `k, string_agg(t, ',')` at 1MB | Batches: 9, 432kB, Disk 1424kB | | the same |
+| `k, string_agg(t, ',')` at 64kB | Batches: 21, 144kB, Disk 1560kB | | the same |
+
+At 64kB with 1,000 groups, groups whose rows came in another order than 18.6's (md5 a
+group): string_agg 1,000 of 1,000 before, 0 now; array_agg 1,000 before, 0 now.
 
 ## Sorts and groupings, round 36: a sorted grouping's keys under their collations (2026-12-08, agent 362)
 

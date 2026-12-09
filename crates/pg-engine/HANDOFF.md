@@ -26777,6 +26777,134 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A sorted DISTINCT's and a set operation's sorts order each column under its collation (agent 361)
+
+Two EXPLAIN lines agent 362 found on a column of a deterministic ICU collation (`Sort Key: y` for PostgreSQL's
+`Sort Key: y COLLATE "en-x-icu"` under a DISTINCT's Sort and a UNION's Merge Append) were the visible end of
+three things: the rows' order, the label, and a plan shape the label hid. cand/a361-22, built on cand/a362-29's
+`agg::coll_lt`, two commits: the sorts, and the guard below.
+
+**What it was.** The Sort PostgreSQL puts under a Unique or a SetOp sorts a column of a collation of its own
+under that collation, and an enum by its labels' places. roll's sorted DISTINCT, UNION, INTERSECT and EXCEPT
+sorted every column by its bytes and an enum by its labels' text (`happy, ok, sad` for `sad, ok, happy,
+angry`): the rows came out in another order than PostgreSQL's. EXPLAIN named the key bare, and because the
+Unique's order was named without its collation, an ORDER BY of the same column above it (named with it) did
+not match: `SELECT DISTINCT y FROM t ORDER BY y` showed, and ran, a Sort over a Unique over a Sort where
+PostgreSQL has the Unique over one Sort, and `ORDER BY y DESC` did not lead the DISTINCT's sort.
+
+**What changed.**
+
+- The rows' order (`exec/nodes.rs`, agent 360's file, its OK): `sort_rows_by`, the sort of a DISTINCT's and a
+  set operation's output, gets the node's plan and builds a key a column with `agg::coll_lt` (agent 362's,
+  its OK: the column's "<" under its collation where that doesn't sort by bytes, an enum's own "<"), asked
+  once a column a sort; its four callers pass the plan they have. `UniqueNode::of`, the streamed path of a
+  sorted DISTINCT, builds its keys the same way (agent 360's condition: the two paths get the same keys, so
+  one DISTINCT can't order two ways). A set operation's column types are its first arm's (`col_types` of a
+  SetOp is empty). By line in the hand-in.
+- A set operation's collation (`binder/optimize.rs` `output_collation`, its SetOp arm): of its arms' by
+  select_common_collation's rule (`setop_collation`, `common_collation`), not its first arm's: a written
+  COLLATE beats a column's collation, a column's own beats the default (a literal's, a column of the
+  default), whichever arm has it; INTERSECT's arms may also have been swapped by the planner. `y UNION
+  'x'::text`, `'x'::text UNION y`, `y UNION y COLLATE "C"`, a default column with a collated one: seven
+  orders that followed the first arm.
+- EXPLAIN (`explain.rs`): `sort_collated` / `sort_collated_arms` name a DISTINCT's and a set operation's
+  own sort keys with their collation where that isn't the type's default (show_sortorder_options), in the
+  DISTINCT's arm (the keys it sorts itself) and the three set-operation sites (the Unique's Sort, the Merge
+  Append and its arms' sorts, the SetOp's inputs). The nodes' orders carry the same names, so an ORDER BY of
+  the column above reads the Unique's order and no second Sort is planned or run.
+- `paths.rs` `ordered_distinct` (an ORDER BY leading the DISTINCT's sort, transformDistinctClause) accepts
+  a key ordered under its column's own collation (it refused any key with a `using`), and the keys it adds
+  for the other columns order under theirs (`column_lt`).
+
+- The guard of cand/a361-20 goes (`exec/pghash.rs` `note_order_grouping`, the second commit): a grouping
+  under an ORDER BY kept its node's own form when a key was under a nondeterministic collation, because run
+  sorted, as its plan has it, the sort of its input compared without the key's collation ('ABC' shown for
+  'abc'). That sort orders its keys under their collations since cand/a362-29, so the grouping takes its
+  plan's form for such a key too: golden a2_grouping_misc's `SELECT x, count(*) FROM a2_g3ci GROUP BY x HAVING
+  x IN ('abc', 'def') ORDER BY 1` (a GroupAggregate over a Sort in PostgreSQL 18.6) runs so and shows 'abc'.
+
+**Whose lines, and their OKs.** `exec/nodes.rs` is agent 360's: `sort_rows_by` (its signature, the keys it
+builds, the comparison picked once a sort, its four call sites) and `UniqueNode::of`'s keys, +48 -14, sent
+by line and OK'd (the keys, then the picked comparison) on one condition, kept: the streamed Unique and the
+sort-whole path get the same keys (a golden case through each, and an enum through a UNION and a sorted
+DISTINCT for the keyed comparison's other kind of order). `agg::coll_lt`
+is agent 362's (`exec/agg.rs`, not edited): OK'd to call from nodes.rs, once a column a sort, never a row; 362
+hears first if its call shape or visibility has to change. The merge join's sorts are neither's change here
+(360's condition from before: its inputs' sorts and its comparison change together).
+
+**Measured.** A correctness fix, so measured for what it costs the columns it doesn't concern (BENCH "A sorted
+DISTINCT's and a set operation's sorts under their columns' collations: the default path level"; plain dist
+builds b41 = origin 50fa100ecc, n43 = 49e6479754):
+
+- Sorts of default-collation text, M user instructions a statement, two readings each: a sorted DISTINCT
+  over 1,000,000 md5 texts 5,875.12 and 5,875.11 -> 5,875.14 and 5,875.15; over 1,000,000 texts of 1,000
+  values 4,943.94 and 4,943.83 -> 4,943.85 and 4,943.84; a UNION of two sets of 500,000 texts 11,270.26 and
+  11,270.18 -> 11,267.33 and 11,267.33 (-0.03%). Level.
+- The collation lookup does not land per row: `coll_lt` is asked once a column a sort, where the keys are
+  built. What did land per comparison in the candidate's first build (n42 = d88a701170) was the key itself:
+  `sort_rows_by` read a key a column in its comparison where one fixed key had been folded in, and the UNION
+  cost +0.35% (11,309.6 M, about 2 instructions a comparison). `sort_rows_by` now picks its comparison once
+  a sort: the old closure with its fixed key when no column has an order of its own (the usual case), the
+  keyed one otherwise (agent 360's OK on these lines too). The sorted DISTINCTs go through `UniqueNode`,
+  whose keys had the column's type already: level in both builds.
+- The 22 at SF1 (lane C, seven and five passes): 65.335 -> 65.337 G (+0.00%), hashes equal in every pass, the
+  582 plan lines (EXPLAIN with costs) all the same; the largest moves q11 +0.09%, q21 -0.07%, q18 +0.06%
+  (n43's passes 13.883 to 13.910 against 13.883 to 13.887; n42, the same code on q18's path, 13.884 and
+  13.886). Point select, pipelined: prepared 25,851 to 25,854 -> 25,850 to 25,856 instructions a statement,
+  planned each time 43,083 to 43,090 -> 43,085 to 43,093. Agent 362's join: 8,252.1 M both without workers,
+  6,958.4 to 6,959.8 -> 6,956.7 to 6,959.0 with two.
+
+**Tests.** `tests/sql/a361_distinct_collation.sql`, recorded from PostgreSQL 18.6 on columns of "en-x-icu",
+"C" and the default, and an enum: a DISTINCT of one column, of two of different collations, of a subquery's
+column, of a computed one; one through each executor path (text alone: the streamed Unique; a numeric beside
+it: sorted whole first); an enum under DISTINCT, UNION and INTERSECT; UNION, INTERSECT, EXCEPT and a
+three-arm UNION, plans and the rows' order; arms that differ (eight orders, the two errors); ORDER BY
+ascending and descending over a DISTINCT, with a second key and under a LIMIT, and over UNION and INTERSECT;
+the hashed forms. 91 of its 347 lines differed before (23 Sort Key lines, 8 orders, the plan shapes).
+Seven mutants, each failing it on a statement of its own (run on the candidate's head): the collation
+dropped from the keys in `sort_rows_by` (a DISTINCT's order beside a numeric), from `UniqueNode::of`'s (the
+streamed DISTINCT's order), from `sort_collated` (the Unique's Sort Key line), from `sort_collated_arms` (a
+set operation's lines), from `ordered_distinct`'s acceptance (the plan shape under an ORDER BY, 48 lines), a
+set operation's collation its first arm's again (an order of arms that differ), and `sort_rows_by` always
+taking its fixed-key comparison.
+
+**Gates.** On 49e6479754 (the two commits on origin 50fa100ecc): the whole golden suite (3 passed, 0 failed;
+a2_grouping_misc through the sorted form); quick-check `qc all ok 3411s 49e647975` (clippy: no new warning
+in the changed files; 489 tests in 13 binaries, plain and checked; regress 51,148 of 51,150 units, 0 newly
+differing; isolation 1,647 of 1,648 permutations; dump 14,609 passed); `crash-binary` on n43: ok (seed
+2655972739, 7 rounds of kills, 48 s); the seven mutants; the dist pair above. Rebased onto origin cf68687ee1
+(cand/a360-16, a360-17 and a362-30 landed meanwhile; no conflict, the same patches) as f7b2de763d: the whole
+golden suite again there (3 passed, 0 failed); the pair, quick-check and the mutants not run again on it.
+
+**Left.**
+
+- An index on a column of a collation of its own is not used for a DISTINCT's or a grouping's order:
+  PostgreSQL plans `Unique -> Index Only Scan` for `SELECT DISTINCT y` with an index on y, a GroupAggregate
+  over it, an Incremental Sort over an Index Scan for `DISTINCT y, id ORDER BY y, id LIMIT 5`; roll sorts a
+  Seq Scan. `paths.rs` `index_pathkeys` keeps an index's order for a grouping or DISTINCT only when the index
+  key sorts by bytes (`k.cmp == 0 && k.coll == 0` where merge usefulness is judged): right for merge joins,
+  too strict for DISTINCT and GROUP BY on the column's own collation. The other way round too: roll takes an
+  index keyed under another collation than the column's (`(d COLLATE "C")` for `GROUP BY d`), which is no
+  pathkey of the grouping's in PostgreSQL. Results are right; the plans and their costs differ. The next
+  candidate (drafted with its golden: 83 of 263 lines differ on b41), agents 360 and 362 told; the executor
+  sorts under a Unique / GroupAggregate over such a scan (a collated index scan reports no `key_order`), to
+  be measured against today's run there.
+- A set operation's arms never read an index in order, for any type (`SELECT n FROM t UNION SELECT n FROM u`
+  on int columns with indexes: PostgreSQL has a Unique over a Merge Append of two Index Only Scans, and a
+  SetOp over two for INTERSECT / EXCEPT; roll sorts two Seq Scans). A gap of its own, not collation's:
+  `~/.cache/a361/d2.sql`.
+- A computed DISTINCT key (`upper(y)`) is shown under its derived collation and still sorted by bytes (no
+  column to ask; `coll_lt` has none for an unmarked expression), as a computed grouping key is.
+- Set operations whose arms differ in type or collation: PostgreSQL relabels an arm under a Subquery Scan
+  (`(("*SELECT* 1".p)::text) COLLATE "en-x-icu"`) and sorts an Append where roll shows a Merge Append of the
+  arms sorted bare; a written COLLATE in an arm shows `(t.y)` for `((t.y)::text) COLLATE "C"`. The orders
+  are PostgreSQL's now; the plans' shapes are not (also for `int UNION numeric`, no collation involved).
+- Not collation's: a sorted UNION's Unique and Merge Append show `width=3` where PostgreSQL has 32;
+  `SELECT DISTINCT y, z ... ORDER BY z` keeps a Sort over the Unique where PostgreSQL reorders the DISTINCT's
+  sort to `z, y`.
+- The merge join's sorts still order by bytes (agent 360's condition: its inputs' sorts and its comparison
+  change together), in agent 362's Left.
+
 ## Planning time, fourth part: a WHERE's way down a FROM list without column lists or unneeded pairs; where a join statement's time goes (agent 361)
 
 The planning round after "Planning time of large join searches, third part", started from a fresh profile.
@@ -29767,6 +29895,90 @@ rounds, `power_cut_at_every_point` and `power_cut_after_a_full_disk_at_every_poi
 count's walk is ~144 instructions a row in `run_rows_to` (n36, Intel PT) for an 8-byte value: varint decodes of shared / unshared /
 value length, the visibility test, the batch push (32 key bytes and a 16-byte entry a row).
 
+## Analytic CPU, round 35: a batch's keys sorted as numbers; two levers measured and dropped (agent 360)
+
+BENCH "Analytic CPU, round 35" has the tables. Measured on origin's `b83a346ff4`, handed in as `cand/a360-16` on
+`c889303f2a`. Between them landed agent 362's sequential scan batches for aggregations, agent 361's parallel aggregate
+startup, equivalence-class and ordered-grouping work, agent 356's format-5 unique index entries and agent 351's
+insertion-target, lock and name-lookup tests; none of them changes `exec/lookup.rs`.
+
+Round 34's design note found where TPC-H q05 spends its instructions when it runs PostgreSQL's parallel tree (agent
+361's held par_alt patch): `Lookup::batch` 79.6%, of it `multi_get` 46% and its row keys' sort ~7.5% (quicksort,
+ipnsort, insertion and drift sorts), `EntryWalk::range` 14.4%, `Block::read` 6.6%, the fetched rows' filter 4.9%.
+This round took three levers from it, each measured on its own against the base.
+
+**What changed: a batch's keys sorted as numbers** (`exec/lookup.rs`: `packed_sort`, `PACK_MIN`, `BatchBufs::packs`).
+
+- `Lookup::batch` sorts a batch's outer index keys, and the multi-get its entries' row keys, before reading. Keys of
+  one length of 16 to 32 bytes were sorted as their places in `order` by a pair of words each (`span_words`): every
+  comparison loaded two pairs through `words`.
+- A batch's keys mostly differ in a few bytes (an `o_orderkey`'s, a `ps_partkey`'s). `packed_sort` finds the bytes
+  that differ (an OR of XORs against the first key, in both words). When they and a place's bits fit in a u64, it
+  sorts those numbers: the same order, equal keys in their places' order (a stable sort's). Otherwise the sort by
+  words runs as before.
+- It packs only an out-of-order batch of `PACK_MIN` (32) keys or more. A batch already in order is found first, by a
+  pass that does nothing else and stops at the first key out of order. While gathering the differing bytes it checks
+  every 8 keys whether they still fit, and leaves a batch that can't be packed to the sort by words at once (the
+  bytes only grow, so that answer is the whole pass's).
+- Its forms, each measured against the base (the 22 on the serial tree unless named):
+  1. packing every batch: q07 / q08 / q09 -1.3% / -1.2% / -1.5%, but q20 +0.78%, q03 +0.65%, q05 +0.36%, q02
+     +0.31%, q11 +0.30%;
+  2. leaving a batch already in order (found in the pass that gathered the differing bytes): q20 +0.50%, q03
+     +0.54%;
+  3. leaving batches under 32 keys to the sort (an insertion sort there): q20 +0.10%, q03 still +0.53% (the
+     parallel tree: q05 -2.76%, q03 +0.54%). q03's batches, orders looked up from lineitem's rows in key order, are
+     all in order; the pass that also gathered the differing bytes took 12 instructions a key where the sort's own
+     check takes 7 (39.8 M a run against 22.7 M, perf record of 40 runs);
+  4. the in-order check a pass of its own: no query above +0.15% on either tree; q05 -3.49% on the parallel tree.
+     lsm-states' `keyed_single_io` (an index-only join of lineitem to partsupp's two-column key) +0.24% / +0.29%:
+     its batches are out of order and differ in too many bytes, and the gathering pass ran over every key before
+     declining (~25 instructions a key);
+  5. declining after the 8 keys that show it (the hand-in): `keyed_single_io` +0.04% / -0.03%.
+
+**Tried and dropped.**
+
+- **L3, a stored row's filter keeping no column places** (`StoredCmps::passes_any` const-generic over the places it
+  keeps; 128 zeroed bytes a filtered row, 0.26% of q05 on the parallel tree). The 22 -0.01%, no query beyond ±0.23% (q21
+  +0.21%, q13 -0.23%).
+- **L2, a block entry's few new key bytes copied as an array** (`sst::extend_short` as a match on 0-4 bytes; agent 352
+  OK'd it with code-size gates). The 22 -0.01%, no query beyond ±0.24% (q11 -0.24%, q03 +0.08% the most up). LLVM put
+  the new body out of line (a 471-byte `extend_short`, two callers), and `Block::read` called it for every entry (1,297
+  -> 1,008 bytes), which agent 352's gate forbids.
+
+**Tests.** `packed_sort_is_the_sort_by_words`: 3,000 random batches of every key length it takes, 1 to 300 keys whose
+varying bytes are a run of 1 to 12 at any place, with repeats, a third already in order, every other place left out in
+half of them; the order against the sort by words, and `order` untouched where it declines.
+
+**Measured** (BENCH has the tables; plain dist builds, the arms alternated in both orders; hashes equal in every pass):
+
+- **PostgreSQL's parallel tree** (agent 361's held patch on both arms, local only): q05 2.0707 -> 2.0006 G
+  (-3.39%), q07 -1.86%, q08 -1.42%, q09 -1.55%, q19 -0.50%; the 22 65.514 -> 65.290 G (-0.34%); no query above
+  +0.16%. 5 runs a window: q05 -3.40%, q20 +0.11% (the most).
+- **The serial tree:** q07 -1.87%, q08 -1.24%, q09 -1.56%, q19 -0.59%, q05 -0.07%; the 22 65.360 -> 65.190 G
+  (-0.26%). q20 +0.20% on the passes, +0.13% on 5 runs a window (the most).
+- **Keyed reads** (form 4, the same code for these reads; lsm-states also with form 5):
+  - pgbench S8 point selects and the 100- / 1,000-row range reads: inside the spread one binary shows run to run
+    (2-6%); they don't reach `Lookup::batch`.
+  - l0probe: every point and range cell within ±0.3% on two runs an arm (point_cold, the noisy one, apart).
+  - lsm-states tpch (states a and b, two runs an arm), form 5: the 22 -0.30% / -0.26%, q07 / q08 / q09 as on the
+    passes, the keyed forms within ±0.08%. q13 +0.42% in state b, one run +0.7% and its pair +0.15%: q13's own
+    spread; it doesn't reach the sort.
+- **Checks:** `crash-binary.py` seeds 1-3 and `--power drop` seed 1 against c20l1e: ok. `quick-check.sh` with
+  `QC_CHECKED=1` on this head: see the hand-in report.
+
+**Thread placement.** The gate counts every thread's user instructions, so it can't see where work runs. q05 on the
+parallel tree runs 0.137 G on the session thread and 1.947 G in the scan workers (round 34's design note); this
+round's saving is in the workers' `multi_get`.
+
+**Left.**
+
+- **(a) A batched hash join's probe in the scan's workers** (next). `probe_stage` refuses a batched table; a
+  worker can probe batch 0 and append the other batches' rows to the same file per batch, as the serial join does,
+  so temp_files / temp_bytes / log_temp_files stay PostgreSQL's.
+- **q05 on the parallel tree:** `EntryWalk::range` 14.4% and `Block::read` 6.6% are the key decode itself; the
+  multi-get's walk (`seek_from`, `head_word`) ~8%.
+- **par_alt C** (agent 361's held tree) is handed in after this round, measured again.
+
 ## Analytic CPU, round 34: spilled rows decoded in line; a batched join's outer rows decoded into one vector (agent 360)
 
 BENCH "Analytic CPU, round 34" has the tables. The cells are agent 362's join (round 32's), at work_mem 4 MB (8
@@ -29823,6 +30035,54 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   `Memory Usage: 8kB`, where 18.6 shows `(never executed)` and `0kB`: ExecHashJoin makes no first-outer-row read for
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
+
+## Joins under count(*): an aggregate reading none of its projection's columns reads rows of none (agent 360)
+
+BENCH "Joins under count(*)" has the tables. Measured on origin `c889303f2a`, handed in as `cand/a360-17` on
+`50fa100ecc`. Between them landed agent 362's parallel scan reading only its columns and its groupings sorted under
+their collations (`exec/agg.rs`: a grouping over a narrowed input of no columns has only constant keys, so it reads no
+column's collation), agent 352's memtable trim, agent 361's binder and planning work, and the locks' release.
+
+Agent 361 found the cost: `SELECT count(*)` over a chain of nine joins ran 1,332.9 M user instructions a statement
+against PostgreSQL 18.6's 229 M (5.8x), a chain of twelve 9,672.6 M against 1,206 M (8.0x), planning under 1% of it.
+perf on the chain of nine: `eval_here` 33%, `pipe::joined` 15%, `eval_all` 14%, Value drops 11%. The plan is
+`Aggregate -> Project (21 columns) -> Join (21 columns) ...`.
+
+**What changed** (`exec/nodes.rs`: `narrow_agg`).
+
+- `narrow_agg` gives an Aggregate whose groups and aggregates read some of its Project's outputs a Project of those
+  alone (TPC-H q11's 3 of 16). It left one that reads none of them (count(*) over joins) to the Project's
+  arm under an all-false mask. The arm made each unread output a constant NULL, evaluated it and built a 21-wide row
+  for each of the 294,738 joined rows, which the Aggregate dropped.
+- Now an Aggregate that reads none of its Project's outputs gets a Project of no outputs, so its rows are of none,
+  when every output is a plain column. An output that isn't one still goes through the Project's arm and is
+  evaluated as before. PostgreSQL 18.6 evaluates an unread `nextval` for each row and never evaluates an unread
+  `1/0`; roll's base already matched both (the golden's last statements), and still does.
+- The joins below are unchanged: they already compute only what is read above them (`compute_below`), their other
+  slots NULL (Left, (ii)). Not under EXPLAIN ANALYZE (nothing is masked there), so EXPLAIN is unchanged.
+
+**Tests.** Golden `a360_agg_narrow` (extended), recorded from PostgreSQL 18.6: count(*) over a chain of four joins and
+of three through nested loops, a count with a FILTER and a constant group, the chain's EXPLAIN VERBOSE, and an unread
+`1/0` and an unread `nextval` (its `currval` after).
+
+**Measured** (BENCH has the tables; plain dist builds, the arms alternated in both orders; outputs hashed, equal):
+
+- **Agent 361's probes:** the chain of nine 1,332.9 -> 620.2 M a statement (-53.5%; 5.8x -> 2.7x PostgreSQL 18.6),
+  of twelve 9,672.6 -> 3,762.4 M (-61.1%; 8.0x -> 3.1x), a snowflake of seven 108.5 -> 96.4 M (-11.1%). The stars of
+  eight and ten are level (-0.14%, -0.02%): their plans have no all-column Project under the count.
+- **The 22:** 65.379 -> 65.399 G (+0.03%), hashes equal. q13 +0.73% on the two passes is its own spread (the base's
+  passes 0.8% apart); on 5 runs a window q13 -0.04%, q04 / q11 / q16 / q21 / q22 within ±0.06%.
+- **TPC-B** (T8, 160,000 transactions): 394,143 -> 394,130 user instructions a transaction (-0.003%).
+- **Checks:** `crash-binary.py` seeds 1-3 and `--power drop` seed 1 against c21n: ok. `quick-check.sh` with
+  `QC_CHECKED=1` on this head: see the hand-in report.
+
+**Left.**
+
+- **(ii) Joined rows of only their kept columns.** A Plan::Join row is nleft + nright slots at every level (21 at the
+  top of the chain of nine), the unread ones NULL (`joined_from`'s `keep`). Rows holding only the kept columns would
+  take most of `pipe::joined`'s 15% on the chain of nine, more on twelve: a row-layout change in `exec/pipe.rs` and
+  the join nodes, its own candidate.
+- **(a) A batched hash join's probe in the scan's workers** (round 35's Left).
 
 ## Analytic CPU, round 33: the multi-batch hash join's build through the scan's workers; a fixed-width tuple's length kept (agent 360)
 
@@ -30912,6 +31172,97 @@ build side first: no query was found that makes it so, and no test covers the or
 part's processes each run once were not measured on PostgreSQL and are not counted a process;
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
+
+## Sorts and groupings, round 37: a HashAggregate's memory follows the states that grow (`cand/a362-30`, agent 362)
+
+`cand/a362-30`: one code commit and this section; BENCH "Sorts and groupings, round 37" has
+the table. Found writing round 35's golden: `Memory Usage: 393kB` on PostgreSQL 18.6 for a
+HashAggregate with `string_agg`, 57kB here.
+
+**What was wrong.** nodeAgg counts the aggregates' context with the hash table
+(hash_agg_check_limits at each new group, hash_agg_update_metrics at the input's end: the
+meta context, the tuples' context, and `hashcontext`'s per-tuple memory, where by-reference
+transition states live). `workmem::HashAggMem` counted such a state's first chunks when its
+group started (`paths::parallel::agg_state_chunks`) and nothing after: "what grows afterwards
+with the values isn't counted". So EXPLAIN ANALYZE read 57kB against 553kB for 8 groups of
+3,750 values under string_agg, and the like for array_agg and json_agg. The same figure
+decides when the aggregation enters spill mode, so a HashAggregate spilled at other moments
+than PostgreSQL's: with `work_mem = 64kB` and 1,000 groups of 30 rows, `string_agg(t, ',')`
+and `array_agg(id)` gave **every one of the 1,000 groups' rows in another order** than 18.6
+(the rows a group took in memory before it spilled, then its spilled ones, by batch).
+
+**What changed** (`exec/agg.rs` only). `Accum::grown` tells what a growing state holds now,
+and `feed_held` (the feed of a HashAggregate with states its memory follows, min / max's
+kept values until now) gives the table's memory each step as aset.c would take it, through
+`HashAggMem::swap` (the larger chunk taken, then the smaller freed to its size's list; a
+block of its own past the chunk limit):
+- `Grown::Room(room, state)`, a StringInfo: 24 bytes for makeStringInfo's struct and a
+  1024-byte buffer when the first value comes, then enlargeStringInfo's doubling
+  (`string_info_room`: the bytes and a NUL). string_agg's buffer has the first row's
+  delimiter in it too (the final function skips it); json_agg's has its `[`, its `, `
+  separators, and a 64-byte JsonAggState before it.
+- `Grown::Elems(n, last)`, array_agg's ArrayBuildState (initArrayResult in the aggregate's
+  context: 48 bytes, 8 Datums, 8 flags): both arrays doubled when full, and a by-reference
+  element copied with a 4-byte header (PG_DETOAST_DATUM_COPY).
+- Such a state is made when its first value comes, not at the group's start: `followed`
+  leaves these aggregates out of `agg_state_chunks_but`'s list, and a group whose values
+  are all NULL has no state, as string_agg_transfn leaves it.
+- Plain aggregates only (no DISTINCT, no ORDER BY, not a user aggregate); array_agg of
+  scalars (an array of arrays is accumArrayResultArr's).
+
+**PostgreSQL's own figure can depend on the session's history.** `SELECT k % 8,
+array_agg(id) FROM t GROUP BY 1` (8 groups of 3,750) at `work_mem = 64kB` prints 337kB in a
+session whose HashAggregates ran at 64kB from the start, and 513kB after earlier statements
+ran at 4MB (`~/.cache/a362/runs/mu4.sql` against `mu-probe.sql`). The reading of aset.c that
+fits both: AllocSetContextCreate recycles a freed context of the default sizes and updates
+only its maxBlockSize ("everything else should be OK"), so a recycled context keeps the
+allocChunkLimit it was made with. `hashcontext` is made by CreateWorkExprContext with
+maxBlockSize = work_mem / 16 (at least 8 kB): made new at 64kB its chunk limit is 1 kB, so
+the array's 2, 4 and 8 kB steps are blocks of their own, freed as it grows; recycled from a
+4MB statement the limit is 8 kB and those steps stay in the context's blocks, an 8 kB chunk
+in a 16 kB block. Not read in the source here: inferred from the two figures and the code as
+remembered. The engine keeps the new-context rule (`HashAggMem::new`'s `tval_limit`), which
+every earlier golden was recorded against. It shows only below `work_mem = 1MB` (at 1MB and
+up both limits are 8 kB) and for states with chunks between the two limits; the golden
+stays outside that.
+
+**Checks.** Golden `a362_agg_grown`, recorded from PostgreSQL 18.6: 33 EXPLAIN ANALYZE
+statements (8, 64 and 1,000 groups; text, bytea, numeric and float elements, NULLs; two
+growing states in one grouping; a string_agg buffer one byte under and over a doubling by
+its first delimiter, a json_agg one by its separators, json_agg's struct at a block's edge; work_mem 4MB, 1MB with 9 batches,
+64kB with 21 batches), every `Batches / Memory Usage / Disk Usage` line as 18.6 prints it,
+and a spilled grouping's rows by group (md5 of each group's string and array, the grouping
+planned by itself). Unit test `a_string_infos_room_doubles_from_1024`. Checked quick-check on `6666cd0f54` (the code with the golden's
+first 31 statements, on origin `50fa100ecc`), compiled in its own run (933 s): all ok (458
+tests in 10 binaries, the same under `verify-checked`, regress 51148/51150 with none newly
+differing, isolation 1647/1648, pg_dump 14609). The golden then grew by two statements for
+a mutant that passed it; it was recorded again and passes, the code unchanged. Mutants, each
+failing the golden: a string_agg buffer that never grows; the first delimiter not counted;
+json_agg's separators not counted; its struct not counted; a by-reference array element not
+copied; the array's flags not doubled with its Datums; the growing states counted at a
+group's start as well; a smaller buffer not given back when it doubles. The struct one
+passed the golden as first written: with 1,000 groups its 72 kB fall inside the blocks the
+context has anyway. A sweep of group counts on the mutant found where they don't (700
+groups of one item: 1089kB on 18.6, 833kB without the struct), and that statement is in.
+
+**Measured** (BENCH; plain dist b41 = `cand/a362-29`'s tip against n41). A step of a
+state's growth is one comparison a row and a few chunk moves a doubling: hashed groupings
+over 1M rows with string_agg +0.06%, with array_agg -0.16%, with max(text) -0.02%; the
+100,000 groups, text groups, count(DISTINCT) and the int sort 0.00% to -0.01%; TPC-H SF1's
+22 65.357 -> 65.371 G (+0.02%) with every hash equal.
+
+**Left.**
+- The same spilling grouping directly under an outer aggregate (`SELECT count(*),
+  md5(string_agg(.. ORDER BY k)) FROM (SELECT k, string_agg(t, ',') .. GROUP BY 1) g` at
+  64kB) still gives each group's rows in scan order where 18.6 gives the spilled order (at
+  1MB both agree): the inner grouping doesn't run the spill model in that shape.
+- jsonb_agg's state (a JsonbParseState: 2089kB on 18.6 against 113kB for 8 groups of 3,750
+  integers), json_object_agg's, and array_agg of arrays are not followed.
+- An aggregate with DISTINCT or ORDER BY under a HashAggregate, and hashed grouping sets
+  (`groupsets.rs` has its own memory), are as they were.
+- For agent 361 (reported): `.. GROUP BY 1) g ORDER BY k DESC LIMIT 12` at 64kB with
+  `enable_sort = off` plans Sort over HashAggregate on 18.6 and GroupAggregate over Sort
+  here; EXPLAIN of a Subquery Scan over an OFFSET 0 subquery lacks its `Filter` line.
 
 ## Sorts and groupings, round 36: a sorted grouping's keys under their collations; the key a subtotal shows (`cand/a362-29`, agent 362)
 

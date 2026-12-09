@@ -309,6 +309,87 @@ count:int8
 20000
 -- SELECT 1
 
+> SELECT count(*) FROM a360_n n1, a360_m m1, a360_n n2, a360_m m2
+> WHERE m1.g = n1.g AND n2.id = n1.id + 1 AND m2.g = n2.g AND m2.region = 1
+count:int8
+4123
+-- SELECT 1
+
+> SELECT count(*) FILTER (WHERE true), 7 AS k FROM a360_n n1 JOIN a360_m m1 ON m1.g = n1.g JOIN a360_m m2 ON m2.g = m1.region GROUP BY 2
+count:int8 | k:int4
+20000 | 7
+-- SELECT 1
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SELECT count(*) FROM a360_n n1, a360_m m1, a360_n n2 WHERE m1.g = n1.g AND n2.id = n1.id * 2 AND m1.region = 3
+count:int8
+1959
+-- SELECT 1
+
+> RESET enable_hashjoin
+-- RESET
+
+> RESET enable_mergejoin
+-- RESET
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*) FROM a360_n n1, a360_m m1, a360_n n2, a360_m m2
+> WHERE m1.g = n1.g AND n2.id = n1.id + 1 AND m2.g = n2.g AND m2.region = 1
+QUERY PLAN:text
+Aggregate
+  Output: count(*)
+  ->  Hash Join
+        Inner Unique: true
+        Hash Cond: (n1.g = m1.g)
+        ->  Hash Join
+              Output: n1.g
+              Hash Cond: ((n1.id + 1) = n2.id)
+              ->  Seq Scan on public.a360_n n1
+                    Output: n1.id, n1.g, n1.v, n1.f, n1.t, n1.d
+              ->  Hash
+                    Output: n2.id
+                    ->  Hash Join
+                          Output: n2.id
+                          Inner Unique: true
+                          Hash Cond: (n2.g = m2.g)
+                          ->  Seq Scan on public.a360_n n2
+                                Output: n2.id, n2.g, n2.v, n2.f, n2.t, n2.d
+                          ->  Hash
+                                Output: m2.g
+                                ->  Seq Scan on public.a360_m m2
+                                      Output: m2.g
+                                      Filter: (m2.region = 1)
+        ->  Hash
+              Output: m1.g
+              ->  Seq Scan on public.a360_m m1
+                    Output: m1.g
+-- EXPLAIN
+
+> CREATE SEQUENCE a360_n_s
+-- CREATE SEQUENCE
+
+> SELECT count(*) FROM (SELECT n.v / (n.id - n.id) AS z, m.region FROM a360_n n JOIN a360_m m ON m.g = n.g) x
+count:int8
+20000
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT nextval('a360_n_s') AS s, m.region FROM a360_n n JOIN a360_m m ON m.g = n.g WHERE n.id <= 500) x
+count:int8
+500
+-- SELECT 1
+
+> SELECT currval('a360_n_s')
+currval:int8
+500
+-- SELECT 1
+
+> DROP SEQUENCE a360_n_s
+-- DROP SEQUENCE
+
 > DROP TABLE a360_n, a360_m
 -- DROP TABLE
 
