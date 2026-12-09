@@ -904,7 +904,9 @@ impl Store {
         // held batches kept (its headers' sealing is the default target's). Moved on every start,
         // so what a node of the version before writes during a rolling upgrade moves too: a row it
         // set after the move replaces the moved one (the newer `updated_at` wins), and its
-        // streams keep the places already moved, adding any it turned on.
+        // streams keep the places already moved, adding any it turned on. Such a row is a change
+        // as `set_export` makes one: streams it turned off lose their places, and the rest are
+        // tried again at once.
         if db.has_column("search_exports", "cluster_id")? {
             db.add_column("search_exports", "paused", "TEXT")?;
             for c in ["held_cursor TEXT", "held_records INTEGER", "batch_limit INTEGER"] {
@@ -912,6 +914,11 @@ impl Store {
                 db.add_column("search_export_streams", name, decl)?;
             }
             db.write(|x| {
+                let changed: Vec<(String, String)> = x.query(
+                    "SELECT e.cluster_id, e.streams FROM search_exports e JOIN search_export_targets t ON t.cluster_id = e.cluster_id AND t.name = 'default' WHERE e.updated_at > t.updated_at",
+                    params![],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
                 x.execute(
                     "INSERT INTO search_export_targets (cluster_id, name, url, exact, headers, header_names, streams, made_by, created_at, updated_at, test_asked, test, paused)
                      SELECT cluster_id, 'default', url, 0, headers, header_names, streams, made_by, created_at, updated_at, test_asked, test, paused FROM search_exports WHERE 1 = 1
@@ -926,6 +933,13 @@ impl Store {
                      ON CONFLICT (cluster_id, target, stream) DO NOTHING",
                     params![],
                 )?;
+                for (cid, streams) in changed {
+                    let on: Vec<String> = serde_json::from_str(&streams).unwrap_or_default();
+                    for s in crate::exports::Stream::ALL.into_iter().filter(|s| !on.is_empty() && !on.iter().any(|o| o == s.name())) {
+                        x.execute("DELETE FROM search_export_target_streams WHERE cluster_id = ?1 AND target = 'default' AND stream = ?2", params![cid, s.name()])?;
+                    }
+                    x.execute("UPDATE search_export_target_streams SET retry_at = 0 WHERE cluster_id = ?1 AND target = 'default'", params![cid])?;
+                }
                 x.execute("DELETE FROM search_export_streams", params![])?;
                 x.execute("DELETE FROM search_exports", params![])
             })?;
