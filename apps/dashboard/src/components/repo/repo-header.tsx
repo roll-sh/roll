@@ -27,7 +27,7 @@ const raised =
 export function RepoCrumb({ repo }: { repo: Pick<Repo, "owner" | "owner_kind" | "name" | "full_name" | "visibility" | "remote"> }) {
   return (
     <>
-      <Link href={`/${repo.owner}`} className="flex min-w-0 shrink items-center gap-2 text-muted transition-colors hover:text-fg">
+      <Link href={`/${repo.owner}`} aria-label={repo.owner} className="flex min-w-0 shrink items-center gap-2 text-muted transition-colors hover:text-fg">
         <Portrait name={repo.owner} size={22} org={repo.owner_kind === "org"} />
         <span className="truncate max-sm:hidden">{repo.owner}</span>
       </Link>

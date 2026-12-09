@@ -391,7 +391,7 @@ function Quickstart({ db }: { db: RedisDb }) {
           </button>
         ))}
       </div>
-      <pre className="min-h-56 flex-1 overflow-x-auto px-5 py-4 font-mono text-[12px] leading-relaxed text-muted">
+      <pre tabIndex={0} aria-label={`Quickstart: ${client}`} className="min-h-56 flex-1 overflow-x-auto px-5 py-4 font-mono text-[12px] leading-relaxed text-muted outline-none focus-visible:ring-2 focus-visible:ring-accent/60 focus-visible:ring-inset">
         {shown}
       </pre>
     </Panel>
