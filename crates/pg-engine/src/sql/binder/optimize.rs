@@ -1223,6 +1223,14 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
                 let i = Arc::try_unwrap(input).unwrap_or_else(|a| (*a).clone());
                 Arc::new(if secure { add_filter(cat, i, Expr::And(down)) } else { push_into_level(cat, i, down) })
             };
+            // (The clauses that stay are its Subquery Scan's quals, checked in the order a
+            // scan checks its own, order_qual_clauses: cheapest first, an equivalence class's
+            // equality (`k % 97 = 0`) coming back after the other quals of its cost. A
+            // security barrier's keep the order their security levels give them.)
+            let mut up = up;
+            if !secure && up.len() > 1 {
+                order_quals(&mut up);
+            }
             let b = Plan::Barrier { input, alias, cols, secure, sorted, path, rti, copies };
             match and_all(up) {
                 Some(p) => Plan::Filter {
