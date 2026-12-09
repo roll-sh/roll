@@ -1,4 +1,5 @@
 import { HorizonMark } from "@roll/brand";
+import { useTitle } from "@/lib/use-title";
 import { ArrowLeft, GitBranch, KeyRound, Moon, Plus, RotateCcw, Trash2 } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useState } from "react";
@@ -114,6 +115,7 @@ export function RedisDatabase({ id }: { id: string }) {
     window.history.replaceState(null, "", t === "overview" ? window.location.pathname : `#${t}`);
   };
 
+  useTitle(db && `${db.name} · Redis`);
   const crumb = (
     <>
       <Link href="/app/redis" className="text-muted hover:text-fg">

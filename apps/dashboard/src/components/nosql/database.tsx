@@ -1,4 +1,5 @@
 import { HorizonMark } from "@roll/brand";
+import { useTitle } from "@/lib/use-title";
 import { ArrowLeft, GitBranch, Moon } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -115,6 +116,7 @@ export function NosqlDatabase({ id }: { id: string }) {
     window.history.replaceState(null, "", t === "overview" ? window.location.pathname : `#${t}`);
   };
 
+  useTitle(db && `${db.name} · NoSQL`);
   const crumb = (
     <>
       <Link href="/app/nosql" className="text-muted hover:text-fg">
