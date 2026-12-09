@@ -571,7 +571,7 @@ export type DismissReason = "revoked" | "false_positive" | "used_in_tests" | "wo
 export type Dismissal = { reason: DismissReason; comment?: string; by: string; at: number };
 /** A finding as Health lists it: what `…/health/dismiss` and `…/health/reopen` name. */
 export type FindingRef = { issue: Finding["issue"]; environment: string; path: string; key: string };
-export type Finding = { issue: "leaked" | "decoy_used" | "production_unprotected" | "backup_left" | "off_policy" | "identity_refused" | "backup_failing" | "sink_failing" | "expired" | "rotation_failing" | "link_lapsed" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "public_repo_no_leak_rotation" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "sync_stopped" | "sync_holds_sensitive" | "syncs_faked" | "stored_cloud_key" | "identity_by_name" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; level: FindingLevel; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; leak?: LeakAlert; dismissed?: Dismissal; /** The key's version when the finding was made: a fix sends it as `if_version`. */ version?: number };
+export type Finding = { issue: "leaked" | "decoy_used" | "production_unprotected" | "backup_left" | "off_policy" | "identity_refused" | "backup_failing" | "sink_failing" | "expired" | "rotation_failing" | "link_lapsed" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "public_repo_no_leak_rotation" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "sync_stopped" | "sync_holds_sensitive" | "syncs_faked" | "stored_cloud_key" | "identity_by_name" | "identity_any_ref" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; level: FindingLevel; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; leak?: LeakAlert; dismissed?: Dismissal; /** The key's version when the finding was made: a fix sends it as `if_version`. */ version?: number; /** An `operator_made` registration a standing admin may adopt (`POST …/adopt {kind: adopt, id: key}`). */ adopt?: string };
 /** roll secrets' policy (`GET`/`PUT /v1/secrets/policy`, the operator's or an admin account's): floors every project may only tighten; `null` is no floor. */
 export type Guardrails = { production_approvals: number | null; leaks_rotate: "managed" | null; sync_kinds: string[] | null; no_stored_cloud_keys: boolean; max_token_days: number | null; no_breakglass: boolean; updated_at: number | null; updated_by: string | null };
 /** One project's findings (`GET /v1/secrets/findings`). */
@@ -581,8 +581,32 @@ export type ProjectFindings = { project: string; project_name: string; findings:
 export type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
 /** An encryption key (encryption as a service): its versions, never its material. */
 /** A transit key version's public signing key (Ed25519): raw base64, PEM (SPKI) and a JWK. */
-export type TransitPublicKey = { version: number; public_key: string; pem: string; jwk: { kty: "OKP"; crv: "Ed25519"; x: string; kid: string; alg: "EdDSA"; use: "sig" } };
-export type TransitKey = { id: string; name: string; latest_version: number; min_decrypt_version: number; versions: { version: number; created_at: number; imported?: boolean; vault_version?: number }[]; created_at: number; created_by: string };
+/** A version's public key: base64 (raw for Ed25519, SPKI DER for RSA and ECDSA), SPKI PEM and a JWK (`kid` `<name>:v<version>`). */
+export type TransitPublicKey = {
+  version: number;
+  public_key: string;
+  pem: string;
+  jwk:
+    | { kty: "OKP"; crv: "Ed25519"; x: string; kid: string; alg: "EdDSA"; use: "sig" }
+    | { kty: "RSA"; n: string; e: string; kid: string }
+    | { kty: "EC"; crv: "P-256"; x: string; y: string; kid: string; alg: "ES256"; use: "sig" };
+};
+/** Vault's transit names: AES (encrypts, signs Ed25519, HMACs), RSA (signs RS256/PS256, encrypts with OAEP), ECDSA P-256 (signs ES256). */
+export type TransitKeyType = "aes256-gcm96" | "rsa-2048" | "rsa-3072" | "rsa-4096" | "ecdsa-p256";
+export type TransitKey = {
+  id: string;
+  name: string;
+  type: TransitKeyType;
+  /** Seconds between automatic rotations; 0: only by hand. */
+  auto_rotate_period: number;
+  /** When the sweeper next rotates it (unix ms), with a period. */
+  next_rotation?: number;
+  latest_version: number;
+  min_decrypt_version: number;
+  versions: { version: number; created_at: number; imported?: boolean; vault_version?: number }[];
+  created_at: number;
+  created_by: string;
+};
 /** A project's certificate authority: what it signs for, and its certificate (PEM) for clients to trust. */
 /** A certificate a CA signed for a CSR (`POST …/cas/{id}/sign`): the device keeps its key. */
 /** A certificate a CA signed and that hasn't expired (`GET …/cas/{id}/certificates`). */
@@ -606,6 +630,12 @@ export type Ca = {
   ca_chain?: string;
   /** Installed without name constraints within its domains (`unconstrained: true` on `…/chain`). */
   unconstrained: boolean;
+  /** Which key a root signs with: 1 for its first, one more at each renewal with a new key (`…/renew {rekey: true}`). */
+  generation: number;
+  /** A root renewed with a new key: its certificate signed by the previous root (PEM), while that lasts. */
+  cross_signed?: string;
+  /** Roots a renewal with a new key replaced, until they end: each also signed by the newer key (`cross_signed`). */
+  previous?: { generation: number; certificate: string; not_after: number; cross_signed?: string }[];
   domains: string[];
   allow_ip: boolean;
   max_days: number;

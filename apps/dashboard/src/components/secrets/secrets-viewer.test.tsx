@@ -57,4 +57,16 @@ describe("a folder's actions", () => {
     expect(screen.queryByRole("menuitem", { name: /Share once/ })).toBeNull();
     expect(screen.getByRole("menuitem", { name: /Copy reference/ })).toBeInTheDocument();
   });
+
+  it("judge what's the project's by the project, for a caller with rights on one folder", async () => {
+    // An admin of this folder alone: its own actions, but no decoy and no "who can read it".
+    fn("folders").mockResolvedValue({ path: "/", folders: [], can: ["read", "reveal", "write", "delete", "admin"], can_environment: ["read"], can_project: ["read"] });
+    render(<EnvView env={env} />);
+    await screen.findByText("DATABASE_URL");
+    expect(screen.getByRole("button", { name: /Link a resource/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "More for this folder" })).toBeNull();
+    await act(async () => void fireEvent.click(screen.getByRole("button", { name: "More for DATABASE_URL" })));
+    expect(screen.getByRole("menuitem", { name: /Delete/ })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: /Who can read it/ })).toBeNull();
+  });
 });

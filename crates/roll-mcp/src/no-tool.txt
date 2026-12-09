@@ -139,6 +139,7 @@ GET /v1/secrets/policy                                                         t
 PUT /v1/secrets/policy                                                         the operator's (roll secrets' guardrails: lowering a floor for every project is the operator's or an admin account's call, never an agent's)
 GET /v1/secrets/policy/report                                                  the operator's (roll secrets' guardrails: every project below them and every grant past max_token_days, across tenants: operator-only in the catalogue)
 PATCH /v1/secrets/projects/{project}                                           a person's call: how long old versions are kept (shortening it deletes history), and whether leaked keys rotate on their own
+POST /v1/secrets/projects/{project}/adopt                                      a person's call: adopting what the operator account made binds it to the adopter, who answers for what it does from then on
 POST /v1/secrets/projects/{project}/atlas-projects                             an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/atlas-projects/{id}                      an outside integration's setup: an admin's, with its credentials
 * /v1/secrets/projects/{project}/audit/sinks                                   an outside integration's setup: an admin's, with its credentials
@@ -162,6 +163,7 @@ PATCH /v1/secrets/projects/{project}/cas/{id}/acme                             a
 POST /v1/secrets/projects/{project}/cas/{id}/acme/eab                          an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/cas/{id}/acme/eab/{eab}                  an outside integration's setup: an admin's, with its credentials
 PUT /v1/secrets/projects/{project}/cas/{id}/chain                              a person's call: installing a CA chain
+POST /v1/secrets/projects/{project}/cas/{id}/renew                             a person's call: renewing a root CA (clients that trust it move to the new one)
 POST /v1/secrets/projects/{project}/cas/{id}/revoke                            answers no credential: revokes a certificate of an outside integration's CA
 POST /v1/secrets/projects/{project}/cas/{id}/sign                              answers no credential: signs a CSR, its private key staying with the caller
 POST /v1/secrets/projects/{project}/cloud-accounts                             an outside integration's setup: an admin's, with its credentials

@@ -126,6 +126,10 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
   const childFolders = folders.data?.folders ?? [];
   // What the caller may do here: only that is offered (the server still decides every request).
   const can = useMemo(() => offered(folders.data?.can), [folders.data]);
+  // What acts on the whole environment (a rollback) or project (a decoy, who can read a key): a
+  // caller with rights on this folder alone isn't offered it.
+  const canEnv = useMemo(() => offered(folders.data?.can_environment), [folders.data]);
+  const canProject = useMemo(() => offered(folders.data?.can_project), [folders.data]);
   /** Keys whose shared row the list answers above the caller's override. */
   const overridden = useMemo(() => new Set(secrets.filter((s) => s.overridden).map((s) => s.key)), [secrets]);
   const rowId = (s: Secret) => `${s.key}:${s.type}`;
@@ -308,7 +312,7 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
                       <Inbox className="size-3.5" /> Request a value…
                     </MenuItem>
                   )}
-                  {can("admin") && (
+                  {canProject("admin") && (
                     <MenuItem onClick={() => setDecoying(true)}>
                       <ShieldAlert className="size-3.5" /> Add a decoy…
                     </MenuItem>
@@ -379,7 +383,7 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
             <button className={button} onClick={() => setDrawer({ kind: "changes" })} title="History (h)">
               <History className="size-3.5" /> History
             </button>
-            {can("admin") && (
+            {canProject("admin") && (
               <Menu>
                 <MenuTrigger className={iconButton} aria-label="More for this folder">
                   <MoreHorizontal className="size-3.5" />
@@ -594,7 +598,7 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
                       onWrite={write}
                       onHistory={() => setDrawer({ kind: "versions", key: s.key, type: s.type })}
                       onShare={() => setSharing({ kind: "secret", env: env.slug, key: s.key, path })}
-                      onReach={() => setReaching(s.key)}
+                      onReach={canProject("admin") ? () => setReaching(s.key) : undefined}
                       onBind={() => setBinding(s.key)}
                       onCopied={(text) => setNote({ text, warnings: [] })}
                       sub={s.type === "personal" && overridden.has(s.key)}
@@ -611,7 +615,7 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
         )}
       </div>
 
-      <HistoryDrawer env={env} drawer={drawer} mayRollBack={can("write") && can("reveal")} onClose={() => setDrawer(null)} onDrawer={setDrawer} onChanged={refresh} />
+      <HistoryDrawer env={env} drawer={drawer} mayRollBack={canEnv("write") && canEnv("reveal")} onClose={() => setDrawer(null)} onDrawer={setDrawer} onChanged={refresh} />
       <HostsDialog open={binding !== null} onClose={() => setBinding(null)} env={env} path={path} secret={secrets.find((x) => x.key === binding && x.type !== "personal") ?? null} onSaved={refresh} />
       <ReachDialog open={reaching !== null} onClose={() => setReaching(null)} env={env} path={path} keyName={reaching ?? ""} link={secrets.find((x) => x.key === reaching)?.link} />
       <EsoDialog open={pulling} onClose={() => setPulling(false)} env={env} path={path} />
@@ -831,8 +835,8 @@ function SecretRow({
   onHistory: () => void;
   onShare: () => void;
   onSource: (source: Exclude<Secret["source"], { kind: "own" }>) => void;
-  /** Who and what can read it (a project admin's). */
-  onReach: () => void;
+  /** Who and what can read it (a project admin's): not offered without it. */
+  onReach?: () => void;
   /** Bind it to hosts, for placeholders (a project admin's). */
   onBind: () => void;
   /** Says what was copied. */
@@ -1032,7 +1036,7 @@ function SecretRow({
                       <Copy className="size-3.5" /> Copy reference
                     </MenuItem>
                   )}
-                  {!personal && can("admin") && (
+                  {!personal && onReach && (
                     <MenuItem onClick={onReach}>
                       <Users className="size-3.5" /> Who can read it…
                     </MenuItem>

@@ -135,6 +135,7 @@ function NewProject() {
   return (
     <button
       onClick={openNewProject}
+      aria-label="New project"
       className="flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-line-2 bg-raised px-2.5 text-[12px] font-medium text-fg inset-shadow-highlight transition-colors duration-150 hover:border-line-3"
     >
       <Plus className="size-3.5" />

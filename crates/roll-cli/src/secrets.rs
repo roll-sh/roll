@@ -2002,6 +2002,17 @@ pub enum CasCmd {
         #[arg(long)]
         unconstrained: bool,
     },
+    /// Renew a root CA: a new certificate with the same subject (ten years, or --days), on the
+    /// same key, or with --rekey a new one, cross-signed with the old both ways. Prints the new
+    /// certificate for clients to trust; certificates the old root signed keep verifying.
+    Renew {
+        id: String,
+        /// A new key (its certificate cross-signed by the old one while that lasts).
+        #[arg(long)]
+        rekey: bool,
+        #[arg(long)]
+        days: Option<u32>,
+    },
     /// Print a CA's certificate (PEM), for clients to trust.
     Cert { id: String },
     /// Sign a CSR (PEM, from a file or stdin) for names the CA allows; prints the certificate. The
@@ -2186,9 +2197,20 @@ pub enum EabCmd {
 pub enum TransitCmd {
     #[command(alias = "list")]
     Ls,
-    Add { name: String },
+    Add {
+        name: String,
+        /// aes256-gcm96 (the default: encrypts, signs Ed25519, HMACs), rsa-2048, rsa-3072,
+        /// rsa-4096 (sign RS256/PS256, encrypt with OAEP) or ecdsa-p256 (signs ES256).
+        #[arg(long = "type")]
+        key_type: Option<String>,
+        /// Rotate it on a schedule: 24h, 30d… (an hour at least).
+        #[arg(long)]
+        auto_rotate: Option<String>,
+    },
     /// A new version that encryptions use from now on.
     Rotate { name: String },
+    /// Rotate a key on a schedule (24h, 30d…; an hour at least), or `off`.
+    AutoRotate { name: String, period: String },
     /// Encrypt stdin (any bytes); prints the ciphertext.
     Encrypt {
         name: String,
@@ -2210,10 +2232,20 @@ pub enum TransitCmd {
         #[arg(long)]
         vault_version: Option<u32>,
     },
-    /// Sign stdin (any bytes) with the key's newest version (Ed25519); prints the signature.
-    Sign { name: String },
+    /// Sign stdin (any bytes) with the key's newest version (Ed25519, RSA or ECDSA, by its type);
+    /// prints the signature.
+    Sign {
+        name: String,
+        #[command(flatten)]
+        how: SignHow,
+    },
     /// Check a signature of stdin; fails when it doesn't match.
-    Verify { name: String, signature: String },
+    Verify {
+        name: String,
+        signature: String,
+        #[command(flatten)]
+        how: SignHow,
+    },
     /// HMAC-SHA256 of stdin; the same input always gives the same HMAC (a blind index).
     Hmac { name: String },
     /// Check an HMAC of stdin; fails when it doesn't match.
@@ -2252,6 +2284,31 @@ pub enum TransitCmd {
         #[arg(long)]
         confirm: String,
     },
+}
+
+/// How an RSA or ECDSA key signs (Vault's names; each left out takes Vault's default).
+#[derive(clap::Args)]
+pub struct SignHow {
+    /// sha2-256 (default), sha2-384 or sha2-512 (RSA).
+    #[arg(long = "hash")]
+    hash_algorithm: Option<String>,
+    /// pss (default) or pkcs1v15 (RSA).
+    #[arg(long = "signature-algorithm")]
+    signature_algorithm: Option<String>,
+    /// asn1 (default) or jws: r ‖ s, as a JWS carries it (ECDSA).
+    #[arg(long = "marshaling")]
+    marshaling_algorithm: Option<String>,
+}
+
+impl SignHow {
+    fn into_body(self, mut body: Value) -> Value {
+        for (k, v) in [("hash_algorithm", self.hash_algorithm), ("signature_algorithm", self.signature_algorithm), ("marshaling_algorithm", self.marshaling_algorithm)] {
+            if let Some(v) = v {
+                body[k] = json!(v);
+            }
+        }
+        body
+    }
 }
 
 #[derive(Subcommand)]
@@ -4460,6 +4517,22 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 let domains: Vec<&str> = v["domains"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 println!("{} is active: it signs for {}; its certificates come with the chain up to your root (ca_chain, TLS_CA_CHAIN).", s(&v["name"]), domains.join(", "));
             }
+            CasCmd::Renew { id, rekey, days } => {
+                let v = c.call(Method::POST, &format!("{}/cas/{}/renew", c.base(), enc(&ca_id(&c, &id).await?)), Some(json!({ "rekey": rekey, "days": days }))).await?;
+                if json_out {
+                    return print(&v);
+                }
+                print!("{}", s(&v["certificate"]));
+                if rekey {
+                    eprintln!(
+                        "{} has a new key (its key {}): trust the certificate above beside the old root until that ends; servers present ca_chain (TLS_CA_CHAIN), cross-signed by the old root, meanwhile. `roll secrets cas ls --json` has both cross-signed certificates.",
+                        s(&v["name"]),
+                        v["generation"]
+                    );
+                } else {
+                    eprintln!("{} renewed on the same key: what it signed verifies against the old certificate and this one.", s(&v["name"]));
+                }
+            }
             CasCmd::Cert { id } => {
                 let v = c.call(Method::GET, &format!("{}/cas", c.base()), None).await?;
                 let ca = v.as_array().into_iter().flatten().find(|a| a["id"] == id.as_str() || a["name"] == id.as_str()).ok_or_else(|| anyhow::anyhow!("no CA {id}"))?;
@@ -4516,15 +4589,38 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     return print(&v);
                 }
                 for k in v.as_array().into_iter().flatten() {
-                    println!("{:<20} v{}  decrypts from v{}", s(&k["name"]), k["latest_version"], k["min_decrypt_version"]);
+                    let every = k["auto_rotate_period"].as_u64().filter(|p| *p > 0).map(|p| format!("  rotates every {}", period(p))).unwrap_or_default();
+                    println!("{:<20} {:<13} v{}  decrypts from v{}{every}", s(&k["name"]), s(&k["type"]), k["latest_version"], k["min_decrypt_version"]);
                 }
             }
-            TransitCmd::Add { name } => {
-                let v = c.call(Method::POST, &format!("{}/transit", c.base()), Some(json!({ "name": name }))).await?;
+            TransitCmd::Add { name, key_type, auto_rotate } => {
+                let mut body = json!({ "name": name });
+                if let Some(t) = key_type {
+                    body["type"] = json!(t);
+                }
+                if let Some(p) = auto_rotate {
+                    body["auto_rotate_period"] = json!(p);
+                }
+                let v = c.call(Method::POST, &format!("{}/transit", c.base()), Some(body)).await?;
                 if json_out {
                     return print(&v);
                 }
-                println!("Made encryption key {}: `roll secrets transit encrypt {}` encrypts stdin.", s(&v["name"]), s(&v["name"]));
+                if s(&v["type"]) == "aes256-gcm96" {
+                    println!("Made encryption key {}: `roll secrets transit encrypt {}` encrypts stdin.", s(&v["name"]), s(&v["name"]));
+                } else {
+                    println!("Made {} key {}: `roll secrets transit sign {}` signs stdin; `roll secrets transit public {}` prints its public key.", s(&v["type"]), s(&v["name"]), s(&v["name"]), s(&v["name"]));
+                }
+            }
+            TransitCmd::AutoRotate { name, period: p } => {
+                let p = if p == "off" { "0".to_string() } else { p };
+                let v = c.call(Method::PATCH, &format!("{}/transit/{}", c.base(), enc(&name)), Some(json!({ "auto_rotate_period": p }))).await?;
+                if json_out {
+                    return print(&v);
+                }
+                match v["auto_rotate_period"].as_u64().filter(|p| *p > 0) {
+                    Some(p) => println!("{} rotates every {}, next on {}", s(&v["name"]), period(p), day(v["next_rotation"].as_i64().unwrap_or_default())),
+                    None => println!("{} rotates only by hand", s(&v["name"])),
+                }
             }
             TransitCmd::Rotate { name } => {
                 let v = c.call(Method::POST, &format!("{}/transit/{}/rotate", c.base(), enc(&name)), None).await?;
@@ -4559,13 +4655,21 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 };
                 println!("{} is at version {} (brought{})", s(&v["name"]), v["latest_version"], vault_version.map(|n| format!(", Vault's version {n}")).unwrap_or_default());
             }
-            TransitCmd::Sign { name } => println!("{}", transit_stdin(&c, &name, "sign", "signature").await?),
-            TransitCmd::Hmac { name } => println!("{}", transit_stdin(&c, &name, "hmac", "hmac").await?),
-            TransitCmd::Verify { name, signature } => {
+            TransitCmd::Sign { name, how } => {
                 use base64::Engine;
                 let mut input = Vec::new();
                 std::io::stdin().read_to_end(&mut input).context("reading stdin")?;
-                let v = c.call(Method::POST, &format!("{}/transit/{}/verify", c.base(), enc(&name)), Some(json!({ "input": base64::engine::general_purpose::STANDARD.encode(&input), "signature": signature }))).await?;
+                let body = how.into_body(json!({ "input": base64::engine::general_purpose::STANDARD.encode(&input) }));
+                let v = c.call(Method::POST, &format!("{}/transit/{}/sign", c.base(), enc(&name)), Some(body)).await?;
+                println!("{}", s(&v["signature"]));
+            }
+            TransitCmd::Hmac { name } => println!("{}", transit_stdin(&c, &name, "hmac", "hmac").await?),
+            TransitCmd::Verify { name, signature, how } => {
+                use base64::Engine;
+                let mut input = Vec::new();
+                std::io::stdin().read_to_end(&mut input).context("reading stdin")?;
+                let body = how.into_body(json!({ "input": base64::engine::general_purpose::STANDARD.encode(&input), "signature": signature }));
+                let v = c.call(Method::POST, &format!("{}/transit/{}/verify", c.base(), enc(&name)), Some(body)).await?;
                 if v["valid"] != true {
                     bail!("the signature doesn't match");
                 }
@@ -9188,6 +9292,12 @@ async fn rotators(c: &Client<'_>, cmd: RotatorsCmd, json_out: bool) -> anyhow::R
         }
     }
     Ok(())
+}
+
+/// Seconds as people say them: 30 days, 24 hours.
+fn period(s: u64) -> String {
+    let (n, unit) = if s.is_multiple_of(86_400) { (s / 86_400, "day") } else if s.is_multiple_of(3600) { (s / 3600, "hour") } else if s.is_multiple_of(60) { (s / 60, "minute") } else { (s, "second") };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
 async fn transit_stdin(c: &Client<'_>, name: &str, route: &str, field: &str) -> anyhow::Result<String> {

@@ -2,8 +2,8 @@ import { Archive, Check, KeySquare, Plus, RotateCw, Signature, Trash2 } from "lu
 import { useState } from "react";
 import { Dialog } from "../agents/ui/dialog";
 import { useSecrets } from "./secrets-page";
-import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, Section, useLoad } from "./ui";
-import type { TransitKey } from "@/lib/secrets-api";
+import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, Section, until, useLoad } from "./ui";
+import type { TransitKey, TransitKeyType } from "@/lib/secrets-api";
 import { copyText } from "@/lib/clipboard";
 
 /**
@@ -16,6 +16,7 @@ export function TransitKeys() {
   const list = useLoad(() => api.transitKeys(), [api]);
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState("");
+  const [type, setType] = useState<TransitKeyType>("aes256-gcm96");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
@@ -57,7 +58,7 @@ export function TransitKeys() {
     >
       <p className="mb-2 text-[11.5px] text-muted">
         Encryption as a service: apps send data to <span className="font-mono break-all">POST /v1/secrets/projects/{project.id}/transit/NAME/encrypt</span> and keep the ciphertext; decrypting is a reveal, audited.
-        The key never leaves roll. It also signs (<span className="font-mono">…/sign</span>, Ed25519: services check with its public key) and makes HMACs for lookups over encrypted fields (<span className="font-mono">…/hmac</span>). Rotate to start a new version; older ciphertexts keep opening until you retire them.
+        The key never leaves roll. It also signs (<span className="font-mono">…/sign</span>: Ed25519, or RS256, PS256 and ES256 with an RSA or ECDSA key; services check with its public key) and makes HMACs for lookups over encrypted fields (<span className="font-mono">…/hmac</span>). Rotate to start a new version; older ciphertexts keep opening until you retire them.
       </p>
       <ErrorNote error={error ?? list.error} onDismiss={error ? () => setError(null) : undefined} className="mb-2" />
       {adding && (
@@ -65,12 +66,22 @@ export function TransitKeys() {
           className="rise mb-3 flex flex-wrap items-end gap-2 rounded-xl border border-line-2 bg-panel p-3"
           onSubmit={(e) => {
             e.preventDefault();
-            if (ok && !busy) void run("add", () => api.addTransitKey(name)).then((done) => done && (setAdding(false), setName("")));
+            if (ok && !busy) void run("add", () => api.addTransitKey(name, { type })).then((done) => done && (setAdding(false), setName("")));
           }}
         >
           <label className="w-56">
             <span className="mb-1 block text-[11px] font-medium text-subtle">Name</span>
             <input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="card-numbers" spellCheck={false} className={`${field} font-mono text-[12px]`} />
+          </label>
+          <label className="w-56">
+            <span className="mb-1 block text-[11px] font-medium text-subtle">Type</span>
+            <select value={type} onChange={(e) => setType(e.target.value as TransitKeyType)} className={`${field} text-[12px]`}>
+              <option value="aes256-gcm96">AES-256 (encrypt, Ed25519, HMAC)</option>
+              <option value="rsa-2048">RSA 2048 (RS256, PS256, OAEP)</option>
+              <option value="rsa-3072">RSA 3072</option>
+              <option value="rsa-4096">RSA 4096</option>
+              <option value="ecdsa-p256">ECDSA P-256 (ES256)</option>
+            </select>
           </label>
           <button type="submit" className={primary} disabled={!ok || !!busy}>
             {busy === "add" ? "Making it…" : "Make key"}
@@ -90,8 +101,9 @@ export function TransitKeys() {
                 <KeySquare className="size-3.5 text-muted" />
                 <span className="font-mono text-[12px]">{k.name}</span>
                 <span className="font-mono text-[11px] text-subtle">
-                  v{k.latest_version}
+                  {k.type !== "aes256-gcm96" && `${k.type} · `}v{k.latest_version}
                   {k.min_decrypt_version > 1 && ` · decrypts from v${k.min_decrypt_version}`}
+                  {k.auto_rotate_period > 0 && k.next_rotation && ` · rotates ${until(k.next_rotation)}`}
                 </span>
                 <span className="ml-auto text-[11px] text-subtle">
                   made {ago(k.created_at)} · <ActorMark who={k.created_by} />

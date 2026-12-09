@@ -96,9 +96,19 @@ public sealed class RollSecretsClient : IDisposable
         _cacheTtl = o.CacheTtl;
         _cacheSize = Math.Max(0, o.CacheSize);
         _clock = o.TimeProvider ?? TimeProvider.System;
+        if (o.HttpClient is not null && o.Handler is not null)
+        {
+            throw new ArgumentException("give RollSecretsOptions an HttpClient or a Handler, not both");
+        }
         if (o.HttpClient is { } http)
         {
             _http = http;
+        }
+        else if (o.Handler is { } handler)
+        {
+            NoRedirects(handler);
+            _http = new HttpClient(handler, disposeHandler: false) { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
+            _ownsHttp = true;
         }
         else
         {
@@ -114,9 +124,38 @@ public sealed class RollSecretsClient : IDisposable
         {
             // GitHub Actions' token is another service's: asked through the caller's HTTP client, or
             // one of its own (which follows redirects as before), never the client's own for roll.
-            var oidcHttp = _ownsHttp ? null : _http;
+            var oidcHttp = o.HttpClient;
             var source = o.OidcToken ?? (ct => Oidc.TokenAsync(oidcHttp, _api, Env, ct));
             _login = new Relogin(this, identity!, source);
+        }
+    }
+
+    /// <summary>
+    /// Redirects off on the handler at the end of <paramref name="handler"/>'s chain, as the client's
+    /// own: a followed 307 or 308 sends the body again wherever it points (a login's OIDC token).
+    /// </summary>
+    private static void NoRedirects(HttpMessageHandler handler)
+    {
+        var h = handler;
+        for (int i = 0; i < 32 && h is DelegatingHandler d; i++)
+        {
+            h = d.InnerHandler ?? throw new ArgumentException("the Handler's chain ends in a DelegatingHandler with no InnerHandler");
+        }
+        try
+        {
+            switch (h)
+            {
+                case SocketsHttpHandler s:
+                    s.AllowAutoRedirect = false;
+                    break;
+                case HttpClientHandler c:
+                    c.AllowAutoRedirect = false;
+                    break;
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            throw new ArgumentException("the Handler has already sent a request, so its redirects can't be turned off: give the client a new one");
         }
     }
 
@@ -866,6 +905,7 @@ public sealed class RollSecretsClient : IDisposable
             OidcToken = tokenSource,
             Project = o.Project,
             HttpClient = o.HttpClient,
+            Handler = o.Handler,
             Timeout = o.Timeout,
             CacheTtl = o.CacheTtl,
             CacheSize = o.CacheSize,
