@@ -1,4 +1,5 @@
 import { HorizonMark } from "@roll/brand";
+import { useTitle } from "@/lib/use-title";
 import { ArrowLeft, CloudDownload, Database, FileUp, GitBranch, History, KeyRound, Moon, Plus, RefreshCw, Trash2, Undo2 } from "lucide-react";
 import { Link } from "@/components/link";
 import { useNavigate } from "@tanstack/react-router";
@@ -97,6 +98,7 @@ export function SearchClusterPage({ id }: { id: string }) {
 
   const cluster = clusters?.find((c) => c.id === id || c.name === id) ?? null;
   const use = useClusterUse(cluster);
+  useTitle(cluster && `${cluster.name} · Search`);
   const crumb = (
     <>
       <Link href="/app/search" className="text-muted hover:text-fg">
