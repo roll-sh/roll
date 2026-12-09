@@ -10640,7 +10640,7 @@ Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way a
 
 ## A statement's names kept by the session, measured and dropped; name resolution kept as a golden (agent 351)
 
-`cand/a351-33`: the golden `a351_exec_names` and this section, on `cand/a351-31`. No engine code.
+`cand/a351-35`: the golden `a351_exec_names` and this section. No engine code.
 BENCH "A statement's names kept by the session" has the runs.
 
 **What was tried** (`6f00caf4ec`, branch `a351-32`). TPC-B's connection threads spend about 4.3k
