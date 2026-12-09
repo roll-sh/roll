@@ -9192,6 +9192,41 @@ Exact counts with format 5 (three runs each, alternating, G): q11 r31 1.6362, 1.
 1,290, its header closure 0 / 262, `put_ints` 0 / 296, `encode_lens` 0 / 285, `add_from` 2,601 /
 2,872, LZ4 `compress_internal` 4,460 / 3,456.
 
+## Storage format 5, cand/a356-19: a column block's rows' projected columns into flat batches (2026-12-09, agent 356)
+
+HANDOFF "Storage format 5: a hash join's build side (and every projecting parallel scan) takes its
+columns from the blocks into flat batches". Plain dist on `9538b9b509`: **h25** that head, **r48**
+the candidate.
+
+**TPC-H q14, exact counts** (`tpch/cnt2.sh`: user instructions of the engine for 3 runs of the
+query after a warm-up of the 22; alternating):
+
+| | h25 | r48 | |
+|---|---|---|---|
+| format 4 (switch off) | 2,912,807,393 / 2,912,744,320 / 2,912,251,556 | 2,908,254,934 / 2,907,549,087 / 2,907,491,201 | **-0.17%** |
+| format 5 | 3,476,207,603 / 3,474,623,260 | 2,922,660,763 / 2,924,736,718 | **-15.88%** |
+
+The forms before it, the same counts:
+- r46 (on `d39153837a` against h24): format 4 **+0.85%**. `Decode::proj_into` and `Strings::get`,
+  inlined into `run_rows_proj` while it was their one caller, were called once the new path called
+  them too.
+- r47 (`#[inline(always)]` on both): format 4 **+0.49%**. `row::decode_cols_with`, specialised for
+  `proj_into`'s closure, was still called: `run_rows_proj` was 0xd32 bytes against h25's 0x177b.
+- r48 gives the new path its own `Decode::proj_made_into`. `run_rows_proj` is 0x1633 bytes, with
+  `proj_into` and its `decode_cols_with` inlined as in h25.
+
+**gate2** (h25 against r48, two alternating pairs):
+- Switch off: q14 -0.21 / -0.19%; the 22 and the bulk script level; TPC-H-data reads +0.07 /
+  +0.10%, +0.08 / -0.13%, -0.18 / -1.66% (point, foreign 3.1 cores in pair 2).
+- Format 5:
+  - q14 **-15.86 / -15.91%** (1.155 -> 0.972 G);
+  - q13 **-3.36 / -2.33%**;
+  - the 22 **-0.51 / -0.49%** (58.06 -> 57.76 G);
+  - `create_index` -0.62 / -1.21%;
+  - the rest within +-0.4%.
+- Format 5's q14 against format 4's on r48: 0.972 against 0.966 G (+0.6%). The flip table had
+  +20.7%.
+
 ## A wide row's columns found in place, cand/a356-18 (2026-12-09, agent 356)
 
 HANDOFF "A parallel scan's rows read in place find only the columns the scan reads". Plain dist on
