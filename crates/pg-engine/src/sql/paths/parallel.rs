@@ -471,6 +471,7 @@ impl Planner<'_, '_> {
                 keys: u.0.clone(),
                 limit: None,
                 merge: u.1.clone(),
+                group: false,
             },
             None => Want::default(),
         };
