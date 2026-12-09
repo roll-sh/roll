@@ -313,6 +313,11 @@ the agents' header pieces counted above, and the products' clients that Home's r
 - **The figures (`Stats`) wrap instead of clipping** below `sm`: two share a row at 390 px, and a
   word value ("scaled to zero") or its sub-line ("wakes on the first connection") was cut off with
   no tooltip. The value is 18 px there (20 px from `sm`) and both lines wrap.
+- **A service's deployments read on a phone** (#2206): each row's figures broke inside phrases
+  ("ready / in / 2.3 s") in the column beside its buttons. They're one line that wraps between
+  figures, and below 640 px the buttons go under the row. Its addresses and a deployment's message
+  are 24 px targets. Driven on a real nginx service: Roll back's two-step works at 390 px, and so
+  does a preview note's reply.
 
 ## Keys (`components/go-keys.tsx`)
 
@@ -536,22 +541,42 @@ Left, in the agents canvas's own design: a view's options button inside the view
 draggable cards (`role="button"`) holding buttons of their own. Both work by keyboard; fixing them
 means a different structure, not a label.
 
+## A service's alerts (#2208)
+
+Driven on the e2e rolld with roll apps on. An nginx service's log alert fired from requests, then
+was acknowledged, silenced and left to clear, on a desktop and at 390 px.
+
+- **The service's page shows its open alerts.** While one fired, the page said "Running" in green
+  and nothing else: the alert was only in the project settings sheet's Apps tab. Each open alert in
+  the shown environment is a line in the strip that holds its conditions: what fired, since when,
+  Acknowledge, and a button to the tab that shows why (Logs or Metrics). An open silence is a line
+  there too.
+- On a phone, a strip line's buttons go under its text. Alert rows wrap instead of cutting what
+  fired ("its log s…" on the alert link's page), "Ack" says Acknowledge, and a silence's End now is
+  a 24 px target.
+- Recipe: PATCH `run.alerts.log_match`, then deploy again (alerts read the live deployment's
+  settings), then curl the service with its `Host`. It opens within a minute and resolves about
+  five minutes after the requests stop, asleep or not.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A service on a phone.** A service's page and its rollback on a phone, and the services list:
-   the e2e rolld runs without roll apps, so this needs the apps product on (`ROLL_PRODUCTS` with
-   `apps`, a service deployed through `roll apps`).
-2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+1. **A project's notifications.** Adding a target (email to members, a webhook), its deliveries
+   and their retries, editing its events, escalation, and the open alerts and history, on a
+   desktop and a phone (the project settings sheet's Apps tab). Vercel's and Linear's
+   notification settings are the bar.
+2. **Making an organisation, on a phone.** New organisation, inviting a member, the member
+   accepting, and the org's billing page: not driven since #2053.
+3. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+4. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+5. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),

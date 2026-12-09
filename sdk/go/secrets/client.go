@@ -1183,6 +1183,9 @@ func (c *Client) Watch(ctx context.Context, env string, w Watch) error {
 	}
 	due := map[string]*renewal{}
 	handed := map[string]bool{}
+	// A lease that can't be renewed: the next tick reads again for a new credential, whatever the
+	// digest says.
+	reread := false
 	nowMs := func() int64 { return time.Now().UnixMilli() }
 	// Rounds that failed in a row: the wait after one grows with them (watchBackoff).
 	failures := 0
@@ -1198,7 +1201,11 @@ func (c *Client) Watch(ctx context.Context, env string, w Watch) error {
 	tick := func() time.Duration {
 		// A long poll: a change arrives within a second or two.
 		asked := time.Now()
-		now, err := c.DigestSince(ctx, env, w.Path, last, 25*time.Second)
+		wait := 25 * time.Second
+		if reread {
+			wait = 0
+		}
+		now, err := c.DigestSince(ctx, env, w.Path, last, wait)
 		if err != nil {
 			return failed(err)
 		}
@@ -1206,7 +1213,7 @@ func (c *Client) Watch(ctx context.Context, env string, w Watch) error {
 		if last != "" && (now != last || time.Since(asked) >= time.Second) {
 			again = 0
 		}
-		if now == last {
+		if now == last && !reread {
 			failures = 0
 			return again
 		}
@@ -1225,6 +1232,7 @@ func (c *Client) Watch(ctx context.Context, env string, w Watch) error {
 			return failed(&Error{Status: 409, Code: "unresolved", Message: fmt.Sprintf("%s doesn't resolve: %s: %s", env, v.Problems[0].Key, v.Problems[0].Problem)})
 		}
 		failures = 0
+		reread = false
 		before := last
 		last = now
 		kept := due
@@ -1290,6 +1298,7 @@ func (c *Client) Watch(ctx context.Context, env string, w Watch) error {
 				r.at = time.Now().Add(time.Duration(wait) * time.Millisecond)
 			} else {
 				delete(due, id)
+				reread = reread || rereads(status)
 			}
 		}
 	}
@@ -1332,6 +1341,9 @@ func (c *Client) Watch(ctx context.Context, env string, w Watch) error {
 		case <-renew.C:
 			renewDue()
 			schedule()
+			if reread {
+				next.Reset(0)
+			}
 		}
 	}
 }

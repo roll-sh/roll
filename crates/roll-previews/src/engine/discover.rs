@@ -282,6 +282,11 @@ impl Engine {
                             self.store.update(&r.id, |row| {
                                 row.head = head.clone();
                                 row.title = title.clone();
+                                // Trust that dropped (or came) reaches the backend at once: roll
+                                // apps keeps a `pv-` environment's untrusted flag itself.
+                                if row.trusted != trusted {
+                                    row.next_at = 0;
+                                }
                                 row.trusted = trusted;
                                 row.github_pr = pr;
                                 if moved {

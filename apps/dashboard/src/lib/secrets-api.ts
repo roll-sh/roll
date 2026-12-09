@@ -400,7 +400,7 @@ export function secretsApi(project: string) {
 
 export type SecretsApi = ReturnType<typeof secretsApi>;
 /** A project's data keys (`GET …/kms`): the current one's id (0 is the first), older ones still held, how many sealed things are still under them, and how many of those open with no key held. */
-export type DataKeys = { current: number; older: number[]; rotated_at: number | null; left: number; unreadable: number };
+export type DataKeys = { current: number; older: number[]; rotated_at: number | null; left: number; unreadable: number; stuck?: { why: string; retry_at: number } };
 
 export const secretsHealth = () => req<Health>("GET", "/v1/secrets/health");
 export const secretsWhoami = () => req<WhoAmI>("GET", "/v1/secrets/whoami");
