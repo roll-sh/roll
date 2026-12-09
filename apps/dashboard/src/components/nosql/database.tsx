@@ -1,4 +1,5 @@
 import { HorizonMark } from "@roll/brand";
+import { ProjectCrumb } from "@/components/workspace/project-crumb";
 import { useTitle } from "@/lib/use-title";
 import { ArrowLeft, GitBranch, Moon } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
@@ -119,6 +120,7 @@ export function NosqlDatabase({ id }: { id: string }) {
   useTitle(db && `${db.name} · NoSQL`);
   const crumb = (
     <>
+      <ProjectCrumb kind="nosql" refId={id} />
       <Link href="/app/nosql" className="text-muted hover:text-fg">
         NoSQL
       </Link>{" "}

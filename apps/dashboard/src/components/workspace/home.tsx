@@ -31,7 +31,7 @@ export function Home() {
   const ws = useWorkspace();
   const orgs = useOrgs();
   // The switcher's context (lib/org-scope.ts): everything below reads its projects only.
-  const { projects, inventory, loose, shows } = inContext(ws.projects, ws.inventory, orgs.scope);
+  const { projects, inventory, loose, branches, shows } = inContext(ws.projects, ws.inventory, orgs.scope);
   const inOrg = scopedOrg(orgs);
   const billing = useContextBilling();
   const { data: agents, problem } = useAgentsState();
@@ -118,7 +118,7 @@ export function Home() {
 
         <div className="flex min-w-0 flex-col gap-3 lg:col-span-4">
           <MonthPanel ws={ws} projects={projects} billing={billing} known={known} ready={ready} />
-          {known && <FleetPanel ws={ws} inventory={inventory} />}
+          {known && <FleetPanel ws={ws} inventory={inventory} branches={branches} />}
           {known && loose.length > 0 && <LoosePanel loose={loose} />}
         </div>
       </div>
