@@ -1241,12 +1241,33 @@ impl Cluster {
         if !inner.flags.held.load(Ordering::SeqCst) {
             return Ok(());
         }
-        // A node draining already stays marked so.
+        // A node draining already stays marked so. One failed write retries: a transient error
+        // mustn't fail the handover.
         if !inner.flags.draining.load(Ordering::SeqCst) {
-            inner.backend()?.set_draining(false)?;
+            let backend = inner.backend()?;
+            let mut tries = 0;
+            loop {
+                match backend.set_draining(false) {
+                    Ok(()) => break,
+                    Err(e) if tries < 3 => {
+                        tries += 1;
+                        tracing::warn!(node = %inner.me(), error = %e, "serving: marking this node failed; trying again");
+                        std::thread::sleep(Duration::from_millis(200 * tries));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            // A drain that started while that write was in flight wrote `draining` first and
+            // this write undid it: mark it again, so no node places keys on a node handing over.
+            if inner.flags.draining.load(Ordering::SeqCst) {
+                backend.set_draining(true)?;
+            }
         }
         inner.flags.held.store(false, Ordering::SeqCst);
-        inner.refresh_nodes()?;
+        // The backend says so already; the next heartbeat refreshes the view if this read fails.
+        if let Err(e) = inner.refresh_nodes() {
+            tracing::warn!(node = %inner.me(), error = %e, "serving: reading the nodes failed; the next heartbeat reads them");
+        }
         inner.wake_tick();
         tracing::info!(node = %inner.me(), "serving: keys may be placed here");
         Ok(())

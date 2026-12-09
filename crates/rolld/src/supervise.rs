@@ -342,6 +342,15 @@ fn set_oom_score(child: &Child, score: i32) {
 /// How long a staged child has, after SIGHUP, to say it takes connections.
 const PROMOTE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long an old child may take to go after its signal before it's killed: its drain
+/// (`ROLL_DRAIN_TIMEOUT`, 30 s by default) and its products' shutdown, plus a margin. Without a
+/// limit, one child hung in shutdown would hold its slot (and, rolld, the room for another
+/// child) for good, and a rollback on that node would never start.
+fn retire_deadline() -> Duration {
+    let drain = std::env::var("ROLL_DRAIN_TIMEOUT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(30);
+    Duration::from_secs(drain + 60)
+}
+
 /// A release being fetched and checked, in the background.
 struct Fetching {
     tag: String,
@@ -860,7 +869,14 @@ impl Supervisor {
         let home = (self.component() == Component::Rolld).then(|| self.home_of(child.slot));
         let tx = self.freed_tx.clone();
         tokio::spawn(async move {
-            let st = child.proc.wait().await;
+            let st = match tokio::time::timeout(retire_deadline(), child.proc.wait()).await {
+                Ok(st) => st,
+                Err(_) => {
+                    error!(tag = %child.tag, after = ?retire_deadline(), "supervise: an old child didn't go after its signal; killing it");
+                    let _ = child.proc.start_kill();
+                    child.proc.wait().await
+                }
+            };
             info!(tag = %child.tag, code = exit_code(&st), "supervise: an old child is gone");
             for f in [&child.ready_file, &child.serving_file] {
                 let _ = tokio::fs::remove_file(f).await;

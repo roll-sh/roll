@@ -120,6 +120,10 @@ pub struct DynamoDb {
     table: String,
     me: std::sync::OnceLock<Me>,
     state: Mutex<State>,
+    /// Whether this node is draining (or held) now: what a re-registration after a clean-up
+    /// writes. The registration kept at join has the flag it joined with, which `set_draining`
+    /// (a held node's `serve`) has changed since.
+    draining: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for DynamoDb {
@@ -253,6 +257,7 @@ impl DynamoDb {
             client,
             table: cfg.table.clone(),
             me: std::sync::OnceLock::new(),
+            draining: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(State {
                 inc: token(),
                 generation: 0,
@@ -573,6 +578,7 @@ impl Backend for DynamoDb {
             return Err(Error::Config("on DynamoDB, renew_every must be at most half of node_ttl (renewals are the heartbeat)".into()));
         }
         let _ = self.me.set(Me { reg: reg.clone(), timing: t });
+        self.draining.store(reg.draining, std::sync::atomic::Ordering::SeqCst);
         let deadline = Instant::now() + t.node_ttl + t.lease_ttl + Duration::from_secs(1);
         let mut watched: Option<(String, String, Duration)> = None;
         loop {
@@ -661,6 +667,8 @@ impl Backend for DynamoDb {
     }
 
     fn set_draining(&self, draining: bool) -> Result<()> {
+        // First, so a re-registration racing this write never brings back the old flag.
+        self.draining.store(draining, std::sync::atomic::Ordering::SeqCst);
         self.update("node", self.id(), "SET draining = :t", "inc = :inc", values(vec![(":t", AttributeValue::Bool(draining)), (":inc", s(self.inc()))]), &[])?;
         Ok(())
     }
@@ -688,7 +696,8 @@ impl Backend for DynamoDb {
                     // Cleaned up while this node was silent for a long time: come back as a new
                     // incarnation. Leases of the old one are anyone's (this node's too).
                     let new = token();
-                    let reg = self.me().reg.clone();
+                    let mut reg = self.me().reg.clone();
+                    reg.draining = self.draining.load(std::sync::atomic::Ordering::SeqCst);
                     if self.put_node(&reg, &new, "attribute_not_exists(pk)", Item::new())? == Outcome::Done {
                         let mut st = self.state.lock();
                         (st.inc, st.generation, st.confirmed) = (new, 0, Some(basis));
