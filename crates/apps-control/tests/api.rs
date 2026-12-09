@@ -2761,6 +2761,18 @@ async fn a_preview_gets_a_database_of_its_own_from_a_template_it_links() {
     assert_eq!(objects.list(&format!("apps/volumes/{id}/pv-2/")).await.unwrap(), vec![], "and no backup of them stays");
     // Nothing is restored into it now, its own name's backups included.
     assert_eq!(call(&w.api, "POST", &format!("{}/volume/backups/latest/restore", pv(&id, "pv-2")), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+    // A trust drop while the seeded template is deleted: restoring the template doesn't bring
+    // production's rows back beside the fork.
+    let (st, e) = operator("PUT", pv(&app_id, "pv-5"), json!({"ephemeral": true, "untrusted": false})).await;
+    assert_eq!(st, StatusCode::OK, "{e}");
+    let (st, r) = call(&w.api, "POST", &format!("{}/volume/backups/latest/restore", pv(&id, "pv-5")), Some(json!({"from": "production"}))).await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{id}"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(operator("PUT", pv(&app_id, "pv-5"), json!({"ephemeral": true, "untrusted": true})).await.0, StatusCode::OK);
+    let (st, r) = call(&w.api, "POST", &format!("/v1/apps/services/{id}/restore"), Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    assert_eq!(call(&w.api, "GET", &pv(&id, "pv-5"), None).await.0, StatusCode::NOT_FOUND, "the seeded preview went with the restore");
+    assert!(w.fake.volume(&apps_control::volume_name(&id, "pv-5")).is_none_or(|v| v != b"production's rows"), "production's rows went");
 }
 
 /// With `ROLL_APPS_TEMPLATE_PREVIEWS=0` no template preview runs, and a preview still comes up:

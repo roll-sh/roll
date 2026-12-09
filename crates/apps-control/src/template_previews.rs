@@ -86,7 +86,7 @@ impl Apps {
     }
 
     /// A seeded preview environment deleted (its trust dropped), after any restore into it ends.
-    async fn drop_seeded_env(self: &Arc<Self>, service: &str, env: &str) -> Result<()> {
+    pub(crate) async fn drop_seeded_env(self: &Arc<Self>, service: &str, env: &str) -> Result<()> {
         let lock = self.seed_lock(service, env);
         let _held = lock.lock().await;
         let audit = Audit::service("environment.removed", service, env, None, json!({ "why": "seeded while its preview was the repo's own code; it isn't any more" }));

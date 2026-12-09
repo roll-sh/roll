@@ -2348,6 +2348,26 @@ impl Apps {
         if !self.audited([Audit::service("restored", id, "", actor, json!({}))], move |s| s.set_deleted(&sid, None, None)).await? {
             return Err(Error::Refused(Code::Stale, format!("{} isn't deleted", row.name)));
         }
+        // A preview's seeded environment back with it: gone if its preview stopped being the repo's
+        // own code while the service was deleted (its trust drop listed only services that weren't).
+        let sid = id.to_string();
+        let seeded: Vec<String> = self
+            .db(move |s| {
+                let mut out = Vec::new();
+                for e in s.environments(&sid)? {
+                    if e.name.starts_with("pv-") && s.get_state(&format!("{}{sid}/{}", template_previews::SEEDED, e.name))?.is_some() {
+                        out.push(e.name);
+                    }
+                }
+                Ok(out)
+            })
+            .await?;
+        for env in seeded {
+            if self.preview_untrusted(&row.project, &env).await? {
+                let drop: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> = Box::pin(self.drop_seeded_env(id, &env));
+                drop.await?;
+            }
+        }
         self.hosts_changed();
         self.settings_changed();
         if let Some(ws) = self.deps.workspace.clone() {
@@ -2423,7 +2443,8 @@ impl Apps {
         for e in &envs {
             let had = row.for_env(e).map(|s| s.run.volume.is_some()).unwrap_or(row.run.volume.is_some());
             let (r, ee) = (row.clone(), e.clone());
-            let throwaway = self.db(move |s| template_previews::never_backed_up(s, &r, &ee)).await.unwrap_or(true);
+            // A read that fails: only a preview counts as throwaway, never production's backups.
+            let throwaway = self.db(move |s| template_previews::never_backed_up(s, &r, &ee)).await.unwrap_or(e.name.starts_with("pv-"));
             self.last_backup(id, &e.name, had && !throwaway).await;
             if throwaway {
                 self.drop_backups(id, &e.name).await;
@@ -3570,6 +3591,10 @@ impl Apps {
             self.db(move |s| s.set_state(&k, &v)).await?;
             let drop: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> = Box::pin(self.drop_seeded(&svc.project, env));
             drop.await?;
+            // The drop's delete swept this environment's keys with it (its own may have been one):
+            // untrusted again before the row is made again, never a moment without it.
+            let (k, v) = (format!("{}{service}/{env}", template_previews::TRUST), "1".to_string());
+            self.db(move |s| s.set_state(&k, &v)).await?;
         }
         self.ensure_environment(&svc, env, branch.as_ref().map(|b| b.as_deref()), ephemeral, &pname).await?;
         // Kept by a person (`ephemeral: false`): no longer a template preview to delete.

@@ -7304,7 +7304,10 @@ database, never production's:
   finds its environment gone or made again when its write ends removes the volume it wrote. One
   whose service another node owns is deleted there by its pass (10 s), and the PUT answers 409
   until it's gone: roll previews' next try (15 s on) passes. Closing a preview's egress later
-  refuses new seeds but doesn't drop what was seeded: only `untrusted: true` does.
+  refuses new seeds but doesn't drop what was seeded: only `untrusted: true` does. A deleted
+  service restored (`POST …/restore`) loses each seeded `pv-` environment whose preview is no
+  longer the repo's own, before anything of it starts. A `pv-` environment seeded before this
+  release isn't recorded, so a trust drop doesn't find it: delete such an environment by hand.
 - **Only roll previews turns one ephemeral.** An existing environment of a template that isn't
   ephemeral holds its own data and backups, so only the operator (roll previews) makes it
   ephemeral (403 for anyone else), and a template's production never is (400).
