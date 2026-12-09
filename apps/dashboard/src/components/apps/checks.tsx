@@ -75,7 +75,7 @@ export function ChecksPanel({ service, tcp, env, runner }: { service: string; tc
                     </button>
                   </span>
                 )}
-                <SureButton className="p-1 text-subtle hover:text-fg" label={`Remove the check ${c.name}`} sure="Sure? Remove" disabled={busy} onSure={() => save(checks.filter((x) => x.name !== c.name))}>
+                <SureButton className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg" label={`Remove the check ${c.name}`} sure="Sure? Remove" disabled={busy} onSure={() => save(checks.filter((x) => x.name !== c.name))}>
                   <Trash2 className="size-3.5" />
                 </SureButton>
               </li>

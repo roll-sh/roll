@@ -16,8 +16,10 @@ import {
   type Deployment,
   type Environment,
   type NewDeploy,
+  type OpenAlert,
   type Overview,
   type Service,
+  type Silence,
 } from "@/lib/apps-api";
 import { ApiError } from "@/lib/roll-api";
 import { workspace, useWorkspace } from "@/lib/workspace-store";
@@ -29,7 +31,7 @@ import { anyPending, POLL_BUSY_MS, POLL_IDLE_MS, POLL_STREAMED_MS, useDeployMark
 import { MetricsTab } from "./metrics";
 import { SkeletonPanel } from "../loading";
 import { onDemand, useWarm } from "../on-demand";
-import { absent, clock, message, RunnerError, StateBadge, SureButton, until, useRunner, type Runner } from "./shared";
+import { absent, clock, message, RunnerError, since, StateBadge, SureButton, until, useRunner, type Runner } from "./shared";
 import { RedeployBanner, VariablesTab } from "./variables";
 
 export const SERVICE_TABS = ["deployments", "logs", "metrics", "events", "variables", "jobs", "shell", "domains", "usage", "settings"] as const;
@@ -217,7 +219,57 @@ function Conditions({ service, env, runner, go }: { service: Service; env: Envir
       live = false;
     };
   }, [service.project, env.state]);
+  // Its open alerts and silences here, read again with each read of the environment (a minute's
+  // judgment opens or clears an alert). Quiet when they can't be read: Notifications and
+  // Settings say why.
+  const [alerts, setAlerts] = useState<OpenAlert[]>([]);
+  const [silences, setSilences] = useState<Silence[]>([]);
+  const [acked, setAcked] = useState(0);
+  useEffect(() => {
+    let live = true;
+    appsApi.alerts(service.project).then((a) => live && setAlerts(a.filter((x) => x.service === service.id && x.environment === env.name)), () => {});
+    appsApi.silences(service.id, env.name).then((s) => live && setSilences(s), () => {});
+    return () => {
+      live = false;
+    };
+  }, [service.project, service.id, env, acked]);
   const lines: { key: string; danger?: boolean; text: ReactNode; action?: ReactNode }[] = [];
+  // A repeating silence is quiet only inside its windows: Settings lists those.
+  for (const q of silences.filter((q) => !q.every))
+    lines.push({
+      key: `silence:${q.id}`,
+      text: `${q.alerts.length ? `Some alerts (${q.alerts.join(", ")}) are` : "Alerts are"} silenced, ending ${until(q.until)}: ${q.reason}`,
+      action: (
+        <button type="button" className={btn} onClick={() => go({ tab: "settings" })}>
+          Settings
+        </button>
+      ),
+    });
+  for (const a of alerts) {
+    const tab = alertTab(a.kind);
+    lines.push({
+      key: `alert:${a.id}`,
+      danger: !a.acked,
+      text: (
+        <>
+          {alertAbout(a, service.name, env.name)} <span className="text-subtle">· {since(a.opened_at)}</span>
+          {a.acked && <span className="text-subtle"> · acknowledged by {a.acked.by}</span>}
+        </>
+      ),
+      action: (
+        <>
+          <button type="button" className={btn} onClick={() => go({ tab })}>
+            {tab === "logs" ? "See the logs" : tab === "metrics" ? "See the metrics" : "See its events"}
+          </button>
+          {!a.acked && (
+            <button type="button" className={btn} disabled={runner.busy !== null} title="Stops its escalation; it stays open until it clears" onClick={() => void runner.run("ack", () => appsApi.ackAlert(service.project, a.id)).then((r) => r && setAcked((n) => n + 1))}>
+              Acknowledge
+            </button>
+          )}
+        </>
+      ),
+    });
+  }
   if (capped)
     lines.push({
       key: "capped",
@@ -353,11 +405,27 @@ function Conditions({ service, env, runner, go }: { service: Service; env: Envir
         <li key={l.key} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5 text-[13px]">
           <i className={`size-1.5 shrink-0 rounded-full ${l.danger ? "bg-danger" : "bg-accent"}`} />
           <span className={`min-w-0 flex-1 ${l.danger ? "text-fg" : "text-muted"}`}>{l.text}</span>
-          {l.action}
+          {/* On a phone, under the text (beside it, the text was three words a line). */}
+          {l.action && <span className="flex flex-wrap gap-2 max-sm:w-full max-sm:pl-4.5">{l.action}</span>}
         </li>
       ))}
     </ul>
   );
+}
+
+/** An alert's message on its own service's page: without the "site in production: " its
+ *  message starts with, capitalised. */
+function alertAbout(a: OpenAlert, service: string, env: string) {
+  const prefix = `${service} in ${env}: `;
+  const about = a.about.startsWith(prefix) ? a.about.slice(prefix.length) : a.about;
+  return `Alert: ${about}`;
+}
+
+/** The tab that shows why an alert fired. */
+function alertTab(kind: string): ServiceTab {
+  if (kind === "alert.log") return "logs";
+  if (["alert.errors", "alert.latency", "alert.memory", "alert.cpu", "alert.capacity", "alert.metric", "alert.route", "alert.anomaly", "alert.slo"].includes(kind)) return "metrics";
+  return "events";
 }
 
 /** `/app/apps/$id`: a service, one environment at a time. */
@@ -567,12 +635,12 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
           </p>
           <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px]">
             {env?.url && (
-              <a href={env.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-mono text-[12.5px] text-accent hover:underline">
+              <a href={env.url} target="_blank" rel="noreferrer" className="inline-flex min-h-6 items-center gap-1 font-mono text-[12.5px] text-accent hover:underline">
                 {hostOf(env.url)} <ExternalLink className="size-3.5" />
               </a>
             )}
             {localUrl && (
-              <a href={localUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-mono text-[12.5px] text-muted hover:text-fg" title="The service's own port on this machine">
+              <a href={localUrl} target="_blank" rel="noreferrer" className="inline-flex min-h-6 items-center gap-1 font-mono text-[12.5px] text-muted hover:text-fg" title="The service's own port on this machine">
                 :{env!.port} <ExternalLink className="size-3.5" />
               </a>
             )}

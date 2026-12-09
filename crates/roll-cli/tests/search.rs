@@ -568,7 +568,7 @@ async fn evaluate_gates_a_relevance_change() {
 
 /// `roll search export`: the collector's key read from stdin (never an argument) and never
 /// printed back, a test the collector refuses fails with its words, a batch it refuses held until
-/// skipped, and the export removed.
+/// skipped, a second target whose URL is used as is listed beside the first, and each removed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn export_pushes_to_a_collector_and_skips_a_refused_batch() {
     const KEY: &str = "Bearer collector-key-0123456789";
@@ -612,7 +612,13 @@ async fn export_pushes_to_a_collector_and_skips_a_refused_batch() {
     let v = e.roll_json(&["search", "export", "get", "app"]).await;
     assert_eq!((&v["export"]["status"], &v["export"]["streams"]["slowlog"]["state"]), (&serde_json::json!("ok"), &serde_json::json!("ok")), "{v}");
 
-    assert!(e.roll(&["search", "export", "delete", "app"]).await.starts_with("export of app removed"));
+    // A second target, its URL used as is (one signal's intake), read and removed by name.
+    let out = e.roll_with(&["search", "export", "set", "app", "--target", "dd-metrics", "--exact", "--url", &format!("{base}/api/v2/otlp"), "--streams", "metrics", "--no-headers"], None).await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = e.roll(&["search", "export", "get", "app"]).await;
+    assert!(out.contains("target   default") && out.contains("target   dd-metrics") && out.contains("/otlp/api/v2/otlp (as is)"), "{out}");
+    assert!(e.roll(&["search", "export", "delete", "app", "--target", "dd-metrics"]).await.starts_with("export target dd-metrics of app removed"));
+    assert!(e.roll(&["search", "export", "delete", "app"]).await.starts_with("export target default of app removed"));
     assert!(e.roll(&["search", "export", "get", "app"]).await.starts_with("no export"));
     e.control.shutdown().await.unwrap();
 }

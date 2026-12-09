@@ -809,8 +809,12 @@ pub enum Secrets {
         /// The recipient's public key (base64url X25519). It may start with `-`.
         #[arg(long, allow_hyphen_values = true)]
         to: Option<String>,
+        /// The file to write (only you can open it). An existing one is replaced only with
+        /// `--force`, or when you say so at a terminal: it may be the last good backup.
         #[arg(long)]
         out: Option<std::path::PathBuf>,
+        #[arg(long, requires = "out")]
+        force: bool,
     },
     /// Back the project up on a schedule into one of its roll buckets, sealed to `--to`: shows the
     /// schedule with no flags, sets it with `--bucket` and `--to`, stops it with `--off`.
@@ -4858,8 +4862,12 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             }
             print_verified(&r, &c.project);
         }
-        Secrets::Backup { to, out, .. } => {
+        Secrets::Backup { to, out, force, .. } => {
             let to = to.ok_or_else(|| anyhow::anyhow!("backup --to <public key> (`roll secrets keygen` makes one), or `backup verify`"))?;
+            // Asked before the backup is made: nothing is read for a file that won't be written.
+            if let Some(path) = out.as_deref().filter(|p| !force && std::fs::symlink_metadata(p).is_ok()) {
+                confirm_replace(path)?;
+            }
             let v = c.call(Method::POST, &format!("{}/backup", c.base()), Some(json!({ "recipient": to }))).await?;
             for w in v["warnings"].as_array().into_iter().flatten() {
                 eprintln!("warning: {}", s(w));
@@ -4867,7 +4875,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             let text = serde_json::to_string_pretty(&v)?;
             match out {
                 Some(path) => {
-                    std::fs::write(&path, text)?;
+                    replace_private(&path.to_string_lossy(), &text)?;
                     eprintln!("Backed up {} to {}: sealed, only the secret key opens it.", c.project, path.display());
                 }
                 None => println!("{text}"),
@@ -6707,6 +6715,22 @@ fn confirm_typed(yes: bool, what: &str, word: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether to replace `path`, which exists: asked at a terminal (`y`), refused off one.
+fn confirm_replace(path: &std::path::Path) -> anyhow::Result<()> {
+    use std::io::{BufRead as _, Write as _};
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        bail!("{} exists: pass --force to replace it", path.display());
+    }
+    eprint!("{} exists. Replace it? [y/N] ", path.display());
+    std::io::stderr().flush()?;
+    let mut typed = String::new();
+    std::io::stdin().lock().read_line(&mut typed)?;
+    if !matches!(typed.trim(), "y" | "Y" | "yes") {
+        bail!("nothing written: {} is as it was", path.display());
+    }
+    Ok(())
+}
+
 /// `text` into a new file at `path` that only this user can open: 0600, or on Windows an access
 /// list of the user and the Administrators set before its first byte. Never an existing file.
 pub(crate) fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
@@ -6956,13 +6980,14 @@ fn editor_private_flags(editor: &str) -> &'static str {
     }
 }
 
-/// `roll secrets edit`: the folder's own keys as a `.env` in `$EDITOR` (a 0600 file under
-/// `$XDG_RUNTIME_DIR` when there is one, removed afterwards), and what changed as one change.
+/// `roll secrets edit`: the folder's own keys as a `.env` in `$EDITOR` (a file only this user can
+/// open, under `$XDG_RUNTIME_DIR` when there is one, removed afterwards), and what changed as one
+/// change: a set for each line changed or added, a delete for each removed, never anything about a
+/// key the file didn't show.
 async fn edit(c: &Client<'_>, env: &str, request: bool, json_out: bool) -> anyhow::Result<()> {
-    let (seq, text) = edit_text(c, env).await?;
+    let read = edit_text(c, env).await?;
     let dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).filter(|d| d.is_dir()).unwrap_or_else(std::env::temp_dir);
-    let file = tempfile::Builder::new().prefix("roll-secrets-").suffix(".env").tempfile_in(dir)?;
-    std::fs::write(file.path(), &text)?;
+    let file = private_temp(&dir, &read.text)?;
     let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| (if cfg!(windows) { "notepad" } else { "vi" }).into());
     #[cfg(windows)]
     let status = crate::sys::shell(&format!("{editor}{} \"{}\"", editor_private_flags(&editor), file.path().display())).status().with_context(|| format!("running {editor}"))?;
@@ -6971,57 +6996,143 @@ async fn edit(c: &Client<'_>, env: &str, request: bool, json_out: bool) -> anyho
     anyhow::ensure!(status.success(), "{editor} exited with {status}: nothing applied");
     let edited = std::fs::read_to_string(file.path())?;
     drop(file);
-    if edited == text {
+    let ops = edit_ops(&read, &edited)?;
+    if ops.is_empty() {
         println!("No changes");
         return Ok(());
     }
     // Only over what was edited: a change to the environment meanwhile is retried once when it
     // left this folder as it was, and otherwise nothing is applied.
-    let body = |seq: i64| json!({ "dotenv": edited, "path": c.at.path, "replace": true, "request": request, "message": "edited with roll secrets edit", "if_seq": seq });
-    let v = match c.call(Method::POST, &format!("{env}/import"), Some(body(seq))).await {
+    let route = format!("{env}/{}", if request { "requests" } else { "changes" });
+    let body = |seq: i64| json!({ "path": c.at.path, "message": "edited with roll secrets edit", "ops": ops, "if_seq": seq });
+    let v = match c.call(Method::POST, &route, Some(body(read.seq))).await {
         Err(e) if e.to_string().contains("changed after #") => {
-            let (seq, now) = edit_text(c, env).await?;
-            anyhow::ensure!(now == text, "{}:{} changed while you were editing: nothing applied (run roll secrets edit again)", c.at.env, c.at.path);
-            c.call(Method::POST, &format!("{env}/import"), Some(body(seq))).await
+            let now = edit_text(c, env).await?;
+            anyhow::ensure!(now.text == read.text, "{}:{} changed while you were editing: nothing applied (run roll secrets edit again)", c.at.env, c.at.path);
+            c.call(Method::POST, &route, Some(body(now.seq))).await
         }
         v => v,
     }
     .map_err(approval_hint)?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&v)?);
-    } else if let Some(r) = v.get("request").filter(|r| r.is_object()) {
-        println!("Opened change request {} on {}", s(&r["id"]), c.at.env);
+    } else if request {
+        println!("Opened change request {} on {}", s(&v["id"]), c.at.env);
     } else {
         summary(&v);
     }
     Ok(())
 }
 
-/// The environment's last change, then the folder's own keys as the `.env` that `edit` opens.
-async fn edit_text(c: &Client<'_>, env: &str) -> anyhow::Result<(i64, String)> {
+/// What `edit` read: the environment's last change, the `.env` it opens, and each key that file
+/// shows with its value and comment as written there. Keys it doesn't show (linked, or a value the
+/// caller can't reveal) are named in its header and never sent.
+struct EditRead {
+    seq: i64,
+    text: String,
+    shown: std::collections::BTreeMap<String, (String, String)>,
+}
+
+async fn edit_text(c: &Client<'_>, env: &str) -> anyhow::Result<EditRead> {
     let changes = c.call(Method::GET, &format!("{env}/changes?limit=1"), None).await?;
     let seq = changes.as_array().and_then(|a| a.first()).and_then(|ch| ch["seq"].as_i64()).unwrap_or(0);
     let list = c.call(Method::GET, &format!("{env}/secrets?{}", c.q()), None).await?;
     let own: Vec<&Value> = list.as_array().into_iter().flatten().filter(|s| s["source"]["kind"] == "own" && s["type"] == "shared").collect();
     let values = c.call(Method::GET, &format!("{env}/values?{}&resolve=false", c.q()), None).await?;
-    let mut text = format!("# {}:{} of {} (roll secrets edit). Save to apply what changed as one change; remove a line to delete its key.\n\n", c.at.env, c.at.path, c.project);
-    let mut linked = vec![];
+    let (mut body, mut linked, mut hidden, mut shown) = (String::new(), vec![], vec![], std::collections::BTreeMap::new());
     for s in &own {
         let key = s["key"].as_str().unwrap_or_default();
         if s["link"].is_object() {
             linked.push(key.to_string());
             continue;
         }
-        if let Some(cm) = s["comment"].as_str().filter(|c| !c.is_empty()) {
-            text.push_str(&format!("# {}\n", cm.replace('\n', " ")));
+        // Not in `/values` (sensitive, or a value this caller may not reveal): left out, so a
+        // save can't blank it.
+        let Some(v) = values["values"][key].as_str() else {
+            let sensitive = s["tags"].as_array().is_some_and(|t| t.iter().any(|t| t == "sensitive"));
+            hidden.push(if sensitive { format!("{key} (sensitive)") } else { key.to_string() });
+            continue;
+        };
+        let cm = s["comment"].as_str().unwrap_or_default().replace('\n', " ").trim().to_string();
+        if !cm.is_empty() {
+            body.push_str(&format!("# {cm}\n"));
         }
-        let v = values["values"][key].as_str().unwrap_or_default();
-        text.push_str(&format!("{key}={}\n", roll_secrets_ref::dotenv_value(v)));
+        body.push_str(&format!("{key}={}\n", roll_secrets_ref::dotenv_value(v)));
+        shown.insert(key.to_string(), (v.to_string(), cm));
+    }
+    // The notes go in the header, above a blank line, so no key added below takes one as its comment.
+    let mut text = format!("# {}:{} of {} (roll secrets edit). Save to apply what changed as one change; remove a line to delete its key.\n", c.at.env, c.at.path, c.project);
+    if !hidden.is_empty() {
+        text.push_str(&format!("# Not shown, kept as they are: {}\n", hidden.join(", ")));
     }
     if !linked.is_empty() {
         text.push_str(&format!("# Linked, not editable here: {}\n", linked.join(", ")));
     }
-    Ok((seq, text))
+    text.push('\n');
+    text.push_str(&body);
+    Ok(EditRead { seq, text, shown })
+}
+
+/// The batch an edit makes: a set for each key whose line changed or was added, a delete for each
+/// shown key whose line is gone. A bad line refuses the whole edit, naming its line only.
+fn edit_ops(read: &EditRead, edited: &str) -> anyhow::Result<Vec<Value>> {
+    let mut now: std::collections::BTreeMap<String, (String, String)> = std::collections::BTreeMap::new();
+    let mut order = vec![];
+    for e in roll_secrets_ref::parse_dotenv(edited) {
+        let e = e.map_err(|e| anyhow::anyhow!("{e}: nothing applied"))?;
+        if now.insert(e.key.clone(), (e.value, e.comment)).is_none() {
+            order.push(e.key);
+        }
+    }
+    let mut ops = vec![];
+    for key in &order {
+        let (value, comment) = &now[key];
+        match read.shown.get(key) {
+            Some((v, cm)) if v == value && cm == comment => {}
+            Some((v, cm)) => {
+                let mut op = json!({ "op": "set", "key": key });
+                if v != value {
+                    op["value"] = json!(value);
+                }
+                if cm != comment {
+                    op["comment"] = json!(comment);
+                }
+                ops.push(op);
+            }
+            None => {
+                let mut op = json!({ "op": "set", "key": key, "value": value });
+                if !comment.is_empty() {
+                    op["comment"] = json!(comment);
+                }
+                ops.push(op);
+            }
+        }
+    }
+    for key in read.shown.keys().filter(|k| !now.contains_key(*k)) {
+        ops.push(json!({ "op": "delete", "key": key }));
+    }
+    Ok(ops)
+}
+
+/// A new temporary file in `dir` holding `text`, that only this user can open: 0600 on Unix, an
+/// access list of the user and the Administrators on Windows, set before its first byte (as
+/// [`write_private`]). Removed when it's dropped.
+fn private_temp(dir: &std::path::Path, text: &str) -> anyhow::Result<tempfile::NamedTempFile> {
+    use std::io::Write;
+    let mut file = tempfile::Builder::new().prefix("roll-secrets-").suffix(".env").make_in(dir, |path| {
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        #[cfg(windows)]
+        crate::sys::acl::exclusive(&mut o);
+        o.open(path)
+    })?;
+    #[cfg(windows)]
+    crate::sys::acl::private(file.as_file()).context("making the temporary file private")?;
+    file.write_all(text.as_bytes())?;
+    file.flush()?;
+    Ok(file)
 }
 
 /// A value encrypted for a share: (base64url(nonce ‖ ciphertext), base64url(key)). AES-256-GCM
@@ -7409,14 +7520,21 @@ async fn render_watch(c: &Client<'_>, env: &str, file: &str, tpl: &str, out: &st
     loop {
         let at = retry.as_ref().map_or_else(tokio::time::Instant::now, |r| r.1);
         let due = renewals.next();
+        // A lease that can't be renewed: read again for a new credential, the digest unmoved.
+        let mut reread = false;
         let now = tokio::select! {
             _ = tokio::signal::ctrl_c() => return Ok(()),
-            _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
-                if let Err(e) = renewals.renew_due(c, "roll secrets render").await {
-                    refused_ends_watch(&e)?;
+            _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => match renewals.renew_due(c, "roll secrets render").await {
+                Ok(true) => {
+                    reread = true;
+                    last.clone()
                 }
-                continue;
-            }
+                Ok(false) => continue,
+                Err(e) => {
+                    refused_ends_watch(&e)?;
+                    continue;
+                }
+            },
             _ = tokio::time::sleep_until(at), if retry.is_some() => retry.take().map(|r| r.0).unwrap_or_default(),
             now = next_digests(c, &follow, &last, every), if retry.is_none() => match now {
                 Ok(d) if d != last => d,
@@ -7428,14 +7546,14 @@ async fn render_watch(c: &Client<'_>, env: &str, file: &str, tpl: &str, out: &st
                 }
             },
         };
-        let which = moved(c, &last, &now);
+        let which = if reread { "a lease that can't be renewed".to_string() } else { format!("{} changed", moved(c, &last, &now)) };
         // `last` moves only once the read worked: a failed one is tried again.
         let (next, next_leases, next_follow) = match render_env(c, env, file, tpl, true).await {
             Ok(r) => r,
             Err(e) => {
                 refused_ends_watch(&e)?;
                 let wait = backoff.next();
-                eprintln!("roll secrets render: {which} changed, but {e}; {out} stays as it is, trying again in {}", secs(wait));
+                eprintln!("roll secrets render: {which}, but {e}; {out} stays as it is, trying again in {}", secs(wait));
                 retry = Some((now, tokio::time::Instant::now() + wait));
                 continue;
             }
@@ -7450,7 +7568,7 @@ async fn render_watch(c: &Client<'_>, env: &str, file: &str, tpl: &str, out: &st
         }
         replace_private(out, &next)?;
         text = next;
-        eprintln!("roll secrets render: {which} changed, wrote {out}");
+        eprintln!("roll secrets render: {which}, wrote {out}");
         if let Some(cmd) = exec {
             #[cfg(windows)]
             let mut c = tokio::process::Command::from(crate::sys::shell(cmd));
@@ -8675,6 +8793,8 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
         loop {
             let deadline = retry.as_ref().map_or_else(tokio::time::Instant::now, |r| r.1);
             let due = renewals.next();
+            // A lease that can't be renewed: read again for a new credential, the digest unmoved.
+            let mut reread = false;
             let now = tokio::select! {
                 status = run.child.wait() => {
                     let status = status?;
@@ -8689,12 +8809,17 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
                     run.signal(sig);
                     continue;
                 }
-                _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
-                    if let Err(e) = renewals.renew_due(c, "roll run").await {
-                        refused!(&e);
+                _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => match renewals.renew_due(c, "roll run").await {
+                    Ok(true) => {
+                        reread = true;
+                        last.clone()
                     }
-                    continue;
-                }
+                    Ok(false) => continue,
+                    Err(e) => {
+                        refused!(&e);
+                        continue;
+                    }
+                },
                 _ = tokio::time::sleep_until(deadline), if retry.is_some() => retry.take().map(|r| r.0).unwrap_or_default(),
                 now = next_digests(c, &follow, &last, every), if retry.is_none() => match now {
                     Ok(d) if d != last => d,
@@ -8706,7 +8831,7 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
                     }
                 },
             };
-            let which = moved(c, &last, &now);
+            let which = if reread { "a lease that can't be renewed".to_string() } else { format!("{} changed", moved(c, &last, &now)) };
             // A repo-chosen environment that became protected while this ran: its values stop
             // reaching the command, as a new `roll run` would refuse them, and the command's group
             // is stopped. A check that fails is tried again as a failed read is.
@@ -8725,7 +8850,7 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
                     Err(e) => {
                         refused!(&e);
                         let wait = backoff.next();
-                        eprintln!("roll run: {which} changed, but couldn't check whether {} is protected ({e}); keeping the running command, trying again in {}", at.env, secs(wait));
+                        eprintln!("roll run: {which}, but couldn't check whether {} is protected ({e}); keeping the running command, trying again in {}", at.env, secs(wait));
                         retry = Some((now, tokio::time::Instant::now() + wait));
                         continue;
                     }
@@ -8734,7 +8859,7 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
             // `last` moves only once the read worked: a failed one is tried again.
             match run_env(c, at, r, &mut held).await {
                 Ok((next, next_leases, next_follow)) => {
-                    eprintln!("roll run: {which} changed, restarting {}", r.command[0]);
+                    eprintln!("roll run: {which}, restarting {}", r.command[0]);
                     backoff.reset();
                     env = next;
                     // The command that held the old credentials is stopped before they're ended.
@@ -8754,7 +8879,7 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
                 Err(e) => {
                     refused!(&e);
                     let wait = backoff.next();
-                    eprintln!("roll run: {which} changed, but {e}; keeping the running command, trying again in {}", secs(wait));
+                    eprintln!("roll run: {which}, but {e}; keeping the running command, trying again in {}", secs(wait));
                     retry = Some((now, tokio::time::Instant::now() + wait));
                 }
             }

@@ -96,7 +96,7 @@ export function OwnerPeople({ org }: { org: Org }) {
             <Portrait name={p.handle} size={32} />
             {/* Room for the name before the role and Leave: they wrap under it on a phone. */}
             <span className="min-w-0 flex-1 basis-36">
-              <Link href={`/${p.handle}`} title={p.handle} className="block truncate text-[14px] font-medium hover:text-accent">
+              <Link href={`/${p.handle}`} title={p.handle} className="block truncate text-[14px] leading-6 font-medium hover:text-accent">
                 {p.handle}
                 {p.user === me && <span className="ml-1.5 text-[12px] font-normal text-subtle">you</span>}
               </Link>

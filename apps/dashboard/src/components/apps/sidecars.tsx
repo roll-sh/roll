@@ -50,7 +50,7 @@ export function SidecarsPanel({ service, runner }: { service: Service; runner: R
               <span className="text-[11.5px] text-subtle">
                 {[...Object.keys(s.env ?? {}), ...(s.variables ?? []).map((v) => `$${v}`)].join(", ") || "no variables"} · {s.cpu ?? 0.25} vCPU · {s.memory_mb ?? 128} MB
               </span>
-              <SureButton className="p-1 text-subtle hover:text-fg" label={`Remove the sidecar ${s.name}`} sure="Sure? Remove" disabled={busy} onSure={() => save(list.filter((x) => x.name !== s.name))}>
+              <SureButton className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg" label={`Remove the sidecar ${s.name}`} sure="Sure? Remove" disabled={busy} onSure={() => save(list.filter((x) => x.name !== s.name))}>
                 <Trash2 className="size-3.5" />
               </SureButton>
             </li>
