@@ -3811,6 +3811,65 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## An index under a key's own collation for a DISTINCT and a grouping; what an Index Only Scan through a whole index costs (2026-12-09, agent 361)
+
+HANDOFF "An index under a key's own collation orders a grouping and a DISTINCT; one under another collation
+doesn't" has the change. Plain dist builds (`tools/dist.sh`): **b44** = `e957b7976f` (cand/a361-22's head),
+**n45** = `7d5c4a9ee9` (the change on it; cand/a361-23 is the same patch on origin `9a392ee3f4`).
+
+`a361c_t`: 300,000 rows of `(id, y, k, m)`: `y` an md5 text (all distinct) and `k` a text of 1,000 values,
+both of "en-x-icu"; `m` an int of 1,000 values; an index on each; VACUUM ANALYZE (Heap Fetches: 0 in both
+servers). No workers, hashing off, work_mem 256MB. M user instructions of the server a statement (`pinstr.sh`,
+perf stat around three runs; two server starts an arm).
+
+| | PostgreSQL 18.6 | b44 | n45 |
+|---|---|---|---|
+| `SELECT DISTINCT y` | 467.1 | 4,286.3, 4,286.3 | 1,967.5, 1,926.3 (-55%) |
+| `SELECT DISTINCT k` | 222.4 | 2,049.0, 2,063.6 | 2,054.0, 2,037.9 |
+| `SELECT k, count(*) ... GROUP BY k` | 258.7 | 2,144.5, 2,159.2 | 2,145.4, 2,128.2 |
+| `SELECT m, count(*) ... GROUP BY m` | 202.8 | 2,064.8, 2,080.4 | 2,068.1, 2,051.0 |
+| `SELECT DISTINCT m` | 166.6 | 1,936.2, 1,950.7 | 1,942.9, 1,925.8 |
+
+`DISTINCT y` is the one statement of the five whose plan changes: b44 sorts a Seq Scan (the index's order
+wasn't the DISTINCT's, and the scan of the wide index isn't the cheapest input either), n45 has PostgreSQL's
+Unique over the Index Only Scan, costs equal (0.42..6266.42 for the `k` twin; all six plans of
+`dc-explain2.sql` equal PostgreSQL's with costs in both builds). The other four read the Index Only Scan in
+both builds: for `k` b44 took it as the cheapest input of its sort and EXPLAIN showed its order as the
+Unique's. They are level between the builds (a server start's level is 0.7% wide here).
+
+### An Index Only Scan through a whole index: about 6,700 instructions a row, ten times PostgreSQL's
+
+Read off the table above and its twins with index scans off (n43 = cand/a361-22 before its rebase, the same
+code on this path as b44):
+
+| | PostgreSQL 18.6 | roll |
+|---|---|---|
+| `GROUP BY m`, Index Only Scan (both planners' choice) | 202.8 | 2,054 |
+| `GROUP BY m`, index scans off (Seq Scan, Sort) | 381.8 | 275.8 |
+| `SELECT DISTINCT m`, Index Only Scan (both planners' choice) | 166.6 | 1,926 |
+| `SELECT DISTINCT m`, index scans off | 345.2 | 566.7 |
+| `GROUP BY k` (ICU text), index scans off | | 293.2 |
+
+The plan both planners pick runs 7.4 times roll's own Seq Scan run for the grouping and 3.4 times for the
+DISTINCT; in PostgreSQL it is the cheaper of the two. (2,054 - about 30 for the grouping) / 300,000 rows is
+about 6,700 instructions a row of the scan against about 600 in PostgreSQL. EXPLAIN (ANALYZE) shows the tree
+run as shown, Heap Fetches: 0. Not this candidate's (int and text keys alike, before and after it): routed to
+agent 352 by the coordinator. Setup and statements: `~/.cache/a361/dc-setup.sql`, `pi-dmg.sql`,
+`pi-dmg-seq.sql`, `pi-dmd.sql`, `pi-dmd-seq.sql`.
+
+### Level checks, b44 / n45
+
+TPC-H SF1, the 22 (lane C, two passes each; hashes equal in every pass; the 582 plan lines of EXPLAIN with
+costs all the same): 65.157 -> 65.169 G (+0.02%); the largest moves q11 +0.13%, q10 +0.12%, q13 +0.11%, q14
++0.08%, q02 +0.07% (two passes: inside those queries' pass-to-pass spread, BENCH's sections before). The
+default-collation sorts of the section below: a sorted DISTINCT over 1,000,000 texts 5,875.9 and 5,875.6 ->
+5,875.75 and 5,875.73; a UNION of two sets of 500,000 11,267.9 -> 11,267.7 and 11,267.8. Point select,
+pipelined (instructions a statement, five readings): prepared 25,821 to 25,824 -> 25,824 to 25,828; planned
+each time 43,156 to 43,158 -> 43,154 to 43,158 (43,078 once). Agent 362's join (M instructions, four
+readings): no workers 8,256.0 to 8,256.4 (8,262.6 once) -> 8,256.1 to 8,256.5 (8,262.7 once); two workers,
+work_mem 4MB 6,970.3 to 6,972.4 -> 6,970.8 to 6,972.4; two workers, 1MB 7,125.9 to 7,127.8 -> 7,125.7 to
+7,127.6.
+
 ## A sorted DISTINCT's and a set operation's sorts under their columns' collations: the default path level (2026-12-09, agent 361)
 
 HANDOFF "A sorted DISTINCT's and a set operation's sorts order each column under its collation" has the

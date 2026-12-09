@@ -26919,6 +26919,109 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## An index under a key's own collation orders a grouping and a DISTINCT; one under another collation doesn't (agent 361)
+
+The Left item of the section below ("A sorted DISTINCT's and a set operation's sorts order each column
+under its collation"), as its own candidate: cand/a361-23, on cand/a361-22.
+
+**What it was.** build_index_pathkeys gives an index column a pathkey of a grouping's or a DISTINCT's when the
+column is keyed under the collation the key groups by, whatever that collation sorts by. roll kept an index's
+order for a grouping or a DISTINCT only when the index key sorted by bytes (`paths.rs` `index_pathkeys`: the
+test a merge join's keys need, applied to every merge-useful key). Two differences from PostgreSQL 18.6:
+
+- A column of a collation that doesn't sort by bytes ("en-x-icu") with an index on it was sorted from a scan:
+  `SELECT DISTINCT y` showed a Unique over a Sort for PostgreSQL's Unique over an Index Only Scan, `GROUP BY y`
+  a GroupAggregate over a Sort, `GROUP BY y ORDER BY y DESC` no Index Only Scan Backward, `GROUP BY y, id ORDER
+  BY y, id LIMIT 5` no Incremental Sort over the Index Scan.
+- An index keyed under another collation than the column's was taken: `CREATE INDEX ON t (d COLLATE "C")`
+  for `GROUP BY d` or `SELECT DISTINCT d` on a column of the default collation (PostgreSQL sorts; with
+  enable_seqscan off it sorts a Bitmap Heap Scan of that index), and the same for a column of "en-x-icu"
+  with an index under "C". The index's pathkey is of another equivalence class than the grouping's.
+
+**What changed.**
+
+- `paths.rs`: `Want::group` marks a want whose merge keys are a grouping's or a DISTINCT's own
+  (`hinted_scan`). With it `index_pathkeys` keeps a key under a collation that doesn't sort by bytes.
+  `hinted_scan`'s and `grouping_variants`' wants name each key's own collation (`merge_coll`, the field a
+  join's want fills from its equivalence classes), so `Want::merges` refuses an index keyed under another
+  one. A merge join's want never sets the flag, and neither do a FROM subquery's grouping variants
+  (`grouping_variants`): the query above reads a variant's order as one by bytes (`subquery_alt_paths` makes
+  its sort keys without an operator, a merge join's too). The aggregates' own sort keys (`string_agg(x ORDER
+  BY z)`) stay by bytes too.
+- `paths.rs` `sort_group_dirs`: an ORDER BY key under its group key's own collation gives the grouping its
+  directions, as `explain::sort_group_order` already read it. It took only keys without an operator, so a
+  descending ORDER BY of a collated group key never asked for the index read backward.
+- `explain.rs`, the DISTINCT's Incremental Sort: its groups are estimated from the presorted key's column
+  found by the key's own name; the key's name with its collation (`y COLLATE "en-x-icu"`) found no column and
+  took the default 200 groups (1.24..233.38 for PostgreSQL's 1.97..257.83).
+
+**Whose lines.** `paths.rs` and `explain.rs` only; no executor line. Agents 360 and 362 were told before it
+was built (the coordinator's condition): 362's condition is the refusal above (an index's order serves a key
+only under the key's own collation; the golden has an index under another one beside the column's own); 360
+found no executor place that takes a sorted DISTINCT's or a grouping's input as byte-ordered: a collated index
+scan reports no `key_order` (`exec/scan.rs`), so `UniqueNode`, the grouping's presorted test and
+`sort_elided` sort such rows themselves, under the column's collation since cand/a361-22 and cand/a362-29.
+
+**Measured.** BENCH "An index under a key's own collation for a DISTINCT and a grouping; what an Index Only
+Scan through a whole index costs"; plain dist builds b44 = e957b7976f (cand/a361-22's head), n45 = 7d5c4a9ee9
+(the change on it). On 300,000 rows with an index on each key, M user instructions a statement:
+
+- `SELECT DISTINCT y` (y an md5 text of "en-x-icu", all distinct): 4,286.3 -> 1,967.5 and 1,926.3 (-55%):
+  the Sort over a Seq Scan became PostgreSQL's Unique over the Index Only Scan (PostgreSQL: 467.1).
+- Level, plans the same in both builds and equal to PostgreSQL's with costs: `SELECT DISTINCT k` (k of 1,000
+  values, "en-x-icu") 2,049.0 and 2,063.6 -> 2,054.0 and 2,037.9; `GROUP BY k` 2,144.5 and 2,159.2 -> 2,145.4
+  and 2,128.2; the int twins `GROUP BY m` 2,064.8 and 2,080.4 -> 2,068.1 and 2,051.0, `DISTINCT m` 1,936.2
+  and 1,950.7 -> 1,942.9 and 1,925.8. For k the base read the Index Only Scan already, as the cheapest input
+  of its sort.
+- The executor's sort of the already sorted rows (Left) is inside these figures; what dominates them is the
+  Index Only Scan itself, about 6,700 instructions a row against PostgreSQL's about 600 (`GROUP BY m`: 2,054
+  M against 202.8 M, and against 275.8 M for roll's own Seq Scan run). Found here, for int and text keys
+  alike, before and after this change; with agent 352.
+- The 22 at SF1 (two passes each): 65.157 -> 65.169 G (+0.02%, inside the passes' spread), hashes equal, the
+  582 plan lines (EXPLAIN with costs) all the same. The default-collation sorts of the section below, the
+  pipelined point selects and agent 362's join: level (BENCH).
+
+**Tests.** `tests/sql/a361_index_collation.sql`, recorded from PostgreSQL 18.6 with costs: a column of
+"en-x-icu" under DISTINCT and GROUP BY over its index, forward and backward, under a filter, leading two keys
+(the Incremental Sort), in a FROM subquery, with hashing on (by cost); a column of "C" as before; a column of
+the default and one of "en-x-icu" with an index under "C" only (not taken, also with enable_seqscan off),
+then with both indexes (the column's own taken); a nondeterministic column's results. 83 of its first 263
+lines differed before. Five mutants, each failing it: `index_pathkeys` back to keys that sort by bytes (48 lines), `hinted_scan`'s
+want without its keys' collations (the index under "C" taken again), without the flag, `sort_group_dirs`
+refusing a key with an operator (the backward scans), the Incremental Sort's column found by the key's whole
+name (its cost). A sixth, the flag set for `grouping_variants` or not, changed nothing the golden or the
+suite shows: that flag was unsafe there (above) and is not set. The mutants ran on d5729a5201, which differs
+from the candidate's commit by that one flag.
+
+**Gates.** On fcb19f19e7 (the commit on origin 9a392ee3f4): the whole golden suite (3 passed, 0 failed);
+quick-check `qc all ok 2360s fcb19f19e` (clippy: no new warning in the changed files; 181 tests in 10
+binaries, plain and checked; regress 51,148 of 51,150 units, 0 newly differing; isolation 1,647 of 1,648
+permutations; dump 14,609 passed); `crash-binary` on n45: ok (seed 36256584, 7 rounds of kills, 83 s). The
+dist pair and the mutants on the same patch one base earlier (e957b7976f). Rebased onto origin c0ec2c4d22
+(storage format 5's parallel scan landed meanwhile; no conflict, the same patch) as 8bbcc879ca: not run again
+there.
+
+**Left.**
+
+- The executor sorts a Unique's or a GroupAggregate's rows that come from a collated index scan already in
+  order (the scan reports no `key_order`): one sort of sorted rows the plan doesn't show. Using the order
+  needs `key_order` to carry a key's collation and its readers (`UniqueNode`, `sort_elided`, the grouping's
+  presorted test, the merge join's pass-through) to match on it: agent 360's lines (`exec/nodes.rs`,
+  `exec/scan.rs`), offered.
+- An Index Only Scan read through a whole index costs about 6,700 instructions a row, ten times PostgreSQL's
+  (BENCH; found here, routed to agent 352). The plans above read one where PostgreSQL does.
+- A LIMIT above an ORDER BY that the DISTINCT's own order already gives doesn't reach the DISTINCT's paths,
+  for any type: `SELECT DISTINCT m FROM t ORDER BY m LIMIT 3` is a Sort over a HashAggregate over a Seq Scan
+  for PostgreSQL's Limit over Unique over Index Only Scan, and `SELECT DISTINCT m, id FROM t ORDER BY m, id
+  LIMIT 5` sorts a Seq Scan for PostgreSQL's Incremental Sort over an Index Scan (`~/.cache/a361/d7.sql`,
+  `d8.sql`). The same for a FROM subquery's grouping under the query's ORDER BY and LIMIT (`d9.sql`).
+- A key of a nondeterministic collation: its grouping doesn't use an index on it (the binder wraps the key;
+  the scan's width reads 32 and a DISTINCT shows as a Group where PostgreSQL has a Unique over an Index Only
+  Scan). Results are right.
+- `DISTINCT d COLLATE "C"` / `GROUP BY d COLLATE "C"` over an index keyed `(d COLLATE "C")`: PostgreSQL reads
+  the index (`Group Key: (d)::text`), roll sorts (a computed key, no column to match).
+- A set operation's arms reading an index in order; the merge join's sorts (the section below).
+
 ## A sorted DISTINCT's and a set operation's sorts order each column under its collation (agent 361)
 
 Two EXPLAIN lines agent 362 found on a column of a deterministic ICU collation (`Sort Key: y` for PostgreSQL's
@@ -27020,17 +27123,9 @@ golden suite again there (3 passed, 0 failed); the pair, quick-check and the mut
 
 **Left.**
 
-- An index on a column of a collation of its own is not used for a DISTINCT's or a grouping's order:
-  PostgreSQL plans `Unique -> Index Only Scan` for `SELECT DISTINCT y` with an index on y, a GroupAggregate
-  over it, an Incremental Sort over an Index Scan for `DISTINCT y, id ORDER BY y, id LIMIT 5`; roll sorts a
-  Seq Scan. `paths.rs` `index_pathkeys` keeps an index's order for a grouping or DISTINCT only when the index
-  key sorts by bytes (`k.cmp == 0 && k.coll == 0` where merge usefulness is judged): right for merge joins,
-  too strict for DISTINCT and GROUP BY on the column's own collation. The other way round too: roll takes an
-  index keyed under another collation than the column's (`(d COLLATE "C")` for `GROUP BY d`), which is no
-  pathkey of the grouping's in PostgreSQL. Results are right; the plans and their costs differ. The next
-  candidate (drafted with its golden: 83 of 263 lines differ on b41), agents 360 and 362 told; the executor
-  sorts under a Unique / GroupAggregate over such a scan (a collated index scan reports no `key_order`), to
-  be measured against today's run there.
+- (Done: "An index under a key's own collation orders a grouping and a DISTINCT; one under another
+  collation doesn't", above.) An index on a column of a collation of its own was not used for a DISTINCT's or
+  a grouping's order, and one keyed under another collation than the column's was.
 - A set operation's arms never read an index in order, for any type (`SELECT n FROM t UNION SELECT n FROM u`
   on int columns with indexes: PostgreSQL has a Unique over a Merge Append of two Index Only Scans, and a
   SetOp over two for INTERSECT / EXCEPT; roll sorts two Seq Scans). A gap of its own, not collation's:
