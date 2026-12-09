@@ -296,7 +296,7 @@ impl<R: Router> Proxy<R> {
             return Ok(());
         }
 
-        let mut relay = Relay::new(pooler.limits.statements, pooler.limits.statement_bytes, pooler.budget(&endpoint));
+        let mut relay = Relay::new(pooler.limits.statements, crate::pool::Ledger::new(pooler.budget(&endpoint), pooler.limits.connection_bytes));
         // What it's told at login: the pool's, unless it asked for settings a backend must read.
         let cached = pooler.params(&endpoint, &key).filter(|p| asked.iter().all(|(k, v)| p.get(k) == Some(v)));
         let params = match cached {
@@ -565,6 +565,10 @@ impl<R: Router> Proxy<R> {
             let _ = tx.send(row.as_deref().and_then(lost_state));
             if ok {
                 b.state.stmts.clear();
+                // An idle backend keeps no more than its base, whatever its last client read.
+                if b.state.inbox.capacity() > 2 * crate::relay::AHEAD {
+                    b.state.inbox = BytesMut::from(&b.state.inbox[..]);
+                }
                 pooler.put_back(b);
             }
         });
@@ -608,17 +612,24 @@ impl<R: Router> Proxy<R> {
             if flow == Flow::NeedBackend && relay.held.is_none() && acquiring.is_none() && verdict.is_none() && doomed.is_none() {
                 acquiring = Some(Box::pin(self.acquire(pooler, endpoint, key)));
             }
+            // Invariant A: the ledger holds what this connection has now, and each read takes room
+            // reserved for it first (none: no read, the backpressure).
             relay.trim();
-            let read_client = if relay.wants_client() { relay.read_cap() - relay.cin.len() } else { 0 };
-            // A held backend that owes nothing waits on the client: bounded by the proxy itself,
-            // whatever the client set `idle_in_transaction_session_timeout` to.
-            // Only while the proxy reads the client: when it has stopped (the backend isn't taking
-            // what's queued), the client isn't the one waited on.
-            let waits_on_client = relay.held.is_some() && !relay.backend_owes() && read_client > 0;
-            let read_backend = match relay.held.as_ref() {
+            let flow = relay.flow_bytes();
+            relay.ledger.settle(flow);
+            let read_client = match relay.wants_client() && relay.ledger.reserve(READ_CHUNK) {
+                true => relay.read_cap() - relay.cin.len(),
+                false => 0,
+            };
+            // Invariant B: a held backend that owes nothing waits on the client, under the proxy's
+            // own limit whatever the client set `idle_in_transaction_session_timeout` to; except
+            // while the backend isn't taking what's queued for it.
+            let waits_on_client = relay.held.as_ref().is_some_and(|h| h.bout.len() < crate::relay::AHEAD) && !relay.backend_owes();
+            let backend_room = match relay.held.as_ref() {
                 Some(h) if relay.cout.len() < crate::relay::AHEAD || h.need > h.st.inbox.len() => crate::relay::AHEAD.max(h.need).saturating_sub(h.st.inbox.len()),
                 _ => 0,
             };
+            let read_backend = if backend_room > 0 && relay.ledger.reserve(READ_CHUNK) { backend_room } else { 0 };
             let event = tokio::select! {
                 r = client_io(&mut cr, &mut cw, &mut relay.cin, &relay.cout, read_client) => match r {
                     Ok(e) => e,

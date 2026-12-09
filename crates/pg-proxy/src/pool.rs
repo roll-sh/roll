@@ -28,11 +28,11 @@ pub struct Limits {
     pub idle: Duration,
     /// `idle_in_transaction_session_timeout` on every backend.
     pub idle_in_transaction: Duration,
-    /// Named statements per client, and the bytes of their text.
+    /// Named statements per client.
     pub statements: usize,
-    pub statement_bytes: usize,
-    /// Statement bytes of all the endpoint's clients together ([`Budget`]).
-    pub endpoint_statement_bytes: usize,
+    /// Bytes in rolld per client, and per endpoint ([`Ledger`], [`Budget`]).
+    pub connection_bytes: usize,
+    pub endpoint_bytes: usize,
 }
 
 impl Default for Limits {
@@ -44,14 +44,13 @@ impl Default for Limits {
             idle: Duration::from_secs(60),
             idle_in_transaction: Duration::from_secs(60),
             statements: 1_000,
-            statement_bytes: 256 << 10,
-            endpoint_statement_bytes: 64 << 20,
+            connection_bytes: 1 << 20,
+            endpoint_bytes: 128 << 20,
         }
     }
 }
 
-/// An endpoint's statement bytes, its clients' together: what they keep prepared and any message
-/// waited on whole past what's read ahead. Past `limit`, a `Parse` is refused with `54000`.
+/// An endpoint's bytes in rolld, its clients' together: what their [`Ledger`]s hold.
 pub struct Budget {
     used: std::sync::atomic::AtomicUsize,
     limit: usize,
@@ -62,18 +61,18 @@ impl Budget {
         Arc::new(Budget { used: Default::default(), limit })
     }
 
-    /// Take `n` if it fits.
-    pub fn take(&self, n: usize) -> bool {
-        self.change(|u| u.checked_add(n).filter(|t| *t <= self.limit))
+    /// Take `n` if the total stays at or under `ceiling` (at most the limit).
+    fn take(&self, n: usize, ceiling: usize) -> bool {
+        self.change(|u| u.checked_add(n).filter(|t| *t <= ceiling.min(self.limit)))
     }
 
-    pub fn give(&self, n: usize) {
+    fn give(&self, n: usize) {
         self.change(|u| Some(u.saturating_sub(n)));
     }
 
-    /// Whether `n` would fit now.
-    pub fn fits(&self, n: usize) -> bool {
-        self.used.load(std::sync::atomic::Ordering::Relaxed).checked_add(n).is_some_and(|t| t <= self.limit)
+    /// Count `n` whatever the limit: what was read into room reserved for it.
+    fn force(&self, n: usize) {
+        self.change(|u| Some(u.saturating_add(n)));
     }
 
     fn change(&self, f: impl Fn(usize) -> Option<usize>) -> bool {
@@ -87,13 +86,81 @@ impl Budget {
             }
         }
     }
+}
 
-    pub(crate) fn refusal(&self) -> String {
-        format!(
-            "the pooled URL's connections to this endpoint hold too much statement text ({} bytes together): close prepared statements, or use the direct URL (DATABASE_URL)",
-            self.limit
-        )
+/// One connection's bytes in rolld, all of them (docs/postgres/pooled-url.md, "Built (phase 2)",
+/// invariant A), charged here and to the endpoint's [`Budget`]:
+/// - `kept`: what outlives a message, its statements' names and texts (each with a fixed cost).
+///   Past half the connection's cap, or three quarters of the endpoint's budget, a statement is
+///   refused (`54000`): the rest is always room for the client's messages, a `Close` among them.
+/// - `flow`: its buffers both ways, the backend's it holds, and the answers it's owed. Room for a
+///   read is reserved before the read; with none, the proxy stops reading the client
+///   (backpressure), and never ends it for that.
+pub(crate) struct Ledger {
+    budget: Arc<Budget>,
+    cap: usize,
+    kept: usize,
+    flow: usize,
+}
+
+impl Ledger {
+    pub fn new(budget: Arc<Budget>, cap: usize) -> Ledger {
+        Ledger { budget, cap, kept: 0, flow: 0 }
     }
+
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// What's kept now.
+    #[cfg(test)]
+    pub fn kept(&self) -> usize {
+        self.kept
+    }
+
+    /// Keep `n` more bytes past this message, if they fit.
+    pub fn keep(&mut self, n: usize) -> bool {
+        if self.kept + n > self.cap / 2 || !self.budget.take(n, self.budget.limit / 4 * 3) {
+            return false;
+        }
+        self.kept += n;
+        true
+    }
+
+    pub fn unkeep(&mut self, n: usize) {
+        let n = n.min(self.kept);
+        self.kept -= n;
+        self.budget.give(n);
+    }
+
+    /// Room for `n` more bytes of flow (a read), if there is some.
+    pub fn reserve(&mut self, n: usize) -> bool {
+        if self.kept + self.flow + n > self.cap || !self.budget.take(n, usize::MAX) {
+            return false;
+        }
+        self.flow += n;
+        true
+    }
+
+    /// The flow as it is now: what a reservation didn't use goes back.
+    pub fn settle(&mut self, flow: usize) {
+        if flow >= self.flow {
+            self.budget.force(flow - self.flow);
+        } else {
+            self.budget.give(self.flow - flow);
+        }
+        self.flow = flow;
+    }
+}
+
+impl Drop for Ledger {
+    fn drop(&mut self) {
+        self.budget.give(self.kept + self.flow);
+    }
+}
+
+pub(crate) fn refusal(what: &str) -> String {
+    format!("the pooled URL keeps no more {what} for this connection (or this endpoint's connections together): close prepared statements, or use the direct URL (DATABASE_URL)")
 }
 
 /// Told when a backend opens or closes: backends count toward a compute's connections, clients
@@ -529,7 +596,7 @@ impl Pooler {
     /// The endpoint's statement budget, shared by its clients.
     pub(crate) fn budget(&self, endpoint: &str) -> Arc<Budget> {
         let mut st = self.state.lock().unwrap();
-        st.eps.entry(endpoint.to_string()).or_default().budget.get_or_insert_with(|| Budget::new(self.limits.endpoint_statement_bytes)).clone()
+        st.eps.entry(endpoint.to_string()).or_default().budget.get_or_insert_with(|| Budget::new(self.limits.endpoint_bytes)).clone()
     }
 
     /// A client gone (or a login that didn't finish). The pool's key goes with its last client.
