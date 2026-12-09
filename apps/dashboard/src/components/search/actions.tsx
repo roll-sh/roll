@@ -30,11 +30,11 @@ export function DeleteButton({ label, busy, onDelete }: { label: string; busy: b
   const [armed, setArmed] = useState(false);
   if (busy) return <span className="shimmer text-[12px] text-muted">Deleting…</span>;
   return armed ? (
-    <button onClick={onDelete} onBlur={() => setArmed(false)} autoFocus className="rounded-md px-1.5 py-0.5 text-[12px] text-danger transition hover:bg-danger/10">
+    <button onClick={onDelete} onBlur={() => setArmed(false)} autoFocus className="inline-flex min-h-6 items-center rounded-md px-1.5 py-0.5 text-[12px] text-danger transition hover:bg-danger/10">
       Delete?
     </button>
   ) : (
-    <button onClick={() => setArmed(true)} className="rounded-md p-1 text-subtle transition hover:text-danger" title={`Delete ${label}`} aria-label={`Delete ${label}`}>
+    <button onClick={() => setArmed(true)} className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md text-subtle transition hover:text-danger" title={`Delete ${label}`} aria-label={`Delete ${label}`}>
       <Trash2 className="size-3.5" />
     </button>
   );
@@ -42,7 +42,7 @@ export function DeleteButton({ label, busy, onDelete }: { label: string; busy: b
 
 export function ConsoleButton({ text, onOpenConsole }: { text: string; onOpenConsole: (text: string) => void }) {
   return (
-    <button onClick={() => onOpenConsole(text)} className="rounded-md p-1 text-subtle transition hover:text-fg" title="Open in console" aria-label="Open in console">
+    <button onClick={() => onOpenConsole(text)} className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md text-subtle transition hover:text-fg" title="Open in console" aria-label="Open in console">
       <SquareTerminal className="size-3.5" />
     </button>
   );

@@ -130,7 +130,7 @@ export function PipelinesTab({ cluster, onOpenConsole }: { cluster: SearchCluste
                   return (
                     <tr key={id} className="border-b border-line align-top last:border-0">
                       <td className="max-w-96 px-5 py-2.5">
-                        <button onClick={() => setEditing({ id, json: p })} className="block max-w-full truncate text-left font-mono text-[12px] hover:underline">
+                        <button onClick={() => setEditing({ id, json: p })} className="block max-w-full truncate text-left font-mono text-[12px] leading-6 hover:underline">
                           {id}
                           {managed(id) && <span className="ml-2 font-sans text-[11px] text-subtle">built-in</span>}
                         </button>
@@ -142,7 +142,7 @@ export function PipelinesTab({ cluster, onOpenConsole }: { cluster: SearchCluste
                       </td>
                       <td className="px-5 py-2 text-right whitespace-nowrap">
                         <span className="inline-flex items-center gap-1">
-                          <button onClick={() => onOpenConsole(`GET /_ingest/pipeline/${enc(id)}`)} className="rounded-md p-1 text-subtle transition hover:text-fg" title="Open in console" aria-label="Open in console">
+                          <button onClick={() => onOpenConsole(`GET /_ingest/pipeline/${enc(id)}`)} className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md text-subtle transition hover:text-fg" title="Open in console" aria-label="Open in console">
                             <SquareTerminal className="size-3.5" />
                           </button>
                           {!managed(id) && <DeleteButton label={id} busy={busy === id} onDelete={() => remove(id)} />}
@@ -406,7 +406,7 @@ function ProcessorList({
                     <button type="button" onClick={() => move(i, 1)} disabled={i === list.length - 1} className="rounded-md p-1 text-subtle transition hover:text-fg disabled:opacity-30" aria-label={`Move ${p.type} down`}>
                       <ArrowDown className="size-3.5" />
                     </button>
-                    <button type="button" onClick={() => (onChange(list.filter((_, j) => j !== i)), setOpen(null))} className="rounded-md p-1 text-subtle transition hover:text-danger" aria-label={`Remove ${p.type}`}>
+                    <button type="button" onClick={() => (onChange(list.filter((_, j) => j !== i)), setOpen(null))} className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md text-subtle transition hover:text-danger" aria-label={`Remove ${p.type}`}>
                       <Trash2 className="size-3.5" />
                     </button>
                   </span>

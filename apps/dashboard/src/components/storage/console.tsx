@@ -167,7 +167,7 @@ export function StorageIdentity({ switcher = true }: { switcher?: boolean }) {
         <span className={`${mono} text-fg`}>{current ? `${accountLabel(current)} · ${current.id}` : (acting ?? "the default account")}</span>
       )}
       <span className="text-subtle">·</span>
-      <Link href={SIGNIN_HREF} className="inline-flex items-center gap-1 text-accent hover:underline">
+      <Link href={SIGNIN_HREF} className="inline-flex min-h-6 items-center gap-1 text-accent hover:underline">
         <LogIn className="size-3.5" /> Sign in as an IAM user
       </Link>
     </div>

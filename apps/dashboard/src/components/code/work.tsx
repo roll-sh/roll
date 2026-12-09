@@ -106,7 +106,7 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
 
       {closed.length > 0 && (
         <div>
-          <button onClick={() => setShowClosed((s) => !s)} className="text-[12px] text-subtle hover:text-fg">
+          <button onClick={() => setShowClosed((s) => !s)} className="min-h-6 text-[12px] text-subtle hover:text-fg">
             {showClosed ? "Hide" : "Show"} {closed.length} closed
           </button>
           {showClosed && (

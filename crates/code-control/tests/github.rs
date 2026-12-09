@@ -64,6 +64,8 @@ struct Mock {
     issued: AtomicU64,
     refuse_refresh: std::sync::atomic::AtomicBool,
     read_only: std::sync::atomic::AtomicBool,
+    /// The App is installed nowhere the person reaches (`/user/installations` is empty).
+    no_installs: std::sync::atomic::AtomicBool,
     /// Tokens revoked through `DELETE /applications/{client_id}/token` (with the client's Basic).
     revoked: Mutex<Vec<String>>,
 }
@@ -143,6 +145,9 @@ async fn me_user(State(m): S, headers: axum::http::HeaderMap) -> Response {
 async fn me_installations(State(m): S, headers: axum::http::HeaderMap) -> Response {
     if !person(&m, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" }))).into_response();
+    }
+    if m.no_installs.load(Ordering::SeqCst) {
+        return Json(json!({ "total_count": 0, "installations": [] })).into_response();
     }
     Json(json!({ "total_count": 1, "installations": [{ "id": INSTALLATION, "account": { "login": "acme", "id": 1, "type": "Organization" } }] })).into_response()
 }
@@ -2859,4 +2864,99 @@ async fn people_connect_github_and_import_their_own_repos() {
     assert_eq!(a.req("DELETE", "/v1/code/github/me?owner=ada", None, ada).await.0, StatusCode::NO_CONTENT);
     assert_eq!(a.req("GET", "/v1/code/github/me?owner=ada", None, ada).await.1, json!({ "connected": false, "enabled": true }));
     until("revoked at GitHub", || async { g.mock.revoked.lock().contains(&live) }).await;
+}
+
+/// The one-button flow: a person who has the App installed nowhere authorizes and is sent straight
+/// on to GitHub's install page, then comes back through the setup URL to where they left (the
+/// trip's state, or this browser's cookie when GitHub's page drops it, as an installation's own
+/// settings page does); an install that didn't start in roll lands on /app/code; and with "Request
+/// user authorization during installation" a token is kept only from a callback with roll's state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn people_install_the_app_and_land_back_where_they_left() {
+    const ADMIN: &str = "admin-secret";
+    let g = github_mock().await;
+    let a = common::app(Some(ADMIN));
+    let mut config = AppConfig::new(1, test_key(), SECRET, "roll-test");
+    config.api_base = format!("{}/api", g.base);
+    config.web_base = format!("{}/git", g.base);
+    config.client_id = Some("Iv1.client".into());
+    config.client_secret = Some("client-secret".into());
+    let client = ClientOptions { max_retries: 1, timeout: Duration::from_secs(10), ..Default::default() };
+    github::enable(&a.code, config, Options { mirror: quiet_mirror(), client, ..Default::default() }).unwrap();
+    let (s, v) = a.req("POST", "/v1/code/owners", Some(json!({ "name": "ada", "kind": "user" })), Some(ADMIN)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let ada = a.req("POST", "/v1/code/owners/ada/tokens", Some(json!({ "name": "laptop" })), Some(ADMIN)).await.1["token"].as_str().unwrap().to_string();
+    let picker = "/app/projects/p1?add=repo";
+
+    // A trip to GitHub (`authorize` or `install`): its URL's state, and this browser's cookie.
+    let start = |route: &'static str| {
+        let (a, bearer) = (&a, format!("Bearer {ada}"));
+        async move {
+            let req = axum::http::Request::post(format!("/v1/code/github/me/{route}"))
+                .header("authorization", bearer)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(json!({ "owner": "ada", "return_to": picker }).to_string()))
+                .unwrap();
+            let r = a.send(req).await;
+            assert_eq!(r.status(), StatusCode::OK, "{route}");
+            let cookie = r.headers().get("set-cookie").unwrap().to_str().unwrap().to_string();
+            assert!(cookie.contains("Path=/v1/code/github;") && cookie.contains("HttpOnly"), "{cookie}");
+            let body: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap();
+            let url = url::Url::parse(body["url"].as_str().unwrap()).unwrap();
+            let state = url.query_pairs().find(|(k, _)| k == "state").unwrap().1.to_string();
+            (url.path().to_string(), state, cookie.split(';').next().unwrap().to_string())
+        }
+    };
+    let back = |path: String, cookie: Option<String>| {
+        let a = &a;
+        async move {
+            let mut req = axum::http::Request::get(path);
+            if let Some(c) = cookie {
+                req = req.header("cookie", c);
+            }
+            let r = a.send(req.body(axum::body::Body::empty()).unwrap()).await;
+            assert_eq!(r.status(), StatusCode::FOUND);
+            r.headers().get("location").unwrap().to_str().unwrap().to_string()
+        }
+    };
+    let me = || async { a.req("GET", "/v1/code/github/me?owner=ada", None, Some(ada.as_str())).await.1["connected"].clone() };
+
+    // Installed nowhere yet: authorizing goes straight on to the install page, same browser.
+    g.mock.no_installs.store(true, Ordering::SeqCst);
+    let (_, state, browser) = start("authorize").await;
+    let to = back(format!("/v1/code/github/callback?code=good&state={state}"), Some(browser.clone())).await;
+    let to = url::Url::parse(&to).unwrap();
+    assert_eq!(to.path(), "/git/apps/roll-test/installations/new");
+    let install_state = to.query_pairs().find(|(k, _)| k == "state").unwrap().1.to_string();
+    assert_eq!(me().await, json!(true), "the authorization is kept before going on");
+    // GitHub's setup redirect brings it back to the picker, once.
+    g.mock.no_installs.store(false, Ordering::SeqCst);
+    let setup = |state: &str, action: &str| format!("/v1/code/github/setup?installation_id={INSTALLATION}&setup_action={action}&state={state}");
+    assert_eq!(back(setup(&install_state, "install"), Some(browser.clone())).await, format!("https://roll.sh{picker}&github=installed"));
+    assert_eq!(back(setup(&install_state, "install"), Some(browser.clone())).await, "https://roll.sh/app/code?github=installed", "single-use");
+    // Installed somewhere: authorizing comes straight back.
+    let (_, state, browser) = start("authorize").await;
+    assert_eq!(back(format!("/v1/code/github/callback?code=good&state={state}"), Some(browser)).await, format!("https://roll.sh{picker}&github=connected"));
+
+    // "Add repositories on GitHub": its install page with roll's state…
+    let (path, state, browser) = start("install").await;
+    assert_eq!(path, "/git/apps/roll-test/installations/new");
+    assert_eq!(back(setup(&state, "request"), Some(browser)).await, format!("https://roll.sh{picker}&github=requested"), "an organisation's owners approve it");
+    // …or an installation's own settings page, which drops the state: the cookie finds the trip.
+    let (_, _, browser) = start("install").await;
+    let update = format!("/v1/code/github/setup?installation_id={INSTALLATION}&setup_action=update");
+    assert_eq!(back(update.clone(), Some(browser)).await, format!("https://roll.sh{picker}&github=installed"));
+    assert_eq!(back(update, None).await, "https://roll.sh/app/code?github=installed", "an install that didn't start in roll");
+
+    // OAuth during installation: a code without roll's state is never kept, even for this browser…
+    assert_eq!(a.req("DELETE", "/v1/code/github/me?owner=ada", None, Some(ada.as_str())).await.0, StatusCode::NO_CONTENT);
+    let (_, _, browser) = start("install").await;
+    let stateless = format!("/v1/code/github/callback?code=good&installation_id={INSTALLATION}&setup_action=install");
+    assert_eq!(back(stateless, Some(browser)).await, format!("https://roll.sh{picker}&github=installed"));
+    assert_eq!(me().await, json!(false), "a code without roll's state could be anyone's");
+    // …and with it, the visit connects the person too.
+    let (_, state, browser) = start("install").await;
+    let with_state = format!("/v1/code/github/callback?code=good&installation_id={INSTALLATION}&setup_action=install&state={state}");
+    assert_eq!(back(with_state, Some(browser)).await, format!("https://roll.sh{picker}&github=installed"));
+    assert_eq!(me().await, json!(true));
 }

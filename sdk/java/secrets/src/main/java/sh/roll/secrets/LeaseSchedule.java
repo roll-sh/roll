@@ -56,4 +56,14 @@ final class LeaseSchedule {
     static boolean retryable(int status) {
         return status == 0 || status == 429 || status >= 500;
     }
+
+    /**
+     * Whether a renewal refused with {@code status} means the lease can't be renewed but a new read
+     * can issue another credential: a 400 (GitHub App tokens, cloud access tokens and AWS sessions
+     * don't renew) or a 409 (it has ended, or would outlive its 30 days). The watch then reads its
+     * folder again, at the renewal's time, well before the lease ends.
+     */
+    static boolean rereads(int status) {
+        return status == 400 || status == 409;
+    }
 }

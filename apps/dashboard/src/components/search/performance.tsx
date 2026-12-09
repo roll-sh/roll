@@ -384,7 +384,7 @@ function SlowRow({ e, n, open, onToggle, copied, copy, onOpenConsole }: { e: Slo
     <>
       <tr className="border-t border-line hover:bg-panel-2">
         <td className="w-6 pl-2">
-          <button type="button" onClick={onToggle} aria-expanded={open} aria-label={open ? "Hide source" : "Show source"} className="p-1 text-subtle hover:text-fg">
+          <button type="button" onClick={onToggle} aria-expanded={open} aria-label={open ? "Hide source" : "Show source"} className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg">
             <ChevronRight className={`size-3.5 transition-transform duration-150 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} />
           </button>
         </td>

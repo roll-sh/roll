@@ -234,8 +234,9 @@ export function ObjectBrowser({ bucket, onChanged }: { bucket: Bucket; onChanged
       >
         {/* Toolbar: breadcrumbs, filter, actions. */}
         <div className="flex flex-wrap items-center gap-2 border-b border-line px-4 py-3">
-          <nav className="flex min-w-0 flex-1 flex-wrap items-center gap-0.5 font-mono text-[12px]" aria-label="Prefix">
-            <button onClick={() => setPrefix("")} className={`rounded px-1.5 py-0.5 hover:bg-panel-2 ${prefix ? "text-muted" : "text-fg"}`}>
+          {/* On a phone the path is a row of its own: beside the filter it shrank under it. */}
+          <nav className="flex min-w-0 flex-1 flex-wrap items-center gap-0.5 font-mono text-[12px] max-sm:basis-full" aria-label="Prefix">
+            <button onClick={() => setPrefix("")} className={`inline-flex min-h-6 items-center rounded px-1.5 py-0.5 hover:bg-panel-2 ${prefix ? "text-muted" : "text-fg"}`}>
               {bucket.name}
             </button>
             {crumbs.map((c, i) => {
@@ -245,7 +246,7 @@ export function ObjectBrowser({ bucket, onChanged }: { bucket: Bucket; onChanged
                   <ChevronRight className="size-3.5 text-subtle" />
                   <button
                     onClick={() => setPrefix(p)}
-                    className={`rounded px-1.5 py-0.5 hover:bg-panel-2 ${i === crumbs.length - 1 ? "text-fg" : "text-muted"}`}
+                    className={`inline-flex min-h-6 items-center rounded px-1.5 py-0.5 hover:bg-panel-2 ${i === crumbs.length - 1 ? "text-fg" : "text-muted"}`}
                   >
                     {c}
                   </button>
@@ -257,8 +258,9 @@ export function ObjectBrowser({ bucket, onChanged }: { bucket: Bucket; onChanged
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             placeholder="Filter by prefix…"
+            aria-label="Filter by prefix"
             spellCheck={false}
-            className={`${input} w-44 py-1 font-mono text-[12px]`}
+            className={`${input} w-44 py-1 font-mono text-[12px] max-sm:min-w-0 max-sm:flex-1`}
           />
           <button
             onClick={() => (showVersions ? setVersionsTick((t) => t + 1) : load(null))}
@@ -425,7 +427,7 @@ export function ObjectBrowser({ bucket, onChanged }: { bucket: Bucket; onChanged
                   <tr key={p} className="group border-b border-line last:border-0 hover:bg-panel-2/60">
                     <td className="py-2 pl-4" />
                     <td className="py-2 pr-3">
-                      <button onClick={() => setPrefix(p)} className="flex min-w-0 items-center gap-2 text-left">
+                      <button onClick={() => setPrefix(p)} className="flex min-h-6 min-w-0 items-center gap-2 text-left">
                         <Folder className="size-4 shrink-0 text-subtle" />
                         <span className="truncate font-mono text-[12px]">{baseName(p, prefix)}</span>
                       </button>

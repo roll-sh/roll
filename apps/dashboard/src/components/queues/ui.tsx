@@ -111,7 +111,7 @@ export function ErrorNote({ error, onClose }: { error: string | null | undefined
 export function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
   const { copied, copy } = useCopy();
   return (
-    <button onClick={() => copy("v", text)} className="p-1 text-subtle transition hover:text-fg" title={label} aria-label={label}>
+    <button onClick={() => copy("v", text)} className="inline-flex min-h-6 min-w-6 items-center justify-center text-subtle transition hover:text-fg" title={label} aria-label={label}>
       {copied ? <Check {...ICON} className="size-3.5 text-ok" /> : <Copy {...ICON} />}
     </button>
   );
@@ -204,7 +204,7 @@ export function Toggle({
   disabled?: boolean;
 }) {
   return (
-    <label className={`inline-flex cursor-pointer items-center gap-2 text-[12px] text-muted select-none ${disabled ? "opacity-40" : ""}`}>
+    <label className={`inline-flex min-h-6 cursor-pointer items-center gap-2 text-[12px] text-muted select-none ${disabled ? "opacity-40" : ""}`}>
       <Switch checked={checked} onChange={onChange} disabled={disabled} />
       {label}
     </label>

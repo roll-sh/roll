@@ -138,7 +138,7 @@ export function QueuesOverview() {
               title="Vhosts"
               meta={vhosts.data ? `${vhosts.data.filter((v) => v.state === "running").length} awake` : undefined}
               actions={
-                <Link href="/app/queues/vhosts" className="text-[12px] text-accent hover:underline">
+                <Link href="/app/queues/vhosts" className="inline-flex min-h-6 items-center text-[12px] text-accent hover:underline">
                   Manage
                 </Link>
               }

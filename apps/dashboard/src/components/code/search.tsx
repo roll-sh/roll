@@ -155,7 +155,7 @@ export function CodeSearch({
       {query && result && !loading && (
         <div className="space-y-3">
           <SearchResults repo={repo} result={result} query={query} defaultBranch={defaultBranch} what={rev ? "this pull request" : undefined} />
-          <button type="button" onClick={() => (setQuery(null), setResult(null))} className="text-[12px] text-subtle hover:text-fg">
+          <button type="button" onClick={() => (setQuery(null), setResult(null))} className="min-h-6 text-[12px] text-subtle hover:text-fg">
             Clear search
           </button>
         </div>

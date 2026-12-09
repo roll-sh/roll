@@ -316,7 +316,7 @@ export function ThreadCard({
                         setReplyOpen(false);
                         actions.onReplyDone?.();
                       }}
-                      className="text-[12px] text-subtle hover:text-fg"
+                      className="min-h-6 text-[12px] text-subtle hover:text-fg"
                     >
                       Cancel
                     </button>

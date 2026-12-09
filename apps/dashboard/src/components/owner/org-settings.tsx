@@ -116,7 +116,7 @@ export function Members({ org, members, reload }: { org: Org; members: OrgMember
               <li key={m.user} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
                 <Portrait name={m.handle} size={30} />
                 <span className="min-w-0 flex-1">
-                  <Link href={`/${m.handle}`} title={m.handle} className="block truncate text-[14px] font-medium hover:text-accent">
+                  <Link href={`/${m.handle}`} title={m.handle} className="block truncate text-[14px] leading-6 font-medium hover:text-accent">
                     {m.handle}
                     {mine && <span className="ml-1.5 text-[12px] font-normal text-subtle">you</span>}
                   </Link>
@@ -273,7 +273,7 @@ function Invitations({ org, invites, reload }: { org: Org; invites: OrgInvite[] 
       {link && (
         <div className="rise mt-3 rounded-xl border border-line bg-panel px-4 py-3 text-[13px]">
           <p className="text-muted">
-            Invited <span className="text-fg">{link.to}</span>. They&apos;re emailed when they have an account; this link shows only now:
+            Invited <span className="text-fg">{link.to}</span>. They&apos;re emailed when they have an account (someone without one needs an invite to roll from its admins first); this link shows only now:
           </p>
           <p className="mt-2 flex items-center gap-2 rounded-lg border border-line bg-bg px-2.5 py-1.5 font-mono text-[12px]">
             <span className="min-w-0 flex-1 break-all">{link.url}</span>
@@ -288,7 +288,8 @@ function Invitations({ org, invites, reload }: { org: Org; invites: OrgInvite[] 
             const w = i.handle ?? i.email ?? "";
             return (
               <li key={i.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3 text-[13px]">
-                <span className="min-w-0 flex-1">
+                {/* On a phone, the whole address above its buttons (beside them it was cut). */}
+                <span className="min-w-0 flex-1 max-sm:basis-full">
                   <span title={w} className="block truncate font-medium">
                     {w}
                   </span>

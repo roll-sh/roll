@@ -38,5 +38,13 @@ module RollSecrets
     def retryable?(status)
       status.zero? || status == 429 || status >= 500
     end
+
+    # Whether a renewal refused with +status+ means the lease can't be renewed but a new read can
+    # issue another credential: a 400 (GitHub App tokens, cloud access tokens and AWS sessions
+    # don't renew) or a 409 (it has ended, or would outlive its 30 days). The watch then reads its
+    # folder again, at the renewal's time, well before the lease ends.
+    def rereads?(status)
+      [400, 409].include?(status)
+    end
   end
 end

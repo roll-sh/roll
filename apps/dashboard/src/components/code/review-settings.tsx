@@ -160,7 +160,7 @@ export function ReviewSettingsPanel({ repo, writer, tick, busy, run }: { repo: R
                   <button
                     type="button"
                     onClick={() => set("auto_approve", rules.auto_approve.filter((_, j) => j !== i))}
-                    className="p-1 text-subtle hover:text-fg"
+                    className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg"
                     aria-label="Remove rule"
                   >
                     <X className="size-3.5" />
@@ -182,7 +182,7 @@ export function ReviewSettingsPanel({ repo, writer, tick, busy, run }: { repo: R
               {busy === "review-settings" ? <span className="shimmer">Saving…</span> : "Save"}
             </button>
             {dirty && (
-              <button type="button" onClick={() => setRules(data.settings)} className="text-[12px] text-subtle hover:text-fg">
+              <button type="button" onClick={() => setRules(data.settings)} className="min-h-6 text-[12px] text-subtle hover:text-fg">
                 Reset
               </button>
             )}

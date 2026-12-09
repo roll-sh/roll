@@ -1,4 +1,4 @@
-import { BellRing, Check, Send, Trash2 } from "lucide-react";
+import { BellRing, Check, Plus, Send, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useSession } from "@/lib/accounts-api";
 import { appsApi, isOperatorOnly, type MyNotifications, type NotifyDelivery, type NotifyEmailTo, type NotifyEscalation, type NotifyEvent, type NotifyTarget, type OpenAlert } from "@/lib/apps-api";
@@ -110,6 +110,10 @@ export function NotificationsPanel({ project, projectName, runner, ownOnly = fal
   const [editing, setEditing] = useState<string | null>(null);
   // The target whose escalation is being changed.
   const [escalating, setEscalating] = useState<string | null>(null);
+  // What each target's last Test got back (a test isn't one of its deliveries).
+  const [tested, setTested] = useState<Record<string, { ok: boolean; text: string }>>({});
+  // The form for another target: open when there's none yet, else behind "Add a target".
+  const [adding, setAdding] = useState(false);
   const { copied, copy } = useCopy();
   // A read that failed says so (an empty list would read as "nothing set").
   const [failed, setFailed] = useState<string | null>(null);
@@ -146,6 +150,7 @@ export function NotificationsPanel({ project, projectName, runner, ownOnly = fal
       setEnvs("");
       setOnly([]);
       setSecret(t.secret ?? null);
+      setAdding(false);
       void load();
     }
   };
@@ -171,15 +176,26 @@ export function NotificationsPanel({ project, projectName, runner, ownOnly = fal
                 <BellRing className="size-3.5 text-muted" />
                 <span className="font-medium">{KINDS.find((k) => k.value === t.kind)?.label ?? (t.kind === "chat" ? "Chat" : t.kind)}</span>
                 <span className="font-mono text-[12px] text-muted">{t.host}</span>
-                <span className="text-[12px] text-subtle">{t.events.map((e) => EVENTS.find((x) => x.value === e)?.label ?? e).join(", ")}</span>
                 <span className="text-[12px] text-subtle">
-                  · {t.services.length ? t.services.map((id) => all.find((s) => s.id === id)?.name ?? id).join(", ") : "every service"}
+                  <span title={t.events.map((e) => EVENTS.find((x) => x.value === e)?.label ?? e).join(", ")}>
+                    {t.events.length} {t.events.length === 1 ? "event" : "events"}
+                  </span>
+                  {" "}· {t.services.length ? t.services.map((id) => all.find((s) => s.id === id)?.name ?? id).join(", ") : "every service"}
                   {" "}· {t.environments.length ? t.environments.join(", ") : "every environment"}
                   {t.previews ? ", previews too" : ""}
                   {t.escalate ? ` · escalates to ${targetName(targets, t.escalate.to)} after ${t.escalate.after_min} min` : ""}
                 </span>
-                <span className="ml-auto flex gap-1.5">
-                  <button type="button" className={btn} disabled={runner.busy !== null} onClick={() => void runner.run("test", () => appsApi.testNotifyTarget(project, t.id)).then((r) => r && !r.ok && runner.setError(`The test didn't arrive: ${r.error ?? "no answer"}`))}>
+                <span className="ml-auto flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    className={btn}
+                    disabled={runner.busy !== null}
+                    onClick={() =>
+                      void runner.run("test", () => appsApi.testNotifyTarget(project, t.id)).then((r) => {
+                        if (r) setTested((m) => ({ ...m, [t.id]: r.ok ? { ok: true, text: `Test sent${r.code ? `: it answered ${r.code}` : ""}.` } : { ok: false, text: `The test didn't arrive: ${r.code ? `it answered ${r.code}` : (r.error ?? "no answer")}.` } }));
+                      })
+                    }
+                  >
                     <Send className="size-3.5" /> Test
                   </button>
                   <button type="button" className={btn} aria-expanded={editing === t.id} onClick={() => setEditing(editing === t.id ? null : t.id)}>
@@ -196,6 +212,11 @@ export function NotificationsPanel({ project, projectName, runner, ownOnly = fal
                   </SureButton>
                 </span>
               </div>
+              {tested[t.id] && (
+                <p role="status" className={`mt-1.5 text-[12px] ${tested[t.id].ok ? "text-muted" : "text-danger"}`}>
+                  {tested[t.id].text}
+                </p>
+              )}
               {editing === t.id && (
                 <EditEvents
                   current={t.events}
@@ -233,72 +254,87 @@ export function NotificationsPanel({ project, projectName, runner, ownOnly = fal
           <CopyButton id="secret" text={secret} copied={copied} onCopy={copy} />
         </div>
       )}
-      <form
-        className="flex flex-wrap items-end gap-2 px-5 py-4"
-        onSubmit={(e) => {
-          e.preventDefault();
-          void add();
-        }}
-      >
-        <select value={kind} onChange={(e) => setKind(e.target.value as NotifyTarget["kind"])} aria-label="Kind" className={`${input} w-28 text-[12px]`}>
-          {KINDS.map((k) => (
-            <option key={k.value} value={k.value}>
-              {k.label}
-            </option>
-          ))}
-        </select>
-        {kind === "email" ? (
-          <>
-            <select value={to} onChange={(e) => setTo(e.target.value as NotifyEmailTo)} aria-label="To" className={`${input} w-32 text-[12px]`}>
-              {EMAIL_TO.map((t) => (
-                <option key={t.value} value={t.value}>
-                  {t.label}
-                </option>
-              ))}
-            </select>
-            <p className="min-w-0 flex-1 text-[12px] text-muted">{EMAIL_TO.find((t) => t.value === to)?.hint} Each at their account's address, as the project's members are when it's sent.</p>
-          </>
-        ) : (
-          <>
-            <input
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              placeholder={KINDS.find((k) => k.value === kind)?.placeholder}
-              aria-label={oncall ? "Key" : "URL"}
-              type={oncall ? "password" : "text"}
-              spellCheck={false}
-              autoComplete="off"
-              className={`${input} min-w-0 flex-1 font-mono text-[12px]`}
-            />
-            {oncall && (
-              <select value={region} onChange={(e) => setRegion(e.target.value as "us" | "eu")} aria-label="Region" className={`${input} w-20 text-[12px]`}>
-                <option value="us">US</option>
-                <option value="eu">EU</option>
-              </select>
-            )}
-          </>
-        )}
-        <EventChecks events={events} onChange={setEvents} />
-        <input value={envs} onChange={(e) => setEnvs(e.target.value)} placeholder="every environment" aria-label="Only these environments (comma-separated)" title="Only these environments' events (comma-separated); empty: every environment" spellCheck={false} autoComplete="off" className={`${input} w-44 font-mono text-[12px]`} />
-        {allError && <LoadError what="its services" error={allError} onRetry={() => void loadAll()} className="" />}
-        {all.length > 1 && (
-          <div className="flex flex-wrap gap-x-3 gap-y-1 text-[12px] text-muted" role="group" aria-label="Only these services (none: every one)">
-            {all.map((s) => (
-              <label key={s.id} className="inline-flex items-center gap-1">
-                <input type="checkbox" checked={only.includes(s.id)} onChange={(x) => setOnly((o) => (x.target.checked ? [...o, s.id] : o.filter((v) => v !== s.id)))} />
-                {s.name}
-              </label>
+      {targets && targets.length > 0 && !adding ? (
+        <div className="px-5 py-4">
+          <button type="button" className={btn} onClick={() => setAdding(true)}>
+            <Plus className="size-3.5" /> Add a target
+          </button>
+        </div>
+      ) : (
+        <form
+          className="flex flex-wrap items-end gap-2 px-5 py-4"
+          aria-label="Add a target"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void add();
+          }}
+        >
+          <p className="w-full text-[12px] font-medium text-muted">Add a target</p>
+          <select value={kind} onChange={(e) => setKind(e.target.value as NotifyTarget["kind"])} aria-label="Kind" className={`${input} w-28 text-[12px]`}>
+            {KINDS.map((k) => (
+              <option key={k.value} value={k.value}>
+                {k.label}
+              </option>
             ))}
-          </div>
-        )}
-        <label className="inline-flex items-center gap-1 text-[12px] text-muted" title="Each pull request's preview: its failed deploys and alerts too">
-          <input type="checkbox" checked={previews} onChange={(e) => setPreviews(e.target.checked)} />
-          Include previews
-        </label>
-        <button type="submit" className={primary} disabled={(kind !== "email" && !url.trim()) || !events.length || runner.busy !== null}>
-          Add
-        </button>
-      </form>
+          </select>
+          {kind === "email" ? (
+            <>
+              <select value={to} onChange={(e) => setTo(e.target.value as NotifyEmailTo)} aria-label="To" className={`${input} w-32 text-[12px]`}>
+                {EMAIL_TO.map((t) => (
+                  <option key={t.value} value={t.value}>
+                    {t.label}
+                  </option>
+                ))}
+              </select>
+              <p className="min-w-0 flex-1 text-[12px] text-muted">{EMAIL_TO.find((t) => t.value === to)?.hint} Each at their account's address, as the project's members are when it's sent.</p>
+            </>
+          ) : (
+            <>
+              <input
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                placeholder={KINDS.find((k) => k.value === kind)?.placeholder}
+                aria-label={oncall ? "Key" : "URL"}
+                type={oncall ? "password" : "text"}
+                spellCheck={false}
+                autoComplete="off"
+                className={`${input} min-w-0 flex-1 font-mono text-[12px]`}
+              />
+              {oncall && (
+                <select value={region} onChange={(e) => setRegion(e.target.value as "us" | "eu")} aria-label="Region" className={`${input} w-20 text-[12px]`}>
+                  <option value="us">US</option>
+                  <option value="eu">EU</option>
+                </select>
+              )}
+            </>
+          )}
+          <EventChecks events={events} onChange={setEvents} />
+          <input value={envs} onChange={(e) => setEnvs(e.target.value)} placeholder="every environment" aria-label="Only these environments (comma-separated)" title="Only these environments' events (comma-separated); empty: every environment" spellCheck={false} autoComplete="off" className={`${input} w-44 font-mono text-[12px]`} />
+          {allError && <LoadError what="its services" error={allError} onRetry={() => void loadAll()} className="" />}
+          {all.length > 1 && (
+            <div className="flex flex-wrap gap-x-3 gap-y-1 text-[12px] text-muted" role="group" aria-label="Only these services (none: every one)">
+              {all.map((s) => (
+                <label key={s.id} className="inline-flex items-center gap-1">
+                  <input type="checkbox" checked={only.includes(s.id)} onChange={(x) => setOnly((o) => (x.target.checked ? [...o, s.id] : o.filter((v) => v !== s.id)))} />
+                  {s.name}
+                </label>
+              ))}
+            </div>
+          )}
+          <label className="inline-flex items-center gap-1 text-[12px] text-muted" title="Each pull request's preview: its failed deploys and alerts too">
+            <input type="checkbox" checked={previews} onChange={(e) => setPreviews(e.target.checked)} />
+            Include previews
+          </label>
+          <button type="submit" className={primary} disabled={(kind !== "email" && !url.trim()) || !events.length || runner.busy !== null}>
+            Add target
+          </button>
+          {adding && (
+            <button type="button" className={btn} onClick={() => setAdding(false)}>
+              Cancel
+            </button>
+          )}
+        </form>
+      )}
     </Panel>
   );
 }
@@ -449,7 +485,7 @@ function Deliveries({ project, target }: { project: string; target: string }) {
             <span className="min-w-0 flex-1 truncate text-subtle">{d.error ?? ""}</span>
             <span className="text-subtle">{since(d.at)}</span>
             {d.status !== "pending" && (
-              <button type="button" className="font-sans text-[11.5px] text-muted hover:text-fg" onClick={() => redeliver(d.id)}>
+              <button type="button" className="min-h-6 font-sans text-[11.5px] text-muted hover:text-fg" onClick={() => redeliver(d.id)}>
                 Redeliver
               </button>
             )}
@@ -600,7 +636,7 @@ function HistoryRow({ alert: a }: { alert: OpenAlert }) {
     <li className="text-[13px]">
       <div className="flex flex-wrap items-center gap-2">
         <span className="size-1.5 rounded-full bg-subtle" aria-hidden />
-        <span className="min-w-0 flex-1 truncate">{a.about}</span>
+        <span className="min-w-0 flex-1 break-words">{a.about}</span>
         {a.acked && (
           <span className="inline-flex items-center gap-1 text-[12px] text-muted" title={`Acknowledged ${clock(a.acked.at, true)}`}>
             <Check className="size-3.5" /> {a.acked.by}
@@ -621,18 +657,21 @@ export function AlertRow({ alert: a, busy, onAck }: { alert: OpenAlert; busy: bo
   return (
     <li className="flex flex-wrap items-center gap-2 text-[13px]">
       <span className={`size-1.5 rounded-full ${a.acked ? "bg-subtle" : "bg-danger"}`} aria-hidden />
-      <span className="min-w-0 flex-1 truncate">{a.about}</span>
-      <span className="text-[12px] text-subtle">{since(a.opened_at)}</span>
-      {a.escalated_at !== null && !a.acked && <span className="text-[12px] text-danger">escalated</span>}
-      {a.acked ? (
-        <span className="inline-flex items-center gap-1 text-[12px] text-muted">
-          <Check className="size-3.5" /> {a.acked.by}
-        </span>
-      ) : (
-        <button type="button" className={btn} disabled={busy} onClick={onAck}>
-          Ack
-        </button>
-      )}
+      <span className="min-w-0 flex-1 break-words">{a.about}</span>
+      {/* On a phone, under what fired (beside it, that was three words a line). */}
+      <span className="flex items-center gap-2 max-sm:w-full max-sm:pl-3.5">
+        <span className="text-[12px] text-subtle">{since(a.opened_at)}</span>
+        {a.escalated_at !== null && !a.acked && <span className="text-[12px] text-danger">escalated</span>}
+        {a.acked ? (
+          <span className="inline-flex items-center gap-1 text-[12px] text-muted">
+            <Check className="size-3.5" /> {a.acked.by}
+          </span>
+        ) : (
+          <button type="button" className={btn} disabled={busy} title="Stops its escalation; it stays open until it clears" onClick={onAck}>
+            Acknowledge
+          </button>
+        )}
+      </span>
     </li>
   );
 }

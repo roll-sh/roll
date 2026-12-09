@@ -111,7 +111,7 @@ export function ShareButton({ thread }: { thread: Thread }) {
               <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-1.5">
                 <code className="min-w-0 flex-1 break-all font-mono text-[11.5px] text-fg">{url}</code>
                 <CopyButton id="share" text={url} copied={copied} onCopy={copy} />
-                <a href={shareHref(made.id)} target="_blank" rel="noreferrer" className="p-1 text-subtle hover:text-fg" title="Open" aria-label="Open the share">
+                <a href={shareHref(made.id)} target="_blank" rel="noreferrer" className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg" title="Open" aria-label="Open the share">
                   <ExternalLink className="size-3.5" />
                 </a>
               </div>
@@ -275,7 +275,7 @@ export function ShareLinks({ owner, flush = false }: { owner: string; /** In a s
                     <button onClick={() => void revoke(s.id)} className="rounded px-1.5 py-0.5 text-[12px] text-danger hover:bg-danger/10">
                       Revoke link
                     </button>
-                    <button onClick={() => setConfirm(null)} className="p-1 text-subtle hover:text-fg" aria-label="Keep">
+                    <button onClick={() => setConfirm(null)} className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg" aria-label="Keep">
                       <X className="size-3.5" />
                     </button>
                   </span>

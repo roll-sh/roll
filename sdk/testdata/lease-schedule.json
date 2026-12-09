@@ -1,5 +1,5 @@
 {
-  "about": "When a watch renews a dynamic credential's lease (docs/secrets.md, \"Renewing leases\"). Every implementation's tests read this file: roll-cli (crates/roll-cli/src/secrets/leases.rs) and the six runtime clients. Times are ms. renew: from a lease's end (null: the answer didn't say) and now, the wait before renewing it (null: it has ended, so it isn't renewed). retry: after `failures` failed renewals in a row, with a 429's Retry-After (ms) and the jitter's random number in [0, 1), the wait before trying again (null: it has ended). retryable: whether a renewal that failed with this status (0: no answer) is tried again.",
+  "about": "When a watch renews a dynamic credential's lease (docs/secrets.md, \"Renewing leases\"). Every implementation's tests read this file: roll-cli (crates/roll-cli/src/secrets/leases.rs) and the six runtime clients. Times are ms. renew: from a lease's end (null: the answer didn't say) and now, the wait before renewing it (null: it has ended, so it isn't renewed). retry: after `failures` failed renewals in a row, with a 429's Retry-After (ms) and the jitter's random number in [0, 1), the wait before trying again (null: it has ended). retryable: whether a renewal that failed with this status (0: no answer) is tried again (retry), and whether the watch reads its folder again for a fresh credential instead (reread: the lease can't be renewed, as a GitHub App's, a cloud's or an AWS session's 400, or a 409 for one that has ended or would outlive its 30 days).",
   "renew": [
     { "end": null, "now": 1000000, "in": 600000 },
     { "end": 4600000, "now": 1000000, "in": 2400000 },
@@ -23,14 +23,14 @@
     { "failures": 1, "end": 5000, "now": 5000, "retry_after": null, "random": 0, "in": null }
   ],
   "retryable": [
-    { "status": 0, "retry": true },
-    { "status": 429, "retry": true },
-    { "status": 500, "retry": true },
-    { "status": 503, "retry": true },
-    { "status": 400, "retry": false },
-    { "status": 401, "retry": false },
-    { "status": 403, "retry": false },
-    { "status": 404, "retry": false },
-    { "status": 409, "retry": false }
+    { "status": 0, "retry": true, "reread": false },
+    { "status": 429, "retry": true, "reread": false },
+    { "status": 500, "retry": true, "reread": false },
+    { "status": 503, "retry": true, "reread": false },
+    { "status": 400, "retry": false, "reread": true },
+    { "status": 401, "retry": false, "reread": false },
+    { "status": 403, "retry": false, "reread": false },
+    { "status": 404, "retry": false, "reread": false },
+    { "status": 409, "retry": false, "reread": true }
   ]
 }
