@@ -5166,12 +5166,17 @@ roll completions bash|zsh|fish|powershell
     backoff, well before the lease ends (["Renewing leases"](#renewing-leases)); a restart revokes the ones it replaced once the old command has stopped, and the command's end
     revokes the last ones (best effort, a failure named by the lease's route). `--keep-leases`
     leaves them to their TTL.
-- `roll secrets edit` opens the folder's own keys as a `.env` in `$EDITOR` (a 0600 file under
-  `$XDG_RUNTIME_DIR` when there is one, removed after; vim and emacs started without their swap,
-  backup, undo, viminfo, auto-save and lock files, which would keep values beside it or past a
-  crash; other editors as they're configured) and applies what changed as one change
-  (`import` with `replace`: a removed line deletes its key; linked and personal keys aren't in the
-  file and never deleted). `set KEY --generate N` makes a random value of N letters and digits.
+- `roll secrets edit` opens the folder's own keys as a `.env` in `$EDITOR` (a file only you can
+  open, 0600 or on Windows an access list of you and the Administrators set before its first byte,
+  under `$XDG_RUNTIME_DIR` when there is one, removed after; vim and emacs started without their
+  swap, backup, undo, viminfo, auto-save and lock files, which would keep values beside it or past
+  a crash; other editors as they're configured) and applies what changed as one change: a set for
+  each line changed or added, a delete for each line removed, against what it read (`if_seq`).
+  A key whose value it can't show you (sensitive, or past a rule limited to some keys) isn't in
+  the file and is named in its header ("Not shown, kept as they are"), as linked keys are; edit
+  never sends anything about those, nor about personal keys. The import route's `replace` keeps
+  them too, for any other client and older CLIs (the `…/import` row of the HTTP API).
+  `set KEY --generate N` makes a random value of N letters and digits.
 - `roll run` fetches the resolved values (`…/values`), adds them to the child's environment and
   execs the command. It writes no file, and it fails before running anything if a reference is
   unresolved. Variables already set in the shell keep their value unless `--override` is passed.
@@ -6606,7 +6611,9 @@ Doppler and Infisical come in with their structure, not only their values:
 
 `roll secrets keygen` makes an X25519 key pair (the secret key in a 0600 file, the public key
 printed); `roll secrets backup --to <public key> --out shop.backup` writes the whole project
-(archive version 2):
+(archive version 2) into a file only you can open. An existing file is replaced only with
+`--force`, or when you answer `y` at a terminal: it may be the last good backup, and a new one made
+with the wrong `--to` wouldn't open:
 
 - every environment (with its base, labels, expiry, trust, protection, approvals and age limit),
   its folders, its own keys with their values, comments, tags and links, its imports, folder
@@ -9471,7 +9478,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/changes?before=&limit=` | | `Change[]` newest first (without the changes that only wrote another person's personal values; `keys` never counts those) |
 | `POST /environments/{env}/changes` | `Batch` | 201 `Applied` |
 | `POST /environments/{env}/diff` | `{dotenv} \| {json}, path?` | `{added, changed, same, missing, references, linked}`: a local copy against the folder by fingerprint, names only (`reveal`, audited) |
-| `POST /environments/{env}/import` | `{dotenv \| json, path?, overwrite?, replace?, message?, request?, if_seq?}` (`json`'s array items may say `sensitive: true`: the key gets the tag) | 201 `Applied & {skipped}` or `{request, skipped}` |
+| `POST /environments/{env}/import` | `{dotenv \| json, path?, overwrite?, replace?, message?, request?, if_seq?}` (`json`'s array items may say `sensitive: true`: the key gets the tag; `replace` never deletes a key the caller can't reveal, nor sets one to an empty value: it's named in `kept`, and in a warning) | 201 `Applied & {skipped, kept}` or `{request, skipped, kept}` |
 | `GET /environments/{env}/changes/{seq}?state=` | | `ChangeDetail` (a personal value's item only for its owner; 404 for a change that only wrote another person's; fingerprints only where the caller may reveal the key: `null` in an item, `""` in `state`) |
 | `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?, reason?}` (`reason` required with `bypass`, audited; `bypass` is a standing admin's from their signed-in session or the operator: an elevation 403, any other token or a call through roll's MCP server 403 `needs_session`) | 201 `Applied` (shared keys and the caller's own personal values) |
 | `GET /compare?from=&to=&path=` | | `Compare` |

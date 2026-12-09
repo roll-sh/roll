@@ -1224,8 +1224,27 @@ async fn import_dotenv(State(s): S, Who(c): Who, Path((project, env)): Path<(Str
                 t
             })
         };
+        // A replace never blanks or deletes a key the caller can't reveal (a sensitive one, or past
+        // a rule limited to some keys): whoever wrote the file never saw its value, so `KEY=` (an
+        // older `roll secrets edit`'s) or its absence says nothing about it. Kept, and named in `kept`.
+        let hidden: std::collections::HashSet<&str> = if i.replace {
+            own.iter().filter(|x| (crate::names::sensitive(&x.tags) && !c.runtime) || !c.allows(crate::access::Action::Reveal, &Scope::at(&project, &env, &path).key(&x.key))).map(|x| x.key.as_str()).collect()
+        } else {
+            Default::default()
+        };
+        let mut kept: Vec<String> = vec![];
         let removed: Vec<Op> = if i.replace {
-            own.iter().filter(|x| x.link.is_none() && !in_file.contains(&x.key)).map(|x| Op::Delete { key: x.key.clone(), kind: None, path: None, if_version: None, retire_now: false }).collect()
+            own.iter()
+                .filter(|x| x.link.is_none() && !in_file.contains(&x.key))
+                .filter(|x| {
+                    let hide = hidden.contains(x.key.as_str());
+                    if hide {
+                        kept.push(x.key.clone());
+                    }
+                    !hide
+                })
+                .map(|x| Op::Delete { key: x.key.clone(), kind: None, path: None, if_version: None, retire_now: false })
+                .collect()
         } else {
             vec![]
         };
@@ -1234,6 +1253,10 @@ async fn import_dotenv(State(s): S, Who(c): Who, Path((project, env)): Path<(Str
         let ops: Vec<Op> = entries
             .into_iter()
             .filter(|e| {
+                if hidden.contains(e.key.as_str()) && e.value.expose().is_empty() {
+                    kept.push(e.key.clone());
+                    return false;
+                }
                 let keep = overwrite || !existing.contains(&e.key);
                 if !keep {
                     skipped.push(e.key.clone());
@@ -1253,14 +1276,19 @@ async fn import_dotenv(State(s): S, Who(c): Who, Path((project, env)): Path<(Str
             })
             .chain(removed)
             .collect();
+        kept.sort();
         let message = i.message.or_else(|| Some("imported a .env file".into()));
         let b = Batch { path: Some(path), message, ops, if_seq: i.if_seq, confirm: None };
         if i.request {
             let r = s.open_request(&project, &env, b, &c)?;
-            return Ok(json!({ "request": r, "skipped": skipped }));
+            return Ok(json!({ "request": r, "skipped": skipped, "kept": kept }));
         }
         let a = s.batch_via(&project, &env, b, crate::write::Via::Import, &c)?;
-        Ok(json!({ "change": a.change, "items": a.items, "warnings": a.warnings, "skipped": skipped }))
+        let mut warnings = a.warnings;
+        if !kept.is_empty() {
+            warnings.push(format!("kept as they are, since you can't reveal them: {}", kept.join(", ")));
+        }
+        Ok(json!({ "change": a.change, "items": a.items, "warnings": warnings, "skipped": skipped, "kept": kept }))
     })
     .await?;
     Ok(created(v))
