@@ -30,7 +30,7 @@ export function ShrinkButton({ view }: { view: PanelView }) {
   const navigate = useNavigate();
   const here = useLocation({ select: (l) => l.pathname + (l.searchStr ?? "") });
   return (
-    <button type="button" onClick={() => shrinkTeammate(view, here, (href) => void navigate({ href }))} title="Back into the panel beside the page" className={ghost}>
+    <button type="button" onClick={() => shrinkTeammate(view, here, (href) => void navigate({ href }))} aria-label="Shrink" title="Back into the panel beside the page" className={ghost}>
       <Minimize2 className="size-3.5" />
       <span className="max-sm:hidden">Shrink</span>
     </button>

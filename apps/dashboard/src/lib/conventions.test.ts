@@ -137,6 +137,31 @@ it("requests to roll's API check their path (apiUrl), so an id from an address c
   expect(found, "Build the URL with `apiUrl(path)` from lib/roll-api (it refuses a `.`/`..` segment), not `${ROLL_API}${…}`.").toEqual([]);
 });
 
+// A control whose only words hide on a phone (`max-sm:hidden`) has no name there: a screen reader
+// says "button". It needs an `aria-label` (axe's button-name and link-name at 390 px).
+it("a control whose words hide on a phone keeps a name there", () => {
+  const found: string[] = [];
+  for (const { rel, src } of files) {
+    const s = ts.createSourceFile(rel, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    walk(s, (n) => {
+      if (!ts.isJsxElement(n)) return;
+      const tag = n.openingElement.tagName.getText(s);
+      if (!["button", "a", "Link"].includes(tag)) return;
+      if (n.openingElement.attributes.properties.some((p) => ts.isJsxAttribute(p) && ["aria-label", "aria-labelledby"].includes(p.name.getText(s)))) return;
+      let hidden = 0;
+      let named = false;
+      for (const c of n.children) {
+        if (ts.isJsxText(c)) named ||= c.text.trim() !== "";
+        else if (ts.isJsxSelfClosingElement(c)) continue; // an icon
+        else if (ts.isJsxElement(c) && c.openingElement.tagName.getText(s) === "span" && /max-sm:hidden/.test(c.openingElement.getText(s)) && !/sr-only/.test(c.openingElement.getText(s))) hidden++;
+        else named = true;
+      }
+      if (hidden && !named) found.push(`${rel}:${line(s, n)}`);
+    });
+  }
+  expect(found, "Give it an aria-label: its words are hidden under 640 px, and an icon alone names nothing.").toEqual([]);
+});
+
 it("hovers and selections use the foreground colour, which shows in light mode too", () => {
   const found = files.flatMap((f) => (f.src.match(/\bbg-white\/\[[^\]]+\]/g) ?? []).map((m) => `${f.rel}: ${m}`));
   expect(found, "`bg-white/[…]` is white on white in light mode: use `bg-fg/[…]` (the same alpha reads the same in dark).").toEqual([]);
