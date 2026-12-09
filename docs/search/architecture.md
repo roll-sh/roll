@@ -114,19 +114,23 @@ server.
 
    Searches stay ahead of bulk work on a busy node the way Elasticsearch's separate `search` and
    `write` pools keep them apart: `_bulk` runs off the reactor's workers (as searches do), and
-   writes hold at most half of the node's running slots (`NodeConfig::max_running`, `2 × cores`
-   in all). A write takes a share of the writes' half before its running slot; searches and
-   everything else may use any free slot. So a node indexing as fast as its clients send
+   writes hold at most a quarter of the node's running slots (`NodeConfig::max_running`,
+   `2 × cores` in all, so `cores / 2` writes at once). A write takes one of the writes' slots
+   before its running slot; searches and everything else may use any free slot. So a node indexing as fast as its clients send
    neither stalls a search's request nor makes it wait for writes' turns, and writes can't take
    the whole node (docs/benchmarks/search.md, "Searches ahead of bulk").
 
    **Thread pools on a shared node.** A cluster on the fleet reports one processor
    (`allocated_processors` 1, synthetic node stats), and its `search`, `get` and `analyze` pools
    are sized for it as Elasticsearch sizes them. Its `write` pool is sized for the writes' share
-   of the node's slots instead (`ClusterConfig::write_processors`, `cores` on a node of
-   `2 × cores` slots), so writes are work-conserving: a cluster alone indexes on the node's idle
-   CPU, and when several write, the writes' `FairScheduler` hands out the share round-robin by
-   cluster, so each gets an even part. CPU is metered per request, so a tenant pays for what it
+   of the node's slots instead (`ClusterConfig::write_processors`, `cores / 2`), so writes are
+   work-conserving: a cluster alone indexes on the node's idle CPU, and when several write, the
+   writes' `FairScheduler` hands the share out round-robin by cluster, so each gets an even part.
+   The share is `cores / 2`, not `cores`, because a write keeps more than one hardware thread
+   busy (its own, its preparation fanned out on the shared pool, the refreshes and merges it
+   causes): measured, four tenants with one write each already kept 7.7 of 8 threads busy, and
+   letting writes take `cores` slots only queued more of them on the CPU in front of searches
+   (the probe's p50 went from about 11 to 17-27 ms, for no more documents). CPU is metered per request, so a tenant pays for what it
    uses. `_cat/thread_pool` and `_nodes` report the write pool's real size, which can exceed the
    one processor the node reports (Elasticsearch caps `thread_pool.write.size` at processors +
    1; roll's pools gate requests rather than own threads). `thread_pool.write.size` still

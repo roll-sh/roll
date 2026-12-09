@@ -1,7 +1,7 @@
 //! A noisy tenant can't starve a quiet one: requests run in node-wide slots granted
 //! round-robin across clusters, and each tenant's own budgets (in flight, rate, bytes) turn its
-//! excess away with 429. Writes hold at most half the slots, so searches never queue behind
-//! the node's bulk work.
+//! excess away with 429. Writes hold at most a quarter of the slots, so searches never queue
+//! behind the node's bulk work, and one tenant alone may hold all of those.
 
 // Spawned tasks hold the node's request futures, which hold reqwest's HTTP/2 client state (h2,
 // on in builds with crates that enable it); their `Send` proof nests past the default 128.
@@ -137,7 +137,7 @@ async fn searches_never_wait_behind_the_nodes_writes() {
 /// (docs/benchmarks/search.md, "Writes on idle CPU").
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tenant_alone_writes_on_the_whole_write_share() {
-    let t = start(NodeConfig { max_running: 8, ..NodeConfig::default() }, ListenOptions::default()).await;
+    let t = start(NodeConfig { max_running: 16, ..NodeConfig::default() }, ListenOptions::default()).await;
     let auth = basic("c1", "pw1");
     let json = ("Content-Type", "application/x-ndjson");
     let body = bulk(2000, 0);
