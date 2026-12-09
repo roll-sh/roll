@@ -540,34 +540,29 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Titles that name what's open.** A tab says "Project · roll", "Redis · roll", "Storage · roll",
-   "Search · roll" and "Account · roll" whatever it shows; Linear's and Vercel's say the issue or
-   the deployment ("cache · Redis · roll", "shop · roll"). With ten tabs open, history or a bookmark,
-   roll's can't be told apart. A resource's page and a project's take their name from what they
-   loaded, with the product after it.
-2. **Previews' copies aren't stray resources.** Home's "Not in a project" listed 27 resources, almost
-   all a preview's own copies (`pv-kvqrqrijpbcy…`), and they count in "Resources 37" and the running
-   and asleep totals. Vercel keeps a preview's deployments under its project. Group them under their
-   preview (or leave them out of Home's counts), with a way to their preview.
-3. **A resource's page keeps its project.** Redis's page says "Redis / cache", with no way back to
+1. **A resource's page keeps its project.** Redis's page says "Redis / cache", with no way back to
    the project it sits in, and its sidebar doesn't show which project is open. The project is the
    frame people work in (Vercel's project, Railway's canvas): its name in the crumb, its row lit.
-4. Smaller ones, each a few lines:
+2. **The last strays are copies too.** Home's 11 left are previews' copies of a stream, queue vhosts
+   and tasks tenants. `GET /v1/streams` leaves out the `branch_of` a stream's own answer has, and
+   queue vhosts and tasks tenants say no parent: each product's list saying what a copy branched
+   from (streams, queues and tasks threads; the dashboard reads it as `parent`, #2184).
+3. Smaller ones, each a few lines:
    - The changes list's empty state says "Open one by pushing a branch, or POST …/changes" (the API
      in a person's hint; `roll push`'s words instead).
    - The Account page is a narrow panel in the middle of an empty content area (pages fill it).
    - The tasks overview shows the operator's "AWS cost estimate" (Fargate nodes) on a product page.
    - An idle debug rolld with every product on reached 6.9 GB: measure it the next time one is up
      for a drive, and file it with whichever product holds the memory.
-5. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+4. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-6. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+5. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-7. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+6. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
@@ -1020,6 +1015,14 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
 - The e2e rolld left up after that drive spun for 21 hours at 3+ cores (6.9 GB over its unit's 6 GB
   `MemoryHigh`, the kernel reclaiming nonstop) and starved every thread's builds until the watchdog
   caught it. It's stopped at the end of each drive now.
+- Tabs name what's open: "shop · roll", "Previews · shop · roll", "cache · Redis · roll",
+  "assets · Storage · roll", "catalog · Search · roll", "clicks · Streams · roll". A bucket's route
+  says it from its address; the rest set it once their data is in (`lib/use-title.ts`), held over
+  the router's own title while the page is up (it writes it again whenever a loader settles: a
+  deferred set lost to the project's Logs tab), and let go on leaving (#2183).
+- Home's "Not in a project" listed 27 resources, almost all previews' copies of the project's
+  databases and buckets. A branch whose parent (or its parent's) a project holds is counted, not
+  listed ("16 of them are branches of your projects' resources"): 11 left (#2184).
 - Read and nothing to change: roll CI's follow-up (an outside reporter's link http(s) only, why a
   log is incomplete), access's checkup saying when its scan looked (#2084), and the cut-off naming
   code tokens and machine links (#2093).
