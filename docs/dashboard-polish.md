@@ -313,6 +313,11 @@ the agents' header pieces counted above, and the products' clients that Home's r
 - **The figures (`Stats`) wrap instead of clipping** below `sm`: two share a row at 390 px, and a
   word value ("scaled to zero") or its sub-line ("wakes on the first connection") was cut off with
   no tooltip. The value is 18 px there (20 px from `sm`) and both lines wrap.
+- **A service's deployments read on a phone** (#2206): each row's figures broke inside phrases
+  ("ready / in / 2.3 s") in the column beside its buttons. They're one line that wraps between
+  figures, and below 640 px the buttons go under the row. Its addresses and a deployment's message
+  are 24 px targets. Driven on a real nginx service: Roll back's two-step works at 390 px, and so
+  does a preview note's reply.
 
 ## Keys (`components/go-keys.tsx`)
 
@@ -540,9 +545,10 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A service on a phone.** A service's page and its rollback on a phone, and the services list:
-   the e2e rolld runs without roll apps, so this needs the apps product on (`ROLL_PRODUCTS` with
-   `apps`, a service deployed through `roll apps`).
+1. **A service's alerts, end to end.** Set one, make it fire, see it on the service, acknowledge
+   it from its message's link (`/app/apps/alerts`), silence the environment, and see it resolve,
+   on a desktop and a phone (Vercel's and Better Stack's alerts are the bar). A log alert fires
+   on demand: a pattern nginx prints, then requests. `pv-restart-apps.sh` turns roll apps on.
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
