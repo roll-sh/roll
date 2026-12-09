@@ -1,7 +1,7 @@
 /** Client for the rolld control-plane API (Postgres: crates/pg-control/src/api.rs; streams: crates/stream-broker/src/http; Redis: redis-api.ts). */
 
 import { apiPath } from "./api-path";
-import { operatorHeaders, requestSignIn, withSession } from "./code-token";
+import { operatorHeaders, requestSignIn, withSession, readyToWrite } from "./code-token";
 import { startEarly, viaEarly } from "./prefetch";
 import { withReauth } from "./reauth";
 import { reaching } from "./reach";
@@ -188,6 +188,7 @@ async function callOnce<T>(method: string, path: string, body?: unknown, headers
 /** `quiet`: a 401 doesn't ask for sign-in (a GET started early); `background` also keeps a 403
  *  from offering more access (`callQuiet`). */
 async function answerOnce<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>, quiet = false, background = false): Promise<{ data: T; res: Response }> {
+  await readyToWrite(method);
   let res: Response;
   try {
     res = await reaching(fetch(

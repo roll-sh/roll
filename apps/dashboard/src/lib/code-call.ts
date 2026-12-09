@@ -6,7 +6,7 @@
  */
 
 import { apiPath } from "./api-path";
-import { withSession } from "./code-token";
+import { withSession, readyToWrite } from "./code-token";
 import { startEarly, viaEarly } from "./prefetch";
 import { reaching } from "./reach";
 
@@ -31,6 +31,7 @@ export function codeCall(base: string, token?: string | (() => string | undefine
   };
   const request = async (method: string, path: string, body?: unknown): Promise<Response> => {
     await before?.();
+    await readyToWrite(method);
     const headers: Record<string, string> = auth();
     if (body !== undefined) headers["content-type"] = "application/json";
     return reaching(fetch(
