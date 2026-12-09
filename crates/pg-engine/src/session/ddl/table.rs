@@ -4210,29 +4210,6 @@ impl Ddl<'_, '_> {
 
     // ── CREATE TABLE AS / SELECT INTO / CREATE MATERIALIZED VIEW ──
 
-    /// The rows of a utility statement's query (CREATE TABLE AS, SELECT INTO, a materialized
-    /// view's creation and refresh), run as the executor runs any query: its Gathers start
-    /// (`parallel_part::start`), their workers seen by other backends while it runs and each
-    /// one's scans of the parts counted. Run without it, a Parallel Seq Scan under a Gather of
-    /// two workers counted one scan of its table in pg_stat_user_tables where PostgreSQL's
-    /// leader and workers count three. (pg_stat_statements counts no workers for a utility
-    /// statement.)
-    pub(super) fn run_query(&mut self, bq: &crate::sql::binder::BoundQuery) -> Result<Vec<crate::exec::Row>> {
-        let alone = self.ctx.sess.settings.borrow().workers_alone();
-        let mut workers = 0i64;
-        let _launched = crate::exec::parallel_part::start(
-            &bq.plan,
-            &bq.perms.locks,
-            self.ctx,
-            false,
-            alone,
-            &mut workers,
-            &bq.gathers,
-            &bq.found,
-        );
-        collect(&bq.plan, self.ctx, None)
-    }
-
     pub(super) fn create_table_as(&mut self, s: &pb::CreateTableAsStmt) -> Result<String> {
         let into = s.into.as_ref().unwrap();
         let rv = into.rel.as_ref().unwrap();
@@ -4410,11 +4387,11 @@ impl Ddl<'_, '_> {
         } else if matview {
             // (A security-restricted operation: RestrictSearchPath.)
             let level = self.ctx.sess.settings.borrow_mut().restrict_search_path();
-            let r = self.run_query(&bq);
+            let r = collect(&bq.plan, self.ctx, None);
             self.ctx.sess.settings.borrow_mut().pop_restricted(level);
             r?
         } else {
-            self.run_query(&bq)?
+            collect(&bq.plan, self.ctx, None)?
         };
         let n = rows.len();
         let tag = if into.skip_data && !s.is_select_into {

@@ -1671,7 +1671,7 @@ impl Ddl<'_, '_> {
             let node = ast::parse_stmt(&v.query)?;
             let mut b = self.binder();
             let bq = b.bind_statement(&node)?;
-            self.run_query(&bq)?
+            crate::exec::collect(&bq.plan, self.ctx, None)?
                 .into_iter()
                 .map(|mut r| {
                     r.truncate(n);
