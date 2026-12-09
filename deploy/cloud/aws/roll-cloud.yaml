@@ -531,6 +531,29 @@ Resources:
         BlockPublicPolicy: true
         IgnorePublicAcls: true
         RestrictPublicBuckets: true
+  # The deploy build's compiler cache (deploy.sh build: sccache objects under sccache/), so a build
+  # compiles only the crates a commit changed. Nothing in it is needed: an object it lacks is
+  # compiled again. Never customer data, so S3's own encryption, not the stack's key.
+  BuildCacheBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub roll-cloud-build-cache-${AWS::AccountId}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      LifecycleConfiguration:
+        Rules:
+          - Id: cache-14-days
+            Status: Enabled
+            ExpirationInDays: 14
+          - Id: abandoned-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
   DataBucketPolicy:
     Type: AWS::S3::BucketPolicy
     Properties:
@@ -2146,6 +2169,15 @@ Resources:
                 Action: [kms:GenerateDataKey, kms:Decrypt]
                 Resource: !GetAtt Key.Arn
                 Condition: { StringEquals: { kms:ViaService: !Sub "s3.${AWS::Region}.amazonaws.com" } }
+              # The build's compiler cache (deploy.sh build).
+              - Sid: BuildCache
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub "${BuildCacheBucket.Arn}/sccache/*"
+              - Sid: BuildCacheList
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt BuildCacheBucket.Arn
               - Sid: Watch
                 Effect: Allow
                 Action: [cloudwatch:DescribeAlarms, cloudwatch:GetMetricData]
@@ -2177,6 +2209,8 @@ Outputs:
     Value: !Join [",", [!Ref Eip1, !Ref Eip2, !Ref Eip3]]
   DataBucket:
     Value: !Ref DataBucket
+  BuildCacheBucket:
+    Value: !Ref BuildCacheBucket
   ClusterTable:
     Value: !Ref ClusterTable
   RepositoryUri:

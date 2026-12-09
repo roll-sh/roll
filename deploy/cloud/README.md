@@ -66,6 +66,14 @@
   wait out instances without a node or settle the canary first.
 - **Later:** roll apps on the fleet needs stack resources of its own (docs/apps/README.md, "On the
   fleet").
+- **Builds took 29 minutes whatever changed** (2026-12-09, 4b5ed8475): roll's other crates 7
+  minutes, then 16.5 on rolld's link, thin LTO over the whole 1.7M-line binary, then 2.5 exporting
+  the image and its cache. Now the `fleet` profile has no LTO, and `deploy.sh build` compiles rolld
+  outside Docker with sccache, its objects in the stack's `BuildCacheBucket`, so a build compiles
+  only the crates a commit changed and those depending on them; the image takes that binary
+  (`rolld-prebuilt`). A commit that changes nothing the image is built from (docs, workflows) gets
+  the last image that did (`inputs-<hash>` in ECR) and deploys nothing (`deploy.sh unchanged`).
+  Needs the stack update that adds the bucket; until then `build` compiles without the cache.
 - **Builds OOM-killed** (2026-12-01, 84c3d7624 and d84eac2af, issue #1561): rustc compiling
   rolld itself as one codegen unit (release's `codegen-units = 1`, thin LTO) outgrew the 16 GB
   arm64 runner and was SIGKILLed about 10 minutes into that crate (`ResourceExhausted`, exit 102);
@@ -401,6 +409,10 @@ for the capacity provider's spare instance, then a minute a node). A swap keeps 
    CQL and AMQP clients' connections to the old one close gracefully and reconnect, as on a drain.
 4. `deploy.sh` watches the deploy alarms for `WATCH_SECONDS` (300). Any alarm, a stopped node or
    a failure on the way writes the record back: each node swaps back to the build it kept on disk.
+
+A build is named by the commit its image was built from (`ROLL_COMMIT`, which `/v1/info`
+reports), not the tag: a commit that changed nothing the image is built from gets the last
+image's tag too, and swapping to it is a no-op.
 
 The build that runs only ever comes from roll's own image: the deploy role alone may write
 `releases/` and `fleet/release.json` (the bucket's policy denies the nodes' role), and every node

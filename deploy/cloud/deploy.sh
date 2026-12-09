@@ -2,9 +2,13 @@
 # Builds, ships and rolls back the roll cloud fleet (deploy/cloud/README.md). The deploy workflow
 # (.github/workflows/deploy.yml) runs it; so can you, with AWS credentials for the stack.
 #
+#   deploy.sh build           build rolld and roll-fetch here (an arm64 Linux host), with the
+#                             compiler cache in the stack's build cache bucket, for `push`
 #   deploy.sh push [tag]      build the image for linux/arm64 and push it to ECR (default tag:
-#                             the commit; skipped if it's there already), then its dashboard
-#                             assets to the bucket
+#                             the commit; skipped if it's there already, and a commit that changed
+#                             nothing the image is built from gets the last image that did), then
+#                             its dashboard assets to the bucket
+#   deploy.sh unchanged [tag] exit 0 when the fleet already runs tag's image: nothing to deploy
 #   deploy.sh deploy [tag]    a swap when it can (deploy/cloud/README.md, "Swaps"): every node
 #                             starts the new build beside the old one, they all switch, and the
 #                             alarms are watched for WATCH_SECONDS; any failure or alarm swaps
@@ -66,6 +70,7 @@ outputs() {
   SUPPLIED=$(out SuppliedSecrets)
   NODE_LOGS=$(out NodeLogGroup)
   BUCKET=$(out DataBucket)
+  BUILD_CACHE=$(out BuildCacheBucket)
   [ -n "$CLUSTER" ] && [ -n "$REPO" ] || die "stack $STACK has no outputs (is it created?)"
 }
 
@@ -148,15 +153,37 @@ ensure_assets() {
 # On a stack whose nodes run under `rolld supervise` (the task definition sets ROLL_SWAP_SOURCE),
 # a deploy keeps the tasks: every node starts the new build beside the one serving, on the same
 # sockets, and once every node's is ready the old ones hand over. fleet/release.json says what the
-# fleet runs: {"image": <the task definition's image tag>, "serve": <tag>, "next": <tag>}, read
-# by the supervisors of that image only; each node reports to fleet/nodes/<instance>/. A build's
-# files are in releases/<tag>/, taken from its image in ECR and checked by every node against
-# the manifest, written last. Only the deploy role writes either (the bucket's policy).
+# fleet runs: {"image": <the tasks' image's build>, "serve": <build>, "next": <build>}, read by
+# the supervisors of that image only; each node reports to fleet/nodes/<instance>/. A build is
+# the commit its image was built from (its ROLL_COMMIT: `push` gives an image a later commit's tag
+# too when that commit changed nothing it's built from). A build's files are in
+# releases/<build>/, taken from its image in ECR and checked by every node against the manifest,
+# written last. Only the deploy role writes either (the bucket's policy).
 RELEASES_PREFIX=releases/
 RECORD_KEY=fleet/release.json
 
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 tag_of() { local image; image=$(image_of "$1"); echo "${image##*:}"; }
+
+# Image tag $1's environment (its config's Env, as JSON).
+image_env() {
+  local out
+  out=$(docker buildx imagetools inspect "$REPO:$1" --format '{{json .Image}}' 2>/dev/null) ||
+    { ecr_login && out=$(docker buildx imagetools inspect "$REPO:$1" --format '{{json .Image}}'); } || return 1
+  jq -c '(if .config then . else (.["linux/arm64"] // (to_entries[0].value)) end).config.Env // []' <<<"$out"
+}
+
+# The build image tag $1 carries: the commit it was built from (ROLL_COMMIT), what its supervisor
+# reports and the record names.
+build_of() {
+  local env commit
+  env=$(image_env "$1") || die "can't read $REPO:$1's environment"
+  commit=$(jq -r 'map(select(startswith("ROLL_COMMIT=")))[0] // "" | sub("^ROLL_COMMIT="; "")' <<<"$env")
+  echo "${commit:-$1}"
+}
+
+# The build of task definition $1's image.
+td_build() { build_of "$(tag_of "$1")"; }
 
 # Whether task definition $1's two containers run under the supervisor.
 swaps_on() {
@@ -179,7 +206,7 @@ write_record() {
 # the image's own.
 serving_of() {
   local image rec
-  image=$(tag_of "$1")
+  image=$(td_build "$1")
   rec=$(record)
   if [ -n "$rec" ] && [ "$(jq -r '.image' <<<"$rec")" = "$image" ]; then
     jq -r '.serve' <<<"$rec"
@@ -188,29 +215,29 @@ serving_of() {
   fi
 }
 
-# Image tag $1's build as a release (printing its manifest): rolld and the dashboard as the image
+# Image tag $1's build as a release (printing its manifest, whose `tag` is the build): rolld and the dashboard as the image
 # has them, their sha256s, the swap protocol rolld speaks (none: a build from before swaps, never
 # swapped to), and its base: what the image gives them that a swap doesn't change (OS packages,
 # node, the entrypoint, the health check, the environment). Two builds on different bases never
 # swap: deploy replaces the tasks. Every step checks itself: callers test it (`|| …`), which
 # turns off `set -e` inside.
 ensure_release() {
-  local tag=$1 tmp manifest protocol env made base
+  local image=$1 tag tmp manifest protocol env made base
+  env=$(image_env "$image") || return 1
+  tag=$(jq -r 'map(select(startswith("ROLL_COMMIT=")))[0] // "" | sub("^ROLL_COMMIT="; "")' <<<"$env")
+  tag=${tag:-$image}
   if manifest=$(aws s3 cp --only-show-errors "s3://$BUCKET/$RELEASES_PREFIX$tag/manifest.json" - 2>/dev/null) && [ -n "$manifest" ]; then
     printf '%s\n' "$manifest"
     return 0
   fi
-  ecr_login || return 1
   tmp=$(mktemp -d)
-  printf '%s\n' "FROM $REPO:$tag AS image" 'FROM scratch' \
+  printf '%s\n' "FROM $REPO:$image AS image" 'FROM scratch' \
     'COPY --from=image /usr/local/bin/rolld /usr/local/bin/roll-cloud-entrypoint /usr/local/bin/roll-health /usr/local/bin/node /bin/' \
     'COPY --from=image /var/lib/dpkg/status /etc/roll/rds-global-bundle.pem /base/' \
     'COPY --from=image /opt/roll/dashboard /dashboard' |
     docker buildx build "${BUILDER[@]}" --quiet --platform linux/arm64 --output "type=local,dest=$tmp/image" - >/dev/null || return 1
   [ -s "$tmp/image/bin/rolld" ] && [ -s "$tmp/image/dashboard/server.mjs" ] || return 1
   protocol=$(LC_ALL=C grep -aoE 'roll-swap-protocol-[0-9]+' "$tmp/image/bin/rolld" | head -n1 || true)
-  env=$(docker buildx imagetools inspect "$REPO:$tag" --format '{{json .Image}}' |
-    jq -c '(if .config then . else (.["linux/arm64"] // (to_entries[0].value)) end).config.Env // []') || return 1
   made=$(jq -r 'map(select(startswith("ROLL_COMMITTED_AT=")))[0] // "" | sub("^ROLL_COMMITTED_AT="; "")' <<<"$env")
   base=$({
     jq -c 'map(select(startswith("ROLL_COMMIT=") or startswith("ROLL_COMMITTED_AT=") | not)) | sort' <<<"$env"
@@ -322,13 +349,13 @@ wait_nodes() {
   done
 }
 
-# Deploys image tag $2 onto the nodes of task definition $1 without replacing them: stage on
-# every node, then serve, then watch the alarms for WATCH_SECONDS (any one in ALARM swaps back).
+# Deploys build $2 onto the nodes of task definition $1 without replacing them: stage on every
+# node, then serve, then watch the alarms for WATCH_SECONDS (any one in ALARM swaps back).
 # Status 3: a node hasn't the memory for a second process (nothing changed; replace the tasks).
 # Called as `deploy_swap … || rc=$?`, so `set -e` is off inside: every step checks itself.
 deploy_swap() {
   local td=$1 tag=$2 image live rc=0
-  image=$(tag_of "$td")
+  image=$(td_build "$td")
   live=$(serving_of "$td")
   log "swap: starting $tag beside $live on every node"
   write_record "$image" "$live" "$tag" || die "couldn't write fleet/release.json"
@@ -354,13 +381,77 @@ deploy_swap() {
   prune_releases || log "couldn't prune old releases"
 }
 
+# ── build ──
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+PREBUILT=$ROOT/deploy/cloud/.prebuilt
+
+# rolld and roll-fetch for the image, built outside Docker so the compiler cache (sccache, objects
+# in s3://<BuildCacheBucket>/sccache/) carries every crate a commit didn't change from the last
+# build: a build compiles what changed and what depends on it, then links. The image's
+# `rolld-prebuilt` stage takes them (Dockerfile). Linked with mold. Needs an arm64 Linux host with
+# Rust, libclang, mold and sccache (the deploy workflow's build job sets them up).
+cmd_build() {
+  outputs
+  local tag
+  tag=$(default_tag)
+  if image_exists "$tag" || image_exists "inputs-$(inputs_of "$tag")"; then
+    log "an image of $tag's build inputs is in ECR already: nothing to build"
+    return 0
+  fi
+  [ "$(uname -s)/$(uname -m)" = Linux/aarch64 ] || die "build runs on an arm64 Linux host (the fleet's); elsewhere push builds in Docker"
+  if command -v sccache >/dev/null && [ -n "$BUILD_CACHE" ]; then
+    export RUSTC_WRAPPER=sccache SCCACHE_BUCKET=$BUILD_CACHE SCCACHE_REGION=$AWS_REGION SCCACHE_S3_KEY_PREFIX=sccache/
+    # The cache unreachable: compile without it, never fail the build.
+    export SCCACHE_IGNORE_SERVER_IO_ERROR=1
+    sccache --stop-server >/dev/null 2>&1 || true
+    sccache --start-server
+  else
+    log "no compiler cache (sccache, or the stack's BuildCacheBucket, is missing): building everything"
+  fi
+  export CARGO_INCREMENTAL=0 RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-fuse-ld=mold"
+  local jobs=()
+  [ -z "${CARGO_BUILD_JOBS:-}" ] || jobs=(-j "$CARGO_BUILD_JOBS")
+  log "building rolld and roll-fetch (fleet profile)"
+  (cd "$ROOT" && cargo build --locked "${jobs[@]}" --profile fleet -p rolld --bin rolld -p roll-fetch --bin roll-fetch)
+  [ -z "${RUSTC_WRAPPER:-}" ] || sccache --show-stats >&2 || true
+  rm -rf "$PREBUILT" && mkdir -p "$PREBUILT"
+  cp "$ROOT/target/fleet/rolld" "$ROOT/target/fleet/roll-fetch" "$PREBUILT/"
+  strip --strip-debug "$PREBUILT/rolld" "$PREBUILT/roll-fetch"
+  log "built: $(du -h "$PREBUILT/rolld" | cut -f1) rolld; needs $(readelf -d "$PREBUILT/rolld" | awk '/NEEDED/ { gsub(/[][]/, "", $5); printf "%s ", $5 }')"
+}
+
 # ── push ──
+# What the image is built from at commit $1: its build context (Dockerfile.dockerignore) and the
+# Dockerfile. A commit that changed none of it (docs, workflows, other tools) gets the image of the
+# last commit that did, and then deploys nothing (`unchanged`). Its ROLL_COMMIT stays that commit.
+INPUTS=(Cargo.toml Cargo.lock crates vendor package.json pnpm-lock.yaml pnpm-workspace.yaml packages apps/dashboard
+  deploy/cloud/Dockerfile deploy/cloud/Dockerfile.dockerignore deploy/cloud/entrypoint.sh deploy/cloud/health.sh)
+inputs_of() { git -C "$ROOT" ls-tree "$1" -- "${INPUTS[@]}" | sha256sum | cut -c1-40; }
+
+# Tag image $1 as $2 too (the same manifest, a new immutable tag).
+tag_image() {
+  local manifest
+  manifest=$(aws ecr batch-get-image --repository-name "${REPO#*/}" --image-ids "imageTag=$1" --query 'images[0].imageManifest' --output text)
+  aws ecr put-image --repository-name "${REPO#*/}" --image-tag "$2" --image-manifest "$manifest" >/dev/null
+}
+
+digest_of() { aws ecr describe-images --repository-name "${REPO#*/}" --image-ids "imageTag=$1" --query 'imageDetails[0].imageDigest' --output text 2>/dev/null; }
+
 cmd_push() {
   outputs
   local tag=${1:-$(default_tag)} live
   live=$(task_def_of "$SERVICE")
   if image_exists "$tag"; then
     log "$REPO:$tag is already in ECR"
+    ensure_assets "$tag" "$live"
+    return 0
+  fi
+  local key
+  key=inputs-$(inputs_of "$tag")
+  if image_exists "$key"; then
+    log "$tag changed nothing the image is built from: $REPO:$tag is $key"
+    tag_image "$key" "$tag"
+    image_exists "fetch-$key" && tag_image "fetch-$key" "fetch-$tag"
     ensure_assets "$tag" "$live"
     return 0
   fi
@@ -372,8 +463,12 @@ cmd_push() {
   fi
   local jobs=()
   [ -z "${CARGO_BUILD_JOBS:-}" ] || jobs=(--build-arg "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS")
-  local root
-  root=$(cd "$(dirname "$0")/../.." && pwd)
+  local root=$ROOT stage=()
+  # rolld from `deploy.sh build` when it ran (the workflow), else built in Docker.
+  if [ -x "$PREBUILT/rolld" ] && [ -x "$PREBUILT/roll-fetch" ]; then
+    stage=(--build-arg ROLLD_STAGE=rolld-prebuilt)
+    log "using the rolld built outside Docker ($PREBUILT)"
+  fi
   # What's deployed, for GET /v1/info (and the footer): the commit and when it was made.
   local made
   made=$(git -C "$root" show -s --format=%cI "$tag" 2>/dev/null || true)
@@ -386,21 +481,21 @@ cmd_push() {
     log "no dashboard-assets image yet: this build carries its own assets only"
   fi
   log "building $REPO:$tag (linux/arm64)"
-  docker buildx build "${BUILDER[@]}" "${jobs[@]}" "${history[@]}" --platform linux/arm64 \
+  docker buildx build "${BUILDER[@]}" "${jobs[@]}" "${history[@]}" "${stage[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" \
     --build-arg "ROLL_COMMIT=$tag" --build-arg "ROLL_COMMITTED_AT=$made" \
     --cache-from "type=registry,ref=$CACHE:main" \
     --cache-to "type=registry,ref=$CACHE:main,mode=max,image-manifest=true,oci-mediatypes=true" \
     --label "org.opencontainers.image.revision=$tag" \
-    -t "$REPO:$tag" --push "$root"
+    -t "$REPO:$tag" -t "$REPO:$key" --push "$root"
   log "pushed $REPO:$tag"
   # roll-fetch, beside customer code in isolated tasks (the runner templates use fetch-<tag>);
   # its layers come from the build above.
-  docker buildx build "${BUILDER[@]}" "${jobs[@]}" --platform linux/arm64 \
+  docker buildx build "${BUILDER[@]}" "${jobs[@]}" "${stage[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" --target fetch \
     --cache-from "type=registry,ref=$CACHE:main" \
     --label "org.opencontainers.image.revision=$tag" \
-    -t "$REPO:fetch-$tag" --push "$root"
+    -t "$REPO:fetch-$tag" -t "$REPO:fetch-$key" --push "$root"
   log "pushed $REPO:fetch-$tag"
   # Before any deploy of it: a page of this build on a node of an older one gets its chunks there.
   ensure_assets "$tag" "$live"
@@ -542,14 +637,16 @@ cmd_deploy() {
       die "secret $secret still has its placeholder (deploy/cloud/README.md, \"Fill in the secrets\")"
   done
   prev=$(jq -r '.taskDefinition' <<<"$s")
-  local live rec
+  # Builds by the commit their image was built from: a tag `push` gave a later commit names it too.
+  local live rec want
+  want=$(build_of "$tag")
   live=$(serving_of "$prev")
-  if [ "$live" = "$tag" ]; then
-    log "$SERVICE already serves $tag"
+  if [ "$live" = "$want" ]; then
+    log "$SERVICE already serves $want ($tag's build)"
     return 0
   fi
   rec=$(record)
-  if [ -n "$rec" ] && [ "$(jq -r '.image' <<<"$rec")" = "$(tag_of "$prev")" ] && [ -n "$(jq -r '.next // empty' <<<"$rec")" ]; then
+  if [ -n "$rec" ] && [ "$(jq -r '.image' <<<"$rec")" = "$(td_build "$prev")" ] && [ -n "$(jq -r '.next // empty' <<<"$rec")" ]; then
     die "fleet/release.json starts $(jq -r '.next' <<<"$rec") beside $live: another deploy, or one that didn't clean up (deploy.sh rollback)"
   fi
   # The old nodes serve the new build's chunks from the bucket, from the canary's first page on.
@@ -606,7 +703,7 @@ cmd_deploy() {
   mkdir -p "$(dirname "$STATE")"
   printf '%s\n' "$prev" >"$STATE"
   if swaps_on "$prev"; then
-    printf '%s\n' "${rec:-$(jq -nc --arg i "$(tag_of "$prev")" '{image: $i, serve: $i}')}" >"$STATE.release"
+    printf '%s\n' "${rec:-$(jq -nc --arg i "$(td_build "$prev")" '{image: $i, serve: $i}')}" >"$STATE.release"
   else
     rm -f "$STATE.release"
   fi
@@ -619,10 +716,10 @@ cmd_deploy() {
   if why=$(swap_blocker "$prev" "$tag"); then
     log "replacing tasks: $why"
   else
-    deploy_swap "$prev" "$tag" || rc=$?
+    deploy_swap "$prev" "$want" || rc=$?
     if (( rc == 0 )); then
       trap - EXIT INT TERM
-      log "deployed $tag (swapped onto $(tag_of "$prev")'s tasks)"
+      log "deployed $want (swapped onto the tasks of $(tag_of "$prev"))"
       return 0
     fi
     (( rc == 3 )) || exit "$rc"
@@ -632,7 +729,7 @@ cmd_deploy() {
   # Tasks of the new image run its own build: say so before any starts (nodes of the old image
   # ignore a record that isn't theirs; a rollback puts the old one back first).
   if swaps_on "$prev"; then
-    write_record "$tag" "$tag"
+    write_record "$want" "$want"
   fi
 
   local next
@@ -734,13 +831,34 @@ cmd_rollback() {
     log "rollback: $SERVICE → $prev"
     aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" --task-definition "$prev" >/dev/null
     wait_rolled_out "$SERVICE" "$prev" $(( NODE_TIMEOUT * 4 ))
-  elif [ -n "$rec" ] && [ "$(jq -r '.image' <<<"$rec")" = "$(tag_of "$prev")" ]; then
+  elif [ -n "$rec" ] && [ "$(jq -r '.image' <<<"$rec")" = "$(td_build "$prev")" ]; then
     # The same tasks: each node swaps back to the build it kept on disk.
-    wait_nodes "$(tag_of "$prev")" "$(jq -r '.serve' <<<"$rec")" "$SWAP_TIMEOUT" serving
+    wait_nodes "$(td_build "$prev")" "$(jq -r '.serve' <<<"$rec")" "$SWAP_TIMEOUT" serving
   else
     wait_rolled_out "$SERVICE" "$prev" $(( NODE_TIMEOUT * 4 ))
   fi
   log "rolled back to $prev${rec:+, serving $(jq -r '.serve' <<<"$rec")}"
+}
+
+# Whether the fleet (and no canary) already runs tag $1's image: then a deploy has nothing to do.
+cmd_unchanged() {
+  outputs
+  local tag=${1:-$(default_tag)} live want
+  live=$(image_of "$(task_def_of "$SERVICE")")
+  want=$(digest_of "$tag")
+  [ -n "$want" ] && [ "$want" != None ] || return 1
+  [ "$(service "$CANARY" | jq -r '.desiredCount')" = 0 ] || return 1
+  if [ "$(digest_of "${live##*:}")" = "$want" ]; then
+    # A swap may have put another build on those tasks: then there's a deploy to do.
+    local td
+    td=$(task_def_of "$SERVICE")
+    if swaps_on "$td" && [ "$(serving_of "$td")" != "$(td_build "$td")" ]; then
+      return 1
+    fi
+    log "the fleet runs ${live##*:}, the same image as $tag: nothing to deploy"
+    return 0
+  fi
+  return 1
 }
 
 cmd_current() {
@@ -748,7 +866,9 @@ cmd_current() {
   local td image
   td=$(task_def_of "$SERVICE")
   image=$(tag_of "$td")
-  [ "$(serving_of "$td")" = "$image" ] || log "the tasks' image is $image; they serve $(serving_of "$td") (swapped in)"
+  if swaps_on "$td" && [ "$(serving_of "$td")" != "$(td_build "$td")" ]; then
+    log "the tasks' image is $image; they serve $(serving_of "$td") (swapped in)"
+  fi
   echo "$image"
 }
 
@@ -933,13 +1053,13 @@ cmd_aws-cli() {
 }
 
 case "${1:-}" in
-  push | deploy | rollback | current | status | diagnose | aws-cli)
+  build | push | unchanged | deploy | rollback | current | status | diagnose | aws-cli)
     cmd=$1
     shift
     "cmd_$cmd" "$@"
     ;;
   *)
-    sed -n '2,32p' "$0" >&2
+    sed -n '2,36p' "$0" >&2
     exit 2
     ;;
 esac
