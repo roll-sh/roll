@@ -600,9 +600,20 @@ Unlike Elasticsearch, a delete adds no tombstone document to a segment (`docs.de
 A flush commit is a consistent cut (segments and live docs captured with no write in flight):
 it never holds the delete of an update without its new doc. `force_merge(Some(n), _)` merges only the segments present
 at the call and their merge results (Lucene's `segmentsToMerge`), so it returns under steady indexing.
-`search::pool::execute_held(job, hold)`: `hold` drops once the worker that ran `job` is parked again.
-`search::pool::for_each_index(n, helpers, f)` runs inline inside a pool worker;
-`search::pool::help_each_index(n, helpers, f)` splits there too (threads wait only for indices another thread claimed,
+`search::pool::execute_held(job, hold)`: `hold` drops once the worker that ran `job` is parked again (or on its next
+job). `execute`/`execute_held` queue a search's work only. Every fan-out names its `pool::Kind` (search, response
+gzip, bulk preparation, bulk apply, refresh): workers take urgent jobs (search, response) first, but one other job
+after every `pool::OTHER_EVERY` (4) urgent ones while others wait; a helper of a fan-out that isn't urgent runs one
+waiting urgent job between its indices, then goes back to its fan-out; a fan-out that ends takes its never-started
+helpers back out of the queue. Work that isn't urgent reaches the pool only as a fan-out's helpers, whose caller runs
+whatever they don't. A served job without a CPU sink (a response's gzip) is charged to nobody, never to the helper's
+request. The order is by kind, process-wide: tenants share both queues in arrival order, so under one tenant's
+search load another tenant's explicit refresh of several shards (`_refresh`, `refresh=true`, `wait_for`) can run its
+shards one after another on its own thread; scheduled refreshes don't use the pool. `ROLL_PERF_POOL_FIFO` puts every
+job in one queue in arrival order (the pool before searches went first, plus the take-back), to compare against.
+`pool::count_waits()` (`search-dev --stats-file`) turns on `pool::waits()`, each kind's queue time.
+`search::pool::for_each_index(kind, n, helpers, f)` runs inline inside a pool worker;
+`search::pool::help_each_index(kind, n, helpers, f)` splits there too (threads wait only for indices another thread claimed,
 so nesting can't deadlock). `Searcher::search_concurrent` uses it when called on a worker: a shard of a parallel
 multi-shard request still searches in slices.
 `search::pool::cores()`: the process's usable CPUs, looked up once. Use it instead of

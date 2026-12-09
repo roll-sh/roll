@@ -2061,6 +2061,12 @@ Where the build differs from this design, both here and in `http-api.md`:
   turn's report is queued as a chat action, for its own thread, in the write that ends it, and
   links to the bot's page. Discord's bot sees no messages, so
   a Discord thread takes no replies. A mention naming no bot stays the `mention` trigger's.
+- Rollie, roll's Slack app, is a Slack agent (docs/code/chatops.md, "Rollie"): its own
+  conversations (the DM with the app) are the same chat as the person, without a mention. A turn
+  asked there isn't reported as a message: its follower (`slack.agent_follow`, a chat action keyed
+  by the turn) streams the run's words and steps into the conversation, posts its requests as
+  cards, sets Slack's status (`processing`, `suspended`, `active`) and ends with the report. Slack's
+  stop button is `POST …/chat/stop` as the person.
 - Webhooks in (slice 11, §5.1) aren't built: an automation's `created_by` is a display identity,
   not a person's owner id, and editing one doesn't change it, so a webhook turn has no maker to cap
   it by now. It needs the automation to record its last editor as a person (as a scheduled ask

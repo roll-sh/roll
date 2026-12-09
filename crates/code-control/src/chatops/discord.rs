@@ -173,7 +173,7 @@ pub(super) async fn handle(code: &Arc<Code>, install: &Install, action: &str, _k
             if let Some((owner, handle)) = super::bots::asked(code, install, &prompt) {
                 let from = super::bots::From { install, channel: &channel_id, thread: &id, user: &user_id, user_name: &user_name, key: &id };
                 return match super::bots::ask(code, &from, (&owner, &handle), &prompt).await {
-                    super::bots::Asked::Done => Handled::Done,
+                    super::bots::Asked::Sent { .. } | super::bots::Asked::Gone => Handled::Done,
                     super::bots::Asked::Tell(t) => {
                         if let Some((config, client)) = code.discord() {
                             let _ = client.follow_up(&config.application_id, &token, &t).await;

@@ -1007,7 +1007,7 @@ pub fn refresh_shards(shards: &[&ShardEngine]) -> EsResult<()> {
     }
     let out: Vec<parking_lot::Mutex<EsResult<()>>> = shards.iter().map(|_| parking_lot::Mutex::new(Ok(()))).collect();
     let helpers = search_index::search::pool::cores().saturating_sub(1).min(shards.len() - 1);
-    search_index::search::pool::for_each_index(shards.len(), helpers, &|i| *out[i].lock() = shards[i].refresh().map(|_| ()));
+    search_index::search::pool::for_each_index(search_index::search::pool::Kind::Refresh, shards.len(), helpers, &|i| *out[i].lock() = shards[i].refresh().map(|_| ()));
     out.into_iter().try_for_each(parking_lot::Mutex::into_inner)
 }
 

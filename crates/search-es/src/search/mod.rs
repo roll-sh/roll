@@ -2606,7 +2606,7 @@ fn run_query_phases(n: usize, run: &(dyn Fn(usize) -> EsResult<ShardResult> + Sy
     // The request's cancellation (`_tasks/_cancel`, a closed connection) and its limit reach
     // every shard.
     let ctl = search_index::search::ambient_control().map(|c| search_index::search::SearchControl { cancelled: c.cancelled, limit: c.limit, ..Default::default() });
-    pool::for_each_index(n, (n - 1).min(cores - 1), &|i| {
+    pool::for_each_index(pool::Kind::Search, n, (n - 1).min(cores - 1), &|i| {
         let _lookups = extra::LookupScope::adopt(lookups.clone());
         let _ambient = ctl.clone().map(|c| search_index::search::set_ambient_control(Some(c)));
         let r = crate::opensearch::with(opensearch, || contexts::with_page(page.clone(), || run(i)));
@@ -3334,7 +3334,7 @@ fn fetch_parallel(page: &[(usize, ShardHit)], render: impl Fn(usize, &ShardHit) 
     let page_state = contexts::page_state();
     // The fetch phase's deadline and cancellation reach the scripts each unit runs.
     let ctl = search_index::search::ambient_control();
-    pool::for_each_index(units.len(), (units.len() - 1).min(cores - 1), &|u| {
+    pool::for_each_index(pool::Kind::Search, units.len(), (units.len() - 1).min(cores - 1), &|u| {
         let _lookups = extra::LookupScope::adopt(lookups.clone());
         let _ambient = ctl.clone().map(|c| search_index::search::set_ambient_control(Some(c)));
         let out = crate::opensearch::with(opensearch, || {
