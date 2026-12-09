@@ -376,18 +376,22 @@ function reaching(roots: string[], bad: (spec: string, file: string | null) => b
 
 it("nothing every page or Home loads imports the motion library, Base UI or a whole product client", () => {
   const found = reaching(
-    // The public header is in the entry too: route skeletons show it (`ENTRY_ALLOWED`).
-    ["components/app-shell.tsx", "routes/app/index.tsx", "components/repo/public-header.tsx"],
+    // The public header is in the entry too: route skeletons show it (`ENTRY_ALLOWED`); the root
+    // route is on every page, public ones too (the teammate panel's host loads on demand from it).
+    ["components/app-shell.tsx", "routes/app/index.tsx", "components/repo/public-header.tsx", "routes/__root.tsx"],
     (spec, file) => spec === "motion/react" || spec === "motion" || spec === "framer-motion" || spec.startsWith("@base-ui/") || (file !== null && SHELL_PARTS_ONLY.includes(file)),
   );
   expect(found, "Load it with the code that needs it (`onDemand`, `lazy`, `import()`), or import the shell's part (`access-approvals.ts`, `apps-services.ts`, `storage-buckets.ts`…), not where the shell can reach it statically.").toEqual([]);
 });
 
-// Every page's first load (the entry) holds the route skeletons' modules and the public header:
-// components/ui.tsx (its icons, \`DotField\`, the clipboard) comes with a page's own chunk instead.
-it("nothing in every page's first load imports components/ui.tsx", () => {
-  const found = reaching(["components/repo/public-header.tsx", "components/loading.tsx", "components/error-page.tsx", "components/not-found.tsx"], (_spec, file) => file === "components/ui.tsx");
-  expect(found, "Import the small module the part lives in (menu-keys.ts, loading.tsx), not components/ui.tsx.").toEqual([]);
+// Every page's first load (the entry) holds the root route, the route skeletons' modules and the
+// public header. What only a dashboard page or an opened panel needs comes with that page's chunk:
+// components/ui.tsx (its icons, `DotField`, the clipboard; #2161), the workspace's every-product
+// client and the bots' team state (the teammate panel's host, on every page from the root: #2198).
+const ENTRY_KEEPS_OUT = ["components/ui.tsx", "lib/workspace-resources.ts", "lib/workspace-store.ts", "lib/bots-team.ts", "lib/bot-state.ts", "lib/bots-api.ts"];
+it("nothing in every page's first load imports what only a dashboard page needs", () => {
+  const found = reaching(["routes/__root.tsx", "components/repo/public-header.tsx", "components/loading.tsx", "components/error-page.tsx", "components/not-found.tsx"], (_spec, file) => file !== null && ENTRY_KEEPS_OUT.includes(file));
+  expect(found, "Load it with the code that needs it (`lazy`, `onDemand`, `import()`), or import the small module the part lives in (menu-keys.ts, loading.tsx, resource-key.ts).").toEqual([]);
 });
 
 // The project canvas shows no menu or dialog before a click: its sheets, the deploy review and a
