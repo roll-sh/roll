@@ -762,11 +762,16 @@ mod tests {
 
     #[test]
     fn sealed_boxes_open_only_for_their_recipient_and_context() {
+        // This build's format: X25519, or P-256 in a FIPS build (which refuses X25519).
         let sk = [7u8; 32];
-        let b = seal_to(&public_key(&sk), "ctx", b"A=1").unwrap();
+        let b = seal_to(&public_key_in(SealFormat::default(), &sk), "ctx", b"A=1").unwrap();
         assert_eq!(&*open_sealed(&sk, "ctx", &b).unwrap(), b"A=1");
         assert!(open_sealed(&sk, "other", &b).is_err());
         assert!(open_sealed(&[8u8; 32], "ctx", &b).is_err());
-        assert!(open_sealed(&sk, "ctx", &Sealed { v: 2, ..b }).is_err(), "only version 1 opens");
+        assert!(open_sealed(&sk, "ctx", &Sealed { v: 3 - b.v, ..b.clone() }).is_err(), "only its own format's v opens");
+        assert!(open_sealed(&sk, "ctx", &Sealed { v: 9, ..b }).is_err(), "nor a v nobody made");
+        if crate::FIPS {
+            assert!(seal_to(&URL_SAFE_NO_PAD.encode([9u8; 32]), "ctx", b"A=1").unwrap_err().contains("FIPS"));
+        }
     }
 }
