@@ -175,7 +175,8 @@ impl Engine {
             let opts = crate::ports::ShotOptions { pages: flows.iter().flat_map(FlowRun::pages).collect(), flows: flows.clone(), hide: base.hide.clone(), login, pages_only: true, ..Default::default() };
             let mut run = self.flows_try(r, svc, &opts).await?;
             if let Some(why) = &run.own_data {
-                self.store.log(&r.id, &format!("its flows on {} ran on the preview's own data, and what they wrote stays: {why}", svc.name))?;
+                let on = if first { String::new() } else { format!(" on {}", svc.name) };
+                self.store.log(&r.id, &format!("its flows{on} ran on the preview's own data, and what they wrote stays: {why}"))?;
             } else if let Some(others) = services.iter().filter(|s| s.name != svc.name).map(|s| s.name.clone()).reduce(|a, b| format!("{a}, {b}")) {
                 self.store.log(&r.id, &format!("its flows ran on a copy of {}'s data, shut in: {others} didn't run on the copies and the run reached none of it, so a page's call to it failed there, as on main's", svc.name))?;
             }

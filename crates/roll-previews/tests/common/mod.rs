@@ -550,6 +550,9 @@ pub struct FakeApps {
     pub states: Mutex<Vec<String>>,
     /// The flows each screenshot run was asked to replay, by preview.
     pub flows: Mutex<Vec<(String, Vec<roll_previews::flows::FlowRun>)>>,
+    /// Each flows' run: its preview, the service it ran as (`web@flows` on copies), its engine
+    /// (`None`: Chromium) and its flows' names.
+    pub flow_runs: Mutex<Vec<(String, String, Option<String>, Vec<String>)>>,
     /// The other browsers' run fails (no `browser:` pages come back).
     pub no_browsers: std::sync::atomic::AtomicBool,
     /// A page whose picture isn't `shot`'s, by its entry (`flow:checkout.1`).
@@ -774,6 +777,7 @@ impl Apps for FakeApps {
         self.states.lock().extend(opts.states.iter().map(|s| s.name.clone()));
         if !opts.flows.is_empty() {
             self.flows.lock().push((preview.to_string(), opts.flows.clone()));
+            self.flow_runs.lock().push((preview.to_string(), service.to_string(), opts.engine.clone(), opts.flows.iter().map(|f| f.name.clone()).collect()));
         }
         // On roll's runtime a run on a copy (`web@flows`) starts with what the engine gives it.
         let mut vars = Vars::new();

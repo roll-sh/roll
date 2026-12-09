@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { type FlowAssertion, type FlowStep, type PreviewFlow, previewsApi } from "@/lib/previews-api";
+import { type FlowAssertion, type FlowEngine, type FlowStep, type PreviewFlow, inEngine, previewsApi } from "@/lib/previews-api";
 import { confirmAction } from "../confirm-dialog";
 import { enterSubmits } from "../ui";
 import { errorText, since } from "./previews-common";
@@ -127,9 +127,16 @@ export function Flows({ projectId }: { projectId: string }) {
                 <span className="min-w-0 truncate font-mono text-[11px] text-muted">{f.page}</span>
                 <span className="text-[11px] text-subtle">{plural(f.steps.filter((s) => s !== "shot").length, "step")}</span>
                 {f.to_give > 0 && <span className="text-[11px] text-danger">{f.to_give} to give</span>}
-                <span className={`ml-auto text-[11px] ${f.last_run?.failed ? "text-danger" : "text-subtle"}`}>{lastRun(f)}</span>
+                <span className={`ml-auto text-[11px] ${f.last_run?.failed || f.last_run?.engines?.some((x) => x.failed) ? "text-danger" : "text-subtle"}`}>{lastRun(f)}</span>
               </button>
               {f.last_run?.failed && open !== f.id && <span className="mt-0.5 block break-words text-[11px] text-danger">{f.last_run.failed.why}</span>}
+              {f.last_run?.engines
+                ?.filter((x) => x.failed)
+                .map((x) => (
+                  <span key={x.engine} className="mt-0.5 block break-words text-[11px] text-danger">
+                    Failed{inEngine(x.engine)} at step {x.failed?.step}: {x.failed?.why}
+                  </span>
+                ))}
               {!f.last_run?.failed && f.last_run?.retried && (
                 <span className="mt-0.5 block break-words text-[11px] text-muted">
                   Its first try failed at step {f.last_run.retried.step}: {f.last_run.retried.why}
@@ -154,7 +161,7 @@ export function Flows({ projectId }: { projectId: string }) {
       )}
       {error && <span role="alert" className="mt-1 block text-[11px] text-danger">{error}</span>}
       <span className="mt-1 block text-[11px] text-subtle">
-        Steps a team member took, from their session&apos;s replay, replayed on every push on a copy of the preview&apos;s data, so what they write never stays; each checkpoint is screenshotted and reviewed against main like a page. Up to 5.
+        Steps a team member took, from their session&apos;s replay, replayed on every push on a copy of the preview&apos;s data, so what they write never stays; each checkpoint is screenshotted and reviewed against main like a page. Up to 20, with 40 checkpoints in all.
       </span>
     </div>
   );
@@ -167,7 +174,17 @@ function lastRun(f: PreviewFlow): string {
   if (!r) return "not run yet";
   const stopped = r.checkpoints.find((c) => c.step);
   // A failed flow's reason, and a second try's first failure, are on lines of their own under it.
-  const said = r.failed ? `, failed at step ${r.failed.step}` : stopped ? `, stopped at ${stopped.step}` : r.retried ? ", passed on its second try" : ", passed";
+  // Failed in another engine only: said so (its own line under it says where and why).
+  const elsewhere = r.engines?.find((x) => x.failed);
+  const said = r.failed
+    ? `, failed at step ${r.failed.step}`
+    : elsewhere?.failed
+      ? `, failed${inEngine(elsewhere.engine)} at step ${elsewhere.failed.step}`
+      : stopped
+        ? `, stopped at ${stopped.step}`
+        : r.retried
+          ? ", passed on its second try"
+          : ", passed";
   // How often it's flaky, on main and on changes apart (each since its steps last changed).
   const often = (runs: string[] | undefined, where: string) => {
     const flaky = runs?.filter((o) => o === "flaky").length ?? 0;
@@ -250,7 +267,7 @@ function FlowSteps({ projectId, flow, onSaved, onDeleted }: { projectId: string;
                 />
               )}
               <label className="flex items-center gap-1 text-[11px] text-subtle">
-                <input type="checkbox" checked={checkpointAfter(i)} disabled={!checkpointAfter(i) && shots >= 3} onChange={() => toggleCheckpoint(i)} />
+                <input type="checkbox" checked={checkpointAfter(i)} disabled={!checkpointAfter(i) && shots >= 5} onChange={() => toggleCheckpoint(i)} />
                 checkpoint
               </label>
               <button type="button" className={btn} aria-label={`Add a check after ${stepWords(s)}`} onClick={() => addCheck(i + 1)}>
@@ -335,6 +352,8 @@ function CheckEditor({ step, onChange }: { step: FlowAssertion; onChange: (s: Fl
  * and the change (roll code's `visual_review.flows`) can give. */
 export interface FlowResultLine {
   name: string;
+  /** The engine it replayed in, when not Chromium: a result of its own. */
+  engine?: FlowEngine | null;
   state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky";
   step?: number | null;
   why?: string | null;
@@ -356,8 +375,8 @@ export function FlowResults({ flows, branch }: { flows: FlowResultLine[]; branch
   return (
     <ul aria-label="Flows" className="mt-1 space-y-0.5 text-[11.5px]">
       {flows.map((f) => (
-        <li key={f.name} className={`break-words ${f.state === "failed" ? "text-danger" : f.state === "passed" ? "text-subtle" : "text-muted"}`}>
-          <span className="font-mono">{f.name}</span> flow{" "}
+        <li key={`${f.name}@${f.engine ?? ""}`} className={`break-words ${f.state === "failed" ? "text-danger" : f.state === "passed" ? "text-subtle" : "text-muted"}`}>
+          <span className="font-mono">{f.name}</span> flow{inEngine(f.engine)}{" "}
           {f.state === "failed"
             ? f.retried === `step ${f.step}: ${f.why}`
               ? `failed twice at step ${f.step}: ${f.why}`
