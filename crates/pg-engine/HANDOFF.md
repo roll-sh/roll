@@ -27897,6 +27897,93 @@ ones too (`l0mem` range100 +0.09%, range1k -0.02%).
 `QC_CHECKED=1` (every test: the vendored crate is in the diff), crash-binary. Agent 351 reviewed the vendored lines
 (the crate byte-identical to the registry's but for the two `RefRange` hunks and the lint allows).
 
+## A hot key's commit marks the versions its chain drops where its new version lies, not by a search (agent 352)
+
+A hot range's chains trim each key's versions to what snapshots at or after the gc horizon read
+(`Hot::apply`), and the commit removed every trimmed version from the memtables with
+`SkipMap::remove`: a search from the head (about 1.5-2k user instructions), under the commit lock. The
+version trimmed lies a node or two after the one the same commit has just inserted (a key's versions
+sort newest first). Agent 351's single-search memtable update, parked; option C of its design note.
+cand/a352-23 (cand/a352-22 withdrawn before it was queued: miri found the drop's first port freeing
+through a reference; below).
+
+**What changed** (`storage/mod.rs`, `vendor/crossbeam-skiplist`).
+
+- `Store::apply_hot` takes the trims as (the write's place, the version) when `commit_grouped` asks
+  (`trims`); the other two commit paths pass `None` and prune at once, as before.
+- `commit_grouped` inserts its versions first, keeping the entries of the trimmed keys
+  (`Memtable::insert_entry`), then prunes each trim from its key's new entry (`Store::trim_after`):
+  up to four `Entry::next` hops to the version, `Entry::mark_removed` there. Not found that way
+  (another key's entries between, the version in a frozen memtable, a concurrent remove won): removed
+  from every memtable, a search each, as before. Every trim is done before the commit is visible
+  (`appended`); a trimmed version is older than its key's newest at or before the gc horizon, so no
+  snapshot reads it, and between the insert and the trim a reader meets the newer version first.
+- `RefEntry::mark_removed` (vendored crossbeam-skiplist, the one method added): `remove`'s first half,
+  the tower marked and `len` decremented, without the search; the next search or iteration passing
+  the node unlinks it, or the list's drop frees it.
+- The list's drop: upstream master's `81ff7fe69e8c` ("skiplist: reclaim upper-level nodes when
+  dropping a list", #1344, 2026-11-21, fixes crossbeam #1343), ported. An iteration unlinks a marked
+  node at level 0 only (`next_node`); 0.1.3's drop walked level 0, so a tall node marked without its
+  search, then passed by a scan, was never freed (the test below found 127 such values). The drop
+  now marks each reachable node's highest linked level in its reference-count bits (height bits kept,
+  exclusive access), then walks the levels again and frees each node at that level. The port against
+  upstream's commit: `self.head[level]` and `(*node).tower[level]` for master's `get_level(level)`,
+  raw pointers from `.as_raw()` (which also drops the mark tag) for master's `NodeRef`, and
+  `Node::finalize(node)` for `Node::finalize(n.ptr.as_ptr())`: a node is freed through the pointer
+  that linked it, never through a reference made from it; the comments shortened; the algorithm and
+  its order line for line. (The first port walked with `.as_ref()`, 0.1.3's own style; miri under
+  tree borrows called the free through that `&Node` UB.)
+  Upstream's `tests/drop.rs` is written against master's comparator API and isn't copied;
+  `tests/roll.rs` covers the case. `IntoIter` keeps 0.1.3's level-0 walk (pg-engine never consumes a
+  memtable's map). `vendor/crossbeam-skiplist/ROLL.md` has all of it.
+- A one-level-only variant (tall nodes searched) was built and measured too: no clear win (the
+  fallback searches stay). Dropped: `~/.cache/a352/patches/a352-22-option-c-half-one-level-marks-dropped.patch`.
+
+Tests:
+- `storage::tests::hot_trims_mark_in_place`: 300 rounds of commits to 13 hot keys (deletions among
+  them) with pinned snapshots and a reader thread at held ones, every snapshot read against a model
+  each round and once between a commit's inserts and its trims (`BETWEEN_INSERT_AND_TRIM`); 600
+  versions of 200 keys trimmed once and never searched again; the flushed L0 file's entries equal to
+  those of a run that prunes by searching (`PLAIN_TRIMS`); every value freed once the store drops.
+- `vendor/crossbeam-skiplist/tests/roll.rs`: eight threads marking at every height, removing with a
+  search and reading through `RefRange`, `iter` and `lower_bound`; a tail trimmed once, iterated; every
+  survivor read back, every value freed with the list's own `Collector` dropped. It fails with 0.1.3's
+  `RefRange` (3,741 values never freed) and with 0.1.3's drop (129). Run from a copy outside the
+  workspace. Smaller under miri (`cfg(miri)`).
+
+**Measured** (BENCH "A hot key's commit marks the versions its chain drops"): `commit_grouped` -7 to
+-8% of its user instructions at 32 clients (28.3-29.8k a transaction on origin, 26.5-27.3k with this,
+no overlap in seven profiles), -14% at one client; a TPC-B transaction -0.75 to -2% (the totals'
+ranges overlap).
+
+**Miri** (nightly 2026-12-08, `cargo miri test`, every test alone so each reports its first UB, in a
+throwaway nightly container; three copies: crates.io 0.1.3 unmodified, origin's vendored crate with
+cand/a352-21's `RefRange` fix, and this one):
+
+- Stacked borrows (miri's default) stops every test of all three inside crossbeam-epoch 0.9.18
+  (`internal.rs:549`, `&*local_ptr` in `Local::pin`), before the list runs: epoch's, not vendored.
+- Tree borrows reports one kind of UB, `src/base.rs:124` (`Node::dealloc`): a node freed through a
+  pointer made from a `&Node`. By path, in upstream's 78 tests and `tests/roll.rs`:
+
+  | path to the free | 0.1.3 | with cand/a352-21 | this candidate |
+  |---|---:|---:|---:|
+  | 0.1.3's `SkipList::drop` (`as_ref()`) | 56 | 56 | 0 |
+  | `Node::decrement`'s deferred `Self::finalize(self)` | 2 | 2 | 6 |
+  | `Node::decrement_with_pin`'s, the same | 1 | 1 | 1 |
+
+  cand/a352-21 adds none. The drop's port on raw pointers removes the drop's. The `decrement` path is
+  0.1.3's own, upstream's `b8c88aa57de3` ("skiplist: Fix stacked borrows violations", `NodeRef`
+  throughout) changes it, not ported; it shows in more tests here only because 0.1.3's drop stopped
+  them first.
+- Every test that ends reports memory still pending in crossbeam-epoch's default collector (a static,
+  never dropped), in all three copies.
+
+Logs: `~/.cache/a352/miri3/` (agent 352's machine), the summary script `~/.cache/a352/miri3sum.py`.
+
+**Checks** (on the code commit, with the raw-pointer drop): the crate's own tests (base, map, set,
+roll) in release and debug, the lib tests, quick-check with `QC_CHECKED=1`, crash-binary. Agent 351
+reviewed the commit path's lines (its own parked design), `mark_removed` and the drop's port.
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the

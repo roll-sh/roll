@@ -4784,6 +4784,54 @@ The point cells take no range step; their spread is each arm's own (l0mem point'
 none/point_cold (a cold first read) is 67,472 -> 49,458 in both of n108's passes: no range step either, so not this
 change's.
 
+## A hot key's commit marks the versions its chain drops: TPC-B and the commit path (2026-12-09, agent 352)
+
+HANDOFF "A hot key's commit marks the versions its chain drops where its new version lies" has what
+changed. Plain dist builds (`tools/dist.sh`) on origin `99bfd432a8`: **b107** = origin, **n107** = the
+one-level-only variant (`4d0ea0d180`, dropped), **n107f** = this candidate's code (`b78fcebc86`; replayed
+onto origin `717eedf7dc`, after cand/a352-21, with the same lines but the drop's port moved onto raw
+pointers, a free path no transaction meets). Both changed builds carry cand/a352-21's `RefRange` fix. TPC-B
+(`pgbench -M prepared`, scale 32, `-c enable_seqscan=off`), lane A, user instructions a transaction
+counted exactly per thread; `commit_grouped`'s and the trims' (`apply_hot` + `trim_after`) shares from
+an LBR call graph of the same run (inclusive, `-c 1000003`), times the run's total.
+
+32 clients, 160,000 warmed + 480,000 counted. meas107, B / H / F / F / H / B (origin's second run
+recorded no samples):
+
+| run | a transaction | `commit_grouped` | the trims |
+|---|---:|---:|---:|
+| b107 | 330,264 | 28,964 (8.77%) | 6,374 |
+| n107 | 327,528 | 28,429 | 5,437 |
+| n107f | 321,794 | 26,516 (8.24%) | 3,958 |
+| n107f | 322,319 | 26,688 | 3,932 |
+| n107 | 324,653 | 29,219 | 6,428 |
+| b107 | 318,718 | - | - |
+
+meas107b, B / F / F / B (its shares higher on both arms; foreign load 4.3-5.3 cores):
+
+| run | a transaction | `commit_grouped` | the trims |
+|---|---:|---:|---:|
+| b107 | 318,144 | 29,842 (9.38%) | 7,890 |
+| n107f | 316,829 | 26,899 | 4,689 |
+| n107f | 313,091 | 27,333 | 5,385 |
+| b107 | 324,572 | 28,335 | 6,199 |
+
+1 client, 20,000 warmed + 60,000 counted, meas107c, B / F / F / B:
+
+| run | a transaction | `commit_grouped` | the trims |
+|---|---:|---:|---:|
+| b107 | 372,112 | 30,402 | 7,219 |
+| n107f | 367,726 | 26,697 | 3,677 |
+| n107f | 355,794 | 26,613 | 3,700 |
+| b107 | 365,599 | 31,222 | 7,385 |
+
+`commit_grouped`, the commit lock's path: 28.3-29.8k a transaction on origin, 26.5-27.3k with marks, no
+overlap in seven profiles at 32 clients, -7 to -8%; at one client 30.4/31.2k -> 26.7/26.6k, -14%. A
+transaction's total: -0.75% (meas107's means, 324,491 -> 322,056) and -1.99% (meas107b's, 321,358 ->
+314,960) at 32 clients, -1.92% at one; origin's own runs spread 3.6% (contention: the totals moved with
+the lane's load over the session, 1,394 to 4,417 tps), so the totals' ranges overlap. The one-level
+variant: 327,528 / 324,653, its trims 5.4k / 6.4k against origin's 6.4k, no clear win.
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds
