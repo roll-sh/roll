@@ -4265,7 +4265,7 @@ fn arm_orders(n: &ExNode, out: &mut Vec<Vec<usize>>) {
 
 /// The collation a grouping key of an aggregation over `input` groups (and sorts) under,
 /// when it isn't the database's default: its implicit COLLATE, or its column's.
-fn group_key_collation(input: &Plan, g: &Expr) -> Option<String> {
+pub(crate) fn group_key_collation(input: &Plan, g: &Expr) -> Option<String> {
     match g {
         Expr::Collate(_, n, -1) => Some(n.clone()),
         Expr::Col(j, _) => crate::sql::binder::optimize::output_collation(input, *j),
@@ -9269,7 +9269,9 @@ impl Builder<'_, '_> {
                                 .enumerate()
                                 .filter_map(|(oi, k)| match input_node.order_first.get(oi) {
                                     Some(Some(first)) => Some(first.clone()),
-                                    _ => named.iter().find(|x| x.1 == *k).and_then(|x| input_node.cols.get(x.0).cloned()),
+                                    // (By the key's own name: its collation and direction are
+                                    // the order's, not the column's.)
+                                    _ => named.iter().find(|x| x.1 == presorted_name(k)).and_then(|x| input_node.cols.get(x.0).cloned()),
                                 })
                                 .collect();
                             let ng = if pre_cols.len() < common || pre_cols.iter().any(|x| x.var.is_none()) {
