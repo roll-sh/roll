@@ -1,10 +1,10 @@
 import { createRootRoute, HeadContent, isNotFound, Outlet, Scripts } from "@tanstack/react-router";
-import type { ReactNode } from "react";
+import { lazy, Suspense, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import geistMono from "@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2?url";
 import geistSans from "@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?url";
 import { RouteBusy } from "@/components/loading";
 import { MarkStateProvider } from "@/components/mark-state";
-import { TeammateHost } from "@/components/bots/teammate-host";
+import { shellPresence } from "@/lib/bots-panel";
 import { NotFound } from "@/components/not-found";
 import { titled } from "@/lib/head";
 import { anySearch } from "@/lib/search";
@@ -47,10 +47,28 @@ function Document({ children }: { children: ReactNode }) {
         <MarkStateProvider>
           <RouteBusy />
           {children}
-          <TeammateHost />
+          <Teammate />
         </MarkStateProvider>
         <Scripts />
       </body>
     </html>
   );
+}
+
+/** The teammate panel's host (components/bots/teammate-host.tsx): its code loads the first time a
+ *  dashboard frame is on the page, never with every page (a public page never needs it), and stays
+ *  mounted from then on, so the panel outlives every navigation. */
+const TeammateHost = lazy(() => import("@/components/bots/teammate-host").then((m) => ({ default: m.TeammateHost })));
+
+function Teammate() {
+  const present = useSyncExternalStore(shellPresence.subscribe, shellPresence.get, () => false);
+  const [seen, setSeen] = useState(false);
+  useEffect(() => {
+    if (present) setSeen(true);
+  }, [present]);
+  return seen ? (
+    <Suspense fallback={null}>
+      <TeammateHost />
+    </Suspense>
+  ) : null;
 }

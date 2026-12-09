@@ -488,7 +488,7 @@ function Row({ preview: p, open, onOpen }: { preview: Preview; open: boolean; on
               href={openUrl(s)}
               target="_blank"
               rel="noreferrer"
-              className="pointer-events-auto flex min-w-0 items-center gap-1 font-mono text-[11px] text-accent hover:underline"
+              className="pointer-events-auto flex min-h-6 min-w-0 items-center gap-1 font-mono text-[11px] text-accent hover:underline"
               aria-label={`Open ${s.name}`}
             >
               <span className="text-muted">{s.name}</span>

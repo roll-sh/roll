@@ -2,7 +2,7 @@
 //! `{"error", "code"?}`. Values are only in the answers of the `reveal` routes, which say
 //! `cache-control: no-store`.
 
-use crate::access::Caller;
+use crate::access::{Caller, Scope};
 use crate::envs::{EnvChange, Import, NewEnvironment, Policy};
 use crate::write::{Batch, Op, Promote, Rollback, SecretType};
 use crate::{Error, Secrets, dotenv};
@@ -128,6 +128,7 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{P}/health"), get(project_health))
         .route(&format!("{P}/health/dismiss"), post(dismiss_finding))
         .route(&format!("{P}/health/reopen"), post(reopen_finding))
+        .route(&format!("{P}/adopt"), post(adopt))
         .route("/v1/secrets/findings", get(all_health))
         .route(&format!("{P}/rotations"), get(rotations))
         .route(&format!("{P}/kms"), get(kms_key).put(set_kms_key).delete(unset_kms_key))
@@ -563,8 +564,12 @@ async fn policy(State(s): S, Who(c): Who, Path((project, env)): Path<(String, St
 async fn folders(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, Query(q): Q) -> crate::Result<Response> {
     let path = crate::names::path(&path_of(&q))?;
     let p = path.clone();
-    let (folders, can) = blocking(s, move |s| Ok::<_, Error>((s.folders(&project, &env, &p, &c)?, c.can(&project, &env, &p)))).await?;
-    Ok(ok(json!({ "path": path, "folders": folders, "can": can })))
+    let (folders, can, can_environment, can_project) = blocking(s, move |s| {
+        let folders = s.folders(&project, &env, &p, &c)?;
+        Ok::<_, Error>((folders, c.can(&project, &env, &p), c.can_at(&Scope::env(&project, &env)), c.can_at(&Scope::whole(&project))))
+    })
+    .await?;
+    Ok(ok(json!({ "path": path, "folders": folders, "can": can, "can_environment": can_environment, "can_project": can_project })))
 }
 
 #[derive(Deserialize)]
@@ -1709,6 +1714,13 @@ async fn project_health(State(s): S, Who(c): Who, Path(project): Path<String>, Q
 async fn dismiss_finding(State(s): S, Who(c): Who, Path(project): Path<String>, b: Bytes) -> crate::Result<Response> {
     let d: crate::dismissals::Dismiss = body(&b)?;
     Ok(ok(blocking(s, move |s| s.dismiss_finding(&project, &d, &c)).await?))
+}
+
+/// A registration the operator account made, made the caller's (docs/secrets.md, "Adopting what
+/// the operator account made").
+async fn adopt(State(s): S, Who(c): Who, Path(project): Path<String>, b: Bytes) -> crate::Result<Response> {
+    let a: crate::adopt::Adopt = body(&b)?;
+    Ok(ok(blocking(s, move |s| s.adopt(&project, &a, &c)).await?))
 }
 
 async fn reopen_finding(State(s): S, Who(c): Who, Path(project): Path<String>, b: Bytes) -> crate::Result<StatusCode> {

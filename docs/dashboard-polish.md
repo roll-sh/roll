@@ -540,13 +540,13 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Phone pages beyond axe.** The 390 px sweep reads what axe can see; it doesn't use the pages.
-   Drive the flows people take on a phone (open a preview from its link, answer a note, read a
-   failed check, roll a service back) and look for what a thumb can't reach or a sheet that won't
-   close.
-2. **The heaviest first loads, again.** The entry is 436 KiB by source (#2161); Home 782 KiB. With
-   today's additions (`use-title`, `project-crumb`, `copiesOf`'s extra request on every inventory
-   load), measure both commits and the inventory's request count on a project with many previews.
+1. **A weight budget the merge gate checks.** Both regressions above came in through other threads'
+   changes in two days, and nothing failed: the conventions rules check imports, not bytes. A script
+   that builds the dashboard, measures the entry's and Home's first loads by chunk and fails over a
+   budget (with the chain that grew it) would catch the next one at its pull request. The gate has a
+   minute: `vite build` takes about 10 s.
+2. **The phone flows left.** Answering a note and a service's rollback on a phone (the e2e rolld runs
+   without roll apps; a service needs the apps product on).
 3. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
@@ -1033,6 +1033,17 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   Linear's are; the full-width request was roll code's pages) and the tasks overview's AWS cost
   estimate (search shows the same panel: what roll costs to run, the operator's view, a product
   decision rather than polish).
+- Phones, used rather than read (390 px, touch): a preview's sheet covers the screen there, so it's a
+  modal dialog on a phone (focus in, back to its row), the non-modal peek on a desktop (#2195);
+  targets are 24 px (a preview's service links, secrets' set-in-several button, which was also
+  invisible without hover, its environment headers, a repo's crumb and file list, #2195 #2197).
+- First loads, again, two days after #2161: every page's entry had grown from 436 to 534 KiB by
+  source and Home from 745 to 895. The bots' teammate panel host was imported by the root route,
+  bringing the workspace's every-product client through `org-scope` (a one-line `resourceKey`): it
+  loads when a dashboard frame appears now, and the entry rule starts from the root (459 KiB,
+  #2198). Home carried the ⌘K palette's contents and the automations' UI for one `cronText`: on
+  demand, and in `cron-text.ts` (841 KiB, #2199). The bots' sidebar roster is on every dashboard
+  page by its design and stays.
 - Read and nothing to change: roll CI's follow-up (an outside reporter's link http(s) only, why a
   log is incomplete), access's checkup saying when its scan looked (#2084), and the cut-off naming
   code tokens and machine links (#2093).
