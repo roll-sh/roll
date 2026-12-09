@@ -300,7 +300,7 @@ export function CqlConsole({ db, schema: st, prefill }: { db: NosqlDb; schema: S
               {keyspace && !keyspaces.includes(keyspace) && <option value={keyspace}>{keyspace}</option>}
             </select>
             {entries.length > 0 && (
-              <button onClick={() => setEntries([])} title="Clear output" aria-label="Clear output" className="p-1 text-subtle hover:text-fg">
+              <button onClick={() => setEntries([])} title="Clear output" aria-label="Clear output" className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg">
                 <X className="size-3.5" />
               </button>
             )}
