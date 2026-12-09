@@ -4,6 +4,32 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-09 13:40 CET.** The seventy-sixth review (this week's landings read together; identities, the issuer, placeholders and TOTP) is done, and every finding from it is fixed on main (#2194, #2196). Since #2182:
+- #2194, security (the 76th's bug 2, high, and the follow-ups):
+  - a renewed CA's older key (`ca_previous`) is re-encrypted by a data-key rotation and carried in backups while its certificate lasts; the sealed-column guard now checks columns, not files;
+  - every branch push is scanned for roll's tokens, including repos no secrets project stands for (they were never revoked there);
+  - registrations made as `operator` show in Health (`operator_made`) and a standing admin who is a person can adopt them (`POST …/adopt`);
+  - a GitHub or GitLab identity accepting any ref warns (`identity_any_ref`);
+  - .NET takes a caller's handler (`RollSecretsOptions.Handler`, redirects still off);
+  - the folders answer adds `can_environment` and `can_project`; "Create sync" waits for a folder the caller may sync.
+- #2196, security (the 76th's bugs 1 and 3–7):
+  - editing a sync that pushes values needs `reveal`, and the editor becomes its maker (it had pushed at the original maker's rights to the editor's target);
+  - re-encryption takes turns per project with a share of each sweep, and a project that gets nowhere backs off and shows as `stuck` / `rekey_stuck`;
+  - a renewal refused with 400 or 409 makes every watch read its folder again for a fresh credential;
+  - placeholders revoke by id at any count; checking a TOTP code needs `write` where the seed is set, and a new seed resets its lock; a failing scheduled transit rotation backs off and shows as `rotation_failing`.
+
+In flight: nothing of roll secrets'. FIPS past step 1 waits on the user's four decisions:
+- MD5 and SHA-1 for non-security uses;
+- argon2 or PBKDF2;
+- Ed25519 or P-256;
+- the P-256 sealed box in all six clients at once.
+
+Ranked next:
+1. The seventy-seventh review (cold, read only). Candidates with no cold read lately: links' providers for outside platforms (the cloud and SaaS rotators, AWS roles, Kubernetes clusters), CA and ACME issuing end to end, and the CLI's non-run commands (`import`, `edit`, `promote`, `diff`).
+2. Rewriting other products' sealed data after a deployment-key rotation: roll apps' reseal sweep is on its list; the rest (TOTP and SSO seeds, reviewer keys) after it.
+3. A CA skipping an older key that fails to open (the 76th's suggestion beside bug 2).
+4. FIPS past step 1, once the user decides.
+
 **State, 2026-12-09 08:05 CET.** The seventy-fifth review (the dashboard, syncs and rolld's link providers) is done, and every finding from it is fixed on main. So are the 65th's last gaps. Landed since #2139, each with main's CI green:
 - #2138 (the 73rd's §3.1): a project's data key rotates (`POST …/kms/rotate-data-key`, `roll secrets kms rotate-data-key`). A ring per project; each value names its key; the sweeper re-encrypts in passes of up to 20,000 rows, resumable on any node; the older key is destroyed once nothing uses it (audited). It doesn't make a purge final against copies taken before it: docs/secrets.md "Purge" says what does (the deployment key's rotation, or a customer key's deletion).
 - #2158 (the 74th's gaps 1 and 2): `lease_ends` in every answer that issues a dynamic credential; renewal at two thirds of the life left with backoff (one schedule, a shared fixture) in `roll run --watch`, `render --watch`, the six clients and the Lambda extension; opt-in `revokeOnStop` in the clients.

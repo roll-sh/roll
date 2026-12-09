@@ -27,6 +27,8 @@ public final class Watch implements AutoCloseable {
     /** Leases handed to {@code onChange} and not revoked ({@code revokeOnStop}); under {@link #lock}. */
     private final Set<String> handed = new LinkedHashSet<>();
     private volatile boolean stopped;
+    /** A lease that can't be renewed: the next round reads again for a new credential, whatever the digest says. */
+    private boolean reread;
 
     /** A lease of the latest values: its end (ms, null when unknown), when it's next renewed, failures in a row. */
     private static final class Due {
@@ -157,11 +159,11 @@ public final class Watch implements AutoCloseable {
                 try {
                     // A long poll never outlasts the next renewal.
                     long untilDue = due.values().stream().mapToLong(d -> d.at - System.nanoTime()).min().orElse(WAIT.toNanos());
-                    now = client.digestSince(env, o.path, last, Duration.ofNanos(Math.max(1_000_000_000L, Math.min(WAIT.toNanos(), untilDue))));
+                    now = client.digestSince(env, o.path, reread ? null : last, Duration.ofNanos(Math.max(1_000_000_000L, Math.min(WAIT.toNanos(), untilDue))));
                     if (stopped) {
                         return;
                     }
-                    changed = !now.equals(last);
+                    changed = !now.equals(last) || reread;
                     if (changed) {
                         v = client.load(env, o, held);
                         if (!v.problems().isEmpty()) {
@@ -171,6 +173,7 @@ public final class Watch implements AutoCloseable {
                             Problem p = v.problems().get(0);
                             throw new RollSecretsException(409, "unresolved", env + " doesn't resolve: " + p.key() + ": " + p.problem());
                         }
+                        reread = false;
                     }
                 } catch (RuntimeException e) {
                     // Never at once after a failed read: the digest still differs, so that would loop.
@@ -243,6 +246,9 @@ public final class Watch implements AutoCloseable {
             if (!renewDue(due)) {
                 return;
             }
+            if (reread) {
+                continue;
+            }
             long untilDue = due.values().stream().mapToLong(d -> (d.at - System.nanoTime()) / 1_000_000).min().orElse(next);
             if (next > 0 && untilDue > 0 && !pause(Math.min(next, untilDue))) {
                 return;
@@ -253,7 +259,8 @@ public final class Watch implements AutoCloseable {
     /**
      * Renews each lease that's due and schedules it again from what the answer says: a renewal
      * that got no answer, a 429 or a 5xx is tried again after a backoff, well before the lease
-     * ends; any other refusal leaves it to end when it's due. False once the watch was stopped.
+     * ends; one that can't be renewed has the next round read again for a new credential; any
+     * other refusal leaves it to end when it's due. False once the watch was stopped.
      */
     private boolean renewDue(Map<String, Due> due) {
         for (var it = due.entrySet().iterator(); it.hasNext(); ) {
@@ -278,6 +285,7 @@ public final class Watch implements AutoCloseable {
                 int status = x instanceof RollSecretsException r ? r.status() : 0;
                 Long after = x instanceof RollSecretsException r && r.retryAfter() != null ? Math.min(r.retryAfter().toSeconds(), 3600) * 1000 : null;
                 wait = LeaseSchedule.retryable(status) ? LeaseSchedule.retryIn(++d.failures, d.end, System.currentTimeMillis(), after, ThreadLocalRandom.current().nextDouble()) : null;
+                reread |= wait == null && LeaseSchedule.rereads(status);
             }
             if (wait == null) {
                 it.remove();

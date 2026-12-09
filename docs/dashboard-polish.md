@@ -541,14 +541,99 @@ Left, in the agents canvas's own design: a view's options button inside the view
 draggable cards (`role="button"`) holding buttons of their own. Both work by keyboard; fixing them
 means a different structure, not a label.
 
+## A service's alerts (#2208)
+
+Driven on the e2e rolld with roll apps on. An nginx service's log alert fired from requests, then
+was acknowledged, silenced and left to clear, on a desktop and at 390 px.
+
+- **The service's page shows its open alerts.** While one fired, the page said "Running" in green
+  and nothing else: the alert was only in the project settings sheet's Apps tab. Each open alert in
+  the shown environment is a line in the strip that holds its conditions: what fired, since when,
+  Acknowledge, and a button to the tab that shows why (Logs or Metrics). An open silence is a line
+  there too.
+- On a phone, a strip line's buttons go under its text. Alert rows wrap instead of cutting what
+  fired ("its log s…" on the alert link's page), "Ack" says Acknowledge, and a silence's End now is
+  a 24 px target.
+- Recipe: PATCH `run.alerts.log_match`, then deploy again (alerts read the live deployment's
+  settings), then curl the service with its `Host`. It opens within a minute and resolves about
+  five minutes after the requests stop, asleep or not.
+
+## A project's notifications (#2214)
+
+Driven with roll apps on, delivering only on the machine: a webhook to a local receiver
+(`ROLL_APPS_ALLOW_PRIVATE=1`) and email to the accounts outbox. A real log alert's email reached
+the members with its Open and Acknowledge links.
+
+- **A target's Test says what it got back** under the target ("Test sent: it answered 200.", or
+  why it didn't arrive). A successful test showed nothing, and Deliveries still said "Nothing sent
+  yet" (a test isn't a delivery).
+- **A target reads "30 events · every service · every environment"**, with the list on hover,
+  not five lines of event names. Once there's a target, the add form (about 50 checkboxes) is
+  behind "Add a target".
+- **The sheet's three "Add" buttons name what they add** (target, drain, domain). On a phone a
+  target's buttons wrap (Remove ran off the sheet, clipped), and an open alert's time and
+  Acknowledge go under what fired. `CopyButton` and Redeliver are 24 px targets.
+- roll apps': an email target's Test by the operator's token says "the project's owners has no
+  one who can sign in" for a target set to members (`notify.rs`); in #2214's description.
+
+## Making an organisation, on a phone (#2218)
+
+Driven at 390 px. Ada made an org and invited bea by email. Bea got a roll account from the
+operator's invite. Then, signed out, she opened the org's invite link, signed in and accepted.
+
+- **An invite link opened signed out waits while its person signs in.** The page takes the link's
+  token out of the address bar, and its Sign in came back to `/app/invites` without it. A
+  project's invite, which only its link answers, was lost: "No invites waiting". The tokens wait
+  in the tab's `sessionStorage` (never the address bar), are offered once on return, then are
+  forgotten.
+- **Without a roll account there's no way in** (roll is invite-only). The signed-out page says to
+  ask for an invite to roll, and so does the inviter's link note.
+- A pending invite's address is whole above Resend and Revoke on a phone. "2 members",
+  "Customise pins", "Manage" and the People tab's names are 24 px targets.
+- Left: a member sees "Customise pins" on the e2e rolld because it requires no auth
+  (`auth.required: false`: everyone is roll code's admin). Member-only UI can't be checked there.
+
+## A service's tabs on a phone (#2223)
+
+Driven at 390 px with roll apps on: Logs, Metrics, Events, Variables, Domains, Usage, Jobs and
+Settings, on an nginx service with traffic and 404s.
+
+- **A log line's time, source and level are a row above its text** on a phone: beside it, the
+  text had a third of the width, and an nginx error took twenty lines. "context" shows on touch,
+  and the Filter field has a name.
+- **An event names 8 and "and N more"** (all on hover; a variables change named 92), and
+  `deploy.vulnerable` is a sentence. On a phone, an event's time is above it.
+- The quiet icon button (`p-1 text-subtle hover:text-fg`, 22 px, in 18 files) is at least 24 px
+  (`min-h-6 min-w-6`: `SureButton` says "Sure? Remove" in the same element). Domains' links and
+  variable values are 24 px too.
+- `highlight.test.ts` flaked under load: shiki's 500 ms per-line `tokenizeTimeLimit` ran out
+  while the grammar first compiled. The test warms the grammar first.
+
+## Billing turned on (#2226)
+
+Driven against `scripts/billing-fakes.mjs` (no call to Stripe): Free to Pro through the stand-in's
+Checkout, $27.77 of machines against $20 included, then a failed payment, on a phone and a
+desktop.
+
+- **On a phone each plan is a card.** The compare table's sticky labels left a plan and a third:
+  Team, Scale and Enterprise were off the edge, and Choose Pro was cut. `useNarrow` picks one
+  layout, so only one is in the DOM.
+- **Back from Checkout the page says where the plan stands.** It said nothing, and Stripe's
+  webhook can land after the person: "Payment taken…" while it reads the account again (2 s, 15
+  times), then "You're on Pro now."
+- Fine as they were: overage and the projection to the cap, spend by machine, the failed
+  payment's banner and the cap.
+- Recipe: `pv-restart-billing.sh` (it needs `ROLL_MACHINES_IMAGE`), plus the stand-in with
+  `ROLL_URL` set to the e2e rolld. Usage comes from `POST :12112/fake/usage`.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A service's alerts, end to end.** Set one, make it fire, see it on the service, acknowledge
-   it from its message's link (`/app/apps/alerts`), silence the environment, and see it resolve,
-   on a desktop and a phone (Vercel's and Better Stack's alerts are the bar). A log alert fires
-   on demand: a pattern nginx prints, then requests. `pv-restart-apps.sh` turns roll apps on.
+1. **The data products on a phone.** A bucket's files (upload, preview, share), Redis keys and
+   its console, a search cluster's query and index pages, NoSQL tables and console, and a queue,
+   at 390 px. The e2e rolld has one of each in prj_lnjirtl7runt. Vercel's Blob and Upstash's
+   consoles are the bar.
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.

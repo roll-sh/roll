@@ -845,6 +845,8 @@ impl Secrets {
         db.ensure_schema(placeholders::SCHEMA)?;
         db.ensure_schema(rotators::SCHEMA)?;
         db.ensure_schema(totp::SCHEMA)?;
+        // The seed's version its checks count against: a new seed starts with none.
+        db.add_column("totp_checks", "version", "INTEGER")?;
         db.add_column("rotators", "test", "INTEGER NOT NULL DEFAULT 0")?;
         db.ensure_schema(saas::SCHEMA)?;
         db.add_column("saas_rotators", "credential_expires_at", "INTEGER")?;
@@ -859,6 +861,9 @@ impl Secrets {
         db.add_column("transit_keys", "auto_rotate_period", "INTEGER")?;
         db.add_column("transit_keys", "next_rotation", "INTEGER")?;
         db.add_column("transit_keys", "rotate_claim", "INTEGER")?;
+        // A scheduled rotation that failed: how many in a row, and why (health), while it backs off.
+        db.add_column("transit_keys", "rotate_failures", "INTEGER")?;
+        db.add_column("transit_keys", "rotate_error", "TEXT")?;
         db.ensure_schema(pki::SCHEMA)?;
         // A root renewed with a new key (pki.rs, `renew_ca`): which key it is now (NULL: the
         // first), and its certificate signed by the key before it, while that one is valid.
@@ -973,6 +978,12 @@ impl Secrets {
         db.add_column("projects", "rekey_claim", "TEXT")?;
         db.add_column("projects", "rekey_claimed_at", "INTEGER")?;
         db.add_column("projects", "rekey_cursor", "TEXT")?;
+        // Turns between projects re-encrypting: when its last ended, and one that got nowhere's
+        // backoff (how many in a row, when it's tried again, why).
+        db.add_column("projects", "rekey_turn_at", "INTEGER")?;
+        db.add_column("projects", "rekey_failures", "INTEGER")?;
+        db.add_column("projects", "rekey_retry_at", "INTEGER")?;
+        db.add_column("projects", "rekey_stuck", "TEXT")?;
         // When a node took a project's data key to reseal it (sweep.rs, `reseal_keys`).
         db.add_column("projects", "resealing_at", "INTEGER")?;
         // A deployment key that opens none of the store's data keys (a typo, a rotation without
@@ -1226,7 +1237,10 @@ impl Secrets {
             .into_iter()
             .map(|(kid, at)| serde_json::json!({ "kid": kid, "pulled_at": at, "detail": format!("roll's issuer key {kid} was pulled: tokens it signed no longer verify, and a cloud trust or verifier that pinned it (not roll's JWKS) needs the new key") }))
             .collect();
-        Ok(serde_json::json!({ "ok": self.keys.is_ok(), "error": self.key_refused, "key": self.key_source, "fips": FIPS, "resealed": resealed, "customer_managed": customer_managed, "rekeying": self.rekeying()?, "issuer_pulled": pulled, "links": self.links.kinds().map(|p| p.kind().to_string()).collect::<Vec<_>>(), "syncs": self.syncs.kinds().map(|t| t.kind().to_string()).collect::<Vec<_>>() }))
+        // Projects whose data key rotation got nowhere on their last turn (a customer's key revoked
+        // mid-rotation, rows that open with no key): they wait, and never hold back the others.
+        let rekey_stuck: Vec<serde_json::Value> = self.rekey_stuck()?.into_iter().map(|(project, s)| serde_json::json!({ "project": project, "why": s.why, "retry_at": s.retry_at })).collect();
+        Ok(serde_json::json!({ "ok": self.keys.is_ok(), "error": self.key_refused, "key": self.key_source, "fips": FIPS, "resealed": resealed, "customer_managed": customer_managed, "rekeying": self.rekeying()?, "rekey_stuck": rekey_stuck, "issuer_pulled": pulled, "links": self.links.kinds().map(|p| p.kind().to_string()).collect::<Vec<_>>(), "syncs": self.syncs.kinds().map(|t| t.kind().to_string()).collect::<Vec<_>>() }))
     }
 }
 

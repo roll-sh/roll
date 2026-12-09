@@ -4,7 +4,8 @@ import { orgsState, resetOrgs } from "@/lib/org-scope";
 import type { Org, OrgInvite } from "@/lib/orgs-api";
 import { Invites } from "./invites";
 
-const { orgs, workspace } = vi.hoisted(() => ({
+const { orgs, workspace, session } = vi.hoisted(() => ({
+  session: { status: "signed_in" as "signed_in" | "signed_out" },
   orgs: { myInvites: vi.fn(), accept: vi.fn(), decline: vi.fn(), get: vi.fn(), list: vi.fn() },
   workspace: { myInvites: vi.fn(), accept: vi.fn(), decline: vi.fn() },
 }));
@@ -13,7 +14,7 @@ vi.mock("@/lib/workspace-api", async (orig) => ({ ...(await orig()), workspaceAp
 vi.mock("@/lib/workspace-store", () => ({ loadWorkspace: vi.fn(async () => {}) }));
 vi.mock("@/lib/accounts-api", async (orig) => ({
   ...(await orig()),
-  useSession: () => ({ status: "signed_in", user: { id: "usr_linus", handle: "linus", email: "linus@example.com" } }),
+  useSession: () => (session.status === "signed_in" ? { status: "signed_in", user: { id: "usr_linus", handle: "linus", email: "linus@example.com" } } : { status: "signed_out" }),
 }));
 
 const rollhq: Org = {
@@ -35,6 +36,7 @@ describe("an organisation invite", () => {
     resetOrgs({ status: "ready" });
     for (const f of [...Object.values(orgs), ...Object.values(workspace)]) f.mockReset();
     workspace.myInvites.mockResolvedValue([]);
+    session.status = "signed_in";
   });
 
   it("accepted from its link joins the org, which becomes the app's context", async () => {
@@ -52,4 +54,25 @@ describe("an organisation invite", () => {
     // The link's token is out of the address bar as soon as it's read.
     expect(window.location.search).not.toContain("rlv_secret");
   });
+});
+
+/** A link opened signed out keeps its invite while its person signs in: sign-in comes back to
+ *  this page without the token (it's out of the address bar), and a project's invite can only be
+ *  answered from its link. Offered once, then forgotten. */
+it("keeps a link's invite through signing in", async () => {
+  workspace.myInvites.mockResolvedValue([]);
+  orgs.myInvites.mockResolvedValue([]);
+  workspace.accept.mockResolvedValue({ project: "prj_1" });
+  session.status = "signed_out";
+  const { unmount } = render(<Invites token="rlv_project" />);
+  expect(screen.getByText(/it's here to accept when you're back/)).toBeInTheDocument();
+  unmount();
+
+  session.status = "signed_in";
+  render(<Invites />);
+  expect(await screen.findByRole("heading", { name: "This link's invite" })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+  expect(await screen.findByRole("status")).toHaveTextContent("You're in.");
+  expect(workspace.accept).toHaveBeenCalledWith("rlv_project");
+  expect(sessionStorage.getItem("roll.invite-link")).toBeNull();
 });

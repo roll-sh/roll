@@ -35,6 +35,7 @@ func TestTheRenewalScheduleMatchesEveryClients(t *testing.T) {
 		Retryable []struct {
 			Status int  `json:"status"`
 			Retry  bool `json:"retry"`
+			Reread bool `json:"reread"`
 		} `json:"retryable"`
 	}
 	if err := json.Unmarshal(raw, &f); err != nil {
@@ -63,6 +64,9 @@ func TestTheRenewalScheduleMatchesEveryClients(t *testing.T) {
 	for _, c := range f.Retryable {
 		if retryable(c.Status) != c.Retry {
 			t.Errorf("retryable(%d) != %v", c.Status, c.Retry)
+		}
+		if rereads(c.Status) != c.Reread {
+			t.Errorf("rereads(%d) != %v", c.Status, c.Reread)
 		}
 	}
 }

@@ -385,7 +385,7 @@ function ExportForm({ current, taken, busy, onSave, onCancel }: { current: Searc
       {!current && taken.length > 0 && (
         <label className="block space-y-1">
           <span className="block text-[12px] text-muted">Name (a-z, 0-9 and -)</span>
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="datadog-logs" className={`${input} w-full font-mono text-[12px] sm:w-64`} spellCheck={false} autoFocus />
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="backup" className={`${input} w-full font-mono text-[12px] sm:w-64`} spellCheck={false} autoFocus />
         </label>
       )}
       <label className="block space-y-1">
@@ -429,7 +429,7 @@ function ExportForm({ current, taken, busy, onSave, onCancel }: { current: Searc
               <div key={i} className="flex min-w-0 flex-wrap gap-2 sm:flex-nowrap">
                 <input aria-label={`Header ${i + 1} name`} value={r.name} onChange={(e) => setRows((x) => x.map((y, j) => (j === i ? { ...y, name: e.target.value } : y)))} placeholder="Authorization" className={`${input} min-w-0 flex-1 font-mono text-[12px] sm:w-48 sm:flex-none`} spellCheck={false} />
                 <input aria-label={`Header ${i + 1} value`} type="password" autoComplete="off" value={r.value} onChange={(e) => setRows((x) => x.map((y, j) => (j === i ? { ...y, value: e.target.value } : y)))} placeholder={current?.headers.includes(r.name) ? "new value" : "value"} className={`${input} min-w-0 flex-[2] font-mono text-[12px]`} spellCheck={false} />
-                <button type="button" aria-label={`Remove header ${i + 1}`} className="p-1 text-subtle hover:text-fg" onClick={() => setRows((x) => x.filter((_, j) => j !== i))}>
+                <button type="button" aria-label={`Remove header ${i + 1}`} className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg" onClick={() => setRows((x) => x.filter((_, j) => j !== i))}>
                   <X size={14} strokeWidth={1.5} />
                 </button>
               </div>

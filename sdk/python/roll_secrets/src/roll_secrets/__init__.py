@@ -186,6 +186,14 @@ def _retryable(status: int) -> bool:
     return status == 0 or status == 429 or status >= 500
 
 
+def _rereads(status: int) -> bool:
+    """Whether a renewal refused with ``status`` means the lease can't be renewed but a new read can
+    issue another credential: a 400 (GitHub App tokens, cloud access tokens and AWS sessions don't
+    renew) or a 409 (it has ended, or would outlive its 30 days). The watch then reads its folder
+    again, at the renewal's time, well before the lease ends."""
+    return status == 400 or status == 409
+
+
 def _seal_context(project: str, env: str, path: str, consumer: str) -> str:
     """The associated data rolld seals a resolve's values with when asked for ``seal_version`` 2
     (crates/roll-secrets/src/api.rs, ``resolve``): the folder in its one spelling, so a box for
@@ -856,6 +864,9 @@ class Client:
         # this watch holds (``…/resolve`` has no delta route, so a consumer resolves the folder).
         answer = _Held()
         failures = 0  # rounds that failed in a row: the wait after one grows with them
+        # A lease that can't be renewed: the next round reads again for a new credential, whatever
+        # the digest says.
+        reread = False
         while not stop.is_set():
             # A long poll: a change arrives within a second or two; ``every`` paces a server
             # without them. It never outlasts the next renewal.
@@ -864,11 +875,11 @@ class Client:
             try:
                 until_renew = max(1.0, min((d[1] for d in due.values()), default=asked + 25) - asked)
                 try:
-                    now = self.digest(env, path, since=last, wait=min(25.0, until_renew)) if last else self.digest(env, path)
+                    now = self.digest(env, path, since=last, wait=min(25.0, until_renew)) if last and not reread else self.digest(env, path)
                     if stop.is_set():
                         break  # stopped while the poll was held: nothing more is called back
                     v = None
-                    if now != last:
+                    if now != last or reread:
                         v = self.resolve(env, consumer, path) if consumer else self._delta_values(env, path, answer)
                         if v.problems:
                             # A read that failed: ``last`` stays, so it's read again after the
@@ -885,6 +896,7 @@ class Client:
                 if last is not None and (now != last or time.monotonic() - asked >= 1):
                     pause = 0
                 if v is not None:
+                    reread = False
                     before, last = last, now
                     kept, due = due, {}
                     for lease in v.leases:
@@ -932,6 +944,7 @@ class Client:
                     status = e.status if isinstance(e, SecretsError) else 0
                     after = min(e.retry_after, 3600) * 1000 if isinstance(e, SecretsError) and e.retry_after is not None else None
                     wait = _retry_in(d[2], d[0], now_ms(), after, random.random()) if _retryable(status) else None
+                    reread = reread or (wait is None and _rereads(status))
                 if wait is None:
                     del due[lease]
                 else:

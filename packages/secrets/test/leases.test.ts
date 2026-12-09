@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { createClient } from "../src/index.js";
 import type { Values } from "../src/index.js";
-import { renewIn, retryable, retryIn } from "../src/leases.js";
+import { renewIn, rereads, retryable, retryIn } from "../src/leases.js";
 
 type Case = Record<string, number | boolean | null>;
 
@@ -11,7 +11,10 @@ test("the renewal schedule matches every client's cases (sdk/testdata/lease-sche
   const f = JSON.parse(readFileSync(new URL("../../../../sdk/testdata/lease-schedule.json", import.meta.url), "utf8")) as Record<string, Case[]>;
   for (const c of f.renew) assert.equal(renewIn(c.end as number | null, c.now as number), c.in, JSON.stringify(c));
   for (const c of f.retry) assert.equal(retryIn(c.failures as number, c.end as number | null, c.now as number, c.retry_after as number | null, c.random as number), c.in, JSON.stringify(c));
-  for (const c of f.retryable) assert.equal(retryable(c.status as number), c.retry, JSON.stringify(c));
+  for (const c of f.retryable) {
+    assert.equal(retryable(c.status as number), c.retry, JSON.stringify(c));
+    assert.equal(rereads(c.status as number), c.reread, JSON.stringify(c));
+  }
 });
 
 const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });

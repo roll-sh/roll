@@ -47,6 +47,14 @@ pub(super) fn retryable(status: u16) -> bool {
     status == 0 || status == 429 || status >= 500
 }
 
+/// Whether a renewal refused with `status` means the lease can't be renewed but a new read can
+/// issue another credential: a 400 (GitHub App tokens, cloud access tokens and AWS sessions don't
+/// renew) or a 409 (it has ended, or would outlive its 30 days). The watch then reads its folder
+/// again, at the renewal's time, well before the lease ends.
+pub(super) fn rereads(status: u16) -> bool {
+    status == 400 || status == 409
+}
+
 /// A lease a watch holds: its route (`…/leases/{id}`, at its own project) and when it ends (ms),
 /// if the answer said.
 #[derive(Clone, Debug, PartialEq)]
@@ -108,10 +116,12 @@ impl Renewals {
 
     /// Renews every lease that's due, scheduling each again from what its answer says. A renewal
     /// that got no answer, a 429 or a 5xx is tried again after a backoff, well before the lease
-    /// ends; any other refusal leaves it to end when it's due. A refusal of roll's own token is
-    /// returned, for the watch to end.
-    pub(super) async fn renew_due(&mut self, c: &Client<'_>, who: &str) -> anyhow::Result<()> {
+    /// ends; one that can't be renewed ([`rereads`]) answers `true`, for the watch to read its
+    /// folder again for a fresh credential; any other refusal leaves it to end when it's due. A
+    /// refusal of roll's own token is returned, for the watch to end.
+    pub(super) async fn renew_due(&mut self, c: &Client<'_>, who: &str) -> anyhow::Result<bool> {
         let now = Instant::now();
+        let mut reread = false;
         let mut keep = Vec::with_capacity(self.due.len());
         for mut d in std::mem::take(&mut self.due) {
             if d.at > now {
@@ -146,13 +156,17 @@ impl Renewals {
                             d.at = Instant::now() + Duration::from_millis(wait);
                             keep.push(d);
                         }
+                        None if rereads(status) => {
+                            eprintln!("{who}: lease {route} can't be renewed ({e}); reading again for a new credential ({ends})");
+                            reread = true;
+                        }
                         None => eprintln!("{who}: couldn't renew lease {route} ({e}); {ends}"),
                     }
                 }
             }
         }
         self.due = keep;
-        Ok(())
+        Ok(reread)
     }
 }
 
@@ -179,6 +193,7 @@ mod tests {
         }
         for c in f["retryable"].as_array().unwrap() {
             assert_eq!(retryable(c["status"].as_u64().unwrap() as u16), c["retry"].as_bool().unwrap(), "{c}");
+            assert_eq!(rereads(c["status"].as_u64().unwrap() as u16), c["reread"].as_bool().unwrap(), "{c}");
         }
     }
 }

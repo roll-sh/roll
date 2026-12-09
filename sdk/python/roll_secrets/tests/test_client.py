@@ -784,6 +784,7 @@ class TheRenewalSchedule(unittest.TestCase):
             self.assertEqual(roll_secrets._retry_in(c["failures"], c["end"], c["now"], c["retry_after"], c["random"]), c["in"], c)
         for c in cases["retryable"]:
             self.assertEqual(roll_secrets._retryable(c["status"]), c["retry"], c)
+            self.assertEqual(roll_secrets._rereads(c["status"]), c["reread"], c)
 
 
 class Leased(BaseHTTPRequestHandler):
