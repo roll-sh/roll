@@ -65,6 +65,27 @@ pub trait Accum {
     fn held(&self) -> Option<(u32, &Value)> {
         None
     }
+    /// A transition state that grows with the values, as a HashAggregate's memory follows
+    /// it (`feed_held`). None: no state yet (no row came), or not such a state.
+    fn grown(&self) -> Option<Grown<'_>> {
+        None
+    }
+}
+
+/// A growing transition state (`Accum::grown`).
+pub enum Grown<'a> {
+    /// A StringInfo (string_agg's, json_agg's): the bytes its buffer has room for now, as
+    /// enlargeStringInfo doubles it from initStringInfo's 1024; and the bytes of the struct
+    /// the state has around it (json_agg's JsonAggState; 0: the StringInfo is the state).
+    Room(i64, i64),
+    /// An ArrayBuildState (array_agg of a scalar): the elements so far, and the one just
+    /// added when it isn't NULL (a by-reference one is copied into the context).
+    Elems(u32, Option<&'a Value>),
+}
+
+/// The room a StringInfo of `len` bytes has: for them and a NUL, doubled from 1024.
+fn string_info_room(len: usize) -> i64 {
+    (len as u64 + 1).next_power_of_two().max(1024) as i64
 }
 
 pub type MakeAccum = fn(&AggInit) -> Result<Box<dyn Accum>>;
@@ -794,6 +815,9 @@ impl Accum for BitStrAgg {
 struct StringAgg {
     out: Option<Vec<u8>>,
     bytea: bool,
+    /// The first row's delimiter's bytes: string_agg_transfn appends it to the state too
+    /// (the final function skips it, `cursor`), so the state holds them besides `out`.
+    lead: usize,
 }
 impl Accum for StringAgg {
     fn add(&mut self, a: &[Value], _: &ExecCtx) -> Result<()> {
@@ -805,7 +829,14 @@ impl Accum for StringAgg {
             }
         };
         match &mut self.out {
-            None => self.out = Some(bytes(&a[0])),
+            None => {
+                self.lead = match a.get(1) {
+                    Some(Value::Bytea(b)) => b.len(),
+                    Some(Value::Text(t)) => t.len(),
+                    _ => 0,
+                };
+                self.out = Some(bytes(&a[0]));
+            }
             Some(o) => {
                 if !a[1].is_null() {
                     o.extend(bytes(&a[1]));
@@ -821,6 +852,9 @@ impl Accum for StringAgg {
             Some(b) if self.bytea => Value::bytea(b.clone()),
             Some(b) => Value::text(String::from_utf8_lossy(b).into_owned()),
         })
+    }
+    fn grown(&self) -> Option<Grown<'_>> {
+        Some(Grown::Room(string_info_room(self.out.as_ref()?.len() + self.lead), 0))
     }
 }
 
@@ -850,6 +884,13 @@ impl Accum for ArrayAgg {
         self.any = true;
         self.items.push(a[0].clone());
         Ok(())
+    }
+    // (accumArrayResult; an array of arrays is built another way, accumArrayResultArr.)
+    fn grown(&self) -> Option<Grown<'_>> {
+        if !self.any || self.elem.is_array() {
+            return None;
+        }
+        Some(Grown::Elems(self.items.len() as u32, self.items.last().filter(|v| !v.is_null())))
     }
     fn result(&self, _: &ExecCtx) -> Result<Value> {
         if !self.any {
@@ -897,6 +938,8 @@ impl Accum for ArrayAgg {
 
 struct JsonAgg {
     items: Vec<String>,
+    /// The items' bytes (json_agg's StringInfo holds them after a `[`, `, ` between).
+    bytes: usize,
     jsonb: Vec<Jsonb>,
     binary: bool,
     ty: T,
@@ -926,9 +969,18 @@ impl Accum for JsonAgg {
                 s.push_str("\n ");
             }
             crate::sql::func::json::value_to_json_text(&a[0], &self.ty, ctx.fmt(), &mut s)?;
+            self.bytes += s.len();
             self.items.push(s);
         }
         Ok(())
+    }
+    // (json_agg_transfn_worker: a JsonAggState, 64 bytes, and its StringInfo.)
+    fn grown(&self) -> Option<Grown<'_>> {
+        if !self.any || self.binary {
+            return None;
+        }
+        let len = 1 + self.bytes + 2 * self.items.len().saturating_sub(1);
+        Some(Grown::Room(string_info_room(len), 64))
     }
     fn result(&self, _: &ExecCtx) -> Result<Value> {
         if !self.any {
@@ -1701,6 +1753,7 @@ fn register(b: &mut Builder) {
         |_| {
             Ok(Box::new(StringAggNullable(StringAgg {
                 out: None,
+                lead: 0,
                 bytea: false,
             })))
         },
@@ -1714,6 +1767,7 @@ fn register(b: &mut Builder) {
         |_| {
             Ok(Box::new(StringAggNullable(StringAgg {
                 out: None,
+                lead: 0,
                 bytea: true,
             })))
         },
@@ -1756,6 +1810,7 @@ fn register(b: &mut Builder) {
         |i| {
             Ok(Box::new(JsonAgg {
                 items: Vec::new(),
+                bytes: 0,
                 jsonb: Vec::new(),
                 binary: false,
                 ty: first_elem(i),
@@ -1773,6 +1828,7 @@ fn register(b: &mut Builder) {
         |i| {
             Ok(Box::new(JsonAgg {
                 items: Vec::new(),
+                bytes: 0,
                 jsonb: Vec::new(),
                 binary: true,
                 ty: first_elem(i),
@@ -1790,6 +1846,7 @@ fn register(b: &mut Builder) {
         |i| {
             Ok(Box::new(JsonAgg {
                 items: Vec::new(),
+                bytes: 0,
                 jsonb: Vec::new(),
                 binary: false,
                 ty: first_elem(i),
@@ -1807,6 +1864,7 @@ fn register(b: &mut Builder) {
         |i| {
             Ok(Box::new(JsonAgg {
                 items: Vec::new(),
+                bytes: 0,
                 jsonb: Vec::new(),
                 binary: true,
                 ty: first_elem(i),
@@ -2191,6 +2249,9 @@ impl Accum for StringAggNullable {
     fn result(&self, ctx: &ExecCtx) -> Result<Value> {
         self.0.result(ctx)
     }
+    fn grown(&self) -> Option<Grown<'_>> {
+        self.0.grown()
+    }
 }
 
 /// A user-defined aggregate: its transition function folds the rows into a state, its final
@@ -2507,17 +2568,42 @@ pub fn new_state(call: &AggCall, direct: Vec<Value>) -> Result<AggState> {
     Ok(AggState { acc, extra })
 }
 
+/// The aggregates of a HashAggregate whose state the table's memory follows as the rows
+/// come (`feed_held`), by aggregate: one that keeps a by-reference value of its input (min,
+/// max: `agg_held_values`, Some(whether the value comes packed)), or one whose state is a
+/// state that grows (`Accum::grown`: a plain string_agg, json_agg or array_agg of scalars;
+/// None inside).
+fn followed(aggs: &[AggCall]) -> Vec<Option<Option<bool>>> {
+    let held = crate::sql::paths::parallel::agg_held_values(aggs);
+    aggs.iter()
+        .zip(held)
+        .map(|(a, h)| match h {
+            Some(packed) => Some(Some(packed)),
+            None if a.user.is_none()
+                && !a.distinct
+                && a.order_by.is_empty()
+                && (matches!(a.def.sig.name, "string_agg" | "json_agg" | "json_agg_strict")
+                    || (a.def.sig.name == "array_agg" && a.arg_types.first().is_some_and(|t| !t.is_array()))) =>
+            {
+                Some(None)
+            }
+            None => None,
+        })
+        .collect()
+}
+
 /// Feed one input row to an aggregate.
-/// A row fed to group `gi`'s states in a HashAggregate with `held` aggregates (min / max of
-/// a by-reference type: the aggregate, and whether its values come packed): a value one of
-/// them keeps is told to the table's memory (`lens`: every group's values' bytes).
+/// A row fed to group `gi`'s states in a HashAggregate with `held` aggregates (`followed`:
+/// the aggregate, and whether its values come packed, or None for a state that grows): a
+/// value one of them keeps, or a step of its buffer's growth, is told to the table's memory
+/// (`lens`: every group's values' bytes, or its buffer's room).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn feed_held(
     aggs: &[AggCall],
     states: &mut [AggState],
     share: &[Option<usize>],
-    held: &[(usize, bool)],
+    held: &[(usize, Option<bool>)],
     lens: &mut Vec<u32>,
     gi: usize,
     row: &[Value],
@@ -2536,12 +2622,60 @@ fn feed_held(
             feed(a, st, row, ctx)?;
             continue;
         }
+        let Some(packed) = held[h].1 else {
+            // (A StringInfo: makeStringInfo's struct and its first 1024 bytes when the
+            // group's first value comes, then enlargeStringInfo's repalloc at each
+            // doubling: the larger chunk taken, the smaller freed.)
+            feed(a, st, row, ctx)?;
+            let slot = &mut lens[gi * held.len() + h];
+            match st.acc.grown() {
+                Some(Grown::Room(room, state)) => {
+                    if *slot == 0 {
+                        if state > 0 {
+                            mem.swap(None, state);
+                        }
+                        mem.swap(None, 24);
+                        mem.swap(None, 1024);
+                        *slot = 1024;
+                    }
+                    if room != *slot as i64 {
+                        mem.swap(Some(*slot as i64), room);
+                        *slot = room.min(u32::MAX as i64) as u32;
+                    }
+                }
+                // (initArrayResult in the aggregate's context: the ArrayBuildState, 8
+                // Datums and 8 flags; accumArrayResult doubles both arrays when they are
+                // full, and copies a by-reference element, a varlena with a 4-byte header.)
+                Some(Grown::Elems(n, last)) if n != *slot => {
+                    let room = |n: u32| (n.max(1) as u64).next_power_of_two().max(8) as i64;
+                    if *slot == 0 {
+                        mem.swap(None, 48);
+                        mem.swap(None, 64);
+                        mem.swap(None, 8);
+                    }
+                    let (old, new) = (room(*slot), room(n));
+                    if new != old {
+                        mem.swap(Some(8 * old), 8 * new);
+                        mem.swap(Some(old), new);
+                    }
+                    if let Some(v) = last
+                        && let Some(t) = a.arg_types.first().filter(|t| !t.by_value())
+                    {
+                        mem.swap(None, super::workmem::datum_len(v, t, false, ctx));
+                    }
+                    *slot = n;
+                }
+                _ => {}
+            }
+            h += 1;
+            continue;
+        };
         let before = st.acc.held().map(|(n, _)| n);
         feed(a, st, row, ctx)?;
         if let Some((n, v)) = st.acc.held()
             && before != Some(n)
         {
-            let len = super::workmem::datum_len(v, &a.arg_types[0], held[h].1, ctx);
+            let len = super::workmem::datum_len(v, &a.arg_types[0], packed, ctx);
             let slot = &mut lens[gi * held.len() + h];
             mem.swap((*slot != 0).then_some(*slot as i64), len);
             *slot = len as u32;
@@ -3314,7 +3448,8 @@ impl AggNode {
             num_hashes: 1,
             total_groups: e.rows,
         };
-        let held = crate::sql::paths::parallel::agg_held_values(&self.aggs);
+        // (The states followed as the rows come aren't counted at a group's start.)
+        let held: Vec<Option<bool>> = followed(&self.aggs).into_iter().map(|f| f.map(|p| p.unwrap_or(false))).collect();
         let mut mem = super::workmem::HashAggMem::new(
             super::workmem::work_mem(ctx),
             num_trans,
@@ -3694,12 +3829,8 @@ impl AggNode {
             let mut batch: Option<super::hashspill::Batch> = None;
             // min / max of by-reference values, which the table's memory counts as they are
             // copied: the aggregates, and each group's value's bytes now (0: none yet).
-            let held: Vec<(usize, bool)> = match &spill {
-                Some(_) => crate::sql::paths::parallel::agg_held_values(&self.aggs)
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(i, h)| h.map(|packed| (i, packed)))
-                    .collect(),
+            let held: Vec<(usize, Option<bool>)> = match &spill {
+                Some(_) => followed(&self.aggs).into_iter().enumerate().filter_map(|(i, f)| f.map(|kind| (i, kind))).collect(),
                 None => Vec::new(),
             };
             let mut held_len: Vec<u32> = Vec::new();
@@ -5379,7 +5510,15 @@ impl IntGroups {
 
 #[cfg(test)]
 mod tests {
-    use super::flat_batch_fits;
+    use super::{flat_batch_fits, string_info_room};
+
+    /// A StringInfo's room: the bytes and a NUL, doubled from 1024 (enlargeStringInfo).
+    #[test]
+    fn a_string_infos_room_doubles_from_1024() {
+        for (len, room) in [(0, 1024), (1, 1024), (1023, 1024), (1024, 2048), (2047, 2048), (2048, 4096), (8191, 8192), (8192, 16384), (22_000, 32768)] {
+            assert_eq!(string_info_room(len), room, "{len} bytes");
+        }
+    }
 
     /// A batch is read only when it is of the columns asked, whole rows of them.
     #[test]
