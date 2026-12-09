@@ -1,0 +1,4 @@
+{
+  "entry": { "kib": 500, "why": "every page, public ones too: 478 KiB on 2026-12-09 (#2198)" },
+  "home": { "kib": 920, "why": "the dashboard's first page: 884 KiB on 2026-12-09 (#2199)" }
+}
