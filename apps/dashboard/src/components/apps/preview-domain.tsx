@@ -52,7 +52,7 @@ export function PreviewDomainPanel({ project, projectName, runner }: { project: 
           >
             <input value={host} onChange={(e) => setHost(e.target.value)} placeholder="*.preview.acme.dev" className={`${input} min-w-64 flex-1 font-mono text-[12px]`} aria-label="Preview domain" />
             <button type="submit" className={primary} disabled={busy || !host.trim().startsWith("*.")}>
-              <Globe className="size-3.5" /> Add
+              <Globe className="size-3.5" /> Add domain
             </button>
           </form>
         ) : (

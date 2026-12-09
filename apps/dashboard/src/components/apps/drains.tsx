@@ -236,7 +236,7 @@ export function DrainsPanel({ project, projectName, runner }: { project: string;
               </button>
             )}
             <button type="submit" className={primary} disabled={!ok || runner.busy !== null}>
-              {editing ? "Save" : "Add"}
+              {editing ? "Save" : "Add drain"}
             </button>
           </div>
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-muted" role="group" aria-label="What it's sent">

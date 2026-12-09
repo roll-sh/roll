@@ -1080,7 +1080,10 @@ both with Elasticsearch 9.5.5's shapes, validation and state machines
   removed connector never holds it up), a woken waiter that doesn't take its slot within 30
   seconds loses its place, and a successful take, or a waiter dropped for no longer counting,
   wakes the next waiter, so slots that free together all find a taker. While every slot of its own is taken a
-  pending job isn't due (a slot freeing wakes the scheduler), and a sync running here isn't
+  pending job isn't due (a slot freeing wakes the scheduler). A cluster without a place in the
+  queue is due at once whatever the slots, since only its take queues it with a wake: refused
+  without one, it would wait for the 60-second look-again instead of the next free slot. A sync
+  running here isn't
   due again for its stale time (a long statement can outlast it). While
   one runs the cluster is pinned loaded (`Syncs::busy`), and every write it makes goes through
   the cluster, so a node that lost the cluster fails its next write and the sync stops there. A
@@ -1463,7 +1466,8 @@ search and indexing slow logs, in the dashboard's Performance tab and through
   lapses. It skips what's gone before it's sent: slow log entries past the newest 500, minutes
   past the ring's 24 hours, audit objects past the audit log's retention, and what came while a
   stream was off. Delivery runs on the cluster's owner after each metering pass, in a worker the
-  pass doesn't await, 8 clusters at a time with each cluster's targets side by side, at most 45 s per target a pass; it reads the catalog and object storage
+  pass doesn't await, 8 clusters at a time with each cluster's targets side by side, at most 45 s per target a pass
+  (so a node makes at most 8 × 4 = 32 sends at once, each at most 10 s and 2 MiB); it reads the catalog and object storage
   only, so a sleeping cluster stays asleep. A refused batch, or one that can't be built, is held
   and retried threefold from `alert_retry`, or as a 429's or 503's `Retry-After` asks (a 413
   halves the batch first, down to one record); only the cluster's admin moves a stream past

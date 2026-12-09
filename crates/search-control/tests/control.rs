@@ -1220,6 +1220,22 @@ async fn an_export_set_before_targets_is_the_default_target() {
     assert_eq!(sent.len(), 1, "only what came after its place: {sent:?}");
     assert_eq!(seen.lock().unwrap()[0].1.get("authorization").unwrap(), "Bearer legacy-key");
     control.shutdown().await.unwrap();
+    drop(control);
+    // A node of the version before changes the export after the move (a rolling upgrade): audit
+    // only, its stream failing. At the next start its row wins as a change does: slowlog's place
+    // goes, and audit is tried again at once.
+    let far = i64::MAX / 4;
+    let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(cfg.home.join("search.db")), "search").unwrap();
+    db.write(|x| {
+        x.execute("INSERT INTO search_exports (cluster_id, url, header_names, streams, made_by, created_at, updated_at) VALUES (?1, ?2, '[]', '[\"audit\"]', 'operator', 1, 2)", code_sql::params![id, base])?;
+        x.execute("INSERT INTO search_export_streams (cluster_id, signal, cursor, state, failures, retry_at, running_until, records, bytes, rejected) VALUES (?1, 'audit', '{}', 'error', 3, ?2, 0, 0, 0, 0)", code_sql::params![id, far])
+    })
+    .unwrap();
+    drop(db);
+    Control::new(cfg.clone(), e.objects.clone()).await.unwrap().shutdown().await.unwrap();
+    let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(cfg.home.join("search.db")), "search").unwrap();
+    let rows: Vec<(String, i64)> = db.read(|x| x.query("SELECT stream, retry_at FROM search_export_target_streams WHERE cluster_id = ?1", code_sql::params![id], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
+    assert!(matches!(rows.as_slice(), [(s, at)] if s == "audit" && *at < far), "{rows:?}");
     let _ = std::fs::remove_dir_all(cfg.home);
 }
 
