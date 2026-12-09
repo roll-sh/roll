@@ -2706,6 +2706,7 @@ impl Search<'_, '_, '_> {
             limit: None,
             merge,
             merge_coll,
+            group: false,
         }
     }
 
@@ -3947,7 +3948,7 @@ impl Search<'_, '_, '_> {
                 .filter_map(col)
                 .map(|c| Expr::Col(c, rel.table.columns[c].ty.clone()))
                 .collect();
-            let want = Want { keys: Vec::new(), limit: None, merge, merge_coll: Vec::new() };
+            let want = Want { keys: Vec::new(), limit: None, merge, merge_coll: Vec::new(), group: false };
             let best = self.pl.paths(&rel, &want).into_iter().min_by(|a, b| {
                 (a.disabled, a.total, a.startup).partial_cmp(&(b.disabled, b.total, b.startup)).unwrap_or(std::cmp::Ordering::Equal)
             })?;
