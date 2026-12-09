@@ -27,6 +27,26 @@ SELECT k, j, a[1] FROM (SELECT k, j, array_agg(id) AS a FROM a361s_t GROUP BY 1,
 EXPLAIN (COSTS OFF) SELECT k, j, a[1] FROM (SELECT k, j, array_agg(id) AS a FROM a361s_t GROUP BY 1, 2) g ORDER BY k, j LIMIT 12;
 EXPLAIN (COSTS OFF) SELECT k FROM (SELECT DISTINCT k FROM a361s_t) g ORDER BY k DESC LIMIT 12;
 EXPLAIN (COSTS OFF) SELECT k FROM (SELECT DISTINCT k FROM a361s_t) g ORDER BY k LIMIT 12;
+-- Over an index on the key: the subquery's grouping reads it forward, whatever the query's ORDER BY; the
+-- query's own grouping reads it backward for a descending one.
+CREATE TABLE a361s_i (id int, k int, j int) WITH (autovacuum_enabled = off);
+INSERT INTO a361s_i SELECT i, i % 1000, i % 7 FROM generate_series(1, 30000) i;
+CREATE INDEX a361s_i_k ON a361s_i (k);
+VACUUM ANALYZE a361s_i;
+RESET enable_sort;
+RESET work_mem;
+SET enable_hashagg = off;
+EXPLAIN SELECT k, c FROM (SELECT k, count(*) AS c FROM a361s_i GROUP BY k) g ORDER BY k DESC LIMIT 5;
+SELECT k, c FROM (SELECT k, count(*) AS c FROM a361s_i GROUP BY k) g ORDER BY k DESC LIMIT 5;
+EXPLAIN SELECT k, c FROM (SELECT k, count(*) AS c FROM a361s_i GROUP BY k) g ORDER BY k DESC;
+EXPLAIN SELECT k, c FROM (SELECT k, count(*) AS c FROM a361s_i GROUP BY k) g ORDER BY k;
+EXPLAIN SELECT k, c FROM (SELECT k, count(*) AS c FROM a361s_i GROUP BY k OFFSET 0) g ORDER BY k DESC;
+EXPLAIN SELECT k, count(*) AS c FROM a361s_i GROUP BY k ORDER BY k DESC;
+RESET enable_hashagg;
+EXPLAIN SELECT k, c FROM (SELECT k, count(*) AS c FROM a361s_i GROUP BY k) g ORDER BY k DESC LIMIT 5;
+DROP TABLE a361s_i;
+SET enable_sort = off;
+SET work_mem = '64kB';
 -- The query's own grouping takes its ORDER BY's direction (transformGroupClause), as before.
 EXPLAIN (COSTS OFF) SELECT k, (array_agg(id))[1] FROM a361s_t GROUP BY 1 ORDER BY k DESC LIMIT 12;
 SELECT k, (array_agg(id))[1] FROM a361s_t GROUP BY 1 ORDER BY k DESC LIMIT 12;

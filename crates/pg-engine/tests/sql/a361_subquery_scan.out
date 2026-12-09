@@ -172,6 +172,100 @@ Limit
               ->  Seq Scan on a361s_t
 -- EXPLAIN
 
+> CREATE TABLE a361s_i (id int, k int, j int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361s_i SELECT i, i % 1000, i % 7 FROM generate_series(1, 30000) i
+-- INSERT 0 30000
+
+> CREATE INDEX a361s_i_k ON a361s_i (k)
+-- CREATE INDEX
+
+> VACUUM ANALYZE a361s_i
+-- VACUUM
+
+> RESET enable_sort
+-- RESET
+
+> RESET work_mem
+-- RESET
+
+> SET enable_hashagg = off
+-- SET
+
+> EXPLAIN SELECT k, c FROM (SELECT k, count(*) AS c FROM a361s_i GROUP BY k) g ORDER BY k DESC LIMIT 5
+QUERY PLAN:text
+Limit  (cost=746.90..746.91 rows=5 width=12)
+  ->  Sort  (cost=746.90..749.40 rows=1000 width=12)
+        Sort Key: a361s_i.k DESC
+        ->  GroupAggregate  (cost=0.29..730.29 rows=1000 width=12)
+              Group Key: a361s_i.k
+              ->  Index Only Scan using a361s_i_k on a361s_i  (cost=0.29..570.29 rows=30000 width=4)
+-- EXPLAIN
+
+> SELECT k, c FROM (SELECT k, count(*) AS c FROM a361s_i GROUP BY k) g ORDER BY k DESC LIMIT 5
+k:int4 | c:int8
+999 | 30
+998 | 30
+997 | 30
+996 | 30
+995 | 30
+-- SELECT 5
+
+> EXPLAIN SELECT k, c FROM (SELECT k, count(*) AS c FROM a361s_i GROUP BY k) g ORDER BY k DESC
+QUERY PLAN:text
+Sort  (cost=780.12..782.62 rows=1000 width=12)
+  Sort Key: a361s_i.k DESC
+  ->  GroupAggregate  (cost=0.29..730.29 rows=1000 width=12)
+        Group Key: a361s_i.k
+        ->  Index Only Scan using a361s_i_k on a361s_i  (cost=0.29..570.29 rows=30000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT k, c FROM (SELECT k, count(*) AS c FROM a361s_i GROUP BY k) g ORDER BY k
+QUERY PLAN:text
+GroupAggregate  (cost=0.29..730.29 rows=1000 width=12)
+  Group Key: a361s_i.k
+  ->  Index Only Scan using a361s_i_k on a361s_i  (cost=0.29..570.29 rows=30000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT k, c FROM (SELECT k, count(*) AS c FROM a361s_i GROUP BY k OFFSET 0) g ORDER BY k DESC
+QUERY PLAN:text
+Sort  (cost=780.12..782.62 rows=1000 width=12)
+  Sort Key: a361s_i.k DESC
+  ->  GroupAggregate  (cost=0.29..730.29 rows=1000 width=12)
+        Group Key: a361s_i.k
+        ->  Index Only Scan using a361s_i_k on a361s_i  (cost=0.29..570.29 rows=30000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT k, count(*) AS c FROM a361s_i GROUP BY k ORDER BY k DESC
+QUERY PLAN:text
+GroupAggregate  (cost=0.29..730.29 rows=1000 width=12)
+  Group Key: k
+  ->  Index Only Scan Backward using a361s_i_k on a361s_i  (cost=0.29..570.29 rows=30000 width=4)
+-- EXPLAIN
+
+> RESET enable_hashagg
+-- RESET
+
+> EXPLAIN SELECT k, c FROM (SELECT k, count(*) AS c FROM a361s_i GROUP BY k) g ORDER BY k DESC LIMIT 5
+QUERY PLAN:text
+Limit  (cost=639.61..639.62 rows=5 width=12)
+  ->  Sort  (cost=639.61..642.11 rows=1000 width=12)
+        Sort Key: a361s_i.k DESC
+        ->  HashAggregate  (cost=613.00..623.00 rows=1000 width=12)
+              Group Key: a361s_i.k
+              ->  Seq Scan on a361s_i  (cost=0.00..463.00 rows=30000 width=4)
+-- EXPLAIN
+
+> DROP TABLE a361s_i
+-- DROP TABLE
+
+> SET enable_sort = off
+-- SET
+
+> SET work_mem = '64kB'
+-- SET
+
 > EXPLAIN (COSTS OFF) SELECT k, (array_agg(id))[1] FROM a361s_t GROUP BY 1 ORDER BY k DESC LIMIT 12
 QUERY PLAN:text
 Limit
