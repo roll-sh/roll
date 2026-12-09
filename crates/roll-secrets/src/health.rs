@@ -1036,7 +1036,8 @@ impl Secrets {
         })?;
         for (env, _, slug, _) in notify {
             let detail = format!("{env}'s approval notices' URL set by the operator account (or before roll recorded who): notices go there whoever set it; adopt it from your session, or set it again from a person's session, or clear it");
-            out.push(Raw::new(adoptable("notify_url", env, "/", slug, detail), vec![Need::Whole, Need::Admin]));
+            // The project's (its admins'), not the environment's: never in its stale-key reminder.
+            out.push(Raw::new(adoptable("notify_url", "", "/", slug, detail), vec![Need::Whole, Need::Admin]));
         }
         for (env, path, id, key) in hosts {
             let detail = format!("{key}'s host binding set by the operator account: its placeholders swap whoever bound it; adopt it from your session, or bind the key again from a person's session, or clear it");
