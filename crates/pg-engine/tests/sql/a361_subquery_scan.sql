@@ -63,7 +63,7 @@ EXPLAIN SELECT a[1], k FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 
 EXPLAIN SELECT a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g ORDER BY k DESC;
 EXPLAIN SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g WHERE k > 5;
 EXPLAIN SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1 ORDER BY 1) g;
-EXPLAIN SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1 ORDER BY j % 2, 1) g;
+EXPLAIN SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1 ORDER BY max(j), 1) g;
 EXPLAIN SELECT k + 1, r FROM (SELECT k, row_number() OVER (ORDER BY id) AS r FROM a361s_t) g;
 EXPLAIN SELECT g.k + 1, h.j FROM (SELECT k FROM a361s_t OFFSET 0) g JOIN (SELECT j, k FROM a361s_t WHERE id < 50 OFFSET 0) h ON h.k = g.k;
 DROP TABLE a361s_t;
