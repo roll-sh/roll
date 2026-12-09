@@ -5,13 +5,97 @@
 //! room, bytes to write, a timer, a retry), so a wait nothing ends shows up as one.
 //!
 //! After every step it checks, by measurement rather than the ledger's own counts:
-//! - invariant A: what each connection and the endpoint hold (buffer capacities, owed answers,
-//!   kept texts) stays within the bound plus its stated overshoot;
+//! - invariant A: what each connection and the endpoint hold, as allocated (a counting allocator
+//!   tags what each connection's relay allocates, review 7: buffer capacities missed what an
+//!   `advance` emptied, and counted a shared text per clone), stays within the bound plus its
+//!   stated overshoot;
 //! - invariant B: a backend held with no timer is one the backend model owes something;
 //! - liveness: every client that reads normally completes, whatever the others do.
 
 use super::*;
 use crate::pool::{Budget, Ledger};
+
+/// Review 7: what a connection holds, as allocated. Every allocation made while a connection's
+/// relay runs is tagged with it (in a header before the block), and freed against that tag
+/// wherever it's freed: buffers whatever their `capacity()` says after an `advance`, maps' and
+/// `VecDeque`s' tables, statement texts, a backend's buffers and maps.
+mod counting {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    pub const OWNERS: usize = 4096;
+    thread_local! {
+        static CURRENT: Cell<usize> = const { Cell::new(0) };
+        static LIVE: [Cell<isize>; OWNERS] = const { [const { Cell::new(0) }; OWNERS] };
+    }
+
+    pub struct Counting;
+
+    fn padded(l: Layout) -> (Layout, usize) {
+        let off = l.align().max(16);
+        (Layout::from_size_align(l.size() + off, l.align().max(16)).unwrap(), off)
+    }
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            let (pl, off) = padded(l);
+            let p = unsafe { System.alloc(pl) };
+            if p.is_null() {
+                return p;
+            }
+            let owner = CURRENT.try_with(|c| c.get()).unwrap_or(0);
+            unsafe { (p.add(off - 8) as *mut usize).write(owner) };
+            if owner != 0 {
+                let _ = LIVE.try_with(|v| v[owner].set(v[owner].get() + l.size() as isize));
+            }
+            unsafe { p.add(off) }
+        }
+
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            let (pl, off) = padded(l);
+            let base = unsafe { p.sub(off) };
+            let owner = unsafe { (base.add(off - 8) as *const usize).read() };
+            if owner != 0 {
+                let _ = LIVE.try_with(|v| v[owner].set(v[owner].get() - l.size() as isize));
+            }
+            unsafe { System.dealloc(base, pl) }
+        }
+    }
+
+    #[global_allocator]
+    static A: Counting = Counting;
+
+    /// Allocations are this connection's until it's dropped.
+    pub struct Tag;
+    impl Tag {
+        pub fn set(owner: usize) -> Tag {
+            CURRENT.with(|c| c.set(owner));
+            Tag
+        }
+    }
+    impl Drop for Tag {
+        fn drop(&mut self) {
+            CURRENT.with(|c| c.set(0));
+        }
+    }
+
+    /// Run `f` with nothing tagged (the backend model's and the client's own memory).
+    pub fn untagged<R>(f: impl FnOnce() -> R) -> R {
+        let was = CURRENT.with(|c| c.replace(0));
+        let r = f();
+        CURRENT.with(|c| c.set(was));
+        r
+    }
+
+    pub fn live(owner: usize) -> usize {
+        LIVE.with(|v| v[owner].get().max(0) as usize)
+    }
+
+    pub fn reset(owners: usize) {
+        LIVE.with(|v| v[..owners.min(OWNERS)].iter().for_each(|c| c.set(0)));
+    }
+}
+use counting::{Tag, untagged};
 
 /// The idle limit and the retry, in steps of the mocked clock.
 const IDLE: u64 = 100;
@@ -24,6 +108,9 @@ const CONNECTION: usize = 2 << 20;
 const BACKEND_OVERSHOOT: usize = 256 * 1024;
 const FIXED: usize = 8 * 1024;
 const STEPS: u64 = 4000;
+/// What Postgres' socket takes before it stops reading (it reads no more while its own output is
+/// blocked, and the model makes no more output past 64 KiB unread).
+const SOCKET: usize = 256 * 1024;
 
 struct Rng(u64);
 
@@ -80,7 +167,9 @@ fn error() -> Vec<u8> {
 }
 
 /// The backend: answers in order as it reads, as Postgres does after a `Sync` (it flushes
-/// everything here), with errors, pauses and results larger than any buffer.
+/// everything here), with errors, pauses and results larger than any buffer. It reads from the
+/// relay only what its socket takes (review 7: it took everything at once): 256 KiB, plus the rest
+/// of the message it's in while it isn't blocked writing or busy.
 #[derive(Default)]
 struct Model {
     recv: BytesMut,
@@ -95,6 +184,9 @@ struct Model {
     row: usize,
     /// Answers owed after `rows` (a `C` and maybe a `Z`).
     after: Vec<u8>,
+    /// The unnamed statement says `SLOW`: its `Execute` keeps Postgres busy (reading nothing) for
+    /// longer than the idle limit.
+    slow: bool,
 }
 
 impl Model {
@@ -159,12 +251,19 @@ impl Model {
                     self.out.extend_from_slice(&error());
                     self.skipping = true;
                 }
-                b'P' => self.out.extend_from_slice(&message(b'1', &[])),
+                b'P' => {
+                    self.slow = body.windows(4).any(|w| w == b"SLOW");
+                    self.out.extend_from_slice(&message(b'1', &[]));
+                }
                 b'B' => self.out.extend_from_slice(&message(b'2', &[])),
                 b'D' => self.out.extend_from_slice(&message(b'n', &[])),
                 b'E' => {
                     self.out.extend_from_slice(&row(8));
                     self.out.extend_from_slice(&done());
+                    if std::mem::take(&mut self.slow) {
+                        self.pause = 2 * IDLE;
+                        return;
+                    }
                 }
                 b'C' => self.out.extend_from_slice(&message(b'3', &[])),
                 b'S' if self.copy => {}
@@ -207,6 +306,38 @@ enum Kind {
     Stall,
     /// Half a large `Bind`, then gone.
     Drop,
+    /// Review 7. pgx's `CopyFrom` inside a transaction: the `Query`, its `CopyData` and
+    /// `CopyDone` written before the `CopyInResponse` comes back, then an extended-protocol
+    /// statement and a simple `COMMIT` (pgx's `Exec` with no arguments). Must complete.
+    EagerCopy,
+    /// Review 7. A statement over [`AHEAD`] prepared unnamed with `Describe`/`Sync`, then bound in
+    /// its own `Sync` (pgx's describe-exec, asyncpg with no statement cache). Must complete.
+    Orm,
+    /// Review 7. `Bind`s of a statement that doesn't exist, each with its `Sync`, holding no
+    /// backend, never reading the errors.
+    Unread,
+    /// Review 7. One `Close` of a statement with a 64 KiB name, holding no backend, then idle.
+    LongClose,
+    /// Review 7. A named `Parse`'s header claiming most of its cap, then a byte just inside the
+    /// idle limit, every time.
+    Trickle,
+    /// Review 7. Prepares named statements up to its cap, then binds them all in one pipeline on
+    /// its next backend, and reads no more.
+    Rebind,
+    /// Review 7. One unnamed statement of 1.5 MiB (under its cap of 2), bound in its own
+    /// pipeline. Must complete.
+    BigOrm,
+    /// Review 7. A pipeline in a transaction (pgx's batch, psycopg's pipeline): a statement that
+    /// keeps Postgres busy past the idle limit, then a 600 KiB `Bind`, then `Sync`. Must complete.
+    Busy,
+    /// Review 7. `Sync`s and `Close`s with no backend whose answers come to exactly 32 KiB, read
+    /// once they're all in; then idle.
+    Exact,
+}
+
+/// The clients that must complete.
+fn good(kind: Kind) -> bool {
+    matches!(kind, Kind::Normal | Kind::Slow | Kind::EagerCopy | Kind::Orm | Kind::BigOrm | Kind::Busy)
 }
 
 /// What a client waits to read before it sends its next segment.
@@ -225,6 +356,9 @@ struct Client {
     wait: Wait,
     readbuf: BytesMut,
     finished: bool,
+    /// The step it starts sending at, and what it has sent.
+    start: u64,
+    total: usize,
 }
 
 impl Client {
@@ -288,8 +422,75 @@ impl Client {
                 let half = b("", 600 * 1024);
                 segments.push_back(([p("", "INSERT $1"), half[..half.len() / 2].to_vec()].concat(), Wait::Nothing));
             }
+            Kind::EagerCopy => {
+                segments.push_back((q("BEGIN"), Wait::Ready(1)));
+                segments.push_back(([q("COPY t FROM STDIN"), data(100), m(b'c', &[])].concat(), Wait::Ready(1)));
+                segments.push_back(([p("", "INSERT $1"), b("", 8), e(), s()].concat(), Wait::Ready(1)));
+                segments.push_back((q("COMMIT"), Wait::Ready(1)));
+                segments.push_back((m(b'X', &[]), Wait::Nothing));
+            }
+            Kind::Orm => {
+                let sql = format!("SELECT $1 WHERE x IN ({})", "1,".repeat(20 * 1024));
+                segments.push_back(([p("", &sql), m(b'D', &[b"S\0"]), s()].concat(), Wait::Ready(1)));
+                segments.push_back(([b("", 8), e(), s()].concat(), Wait::Ready(1)));
+                segments.push_back((m(b'X', &[]), Wait::Nothing));
+            }
+            Kind::Unread => {
+                let mut flood = Vec::new();
+                for _ in 0..4000 {
+                    flood.extend(b("zz", 0));
+                    flood.extend(s());
+                }
+                segments.push_back((flood, Wait::Nothing));
+            }
+            Kind::LongClose => segments.push_back((close(&"n".repeat(MAX_NAME - 1)), Wait::Nothing)),
+            Kind::Trickle => {
+                let claim = (CONNECTION / 2 - 4096) as i32;
+                segments.push_back(([&b"P"[..], &claim.to_be_bytes(), b"t\0"].concat(), Wait::Nothing));
+                segments.push_back((vec![b'x'; CONNECTION / 2], Wait::Nothing));
+            }
+            Kind::Rebind => {
+                let mut prepare = Vec::new();
+                let mut bind = Vec::new();
+                for i in 0..7 {
+                    let name = format!("r{id}_{i}");
+                    prepare.extend(p(&name, &format!("SELECT {i}, '{}'", "z".repeat(128 * 1024))));
+                    bind.extend(b(&name, 8));
+                    bind.extend(e());
+                }
+                prepare.extend(s());
+                bind.extend(s());
+                // A large result first, never read: the backend stops reading the re-Parses.
+                let bind = [q("SELECT BIG"), bind].concat();
+                segments.push_back((prepare, Wait::Ready(1)));
+                segments.push_back((bind, Wait::Nothing));
+            }
+            Kind::BigOrm => {
+                let sql = format!("INSERT INTO t VALUES {}", "(1),".repeat(1536 * 1024 / 4));
+                segments.push_back(([p("", &sql), b("", 8), e(), s()].concat(), Wait::Ready(1)));
+                segments.push_back((m(b'X', &[]), Wait::Nothing));
+            }
+            Kind::Busy => {
+                segments.push_back((q("BEGIN"), Wait::Ready(1)));
+                segments.push_back(([p("", "UPDATE t SET x = $1 -- SLOW"), b("", 8), e(), b("", 600 * 1024), e(), s()].concat(), Wait::Ready(1)));
+                segments.push_back((q("COMMIT"), Wait::Ready(1)));
+                segments.push_back((m(b'X', &[]), Wait::Nothing));
+            }
+            Kind::Exact => {
+                // 5,458 ReadyForQuery (6 bytes) and 4 CloseComplete (5): 32,768.
+                let mut both = Vec::new();
+                for _ in 0..5458 {
+                    both.extend(s());
+                }
+                for _ in 0..4 {
+                    both.extend(close(""));
+                }
+                segments.push_back((both, Wait::Nothing));
+            }
         }
-        Client { kind, segments, sending: Vec::new(), sent: 0, wait: Wait::Nothing, readbuf: BytesMut::new(), finished: false }
+        // Those that leave something behind arrive one by one, so what they leave adds up.
+        let start = if matches!(kind, Kind::Exact | Kind::LongClose) { rng.below(300) } else { 0 };
+        Client { kind, segments, sending: Vec::new(), sent: 0, wait: Wait::Nothing, readbuf: BytesMut::new(), finished: false, start, total: 0 }
     }
 
     /// Bytes it has ready to send now.
@@ -299,7 +500,7 @@ impl Client {
                 self.sending = bytes;
                 self.sent = 0;
                 self.wait = wait;
-            } else if matches!(self.kind, Kind::Normal | Kind::Slow) {
+            } else if good(self.kind) {
                 self.finished = true;
             }
         }
@@ -307,8 +508,11 @@ impl Client {
     }
 
     fn reads(&self) -> Option<usize> {
+        let sending = self.sent < self.sending.len() || !self.segments.is_empty();
         match self.kind {
-            Kind::NoRead => None,
+            Kind::NoRead | Kind::Unread => None,
+            Kind::Rebind if self.segments.is_empty() && self.total > 0 => None,
+            Kind::Exact if sending || self.total == 0 => None,
             Kind::Slow => Some(2048),
             _ => Some(usize::MAX),
         }
@@ -329,6 +533,8 @@ impl Client {
 }
 
 struct Conn {
+    /// Its tag in the counting allocator.
+    id: usize,
     relay: Option<Relay>,
     client: Client,
     model: Model,
@@ -342,30 +548,30 @@ struct Conn {
     plan: Option<Plan>,
 }
 
-/// What a connection holds, measured from its buffers and maps, not the ledger.
-fn measured(r: &Relay) -> usize {
-    let texts: usize = r.stmts.iter().map(|(k, v)| k.len() + v.len()).sum();
-    let unnamed = if let Unnamed::Some(body) = &r.unnamed { body.len() } else { 0 };
-    r.cin.capacity()
-        + r.cout.capacity()
-        + texts
-        + unnamed
-        + r.held.as_ref().map_or(0, |h| {
-            let pending: usize = h.pending.iter().map(|i| if let Item::Parse(p) = i { p.body.len() } else { 0 }).sum();
-            h.bout.capacity() + h.st.inbox.capacity() + h.pending.capacity() * ITEM_COST + pending
-        })
+fn run(seed: u64, mixes: &[(Kind, usize)]) {
+    run_from(seed, mixes, 0)
 }
 
-fn run(seed: u64, mixes: &[(Kind, usize)]) {
+/// [`run`], the well-behaved starting at step `later` (the others in place first).
+fn run_from(seed: u64, mixes: &[(Kind, usize)], later: u64) {
     let mut rng = Rng(seed);
     let budget = Budget::new(ENDPOINT);
     let mut conns: Vec<Conn> = Vec::new();
+    counting::reset(mixes.iter().map(|(_, n)| n).sum::<usize>() + 1);
     for &(kind, n) in mixes {
         for _ in 0..n {
             let id = conns.len();
+            let mut client = Client::new(kind, &mut rng, id);
+            if good(kind) {
+                client.start = later;
+            }
+            let tag = Tag::set(id + 1);
+            let relay = Some(Relay::new(1000, Ledger::new(budget.clone(), CONNECTION)));
+            drop(tag);
             conns.push(Conn {
-                relay: Some(Relay::new(1000, Ledger::new(budget.clone(), CONNECTION))),
-                client: Client::new(kind, &mut rng, id),
+                id: id + 1,
+                relay,
+                client,
                 model: Model::new(),
                 quiet: 0,
                 retry_at: 0,
@@ -390,7 +596,9 @@ fn run(seed: u64, mixes: &[(Kind, usize)]) {
             if let Some(r) = c.relay.as_ref() {
                 let held_now = r.held.is_some();
                 held += usize::from(held_now);
-                let mine = measured(r);
+                // What it allocated (review 7: not its buffers' `capacity()`, which an `advance`
+                // makes less than the allocation, nor texts per clone, which share one).
+                let mine = counting::live(c.id);
                 assert!(
                     mine <= CONNECTION + BACKEND_OVERSHOOT * usize::from(held_now) + FIXED,
                     "seed {seed} step {now}: a {:?} connection holds {mine} bytes (invariant A)",
@@ -399,18 +607,18 @@ fn run(seed: u64, mixes: &[(Kind, usize)]) {
                 total += mine;
             }
         }
-        assert!(total <= ENDPOINT + held * BACKEND_OVERSHOOT + conns.len() * FIXED, "seed {seed} step {now}: the endpoint holds {total} bytes (invariant A)");
+        assert!(total <= ENDPOINT + held * BACKEND_OVERSHOOT + conns.len() * FIXED, "seed {seed} step {now}: the endpoint holds {total} bytes with {held} backends held, its budget says {} (invariant A)", budget.used());
         if now % 200 == 0 && std::env::var("ROLL_SIM_DEBUG").is_ok() {
             let open = conns.iter().filter(|c| c.ended.is_none()).count();
-            let good_left = conns.iter().filter(|c| matches!(c.client.kind, Kind::Normal | Kind::Slow) && !c.client.finished && c.ended.is_none()).count();
+            let good_left = conns.iter().filter(|c| good(c.client.kind) && !c.client.finished && c.ended.is_none()).count();
             eprintln!("DEBUG step {now}: budget {} open {open} good left {good_left}", budget.used());
         }
-        if conns.iter().filter(|c| matches!(c.client.kind, Kind::Normal | Kind::Slow)).all(|c| c.client.finished || c.ended.is_some()) {
+        if conns.iter().filter(|c| good(c.client.kind)).all(|c| c.client.finished || c.ended.is_some()) {
             break;
         }
     }
     for c in &conns {
-        if matches!(c.client.kind, Kind::Normal | Kind::Slow) {
+        if good(c.client.kind) {
             assert!(c.ended.is_none() || c.client.finished, "seed {seed}: a {:?} client was ended: {:?} (endpoint budget used {} of {ENDPOINT})", c.client.kind, c.ended, budget.used());
             assert!(c.client.finished, "seed {seed}: a {:?} client never completed (liveness; endpoint budget used {} of {ENDPOINT})", c.client.kind, budget.used());
         }
@@ -422,15 +630,33 @@ fn run(seed: u64, mixes: &[(Kind, usize)]) {
 /// idle timer due, a retry due); then it moves what's ready and takes the loop's top: handle what
 /// arrived, release or acquire, plan again. With nothing ready it sleeps, as the real one would.
 fn step(c: &mut Conn, now: u64, rng: &mut Rng) {
+    let _tag = Tag::set(c.id);
     let r = c.relay.as_mut().unwrap();
+    // A write to the backend wakes the loop (`BackendWrote`).
+    let mut wrote = false;
     if let Some(h) = r.held.as_mut() {
-        c.model.recv.extend_from_slice(&h.bout);
-        h.bout.clear();
-        c.model.run(rng);
+        // Postgres' socket takes what fits, and Postgres reads the message it's in whole into its
+        // own buffer, whatever its size, unless it's blocked writing its answers (or busy). The
+        // loop's write advances `bout`, as here.
+        let mut room = SOCKET.saturating_sub(c.model.recv.len());
+        if c.model.out.len() < 64 * 1024
+            && c.model.pause == 0
+            && let Some((_, len)) = header(&c.model.recv)
+        {
+            room = room.max((5 + len.max(0) as usize).saturating_sub(c.model.recv.len()));
+        }
+        let n = h.bout.len().min(room);
+        untagged(|| c.model.recv.extend_from_slice(&h.bout[..n]));
+        h.bout.advance(n);
+        wrote = n > 0;
+        untagged(|| c.model.run(rng));
     }
     let first = c.plan.is_none();
     let plan = c.plan.unwrap_or(Plan { client: 0, backend: 0, timer: false, retry: false });
-    let client_ready = plan.client > 0 && !c.client.pending().is_empty();
+    let active = now >= c.client.start;
+    // A trickle sends its header at once, then a byte just inside the idle limit, every time.
+    let drip = c.client.kind == Kind::Trickle && c.client.total >= 7;
+    let client_ready = active && plan.client > 0 && !c.client.pending().is_empty() && (!drip || now % (IDLE - 10) == 0);
     let client_gone = c.client.kind == Kind::Drop && c.client.segments.is_empty() && c.client.sent == c.client.sending.len();
     let cout_ready = !r.cout.is_empty() && c.client.reads().is_some();
     let backend_ready = r.held.is_some() && plan.backend > 0 && !c.model.out.is_empty();
@@ -440,33 +666,49 @@ fn step(c: &mut Conn, now: u64, rng: &mut Rng) {
     if client_gone && c.client.sent > 0 {
         return end(c, None);
     }
+    // `client_io` and `backend_io` reserve their room as their read is polled, whether or not
+    // bytes come: always when nothing else is ready, half the time when another branch is
+    // (`select!` polls in a random order and stops at the first ready one).
+    let others = cout_ready || backend_ready;
+    if plan.client > 0 && (client_ready || !others || rng.chance(50)) {
+        r.cin.reserve(plan.client.min(READ_CHUNK));
+    }
+    if let Some(h) = r.held.as_mut()
+        && plan.backend > 0
+        && (backend_ready || !(client_ready || cout_ready) || rng.chance(50))
+    {
+        h.st.inbox.reserve(plan.backend.min(READ_CHUNK));
+    }
     if client_ready {
         let room = plan.client.min(READ_CHUNK);
         let ready = c.client.pending();
-        let n = ready.len().min(room);
-        r.cin.reserve(room);
+        let n = ready.len().min(room).min(if drip { 1 } else { usize::MAX });
         r.cin.extend_from_slice(&ready[..n]);
         c.client.sent += n;
+        c.client.total += n;
         moved = true;
     }
     if cout_ready {
         let n = r.cout.len().min(c.client.reads().unwrap());
-        let got = r.cout.split_to(n);
-        c.client.take(&got);
+        untagged(|| c.client.take(&r.cout[..n]));
+        r.cout.advance(n);
     }
     if backend_ready {
         let h = r.held.as_mut().unwrap();
         let room = plan.backend.min(READ_CHUNK);
         let n = room.min(c.model.out.len());
-        h.st.inbox.reserve(room);
-        h.st.inbox.extend_from_slice(&c.model.out.split_to(n));
+        let got = untagged(|| c.model.out.split_to(n));
+        h.st.inbox.extend_from_slice(&got);
+        untagged(|| drop(got));
         moved = true;
     }
+    // As `pooled.rs`: `quiet` is reset by reads only (review 7, finding 4: a write to the backend
+    // should reset it too; with `moved |= wrote` here the first scenario passes).
     c.quiet = if moved { 0 } else { c.quiet + 1 };
     if timer_due {
         return end(c, Some(error_with("FATAL", "25P03", "idle")));
     }
-    if !(first || client_ready || cout_ready || backend_ready || retry_due) {
+    if !(first || wrote || client_ready || cout_ready || backend_ready || retry_due) {
         check_b(c, &plan);
         return;
     }
@@ -513,7 +755,7 @@ fn check_b(c: &mut Conn, plan: &Plan) {
 
 fn end(c: &mut Conn, last: Option<BytesMut>) {
     // A client that sent everything, Terminate last, is done.
-    if last.is_none() && c.client.segments.is_empty() && c.client.sent == c.client.sending.len() && matches!(c.client.kind, Kind::Normal | Kind::Slow) {
+    if last.is_none() && c.client.segments.is_empty() && c.client.sent == c.client.sending.len() && good(c.client.kind) {
         c.client.finished = true;
     }
     c.ended = Some(last.map(|m| crate::protocol::error_fields(&m[5..]).0).unwrap_or_default());
@@ -538,7 +780,7 @@ fn clients_misbehaving_on_one_endpoint_never_break_the_invariants() {
         if filter.as_deref().is_some_and(|f| !name.contains(f)) {
             continue;
         }
-        for seed in [0x5eed_1234_u64, 0xdead_beef, 0x0bad_cafe] {
+        for seed in seed_list(3) {
             let mix: Vec<_> = GOOD.iter().copied().chain(bad.iter().copied()).collect();
             if let Err(e) = std::panic::catch_unwind(|| run(seed, &mix)) {
                 let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
@@ -547,3 +789,82 @@ fn clients_misbehaving_on_one_endpoint_never_break_the_invariants() {
         }
     }
 }
+
+/// One scenario on three seeds, its name on a failure.
+fn scenario(name: &str, mix: &[(Kind, usize)], later: u64) {
+    seeds(name, mix, later, 3)
+}
+
+/// The seeds a scenario runs on: three fixed ones, or `ROLL_SIM_SEEDS=<n>` more for a sweep.
+fn seed_list(n: usize) -> Vec<u64> {
+    match std::env::var("ROLL_SIM_SEEDS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        Some(sweep) => (1..=sweep).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1).collect(),
+        None => [0x5eed_1234_u64, 0xdead_beef, 0x0bad_cafe].into_iter().take(n).collect(),
+    }
+}
+
+fn seeds(name: &str, mix: &[(Kind, usize)], later: u64, n: usize) {
+    for seed in seed_list(n) {
+        if let Err(e) = std::panic::catch_unwind(|| run_from(seed, mix, later)) {
+            let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+            panic!("{name}: {why}");
+        }
+    }
+}
+
+/// Review 7: an unnamed statement over [`AHEAD`] prepared with `Describe`/`Sync` and bound after
+/// a release (pgx's describe-exec, asyncpg with no statement cache) is carried to the next
+/// backend.
+#[test]
+fn a_carried_unnamed_statement_completes() {
+    scenario("unnamed statements bound after a release", &[(Kind::Orm, 8)], 0);
+}
+
+/// Review 7, finding 1: pgx's `CopyFrom` writes `CopyData` and `CopyDone` before the
+/// `CopyInResponse` comes back; in a transaction, a statement and `COMMIT` must still work.
+#[test]
+fn pgx_copy_from_in_a_transaction_completes() {
+    scenario("pgx CopyFrom in a transaction", &[(Kind::EagerCopy, 4)], 0);
+}
+
+/// Review 7: an unnamed statement too large to keep passes through, bound in its own pipeline.
+#[test]
+fn a_statement_too_large_to_keep_passes_through() {
+    scenario("a 1.5 MiB unnamed statement", &[(Kind::BigOrm, 1)], 0);
+}
+
+/// Review 7, finding 4: Postgres busy past the idle limit on a statement the client pipelined,
+/// with the rest of the pipeline queued behind it, isn't the client idling.
+#[test]
+fn a_busy_backend_isnt_an_idle_client() {
+    scenario("a pipeline queued behind a slow statement", &[(Kind::Busy, 4)], 0);
+}
+
+/// Review 7, finding 2: no-backend answers a client doesn't read stay within the budget and don't
+/// stop the well-behaved.
+#[test]
+fn unread_answers_with_no_backend_dont_starve_the_endpoint() {
+    scenario("errors never read", &[(Kind::Normal, 12), (Kind::Unread, 130)], 30);
+}
+
+/// Review 7, finding 3: a buffer emptied to its end is still counted while its client sits idle.
+#[test]
+fn an_emptied_buffer_is_counted() {
+    // 400 connections each: one seed.
+    seeds("answers read to the end of their buffer, then idle", &[(Kind::Orm, 2), (Kind::Exact, 400)], 400, 1);
+    seeds("long Close names, then idle", &[(Kind::Orm, 2), (Kind::LongClose, 400)], 400, 1);
+}
+
+/// Review 7, finding 4: a statement trickled in can't hold the admissions' share past the idle
+/// limit, and the well-behaved waiting on it aren't ended for the proxy's own backpressure.
+#[test]
+fn a_trickled_statement_doesnt_end_the_others() {
+    scenario("trickled statements", &[(Kind::Orm, 6), (Kind::Trickle, 2)], 30);
+}
+
+/// Review 7, finding 6: a backend's re-`Parse`s of kept statements stay within the bound.
+#[test]
+fn re_prepared_statements_stay_in_the_bound() {
+    scenario("everything rebound on a new backend that stops reading", &[(Kind::Normal, 4), (Kind::Rebind, 6)], 0);
+}
+
