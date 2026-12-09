@@ -1199,6 +1199,17 @@ fn recording_aad(preview: &str, token: &str) -> String {
 /// in the clear may hold (`FlowStep::ok`).
 const SEALED_VALUE: &str = "\u{1}";
 
+/// Whether `steps`' checkpoints fit beside the project's other flows' (`others`, their steps as
+/// kept): [`crate::flows::MAX_FLOW_PAGES`] in all, the pages one flows' run takes, else a 409.
+fn checkpoints_fit(others: &[String], steps: &[crate::flows::FlowStep]) -> Result<()> {
+    let taken: usize = others.iter().map(|s| serde_json::from_str::<Vec<crate::flows::FlowStep>>(s).map_or(0, |s| crate::flows::checkpoints(&s))).sum();
+    let max = crate::flows::MAX_FLOW_PAGES;
+    if taken + crate::flows::checkpoints(steps) > max {
+        return Err(Error::Conflict(format!("the project's flows would have {} checkpoints, past the {max} a flows' run takes: take one out of another flow first", taken + crate::flows::checkpoints(steps))));
+    }
+    Ok(())
+}
+
 fn flow_value_aad(project: &str, flow: &str, step: usize, sel: &str) -> String {
     format!("preview-flow:{project}:{flow}:{step}:{sel}")
 }
@@ -3355,7 +3366,8 @@ impl Store {
         // A flake here where main's runs of the same steps never were: said (never held).
         if flows.iter().any(|f| f.state == crate::flows::FlowState::Flaky) {
             let kept = self.flows(&r.project_id)?;
-            for f in flows.iter_mut().filter(|f| f.state == crate::flows::FlowState::Flaky) {
+            // Main's history is its Chromium runs': another engine's flake is only said flaky.
+            for f in flows.iter_mut().filter(|f| f.state == crate::flows::FlowState::Flaky && f.engine.is_none()) {
                 let main = kept.iter().find(|k| k.name == f.name).and_then(|k| k.last_run.as_ref()).map(|l| l.recent.as_slice()).unwrap_or_default();
                 if main.len() >= crate::flows::STEADY_RUNS && !main.contains(&crate::flows::FlowState::Flaky) {
                     f.steady_on_main = Some(main.len() as u32);
@@ -4023,7 +4035,8 @@ impl Store {
 
     // ── flows: a project's recorded sessions replayed as regression tests ──
 
-    /// A new flow in `project`: 409 for a name it has, or past [`crate::flows::MAX_FLOWS`].
+    /// A new flow in `project`: 409 for a name it has, past [`crate::flows::MAX_FLOWS`], or past
+    /// [`crate::flows::MAX_FLOW_PAGES`] checkpoints in all.
     pub fn create_flow(&self, project: &str, name: &str, page: &str, steps: &[crate::flows::FlowStep], from: &crate::flows::FlowFrom, by: &str) -> Result<crate::flows::Flow> {
         let (id, now) = (format!("pvf_{}", crate::new_id()), self.now_ms()?);
         let (steps_json, source) = (json_of(&steps)?, json_of(from)?);
@@ -4032,6 +4045,8 @@ impl Store {
             if n as usize >= crate::flows::MAX_FLOWS {
                 return Err(Error::Conflict(format!("the project has {} flows: delete one first", crate::flows::MAX_FLOWS)));
             }
+            let others: Vec<String> = c.query("SELECT steps FROM flows WHERE project_id = ?", [project], |r| r.get(0))?;
+            checkpoints_fit(&others, steps)?;
             if c.query_row("SELECT 1 FROM flows WHERE project_id = ? AND name = ?", [project, name], |r| r.get::<_, i64>(0)).optional()?.is_some() {
                 return Err(Error::Conflict(format!("the project has a flow named {name}")));
             }
@@ -4091,9 +4106,11 @@ impl Store {
     }
 
     /// A flow renamed or given new steps (checked by the caller), its version raised: 404 for one
-    /// the project hasn't, 409 when `version` isn't its own or the name is another's.
+    /// the project hasn't, 409 when `version` isn't its own, the name is another's, or its
+    /// checkpoints would take the project's past [`crate::flows::MAX_FLOW_PAGES`].
     pub fn update_flow(&self, project: &str, id: &str, name: Option<&str>, steps: Option<&[crate::flows::FlowStep]>, version: Option<i64>, by: &str) -> Result<crate::flows::Flow> {
         let now = self.now_ms()?;
+        let new_steps = steps.map(<[crate::flows::FlowStep]>::to_vec);
         let steps = steps.map(|s| self.seal_flow_values(project, id, s)).transpose()?;
         let steps = steps.as_deref().map(json_of).transpose()?;
         self.db.write(|c| {
@@ -4106,6 +4123,10 @@ impl Store {
             let name = name.unwrap_or(&old_name);
             if name != old_name && c.query_row("SELECT 1 FROM flows WHERE project_id = ? AND name = ?", [project, name], |r| r.get::<_, i64>(0)).optional()?.is_some() {
                 return Err(Error::Conflict(format!("the project has a flow named {name}")));
+            }
+            if let Some(new_steps) = &new_steps {
+                let others: Vec<String> = c.query("SELECT steps FROM flows WHERE project_id = ? AND id != ?", [project, id], |r| r.get(0))?;
+                checkpoints_fit(&others, new_steps)?;
             }
             c.execute(
                 "UPDATE flows SET name = ?, steps = COALESCE(?, steps), changed_by = ?, changed_at = ?, version = ? WHERE project_id = ? AND id = ?",

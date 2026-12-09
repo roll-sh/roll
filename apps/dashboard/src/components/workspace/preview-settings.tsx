@@ -1,5 +1,5 @@
 import { AlertTriangle, KeyRound, Plus, X } from "lucide-react";
-import { useEffect, useState, type ReactNode, type TextareaHTMLAttributes } from "react";
+import { useEffect, useId, useState, type ReactNode, type TextareaHTMLAttributes } from "react";
 import { GITHUB_ACTIONS_ISSUER, isProduction, issuerForm, issuerRules, parseRelations, parseRouteBudgets, parseSubset, PREVIEW_OIDC_AUDIENCE, previewsApi, relationLines, routeBudgetLines, subsetEstimateLine, subsetLines, unmaskedNote, type IssuerRow, type MaskSuggestion, type MaskSuggestions, type PageState, type PreviewBypass, type PreviewHook, type PreviewJob, type PreviewSettings, type Relation, type ResourceRule, type SettingsPatch, type SubsetEstimate, type SubsetRule } from "@/lib/previews-api";
 import { ApiError, ROLL_API } from "@/lib/roll-api";
 import { keepable } from "@/lib/secret-names";
@@ -733,10 +733,10 @@ function Form({
           </Field>
         )}
         {s.github.screenshot && (
-          <Field label="Other browsers" note="The first page in Firefox and WebKit too (and WebKit at a phone's size, mobile Safari's engine), each compared with main's in that browser and reviewed like a page.">
+          <Field group label="Other browsers" note="The first page in Firefox and WebKit too (and WebKit at a phone's size, mobile Safari's engine), each compared with main's in that browser and reviewed like a page.">
             <div className="flex gap-4">
               {(["firefox", "webkit", "webkit-phone"] as const).map((b) => (
-                <label key={b} className="flex items-center gap-1.5 text-[12px] text-soft">
+                <label key={b} className="flex min-h-6 items-center gap-1.5 text-[12px] text-soft">
                   <input
                     type="checkbox"
                     checked={(s.github.browsers ?? []).includes(b)}
@@ -754,6 +754,22 @@ function Form({
           </Field>
         )}
         {s.github.screenshot && <Flows projectId={projectId} />}
+        {s.github.screenshot && (
+          <Field group label="Flows in other browsers" note="Each flow replayed in Firefox and WebKit too, each in a run of its own on a fresh copy of the data, its checkpoints compared with main's in that browser. Each browser is one more run: about as long again.">
+            <div className="flex gap-4">
+              {(["firefox", "webkit"] as const).map((b) => (
+                <label key={b} className="flex min-h-6 items-center gap-1.5 text-[12px] text-soft">
+                  <input
+                    type="checkbox"
+                    checked={(s.github.flow_browsers ?? []).includes(b)}
+                    onChange={(e) => set("github", { ...s.github, flow_browsers: e.target.checked ? [...(s.github.flow_browsers ?? []).filter((x) => x !== b), b] : (s.github.flow_browsers ?? []).filter((x) => x !== b) })}
+                  />
+                  {b === "firefox" ? "Firefox" : "WebKit"}
+                </label>
+              ))}
+            </div>
+          </Field>
+        )}
         {s.github.screenshot && (
           <Field label="Hidden in screenshots" note="CSS selectors blanked before each screenshot (a clock, an ad), one per line; animations always stop first.">
             <textarea value={hide} onChange={(e) => setHide(e.target.value)} rows={2} placeholder=".clock" className={`${field} w-full py-1.5 font-mono text-[12px]`} spellCheck={false} />
@@ -1057,11 +1073,14 @@ function Hooks({ projectId }: { projectId: string }) {
   );
 }
 
+/** A setting: one control's label around it, or (`group`) several controls' own labels named
+ *  together. A label around labels names every control inside it after the whole field. */
 function Field({ label, note, group, children }: { label: string; note?: string; group?: boolean; children: ReactNode }) {
+  const id = useId();
   const Tag = group ? "div" : "label";
   return (
-    <Tag className="block">
-      <span className="mb-1 block text-[12px] font-medium">{label}</span>
+    <Tag className="block" {...(group ? { role: "group", "aria-labelledby": id } : {})}>
+      <span id={id} className="mb-1 block text-[12px] font-medium">{label}</span>
       {children}
       {note && <span className="mt-1 block text-[11px] text-subtle">{note}</span>}
     </Tag>

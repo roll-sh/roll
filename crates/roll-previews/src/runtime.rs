@@ -2513,7 +2513,16 @@ fn browser_story_shots(out: &str, ids: &[&String], browsers: &[&String]) -> Vec<
     shots
 }
 
-const SHOT_OUTPUT_MAX: usize = BODIES_LINE_MAX + (crate::flows::MAX_FLOW_PAGES + 2) * SCREENSHOT_MAX * 4 / 3 + 3 * SHOT_REPORT_MAX + crate::store::CROPS_PER_RUN * crate::store::CROP_MAX * 4 / 3 + (64 << 10);
+const SHOT_OUTPUT_MAX: usize = BODIES_LINE_MAX + (crate::flows::MAX_FLOW_PAGES + 2) * SCREENSHOT_MAX * 4 / 3 + 2 * SHOT_REPORT_MAX + crate::flows::MAX_FLOW_PAGES * PAGE_SAID_MAX + crate::store::CROPS_PER_RUN * crate::store::CROP_MAX * 4 / 3 + (64 << 10);
+/// What a run may say of one of its other pages (`pages.json`): its words (40,000 characters,
+/// escaped), its checks and its step, with room to spare.
+const PAGE_SAID_MAX: usize = 320 << 10;
+
+/// How long the line saying what a run's pages were may be: [`SHOT_REPORT_MAX`], or more for a
+/// flows' run's every checkpoint, so a run at its budget is never read as having said nothing.
+fn said_max(opts: &crate::ports::ShotOptions) -> usize {
+    SHOT_REPORT_MAX.max(pages_budget(opts) * PAGE_SAID_MAX)
+}
 
 /// The header automation sends a project's bypass secret in (docs/previews.md, "Safety").
 pub const BYPASS_HEADER: &str = "x-roll-preview-bypass";
@@ -3213,6 +3222,10 @@ impl Runtime {
         if code_preview::docker::docker(&["image", "inspect", "--format", "{{.Id}}", &self.cfg.screenshot_image]).await.is_err() {
             code_preview::docker::docker(&["pull", "--quiet", &self.cfg.screenshot_image]).await?;
         }
+        // A flows' run in another engine: its checkpoints only, in that engine.
+        if let Some(engine) = opts.engine.as_deref() {
+            return self.flows_in_engine(name, port, opts, engine).await;
+        }
         let shot = format!("roll-previews-shot-{}", name.trim_start_matches("roll-previews-"));
         let mut args = shot_args(&shot, name, port);
         args.extend(["--env".into(), "AXE=/tmp/axe.js".into()]);
@@ -3235,12 +3248,7 @@ impl Runtime {
         }
         // Each flow's page and steps, by name, up to the first it can't replay and why
         // (`shot.js` replays them to each checkpoint).
-        let flows: std::collections::BTreeMap<&str, serde_json::Value> = opts
-            .flows
-            .iter()
-            .filter(|f| crate::settings::state_name_ok(&f.name) && crate::settings::page_path_ok(&f.page) && f.steps.len() <= crate::flows::MAX_FLOW_STEPS && f.steps.iter().all(crate::flows::FlowStep::ok))
-            .map(|f| (f.name.as_str(), serde_json::json!({ "page": f.page, "steps": f.steps, "stop": f.stop })))
-            .collect();
+        let flows = flows_env(opts);
         if !flows.is_empty() {
             args.extend(["--env".into(), format!("FLOWS={}", serde_json::to_string(&flows)?)]);
         }
@@ -3349,7 +3357,8 @@ impl Runtime {
             l.filter(|l| l.len() <= SHOT_REPORT_MAX).unwrap_or("")
         }
         let (b64, speed, phone) = (lines.next().unwrap_or(""), report(lines.next()), lines.next().unwrap_or(""));
-        let said = report(lines.next());
+        // What its pages said: a flows' run's every checkpoint may say more.
+        let said = lines.next().filter(|l| l.len() <= said_max(opts)).unwrap_or("");
         let b64e = base64::engine::general_purpose::STANDARD;
         let png = b64e.decode(b64.trim()).map_err(|e| anyhow::anyhow!("the screenshot isn't a PNG: {e}"))?;
         anyhow::ensure!(png.starts_with(b"\x89PNG") && png.len() <= SCREENSHOT_MAX, "the screenshot isn't a PNG of at most {SCREENSHOT_MAX} bytes");
@@ -3520,6 +3529,61 @@ impl Runtime {
             }
         };
         Ok(browser_story_shots(&out, &ids, &browsers))
+    }
+
+    /// A flows' run in another engine (`github.flow_browsers`; docs/previews.md, "In Firefox and
+    /// WebKit too"): `opts.flows` replayed by `browsers.js` in `engine`, each checkpoint a page
+    /// (`flow:<name>.<n>@<engine>`), in the service's network and locked down as the other
+    /// browsers' run is, signed in first as Chromium's is. Under the same page budget and time
+    /// as Chromium's flows' run, and read back the same way (`page_shots`).
+    async fn flows_in_engine(&self, name: &str, port: u16, opts: &crate::ports::ShotOptions, engine: &str) -> anyhow::Result<crate::ports::Shot> {
+        anyhow::ensure!(crate::flows::FLOW_BROWSERS.contains(&engine), "flows replay in Chromium, Firefox and WebKit only");
+        self.browsers_image().await?;
+        let (asked, cut) = shot_pages(opts);
+        let pages: Vec<&String> = asked.into_iter().filter(|p| crate::flows::flow_key(p).is_some_and(|f| f.engine == Some(engine))).collect();
+        let run = format!("roll-previews-flows-{}", name.trim_start_matches("roll-previews-"));
+        let mut args = browsers_args(&run, name, port);
+        args.extend(["--env".into(), format!("BROWSERS={}", serde_json::to_string(&[engine])?), "--env".into(), format!("PAGES={}", serde_json::to_string(&pages)?)]);
+        args.extend(["--env".into(), format!("FLOWS={}", serde_json::to_string(&flows_env(opts))?), "--env".into(), "OUT=/tmp/f".into(), "--env".into(), "LOGIN_FILE=/tmp/login.json".into()]);
+        let hide: Vec<&String> = opts.hide.iter().filter(|s| crate::settings::selector_ok(s)).take(crate::settings::MAX_HIDE).collect();
+        args.extend(["--env".into(), format!("HIDE={}", serde_json::to_string(&hide)?)]);
+        // What its pages said, then their PNGs a line each, as Chromium's run writes them, then
+        // what its pages served (looked through for the preview's secrets, as Chromium's are).
+        let png_lines = pages.len().max(1);
+        args.extend([
+            "--env".into(),
+            format!("ROLL_BROWSERS_JS={BROWSERS_JS}"),
+            BROWSERS_IMAGE.into(),
+            "sh".into(),
+            "-c".into(),
+            format!(
+                "IFS= read -r L; printf '%s' \"$L\" > /tmp/login.json; L=; node -e \"$ROLL_BROWSERS_JS\" >/dev/null 2>&1; (cat /tmp/f.pages.json 2>/dev/null || true); for n in {}; do echo; base64 -w0 /tmp/f.$n.png 2>/dev/null || true; done; echo; (cat /tmp/f.bodies.json 2>/dev/null || true)",
+                (0..png_lines).map(|n| n.to_string()).collect::<Vec<_>>().join(" ")
+            ),
+        ]);
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        // As long as Chromium's flows' run may take for as many checkpoints.
+        let within = Duration::from_secs(90 + 55 * pages.len() as u64);
+        let max = said_max(opts) + pages.len() * (SCREENSHOT_MAX * 4 / 3 + 1) + BODIES_LINE_MAX + 4096;
+        let started = std::time::Instant::now();
+        let out = match tokio::time::timeout(within, docker_with_input(&argv, login_line(opts)?, max)).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                code_preview::docker::remove(&run).await;
+                return Err(e);
+            }
+            Err(_) => {
+                code_preview::docker::remove(&run).await;
+                anyhow::bail!("its flows in {engine} took over {} s", within.as_secs());
+            }
+        };
+        let mut lines = out.split('\n');
+        let said = lines.next().filter(|l| l.len() <= said_max(opts)).unwrap_or("");
+        let pngs: Vec<&str> = lines.by_ref().take(png_lines).collect();
+        let pages = page_shots(&pages, said, pngs.into_iter());
+        let bodies = served_bodies(lines.next());
+        tracing::info!(container = name, engine, pages = pages.len(), run_ms = started.elapsed().as_millis() as u64, "previews: a flows' run in another engine");
+        Ok(crate::ports::Shot { png: Vec::new(), speed: None, health: None, a11y: None, text: None, links: None, api: None, phone: None, pages, crops: Vec::new(), bodies, login: None, skipped: crate::Skipped { pages: cut, ..Default::default() }, container_ms: started.elapsed().as_millis() as u64 })
     }
 
     /// The other browsers' image (`BROWSERS_IMAGE`), built once from the screenshot image; a failed
@@ -3900,6 +3964,16 @@ async fn preview_network(preview: &str, pool: roll_net::subnets::Pool) -> anyhow
 
 /// The other pages a screenshot run took: what it said about each (`[{path, errors}]`, in order)
 /// and their PNGs, one line each. Only paths that were asked for, each once.
+/// Each flow's page and steps a flows' run replays, by name, up to the first it can't replay and
+/// why: only what roll checks (a name, a page path, bounded steps in roll's grammar).
+fn flows_env(opts: &crate::ports::ShotOptions) -> std::collections::BTreeMap<&str, serde_json::Value> {
+    opts.flows
+        .iter()
+        .filter(|f| crate::settings::state_name_ok(&f.name) && crate::settings::page_path_ok(&f.page) && f.steps.len() <= crate::flows::MAX_FLOW_STEPS && f.steps.iter().all(crate::flows::FlowStep::ok))
+        .map(|f| (f.name.as_str(), serde_json::json!({ "page": f.page, "steps": f.steps, "stop": f.stop })))
+        .collect()
+}
+
 /// How many pages a screenshot run takes: 10 (`settings::MAX_PAGES`), or a flows' run's every
 /// checkpoint (`flows::MAX_FLOW_PAGES`: a project's flows at their limits, none ever cut).
 /// `shot.js` takes the same.

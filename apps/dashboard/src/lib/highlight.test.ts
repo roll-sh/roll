@@ -10,6 +10,9 @@ describe("highlight", () => {
 
   it("says what each word is, and outlines what the file defines (not what it calls)", async () => {
     const code = ["export interface Foo { a: string }", "const LIMIT = 10;", "export function run(n: number) {", '  const local = helper(n, "x");', "  return local;", "}", "class A {", "  go() {}", "}"].join("\n");
+    // The grammar's first use compiles it, and a line shiki can't finish in its time limit comes
+    // back plain: under load, line 2 lost its constant. Read once to warm it, then for real.
+    await highlightFile(code, "typescript");
     const lit = await highlightFile(code, "typescript");
     const classes = new Map(lit!.tokens.flat().map((t) => [t.t, t.c]));
     expect(classes.get("export")).toBe("sh-keyword");

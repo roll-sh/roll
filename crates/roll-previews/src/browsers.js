@@ -214,11 +214,291 @@ const stories = async (names) => {
     }
   }
 };
+// A project's flows in another engine (docs/previews.md, "In Firefox and WebKit too";
+// `github.flow_browsers`): $FLOWS (name → {page, steps, stop?}, as shot.js gets them) replayed as
+// shot.js replays them in Chromium, each checkpoint ($PAGES: `flow:<name>.<n>@<engine>`) taken on
+// the way, in the one engine $BROWSERS names, on a copy of the data of its own. Written as shot.js
+// writes its pages: what each said to $OUT.pages.json ({path, errors, step?, step_at?, timing?,
+// sent_elsewhere?}), its picture to $OUT.<n>.png. Elements are found and assertions checked through
+// Playwright's locators, which run in its utility world (the page's DOM, none of its JavaScript),
+// as shot.js's run in roll's own world; a click is dispatched to the element as shot.js's
+// `el.click()` is, and typing sets the field's value as shot.js does.
+const FLOW_PAGE = /^flow:([a-z0-9-]{1,40})\.([1-5])@(firefox|webkit)$/;
+const FLOW_PAGES = 40;
+const BLANK_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
+const flowsIn = async (name) => {
+  const fs = require("fs");
+  let flows = {}, asked = [];
+  try {
+    flows = JSON.parse(process.env.FLOWS || "{}") || {};
+    asked = JSON.parse(process.env.PAGES || "[]");
+  } catch {}
+  asked = (Array.isArray(asked) ? asked : []).filter((p) => typeof p === "string" && FLOW_PAGE.exec(p)?.[3] === name).slice(0, FLOW_PAGES);
+  const origin = new URL(process.env.URL).origin;
+  const out = process.env.OUT || "/tmp/f";
+  const said = [];
+  // What the pages served (documents, the origin's own scripts, fetch and XHR answers), for roll to
+  // look for the preview's secret values in, as shot.js keeps them: at most 40 bodies, 2 MiB each
+  // and 8 MiB in all, each path once, to $OUT.bodies.json. Paths only, never a query.
+  const served = [];
+  let servedBytes = 0;
+  const reading = [];
+  let browser = null;
+  try {
+    browser = await pw[name].launch();
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    context.on("response", (r) => {
+      let path = null;
+      try {
+        const u = new URL(r.url());
+        if (u.origin === origin && r.status() < 400 && ["document", "script", "xhr", "fetch"].includes(r.request().resourceType())) path = u.pathname.slice(0, 200);
+      } catch {}
+      if (!path || served.length >= 40 || servedBytes >= 8 << 20 || served.some((x) => x.path === path)) return;
+      reading.push(
+        r.body().then(
+          (bytes) => {
+            if (bytes.length > 2 << 20 || served.length >= 40 || servedBytes + bytes.length > 8 << 20 || served.some((x) => x.path === path)) return;
+            servedBytes += bytes.length;
+            served.push({ path, b64: bytes.toString("base64") });
+          },
+          () => {},
+        ),
+      );
+    });
+    // What's still out, by request: when it was sent, by which document (`doc`: a main-frame
+    // navigation starts another) and during which step (shot.js's `unanswered`, as Playwright
+    // sees it); what was written to another origin (`elsewhere`); what went wrong (`errors`).
+    let doc = 0, stepNo = 0, errors = 0;
+    const unanswered = new Map();
+    const elsewhere = new Set();
+    let page = null;
+    const open = async () => {
+      page = await context.newPage();
+      page.on("dialog", (d) => d.dismiss().catch(() => null));
+      page.on("pageerror", () => errors++);
+      page.on("console", (m) => m.type() === "error" && errors++);
+      page.on("response", (r) => r.status() >= 400 && errors++);
+      page.on("request", (q) => {
+        // A service worker's request has no frame (Playwright throws for it): never the page's.
+        let main = false;
+        try {
+          main = q.frame() === page.mainFrame();
+        } catch {}
+        if (main && q.isNavigationRequest()) doc++;
+        if (q.resourceType() !== "eventsource" && main) {
+          if (unanswered.size >= 1000) unanswered.delete(unanswered.keys().next().value);
+          unanswered.set(q, { at: Date.now(), doc, step: stepNo });
+        }
+        if (!["GET", "HEAD", "OPTIONS"].includes(q.method().toUpperCase()) && elsewhere.size < 5) {
+          try {
+            const u = new URL(q.url());
+            if (/^https?:$/.test(u.protocol) && u.origin !== origin) elsewhere.add(u.hostname.slice(0, 253));
+          } catch {}
+        }
+      });
+      page.on("requestfinished", (q) => unanswered.delete(q));
+      page.on("requestfailed", (q) => {
+        unanswered.delete(q);
+        errors++;
+      });
+      page.on("crash", () => unanswered.clear());
+    };
+    await open();
+    // Signed in first, as Chromium's run is (its cookies are the context's).
+    await signIn(page);
+    const onOrigin = () => {
+      try {
+        return new URL(page.url()).origin === origin;
+      } catch {
+        return false;
+      }
+    };
+    const loading = async () => {
+      const now = Date.now();
+      if ([...unanswered.values()].some((r) => now - r.at < 10000 && r.step >= stepNo - 2 && r.doc === doc)) return true;
+      return await page.waitForLoadState("load", { timeout: 1 }).then(() => false, () => true);
+    };
+    // Some element the selector matches has a box (`display: none` and detached haven't), as
+    // shot.js's SHOWN; the box is the browser's word, never the page's.
+    const shown = async (sel) => {
+      const all = page.locator(sel);
+      const n = Math.min(await all.count().catch(() => 0), 20);
+      for (let i = 0; i < n; i++) if (await all.nth(i).boundingBox({ timeout: 1000 }).catch(() => null)) return true;
+      return false;
+    };
+    const ASSERTS = [
+      ["text", async (t) => {
+        const w = (x) => String(x).replace(/\s+/g, " ").trim();
+        const body = await page.locator("body").innerText({ timeout: 1000 }).catch(() => "");
+        return w(body).includes(w(t));
+      }, (t) => `text "${t}" isn't on the page`],
+      ["present", (sel) => shown(sel), (sel) => `present ${sel}: nothing shown matches`],
+      ["absent", async (sel) => !(await shown(sel)), (sel) => `absent ${sel}: still shown`],
+      ["path", async (p) => new URL(page.url()).pathname === p, (p, now) => `path is ${p}: it's ${now}`],
+    ];
+    // One step of a flow, as shot.js's `flowStep`: its element waited for (5 s at most), then done.
+    const flowStep = async (s, until) => {
+      const target = typeof s.click === "string" ? s.click : Array.isArray(s.type) ? s.type[0] : Array.isArray(s.press) ? s.press[0] : null;
+      let el = null;
+      if (typeof target === "string") {
+        const timeout = Math.max(Math.min(until, Date.now() + 5000) - Date.now(), 1);
+        el = page.locator(target).first();
+        if (!(await el.waitFor({ state: "attached", timeout }).then(() => true, () => false))) el = null;
+      }
+      const said = (why) => (why ? { why, waited: !el } : null);
+      if (typeof s.click === "string") {
+        if (!el) return said(`click ${s.click}: nothing matched`);
+        await el.scrollIntoViewIfNeeded({ timeout: 1000 }).catch(() => null);
+        return said((await el.dispatchEvent("click", {}, { timeout: 1000 }).then(() => null, () => "")) === null ? null : `click ${s.click}: nothing matched`);
+      }
+      if (Array.isArray(s.type) && s.type.length === 2) {
+        if (typeof s.type[1] !== "string") return said(`type ${s.type[0]}: its value wasn't kept; give one in the flow`);
+        const typed = el && (await el.evaluate((el, text) => {
+          if (!("value" in el)) return false;
+          el.focus();
+          const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+          Object.getOwnPropertyDescriptor(proto, "value").set.call(el, text);
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+          return true;
+        }, s.type[1].slice(0, 200), { timeout: 1000 }).catch(() => false));
+        return said(typed === true ? null : `type ${s.type[0]}: nothing to type into`);
+      }
+      if (Array.isArray(s.press) && s.press.length === 2) {
+        if (!el || !(await el.focus({ timeout: 1000 }).then(() => true, () => false))) return said(`press ${s.press[0]}: nothing matched`);
+        if (KEYS.includes(s.press[1])) await page.keyboard.press(s.press[1] === "Space" ? " " : s.press[1]).catch(() => null);
+        return null;
+      }
+      if (typeof s.scroll === "number") {
+        await page.evaluate((y) => scrollTo(0, y), Math.max(0, Math.min(Math.floor(s.scroll), 100000))).catch(() => null);
+        await sleep(150);
+        return null;
+      }
+      if (typeof s.wait === "number") {
+        await sleep(Math.min(Math.max(s.wait, 0), 5000));
+        return null;
+      }
+      const holds = ASSERTS.find(([k]) => typeof s[k] === "string");
+      if (holds) {
+        const [k, test, says] = holds;
+        const by = Math.min(until, Date.now() + 5000);
+        for (;;) {
+          if (await test(s[k]).catch(() => false)) return null;
+          if (Date.now() >= by) break;
+          await sleep(100);
+        }
+        const now = k === "path" ? (() => { try { return new URL(page.url()).pathname.slice(0, 100); } catch { return ""; } })() : "";
+        return { why: says(s[k], now), waited: true };
+      }
+      return { why: "a step roll doesn't know", waited: false };
+    };
+    // A flow's replay from where it is to its `k`th checkpoint, as shot.js's `replayFlow`.
+    const replayFlow = async (flow, live, k) => {
+      const steps = (Array.isArray(flow.steps) ? flow.steps : []).slice(0, 30);
+      while (live.i < steps.length) {
+        const s = steps[live.i++];
+        const at = live.i;
+        if (s === "shot") {
+          if (++live.shots >= k) return null;
+          continue;
+        }
+        if (Date.now() > live.until) return { why: "its 20 s were up", at, timing: true };
+        if (!onOrigin()) return { why: "the page left the preview's origin", at };
+        stepNo++;
+        const failed = await flowStep(s || {}, live.until);
+        if (failed) return { why: failed.why, at, timing: Date.now() >= live.until || (failed.waited && (await loading())) };
+        await sleep(150);
+      }
+      return { why: typeof flow.stop === "string" ? flow.stop.slice(0, 200) : "its steps ended before this checkpoint", at: null };
+    };
+    const still = async () => {
+      await page.addStyleTag({ content: STILL }).catch(() => null);
+      await page.evaluate(() => document.querySelectorAll("video").forEach((v) => { try { v.pause(); v.currentTime = 0; } catch {} })).catch(() => null);
+      await sleep(100);
+    };
+    let live = null;
+    const takePage = async (path, m) => {
+      const flow = flows[m[1]] && typeof flows[m[1]] === "object" ? flows[m[1]] : null;
+      const k = Number(m[2]);
+      const goesOn = !!flow && live?.name === m[1] && (!!live.failed || live.shots === k - 1);
+      if (flow && !goesOn) live = { name: m[1], i: 0, shots: 0, until: Date.now() + 20000, failed: null };
+      const at = flow && typeof flow.page === "string" && /^\/(?!\/)[^\s#"'`\\]{0,199}$/.test(flow.page) ? flow.page : "/";
+      const before = errors;
+      elsewhere.clear();
+      if (!goesOn) {
+        stepNo++;
+        await page.goto(new URL(at, process.env.URL).href, { waitUntil: "load", timeout: 10000 }).catch(() => null);
+        await sleep(300);
+      }
+      let step = null, stepAt = null;
+      if (!flow) step = "its flow wasn't given";
+      else {
+        if (!live.failed) {
+          live.failed = await replayFlow(flow, live, k);
+          await sleep(300);
+        }
+        step = live.failed?.why ?? null;
+        stepAt = live.failed?.at ?? null;
+      }
+      await still();
+      let png = await page.screenshot({ timeout: 20000 });
+      // Never a picture of another origin's page: a blank one, and its flow fails there.
+      if (!onOrigin()) {
+        await page.goto("about:blank").catch(() => null);
+        png = await page.screenshot({ timeout: 20000 });
+        if (live && live.name === m[1] && !live.failed?.at) live.failed = { why: "the page left the preview's origin", at: live.i };
+        step = live?.failed?.why ?? "the page left the preview's origin";
+        stepAt = live?.failed?.at ?? null;
+      }
+      const report = { path, errors: Math.min(errors - before, 10000) };
+      if (step) report.step = step;
+      if (step && stepAt) report.step_at = stepAt;
+      if (step && stepAt && live?.failed?.timing) report.timing = true;
+      if (elsewhere.size) report.sent_elsewhere = [...elsewhere];
+      return { report, png };
+    };
+    for (const [n, path] of asked.entries()) {
+      const m = FLOW_PAGE.exec(path);
+      let timer = null;
+      try {
+        const took = await Promise.race([takePage(path, m), new Promise((_, fail) => (timer = setTimeout(() => fail(new Error("it took over 90 s")), 90000)))]);
+        fs.writeFileSync(`${out}.${n}.png`, took.png);
+        said.push(took.report);
+      } catch (e) {
+        // This page broke: said, its flow failed there (its later checkpoints taken where it
+        // stopped), a blank picture, and the run goes on in a page of its own.
+        const why = `the page broke while it was taken: ${String(e?.message || e).replace(/[\x00-\x1f]/g, " ").slice(0, 150)}`;
+        const report = { path, errors: 0, step: why };
+        if (elsewhere.size) report.sent_elsewhere = [...elsewhere];
+        if (live?.name === m[1]) {
+          if (!live.failed?.at) live.failed = { why, at: Math.max(live.i, 1) };
+          report.step = live.failed.why;
+          report.step_at = live.failed.at;
+        } else report.step_at = 1;
+        fs.writeFileSync(`${out}.${n}.png`, Buffer.from(BLANK_PNG, "base64"));
+        said.push(report);
+        const old = page;
+        await Promise.race([old.close({ runBeforeUnload: false }).catch(() => null), sleep(5000)]);
+        await open();
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  } catch (e) {
+    console.error(`${name}: ${e.message}`);
+  } finally {
+    fs.writeFileSync(`${out}.pages.json`, JSON.stringify(said));
+    await Promise.race([Promise.all(reading), sleep(5000)]);
+    fs.writeFileSync(`${out}.bodies.json`, JSON.stringify(served));
+    if (browser) await browser.close().catch(() => null);
+  }
+};
 (async () => {
   let browsers = [];
   try {
     browsers = JSON.parse(process.env.BROWSERS || "[]").filter((b) => b === "firefox" || b === "webkit" || b === "webkit-phone");
   } catch {}
+  if (process.env.FLOWS) return flowsIn(browsers.find((b) => b === "firefox" || b === "webkit"));
   if (process.env.STORY_IDS) return stories(browsers);
   for (const name of browsers) {
     let browser = null;

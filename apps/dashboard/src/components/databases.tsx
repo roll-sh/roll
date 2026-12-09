@@ -548,10 +548,10 @@ function BranchSettings({
         ) : (
           <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-2">
             <code title={reveal ? uri : maskUri(uri)} className="min-w-0 flex-1 truncate font-mono text-[11px]">{reveal ? uri : maskUri(uri)}</code>
-            <button onClick={() => setReveal((r) => !r)} className="p-1 text-subtle hover:text-fg" title="Reveal">
+            <button onClick={() => setReveal((r) => !r)} className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg" title="Reveal">
               {reveal ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
             </button>
-            <button onClick={() => copy("uri", uri)} className="p-1 text-subtle hover:text-fg" title="Copy">
+            <button onClick={() => copy("uri", uri)} className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg" title="Copy">
               {copied === "uri" ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
             </button>
           </div>
@@ -623,7 +623,7 @@ function BranchSettings({
             onClick={async () => {
               if ((await confirmAction(`Delete branch ${branch.name}?`))) run("delete-branch", () => api.deleteBranch(project.id, branch.id));
             }}
-            className="inline-flex items-center gap-1.5 text-[12px] text-subtle hover:text-danger"
+            className="inline-flex min-h-6 items-center gap-1.5 text-[12px] text-subtle hover:text-danger"
           >
             <Trash2 className="size-3.5" /> Delete branch
           </button>
@@ -673,7 +673,7 @@ function SqlConsole({ branch }: { branch: Branch }) {
         <h2 className="text-[15px] font-medium">SQL</h2>
         <div className="flex gap-1">
           {EXAMPLES.slice(1).map((e, i) => (
-            <button key={e} onClick={() => setSql(e)} className="rounded px-1.5 font-mono text-[11px] text-subtle hover:text-fg">
+            <button key={e} onClick={() => setSql(e)} className="inline-flex min-h-6 items-center rounded px-1.5 font-mono text-[11px] text-subtle hover:text-fg">
               {["tables", "size"][i]}
             </button>
           ))}

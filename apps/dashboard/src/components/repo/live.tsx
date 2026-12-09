@@ -266,7 +266,7 @@ export function LatestLandings({ repo, initial, now }: { repo: string; initial: 
         <li key={r.id} className={`flex gap-2.5 ${r.fresh ? "rise" : ""}`}>
           <GitMerge className={`mt-0.5 size-3.5 shrink-0 ${r.fresh ? "text-ok" : "text-subtle"}`} />
           <div className="min-w-0">
-            <Link href={`/${repo}/changeset/${r.id}`} className="line-clamp-2 text-[13px] leading-snug hover:text-accent">
+            <Link href={`/${repo}/changeset/${r.id}`} className="line-clamp-2 text-[13px] leading-6 hover:text-accent">
               {firstLine(r.message) || "(no message)"}
             </Link>
             <p className="mt-0.5 truncate font-mono text-[11px] text-subtle">
