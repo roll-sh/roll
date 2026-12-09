@@ -153,7 +153,7 @@ function NewChange({ repo }: { repo: Repo }) {
         <CopyBlock text={`git switch -c ${branch}\nroll commit -m "Describe it"\nroll push`} />
       </div>
       <p className="mt-3 text-[12px] text-subtle">
-        Or <span className="font-mono">POST …/changes</span>, or hand it to an agent from{" "}
+        Or hand it to an agent from{" "}
         <Link href={`/${repo.full_name}/work`} className="text-accent hover:underline">
           Issues
         </Link>
