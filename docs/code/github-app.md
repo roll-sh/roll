@@ -18,18 +18,33 @@ under an organisation.
 
 Repository permissions:
 
-| permission      | access         | why                                                           |
-| --------------- | -------------- | ------------------------------------------------------------- |
-| Contents        | Read and write | import history over git; mirror the default branch            |
-| Pull requests   | Read and write | PRs become changes; comment on and close PRs that roll landed; resolve review threads (GraphQL) |
-| Issues          | Read and write | issues become work items; close them when the work is done   |
-| Checks          | Read and write | report roll's checks as check runs                            |
-| Metadata        | Read           | required by GitHub                                            |
-| Administration  | Read           | optional: read branch protection to show whether only roll can push |
+| permission         | access         | why                                                           |
+| ------------------ | -------------- | ------------------------------------------------------------- |
+| Contents           | Read and write | import history over git; mirror the default branch            |
+| Pull requests      | Read and write | PRs become changes; comment on and close PRs that roll landed; resolve review threads (GraphQL) |
+| Issues             | Read and write | issues become work items; close them when the work is done; labels |
+| Checks             | Read and write | report roll's checks as check runs                            |
+| Commit statuses    | Read and write | report checks and chat ops as statuses; read a CI's status for a broken default branch |
+| Deployments        | Read and write | roll apps' and previews' deployments on the commit they deploy |
+| Actions            | Read           | the agents' pickers list a repository's workflows             |
+| Environments       | Read and write | the agents' pickers list environments; roll secrets syncs environment secrets |
+| Secrets            | Read and write | roll secrets syncs a repository's Actions secrets (docs/secrets.md) |
+| Dependabot secrets | Read and write | roll secrets syncs Dependabot secrets                         |
+| Administration     | Read           | read branch protection to show whether only roll can push    |
+| Metadata           | Read           | required by GitHub                                            |
 
-Subscribe to these events: **Push**, **Pull request**, **Issues**, **Issue comment**, **Public**
-and **Repository** (a repository made public or private, which roll secrets' Health reads; Metadata
-is enough). Installation events are sent without subscribing.
+Organization permissions:
+
+| permission         | access         | why                                                           |
+| ------------------ | -------------- | ------------------------------------------------------------- |
+| Members            | Read           | the agents' pickers list an organization's teams             |
+| Secrets            | Read and write | roll secrets syncs organization Actions secrets               |
+| Dependabot secrets | Read and write | roll secrets syncs organization Dependabot secrets            |
+
+Subscribe to these events: **Push**, **Pull request**, **Pull request review**, **Pull request
+review comment**, **Pull request review thread**, **Issues**, **Issue comment**, **Check run**,
+**Status**, **Public** and **Repository** (a repository made public or private, which roll
+secrets' Health reads; Metadata is enough). Installation events are sent without subscribing.
 
 roll also reads the App's own delivery log with its JWT (no extra permission): when rolld was
 down, it asks GitHub to redeliver what failed (Settings → Advanced shows the same log), and
