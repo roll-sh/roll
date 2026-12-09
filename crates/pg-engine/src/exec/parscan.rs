@@ -2940,6 +2940,9 @@ pub(super) struct LazyBuf {
     reader: std::cell::RefCell<Option<crate::txn::toast::Reader>>,
     /// The strings shared among the rows made of some columns alone (`Decode::proj_into`).
     strings: Strings,
+    /// `ColDir::decoded`'s room for a column block's value it decodes through the row's form
+    /// (`ColLazy::decode`).
+    col_scratch: std::cell::RefCell<Vec<u8>>,
 }
 
 impl LazyBuf {
@@ -2959,6 +2962,7 @@ impl LazyBuf {
             spare: d.extra.len() + super::pipe::spare(&d.stages, 0),
             reader: std::cell::RefCell::new(d.toast.clone().map(crate::txn::toast::Reader::new)),
             strings: Strings::default(),
+            col_scratch: Default::default(),
         }
     }
 
@@ -3043,6 +3047,29 @@ impl LazyBuf {
             "a cell of a column the scan doesn't read holds a value"
         );
         Ok(())
+    }
+
+    /// `read` of a column block's row `row` left unmade (storage format 5, `partial_col_row`):
+    /// the row read from the block's columns, the cells of the columns the scan reads (and the
+    /// key's) cleared, nothing decoded yet.
+    pub(super) fn read_col<'a>(&'a mut self, d: &'a Decode, key: &'a [u8], blk: &'a crate::storage::sst::Block, row: u32) -> ColLazy<'a> {
+        match self.wanted.as_deref() {
+            Some(w) => {
+                for &i in w {
+                    self.cells[i as usize].take();
+                }
+            }
+            None => {
+                for c in &mut self.cells[..self.upto] {
+                    c.take();
+                }
+            }
+        }
+        if d.with_key {
+            self.cells[d.missing.len()].take();
+        }
+        let dir = blk.col_dir().expect("a column block");
+        ColLazy { d, key, dir, data: &blk.data()[..], row: row as usize, buf: self }
     }
 }
 
@@ -3191,6 +3218,144 @@ impl super::kernel::Cols for Lazy<'_> {
         }
         let v = self.col(i)?;
         if v.is_null() { Some(None) } else { super::kernel::small_num(v).map(Some) }
+    }
+}
+
+/// `Lazy` of a column block's row left unmade (storage format 5, `LazyBuf::read_col`): a
+/// column is decoded from the block's columns when something first reads it, a text read in
+/// place; the row is never made whole to be walked. What a filter rejects or a partial aggregate
+/// takes is never made a row. (A column block holds no values stored out of line: a block with
+/// one stays a row block.)
+pub(super) struct ColLazy<'a> {
+    d: &'a Decode,
+    key: &'a [u8],
+    dir: &'a crate::storage::colblock::ColDir,
+    data: &'a [u8],
+    row: usize,
+    buf: &'a mut LazyBuf,
+}
+
+impl ColLazy<'_> {
+    fn needed(&self, i: usize) -> bool {
+        self.d.need.as_ref().is_none_or(|n| n.get(i).copied().unwrap_or(false))
+    }
+
+    /// Column `i` of the scan's row, as `Lazy::decode` gives it: the key past the columns, NULL
+    /// for a column the scan doesn't read, the `missing` value of one the block's rows were
+    /// stored without.
+    fn decode(&self, i: usize) -> Result<Value> {
+        let ncols = self.d.missing.len();
+        if i == ncols {
+            return Ok(Value::Bytea(Arc::from(self.key)));
+        }
+        if i >= self.buf.upto || !self.needed(i) {
+            return Ok(Value::Null);
+        }
+        if i >= self.dir.ncols as usize {
+            return Ok(self.d.missing[i].clone().unwrap_or(Value::Null));
+        }
+        self.dir.decoded(self.data, i, self.row, &mut self.buf.col_scratch.borrow_mut())
+    }
+
+    /// `Lazy::into_row_passed`: the columns only the filter reads (`Decode::late`) NULL.
+    pub(super) fn into_row_passed(self) -> Result<Row> {
+        let Some(late) = self.d.late.as_deref() else { return self.into_row() };
+        let mut row = Vec::with_capacity(self.buf.cells.len() + self.buf.spare);
+        let lates = late.iter().copied().chain(std::iter::repeat(false));
+        for (i, late) in (0..self.buf.cells.len()).zip(lates) {
+            let v = match self.buf.cells[i].take() {
+                _ if late => Value::Null,
+                Some(Some(v)) => v,
+                _ => self.decode(i)?,
+            };
+            row.push(v);
+        }
+        Ok(row)
+    }
+
+    /// `Lazy::into_row`: the scan's row, with the values already read.
+    pub(super) fn into_row(self) -> Result<Row> {
+        let mut row = Vec::with_capacity(self.buf.cells.len() + self.buf.spare);
+        for i in 0..self.buf.cells.len() {
+            let v = match self.buf.cells[i].take() {
+                Some(Some(v)) => v,
+                _ => self.decode(i)?,
+            };
+            row.push(v);
+        }
+        Ok(row)
+    }
+}
+
+impl super::kernel::Cols for ColLazy<'_> {
+    fn col(&self, i: usize) -> Option<&Value> {
+        self.buf.cells.get(i)?.get_or_init(|| self.decode(i).ok()).as_ref()
+    }
+
+    /// A text column's value read in place from the block (`ColDir::text_bytes`), no value
+    /// made (one decoded already: its own).
+    fn text(&self, i: usize) -> Option<Option<&str>> {
+        let cell = self.buf.cells.get(i)?;
+        if cell.get().is_none()
+            && i < self.buf.upto
+            && i < self.dir.ncols as usize
+            && self.needed(i)
+            && let Some(b) = self.dir.text_bytes(self.data, i, self.row)
+        {
+            return std::str::from_utf8(b).ok().map(Some);
+        }
+        match self.col(i)? {
+            Value::Null => Some(None),
+            Value::Text(s) => Some(Some(s)),
+            _ => None,
+        }
+    }
+
+    /// A text column's bytes as they lie in the block (`ColDir::text_bytes`: a text's span or
+    /// its dictionary entry), the NULL bitmap read for a NULL; else as `text` gives them.
+    fn text_bytes(&self, i: usize) -> Option<Option<&[u8]>> {
+        let cell = self.buf.cells.get(i)?;
+        if cell.get().is_none() && i < self.buf.upto && i < self.dir.ncols as usize && self.needed(i) {
+            if self.stored_null(i) {
+                return Some(None);
+            }
+            if let Some(b) = self.dir.text_bytes(self.data, i, self.row) {
+                return Some(Some(b));
+            }
+        }
+        self.text(i).map(|t| t.map(str::as_bytes))
+    }
+
+    /// Whether column `i` is NULL, from the block's NULL bitmap where the column's layout keeps
+    /// every NULL there (not a boolean's or a value stored as the row stores it, whose byte can be
+    /// a NULL's tag: those decoded). A column the block's rows were stored without: its `missing`
+    /// value's, through `col`.
+    fn null(&self, i: usize) -> Option<bool> {
+        use crate::storage::colblock::Kind;
+        let cell = self.buf.cells.get(i)?;
+        if cell.get().is_none() && i < self.buf.upto && i < self.dir.ncols as usize && self.needed(i) {
+            if self.stored_null(i) {
+                return Some(true);
+            }
+            if matches!(self.dir.cols[i].kind, Kind::Fixed { .. } | Kind::Num { .. } | Kind::Str { .. } | Kind::Dict { .. }) {
+                return Some(false);
+            }
+        }
+        self.col(i).map(Value::is_null)
+    }
+
+    fn has(&self, i: usize) -> bool {
+        i < self.buf.cells.len()
+    }
+}
+
+impl ColLazy<'_> {
+    /// Whether the block marks column `i` (one it stores) NULL in this row: its NULL bitmap, or
+    /// a column NULL in every row (`ColDir::decoded`'s first test).
+    fn stored_null(&self, i: usize) -> bool {
+        use crate::storage::colblock::{Kind, is_null};
+        let col = &self.dir.cols[i];
+        col.kind == Kind::Null || is_null(self.data, col.nulls, self.row)
     }
 }
 
@@ -4105,6 +4270,10 @@ fn partial_chunk<'d>(
     // (Rows only counted, none read (`Pre::counts`): from the second run on, once the batch
     // aggregated one.)
     let mut counting = false;
+    // (Storage format 5: the row path reads a column block's row left unmade from the block's
+    // columns, `partial_col_row`, not made whole. Not a scan reading its rows' keys.)
+    let col_rows = scan.lazy.is_some() && d.ios.is_none() && !d.with_key;
+    let mut col_read = 0u64;
     loop {
         if pre_off {
             pre = None;
@@ -4206,6 +4375,31 @@ fn partial_chunk<'d>(
             if !pre.worth(pa_run, taken) {
                 pre_off = true;
                 scan.keyless = false;
+            }
+            continue;
+        }
+        // (The row path below, a column block's row left unmade read from its columns.)
+        if col_rows {
+            let Some(made) = partial_col_next(scan, d, &mut pa, &mut serial, scratch, lazy, top, &mut col_read) else {
+                scan.credit_all();
+                read += fill_passed.take();
+                COL_PART_ROWS.fetch_add(col_read, std::sync::atomic::Ordering::Relaxed);
+                break;
+            };
+            n += 1;
+            if n.is_multiple_of(4096) && stopped() {
+                return (false, pa);
+            }
+            read += 1 + fill_passed.take();
+            if let Err(e) = made {
+                return (send_part(&mut pa, &mut read) && out.send(Msg::Err(e)).is_ok(), pa);
+            }
+            if !serial.is_empty() {
+                if !send_part(&mut pa, &mut read) || out.send(Msg::Seg(Seg::Rows(std::mem::take(&mut serial)))).is_err() {
+                    return (false, pa);
+                }
+            } else if full(&pa) && !send_part(&mut pa, &mut read) {
+                return (false, pa);
             }
             continue;
         }
@@ -4319,7 +4513,8 @@ pub static RUN_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 /// One stored row of an aggregating scan through the row path: read in place, filtered,
 /// aggregated or queued in `serial` (with the joins' rows it makes), in order. `passed`: the
-/// batch found the whole filter true for it (`Pre::fate`), not evaluated again.
+/// batch found the whole filter true for it (`Pre::fate`), not evaluated again. (Its copy for
+/// a column block's row left unmade is `partial_col_row`: a fix to one is a fix to both.)
 #[allow(clippy::too_many_arguments)]
 fn partial_row(
     d: &Decode,
@@ -4379,6 +4574,83 @@ fn partial_row(
             // (Each joined row in order: aggregated while nothing went to the serial
             // path before it, else after it, in its place.)
             super::pipe::run_stages(&d.stages, 0, row, scratch, &mut |r, lvl| joined_to(pa, serial, top, r, lvl));
+        }
+    }
+    Ok(())
+}
+
+/// Rows of column blocks an aggregating scan's row path read from the blocks' columns
+/// (`partial_col_row`; tests: which path ran).
+pub static COL_PART_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `partial_chunk`'s row path over a reader of column blocks (storage format 5): its next row,
+/// a column block's row left unmade read from the block's columns (`partial_col_row`), any other
+/// through `partial_row`. None: the reader's end. (Out of line: in `partial_chunk` it changed the
+/// form of the batch path's loop, `vector::Lanes::eval` inlined there: a `sum(a)` +0.3%.)
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn partial_col_next(
+    scan: &mut Reader<'_>,
+    d: &Decode,
+    pa: &mut super::partial::Partials,
+    serial: &mut Vec<(Row, u8, bool)>,
+    scratch: &mut super::pipe::Scratch,
+    lazy: &mut LazyBuf,
+    top: u8,
+    col_read: &mut u64,
+) -> Option<Result<()>> {
+    let r = scan.next_col_proj(&mut |blk, row| {
+        *col_read += 1;
+        partial_col_row(d, pa, serial, scratch, lazy, top, &[], blk, row)
+    })?;
+    Some(match r {
+        Ok((k, Some(v))) => partial_row(d, pa, serial, scratch, lazy, top, k, v, false),
+        Ok((_, None)) => Ok(()),
+        Err(e) => Err(e),
+    })
+}
+
+/// `partial_row` of a column block's row left unmade (storage format 5): read from the block's
+/// columns (`LazyBuf::read_col`), the columns the scan reads alone, where `partial_row` reads
+/// the row made whole. A copy of `partial_row`'s steps, not a second caller of it: a fix to one
+/// is a fix to both (`parallel_scan::col_rows_aggregate_as_made_rows` compares the two).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn partial_col_row(
+    d: &Decode,
+    pa: &mut super::partial::Partials,
+    serial: &mut Vec<(Row, u8, bool)>,
+    scratch: &mut super::pipe::Scratch,
+    lazy: &mut LazyBuf,
+    top: u8,
+    k: &[u8],
+    blk: &crate::storage::sst::Block,
+    row: u32,
+) -> Result<()> {
+    // (Read from the columns: a row the filter rejects or the part takes is never made.)
+    let lz = lazy.read_col(d, k, blk, row);
+    let pass = filter_pass(d, &lz);
+    let made = match pass {
+        Some(false) => return Ok(()),
+        Some(true) if d.stages.is_empty() && pa.row(&lz) => return Ok(()),
+        Some(true) => lz.into_row_passed()?,
+        _ => lz.into_row()?,
+    };
+    match pass {
+        Some(false) => {}
+        None => {
+            // (After the rows the stages hold, which came before it.)
+            if !d.stages.is_empty() {
+                super::pipe::drain(&d.stages, scratch, &mut |r, lvl| joined_to(pa, serial, top, r, lvl));
+            }
+            serial.push((made, 0, false))
+        }
+        // (Offered to the part already.)
+        Some(true) if d.stages.is_empty() => serial.push((made, 0, true)),
+        Some(true) => {
+            // (Each joined row in order: aggregated while nothing went to the serial
+            // path before it, else after it, in its place.)
+            super::pipe::run_stages(&d.stages, 0, made, scratch, &mut |r, lvl| joined_to(pa, serial, top, r, lvl));
         }
     }
     Ok(())
