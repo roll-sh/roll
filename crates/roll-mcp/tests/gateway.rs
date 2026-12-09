@@ -1457,7 +1457,7 @@ async fn idp_register(axum::extract::State(idp): axum::extract::State<FakeIdp>, 
 
 async fn idp_token(axum::extract::State(idp): axum::extract::State<FakeIdp>, body: String) -> axum::response::Response {
     use base64::Engine;
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     let form: HashMap<String, String> = url::form_urlencoded::parse(body.as_bytes()).into_owned().collect();
     let mut idp = idp.lock().unwrap();
     let refused = || (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": "invalid_grant", "error_description": "tok-refresh-never-echoed" }))).into_response();
@@ -1469,7 +1469,7 @@ async fn idp_token(axum::extract::State(idp): axum::extract::State<FakeIdp>, bod
     let account = match form.get("grant_type").map(String::as_str) {
         // A code is good once, for the redirect it was made for, with the verifier of its challenge.
         Some("authorization_code") => match idp.codes.remove(form.get("code").map_or("", String::as_str)) {
-            Some((account, challenge, redirect)) if form.get("redirect_uri") == Some(&redirect) && base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(form.get("code_verifier").map_or("", String::as_str))) == challenge => account,
+            Some((account, challenge, redirect)) if form.get("redirect_uri") == Some(&redirect) && base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(roll_crypto::sha2::Sha256::digest(form.get("code_verifier").map_or("", String::as_str))) == challenge => account,
             _ => return refused(),
         },
         // A refresh token is good once: the next one replaces it.

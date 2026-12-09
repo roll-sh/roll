@@ -3,7 +3,6 @@
 //! history and serve it.
 
 use bytes::Bytes;
-use sha1::{Digest, Sha1};
 use std::fmt;
 use std::str::FromStr;
 
@@ -46,7 +45,7 @@ impl ObjectId {
 
     /// The id git gives `data` stored as `kind`: SHA-1 of `<kind> <len>\0<data>`.
     pub fn hash(kind: Kind, data: &[u8]) -> Self {
-        let mut h = Sha1::new();
+        let mut h = roll_crypto::legacy::Sha1::new(roll_crypto::legacy::Use::Git);
         h.update(kind.as_str().as_bytes());
         h.update(b" ");
         h.update(data.len().to_string().as_bytes());

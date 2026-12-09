@@ -1,0 +1,35 @@
+[package]
+name = "roll-crypto"
+description = "The cryptography every part of roll uses outside TLS: each primitive's ordinary crate in an ordinary build, aws-lc-rs's FIPS 140-3 module in a FIPS build (rolld's and roll's `fips` feature); MD5 and SHA-1 only for the protocol uses it names; password hashes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Every primitive here on aws-lc's FIPS module: building it needs CMake and Go (docs/secrets.md,
+# "A FIPS build"). An ordinary build never builds it. roll-tls's `fips` turns this on, and Cargo
+# unifies it across the build, so no crate can stay behind.
+fips = ["dep:aws-lc-rs", "aws-lc-rs/fips", "jsonwebtoken?/aws_lc_rs"]
+# `roll_crypto::jwt` (jsonwebtoken), for the crates that sign or check JWTs.
+jwt = ["dep:jsonwebtoken"]
+
+[dependencies]
+aes-gcm.workspace = true
+argon2.workspace = true
+aws-lc-rs = { workspace = true, optional = true }
+base64.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+jsonwebtoken = { workspace = true, optional = true }
+md-5.workspace = true
+p256 = { workspace = true, features = ["pkcs8"] }
+pbkdf2.workspace = true
+rand.workspace = true
+ring.workspace = true
+rsa.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+zeroize.workspace = true

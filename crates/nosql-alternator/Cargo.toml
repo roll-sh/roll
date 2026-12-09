@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+roll-crypto.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
@@ -15,7 +16,6 @@ chrono.workspace = true
 flate2.workspace = true
 futures.workspace = true
 hex.workspace = true
-hmac.workspace = true
 nosql-cql.workspace = true
 nosql-engine.workspace = true
 nosql-storage.workspace = true
@@ -23,7 +23,6 @@ nosql-types.workspace = true
 num-bigint.workspace = true
 num-traits.workspace = true
 parking_lot.workspace = true
-sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid = { workspace = true, features = ["v1", "v4"] }

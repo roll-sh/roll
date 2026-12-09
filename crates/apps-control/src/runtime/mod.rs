@@ -632,8 +632,8 @@ pub struct PeerSpec {
 impl PeerSpec {
     /// What it runs, as a digest (the config's too): one that changed is made again.
     pub fn digest(&self) -> String {
-        use sha2::Digest;
-        let mut h = sha2::Sha256::new();
+        use roll_crypto::sha2::Digest;
+        let mut h = roll_crypto::sha2::Sha256::new();
         for part in [&format!("{:?} {:?}", self.kind, self.login_server), &self.network, &format!("{:?}", self.out_network), &self.config, &self.addresses.join(","), &self.routes.join(","), &format!("{:?}", self.mtu), &format!("{:?}", self.forwards)] {
             h.update(part.as_bytes());
             h.update([0]);

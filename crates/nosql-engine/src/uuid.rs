@@ -1,8 +1,6 @@
 //! UUID helpers: name-based UUIDs (v3 as Cassandra's `UUID.nameUUIDFromBytes`, v5 for host ids),
 //! time-based ids for tables, and text forms.
 
-use md5::{Digest, Md5};
-use sha1::Sha1;
 
 pub use nosql_types::timeuuid::{format_uuid as format, parse_uuid as parse, version};
 
@@ -19,7 +17,7 @@ fn stamp(mut b: [u8; 16], version: u8) -> [u8; 16] {
 
 /// Java's `UUID.nameUUIDFromBytes`: an MD5 (version 3) UUID of `name`, without a namespace.
 pub fn v3(name: &[u8]) -> [u8; 16] {
-    let d = Md5::digest(name);
+    let d = roll_crypto::legacy::md5(roll_crypto::legacy::Use::Cql, name);
     let mut b = [0u8; 16];
     b.copy_from_slice(&d[..16]);
     stamp(b, 3)
@@ -27,7 +25,7 @@ pub fn v3(name: &[u8]) -> [u8; 16] {
 
 /// An RFC 4122 version 5 (SHA-1) UUID of `name` in `namespace`.
 pub fn v5(namespace: &[u8; 16], name: &[u8]) -> [u8; 16] {
-    let mut h = <Sha1 as sha1::Digest>::new();
+    let mut h = roll_crypto::legacy::Sha1::new(roll_crypto::legacy::Use::Cql);
     sha1::Digest::update(&mut h, namespace);
     sha1::Digest::update(&mut h, name);
     let d = sha1::Digest::finalize(h);

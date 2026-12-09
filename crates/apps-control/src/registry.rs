@@ -89,12 +89,13 @@ impl Registry {
     /// one of `keys` (PEM public keys). The key that verified it, or why none did.
     pub async fn verify_cosign(&self, pinned: &str, keys: &[String], login: Option<&RegistryLogin>) -> anyhow::Result<usize> {
         use base64::Engine as _;
-        use p256::ecdsa::signature::Verifier;
+        use p256::elliptic_curve::sec1::ToEncodedPoint as _;
         use p256::pkcs8::DecodePublicKey;
-        use sha2::Digest;
+        use roll_crypto::sha2::Digest;
         let (name, digest) = pinned.split_once('@').context("not a pinned image (repo@sha256:…)")?;
         anyhow::ensure!(digest.starts_with("sha256:") && digest.len() == 71, "not a pinned image (repo@sha256:…)");
-        let verifiers: Vec<p256::ecdsa::VerifyingKey> = keys.iter().map(|k| p256::PublicKey::from_public_key_pem(k.trim()).map(p256::ecdsa::VerifyingKey::from).map_err(|e| anyhow::anyhow!("a signing key isn't a P-256 public key in PEM: {e}"))).collect::<anyhow::Result<_>>()?;
+        // Each key's SEC1 point, checked by roll_crypto (the module in a FIPS build).
+        let verifiers: Vec<Vec<u8>> = keys.iter().map(|k| p256::PublicKey::from_public_key_pem(k.trim()).map(|p| p.to_encoded_point(false).as_bytes().to_vec()).map_err(|e| anyhow::anyhow!("a signing key isn't a P-256 public key in PEM: {e}"))).collect::<anyhow::Result<_>>()?;
         let r = ImageRef::parse(name);
         let tag = format!("manifests/{}.sig", digest.replace(':', "-"));
         let resp = self.get(&r, &tag, "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json", login).await?;
@@ -112,7 +113,7 @@ impl Registry {
                 continue;
             }
             let payload = resp.bytes().await?;
-            if payload.len() > 64 << 10 || format!("sha256:{}", hex::encode(sha2::Sha256::digest(&payload))) != blob {
+            if payload.len() > 64 << 10 || format!("sha256:{}", hex::encode(roll_crypto::sha2::Sha256::digest(&payload))) != blob {
                 continue;
             }
             let claims: serde_json::Value = serde_json::from_slice(&payload).unwrap_or_default();
@@ -120,8 +121,7 @@ impl Registry {
                 continue;
             }
             let Ok(der) = base64::engine::general_purpose::STANDARD.decode(sig) else { continue };
-            let Ok(signature) = p256::ecdsa::Signature::from_der(&der) else { continue };
-            if let Some(i) = verifiers.iter().position(|v| v.verify(&payload, &signature).is_ok()) {
+            if let Some(i) = verifiers.iter().position(|v| roll_crypto::ecdsa::verify(v, &payload, &der, roll_crypto::ecdsa::Format::Der)) {
                 return Ok(i);
             }
         }
@@ -299,13 +299,13 @@ mod cosign_tests {
     use base64::Engine as _;
     use p256::ecdsa::signature::Signer;
     use p256::pkcs8::EncodePublicKey;
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
 
     /// A registry with one image's cosign signature, as `cosign sign --key` pushes it.
     async fn registry(digest: &str, sign_for: &str, key: &p256::ecdsa::SigningKey) -> String {
         let payload = serde_json::json!({ "critical": { "identity": { "docker-reference": "acme/api" }, "image": { "docker-manifest-digest": sign_for }, "type": "cosign container image signature" }, "optional": null }).to_string();
         let sig: p256::ecdsa::Signature = key.sign(payload.as_bytes());
-        let blob = format!("sha256:{}", hex::encode(sha2::Sha256::digest(payload.as_bytes())));
+        let blob = format!("sha256:{}", hex::encode(roll_crypto::sha2::Sha256::digest(payload.as_bytes())));
         let manifest = serde_json::json!({ "schemaVersion": 2, "layers": [{ "mediaType": "application/vnd.dev.cosign.simplesigning.v1+json", "digest": blob, "size": payload.len(), "annotations": { "dev.cosignproject.cosign/signature": base64::engine::general_purpose::STANDARD.encode(sig.to_der().as_bytes()) } }] });
         let tag = format!("/v2/acme/api/manifests/{}.sig", digest.replace(':', "-"));
         let app = axum::Router::new()

@@ -329,9 +329,9 @@ pub use serde::de::IgnoredAny as Ignored;
 
 /// Whether the binary at `path` has the SHA-256 `want` (hex).
 pub fn digest_matches(path: &Path, want: &str) -> anyhow::Result<bool> {
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     let mut file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut hash = sha2::Sha256::new();
+    let mut hash = roll_crypto::sha2::Sha256::new();
     std::io::copy(&mut file, &mut hash)?;
     Ok(hex::encode(hash.finalize()) == want)
 }

@@ -15,7 +15,6 @@
 use crate::object::{Kind, Object, ObjectId};
 use bytes::Bytes;
 use flate2::{Compression, Decompress, FlushDecompress, write::ZlibEncoder};
-use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::io::Write;
 
@@ -167,7 +166,7 @@ pub fn parse(data: &[u8], limits: &Limits) -> Result<Pack, PackError> {
         return Err(PackError::Truncated);
     }
     let end = data.len() - TRAILER;
-    if Sha1::digest(&data[..end])[..] != data[end..] {
+    if roll_crypto::legacy::sha1(roll_crypto::legacy::Use::Git, &data[..end])[..] != data[end..] {
         return Err(PackError::Checksum);
     }
     let mut p = Parser::new(*limits, Box::new(()));
@@ -225,7 +224,7 @@ impl Parser {
             limits,
             meter,
             verify: true,
-            hasher: Sha1::new(),
+            hasher: roll_crypto::legacy::Sha1::new(roll_crypto::legacy::Use::Git),
             pending: Vec::new(),
             offset: 0,
             total: 0,
@@ -771,7 +770,7 @@ impl Writer {
         header.extend_from_slice(b"PACK");
         header.extend_from_slice(&2u32.to_be_bytes());
         header.extend_from_slice(&count.to_be_bytes());
-        let mut hasher = Sha1::new();
+        let mut hasher = roll_crypto::legacy::Sha1::new(roll_crypto::legacy::Use::Git);
         hasher.update(&header);
         (Writer { hasher, level: Compression::fast() }, header)
     }

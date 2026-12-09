@@ -16,7 +16,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 
 /// How long a challenge stays good.
 pub(crate) const CHALLENGE_TTL_MS: i64 = 5 * 60 * 1000;
@@ -171,7 +171,7 @@ pub(crate) fn key_alg(cose: &[u8]) -> R<i64> {
 
 /// Whether `sig` over `msg` is the COSE key's.
 pub(crate) fn verify(cose: &[u8], msg: &[u8], sig: &[u8]) -> bool {
-    use ring::signature;
+    use roll_crypto::ring::signature;
     let Ok((k, _)) = cbor(cose) else { return false };
     match key_alg(cose) {
         Ok(ES256) => {

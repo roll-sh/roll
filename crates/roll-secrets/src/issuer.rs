@@ -233,15 +233,16 @@ fn untrusted(kid: &str) {
 /// A new signing key's row (not stored) and its PKCS#8 DER. Slow (an RSA key): made outside any
 /// write.
 fn new_key(keys: &Keyring, signs_from: i64) -> Result<(KeyRow, zeroize::Zeroizing<Vec<u8>>)> {
-    use rsa::pkcs8::EncodePrivateKey;
+    use rsa::pkcs8::DecodePrivateKey;
     use rsa::traits::PublicKeyParts;
-    let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).map_err(|e| Error::Internal(format!("making the issuer's key: {e}")))?;
-    let der = key.to_pkcs8_der().map_err(|e| Error::Internal(format!("encoding the issuer's key: {e}")))?;
+    // Made by roll_crypto (the module in a FIPS build); `rsa` only reads its modulus and exponent.
+    let der = roll_crypto::rsa::generate_pkcs8(2048).map_err(|e| Error::Internal(format!("the issuer's key: {e}")))?;
+    let key = rsa::RsaPrivateKey::from_pkcs8_der(&der).map_err(|e| Error::Internal(format!("reading the issuer's key: {e}")))?;
     let kid = names::new_id("k", 16);
     let (dek, sealed_dek) = keys.new_dek(&dek_owner(&kid));
-    let private = dek.seal(&aad(&kid), &Value::new(b64(der.as_bytes())));
+    let private = dek.seal(&aad(&kid), &Value::new(b64(&der)));
     let row = KeyRow { n: b64(&key.n().to_bytes_be()), e: b64(&key.e().to_bytes_be()), kid, sealed_dek, private, signs_from, retired_at: None };
-    Ok((row, zeroize::Zeroizing::new(der.as_bytes().to_vec())))
+    Ok((row, der))
 }
 
 fn insert(c: &code_sql::Conn<'_>, r: &KeyRow, now: i64) -> code_sql::Result<usize> {
@@ -281,9 +282,9 @@ fn signing_key(db: &Db, keys: &Keyring) -> Result<(String, zeroize::Zeroizing<Ve
 
 /// The key that signs now: (kid, key). Digests were signed with it before the digest key (the
 /// legacy path's tests write such digests: `Secrets::sweep_audit_chain_as_before_the_digest_key`).
-pub(crate) fn signer(db: &Db, keys: &Keyring) -> Result<(String, ring::signature::RsaKeyPair)> {
+pub(crate) fn signer(db: &Db, keys: &Keyring) -> Result<(String, roll_crypto::ring::signature::RsaKeyPair)> {
     let (kid, der) = signing_key(db, keys)?;
-    let pair = ring::signature::RsaKeyPair::from_pkcs8(&der).map_err(|e| Error::Internal(format!("the issuer's key: {e}")))?;
+    let pair = roll_crypto::ring::signature::RsaKeyPair::from_pkcs8(&der).map_err(|e| Error::Internal(format!("the issuer's key: {e}")))?;
     Ok((kid, pair))
 }
 
@@ -294,8 +295,8 @@ pub(crate) fn signer(db: &Db, keys: &Keyring) -> Result<(String, ring::signature
 pub(crate) struct Checked(std::sync::Mutex<std::collections::HashMap<String, ([u8; 32], bool)>>);
 
 fn row_hash(r: &KeyRow) -> [u8; 32] {
-    use sha2::Digest as _;
-    let mut h = sha2::Sha256::new();
+    use roll_crypto::sha2::Digest as _;
+    let mut h = roll_crypto::sha2::Sha256::new();
     for part in [r.kid.as_bytes(), r.sealed_dek.as_bytes(), &r.private, r.n.as_bytes(), r.e.as_bytes()] {
         h.update((part.len() as u64).to_be_bytes());
         h.update(part);
@@ -503,7 +504,7 @@ impl Issuer {
         }
         let signed = format!("{}.{}", b64(header.to_string().as_bytes()), b64(claims.to_string().as_bytes()));
         let mut sig = vec![0u8; pair.public().modulus_len()];
-        pair.sign(&ring::signature::RSA_PKCS1_SHA256, &ring::rand::SystemRandom::new(), signed.as_bytes(), &mut sig).map_err(|_| Error::Internal("signing failed".into()))?;
+        pair.sign(&roll_crypto::ring::signature::RSA_PKCS1_SHA256, &roll_crypto::ring::rand::SystemRandom::new(), signed.as_bytes(), &mut sig).map_err(|_| Error::Internal("signing failed".into()))?;
         Ok(Value::new(format!("{signed}.{}", b64(&sig))))
     }
 

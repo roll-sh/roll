@@ -572,117 +572,45 @@ pub fn public_key(secret: &[u8; 32]) -> String {
 /// inside the module (FIPS 140-3 IG C.H). The same algorithms and layout: either build opens what
 /// the other sealed.
 mod prim {
+    //! roll secrets' own keys on `roll_crypto`: RustCrypto in an ordinary build, aws-lc's FIPS
+    //! module in a FIPS build, the same layout either way.
     use zeroize::Zeroizing;
 
-    #[cfg(not(feature = "fips"))]
     #[derive(Clone)]
-    pub struct Aead(aes_gcm::Aes256Gcm);
+    pub struct Aead(roll_crypto::aead::Aes256Gcm);
 
-    #[cfg(feature = "fips")]
-    #[derive(Clone)]
-    pub struct Aead(std::sync::Arc<aws_lc_rs::aead::RandomizedNonceKey>);
-
-    #[cfg(not(feature = "fips"))]
     impl Aead {
         pub fn new(key: &[u8]) -> Aead {
-            use aes_gcm::KeyInit as _;
-            Aead(aes_gcm::Aes256Gcm::new_from_slice(key).expect("a 32-byte key"))
+            Aead(roll_crypto::aead::Aes256Gcm::new_from_slice(key).expect("a 32-byte key"))
         }
 
+        /// The nonce (made inside the module in a FIPS build), then the ciphertext and tag.
         pub fn seal(&self, aad: &[u8], msg: &[u8]) -> Vec<u8> {
-            use aes_gcm::aead::{Aead as _, Payload};
-            let mut nonce = [0u8; 12];
-            random(&mut nonce);
-            let ct = self.0.encrypt(aes_gcm::Nonce::from_slice(&nonce), Payload { msg, aad }).expect("encrypt");
-            let mut out = nonce.to_vec();
-            out.extend(ct);
-            out
+            self.0.seal(aad, msg)
         }
 
-        /// `raw`: the nonce, then the ciphertext and tag (at least 28 bytes).
+        /// `raw`: the nonce, then the ciphertext and tag.
         pub fn open(&self, aad: &[u8], raw: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-            use aes_gcm::aead::{Aead as _, Payload};
-            let (nonce, ct) = raw.split_at(12);
-            self.0.decrypt(aes_gcm::Nonce::from_slice(nonce), Payload { msg: ct, aad }).ok().map(Zeroizing::new)
-        }
-    }
-
-    #[cfg(feature = "fips")]
-    impl Aead {
-        pub fn new(key: &[u8]) -> Aead {
-            Aead(std::sync::Arc::new(aws_lc_rs::aead::RandomizedNonceKey::new(&aws_lc_rs::aead::AES_256_GCM, key).expect("a 32-byte key")))
-        }
-
-        pub fn seal(&self, aad: &[u8], msg: &[u8]) -> Vec<u8> {
-            let mut ct = msg.to_vec();
-            let nonce = self.0.seal_in_place_append_tag(aws_lc_rs::aead::Aad::from(aad), &mut ct).expect("encrypt");
-            let mut out = nonce.as_ref().to_vec();
-            out.extend(ct);
-            out
-        }
-
-        pub fn open(&self, aad: &[u8], raw: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-            let (nonce, ct) = raw.split_at(12);
-            let nonce = aws_lc_rs::aead::Nonce::try_assume_unique_for_key(nonce).ok()?;
-            let mut buf = Zeroizing::new(ct.to_vec());
-            let len = self.0.open_in_place(nonce, aws_lc_rs::aead::Aad::from(aad), buf.as_mut_slice()).ok()?.len();
-            buf.truncate(len);
-            Some(buf)
+            self.0.open(aad, raw)
         }
     }
 
     /// HKDF-SHA256 into `out`; no salt is RFC 5869's (a hash length of zeros).
     pub fn hkdf(salt: Option<&[u8]>, ikm: &[u8], info: &[u8], out: &mut [u8]) {
-        #[cfg(not(feature = "fips"))]
-        hkdf::Hkdf::<sha2::Sha256>::new(salt, ikm).expand(info, out).expect("at most 8160 bytes");
-        #[cfg(feature = "fips")]
-        {
-            use aws_lc_rs::hkdf;
-            struct Len(usize);
-            impl hkdf::KeyType for Len {
-                fn len(&self) -> usize {
-                    self.0
-                }
-            }
-            let zeros = [0u8; 32];
-            let info = [info];
-            hkdf::Salt::new(hkdf::HKDF_SHA256, salt.unwrap_or(&zeros)).extract(ikm).expand(&info, Len(out.len())).and_then(|okm| okm.fill(out)).expect("at most 8160 bytes");
-        }
+        roll_crypto::kdf::hkdf_sha256(salt, ikm, info, out);
     }
 
     pub fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
-        #[cfg(not(feature = "fips"))]
-        {
-            use hmac::Mac as _;
-            let mut m = <hmac::Hmac<sha2::Sha256> as hmac::Mac>::new_from_slice(key).expect("any key length");
-            m.update(msg);
-            m.finalize().into_bytes().into()
-        }
-        #[cfg(feature = "fips")]
-        {
-            let tag = aws_lc_rs::hmac::sign(&aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key), msg);
-            tag.as_ref().try_into().expect("32 bytes")
-        }
+        roll_crypto::hmac::sha256(key, msg)
     }
 
     /// Whether `tag` is `key`'s HMAC-SHA256 of `msg`, in constant time.
     pub fn hmac_verify(key: &[u8], msg: &[u8], tag: &[u8]) -> bool {
-        #[cfg(not(feature = "fips"))]
-        {
-            use hmac::Mac as _;
-            let mut m = <hmac::Hmac<sha2::Sha256> as hmac::Mac>::new_from_slice(key).expect("any key length");
-            m.update(msg);
-            m.verify_slice(tag).is_ok()
-        }
-        #[cfg(feature = "fips")]
-        aws_lc_rs::hmac::verify(&aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key), msg, tag).is_ok()
+        roll_crypto::hmac::sha256_verify(key, msg, tag)
     }
 
     pub fn random(out: &mut [u8]) {
-        #[cfg(not(feature = "fips"))]
-        getrandom::fill(out).expect("system randomness");
-        #[cfg(feature = "fips")]
-        aws_lc_rs::rand::fill(out).expect("system randomness");
+        roll_crypto::random(out);
     }
 }
 

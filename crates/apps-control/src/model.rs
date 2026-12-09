@@ -2784,7 +2784,7 @@ impl FirewallRule {
     /// What it's counted by ([`Environment::firewall_hits`]): its content, so moving it or
     /// changing another setting keeps its count, and changing it starts a new one.
     pub fn fingerprint(&self) -> u64 {
-        use sha2::{Digest, Sha256};
+        use roll_crypto::sha2::{Digest, Sha256};
         let d = Sha256::digest(serde_json::to_vec(self).unwrap_or_default());
         u64::from_be_bytes(d[..8].try_into().unwrap_or_default())
     }
@@ -2927,7 +2927,7 @@ impl FirewallRule {
             None
         };
         let value = value.filter(|v| !v.is_empty())?;
-        use sha2::{Digest, Sha256};
+        use roll_crypto::sha2::{Digest, Sha256};
         let d = Sha256::digest(value.as_bytes());
         Some(u64::from_be_bytes(d[..8].try_into().expect("8 bytes")))
     }

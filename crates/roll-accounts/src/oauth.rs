@@ -14,7 +14,7 @@ use crate::{Accounts, Error, MINUTE, NewUser, Result, Secret, normalize_email, r
 use base64::Engine as _;
 use code_sql::{OptionalExtension, params};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 
 const STATE_TTL_MS: i64 = 10 * MINUTE;
 /// The most we read of a provider's answer.

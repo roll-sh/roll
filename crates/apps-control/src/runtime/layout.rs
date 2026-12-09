@@ -82,7 +82,7 @@ impl Image {
     /// [`MANIFEST_MAX`], checked against its digest); its configs and layers only listed, so a
     /// missing one is found by the pull.
     pub fn open(dir: &Path, root: &str) -> anyhow::Result<Image> {
-        use sha2::{Digest, Sha256};
+        use roll_crypto::sha2::{Digest, Sha256};
         anyhow::ensure!(hex_of(root).is_some(), "{root} isn't a sha256 digest");
         let mut served = HashMap::new();
         // A manifest to read: its digest, its descriptor's size and media type when a parent gave
@@ -364,7 +364,7 @@ pub fn prune(dir: &Path, keep: &HashSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::{Digest, Sha256};
+    use roll_crypto::sha2::{Digest, Sha256};
 
     fn put(dir: &Path, bytes: &[u8]) -> (String, u64) {
         let hex = hex::encode(Sha256::digest(bytes));

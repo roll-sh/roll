@@ -721,13 +721,12 @@ pub fn run_named(cluster: &Cluster, name: &str, d: &mut IngestDoc, depth: usize,
 
 /// Hashes for `fingerprint`.
 pub fn hash(method: &str, data: &[u8]) -> Vec<u8> {
-    use sha1::Digest;
     match method {
         "MD5" => md5(data).to_vec(),
-        "SHA-256" => sha2::Sha256::digest(data).to_vec(),
-        "SHA-512" => sha2::Sha512::digest(data).to_vec(),
+        "SHA-256" => roll_crypto::sha2::Sha256::digest(data).to_vec(),
+        "SHA-512" => roll_crypto::sha2::Sha512::digest(data).to_vec(),
         "MurmurHash3" => (crate::meta::routing::murmur3_x86_32(data, 0) as u32).to_be_bytes().to_vec(),
-        _ => sha1::Sha1::digest(data).to_vec(),
+        _ => roll_crypto::legacy::sha1(roll_crypto::legacy::Use::Search, data).to_vec(),
     }
 }
 

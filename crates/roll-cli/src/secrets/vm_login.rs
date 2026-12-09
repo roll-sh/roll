@@ -143,8 +143,8 @@ fn credential_file(identity: &str) -> anyhow::Result<PathBuf> {
 }
 
 fn sha256(s: &str) -> String {
-    use sha2::Digest;
-    sha2::Sha256::digest(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    use roll_crypto::sha2::Digest;
+    roll_crypto::sha2::Sha256::digest(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The credential file's directory, made 0700 (on Unix) where roll makes it; one that's there

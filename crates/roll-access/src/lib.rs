@@ -307,8 +307,8 @@ fn random(n: usize) -> String {
 
 /// A secret's SHA-256, hex: what the store keeps.
 pub fn hash(secret: &str) -> String {
-    use sha2::Digest;
-    hex::encode(sha2::Sha256::digest(secret.as_bytes()))
+    use roll_crypto::sha2::Digest;
+    hex::encode(roll_crypto::sha2::Sha256::digest(secret.as_bytes()))
 }
 
 /// Where rolld is reached, for links and OAuth metadata.

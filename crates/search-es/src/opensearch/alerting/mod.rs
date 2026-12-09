@@ -568,8 +568,8 @@ pub(crate) fn owner(st: &ClusterState, stored: &Stored) -> Result<Option<Value>,
 /// from it (rewritten by a pipeline, restored from elsewhere, another lineage's after a branch
 /// reset) never runs.
 fn digest(monitor: &Map) -> String {
-    use sha2::Digest;
-    let h = sha2::Sha256::digest(Value::Obj(monitor.clone()).to_json().as_bytes());
+    use roll_crypto::sha2::Digest;
+    let h = roll_crypto::sha2::Sha256::digest(Value::Obj(monitor.clone()).to_json().as_bytes());
     h.iter().map(|b| format!("{b:02x}")).collect()
 }
 

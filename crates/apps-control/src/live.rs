@@ -77,8 +77,8 @@ enum Phase {
 /// it, the same for the same name on every node (a digest of it), so an environment's instances,
 /// started together, go one after another rather than all at once.
 pub fn restart_jitter(name: &str, every: i64) -> i64 {
-    use sha2::Digest;
-    let d = sha2::Sha256::digest(name.as_bytes());
+    use roll_crypto::sha2::Digest;
+    let d = roll_crypto::sha2::Sha256::digest(name.as_bytes());
     let n = u64::from_be_bytes(d[..8].try_into().expect("8 bytes"));
     (n % (every / 10).max(1) as u64) as i64
 }

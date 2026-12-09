@@ -7,11 +7,10 @@
 
 use crate::model::*;
 use crate::{Code, Error, Result};
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
+use roll_crypto::aead::Aes256Gcm;
 use base64::Engine;
 use code_sql::{Db, OptionalExtension, params};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// A delivery due ([`Store::due_deliveries`]): its id, target, event seq, tries so far, and
@@ -1076,7 +1075,7 @@ impl Sealer {
         anyhow::ensure!(secret.trim().len() >= 32, "the apps sealing key must be at least 32 characters");
         let key = Sha256::digest(format!("roll-apps-variables:{}", secret.trim()).as_bytes());
         let links = Sha256::digest(format!("roll-apps-unsubscribe:{}", secret.trim()).as_bytes());
-        Ok(SealerKey(Aes256Gcm::new_from_slice(&key).expect("32-byte key"), links.into()))
+        Ok(SealerKey(Aes256Gcm::new(&key.into()), links.into()))
     }
 
     /// The key an email notification's one-click unsubscribe link is signed with.
@@ -1091,12 +1090,8 @@ impl Sealer {
     }
 
     fn seal(&self, aad: &str, value: &str) -> String {
-        let mut nonce = [0u8; 12];
-        getrandom::fill(&mut nonce).expect("system randomness");
-        let ct = self.0.sealing().0.encrypt(Nonce::from_slice(&nonce), Payload { msg: value.as_bytes(), aad: aad.as_bytes() }).expect("encrypt");
         let mut out = b"rav1".to_vec();
-        out.extend_from_slice(&nonce);
-        out.extend(ct);
+        out.extend(self.0.sealing().0.seal(aad.as_bytes(), value.as_bytes()));
         base64::engine::general_purpose::STANDARD.encode(out)
     }
 
@@ -1104,13 +1099,9 @@ impl Sealer {
         let bad = || Error::Internal(format!("variable {aad} doesn't open with this key"));
         let raw = base64::engine::general_purpose::STANDARD.decode(sealed).map_err(|_| bad())?;
         let rest = raw.strip_prefix(b"rav1").ok_or_else(bad)?;
-        if rest.len() < 28 {
-            return Err(bad());
-        }
-        let (nonce, ct) = rest.split_at(12);
-        let decrypt = |k: &SealerKey| k.0.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: aad.as_bytes() }).ok();
+        let decrypt = |k: &SealerKey| k.0.open(aad.as_bytes(), rest);
         let pt = self.0.open(decrypt).or_else(|| self.1.as_ref().and_then(decrypt)).ok_or_else(bad)?;
-        String::from_utf8(pt).map_err(|_| bad())
+        String::from_utf8(pt.to_vec()).map_err(|_| bad())
     }
 }
 
@@ -6387,6 +6378,12 @@ impl Store {
                 Ok(Access { token_hash: Some(token).filter(|t| !t.is_empty()), bypass_hash: r.get(1)?, signed_in: r.get::<_, i64>(2)? != 0, password_hash: r.get(3)?, sso, preflight, callers, webhooks, key_hash: r.get(8)?, untrusted: r.get::<_, i64>(9)? != 0, bypass_issuers })
             })
             .optional()?)
+    }
+
+    /// A FIPS build's move of an environment's password to its new hash (`roll_crypto::password`):
+    /// only while the password is still `old`. Whether it moved.
+    pub fn rehash_password(&self, service: &str, env: &str, old: &str, new: &str) -> Result<bool> {
+        Ok(self.execute("UPDATE env_access SET password_hash = ? WHERE service = ? AND env = ? AND password_hash = ?", params![new, service, env, old])? == 1)
     }
 
     pub fn set_access(&self, service: &str, env: &str, access: Option<&Access>) -> Result<()> {

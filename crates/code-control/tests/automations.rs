@@ -553,8 +553,8 @@ async fn inbound_webhooks_are_signed_and_idempotent() {
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0]["event"]["source"], "webhook");
     // GitHub's signature, keyed by its delivery id.
-    use hmac::{Hmac, Mac};
-    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    use roll_crypto::hmac::{Hmac, Mac};
+    let mut mac = Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
     mac.update(body.as_bytes());
     let gh = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
     let r = http.post(&hook).header("x-hub-signature-256", gh).header("x-github-delivery", "g-1").body(body).send().await.unwrap();
@@ -687,9 +687,9 @@ async fn a_notes_jira_issue_done_resolves_it() {
     let http = reqwest::Client::new();
     let (hook, http, secret) = (&hook, &http, secret.as_str());
     let send = |body: Value, key: &str, identifier: &'static str| {
-        use hmac::{Hmac, Mac};
+        use roll_crypto::hmac::{Hmac, Mac};
         let body = body.to_string();
-        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()).unwrap();
+        let mut mac = Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(key.as_bytes()).unwrap();
         mac.update(body.as_bytes());
         let sig = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
         async move { http.post(hook).header("x-hub-signature", sig).header("x-atlassian-webhook-identifier", identifier).body(body).send().await.unwrap().status().as_u16() }

@@ -167,13 +167,13 @@ pub(crate) fn verify_packed(stmt: &Cbor, auth_data: &[u8], client_hash: &[u8; 32
     let mut msg = auth_data.to_vec();
     msg.extend_from_slice(client_hash);
     let spki = leaf.public_key().subject_public_key.data.to_vec();
-    let algo: &dyn ring::signature::VerificationAlgorithm = match alg as i64 {
-        crate::passkeys::ES256 => &ring::signature::ECDSA_P256_SHA256_ASN1,
-        crate::passkeys::RS256 => &ring::signature::RSA_PKCS1_2048_8192_SHA256,
-        crate::passkeys::EDDSA => &ring::signature::ED25519,
+    let algo: &dyn roll_crypto::ring::signature::VerificationAlgorithm = match alg as i64 {
+        crate::passkeys::ES256 => &roll_crypto::ring::signature::ECDSA_P256_SHA256_ASN1,
+        crate::passkeys::RS256 => &roll_crypto::ring::signature::RSA_PKCS1_2048_8192_SHA256,
+        crate::passkeys::EDDSA => &roll_crypto::ring::signature::ED25519,
         _ => return Err(Refused("an attestation algorithm roll doesn't take")),
     };
-    ring::signature::UnparsedPublicKey::new(algo, &spki).verify(&msg, &sig).map_err(|_| Refused("the attestation's signature is wrong"))?;
+    roll_crypto::ring::signature::UnparsedPublicKey::new(algo, &spki).verify(&msg, &sig).map_err(|_| Refused("the attestation's signature is wrong"))?;
     // The chain, to one of the model's roots.
     let roots: Vec<Vec<u8>> = model.roots.iter().map(|p| pem_certs(p)).collect::<R<Vec<_>>>()?.into_iter().flatten().collect();
     let roots_der: Vec<rustls_pki_types::CertificateDer<'_>> = roots.iter().map(|d| rustls_pki_types::CertificateDer::from(d.as_slice())).collect();

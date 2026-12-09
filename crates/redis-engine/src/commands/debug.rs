@@ -9,7 +9,6 @@ use crate::dict::DictStats;
 use crate::engine::Engine;
 use crate::types::stream::StreamId;
 use crate::value::{Str, Value, ValueRef};
-use sha1::{Digest, Sha1};
 
 /// DEBUG's switches, which Redis keeps in `server` (per engine here).
 #[derive(Debug)]
@@ -693,7 +692,7 @@ fn hex(d: &[u8; 20]) -> String {
 
 /// `xorDigest`: xor in the SHA1 of `data` (order-independent).
 fn xor_digest(d: &mut [u8; 20], data: &[u8]) {
-    for (a, b) in d.iter_mut().zip(Sha1::digest(data)) {
+    for (a, b) in d.iter_mut().zip(roll_crypto::legacy::sha1(roll_crypto::legacy::Use::Redis, data)) {
         *a ^= b;
     }
 }
@@ -701,7 +700,7 @@ fn xor_digest(d: &mut [u8; 20], data: &[u8]) {
 /// `mixDigest`: SHA1(digest xor SHA1(data)) (order-dependent).
 fn mix_digest(d: &mut [u8; 20], data: &[u8]) {
     xor_digest(d, data);
-    *d = Sha1::digest(&d[..]).into();
+    *d = roll_crypto::legacy::sha1(roll_crypto::legacy::Use::Redis, &d[..]).into();
 }
 
 /// `computeDatasetDigest`: per database (empty ones skipped) its index, then every key and value,

@@ -4,7 +4,7 @@
 //! can't be replayed later.
 
 use crate::{MAX_SKEW_S, VerifyError};
-use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+use roll_crypto::ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 
 /// Check an interaction's `X-Signature-Ed25519` and `X-Signature-Timestamp` against its raw
 /// body with the application's public key (hex).

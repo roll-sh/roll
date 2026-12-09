@@ -317,13 +317,13 @@ fn str_sha1(_: &mut Vm, a: &mut [Value]) -> VR {
 }
 
 fn str_sha256(_: &mut Vm, a: &mut [Value]) -> VR {
-    use sha2::Digest;
-    Ok(Value::string(hex(&sha2::Sha256::digest(a[0].to_java_string().as_bytes()))))
+    use roll_crypto::sha2::Digest;
+    Ok(Value::string(hex(&roll_crypto::sha2::Sha256::digest(a[0].to_java_string().as_bytes()))))
 }
 
 fn str_sha512(_: &mut Vm, a: &mut [Value]) -> VR {
-    use sha2::Digest;
-    Ok(Value::string(hex(&sha2::Sha512::digest(a[0].to_java_string().as_bytes()))))
+    use roll_crypto::sha2::Digest;
+    Ok(Value::string(hex(&roll_crypto::sha2::Sha512::digest(a[0].to_java_string().as_bytes()))))
 }
 
 // ------------------------------------------------------------------------------ IP addresses

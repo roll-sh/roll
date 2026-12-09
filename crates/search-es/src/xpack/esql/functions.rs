@@ -1793,14 +1793,14 @@ fn hex(b: &[u8]) -> String {
 
 /// `MessageDigest.getInstance(algorithm)` (names are case-insensitive).
 fn digest(alg: &str, data: &[u8]) -> Option<Vec<u8>> {
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     Some(match alg.to_ascii_uppercase().as_str() {
         "MD5" => crate::ingest::pipeline::hash("MD5", data),
-        "SHA-1" | "SHA1" | "SHA" => sha1::Sha1::digest(data).to_vec(),
-        "SHA-224" => sha2::Sha224::digest(data).to_vec(),
-        "SHA-256" => sha2::Sha256::digest(data).to_vec(),
-        "SHA-384" => sha2::Sha384::digest(data).to_vec(),
-        "SHA-512" => sha2::Sha512::digest(data).to_vec(),
+        "SHA-1" | "SHA1" | "SHA" => roll_crypto::legacy::sha1(roll_crypto::legacy::Use::Search, data).to_vec(),
+        "SHA-224" => roll_crypto::sha2::Sha224::digest(data).to_vec(),
+        "SHA-256" => roll_crypto::sha2::Sha256::digest(data).to_vec(),
+        "SHA-384" => roll_crypto::sha2::Sha384::digest(data).to_vec(),
+        "SHA-512" => roll_crypto::sha2::Sha512::digest(data).to_vec(),
         _ => return None,
     })
 }

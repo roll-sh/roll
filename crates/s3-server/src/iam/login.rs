@@ -418,7 +418,8 @@ pub(crate) async fn sign_in(store: &Store, account: &str, user: &str, pw: &str, 
     if store.throttled(&acct.id, &key, MAX_PASSWORD_FAILS, PASSWORD_WINDOW_MS).map_err(fail)? {
         return Err(SignInError::Throttled);
     }
-    if !password::verify(pw, &lp.hash).await {
+    let checked = password::check(pw, &lp.hash).await;
+    if !checked.matches {
         store.record_failure(&acct.id, &key, PASSWORD_WINDOW_MS).map_err(fail)?;
         return Err(SignInError::InvalidCredentials);
     }
@@ -466,6 +467,13 @@ pub(crate) async fn sign_in(store: &Store, account: &str, user: &str, pw: &str, 
             .await
             .map_err(|_| SignInError::InvalidCredentials)?;
     }
+    // A FIPS build moves an argon2id hash to PBKDF2 now (roll_crypto::password), unless the
+    // password just changed or changes meanwhile; the old hash keeps working until then.
+    let verified = u.login.as_ref().map(|l| l.hash.clone()).unwrap_or_default();
+    let rehash = match checked.rehash && lp.hash == verified {
+        true => password::hash(pw).await.ok(),
+        false => None,
+    };
     // When the password was last used (the credential report): a relaxed write.
     let (a, n, now) = (acct.id.clone(), u.name.clone(), store.now());
     let _ = store.iam_write_relaxed(move |t| {
@@ -473,6 +481,11 @@ pub(crate) async fn sign_in(store: &Store, account: &str, user: &str, pw: &str, 
             && let Some(l) = &mut u.login
         {
             l.last_used_at = Some(now);
+            if let Some(h) = rehash
+                && l.hash == verified
+            {
+                l.hash = h;
+            }
             t.put(&a, kind::USER, &n, &u)?;
         }
         Ok(())

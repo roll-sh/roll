@@ -127,7 +127,7 @@ fn last_used_is_written_at_most_once_a_minute_and_revocation_crosses_processes()
 #[cfg(unix)]
 #[test]
 fn the_database_is_private_and_holds_only_hashes() {
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("data").join("gateway.db");
@@ -153,7 +153,7 @@ fn the_database_is_private_and_holds_only_hashes() {
         assert!(!has(key.as_bytes()), "a key is on disk");
         assert!(!has(&key.as_bytes()[4..24]), "part of a key is on disk");
         // The scan does see what is there.
-        assert!(has(hex::encode(sha2::Sha256::digest(key.as_bytes())).as_bytes()), "its hash isn't on disk");
+        assert!(has(hex::encode(roll_crypto::sha2::Sha256::digest(key.as_bytes())).as_bytes()), "its hash isn't on disk");
     }
     drop(store);
 

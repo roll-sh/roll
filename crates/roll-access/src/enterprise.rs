@@ -430,7 +430,7 @@ pub async fn token(a: Arc<Access>, headers: &axum::http::HeaderMap, f: &HashMap<
             Credential::Assertion(jwt) => {
                 let jwk = if by_document {
                     // Its document's keys, by the assertion's key id; a private_key_jwt client only.
-                    let kid = jsonwebtoken::decode_header(jwt).ok().and_then(|h| h.kid);
+                    let kid = roll_crypto::jwt::decode_header(jwt).ok().and_then(|h| h.kid);
                     let doc = client_document(&a2, &client_id, kid.as_deref())?;
                     if doc.method != Method::PrivateKeyJwt {
                         return Err(unknown());
@@ -1143,7 +1143,7 @@ pub(crate) async fn ema_token(a: &Arc<Access>, f: &HashMap<String, String>, code
         match (cid.as_str(), assertion) {
             (CLAUDE_CLIENT, None) => {}
             (CLAUDE_CONFIDENTIAL, Some(jwt)) if signed => {
-                let kid = jsonwebtoken::decode_header(&jwt).ok().and_then(|h| h.kid);
+                let kid = roll_crypto::jwt::decode_header(&jwt).ok().and_then(|h| h.kid);
                 let doc = client_document(&a2, &cid, kid.as_deref())?;
                 if doc.method != Method::PrivateKeyJwt {
                     return Err(unknown());

@@ -8,10 +8,12 @@ publish.workspace = true
 
 [features]
 # A FIPS build (docs/secrets.md, "A FIPS build"): the deployment key's, data keys' and values'
-# cryptography on aws-lc's FIPS 140-3 module (crypto.rs, `prim`). rolld's `fips` turns it on.
-fips = ["aws-lc-rs/fips"]
+# cryptography on aws-lc's FIPS 140-3 module (crypto.rs, `prim`, on roll-crypto), and Transit's
+# asymmetric keys' aws-lc. rolld's `fips` turns it on.
+fips = ["aws-lc-rs/fips", "roll-crypto/fips"]
 
 [dependencies]
+roll-crypto.workspace = true
 aes-gcm.workspace = true
 # Transit's RSA and ECDSA keys (transit_asym.rs), on the FIPS module in a FIPS build.
 aws-lc-rs = { workspace = true, features = ["aws-lc-sys"] }
@@ -20,15 +22,14 @@ base64.workspace = true
 bytes.workspace = true
 code-sql.workspace = true
 curve25519-dalek.workspace = true
-ed25519-dalek.workspace = true
 getrandom.workspace = true
 hkdf.workspace = true
-hmac.workspace = true
+# The X25519 sealed box (`roll-seal-v1`): its HKDF stays RustCrypto's until it moves (docs/secrets.md, "A FIPS build").
+sha2.workspace = true
 ipnet.workspace = true
 memchr.workspace = true
 rand.workspace = true
 regex.workspace = true
-ring.workspace = true
 roll-auth.workspace = true
 roll-keyshares.workspace = true
 roll-oidc.workspace = true
@@ -39,7 +40,6 @@ rcgen = { workspace = true, features = ["x509-parser"] }
 rsa.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
@@ -54,6 +54,7 @@ httpdate.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+ed25519-dalek.workspace = true
 roll-debug-scan.workspace = true
 # The fake Cognito checks each request's SigV4 with S3's own verifier (tests/api.rs).
 s3-proto.workspace = true

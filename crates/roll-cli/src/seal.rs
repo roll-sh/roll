@@ -6,7 +6,7 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use curve25519_dalek::montgomery::MontgomeryPoint;
-use sha2::Sha256;
+use roll_crypto::sha2::Sha256;
 
 /// A fresh X25519 key pair: the secret key and the public key, both base64url.
 pub fn keypair() -> (String, String) {

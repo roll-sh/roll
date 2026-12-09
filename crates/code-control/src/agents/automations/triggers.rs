@@ -371,7 +371,7 @@ pub const REPLAY_WINDOW_S: i64 = 300;
 
 /// Check an inbound webhook's signature; its idempotency key. `Err` says why it's refused.
 pub(crate) fn verify(secret: &str, headers: &axum::http::HeaderMap, body: &[u8], now_s: i64) -> Result<String, String> {
-    use hmac::{Hmac, Mac};
+    use roll_crypto::hmac::{Hmac, Mac};
     let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).map(str::trim);
     let eq = |a: &str, b: &str| a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0;
     if let Some(sig) = h("x-roll-signature-256") {
@@ -389,7 +389,7 @@ pub(crate) fn verify(secret: &str, headers: &axum::http::HeaderMap, body: &[u8],
     }
     if let Some(sig) = h("x-hub-signature-256") {
         let delivery = h("x-github-delivery").filter(|d| !d.is_empty() && d.len() <= 128).ok_or("X-GitHub-Delivery is missing")?;
-        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).map_err(|e| e.to_string())?;
+        let mut mac = Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(secret.as_bytes()).map_err(|e| e.to_string())?;
         mac.update(body);
         let want = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
         if !eq(sig, &want) {
@@ -404,7 +404,7 @@ pub(crate) fn verify(secret: &str, headers: &axum::http::HeaderMap, body: &[u8],
         if !sig.starts_with("sha256=") {
             return Err("X-Hub-Signature isn't sha256".into());
         }
-        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).map_err(|e| e.to_string())?;
+        let mut mac = Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(secret.as_bytes()).map_err(|e| e.to_string())?;
         mac.update(body);
         let want = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
         if !eq(sig, &want) {
@@ -439,8 +439,8 @@ mod tests {
         assert!(verify("rlh_s", &ok, b"{}", 1100).is_err());
         let no_delivery = hm(&[("x-roll-signature-256", sig.clone()), ("x-roll-timestamp", "1000".into())]);
         assert_eq!(verify("rlh_s", &no_delivery, body, 1000), Ok(format!("s:{sig}")));
-        use hmac::{Hmac, Mac};
-        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"rlh_s").unwrap();
+        use roll_crypto::hmac::{Hmac, Mac};
+        let mut mac = Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(b"rlh_s").unwrap();
         mac.update(body);
         let gh = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
         let ghh = hm(&[("x-hub-signature-256", gh), ("x-github-delivery", "g1".into())]);

@@ -356,8 +356,8 @@ pub fn placeholder(value: &str) -> bool {
 /// SHA-256 of its text. It says nothing usable about a credential (what's matched is long and
 /// random), so a landing's warning and a scan show it.
 pub fn fingerprint(value: &str) -> String {
-    use sha2::Digest;
-    let d = sha2::Sha256::digest(value.as_bytes());
+    use roll_crypto::sha2::Digest;
+    let d = roll_crypto::sha2::Sha256::digest(value.as_bytes());
     format!("sha256:{}", d.iter().take(12).map(|b| format!("{b:02x}")).collect::<String>())
 }
 

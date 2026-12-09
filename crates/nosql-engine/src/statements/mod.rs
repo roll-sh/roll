@@ -21,7 +21,6 @@ pub mod select;
 
 use std::sync::Arc;
 
-use md5::{Digest, Md5};
 use nosql_cql::ast::{Statement, StatementKind};
 
 use crate::database::Database;
@@ -79,7 +78,7 @@ impl Prepared {
 
 /// `MD5(keyspace + query)` (`QueryProcessor.computeId`).
 pub fn statement_id(text: &str, keyspace: Option<&str>) -> [u8; 16] {
-    let mut h = Md5::new();
+    let mut h = roll_crypto::legacy::Md5::new(roll_crypto::legacy::Use::Cql);
     if let Some(k) = keyspace {
         h.update(k.as_bytes());
     }

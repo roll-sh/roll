@@ -817,7 +817,7 @@ pub struct ItemCuration {
 
 /// The hash of a prompt's or a resource's definition, as [`definition_hash`] is a tool's.
 pub fn item_hash(kind: ItemKind, definition: &Value) -> String {
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     let mut text = format!("{}\0", kind.as_str());
     for k in kind.hashed() {
         text.push_str(k);
@@ -825,7 +825,7 @@ pub fn item_hash(kind: ItemKind, definition: &Value) -> String {
         canonical(definition.get(*k).unwrap_or(&Value::Null), &mut text);
         text.push('\0');
     }
-    hex::encode(sha2::Sha256::digest(text.as_bytes()))
+    hex::encode(roll_crypto::sha2::Sha256::digest(text.as_bytes()))
 }
 
 /// Why a prompt or a resource an upstream lists can't be pinned, if it can't: its name is what a
@@ -1061,7 +1061,7 @@ const HASHED: [&str; 6] = ["name", "title", "description", "inputSchema", "outpu
 /// schemas and annotations, written with every object's keys in order (so the same definition
 /// hashes the same however the upstream orders it).
 pub fn definition_hash(definition: &Value) -> String {
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     let mut text = String::new();
     for k in HASHED {
         text.push_str(k);
@@ -1069,7 +1069,7 @@ pub fn definition_hash(definition: &Value) -> String {
         canonical(definition.get(k).unwrap_or(&Value::Null), &mut text);
         text.push('\0');
     }
-    hex::encode(sha2::Sha256::digest(text.as_bytes()))
+    hex::encode(roll_crypto::sha2::Sha256::digest(text.as_bytes()))
 }
 
 fn canonical(v: &Value, out: &mut String) {

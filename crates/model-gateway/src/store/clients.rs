@@ -6,7 +6,7 @@ use agent_proto::{GatewayClient, MachineId, gateway_limits};
 use base64::Engine;
 use rand::RngCore;
 use rusqlite::{OptionalExtension, params};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 
 /// A key's prefix (`rgk_`, a roll gateway key) and its length: `rgk_` + 43 base64url
 /// characters (32 bytes). Anything else is refused before it's hashed.

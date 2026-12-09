@@ -197,17 +197,18 @@ fn parse_key(pem: &str) -> Result<rsa::RsaPrivateKey> {
 /// and its fingerprint as Snowflake shows it (`SHA256:` and the base64 SHA-256 of that DER).
 fn public_key(key: &rsa::RsaPrivateKey) -> Result<(String, String)> {
     use rsa::pkcs8::EncodePublicKey;
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     let der = key.to_public_key().to_public_key_der().map_err(|_| Error::Internal("encoding a public key".into()))?;
     let b64 = base64::engine::general_purpose::STANDARD;
-    Ok((b64.encode(der.as_bytes()), format!("SHA256:{}", b64.encode(sha2::Sha256::digest(der.as_bytes())))))
+    Ok((b64.encode(der.as_bytes()), format!("SHA256:{}", b64.encode(roll_crypto::sha2::Sha256::digest(der.as_bytes())))))
 }
 
 /// A new key pair: its private half as PKCS#8 PEM, empty if making one failed (setting it then
 /// fails: an issue never panics).
 fn new_private_key() -> String {
-    use rsa::pkcs8::EncodePrivateKey;
-    rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).ok().and_then(|k| k.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).ok()).map(|p| p.to_string()).unwrap_or_default()
+    use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey};
+    // Made by roll_crypto (the module in a FIPS build); `rsa` only writes it as PEM.
+    roll_crypto::rsa::generate_pkcs8(2048).ok().and_then(|der| rsa::RsaPrivateKey::from_pkcs8_der(&der).ok()).and_then(|k| k.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).ok()).map(|p| p.to_string()).unwrap_or_default()
 }
 
 /// The public half of a key [`new_private_key`] made.
@@ -256,14 +257,14 @@ struct Client<'a> {
 impl Client<'_> {
     /// A key-pair JWT for the admin user (Snowflake takes an hour at most; this lives ten minutes).
     fn jwt(&self) -> Result<Zeroizing<String>> {
-        let pair = ring::signature::RsaKeyPair::from_pkcs8(&self.key).map_err(|_| Error::Internal("the admin key is damaged".into()))?;
+        let pair = roll_crypto::ring::signature::RsaKeyPair::from_pkcs8(&self.key).map_err(|_| Error::Internal("the admin key is damaged".into()))?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
         let who = format!("{}.{}", self.account, self.user);
         let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
         let claims = json!({ "iss": format!("{who}.{}", self.fp), "sub": who, "iat": now.saturating_sub(60), "exp": now + 540 });
         let signed = format!("{}.{}", b64(json!({ "alg": "RS256", "typ": "JWT" }).to_string().as_bytes()), b64(claims.to_string().as_bytes()));
         let mut sig = vec![0u8; pair.public().modulus_len()];
-        pair.sign(&ring::signature::RSA_PKCS1_SHA256, &ring::rand::SystemRandom::new(), signed.as_bytes(), &mut sig).map_err(|_| Error::Internal("signing failed".into()))?;
+        pair.sign(&roll_crypto::ring::signature::RSA_PKCS1_SHA256, &roll_crypto::ring::rand::SystemRandom::new(), signed.as_bytes(), &mut sig).map_err(|_| Error::Internal("signing failed".into()))?;
         Ok(Zeroizing::new(format!("{signed}.{}", b64(&sig))))
     }
 

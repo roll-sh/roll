@@ -206,8 +206,8 @@ fn timestamp(ms: i64) -> String {
 }
 
 fn sha256_hex(text: &str) -> String {
-    use sha2::Digest;
-    sha2::Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    use roll_crypto::sha2::Digest;
+    roll_crypto::sha2::Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 // ------------------------------------------------------------------------------ stores
@@ -798,8 +798,8 @@ async fn put_experiment(ctx: &Ctx<'_>) -> EsResult<Reply> {
     // Each list is charged as it's read, before the next, and hashed for the signature from its
     // text; only a pointwise run keeps them.
     let mut memory = search_aggs::memory::MemTracker::with_label(Some(ctx.cluster.breakers.request_budget().clone()), "<search relevance experiment>");
-    let (mut held, mut hashed) = (0usize, <sha2::Sha256 as sha2::Digest>::new());
-    sha2::Digest::update(&mut hashed, b"[");
+    let (mut held, mut hashed) = (0usize, <roll_crypto::sha2::Sha256 as roll_crypto::sha2::Digest>::new());
+    roll_crypto::sha2::Digest::update(&mut hashed, b"[");
     let mut lists = Vec::new();
     let pointwise = ty == "POINTWISE_EVALUATION";
     for (i, j) in judgments.iter().enumerate() {
@@ -814,9 +814,9 @@ async fn put_experiment(ctx: &Ctx<'_>) -> EsResult<Reply> {
         held += text.len() * if pointwise { PARSED } else { 1 };
         memory.ensure(held).map_err(crate::search::aggs::agg_error)?;
         if i > 0 {
-            sha2::Digest::update(&mut hashed, b",");
+            roll_crypto::sha2::Digest::update(&mut hashed, b",");
         }
-        sha2::Digest::update(&mut hashed, &text);
+        roll_crypto::sha2::Digest::update(&mut hashed, &text);
         if pointwise {
             match crate::json::parse(&text) {
                 Ok(Some(Value::Obj(list))) => lists.push(list),
@@ -824,7 +824,7 @@ async fn put_experiment(ctx: &Ctx<'_>) -> EsResult<Reply> {
             }
         }
     }
-    sha2::Digest::update(&mut hashed, b"]");
+    roll_crypto::sha2::Digest::update(&mut hashed, b"]");
     if ty == "POINTWISE_EVALUATION" && lists.is_empty() {
         return Err(iae("POINTWISE_EVALUATION needs a judgmentList"));
     }
@@ -839,7 +839,7 @@ async fn put_experiment(ctx: &Ctx<'_>) -> EsResult<Reply> {
     }
     let signature = obj! {
         "query_set" => sha256_hex(&Value::Obj(qs.clone()).to_string()),
-        "judgment_list" => sha2::Digest::finalize(hashed).iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        "judgment_list" => roll_crypto::sha2::Digest::finalize(hashed).iter().map(|b| format!("{b:02x}")).collect::<String>(),
         "search_configurations" => sha256_hex(&Value::Arr(confs.iter().map(|(_, c)| Value::Obj(c.clone())).collect()).to_string()),
     };
     let mut doc = obj! {

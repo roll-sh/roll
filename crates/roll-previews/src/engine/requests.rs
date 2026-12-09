@@ -2079,8 +2079,8 @@ impl Engine {
     /// process's random key, so it names the group without being a hash anyone could match
     /// against guesses of what the error said.
     fn error_fingerprint(&self, id: &str, service: &str, fingerprint: &str) -> String {
-        use hmac::Mac;
-        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.errors_key).expect("any key length");
+        use roll_crypto::hmac::Mac;
+        let mut m = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&self.errors_key).expect("any key length");
         for part in [id, service, fingerprint] {
             m.update(part.as_bytes());
             m.update(&[0]);

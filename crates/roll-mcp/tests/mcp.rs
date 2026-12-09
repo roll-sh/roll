@@ -1138,7 +1138,7 @@ async fn a_missing_id_is_asked_for() {
 /// exactly its listed size and digest and the entry's frontmatter.
 #[tokio::test(flavor = "multi_thread")]
 async fn skills_are_the_workflows_a_connection_has() {
-    use sha2::Digest;
+    use roll_crypto::sha2::Digest;
     let d = Daemon::new();
     // The whole JSON-RPC answer (`rpc` keeps only a result).
     let rpc = |token: &str, method: &str, params: Value| {
@@ -1163,7 +1163,7 @@ async fn skills_are_the_workflows_a_connection_has() {
         let read = rpc(OPERATOR, "resources/read", json!({ "uri": file["uri"] })).await;
         let text = read["result"]["contents"][0]["text"].as_str().unwrap_or_else(|| panic!("{read}"));
         assert_eq!(text.len() as u64, file["size"].as_u64().unwrap(), "{uri}");
-        assert_eq!(format!("sha256:{:x}", sha2::Sha256::digest(text.as_bytes())), file["digest"].as_str().unwrap(), "{uri}");
+        assert_eq!(format!("sha256:{:x}", roll_crypto::sha2::Sha256::digest(text.as_bytes())), file["digest"].as_str().unwrap(), "{uri}");
         // The frontmatter the entry carries is the file's (as YAML reads it: the description is a
         // double-quoted scalar).
         let front: Vec<&str> = text.trim_start_matches("---\n").split("\n---\n").next().unwrap().lines().collect();
@@ -1729,7 +1729,7 @@ async fn webhook_deliveries_prove_roll_sent_them() {
         assert_eq!(v1a.len(), 1, "{sigs}");
         let sig = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, v1a[0]).unwrap();
         let msg = [format!("{id}.{ts}.").as_bytes(), body].concat();
-        keys.iter().find(|(_, x)| ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, x).verify(&msg, &sig).is_ok()).map(|(kid, _)| kid.clone())
+        keys.iter().find(|(_, x)| roll_crypto::ring::signature::UnparsedPublicKey::new(&roll_crypto::ring::signature::ED25519, x).verify(&msg, &sig).is_ok()).map(|(kid, _)| kid.clone())
     };
 
     // The key, made three days ago by the schedule (a first key signs at once).

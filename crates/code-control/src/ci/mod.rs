@@ -40,7 +40,7 @@ use crate::{Code, Runner, cs_id};
 use code_store::ChangesetId;
 use futures::future::join_all;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 use tracing::warn;

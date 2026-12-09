@@ -4,10 +4,9 @@
 //! base64(nonce ‖ ciphertext). Sealed with the current deployment key; opened with the previous and
 //! next ones too, while a rotation runs (docs/secrets.md, "Key rotation").
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
+use roll_crypto::aead::Aes256Gcm;
 use base64::Engine as _;
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 
 #[derive(Clone)]
 pub struct Sealer {
@@ -44,27 +43,19 @@ impl Sealer {
             return Err(SecretError::WeakKey);
         }
         let key = Sha256::digest(format!("roll-review-keys:{}", secret.trim()).as_bytes());
-        Ok(Aes256Gcm::new_from_slice(&key).expect("32-byte key"))
+        Ok(Aes256Gcm::new(&key.into()))
     }
 
     pub fn seal(&self, owner_id: &str, plaintext: &str) -> String {
-        let mut nonce = [0u8; 12];
-        getrandom::fill(&mut nonce).expect("system randomness");
-        let ct = self.ciphers.sealing().encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext.as_bytes(), aad: owner_id.as_bytes() }).expect("encrypt");
-        let mut out = nonce.to_vec();
-        out.extend(ct);
+        let out = self.ciphers.sealing().seal(owner_id.as_bytes(), plaintext.as_bytes());
         format!("v1:{}", base64::engine::general_purpose::STANDARD.encode(out))
     }
 
     pub fn open(&self, owner_id: &str, sealed: &str) -> Result<String, SecretError> {
         let raw = sealed.strip_prefix("v1:").ok_or(SecretError::Open)?;
         let raw = base64::engine::general_purpose::STANDARD.decode(raw).map_err(|_| SecretError::Open)?;
-        if raw.len() < 12 + 16 {
-            return Err(SecretError::Open);
-        }
-        let (nonce, ct) = raw.split_at(12);
-        let pt = self.ciphers.open(|c| c.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: owner_id.as_bytes() }).ok()).ok_or(SecretError::Open)?;
-        String::from_utf8(pt).map_err(|_| SecretError::Open)
+        let pt = self.ciphers.open(|c| c.open(owner_id.as_bytes(), &raw)).ok_or(SecretError::Open)?;
+        String::from_utf8(pt.to_vec()).map_err(|_| SecretError::Open)
     }
 }
 

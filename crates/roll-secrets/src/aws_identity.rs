@@ -13,7 +13,7 @@
 
 use crate::{Error, Result};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// The one request a login may carry.

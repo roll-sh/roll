@@ -16,10 +16,10 @@
 
 use crate::error::{Code, S3Error};
 use crate::sigv4::{self, Credential, Payload, Request, Signed, StreamSigning, Verified};
-use hmac::{Hmac, Mac};
+use roll_crypto::hmac::{Hmac, Mac};
 use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{DerSignature, Signature, SigningKey, VerifyingKey};
-use sha2::{Digest, Sha256};
+use roll_crypto::sha2::{Digest, Sha256};
 
 pub const ALGORITHM: &str = "AWS4-ECDSA-P256-SHA256";
 

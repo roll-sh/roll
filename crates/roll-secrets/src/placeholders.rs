@@ -306,8 +306,8 @@ pub(crate) fn holds_reference(dek: &crate::crypto::Dek, project: &str, id: &str,
 }
 
 fn hash(token: &str) -> String {
-    use sha2::Digest;
-    sha2::Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    use roll_crypto::sha2::Digest;
+    roll_crypto::sha2::Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A host as an error or an audit row may say it: printable and short.
