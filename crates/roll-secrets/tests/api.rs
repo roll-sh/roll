@@ -1083,13 +1083,13 @@ impl roll_secrets::Deliver for Sent {
         self.0.lock().unwrap().push(json!({ "format": format, "token": token.map(|t| t.expose().to_string()), "events": body["events"] }));
         Ok(())
     }
-    /// A Kubernetes API server at `KUBE` taking only the admin token: discovery; creating and
+    /// A Kubernetes API server at `KUBE` taking only the admin token (or its replacement): discovery; creating and
     /// deleting service accounts, roles and bindings (kept as `{"kube_obj": {"create": path,
     /// "body"}}` and `{"kube_obj": {"delete": path}}`; RoleBindings in `flaky` are forbidden); and
     /// TokenRequest for `ci/deployer` or an account it holds (each request kept, with the CA it
     /// trusted, as `{"kube": …}`).
     fn request_trusting(&self, ca: Option<&str>, method: &str, url: &str, headers: &[(&str, &Secret)], body: Option<(&str, &Secret)>, _: usize) -> roll_secrets::Result<(u16, zeroize::Zeroizing<Vec<u8>>)> {
-        let admin = headers.iter().any(|(h, v)| *h == "authorization" && v.expose() == "Bearer fake-admin-token");
+        let admin = headers.iter().any(|(h, v)| *h == "authorization" && ["Bearer fake-admin-token", "Bearer fake-admin-token-2"].contains(&v.expose()));
         let path = url.strip_prefix(KUBE).unwrap_or_default();
         let collection = ["/serviceaccounts", "/roles", "/rolebindings", "/clusterroles", "/clusterrolebindings"].iter().any(|c| path.ends_with(c));
         let live = kube_objects(&self.0.lock().unwrap());
@@ -1413,7 +1413,7 @@ struct FakeDirectory {
 
 impl FakeDirectory {
     fn bound(&self, b: &roll_secrets::directories::Bind<'_>) -> Result<(), String> {
-        if b.url != "ldaps://ldap.example:636" || b.bind_password != "fake-bind-pw" {
+        if b.url != "ldaps://ldap.example:636" || !["fake-bind-pw", "fake-bind-pw-2"].contains(&b.bind_password) {
             return Err("invalid credentials (49)".into());
         }
         Ok(())
@@ -2634,7 +2634,13 @@ async fn the_grid_flags_differences_and_promote_copies_them() {
     let secret = plan["rows"].as_array().unwrap().iter().find(|r| r["key"] == "SESSION_SECRET").unwrap();
     assert!(secret["from_fp"].is_string() && secret["to_fp"].is_string() && plan["request"] == false && !plan.to_string().contains("dev-secret"), "{plan}");
     assert!(api.values("staging", "/").await["values"].get("NEW").is_none(), "a dry run writes nothing");
-    let p = api.ok(Method::POST, "/environments/staging/promote?from=development", Some(json!({ "keys": ["NEW"] }))).await;
+    // The apply copies what was reviewed: a source key written since is a 409, and nothing moves.
+    let expect = |keys: &[&str]| -> Value { plan["rows"].as_array().unwrap().iter().filter(|r| keys.contains(&r["key"].as_str().unwrap())).map(|r| (r["key"].as_str().unwrap().to_string(), r["source_stamp"].clone())).collect::<serde_json::Map<_, _>>().into() };
+    api.set("development", "LOG_LEVEL", "trace").await;
+    let (s, e) = api.call(Method::POST, "/environments/staging/promote?from=development", Some(json!({ "keys": ["LOG_LEVEL", "NEW"], "expect": expect(&["LOG_LEVEL", "NEW"]) }))).await;
+    assert!(s == StatusCode::CONFLICT && e["code"] == "stale" && e.to_string().contains("LOG_LEVEL") && !e.to_string().contains("NEW"), "{s} {e}");
+    assert_eq!(api.values("staging", "/").await["values"]["LOG_LEVEL"], "info");
+    let p = api.ok(Method::POST, "/environments/staging/promote?from=development", Some(json!({ "keys": ["NEW"], "expect": expect(&["NEW"]) }))).await;
     assert_eq!(p["change"]["kind"], "promote");
     assert_eq!(api.values("staging", "/").await["values"]["NEW"], "n");
 
@@ -4910,6 +4916,13 @@ async fn a_github_app_gives_each_lease_a_narrowed_token_that_ends_with_it() {
     let app = api.ok(Method::POST, "/github-apps", Some(json!({ "name": "deploy", "app_id": 1, "installation_id": 7, "private_key": key, "repositories": ["web", "api"], "permissions": { "contents": "write" } }))).await;
     assert!(app.get("private_key").is_none() && app["api_base"] == "https://api.github.com", "{app}");
     assert!(api.github.0.lock().unwrap().is_empty(), "the check's token is revoked at once");
+    // Its private key is replaced in place, proven first (a token, revoked at once): one GitHub
+    // refuses changes nothing, and the answer never has it.
+    let at = format!("/github-apps/{}", app["id"].as_str().unwrap());
+    let (s, e) = api.call(Method::PATCH, &at, Some(json!({ "private_key": "-----BEGIN EC PRIVATE KEY-----\nfake-ec\n-----END EC PRIVATE KEY-----" }))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e.to_string().contains("Integration not found") && !e.to_string().contains("fake-ec"), "{e}");
+    let replaced = api.ok(Method::PATCH, &at, Some(json!({ "private_key": "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEB\n-----END RSA PRIVATE KEY-----" }))).await;
+    assert!(replaced.get("private_key").is_none() && replaced["installation_id"] == 7 && api.github.0.lock().unwrap().is_empty(), "{replaced}");
     let (s, e) = api.call(Method::POST, "/github-apps", Some(json!({ "name": "wide", "app_id": 1, "installation_id": 7, "private_key": key, "repositories": [], "permissions": {} }))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "an App names the most its tokens may reach: {e}");
 
@@ -5395,6 +5408,13 @@ async fn a_new_credential_moves_a_registrations_maker_to_whoever_set_it() {
     let audit = api.ok(Method::GET, "/audit", None).await.to_string();
     assert!(audit.contains("maker moved from usr_cat to usr_bob") && !audit.contains("fake-gitlab-admin-2") && !audit.contains("hunter2"), "{audit}");
     assert_eq!(audit.matches("maker moved from usr_cat to usr_bob").count(), 2, "{audit}");
+    // A GitHub App's private key too (as a cluster's token, a Snowflake or Atlas credential and a
+    // directory's bind password).
+    let key = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----";
+    let (s, app) = api.signed_in("cat", false, Method::POST, &format!("/v1/secrets/projects/{p}/github-apps"), Some(json!({ "name": "deploy", "app_id": 1, "installation_id": 7, "private_key": key, "repositories": ["web"], "permissions": { "contents": "read" } }))).await;
+    assert!(s == StatusCode::CREATED && app["created_by"] == "usr_cat", "{s} {app}");
+    let (s, b) = api.signed_in("bob", false, Method::PATCH, &format!("/v1/secrets/projects/{p}/github-apps/{}", app["id"].as_str().unwrap()), Some(json!({ "private_key": key }))).await;
+    assert!(s.is_success() && b["created_by"] == "usr_bob", "{s} {b}");
 
     // A rotator Cat registered (a URL outside roll that chooses a key's value).
     let (s, rot) = api.signed_in("cat", false, Method::POST, &format!("/v1/secrets/projects/{p}/rotators"), Some(json!({ "name": "stripe", "url": "https://rotator.example/stripe" }))).await;
@@ -5904,6 +5924,14 @@ async fn a_kubernetes_cluster_issues_short_lived_service_account_tokens() {
     assert!(check["values"].get("KUBE_TOKEN").is_none() && check["leases"] == json!([]), "{check}");
     assert_eq!(api.sent.0.lock().unwrap().iter().filter(|b| b.get("kube").is_some()).count(), 1);
 
+    // Its admin token is replaced in place, checked with the API server first: one it refuses
+    // changes nothing, and the reach stays.
+    let at = format!("/kubernetes/{}", k["id"].as_str().unwrap());
+    assert_eq!(api.call(Method::PATCH, &at, Some(json!({ "token": "not-the-admin-token" }))).await.0, StatusCode::BAD_REQUEST);
+    let replaced = api.ok(Method::PATCH, &at, Some(json!({ "token": "fake-admin-token-2" }))).await;
+    assert_eq!(replaced["namespaces"], json!(["ci"]), "{replaced}");
+    assert!(api.ok(Method::POST, "/environments/staging/resolve", Some(json!({ "consumer": "job:deploy" }))).await["values"]["KUBE_TOKEN"].is_string(), "its links issue with the new token");
+
     // Ending the lease can't end the token: the audit row says so.
     api.ok(Method::DELETE, &format!("/leases/{lease_id}"), None).await;
     let listed = api.ok(Method::GET, "/kubernetes", None).await;
@@ -6091,6 +6119,13 @@ async fn a_directory_hands_out_accounts_in_turn_and_a_user_per_lease() {
     let sam = format!("roll-{}", &lease[4..19]);
     assert_eq!((r["values"]["AD_DYNAMIC_ACCOUNT_NAME"].as_str(), r["values"]["AD_DYNAMIC_UPN"].as_str()), (Some(sam.as_str()), Some(format!("{sam}@example.com").as_str())));
 
+    // The bind password is replaced in place, bound with first: one the directory refuses changes
+    // nothing, and the next rotation binds with the new one.
+    let (s, e) = api.call(Method::PATCH, &format!("/directories/{id}"), Some(json!({ "bind_password": "fake-wrong-pw" }))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e.to_string().contains("invalid credentials") && !e.to_string().contains("fake-wrong-pw"), "{e}");
+    api.ok(Method::PATCH, &format!("/directories/{id}"), Some(json!({ "bind_password": "fake-bind-pw-2" }))).await;
+    assert!(rotate().await.0.is_success());
+
     // The bind password is in no answer and no audit row.
     let listed = api.ok(Method::GET, "/directories", None).await;
     let audit = api.ok(Method::GET, "/audit", None).await;
@@ -6127,6 +6162,13 @@ async fn a_snowflake_account_rotates_key_slots_in_turn_and_makes_a_user_per_leas
     let a = api.ok(Method::POST, "/snowflake-accounts", Some(new(&pem(&admin), "myorg-acct", json!(["analyst", "loader"])))).await;
     let id = a["id"].as_str().unwrap().to_string();
     assert!(id.starts_with("sfa_") && a.get("admin_private_key").is_none() && a["admin_key_fp"] == snowflake_public(&admin).1 && a["managed_user"] == "SVC_APP" && a["roles"] == json!(["ANALYST", "LOADER"]), "{a}");
+    // The admin key is replaced in place, signed in with first: one Snowflake refuses changes
+    // nothing; from then on roll signs in with the new one (the fake trusts only it).
+    let (s, e) = api.call(Method::PATCH, &format!("/snowflake-accounts/{id}"), Some(json!({ "admin_private_key": pem(&stranger) }))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e.to_string().contains("refused roll's sign-in") && !e.to_string().contains("PRIVATE KEY"), "{e}");
+    sf.trust(&stranger);
+    let replaced = api.ok(Method::PATCH, &format!("/snowflake-accounts/{id}"), Some(json!({ "admin_private_key": pem(&stranger) }))).await;
+    assert_eq!(replaced["admin_key_fp"], snowflake_public(&stranger).1, "{replaced}");
 
     // Managed: the two key slots take turns. The first slot holds a key set by hand, so roll's
     // first key goes in the second, and the hand-set one keeps working.
@@ -6306,13 +6348,23 @@ async fn an_atlas_project_rotates_two_users_in_turn_and_makes_a_user_per_lease()
     assert!(check["values"].get("TMP_PASSWORD").is_none() && check["leases"] == json!([]), "{check}");
     assert!(!atlas.users.lock().unwrap().keys().any(|u| u.starts_with("roll_")));
 
+    // Its secret is replaced in place, used first: one Atlas refuses changes nothing, and once
+    // Atlas drops the cached token, roll takes the next with the new secret.
+    const NEXT: &str = "mdb_sa_sk_FakeOnlyForThisTestNext01234567";
+    *atlas.secret.lock().unwrap() = NEXT.into();
+    let (s, e) = api.call(Method::PATCH, &format!("/atlas-projects/{id}"), Some(json!({ "client_secret": SECRET }))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e.to_string().contains("invalid_client") && !e.to_string().contains(SECRET), "{e}");
+    api.ok(Method::PATCH, &format!("/atlas-projects/{id}"), Some(json!({ "client_secret": NEXT }))).await;
+    atlas.tokens.lock().unwrap().clear();
+    assert!(api.ok(Method::POST, "/environments/staging/resolve", Some(json!({ "consumer": "job:sync" }))).await["values"]["TMP_USER"].is_string());
+
     // The service account's secret is in no answer, audit row, request body to the API, or path.
     let listed = api.ok(Method::GET, "/atlas-projects", None).await;
     let audit = api.ok(Method::GET, "/audit", None).await;
     let p = api.project.clone();
     let rows: Vec<String> = api.db.read(move |c| c.query("SELECT summary || keys || action FROM audit WHERE project_id = ?", [p.as_str()], |r| r.get(0))).unwrap();
     let sent = format!("{:?}{:?}", atlas.bodies.lock().unwrap(), atlas.calls.lock().unwrap());
-    assert!(audit.to_string().contains("atlas.add") && !format!("{listed}{audit}{rows:?}{sent}").contains(SECRET));
+    assert!(audit.to_string().contains("atlas.add") && ![SECRET, NEXT].iter().any(|x| format!("{listed}{audit}{rows:?}{sent}").contains(x)));
     // In use, it can't go.
     let (s, _) = api.call(Method::DELETE, &format!("/atlas-projects/{id}"), None).await;
     assert_eq!(s, StatusCode::CONFLICT, "its keys keep it");
@@ -6394,6 +6446,10 @@ async fn a_projects_ca_signs_short_lived_certificates_for_its_names_only() {
     use x509_parser::prelude::*;
     let api = Api::new().await;
     api.secrets.set_public_api("https://roll.example".into());
+    // Never for a top-level or public domain: it would sign every name under it.
+    for public in ["com", "co.uk"] {
+        assert_eq!(api.call(Method::POST, "/cas", Some(json!({ "name": "wide", "domains": ["svc.internal", public] }))).await.0, StatusCode::BAD_REQUEST, "{public}");
+    }
     let ca = api.ok(Method::POST, "/cas", Some(json!({ "name": "internal", "domains": ["svc.internal"] }))).await;
     let ca_pem = ca["certificate"].as_str().unwrap().to_string();
     let link = |field: &str, mode: &str, names: Value| json!({ "kind": "pki", "ref": ca["id"], "field": field, "mode": mode, "options": { "names": names, "ttl_minutes": 60, "rotate_days": 7 } });
@@ -11946,6 +12002,11 @@ async fn public_certificates_are_ordered_in_the_background_renewed_and_a_failed_
     assert_eq!(held["state"], "held", "{held}");
     let health = api.ok(Method::GET, "/health", None).await;
     assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "revoke_failing" && f["detail"].as_str().unwrap().contains("an admin revokes it")), "{health}");
+    // Its registration isn't deleted while it waits: only `…/revoke` on it sends the held one, so
+    // the leaked certificate would stay valid at the CA.
+    let (s, e) = api.call(Method::DELETE, &format!("/public-certs/{id}"), None).await;
+    let serial = held["serial"].as_str().unwrap();
+    assert!(s == StatusCode::CONFLICT && e.to_string().contains("held for an admin") && e.to_string().contains(serial), "{s} {e}");
     // Sent before the renewal it asks for (which the week's cap may refuse).
     api.call(Method::POST, &format!("/public-certs/{id}/revoke"), Some(json!({ "serial": "current", "reason": "keyCompromise" }))).await;
     assert_eq!(ca.revoked.lock().unwrap().len(), revoked + 1, "an admin's revoke sends the held one");

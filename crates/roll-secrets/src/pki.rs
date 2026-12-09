@@ -226,6 +226,11 @@ impl Policy {
         if self.domains.is_empty() || self.domains.len() > 50 || !self.domains.iter().all(|d| is_domain(d) && !d.starts_with("*.")) {
             return Err(Error::BadRequest("domains are the DNS domains the CA signs for (svc.internal takes api.svc.internal), 1–50 of them".into()));
         }
+        // A domain of the project's own, never a top-level or public one, as an SSH CA's: a CA for
+        // `com` would sign github.com for whoever trusts it.
+        if let Some(d) = self.domains.iter().find(|d| crate::ssh::public_domain(d)) {
+            return Err(Error::BadRequest(format!("{d} is a top-level or public domain: give a domain of your own (svc.example.com)")));
+        }
         if !(1..=397).contains(&self.max_days) {
             return Err(Error::BadRequest("max_days is 1–397".into()));
         }
