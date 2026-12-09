@@ -313,7 +313,9 @@ impl Edge {
             false => None,
         };
         load_certificates(e, &hosts, jobs.as_ref(), &store, singleton.clone(), apps_tls)?;
-        let opts = ListenOptions { proxy_protocol: e.proxy_protocol, ..Default::default() };
+        // Under the supervisor the sockets are shared with the process this one takes over
+        // from: it takes nothing until it has a certificate to serve.
+        let opts = ListenOptions { proxy_protocol: e.proxy_protocol, until_serving: crate::listen::supervised(), ..Default::default() };
         let plain = roll_edge::tls::server_config(store.clone(), &[]);
 
         let mut served: Vec<Served> = vec![];
@@ -419,8 +421,7 @@ impl Edge {
         Ok(Some(Edge { drain, internal, serve }))
     }
 
-    /// Shared with whatever else needs to know the node is stopping.
-    #[allow(dead_code)] // the cluster layer's drain observes it when it's wired in
+    /// Shared with whatever else needs to know the node is stopping, or serving.
     pub fn drain(&self) -> Drain {
         self.drain.clone()
     }
@@ -473,14 +474,22 @@ static STOPPING: std::sync::OnceLock<(Drain, Duration)> = std::sync::OnceLock::n
 /// out, then stop accepting; `products` runs (each product closing its own connections as it hands
 /// its tenants off); then the edge closes the connections left. Without the edge, `products` just
 /// runs. Whether the edge was on.
-pub async fn stopping(products: impl std::future::Future<Output = ()>) -> bool {
+///
+/// `handover`: the process taking over from this one (`rolld supervise`) shares the listeners and
+/// already accepts on them, and the load balancer keeps sending to the instance: stop accepting at
+/// once, with no delay.
+pub async fn stopping(products: impl std::future::Future<Output = ()>, handover: bool) -> bool {
     let Some((drain, delay)) = STOPPING.get() else {
         products.await;
         return false;
     };
-    info!(delay_s = delay.as_secs(), "edge: draining; health checks fail, listeners keep accepting until the NLB lets go");
+    let delay = if handover { Duration::ZERO } else { *delay };
+    match handover {
+        true => info!("edge: handing over; the next process accepts on these listeners"),
+        false => info!(delay_s = delay.as_secs(), "edge: draining; health checks fail, listeners keep accepting until the NLB lets go"),
+    }
     drain
-        .stop(*delay, async {
+        .stop(delay, async {
             info!("edge: listeners stop accepting; products hand their tenants off");
             products.await
         })

@@ -49,6 +49,11 @@ pub struct ClusterArgs {
     /// `--code-advertise-url` is an alias.
     #[arg(id = "roll_cluster_advertise_url", long = "advertise-url", env = "ROLL_ADVERTISE_URL")]
     pub advertise_url: Option<String>,
+    /// A second listener serving the control API, for this process alone: what
+    /// `--advertise-url` names when the API's own port is shared with another process on the
+    /// host (`rolld supervise`, whose children take turns on it during a swap).
+    #[arg(id = "roll_cluster_listen", long = "cluster-listen", env = "ROLL_CLUSTER_LISTEN")]
+    pub listen: Option<std::net::SocketAddr>,
     /// Seconds a stopping node (SIGTERM) waits for its leases to move to other nodes.
     /// `--code-drain-timeout` is an alias.
     #[arg(id = "roll_cluster_drain_timeout", long = "drain-timeout", env = "ROLL_DRAIN_TIMEOUT")]

@@ -4,6 +4,12 @@
 // other request to TanStack Start's fetch handler (`dist/server/server.js`).
 //
 //   node server.mjs [-H <host>] [-p <port>]     (or HOST / PORT; default all interfaces, 3000)
+//
+// Under `rolld supervise dashboard` (deploy/cloud/README.md, "Swaps") the port is the
+// supervisor's: it hands the socket over as `ROLL_LISTEN_FDS=<address>=<fd>`, so the next build's
+// server shares its accept queue with this one. Once listening it writes `ROLL_READY_FILE`, and
+// on SIGUSR2 (the next build is ready) it stops accepting, finishes what it has and exits.
+import { writeFileSync } from "node:fs";
 import { extname } from "node:path";
 import { parseArgs } from "node:util";
 import { serve } from "srvx";
@@ -21,9 +27,13 @@ const files = staticMiddleware({ dir });
 /** Types of files in public/ that srvx's table doesn't know (`curl roll.sh/install.sh | sh`). */
 const TYPES = { ".sh": "application/x-sh" };
 
-serve({
-  hostname: values.hostname ?? process.env.HOST,
-  port: Number(values.port ?? process.env.PORT ?? 3000),
+const inherited = process.env.ROLL_LISTEN_FDS?.split(",")[0]?.split("=").pop();
+const listen = inherited
+  ? { node: { fd: Number(inherited) } }
+  : { hostname: values.hostname ?? process.env.HOST, port: Number(values.port ?? process.env.PORT ?? 3000) };
+
+const server = serve({
+  ...listen,
   middleware: [
     async (request, next) => {
       const { pathname } = new URL(request.url);
@@ -36,4 +46,14 @@ serve({
     },
   ],
   fetch: (request) => app.fetch(request),
+});
+
+if (process.env.ROLL_READY_FILE) {
+  await server.ready();
+  writeFileSync(process.env.ROLL_READY_FILE, "ready\n");
+}
+process.on("SIGUSR2", () => {
+  // A request still running after this long is cut: the supervisor's own stop waits less.
+  setTimeout(() => process.exit(0), 20_000).unref();
+  server.close().finally(() => process.exit(0));
 });

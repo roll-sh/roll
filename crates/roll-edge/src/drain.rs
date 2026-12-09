@@ -146,6 +146,12 @@ impl Drain {
         s.serving && s.phase == Phase::Running
     }
 
+    /// Resolves once the listeners are up ([`Drain::set_serving`]).
+    pub async fn serving(&self) {
+        let mut rx = self.0.subscribe();
+        let _ = rx.wait_for(|s| s.serving).await;
+    }
+
     /// Resolves once draining has started.
     pub async fn draining(&self) {
         self.reached(Phase::Draining).await

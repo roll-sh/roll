@@ -126,7 +126,7 @@ nodes in us-east-1, behind Cloudflare. The design is [docs/cloud/README.md](../.
 | `Dockerfile` | the fleet image: `rolld` (release, every product) and the dashboard's Node server; target `fetch`, roll's small image beside customer code in isolated tasks (`roll-fetch`) |
 | `entrypoint.sh`, `health.sh` | the image's entrypoint (node id, zone and address from instance metadata) and health check |
 | `aws/roll-cloud.yaml` | one CloudFormation stack: VPC, DynamoDB, S3, KMS, secrets, ECR, ECS on Graviton, NLB, alarms, GitHub OIDC |
-| `deploy.sh` | build and push, canary, bake, roll, rollback |
+| `deploy.sh` | build and push, swap (or canary, bake, roll), rollback |
 | `cloudflare/zones.json`, `cloudflare/apply.mjs` | DNS records, zone settings and Worker routes for roll.sh and roll.site |
 | `../../.github/workflows/deploy.yml` | runs `deploy.sh` on every merge to `main` |
 
@@ -134,8 +134,9 @@ nodes in us-east-1, behind Cloudflare. The design is [docs/cloud/README.md](../.
 
 - Each EC2 instance runs one ECS task with two containers from the same image: `rolld` and
   `dashboard` (the dashboard on 127.0.0.1:3000; rolld proxies to it). Two containers, not one
-  entrypoint with a supervisor: ECS restarts, logs and limits each process on its own, and a
-  dashboard crash never stops the node.
+  entrypoint for both: ECS restarts, logs and limits each process on its own, and a dashboard
+  crash never stops the node. In each, `rolld supervise` holds the ports and runs the build the
+  fleet serves, so a deploy swaps builds without replacing the task ("Swaps" below).
 - The task uses host networking. The node owns the instance's ports, so two nodes never share an
   instance. That includes the canary.
 - The NLB's targets are the instances. The instance group registers each one in all nine target
@@ -331,7 +332,8 @@ finish first; mail itself turns on with `MailFrom`.
 ## Deploys
 
 Every merge to `main` runs `.github/workflows/deploy.yml`. It runs one deploy at a time; a newer
-merge waits. The job:
+merge waits. Once the image is pushed, a deploy is a swap when it can be (below: under a minute,
+then five minutes of watching), and otherwise replaces the tasks. The job:
 
 1. Builds the image for linux/arm64 on an arm64 runner and pushes it to ECR as `<commit sha>`,
    and roll's `fetch` image as `fetch-<commit sha>`. Layers are cached in the `roll-cloud-cache`
@@ -342,28 +344,29 @@ merge waits. The job:
    `apps/dashboard/assets.mjs`); an image only carries older builds' assets. The deploy checks the
    list is there before the canary, and uploads it from the image in ECR if not (a tag deployed by
    hand, or one whose list is 25 days old: the bucket forgets `dashboard/` after 30 days).
-2. **Canary.** Registers a new task definition revision with the new image and scales
+2. **Swap**, when the nodes can: see "Swaps". Otherwise:
+3. **Canary.** Registers a new task definition revision with the new image and scales
    `rolld-canary` to 1. The capacity provider adds an instance for it. One node of the new version
    joins the fleet and takes its share.
-3. **Bake.** Waits 10 minutes. The deploy fails if any of the stack's deploy alarms goes to ALARM
+4. **Bake.** Waits 10 minutes. The deploy fails if any of the stack's deploy alarms goes to ALARM
    (`DeployAlarms` output) or the canary stops.
-4. **Roll.** Updates `rolld` to the new revision. MinimumHealthyPercent is 100 and
+5. **Roll.** Updates `rolld` to the new revision. MinimumHealthyPercent is 100 and
    MaximumPercent allows exactly one extra node (`deploy.sh` computes it for the current count). So
    ECS starts one new node, waits until it's healthy, stops one old node, and repeats. The extra
    node needs an instance of its own; the capacity provider adds one and removes it afterwards.
    The ECS circuit breaker and the alarms roll this step back by themselves.
-5. Scales the canary to 0.
+6. Scales the canary to 0.
 
-Any failure, or a cancelled job, puts the previous revision back on `rolld` and scales the canary
-to 0.
+Any failure, or a cancelled job, puts the previous revision (and the build its nodes served) back
+on `rolld` and scales the canary to 0.
 
 By hand, with credentials for the stack:
 
 ```sh
 deploy/cloud/deploy.sh push <sha>       # build and push (skipped if the tag exists), then its dashboard assets
-deploy/cloud/deploy.sh deploy <sha>     # canary, bake, roll
-deploy/cloud/deploy.sh rollback         # put back the revision the last deploy replaced
-deploy/cloud/deploy.sh current          # the tag the fleet runs
+deploy/cloud/deploy.sh deploy <sha>     # swap (or canary, bake, roll)
+deploy/cloud/deploy.sh rollback         # put back what the last deploy replaced
+deploy/cloud/deploy.sh current          # the tag of the fleet's image (ImageTag for stack updates)
 deploy/cloud/deploy.sh status
 deploy/cloud/deploy.sh diagnose 72     # read only: why deploys of the last 72 hours failed
 ```
@@ -376,6 +379,45 @@ before it rolls back.
 
 `BAKE_SECONDS` changes the bake. To go back to an older build through the same canary, run the
 workflow by hand with that commit's tag.
+
+### Swaps
+
+Replacing tasks took about 22 minutes for three nodes (3 for the canary, 10.5 baking, 4.5 waiting
+for the capacity provider's spare instance, then a minute a node). A swap keeps the tasks:
+
+1. `deploy.sh` takes the new image's `rolld` and dashboard from ECR into the bucket as
+   `releases/<sha>/` (a manifest with their sha256s, written last), and writes
+   `fleet/release.json`: `{"image": <the tasks' image>, "serve": <what serves>, "next": <sha>}`.
+2. In both containers, `rolld supervise` (crates/rolld/src/supervise.rs) holds the ports for good
+   and runs the build as its child, the sockets inherited. It fetches `next` (checked against the
+   manifest), starts it beside the one serving, on the same sockets, in its own slot (rolld: its
+   own home, node id `<instance>-b` and cluster port 7071 or 7072), and reports to
+   `fleet/nodes/<instance>/`. A new rolld takes no connection until it's ready; from then on it
+   takes its share of connections and, as a member of the cluster, of keys (rebalancing), beside
+   the old one, for the few seconds until the switch.
+3. Once every node has it ready, `serve` names it. Each old child stops accepting at once and
+   hands its leases over as on SIGTERM (new owners load from object storage, as on any handoff);
+   the two shared each socket's accept queue throughout, so nothing is refused or reset. Kafka,
+   CQL and AMQP clients' connections to the old one close gracefully and reconnect, as on a drain.
+4. `deploy.sh` watches the deploy alarms for `WATCH_SECONDS` (300). Any alarm, a stopped node or
+   a failure on the way writes the record back: each node swaps back to the build it kept on disk.
+
+The build that runs only ever comes from roll's own image: the deploy role alone may write
+`releases/` and `fleet/release.json` (the bucket's policy denies the nodes' role), and every node
+checks each file against its manifest. A supervisor ignores a record for another image, so a task
+replaced or added runs the record's build if it's for its image, else its own.
+
+A deploy replaces the tasks instead when the new image's base differs from the tasks' (OS
+packages, node, `entrypoint.sh`, `health.sh`, the image's environment), when its swap protocol
+does (`supervise::PROTOCOL`), when twice the nodes' database connections wouldn't fit (`2 × nodes
+≤ MaxNodes + 2`), when a node hasn't `ROLL_SWAP_MIN_MEMORY_MB` free for a second process, with
+`SWAP=never`, or on a stack from before swaps. Changes to the task definition or the stack go
+through stack updates, as before. `deploy.sh status` shows what each node serves and stages, and
+`GET /v1/info` the commit.
+
+Swaps start once the stack is updated to a template that has them (`ROLL_SWAP_SOURCE` in the task
+definition, the slot ports in the security group, the bucket policy and the deploy role's rights),
+with `ImageTag` an image that has the supervisor. That update replaces the tasks once.
 
 ### Stack updates
 

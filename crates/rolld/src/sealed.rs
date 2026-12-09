@@ -71,7 +71,7 @@ pub async fn unseal(args: &Args, home: &Path, sealed: Sealed, listeners: &[(&'st
             r?;
             anyhow::bail!("the sealed API stopped");
         }
-        () = crate::shutdown_signal() => None,
+        _ = crate::shutdown_signal() => None,
     };
     // The last share's answer goes out before the products start.
     let _ = stop.send(());

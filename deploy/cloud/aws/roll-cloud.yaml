@@ -432,8 +432,10 @@ Resources:
       GroupId: !Ref NodeSecurityGroup
       SourceSecurityGroupId: !Ref NodeSecurityGroup
       IpProtocol: tcp
+      # 7070 is the node's API; 7071 and 7072 are its two rolld slots' own (a swap runs both for
+      # a moment, and each advertises its own: deploy/cloud/README.md, "Swaps").
       FromPort: 7070
-      ToPort: 7070
+      ToPort: 7072
       Description: signed internal hops between nodes
   # Isolated tasks: out to the internet (images, packages, roll's public endpoints); in, only
   # nodes on the preview port. Nothing admits this group (NodeSecurityGroup lists the NLB and
@@ -511,6 +513,17 @@ Resources:
             Prefix: dashboard/
             ExpirationInDays: 30
             NoncurrentVersionExpiration: { NoncurrentDays: 1 }
+          # Swaps (deploy/cloud/README.md): the builds nodes fetch (deploy.sh keeps the last few
+          # and deletes the rest) and what the fleet runs (release.json, the nodes' reports every
+          # minute). Nothing reads an old version.
+          - Id: releases-noncurrent-1-day
+            Status: Enabled
+            Prefix: releases/
+            NoncurrentVersionExpiration: { NoncurrentDays: 1 }
+          - Id: fleet-noncurrent-1-day
+            Status: Enabled
+            Prefix: fleet/
+            NoncurrentVersionExpiration: { NoncurrentDays: 1 }
       OwnershipControls:
         Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
       PublicAccessBlockConfiguration:
@@ -531,6 +544,14 @@ Resources:
             Action: s3:*
             Resource: [!GetAtt DataBucket.Arn, !Sub "${DataBucket.Arn}/*"]
             Condition: { Bool: { aws:SecureTransport: "false" } }
+          # What a node runs comes only from roll's own build: the builds a swap fetches and the
+          # record of which one serves are the deploy role's to write (deploy.sh), never a
+          # node's, whatever the task role allows elsewhere in the bucket.
+          - Sid: ReleasesAreTheDeploysAlone
+            Effect: Deny
+            Principal: { AWS: !GetAtt TaskRole.Arn }
+            Action: [s3:PutObject, s3:DeleteObject, s3:DeleteObjectVersion, s3:PutObjectTagging, s3:RestoreObject, s3:PutObjectAcl]
+            Resource: [!Sub "${DataBucket.Arn}/releases/*", !Sub "${DataBucket.Arn}/fleet/release.json"]
 
   ClusterTable:
     # Membership and leases only: rebuilt by the nodes.
@@ -1231,6 +1252,14 @@ Resources:
             - { Name: ROLL_ACME_EMAIL, Value: !Ref AcmeEmail }
             - { Name: ROLL_DASHBOARD_UPSTREAM, Value: "http://127.0.0.1:3000" }
             - { Name: ROLL_DRAIN_TIMEOUT, Value: "90" }
+            # Swaps (deploy/cloud/README.md): the supervisor holds these ports and runs the
+            # fleet's build as its child (deploy/cloud/entrypoint.sh), each in its own slot
+            # (7071, 7072: what ROLL_ADVERTISE_URL names). A second child starts only with this
+            # much memory free on the instance; else deploy.sh replaces tasks.
+            - { Name: ROLL_SWAP_SOURCE, Value: !Sub "s3://${DataBucket}" }
+            - Name: ROLL_SWAP_SHARE
+              Value: ROLL_API=0.0.0.0:7070,ROLL_EDGE_HTTPS=0.0.0.0:8443,ROLL_EDGE_PG=0.0.0.0:5432,ROLL_EDGE_REDIS=0.0.0.0:6379,ROLL_EDGE_KAFKA=0.0.0.0:9092,ROLL_EDGE_NOSQL=0.0.0.0:9042,ROLL_EDGE_AMQPS=0.0.0.0:5671,ROLL_EDGE_MQTTS=0.0.0.0:8883,ROLL_EDGE_STOMPS=0.0.0.0:61614,ROLL_EDGE_MQ_STREAM=0.0.0.0:5551
+            - { Name: ROLL_SWAP_MIN_MEMORY_MB, Value: "1024" }
             # JSON lines: the metric filters and the Embedded Metric Format metrics below read them.
             - { Name: ROLL_LOG_FORMAT, Value: json }
             - { Name: ROLL_CODE_PREVIEW_DOMAIN, Value: !Ref SiteDomain }
@@ -1306,10 +1335,14 @@ Resources:
           RestartPolicy: { Enabled: true, RestartAttemptPeriod: 60 }
           Cpu: 256
           MemoryReservation: 256
-          Memory: 768
+          # Two servers for the moment of a swap.
+          Memory: 1024
           StopTimeout: 30
+          # The supervisor's builds go under /data/dashboard (swaps; deploy/cloud/entrypoint.sh).
+          MountPoints: [{ SourceVolume: cache, ContainerPath: /data }]
           Environment:
             - { Name: ROLL_API_URL, Value: "http://127.0.0.1:7070" }
+            - { Name: ROLL_SWAP_SOURCE, Value: !Sub "s3://${DataBucket}" }
             - { Name: DASHBOARD_HOST, Value: 127.0.0.1 }
             - { Name: DASHBOARD_PORT, Value: "3000" }
             # Another build's assets during a roll: deploy.sh uploads each build's under
@@ -2081,7 +2114,9 @@ Resources:
                 Resource: [!Ref NodeService, !Ref CanaryService]
               - Sid: Tasks
                 Effect: Allow
-                Action: [ecs:ListTasks, ecs:DescribeTasks]
+                # DescribeContainerInstances: which instance each task is on (a swap's reports
+                # are by instance).
+                Action: [ecs:ListTasks, ecs:DescribeTasks, ecs:DescribeContainerInstances]
                 Resource: "*"
                 Condition: { ArnEquals: { ecs:cluster: !GetAtt Cluster.Arn } }
               - Sid: PassTaskRoles
@@ -2095,6 +2130,17 @@ Resources:
                 Effect: Allow
                 Action: [s3:GetObject, s3:PutObject]
                 Resource: !Sub "${DataBucket.Arn}/dashboard/*"
+              # Swaps (deploy.sh, "swaps"): each build's files, taken from the image this job
+              # pushed, the fleet's desired release, and the nodes' reports.
+              - Sid: Releases
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: [!Sub "${DataBucket.Arn}/releases/*", !Sub "${DataBucket.Arn}/fleet/*"]
+              - Sid: ListReleases
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt DataBucket.Arn
+                Condition: { StringLike: { s3:prefix: ["releases/*", "fleet/*"] } }
               - Sid: DashboardAssetsKey
                 Effect: Allow
                 Action: [kms:GenerateDataKey, kms:Decrypt]
