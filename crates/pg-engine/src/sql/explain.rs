@@ -14389,19 +14389,32 @@ impl Builder<'_, '_> {
                     (est.clauses(&est_quals), quals.iter().map(costs::qual_cost).sum::<f64>())
                 };
                 if subscan {
-                    // (Its scan computes it: the quals go on it.)
+                    // (Its scan computes it: the quals go on it, and on the scans of the
+                    // subquery's other paths kept beside it (`ExNode::alt`), one of which
+                    // the query above may take: a sorted grouping's under an ORDER BY where
+                    // the Sort over the cheapest is disabled showed no Filter line.)
+                    let filter = and_text(texts).unwrap_or_default();
+                    let mut on = |n: &mut ExNode| {
+                        let below = n.children.first().map_or(n.rows, |k| k.rows);
+                        let below_key = n.children.first().and_then(|k| k.key).unwrap_or(input_key);
+                        n.details.push(Detail::Text("Filter", filter.clone()));
+                        n.details.push(Detail::Removed(
+                            "Rows Removed by Filter",
+                            vec![Removed::Diff(below_key)],
+                        ));
+                        n.key = Some(key);
+                        n.rows = costs::clamp_rows(below * sel);
+                        n.total_cost += below * qc;
+                    };
                     let n = &mut c.node;
-                    let below = n.children.first().map_or(n.rows, |k| k.rows);
-                    let below_key = n.children.first().and_then(|k| k.key).unwrap_or(input_key);
-                    n.details
-                        .push(Detail::Text("Filter", and_text(texts).unwrap_or_default()));
-                    n.details.push(Detail::Removed(
-                        "Rows Removed by Filter",
-                        vec![Removed::Diff(below_key)],
-                    ));
-                    n.key = Some(key);
-                    n.rows = costs::clamp_rows(below * sel);
-                    n.total_cost += below * qc;
+                    on(n);
+                    let mut alt = n.alt.as_deref_mut();
+                    while let Some(a) = alt {
+                        if a.node_type == "Subquery Scan" && !a.details.iter().any(|d| matches!(d, Detail::Text("Filter", _))) {
+                            on(a);
+                        }
+                        alt = a.alt.as_deref_mut();
+                    }
                     n.subplans.append(&mut self.pending);
                 } else {
                 let mut n = ExNode::new("Subquery Scan");
@@ -23066,7 +23079,15 @@ fn sort_group_order(input: &Plan, keys: &[SortKey]) -> Option<Vec<(usize, String
                 cur = input;
             }
             Plan::Filter { input, .. } if matches!(&**input, Plan::Agg { .. }) => cur = input,
-            Plan::Barrier { input, secure: false, .. } => cur = input,
+            // (A subquery planned apart sorts its grouping by its own GROUP BY's pathkeys,
+            // ascending: an ORDER BY of the query above in another direction is none of its
+            // paths' orders, and sorts what its cheapest path returns.)
+            Plan::Barrier { input, secure: false, .. } => {
+                if keys.iter().any(|k| k.desc || k.nulls_first) {
+                    return None;
+                }
+                cur = input
+            }
             Plan::Agg { groups, input, .. } => break (groups, input),
             _ => return None,
         }
