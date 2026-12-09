@@ -2062,6 +2062,33 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## The flush thread: L0's merge let go further, probed (2026-12-09, agent 351)
+
+HANDOFF "The flush thread: fewer compactions by letting L0's merge go further, probed and dropped"
+has the reasoning. One plain dist build, **n73** = `b3c7031eed` (origin `b210741bcb` with LZ4 L0,
+and `merge_l0`'s cap and ratio from the environment). TPC-B-like, 32 clients, seeded; one run a
+cell; foreign load 1.2-2.1 cores; peak disk sampled every 2 s.
+
+| setting | transactions | compactions | flush thread a txn | bytes written a txn | peak disk MB | peak anon MB | tps |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| now (ratio 2, cap target / 2) | 480,000 | 1 | (not reported) | 6,334 | 129 | 708.7 | 3,247 |
+| ratio 1 | 480,000 | 0 | 20,435 | 6,368 | 136 | 668.7 | 4,282 |
+| ratio 1, cap target | 480,000 | 1 | 35,847 | 6,237 | 140 | 677.2 | 5,403 |
+| now | 1,440,000 | 3 | 34,485 | 6,348 | 191 | 875.1 | 3,464 |
+| ratio 1 | 1,440,000 | 2 | 35,897 | 6,250 | 204 | 843.3 | 4,148 |
+| ratio 1, cap target | 1,440,000 | 1 | 35,787 | 5,908 | 184 | 827.6 | 6,322 |
+
+At 480,000 a cell shows where a compaction falls in the counted window, not a lasting change
+(ratio 1: none in it).
+
+L0's merges over the 1,440,000 runs (the servers' `merged L0` lines, `l0_file_bytes`):
+
+| setting | merges | L0 bytes rewritten | largest merge |
+|---|---:|---:|---:|
+| now | 7 | 143 MB | 32.7 MB |
+| ratio 1 | 10 | 255 MB | 36.2 MB |
+| ratio 1, cap target | 12 | 496 MB | 71.9 MB |
+
 ## The flush thread: L0 files written with LZ4 (2026-12-09, agent 351)
 
 HANDOFF "The flush thread: L0 files written with LZ4" has the change. Plain dist builds:

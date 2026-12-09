@@ -10638,6 +10638,44 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## The flush thread: fewer compactions by letting L0's merge go further, probed and dropped (agent 351)
+
+`cand/a351-39`: this section and BENCH's, no code. The probe build (`b3c7031eed`, branch
+`a351-probe-l0b`, not for landing) is origin's `b210741bcb` with two environment knobs on
+`Store::merge_l0`'s declines:
+- `ROLL_PROBE_L0_CAP_DIV`: L0 merged while its bytes stay under `target / div` (now 2);
+- `ROLL_PROBE_L0_MERGE_RATIO`: and while they times the ratio stay under L1's bytes (now
+  `L0_MERGE_RATIO = 2`).
+
+**The idea.** With L0 written with LZ4 (cand/a351-38), L0's merge costs about half what it did.
+The compaction into L1 is then most of TPC-B's flush thread (16.7k of ~25k a transaction at 32
+clients): one per 480,000 transactions, rewriting accounts' whole L1, about 8 G instructions.
+Letting L0's merge run longer before a compaction would compact less often.
+
+**What happened.** The compactions do drop: 3 → 2 → 1 in 1,440,000 transactions. The flush
+thread's instructions a transaction don't: 34.5k → 35.9k → 35.8k, inside a run's spread.
+- `merge_l0` rewrites all of L0 into one file each time. Letting L0 grow makes every later merge
+  rewrite more:
+  - L0 bytes rewritten: 143 → 255 → 496 MB;
+  - merges: 7 → 10 → 12.
+- So the compactions saved are paid back in merges.
+- Bytes written fall at most 7% (the full cap at 1.44M, one run). Peak disk and anon memory move
+  within their spread.
+
+**The structural alternative, not sized or built: tiered L0 merges.**
+- Merge only the newest L0 files of about the same size (as size-tiered compaction does), not
+  all of L0. Each row is then rewritten once a tier in L0, and how long compaction waits no longer
+  sets how much each merge rewrites.
+- It would change:
+  - L0's shape (several merged files, one per tier, instead of one merged file);
+  - how many L0 files a read meets: point reads check each file's filter, range reads merge them;
+  - `maybe_compact`'s trigger, which counts files;
+  - the compaction's inputs.
+- What a read pays for more L0 files (l0probe, the point and range selects), and the policy's
+  worst cases, are the questions it would need answered first.
+
+**Lines replaced:** none; nothing in code.
+
 ## The flush thread: L0 files written with LZ4 (agent 351)
 
 `cand/a351-38`: one code commit on origin's `717eedf7dc` and this section. It was measured as
