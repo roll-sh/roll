@@ -63,7 +63,7 @@ export function HomePrompt({ agents, problem, ideas }: { agents: AgentsData | nu
           }}
           aria-label="What should the agents get done?"
           placeholder="What should the agents get done?"
-          className="min-h-[22px] min-w-0 flex-1 resize-none bg-transparent text-[14px] leading-[22px] outline-none placeholder:text-subtle"
+          className="min-h-6 min-w-0 flex-1 resize-none bg-transparent text-[14px] leading-6 outline-none placeholder:text-subtle"
         />
         <button
           type="submit"
@@ -94,7 +94,7 @@ export function HomePrompt({ agents, problem, ideas }: { agents: AgentsData | nu
       )}
       <div className="mt-3.5 flex min-h-9 items-center gap-3 border-t border-line px-3.5 py-2 text-[11.5px] text-subtle">
         <AgentsLine agents={agents} problem={problem} />
-        <button type="button" onClick={() => showAgents({ kind: "canvas" })} className="ml-auto shrink-0 text-muted transition-colors hover:text-fg">
+        <button type="button" onClick={() => showAgents({ kind: "canvas" })} className="ml-auto min-h-6 shrink-0 text-muted transition-colors hover:text-fg">
           Open agents <kbd className="ml-1 font-mono text-[10px] text-subtle">⌘J</kbd>
         </button>
       </div>

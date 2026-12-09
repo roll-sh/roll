@@ -11,6 +11,7 @@
 //! only over TLS ([`Directory`]).
 
 use crate::access::{Action, Caller, Scope};
+use crate::caller::{Registration, replace_registration_credential};
 use crate::crypto::Keyring;
 use crate::links::{Field, Issued, Link, LinkProvider, Mode};
 use crate::{Error, Result, Secrets, Value, audit, names};
@@ -163,6 +164,39 @@ pub struct NewDirectory {
     /// a private address.
     #[serde(default)]
     pub gateway: Option<String>,
+}
+
+/// `PATCH …/directories/{id}`: the bind account's new password, sealed, never shown again.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryChange {
+    pub bind_password: Value,
+}
+
+const DIRECTORY_COLUMNS: &str = "id, name, url, flavor, bind_dn, user_base_dn, accounts, groups, ca, created_at, created_by, gateway";
+
+fn directory_row(r: &code_sql::Row<'_>) -> code_sql::Result<RegisteredDirectory> {
+    Ok(RegisteredDirectory {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        url: r.get(2)?,
+        flavor: Flavor::parse(&r.get::<_, String>(3)?),
+        bind_dn: r.get(4)?,
+        user_base_dn: r.get(5)?,
+        managed_accounts: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
+        groups: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+        ca: r.get(8)?,
+        gateway: r.get(11)?,
+        created_at: r.get(9)?,
+        created_by: r.get(10)?,
+    })
+}
+
+fn check_bind_password(p: &Value) -> Result<()> {
+    if p.expose().is_empty() || p.expose().len() > 1024 {
+        return Err(Error::BadRequest("bind_password is the bind account's password".into()));
+    }
+    Ok(())
 }
 
 /// What the provider needs to reach one directory.
@@ -404,24 +438,39 @@ impl Secrets {
     pub fn directories(&self, project: &str, caller: &Caller) -> Result<Vec<RegisteredDirectory>> {
         caller.need(Action::Read, &Scope::project(project))?;
         self.project(project)?;
-        self.db.read(|c| {
-            Ok(c.query("SELECT id, name, url, flavor, bind_dn, user_base_dn, accounts, groups, ca, created_at, created_by, gateway FROM directories WHERE project_id = ? ORDER BY name", [project], |r| {
-                Ok(RegisteredDirectory {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    url: r.get(2)?,
-                    flavor: Flavor::parse(&r.get::<_, String>(3)?),
-                    bind_dn: r.get(4)?,
-                    user_base_dn: r.get(5)?,
-                    managed_accounts: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
-                    groups: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
-                    ca: r.get(8)?,
-                    gateway: r.get(11)?,
-                    created_at: r.get(9)?,
-                    created_by: r.get(10)?,
-                })
-            })?)
-        })
+        self.db.read(|c| Ok(c.query(&format!("SELECT {DIRECTORY_COLUMNS} FROM directories WHERE project_id = ? ORDER BY name"), [project], directory_row)?))
+    }
+
+    fn registered_directory(&self, project: &str, id: &str) -> Result<RegisteredDirectory> {
+        self.db.read(|c| c.query_row(&format!("SELECT {DIRECTORY_COLUMNS} FROM directories WHERE id = ? AND project_id = ?"), [id, project], directory_row).optional())?.ok_or_else(|| Error::NotFound(format!("no directory {id}")))
+    }
+
+    /// Replace a directory's bind password (`PATCH …/directories/{id}`, project `admin`): roll
+    /// binds with it first, outside the write, and finds the accounts, groups and base as
+    /// registering does. The directory is then the caller's (its maker moves to them); a password
+    /// the directory refuses changes nothing. Change it in the directory first, then here.
+    pub fn update_directory(&self, project: &str, id: &str, ch: DirectoryChange, caller: &Caller) -> Result<RegisteredDirectory> {
+        caller.need(Action::Admin, &Scope::project(project))?;
+        let directory = self.directory.clone().ok_or_else(|| Error::BadRequest("directories aren't on this server".into()))?;
+        let dek = self.project(project)?;
+        let by = self.replacer(caller)?;
+        let d = self.registered_directory(project, id)?;
+        check_bind_password(&ch.bind_password)?;
+        let gateway = self.check_gateway(project, d.gateway.clone())?;
+        let bind = Bind { url: &d.url, flavor: d.flavor, bind_dn: &d.bind_dn, bind_password: ch.bind_password.expose(), ca: d.ca.as_deref(), gateway: gateway.as_deref() };
+        directory.check(&bind, &d.managed_accounts, &d.groups, d.user_base_dn.as_deref()).map_err(|why| Error::BadRequest(format!("roll couldn't use the directory with the new password: {why}")))?;
+        let sealed = dek.seal(&aad(project, id), &ch.bind_password);
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            // The password was proven for this server and bind account: the row must still be the one checked.
+            let row: Option<(String, String)> = c.query_row("SELECT url, bind_dn FROM directories WHERE id = ? AND project_id = ?", [id, project], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            if row != Some((d.url.clone(), d.bind_dn.clone())) {
+                return Err(Error::Conflict("changed", format!("directory {} changed meanwhile: try again", d.name)));
+            }
+            let moved = replace_registration_credential(c, Registration::DirectoryPassword, id, &sealed, &by)?;
+            audit::record(c, self.keys()?, project, caller, "directory.update", None, None, &[], &format!("replaced directory {}'s bind password ({}){moved}", d.name, d.bind_dn), now)
+        })?;
+        self.registered_directory(project, id)
     }
 
     /// Register a directory, after binding to it and finding its accounts, groups and base.
@@ -448,9 +497,7 @@ impl Secrets {
         if n.managed_accounts.iter().any(|a| a.eq_ignore_ascii_case(&n.bind_dn)) {
             return Err(Error::BadRequest("the bind account isn't one roll rotates: rotating it would lock roll out".into()));
         }
-        if n.bind_password.expose().is_empty() || n.bind_password.expose().len() > 1024 {
-            return Err(Error::BadRequest("bind_password is the bind account's password".into()));
-        }
+        check_bind_password(&n.bind_password)?;
         let ca = n.ca.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
         if ca.as_ref().is_some_and(|c| c.len() > 64 * 1024 || !c.contains("-----BEGIN CERTIFICATE-----")) {
             return Err(Error::BadRequest("ca is the server's CA certificates, PEM (64 KiB at most)".into()));

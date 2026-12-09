@@ -39,6 +39,7 @@ pub mod site_rules;
 pub mod tunnel;
 pub mod tcp;
 pub mod template;
+pub mod template_previews;
 pub mod template_rotate;
 pub mod udp;
 pub mod refs;
@@ -276,7 +277,7 @@ pub enum Code {
     /// The service is offered to another project already.
     AlreadyOffered,
     /// A fixed cap is reached (drains, targets, domains, silences, shells, tunnels, sandboxes,
-    /// jobs at once).
+    /// jobs at once, a project's template previews).
     LimitReached,
     /// The `Idempotency-Key` was used for another deploy.
     IdempotencyKeyReused,
@@ -444,6 +445,10 @@ pub struct AppsConfig {
     pub keep_deployments: usize,
     /// And every one that ended within this (draining, skew protection, a quick rollback).
     pub keep_recent: Duration,
+    /// Template previews (a preview's own MySQL, MongoDB or RabbitMQ) open at once per project,
+    /// on this node's budget: each runs a database of its own (up to 1 CPU and 1 GiB while awake,
+    /// and its volume). 0: none.
+    pub template_previews: usize,
 }
 
 impl AppsConfig {
@@ -483,6 +488,7 @@ impl AppsConfig {
             ecr_endpoint: None,
             keep_deployments: 10,
             keep_recent: Duration::from_secs(24 * 3600),
+            template_previews: 5,
         }
     }
 }
@@ -626,6 +632,9 @@ pub struct Apps {
     /// Templates made for deployment URLs (`deployment_template`), kept a minute: each would make
     /// a closed environment's placeholders again.
     viewed_templates: Mutex<HashMap<String, (Arc<live::Template>, std::time::Instant)>>,
+    /// Per `<service>/<env>`: held by a restore while it writes another's data into a preview, and
+    /// by a trust drop before it deletes it ([`Apps::seed_lock`]).
+    seed_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Each private network's peer as it last went (`running`, `failed: …`), by environment.
     pub(crate) peer_status: Mutex<HashMap<String, String>>,
     /// One change to an environment's peer at a time (a PUT, a deploy and the minute's check
@@ -1131,6 +1140,7 @@ impl Apps {
             intercept_renewing: Mutex::new(HashMap::new()),
             intercept_stale: Mutex::new(Default::default()),
             viewed_templates: Mutex::new(HashMap::new()),
+            seed_locks: Mutex::new(HashMap::new()),
             peer_status: Mutex::new(HashMap::new()),
             peer_locks: Mutex::new(HashMap::new()),
             peer_backoff: Mutex::new(HashMap::new()),
@@ -1464,6 +1474,13 @@ impl Apps {
     }
 
     async fn ensure_environment(self: &Arc<Self>, svc: &ServiceRow, env: &str, branch: Option<Option<&str>>, ephemeral: Option<bool>, project_name: &str) -> Result<EnvRow> {
+        self.ensure_environment_as(svc, env, branch, ephemeral, project_name, false).await
+    }
+
+    /// [`Apps::ensure_environment`]; `mark`: a template preview made for the previews that link
+    /// it ([`template_previews::MADE`], written in the same write). A new template preview is
+    /// counted against the project's cap in that write too.
+    pub(crate) async fn ensure_environment_as(self: &Arc<Self>, svc: &ServiceRow, env: &str, branch: Option<Option<&str>>, ephemeral: Option<bool>, project_name: &str, mark: bool) -> Result<EnvRow> {
         check_name("an environment name", env)?;
         // `<service>-<project>[-<env>]`, the project left out when it has the service's name
         // (`roll up` names both after the directory: `web`, not `web-web`).
@@ -1478,12 +1495,18 @@ impl Apps {
         let ports = self.cfg.ports;
         let (sid, e) = (svc.id.clone(), env.to_string());
         let new = self.db(move |s| Ok(s.environment(&sid, &e).is_err())).await?;
-        let row = self.db(move |s| s.put_environment(&id, &env_s, branch.as_ref().map(|b| b.as_deref()), ephemeral, &slugs, ports)).await?;
+        let cap = (svc.template.is_some() && ephemeral == Some(true)).then(|| crate::store::PreviewCap { project: svc.project.clone(), cap: self.cfg.template_previews, mark });
+        let row = self.db(move |s| s.put_environment_capped(&id, &env_s, branch.as_ref().map(|b| b.as_deref()), ephemeral, &slugs, ports, cap.as_ref())).await?;
         // A new environment's secrets have somewhere to go (best effort: none is no secrets).
         if new && !row.ephemeral
             && let Err(err) = self.deps.secrets.ensure(&svc.project, env).await
         {
             tracing::warn!(service = %svc.id, env, error = %err, "apps: roll secrets has no environment for it yet");
+        }
+        // A template's preview: passwords of its own, never the base's (made again by the next
+        // PUT when they couldn't be).
+        if row.ephemeral {
+            self.template_preview_own(svc, &row).await?;
         }
         Ok(row)
     }
@@ -2325,6 +2348,26 @@ impl Apps {
         if !self.audited([Audit::service("restored", id, "", actor, json!({}))], move |s| s.set_deleted(&sid, None, None)).await? {
             return Err(Error::Refused(Code::Stale, format!("{} isn't deleted", row.name)));
         }
+        // A preview's seeded environment back with it: gone if its preview stopped being the repo's
+        // own code while the service was deleted (its trust drop listed only services that weren't).
+        let sid = id.to_string();
+        let seeded: Vec<String> = self
+            .db(move |s| {
+                let mut out = Vec::new();
+                for e in s.environments(&sid)? {
+                    if e.name.starts_with("pv-") && s.get_state(&format!("{}{sid}/{}", template_previews::SEEDED, e.name))?.is_some() {
+                        out.push(e.name);
+                    }
+                }
+                Ok(out)
+            })
+            .await?;
+        for env in seeded {
+            if self.preview_untrusted(&row.project, &env).await? {
+                let drop: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> = Box::pin(self.drop_seeded_env(id, &env));
+                drop.await?;
+            }
+        }
         self.hosts_changed();
         self.settings_changed();
         if let Some(ws) = self.deps.workspace.clone() {
@@ -2399,7 +2442,13 @@ impl Apps {
         // Each environment's volume goes with it (a last backup first, kept a week).
         for e in &envs {
             let had = row.for_env(e).map(|s| s.run.volume.is_some()).unwrap_or(row.run.volume.is_some());
-            self.last_backup(id, &e.name, had).await;
+            let (r, ee) = (row.clone(), e.clone());
+            // A read that fails: only a preview counts as throwaway, never production's backups.
+            let throwaway = self.db(move |s| template_previews::never_backed_up(s, &r, &ee)).await.unwrap_or(e.name.starts_with("pv-"));
+            self.last_backup(id, &e.name, had && !throwaway).await;
+            if throwaway {
+                self.drop_backups(id, &e.name).await;
+            }
             self.deps.runtime.remove_volume(&volume_name(id, &e.name)).await;
         }
         for name in self.deps.runtime.list(Some(id)).await {
@@ -2923,7 +2972,7 @@ impl Apps {
     /// a closed environment's placeholders are made by them).
     pub async fn put_environment_by(self: &Arc<Self>, service: &str, env: &str, body: Value, by: Option<String>) -> Result<Environment> {
         let o = body.as_object().cloned().unwrap_or_default();
-        only_fields(&o, &["branch", "ephemeral", "access", "variables_from", "wait_for_ci", "run", "follow_tag", "redeploy_on_secrets", "feedback", "maintenance", "pages", "allow_ips", "rate_limit", "firewall", "headers", "routes", "redirects", "checks", "heartbeats", "split", "mirror", "snippets", "config", "freeze", "pause_schedule", "paused", "held", "hostname", "traces", "egress", "vitals", "report", "preview_host", "log_retention_days", "keep_days", "approvals", "badge", "closed_by", "data", "scheduled", "attack_mode", "challenge_until", "preflight", "deploy_tags", "hsts", "csp_reports"])?;
+        only_fields(&o, &["branch", "ephemeral", "access", "variables_from", "wait_for_ci", "run", "follow_tag", "redeploy_on_secrets", "feedback", "maintenance", "pages", "allow_ips", "rate_limit", "firewall", "headers", "routes", "redirects", "checks", "heartbeats", "split", "mirror", "snippets", "config", "freeze", "pause_schedule", "paused", "held", "hostname", "traces", "egress", "vitals", "report", "preview_host", "log_retention_days", "keep_days", "approvals", "badge", "closed_by", "data", "scheduled", "attack_mode", "challenge_until", "preflight", "deploy_tags", "hsts", "csp_reports", "untrusted"])?;
         // The new settings are checked before anything is written: a 400 changes nothing.
         let hostname = match o.get("hostname") {
             None | Some(Value::Null) => None,
@@ -3233,6 +3282,12 @@ impl Apps {
             Some(Value::String(d)) if d == "branch" => Some(true),
             Some(_) => return Err(Error::BadRequest("data is \"branch\" (a branch of each database it links) or null".into())),
         };
+        if o.get("ephemeral") == Some(&Value::Bool(true)) && env == PRODUCTION {
+            let sid = service.to_string();
+            if self.db(move |s| s.service(&sid)).await?.template.is_some() {
+                return Err(Error::BadRequest("a template's production isn't ephemeral: an ephemeral environment of a template is a preview's throwaway database (never backed up)".into()));
+            }
+        }
         if data == Some(true) && (env == "production" || o.get("ephemeral") == Some(&Value::Bool(true))) {
             return Err(Error::BadRequest("data: production's is the databases themselves, and a preview's is roll previews' to branch".into()));
         }
@@ -3246,6 +3301,14 @@ impl Apps {
             None => None,
             Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err(Error::BadRequest("ephemeral is a boolean".into())),
+        };
+        // Whether a preview's code is from outside the repo, as roll previews says it (the
+        // operator's only), whatever its access: what `access.untrusted` says too.
+        let untrusted = match o.get("untrusted") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(_)) if !env.starts_with("pv-") => return Err(Error::BadRequest("untrusted is a preview's (a pv- environment roll previews makes)".into())),
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return Err(Error::BadRequest("untrusted is a boolean".into())),
         };
         // A private environment: its hostname answers only visitors with the token (a preview's
         // link), people signed in to roll who may open the project (`signed_in`), or either.
@@ -3338,7 +3401,7 @@ impl Apps {
                     Some(_) => return Err(Error::BadRequest("access.key_sha256 is a SHA-256 in hex".into())),
                 };
                 let untrusted = match a.get("untrusted") {
-                    None => stored.as_ref().is_some_and(|a| a.untrusted),
+                    None => untrusted.unwrap_or_else(|| stored.as_ref().is_some_and(|a| a.untrusted)),
                     Some(Value::Bool(b)) => *b,
                     Some(_) => return Err(Error::BadRequest("access.untrusted is a boolean".into())),
                 };
@@ -3511,7 +3574,34 @@ impl Apps {
                 return Err(Error::Refused(Code::NameTaken, format!("{} is taken", hostname.as_deref().unwrap_or(""))));
             }
         }
+        // A new preview's databases (one for each template it links) within the project's cap,
+        // refused before anything is made. A template's own is counted in the write that makes it.
+        if !existed && ephemeral == Some(true) && svc.template.is_none() {
+            let mut more = 0;
+            for (t, _) in self.linked_templates(&svc).await? {
+                let (tid, e) = (t.id.clone(), env.to_string());
+                more += usize::from(self.db(move |s| Ok(s.environment(&tid, &e).is_err())).await?);
+            }
+            self.template_preview_room(&svc.project, more).await?;
+        }
+        // Untrusted now: what was seeded into the preview while it was trusted goes first, before
+        // this PUT makes or changes its own environment (it may be one of them: made again, empty).
+        if untrusted.or_else(|| o.get("access").and_then(|a| a.get("untrusted")).and_then(Value::as_bool)) == Some(true) {
+            let (k, v) = (format!("{}{service}/{env}", template_previews::TRUST), "1".to_string());
+            self.db(move |s| s.set_state(&k, &v)).await?;
+            let drop: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> = Box::pin(self.drop_seeded(&svc.project, env));
+            drop.await?;
+            // The drop's delete swept this environment's keys with it (its own may have been one):
+            // untrusted again before the row is made again, never a moment without it.
+            let (k, v) = (format!("{}{service}/{env}", template_previews::TRUST), "1".to_string());
+            self.db(move |s| s.set_state(&k, &v)).await?;
+        }
         self.ensure_environment(&svc, env, branch.as_ref().map(|b| b.as_deref()), ephemeral, &pname).await?;
+        // Kept by a person (`ephemeral: false`): no longer a template preview to delete.
+        if ephemeral == Some(false) {
+            let k = format!("{}{service}/{env}", template_previews::MADE);
+            self.db(move |s| s.take_state(&k)).await?;
+        }
         if let Some(vars) = copied.filter(|v| !v.is_empty()) {
             let (sid, e) = (service.to_string(), env.to_string());
             self.db(move |s| s.change_variables(&sid, &e, &vars, &[], &BTreeSet::new())).await?;
@@ -3806,6 +3896,28 @@ impl Apps {
             self.db(move |s| s.set_access(&sid, &e, a.as_ref())).await?;
             self.set_access_cache(service, env, Some(access));
         }
+        // A preview's trust, kept apart from its access (`access: null`, a public preview, never
+        // clears it), and its access's own flag agreeing.
+        let trust = untrusted.or_else(|| o.get("access").and_then(|a| a.get("untrusted")).and_then(Value::as_bool));
+        if let Some(u) = trust {
+            let (sid, e, k) = (service.to_string(), env.to_string(), format!("{}{service}/{env}", template_previews::TRUST));
+            let changed = self
+                .db(move |s| {
+                    s.set_state(&k, if u { "1" } else { "0" })?;
+                    match s.access(&sid, &e)? {
+                        Some(mut a) if a.untrusted != u => {
+                            a.untrusted = u;
+                            s.set_access(&sid, &e, Some(&a))?;
+                            Ok(true)
+                        }
+                        _ => Ok(false),
+                    }
+                })
+                .await?;
+            if changed {
+                self.set_access_cache(service, env, None);
+            }
+        }
         if let Some(paths) = preflight {
             let (sid, e) = (service.to_string(), env.to_string());
             if !self.db(move |s| s.set_preflight(&sid, &e, &paths)).await? {
@@ -3862,6 +3974,13 @@ impl Apps {
                 false => self.drop_branches(service, env, None).await,
             }
             self.settings_changed();
+        }
+        // A preview's databases: each template it links gets an environment of its name.
+        let (sid, e) = (service.to_string(), env.to_string());
+        let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await?;
+        let log = self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System);
+        for line in self.template_previews(&svc, &row).await {
+            log.line(line);
         }
         let mut view = self.environment(service, env).await?;
         view.heartbeat_urls.extend(new_urls);
@@ -3950,7 +4069,12 @@ impl Apps {
     /// before it: a delete that loses a race, or fails before the row goes, has none).
     pub async fn delete_environment(self: &Arc<Self>, service: &str, env: &str, audit: Option<Audit>) -> Result<()> {
         let (sid, e) = (service.to_string(), env.to_string());
-        let row = self.db(move |s| s.environment(&sid, &e)).await?;
+        let (row, throwaway) = self.db(move |s| {
+            let row = s.environment(&sid, &e)?;
+            let throwaway = template_previews::never_backed_up(s, &s.service(&sid)?, &row)?;
+            Ok((row, throwaway))
+        })
+        .await?;
         self.refuse_followed(service, Some(env)).await?;
         // A preview's `run.teardown` first, while its deployment and variables are still there.
         if row.ephemeral {
@@ -3993,10 +4117,16 @@ impl Apps {
         for name in self.deps.runtime.list_env(service, env).await {
             self.deps.runtime.remove(&name).await;
         }
-        // Its last backup before the volume goes (kept a week), its instances stopped first.
+        // Its last backup before the volume goes (kept a week), its instances stopped first; a
+        // preview's goes with it, never backed up.
         let sid = service.to_string();
         let had = self.db(move |s| s.service(&sid)).await.is_ok_and(|s| s.run.volume.is_some());
-        self.last_backup(service, env, had).await;
+        self.last_backup(service, env, had && !throwaway).await;
+        // And whatever backups it has go with it: a seeded preview's would be another
+        // environment's data under its name.
+        if throwaway {
+            self.drop_backups(service, env).await;
+        }
         self.deps.runtime.remove_volume(&volume_name(service, env)).await;
         let sid = service.to_string();
         if let Ok(svc) = self.db(move |s| s.service(&sid)).await {
@@ -4084,11 +4214,19 @@ impl Apps {
     pub async fn sleep(self: &Arc<Self>, service: &str, env: &str) -> Result<Environment> {
         self.environment(service, env).await?;
         self.live(service, env).sleep().await;
+        // A preview's databases sleep with it.
+        let (sid, e) = (service.to_string(), env.to_string());
+        if let Ok((svc, row)) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await
+            && row.ephemeral
+        {
+            self.sleep_template_previews(&svc, env).await;
+        }
         self.environment(service, env).await
     }
 
     pub async fn wake(self: &Arc<Self>, service: &str, env: &str) -> Result<Environment> {
         self.environment(service, env).await?;
+        self.refuse_template_preview_off(service, env).await?;
         self.load_live(service, env).await?;
         let live = self.live(service, env);
         live.acquire().await.map_err(|e| Error::wake(&e, e.to_string()))?;
@@ -4098,6 +4236,7 @@ impl Apps {
     /// `POST …/instances/{name}/restart`: just that one, replaced ([`EnvLive::restart_instance`]).
     pub async fn restart_instance(self: &Arc<Self>, service: &str, env: &str, name: &str) -> Result<Environment> {
         self.environment(service, env).await?;
+        self.refuse_template_preview_off(service, env).await?;
         let live = self.load_live(service, env).await?;
         live.restart_instance(name).await.map_err(|e| if e.starts_with("no instance") { Error::NotFound(e) } else { Error::Conflict(e) })?;
         self.environment(service, env).await
@@ -4105,6 +4244,7 @@ impl Apps {
 
     pub async fn restart(self: &Arc<Self>, service: &str, env: &str) -> Result<Environment> {
         self.environment(service, env).await?;
+        self.refuse_template_preview_off(service, env).await?;
         self.load_live(service, env).await?;
         self.live(service, env).restart().await;
         self.environment(service, env).await

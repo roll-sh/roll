@@ -540,9 +540,13 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_CLUSTER_BACKEND` | `dynamodb` | `memory` (one node, the default), `postgres`, `dynamodb` |
 | `ROLL_CLUSTER_TABLE` | `roll-cluster` | the DynamoDB table |
 | `ROLL_CLUSTER_SECRET` | from Secrets Manager | signs internal hops; `ROLL_CODE_CLUSTER_SECRET` stays an alias |
-| `ROLL_NODE_ID` | the EC2 instance id | |
+| `ROLL_NODE_ID` | the EC2 instance id (a supervised rolld: `<instance id>-a` or `-b`) | |
 | `ROLL_ZONE` | the instance's availability zone | placement spreads standbys across zones |
-| `ROLL_ADVERTISE_URL` | `http://<private ip>:7070` | where other nodes reach this one |
+| `ROLL_ADVERTISE_URL` | `http://<private ip>:7070` (a supervised rolld: its slot's port, 7071 to 7073) | where other nodes reach this one |
+| `ROLL_SWAP_SOURCE` (both containers) | `s3://roll-cloud-data-<account>` | runs the container under `rolld supervise`, which swaps builds without replacing the task (deploy/cloud/README.md, "Swaps"): `fleet/release.json` and `releases/<sha>/` there |
+| `ROLL_SWAP_SHARE` | rolld: `ROLL_API=0.0.0.0:7070` and the nine edge listeners; the dashboard: `127.0.0.1:3000` | the listeners the supervisor holds and every build it runs shares (`ROLL_LISTEN_FDS` to the child) |
+| `ROLL_SWAP_MIN_MEMORY_MB` | rolld `1024`, the dashboard `256` | the memory a second process needs free (and at least what the serving one holds), under the container's limit or on the instance; less, and the deploy replaces tasks. A rollback isn't held to it |
+| `ROLL_CLUSTER_LISTEN` | set by the supervisor | a supervised rolld's own API port, what its `ROLL_ADVERTISE_URL` names |
 | `ROLL_API` | `0.0.0.0:7070` | internal HTTP: node-to-node hops and `GET /healthz`; never public |
 | `ROLL_SYSTEM_DATABASE` | the system database's URL | catalogs and accounts for every product; roll code's data unless `ROLL_CODE_DATABASE` is set; roll streams' catalog (schema `streams`) |
 | `ROLL_SYSTEM_DB_CONNECTIONS` | 8 (the stack's `SystemDbConnections`) | connections a node opens to the system database across its products, split by `DbBudget` (code's two pools 3 each, nosql 2, redis, streams, search and apps 1, one each for queues, code's `LISTEN`, roll previews (with code), workspace projects and accounts); unset: each product's default, about 77 |

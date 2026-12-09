@@ -37,11 +37,15 @@ pub struct ListenOptions {
     pub proxy_protocol: bool,
     /// For the PROXY header and the TLS handshake together.
     pub handshake_timeout: Duration,
+    /// Take no connection until the node serves ([`Drain::set_serving`]) and isn't held
+    /// ([`Drain::set_held`]): the socket is shared with the process this one takes over from,
+    /// which keeps accepting meanwhile.
+    pub until_serving: bool,
 }
 
 impl Default for ListenOptions {
     fn default() -> Self {
-        Self { proxy_protocol: false, handshake_timeout: Duration::from_secs(10) }
+        Self { proxy_protocol: false, handshake_timeout: Duration::from_secs(10), until_serving: false }
     }
 }
 
@@ -124,31 +128,41 @@ where
     let listening = drain.listening();
     let refusing = drain.refusing();
     tokio::pin!(refusing);
-    loop {
-        let accepted = tokio::select! {
+    // Under a supervisor, a process that isn't serving yet leaves the shared queue to the one
+    // that is.
+    let refused = opts.until_serving
+        && tokio::select! {
             biased;
-            _ = &mut refusing => break,
-            r = listener.accept() => r,
+            _ = &mut refusing => true,
+            _ = drain.accepting() => false,
         };
-        let (mut sock, peer) = match accepted {
-            Ok(x) => x,
-            Err(e) => {
-                // Out of descriptors and the like: back off instead of spinning.
-                warn!(error = %e, "edge: accept failed");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-        };
-        let _ = sock.set_nodelay(true);
-        let handler = handler.clone();
-        tokio::spawn(async move {
-            let client = match tokio::time::timeout(opts.handshake_timeout, client_addr(&mut sock, peer, opts.proxy_protocol)).await {
-                Ok(Ok(c)) => c,
-                Ok(Err(e)) => return debug!(%peer, error = %e, "edge: bad PROXY header"),
-                Err(_) => return debug!(%peer, "edge: no PROXY header in time"),
+    if !refused {
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = &mut refusing => break,
+                r = listener.accept() => r,
             };
-            handler(sock, client).await;
-        });
+            let (mut sock, peer) = match accepted {
+                Ok(x) => x,
+                Err(e) => {
+                    // Out of descriptors and the like: back off instead of spinning.
+                    warn!(error = %e, "edge: accept failed");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let _ = sock.set_nodelay(true);
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                let client = match tokio::time::timeout(opts.handshake_timeout, client_addr(&mut sock, peer, opts.proxy_protocol)).await {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(e)) => return debug!(%peer, error = %e, "edge: bad PROXY header"),
+                    Err(_) => return debug!(%peer, "edge: no PROXY header in time"),
+                };
+                handler(sock, client).await;
+            });
+        }
     }
     let addr = listener.local_addr().ok();
     drop(listener);
