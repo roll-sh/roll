@@ -545,7 +545,7 @@ fn apply_queued(queued: &mut Queue, slots: &mut [Option<Slot>]) {
     let done: Vec<parking_lot::Mutex<Vec<(usize, Slot)>>> = work.iter().map(|_| parking_lot::Mutex::new(Vec::new())).collect();
     let opensearch = crate::opensearch::active();
     let helpers = search_index::search::pool::cores().saturating_sub(1).min(work.len() - 1);
-    search_index::search::pool::for_each_index(work.len(), helpers, &|g| {
+    search_index::search::pool::for_each_index(search_index::search::pool::Kind::BulkApply, work.len(), helpers, &|g| {
         crate::opensearch::with(opensearch, || *done[g].lock() = run(std::mem::take(&mut *work[g].lock())));
     });
     for (i, s) in done.into_iter().flat_map(parking_lot::Mutex::into_inner) {

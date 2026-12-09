@@ -1993,9 +1993,6 @@ on the watchdog's machine, are folded in):
     with half the node idle (four tenants together: 24,000 each, fairly shared). Whether a
     cluster's write pool should follow its plan or the node's idle CPU is a pricing and
     fairness call (the user's);
-  - a 4-shard top-10 search at full indexing speed takes twice a 1-shard one (p99 80 against
-    46 ms; the same at 20,000 docs/s). Measure the search pool's queue time there. Give bulk
-    preparation a pool of its own if the slices queue behind it (#1888's leftover);
   - the runs on S3 (the cold start at 4–10 GiB, the takeover download) wait for S3 credentials
     on the benchmark host (`ROLL_E2E_S3_BUCKET`); a local MinIO doesn't stand in for them;
 - what roll streams into search (#2063, gap 11) leaves: grants narrowed to one topic once roll
@@ -2027,6 +2024,15 @@ on the watchdog's machine, are folded in):
   LOW-5 (a drop recorded in the index's metadata), #1632's mapping cache rebuilt on every state
   change, and clusters an older roll gave hidden `.kibana*` indices (compatibility.md's OSD
   section has the one-line fix; roll can't tell which it hid itself).
+
+Landed 2026-12-08: searches first on the search pool (#1888's leftover; benchmarks, "Searches
+first on the pool"): with `_bulk` at full speed a 4-shard search's helper jobs waited 11–17 ms
+behind its work there in arrival order (`ROLL_PERF_POOL_FIFO`), now 3.7–5.0 ms, and the probe's
+p90 fell from 59–72 to 42 ms; with 8–16 searchers keeping the node busy they run 14–29% more
+searches a second, and indexing gives up 5–17% of its docs/s to them at the same CPU. Bulk
+preparation didn't get a pool of its own: held to one thread per core in total, it would cap
+indexing when nobody searches. The pool's queue time is counted by kind (`search-dev
+--stats-file`).
 
 Landed 2026-12-07: a large merge no longer stops small ones (an eighth of the merge memory kept
 for small merges, natural merges planned to fit the rest; at 34,000 docs/s, 13–41 segments where
