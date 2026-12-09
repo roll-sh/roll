@@ -567,12 +567,12 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
           </p>
           <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px]">
             {env?.url && (
-              <a href={env.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-mono text-[12.5px] text-accent hover:underline">
+              <a href={env.url} target="_blank" rel="noreferrer" className="inline-flex min-h-6 items-center gap-1 font-mono text-[12.5px] text-accent hover:underline">
                 {hostOf(env.url)} <ExternalLink className="size-3.5" />
               </a>
             )}
             {localUrl && (
-              <a href={localUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-mono text-[12.5px] text-muted hover:text-fg" title="The service's own port on this machine">
+              <a href={localUrl} target="_blank" rel="noreferrer" className="inline-flex min-h-6 items-center gap-1 font-mono text-[12.5px] text-muted hover:text-fg" title="The service's own port on this machine">
                 :{env!.port} <ExternalLink className="size-3.5" />
               </a>
             )}
