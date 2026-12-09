@@ -5218,7 +5218,6 @@ pub(crate) type GroupDirs = (Vec<(usize, bool, bool)>, Vec<(usize, bool, bool)>)
 fn sort_group_dirs(input: &Plan, keys: &[SortKey]) -> Option<GroupDirs> {
     let mut exprs: Vec<Expr> = keys.iter().map(|k| k.expr.clone()).collect();
     let mut cur = input;
-    let mut apart = false;
     let groups = loop {
         match cur {
             Plan::Project { input, exprs: px } => {
@@ -5232,14 +5231,9 @@ fn sort_group_dirs(input: &Plan, keys: &[SortKey]) -> Option<GroupDirs> {
                 cur = input;
             }
             Plan::Agg { groups, input, sets: None, .. } => break (groups, input),
-            // (Through a HAVING, and a FROM subquery planned apart: that one's grouping keeps
-            // its own ascending pathkeys, so only the leading plain ascending keys of the
-            // ORDER BY above are its order, `explain::sort_group_order`.)
+            // (Through a HAVING, and a FROM subquery planned apart.)
             Plan::Filter { input, .. } if matches!(&**input, Plan::Agg { .. }) => cur = input,
-            Plan::Barrier { input, secure: false, .. } => {
-                apart = true;
-                cur = input
-            }
+            Plan::Barrier { input, secure: false, .. } => cur = input,
             _ => return None,
         }
     };
@@ -5259,7 +5253,7 @@ fn sort_group_dirs(input: &Plan, keys: &[SortKey]) -> Option<GroupDirs> {
     let mut prefix = true;
     for (e, k) in exprs.iter().zip(keys) {
         match e {
-            Expr::Col(i, _) if *i < groups.len() && own(k, *i) && !(apart && (k.desc || k.nulls_first)) => {
+            Expr::Col(i, _) if *i < groups.len() && own(k, *i) => {
                 if prefix {
                     out.push((*i, k.desc, k.nulls_first));
                 }
@@ -6543,11 +6537,14 @@ impl Planner<'_, '_> {
             return Vec::new();
         }
         let want = Want {
+            // (Each key's own collation, as `hinted_scan`: an index keyed under another is no
+            // order of the grouping's. Not `group`: the query above reads a variant's order
+            // as one by bytes, a merge join's too, `subquery_alt_paths`.)
             merge_coll: merge.iter().map(|e| derived_collation(&s.table, e)).collect(),
             keys: Vec::new(),
             limit: None,
             merge,
-            group: true,
+            group: false,
         };
         let Some(rel) = self.rel(s, &needed) else {
             return Vec::new();
