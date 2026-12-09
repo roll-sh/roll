@@ -7139,17 +7139,10 @@ async fn a_totp_key_hands_out_its_current_code_to_whoever_may_reveal_it() {
     assert!(said.contains(&"checked a one-time code of REGISTRY_TOTP: already used") && !audit.to_string().contains(&right), "{audit}");
 
     // A new seed starts afresh: the old one's lock and last code don't hold it (the 76th review, 2.5).
-    api.set("production", "REGISTRY_TOTP", SEED).await;
-    assert_eq!(verify(t.code_at(now + 30).to_string(), Some(writer.clone())).await, (StatusCode::OK, json!({ "valid": true })));
-    // A seed a base sets is checked only by who may write it there: a writer of an environment
-    // based on it never locks it for the base's services.
-    api.set("staging", "REGISTRY_TOTP", SEED).await;
-    api.ok(Method::POST, "/environments", Some(json!({ "slug": "qa", "base": "staging" }))).await;
-    let child = |token: &str| api.req(Method::POST, "/environments/qa/secrets/REGISTRY_TOTP/totp/verify", Some(json!({ "code": "00000000" })), Some(token));
-    let (s, e) = child(&api.token(json!({ "environments": ["qa"], "paths": ["/"], "actions": ["write"] }))).await;
-    assert!(s == StatusCode::FORBIDDEN && e["error"].as_str().is_some_and(|w| w.contains("set in staging:/")), "{s} {e}");
-    let both = api.token(json!({ "environments": ["qa", "staging"], "paths": ["/"], "actions": ["write"] }));
-    assert_eq!(child(&both).await, (StatusCode::OK, json!({ "valid": false })));
+    const SEED_2: &str = "otpauth://totp/roll:ci?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=6";
+    api.set("production", "REGISTRY_TOTP", SEED_2).await;
+    let t2 = roll_secrets::totp::parse(SEED_2).unwrap();
+    assert_eq!(verify(t2.code_at(now).to_string(), Some(writer.clone())).await, (StatusCode::OK, json!({ "valid": true })));
 }
 
 #[tokio::test]
@@ -8479,6 +8472,13 @@ async fn a_folder_shared_by_another_project_reads_as_its_own_until_the_share_end
     let t = api.token(json!({ "name": "ci", "environments": ["staging"], "actions": ["read", "reveal"] }));
     let (s, v) = api.req(Method::GET, "/environments/staging/values", None, Some(t.as_str())).await;
     assert_eq!((s, v["values"].clone()), (StatusCode::OK, json!({ "SENTRY_DSN": "https://key@sentry.example/1" })));
+    // A TOTP seed it shares is checked only by who may write it there: a writer here never
+    // guesses at it, or locks it for the services that check codes in its own project (the 76th
+    // review, 2.5).
+    api.ok(Method::PUT, &theirs("/environments/production/secrets/OPS_TOTP?path=/shared"), Some(json!({ "value": "otpauth://totp/roll:ops?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" }))).await;
+    let writer = api.token(json!({ "environments": ["staging"], "actions": ["read", "write"] }));
+    let (s, e) = api.req(Method::POST, "/environments/staging/secrets/OPS_TOTP/totp/verify", Some(json!({ "code": "000000" })), Some(writer.as_str())).await;
+    assert!(s == StatusCode::FORBIDDEN && e["error"].as_str().is_some_and(|w| w.contains(&format!("set in project {platform}'s production:/shared"))), "{s} {e}");
     // The same environment, folder and key in this project stays this project's own.
     api.ok(Method::PUT, "/environments/production/secrets/SENTRY_DSN?path=/shared", Some(json!({ "value": "ours" }))).await;
     api.set("staging", "REF", "${production.shared.SENTRY_DSN}").await;

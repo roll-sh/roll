@@ -1858,9 +1858,11 @@ URI.
   else is a 400); the step before and after the current one count too, for a clock a period off.
   - It needs `write` on the key, not `reveal`: it hands out nothing, but every call is a guess at a
     million codes, so only whoever could set the seed may ask, and a service that checks codes
-    never gets to read one. `read` alone is a 403. A seed a base environment or an import sets
-    needs `write` where it's set too (403 naming it): a writer of an environment based on
-    `staging` can't guess at, or lock, `staging`'s seed for the services that check codes there.
+    never gets to read one. `read` alone is a 403. It's asked where the seed is set too: a base's
+    or an import's of the same project is only seen with `write` there, and one another project
+    shares into the folder is a 403 naming it unless the caller may write it in that project, so a
+    writer here never guesses at, or locks, a seed the services of another project check codes
+    against.
   - Each code is accepted once: a code (or an older one) after one was accepted answers `false`.
     A new seed (a new version of the key) starts afresh: the old seed's last code and lock don't
     count against it.
@@ -9356,7 +9358,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/secrets/{key}/value?path=&resolve=` | | `{value, problems}` |
 | `POST /environments/{env}/decoys` | `NewDecoy` | 201 `Secret` (admin, signed in or the operator; 403 for any token; a new key, never its value; 409 `exists` when the key is there; "Decoys") |
 | `GET /environments/{env}/secrets/{key}/totp?path=` | | `{code, expires_at, period}` (`reveal`; a key that isn't a TOTP key is a 400; audited as `secrets.totp`, without the code) |
-| `POST /environments/{env}/secrets/{key}/totp/verify?path=` | `{code}` | `{valid}` (`write` on the key, and where its seed is set when a base or an import sets it; 6–8 digits or a 400; each code accepted once; five wrong ones in 15 minutes are a 429 `rate_limited` until the window ends; audited as `secrets.totp_verify`, without the code) |
+| `POST /environments/{env}/secrets/{key}/totp/verify?path=` | `{code}` | `{valid}` (`write` on the key, and where its seed is set when another project shares it; 6–8 digits or a 400; each code accepted once; five wrong ones in 15 minutes are a 429 `rate_limited` until the window ends; audited as `secrets.totp_verify`, without the code) |
 | `GET /environments/{env}/secrets/{key}/versions?path=&type=` | | `Version[]` newest first |
 | `GET /environments/{env}/secrets/{key}/versions/{v}/value?path=&type=` | | `{value}` |
 | `POST /environments/{env}/secrets/{key}/rotate?path=` | | `Applied` |
