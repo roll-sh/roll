@@ -132,6 +132,15 @@ impl Apps {
                 self.db(move |s| s.environment(&sid, &e)).await?
             }
         };
+        // A template preview where this node makes none (`ROLL_APPS_TEMPLATE_PREVIEWS=0`): nothing
+        // runs. Answered `inactive`, saying so, so a preview comes up without the database.
+        if self.template_preview_off(&svc, &row) {
+            let d = NewDeployment { trigger: by.trigger, revision: None, message: "skipped: this node makes no template previews (ROLL_APPS_TEMPLATE_PREVIEWS=0)".into(), image: None, plan: None, rollback_of: None, run: svc.for_env(&row)?.run, upload: None, status: DeployStatus::Inactive, actor: by.actor, no_traffic: false, no_cache: false, git: None };
+            let (sid, e, k) = (service.to_string(), env.to_string(), key.map(str::to_string));
+            let dep = self.db(move |s| s.create_deployment(&sid, &e, d, "", k.as_deref())).await?;
+            self.logs.sink(format!("env:{service}/{env}"), Stream::System).line("not deployed: this node makes no template previews (ROLL_APPS_TEMPLATE_PREVIEWS=0), so the preview's services that link it go without it");
+            return Ok(dep);
+        }
         let mut message = message.unwrap_or_default();
         let trigger = by.trigger;
         let (revision, image, trigger) = match (&svc.source, upload.is_some(), image) {
@@ -251,6 +260,7 @@ impl Apps {
     /// deploy's does (one table of keys per environment for both).
     pub async fn redeploy(self: &Arc<Self>, service: &str, env: &str, body: Value, actor: Option<String>, key: Option<&str>) -> Result<Deployment> {
         self.refuse_capped(service)?;
+        self.refuse_template_preview_off(service, env).await?;
         self.refuse_paused(service, env).await?;
         // Where approvals are asked for, it waits at ready for them.
         let waits = self.waits_for_approval(service, env).await?;
@@ -323,6 +333,7 @@ impl Apps {
     /// service's current settings (Railway's promotion: staging's tested image to production).
     pub async fn promote(self: &Arc<Self>, service: &str, env: &str, body: Value, actor: Option<String>) -> Result<Deployment> {
         self.refuse_capped(service)?;
+        self.refuse_template_preview_off(service, env).await?;
         self.refuse_paused(service, env).await?;
         let mut o = body.as_object().cloned().unwrap_or_default();
         let over = o.remove("override").is_some_and(|v| v == true);
@@ -392,6 +403,7 @@ impl Apps {
     #[allow(clippy::too_many_arguments)]
     pub async fn rollback(self: &Arc<Self>, service: &str, env: &str, dep: &str, actor: Option<String>, keep_variables: bool, over: bool, who: Option<crate::integrations::Asker<'_>>) -> Result<Deployment> {
         self.refuse_capped(service)?;
+        self.refuse_template_preview_off(service, env).await?;
         self.refuse_paused(service, env).await?;
         let old = self.deployment(service, env, dep).await?;
         let (sid, e) = (service.to_string(), env.to_string());
@@ -507,6 +519,7 @@ impl Apps {
     /// and no one is told to put it live.
     pub async fn rollback_view(self: &Arc<Self>, service: &str, env: &str, dep: &str, actor: Option<String>, variables: std::collections::BTreeMap<String, String>) -> Result<Deployment> {
         self.refuse_capped(service)?;
+        self.refuse_template_preview_off(service, env).await?;
         self.refuse_paused(service, env).await?;
         let old = self.deployment(service, env, dep).await?;
         let Some(image) = old.image.clone() else { return Err(Error::Refused(Code::ImageGone, format!("{dep} never built an image"))) };
