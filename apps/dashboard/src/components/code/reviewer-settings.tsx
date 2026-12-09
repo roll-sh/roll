@@ -261,7 +261,7 @@ export function ReviewerPanel({ repo, writer, tick, busy, run }: { repo: Repo; w
             </button>
           )}
           {dirty && (
-            <button type="button" onClick={() => setForm(toForm(e))} className="text-[12px] text-subtle hover:text-fg">
+            <button type="button" onClick={() => setForm(toForm(e))} className="min-h-6 text-[12px] text-subtle hover:text-fg">
               Reset
             </button>
           )}

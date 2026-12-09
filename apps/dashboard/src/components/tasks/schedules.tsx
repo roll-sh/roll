@@ -250,7 +250,7 @@ function NewSchedule({ busy, onCreate, onCancel }: { busy: boolean; onCreate: (r
       </div>
       <div className="flex flex-wrap gap-1.5">
         {PRESETS.map((p) => (
-          <button key={p} type="button" onClick={() => setCron(p)} className="rounded-md border border-line px-1.5 py-0.5 font-mono text-[11px] text-subtle transition hover:text-fg">
+          <button key={p} type="button" onClick={() => setCron(p)} className="inline-flex min-h-6 items-center rounded-md border border-line px-1.5 py-0.5 font-mono text-[11px] text-subtle transition hover:text-fg">
             {p}
           </button>
         ))}

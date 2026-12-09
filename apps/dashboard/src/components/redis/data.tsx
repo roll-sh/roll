@@ -723,7 +723,7 @@ function Console({ api, name, prefill }: { api: Api; name: string; prefill: { li
             spellCheck={false}
             autoComplete="off"
             aria-label="Redis command"
-            className="min-w-0 flex-1 bg-transparent font-mono text-[12px] outline-none placeholder:text-subtle"
+            className="min-h-6 min-w-0 flex-1 bg-transparent font-mono text-[12px] outline-none placeholder:text-subtle"
           />
           <button type="submit" disabled={running || !line.trim()} className={primary}>
             {running ? (

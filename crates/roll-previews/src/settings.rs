@@ -567,6 +567,11 @@ pub struct GithubRule {
     /// browsers): `firefox`, `webkit`, each a page of its own (`browser:<name>`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub browsers: Vec<String>,
+    /// More engines the project's flows replay in besides Chromium (`firefox`, `webkit`): each a
+    /// flows' run of its own on fresh copies of the data, each checkpoint a page of its own there
+    /// (`flow:<name>.<n>@<engine>`), compared only with main's in the same engine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flow_browsers: Vec<String>,
     /// The preview's Storybook (Chromatic's stories): `web`, or `web:/storybook/` when that
     /// service serves it under a path (a static build or `storybook dev`). Each story, up to
     /// [`MAX_STORIES`] (docs left out), is taken alone, clipped to what it renders, compared with
@@ -1318,7 +1323,7 @@ impl Default for SecretsRule {
 
 impl Default for GithubRule {
     fn default() -> Self {
-        GithubRule { comment: true, status: true, deployment: true, screenshot: false, baseline: true, pages: Vec::new(), hide: Vec::new(), budget: Budget::default(), visual_threshold: 0.0, widths: Vec::new(), openapi: None, endpoints: Vec::new(), states: Vec::new(), browsers: Vec::new(), storybook: None, story_runs: 1, modes: Vec::new(), login: None }
+        GithubRule { comment: true, status: true, deployment: true, screenshot: false, baseline: true, pages: Vec::new(), hide: Vec::new(), budget: Budget::default(), visual_threshold: 0.0, widths: Vec::new(), openapi: None, endpoints: Vec::new(), states: Vec::new(), browsers: Vec::new(), flow_browsers: Vec::new(), storybook: None, story_runs: 1, modes: Vec::new(), login: None }
     }
 }
 
@@ -1652,6 +1657,10 @@ impl Settings {
         let br = &self.github.browsers;
         if br.iter().enumerate().any(|(i, b)| !BROWSERS.contains(&b.as_str()) || br[..i].contains(b)) {
             return bad(format!("github.browsers: some of {}, each once (Chromium always takes the screenshot)", BROWSERS.join(", ")));
+        }
+        let fb = &self.github.flow_browsers;
+        if fb.iter().enumerate().any(|(i, b)| !crate::flows::FLOW_BROWSERS.contains(&b.as_str()) || fb[..i].contains(b)) {
+            return bad(format!("github.flow_browsers: some of {}, each once (Chromium always replays the flows)", crate::flows::FLOW_BROWSERS.join(", ")));
         }
         let modes = &self.github.modes;
         if modes.len() > 3 || modes.iter().enumerate().any(|(i, m)| !m.ok() || modes[..i].iter().any(|n| n.name == m.name)) {

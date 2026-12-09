@@ -720,7 +720,7 @@ function IndicesTab({ cluster, samples, onSamples, onOpenConsole, onManageKeys, 
                             e.stopPropagation();
                             setSelected(r.index === selected ? null : r.index);
                           }}
-                          className="max-w-full truncate text-left hover:underline"
+                          className="min-h-6 max-w-full truncate text-left hover:underline"
                         >
                           {r.index}
                         </button>

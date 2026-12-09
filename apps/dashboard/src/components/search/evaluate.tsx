@@ -195,7 +195,7 @@ export function EvaluatePanel({ cluster }: { cluster: SearchCluster }) {
             </span>
             {!list && (
               <span className="flex gap-2">
-                <button type="button" className="text-subtle hover:text-fg" onClick={() => setJudgments(SAMPLE)}>
+                <button type="button" className="min-h-6 text-subtle hover:text-fg" onClick={() => setJudgments(SAMPLE)}>
                   Example
                 </button>
                 <label className="cursor-pointer text-subtle hover:text-fg">

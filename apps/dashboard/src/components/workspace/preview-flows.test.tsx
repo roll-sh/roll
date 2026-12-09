@@ -88,9 +88,9 @@ it("shows where a flow failed, and adds a check after a step", async () => {
   expect(previewsApi.updateFlow).toHaveBeenCalledWith("prj_1", "pvf_1", { steps: [{ click: "#add" }, { path: "/orders" }, "shot"], version: 1 });
 });
 
-/** A change's flows say which failed (the change's, red), which fail the same way on main
- * (broken there, holding nothing) and which passed only on a second try (flaky, holding nothing);
- * all passing says nothing. */
+/** A change's flows say which failed (the change's, red), in which engine when not Chromium,
+ * which fail the same way on main (broken there, holding nothing) and which passed only on a
+ * second try (flaky, holding nothing); all passing says nothing. */
 it("tells a change's failed flow from one broken on main", () => {
   const { rerender } = render(
     <FlowResults
@@ -101,6 +101,7 @@ it("tells a change's failed flow from one broken on main", () => {
         { name: "signup", state: "passed" },
         { name: "cart", state: "flaky", retried: "step 2: its 20 s were up", steady_on_main: 7 },
         { name: "pay", state: "failed", step: 2, why: "its 20 s were up", retried: "step 2: its 20 s were up" },
+        { name: "checkout", engine: "firefox", state: "failed", step: 1, why: "click #add: nothing matched" },
       ]}
     />,
   );
@@ -110,6 +111,7 @@ it("tells a change's failed flow from one broken on main", () => {
   expect(lines[2]).toHaveTextContent("signup flow passed");
   expect(lines[3]).toHaveTextContent("cart flow passed on its second try, so it's flaky and holds nothing (its first try failed on timing at step 2: its 20 s were up); main's last 7 runs of these steps never needed a second, so this change may have made it slower");
   expect(lines[4]).toHaveTextContent("pay flow failed twice at step 2: its 20 s were up");
+  expect(lines[5]).toHaveTextContent("checkout flow in Firefox failed at step 1: click #add: nothing matched");
   rerender(<FlowResults branch="main" flows={[{ name: "signup", state: "passed" }]} />);
   expect(screen.queryByRole("list", { name: "Flows" })).toBeNull();
 });
