@@ -40,4 +40,11 @@ SET work_mem = '220kB';
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT k % 7, sum(f) FROM a361g_t WHERE id <= 3000 GROUP BY 1;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT k % 7, sum(f) FROM a361g_t WHERE id <= 3800 GROUP BY 1;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT k % 7, sum(f) FROM a361g_t WHERE id <= 4400 GROUP BY 1;
+-- The same without EXPLAIN (the grouping's other pre-sort): each group's rows in the order the sort leaves
+-- them, a quicksort's at 3,800 rows and a merge's at 4,400.
+SELECT k % 7, sum(f) FROM a361g_t WHERE id <= 3800 GROUP BY 1;
+SELECT k % 7, sum(f) FROM a361g_t WHERE id <= 4400 GROUP BY 1;
+SELECT k % 7, md5(string_agg(f::text, ',')) FROM a361g_t WHERE id <= 3800 GROUP BY 1;
+SELECT k % 7, md5(string_agg(f::text, ',')) FROM a361g_t WHERE id <= 4400 GROUP BY 1;
+SELECT k % 7, sum(f), md5(string_agg(id::text, ',')) FROM a361g_t WHERE id <= 3800 GROUP BY 1;
 DROP TABLE a361g_t;

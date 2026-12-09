@@ -9920,7 +9920,8 @@ What changed:
   on a serial scan of such a table takes the serial path; counts and integer sums keep the
   batch path. An UPDATE's or DELETE's scan reads as stored (their rows' order isn't seen;
   a second UPDATE's new versions are placed in key order, not PostgreSQL's heap order).
-  ctid past the model is still the key's hash.
+  ctid past the model is still the key's hash. (Since then (estkeep, agent 241): the
+  estimate's TID, as PostgreSQL 18.6 gives it; checked 2026-12-09, agent 351.)
 - With workers, chunks are read as stored and their parts merged in chunk order: the result
   is the same from run to run, the key-order sum (`count(*), sum(c)`: 54035714.28571466 in
   three runs), where PostgreSQL's own parallel float sums vary with the workers' timing
@@ -9997,7 +9998,9 @@ Left:
 4. The summaries and places live in memory: after a restart a big table's btrees are their
    last measure again (until CREATE INDEX / REINDEX), and its heap order state starts as
    `Unplaced` (rows as stored). Keeping them would need a record like the kept models'
-   (`kept`), written at close.
+   (`kept`), written at close. (Done: `estkeep` keeps the places, fill and fresh pages and the
+   btrees' leaves with every commit (round 9, agent 241); the pages updates changed
+   (`estpages`) are kept at a clean close since cand/a351-40.)
 5. Inner pages are estimated from the leaf count (one page off at 5,000 leaves).
 6. The write cost (measured: the bulk UPDATE +9.4% user instructions): per index entry the
    key's encoding and tuple size, the leaf's search (a hint for keys in order) and per moved
@@ -10005,7 +10008,7 @@ Left:
    placed in key order (PostgreSQL's in heap order): giving it heap order would cost the
    heap-order merge on every big UPDATE.
 7. ctid past the model: the estimate's TIDs could be shown (`estimated_rank` gives them) for
-   the system column.
+   the system column. (Done: they are; 18.6's ctids before and after restarts, 2026-12-09.)
 
 ## Planner round 9 (agent 155)
 
@@ -10637,6 +10640,100 @@ and confirm on PGO:
 
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
+
+## Tables past the model: the pages updates changed kept across a clean restart; HOT by datum (agent 351)
+
+`cand/a351-41b`: two code commits, the tests' commit and this section, on origin's `e0c398a28c`. (cand/a351-41 failed two `big_tables` crash tests in its train: below, under Left.) BENCH "The pages
+updates past the model changed, kept across a clean restart" has the runs.
+
+**What a table past the model (≈400,000 versions) still did differently, probed.**
+`~/.cache/a351/probes/pastmodel.sh`, 20,000 rows with the limit at 5,000, against PostgreSQL 18.6:
+- **Its rows' places, ctids and btree sizes survive restarts already.** `estkeep` (round 9, agent
+  241) keeps them with every commit. Rows written before a restart keep 18.6's scan order and
+  ctids across it. (The lines saying otherwise in "Size models, round 8" are corrected below.)
+- **The pages updates changed did not** (`estpages::Record`, agent 331: each page's free space,
+  line pointers, LP_DEAD and the dead versions not pruned yet, and updated rows' newest pages).
+  - The record is in memory only, so after a restart every page reads as loaded with no room.
+  - An update whose old page a prune would make room on went to the end: ids 70 / 140 / 350
+    at (313,56) / (313,57) / (313,60), where 18.6 puts them at (1,66) / (2,66) / (307,66).
+  - The next INSERT followed: (318,16) against (314,47).
+  - So did the scan's tail (`19320,19390,…` against `16800,17150,…`).
+  - Without a restart roll matched 18.6 exactly.
+- **EXPLAIN's `Heap Fetches` after VACUUM, and `idx_tup_fetch`, still differ** (1,999 against 0).
+  That's the next item, not this one.
+
+**What changed (1): the record kept across a clean close** (`estpages::encode` / `decode`,
+`kept::persist` / `kept::open`).
+- **Written:** with the kept models, in the same commit, before the marker (key `0x2b`). It
+  holds the occupied page and row slots by position (a slot's set is by its hash) and the free
+  space maps. Then come an FNV-1a hash and a version byte; the whole is zstd-compressed.
+- **Read:** at open, only when the marker is there. It's deleted then with the marker, so it's
+  used once. After a crash (no marker), a torn or damaged record (the hash), or another version,
+  the record starts empty as before. Unlogged relations reset at open are forgotten from it.
+- **Size:**
+  - in memory, as before: the fixed record (16,384 page slots of 48 bytes, 32,768 row slots of
+    8, about 1 MiB a database), allocated by the first update past the model;
+  - on disk at a close: 327 KB for TPC-B at scale 32 after 480,000 transactions (two closes:
+    327,109 and 327,204 bytes).
+
+**What changed (2): an update is HOT only when every indexed column keeps the same datum.** Found
+by agent 352.
+- The model's HOT test (`sizing::same`, through `columns_unchanged`) fell back, past its fast
+  path for the common types, to the index key's encoding. That compares values: numeric's key
+  trims trailing zeros, and float's makes -0 and 0 one.
+- PostgreSQL 18.6's `heap_update` compares the stored images (HeapDetermineColumnsInfo,
+  `datumIsEqual`). So an update from 1.0 to 1.0000, or from 0 to -0, is not HOT: its new index
+  entry is under its new TID, last in the equal keys' run, and `n_tup_hot_upd` doesn't count it.
+- It compares the stored row's encoding now, as `dml::same_image` does.
+- Text was already compared byte for byte, so nondeterministic collations decide as 18.6 does.
+  The integer, date and timestamp fast paths are unchanged.
+
+**Tests** (PostgreSQL 18.6):
+- `models_kept::pages_past_the_model_kept_across_a_clean_restart`: the probe's statements, with
+  18.6's ctids and scan tail after a clean restart, and today's after a crash.
+- `estpages::tests::kept_record_round_trips_and_refuses_damage`: a byte changed in the
+  compressed bytes or under the hash, a truncated record, or an empty one gives none.
+- Golden `a351_hot_image`:
+  - numeric 1.0 / 1.00 / 1.000, then 1.0000, and the same datum written again (HOT);
+  - float 0 → -0 and 0 → 0;
+  - each equal keys' run read as one value (the harness sorts an unordered result's rows):
+    18.6 gives `2=1.00 3=1.000 1=1.0000` and `2=0 3=0 1=-0`, origin gave `1, 2, 3`;
+  - `n_tup_hot_upd`: 1 of 2 for each table; origin counted 2.
+
+**Results:** level; BENCH has the runs.
+- **TPC-B-like, 32 clients, 480,000 seeded:** connection threads b38 264,404 / 271,424, n74
+  263,602 / 263,471; the flush thread 29.9k / 30.6k against 29.7k / 29.5k.
+  - A first pair had n74 at 2.0-2.4 foreign cores against b38's 1.3-1.5 (n74 +3k, its flush
+    +4.6k). The one re-run, at even load, reads level.
+- **The bulk script:** every step level.
+- The HOT change touches only updates whose indexed columns aren't of the fast-path kinds;
+  TPC-B's and the bulk script's are.
+
+Verification:
+- `models_kept` 10 of 10, the estpages unit test, the whole golden suite (golden, golden_wire,
+  golden_shuffled), `heap_order_scan`, `crash_ctids`, `pk_clustered`;
+- `crash_random power_cut_at_every_point`: ok;
+- crash-binary against n74: seeds 1-3, `--power drop` 1-3 and `--power keep --set
+  synchronous_commit=off` 1-3, all ok.
+
+**Left** (HANDOFF "Size models, round 8"'s items, still open):
+- **after a crash the pages record starts empty.** It is written only at a clean close, so an
+  update after a crash, where a prune made room on its own page, still goes to another page
+  where 18.6, whose pages survive the crash, keeps it. `big_tables`' crash tests
+  (`sizes_and_heap_order_past_the_model`, `change_records_restored_after_a_crash`) compare a
+  crash's UPDATE with a clean restart's without the record (`kept::with_kept_pages_dropped`), and
+  the clean restart's with an engine that never restarted. The fix is a record kept with every
+  commit (the next item);
+- writes into space a VACUUM freed past the model stay unplaced;
+- a second UPDATE's versions are placed in key order;
+- the page record's 16,384 pages are short of a big table's pages;
+- SSI's page and index predicate locks past the model;
+- `Heap Fetches` / `idx_tup_fetch` after VACUUM, which is next.
+
+**Lines replaced** (for the push guard):
+- in `exec/sizing.rs`, `same`'s fallback and its comment (2026-10-20, 2026-11-04);
+- in `exec/sizing/estpages.rs`, its "In memory only" doc line (agent 331's, 2026-11-26);
+- HANDOFF's stale lines, which get notes appended.
 
 ## The flush thread: fewer compactions by letting L0's merge go further, probed and dropped (agent 351)
 
@@ -28310,6 +28407,10 @@ Tests:
   each round and once between a commit's inserts and its trims (`BETWEEN_INSERT_AND_TRIM`); 600
   versions of 200 keys trimmed once and never searched again; the flushed L0 file's entries equal to
   those of a run that prunes by searching (`PLAIN_TRIMS`); every value freed once the store drops.
+  Both runs must make the same trims: the reader scans under the held list's lock (a released
+  snapshot isn't read on, since a scan's slot holds the gc horizon back as a pin does) and the store
+  runs no background flush or compaction. Before that, a checked-build train run under load kept one
+  more version of each of the tail's 200 keys in one run (1,022 entries against 822; cand/a352-24).
 - `vendor/crossbeam-skiplist/tests/roll.rs`: eight threads marking at every height, removing with a
   search and reading through `RefRange`, `iter` and `lower_bound`; a tail trimmed once, iterated; every
   survivor read back, every value freed with the list's own `Collector` dropped. It fails with 0.1.3's
@@ -30464,6 +30565,87 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
 
+## Joins under count(*), stage 1: a hash join whose rows nothing above reads makes them of no columns (agent 360)
+
+BENCH "Joins under count(*), stage 1" has the tables. Measured on origin `717eedf7dc`, handed in as `cand/a360-18` on
+`e0c398a28c`. Between them landed agent 361's sorted DISTINCT and set-operation collations (`sort_rows_by`,
+`UniqueNode::of`) and its index orders under a key's own collation, agent 362's rounds 37 and 38, agent 356's format
+5 Step 2c and agent 351's L0 and hot-key work; none of them changes `HashJoinNode`. It follows "Joins under count(*)" below (`cand/a360-17`), whose Left item (ii) it
+is the first stage of.
+
+**The cost.** After a360-17, `count(*)` over agent 361's chain of nine joins still spent ~42% of its 620 M a statement on
+the top join's rows: `pipe::joined` 30% making a row of 21 slots for each of its 294,738 rows (the unread ones NULL,
+`keep`), Value drops 12% dropping them again above. Nothing above the top join reads a column of it (a360-17 gave the
+count's projection no outputs), so its `keep` reads none of them.
+
+**What changed** (`exec/nodes.rs`: `reads_none`, `HashJoinNode::none`).
+
+- `HashJoinNode::new` asks `reads_none` of the `keep` `join_keep` made, once: a `keep` that reads no column. The
+  join's candidate loop (`step`) reads the flag into a local before it, and emits an empty row for each candidate it
+  joins, where it made a row of `nleft + nright` NULLs.
+- A `keep` reads no column only when nothing above reads the join and its condition reads none (`join_keep` adds the
+  condition's columns), so the condition, when there is one, never reads an empty row's slots. An upper join always
+  reads its keys of its input, so only a top join under a count is taken.
+- Nothing else changes: `pipe.rs` is as before, so a parallel scan's pipeline stages make their rows as they did (a
+  pipeline's last stage hands a count(*) above its rows unmade, `Joined::Pair`, so it had nothing to save).
+
+**Rows of no columns, checked above a join** (the coordinator's list). One join can give both widths: an outer join's
+unmatched outer rows are made elsewhere (NULLs added to the outer row). Nothing above a join a count reads compares a
+row's width on a path such a row reaches:
+
+- `Narrow::shrink` (`debug_assert_eq!(r.len(), self.width)`, then indexes its kept columns) narrows only a full sort's
+  held rows and a hash join's inner rows. Both read columns of those rows (the sort's keys, the hash keys), so the join
+  below them has a `keep` with a column in it. Under storage format 5, agent 356's Step 2c sends a projecting build side
+  `Msg::Flat` rows that never reach `shrink` (agent 356 confirmed).
+- The aggregation (`exec/agg.rs`, `exec/partial.rs`) compares only its own states' widths; count(*) reads no column.
+- Limit passes rows through. Gather and Gather Merge are EXPLAIN-only; workers hand rows over as `Vec<Value>`.
+- `Copies::fits` compares a pipeline stage's outer row's width: unchanged (pipe.rs is as before).
+- No other `debug_assert` / `assert` on a row's `len()` in `exec/` outside tests.
+
+**Tests.** Golden `a360_join_rows_none`, recorded from PostgreSQL 18.6, run by the quick-check on the checked build
+(`QC_CHECKED=1`): count(*) over chains of inner, left, full and right joins (rows of both widths from one join), a
+condition beyond the keys, semi- and anti-joins, a nested loop, a FILTER and a constant group, and counts over joins
+under a Gather (forced parallel: 2 workers, leader not participating) with the two-table join's EXPLAIN. The
+three-table join under a Gather is a count only: 18.6 puts the 60-row table under a Parallel Hash where roll has a
+Hash (results equal; told to agent 361, the planner's).
+
+**The forms** (each against its own base; BENCH has them):
+
+- **Stage 1**, `keep` tested in `pipe.rs`'s row-making functions for each joined row: the chain of nine -44.5%, but
+  TPC-H q07 +0.27% / +0.43% and q08 +0.31% / +0.33% (serial / parallel tree), the same in every pass: the test made
+  for each row, ahead of the pipeline's copies (q07's profile leans to `Lookup::emit`, which makes its rows through
+  them).
+- **Stage 1b**, the test made once (the node's flag, and a flag on a pipeline's `Copies`): the chain of nine -49.0%,
+  q07 and q08 level, but q10 +0.29% / +0.27%: the per-row flag test in the copies (scan workers +9 M a statement,
+  exact per thread) and the field read in the candidate loop (session +4 M).
+- **Stage 1c**, the hand-in: the node's flag only, read once before the loop. A first measurement of Stage 1b against
+  a360-17's own base was confounded by a360-16 (landed between them; q07 -1.98% was its) and was stopped and re-run
+  against `717eedf7dc`.
+
+**Measured** (plain dist builds, alternated in both orders; hashes equal in every pass):
+
+- **Agent 361's probes:** the chain of nine 619.2 -> 316.0 M a statement (-49.0%; 2.70x -> 1.38x PostgreSQL 18.6), of
+  twelve 3,757.6 -> 1,350.1 M (-64.1%; 3.12x -> 1.12x), a snowflake of seven -5.4% (2.94x -> 2.78x), the stars level.
+  With a360-17, the chain of nine is 1,332.9 -> 316.0 M since that round (5.8x -> 1.38x), of twelve 9,672.6 ->
+  1,350.1 M (8.0x -> 1.12x).
+- **The 22:** level on both trees (-0.00% serial; on the parallel tree level without a base pass that ran q12 in
+  4,457 M against its 5,705-5,709 M, the same result). q10 +0.01% / -0.03%, q07 -0.06% / +0.00%.
+- **q11** +0.38% on the serial passes and +0.35% on its 5-run windows (one window 483.4 M, the other 480.2 M against
+  the base's 480.0 / 480.2 M), -0.06% on the parallel tree's: its plan has no hash join (Lookup::multi_get leads it,
+  no `HashJoinNode::step` sample in 100 runs, where the session thread is 0.470 -> 0.464 G, -1.3%), so Stage 1c's
+  code isn't in it. Its spread is the code's layout (the base's own passes 479.3-481.1 M).
+- **TPC-B** (T8): pairs by order +0.7% and -2.4% (the plan mix: BENCH's TPC-B notes), the mean -0.7%.
+- **Checks:** `crash-binary.py` seeds 1-3 and `--power drop` seed 1 against c22c: ok. `quick-check.sh` with
+  `QC_CHECKED=1` on this head (the golden on the checked build): see the hand-in report.
+
+**Left.**
+
+- **Stage 2, joined rows of only their kept columns at every join level** (the coordinator asked for the design note
+  first). The lower joins of a chain still make rows of all their columns, NULL where unread: a row-layout change in
+  `exec/pipe.rs` and the join nodes, every parent's expressions renumbered through a column map at open (as
+  `narrow_agg` renumbers an aggregate's), pipeline stages and kernels compiled on column places with them.
+- **A batched hash join's probe in the scan's workers** (round 35's Left).
+
 ## Joins under count(*): an aggregate reading none of its projection's columns reads rows of none (agent 360)
 
 BENCH "Joins under count(*)" has the tables. Measured on origin `c889303f2a`, handed in as `cand/a360-17` on
@@ -31600,6 +31782,106 @@ build side first: no query was found that makes it so, and no test covers the or
 part's processes each run once were not measured on PostgreSQL and are not counted a process;
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
+
+## Sorts and groupings, round 39: min / max over a string in the batch path; a serial scan's min / max after an UPDATE (`cand/a362-32`, agent 362)
+
+`cand/a362-32`: one code commit and this section; BENCH "Sorts and groupings, round 39" has
+the tables. Round 38's first lever: a scan stays in batches when it has a min / max over a
+string. It was sized as a reading day in `Pre` and vector.rs; it took an hour, because the
+batch path had min / max already and only refused strings.
+
+**What was there.** `vector::AggPlan::compile` made a min / max (`Partial::Best`) a batch
+argument (`AggArg::Best`) only over an int2, int4, int8, date or float column, and gave up
+the whole plan for any other: the scan then went to the row path with all its aggregates
+(the wide scan's `sum(c37), count(c50)`, 0.36 G in batches, 0.62 G beside a `max(c2)` over
+text). For those types `partial::best_rows` finds each group's best row of a batch in the
+typed column and `run_commit` makes one value a group a batch. A string column is decoded
+into a batch as byte ranges into the block's buffers (`ColData::Bytes`, what grouping keys
+read), and `Col::value` makes a text value of one.
+
+**What changed** (`exec/vector.rs`, `exec/partial.rs`; nothing in `parscan.rs`, `Pre` or
+`storage/cols.rs`).
+- `AggPlan::compile`: `Text | Varchar(_)` columns too. The arm's guards stay (`!keep_old &&
+  !bpchar`: a bpchar's min / max, whose equal values differ and whose first is kept, stays
+  on the row path), and a `Best` exists only for a min / max by the values' own order: a
+  string under a collation that doesn't sort by bytes, a column's or the database's
+  default, has an ordering operator and is not aggregated in parts at all.
+- `Partials::batch_run`: a `Bytes` column allowed for a `Best`.
+- `best_rows`: one more arm, two rows' bytes compared where they lie, by the `pick` loop and
+  tie rule of the typed columns (a later equal row replaces: equal strings are the same
+  bytes). It takes the batch and the column's index now: see the cost below.
+- Rows a batch can't take go to the row path as for every batched aggregate, where round
+  38's in-place comparison serves them. A column added after the rows were stored is not in
+  a batch, and an aggregate over it sends its rows one by one as before.
+
+**Storage format 5.** The batch is built by `decode_lazy*` there (agent 356's), from a
+column block's two string layouts; whether every `Bytes` range is one slice of one buffer
+was not known to either of us, so the test runs under `ROLL_COLBLOCKS=1` too (a column of
+six values, one of ten thousand, NULLs, a column added after the blocks): it passes.
+
+**A serial scan's min / max over a table whose rows aren't in key order: found here,
+fixed in `cand/a362-33`.** These numbers are for tables loaded once and not changed since.
+An UPDATE or a DELETE puts rows out of key order, and so do INSERTs of rows of different
+widths (later rows go into earlier pages' free space). Writing the test, a min / max took no
+batch at all once the table had seen an UPDATE or a DELETE, an integer's as much as a
+string's, while `count(*), sum(n)` kept its batches. Two gates meet: `AggNode::
+parts_unordered` counted no min / max as exact whatever the rows' order ("which keep one of
+equal values": true of a float's 0 and -0, a numeric's 1.0 and 1.00, a bpchar; not of an
+integer, a date or a string by its bytes), and `ScanNode::start_parallel` refuses a serial
+aggregating scan its parts when the table is past the model's size, its rows are out of key
+order (`sizing::EstOrder::Placed`, which one UPDATE makes them) and the spec isn't
+unordered, so a float sum sees PostgreSQL's heap order. The rows then go through `next` one
+at a time. Over 1M rows with workers off: `max(a), min(a)` 53 ms before one `UPDATE ..
+WHERE id = 500000` and 683 ms after; `max(b), min(b)` 79 and 650; `count(*), sum(a)` 48
+and 48; with two workers 24 and 18 (a parallel plan is not refused). `cand/a362-33` makes a
+min / max over a type whose equal values are identical unordered.
+
+**Checks.** `tests/parallel_scan.rs::text_min_max_in_batches`: whole batches asserted
+(`RUN_ROWS`) for min / max over a text of few values, a varchar of many, a column with a
+third NULLs, beside a sum and a count; results against the row path (`without_vectors`) and
+the serial plan, plain, grouped, filtered, over a column added with a default, before and
+after an UPDATE and a DELETE; a char(4) as the control that stays on the row path. Both storage formats.
+Unit test `vector::tests::a_batch_takes_a_min_max_over_strings_but_not_bpchar`: `AggPlan::
+compile` gives a batch argument over an int4, date, text or varchar column, and no plan for
+a bpchar column or a state that keeps the first of equal values. `tests/locale/minmax_batches.sql`, recorded from
+PostgreSQL 18.6: the statements in a database whose default collation is ICU (min / max
+follow the collation: `Zed` and `a`, where the bytes give `cherry` and `Apple`; a column
+COLLATE "C" there by bytes) and in a C database (an ICU column there by its collation).
+Golden `a362_minmax_text` unchanged. Checked quick-check on `8d9e142c6c` (this
+code on `cand/a362-31`'s tip, before the unit test), compiled in its own run (1153 s): all
+ok (474 tests in 13 binaries, the same under `verify-checked`, regress 51148/51150 with none
+newly differing, isolation 1647/1648, pg_dump 14609). On the commit replayed onto origin
+`817aad1e89`, not quick-checked again: the unit test, the batch test in both formats, the
+golden and the locale test pass; `partial.rs` is the quick-checked file, `vector.rs` gained
+its test module. Mutants: two strings compared the other way round; by their lengths; read
+from the batch's first buffer always; a string column refused by the batch: each failing
+the batch test. A bpchar column taken by the batch: failing the unit test. It had passed
+the batch test, whose bpchar control was a char(4), every value padded to one length. An
+unbounded bpchar column added to that test's table to show it turned the batches off for
+the whole table, columns it had nothing to do with: rows of two widths loaded by four
+INSERTs, later ones put in earlier pages' free space, the heap's order no longer the keys'
+(the gate below, with no UPDATE at all). The rule is tested where it is decided instead.
+
+**Measured** (BENCH; plain dist b45 = `cand/a362-31`'s tip against n46). The wide scan
+0.6250 -> 0.3821 G (-38.9%; PostgreSQL 0.559, pgrust 0.331; 0.923 before round 38 and agent
+356's walk), `max(b), min(b)` over 1M rows -64.9%, `sum(a), count(c), max(b)` -74.5%, the
+same filtered -51.7% (the batch takes the filter too); grouped by a computed key (`a %
+1000`: the row path's, the batch plan wants plain key columns) +0.02%; text sort and the
+100,000 groups level; TPC-H SF1's 22 65.147 -> 65.154 G (+0.01%) with every hash equal.
+**A text-key grouping that calls none of this** read +0.24% with `best_rows` given the
+batch's buffers as one more argument (n45), and -0.46% with the batch and the column's
+index (n46): only three functions differ between the base's binary and n45's (`AggPlan::
+compile`, `best_rows`, and `Partials::batch_run`, 27 kB with its steps inlined, +171
+bytes), so it is `batch_run`'s code as the compiler lays it out, 2 instructions a row
+either way.
+
+**Left.**
+- `cand/a362-33`, above.
+- A grouping by a computed key with a min / max stays on the row path (`AggPlan` takes
+  plain key columns): the grouped cells didn't move.
+- bpchar's min / max in batches (trim and keep the first), and a min / max over a column
+  added after the rows (`missing`'s default as a batch column).
+- `Partials::row` in one pass; q1's `pack_bytes1` and the walk in `Pre::decode` (round 38).
 
 ## Sorts and groupings, round 38: the row path told of min / max's strings and count's columns in place; the wide scan and q1 by their parts (`cand/a362-31`, agent 362)
 
@@ -34625,6 +34907,15 @@ moved since the last table (q05 2.141 -> 1.894 G, q04 1.109 -> 0.958 G, q06 3.30
 plain dist, with 352's `Block::run_wanted` and 358's files passed by their relations; both are
 format 4's alone), format 5 not.
 
+**`cand/a356-11`** (plain dist, **r33** on `8a3f298f87`; option (B), with the rewrite writing columns,
+`cand/a356-9`'s behaviour, as the other column): with the rewrite writing rows, format 5's DELETE is
++0.1% against format 4 (+16.9% before), VACUUM +0.1% (+4.8%), ANALYZE 0.0% (+5.9%), and the reads
+after the DELETE level with format 4 (were `count_after` -23.2%, the sums -19%, the `count(*)` steps
+-4.2%) until a compaction re-encodes the table, which for a table only read afterwards is never
+(see the section: (B)'s price); the 22 -11.8%. **Still worse with format 5:
+INSERT ... SELECT +0.3%, q05 +0.6%, q16 +0.1%, q18 +0.1%;** the load, OLTP and TPC-B-like still to
+be measured again on the shipped build. The default stays off.
+
 **`cand/a356-10`** (plain dist, **r32**): format 5's DELETE -0.4% and VACUUM -1.0% (the encoder's
 check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALYZE +8.2%, the rest as
 `cand/a356-9` below. The default stays off.
@@ -34744,6 +35035,125 @@ not measured again). The default stays off: nothing measured may be worse with f
 DELETE -8.9%, VACUUM -2.5%, ANALYZE -2.0%, the `count(*)` steps -5.2%, `count_after` -3.1%, the
 other reads after the DELETE -3.4%; the load -0.8%. What is left, by cause, is in its section
 ("Left").
+
+## Storage format 5: a bulk DELETE's rewrite writes rows, and the table's first column encode waits for its next compaction (`cand/a356-11`, agent 356)
+
+**Replayed onto origin `c0ec2c4d22` and approved (2026-12-09, `cand/a356-11b`).** The coordinator
+approved (B), the user having delegated the decision. Under (B) a table a bulk DELETE rewrote reads
+as format 4 does until its next compaction, so format 5 never lands below format 4 there: the gain
+is deferred, not lost. The code commit applied unchanged; agent 351's L0 files with LZ4 since don't
+touch it (L0's writers are `plain_blocks`). Measured again, plain dist **h27** (`c0ec2c4d22`) against
+**r51** (`a638b2c861`), gate2's bulk script, two alternating pairs, exact counts (BENCH "Storage
+format 5, cand/a356-11b"):
+- Format 5's DELETE **-15.32%** in both pairs (4.302 -> 3.643 G): against format 4's 3.637 G, +0.15%.
+- After it, until a compaction, the steps read rows as format 4's do: VACUUM 1.197 -> 1.305 G,
+  `count_after` 0.216 -> 0.263, the sums 0.209 -> 0.240, the `count(*)` steps 0.128 -> 0.077. Each
+  is now format 4's within 0.2%.
+- Format 4 is level: every step within 0.2%, except `update_half`'s first pair +0.36% (its second
+  -0.02%). The 22 are level both ways.
+- Found on the way, for the flip table: on this origin format 5's `count(*)` steps over column
+  blocks are 0.128 G against format 4's 0.077 (+66%). Format 4's fell from 0.130 G since
+  2026-12-07 and format 5's didn't; still to be traced.
+
+The rest of this section is as handed in on 2026-12-05.
+
+Measured on origin's `8a3f298f87` (`cand/a356-9` in); handed in rebased onto `643b19381a`
+(`cand/a356-10` landed, then agent 351's "Bulk writes, round 38" and agent 352's block index). Only
+`storage/sst.rs` changed under it, which this patch doesn't touch; the patch applied as it was. Builds, plain dist: **h14** that head (the
+rewrite writes column blocks, `cand/a356-9`'s behaviour), **r33** this candidate on it
+(`f4d4dc07b6`). BENCH "Storage format 5, cand/a356-11" has every cell. This is the coordinator's
+option (B); (A), the encoder's own work, goes on as separate candidates, and (C) is below.
+
+**Why.** A table loaded by `COPY` sits in linked runs of plain blocks; nothing re-encodes it
+before a bulk DELETE. The DELETE's rewrite is then the first time its rows are encoded as columns.
+For the bulk script's 750,000 rows that is about 0.6 G instructions in the statement's window (the
+rewrite's thread: `encode_in`, its round-trip check, `put_ints`), and it made format 5's DELETE
++16.9% against format 4. The statement's own thread is level between the formats.
+
+**What changed.** Under format 5 too, `Store::rewrite_writer` writes LZ4 blocks of rows, on
+purpose, documented at that line. The table becomes column blocks when a compaction next takes
+its file. `SstWriter::colblocks` still accepts an LZ4 or uncompressed L1 writer (`cand/a356-9`);
+the rewrite just doesn't ask. Format 4 is unchanged.
+
+**Measured** (r33 against h14, two alternating pairs; format 4 from the same binaries):
+
+| step (G) | format 4 | format 5, rewrite writes columns (h14) | vs format 4 | format 5, rewrite writes rows (r33) | vs format 4 |
+|---|---|---|---|---|---|
+| DELETE | 3.898 | 4.556 | +16.9% | 3.904 | +0.1% |
+| VACUUM | 1.329 | 1.393 | +4.8% | 1.330 | +0.1% |
+| ANALYZE | 0.417 | 0.441 | +5.9% | 0.417 | 0.0% |
+| `count_after` | 0.287 | 0.220 | -23.2% | 0.287 | 0.0% |
+| `seq_count` | 0.134 | 0.129 | -4.2% | 0.134 | 0.0% |
+| `seq_sum` | 0.264 | 0.214 | -18.9% | 0.264 | 0.0% |
+| `count_star` | 0.134 | 0.129 | -4.2% | 0.134 | 0.0% |
+| `sum_a` | 0.263 | 0.213 | -19.0% | 0.263 | 0.0% |
+| INSERT ... SELECT | 4.298 | 4.309 | +0.3% | 4.309 | +0.3% |
+| TPC-H, the 22 | 67.86 | 59.86 | -11.8% | 59.86 | -11.8% |
+| reads after a compaction re-encoded the table: stand-in, the rewrite's own column blocks (LZ4, no dictionary) for a compaction's (zstd with a dictionary) | | as the h14 column | | as the h14 column, once a compaction reaches the file (below) | |
+
+- Format 5, r33 against h14: DELETE -14.3 / -14.3%, VACUUM -4.6 / -4.6%, ANALYZE -5.5 / -5.5%;
+  the reads right after the DELETE give up their column gains (`count_after` +30.2%, the sums
+  +23.4%, the `count(*)` steps +4.4%); TPC-H unchanged.
+- Switch off: the 22, the bulk steps and the reads within their spread.
+- The last row is a stand-in: the column blocks h14's rewrite writes (LZ4, no dictionary) for the
+  ones a compaction would write (zstd with a dictionary). In the bulk script nothing re-encodes the
+  table after the DELETE, so I couldn't measure a real compaction there. I tried, each with the table's manifest
+  after it:
+  - an UPDATE of 750 rows, of 2%, and four of 5%, each + CHECKPOINT: small commits stay in the
+    32 MB memtable, which CHECKPOINT doesn't flush; big ones go to L1 as linked runs;
+  - VACUUM FULL: wrote 145 MB to L0, and `seq_sum` went 0.23 -> 1.19 G.
+  An L1 file is compacted only once 4 L0 files pile up (`l0_compaction_trigger`) or by
+  `compact_within` under 1 MB. `ROLL_MEMTABLE_BYTES`, which quick-check sets, isn't read anywhere
+  anymore.
+
+**(B)'s price: "column blocks with the next compaction" may mean never.** Under (B) a table
+rewritten by a bulk DELETE stays in row blocks until an L1 compaction takes its file, and the code
+takes it only when all three hold (`Store::maybe_compact`, `l1_inputs`, `merge_l0`):
+- Writes reach the table's own key range through L0: small commits, flushed from the 32 MB
+  memtable. A bulk commit goes to L1 as a linked run and doesn't count, and neither do writes to
+  other tables (`l1_inputs` takes only the L1 files an L0 file holds a user key of).
+- 4 L0 files have piled up (`l0_compaction_trigger`), that is about 4 memtables (~128 MB) of
+  writes store-wide. Smaller L0 bytes are merged into L1 only by `compact_within`, which takes
+  L1 files under 1 MB (`target_file_bytes / 64`), never a table's 17 MB file.
+- L0's bytes reach half the bytes of the L1 files they would be merged with (`L0_MERGE_RATIO` 2).
+  Until then `merge_l0` merges L0 into one L0 file instead, so a big table needs about half its
+  own size in small writes to its rows before its file is taken.
+
+A table that is only read after its bulk DELETE (the bulk script's, a typical archive or report
+table) is never re-encoded: it keeps format 4's reads for good, and the column gains in the
+other column (`count_after` -23%, the sums -19%) don't come back. Neither VACUUM nor VACUUM FULL
+nor CHECKPOINT changes that (tried above). A table with steady small writes gets its column blocks
+back after roughly half its size in writes to it, and then the next L1 compaction. With the
+rewrite writing columns instead (`cand/a356-9`'s behaviour, the other column), the DELETE pays the
+encode once (+16.9% against format 4 here, less with (A)'s encoder candidates) and every read
+after it gains.
+
+**Test**: `storage::rewrite::tests::rewrite_takes_the_place_of_its_base`, with column blocks:
+- the rewrite's file is LZ4 blocks of rows, every block, with no dictionary;
+- then one compaction over it, table 11's zstd column blocks with a dictionary (clean blocks
+  copied) and plain files writes the table as column blocks;
+- every row and point reads as before it, and no LZ4 block is left in any output.
+
+**(C), not built**: re-encode a rewritten table's files at idle priority, so its column reads come
+back without the next writes. Whatever step's window it overlaps would pay for it (about 0.6 G per
+750,000 rows), and it needs an idle signal the store doesn't have yet.
+
+**Checks** on `f4d4dc07b6` (this code):
+- Quick-check (`QC_CHECKED=1`) with the switch off: 426 tests in 20 binaries, verify-checked,
+  regress, isolation, pg_dump, crash seeds 1-3 x 2.
+- Quick-check with the switch on (the diagnostic commit: 2,671 of 7,885 blocks written as column
+  blocks in regress): the same.
+- With the switch on, `disk_full`, the full-disk power cut with column blocks and the L0 merge's:
+  pass.
+- `tools/crash-binary.py --kinds rewrite` on r33 with `ROLL_COLBLOCKS=1`, seeds 1-5, each as a
+  crash, `--power drop` and `--power keep`: pass.
+- The rewrite tests and the storage unit tests, switch off and on: pass.
+
+On the commit rebased onto `643b19381a`, the all-targets check (`--features powerloss`) and the
+storage unit tests, switch off and on: pass.
+
+**Left** (format 4 against format 5 on r33): INSERT ... SELECT +0.3%, TPC-H q05 +0.6%, q16 +0.1%, q18 +0.1%; the load, OLTP
+and TPC-B-like to be measured again on the shipped build. The default stays off.
 
 ## Storage format 5: the encoder's round-trip check without its overhead; `rows_into` sizes its rows' headers in plain loops (`cand/a356-10`, agent 356)
 
@@ -37673,6 +38083,7 @@ Where it differs, and why:
   room (`bulk`'s first pass touched every tenth row of every page).
 - **After a restart** the record starts empty: a page is as loaded, its dead versions unknown,
   so 14 of 399 updates whose old page PostgreSQL's prune makes room on go to another page.
+  (Since cand/a351-40 it is kept across a clean restart; after a crash it still starts empty.)
 - Found on the way, not changed: **roll's pg_stat table counters start from 0 after a clean
   restart**, modelled or not; PostgreSQL keeps them (pgstat's shutdown file): 783 / 15 / 29
   after the restart probe, roll 384 / 15 / 28 (past the model) and 398 / 1 / 8 (modelled).

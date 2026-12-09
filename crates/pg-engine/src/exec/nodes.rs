@@ -8116,6 +8116,8 @@ struct HashJoinNode {
     rnorm: Vec<super::pipe::Norm>,
     /// The joined rows' columns anything reads, the condition's too (None: all).
     keep: Option<Box<[bool]>>,
+    /// `keep` reads none of them (`reads_none`, asked once): its rows are of no columns.
+    none: bool,
     /// Its probes run in a parallel scan's workers below (`pipe`): the level of its rows
     /// (`pipe::ALL`: not).
     level: u8,
@@ -8297,6 +8299,17 @@ fn whole_index_as_seq(p: &Arc<Plan>) -> Option<Arc<Plan>> {
     Some(Arc::new(Plan::Scan(Box::new(crate::sql::plan::ScanPlan { index: None, reverse: false, access: Access::Seq, ..(**sp).clone() }))))
 }
 
+/// Whether `keep` reads none of a joined row's columns (nothing above the join reads them: a
+/// count(*) over it). A hash join's rows are then of no columns, not a NULL for each, made and
+/// dropped again above: a chain of nine joins' top join made 21 for each of its 294,738 rows.
+/// Asked once, when the node is made (`HashJoinNode::none`). Asked of `keep` for each joined
+/// row it cost TPC-H q07 and q08 0.2-0.4%; a flag tested for each row in the pipeline's copies
+/// as well cost q10 0.3% (and bought nothing: a pipeline's last stage hands a count(*) its
+/// rows unmade).
+fn reads_none(keep: Option<&[bool]>) -> bool {
+    keep.is_some_and(|k| !k.contains(&true))
+}
+
 /// What a join's output needs copied: `need` and the columns its condition reads.
 fn join_keep(need: Option<&[bool]>, cond: Option<&Expr>, width: usize) -> Option<Box<[bool]>> {
     let mut k: Vec<bool> = need?.to_vec();
@@ -8325,8 +8338,10 @@ impl HashJoinNode {
         need: Option<&[bool]>,
     ) -> Self {
         let (lnorm, rnorm) = super::pipe::norms(&lkeys, &rkeys);
+        let keep = join_keep(need, cond.as_ref(), nleft + nright);
         HashJoinNode {
-            keep: join_keep(need, cond.as_ref(), nleft + nright),
+            none: reads_none(keep.as_deref()),
+            keep,
             above: need.map(|n| (nleft..nleft + nright).map(|i| n.get(i).copied().unwrap_or(false)).collect()),
             carried: meta.hash_carried.clone(),
             lnorm,
@@ -9370,10 +9385,17 @@ impl HashJoinNode {
             }
             let (l, span, i, matched) = self.cur.as_mut().unwrap();
             let t = self.table.as_ref().unwrap();
+            // (Read once: the loop writes `self.matched`, so a field read in it is read again for
+            // each candidate.)
+            let none = self.none;
             while *i < span.1 {
                 let j = t.cand(*span, *i);
                 *i += 1;
-                let combined = super::pipe::joined(l, t.inner(j), self.keep.as_deref(), 0);
+                // (Nothing above reads the joined row: one of no columns, `reads_none`.)
+                let combined = match none {
+                    true => Vec::new(),
+                    false => super::pipe::joined(l, t.inner(j), self.keep.as_deref(), 0),
+                };
                 if let Some(c) = &self.cond
                     && !eval_bool(c, &combined, ctx)?
                 {

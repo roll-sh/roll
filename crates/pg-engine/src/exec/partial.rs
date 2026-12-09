@@ -664,13 +664,18 @@ fn lane_sums64(acc: &mut [i128], nslots: usize, tmp: &mut Vec<i64>, slots: &[u32
     }
 }
 
-/// Each slot's best row of a batch for a min / max (`max`) of column `col` into `best` (by
+/// Each slot's best row of a batch for a min / max (`max`) of `b`'s column `c` into `best` (by
 /// slot and aggregate, `na` of them; this one `i`), by the row path's rule: a later row equal
 /// to the best replaces it. (Apart from `run_sums`: its loops are every aggregation's.)
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn best_rows(col: &crate::storage::cols::Col, max: bool, slots: &[u32], live: &[u32], na: usize, i: usize, best: &mut [u32]) {
+fn best_rows(b: &crate::storage::cols::ColBatch, c: usize, max: bool, slots: &[u32], live: &[u32], na: usize, i: usize, best: &mut [u32]) {
     use crate::storage::cols::ColData as D;
+    // (The column looked up here, the batch alone handed over: `batch_run`'s loops, every
+    // aggregation's, ran 2 instructions a row more when the call took the batch's buffers
+    // as one more argument.)
+    let col = b.cols[c].as_ref().expect("batch_run checked it");
+    let bufs = &b.bufs[..];
     #[allow(clippy::too_many_arguments)]
     fn pick<T: Copy>(v: &[T], cmp: impl Fn(T, T) -> Ordering, nulls: &[bool], max: bool, slots: &[u32], live: &[u32], na: usize, i: usize, best: &mut [u32]) {
         for (&s, &r) in slots.iter().zip(live) {
@@ -692,6 +697,11 @@ fn best_rows(col: &crate::storage::cols::Col, max: bool, slots: &[u32], live: &[
         D::I32(v) | D::Date(v) => pick(v, |a, b| a.cmp(&b), &col.nulls, max, slots, live, na, i, best),
         D::I64(v) => pick(v, |a, b| a.cmp(&b), &col.nulls, max, slots, live, na, i, best),
         D::F64(v) => pick(v, crate::types::value::float_cmp, &col.nulls, max, slots, live, na, i, best),
+        // (Strings by their bytes, where they lie in the block's buffers: a value is made of
+        // a group's best alone, once a batch. One aggregate a batch didn't take sent every
+        // row of the scan through the row path: the wide scan's sum and count, 0.36 G in
+        // batches, took 0.62 G beside a max over a string.)
+        D::Bytes(v) => pick(v, |(ab, a0, a1), (bb, b0, b1)| bufs[ab as usize][a0 as usize..a1 as usize].cmp(&bufs[bb as usize][b0 as usize..b1 as usize]), &col.nulls, max, slots, live, na, i, best),
         _ => unreachable!("batch_run checked it"),
     }
 }
@@ -1539,7 +1549,7 @@ impl<'a> Partials<'a> {
                 (AggArg::Best(c, _), Partial::Best(_)) => {
                     use crate::storage::cols::ColData as D;
                     let Some(col) = &b.cols[*c] else { return false };
-                    if !matches!(col.data, D::I32(_) | D::I64(_) | D::Date(_) | D::F64(_))
+                    if !matches!(col.data, D::I32(_) | D::I64(_) | D::Date(_) | D::F64(_) | D::Bytes(_))
                         || (!*skip && live.iter().any(|&r| col.nulls[r as usize]))
                     {
                         return false;
@@ -1778,9 +1788,8 @@ impl<'a> Partials<'a> {
                 }
                 AggArg::Float(_) => {}
                 AggArg::Best(c, _) => {
-                    let col = b.cols[*c].as_ref().expect("batch_run checked it");
                     let Partial::Best(st) = &self.spec.aggs[i].2 else { unreachable!("a min / max") };
-                    best_rows(col, st.max, &run.slots, live, na, i, &mut run.best);
+                    best_rows(b, *c, st.max, &run.slots, live, na, i, &mut run.best);
                 }
                 AggArg::Num(_) => {
                     // (An argument an aggregate before took already (sum and avg of one

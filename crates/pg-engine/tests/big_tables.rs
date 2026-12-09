@@ -4,7 +4,7 @@
 
 use pg_engine::engine::{Engine, EngineOptions};
 use pg_engine::exec::scan::ROWS_FROM_INDEX_ENTRIES;
-use pg_engine::exec::sizing::{estkeep, with_max_versions};
+use pg_engine::exec::sizing::{estkeep, kept, with_max_versions};
 use pg_engine::session::Session;
 use pg_engine::storage::with_txn_spill_bytes;
 use std::sync::atomic::Ordering;
@@ -802,13 +802,24 @@ fn estimate_kept_across_restart() {
 #[test]
 fn sizes_and_heap_order_past_the_model() {
     let dir = tempfile::tempdir().unwrap();
-    let after = with_max_versions(2000, || {
+    let dropped = tempfile::tempdir().unwrap();
+    let (after, dropped_after) = with_max_versions(2000, || {
         let eng = open(dir.path());
         let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
         past_model_history(&mut s);
         past_model_checks(&mut s, "before a restart");
         drop(s);
         eng.shutdown();
+        // (A copy reopened without the pages record its close kept, as a crash leaves none.)
+        copy_dir(dir.path(), dropped.path());
+        let dropped_after = kept::with_kept_pages_dropped(|| {
+            let eng = open(dropped.path());
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            let r = past_model_update(&mut s);
+            drop(s);
+            eng.shutdown();
+            r
+        });
         let eng = open(dir.path());
         let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
         past_model_checks(&mut s, "after a restart");
@@ -820,8 +831,22 @@ fn sizes_and_heap_order_past_the_model() {
         assert_eq!(past_model_state(&mut s), after, "after an UPDATE and a restart");
         drop(s);
         eng.shutdown();
-        after
+        (after, dropped_after)
     });
+    // A clean restart keeps the pages updates changed (`estpages`): the UPDATE after it places
+    // its versions as on an engine that never restarted.
+    let never = with_max_versions(2000, || {
+        let d = tempfile::tempdir().unwrap();
+        let eng = open(d.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        past_model_history(&mut s);
+        past_model_checks(&mut s, "never restarted");
+        let r = past_model_update(&mut s);
+        drop(s);
+        eng.shutdown();
+        r
+    });
+    assert_eq!(after, never, "an UPDATE after a clean restart and without one");
     let tmp = tempfile::tempdir().unwrap();
     let st = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "past_model_crash_child", "--nocapture", "--test-threads=1"])
@@ -834,10 +859,26 @@ fn sizes_and_heap_order_past_the_model() {
         let eng = open(tmp.path());
         let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
         past_model_checks(&mut s, "after a crash");
-        assert_eq!(past_model_update(&mut s), after, "an UPDATE after a crash");
+        // (A crash leaves no pages record: as a clean restart without it, everything else
+        // restored alike; HANDOFF "Tables past the model: the pages updates changed kept".)
+        assert_eq!(past_model_update(&mut s), dropped_after, "an UPDATE after a crash");
         drop(s);
         eng.shutdown();
     });
+}
+
+/// A copy of a closed engine's directory `from` into `to`.
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dest = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            std::fs::create_dir_all(&dest).unwrap();
+            copy_dir(&e.path(), &dest);
+        } else {
+            std::fs::copy(e.path(), dest).unwrap();
+        }
+    }
 }
 
 /// `sizes_and_heap_order_past_the_model`'s crash: the history committed, then `kill -9`.
@@ -970,7 +1011,9 @@ fn change_records_case(fold: Option<usize>) {
     };
     // (Read twice without a restart: the restart's reading is the second, after the first's
     // scans pruned.)
-    let (mut live, mut again, mut restarted, mut updated) = (Vec::new(), Vec::new(), Vec::new(), String::new());
+    let (mut live, mut again, mut restarted) = (Vec::new(), Vec::new(), Vec::new());
+    let dropped = tempfile::tempdir().unwrap();
+    let mut dropped_updated = String::new();
     let (mut kept, mut written_live) = (Vec::new(), None);
     with_max_versions(2000, || {
         go(&mut || {
@@ -989,10 +1032,21 @@ fn change_records_case(fold: Option<usize>) {
             again = change_records_state(&mut s);
             drop(s);
             eng.shutdown();
+            // (A copy reopened without the pages record its close kept, as a crash leaves none.)
+            copy_dir(dir.path(), dropped.path());
+            dropped_updated = kept::with_kept_pages_dropped(|| {
+                let eng = open(dropped.path());
+                let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+                change_records_state(&mut s);
+                let r = change_records_update(&mut s);
+                drop(s);
+                eng.shutdown();
+                r
+            });
             let eng = open(dir.path());
             let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
             restarted = change_records_state(&mut s);
-            updated = change_records_update(&mut s);
+            change_records_update(&mut s);
             drop(s);
             eng.shutdown();
         })
@@ -1023,8 +1077,9 @@ fn change_records_case(fold: Option<usize>) {
     let (crashed, crashed_updated) = crashed;
     let n = live.len() - 1;
     assert_eq!(crashed[..n], live[..n], "after a crash, folds {fold:?}");
-    // (The per-page record of updates past the model, `estpages`, isn't kept across either.)
-    assert_eq!(crashed_updated, updated, "an UPDATE after a crash and after a restart, folds {fold:?}");
+    // (The per-page record of updates past the model, `estpages`, is kept across a clean
+    // restart only: a crash's UPDATE is a clean restart's without it.)
+    assert_eq!(crashed_updated, dropped_updated, "an UPDATE after a crash and after a restart without the pages record, folds {fold:?}");
     assert_eq!(crashed[n], r#"[Text("m 0 0 0 0, t 0 0 0 0")]"#, "pg_stat after a crash");
 }
 

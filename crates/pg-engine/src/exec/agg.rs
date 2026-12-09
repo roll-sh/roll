@@ -3087,8 +3087,10 @@ pub struct AggNode {
     read_cols: std::cell::OnceCell<Option<Box<[u32]>>>,
     narrow_in: std::cell::OnceCell<Option<std::rc::Rc<NarrowIn>>>,
     /// The tuple of the Sort PostgreSQL's plan has below this grouping, where it isn't the
-    /// columns the pre-sort holds as they are (`run`: a computed key).
-    sort_target: std::cell::OnceCell<Option<Vec<crate::sql::expr::Expr>>>,
+    /// columns the pre-sort holds as they are (`sort_tuple`: a computed key). One for each
+    /// of the two pre-sorts (`run`'s, the streamed grouping's): their keys aren't the same,
+    /// and which one a node sorts through can change between its runs.
+    sort_target: [std::cell::OnceCell<Option<Vec<crate::sql::expr::Expr>>>; 2],
     /// By column of the input: the "less than" a sort on it orders by (`coll_lt`), found
     /// once and kept for the next runs (`lt_of`). Found at every run, a correlated SubPlan's
     /// grouping with an ordered aggregate took 1,200 instructions a run more (+2.5%).
@@ -3121,7 +3123,7 @@ impl AggNode {
             whole_tried: std::cell::Cell::new(false),
             read_cols: std::cell::OnceCell::new(),
             narrow_in: std::cell::OnceCell::new(),
-            sort_target: std::cell::OnceCell::new(),
+            sort_target: [std::cell::OnceCell::new(), std::cell::OnceCell::new()],
             col_lts: Default::default(),
             narrow: None,
         }
@@ -3776,7 +3778,7 @@ impl AggNode {
                     }
                     ok.then_some(cols)
                 })();
-                let target = self.sort_tuple(keys, held.as_deref());
+                let target = self.sort_tuple(0, keys, held.as_deref());
                 let types = self.input_types(plan_in);
                 let counted = ctx.instrumented().then_some(Arc::as_ptr(plan_in) as usize);
                 input = super::nodes::sort_all_as(input, keys, types, held, target, counted, ctx)?;
@@ -4884,7 +4886,7 @@ impl AggNode {
         // (EXPLAIN shows that Sort with its input's key: the tuplesort's figures go there.)
         let counted = ctx.instrumented().then_some(Arc::as_ptr(plan_in) as usize);
         let held = self.sort_held();
-        let target = self.sort_tuple(&keys, held.as_deref());
+        let target = self.sort_tuple(1, &keys, held.as_deref());
         let input = super::nodes::sort_all_as(input, &keys, types, held, target, counted, ctx)?;
         let share = shared_with(&self.aggs, |j| presorted.contains(&j));
         // (No groups: the one group open from the start, so empty input still makes its row.)
@@ -4963,12 +4965,12 @@ impl AggNode {
     /// after them), then the columns the aggregates read. A column only a computed key reads
     /// is none of it, and a tuple of one column is sorted as a datum (`ExtSort::layout`: what
     /// the tuplesort counts of a tuple, and so where it leaves work_mem). `held`: the columns
-    /// the sort holds (`sort_held`). Kept on the node (`run` runs once a row of an enclosing
-    /// query); None where the list is the held columns as they are, which is what the sort
-    /// counts without it.
-    fn sort_tuple(&self, keys: &[SortKey], held: Option<&[usize]>) -> Option<&[crate::sql::expr::Expr]> {
+    /// the sort holds (`sort_held`). Kept on the node, for the pre-sort at `site` (`run` runs
+    /// once a row of an enclosing query); None where the list is the held columns as they
+    /// are, which is what the sort counts without it.
+    fn sort_tuple(&self, site: usize, keys: &[SortKey], held: Option<&[usize]>) -> Option<&[crate::sql::expr::Expr]> {
         use crate::sql::expr::Expr as E;
-        self.sort_target
+        self.sort_target[site]
             .get_or_init(|| {
                 let held = held?;
                 let mut t: Vec<E> = Vec::new();

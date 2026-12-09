@@ -259,6 +259,61 @@ GroupAggregate (actual rows=7.00 loops=1)
               Rows Removed by Filter: 25600
 -- EXPLAIN
 
+> SELECT k % 7, sum(f) FROM a361g_t WHERE id <= 3800 GROUP BY 1
+?column?:int4 | sum:float8
+0 | 361791.6666666666
+1 | 360714.9999999998
+2 | 360905
+3 | 361094.99999999994
+4 | 361285
+5 | 300675.00000000006
+6 | 300833.3333333334
+-- SELECT 7
+
+> SELECT k % 7, sum(f) FROM a361g_t WHERE id <= 4400 GROUP BY 1
+?column?:int4 | sum:float8
+0 | 484916.6666666666
+1 | 483670
+2 | 483890
+3 | 484110.00000000023
+4 | 484330
+5 | 403149.99999999977
+6 | 403333.33333333326
+-- SELECT 7
+
+> SELECT k % 7, md5(string_agg(f::text, ',')) FROM a361g_t WHERE id <= 3800 GROUP BY 1
+?column?:int4 | md5:text
+0 | d60e5c3fbbd42fec15c8a5bec96ed4aa
+1 | d46f7181b50402073579a751bc2a2050
+2 | 60445a483d3a4c26ca7d7efc48afdc1f
+3 | 09bbdeeef21f40c6f2439534f5944b6d
+4 | e12240364443c6a9e47159429789d036
+5 | 6d1e430da699a3b23b954c857fff63c4
+6 | 4e11a483f28c00ffc75e42724356d95a
+-- SELECT 7
+
+> SELECT k % 7, md5(string_agg(f::text, ',')) FROM a361g_t WHERE id <= 4400 GROUP BY 1
+?column?:int4 | md5:text
+0 | 98cc018cacc25b3a3cfbbb1999590aef
+1 | 86d52bd39e678e2da9a7b76f4bc209bc
+2 | 9d2579646273a0ab0ef9f94a5f845ed5
+3 | 582911101341138697e84f22a23d976d
+4 | e510ff3b424029e4704aecb2259412fa
+5 | 1190d5d88635b54294ec66c613f9f6b0
+6 | 2f9b27eff4379e8f543c6bfe91aa28d6
+-- SELECT 7
+
+> SELECT k % 7, sum(f), md5(string_agg(id::text, ',')) FROM a361g_t WHERE id <= 3800 GROUP BY 1
+?column?:int4 | sum:float8 | md5:text
+0 | 361791.6666666668 | 88b46e12afcb291f192c6d41b4036b73
+1 | 360715 | 67ec2b3c059784058737a194bbec019c
+2 | 360905 | f1d3d66db26b9ac8e7eeda5963e08cbb
+3 | 361095 | c646121812eac7a37bd22a2fe2105861
+4 | 361284.99999999994 | defa3fb928d76ae8587bd3ef2dd48ec5
+5 | 300674.99999999994 | 256ea87228a3a89b76d0ee2d4846c9ef
+6 | 300833.3333333334 | 20cc65698765fa7c5aa683b95055c9f9
+-- SELECT 7
+
 > DROP TABLE a361g_t
 -- DROP TABLE
 

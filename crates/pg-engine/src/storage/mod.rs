@@ -1354,15 +1354,19 @@ impl Store {
     /// 750,000 rows) and its blocks are cheaper to read. No compaction copies its blocks (a
     /// file without a dictionary isn't one a compressing store's outputs copy from:
     /// `Copies::new`, `SstWriter::can_copy_from`), so whichever compaction next takes it
-    /// writes its rows with zstd again. In a store writing column blocks its blocks of rows
-    /// are column blocks too (`SstWriter::colblocks`: format 5, no dictionary).
+    /// writes its rows with zstd again.
+    ///
+    /// In a store writing column blocks (format 5) as well its blocks are rows, on purpose:
+    /// the table's first column encode is left to that next compaction. A bulk DELETE's
+    /// rewrite is often the first time a loaded table (`COPY`'s linked runs, plain blocks) is
+    /// written again, and encoding its rows as column blocks here cost the statement's window
+    /// about 0.6 G instructions a 750,000-row table (the DELETE +16% against format 4, HANDOFF
+    /// "Storage format 5: ... rewrite writes rows"). Reads of the table until that compaction
+    /// read rows, as format 4's do. (`SstWriter::colblocks` would take this writer: an L1
+    /// writer of LZ4 or none.)
     pub(super) fn rewrite_writer(&self, id: u64) -> Result<SstWriter> {
         let codec = if self.opts.compress { sst::Codec::Lz4 } else { sst::Codec::None };
-        let mut w = SstWriter::create_with(&self.dir, id, codec, self.opts.format >= 2)?;
-        if self.opts.colblocks {
-            w.colblocks();
-        }
-        Ok(w)
+        SstWriter::create_with(&self.dir, id, codec, self.opts.format >= 2)
     }
 
     /// `sst_writer` for an L0 file (a flush, an ingested commit, L0's merge): its blocks as
@@ -7072,7 +7076,7 @@ mod tests {
         let run_here = |plain: bool| -> (Vec<(Vec<u8>, Option<Bytes>)>, u64) {
             PLAIN_TRIMS.with(|p| p.set(plain));
             let dir = tempfile::tempdir().unwrap();
-            let store = Store::open(dir.path(), StoreOptions { sync: true, memtable_bytes: 256 << 20, ..StoreOptions::default() }).unwrap();
+            let store = Store::open(dir.path(), StoreOptions { sync: true, background: false, memtable_bytes: 256 << 20, ..StoreOptions::default() }).unwrap();
             let rel = keys::index_prefix(16_385, 0);
             let end = keys::prefix_end(&rel);
             let key = |i: u32| [rel.as_slice(), &i.to_be_bytes()].concat();
@@ -7109,8 +7113,10 @@ mod tests {
                 std::thread::spawn(move || {
                     let mut n = 0;
                     while !stop.load(Ordering::Acquire) {
-                        let now: Vec<Held> = held.lock().unwrap().clone();
-                        for h in &now {
+                        // (Under the list's lock, nothing cloned out of it: a snapshot the rounds
+                        // release isn't read on after (a scan's slot holds the gc horizon back as
+                        // a pin does), so each commit's trims are the same in both runs.)
+                        for h in held.lock().unwrap().iter() {
                             let got: Vec<_> = store.scan(&rel, &end, h.0.ts).map(|r| r.unwrap()).map(|(k, v)| (k, v.to_vec())).collect();
                             assert_eq!(got, h.1, "the reader at a held snapshot, ts {}", h.0.ts);
                             n += 1;

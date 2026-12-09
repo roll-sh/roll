@@ -706,7 +706,7 @@ impl SstWriter {
     /// Write its blocks of a table's rows as column blocks where they fit one (format 5,
     /// `storage::colblock`): an L1 writer of a store that has them switched on, before its
     /// first entry. A zstd one with a dictionary (a compaction's), or one of LZ4 or none (a
-    /// bulk DELETE's rewrite, `Store::rewrite_writer`; a store that doesn't compress): its
+    /// store that doesn't compress; `Store::rewrite_writer`'s LZ4 writer doesn't ask): its
     /// file is format 5 with a dictionary's offset and length 0, which no compressing store's
     /// compaction copies blocks of (`Copies::new`, `can_copy_from`). Not a file of plain
     /// blocks (`plain_blocks`: L0's, a transaction's runs).

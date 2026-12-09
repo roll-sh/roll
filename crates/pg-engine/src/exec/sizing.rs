@@ -3304,8 +3304,11 @@ fn columns_unchanged(bix: &BoundIndex, old: &[Value], new: &[Value]) -> bool {
     bix.cols().iter().all(|&i| same(old.get(i), new.get(i)))
 }
 
+/// Whether two values are the same datum, as heap_update's HOT test and the TOAST reuse ask it
+/// (datumIsEqual: their stored images, so numeric `1.0` and `1.0000`, or float `0` and `-0`,
+/// differ though they compare equal).
 fn same(a: Option<&Value>, b: Option<&Value>) -> bool {
-    // (The common kinds compared as they are: their encodings are equal exactly when they are.)
+    // (The common kinds compared as they are: their images are equal exactly when they are.)
     let null = &Value::Null;
     match (a.unwrap_or(null), b.unwrap_or(null)) {
         (Value::Null, Value::Null) => return true,
@@ -3319,9 +3322,10 @@ fn same(a: Option<&Value>, b: Option<&Value>) -> bool {
         (Value::Text(x), Value::Text(y)) => return x == y,
         _ => {}
     }
+    // (The stored row's encoding, not the index key's: a key compares values.)
     let enc = |v: Option<&Value>| {
         let mut out = Vec::new();
-        encode_value(&mut out, v.unwrap_or(&Value::Null), false);
+        crate::storage::row::encode_value(&mut out, v.unwrap_or(&Value::Null));
         out
     };
     enc(a) == enc(b)
