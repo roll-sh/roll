@@ -771,7 +771,7 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
     return {
       encrypt: async (data: Uint8Array | string, context?: string) => (await post<{ ciphertext: string }>("encrypt", { plaintext: toB64(bytes(data)), context })).ciphertext,
       decrypt: async (ciphertext: string, context?: string) => fromB64((await post<{ plaintext: string }>("decrypt", { ciphertext, context })).plaintext),
-      /** Ed25519 over the bytes as given: anyone with `publicKeys()` checks it. */
+      /** Over the bytes as given, by the key's type (Ed25519; RSA-PSS or ECDSA DER, Vault's defaults): anyone with `publicKeys()` checks it. */
       sign: async (data: Uint8Array | string) => (await post<{ signature: string }>("sign", { input: toB64(bytes(data)) })).signature,
       verify: async (data: Uint8Array | string, signature: string) => (await post<{ valid: boolean }>("verify", { input: toB64(bytes(data)), signature })).valid,
       /** HMAC-SHA256, the same for the same input: a lookup column over encrypted fields. */

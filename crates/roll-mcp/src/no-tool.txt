@@ -162,6 +162,7 @@ PATCH /v1/secrets/projects/{project}/cas/{id}/acme                             a
 POST /v1/secrets/projects/{project}/cas/{id}/acme/eab                          an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/cas/{id}/acme/eab/{eab}                  an outside integration's setup: an admin's, with its credentials
 PUT /v1/secrets/projects/{project}/cas/{id}/chain                              a person's call: installing a CA chain
+POST /v1/secrets/projects/{project}/cas/{id}/renew                             a person's call: renewing a root CA (clients that trust it move to the new one)
 POST /v1/secrets/projects/{project}/cas/{id}/revoke                            answers no credential: revokes a certificate of an outside integration's CA
 POST /v1/secrets/projects/{project}/cas/{id}/sign                              answers no credential: signs a CSR, its private key staying with the caller
 POST /v1/secrets/projects/{project}/cloud-accounts                             an outside integration's setup: an admin's, with its credentials

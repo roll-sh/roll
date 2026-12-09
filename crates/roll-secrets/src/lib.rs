@@ -57,6 +57,7 @@ pub mod leak_alerts;
 pub mod links;
 pub mod names;
 pub mod transit;
+mod transit_asym;
 pub mod ocsp;
 pub mod pki;
 pub mod public_certs;
@@ -851,7 +852,17 @@ impl Secrets {
         // Cognito's opt-in to delete the client's original secret (saas.rs, `Provider::retire_other`).
         db.add_column("saas_rotators", "retire_original", "INTEGER NOT NULL DEFAULT 0")?;
         db.ensure_schema(transit::SCHEMA)?;
+        // Transit keys' type (NULL: AES, every key made before types were) and schedule
+        // (transit.rs): seconds between rotations, when the next is due, and a sweeper's claim.
+        db.add_column("transit_keys", "key_type", "TEXT")?;
+        db.add_column("transit_keys", "auto_rotate_period", "INTEGER")?;
+        db.add_column("transit_keys", "next_rotation", "INTEGER")?;
+        db.add_column("transit_keys", "rotate_claim", "INTEGER")?;
         db.ensure_schema(pki::SCHEMA)?;
+        // A root renewed with a new key (pki.rs, `renew_ca`): which key it is now (NULL: the
+        // first), and its certificate signed by the key before it, while that one is valid.
+        db.add_column("cas", "generation", "INTEGER")?;
+        db.add_column("cas", "cross_signed", "TEXT")?;
         // A revocation's RFC 5280 reason code, for the CRL and OCSP (acme/mod.rs's revokeCert).
         db.add_column("ca_certs", "reason", "INTEGER")?;
         // An intermediate CA (pki.rs): its CSR while it's pending, then the certificates above it.
