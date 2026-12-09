@@ -2022,7 +2022,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
     // Before lockdown takes outside text out: what reaches the model is what marks the grant.
     mark_flow(ctx, name, &result, outside, from).await;
     if ctx.lockdown && lockdown::withhold(&mut result["structuredContent"]) + lockdown::withhold_fields(&mut result["structuredContent"], outside) > 0 {
-        let text = text::fit(text::render(&result["structuredContent"]), narrowing.as_deref());
+        let text = text::answer(name, result["structuredContent"].clone(), narrowing.as_deref()).0;
         if let Some(content) = result["content"].as_array_mut() {
             content.retain(|c| c["type"] != "text");
             content.insert(0, json!({ "type": "text", "text": text }));
@@ -2667,8 +2667,8 @@ async fn outcome(tool: &str, narrowing: Option<&[&str]>, resp: Response) -> Valu
     let (text, structured) = match json {
         // Compact: a model reads JSON without its indentation, which is about a third of a
         // pretty-printed answer's tokens (and leaves more under the cut); a list of objects as a
-        // table, which names its columns once.
-        Some(v) => (text::fit(text::render(&v), narrowing), if v.is_object() { v } else { json!({ "items": v }) }),
+        // table, which names its columns once (an SQL answer's text and structure within a row budget).
+        Some(v) => text::answer(tool, v, narrowing),
         None if bytes.is_empty() => ("done".to_string(), json!({ "ok": true })),
         None => match std::str::from_utf8(&bytes) {
             Ok(s) => {
