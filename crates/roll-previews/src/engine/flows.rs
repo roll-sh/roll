@@ -104,8 +104,8 @@ impl EnginesRan {
 
 /// What `flows` replay, as a digest (never their given values).
 fn flows_digest(flows: &[FlowRun]) -> String {
-    use sha2::Digest as _;
-    hex::encode(&sha2::Sha256::digest(serde_json::to_vec(flows).unwrap_or_default())[..12])
+    use roll_crypto::sha2::Digest as _;
+    hex::encode(&roll_crypto::sha2::Sha256::digest(serde_json::to_vec(flows).unwrap_or_default())[..12])
 }
 
 /// The runtime fact a screenshot run leaves as it starts: the flows it was asked to replay,
