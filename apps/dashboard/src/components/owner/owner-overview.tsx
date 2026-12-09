@@ -65,7 +65,7 @@ function Crowd({ owner, people }: { owner: string; people: NonNullable<OwnerProf
           ))}
         </span>
       )}
-      <Link href={`/${owner}#people`} className="outline-none transition-colors duration-150 hover:text-fg focus-visible:text-fg focus-visible:underline">
+      <Link href={`/${owner}#people`} className="inline-flex min-h-6 items-center gap-1 outline-none transition-colors duration-150 hover:text-fg focus-visible:text-fg focus-visible:underline">
         <span className="font-semibold text-fg tabular-nums">{people.count.toLocaleString("en-US")}</span> {people.count === 1 ? "member" : "members"}
       </Link>
     </span>
@@ -87,7 +87,7 @@ function People({ owner, people, member }: { owner: string; people: NonNullable<
           People <span className="ml-1 rounded-full bg-panel-2 px-1.5 py-px font-mono text-[11px] font-normal text-muted tabular-nums">{people.count}</span>
         </h2>
         {member && (
-          <Link href={`/${owner}?tab=people`} className="text-[12.5px] text-muted outline-none transition-colors duration-150 hover:text-fg focus-visible:underline">
+          <Link href={`/${owner}?tab=people`} className="inline-flex min-h-6 items-center text-[12.5px] text-muted outline-none transition-colors duration-150 hover:text-fg focus-visible:underline">
             Manage
           </Link>
         )}
