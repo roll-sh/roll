@@ -385,7 +385,7 @@ function ExportForm({ current, taken, busy, onSave, onCancel }: { current: Searc
       {!current && taken.length > 0 && (
         <label className="block space-y-1">
           <span className="block text-[12px] text-muted">Name (a-z, 0-9 and -)</span>
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="datadog-logs" className={`${input} w-full font-mono text-[12px] sm:w-64`} spellCheck={false} autoFocus />
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="backup" className={`${input} w-full font-mono text-[12px] sm:w-64`} spellCheck={false} autoFocus />
         </label>
       )}
       <label className="block space-y-1">

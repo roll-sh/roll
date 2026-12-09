@@ -216,7 +216,8 @@ never acts on `default`.
 Upgrade the `roll` CLI (and reload the dashboard) before you add a second target. An older one
 reads only `default`: it prints "no export" for a cluster whose only targets have other names,
 while they push, and its `delete` stops only `default`. Its `--json` still shows
-`other_targets`.
+`other_targets`. A change that leaves `streams` out now keeps the target's streams, so an older
+CLI's `set` without `--streams` no longer turns all three back on: give `--streams` with it.
 
 Some intakes take a signal at a URL whose path isn't OTLP's `/v1/metrics` or `/v1/logs`, each
 with its headers. Set each as a target whose URL is used as is (`"exact": true`, `--exact`, or

@@ -60,8 +60,9 @@ const MAX_RUNNING: usize = 2;
 /// The node's sync slots ([`crate::slots`]): each sync holds a page and, in a full sync, up to
 /// `MAX_SEEN` ids' hashes.
 pub const SLOTS: Caps = Caps { node: 4, owner: 2, cluster: MAX_RUNNING };
-/// How often a pending job waiting for one of the node's slots is looked at again anyway (a
-/// slot that frees wakes the next waiter's scheduler: [`crate::slots`]).
+/// How often a pending job waiting in the queue for one of the node's slots is looked at again
+/// anyway: a backstop only, since a slot that frees wakes the next waiter's scheduler
+/// ([`crate::slots`]).
 const SLOT_RETRY_MS: i64 = 60_000;
 const DEFAULT_MAX_DURATION_MS: i64 = 6 * 3_600_000;
 const DEFAULT_MAX_DOCS: u64 = 20_000_000;
@@ -228,8 +229,9 @@ pub fn next_due(cluster: &Cluster, st: &crate::meta::ClusterState, syncs: Option
         match str_of(j, "status") {
             s if waiting(s) && runnable.contains(cid) && !busy.contains(cid) && syncs.is_none_or(|x| !x.is_running(cid) && !x.is_closing()) => match syncs {
                 Some(s) if !s.has_room() => {}
-                // Not this cluster's turn for a node slot: a slot freeing wakes it.
-                Some(s) if !*turn.get_or_insert_with(|| s.identity.get().is_none_or(|(k, o, pool)| pool.admits(k, o))) => at(crate::time::now_millis() + SLOT_RETRY_MS),
+                // Waiting in the queue, and not its turn for a node slot: a slot freeing wakes it.
+                // Without a place yet, it's due now: its take queues it.
+                Some(s) if !*turn.get_or_insert_with(|| s.identity.get().is_none_or(|(k, o, pool)| pool.should_take(k, o))) => at(crate::time::now_millis() + SLOT_RETRY_MS),
                 _ => at(0),
             },
             // A job left by a node that went away; one running here checks in by itself (a long
