@@ -218,7 +218,7 @@ function Repositories({
                       <td className="px-3 py-2.5 text-right font-mono text-[12px] tabular-nums">{errors[name] ? "—" : (counts[name] ?? 0)}</td>
                       <td className="px-5 py-2 text-right whitespace-nowrap">
                         <span className="inline-flex items-center gap-1">
-                          <button onClick={() => verify(name)} disabled={busy !== null} className="rounded-md px-1.5 py-0.5 text-[12px] text-muted transition hover:text-fg disabled:opacity-40">
+                          <button onClick={() => verify(name)} disabled={busy !== null} className="inline-flex min-h-6 items-center rounded-md px-1.5 py-0.5 text-[12px] text-muted transition hover:text-fg disabled:opacity-40">
                             {busy === `verify:${name}` ? <span className="shimmer">Verifying…</span> : "Verify"}
                           </button>
                           <ConsoleButton text={`GET /_snapshot/${enc(name)}`} onOpenConsole={onOpenConsole} />
@@ -464,7 +464,7 @@ function SnapshotRowView({
   return (
     <tr className={`border-b border-line last:border-0 ${expanded ? "bg-panel-2" : ""}`}>
       <td className="max-w-80 px-5 py-2.5">
-        <button onClick={onToggle} className="flex min-w-0 items-center gap-1.5 text-left" aria-expanded={expanded}>
+        <button onClick={onToggle} className="flex min-h-6 min-w-0 items-center gap-1.5 text-left" aria-expanded={expanded}>
           <ChevronRight className={`size-3.5 shrink-0 text-subtle transition-transform duration-200 motion-reduce:transition-none ${expanded ? "rotate-90" : ""}`} />
           <span title={s.name} className="truncate font-mono text-[12px]">{s.name}</span>
         </button>
@@ -499,7 +499,7 @@ function SnapshotDetails({ s, cluster, onClose, onOpenConsole }: { s: SnapshotRo
     <div className="space-y-3">
       <div className="flex items-center justify-between gap-3">
         <h3 title={s.name} className="min-w-0 truncate font-mono text-[13px] font-medium">{s.name}</h3>
-        <button onClick={onClose} className="rounded-md p-1 text-subtle transition hover:text-fg" aria-label="Close snapshot">
+        <button onClick={onClose} className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md text-subtle transition hover:text-fg" aria-label="Close snapshot">
           <X className="size-3.5" />
         </button>
       </div>
@@ -661,7 +661,7 @@ function RestorePanel({ s, cluster, onClose, onOpenConsole }: { s: SnapshotRow; 
     >
       <div className="flex items-center justify-between gap-3">
         <h3 className="text-[13px] font-medium">Restore</h3>
-        <button type="button" onClick={onClose} className="rounded-md p-1 text-subtle transition hover:text-fg" aria-label="Close restore">
+        <button type="button" onClick={onClose} className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md text-subtle transition hover:text-fg" aria-label="Close restore">
           <X className="size-3.5" />
         </button>
       </div>

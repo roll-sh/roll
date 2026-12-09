@@ -576,12 +576,98 @@ the members with its Open and Acknowledge links.
 - roll apps': an email target's Test by the operator's token says "the project's owners has no
   one who can sign in" for a target set to members (`notify.rs`); in #2214's description.
 
+## Making an organisation, on a phone (#2218)
+
+Driven at 390 px. Ada made an org and invited bea by email. Bea got a roll account from the
+operator's invite. Then, signed out, she opened the org's invite link, signed in and accepted.
+
+- **An invite link opened signed out waits while its person signs in.** The page takes the link's
+  token out of the address bar, and its Sign in came back to `/app/invites` without it. A
+  project's invite, which only its link answers, was lost: "No invites waiting". The tokens wait
+  in the tab's `sessionStorage` (never the address bar), are offered once on return, then are
+  forgotten.
+- **Without a roll account there's no way in** (roll is invite-only). The signed-out page says to
+  ask for an invite to roll, and so does the inviter's link note.
+- A pending invite's address is whole above Resend and Revoke on a phone. "2 members",
+  "Customise pins", "Manage" and the People tab's names are 24 px targets.
+- Left: a member sees "Customise pins" on the e2e rolld because it requires no auth
+  (`auth.required: false`: everyone is roll code's admin). Member-only UI can't be checked there.
+
+## A service's tabs on a phone (#2223)
+
+Driven at 390 px with roll apps on: Logs, Metrics, Events, Variables, Domains, Usage, Jobs and
+Settings, on an nginx service with traffic and 404s.
+
+- **A log line's time, source and level are a row above its text** on a phone: beside it, the
+  text had a third of the width, and an nginx error took twenty lines. "context" shows on touch,
+  and the Filter field has a name.
+- **An event names 8 and "and N more"** (all on hover; a variables change named 92), and
+  `deploy.vulnerable` is a sentence. On a phone, an event's time is above it.
+- The quiet icon button (`p-1 text-subtle hover:text-fg`, 22 px, in 18 files) is at least 24 px
+  (`min-h-6 min-w-6`: `SureButton` says "Sure? Remove" in the same element). Domains' links and
+  variable values are 24 px too.
+- `highlight.test.ts` flaked under load: shiki's 500 ms per-line `tokenizeTimeLimit` ran out
+  while the grammar first compiled. The test warms the grammar first.
+
+## Billing turned on (#2226)
+
+Driven against `scripts/billing-fakes.mjs` (no call to Stripe): Free to Pro through the stand-in's
+Checkout, $27.77 of machines against $20 included, then a failed payment, on a phone and a
+desktop.
+
+- **On a phone each plan is a card.** The compare table's sticky labels left a plan and a third:
+  Team, Scale and Enterprise were off the edge, and Choose Pro was cut. `useNarrow` picks one
+  layout, so only one is in the DOM.
+- **Back from Checkout the page says where the plan stands.** It said nothing, and Stripe's
+  webhook can land after the person: "Payment taken…" while it reads the account again (2 s, 15
+  times), then "You're on Pro now."
+- Fine as they were: overage and the projection to the cap, spend by machine, the failed
+  payment's banner and the cap.
+- Recipe: `pv-restart-billing.sh` (it needs `ROLL_MACHINES_IMAGE`), plus the stand-in with
+  `ROLL_URL` set to the e2e rolld. Usage comes from `POST :12112/fake/usage`.
+
+## The data products on a phone (#2229)
+
+Every tab of the e2e project's Redis, NoSQL, search cluster, bucket, tasks, streams, queues and
+databases at 390 px, the whole page (the check had looked at the first screen only).
+
+- **A bucket's path slid under its filter:** the path's nav could shrink below its text. On a
+  phone it's a row of its own.
+- **Small targets below the fold came from a few shared class strings:** icon buttons
+  (`rounded-md p-1 …`, 22 px), chips (`rounded-full … py-0.5 text-[11px]`, 23 px), quiet text
+  buttons (`text-[12px] text-subtle hover:text-fg`, 18 px) and panel-header links. They were
+  changed inside `<button>`, `<a>` and `<Link>` tags only (42 files). A codemod's tag regex must
+  allow `=>` (`(?:=>|[^>])*`), or it stops at `onClick={() =>`.
+- The tasks chart's series say which is shown (`aria-pressed`), and a bucket's filter has a name.
+- Recipe: `/tmp/polish-tour/data-all.mjs <path#tab…>` checks whole pages (`data-cls.mjs` prints
+  each flagged control's class, to find it in the source). Products pick their tab from the hash.
+
+## Controls at 24 px, kept (#2233)
+
+`conventions.test.ts` fails on a `button`, `a`, `Link` or `SureButton` sized only by a small
+padding (`p-1`, `p-0.5`, `py-0.5`…) with nothing setting its height, and says what to add. With
+main's `access/builder.tsx` put back it failed at its five chips. A TypeScript AST codemod fixed
+the 75 it found (32 icons, 43 chips) by adding `min-h-6` (`min-w-6` for an icon; a link also needs
+`inline-flex items-center`). Not ruled: text buttons with no padding (74), many inside sentences,
+which WCAG exempts.
+
+## A label holds one control (#2241)
+
+Driving previews' "Flows in other browsers" (#2210) on the e2e rolld rebuilt from main: its
+Firefox and WebKit checkboxes were both named "Flows in other browsers", because a settings `Field`
+is a `<label>` around its children, and a label around labels names every control after the field.
+The screenshots' "Other browsers" had the same bug. Both are `<Field group>`, a group is a named
+`role=group`, and `conventions.test.ts` fails on a `<label>` (or a `Field` without `group`) holding
+a `<label>`. Real Firefox and WebKit runs weren't seen: main's preview was asleep, and waking it
+takes a push and three runs in Docker. #2210's tests cover the results.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Making an organisation, on a phone.** New organisation, inviting a member, the member
-   accepting, and the org's billing page: not driven since #2053.
+1. **The access pages on a phone.** The overview and its policy (with #2230's caps per person),
+   tokens, a token's page, MCP servers and connected apps, every tab with the whole-page check
+   (`/tmp/polish-tour/data-all.mjs`), and a cap set and saved.
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.

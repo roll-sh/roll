@@ -741,7 +741,7 @@ fn connect(a: &Access, app: &App, idp: &Idp, user: &str, read_only: bool, mcp_on
     let found = match newest(MADE_HERE)? {
         Some(g) if g.revoked_at.is_some() => return Err(revoked()),
         // Or one that no longer meets the policy with the app's rules now (made before a cap).
-        Some(g) if !g.live(now) || a.policy_now().idle(&g, now) || a.meets_policy(&app.rules, g.expires_at).is_err() => {
+        Some(g) if !g.live(now) || a.policy_now().idle(&g, now) || a.meets_policy(&app.rules, g.expires_at, g.rate_per_minute).is_err() => {
             a.store.revoke(&g.id)?;
             None
         }
@@ -770,8 +770,10 @@ fn connect(a: &Access, app: &App, idp: &Idp, user: &str, read_only: bool, mcp_on
     // Nobody asks for a lifetime here: the policy's longest for these rules, or a day when it
     // requires an end and names no length (the next sign-in after makes it again). None: none.
     let expires_at = a.lifetime_days(&app.rules).map(|d| i64::from(d) * 86_400_000).or_else(|| a.policy().require_expiry.then_some(86_400_000)).map(|ms| now + ms);
-    a.meets_policy(&app.rules, expires_at).map_err(|e| Error::OAuth("access_denied", e.to_string()))?;
-    let new = NewGrant { name: format!("{} (via {})", app.name, idp.name.clone().unwrap_or(host)).chars().take(100).collect(), rules: app.rules.clone(), expires_at, pending: a.policy_now().needs_approval(&app.rules, false), ..Default::default() };
+    // And the policy's rate cap, set.
+    let rate_per_minute = a.within_rate(None);
+    a.meets_policy(&app.rules, expires_at, rate_per_minute).map_err(|e| Error::OAuth("access_denied", e.to_string()))?;
+    let new = NewGrant { name: format!("{} (via {})", app.name, idp.name.clone().unwrap_or(host)).chars().take(100).collect(), rules: app.rules.clone(), expires_at, rate_per_minute, pending: a.policy_now().needs_approval(&app.rules, false), ..Default::default() };
     let (grant, access) = a.store.create(&new, GrantKind::Oauth, &format!("enterprise:{}", idp.issuer), Some(&app.client_id), Some(user))?;
     if grant.pending {
         return Err(waits());

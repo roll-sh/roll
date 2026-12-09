@@ -1569,7 +1569,12 @@ async fn github_people_routes_follow_the_auth_matrix() {
     let authorize = json!({ "owner": "acme", "return_to": "/app/projects/new" });
     // GitHub isn't configured: reading says so (`enabled: false`), the rest are 404.
     assert_eq!(a.req("GET", "/v1/code/github/me?owner=acme", None, acme).await, (OK, json!({ "connected": false, "enabled": false })));
-    for (method, path, body) in [("POST", "/v1/code/github/me/authorize", Some(&authorize)), ("GET", "/v1/code/github/me/repos?owner=acme", None), ("DELETE", "/v1/code/github/me?owner=acme", None)] {
+    for (method, path, body) in [
+        ("POST", "/v1/code/github/me/authorize", Some(&authorize)),
+        ("POST", "/v1/code/github/me/install", Some(&authorize)),
+        ("GET", "/v1/code/github/me/repos?owner=acme", None),
+        ("DELETE", "/v1/code/github/me?owner=acme", None),
+    ] {
         assert_eq!(call(a, method, path, body, acme).await, NOT_FOUND, "{method} {path}");
     }
     assert_eq!(a.ok("GET", "/v1/code/github", None).await["user_auth"], false);
@@ -1584,6 +1589,7 @@ async fn github_people_routes_follow_the_auth_matrix() {
     for (who, token, want) in [("admin", Some(ADMIN), OK), ("owner", acme, OK), ("agent", agent, FORBIDDEN), ("review app", app_in, FORBIDDEN), ("another owner", other, FORBIDDEN), ("anonymous", None, UNAUTHORIZED)] {
         assert_eq!(call(a, "GET", "/v1/code/github/me?owner=acme", None, token).await, want, "{who} reads");
         assert_eq!(call(a, "POST", "/v1/code/github/me/authorize", Some(&authorize), token).await, want, "{who} authorizes");
+        assert_eq!(call(a, "POST", "/v1/code/github/me/install", Some(&authorize), token).await, want, "{who} installs");
         let listed = if want == OK { StatusCode::CONFLICT } else { want };
         assert_eq!(call(a, "GET", "/v1/code/github/me/repos?owner=acme", None, token).await, listed, "{who} lists (409: not connected)");
         let gone = if want == OK { StatusCode::NO_CONTENT } else { want };
@@ -1593,6 +1599,7 @@ async fn github_people_routes_follow_the_auth_matrix() {
     assert_eq!(call(a, "GET", "/v1/code/github/me", None, acme).await, StatusCode::BAD_REQUEST, "no owner");
     for bad in [json!({ "owner": "acme" }), json!({ "owner": "acme", "return_to": "//evil.example" }), json!({ "owner": "acme", "return_to": "https://evil.example/" })] {
         assert_eq!(call(a, "POST", "/v1/code/github/me/authorize", Some(&bad), acme).await, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(call(a, "POST", "/v1/code/github/me/install", Some(&bad), acme).await, StatusCode::BAD_REQUEST, "{bad}");
     }
     // A GitHub source for a non-admin who hasn't connected GitHub: 403.
     let import = json!({ "owner": "acme", "name": "gh", "source": { "github": { "installation_id": 7, "owner": "acme", "repo": "app" } } });

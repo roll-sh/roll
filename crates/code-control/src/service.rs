@@ -80,8 +80,9 @@ pub(crate) fn conflict_json(c: &Conflict, ref_name: &str) -> Value {
 impl Code {
     // ── names and owners ──
 
-    pub fn check_name(&self, name: &str) -> Result<Value> {
-        let (available, reason, message) = match names::owner(name) {
+    /// Whether `name` is free for a new owner: roll's own names are only the admin's.
+    pub fn check_name(&self, caller: &Caller, name: &str) -> Result<Value> {
+        let (available, reason, message) = match names::owner_as(name, matches!(caller, Caller::Admin)) {
             Err((e, msg)) => (false, Some(e.reason()), Some(msg)),
             Ok(n) => match self.db.owner(&n)? {
                 Some(_) => (false, Some("taken"), Some(format!("{n} is taken"))),

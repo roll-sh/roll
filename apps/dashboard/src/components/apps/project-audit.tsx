@@ -2,7 +2,7 @@ import { History } from "lucide-react";
 import { useEffect, useState } from "react";
 import { appsApi, type AppEvent } from "@/lib/apps-api";
 import { Connecting, Panel } from "../ui";
-import { ChangeLines, describe } from "./activity";
+import { ChangeLines, Sentence } from "./activity";
 import { clock } from "./shared";
 
 /** A page of the project's audit log. */
@@ -57,7 +57,7 @@ export function ProjectAuditPanel({ project }: { project: string }) {
                 <span className="w-[104px] shrink-0 font-mono text-[11.5px] text-subtle tabular-nums">{clock(e.at, true)}</span>
                 <div className="min-w-0 flex-1">
                   <div className="break-words">
-                    <span className="text-fg">{who}</span> <span className="text-muted">{describe(e)}</span>
+                    <span className="text-fg">{who}</span> <Sentence event={e} />
                     {service && <span className="ml-1.5 rounded border border-line px-1.5 py-px font-mono text-[11px] text-muted">{service}{e.environment ? ` · ${e.environment}` : ""}</span>}
                   </div>
                   <ChangeLines event={e} />

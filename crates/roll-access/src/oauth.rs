@@ -439,13 +439,15 @@ fn consented(a: &Arc<Access>, ext: &Extensions, client: &crate::store::Client, a
     // A connection a product caps (roll secrets' `max_token_days`) ends within it: the consent
     // screen says so (the catalogue's `lifetime_caps`).
     let expires_at = a.within_cap(&allowed.rules, allowed.expires_at);
-    a.meets_policy(&allowed.rules, expires_at)?;
+    // The policy's rate cap, as a product's lifetime cap: set, not refused.
+    let rate_per_minute = a.within_rate(allowed.rate_per_minute);
+    a.meets_policy(&allowed.rules, expires_at, rate_per_minute)?;
     let new = NewGrant {
         name: allowed.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| client.name.clone()),
         rules: allowed.rules.clone(),
         expires_at,
         ip_allow: allowed.ip_allow.clone(),
-        rate_per_minute: allowed.rate_per_minute,
+        rate_per_minute,
         ask_otherwise: allowed.ask_otherwise,
         ..Default::default()
     };
@@ -558,11 +560,12 @@ async fn step_up(a: &Arc<Access>, ext: &Extensions, c: &Consent, client: &crate:
     // the rules it then has brings its end forward (the step-up's consent says so).
     let rules = with_rule(&g, rule);
     let ends = a.within_cap(&rules, g.expires_at);
-    a.meets_policy(&rules, ends)?;
+    let rate = a.within_rate(g.rate_per_minute);
+    a.meets_policy(&rules, ends, rate)?;
     let policy = a.policy_now();
     let person = asker.is_some();
     let (a2, id2, gid) = (a.clone(), id.clone(), g.id.clone());
-    let (updated, added) = tokio::task::spawn_blocking(move || a2.store.apply_step_up(&id2, &gid, ends, &|rules, ask| person && policy.needs_approval(rules, ask)))
+    let (updated, added) = tokio::task::spawn_blocking(move || a2.store.apply_step_up(&id2, &gid, ends, rate, &|rules, ask| person && policy.needs_approval(rules, ask)))
         .await
         .map_err(|e| Error::Internal(e.to_string()))??;
     if added {
@@ -600,7 +603,7 @@ pub async fn step_up_view(State(a): S, ext: Extensions, axum::extract::Path(id):
     let (g, rule, asker) = own_step_up(&a, &ext, &id, None).await?;
     let rules = with_rule(&g, rule.clone());
     let ends = a.within_cap(&rules, g.expires_at);
-    a.meets_policy(&rules, ends)?;
+    a.meets_policy(&rules, ends, a.within_rate(g.rate_per_minute))?;
     let waits = asker.is_some() && a.policy_now().needs_approval(&rules, g.ask_otherwise);
     // When adding it brings the connection's end forward (a product's cap), until when and why.
     let capped = (ends != g.expires_at).then(|| json!({ "until": ends, "why": a.lifetime_cap.get().and_then(|cap| cap(&rules)).map(|(_, why)| why) }));

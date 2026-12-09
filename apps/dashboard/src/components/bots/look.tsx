@@ -26,7 +26,7 @@ export function FaceRow({ owner, handle = "new-bot", seeds, value, color, onPick
             aria-checked={on}
             aria-label={`Face ${seeds.indexOf(seed) + 1}`}
             onClick={() => onPick(seed)}
-            className={`grid place-items-center rounded-xl p-1 outline-none transition-[background-color,box-shadow] duration-150 focus-visible:ring-2 focus-visible:ring-accent/60 ${on ? "bg-fg/[0.07] shadow-[inset_0_0_0_1px_var(--line-3)]" : "hover:bg-fg/[0.05]"}`}
+            className={`min-h-6 min-w-6 grid place-items-center rounded-xl p-1 outline-none transition-[background-color,box-shadow] duration-150 focus-visible:ring-2 focus-visible:ring-accent/60 ${on ? "bg-fg/[0.07] shadow-[inset_0_0_0_1px_var(--line-3)]" : "hover:bg-fg/[0.05]"}`}
           >
             <BotAvatar owner={owner} handle={handle} avatar={avatar} size={size} />
           </button>

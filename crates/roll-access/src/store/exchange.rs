@@ -87,7 +87,7 @@ pub(crate) fn revoke_children(c: &code_sql::Conn<'_>, parent: &str, now: i64, wh
 impl Store {
     /// A child of `parent` (as it was looked up by its secret, which the caller checked): `new`'s
     /// rules and end, which the caller checked against it, as `parent`'s person, its addresses
-    /// and request limit. The parent is checked again inside the write, so a revoke that lands
+    /// and request limit (`new`'s when that's lower: the policy's `max_rate_per_minute`). The parent is checked again inside the write, so a revoke that lands
     /// first leaves no child behind. `audience`: the child's secret is for roll's MCP server only.
     pub fn create_child(&self, parent: &Grant, new: &NewGrant, audience: Option<&str>) -> Result<(Grant, String)> {
         check_name(&new.name)?;
@@ -95,6 +95,10 @@ impl Store {
         let now = code_sql::now_ms();
         let Some(end) = new.expires_at.filter(|e| *e > now && *e <= now + CHILD_MAX_MS) else {
             return Err(Error::Internal("a child ends within the hour".into()));
+        };
+        let rate = match (new.rate_per_minute, parent.rate_per_minute) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         };
         let id = new_id("tok");
         let token = new_secret(TOKEN_PREFIX);
@@ -111,19 +115,10 @@ impl Store {
                 return Err(Error::OAuth("invalid_request", format!("a token holds at most {MAX_LIVE_CHILDREN} live children: revoke one (POST /v1/access/oauth/revoke) or let it end")));
             }
             // The room any token takes: everyone's, and its person's.
-            let count: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE {COUNTED_GRANTS}"), [now], |r| r.get(0))?;
-            if count as usize >= MAX_GRANTS {
-                return Err(Error::Conflict(format!("at most {MAX_GRANTS} tokens: revoke some first")));
-            }
-            if let Some(u) = &parent.user {
-                let theirs: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE user_id = ? AND {COUNTED_GRANTS}"), params![u, now], |r| r.get(0))?;
-                if theirs as usize >= USER_MAX_GRANTS {
-                    return Err(Error::Conflict(format!("a person has at most {USER_MAX_GRANTS} live tokens and connections: revoke some first")));
-                }
-            }
+            check_room(c, parent.user.as_deref(), now)?;
             c.execute(
                 "INSERT INTO grants (id, name, kind, rules, expires_at, ip_allow, created_by, created_at, rate_per_minute, user_id, ask_otherwise, hint, consented, parent) VALUES (?, ?, 'token', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
-                params![id, new.name.trim(), rules, end, ip, created_by, now, parent.rate_per_minute.map(i64::from), parent.user, new.ask_otherwise, hint(&token), parent.id],
+                params![id, new.name.trim(), rules, end, ip, created_by, now, rate.map(i64::from), parent.user, new.ask_otherwise, hint(&token), parent.id],
             )?;
             // The flow guard's marks are the family's (`Store::mark`): a child starts with its
             // parent's, as its lookup read them.

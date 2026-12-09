@@ -427,14 +427,14 @@ function KeyValue({
         <div className="flex items-start gap-2">
           <p className="min-w-0 flex-1 font-mono text-[12px] break-all">{row.key}</p>
           <CopyButton id="key" text={row.key} copied={copied} onCopy={copy} />
-          <button onClick={() => load(null)} title="Reload" aria-label="Reload" className="p-1 text-subtle hover:text-fg">
+          <button onClick={() => load(null)} title="Reload" aria-label="Reload" className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg">
             <RefreshCw className="size-3.5" />
           </button>
           <button
             onClick={() => setConfirmDelete(true)}
             title="Delete key"
             aria-label="Delete key"
-            className="p-1 text-subtle hover:text-danger"
+            className="min-h-6 min-w-6 p-1 text-subtle hover:text-danger"
           >
             <Trash2 className="size-3.5" />
           </button>
@@ -666,7 +666,7 @@ function Console({ api, name, prefill }: { api: Api; name: string; prefill: { li
               </button>
             ))}
             {entries.length > 0 && (
-              <button onClick={() => setEntries([])} title="Clear" aria-label="Clear" className="p-1 text-subtle hover:text-fg">
+              <button onClick={() => setEntries([])} title="Clear" aria-label="Clear" className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg">
                 <X className="size-3.5" />
               </button>
             )}
@@ -723,7 +723,7 @@ function Console({ api, name, prefill }: { api: Api; name: string; prefill: { li
             spellCheck={false}
             autoComplete="off"
             aria-label="Redis command"
-            className="min-w-0 flex-1 bg-transparent font-mono text-[12px] outline-none placeholder:text-subtle"
+            className="min-h-6 min-w-0 flex-1 bg-transparent font-mono text-[12px] outline-none placeholder:text-subtle"
           />
           <button type="submit" disabled={running || !line.trim()} className={primary}>
             {running ? (

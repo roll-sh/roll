@@ -1064,10 +1064,12 @@ impl Engine {
         let owner = guest.map_or_else(|| "team".to_string(), |s| format!("share:{}", s.id));
         let origin = self.service_origin(id, service)?;
         let canvas = self.store.settings(&row.project_id)?.replay_canvas;
+        // Its page's error lines and paths masked as a kept session's are (none kept without masks).
+        let masks = self.masks(id).await.ok();
         let (store, id, service, visitor) = (self.store.clone(), id.to_string(), service.to_string(), visitor.to_string());
         tokio::task::spawn_blocking(move || {
             let json = crate::recording::clean(&bytes, Some(&origin), canvas).map_err(Error::BadRequest)?;
-            store.keep_recording(&id, &owner, &visitor, &service, &crate::recording::for_note(&json))
+            store.keep_recording(&id, &owner, &visitor, &service, &crate::recording::for_note(&json, masks.as_deref()))
         })
         .await
         .map_err(|e| Error::Internal(format!("reading a recording: {e}")))?

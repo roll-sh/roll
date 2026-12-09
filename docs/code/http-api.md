@@ -351,7 +351,7 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           base_change?: {branch, percent, phone_percent: number | null, head?: string | null, load_ms?: number, a11y_added?: number, errors_added?: number, text?: TextDiff, links_added?: number, seo_added?: number, api?: TextDiff /* its API operations against the branch's */, api_breaking?: string[] /* what it breaks inside the operations both keep */, endpoints?: {path, ms, status, main_ms: number | null, slower, shape_changes?: {path, main, now: string | null}[]}[] /* github.endpoints' times against the branch's */} /* how much the page differs from the project's preview of the default branch */,
                           pages?: [{path, errors, percent: number | null, base_percent: number | null}] /* the project's other pages (github.pages): errors while each loaded, its change since the push before, against the default branch */,
                           speed_budget?: {load_ms, bytes} /* the project's github.budget (0: no limit), for roll/speed */,
-                          visual_review?: {state: 'unchanged' | 'changed' | 'accepted' | 'refused' /* refused: by is who, reason why; roll/visual fails */, branch, percent, by: string | null, required, head?, pages?: {path /* '': the first page; 'stories:untaken': the stories below */, percent, by: string | null, failed? /* a flow's checkpoint under review because its flow failed there where main's same steps didn't: "step 4: click #pay: nothing matched" */}[] /* each page that differs, accepted per page */, untaken? /* stories the change touched its preview's run didn't take: under review until accepted as not taken */, flows?: {name, state: 'passed' | 'failed' | 'broken_on_main' | 'stopped' | 'flaky', step?, why?, retried? /* its first try failed on timing and it was replayed once more: "step 3: its 20 s were up" */, steady_on_main? /* flaky here where main never was: how many of main's runs of its steps there are (5 or more), none flaky; said, never held */}[] /* each of the project's flows replayed at its head (docs/previews.md, "A failed flow is its own result"); broken_on_main and flaky (passed on its second try) hold nothing */} /* the roll/visual status (the project's visual_review; required: a visual blocker too) */,
+                          visual_review?: {state: 'unchanged' | 'changed' | 'accepted' | 'refused' /* refused: by is who, reason why; roll/visual fails */, branch, percent, by: string | null, required, head?, pages?: {path /* '': the first page; 'stories:untaken': the stories below */, percent, by: string | null, failed? /* a flow's checkpoint under review because its flow failed there where main's same steps didn't: "step 4: click #pay: nothing matched" */}[] /* each page that differs, accepted per page */, untaken? /* stories the change touched its preview's run didn't take: under review until accepted as not taken */, flows?: {name, engine? /* 'firefox' | 'webkit': its replay in that engine (github.flow_browsers), a result of its own; none: Chromium's */, state: 'passed' | 'failed' | 'broken_on_main' | 'stopped' | 'flaky', step?, why?, retried? /* its first try failed on timing and it was replayed once more: "step 3: its 20 s were up" */, steady_on_main? /* flaky here where main never was: how many of main's runs of its steps there are (5 or more), none flaky; said, never held */}[] /* each of the project's flows replayed at its head (docs/previews.md, "A failed flow is its own result"); broken_on_main and flaky (passed on its second try) hold nothing */} /* the roll/visual status (the project's visual_review; required: a visual blocker too) */,
                           notes?: {path, note, by, crop_url?}[] /* the preview page's open notes, newest first, at most 10; untrusted text; crop_url: a public preview's signed picture of the note's element */, issues?: string[] /* the Linear issues the change names: `ENG-123` in its title, or at the start of its branch's last part (`ada/eng-123-fix`); at most 3 */} /* roll previews (docs/previews.md) */}
 Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, title, body, author,
            state: "open" | "queued" | "landed" | "conflict" | "closed",
@@ -2353,7 +2353,12 @@ GET  /v1/code/github → {configured, app_slug: string | null, install_url: stri
 GET  /v1/code/github/installations → [{id, account, account_type: "User" | "Organization",
        repos: [{owner, name, full_name, private, default_branch, connected_repo: "owner/name" | null}]}]
 POST /v1/code/github/webhook          X-Hub-Signature-256 verified; 401 on a bad signature, 202 when processing outlives GitHub's timeout
-GET  /v1/code/github/setup            the App's setup URL: 302 to {web}/app/code?github=installed
+GET  /v1/code/github/setup?installation_id&setup_action&state   no caller: the App's setup URL (GitHub's redirect after an install, or an
+                                 update with "Redirect on update"). 302 to {web}{return_to} of the trip it ends (POST …/me/install or the
+                                 callback's): the one its state names, with this browser's cookie, else this browser's newest (an
+                                 installation's own settings page drops the state); single-use. github=installed, or github=requested
+                                 (setup_action=request: an organisation's owners approve it). No trip: {web}/app/code?github=installed.
+                                 Nothing is kept: the person's own token says what the App reaches.
 
 # A person's own GitHub authorization, per roll owner: the owner's own sign-in or token, or the
 # admin (Code::manages); 401 anonymous, 403 agent tokens, review apps and other owners, 404 no
@@ -2363,12 +2368,19 @@ GET    /v1/code/github/me?owner= → {connected: false, enabled: boolean}
                                  | {connected: true, enabled: true, login, id, avatar_url: string | null,
                                     expires_at: number | null /* unix s: the refresh token's expiry (it lapses unless used); null: never */}
 POST   /v1/code/github/me/authorize {owner, return_to} → {url}   /* GitHub's authorize URL (client_id, state, redirect_uri={api}/v1/code/github/callback) */
-                                 also sets the cookie roll_github_oauth (HttpOnly, SameSite=Lax, Secure on https, Path=/v1/code/github/callback, 10 min);
+                                 also sets the cookie roll_github_oauth (HttpOnly, SameSite=Lax, Secure on https, Path=/v1/code/github, 10 min);
                                  send it with credentials. 400 a return_to that isn't a dashboard path (/…, not //… or /\…)
+POST   /v1/code/github/me/install {owner, return_to} → {url}   /* GitHub's install page ({web}/apps/{slug}/installations/new?state=…): install the
+                                 App, or change what an installation reaches; back through the setup URL to return_to */
+                                 the same cookie and trip as authorize; needs only the App (404 without it), not its client id and secret. Same callers.
 GET    /v1/code/github/callback?code=&state=   no caller: GitHub's redirect. The state is single-use, lives 10 minutes and must come with the
                                  cookie of the browser that started it. 302 to {web}{return_to} with github=connected, or
                                  github=error&reason=state (unknown, used, expired or another browser's) | denied | github (the code refused) | sealing;
-                                 the cookie cleared. Never a token in a URL or a log.
+                                 the cookie cleared. When the App is installed nowhere the person's new token reaches, 302 on to GitHub's install
+                                 page instead (a new state for the same trip, the cookie kept), which comes back through the setup URL.
+                                 With setup_action (the App's "Request user authorization during installation"): github=installed or requested;
+                                 the code is kept only with roll's state, and without one this browser's newest trip only says where to go back to.
+                                 Never a token in a URL or a log.
 GET    /v1/code/github/me/repos?owner=&q= → {installations: [{id, account, account_type: "User" | "Organization"}],
                                  repos: [{owner, name, full_name, private, default_branch, pushed_at: number | null /* unix s */,
                                           installation_id, can_import /* the person can push to it */, connected_repo: "owner/name" | null}],

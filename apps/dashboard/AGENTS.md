@@ -14,7 +14,10 @@ tanstack.com/start before relying on what you remember.
   `HOST`/`PORT`; all interfaces and 3000 by default). Hashed assets under `/assets/` are cached for
   good; a miss there is a 404 nothing caches. Tabs outlive deploys: the fleet image carries the last
   10 builds' assets (`assets.mjs`, deploy/cloud/Dockerfile's `dashboard-assets`), and a chunk that
-  still fails to load reloads the tab once (`lib/stale-build.ts`).
+  still fails to load reloads the tab once (`lib/stale-build.ts`). A page newer than its node gets
+  its chunks from the fleet's bucket (`fromBucket`, `ROLL_DASHBOARD_ASSETS_BUCKET`; deploy.sh
+  uploads every build's before it rolls), and a page whose entry or stylesheet doesn't arrive
+  retries, then reloads (`lib/boot-guard.ts`, inline first in the head).
 - Env: `VITE_ROLL_API` is the API as browsers reach it, built into the client (default
   `http://127.0.0.1:7070`). `ROLL_API_URL` is how the server reaches rolld, read at runtime
   (`serverApi()` in `lib/roll-api.ts`; read it per request, never at module scope).

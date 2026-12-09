@@ -595,7 +595,7 @@ export function TagsSection({ target }: { target: Exclude<PolicyTarget, { kind: 
                     type="button"
                     disabled={busy !== null}
                     onClick={() => run(`untag-${t.Key}`, () => iamApi.untag(target, [t.Key]))}
-                    className="p-0.5 text-subtle transition hover:text-danger"
+                    className="min-h-6 min-w-6 p-0.5 text-subtle transition hover:text-danger"
                     aria-label={`Remove tag ${t.Key}`}
                     title="Remove"
                   >

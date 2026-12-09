@@ -1345,6 +1345,17 @@ pub struct ServiceRow {
     pub template: Option<String>,
 }
 
+const TEMPLATE_PREVIEWS_OPEN: &str = "SELECT COUNT(*) FROM environments e JOIN services s ON s.id = e.service WHERE s.project = ? AND s.template IS NOT NULL AND s.deleted_at IS NULL AND e.ephemeral <> 0";
+
+/// A template preview's cap, checked in the write that makes it ([`Store::put_environment_capped`]).
+pub struct PreviewCap {
+    pub project: String,
+    /// 0: none runs, so none is counted or refused (each is a plain environment).
+    pub cap: usize,
+    /// Made for the previews that link it: marked so the pass deletes it once none does.
+    pub mark: bool,
+}
+
 /// What a new deployment is.
 pub struct NewDeployment {
     pub trigger: Trigger,
@@ -2969,9 +2980,33 @@ impl Store {
     /// a port from `ports`, the first free one, when given), else change its branch and
     /// ephemerality. Returns the row.
     pub fn put_environment(&self, service: &str, env: &str, branch: Option<Option<&str>>, ephemeral: Option<bool>, slugs: &[String], ports: Option<(u16, u16)>) -> Result<EnvRow> {
+        self.put_environment_capped(service, env, branch, ephemeral, slugs, ports, None)
+    }
+
+    /// The template previews open in `project`: ephemeral environments of its template services.
+    pub fn template_previews_open(&self, project: &str) -> Result<usize> {
+        Ok(self.db.query_row(TEMPLATE_PREVIEWS_OPEN, [project], |r| r.get::<_, i64>(0))? as usize)
+    }
+
+    /// [`Store::put_environment`]; with `cap`, a new one is a template preview: counted against
+    /// the project's cap in the same write (refused past it), and marked made for the previews
+    /// that link it when `cap.mark` ([`crate::template_previews::MADE`], its `created_at`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_environment_capped(&self, service: &str, env: &str, branch: Option<Option<&str>>, ephemeral: Option<bool>, slugs: &[String], ports: Option<(u16, u16)>, cap: Option<&PreviewCap>) -> Result<EnvRow> {
         let now = self.now()?;
         self.write(|c| {
             let existing = c.query_row(&format!("SELECT {ENV_COLS} FROM environments WHERE service = ? AND name = ?"), [service, env], env_row).optional()?;
+            if existing.is_none()
+                && let Some(cap) = cap
+            {
+                let open = c.query_row(TEMPLATE_PREVIEWS_OPEN, [cap.project.as_str()], |r| r.get::<_, i64>(0))? as usize;
+                if cap.cap > 0 && open >= cap.cap {
+                    return Err(crate::template_previews::template_cap_refusal(open, cap.cap));
+                }
+                if cap.mark {
+                    c.execute("INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [format!("{}{service}/{env}", crate::template_previews::MADE), now.to_string()])?;
+                }
+            }
             if existing.is_some() {
                 if let Some(b) = branch {
                     c.execute("UPDATE environments SET branch = ? WHERE service = ? AND name = ?", params![b, service, env])?;
@@ -4629,6 +4664,26 @@ impl Store {
                 c.execute("UPDATE variables SET write_only = 1 WHERE service = ? AND env = ? AND name = ?", [service, env, n])?;
             }
             Ok(())
+        })
+    }
+
+    /// `set`, every one sealed, unless `env` has any of `names` already: in one write, so two
+    /// callers at once never make two sets (a template preview's passwords). Whether it set them.
+    pub fn seed_variables(&self, service: &str, env: &str, names: &[&str], set: &BTreeMap<String, String>) -> Result<bool> {
+        let sealed: Vec<(String, String, String)> = set.iter().map(|(k, v)| (k.clone(), self.sealer.seal(&Self::aad(service, env, k), v), reference_of(v))).collect();
+        self.write(|c| {
+            for n in names {
+                if c.query_row("SELECT 1 FROM variables WHERE service = ? AND env = ? AND name = ? AND moved = 0", [service, env, n], |_| Ok(())).optional()?.is_some() {
+                    return Ok(false);
+                }
+            }
+            for (n, s, r) in &sealed {
+                c.execute(
+                    "INSERT INTO variables (service, env, name, sealed, reference, write_only) VALUES (?, ?, ?, ?, ?, 1) ON CONFLICT (service, env, name) DO UPDATE SET sealed = excluded.sealed, reference = excluded.reference, moved = 0, write_only = 1",
+                    [service, env, n, s, r],
+                )?;
+            }
+            Ok(true)
         })
     }
 

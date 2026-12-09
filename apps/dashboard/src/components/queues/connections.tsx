@@ -123,7 +123,7 @@ export function Connections() {
         meta={focus !== null ? `on connection ${focus}` : chans.data ? `${channels.length} open` : undefined}
         actions={
           focus !== null && (
-            <button onClick={() => setFocus(null)} className="text-[12px] text-subtle hover:text-fg">
+            <button onClick={() => setFocus(null)} className="min-h-6 text-[12px] text-subtle hover:text-fg">
               Show all
             </button>
           )

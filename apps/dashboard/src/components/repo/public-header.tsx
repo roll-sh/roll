@@ -55,7 +55,7 @@ export function PublicShell({ crumb, search, tabs, flush = false, feed = true, c
       </a>
       <header className="sticky top-0 z-40 border-b border-line bg-bg/80 backdrop-blur-xl">
         <div className={`${PAGE} flex h-14 items-center gap-2.5`}>
-          <Link href="/" aria-label="roll home" className="-ml-1 shrink-0 rounded-md p-1 outline-none focus-visible:ring-2 focus-visible:ring-accent/70">
+          <Link href="/" aria-label="roll home" className="inline-flex items-center justify-center min-h-6 min-w-6 -ml-1 shrink-0 rounded-md p-1 outline-none focus-visible:ring-2 focus-visible:ring-accent/70">
             {/* With crumbs beside it on a phone, the mark alone. Flex boxes, not lines of text: a
                 line leaves room under the logo for descenders and lifts it off the crumbs' centre. */}
             <span className={crumb ? "flex max-sm:hidden" : "flex"}>
