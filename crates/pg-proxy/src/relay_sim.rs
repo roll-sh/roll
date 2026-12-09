@@ -119,6 +119,29 @@ const STEPS: u64 = 4000;
 const SOCKET: usize = 256 * 1024;
 /// Review 8: how long a client waits for a backend of a full pool (30 s against the idle limit's 60).
 const WAIT: u64 = IDLE / 2;
+/// Review 9: the most a connection with no backend should buffer of the proxy's own answers
+/// (proposed; uncharged and untimed, it's what each of an endpoint's clients can hold for good).
+const NO_BACKEND_ANSWERS: usize = 2 * AHEAD;
+/// Review 9: the settings Postgres 18 reports at login, as a client is told them.
+const REPORTED: [(&str, &str); 15] = [
+    ("application_name", "app"),
+    ("client_encoding", "UTF8"),
+    ("DateStyle", "ISO, MDY"),
+    ("default_transaction_read_only", "off"),
+    ("in_hot_standby", "off"),
+    ("integer_datetimes", "on"),
+    ("IntervalStyle", "postgres"),
+    ("is_superuser", "off"),
+    ("scram_iterations", "4096"),
+    ("search_path", "\"$user\", public"),
+    ("server_encoding", "UTF8"),
+    ("server_version", "18.1"),
+    ("session_authorization", "app"),
+    ("standard_conforming_strings", "on"),
+    ("TimeZone", "Etc/UTC"),
+];
+/// Review 9: until when a warm statement cache sits idle, connected, before its transaction.
+const CACHE_IDLE: u64 = 15 * IDLE;
 
 struct Rng(u64);
 
@@ -215,6 +238,8 @@ struct Model {
     /// unnamed one: so the relay's renaming and carrying is checked against what Postgres would say.
     names: std::collections::HashSet<Vec<u8>>,
     unnamed: bool,
+    /// Review 9: a `LOCKED` statement was analysed (it waits on its lock once).
+    locked: bool,
 }
 
 impl Model {
@@ -246,6 +271,15 @@ impl Model {
         self.hold(&err(code));
         self.flush();
         self.skipping = true;
+        self.fail();
+    }
+
+    /// Review 9: an error inside a transaction fails it, as Postgres does (status `E`: everything
+    /// but its end is `25P02` until `ROLLBACK`, `COMMIT` or `ROLLBACK TO SAVEPOINT`).
+    fn fail(&mut self) {
+        if self.status == b'T' {
+            self.status = b'E';
+        }
     }
 
     fn has(&self, name: &[u8]) -> bool {
@@ -275,7 +309,26 @@ impl Model {
             if self.skipping && tag != b'S' {
                 continue;
             }
+            // Review 9: a failed transaction answers anything but its end with 25P02.
+            if self.status == b'E' && matches!(tag, b'P' | b'B' | b'D' | b'E') {
+                self.refuse("25P02");
+                continue;
+            }
             match tag {
+                b'Q' if self.status == b'E' => {
+                    let sql = String::from_utf8_lossy(body);
+                    self.unnamed = false;
+                    if sql.contains("ROLLBACK TO") {
+                        self.status = b'T';
+                        self.out.extend_from_slice(&m(b'C', &[b"ROLLBACK\0"]));
+                    } else if sql.contains("ROLLBACK") || sql.contains("COMMIT") {
+                        self.status = b'I';
+                        self.out.extend_from_slice(&m(b'C', &[b"ROLLBACK\0"]));
+                    } else {
+                        self.out.extend_from_slice(&err("25P02"));
+                    }
+                    self.out.extend_from_slice(&ready(self.status));
+                }
                 b'Q' => {
                     let sql = String::from_utf8_lossy(body);
                     // A simple query drops the unnamed statement.
@@ -294,6 +347,7 @@ impl Model {
                         self.copy = true;
                         self.out.extend_from_slice(&m(b'G', &[&[0u8][..], &0i16.to_be_bytes()]));
                     } else if sql.contains("ERR") {
+                        self.fail();
                         self.out.extend_from_slice(&error());
                         self.out.extend_from_slice(&ready(self.status));
                     } else if sql.contains("BIG") {
@@ -314,11 +368,21 @@ impl Model {
                 }
                 // An error is flushed at once, what was kept before it with it (elog.c).
                 // A failed unnamed Parse still drops the unnamed statement before it (postgres.c).
-                b'P' if rng.chance(3) && !body.windows(4).any(|w| w == b"COPY") => {
+                // (Review 9: a cache's statements, prepared before, don't fail: `CACHE`.)
+                b'P' if rng.chance(3) && !body.windows(4).any(|w| w == b"COPY") && !body.windows(5).any(|w| w == b"CACHE") => {
                     self.unnamed &= body.first() != Some(&0);
                     self.refuse("42601");
                 }
                 b'P' if body.first() != Some(&0) && self.names.contains(names_of(body, 1)[0]) => self.refuse("42P05"),
+                // Review 9: parse analysis waiting on a lock: Postgres reads nothing for two idle
+                // limits.
+                b'P' if body.windows(6).any(|w| w == b"LOCKED") && self.pause == 0 && !self.locked => {
+                    self.locked = true;
+                    self.names.insert(names_of(body, 1)[0].to_vec());
+                    self.hold(&message(b'1', &[]));
+                    self.pause = 2 * IDLE;
+                    return;
+                }
                 b'P' => {
                     self.slow = body.windows(4).any(|w| w == b"SLOW");
                     if body.first() == Some(&0) {
@@ -340,6 +404,7 @@ impl Model {
                     if std::mem::take(&mut self.copy_ext) {
                         self.refuse("22P02");
                     } else {
+                        self.fail();
                         self.out.extend_from_slice(&err("22P02"));
                         self.out.extend_from_slice(&ready(self.status));
                     }
@@ -381,6 +446,9 @@ impl Model {
                 b'c' | b'f' if self.copy => {
                     self.copy = false;
                     let end = if tag == b'c' { m(b'C', &[b"COPY 1\0"]) } else { error() };
+                    if tag == b'f' {
+                        self.fail();
+                    }
                     if std::mem::take(&mut self.copy_ext) {
                         // Then the Sync the client sends after its end.
                         self.skipping = tag == b'f';
@@ -489,6 +557,28 @@ enum Kind {
     /// Review 8. An unnamed statement of 200 KiB sent 16 KiB every 20 steps (12 s): 2.5 times the
     /// documented floor of 32 KiB a minute, but 150 s for the whole. Must complete.
     SlowBig,
+    /// Review 9. A driver's warm statement cache (PgJDBC's, asyncpg's, pgx's): 200 named statements
+    /// of 2 KiB prepared in one pipeline and bound; then, still connected and idle for a while (a
+    /// pool's connection between requests), one more prepared and bound in a transaction.
+    /// Ordinary; must complete.
+    Cache,
+    /// Review 9. As `Paced`, but one of the app's own clients (the well-behaved's role): the
+    /// per-role split doesn't separate it from them.
+    PacedApp,
+    /// Review 9. A named `Parse`'s header claiming 30 KiB (under [`AHEAD`], so not admitted),
+    /// then a byte just inside the idle limit, every time: its read's room is held for as long as
+    /// it likes, from the share everyone's reads take.
+    SmallTrickle,
+    /// Review 9. pgx's batch preparing its statements (`Parse`/`Describe` for each, then `Sync`),
+    /// the first of which Postgres takes more than the idle limit to analyse (a lock a migration
+    /// holds on its table): Postgres reads nothing meanwhile, so the proxy stops reading the rest
+    /// of the pipeline mid-message. Must complete, as directly.
+    Locked,
+    /// Review 9. With no backend, `Bind`s of a statement that doesn't exist with a 64 KiB name
+    /// (the error the proxy writes names it), after small ones that bring its output just under
+    /// [`AHEAD`]; never read. What the proxy keeps of its own answers for it, uncharged and
+    /// untimed.
+    FatAnswers,
 }
 
 /// The clients that must complete.
@@ -509,6 +599,8 @@ fn good(kind: Kind) -> bool {
             | Kind::SavepointCopy
             | Kind::PipeDeallocate
             | Kind::SlowBig
+            | Kind::Cache
+            | Kind::Locked
     )
 }
 
@@ -758,6 +850,64 @@ impl Client {
                 segments.push_back(([p("", &sql), b("", 8), e(), s()].concat(), Wait::Ready(1)));
                 segments.push_back((m(b'X', &[]), Wait::Nothing));
             }
+            Kind::Cache => {
+                let mut prepare = Vec::new();
+                let mut bind = Vec::new();
+                for i in 0..200 {
+                    let name = format!("c{id}_{i}");
+                    prepare.extend(p(&name, &format!("SELECT {i}, '{}' WHERE x = $1 -- CACHE", "c".repeat(2048))));
+                    if i % 20 == 0 {
+                        bind.extend(b(&name, 8));
+                        bind.extend(e());
+                    }
+                }
+                prepare.extend(s());
+                bind.extend(s());
+                segments.push_back((prepare, Wait::Ready(1)));
+                segments.push_back((bind, Wait::Ready(1)));
+                let name = format!("c{id}_tx");
+                segments.push_back((q("BEGIN"), Wait::Ready(1)));
+                segments.push_back(([p(&name, &format!("UPDATE t SET y = '{}' WHERE x = $1 -- CACHE", "u".repeat(2048))), b(&name, 8), e(), s()].concat(), Wait::Ready(1)));
+                segments.push_back((q("COMMIT"), Wait::Ready(1)));
+                segments.push_back((m(b'X', &[]), Wait::Nothing));
+            }
+            Kind::PacedApp => {
+                let size = CONNECTION / 2 - 4096;
+                let name = format!("pacedapp{id}");
+                let msg = [p(&name, &"x".repeat(size - 32)), s()].concat();
+                let head = 5 + name.len() + 1;
+                segments.push_back((msg[..head].to_vec(), Wait::Nothing));
+                segments.push_back((msg[head..].to_vec(), Wait::Ready(1)));
+            }
+            Kind::SmallTrickle => {
+                let claim = (30 * 1024) as i32;
+                segments.push_back(([&b"P"[..], &claim.to_be_bytes(), format!("st{id}\0").as_bytes()].concat(), Wait::Nothing));
+                segments.push_back((vec![b'x'; 30 * 1024], Wait::Nothing));
+            }
+            Kind::Locked => {
+                let mut batch = p(&format!("l{id}"), "SELECT * FROM locked -- LOCKED CACHE");
+                for i in 0..200 {
+                    let name = format!("l{id}_{i}");
+                    batch.extend(p(&name, &format!("SELECT {i}, '{}' WHERE x = $1 -- CACHE", "l".repeat(2048))));
+                    batch.extend(m(b'D', &[b"S", name.as_bytes(), b"\0"]));
+                }
+                batch.extend(s());
+                segments.push_back((batch, Wait::Ready(1)));
+                segments.push_back((m(b'X', &[]), Wait::Nothing));
+            }
+            Kind::FatAnswers => {
+                // 436 small errors and their ReadyForQuery: 32,700 bytes, just under AHEAD.
+                let mut flood = Vec::new();
+                for _ in 0..436 {
+                    flood.extend(b("zz", 0));
+                    flood.extend(s());
+                }
+                for _ in 0..4 {
+                    flood.extend(b(&"n".repeat(MAX_NAME - 1), 0));
+                    flood.extend(s());
+                }
+                segments.push_back((flood, Wait::Nothing));
+            }
             Kind::PipeDeallocate => {
                 let name = format!("pd{id}");
                 segments.push_back(([p(&name, "SELECT 1"), s()].concat(), Wait::Ready(1)));
@@ -807,7 +957,7 @@ impl Client {
     fn reads(&self) -> Option<usize> {
         let sending = self.sent < self.sending.len() || !self.segments.is_empty();
         match self.kind {
-            Kind::NoRead | Kind::Unread => None,
+            Kind::NoRead | Kind::Unread | Kind::FatAnswers => None,
             Kind::SlowRead if self.now.is_multiple_of(IDLE - 10) => Some(1448),
             Kind::SlowRead => None,
             Kind::Stream => Some(4096),
@@ -859,6 +1009,8 @@ struct Conn {
     plan: Option<Plan>,
     /// Review 8: since when it has waited for a backend of a full pool.
     acquiring: Option<u64>,
+    /// Review 9: the backend it holds was given nothing yet since it was attached.
+    unused: bool,
 }
 
 /// Review 8: the endpoint's pool, backends handed out in the order clients asked (as
@@ -902,14 +1054,21 @@ fn run_pool(seed: u64, mixes: &[(Kind, usize)], later: u64, size: usize, steps: 
         for _ in 0..n {
             let id = conns.len();
             let mut client = Client::new(kind, &mut rng, id);
-            if good(kind) {
+            // (Review 9: warm caches are there before the others start.)
+            if good(kind) && kind != Kind::Cache {
                 client.start = later;
             }
             let tag = Tag::set(id + 1);
             // The well-behaved are one role, each kind of misbehaviour another (review 8: no role
             // takes more than half the admissions).
-            let role = if good(kind) { "app".to_string() } else { format!("{kind:?}") };
-            let relay = Some(Relay::new(1000, Ledger::new(budget.clone(), CONNECTION, &role)));
+            let role = if good(kind) || kind == Kind::PacedApp { "app".to_string() } else { format!("{kind:?}") };
+            let mut relay = Relay::new(1000, Ledger::new(budget.clone(), CONNECTION, &role));
+            // Review 9: what a client is told at login (Postgres 18's reported settings), kept
+            // and charged for as long as it's connected.
+            for (k, v) in REPORTED {
+                relay.seen.insert(k.to_string(), v.to_string());
+            }
+            let relay = Some(relay);
             drop(tag);
             conns.push(Conn {
                 id: id + 1,
@@ -922,6 +1081,7 @@ fn run_pool(seed: u64, mixes: &[(Kind, usize)], later: u64, size: usize, steps: 
                 ended: None,
                 plan: None,
                 acquiring: None,
+                unused: false,
             });
         }
     }
@@ -951,6 +1111,12 @@ fn run_pool(seed: u64, mixes: &[(Kind, usize)], later: u64, size: usize, steps: 
                 // Review 8 (the pg-engine coordinator's choice): what it buffers of answers is
                 // capped, apart from the budget.
                 assert!(r.answer_bytes() <= ANSWERS, "seed {seed} step {now}: a {:?} connection buffers {} bytes of answers", c.client.kind, r.answer_bytes());
+                // Review 9: with no backend, what it buffers is the proxy's own answers, uncharged
+                // and untimed (an endpoint's 10,000 clients hold this much each for as long as they
+                // stay): proposed at most twice what's read ahead.
+                if !held_now {
+                    assert!(r.answer_bytes() <= NO_BACKEND_ANSWERS, "seed {seed} step {now}: a {:?} connection with no backend buffers {} bytes of the proxy's own answers", c.client.kind, r.answer_bytes());
+                }
                 total += mine;
             }
         }
@@ -963,7 +1129,9 @@ fn run_pool(seed: u64, mixes: &[(Kind, usize)], later: u64, size: usize, steps: 
         if now % 200 == 0 && std::env::var("ROLL_SIM_DEBUG").is_ok() {
             let open = conns.iter().filter(|c| c.ended.is_none()).count();
             let good_left = conns.iter().filter(|c| good(c.client.kind) && !c.client.finished && c.ended.is_none()).count();
-            eprintln!("DEBUG step {now}: budget {} open {open} good left {good_left}", budget.used());
+            let kept: usize = conns.iter().filter_map(|c| c.relay.as_ref()).map(|r| r.ledger.kept()).sum();
+            let ended: Vec<_> = conns.iter().filter_map(|c| c.ended.clone()).filter(|e| !e.is_empty()).collect();
+            eprintln!("DEBUG step {now}: budget {} kept {kept} open {open} good left {good_left} ended {ended:?}", budget.used());
         }
         if conns.iter().filter(|c| good(c.client.kind)).all(|c| c.client.finished || c.ended.is_some()) {
             break;
@@ -1019,12 +1187,15 @@ fn step(c: &mut Conn, now: u64, rng: &mut Rng, pool: &mut Pool) {
     let active = now >= c.client.start;
     // A trickle sends its header at once, then a byte just inside the idle limit, every time; a
     // steady sender 1 KiB every 5 s (the idle limit is 60).
-    let drip = c.client.kind == Kind::Trickle && c.client.total >= 7;
+    let drip = matches!(c.client.kind, Kind::Trickle | Kind::SmallTrickle) && c.client.total >= 7;
     let steady = c.client.kind == Kind::Steady;
     // A paced statement sends 32 KiB (two reads) every idle limit, at the floor.
-    let floor = c.client.kind == Kind::Paced && c.client.total >= 12;
+    let floor = matches!(c.client.kind, Kind::Paced | Kind::PacedApp) && c.client.total >= 12;
     let slow_big = c.client.kind == Kind::SlowBig;
-    let paced = (!drip || now.is_multiple_of(IDLE - 10)) && (!steady || now.is_multiple_of(IDLE / 12)) && (!floor || now % (IDLE - 10) < 2) && (!slow_big || now.is_multiple_of(20));
+    // A warm cache stays connected, idle, before its transaction (a pool's connection between
+    // requests).
+    let cache_idle = c.client.kind == Kind::Cache && c.client.segments.len() <= 4 && now < CACHE_IDLE;
+    let paced = !cache_idle && (!drip || now.is_multiple_of(IDLE - 10)) && (!steady || now.is_multiple_of(IDLE / 12)) && (!floor || now % (IDLE - 10) < 2) && (!slow_big || now.is_multiple_of(20));
     let client_ready = active && plan.client > 0 && !c.client.pending().is_empty() && paced;
     let client_gone = c.client.kind == Kind::Drop && c.client.segments.is_empty() && c.client.sent == c.client.sending.len();
     let cout_ready = !r.cout.is_empty() && c.client.reads().is_some();
@@ -1075,6 +1246,10 @@ fn step(c: &mut Conn, now: u64, rng: &mut Rng, pool: &mut Pool) {
     // only every `AHEAD` of it.
     c.quiet = if moved { 0 } else { c.quiet + 1 };
     if timer_due {
+        if std::env::var("ROLL_SIM_DEBUG").is_ok() {
+            let h = r.held.as_ref();
+            eprintln!("DEBUG25 {:?} step {now}: retry {} need {} cin {} cout {} waits_room {} kept {} pending {:?} bout {} model_recv {} model_out {} owes {}", c.client.kind, plan.retry, r.need, r.cin.len(), r.cout.len(), r.waits_room, r.ledger.kept(), h.map(|h| h.pending.len()), h.map(|h| h.bout.len()).unwrap_or(0), c.model.recv.len(), c.model.out.len(), r.backend_owes());
+        }
         return end(c, pool, Some(error_with("FATAL", "25P03", "idle")));
     }
     if !(first || wrote || client_ready || cout_ready || backend_ready || retry_due || acquire_ready) {
@@ -1090,13 +1265,26 @@ fn step(c: &mut Conn, now: u64, rng: &mut Rng, pool: &mut Pool) {
         if let Err(Close(m)) = r.backend() {
             return end(c, pool, m);
         }
+        if r.held.as_ref().is_some_and(|h| !h.bout.is_empty() || !h.pending.is_empty()) {
+            c.unused = false;
+        }
         if r.releasable() {
+            // Review 9: a backend released before anything was sent to it is acquired again at
+            // once by `pooled.rs`'s loop (the message that needed it is still there), each time
+            // with a reset on Postgres, and nothing times the loop.
+            assert!(
+                !c.unused,
+                "a {:?} client released the backend it needed before sending it anything (step {now}, waits for room {}): the loop acquires and releases backends with no pause and no timer",
+                c.client.kind,
+                r.waits_room
+            );
             r.detach();
             pool.used -= 1;
             c.model = Model::new();
         } else if flow == Flow::NeedBackend && r.held.is_none() && pool.may_take(c.id) {
             pool.take(c.id);
             c.acquiring = None;
+            c.unused = true;
             r.attach(BackendState::default());
         } else if flow == Flow::NeedBackend && r.held.is_none() {
             if c.acquiring.is_none() {
@@ -1210,11 +1398,31 @@ fn seed_list(n: usize) -> Vec<u64> {
 }
 
 fn seeds(name: &str, mix: &[(Kind, usize)], later: u64, n: usize) {
-    for seed in seed_list(n) {
-        if let Err(e) = std::panic::catch_unwind(|| run_from(seed, mix, later)) {
+    each_seed(name, n, |seed| run_from(seed, mix, later));
+}
+
+/// `f` on each seed of [`seed_list`]: the first failure is the test's. Review 9: in a sweep
+/// (`ROLL_SIM_SEEDS`) every seed runs, and how many failed is printed (`SWEEP`).
+fn each_seed(name: &str, n: usize, f: impl Fn(u64) + std::panic::RefUnwindSafe) {
+    let list = seed_list(n);
+    let sweep = std::env::var("ROLL_SIM_SEEDS").is_ok();
+    let mut first = None;
+    let mut failed = 0;
+    for &seed in &list {
+        if let Err(e) = std::panic::catch_unwind(|| f(seed)) {
             let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
-            panic!("{name}: {why}");
+            failed += 1;
+            first.get_or_insert(why);
+            if !sweep {
+                break;
+            }
         }
+    }
+    if sweep {
+        eprintln!("SWEEP {name}: {failed} of {} seeds fail", list.len());
+    }
+    if let Some(why) = first {
+        panic!("{name}: {why}");
     }
 }
 
@@ -1297,12 +1505,7 @@ fn drivers_copies_and_deallocates_complete() {
 
 /// [`seeds`] with a pool of `size` backends.
 fn pooled(name: &str, mix: &[(Kind, usize)], later: u64, size: usize) {
-    for seed in seed_list(3) {
-        if let Err(e) = std::panic::catch_unwind(|| run_pool(seed, mix, later, size, STEPS)) {
-            let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
-            panic!("{name}: {why}");
-        }
-    }
+    each_seed(name, 3, |seed| run_pool(seed, mix, later, size, STEPS));
 }
 
 /// Review 8: clients with no backend that take a little of their answers just inside the idle
@@ -1370,10 +1573,58 @@ fn a_statement_admitted_after_a_long_wait_isnt_cut() {
 /// well-behaved must be done within five idle limits.
 #[test]
 fn a_statement_at_the_floor_doesnt_hold_the_admissions() {
-    for seed in seed_list(3) {
-        if let Err(e) = std::panic::catch_unwind(|| run_pool(seed, &[(Kind::Orm, 6), (Kind::Paced, 2)], 5, usize::MAX, 5 * IDLE)) {
-            let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
-            panic!("two statements at the floor: {why}");
-        }
-    }
+    each_seed("two statements at the floor", 3, |seed| run_pool(seed, &[(Kind::Orm, 6), (Kind::Paced, 2)], 5, usize::MAX, 5 * IDLE));
+}
+
+/// Review 9: warm statement caches of ordinary drivers (200 statements of 2 KiB each, under
+/// PgJDBC's default `preparedStatementCacheQueries` of 256 and its 5 MiB) fill the endpoint's
+/// half for kept statements at about 9 connections here, 145 with the defaults (64 MiB at about
+/// 450 KB each); the next connection's prepares are refused with `54000`, `FATAL` mid-pipeline or
+/// in a transaction. Postgres directly takes them.
+#[test]
+fn warm_statement_caches_dont_refuse_others() {
+    scenario("200 cached statements a connection, 12 connections", &[(Kind::Cache, 12)], 0);
+}
+
+/// Review 9: one of the app's own clients sending a statement of half its cap at the floor holds
+/// the app's whole share of the admissions (one role: the per-role split doesn't separate it), so
+/// the app's other clients' statements over 32 KiB wait behind it: with no backend for as long as
+/// it takes (16 MiB at 32 KiB a minute: eight and a half hours), and in a transaction they're cut
+/// with `25P03` after a minute. The well-behaved must be done within five idle limits.
+#[test]
+fn one_slow_client_of_the_app_doesnt_hold_its_admissions() {
+    each_seed("one of the app's own statements at the floor", 3, |seed| run_pool(seed, &[(Kind::Orm, 4), (Kind::HeldOrm, 4), (Kind::PacedApp, 1)], 5, usize::MAX, 5 * IDLE));
+}
+
+/// Review 9: Postgres taking longer than the idle limit over a `Parse` in the middle of a pipeline
+/// (parse analysis waiting on a lock) reads nothing meanwhile; the proxy stops reading the client
+/// with a message half in, and its timer runs as though the client were the one idling: `25P03`.
+#[test]
+fn a_pipeline_behind_a_parse_postgres_is_slow_over_isnt_cut() {
+    scenario("a Parse analysed for two idle limits, a pipeline behind it", &[(Kind::Locked, 4)], 0);
+}
+
+/// Review 9: with no backend, a client that never reads keeps the proxy's own answers in rolld,
+/// uncharged and untimed: up to what's read ahead plus one more answer, and an error naming a
+/// 64 KiB statement name is 64 KiB.
+#[test]
+fn no_backend_answers_stay_small() {
+    scenario("errors naming 64 KiB names, never read", &[(Kind::Normal, 12), (Kind::FatAnswers, 100)], 30);
+}
+
+/// Review 9: idle connections (each about 3 KiB, its 512-byte read taken past the budget's
+/// reads' share) and warm statement caches under the kept half together fill the three quarters
+/// reads and kept statements share: every new statement then waits for room (`Keep::Later`) with
+/// no timer and nothing that frees it, and in a transaction it's cut with `25P03`.
+#[test]
+fn idle_clients_and_warm_caches_dont_stall_new_statements() {
+    scenario("8 warm caches, 800 idle clients", &[(Kind::Cache, 8), (Kind::Idle, 800), (Kind::Normal, 8), (Kind::Orm, 4)], 300);
+}
+
+/// Review 9: partial messages under [`AHEAD`] aren't admitted, so no floor and no role's share
+/// applies: a byte a minute keeps each one's read room, and enough of them fill the share
+/// everyone's reads take. The well-behaved, of another role, must still complete.
+#[test]
+fn small_trickles_dont_starve_the_endpoint() {
+    scenario("30 KiB statements a byte a minute", &[(Kind::Normal, 12), (Kind::Orm, 4), (Kind::SmallTrickle, 200)], 30);
 }
