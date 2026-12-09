@@ -109,7 +109,7 @@ function Together({ group, onDecided }: { group: { grant_name: string; ids: stri
         <span className="min-w-0 flex-1 truncate text-muted">
           <b className="font-medium text-fg">{group.grant_name}</b>: these {group.ids.length} reads and writes below
         </span>
-        <button type="button" onClick={() => void approveAll()} disabled={busy} className="shrink-0 rounded-md border border-fg/30 px-2 py-0.5 text-fg hover:border-fg/60">
+        <button type="button" onClick={() => void approveAll()} disabled={busy} className="min-h-6 shrink-0 rounded-md border border-fg/30 px-2 py-0.5 text-fg hover:border-fg/60">
           {busy ? <span className="shimmer">Approving…</span> : `Approve ${group.ids.length}`}
         </button>
       </div>
@@ -150,7 +150,7 @@ function Waiting({ a, onDecided }: { a: Approval; onDecided: () => void }) {
       {a.asked_because && <p className="truncate text-[11px] text-subtle">{askedBecause(a.asked_because.kind)}</p>}
       <div className="flex items-center gap-1.5">
         {review ? (
-          <Link href={`/app/access/approvals?id=${encodeURIComponent(a.id)}`} className="rounded-md border border-fg/30 px-2 py-0.5 text-fg hover:border-fg/60">
+          <Link href={`/app/access/approvals?id=${encodeURIComponent(a.id)}`} className="inline-flex items-center min-h-6 rounded-md border border-fg/30 px-2 py-0.5 text-fg hover:border-fg/60">
             Review
           </Link>
         ) : (
@@ -158,12 +158,12 @@ function Waiting({ a, onDecided }: { a: Approval; onDecided: () => void }) {
             type="button"
             disabled={busy}
             onClick={() => void decide(true)}
-            className={`rounded-md border px-2 py-0.5 transition-colors duration-150 ${risky ? "border-danger/50 text-danger hover:border-danger" : "border-fg/30 text-fg hover:border-fg/60"}`}
+            className={`min-h-6 rounded-md border px-2 py-0.5 transition-colors duration-150 ${risky ? "border-danger/50 text-danger hover:border-danger" : "border-fg/30 text-fg hover:border-fg/60"}`}
           >
             Approve
           </button>
         )}
-        <button type="button" disabled={busy} onClick={() => void decide(false)} className="rounded-md border border-line px-2 py-0.5 text-muted hover:border-line-2 hover:text-fg">
+        <button type="button" disabled={busy} onClick={() => void decide(false)} className="min-h-6 rounded-md border border-line px-2 py-0.5 text-muted hover:border-line-2 hover:text-fg">
           Deny
         </button>
         {error && <span className="truncate text-danger">{error}</span>}

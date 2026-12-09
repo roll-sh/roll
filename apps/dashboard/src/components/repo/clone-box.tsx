@@ -16,7 +16,7 @@ export function CopyLine({ text, label, className = "" }: { text: string; label?
           setCopied(true);
           setTimeout(() => setCopied(false), 1200);
         }}
-        className="shrink-0 p-0.5 text-subtle transition hover:text-fg"
+        className="min-h-6 min-w-6 shrink-0 p-0.5 text-subtle transition hover:text-fg"
         title="Copy"
         aria-label="Copy"
       >

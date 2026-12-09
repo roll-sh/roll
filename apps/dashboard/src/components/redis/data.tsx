@@ -434,7 +434,7 @@ function KeyValue({
             onClick={() => setConfirmDelete(true)}
             title="Delete key"
             aria-label="Delete key"
-            className="p-1 text-subtle hover:text-danger"
+            className="min-h-6 min-w-6 p-1 text-subtle hover:text-danger"
           >
             <Trash2 className="size-3.5" />
           </button>

@@ -66,6 +66,14 @@
   wait out instances without a node or settle the canary first.
 - **Later:** roll apps on the fleet needs stack resources of its own (docs/apps/README.md, "On the
   fleet").
+- **Builds took 29 minutes whatever changed** (2026-12-09, 4b5ed8475): roll's other crates 7
+  minutes, then 16.5 on rolld's link, thin LTO over the whole 1.7M-line binary, then 2.5 exporting
+  the image and its cache. Now the `fleet` profile has no LTO, and `deploy.sh build` compiles rolld
+  outside Docker with sccache, its objects in the stack's `BuildCacheBucket`, so a build compiles
+  only the crates a commit changed and those depending on them; the image takes that binary
+  (`rolld-prebuilt`). A commit that changes nothing the image is built from (docs, workflows) gets
+  the last image that did (`inputs-<hash>` in ECR) and deploys nothing (`deploy.sh unchanged`).
+  Needs the stack update that adds the bucket; until then `build` compiles without the cache.
 - **Builds OOM-killed** (2026-12-01, 84c3d7624 and d84eac2af, issue #1561): rustc compiling
   rolld itself as one codegen unit (release's `codegen-units = 1`, thin LTO) outgrew the 16 GB
   arm64 runner and was SIGKILLed about 10 minutes into that crate (`ResourceExhausted`, exit 102);

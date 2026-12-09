@@ -162,6 +162,57 @@ it("a control whose words hide on a phone keeps a name there", () => {
   expect(found, "Give it an aria-label: its words are hidden under 640 px, and an icon alone names nothing.").toEqual([]);
 });
 
+// A control sized only by a small padding is under 24 px (WCAG 2.2's 2.5.8): an icon in `p-1` is
+// 22, a chip in `py-0.5` with 11–12 px text 22–23. #2197–#2229 fixed some 150 of them, one page at
+// a time; this keeps new ones out. Text links inside sentences are exempt and aren't matched.
+it("a control sized by a small padding is at least 24 px", () => {
+  const small = /(^|\s)(p-(1|0\.5|px)|py-(0\.5|0|px))(\s|$)/;
+  const sized = /(^|\s)(size-|min-h-|h-\d|h-\[|leading-[67]\b|py-(1|1\.5|2|3)\b|p-(1\.5|2|3)\b)/;
+  const found: string[] = [];
+  for (const f of files) {
+    const s = ast(f);
+    walk(s, (n) => {
+      if (!ts.isJsxOpeningElement(n) && !ts.isJsxSelfClosingElement(n)) return;
+      if (!["button", "a", "Link", "SureButton"].includes(n.tagName.getText(s))) return;
+      const cls = n.attributes.properties.find((a): a is ts.JsxAttribute => ts.isJsxAttribute(a) && a.name.getText(s) === "className");
+      const init = cls?.initializer;
+      const e = init && ts.isJsxExpression(init) ? init.expression : undefined;
+      // The class's fixed part: a string, or a template's text before its first `${…}`.
+      const v = init && ts.isStringLiteral(init) ? init.text : e && ts.isNoSubstitutionTemplateLiteral(e) ? e.text : e && ts.isTemplateExpression(e) ? e.head.text : null;
+      if (v && small.test(v) && !sized.test(v) && !/(^|\s)(hidden|sr-only|absolute)(\s|$)/.test(v)) found.push(`${f.rel}:${line(s, n)}`);
+    });
+  }
+  expect(found, "Give it a 24 px minimum: `min-h-6` (and `min-w-6` for an icon). A link is inline, so it needs `inline-flex items-center` too; a button centres its content itself.").toEqual([]);
+});
+
+// A label around labels names every control inside it after the whole field: previews' Firefox
+// and WebKit boxes were both "Flows in other browsers" to a screen reader (#2210). Several
+// controls are a group (a settings `Field`'s `group`: a div named by its heading).
+it("a label holds one control; several are a group, not a label around labels", () => {
+  const found: string[] = [];
+  for (const f of files) {
+    const s = ast(f);
+    const isLabel = (c: ts.Node) => (ts.isJsxElement(c) && c.openingElement.tagName.getText(s) === "label") || (ts.isJsxSelfClosingElement(c) && c.tagName.getText(s) === "label");
+    const holdsLabel = (n: ts.JsxElement) => {
+      let yes = false;
+      const visit = (c: ts.Node) => {
+        if (yes) return;
+        if (isLabel(c)) yes = true;
+        else ts.forEachChild(c, visit);
+      };
+      n.children.forEach(visit);
+      return yes;
+    };
+    walk(s, (n) => {
+      if (!ts.isJsxElement(n)) return;
+      const tag = n.openingElement.tagName.getText(s);
+      const group = n.openingElement.attributes.properties.some((a) => ts.isJsxAttribute(a) && a.name.getText(s) === "group");
+      if ((tag === "label" || (tag === "Field" && !group)) && holdsLabel(n)) found.push(`${f.rel}:${line(s, n)}`);
+    });
+  }
+  expect(found, "Make it a group: `<Field group …>` (a div with role=group named by its heading), or a `<fieldset>` with a `<legend>`, so each control keeps its own label's name.").toEqual([]);
+});
+
 it("hovers and selections use the foreground colour, which shows in light mode too", () => {
   const found = files.flatMap((f) => (f.src.match(/\bbg-white\/\[[^\]]+\]/g) ?? []).map((m) => `${f.rel}: ${m}`));
   expect(found, "`bg-white/[…]` is white on white in light mode: use `bg-fg/[…]` (the same alpha reads the same in dark).").toEqual([]);

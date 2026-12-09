@@ -103,7 +103,7 @@ export function McpServers({ admin }: { admin: boolean }) {
           <p role="status" className="rise flex items-start gap-2 border-b border-line px-5 py-3 text-[13px]">
             {notice.ok ? <Check className="mt-0.5 size-4 shrink-0 text-ok" strokeWidth={1.5} /> : <Info className="mt-0.5 size-4 shrink-0 text-muted" strokeWidth={1.5} />}
             <span className={`min-w-0 flex-1 ${notice.ok ? "text-fg" : "text-muted"}`}>{notice.text}</span>
-            <button onClick={() => setLanding(null)} className="p-0.5 text-subtle hover:text-fg" aria-label="Dismiss">
+            <button onClick={() => setLanding(null)} className="min-h-6 min-w-6 p-0.5 text-subtle hover:text-fg" aria-label="Dismiss">
               <X className="size-3.5" strokeWidth={1.5} />
             </button>
           </p>
@@ -212,7 +212,7 @@ function UpstreamRow({
         <span className="min-w-0 truncate font-mono text-[12px] text-subtle">{u.origin}</span>
         <span className="font-mono text-[12px] text-subtle">{offering(u)}</span>
         {project && u.project && (
-          <a href={`/app/projects/${encodeURIComponent(u.project)}`} className="rounded border border-line px-1.5 py-0.5 text-[11.5px] text-muted hover:text-fg" title="Its project's members reach it as their roles there allow">
+          <a href={`/app/projects/${encodeURIComponent(u.project)}`} className="inline-flex items-center min-h-6 rounded border border-line px-1.5 py-0.5 text-[11.5px] text-muted hover:text-fg" title="Its project's members reach it as their roles there allow">
             {project}
           </a>
         )}

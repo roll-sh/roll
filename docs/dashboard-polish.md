@@ -642,24 +642,30 @@ databases at 390 px, the whole page (the check had looked at the first screen on
 - Recipe: `/tmp/polish-tour/data-all.mjs <path#tab…>` checks whole pages (`data-cls.mjs` prints
   each flagged control's class, to find it in the source). Products pick their tab from the hash.
 
+## Controls at 24 px, kept (#2233)
+
+`conventions.test.ts` fails on a `button`, `a`, `Link` or `SureButton` sized only by a small
+padding (`p-1`, `p-0.5`, `py-0.5`…) with nothing setting its height, and says what to add. With
+main's `access/builder.tsx` put back it failed at its five chips. A TypeScript AST codemod fixed
+the 75 it found (32 icons, 43 chips) by adding `min-h-6` (`min-w-6` for an icon; a link also needs
+`inline-flex items-center`). Not ruled: text buttons with no padding (74), many inside sentences,
+which WCAG exempts.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A rule that keeps controls at 24 px.** The same few small classes were fixed in dozens of
-   files over #2197–#2229. `conventions.test.ts` should fail on a button or link whose padding
-   alone sizes it under 24 px (`p-1`, `py-0.5` with small text) and no size class sets it.
-2. **Previews' flows in Firefox and WebKit (#2210)**, driven: the flow settings' browsers, a flow's
+1. **Previews' flows in Firefox and WebKit (#2210)**, driven: the flow settings' browsers, a flow's
    results per browser, on a desktop and a phone.
-3. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-4. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-5. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),

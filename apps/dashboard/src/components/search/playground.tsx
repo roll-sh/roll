@@ -509,7 +509,7 @@ function ModeSettings({
                     type="button"
                     aria-pressed={on}
                     onClick={() => onChange({ ...cfg, fields: on ? cfg.fields.filter((x) => x !== f) : offer.text.filter((x) => x === f || cfg.fields.includes(x)) })}
-                    className={`rounded-full border px-2.5 py-0.5 font-mono text-[11px] transition ${
+                    className={`min-h-6 rounded-full border px-2.5 py-0.5 font-mono text-[11px] transition ${
                       on ? "border-line-2 bg-panel-2 text-fg" : "border-line text-subtle hover:text-fg"
                     }`}
                   >

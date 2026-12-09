@@ -89,7 +89,7 @@ export function SearchForm({
           onClick={() => setRegex((r) => !r)}
           aria-pressed={regex}
           title="Regular expression"
-          className={`rounded p-0.5 transition ${regex ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"}`}
+          className={`min-h-6 min-w-6 rounded p-0.5 transition ${regex ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"}`}
         >
           <Regex className="size-3.5" />
         </button>
