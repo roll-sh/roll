@@ -1,0 +1,230 @@
+> CREATE TABLE a352m_t (id int, y text, k text, m int, b bpchar)
+-- CREATE TABLE
+
+> INSERT INTO a352m_t SELECT g, md5(g::text), 'k' || (g % 100), g % 100, CASE g % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'a ' ELSE 'a  ' END FROM generate_series(1, 20000) g
+-- INSERT 0 20000
+
+> CREATE INDEX a352m_m ON a352m_t (m)
+-- CREATE INDEX
+
+> CREATE INDEX a352m_k ON a352m_t (k)
+-- CREATE INDEX
+
+> CREATE INDEX a352m_b ON a352m_t (b)
+-- CREATE INDEX
+
+> VACUUM (ANALYZE) a352m_t
+-- VACUUM
+
+> SELECT relpages, reltuples, relallvisible FROM pg_class WHERE relname = 'a352m_t'
+relpages:int4 | reltuples:float4 | relallvisible:int4
+205 | 20000 | 205
+-- SELECT 1
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT m, count(*) FROM a352m_t GROUP BY m
+QUERY PLAN:text
+GroupAggregate (actual rows=100.00 loops=1)
+  Group Key: m
+  ->  Index Only Scan using a352m_m on a352m_t (actual rows=20000.00 loops=1)
+        Heap Fetches: 0
+        Index Searches: 1
+-- EXPLAIN
+
+> SELECT m, count(*) FROM a352m_t WHERE m BETWEEN 10 AND 13 GROUP BY m ORDER BY m
+m:int4 | count:int8
+10 | 200
+11 | 200
+12 | 200
+13 | 200
+-- SELECT 4
+
+> SELECT count(*), sum(c), min(m), max(m) FROM (SELECT m, count(*) AS c FROM a352m_t GROUP BY m) s
+count:int8 | sum:numeric | min:int4 | max:int4
+100 | 20000 | 0 | 99
+-- SELECT 1
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT DISTINCT k FROM a352m_t
+QUERY PLAN:text
+Unique (actual rows=100.00 loops=1)
+  ->  Index Only Scan using a352m_k on a352m_t (actual rows=20000.00 loops=1)
+        Heap Fetches: 0
+        Index Searches: 1
+-- EXPLAIN
+
+> SELECT count(*), min(k), max(k) FROM (SELECT DISTINCT k FROM a352m_t) s
+count:int8 | min:text | max:text
+100 | k0 | k99
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT m FROM a352m_t ORDER BY m DESC LIMIT 3
+QUERY PLAN:text
+Limit
+  ->  Index Only Scan Backward using a352m_m on a352m_t
+-- EXPLAIN
+
+> SELECT m FROM a352m_t ORDER BY m DESC LIMIT 3
+m:int4
+99
+99
+99
+-- SELECT 3
+
+> SELECT count(*) FROM a352m_t WHERE m = 5
+count:int8
+200
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT octet_length(b)), min(octet_length(b)), max(octet_length(b)) FROM (SELECT b FROM a352m_t ORDER BY b) s
+count:int8 | count:int8 | min:int4 | max:int4
+20000 | 3 | 1 | 3
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352m_t' ORDER BY 1
+indexrelname:name | idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+a352m_b | 1 | 20000 | 0
+a352m_k | 2 | 40000 | 0
+a352m_m | 5 | 41003 | 0
+-- SELECT 3
+
+> UPDATE a352m_t SET y = y || 'x' WHERE id % 1000 = 7
+-- UPDATE 20
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT m, count(*) FROM a352m_t GROUP BY m
+QUERY PLAN:text
+GroupAggregate (actual rows=100.00 loops=1)
+  Group Key: m
+  ->  Index Only Scan using a352m_m on a352m_t (actual rows=20000.00 loops=1)
+        Heap Fetches: 1988
+        Index Searches: 1
+-- EXPLAIN
+
+> SELECT count(*), sum(c) FROM (SELECT m, count(*) AS c FROM a352m_t GROUP BY m) s
+count:int8 | sum:numeric
+100 | 20000
+-- SELECT 1
+
+> SELECT m FROM a352m_t ORDER BY m DESC LIMIT 3
+m:int4
+99
+99
+99
+-- SELECT 3
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT indexrelname, idx_scan, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352m_t' ORDER BY 1
+indexrelname:name | idx_scan:int8 | idx_tup_fetch:int8
+a352m_b | 1 | 0
+a352m_k | 2 | 0
+a352m_m | 8 | 3936
+-- SELECT 3
+
+> DELETE FROM a352m_t WHERE id % 1000 = 9
+-- DELETE 20
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT DISTINCT m FROM a352m_t
+QUERY PLAN:text
+Unique (actual rows=100.00 loops=1)
+  ->  Index Only Scan using a352m_m on a352m_t (actual rows=19980.00 loops=1)
+        Heap Fetches: 1988
+        Index Searches: 1
+-- EXPLAIN
+
+> SELECT count(*), sum(c) FROM (SELECT m, count(*) AS c FROM a352m_t GROUP BY m) s
+count:int8 | sum:numeric
+100 | 19980
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT indexrelname, idx_scan, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a352m_t' ORDER BY 1
+indexrelname:name | idx_scan:int8 | idx_tup_fetch:int8
+a352m_b | 1 | 0
+a352m_k | 2 | 0
+a352m_m | 10 | 7832
+-- SELECT 3
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM a352m_t WHERE m = 42
+-- DELETE 200
+
+> SELECT count(*), sum(c) FROM (SELECT m, count(*) AS c FROM a352m_t GROUP BY m) s
+count:int8 | sum:numeric
+99 | 19780
+-- SELECT 1
+
+> SELECT m, count(*) FROM a352m_t WHERE m BETWEEN 41 AND 43 GROUP BY m ORDER BY m
+m:int4 | count:int8
+41 | 200
+43 | 200
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT m, count(*) FROM a352m_t WHERE m BETWEEN 41 AND 43 GROUP BY m ORDER BY m
+m:int4 | count:int8
+41 | 200
+42 | 200
+43 | 200
+-- SELECT 3
+
+> CREATE TABLE a352m_n (n numeric)
+-- CREATE TABLE
+
+> INSERT INTO a352m_n VALUES (1.0), (1.00), (1.000), (2)
+-- INSERT 0 4
+
+> CREATE INDEX a352m_n_n ON a352m_n (n)
+-- CREATE INDEX
+
+> VACUUM (ANALYZE) a352m_n
+-- VACUUM
+
+> EXPLAIN (COSTS OFF) SELECT n FROM a352m_n WHERE n = 1
+QUERY PLAN:text
+Index Only Scan using a352m_n_n on a352m_n
+  Index Cond: (n = '1'::numeric)
+-- EXPLAIN
+
+> SELECT n FROM a352m_n WHERE n = 1
+n:numeric
+1.0
+1.00
+1.000
+-- SELECT 3
+
+> SELECT n, count(*), string_agg(n::text, ',') FROM a352m_n GROUP BY n ORDER BY n
+n:numeric | count:int8 | string_agg:text
+1.0 | 3 | 1.0,1.00,1.000
+2 | 1 | 2
+-- SELECT 2
+
+> DROP TABLE a352m_t
+-- DROP TABLE
+
+> DROP TABLE a352m_n
+-- DROP TABLE
+

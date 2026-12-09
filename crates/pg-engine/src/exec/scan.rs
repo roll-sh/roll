@@ -3162,14 +3162,16 @@ fn entry_into(row: &mut [Value], cols: &[(usize, crate::types::DataType, bool)],
 
 /// An index-only scan whose rows can come from the index entries alone: a btree's over
 /// plain columns of types whose key encoding gives the value back (`decode_index_value`),
-/// with no INCLUDE columns, row marks or system columns, of a table too big to model
-/// (whose heap order of equal keys isn't modelled either) that never stored a compressed or
-/// out-of-line value (whose reads aren't tracked). An entry visible to the snapshot points
-/// at a row version visible to it (both are written in one commit, and a row's entries go
-/// as it does), so the row isn't read: the planner asked for nothing outside the index,
-/// as Postgres's index-only scans do.
+/// with no INCLUDE columns, row marks or system columns, of a table that never stored a
+/// compressed or out-of-line value (whose reads aren't tracked). An entry visible to the
+/// snapshot points at a row version visible to it (both are written in one commit, and a
+/// row's entries go as it does), so the row isn't read: the planner asked for nothing
+/// outside the index, as Postgres's index-only scans do. A modelled heap's too: each row is
+/// taken through the model as before (`emit`: a heap fetch only where its page isn't
+/// all-visible, the page reached and pruned), and a run of equal keys keeps its heap order
+/// wherever that can be seen (`ios_any_order`).
 fn index_only_columns(s: &ScanPlan, ctx: &ExecCtx) -> Option<Vec<(usize, crate::types::DataType, bool)>> {
-    index_only_columns_of(s, false, ctx)
+    index_only_columns_of(s, true, ctx)
 }
 
 /// `index_only_columns`; `modelled`: of a table whose heap is modelled too (for
@@ -3216,7 +3218,15 @@ fn index_only_columns_of(s: &ScanPlan, modelled: bool, ctx: &ExecCtx) -> Option<
             )
             .then_some((i, ty, c.desc))
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()
+        // (A filter reading a column the index doesn't hold, one its partial index's predicate
+        // implies (PostgreSQL drops it from the plan, `onek2_u2_prtl`'s `stringu1 < 'B'`): the rows
+        // read for it, an entry's row having NULL there.)
+        .filter(|cols| {
+            s.filter.as_ref().is_none_or(|f| {
+                super::need::of([f]).is_some_and(|need| need.iter().enumerate().all(|(i, &n)| !n || cols.iter().any(|c| c.0 == i)))
+            })
+        })
 }
 
 /// An index scan's heap fetches made together, from this many entries up to
@@ -3929,16 +3939,35 @@ impl ScanNode {
         let mut run = Vec::with_capacity(more.len() + 1);
         run.push((fk, fv));
         run.append(&mut more);
-        if self.rev {
-            backward_order(&self.plan, &prefix, &mut run, ctx);
-        } else {
-            let _ = heap_order(&self.plan.table, &mut run, true, ctx);
+        if !self.ios_any_order(ctx) {
+            if self.rev {
+                backward_order(&self.plan, &prefix, &mut run, ctx);
+            } else {
+                let _ = heap_order(&self.plan.table, &mut run, true, ctx);
+            }
         }
         if let Some(k) = &mut self.kills {
             k.passed(&prefix);
         }
         self.run = run.into();
         Ok(self.run.pop_front())
+    }
+
+    /// Whether this index-only scan's runs of equal keys can go in any order: its rows are
+    /// made from the entries alone (`ios_cols`), equal in every column, with no key, and
+    /// every page of the heap is all-visible (`Fetcher::all_visible`), so the order of their
+    /// heap fetches (none) and prunes (none) isn't seen either. Else the run is put in heap
+    /// order as an index scan's is.
+    fn ios_any_order(&mut self, ctx: &ExecCtx) -> bool {
+        if self.ios_cols.is_none() || self.plan.with_key {
+            return false;
+        }
+        let t = self.plan.table.oid;
+        match self.fetcher.get_or_insert_with(|| super::sizing::Fetcher::new(t, ctx)) {
+            Some(f) => f.all_visible(),
+            // (A heap not modelled: no heap order to keep.)
+            None => true,
+        }
     }
 
     /// A sequential scan has read the pages before `to` (None: all of them).
@@ -7487,6 +7516,22 @@ impl ScanNode {
             .is_none_or(|(_, all_visible)| !all_visible)
     }
 
+    /// An index-only scan's row made from its entry (`ios_cols`, no stored row to give its TID):
+    /// its TID in the model's heap and whether reaching it is a heap fetch (`ios_heap_fetch`), in
+    /// one lookup, the TID then given to `note_fetch` as a stored row's would be. Every page
+    /// all-visible: no lookup, no fetch. A row the model doesn't place: a fetch, as before.
+    fn ios_location(&self, key: &[u8], ctx: &ExecCtx) -> (Option<crate::catalog::heapsim::Tid>, Option<bool>) {
+        if let Some(Some(f)) = &self.fetcher
+            && f.all_visible()
+        {
+            return (None, Some(false));
+        }
+        match super::sizing::row_locations(&self.plan.table, &[key.to_vec()], ctx).and_then(|l| l.into_iter().next().flatten()) {
+            Some((tid, all_visible)) => (Some(tid), Some(!all_visible)),
+            None => (None, Some(true)),
+        }
+    }
+
     /// The row under `key` (stored with the heap TID `tid`) fetched, for the heap's model:
     /// an index scan's or a scan by keys'.
     fn note_fetch(&mut self, key: &[u8], tid: Option<crate::catalog::heapsim::Tid>, ctx: &ExecCtx) {
@@ -7877,13 +7922,18 @@ impl ScanNode {
     }
 
     fn emit(&mut self, key: &[u8], bytes: &[u8], ctx: &ExecCtx) -> Result<Option<Row>> {
-        let tid = stored_tid(bytes);
+        // (An index-only scan's row from its entry: `bytes` is the entry, no stored row's.)
+        let tid = if self.ios_cols.is_some() { None } else { stored_tid(bytes) };
         match (matches!(self.plan.access, Access::Index { only: true, .. }), self.stat) {
             // (An index-only scan's row: a heap fetch only where its page isn't all-visible.)
             (true, StatTarget::Index(ix)) => {
+                let (tid, fetch) = match self.ios_cols {
+                    Some(_) => self.ios_location(key, ctx),
+                    None => (tid, None),
+                };
                 self.note_fetch(key, tid, ctx);
                 super::pgstat::count_returned(ctx, ix, 1);
-                if self.ios_heap_fetch(key, ctx) {
+                if fetch.unwrap_or_else(|| self.ios_heap_fetch(key, ctx)) {
                     super::pgstat::count_fetched(ctx, ix, 1);
                 }
                 super::pgstat::count_blocks(ctx, ix, 1);
