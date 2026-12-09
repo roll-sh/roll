@@ -189,7 +189,7 @@ function WorkCard({
             <button
               disabled={busy !== null}
               onClick={() => act(`release-${item.id}`, () => codeApi.release(item.id))}
-              className="rounded px-1.5 py-0.5 text-[11px] text-subtle hover:bg-panel-2 hover:text-fg disabled:opacity-40"
+              className="min-h-6 rounded px-1.5 py-0.5 text-[11px] text-subtle hover:bg-panel-2 hover:text-fg disabled:opacity-40"
             >
               Release
             </button>
@@ -198,7 +198,7 @@ function WorkCard({
             <button
               disabled={busy !== null}
               onClick={() => act(`close-${item.id}`, () => codeApi.updateWork(item.id, { state: "closed" }))}
-              className="rounded p-0.5 text-subtle hover:bg-panel-2 hover:text-fg disabled:opacity-40"
+              className="min-h-6 min-w-6 rounded p-0.5 text-subtle hover:bg-panel-2 hover:text-fg disabled:opacity-40"
               title="Close"
               aria-label={`Close ${item.title}`}
             >

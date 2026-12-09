@@ -111,7 +111,7 @@ function Blocked({ status, busy, onUnblock }: { status: SuggestionsStatus; busy:
             {t}
             {prefix && <span className="text-subtle">…</span>}
           </span>
-          <button disabled={busy} onClick={() => onUnblock(t, prefix)} className="rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Allow “${t}” again`}>
+          <button disabled={busy} onClick={() => onUnblock(t, prefix)} className="min-h-6 min-w-6 rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Allow “${t}” again`}>
             <X className="size-3.5" />
           </button>
         </span>
@@ -265,7 +265,7 @@ export function AutocompletePanel({ cluster }: { cluster: SearchCluster }) {
                       <button
                         disabled={busy !== null}
                         onClick={() => apply(`block:${r.query}`, blockUpdate(cfg, r.query))}
-                        className="rounded-md px-2 py-0.5 text-[12px] text-muted transition hover:bg-panel-2 hover:text-fg"
+                        className="min-h-6 rounded-md px-2 py-0.5 text-[12px] text-muted transition hover:bg-panel-2 hover:text-fg"
                         aria-label={`Never suggest “${r.query}”`}
                         title="Never suggest this"
                       >

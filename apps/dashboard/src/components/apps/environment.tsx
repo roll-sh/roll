@@ -923,7 +923,7 @@ export function EnvironmentPanel({ service, env, runner, onDeleted }: { service:
                     />
                   </label>
                   {env.pages?.[k] && (
-                    <button className="p-1 text-[12px] text-subtle hover:text-fg" disabled={busy} onClick={() => runner.run(`page:${k}`, () => appsApi.putEnvironment(service.id, env.name, { pages: { [k]: null } }))}>
+                    <button className="min-h-6 min-w-6 p-1 text-[12px] text-subtle hover:text-fg" disabled={busy} onClick={() => runner.run(`page:${k}`, () => appsApi.putEnvironment(service.id, env.name, { pages: { [k]: null } }))}>
                       Use roll's
                     </button>
                   )}
@@ -1313,7 +1313,7 @@ function SignedInNow({ service, env }: { service: string; env: string }) {
               {v.who}
             </span>
             <span className="text-subtle">{v.how}</span>
-            <button type="button" className="rounded-md border border-line px-2 py-0.5 text-[11.5px] hover:bg-panel-2" onClick={() => void end(v)}>
+            <button type="button" className="min-h-6 rounded-md border border-line px-2 py-0.5 text-[11.5px] hover:bg-panel-2" onClick={() => void end(v)}>
               Sign out
             </button>
           </li>

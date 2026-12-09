@@ -701,7 +701,7 @@ export function LevelToggle({ value, max, onChange, disabled, label }: { value: 
           disabled={disabled || (l === "write" && max !== "write")}
           title={l === "write" && max !== "write" ? "You can only read this repository, so it can only read it too." : undefined}
           onClick={() => onChange(l)}
-          className={`relative rounded-md px-2 py-0.5 text-[12px] transition-colors duration-150 pointer-coarse:after:absolute pointer-coarse:after:-inset-y-2 pointer-coarse:after:inset-x-0 pointer-coarse:after:content-[''] disabled:cursor-not-allowed ${value === l ? "bg-fg/[0.08] text-fg" : "text-subtle hover:text-fg"}`}
+          className={`min-h-6 relative rounded-md px-2 py-0.5 text-[12px] transition-colors duration-150 pointer-coarse:after:absolute pointer-coarse:after:-inset-y-2 pointer-coarse:after:inset-x-0 pointer-coarse:after:content-[''] disabled:cursor-not-allowed ${value === l ? "bg-fg/[0.08] text-fg" : "text-subtle hover:text-fg"}`}
         >
           {l === "read" ? "Read" : "Write"}
         </button>
