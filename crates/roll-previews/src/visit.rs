@@ -1426,7 +1426,8 @@ mod tests {
 
     /// A note's session replay: the page's recording comes in with the note from the page's own
     /// origin only, bounded; it's kept sealed, masked again by roll whatever the recorder did (a
-    /// typed value is never in it, nor a script or a handler); only the note's author attaches
+    /// typed value is never in it, nor a script or a handler, and its error lines and the paths it
+/// went to hold the preview's values masked); only the note's author attaches
     /// it, once; whoever reads the note reads it in roll (a fork's marked outside), and nobody
     /// reads it from the preview's host, nor through another preview, nor once the note is
     /// resolved; the preview's teardown takes what's left.
@@ -1474,12 +1475,21 @@ mod tests {
               "attr": [[5, "value", "ada+more@typed.example"], [6, "type", "text"], [6, "value", "hunter2-shown"], [3, "onclick", "steal()"]],
               "text": [[12, "4242 4242"], [4, "Paid"]] },
             { "k": "scroll", "t": 2000, "id": 0, "x": 0, "y": 320 },
+            { "k": "nav", "t": 2500, "path": "/orders/sk_live_hidden" },
+            { "k": "error", "t": 2600, "m": "fetch failed with sk_live_hidden" },
             { "k": "click", "t": 3000, "x": 40, "y": 60 },
         ] })
         .to_string()
         .into_bytes();
         // Nothing is kept without the deployment key (nothing in the clear), and the page's
         // script is told not to record.
+        // A value the preview is given, which its page's error line and address hold.
+        store
+            .update_vars(&id, |v| {
+                v.insert("SHOP_KEY".into(), "sk_live_hidden".into());
+                Ok(())
+            })
+            .unwrap();
         let script = |cookie: String| send(Request::get("/__roll/feedback.js").header(header::HOST, host).header(header::COOKIE, cookie).body(axum::body::Body::empty()).unwrap());
         assert_eq!(upload(&own, recording.clone()).await, (200, false, "{}".to_string()));
         assert!(script(cookie(&id)).await.2.contains("recorder = null(host, CANVAS, !!SESSIONS)"));
@@ -1532,6 +1542,11 @@ mod tests {
         for active in ["steal()", "script", "onload", "onclick", "JavaScript:", "roll's toolbar"] {
             assert!(!body.contains(active), "{active} runs, or is roll's own: {body}");
         }
+        // Its page's error line and the page it went to, the preview's values masked as a kept
+        // session's are.
+        let of = |k: &str| got["recording"]["events"].as_array().unwrap().iter().find(|e| e["k"] == k).cloned().unwrap_or_default();
+        assert_eq!((of("error")["m"].as_str(), of("nav")["path"].as_str()), (Some("fetch failed with ***"), Some("/orders/***")), "{body}");
+        assert!(!body.contains("sk_live_hidden"), "{body}");
         let nodes = got["recording"]["events"][0]["nodes"].as_array().unwrap();
         let attrs = |i: u64| nodes.iter().find(|n| n["i"] == i).map(|n| n["a"].clone()).unwrap_or_default();
         assert_eq!(attrs(5)["value"], "•".repeat("ada@typed.example".len()), "a typed value is as many dots");

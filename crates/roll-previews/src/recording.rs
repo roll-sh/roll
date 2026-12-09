@@ -739,14 +739,23 @@ fn masked_line(m: &str, masks: &[String]) -> String {
     crate::notes::page_line(&code_control::ci::mask(m, masks))
 }
 
-/// A cleaned recording as a note keeps it: without its console's lines, which only a kept
-/// session masks ([`session_log`]), its errors a note's lines.
-pub fn for_note(json: &str) -> String {
+/// A cleaned recording as a note keeps it: without its console's lines (a kept session's
+/// timeline), its errors' words and its page changes' paths masked with `masks` (the preview's
+/// values) as a kept session's are ([`session_log`]), each error then a note's line. Without
+/// `masks` (they couldn't be read) none of its errors or page changes is kept: no line without
+/// its masks.
+pub fn for_note(json: &str, masks: Option<&[String]>) -> String {
     let Ok(mut rec) = serde_json::from_str::<Recording>(json) else { return json.to_string() };
     rec.events.retain(|e| !matches!(e, Event::Console { .. }));
+    let Some(masks) = masks else {
+        rec.events.retain(|e| !matches!(e, Event::Error { .. } | Event::Nav { .. }));
+        return serde_json::to_string(&rec).unwrap_or_else(|_| json.to_string());
+    };
     for e in &mut rec.events {
-        if let Event::Error { m, .. } = e {
-            *m = crate::notes::page_line(m);
+        match e {
+            Event::Error { m, .. } => *m = masked_line(m, masks),
+            Event::Nav { path, .. } => *path = page_path(&code_control::ci::mask(path, masks)),
+            _ => {}
         }
     }
     serde_json::to_string(&rec).unwrap_or_else(|_| json.to_string())

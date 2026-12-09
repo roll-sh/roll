@@ -707,7 +707,7 @@ fn review_line(v: &crate::model::PreviewVisualReview, dashboard: Option<&str>) -
         "changed" if !v.pages_waiting() && v.untaken_waiting().is_some() => v.untaken_waiting().map(|n| {
             format!("**Visual review:** {} this change touched {} taken (past the run's 40, or out of its time), so nobody has seen {}{required}.{link}\n\n", stories(n), if n == 1 { "wasn't" } else { "weren't" }, if n == 1 { "it" } else { "them" })
         }),
-        "changed" if let Some((flow, failed)) = v.flow_failed() => Some(format!("**Visual review:** its flow `{flow}` failed at {}, where `{branch}`'s doesn't{required}.{link}\n\n", one_line(failed))),
+        "changed" if let Some((flow, inn, failed)) = v.flow_failed() => Some(format!("**Visual review:** its flow `{flow}`{inn} failed at {}, where `{branch}`'s doesn't{required}.{link}\n\n", one_line(failed))),
         "changed" => Some(format!(
             "**Visual review:** its pages differ from `{branch}` by {:.1}%{}{required}.{}{link}\n\n{}",
             v.percent.max(0.1),
@@ -801,7 +801,7 @@ fn visual_status(v: &crate::model::PreviewVisualReview) -> (&'static str, String
             let n = v.untaken_waiting().unwrap_or(0);
             ("pending", format!("{} the change touched {} taken: accept {} as not taken in roll", stories(n), if n == 1 { "wasn't" } else { "weren't" }, if n == 1 { "it" } else { "them" }))
         }
-        "changed" if let Some((flow, failed)) = v.flow_failed() => ("failure", format!("Flow {flow} failed at {}: fix it, or accept it in roll", one_line(failed)).chars().take(140).collect()),
+        "changed" if let Some((flow, inn, failed)) = v.flow_failed() => ("failure", format!("Flow {flow}{inn} failed at {}: fix it, or accept it in roll", one_line(failed)).chars().take(140).collect()),
         "changed" => match v.partly() {
             Some((done, all)) => ("pending", format!("Differs from {branch} by {:.1}%: {done} of {all} pages accepted, accept the rest in roll", v.percent.max(0.1))),
             None => ("pending", format!("Differs from {branch} by {:.1}%: accept it in roll", v.percent.max(0.1))),
