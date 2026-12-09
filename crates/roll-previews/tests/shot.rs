@@ -335,3 +335,65 @@ document.getElementById("pay").onclick = () => {
         assert!(!m.contains("4242") && !m.contains("Lovelace"), "a line holds what was typed or masked: {m}");
     }
 }
+
+/// A page's own fonts go in its recording by URL, made whole, for roll to keep (once a preview)
+/// instead of as `data:` URLs inside the recorder's budget; another host's that's past that budget
+/// goes by URL too, for roll to keep when the host is one of the preview's. Only the families the
+/// page loaded: a face nothing uses isn't sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pages_own_fonts_are_recorded_by_url() {
+    if !browser_or_skip() {
+        return;
+    }
+    const PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Type</title><script src="/recorder.js"></script>
+<style>@font-face{font-family:Own;src:url(/own.ttf) format("truetype")}@font-face{font-family:Unused;src:url(/unused.ttf)}.own{font-family:Own}.far{font-family:Far}</style>
+<script>document.head.insertAdjacentHTML("beforeend", '<style>@font-face{font-family:Far;src:url(http://localhost:' + location.port + '/far.ttf)}</style>');</script>
+</head><body><p class="own">Own type</p><p class="far">Far type</p>
+<script>
+setTimeout(async () => {
+  const b = window.__rec.take("/");
+  await fetch("/got", { method: "POST", body: b ? await b.text() : "none" });
+}, 4500);
+</script></body></html>"#;
+    const FONT: &[u8] = include_bytes!("../../../apps/dashboard/src/assets/Geist-Regular.ttf");
+    let got = Arc::new(parking_lot::Mutex::new(String::new()));
+    let kept = got.clone();
+    let recorder = format!("window.__rec = ({}\n)(null, false, true);", include_str!("../src/recorder.js"));
+    let font = |cors: bool| {
+        move || async move {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert(axum::http::header::CONTENT_TYPE, "font/ttf".parse().unwrap());
+            if cors {
+                h.insert(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
+            }
+            (h, FONT)
+        }
+    };
+    let app = axum::Router::new()
+        .route("/", axum::routing::get(|| async { axum::response::Html(PAGE) }))
+        .route("/own.ttf", axum::routing::get(font(false)))
+        .route("/unused.ttf", axum::routing::get(font(false)))
+        .route("/far.ttf", axum::routing::get(font(true)))
+        .route(
+            "/recorder.js",
+            axum::routing::get(move || {
+                let js = recorder.clone();
+                async move { ([(axum::http::header::CONTENT_TYPE, "text/javascript")], js) }
+            }),
+        )
+        .route(
+            "/got",
+            axum::routing::post(move |body: String| {
+                let kept = kept.clone();
+                async move { *kept.lock() = body }
+            }),
+        );
+    let tried = json!({ "path": "/", "steps": [{ "wait": 6000 }] });
+    shot(app, &[("TRY", tried.to_string())]).await;
+    let rec = got.lock().clone();
+    let v: serde_json::Value = serde_json::from_str(&rec).unwrap_or_else(|_| panic!("the page sent no recording: {rec}"));
+    let css: String = v["events"][0]["nodes"].as_array().unwrap().iter().filter_map(|n| n["x"].as_str()).filter(|x| x.contains("@font-face")).collect();
+    assert!(css.contains("url(\"http://127.0.0.1:") && css.contains("/own.ttf\")"), "the page's own font by its whole URL: {css}");
+    assert!(css.contains("url(\"http://localhost:") && css.contains("/far.ttf\")"), "another host's past the budget by its URL: {css}");
+    assert!(!css.contains("data:font") && !css.contains("unused.ttf"), "{css}");
+}

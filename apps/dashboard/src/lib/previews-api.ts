@@ -9,6 +9,8 @@ import type { NoteRecording, ReplayData } from "./preview-recording";
 /** The image types a served picture may be (roll's `PICTURE_TYPES`): what a replay lets in as `data:`.
  * Here, not in preview-recording.ts: that module is the player, which the canvas doesn't load. */
 const PICTURE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"];
+/** The font types a served font may be (roll's `assets::font`): what a replay lets in as a `data:` font. */
+const FONT_TYPES = ["font/woff2", "font/woff", "font/ttf", "font/otf", "font/collection"];
 import { followScreen, type ScreenHandlers } from "./sse";
 import { apiHeaders, call, onApiStatus, apiUrl, ROLL_API } from "./roll-api";
 import { myMail, setMyMail } from "./previews-mail";
@@ -876,7 +878,14 @@ export async function noteRecording(id: string, note: string): Promise<NoteRecor
  * as a `data:` URL for its player, or `null` when roll serves none (not an image, too big, gone):
  * a private preview's host answers the player's frame nothing, so roll reads its pictures. */
 export async function notePicture(id: string, note: string, n: number): Promise<string | null> {
-  return replayPicture(`${one(id)}/notes/${encodeURIComponent(note)}/recording/pictures/${n}`);
+  return replayAsset(`${one(id)}/notes/${encodeURIComponent(note)}/recording/pictures/${n}`, PICTURE_TYPES);
+}
+
+/** The `n`th font a note's session replay loads from the preview's own hosts
+ * (`GET …/notes/{note}/recording/fonts/{n}`), as a `data:` URL for its player, or `null` when roll
+ * serves none: as `notePicture`. */
+export async function noteFont(id: string, note: string, n: number): Promise<string | null> {
+  return replayAsset(`${one(id)}/notes/${encodeURIComponent(note)}/recording/fonts/${n}`, FONT_TYPES);
 }
 
 /** A kept session's replay (`GET …/sessions/{session}`), or `null` when it's gone (past the
@@ -892,14 +901,19 @@ export async function sessionRecording(id: string, session: string): Promise<Ses
 /** The `n`th picture a kept session's replay shows (`GET …/sessions/{session}/pictures/{n}`), as
  * `notePicture`. */
 export async function sessionPicture(id: string, session: string, n: number): Promise<string | null> {
-  return replayPicture(`${one(id)}/sessions/${encodeURIComponent(session)}/pictures/${n}`);
+  return replayAsset(`${one(id)}/sessions/${encodeURIComponent(session)}/pictures/${n}`, PICTURE_TYPES);
 }
 
-async function replayPicture(path: string): Promise<string | null> {
+/** The `n`th font a kept session's replay loads (`GET …/sessions/{session}/fonts/{n}`), as `noteFont`. */
+export async function sessionFont(id: string, session: string, n: number): Promise<string | null> {
+  return replayAsset(`${one(id)}/sessions/${encodeURIComponent(session)}/fonts/${n}`, FONT_TYPES);
+}
+
+async function replayAsset(path: string, types: string[]): Promise<string | null> {
   const res = await fetch(apiUrl(path), withSession({ headers: apiHeaders(), cache: "no-store" }));
   onApiStatus(res.status);
   const type = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
-  if (!res.ok || !PICTURE_TYPES.includes(type)) return null;
+  if (!res.ok || !types.includes(type)) return null;
   const bytes = new Uint8Array(await res.arrayBuffer());
   let bin = "";
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));

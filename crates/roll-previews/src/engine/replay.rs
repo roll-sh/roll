@@ -178,7 +178,7 @@ impl Engine {
                             let get = |session| crate::ports::Ask { method: "GET", path, content_type: None, body: Vec::new(), session };
                             tokio::join!(self.apps.send(id, &run, get(s.map(|s| &s.ours))), self.apps.send(main_id, &run, get(s.map(|s| &s.theirs))))
                         }
-                        None => tokio::join!(self.apps.fetch(id, svc, &ours_url, own_access, path, false), self.apps.fetch(main_id, svc, &theirs_url, main_access, path, false)),
+                        None => tokio::join!(self.apps.fetch(id, svc, &ours_url, own_access, path, false, crate::ports::FETCH_MAX), self.apps.fetch(main_id, svc, &theirs_url, main_access, path, false, crate::ports::FETCH_MAX)),
                     };
                     (svc.clone(), path.clone(), a, b)
                 }
