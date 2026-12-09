@@ -294,7 +294,7 @@ async fn edit_sends_only_what_changed_and_keeps_a_sensitive_key_it_never_showed(
     let out = ok(&api, &[("VISUAL", editor), ("EDITOR", editor)], &[&at[..], &["edit"]].concat(), None).await;
     assert!(out.contains("LOG_LEVEL") && out.contains("OLD_FLAG") && !out.contains("FAKE_STRIPE_KEY"), "{out}");
     let listed: serde_json::Value = serde_json::from_str(&ok(&api, &[], &[&["--json"][..], &at[..], &["ls"]].concat(), None).await).unwrap();
-    let version = |k: &str| listed.as_array().unwrap().iter().find(|s| s["key"] == k).map(|s| s["version"].clone());
+    let version = |k: &str| listed["secrets"].as_array().unwrap().iter().find(|s| s["key"] == k).map(|s| s["version"].clone());
     assert_eq!(version("FAKE_STRIPE_KEY"), Some(serde_json::json!(1)), "the sensitive key is as it was: {listed}");
     assert_eq!(version("OLD_FLAG"), None, "{listed}");
     let got = ok(&api, &[], &[&at[..], &["get", "LOG_LEVEL", "--raw"]].concat(), None).await;
