@@ -470,11 +470,33 @@ impl Sources for CodeSources {
         .await
     }
 
+    /// Outside CI's commit statuses, and roll CI's own checks on the landed head (its post-merge
+    /// run): a failure in either fails it, then either pending holds it.
     async fn ci(&self, repo: &str, sha: &str) -> anyhow::Result<apps_control::integrations::Ci> {
         use apps_control::integrations::Ci;
-        let (this, repo, sha) = (self.clone(), repo.to_string(), sha.to_string());
+        use code_control::ci::Landed;
+        let r = {
+            let (this, repo) = (self.clone(), repo.to_string());
+            blocking(move || this.repo(&repo)).await?
+        };
+        let ours = self.0.landed_ci(&r, sha).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let theirs = self.statuses(r, sha.to_string()).await?;
+        Ok(match (ours, theirs) {
+            (Landed::Failed(which), _) => Ci::Failed(which),
+            (_, f @ Ci::Failed(_)) => f,
+            (Landed::Pending, _) | (_, Ci::Pending) => Ci::Pending,
+            (Landed::Passed, _) => Ci::Passed,
+            (Landed::None, theirs) => theirs,
+        })
+    }
+}
+
+impl CodeSources {
+    /// What outside CI's commit statuses say of `sha`.
+    async fn statuses(&self, r: code_control::model::RepoRow, sha: String) -> anyhow::Result<apps_control::integrations::Ci> {
+        use apps_control::integrations::Ci;
+        let this = self.clone();
         blocking(move || {
-            let r = this.repo(&repo)?;
             let v = this.0.get_statuses(&r, &sha).map_err(|e| anyhow::anyhow!("{e}"))?;
             // Deploy statuses aren't checks of the code: roll apps' own, and roll previews'
             // (`roll/preview`, about a preview environment: pending while it waits for a slot,
@@ -1420,7 +1442,11 @@ impl Resources for RollResources {
                 Some(token) => {
                     let (base, _, http) = &self.api;
                     let resp = http.delete(format!("{}{path}", base.trim_end_matches('/'))).bearer_auth(token).send().await?;
-                    anyhow::ensure!(resp.status().is_success() || resp.status() == reqwest::StatusCode::NOT_FOUND, "tasks tenant {}: deleting its key answered {}", r#ref, resp.status());
+                    let status = axum::http::StatusCode::from_u16(resp.status().as_u16()).unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+                    // A 404 is the key gone only when tasks itself says so: tasks off on this node
+                    // answers one too (`{"product": "tasks"}`), and the key still works then.
+                    let gone = status == axum::http::StatusCode::NOT_FOUND && crate::secrets::product_gone(status, &resp.json().await.unwrap_or_default());
+                    anyhow::ensure!(status.is_success() || gone, "tasks tenant {}: deleting its key answered {status}", r#ref);
                     Ok(())
                 }
                 None => self.tasks_call(axum::http::Method::DELETE, path, None).await.map(|_| ()),
@@ -1456,13 +1482,23 @@ pub struct AppsNode {
 
 /// The variable-sealing key: the deployment key (`Args::deployment_key`, with a rotation's
 /// previous and next keys), else, only on a node with no deployment key, a key of its own made
-/// once.
+/// once. A node given the deployment key since (a key service's before roll-keyring, which apps
+/// didn't read) still opens what its own key sealed, with it after the deployment's; values are
+/// sealed with the deployment key when they're next written.
 fn sealer(home: &Path, keys: Option<&roll_keyring::DeploymentKeys>) -> anyhow::Result<Sealer> {
-    if let Some(keys) = keys {
-        return Sealer::with_keys(keys);
-    }
     let path = home.join("apps").join("key");
-    if let Ok(k) = std::fs::read_to_string(&path) {
+    let former = match std::fs::read_to_string(&path) {
+        Ok(k) => Some(k),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => anyhow::bail!("reading roll apps' key {}: {e}", path.display()),
+    };
+    if let Some(keys) = keys {
+        let sealer = Sealer::with_keys(keys)?;
+        let Some(k) = former else { return Ok(sealer) };
+        tracing::info!(key = %path.display(), "apps: opening what the node's own key sealed too (before it had the deployment key); values are sealed with the deployment key when next written");
+        return sealer.also_opening(&k).map_err(|e| anyhow::anyhow!("roll apps' key {}: {e}", path.display()));
+    }
+    if let Some(k) = former {
         return Sealer::new(&k);
     }
     std::fs::create_dir_all(path.parent().expect("a parent"))?;

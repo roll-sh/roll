@@ -540,16 +540,18 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Other threads' dashboard work as it lands**: code hosting's runner settings for people's own
-   machines (after #2082), previews' next session work, apps' review 19. On the e2e's kept rolld
-   (rebuild it from main first: it predates #2130's `did`/`then`): `pv-restart.sh`, then
-   `review-1206/flows-real.py`; keyboard sweeps are `review-1206/focus-real.mjs` and `focus-return.mjs`.
-2. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+1. **A service on a phone.** A service's page and its rollback on a phone, and the services list:
+   the e2e rolld runs without roll apps, so this needs the apps product on (`ROLL_PRODUCTS` with
+   `apps`, a service deployed through `roll apps`).
+2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+   `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
+   dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
+3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-3. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
@@ -978,6 +980,74 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   (`lib/roll-api.ts`) for the 26 direct fetches and the upload a codemod rewrote (it parses nested
   template literals), `streamSse` refusing a walking URL once instead of retrying it, and a
   conventions rule against `fetch(`${ROLL_API}…`)` anywhere in `src/` (SECURITY, #2156).
+- The entry every page loads had grown from 438 KiB by source (12-05, cd2aa1c349) to 451: the
+  public header's account menu (#2049, mine) imported two key helpers from `components/ui.tsx`, and
+  with them the whole module, `DotField`, the clipboard and `lib/time`. They're
+  `components/menu-keys.ts` now, `Connecting` lives with its skeletons in `loading.tsx`, and a
+  conventions rule keeps `ui.tsx` out of what the entry reaches: 436 KiB by source, 452 KiB in
+  chunks (149 gzipped, from 156) (#2161). Measured by building both commits and diffing
+  `tools/srctop.cjs` over `--sourcemap` builds.
+- Read: code hosting's CI runner device login (#2151; the page names the login that's actually
+  waiting, not the link's `for=`, and warns a runner gets secret values) and secrets' 75th review
+  (#2147; a revealed value is text the toggle describes, read out by a screen reader). Nothing to
+  change; the e2e rolld runs without secrets, so #2147 wasn't driven.
+- A page-by-page pass against Linear and Vercel on the e2e's kept rolld (2026-12-08, every product
+  with data, a change with reviews, a team-access preview). The project canvas showed one card of
+  ten: everything added through the API, the CLI or an agent is stored at (0, 0), and the canvas drew
+  cards where they're kept, nine under the tenth. Cards that cover an earlier one, or share a spot
+  exactly, are drawn in the next free cell of the grid now (`untangle`, nothing saved), #2167.
+  Opening a team-access preview as a signed-in person failed at once: the visit page writes as it
+  opens, after a redirect, before the session's CSRF token is known. A page's first write waits for
+  it now (`readyToWrite`), and `session-fetch.test.ts` checks `apiUrl`'s fetches again (it matched
+  nothing after #2156), #2179. Past it, previews' router answers that person 404 for the visit
+  (`Visible` on a POST route); with the previews thread.
+- The e2e rolld left up after that drive spun for 21 hours at 3+ cores (6.9 GB over its unit's 6 GB
+  `MemoryHigh`, the kernel reclaiming nonstop) and starved every thread's builds until the watchdog
+  caught it. It's stopped at the end of each drive now.
+- Tabs name what's open: "shop · roll", "Previews · shop · roll", "cache · Redis · roll",
+  "assets · Storage · roll", "catalog · Search · roll", "clicks · Streams · roll". A bucket's route
+  says it from its address; the rest set it once their data is in (`lib/use-title.ts`), held over
+  the router's own title while the page is up (it writes it again whenever a loader settles: a
+  deferred set lost to the project's Logs tab), and let go on leaving (#2183).
+- Home's "Not in a project" listed 27 resources, almost all previews' copies of the project's
+  databases and buckets. A branch whose parent (or its parent's) a project holds is counted, not
+  listed ("16 of them are branches of your projects' resources"): 11 left (#2184).
+- A resource's page keeps its project: "shop / Redis / cache" in the crumb, linked to its canvas
+  (Redis, NoSQL, search, buckets; a service's did already), and the project's row lit in the
+  sidebar on the page of anything it holds (#2186).
+- The pull-request hints said "POST …/changes" (an API path in a person's hint): `roll push` or
+  `git push` from any branch but the default one, named (#2188).
+- Previews' copies of streams, queue vhosts and tasks tenants are their project's too: the previews
+  list says whose copy each is, and an earlier push's carries the preview's name. Home's strays went
+  from 11 to the 3 that really are (#2191). An idle e2e rolld with every product on held
+  250–480 MiB over 8 minutes, not growing: the 6.9 GB of 12-08 built up over a long run with drives.
+- Every page at 390 px, both schemes: nothing wider than the screen, but axe found controls with no
+  name there (Home's New project, a repo's and a package's owner link, a bot's Shrink: their words
+  hide on a phone) and Redis's and NoSQL's quickstart out of the keyboard's reach. A conventions rule
+  now fails on a control whose only words hide under 640 px (#2192).
+- Left as they are: the Account page's narrow column (a long settings form, as Vercel's and
+  Linear's are; the full-width request was roll code's pages) and the tasks overview's AWS cost
+  estimate (search shows the same panel: what roll costs to run, the operator's view, a product
+  decision rather than polish).
+- Phones, used rather than read (390 px, touch): a preview's sheet covers the screen there, so it's a
+  modal dialog on a phone (focus in, back to its row), the non-modal peek on a desktop (#2195);
+  targets are 24 px (a preview's service links, secrets' set-in-several button, which was also
+  invisible without hover, its environment headers, a repo's crumb and file list, #2195 #2197).
+- First loads, again, two days after #2161: every page's entry had grown from 436 to 534 KiB by
+  source and Home from 745 to 895. The bots' teammate panel host was imported by the root route,
+  bringing the workspace's every-product client through `org-scope` (a one-line `resourceKey`): it
+  loads when a dashboard frame appears now, and the entry rule starts from the root (459 KiB,
+  #2198). Home carried the ⌘K palette's contents and the automations' UI for one `cronText`: on
+  demand, and in `cron-text.ts` (841 KiB, #2199). The bots' sidebar roster is on every dashboard
+  page by its design and stays.
+- A weight budget the merge gate checks (#2201): `pnpm --filter dashboard weight` builds with a
+  manifest, sums the entry's and Home's first-load chunks, and fails over
+  `apps/dashboard/weight-budget.json` (entry 500 KiB, Home 920; 476 and 879 at landing) with the
+  largest chunks. Its own CI job, `dashboard-weight`. With #2198's root route put back it fails
+  (552 KiB of 500).
+- Answering a note on a phone works (the Reply box mid-screen, in reach); a preview sheet's service
+  address is a 24 px target and its "open on a phone" code hides on a phone, where the link is the
+  way (#2202).
 - Read and nothing to change: roll CI's follow-up (an outside reporter's link http(s) only, why a
   log is incomplete), access's checkup saying when its scan looked (#2084), and the cut-off naming
   code tokens and machine links (#2093).

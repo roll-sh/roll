@@ -32,7 +32,7 @@ describe("Automations list", () => {
     expect(within(row).getByText("Weekdays at 09:00 UTC")).toBeInTheDocument();
     expect(within(row).getByText("Failed")).toBeInTheDocument();
     expect(within(row).getByRole("img", { name: "Last 1 run, 1 failed" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Fix a broken main" })).toHaveTextContent("When a work item changes in acme/roll");
+    expect(screen.getByRole("button", { name: "Fix a broken main" })).toHaveTextContent("When an issue changes in acme/roll");
 
     await userEvent.click(within(row).getByRole("switch", { name: "Pause Morning triage" }));
     expect(api.disable).toHaveBeenCalledWith("acme", "aut_1");

@@ -135,7 +135,7 @@ impl Code {
     fn searchable(caller: &Caller, r: &RepoRow) -> bool {
         match caller {
             Caller::App { owner_id, repos, .. } => *owner_id == r.owner_id && (repos.is_empty() || repos.contains(&r.id)),
-            _ => Self::repo_permission(caller, &r.owner_id).is_some(),
+            _ => Self::permission_on(caller, r).is_some(),
         }
     }
 

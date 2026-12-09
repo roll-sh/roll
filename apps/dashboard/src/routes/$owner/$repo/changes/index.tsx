@@ -21,20 +21,20 @@ export const Route = createFileRoute("/$owner/$repo/changes/")({
     const data = await import("@/lib/repo-data");
     return data.changes(repo);
   },
-  head: ({ match }) => repoHead(match, "Changes"),
+  head: ({ match }) => repoHead(match, "Pull requests"),
   component: Changes,
   pendingComponent: () => <TableSkeleton rows={8} />,
 });
 
 function Changes() {
-  const repo = Route.useRouteContext().repo.full_name;
+  const { full_name: repo, default_branch: main } = Route.useRouteContext().repo;
   const { state } = Route.useSearch();
   const { changes, now } = Route.useLoaderData();
   const filter = FILTERS.find((f) => f.key === state) ?? FILTERS[0];
   const shown = sortChanges(changes.filter(filter.match));
   return (
     <div className="space-y-4">
-      <nav className="flex flex-wrap items-center gap-1 text-[13px]" aria-label="Filter changes">
+      <nav className="flex flex-wrap items-center gap-1 text-[13px]" aria-label="Filter pull requests">
         {FILTERS.map((f) => {
           const n = changes.filter(f.match).length;
           const on = f.key === filter.key;
@@ -49,12 +49,12 @@ function Changes() {
           );
         })}
         <p className="ml-auto text-[12px] text-subtle">
-          Open one by pushing a branch, or <span className="font-mono">POST …/changes</span>.
+          Push any branch but <span className="font-mono">{main}</span> to open a pull request: <span className="font-mono">roll push</span> or <span className="font-mono">git push</span>.
         </p>
       </nav>
       {shown.length === 0 ? (
         <p className="rounded-xl border border-line bg-panel px-5 py-12 text-center text-[13px] text-subtle">
-          {filter.key === "open" ? "Nothing in flight — every change has landed or closed." : `No ${filter.label.toLowerCase()} changes.`}
+          {filter.key === "open" ? "Nothing in flight — every pull request has landed or closed." : `No ${filter.label.toLowerCase()} pull requests.`}
         </p>
       ) : (
         <ul className="overflow-hidden rounded-xl border border-line bg-panel">

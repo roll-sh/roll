@@ -69,7 +69,6 @@ async fn world() -> World {
         assert_eq!(s, StatusCode::CREATED, "{v}");
     }
     let (acme, acme_id) = token("acme", "ci").await;
-    let (agent, _) = token("acme", "agent:bot").await;
     let (other, _) = token("other", "ci").await;
     let (revoked, revoked_id) = token("acme", "old").await;
     let (s, _) = a.req("DELETE", &format!("/v1/code/owners/acme/tokens/{revoked_id}"), None, admin).await;
@@ -103,6 +102,9 @@ async fn world() -> World {
         ids.insert(format!("{name}.hook"), h["webhook"]["id"].as_str().unwrap().to_string());
         ids.insert(format!("{name}.delivery"), h["ping"].as_str().unwrap().to_string());
     }
+    // acme's bot, which may write both repos: an `agent:` token is a bot's.
+    a.bot("acme", "bot", &["acme/pub", "acme/priv"], admin).await;
+    let (agent, _) = token("acme", "agent:bot").await;
     // Review apps of acme: one installed on the private repo, one only on the public one.
     let app_token = |installed: &'static str| {
         let a = &a;
@@ -173,6 +175,7 @@ fn reads() -> Vec<(&'static str, String)> {
         repo("/events"),
         repo("/queue"),
         repo("/ci"),
+        repo("/stargazers"),
         repo("/ci/runs"),
         repo("/ci/runs/{run}"),
         repo("/ci/runs/{run}/log"),
@@ -180,6 +183,7 @@ fn reads() -> Vec<(&'static str, String)> {
         ("GET", "/v1/code/changes/{change}".into()),
         ("GET", "/v1/code/changes/{change}/runs".into()),
         ("GET", "/v1/code/work/{work}".into()),
+        ("GET", "/v1/code/work/{work}/blockers".into()),
     ]
 }
 
@@ -221,6 +225,9 @@ fn writes() -> Vec<(&'static str, String)> {
         work("POST", "/heartbeat"),
         work("POST", "/release"),
         work("POST", "/complete"),
+        work("PUT", "/blockers"),
+        work("PUT", "/plan"),
+        work("POST", "/plan/approve"),
     ]
 }
 
@@ -261,10 +268,14 @@ fn owner_writes() -> Vec<(&'static str, String)> {
         ("POST", "/v1/code/owners/acme/hosts".into()),
         ("DELETE", "/v1/code/owners/acme/hosts/hc_x".into()),
         ("PUT", "/v1/code/owners/acme/hosts/hc_x".into()),
+        ("PUT", "/v1/code/owners/acme/pins".into()),
         ("POST", "/v1/code/owners/acme/ci/runners".into()),
         ("DELETE", "/v1/code/owners/acme/ci/runners/run_x".into()),
     ]
 }
+
+/// An owner's public page (`profile.rs`): anyone reads it.
+const PROFILE_READS: [&str; 4] = ["/v1/code/owners/acme/profile", "/v1/code/owners/acme/followers", "/v1/code/owners/acme/following", "/v1/code/owners/acme/starred"];
 
 /// Every caller × every repo route, on a public and a private repo: what the auth matrix in
 /// docs/code/test-coverage.md says, route by route. Denials change nothing, so the same world
@@ -386,10 +397,277 @@ async fn every_repo_route_follows_the_auth_matrix() {
     }
     // Listings and owner pages answer everyone (filtered).
     for token in [Some(ADMIN), acme, agent, app_in, other, None] {
-        for path in ["/v1/code/owners", "/v1/code/owners/acme", "/v1/code/repos", "/v1/code/repos?owner=acme", "/v1/code/names/acme/pub", "/v1/code/search?q=c"] {
+        for path in ["/v1/code/owners", "/v1/code/owners/acme", "/v1/code/repos", "/v1/code/repos?owner=acme", "/v1/code/names/acme/pub", "/v1/code/search?q=c"].into_iter().chain(PROFILE_READS) {
             assert_eq!(call(a, "GET", path, None, token).await, OK, "{token:?} {path}");
         }
     }
+    // Following and starring are a person's: nobody here is one (an org's token, its agent's, an
+    // app, the admin), on a repo they read or not.
+    for (who, token, want) in [("admin", Some(ADMIN), FORBIDDEN), ("an org's token", other, FORBIDDEN), ("agent", agent, FORBIDDEN), ("review app", app_in, FORBIDDEN), ("anonymous", None, UNAUTHORIZED)] {
+        for method in ["PUT", "DELETE"] {
+            assert_eq!(call(a, method, "/v1/code/owners/acme/follow", None, token).await, want, "{who}: {method} follow");
+            for repo in ["pub", "priv"] {
+                assert_eq!(call(a, method, &format!("/v1/code/repos/acme/{repo}/star"), None, token).await, want, "{who}: {method} star {repo}");
+            }
+        }
+    }
+}
+
+/// roll bots' routes (docs/code/bots.md §8): an owner's bots are its members' to read (its own
+/// bots included) and its admins' to change, never a bot's; a bot nobody may see is a 404. The
+/// conversation on a change or an issue is its repo's readers' to read and a person's or a bot's
+/// to post in (an org's token is neither); a comment is its author's to edit, and its author's or
+/// the repo's admins' to delete. An owner's public bots answer everyone. Messages between bots
+/// are a bot's own turn's, and undoing a turn's change its person's or an admin's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bot_routes_follow_the_auth_matrix() {
+    let w = world().await;
+    let a = &w.a;
+    let (acme, agent, other, app_in) = (Some(w.acme.as_str()), Some(w.agent.as_str()), Some(w.other.as_str()), Some(w.app_in.as_str()));
+    let bots = "/v1/code/agents/acme/bots";
+    let made = json!({ "handle": "spare", "provider": "claude", "home": { "kind": "sandbox" } });
+    assert_eq!(call(a, "POST", bots, Some(&made), Some(ADMIN)).await, StatusCode::CREATED);
+    let reads = [
+        bots.to_string(),
+        format!("{bots}/bot"),
+        format!("{bots}/bot/access"),
+        format!("{bots}/bot/sessions"),
+        format!("{bots}/bot/instructions"),
+        format!("{bots}/bot/instructions/1"),
+        format!("{bots}/bot/memory"),
+        format!("{bots}/settings"),
+        format!("{bots}/options"),
+        format!("{bots}/me"),
+        format!("{bots}/bot/usage"),
+        format!("{bots}/bot/schedules"),
+    ];
+    // The admins' own reads: a bot manages nothing.
+    let admin_reads = [format!("{bots}/seats"), format!("{bots}/audit"), format!("{bots}/bot/audit")];
+    let changes = [
+        ("PATCH", format!("{bots}/spare")),
+        ("PUT", format!("{bots}/spare/access")),
+        ("PUT", format!("{bots}/spare/instructions")),
+        ("POST", format!("{bots}/spare/memory")),
+        ("PATCH", format!("{bots}/spare/memory/bmm_nope")),
+        ("DELETE", format!("{bots}/spare/memory/bmm_nope")),
+        ("PUT", format!("{bots}/settings")),
+        ("PUT", format!("{bots}/me")),
+        ("POST", format!("{bots}/requests/brq_nope/answer")),
+        ("POST", format!("{bots}/estop")),
+        ("POST", format!("{bots}/spare/estop")),
+        ("POST", format!("{bots}/spare/pause")),
+        ("POST", format!("{bots}/spare/resume")),
+        ("POST", format!("{bots}/spare/schedules")),
+        ("PATCH", format!("{bots}/spare/schedules/bsc_nope")),
+        ("DELETE", format!("{bots}/spare/schedules/bsc_nope")),
+        ("POST", format!("{bots}/spare/schedules/bsc_nope/run")),
+        ("DELETE", format!("{bots}/spare")),
+        ("POST", bots.to_string()),
+    ];
+    for (who, token, read, change) in [
+        ("admin", Some(ADMIN), OK, None),
+        ("owner", acme, OK, None),
+        ("its bot", agent, OK, Some(FORBIDDEN)),
+        ("review app", app_in, NOT_FOUND, Some(NOT_FOUND)),
+        ("another owner", other, NOT_FOUND, Some(NOT_FOUND)),
+        ("anonymous", None, UNAUTHORIZED, Some(UNAUTHORIZED)),
+    ] {
+        for p in &reads {
+            assert_eq!(call(a, "GET", p, None, token).await, read, "{who}: GET {p}");
+        }
+        for p in &admin_reads {
+            assert_eq!(call(a, "GET", p, None, token).await, change.filter(|_| read == OK).unwrap_or(read), "{who}: GET {p}");
+        }
+        let want_session = if read == OK { NOT_FOUND } else { read };
+        assert_eq!(call(a, "GET", &format!("{bots}/bot/sessions/bss_nope"), None, token).await, if read == UNAUTHORIZED { NOT_FOUND } else { want_session }, "{who}: a session");
+        if let Some(want) = change {
+            for (m, p) in &changes {
+                assert_eq!(call(a, m, p, Some(&json!([])), token).await, want, "{who}: {m} {p}");
+            }
+        }
+    }
+    // The owner's own token changes them: a bad body is the body's fault, not the caller's.
+    assert_eq!(call(a, "PATCH", &format!("{bots}/spare"), Some(&json!({ "role": "spare hands" })), acme).await, OK);
+    assert_eq!(call(a, "PUT", &format!("{bots}/spare/access"), Some(&json!([{ "repo": "acme/pub", "level": "read" }])), acme).await, OK);
+    assert_eq!(call(a, "POST", bots, Some(&json!({ "handle": "x y" })), acme).await, StatusCode::BAD_REQUEST);
+    // Stops: the owner pulls and releases them; a bad body is the body's fault.
+    assert_eq!(call(a, "POST", &format!("{bots}/spare/estop"), Some(&json!({ "on": true })), acme).await, OK);
+    assert_eq!(call(a, "POST", &format!("{bots}/spare/estop"), Some(&json!({ "on": false })), acme).await, OK);
+    assert_eq!(call(a, "POST", &format!("{bots}/estop"), Some(&json!({})), acme).await, StatusCode::BAD_REQUEST);
+    assert_eq!(call(a, "POST", &format!("{bots}/spare/pause"), None, acme).await, OK);
+    assert_eq!(call(a, "POST", &format!("{bots}/spare/resume"), None, acme).await, OK);
+    // A person's own chat with a bot (its route, never a session): the operator's (as the bot's
+    // maker) and a person's; an org's own token has none, and a bot chats only with a bot whose
+    // allow list names it.
+    let chat = format!("{bots}/spare/chat");
+    for (who, token, read, said) in [
+        ("admin", Some(ADMIN), OK, StatusCode::BAD_REQUEST),
+        ("owner", acme, FORBIDDEN, FORBIDDEN),
+        ("its bot", agent, FORBIDDEN, FORBIDDEN),
+        ("review app", app_in, NOT_FOUND, NOT_FOUND),
+        ("another owner", other, NOT_FOUND, NOT_FOUND),
+        ("anonymous", None, UNAUTHORIZED, UNAUTHORIZED),
+    ] {
+        assert_eq!(call(a, "GET", &chat, None, token).await, read, "{who}: GET {chat}");
+        assert_eq!(call(a, "POST", &chat, Some(&json!({})), token).await, said, "{who}: POST {chat} without a message");
+        for (p, ok) in [("stop", OK), ("fresh", OK), ("read", StatusCode::NO_CONTENT)] {
+            assert_eq!(call(a, "POST", &format!("{chat}/{p}"), None, token).await, if read == OK { ok } else { read }, "{who}: POST {chat}/{p}");
+        }
+    }
+    // Messages between bots are a bot's own turn's (§5.10), and undoing what a turn changed is
+    // its person's or an admin's, never a bot's (§4.4).
+    let undo = format!("{bots}/spare/actions/bac_nope/undo");
+    for (who, token, sends, undoes) in [
+        ("admin", Some(ADMIN), FORBIDDEN, NOT_FOUND),
+        ("owner", acme, FORBIDDEN, NOT_FOUND),
+        ("its bot", agent, FORBIDDEN, FORBIDDEN),
+        ("review app", app_in, NOT_FOUND, NOT_FOUND),
+        ("another owner", other, NOT_FOUND, NOT_FOUND),
+        ("anonymous", None, UNAUTHORIZED, UNAUTHORIZED),
+    ] {
+        for m in ["GET", "POST"] {
+            assert_eq!(call(a, m, &format!("{bots}/spare/exchanges"), Some(&json!({})), token).await, sends, "{who}: {m} exchanges");
+        }
+        assert_eq!(call(a, "POST", &undo, None, token).await, undoes, "{who}: POST {undo}");
+    }
+    // A scheduled ask runs within its maker's rights: a person's, never an org's token or the
+    // operator's.
+    let every_day = json!({ "message": "tidy up", "cron": "0 9 * * *" });
+    for token in [acme, Some(ADMIN)] {
+        assert_eq!(call(a, "POST", &format!("{bots}/spare/schedules"), Some(&every_day), token).await, FORBIDDEN, "{token:?}: a schedule");
+    }
+    assert_eq!(call(a, "DELETE", &format!("{bots}/spare"), None, acme).await, StatusCode::NO_CONTENT);
+    assert_eq!(call(a, "GET", &format!("{bots}/spare"), None, acme).await, NOT_FOUND);
+    // A person's Needs you: anyone signed in reads their own (none here); nobody else.
+    for (token, want) in [(Some(ADMIN), OK), (acme, OK), (agent, OK), (other, OK), (None, UNAUTHORIZED)] {
+        assert_eq!(call(a, "GET", "/v1/code/bots/inbox", None, token).await, want, "{token:?}: the inbox");
+        assert_eq!(call(a, "GET", "/v1/code/bots/digest", None, token).await, want, "{token:?}: the digest");
+    }
+    // Public: everyone, anonymous included.
+    for token in [Some(ADMIN), acme, agent, app_in, other, None] {
+        for p in ["/v1/code/owners/acme/bots", "/v1/code/owners/acme/bots/bot", "/v1/code/owners/acme/bots/bot/activity"] {
+            assert_eq!(call(a, "GET", p, None, token).await, OK, "{token:?}: GET {p}");
+        }
+        assert_eq!(call(a, "GET", "/v1/code/owners/acme/bots/nobody", None, token).await, NOT_FOUND);
+    }
+
+    // The conversation, on both repos: [pub, priv].
+    for (kind, id) in [("changes", "change"), ("work", "work")] {
+        let ids = |repo: &str| w.ids[&format!("{repo}.{id}")].clone();
+        for (who, token, read, post) in [
+            ("admin", Some(ADMIN), [OK, OK], [FORBIDDEN, FORBIDDEN]),
+            ("an org's token", acme, [OK, OK], [FORBIDDEN, FORBIDDEN]),
+            ("review app installed on priv", app_in, [OK, OK], [FORBIDDEN, FORBIDDEN]),
+            ("another owner", other, [OK, NOT_FOUND], [FORBIDDEN, NOT_FOUND]),
+            ("anonymous", None, [OK, NOT_FOUND], [UNAUTHORIZED, NOT_FOUND]),
+        ] {
+            for (i, repo) in ["pub", "priv"].into_iter().enumerate() {
+                let base = format!("/v1/code/{kind}/{}", ids(repo));
+                assert_eq!(call(a, "GET", &format!("{base}/comments"), None, token).await, read[i], "{who}: comments on {repo}");
+                assert_eq!(call(a, "GET", &format!("{base}/bot-sessions"), None, token).await, read[i], "{who}: bot sessions on {repo}");
+                assert_eq!(call(a, "GET", &format!("/v1/code/repos/acme/{repo}/mentionable"), None, token).await, read[i], "{who}: who to mention on {repo}");
+                if kind == "work" {
+                    // An issue with no plan and no lead: a reader learns there's none.
+                    let none = if read[i] == OK { NOT_FOUND } else { read[i] };
+                    for p in ["plan", "goal"] {
+                        assert_eq!(call(a, "GET", &format!("{base}/{p}"), None, token).await, none, "{who}: the {p} of an issue on {repo}");
+                    }
+                }
+                assert_eq!(call(a, "POST", &format!("{base}/comments"), Some(&json!({ "body": "hi" })), token).await, post[i], "{who}: comments on {repo}");
+            }
+        }
+        // The bot comments; only it edits its comment, and the repo's admins delete it too.
+        for repo in ["pub", "priv"] {
+            let base = format!("/v1/code/{kind}/{}/comments", ids(repo));
+            let (s, c) = a.req("POST", &base, Some(json!({ "body": "on it" })), agent).await;
+            assert_eq!(s, StatusCode::CREATED, "{c}");
+            let one = format!("{base}/{}", c["id"].as_str().unwrap());
+            let edit = json!({ "body": "done" });
+            for (who, token, want) in [("an org's token", acme, FORBIDDEN), ("admin", Some(ADMIN), FORBIDDEN), ("anonymous", None, if repo == "pub" { UNAUTHORIZED } else { NOT_FOUND })] {
+                assert_eq!(call(a, "PATCH", &one, Some(&edit), token).await, want, "{who}: PATCH {one}");
+            }
+            assert_eq!(call(a, "PATCH", &one, Some(&edit), agent).await, OK);
+            assert_eq!(call(a, "DELETE", &one, None, other).await, if repo == "pub" { FORBIDDEN } else { NOT_FOUND });
+            assert_eq!(call(a, "DELETE", &one, None, acme).await, StatusCode::NO_CONTENT, "the repo's admins delete");
+            assert_eq!(call(a, "DELETE", &one, None, agent).await, NOT_FOUND, "gone");
+        }
+    }
+}
+
+/// An org's pool (docs/code/bots.md §6.3): its members' to read and add their own accounts to,
+/// its admins' to set up, change and remove, never a bot's; another owner's is a 404. (A pool
+/// with a host and accounts is `bots.rs::pool_turns_hold_when_every_account_is_limited`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pool_routes_follow_the_auth_matrix() {
+    let w = world().await;
+    let a = &w.a;
+    let (acme, agent, other, app_in) = (Some(w.acme.as_str()), Some(w.agent.as_str()), Some(w.other.as_str()), Some(w.app_in.as_str()));
+    let pool = "/v1/code/agents/acme/bots/pool";
+    let routes = [
+        ("GET", pool.to_string()),
+        ("PATCH", pool.to_string()),
+        ("DELETE", pool.to_string()),
+        ("POST", format!("{pool}/signins")),
+        ("GET", format!("{pool}/signins/psi_nope")),
+        ("DELETE", format!("{pool}/signins/psi_nope")),
+        ("POST", format!("{pool}/signins/psi_nope/finish")),
+        ("PATCH", format!("{pool}/accounts/pac_nope")),
+        ("DELETE", format!("{pool}/accounts/pac_nope")),
+    ];
+    // acme has no pool: its own callers reach the routes and find none.
+    for (who, token, want) in [
+        ("admin", Some(ADMIN), NOT_FOUND),
+        ("owner", acme, NOT_FOUND),
+        ("its bot", agent, FORBIDDEN),
+        ("review app", app_in, NOT_FOUND),
+        ("another owner", other, NOT_FOUND),
+        ("anonymous", None, UNAUTHORIZED),
+    ] {
+        for (m, p) in &routes {
+            assert_eq!(call(a, m, p, Some(&json!({})), token).await, want, "{who}: {m} {p}");
+        }
+        if token != acme && token != Some(ADMIN) {
+            assert_eq!(call(a, "POST", pool, Some(&json!({})), token).await, want, "{who}: POST {pool}");
+        }
+    }
+    // Setting one up: a bad body (no host) is the body's fault, not the caller's.
+    assert_eq!(call(a, "POST", pool, Some(&json!({})), acme).await, StatusCode::BAD_REQUEST);
+}
+
+/// What only people do (docs/code/bots.md §4.2), refused to a bot that may write the repo: landing,
+/// enqueueing, the lane and bypass are `bot_land`; approving (a review or a fork's run) is
+/// `bot_approve`; resolving a thread it didn't start is `bot_resolve`. Its own thread it resolves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bot_is_refused_what_only_people_do() {
+    let w = world().await;
+    let a = &w.a;
+    let (acme, agent) = (Some(w.acme.as_str()), Some(w.agent.as_str()));
+    let change = format!("/v1/code/changes/{}", w.ids["pub.change"]);
+    let land = json!({ "message": "x", "files": { "x.txt": { "content": "x\n" } } });
+    for (method, path, body, code) in [
+        ("POST", w.path("pub", &format!("{R}/land")), land, "bot_land"),
+        ("POST", format!("{change}/land"), json!({}), "bot_land"),
+        ("POST", format!("{change}/land"), json!({ "bypass": true }), "bot_land"),
+        ("POST", format!("{change}/enqueue"), json!({}), "bot_land"),
+        ("PATCH", format!("{change}/enqueue"), json!({ "lane": "urgent" }), "bot_land"),
+        ("POST", format!("{change}/approve-run"), json!({}), "bot_approve"),
+        ("POST", format!("{change}/reviews"), json!({ "verdict": "approve" }), "bot_approve"),
+    ] {
+        let (s, v) = a.req(method, &path, Some(body), agent).await;
+        assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some(code)), "{method} {path}: {v}");
+    }
+    let thread = |token| {
+        let change = change.clone();
+        async move {
+            let (s, t) = a.req("POST", &format!("{change}/threads"), Some(json!({ "path": "c.txt", "line": 1, "body": "why?" })), token).await;
+            assert_eq!(s, StatusCode::CREATED, "{t}");
+            format!("/v1/code/threads/{}/resolve", t["id"].as_str().unwrap())
+        }
+    };
+    let (theirs, its) = (thread(acme).await, thread(agent).await);
+    let (s, v) = a.req("POST", &theirs, None, agent).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("bot_resolve")), "{v}");
+    assert_eq!(a.req("POST", &its, None, agent).await.0, OK);
 }
 
 /// An unknown (owner or review app), garbage or revoked token is a 401 on every route that looks
@@ -411,9 +689,14 @@ async fn bad_tokens_are_401_on_every_route() {
         ("GET", "/v1/code/names/acme/pub".into()),
         ("GET", "/v1/code/search?q=c".into()),
         ("GET", "/v1/code/github/installations".into()),
+        ("PUT", "/v1/code/owners/acme/follow".into()),
+        ("DELETE", "/v1/code/owners/acme/follow".into()),
+        ("PUT", format!("{R}/star")),
+        ("DELETE", format!("{R}/star")),
         ("GET", "/v1/code/owners/acme/ci/usage".into()),
         ("GET", "/v1/code/owners/acme/ci/runners".into()),
     ]);
+    routes.extend(PROFILE_READS.map(|p| ("GET", p.to_string())));
     for token in ["rlc_0000", "rla_0000", "hunter2", w.revoked.as_str()] {
         for (method, path) in &routes {
             for repo in ["pub", "priv"] {
@@ -452,6 +735,27 @@ async fn statuses_of_every_route() {
         ("POST", "/v1/code/owners/nobody/tokens".into(), Some(json!({ "name": "t" })), NOT_FOUND),
         ("GET", "/v1/code/owners/nobody/tokens".into(), None, NOT_FOUND),
         ("DELETE", "/v1/code/owners/nobody/tokens/tok_x".into(), None, NOT_FOUND),
+        // An owner's page: an owner that doesn't exist, and queries and pins that aren't right.
+        ("GET", "/v1/code/owners/nobody/profile".into(), None, NOT_FOUND),
+        ("GET", "/v1/code/owners/nobody/followers".into(), None, NOT_FOUND),
+        ("GET", "/v1/code/owners/nobody/following".into(), None, NOT_FOUND),
+        ("PUT", "/v1/code/owners/nobody/pins".into(), Some(json!({ "repos": [] })), NOT_FOUND),
+        ("GET", "/v1/code/owners/acme/profile?year=soon".into(), None, StatusCode::BAD_REQUEST),
+        ("GET", "/v1/code/owners/acme/profile?day=today".into(), None, StatusCode::BAD_REQUEST),
+        ("PUT", "/v1/code/owners/acme/pins".into(), Some(json!({ "repos": "acme/x" })), StatusCode::BAD_REQUEST),
+        ("PUT", "/v1/code/owners/acme/pins".into(), Some(json!({ "repos": ["acme/nope"] })), StatusCode::BAD_REQUEST),
+        // Everyone is the admin here, and the admin is nobody to follow or star as.
+        ("PUT", "/v1/code/owners/acme/follow".into(), None, FORBIDDEN),
+        ("DELETE", "/v1/code/owners/acme/follow".into(), None, FORBIDDEN),
+        ("PUT", format!("{x}/star"), None, FORBIDDEN),
+        ("DELETE", format!("{x}/star"), None, FORBIDDEN),
+        ("GET", "/v1/code/owners/nobody/starred".into(), None, NOT_FOUND),
+        ("GET", "/v1/code/repos/acme/nope/stargazers".into(), None, NOT_FOUND),
+        // Topics that aren't topics, or too many of them.
+        ("PATCH", x.into(), Some(json!({ "topics": "rust" })), StatusCode::BAD_REQUEST),
+        ("PATCH", x.into(), Some(json!({ "topics": ["-rust"] })), StatusCode::BAD_REQUEST),
+        ("PATCH", x.into(), Some(json!({ "topics": ["a b"] })), StatusCode::BAD_REQUEST),
+        ("PATCH", x.into(), Some(json!({ "topics": (0..21).map(|i| format!("t{i}")).collect::<Vec<_>>() })), StatusCode::BAD_REQUEST),
         // Repos.
         ("POST", "/v1/code/repos".into(), Some(json!({ "name": "z" })), StatusCode::BAD_REQUEST),
         ("POST", "/v1/code/repos".into(), Some(json!({ "owner": "acme", "name": "z", "visibility": "secret" })), StatusCode::BAD_REQUEST),
@@ -900,9 +1204,12 @@ async fn agent_grants_follow_the_auth_matrix() {
     d.upsert(vec![Stamped { seq: 1, entity: project }, Stamped { seq: 2, entity: thread }, Stamped { seq: 3, entity: on_main }, Stamped { seq: 4, entity: no_worktree }]).await;
     let publish = json!({ "type": "thread.publish", "thread": "thr_1", "message": "m" });
 
-    // Publishing, by the owner or its agent: a grant that pushes to acme/priv and nothing else.
+    // Publishing, by the owner: a grant that pushes to acme/priv and nothing else. Its bot may
+    // push only `bot/bot/…`, so its publish of `roll/t` gets no grant (docs/code/bots.md §4.2).
+    let (s, v) = a.req("POST", &command_path(&mid), Some(json!({ "id": "c-bot", "command": publish })), Some(&w.agent)).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("bot_ref")), "{v}");
     let mut push = String::new();
-    for who in [&w.acme, &w.agent] {
+    for who in [&w.acme] {
         let g = granted(a, &mut d, &mid, publish.clone(), who).await.expect("a grant");
         assert!(g.write && g.token.starts_with("rlg_") && g.url.ends_with("/acme/priv.git"), "{g:?}");
         assert_eq!(g.repo, RepoRef { owner: "acme".into(), repo: "priv".into() });
@@ -975,7 +1282,7 @@ async fn agent_grants_follow_the_auth_matrix() {
     let priv_id = a.req("GET", "/v1/code/repos/acme/priv", None, Some(ADMIN)).await.1["id"].as_str().unwrap().to_string();
     let expired = "rlg_0000000000000000000000000000000000000000000000ff";
     let hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(expired.as_bytes()));
-    code_control::agents::store::insert_grant(a.code.db.sql(), &hash, &mid, &priv_id, Some("refs/heads/roll/t"), 1).unwrap();
+    code_control::agents::store::insert_grant(a.code.db.sql(), &hash, &mid, &priv_id, Some("refs/heads/roll/t"), 1, None).unwrap();
     for t in [expired, "rlg_nope"] {
         assert_eq!(git_refs(a, "priv", "git-upload-pack", t).await, UNAUTHORIZED, "{t}");
     }

@@ -2,7 +2,7 @@ import { GitMerge } from "lucide-react";
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { formatCount } from "@/lib/redis-api";
-import { formatMergeRate, subscribe, type ChangesetSummary, type LandedEvent } from "@/lib/code-api";
+import { formatMergeRate, subscribe, type ChangesetSummary, type CodeEvents, type LandedEvent } from "@/lib/code-api";
 import { firstLine, shortId } from "@/lib/code-names";
 import { mayPulse, measuredRate, prependBatch, prune } from "@/lib/live-rate";
 import { queueStripText, summaryFromEvent, summaryFromStats, type QueueSummary } from "@/lib/queue";
@@ -22,6 +22,34 @@ interface Live {
 }
 
 const Ctx = createContext<Live | null>(null);
+
+/** The repo's conversation events (roll bots), for the pages under it that show comments and bot sessions. */
+export type RepoBotEvent =
+  | { kind: "comment"; data: CodeEvents["comment"] }
+  | { kind: "bot"; data: CodeEvents["bot"] }
+  | { kind: "bot_request"; data: CodeEvents["bot_request"] }
+  | { kind: "work"; data: CodeEvents["work"] };
+class BotBus {
+  private fns = new Set<(e: RepoBotEvent) => void>();
+  private conns = new Set<() => void>();
+  up = false;
+  on(fn: (e: RepoBotEvent) => void) {
+    this.fns.add(fn);
+    return () => void this.fns.delete(fn);
+  }
+  onConnected(fn: () => void) {
+    this.conns.add(fn);
+    return () => void this.conns.delete(fn);
+  }
+  emit(e: RepoBotEvent) {
+    this.fns.forEach((f) => f(e));
+  }
+  setUp(v: boolean) {
+    this.up = v;
+    this.conns.forEach((f) => f());
+  }
+}
+const BusCtx = createContext<BotBus | null>(null);
 
 const PULSE_MS = 1200;
 const MARK_EVERY_MS = 10_000;
@@ -60,6 +88,7 @@ export function RepoLive({
     connected: false,
     queue: queueDepth == null ? null : summaryFromStats({ queue_depth: queueDepth, queue_batch: queueBatch }),
   });
+  const [bus] = useState(() => new BotBus());
   const mark = useRef({ state, play });
   useEffect(() => {
     mark.current = { state, play };
@@ -77,7 +106,14 @@ export function RepoLive({
         times.push(Date.now());
       },
       queue: (e) => setLive((l) => (l.queue ? { ...l, queue: summaryFromEvent(e) } : l)),
-      open: (connected) => setLive((l) => ({ ...l, connected })),
+      comment: (data) => bus.emit({ kind: "comment", data }),
+      bot: (data) => bus.emit({ kind: "bot", data }),
+      bot_request: (data) => bus.emit({ kind: "bot_request", data }),
+      work: (data) => bus.emit({ kind: "work", data }),
+      open: (connected) => {
+        setLive((l) => ({ ...l, connected }));
+        bus.setUp(connected);
+      },
     });
     const flush = setInterval(() => {
       const now = Date.now();
@@ -109,9 +145,35 @@ export function RepoLive({
       unsubscribe();
       clearInterval(flush);
     };
-  }, [repo]);
+  }, [repo, bus]);
 
-  return <Ctx.Provider value={live}>{children}</Ctx.Provider>;
+  return (
+    <Ctx.Provider value={live}>
+      <BusCtx.Provider value={bus}>{children}</BusCtx.Provider>
+    </Ctx.Provider>
+  );
+}
+
+/**
+ * The repo page's conversation events (comments, bots' sessions and requests, issues), from its one
+ * stream. Returns whether that stream is up; `null` outside a repo page (no stream to follow).
+ */
+export function useRepoBotEvents(fn: (e: RepoBotEvent) => void): boolean | null {
+  const b = useContext(BusCtx);
+  const ref = useRef(fn);
+  ref.current = fn;
+  const [up, setUp] = useState(() => b?.up ?? false);
+  useEffect(() => {
+    if (!b) return;
+    setUp(b.up);
+    const off1 = b.on((e) => ref.current(e));
+    const off2 = b.onConnected(() => setUp(b.up));
+    return () => {
+      off1();
+      off2();
+    };
+  }, [b]);
+  return b ? up : null;
 }
 
 function useLive() {
@@ -121,20 +183,18 @@ function useLive() {
 }
 
 /**
- * "keep the code rolling — N merges today · x.x/s", with one small accent pulse per landing; on a
+ * "N merges today · x.x/s" beside the tabs, with one small accent pulse per landing; on a
  * merge-queue repo also "12 in queue · landing batch of 8".
  */
 export function LiveStrip() {
   const { mergesToday, rate, pulse, connected, queue } = useLive();
   const queued = queueStripText(queue);
   return (
-    <p className="flex items-center gap-2.5 text-[12px] text-subtle" aria-live="off">
+    <p className="flex items-center gap-2 text-[12px] whitespace-nowrap text-subtle" aria-live="off">
       <span className="relative inline-flex size-1.5 shrink-0">
         <span className={`absolute inset-0 rounded-full ${connected ? "bg-accent" : "bg-line-2"}`} />
         {pulse > 0 && <span key={pulse} className="landing-pulse absolute inset-0 rounded-full bg-accent opacity-0" />}
       </span>
-      <span>keep the code rolling</span>
-      <span className="text-line-2">—</span>
       <span className="font-mono tabular-nums text-muted">{formatCount(mergesToday)}</span>
       <span>{mergesToday === 1 ? "merge" : "merges"} today</span>
       <span className="text-line-2">·</span>

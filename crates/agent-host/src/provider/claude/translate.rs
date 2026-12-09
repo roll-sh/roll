@@ -69,6 +69,8 @@ struct Turn {
     steered: bool,
     usage: Usage,
     rate_limited: bool,
+    /// When the limit that rejected the turn resets (ms), when the CLI said.
+    limit_resets: Option<agent_proto::Millis>,
     /// The main agent said something (else the result text becomes the message, as in T3).
     said: bool,
     /// A compaction item came up in this turn (a `/compact`'s result text then says nothing new).
@@ -227,6 +229,7 @@ impl Translator {
                 && let Some(turn) = &mut self.turn
             {
                 turn.rate_limited = true;
+                turn.limit_resets = info.resets_at.filter(|s| s.is_finite() && *s > 0.0).map(|s| (s * 1000.0) as agent_proto::Millis).or(turn.limit_resets);
             }
             return crate::provider::usage::claude(&info, crate::provider::usage::now()).map(ProviderEvent::UsageLimits).into_iter().collect();
         }
@@ -675,6 +678,8 @@ impl Translator {
         }
         let end = turn_end(msg, turn);
         let (said, compacted) = (turn.said, turn.compacted);
+        let limited = matches!(end, TurnEnd::Failed(_)) && (turn.rate_limited || msg.get("api_error_status").and_then(Value::as_u64) == Some(429));
+        let resets_at = turn.limit_resets;
         let mut events = Vec::new();
         let text = str_at(msg, "result").map(str::trim).filter(|t| !t.is_empty());
         if str_at(msg, "local_command") == Some("compact") {
@@ -691,6 +696,9 @@ impl Translator {
         {
             let id = format!("result:{}", str_at(msg, "uuid").unwrap_or_default());
             events.push(item(&id, None, NodeStatus::Completed, NodeBody::Message { text: text.to_string() }));
+        }
+        if limited {
+            events.push(ProviderEvent::PlanLimit { resets_at });
         }
         events.extend(self.end_turn(end));
         events
@@ -1196,6 +1204,10 @@ mod tests {
         t.begin_turn();
         t.line(&event("rejected", 1.0));
         assert!(t.turn.as_ref().unwrap().rate_limited);
+        // Its result says so before the turn ends, with when the limit resets.
+        let out = t.line(&json!({"type": "result", "subtype": "success", "is_error": true, "result": "limit", "usage": {}}));
+        let at = out.iter().position(|e| matches!(e, ProviderEvent::PlanLimit { resets_at: Some(1_779_846_000_000) })).expect("a plan limit");
+        assert!(matches!(out.last(), Some(ProviderEvent::TurnEnded(TurnEnd::Failed(_)))) && at < out.len() - 1, "{out:?}");
         let mut t = Translator::new("/w".into(), "default");
         t.begin_turn();
         t.line(&json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "isUsingOverage": true}}));

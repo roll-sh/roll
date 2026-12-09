@@ -1164,6 +1164,10 @@ impl Secrets {
             tracing::warn!("ending decoys revoked in roll access failed: {e}");
         }
         // The issuer key's rotation (issuer.rs).
+        // Encryption keys whose auto_rotate_period is due (transit.rs).
+        if let Err(e) = self.sweep_transit_rotations() {
+            tracing::warn!("rotating encryption keys on their schedule failed: {e}");
+        }
         if let Err(e) = self.sweep_issuer() {
             tracing::warn!("rotating roll's OIDC issuer key failed: {e}");
         }

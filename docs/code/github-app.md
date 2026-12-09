@@ -108,7 +108,7 @@ seconds, however many changes land in between.
   back, and every comment, close, check run and review roll owes GitHub waits in roll's delivery
   queue until GitHub answers.
 - **roll down**: GitHub's failed deliveries are redelivered and the repos reconciled when roll is
-  back. Meanwhile `roll code land`, `roll code change create` and agent threads open pull requests
+  back. Meanwhile `roll land -R`, `roll change create` and agent threads open pull requests
   on GitHub with the user's own GitHub login (`gh auth login`, `GH_TOKEN`, or git's credential
   helper); they land through roll once it's back. See
   [architecture.md](architecture.md#connected-repositories).

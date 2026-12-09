@@ -541,32 +541,33 @@ These are fast, with no Docker, using the message state machine over byte buffer
 4. **Tune:**
    - `pool_size` as an endpoint setting, and the metrics in the endpoint's answer and the
      dashboard;
-   - whether `max_connections` and `pool_size` should follow compute size ("Open questions", 5).
+   - whether `max_connections` and `pool_size` should follow compute size ("Decided", 5).
 
 roll apps' README item stays waiting until phase 3 lands.
 
-## Open questions for the user
+## Decided (2026-12-08)
 
-1. **Who builds and owns pg-proxy's pooling?** The pg-engine coordinator owns roll Postgres's
-   compatibility. pg-proxy has no owner thread now. roll apps needs only phase 3's link change.
-   Phases 2 and 3's pg-control part need whoever owns pg-proxy.
-2. **`DISCARD ALL` on every release** is the coordinator's rule, and this design follows it. It
-   means a prepared statement is sent again in each transaction. The alternative is the same
-   reset minus `DEALLOCATE ALL` (`CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL;
-   UNLISTEN *; SELECT pg_advisory_unlock_all(); DISCARD PLANS; DISCARD TEMP; DISCARD SEQUENCES`).
-   It keeps the proxy's own statements on the backend. Should phase 2 measure both and keep
-   `DISCARD ALL` unless the difference is large?
-3. **The reported settings** (`TimeZone`, `DateStyle`…) are carried over between backends,
-   because JDBC and others set them at startup. That's the one `SET` that survives. Is that
-   acceptable, or should startup values for them be refused too?
-4. **`LISTEN`:** close the client (this design), or pin the backend to the client until it
-   disconnects? Pinning keeps `LISTEN` working, but one listener can then hold a backend forever.
-5. **Sizing:** a fixed 100 of 200 for every compute size, or `max_connections` and `pool_size`
-   following the compute size, as Neon does?
-6. **`DATABASE_URL` stays direct** (this design), so nothing changes for existing apps.
-   Should new links instead default `DATABASE_URL` to the pooled URL and add a `DIRECT_URL`
-   (Supabase's and Prisma's convention)?
-7. **Idle pooled clients let a compute sleep** (this design). The alternative is that they keep
-   it awake, as a direct connection does.
-8. **Channel binding:** TLS ends at the edge, so neither URL offers `SCRAM-SHA-256-PLUS` today.
-   Is that fine for the pooled URL too?
+The watchdog thread asked for these to be settled rather than wait, since each can be undone
+later. Each takes the design's own default, and says what would change it.
+
+1. **Who builds it:** roll apps' thread. It needs the pooled URL most, the pg-engine coordinator
+   owns Postgres compatibility rather than pg-proxy, and pg-proxy has no owner thread now. It
+   follows AGENTS.md's Postgres rules: `pnpm test:pg`, an e2e test per behaviour in
+   `crates/pg-control/tests/e2e.rs`, and roll's own SQL through `SqlAs::Internal` and
+   `roles::NO_TRIGGERS`. The coordinator reviews anything that changes what a client sees.
+2. **`DISCARD ALL` on every release.** Phase 2 measures it against the reset without
+   `DEALLOCATE ALL`, and keeps `DISCARD ALL` unless the other is at least 20% faster on the
+   prepared-statement benchmark.
+3. **Reported settings carry over** between backends (JDBC and others set them at startup).
+   They're the one `SET` that survives, and the session-state table says so.
+4. **`LISTEN` closes the client** with a message pointing at the direct URL. Pinning would let one
+   listener hold a backend forever.
+5. **A fixed 100 of 200 for every compute size** in phases 2 and 3. Following the compute size is
+   phase 4's question, once the metrics show the pool's use.
+6. **`DATABASE_URL` stays direct**, and links gain `DATABASE_POOLED_URL`. Nothing changes for
+   existing apps. Supabase's convention (`DATABASE_URL` pooled, plus `DIRECT_URL`) can come later
+   behind a per-link choice.
+7. **Idle pooled clients let a compute sleep.** The next query wakes it, as a new connection does
+   today.
+8. **No channel binding on either URL.** TLS ends at the edge, so `SCRAM-SHA-256-PLUS` would bind to
+   the wrong connection.

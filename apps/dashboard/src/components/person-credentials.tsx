@@ -19,6 +19,9 @@ export function endedText(e: PersonRevoked["ended"]): string {
   if (e.upstream_sign_ins) parts.push(plural(e.upstream_sign_ins, "sign-in to an MCP server", "sign-ins to MCP servers"));
   if (e.code_tokens) parts.push(plural(e.code_tokens, "roll code token"));
   if (e.machine_links) parts.push(plural(e.machine_links, "agent machine link"));
+  if (e.chat_links) parts.push(plural(e.chat_links, "linked chat identity", "linked chat identities"));
+  if (e.ssh_keys) parts.push(plural(e.ssh_keys, "SSH key"));
+  if (e.apps_sessions) parts.push(plural(e.apps_sessions, "open shell or SSH connection", "open shells and SSH connections"));
   return `Ended ${parts.join(", ")}.`;
 }
 

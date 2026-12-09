@@ -1,11 +1,12 @@
 import { Bot, Eye, KeyRound, Plus, Settings } from "lucide-react";
+import { useTitle } from "@/lib/use-title";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { secretsApi } from "@/lib/secrets-api";
 import { toFix } from "@/lib/secrets-health";
 import type { Search } from "@/lib/search";
 import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
-import { CARD_H, CARD_W, CREATABLE, freeSpot, GAP_X, KIND_BLURB, KIND_LABEL, mcpUpstream, missing, resourceKey, service as serviceView, spotAt, spotNear, suggestName, trafficLines, type ResourceView } from "@/lib/workspace-resources";
+import { CARD_H, CARD_W, CREATABLE, freeSpot, GAP_X, KIND_BLURB, KIND_LABEL, mcpUpstream, missing, resourceKey, service as serviceView, spotAt, spotNear, suggestName, trafficLines, untangle, type ResourceView } from "@/lib/workspace-resources";
 import { saveSecretsSpot, secretsSpot, type SecretsSpot } from "@/lib/workspace-secrets-card";
 import { manages } from "@/lib/workspace-members";
 import { useWorkspace, workspace, type WorkspaceState } from "@/lib/workspace-store";
@@ -19,7 +20,8 @@ import { AppShell } from "../app-shell";
 import { SkeletonCrumb, SkeletonList } from "../loading";
 import { onDemand, useWarm } from "../on-demand";
 import { useMarkBusy } from "../mark-state";
-import { Board, useNarrow, type Card } from "./board";
+import { Board, type Card } from "./board";
+import { useNarrow } from "@/lib/use-narrow";
 import { GhostCard, ResourceCard, SecretsCard, StagedCard, type SecretsSummary } from "./cards";
 import { KindTile } from "./kind";
 import { Inspector, ResourceMenu, ResourceSheet, SheetLoading, StagedSheet } from "./inspector";
@@ -124,6 +126,8 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
   const navigate = useNavigate();
   // An org's project is that org's context: the sidebar follows it there, and back on one of yours.
   useFollowScope(project.owner || null);
+  // The tab says which project, and which of its pages ("Previews · shop").
+  useTitle(tab === "canvas" ? project.name : `${{ previews: "Previews", logs: "Logs", metrics: "Metrics", members: "Members" }[tab]} · ${project.name}`);
   const [selected, setSelected] = useState<string | null>(null);
   /** The Add list, open: over the dock's button, or (`screen`) where the canvas was right-clicked, for a card `at` that spot. */
   const [adding, setAdding] = useState<{ at?: Spot; screen?: Spot } | null>(null);
@@ -186,16 +190,18 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
 
   useEffect(() => setSelected(null), [project.id]);
 
-  const resourceCards: Card[] = useMemo(
-    () => [
-      ...project.resources.map((r): Card => {
+  const resourceCards: Card[] = useMemo(() => {
+    // In the order they were added: a card that covers an earlier one is drawn in the next free cell.
+    const placed = [...project.resources].sort((a, b) => (a.added_at ?? 0) - (b.added_at ?? 0));
+    const at = untangle(placed.map((r) => ({ x: r.x, y: r.y })));
+    return [
+      ...placed.map((r, i): Card => {
         const key = resourceKey(r);
-        return { type: "placed", key, x: r.x, y: r.y, view: ws.inventory.get(key) ?? missing(r), addedAt: r.added_at };
+        return { type: "placed", key, x: at[i].x, y: at[i].y, view: ws.inventory.get(key) ?? missing(r, ws.refused), addedAt: r.added_at };
       }),
       ...staged.map((s): Card => ({ type: "staged", key: s.id, x: s.x, y: s.y, staged: s })),
-    ],
-    [project.resources, staged, ws.inventory, ws.status],
-  );
+    ];
+  }, [project.resources, staged, ws.inventory, ws.refused, ws.status]);
 
   // The project's secrets, a card among them: once it holds one, once anything else is here, or
   // once it was put here. An empty project's canvas stays the list of what it could run.
@@ -536,7 +542,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
                       setAdding(null);
                       setConnecting((was) => (was?.key === c.key ? null : { key: c.key, screen: { x: from.right - (box?.left ?? 0) + 8, y: from.top - (box?.top ?? 0) - 8 } }));
                     }}
-                    className={`absolute top-1/2 -right-3 grid size-6 -translate-y-1/2 place-items-center rounded-full border bg-sheet shadow-card transition-[opacity,transform,color,border-color] duration-150 hover:scale-110 hover:border-accent/60 hover:text-accent focus-visible:opacity-100 motion-reduce:transition-none ${
+                    className={`absolute top-1/2 -right-3 grid size-6 -translate-y-1/2 place-items-center rounded-full border bg-sheet shadow-card transition-[opacity,scale,color,border-color] duration-150 hover:scale-110 hover:border-accent/60 hover:text-accent focus-visible:opacity-100 motion-reduce:transition-none ${
                       on || connecting?.key === c.key ? "border-accent/60 text-accent opacity-100" : "border-line-3 text-muted opacity-0 group-hover:opacity-100"
                     }`}
                   >
@@ -869,7 +875,7 @@ function Pop({ open, at, width = MENU_W, onClose, children }: { open: boolean; a
       aria-hidden={!open}
       inert={!open}
       style={spot ? { left, top, width } : { width }}
-      className={`z-30 overflow-hidden rounded-xl border border-line-2 bg-popover shadow-pop inset-shadow-highlight transition-[opacity,transform] duration-150 ease-out-soft motion-reduce:transition-none ${spot ? "absolute origin-top-left" : "origin-bottom"} ${
+      className={`z-30 overflow-hidden rounded-xl border border-line-2 bg-popover shadow-pop inset-shadow-highlight transition-[opacity,scale] duration-150 ease-out-soft motion-reduce:transition-none ${spot ? "absolute origin-top-left" : "origin-bottom"} ${
         open ? "pointer-events-auto scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0"
       }`}
       onKeyDown={(e) => e.key === "Escape" && (e.stopPropagation(), onClose())}

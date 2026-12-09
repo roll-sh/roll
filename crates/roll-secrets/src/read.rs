@@ -46,7 +46,7 @@ pub(crate) struct Row {
 
 impl Row {
     /// The references in its value, decrypting only a row from before they were kept.
-    fn references(&self, dek: &Dek, project: &str) -> Vec<String> {
+    pub(crate) fn references(&self, dek: &Dek, project: &str) -> Vec<String> {
         match (&self.refs, &self.value) {
             (Some(r), _) => r.clone(),
             (None, Some(ct)) => dek.open(&value_aad(project, &self.id, self.version), ct).map(|v| refs::refs(v.expose()).iter().map(refs::Ref::display).collect()).unwrap_or_default(),

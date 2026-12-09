@@ -261,6 +261,86 @@
   }
 }
 
+/*
+ * Languages (lib/language-colors.ts): every language's colour is a hue and a chroma at this one
+ * lightness, so none is louder than another and all of them read on the page in either mode.
+ */
+:root {
+  --lang-l: 0.74;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --lang-l: 0.56;
+  }
+}
+
+/*
+ * A bot's colour (lib/bot-color.ts, docs/code/bots.md §10.1): the head's fill and the ink of its
+ * face, one family like the languages' (one lightness and chroma, yellow a step lighter and red a
+ * step darker so each reads as itself; red sits at hue 20, well off orange). The ink keeps 6:1 or
+ * more on its fill in both modes. A bot's colour is identity, never state: the ring around a head
+ * stays the accent, muted or danger, with a gap between them.
+ */
+:root {
+  --bot-blue: oklch(0.76 0.12 255);
+  --bot-blue-ink: oklch(0.25 0.054 255);
+  --bot-sky: oklch(0.78 0.1 225);
+  --bot-sky-ink: oklch(0.25 0.045 225);
+  --bot-teal: oklch(0.76 0.095 188);
+  --bot-teal-ink: oklch(0.25 0.043 188);
+  --bot-green: oklch(0.76 0.13 152);
+  --bot-green-ink: oklch(0.25 0.059 152);
+  --bot-lime: oklch(0.79 0.15 128);
+  --bot-lime-ink: oklch(0.25 0.068 128);
+  --bot-yellow: oklch(0.84 0.145 100);
+  --bot-yellow-ink: oklch(0.25 0.065 100);
+  --bot-red: oklch(0.71 0.16 20);
+  --bot-red-ink: oklch(0.25 0.072 20);
+  --bot-pink: oklch(0.76 0.13 345);
+  --bot-pink-ink: oklch(0.25 0.059 345);
+  --bot-violet: oklch(0.76 0.13 298);
+  --bot-violet-ink: oklch(0.25 0.059 298);
+  --bot-slate: oklch(0.76 0.025 255);
+  --bot-slate-ink: oklch(0.25 0.011 255);
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bot-blue: oklch(0.72 0.12 255);
+    --bot-blue-ink: oklch(0.24 0.054 255);
+    --bot-sky: oklch(0.74 0.1 225);
+    --bot-sky-ink: oklch(0.24 0.045 225);
+    --bot-teal: oklch(0.72 0.095 188);
+    --bot-teal-ink: oklch(0.24 0.043 188);
+    --bot-green: oklch(0.72 0.13 152);
+    --bot-green-ink: oklch(0.24 0.059 152);
+    --bot-lime: oklch(0.75 0.15 128);
+    --bot-lime-ink: oklch(0.24 0.068 128);
+    --bot-yellow: oklch(0.83 0.15 100);
+    --bot-yellow-ink: oklch(0.24 0.065 100);
+    --bot-red: oklch(0.67 0.16 20);
+    --bot-red-ink: oklch(0.24 0.072 20);
+    --bot-pink: oklch(0.72 0.13 345);
+    --bot-pink-ink: oklch(0.24 0.059 345);
+    --bot-violet: oklch(0.72 0.13 298);
+    --bot-violet-ink: oklch(0.24 0.059 298);
+    --bot-slate: oklch(0.72 0.025 255);
+    --bot-slate-ink: oklch(0.24 0.011 255);
+  }
+}
+
+/* A star someone gave (components/repo/star.tsx): yellow, as stars are; never the orange side of it. */
+:root {
+  --star: oklch(0.84 0.15 96);
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --star: oklch(0.72 0.15 92);
+  }
+}
+
 /* Popovers, menus and dialogs: the panel a little see-through over a blur (T3's dropdown-glass). */
 @utility glass {
   background: color-mix(in srgb, var(--popover) 88%, transparent);
@@ -363,6 +443,10 @@ body {
     mask-image: linear-gradient(to right, transparent, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent);
     animation: scroll-fade-x linear both;
     animation-timeline: scroll(self inline);
+  }
+  /* A scroller that opens at its right end (`dir="rtl"`, its content `ltr`): the sides swap. */
+  .scroll-fade-x[dir="rtl"] {
+    mask-image: linear-gradient(to left, transparent, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent);
   }
 }
 
@@ -579,29 +663,48 @@ body {
 }
 
 
-/* roll code: syntax highlighting (shiki css-variables tokens, see lib/highlight.ts). Monochrome:
-   structure reads through weight and shade, not colour. */
+/* roll code: syntax highlighting (the classes lib/highlight.ts gives tokens). Colour that says
+   something: what a word is. Four hues, from the chart tokens and the accent, each toned toward
+   the text so none shouts: the language's own words, the types it names, text in quotes, and
+   numbers and constants. Structure (operators, punctuation, comments) stays in the greys. */
+:root {
+  --sh-keyword: color-mix(in oklab, var(--viz-4) 78%, var(--fg));
+  --sh-type: color-mix(in oklab, var(--accent) 72%, var(--fg));
+  --sh-string: color-mix(in oklab, var(--viz-1) 80%, var(--fg));
+  --sh-value: color-mix(in oklab, var(--viz-2) 76%, var(--fg));
+}
 .code {
-  color: color-mix(in srgb, var(--fg) 86%, var(--bg));
+  color: color-mix(in srgb, var(--fg) 84%, var(--bg));
 }
 .sh-keyword {
-  color: var(--fg);
-  font-weight: 600;
+  color: var(--sh-keyword);
 }
 .sh-function {
   color: var(--fg);
 }
-.sh-constant {
-  color: color-mix(in srgb, var(--fg) 76%, var(--bg));
+.sh-type,
+.sh-attribute {
+  color: var(--sh-type);
+}
+.sh-number,
+.sh-constant,
+.sh-tag {
+  color: var(--sh-value);
 }
 .sh-string,
 .sh-string-expression {
-  color: color-mix(in srgb, var(--fg) 58%, var(--bg));
+  color: var(--sh-string);
+}
+.sh-escape {
+  color: color-mix(in oklab, var(--viz-1) 60%, var(--sh-type));
+}
+.sh-property {
+  color: color-mix(in srgb, var(--fg) 92%, var(--bg));
 }
 .sh-parameter {
-  color: color-mix(in srgb, var(--fg) 72%, var(--bg));
-  font-style: italic;
+  color: color-mix(in srgb, var(--fg) 70%, var(--bg));
 }
+.sh-operator,
 .sh-punctuation {
   color: var(--muted);
 }
@@ -610,20 +713,27 @@ body {
   font-style: italic;
 }
 @media (prefers-color-scheme: light) {
-  /* On light's diff rows `--subtle` and the strings' 58% mix fell under 4.5:1 (axe): a step darker. */
+  /* On light's diff rows `--subtle` fell under 4.5:1 (axe): a step darker. */
   .sh-comment {
     color: var(--muted);
-  }
-  .sh-string,
-  .sh-string-expression {
-    color: color-mix(in srgb, var(--fg) 72%, var(--bg));
   }
   /* And a diff's line numbers on an added or removed row's tint. */
   [data-diff-frame] td.text-subtle {
     color: var(--muted);
   }
 }
+.sh-heading {
+  color: var(--fg);
+  font-weight: 600;
+}
+.sh-bold {
+  font-weight: 600;
+}
+.sh-italic {
+  font-style: italic;
+}
 .sh-link {
+  color: var(--sh-type);
   text-decoration: underline;
   text-underline-offset: 2px;
 }
@@ -667,7 +777,8 @@ body {
   letter-spacing: -0.03em;
   line-height: 1.25;
   margin: 2em 0 0.75em;
-  scroll-margin-top: 5rem;
+  /* Under whatever sticks above it: a file's page says how much (`--markdown-top`). */
+  scroll-margin-top: var(--markdown-top, 5rem);
 }
 .markdown h1 {
   font-size: 1.75rem;
@@ -834,6 +945,56 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   .pulse-dot {
+    animation: none;
+  }
+}
+
+/* What floats over a page (a menu, a picker, a hover card, a tooltip): a surface of its own, a
+   step up from the panels under it, with a hairline, a top highlight and a deep soft shadow, so it
+   never reads as part of what it covers. AGENTS.md, "Aesthetics". */
+.pop {
+  background: var(--panel-2);
+  background: light-dark(var(--panel), var(--panel-2));
+  border: 1px solid var(--line-2);
+  box-shadow: var(--highlight), var(--pop-shadow);
+}
+
+/* A floating panel arriving from its trigger: set the origin where the trigger is. One that opens
+   upwards sets `--pop-from: 4px`, so it rises out of its trigger instead of dropping towards it. */
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(var(--pop-from, -4px)) scale(0.97);
+  }
+}
+
+.pop-in {
+  animation: pop-in 0.16s var(--ease-out-soft) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pop-in {
+    animation: none;
+  }
+}
+
+/* Behind a picture, so what's see-through in it shows as that. */
+.checker {
+  background: repeating-conic-gradient(color-mix(in srgb, var(--fg) 6%, transparent) 0% 25%, transparent 0% 50%) 0 0 / 18px 18px;
+}
+
+/* A sheet from the left edge (the file tree on a narrow screen). */
+@keyframes sheet-in-left {
+  from {
+    opacity: 0;
+    transform: translateX(-16px);
+  }
+}
+.sheet-in-left {
+  animation: sheet-in-left 0.22s var(--ease-out-soft) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .sheet-in-left {
     animation: none;
   }
 }
@@ -1249,6 +1410,88 @@ body {
   }
 }
 /* end marketing: header & hero */
+
+/* bots (docs/code/bots.md §10.4): what a summons, a glyph, a finished step and a number do when
+   they change. 150–300 ms, ease-out or out-expo, nothing loops here (the busy glyph's turn and a
+   ring's breath are `animate-spin` and `.pulse-dot`); reduced motion shows the end at once. */
+@keyframes bot-arrive {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+.bot-arrive {
+  animation: bot-arrive 0.18s cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+@keyframes bot-glyph-in {
+  from {
+    opacity: 0;
+    transform: scale(0.8);
+  }
+}
+@keyframes bot-glyph-out {
+  to {
+    opacity: 0;
+    transform: scale(0.8);
+  }
+}
+.bot-glyph-in {
+  animation: bot-glyph-in 0.2s ease-out backwards;
+}
+.bot-glyph-out {
+  animation: bot-glyph-out 0.2s ease-out forwards;
+}
+/* A step that finished: its past-tense words settle in where the shimmer was. */
+@keyframes bot-settle {
+  from {
+    opacity: 0.35;
+  }
+}
+.bot-settle {
+  animation: bot-settle 0.24s ease-out backwards;
+}
+/* A number that changes rolls each digit to its new place. */
+.bot-digit {
+  transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+/* A bot that just joined the roster slides in from the left. */
+@keyframes bot-row-in {
+  from {
+    opacity: 0;
+    transform: translateX(-6px);
+  }
+}
+.bot-row-in {
+  animation: bot-row-in 0.2s cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+/* A turn a link landed on: a faint wash that fades. */
+@keyframes bot-landed {
+  from {
+    background-color: color-mix(in oklab, var(--fg) 6%, transparent);
+  }
+}
+.bot-landed {
+  animation: bot-landed 1.6s ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .bot-row-in,
+  .bot-landed,
+  .bot-arrive,
+  .bot-glyph-in,
+  .bot-settle {
+    animation: none;
+  }
+  .bot-glyph-out {
+    animation: none;
+    opacity: 0;
+  }
+  .bot-digit {
+    transition: none;
+  }
+}
+
+/* A bot's head (components/bots/bot-avatar.tsx) moves through SVG transforms that lib/bot-head.ts
+   writes on the page's one ticker, not CSS animations: a still head then costs no frames at all. */
 
 /* A CI log's colours (lib/ci-log.ts): the one escape a log may use, onto these classes only. */
 .ansi-fg-0, .ansi-fg-8 { color: var(--subtle); }

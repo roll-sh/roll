@@ -12,7 +12,7 @@ import { managesOrg } from "@/lib/orgs-api";
 import { projectInScope, useOrgs, type Scope } from "@/lib/org-scope";
 import { Dialog } from "../agents/ui/dialog";
 import { Select } from "../agents/ui/select";
-import { Monogram } from "../repo/avatar";
+import { Portrait } from "../repo/avatar";
 import { KindTile } from "./kind";
 import { RESUME, resumed, resuming, setNewProjectOpen, useNewProjectOpen } from "./new-project-open";
 import { IconEditor } from "./project-icon";
@@ -154,8 +154,8 @@ function Form({ onDone }: { onDone: () => void }) {
             disabled={!!made}
             onChange={pickSpace}
             options={[
-              { value: "personal", label: session.status === "signed_in" ? session.user.handle : "You", hint: "you", icon: <Monogram name={session.status === "signed_in" ? session.user.handle : "you"} size={16} /> },
-              ...mine.map((o) => ({ value: o.id as Scope, label: o.display_name || o.name, hint: "organisation", icon: <Monogram name={o.name} size={16} org /> })),
+              { value: "personal", label: session.status === "signed_in" ? session.user.handle : "You", hint: "you", icon: <Portrait name={session.status === "signed_in" ? session.user.handle : "you"} size={16} /> },
+              ...mine.map((o) => ({ value: o.id as Scope, label: o.display_name || o.name, hint: "organisation", icon: <Portrait name={o.name} size={16} org /> })),
             ]}
             className="h-9"
           />

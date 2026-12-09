@@ -94,6 +94,19 @@ export function setCsrf(token: string | null) {
   csrf = token;
 }
 
+// The first write waits for the session: a page that writes as it opens (a team preview's visit,
+// sent here by a redirect) went before `GET /v1/accounts/session` answered, without its CSRF
+// token, and was refused. Once the session has answered, nothing waits again.
+let loadSession: (() => Promise<unknown>) | null = null;
+let sessionRead: Promise<unknown> | null = null;
+export function setSessionLoader(load: () => Promise<unknown>) {
+  loadSession = load;
+}
+export async function readyToWrite(method: string) {
+  if (csrf || !loadSession || ["GET", "HEAD", "OPTIONS"].includes(method.toUpperCase())) return;
+  await (sessionRead ??= loadSession().catch(() => {}));
+}
+
 /**
  * A request to rolld from the browser: with the session cookie (`credentials: "include"`), and
  * on a write the session's `X-Roll-CSRF`. Every fetch to the API goes through this.

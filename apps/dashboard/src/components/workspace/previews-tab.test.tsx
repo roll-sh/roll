@@ -192,12 +192,12 @@ describe("the Previews tab", () => {
         />
       </MarkStateProvider>,
     );
-    await u.click(await screen.findByRole("button", { name: "Post on the change" }));
+    await u.click(await screen.findByRole("button", { name: "Post on the pull request" }));
     expect(codeApi.submitReview).toHaveBeenCalledWith("chg_1", {
       verdict: "comment",
       body: expect.stringContaining("· `button.pay`\n\nThe button is cut off"),
     });
-    expect(await screen.findByText(/Posted on the change/)).toBeInTheDocument();
+    expect(await screen.findByText(/Posted on the pull request/)).toBeInTheDocument();
     expect(api.attachScreen).toHaveBeenCalledWith("pv_abc", "rv_9", shot);
     expect(posted).toHaveBeenCalledOnce();
   });

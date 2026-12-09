@@ -41,6 +41,7 @@ import {
   useAction,
   useRepoEvents,
 } from "./shared";
+import { RepoConversation } from "@/components/bots/comments";
 
 type Filter = "active" | ChangeState | "all";
 
@@ -81,15 +82,15 @@ export function ChangesTab({ repo, tick }: { repo: Repo; tick: number }) {
           <Segmented value={filter} options={FILTERS} onChange={setFilter} />
         </div>
         <p className="text-[12px] text-subtle">
-          Push a branch, open a PR on GitHub, or <span className="font-mono">POST …/changes</span>.
+          Push any branch but <span className="font-mono">{repo.default_branch}</span> (<span className="font-mono">roll push</span> or <span className="font-mono">git push</span>), or open a PR on GitHub.
         </p>
       </div>
       {error && <p className="text-[13px] text-danger">{error}</p>}
       {changes === null ? (
-        <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading changes…" /></div>
+        <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading pull requests…" /></div>
       ) : shown.length === 0 ? (
         <p className={`${sheet} px-5 py-6 text-[13px] text-subtle`}>
-          {filter === "active" ? "Nothing in flight — every change has landed or closed." : `No ${filter === "all" ? "" : `${filter} `}changes.`}
+          {filter === "active" ? "Nothing in flight — every pull request has landed or closed." : `No ${filter === "all" ? "" : `${filter} `}pull requests.`}
         </p>
       ) : (
         <ul className={`${sheet} overflow-hidden`}>
@@ -245,10 +246,10 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
             <CodeShell crumb={crumb}>
               <EmptyPanel>
                 <HorizonMark state="sleep" size={40} />
-                <h2 className="text-[15px] font-medium">No change {id}</h2>
+                <h2 className="text-[15px] font-medium">No pull request {id}</h2>
                 <p className="max-w-md text-[13px] text-muted">It may belong to another repository, or the link is wrong.</p>
                 <Link href={`/${r.full_name}/changes`} className={btn}>
-                  <ArrowLeft className="size-3.5" /> All changes
+                  <ArrowLeft className="size-3.5" /> All pull requests
                 </Link>
               </EmptyPanel>
             </CodeShell>
@@ -462,6 +463,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                     <p className="text-[13.5px] leading-relaxed whitespace-pre-wrap">{c.body}</p>
                   </section>
                 )}
+                <RepoConversation repo={r} kind="change" id={c.id} />
                 <section aria-label="Files">
                   {diffError ? (
                     <p className="text-[13px] text-danger">{diffError}</p>
@@ -549,7 +551,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                 <ChecksPart repo={r.full_name} change={c} policy={r.land_policy} required={r.required_checks} writer={writer} onChanged={() => void load()} />
                 <Part title="Review">
                   <div className="space-y-4">
-                    <ReviewStatusView summary={c.review} status={review.status} requests={review.requests} ended={c.state === "landed" || c.state === "closed" ? c.state : undefined} />
+                    <ReviewStatusView repo={c.repo} summary={c.review} status={review.status} requests={review.requests} ended={c.state === "landed" || c.state === "closed" ? c.state : undefined} />
                     {writer && reviewable && <RequestReview change={c} busy={busy} run={run} />}
                   </div>
                 </Part>
@@ -588,8 +590,8 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                 )}
                 <PreviewPart change={c} busy={busy} run={run} />
                 {c.state !== "landed" && c.state !== "closed" && (
-                  <Part title="Search this change">
-                    <CodeSearch repo={r.full_name} rev={c.head} defaultBranch={r.default_branch} placeholder="Search this change…" />
+                  <Part title="Search this pull request">
+                    <CodeSearch repo={r.full_name} rev={c.head} defaultBranch={r.default_branch} placeholder="Search this pull request…" />
                   </Part>
                 )}
                 <Part title="Details">
@@ -599,7 +601,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                         ["Base", <span className="font-mono text-[12px]">{shortId(c.base)}</span>],
                         ["Head", <span className="font-mono text-[12px]">{shortId(c.head)}</span>],
                         ["Revision", c.revision],
-                        ...(c.work_item ? [["Work item", <span className="font-mono text-[12px]">{c.work_item}</span>] as const] : []),
+                        ...(c.work_item ? [["Issue", <span className="font-mono text-[12px]">{c.work_item}</span>] as const] : []),
                         ["Opened", ago(c.created_at)],
                         ["Updated", ago(c.updated_at)],
                       ] as const
@@ -620,7 +622,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                         </button>
                       )}
                       <button onClick={() => run("close", () => codeApi.closeChange(c.id))} disabled={busy !== null} className={btn}>
-                        <X className="size-3.5" /> Close change
+                        <X className="size-3.5" /> Close pull request
                       </button>
                     </div>
                     {queuePolicy && admin && canLand && (
@@ -636,7 +638,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                               setBypassing(false);
                             }}
                           >
-                            Lands this change on <span className="font-mono text-fg">{r.default_branch}</span> right away, without the
+                            Lands this pull request on <span className="font-mono text-fg">{r.default_branch}</span> right away, without the
                             queue&apos;s checks. For emergencies; it&apos;s written to the audit log.
                           </Confirm>
                         ) : (
@@ -662,7 +664,7 @@ function ConflictNote({ paths, head, branch }: { paths: string[]; head: string; 
     <div className="rise mt-4 rounded-xl border border-danger/40 bg-danger/5 px-4 py-3 text-[13px]">
       <p className="flex items-center gap-2 text-danger">
         <GitMergeConflict className="size-4" /> Didn&apos;t land: {paths.length} file{paths.length === 1 ? "" : "s"} changed on {branch}{" "}
-        since this change&apos;s base and couldn&apos;t merge cleanly.
+        since this pull request&apos;s base and couldn&apos;t merge cleanly.
       </p>
       <ul className="mt-2 space-y-0.5 font-mono text-[12px] text-muted">
         {paths.map((p) => (
@@ -835,7 +837,7 @@ function PreviewPart({ change, busy, run }: { change: Change; busy: string | nul
       ) : (
         <div className="space-y-3">
           <p className="text-[12px] text-subtle">
-            A preview runs this change from <span className="font-mono">roll.toml</span> with its own branch of the
+            A preview runs this pull request from <span className="font-mono">roll.toml</span> with its own branch of the
             repo&apos;s Postgres and Redis, and scales to zero when idle.
           </p>
           {open && (

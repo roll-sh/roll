@@ -221,6 +221,24 @@ impl crate::Apps {
     /// registry `image` is pulled from; an ECR login's token, fetched again when it has less
     /// than an hour left.
     pub(crate) async fn pull_login(self: &Arc<Self>, service: &str, image: &str) -> crate::Result<Option<RegistryLogin>> {
+        Ok(self.pull_plan(service, image).await?.1)
+    }
+
+    /// What a pull of `image` for `service` pulls and with which login: the service's own login
+    /// for its registry first (a login by hand, another owner's private roll package too); else,
+    /// for an image in roll's own registry, the image pinned in process and the login roll
+    /// packages minted for the service (README, "roll apps"); else nothing (anonymous).
+    pub(crate) async fn pull_plan(self: &Arc<Self>, service: &str, image: &str) -> crate::Result<(Option<String>, Option<RegistryLogin>)> {
+        if let Some(l) = self.stored_login(service, image).await? {
+            return Ok((None, Some(l)));
+        }
+        Ok(match self.roll_pull(service, image).await? {
+            Some(p) => (Some(p.pinned), p.login),
+            None => (None, None),
+        })
+    }
+
+    async fn stored_login(self: &Arc<Self>, service: &str, image: &str) -> crate::Result<Option<RegistryLogin>> {
         let sid = service.to_string();
         let Some((r, secret)) = self.db(move |s| s.registry_login(&sid)).await?.filter(|(r, _)| crate::model::registry_key(&r.server) == crate::model::image_registry(image)) else {
             return Ok(None);
@@ -246,6 +264,18 @@ impl crate::Apps {
         let now = code_sql::now_ms();
         for svc in services.iter().filter(|s| self.owns(&s.id)) {
             let crate::model::Source::Image { image } = &svc.source else { continue };
+            // roll's own registry: a login minted for the service lasts an hour, so the next is
+            // minted after half of it, for instances that pull later (wakes, new instances).
+            if self.roll_registry_of(image).is_some() {
+                let stale = self.roll_logins.lock().get(&svc.id).is_none_or(|at| now - at > 1800 * 1000);
+                if stale {
+                    match self.pull_plan(&svc.id, image).await {
+                        Ok((_, login)) => self.registry_changed(&svc.id, login.as_ref()).await,
+                        Err(e) => tracing::warn!(service = %svc.id, error = %e, "apps: a roll registry login for a service"),
+                    }
+                }
+                continue;
+            }
             let fresh = self.ecr_tokens.lock().get(&svc.id).is_some_and(|(_, until)| *until - now > 3600 * 1000);
             if fresh {
                 continue;

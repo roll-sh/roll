@@ -126,11 +126,14 @@ behave alike in these places:
   only when it follows them), TypeScript's `fetch` is called with `redirect: "manual"`, and
   Python's http.client, Ruby's Net::HTTP and .NET's own `HttpClient` follow none. A 301, 302, 303, 307
   or 308 is the client's error with the code `redirect`, naming the status and nothing of the
-  body (a browser's opaque redirect is status 0): set the API's URL to where it points. .NET can't
-  change an `HttpClient` from outside, so one passed in `RollSecretsOptions.HttpClient` must be
-  built on a handler with `AllowAutoRedirect = false`; an answer that one followed a redirect for
-  is the same error (status 0), never read, but the request went there (without `Authorization`,
-  which .NET drops on every redirect). Calls to other services keep their own behaviour: GitHub
+  body (a browser's opaque redirect is status 0): set the API's URL to where it points. .NET takes
+  a caller's handler (`RollSecretsOptions.Handler`: a proxy, client certificates, a delegating
+  handler) and turns redirects off on the `SocketsHttpHandler` or `HttpClientHandler` at the end
+  of its chain, refusing one that has already sent a request. It can't change an `HttpClient` from
+  outside, so one passed in `RollSecretsOptions.HttpClient` instead must be built on a handler with
+  `AllowAutoRedirect = false`; an answer that one followed a redirect for is the same error (status
+  0), never read, but the request went there (without `Authorization`, which .NET drops on every
+  redirect). Calls to other services keep their own behaviour: GitHub
   Actions' OIDC token (every client), and Python's AWS calls (STS, the container and instance
   credentials endpoints). No client cuts an answer short: the Go, Python, Java, .NET and Ruby
   clients fail on one over 16 MiB. The `roll` CLI follows none either: every HTTP client it builds
@@ -1014,7 +1017,9 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   product reads `ROLL_SECRET_KEY` itself. A key shorter than 32 characters, or settings in
   conflict ("One KMS at a time"), stop rolld from starting, named. Without any key, a single node
   generates a key file at `<home>/secrets.key` (mode 0600) for roll secrets alone and logs that it
-  did (roll apps and roll search keep keys of their own then; the other products go without). A
+  did (roll apps and roll search keep keys of their own then, and once given the deployment key
+  still open what those sealed, sealing with the deployment key only; the other products go
+  without). A
   node using the system database refuses to serve secrets without `ROLL_SECRET_KEY` (every route
   answers 503 and says why), because nodes must share the key.
 - **The deployment key from AWS KMS.** Instead of the key itself, a node can hold it encrypted:
@@ -1143,7 +1148,15 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   variables) stay sealed with the previous key until they're set again. So keep
   `ROLL_SECRET_KEY_PREVIOUS` set after roll secrets reports `"resealed": all`: drop it only once
   each of those was written again, or when losing what wasn't (people enrol their authenticator
-  again, owners enter their keys again) is the point, as after a leak.
+  again, owners enter their keys again) is the point, as after a leak. roll apps is the exception
+  to "written again": every deployment it keeps holds a sealed copy of its variables as they went
+  live (what a rollback restores), and those are never written again; nor are registry and Git
+  logins, notification targets, link credentials and unsubscribe signatures until someone sets
+  them. Its sealed values carry no key id, so nothing can count what's left. Keep the previous key
+  for as long as roll apps keeps any deployment older than the rotation (its newest 10 per
+  environment, `ROLL_APPS_KEEP_DEPLOYMENTS`) and every one of those other values hasn't been set
+  again: without it, an environment whose variables include one sealed under it fails its
+  listing and its deploys, and every older rollback fails.
 - **A wrong key serves nothing.** A deployment key that opens none of the store's data keys (a
   typo, or a rotation without `ROLL_SECRET_KEY_PREVIOUS`) is refused at start: every roll secrets
   route answers 503 `wrong_key` saying so, and no digest or issuer key is made under it. Restart
@@ -1378,6 +1391,11 @@ rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) a
   values, fingerprints and the audit head's MAC (HMAC-SHA256) go through the module. It's the same
   algorithms and layout as an ordinary build: either opens the other's data, and a test opens an
   ordinary build's vectors in both.
+- **Transit's RSA and ECDSA keys** (`rsa-2048`, `rsa-3072`, `rsa-4096`, `ecdsa-p256`: "Encryption
+  keys") are made, sign, verify and encrypt (RSA-OAEP) on aws-lc in every build, so in a FIPS build
+  on the module: RSA key generation at 2048, 3072 and 4096 bits, PKCS#1 v1.5 and PSS over SHA-256,
+  SHA-384 and SHA-512, OAEP with SHA-256, and ECDSA P-256 with SHA-256 are all approved there, and
+  none of these key types is refused. (An AES key's Ed25519 signatures are the open question below.)
 - **The startup check.** rolld (and roll) installs the FIPS provider before anything else and
   refuses to start unless aws-lc's module is in FIPS mode (its power-on self-tests passed) and the
   process's TLS provider is FIPS end to end. `GET /v1/secrets/health` then answers `"fips": true`
@@ -2006,8 +2024,14 @@ pushed it, `key` the sync's id, `detail` the key and its name at the target: the
 or deletes it now, so the platform keeps its last value in plain text until someone deletes it
 there; rotate it if its value matters), `operator_made` (a sync, a workload identity, a folder shared with
 another project (`key` the project), an open secret request or share link, a gateway, a live ACME
-binding, a live placeholder, or an audit sink (the admins' only, `environment` empty, `path` `/`,
-the detail its host, never its URL), made as the operator account: "made by the
+binding, a live placeholder, an audit sink (the admins' only, `environment` empty, `path` `/`,
+the detail its host, never its URL), a registration links act through (a CA, an SSH CA, a SaaS
+rotator, a public certificate, a rotator, a database outside roll, a GitHub App, an AWS role or
+IAM user, a cloud account, a Kubernetes cluster, a Snowflake account, an Atlas project, a
+directory), a backup schedule (those the admins' only, `environment` empty, `path` `/`), an
+environment's approval notices' URL (the admins' only, `key` the environment, also when it was set
+before roll recorded who) or a key's host binding (`key` the key's id), made as the operator
+account: "made by the
 operator account: re-save to bind it to a person"; or a personal value the operator account was
 given, which nobody reads any more ("Secrets", `key` its key). Before makers
 were people, an admin's session made them as `operator`, which would act forever after the admin
@@ -2018,7 +2042,8 @@ the folder again, asking or sharing again, adding the gateway again, or making a
 (revoke it to end it sooner). Dynamic leases aren't flagged: the deployment's own token takes them
 as `operator` too, and one an admin's session took before leases were the person's ends at its
 expiry (revoke it to end it sooner). `key` is its id, an identity's, share's, gateway's or
-binding's environment and folder empty),
+binding's environment and folder empty; `adopt` names its kind where a standing admin may adopt it
+instead: see "Adopting what the operator account made"),
 `syncs_faked` (serious: the server sends every sync to a local fake, `ROLL_SECRETS_SYNC_FAKE`,
 so nothing reaches the real platforms; `environment`, `path` and `key` empty, the detail names the
 fake; see "A local fake for every platform"),
@@ -2030,6 +2055,12 @@ neither `repository_owner_id` nor `repository_id` to a number, so it trusts a re
 only, and a name is registered again by someone else once its owner is renamed or deleted; logins
 still work; `key` is its id, `environment` and `path` empty, the detail the claim to add; see
 "Workload identities (OIDC)"),
+`identity_any_ref` (a warning: an enabled GitHub Actions or GitLab CI identity whose subject names
+one repository but has a wildcard after it, `repo:acme/web:*` or `…:ref:refs/heads/*`, and no
+claim rule pins `ref`, `job_workflow_ref`, `workflow_ref` or `environment` (GitLab: `ref`,
+`ref_protected` or `environment`) without one, so a job on any branch anyone who may push there
+makes logs in; one wider than a repository is `identity_refused` and doesn't log in; logins still
+work; `key` is its id, `environment` and `path` empty, the detail the claims to pin),
 `stale`, then `unread` (nobody revealed, exported, resolved or synced it in 90 days,
 and it's older than that: its row's `last_read_at`, as Insights read it, so a read through an
 import, a shared folder or an ephemeral environment's base counts for the key read; keys read in
@@ -2057,6 +2088,19 @@ can, else revoke it where it was issued and set a new value. The key's row carri
 health`. It resolves on its own once the key holds another value: a rotation, a new value, or the
 key deleted. Nothing else closes it, and the same value found again only moves `last_at`. A
 personal value's leak has no alert (only its owner sees the value); its `secret.leaked` row stays.
+
+**Adopting what the operator account made.** An `operator_made` finding with `adopt` (an audit
+sink, an approval notices' URL, a host binding, a gateway, an ACME binding, a workload identity, a
+backup schedule, a placeholder, or a registration links act through) can be adopted rather than
+made again: `POST …/adopt {kind, id}` (the finding's `adopt` and `key`; the Health view's Adopt)
+makes the caller its maker, so from then on it acts only while they may, as everything a person
+made does. It's a standing admin's of the project who is a person, signed in or with their own
+token (400 for the operator account, 403 for an elevated admin: an elevation ends, and what it
+adopted would act past it), one write that changes it only while its maker is still `operator`
+(404 otherwise: never another person's), audited as `registration.adopt`. To remove one instead,
+delete or revoke it where it's registered; the finding's detail says how. Syncs, folder shares,
+secret requests and share links aren't adopted: each pins what its maker may do when it's made, so
+it's made again.
 
 **Dismissing a finding.** A finding that isn't to fix can be dismissed with a reason, as GitHub's
 secret scanning alerts are: `revoked` (the leaked credential was revoked where it was issued),
@@ -4109,6 +4153,48 @@ TLS certificates for services (mTLS between them), with no CA to run.
   the date, and a managed link's `rotate_days` is at most half of `max_days` or of what's left of
   the intermediate, whichever is shorter. CRLs and OCSP stay roll's, signed by the intermediate.
   Checked with webpki: a leaf verifies against the root through roll's intermediate.
+- **Renewing a root.** A root lasts ten years; `POST …/cas/{id}/renew {rekey?, days?}` (admin,
+  audited; `roll secrets cas renew NAME [--rekey] [--days N]`) gives it a new self-signed
+  certificate with the same subject and name constraints, for `days` (ten years by default, at
+  most). An intermediate renews when its parent signs it again (`…/chain`; 409 here).
+  - **The same key** (the default): what the CA signed verifies against the old certificate and the
+    new one alike (the same subject and key), so clients move to the new certificate whenever they
+    next update their trust store, and nothing else changes.
+  - **A new key** (`rekey: true`), when the old one has to go: the CA's key and certificate are new
+    (`generation` counts the keys, from 1), and while the old root lasts roll cross-signs the two
+    (the key rollover of RFC 4210: certificates with the same subject as issuer, which don't count
+    against the roots' path length of 0). `cross_signed` is the new key's certificate signed by the
+    old one, for clients that still trust only the old root; `previous[]` lists the old root
+    (`generation`, `certificate`, `not_after`) with its `cross_signed`, the old certificate signed
+    by the new key, for clients that trust only the new root and still meet older leaves. The old
+    key stays sealed beside the CA until its certificate ends, and signs only what its own leaves
+    are checked with: their CRL (the URL they name, `…/crl/{id}`; a later key's leaves name
+    `…/crl/{id}?g=<generation>`) and OCSP answers about them (the responder signs with whichever
+    key the request's issuer hash names). New certificates are signed by the new key and, while the
+    old root lasts, come with `ca_chain` = the cross-signed certificate and then the old root, so a
+    server that presents it after its own reaches clients that trust either root. Leaves the old
+    key signed keep verifying against the old root until they end (a root's leaves live 397 days at
+    most). A backup carries the older key too while its certificate lasts (with `generation` and both
+    cross-signed certificates), and a restore checks each as a renewal made it (its root of the
+    same name on that key, each cross-signature by the next key) before it takes it, so restored
+    leaves keep CRL and OCSP answers signed by the key that issued them. A data key rotation
+    re-encrypts the older key with the rest.
+  - **If you pinned the old root** (a trust store, a mesh's CA bundle, a mobile app's pin):
+    1. Renew with `--rekey` well before the old root ends.
+    2. Add the new certificate (`roll secrets cas cert NAME`, or the answer) to every trust store
+       beside the old one; don't remove the old yet.
+    3. Servers whose clients haven't moved present `ca_chain` (`TLS_CA_CHAIN`) after their own
+       certificate: a linked key gets it on its next issue or rotation; a device that sent a CSR
+       gets it from `…/sign`'s answer.
+    4. Wait until every client trusts the new root and the old root's leaves have rotated (managed
+       links rotate every `rotate_days`; CSRs and ACME certificates end within `max_days`).
+    5. Remove the old root from trust stores. Pins on the key itself (an SPKI pin) change with
+       `--rekey` and not with a same-key renewal: pin both keys during the move.
+
+  Checked with webpki: after a same-key renewal an older leaf verifies against the new certificate;
+  after a rekey it verifies against the old root alone and against the new root through
+  `previous[].cross_signed`, a new leaf verifies against the new root alone and against the old root
+  through `ca_chain`, and each key's CRL verifies against its own root.
 
 #### Getting certificates where TLS terminates
 
@@ -4731,7 +4817,7 @@ numbers, tokens, notes) in its own database without holding a key.
   `DELETE …/transit/{name}?confirm=<name>` (`roll secrets transit rm NAME --confirm NAME`, the
   dashboard's delete, its name typed) deletes a key for good: what it encrypted can't be decrypted
   again.
-- Every key also signs and computes HMACs, each with its own key derived from the version's
+- Every AES key also signs and computes HMACs, each with its own key derived from the version's
   bytes (HKDF-SHA256, one label per use). `…/sign {input (base64)}` (`write`) answers
   `{signature}`: `roll:v<version>:<base64url>`, Ed25519 over the input exactly as given, so a
   service holding only the public key checks it with any Ed25519 library (webhooks, tokens an app
@@ -4742,6 +4828,34 @@ numbers, tokens, notes) in its own database without holding a key.
   `write`, not `read`: it answers guesses about the input. All take batches, as encrypt does; a
   signature or HMAC by a retired (`min_decrypt_version`) or unknown version is `valid: false`, a
   malformed one a 400.
+- **RSA and ECDSA keys**, as Vault's transit has them, for JWT and JWS tooling that takes RS256,
+  PS256 or ES256 but not EdDSA: `POST …/transit {name, type}` (`roll secrets transit add NAME
+  --type rsa-2048`, the dashboard's Type) with `type` one of Vault's names, `aes256-gcm96` (the
+  default, everything above), `rsa-2048`, `rsa-3072`, `rsa-4096` or `ecdsa-p256`. Each version is a
+  private key made in roll (PKCS#8, sealed as an AES version is) that never leaves it.
+  - `…/sign` and `…/verify` take Vault's options, each with Vault's default: `hash_algorithm`
+    (`sha2-256`, `sha2-384` or `sha2-512`; ECDSA takes `sha2-256` only), `signature_algorithm`
+    (RSA: `pss`, the default, or `pkcs1v15`) and `marshaling_algorithm` (ECDSA: `asn1`, DER, the
+    default, or `jws`, `r ‖ s` as a JWS carries it). A signature is `roll:v<version>:<base64url>`
+    whatever the key: with `jws` the part after the version is a JWS's signature as it stands. A
+    check takes the options the signature was made with. `roll secrets transit sign NAME
+    [--hash …] [--signature-algorithm …] [--marshaling …]`, and `verify` the same. An AES key's
+    Ed25519 takes no options (400 with any).
+  - RSA keys also encrypt, with RSA-OAEP (SHA-256, MGF1 SHA-256): `…/encrypt` answers `roll:v<n>:`
+    and the OAEP ciphertext in base64url, the `context` being OAEP's label. Anyone with the public
+    key can encrypt for it outside roll (that ciphertext as `roll:v<n>:<base64url>` decrypts in
+    roll). OAEP takes 190 bytes at most under 2048 bits (318 and 446 under 3072 and 4096), so a
+    larger plaintext is a 400 that says to encrypt a data key (`…/datakey` works on an RSA key)
+    and the data with it. ECDSA keys only sign: `…/encrypt`, `…/decrypt`, `…/rewrap` and
+    `…/datakey` are 400s on them, and HMACs (`…/hmac`) are an AES key's alone.
+  - `GET …/public` answers each version's SPKI (`public_key`, base64 DER), its PEM and a JWK: RSA's
+    `{kty: "RSA", n, e, kid}` (no `alg`, since the key signs RS256 and PS256 alike) and ECDSA's
+    `{kty: "EC", crv: "P-256", x, y, kid, alg: "ES256"}`, `kid` being `<name>:v<version>` as a JWT's
+    header names it.
+  - Versions, rotation, `min_decrypt_version`, deletion and backups work as for AES keys. A key is
+    brought from outside only as AES (a 400 for the others). Checked with ring (another
+    implementation than roll's aws-lc) against the exported keys: RS256, PS512 and ES256 in both
+    encodings verify, and OAEP made with the `rsa` crate opens in roll.
 - **Batches answer per item.** `{items: […]}` answers 200 with one entry per item, in order:
   `{ciphertext}` (or `plaintext`, `signature`, `valid`, `hmac`), or `{error}` for an item that
   failed (a ciphertext that doesn't open under this key and context, a retired version, input
@@ -4773,7 +4887,19 @@ numbers, tokens, notes) in its own database without holding a key.
   key's versions, in the archive sealed to its taker's key, so a restore (here or on another server)
   still opens what they encrypted; ciphertexts are bound to their context, not to the key's id.
 - Nonces are random (96-bit): rotate a key well before 2³² encryptions under one version, the bound
-  AES-GCM sets for random nonces (`…/rotate`, then `…/rewrap` what matters).
+  AES-GCM sets for random nonces (`…/rotate`, then `…/rewrap` what matters), or on a schedule:
+- **`auto_rotate_period`**, as Vault's: `POST …/transit {name, auto_rotate_period}` or `PATCH
+  …/transit/{name} {auto_rotate_period}` (admin, audited; `roll secrets transit add NAME
+  --auto-rotate 30d`, `roll secrets transit auto-rotate NAME 30d|off`) takes seconds or a duration
+  (`90m`, `24h`, `30d`; `s`, `m`, `h`, `d`), 0 to rotate only by hand. It's an hour at least, Vault's
+  minimum; Vault sets no maximum, and roll's is a century, which keeps every date in range. A key
+  is due a period after its newest version (a hand rotation moves the schedule on too), and the
+  listing has `auto_rotate_period` (seconds) and `next_rotation`. The sweeper rotates every due key
+  once: it claims the key in a write (another node's claim holds for ten minutes, the most an
+  RSA-4096 version takes), makes the version outside any write, then adds it in a second write only
+  if nothing rotated the key meanwhile, audited as `roll:transit-auto-rotate` ("rotated encryption
+  key tokens on its schedule (every 1 day), version 2"). Older versions keep decrypting and
+  verifying as after a hand rotation; `min_decrypt_version` still retires them.
 
 ## Consumption
 
@@ -4826,14 +4952,15 @@ roll secrets issuer rotate [--now --retire KID]   # the operator's: the next key
 roll secrets policy get | set [--production-approvals N] [--leaks-managed] [--sync-kinds K,…] [--no-stored-cloud-keys] [--max-token-days D]   # the operator's ("Guardrails"); get lists every exception too, set replaces it
 roll secrets kubernetes-clusters ls | add NAME API_URL --namespace NS… [--cluster-wide] [--ca FILE] (admin token on stdin) | set ID [--namespace NS…] [--cluster-wide true|false] | rm ID
 roll secrets cas     ls | add NAME --domain D… [--allow-ip] [--max-days N] | cert ID | sign ID [CSR|-] [--days N] [--chain]
+roll secrets cas     renew ID [--rekey] [--days N]                                 # a root's new certificate (same key, or a new one cross-signed)
                      | certs ID | revoke ID SERIAL | rm ID
                      | acme eab add ID [--name D…] [--days N] [--label L] | acme eab ls ID | acme eab rm ID EAB
                      | acme pre-authorize ID on|off                       (`ca` is the same command)
 roll secrets ssh-cas ls | add NAME [--principal P…] [--max-hours N] [--host-domain D…] [--max-host-days N] | key ID
                      | sign-host ID [KEY.pub|-] --host H… [--days N] | known-hosts ID
                      | sign-user ID KEY.pub --principal P… [--ttl-minutes N] | rm ID
-roll secrets transit ls | add NAME | rotate NAME | encrypt NAME [--context C] | decrypt NAME [--context C] | rm NAME --confirm NAME
-roll secrets transit sign NAME | verify NAME SIGNATURE | hmac NAME | public NAME   # stdin is the input
+roll secrets transit ls | add NAME [--type rsa-2048|ecdsa-p256…] [--auto-rotate 30d] | rotate NAME | auto-rotate NAME 30d|off | encrypt NAME [--context C] | decrypt NAME [--context C] | rm NAME --confirm NAME
+roll secrets transit sign NAME | verify NAME SIGNATURE [--hash H] [--signature-algorithm pss|pkcs1v15] [--marshaling asn1|jws] | hmac NAME | public NAME   # stdin is the input
 roll secrets transit import NAME [--vault-version N]                                # the key on stdin
 roll secrets kubernetes [--name N] [--namespace NS] [--refresh 1h] [--url URL]   # ESO manifests
 roll secrets reach [KEY]                     # who and what can read it
@@ -5872,6 +5999,11 @@ has the commit before roll hears of it, so a value found is a leak.
   pull request comes as GitHub's `pull_request`, never a push, and is the Action's to check. Tags
   and roll's own mirror pushes (landings, which roll's blockers checked) aren't read; a push
   missed while roll was down is read when roll compares GitHub's branches with its own.
+- **roll's own tokens, on every connected repository.** A push to a repository no project roll
+  secrets trusts for it stands for is read the same way and within the same bounds, but only for
+  roll's own tokens (`rlt_…` and the other prefixes of docs/permissions.md, "Leaked tokens"): each
+  live one is revoked, as one that lands in roll code is. It gets no check run (there's no
+  project's value to fail it on). On a project's repository the scan above revokes them.
 
 **The `scan` right.** `POST …/scan` answers whether whole candidates are values of the project,
 and in which environment (`{index, environment}`; the key and folder too, `{index, key,
@@ -7008,12 +7140,18 @@ certificate):
   rest, least recently checked first, each node claiming a batch of its own. Either compares the
   sync's environment `digest` (the hash `roll run --watch` polls) with the sync's
   `last_digest`. A sync whose digest moved is claimed with a compare-and-swap on its
-  `running_until` (5 minutes), so two nodes never push one sync at once. Each claim is a new
+  `running_until` (5 minutes), so two nodes never push one sync at once. The push renews its hold
+  every minute while it runs (a compare-and-swap on its generation), so a long first push (a
+  thousand Key Vault secrets) is never overtaken; only a push whose node stopped is, once its last
+  hold ends. Each claim is a new
   `generation`, and a push records its outcome only while the sync still has it: one that outlived
   its hold and was overtaken never overwrites the newer push's record. Its values may still have
   reached the target after the newer one's, so it counts as `lost`, the sync is due at once, and
   the next push sends every key again. A new sync first pushes
-  within seconds. `POST …/syncs/{id}/run` pushes now, every key, whatever the digest says. The
+  within seconds. `POST …/syncs/{id}/run` queues a push of every key, whatever the digest says,
+  and answers at once (202, the sync with `queued: true`): the 2-second pass pushes it on any node,
+  so a slow target never holds the request, and `GET …/syncs` shows it `queued` until then, and
+  `last_synced_at` or `error` after. It ends a failing sync's wait too. The
   2-second pass takes only the syncs a change marked; a credential changed where roll doesn't see
   it (SQL, a product's own automation) reaches syncs at the next 30 s sweep, through the digest.
 - **Only what changed.** A sync remembers a stamp per name it pushed (the secret's id, version,
@@ -7028,10 +7166,15 @@ certificate):
   deployment's own token. A workload identity's login can't make one (400). Syncs an admin's
   session made before this are `operator` and stay so: health flags them (`operator_made`). So a reference to an environment its creator can't reveal stays unresolved. Every push is
   audited as `sync.push` by `sync:<id>`, with the keys it pushed or removed (roll's names, without
-  the prefix) and never a value; a push that fails is audited too.
+  the prefix) and never a value; a push that fails is audited too, once per new error (below).
 - **Errors** name keys and the target, never a value: `github owner/app: 404 Not Found`,
   `DB_URL: ${staging.X} doesn't exist`. A failed push keeps the previous `last_digest` and is tried
-  again after 5 minutes. Deleting a sync leaves what it pushed at the target (a certificate sync
+  again after 5 minutes, then after twice as long each failure in a row, up to 6 hours (longer when
+  the platform asked for it: `Retry-After`). It's audited as `sync.push` and sent as `sync.failed`
+  once per change: its first failure, or an error other than the last one; the same error again is
+  only counted. A sync that has failed for 24 hours pauses (`paused_why: "failing since …"`), once
+  more audited and sent, shows on Health (`sync_stopped`), and waits for an admin to resume it
+  (`PATCH …/syncs/{id}`) once it's fixed. A push that succeeds clears the count. Deleting a sync leaves what it pushed at the target (a certificate sync
   can remove its certificate: "Getting certificates where TLS terminates"). Deleting its
   environment or project deletes the sync.
 - **Deleting its folder stops it.** Its next push would find the folder empty and remove every name
@@ -7049,8 +7192,20 @@ certificate):
   own side (roll search: who may change the cluster), and `reveal` on the folder is enough to make,
   run or delete one, as reading the value and pasting it there would be; `admin` may delete one
   too (it doesn't include `reveal`, and stopping a sync sends nothing).
-- **Who.** Creating, deleting and running a sync need `admin` on its environment: it sends values
-  out of roll. Listing needs `read` and shows the syncs of environments the caller can read.
+- **Who.** Creating, editing, deleting and running a sync need `admin` on its environment: it
+  sends values out of roll. Listing needs `read` and shows the syncs of environments the caller can
+  read.
+- **Editing.** `PUT …/syncs/{id}` (`roll secrets syncs edit`) replaces a sync's `target`, `keys`,
+  `prefix`, `template` and `keep_removed`, checked as making one is, and keeps its id: its subject
+  (which a cloud's trust names) and its audit trail stay, as Doppler's and Infisical's edits do.
+  Its kind, environment and folder stay too (make another sync for another folder). A URL shown by
+  host only (`https://hooks.example.com/…`) keeps the one the sync has. Its credentials are pinned
+  as they are then (below). A target that writes somewhere else (another `place`) leaves what the
+  sync made at the old one as deleting it would (a tombstone a sync made again there adopts) and
+  starts with nothing of its own at the new one; the same place keeps its names, and a key the
+  edit leaves out is removed there at the next push, as `keys` does. 409 `running` while a push
+  holds it; it's due at once, and audited as `sync.update` naming what changed. A product's own
+  kind is edited by its product (400).
 - **Only what roll made.** roll never overwrites, narrows or deletes a variable or secret at a
   target that it didn't make, on every kind. A sync records the names it created there (`made`,
   kept whatever a push's outcome; a sync from before the record counts the names it had pushed).
@@ -7064,7 +7219,18 @@ certificate):
   syncs once that variable is gone there. A removed key is deleted only if the sync made it. Kinds
   that keep a mark at the target instead (`managed-by=roll-secrets` on Google's, Key Vault's, App
   Configuration's, Secrets Manager's, Vault's and Kubernetes' objects, Terraform Cloud's
-  description) go by the mark. A `webhook` or `notify` sync writes nothing of anyone's.
+  description) go by the mark, and beside it they write the sync's own, `roll-sync=<mark>` (32 hex
+  digits of the project and the sync's place: its kind, environment, folder and target; Kubernetes'
+  label `roll.sh/sync`, Terraform Cloud's description `managed by roll secrets (roll-sync <mark>)`):
+  an object with another sync's mark (staging's and production's syncs writing to one Key Vault, two
+  projects sharing a cluster's Secret) is another sync's, never written or deleted, and named under
+  "not synced" ("exists and another roll sync made it"). A sync made again at the same place, or
+  edited back to it, has the same mark. An object with the old mark alone (made before) counts as
+  the sync's that writes it; Key Vault, App Configuration, Kubernetes and Terraform Cloud write
+  their marks again on each write, so it takes the new one then. A kind writing one name per object
+  (Google, Key Vault, App Configuration, Terraform Cloud) skips a name it may not write and pushes
+  the rest; one writing one object (Secrets Manager, Vault, Kubernetes) fails the push with the
+  reason, since nothing could be pushed. A `webhook` or `notify` sync writes nothing of anyone's.
 - **A sync made again.** A sync's record is per sync, so one made again (the remedy for a stopped
   sync, Terraform replacing a sync on any edit, a restore) would otherwise refuse every name its
   predecessor made, and a rotated value would never reach the target. So deleting a sync keeps the
@@ -7150,10 +7316,32 @@ A platform's own credential is never in the sync. The target names **keys of the
 environment and folder** that hold it (`token_key`; for AWS `access_key_id_key` and
 `secret_access_key_key`, an IAM user's key the team stores, not a roll bucket's managed key).
 AWS, Google and Azure don't need one: see "Syncing without a cloud key".
-They are resolved at each push like any value (references work), never pushed themselves (they're
+They are resolved at each push, never pushed themselves (they're
 left out of the synced keys, and `keys` can't list them), and never stored, logged or put in an
 error. A credential key that isn't set, is empty or doesn't resolve fails the push with an error
-naming it. The calls go to the platforms' fixed hosts (`api.vercel.com`, `api.cloudflare.com`,
+naming it.
+
+**Who chooses a credential.** A credential decides where a sync's values go: whose AWS account a
+Secrets Manager secret is made in, which Vercel team a project name means, which CA a Vault or
+Kubernetes sync's TLS trusts. So it's only what whoever may make the sync (`admin` on its folder)
+chose, never what anyone who may write the key decided:
+
+- It's a key of the sync's own environment and folder, set as a value: one imported (another
+  project's export included) or inherited from a base fails the push ("comes from …"), and so
+  does a reference (`${…}`), since whoever writes where it points would choose. Preview counts
+  such a credential as missing.
+- Its version is pinned (`cred_pins`: the secret's id and version, never a value) when the sync
+  is made, edited or resumed, as the admin doing so sees it. A version written since counts only
+  when its writer (`updated_by`, or for a linked key whoever linked it, whose link's rotations
+  they chose) is a person, a token or the operator that may make the sync now; it's pinned at
+  that push. A sync from before pins counts a version written before the sync was made.
+- Any other version (a `write`-only token rotating `AWS_*`, a key-scoped rule, an answer to a
+  secret request, a change request applied as its requester) pushes nothing: the sync pauses with
+  `paused_why` naming the key and who changed it ("TOKEN, the vercel sync's credential, was changed
+  by token:tok_…, who may not make this sync…"), audited once and sent as `sync.failed`, shown on
+  Health (`sync_stopped`), until an admin resumes it (`PATCH …/syncs/{id}`), which pins what's
+  there then. Infisical's App Connections and Doppler's integrations keep a platform credential
+  as an admin-managed object for the same reason. The calls go to the platforms' fixed hosts (`api.vercel.com`, `api.cloudflare.com`,
 `ssm.<region>.amazonaws.com`; `region` is `[a-z0-9-]`), with timeouts, no redirects and at most
 1 MiB of an answer read; an error carries the platform's status and error code, never its message.
 
@@ -9147,7 +9335,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/folder-policies` | | `FolderPolicy[]` |
 | `PUT /environments/{env}/folder-policies?path=` | `{approvals?, approvers?, approval_ttl_days?}` | `FolderPolicy` (`admin`: a standing admin's signed-in session or the operator, any other token or a call through roll's MCP server 403 `needs_session`; `approval_ttl_days` 1–30, kept when absent, 7 for a new policy) |
 | `DELETE /environments/{env}/folder-policies?path=` | | 204; 404 when the folder has none (`admin`, as `PUT`) |
-| `GET /environments/{env}/folders?path=` | | `{path, folders: Folder[], can: Action[]}` (`can`: of `read`, `reveal`, `write`, `delete` and `admin`, what the caller may do in the folder, or be asked for at the gate (`ask`); a rule limited to some keys counts. The dashboard offers only these; every request is still decided on its own) |
+| `GET /environments/{env}/folders?path=` | | `{path, folders: Folder[], can: Action[], can_environment: Action[], can_project: Action[]}` (`can`: of `read`, `reveal`, `write`, `delete` and `admin`, what the caller may do in the folder, or be asked for at the gate (`ask`); a rule limited to some keys counts. `can_environment` and `can_project` the same over the whole environment (a rollback's `write` and `reveal`) and the whole project (a decoy's and "who can read it"'s `admin`), so a caller with rights on a folder alone isn't offered those. The dashboard offers only these; every request is still decided on its own) |
 | `POST /environments/{env}/folders` | `{path}` | 201 `Folder` |
 | `DELETE /environments/{env}/folders?path=&retire_now=` | | `{change: Change \| null}` (`retire_now=true`: every key's, as a delete's; other people's personal values under it go too, but `keys` counts only shared keys and the caller's own, and `change` is `null` when it deleted only others', as the change view shows it) |
 | `GET /environments/{env}/imports?path=` | | `Import[]` |
@@ -9231,8 +9419,9 @@ isn't in the workspace is 404.
 | `POST /syncs` | `NewSync` | 201 `Sync & {signing_secret?}` (shown once; `admin`) |
 | `POST /syncs/preview` | `NewSync` | `{names, credentials, missing_credentials, unknown_keys}`: what it would push, before it exists (`admin`; names only, the platform isn't called) |
 | `DELETE /syncs/{id}` | `?remove=true` (certificate kinds) | 204 (`admin`). With `remove=true` the certificate it pushed is deleted at the target first: 409 `in_use` when ACM refuses one in use, 502 for another failure (both keep the sync, with the error); 400 for a kind that pushes values |
-| `PATCH /syncs/{id}` | `{paused}` | `Sync`: pause or resume, with what running the kind needs (`admin`; `reveal` for a product's kind) or `admin`. Resuming one a cut-off paused is `admin` only; it's due at once |
-| `POST /syncs/{id}/run` | | `Sync` after pushing every key (`admin`; 409 `running` while another push holds it) |
+| `PATCH /syncs/{id}` | `{paused}` | `Sync`: pause or resume, with what running the kind needs (`admin`; `reveal` for a product's kind) or `admin`. Resuming one roll or a cut-off paused (`paused_why`) is `admin` only; resuming pins its credentials' versions as they are; it's due at once |
+| `PUT /syncs/{id}` | `{target, keys?, prefix?, template?, keep_removed?}` | `Sync`: its definition edited under its id, checked as `POST /syncs` checks one (`admin`; 400 for a product's kind; 409 `running` while a push holds it); due at once ("Editing") |
+| `POST /syncs/{id}/run` | | 202 `Sync` with `queued: true`: a push of every key, made by the next pass (`admin`; 409 `paused`) |
 | `GET /v1/secrets/shares/{id}` (public) | | `{note, views_left, expires_at}` |
 | `POST /v1/secrets/shares/{id}/open` (public) | | `{ciphertext}` (one open used) |
 | `POST /environments/{env}/value-requests?path=` | `NewValueRequest` | 201 `ValueRequest` with its `token` (`rlq_…`, only here) and `link` (`write` on the folder) |
@@ -9253,6 +9442,7 @@ isn't in the workspace is 404.
 | `GET /health?code=` | | `Finding[]`, worst first: every standard environment's findings the caller may read (`read` on the project). A `Finding` is `{issue, level: "critical" \| "serious" \| "warning", environment, path, key, detail, owner?, decoy?, leak?: {found, first_at, last_at, rotatable}, dismissed?: {reason, comment?, by, at}, version?}` (`version`: the key's when the finding was made, on a finding about one stored key; the dashboard's fixes send it as `if_version`, so a key changed since isn't overwritten) ("Health") |
 | `POST /health/dismiss` | `{issue, environment, path, key, reason: "revoked" \| "false_positive" \| "used_in_tests" \| "wont_fix", comment?}` (the finding as `…/health` lists it; `comment` one line, at most 500 characters) | `{reason, comment?, by, at}` (`write` where it is, `admin` of the project for one with no environment; 404 for a finding the caller doesn't see now; audited as `health.dismiss`) |
 | `POST /health/reopen` | `{issue, environment, path, key}` | 204 (the same rights; 404 when it isn't dismissed; audited as `health.reopen`) |
+| `POST /adopt` | `{kind, id}` (an `operator_made` finding's `adopt` and `key`) | `{kind, id, by}` (a standing admin of the project who is a person: 400 for the operator account, 403 for an elevated admin, 404 when it isn't the project's or its maker isn't `operator` any more; audited as `registration.adopt`; "Adopting what the operator account made") |
 | `POST /leaks` | `{candidates: string[], leaked?: boolean}` (at most 20,000; `leaked`: the text was published, so what it matches is a leak, answered as in "When a value leaks": it rotates a managed key only where the caller may `write`, and a live link's resource only where it's an `admin`; 400 with the guard header); header `X-Roll-Guard: 1` from a credential guard (roll MCP's check of what a tool call would write), audited as `secrets.guard` instead of `secrets.scan`; rolld keeps the header only on a request roll MCP's guard tool makes in process, and removes anyone else's | `{index, key, environment, path, not_rotated?}[]`: candidates that are values the caller may reveal (`read` on the project); `not_rotated`, on a `leaked` report under `leaks.rotate = managed`: why this key wasn't rotated (the right `…/rotate` needs, and where) |
 | `POST /scan` | `{candidates: string[], breakglass?: boolean, pusher?: string, refs?: string[]}` (at most 20,000 candidates and 100 refs; `breakglass`: the push it checks goes through anyway, audited as `secrets.scan.breakglass`, 403 unless the project's `breakglass` list names the token, or `pusher` through this token; `pusher` and `refs` go in the audit row as text, as the hook's word) | `{index, environment, key?, path?}[]`: candidates that are values, in the environments and folders the caller may `scan`, with `key` and `path` only where it may also `read` ("On the git server: a pre-receive hook"); only candidates of 16 characters or more with fair entropy, in each part someone who knows the value's shape wouldn't know, are tried, never sensitive or personal values; 429 past 600 calls or 400,000 tried candidates a minute, or 2,000,000 an hour, per token, 60 calls or 200,000 a minute, or 1,000,000 an hour, per token and `pusher`, or 2,000,000 a minute or 10,000,000 an hour per project, naming the budget and when it has room again |
 | `POST /validity` | `{credentials: {value, pair?}[]}` (at most 200; `pair`: an AWS access key id's secret access key) | `{validity_checks: "on" \| "off", results: Checked[]}`, one per credential in order (`write` on the project); while checks are off, `results` is empty and nothing is asked. `Checked` is `{fingerprint, kind, result: "live" \| "invalid" \| "unknown", account?, checked_at?, why?, rotator?: "aws-iam" \| "github-app"}` ("Is it live?") |
@@ -9322,12 +9512,13 @@ isn't in the workspace is 404.
 | `GET /v1/secrets/audit/jwks` | | `{keys, legacy, pulled}` (public): the audit log's digest keys (Ed25519 JWKs, retired ones too, never pulled ones), the issuer keys whose legacy digests count (RSA JWKs), and `[{kid, pulled_at}]` for keys pulled in an emergency, either kind. What `audit verify --file` takes |
 | `POST /v1/secrets/audit/key/rotate` | `{now?, retire?}` | `{kid, pulled, signed}` (the operator's): a new digest key signs now and the previous one retires. `{now: true, retire: kid}` (both or neither): `kid` is pulled too, and every project's chain is signed under the new key before the answer (`signed`, how many); 404 for a kid not roll's or pulled already |
 | `GET /cas` | | `Ca[]` (`read` on the project; certificates, never keys) |
-| `POST /cas` | `{name, domains, allow_ip?, max_days?, environments?, intermediate?}` | 201 `Ca` (`admin`): `{id, name, certificate, status, intermediate, csr?, ca_chain?, unconstrained, domains, allow_ip, max_days, environments?, created_at, created_by}` (`unconstrained`: installed without name constraints, `PUT …/chain`); an intermediate is `pending` with an empty `certificate` and its `csr` |
+| `POST /cas` | `{name, domains, allow_ip?, max_days?, environments?, intermediate?}` | 201 `Ca` (`admin`): `{id, name, certificate, status, intermediate, csr?, ca_chain?, unconstrained, generation, cross_signed?, previous?, domains, allow_ip, max_days, environments?, created_at, created_by}` (`unconstrained`: installed without name constraints, `PUT …/chain`); an intermediate is `pending` with an empty `certificate` and its `csr` |
+| `POST /cas/{id}/renew` | `{rekey?, days?}` | `Ca` (`admin`, audited): a root's new certificate, the same subject for `days` (3650 by default and at most); with `rekey` a new key, `generation` one more, `cross_signed` (the new certificate signed by the old key) and `previous[]` (`{generation, certificate, not_after, cross_signed}`: the old root, also signed by the new key) while the old root lasts; 409 for an intermediate |
 | `PUT /cas/{id}/chain` | `{certificate, chain?, unconstrained?}` | `Ca`, now `active` with `ca_chain` (`admin`, audited); 400 for a certificate that isn't for the CA's key, isn't a CA's (`keyCertSign`, `cRLSign`), isn't valid now, doesn't chain to a self-signed root, or has no critical name constraints within the CA's domains (in it or below the root) without `unconstrained: true`; 409 for a root CA |
 | `DELETE /cas/{id}` | | 204; 409 while a key links to it (`admin`) |
 | `GET /cas/{id}/certificates` | | `CaCertificate[]`: `{serial, names, source, not_after, issued_at, issued_by, revoked_at?, reason?}`, what it signed that hasn't expired, newest first (`read`) |
 | `POST /cas/{id}/revoke` | `{serial, reason?: CaRevokeReason}` | 204; 404 for a serial it didn't sign or that has expired (`write`, audited; `reason` is on the CRL and OCSP) |
-| `GET /v1/secrets/crl/{id}` | | the CA's CRL, DER (`application/pkix-crl`) or `?format=pem`; no token |
+| `GET /v1/secrets/crl/{id}` | | the CA's CRL, DER (`application/pkix-crl`) or `?format=pem`; `?g=<generation>`: signed by that key of a root renewed with a new key (the first key's without it); no token |
 | `POST /v1/secrets/ocsp/{id}` | an OCSP request (DER) | an OCSP response (`application/ocsp-response`); no token |
 | `GET /v1/secrets/ocsp/{id}/{request}` | | the same, the request base64 and URL-encoded (RFC 6960 A.1); no token |
 | `POST /cas/{id}/sign` | `{csr, days?, ttl_minutes?}` | `{certificate, ca, ca_chain, serial, names, not_after}` (`write`, audited); 400 for a name outside the policy, a lifetime past `max_days` or the CA's own end, or a pending CA |
@@ -9353,20 +9544,20 @@ isn't in the workspace is 404.
 | `DELETE /ssh-cas/{id}` | | 204; 409 while a key links to it (`admin`) |
 | `POST /ssh-cas/{id}/sign-user` | `{public_key, principals, ttl_minutes?, source_address?, force_command?}` (critical options, as a link's) | `{certificate, serial, principals, valid_before}` (`reveal`, audited) |
 | `POST /ssh-cas/{id}/sign-host` | `{public_key, hosts, days?}` | `{certificate, known_hosts, serial, hosts, valid_before}` (`admin`, audited); 400 for a name outside `host_domains` or a weak key |
-| `GET /transit` | | `TransitKey[]` (`read`; versions and dates, never key material) |
-| `POST /transit` | `{name, key?, vault_version?}` | 201 `TransitKey` (`admin`; `key`: one brought, 32 bytes base64, and `reveal` too) |
-| `PATCH /transit/{name}` | `{min_decrypt_version}` | `TransitKey` (`admin`) |
+| `GET /transit` | | `TransitKey[]`: `{id, name, type, auto_rotate_period, next_rotation?, latest_version, min_decrypt_version, versions, created_at, created_by}` (`read`; versions and dates, never key material) |
+| `POST /transit` | `{name, type?, auto_rotate_period?, key?, vault_version?}` | 201 `TransitKey` (`admin`; `type`: `aes256-gcm96` (default), `rsa-2048`, `rsa-3072`, `rsa-4096`, `ecdsa-p256`; `auto_rotate_period`: seconds or `24h`/`30d`, an hour at least; `key`: one brought, 32 bytes base64, AES only, and `reveal` too) |
+| `PATCH /transit/{name}` | `{min_decrypt_version?, auto_rotate_period?}` (one at least) | `TransitKey` (`admin`, audited; `auto_rotate_period` 0 rotates only by hand) |
 | `DELETE /transit/{name}?confirm=` | | 204; 400 unless `confirm` repeats the name (`admin`) |
 | `POST /transit/{name}/rotate` | `{key, vault_version?}` or nothing | `TransitKey` (`admin`; with `key`, `reveal` too); 409 for a Vault version it has, or a `key` into a key with a version roll made |
 | `POST /transit/{name}/encrypt` | `{plaintext, context?}` or `{items: […]}` | `{ciphertext}` or `{items: [{ciphertext} \| {error}]}` (`write`); a batch answers per item (200), the single form's failure is a 400 |
 | `POST /transit/{name}/rewrap` | `{ciphertext, context?}` or `{items: […]}` | `{ciphertext}` or `{items}` (`write`; failures audited with their count) |
 | `POST /transit/{name}/decrypt` | `{ciphertext, context?}` or `{items: […]}` | `{plaintext}` or `{items}` (`reveal`, audited) |
 | `POST /transit/{name}/datakey` | `{context?}` | `{plaintext, ciphertext}` (`reveal`, audited) |
-| `POST /transit/{name}/sign` | `{input}` or `{items: […]}` | `{signature}` or `{items}` (`write`; Ed25519) |
-| `POST /transit/{name}/verify` | `{input, signature}` or `{items: […]}` | `{valid}` or `{items}` (`read`) |
+| `POST /transit/{name}/sign` | `{input, hash_algorithm?, signature_algorithm?, marshaling_algorithm?}` or `{items: […]}` | `{signature}` or `{items}` (`write`; Ed25519 for an AES key, which takes no options; RSA PSS or `pkcs1v15`; ECDSA `asn1` or `jws`) |
+| `POST /transit/{name}/verify` | `{input, signature, hash_algorithm?, signature_algorithm?, marshaling_algorithm?}` or `{items: […]}` | `{valid}` or `{items}` (`read`; the options the signature was made with) |
 | `POST /transit/{name}/hmac` | `{input}` or `{items: […]}` | `{hmac}` or `{items}` (`write`; HMAC-SHA256) |
 | `POST /transit/{name}/hmac/verify` | `{input, hmac}` or `{items: […]}` | `{valid}` or `{items}` (`write`: it answers guesses) |
-| `GET /transit/{name}/public` | | `TransitPublicKey[]`: `{version, public_key (base64), pem, jwk}` for every version (`read`) |
+| `GET /transit/{name}/public` | | `TransitPublicKey[]`: `{version, public_key (base64: raw Ed25519, or SPKI DER for RSA and ECDSA), pem, jwk}` for every version (`read`) |
 | `GET /v1/secrets/whoami` | | `{principal, project?, scopes?, personal}` (`personal`: the caller can own personal values, "Secrets") |
 | `GET /v1/secrets/search?key=` | | `{places: Place[], truncated}`: every project, environment and folder holding `key` (`PREFIX*` for a prefix, case-sensitive) that the caller may read, key by key; never values. `truncated`: there are more (over 500 places, or 100,000 rows read). 429 past 30 searches a minute |
 | `GET /v1/secrets/deleted` | | `DeletedProject[]`: `{project, name, environment?, deleted_at, deleted_by, purge_at}` for each deleted project, and each deleted environment (`environment`) of a project that isn't, in its recovery window that the caller may recover, soonest purged first |
@@ -9457,7 +9648,7 @@ type Insights = { path: string; max_age_days: number | null; reads_since: number
 type Required = { key: string; path: string; comment: string; type?: "url" | "int" | "port" | "bool" | "json" | "email"; pattern?: string; owner?: string /* who supplies it */; password?: { length: number; classes?: ("lower" | "upper" | "digit" | "symbol")[]; symbols?: string } };
 type Sink = { id: string; url: string; status: "new" | "ok" | "error" | "paused" | "closing"; error: string | null; failing_since: number | null; retry_at: number | null; cursor: number; delivered_at: number | null; created_at: number; created_by: string };
 type ProjectFindings = { project: string; project_name: string; findings: Finding[] };
-type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "sink_failing" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy }; // decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
+type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "identity_any_ref" | "sink_failing" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; adopt?: string }; // adopt: on an operator_made finding a standing admin may adopt (POST /adopt); decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
 type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
 type Rotator = { id: string; name: string; host: string; test: boolean; created_at: number; created_by: string }; // test: each value it issues is tested (`{"action": "test"}`) before it's served
 type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle" | "cognito"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };
@@ -9501,6 +9692,8 @@ type Sync = {
   signed: boolean; created_at: number; created_by: string;
   remote_id?: string; // a certificate kind's: the ACM ARN, Key Vault version or Cloudflare id it pushed to
   subject?: string; // a federated one's (Google, Azure without a stored key): the subject its trust names, roll-secrets:<project>:sync:<id>
+  paused_at: number | null; paused_why: string | null; // paused by an admin, a cut-off, roll (a credential changed by who may not make it, a day of failing)
+  queued?: true; // a run …/run queued that hasn't pushed yet
 };
 type NewSync = { environment: string; path?: string; kind: string; target: Record<string, unknown>; keys?: string[]; prefix?: string; template?: string; keep_removed?: boolean };
 type SyncKind = { kind: string; label: string; values: boolean; signed: boolean; certificate: boolean; fields: { name: string; label: string; required: boolean; placeholder: string }[] }; // certificate: keys names one managed pki key
@@ -9554,9 +9747,11 @@ audit_keys(kid PK, sealed_dek, private BLOB, x, legacy, created_at, retired_at, 
       -- legacy: issuer kids whose RS256 digests from before it count
 syncs(id PK, project_id, env_id, path, kind, target, keys, prefix, secret BLOB, status, error,
       last_digest, state, last_synced_at, running_until, retry_at, checked_at, created_at, created_by,
-      remote_id)
+      remote_id, cred_pins, failures, failing_since, forced)
       -- secret: the sealed signing secret; state: {name: stamp} of what was pushed (no values);
-      -- remote_id: what a certificate kind's target calls what it pushed (an ARN, an id)
+      -- remote_id: what a certificate kind's target calls what it pushed (an ARN, an id);
+      -- cred_pins: {key: "<secret id>:<version>"} of the credentials it pushes with; failures,
+      -- failing_since: its failed pushes in a row (backoff, the pause); forced: a queued …/run
 value_requests(id PK, project_id, env_id, path, keys, note, public_key, seal_key BLOB, answers_left,
       created_by, created_at, expires_at, answered_at, cancelled_at, outcome)
       -- seal_key: the request's X25519 secret key, sealed with the data key; NULL once it closes

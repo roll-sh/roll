@@ -4,6 +4,32 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-09 08:05 CET.** The seventy-fifth review (the dashboard, syncs and rolld's link providers) is done, and every finding from it is fixed on main. So are the 65th's last gaps. Landed since #2139, each with main's CI green:
+- #2138 (the 73rd's §3.1): a project's data key rotates (`POST …/kms/rotate-data-key`, `roll secrets kms rotate-data-key`). A ring per project; each value names its key; the sweeper re-encrypts in passes of up to 20,000 rows, resumable on any node; the older key is destroyed once nothing uses it (audited). It doesn't make a purge final against copies taken before it: docs/secrets.md "Purge" says what does (the deployment key's rotation, or a customer key's deletion).
+- #2158 (the 74th's gaps 1 and 2): `lease_ends` in every answer that issues a dynamic credential; renewal at two thirds of the life left with backoff (one schedule, a shared fixture) in `roll run --watch`, `render --watch`, the six clients and the Lambda extension; opt-in `revokeOnStop` in the clients.
+- #2147, security (the 75th's §1.2 and §3): a 404 counts as revoked only when the product sent it, so a lease on a product that's off stays to retry (`revoke_failing`); a revealed value is read out to screen readers; the folders answer carries `can`, and the pages offer only what the caller may do; lists mount 200 rows at a time (first row at 5,000 keys: 9.2 to 1.4 s).
+- #2171, security (the 75th's §1.1, high, and §2): a sync's credentials are the folder's own keys only, pinned when someone who may make the sync makes, edits or resumes it; a newer version counts only from a writer who could make the sync, anything else pauses the sync (`sync_stopped`). Marks name the sync; one name that isn't roll's is skipped, not fatal; backoff to 6 h and a pause after 24 h of failing; a push renews its hold; `…/run` queues (202); `PUT …/syncs/{id}` edits a sync under its id.
+- #2175 (the 65th's gaps): transit `rsa-2048/3072/4096` and `ecdsa-p256` keys (sign and verify with Vault's options, RSA-OAEP, public keys as SPKI, PEM and JWK), `auto_rotate_period` (the sweeper rotates when due, audited), and `POST …/cas/{id}/renew` (same key, or a new key cross-signed both ways). On aws-lc-rs, so a FIPS build keeps every type.
+- From the other threads: roll apps' #2141 (shell and loader names in its build-argument list), #2152 (`<home>/apps/key` still opens what it sealed once a deployment key is given) and #2172 (apps' never-resealed data is named under "Key rotation"; keep `_PREVIOUS` while apps holds older deployments).
+
+In flight: nothing of roll secrets'. FIPS past step 1 waits on the user's four decisions:
+- MD5 and SHA-1 for non-security uses;
+- argon2 or PBKDF2;
+- Ed25519 or P-256;
+- the P-256 sealed box in all six clients at once.
+
+Ranked next:
+1. The seventy-sixth review (cold, read only). Candidates with no cold read lately: what landed in the last two days as a whole (#2138, #2158, #2171, #2175: data-key rotation, lease renewal, sync credentials, transit's new key types and CA renewal); workload identities and the issuer; placeholders and TOTP.
+2. Follow-ups:
+   - other registrations made as `operator`;
+   - GitHub App pushes to repos not linked to a secrets project;
+   - a Health warning for loose GitHub identities;
+   - .NET's handler;
+   - "New sync" offered before a folder is chosen, and buttons a subfolder-only caller still sees (#2147's gaps);
+   - a backup carrying a renewed CA's older key (#2175's limitation).
+3. Rewriting other products' sealed data after a deployment-key rotation: roll apps' reseal sweep is on its list; the rest (TOTP and SSO seeds, reviewer keys) after it.
+4. FIPS past step 1, once the user decides.
+
 **State, 2026-12-07 14:05 CET.** The seventy-fourth review (the runtime surfaces) is done, and every finding from it is fixed on main. Landed since #2116, each with main's CI green:
 - #2121, security (the 74th's client and integration items):
   - the CSI provider's strict read and the GitHub Action follow no redirect;

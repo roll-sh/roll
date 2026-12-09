@@ -149,13 +149,12 @@ pub(crate) fn queue(c: &Conn<'_>, r: &RepoRow, kind: &str, data: &Value) -> code
     queue_job(c, &r.id, &job)
 }
 
-/// After a push's commits are in roll: its scan, when the repo is on a roll secrets project
-/// (a deletion or a tag queues nothing).
+/// After a push's commits are in roll: its scan, for roll secrets' values when the repo is on a
+/// project and for roll's own tokens on any (`github::push_scan`; a deletion or a tag queues
+/// nothing).
 pub(crate) async fn queue_push_scan(code: &Code, r: &RepoRow, p: &code_forge::PushDraft) -> crate::Result<()> {
     let (Some(_), Some(after)) = (p.branch(), &p.after) else { return Ok(()) };
-    let Some(secrets) = code.secret_env.get().cloned() else { return Ok(()) };
-    // When roll secrets can't say, the scan asks again.
-    if !secrets.scans_pushes(&r.full_name()).await.unwrap_or(true) {
+    if code.secret_env.get().is_none() && code.leak_handler.get().is_none() {
         return Ok(());
     }
     let job = Job::PushScan { r#ref: p.ref_name.clone(), before: p.before.clone(), after: after.clone(), pusher: p.sender.clone() };

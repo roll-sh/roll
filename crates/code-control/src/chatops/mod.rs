@@ -24,12 +24,17 @@
 //! - **Other products' cards** ([`product`]): a product of roll's posts a card with buttons
 //!   through an install, and a press comes back to it as the roll account the member who pressed
 //!   linked their chat identity to.
+//! - **Rollie** ([`agent`]): roll's Slack app is a Slack agent. A person's message in its
+//!   conversation container is a message in their chat with a bot, as them; the turn is followed
+//!   live (the session's status, the answer streamed, request cards) until it ends.
 //! - **GitHub** ([`github`]): issues, `@roll` comments, review requests and failing checks of
 //!   connected repos come in from the App's durable delivery inbox; steps comment, label, open
 //!   pull requests and set statuses.
 
 pub mod access;
+pub(crate) mod agent;
 pub(crate) mod api;
+pub(crate) mod bots;
 mod cards;
 pub mod discord;
 mod follow;
@@ -213,7 +218,7 @@ pub fn enable_from_env(code: &Arc<Code>) -> anyhow::Result<bool> {
 /// Chat ops' tables, whether or not a platform is configured (steps and the GitHub trigger read
 /// them).
 pub(crate) fn ensure_schema(code: &Code) {
-    for schema in [SCHEMA, product::SCHEMA] {
+    for schema in [SCHEMA, product::SCHEMA, bots::SCHEMA, agent::SCHEMA] {
         if let Err(e) = code.db.sql().ensure_schema(schema) {
             tracing::warn!(error = %e, "chat ops' tables");
         }
@@ -437,6 +442,9 @@ pub(crate) fn delete_install(code: &Code, install_id: &str) -> Result<()> {
         c.execute("DELETE FROM chat_requests WHERE binding_id IN (SELECT id FROM chat_threads WHERE install_id = ?)", [install_id])?;
         c.execute("DELETE FROM chat_threads WHERE install_id = ?", [install_id])?;
         c.execute("DELETE FROM chat_notes WHERE install_id = ?", [install_id])?;
+        c.execute("DELETE FROM chat_bot_threads WHERE install_id = ?", [install_id])?;
+        c.execute("DELETE FROM chat_agent_threads WHERE install_id = ?", [install_id])?;
+        c.execute("DELETE FROM chat_agent_turns WHERE install_id = ?", [install_id])?;
         c.execute("DELETE FROM chat_people WHERE install_id = ?", [install_id])?;
         c.execute("DELETE FROM chat_link_codes WHERE install_id = ?", [install_id])?;
         c.execute("DELETE FROM chat_actions WHERE install_id = ? AND state = 'pending'", [install_id])?;
@@ -696,16 +704,29 @@ pub(crate) enum Handled {
     Retry(String),
     /// It can't work: give up (kept, with why).
     Fail(String),
+    /// Done for now: run it again in this many milliseconds (a follower of something still going,
+    /// [`agent`]). Not an attempt: its count starts over.
+    Again(i64),
 }
 
 /// Handle an action recorded at `expected` (its claim, or the `next_at` it was due at), in the
 /// background. Someone else holding it: nothing happens.
 pub(crate) fn spawn_action(code: &Arc<Code>, id: String, expected: i64) {
+    spawn_action_in(code, id, expected, 0);
+}
+
+/// [`spawn_action`] after `delay_ms` (an action due then; the worker would find it too).
+fn spawn_action_in(code: &Arc<Code>, id: String, expected: i64, delay_ms: i64) {
     if tokio::runtime::Handle::try_current().is_err() {
         return;
     }
     let code = code.clone();
-    tokio::spawn(async move { run_action(&code, &id, expected).await });
+    tokio::spawn(async move {
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms as u64)).await;
+        }
+        run_action(&code, &id, expected).await
+    });
 }
 
 async fn run_action(code: &Arc<Code>, id: &str, expected: i64) {
@@ -727,6 +748,9 @@ async fn run_action(code: &Arc<Code>, id: &str, expected: i64) {
     let Some((install_id, kind, payload, attempts)) = row else { return };
     let handled = match install_by_id(code, &install_id) {
         Ok(Some(install)) => match kind.as_str() {
+            "slack.bot_report" | "discord.bot_report" => bots::post_report(code, &install, &payload).await,
+            agent::FOLLOW => agent::follow(code, &install, &payload).await,
+            agent::IDLE => agent::idle(code, &install, &payload).await,
             k if k.starts_with("slack.") => slack::handle(code, &install, id, k, &payload).await,
             k if k.starts_with("discord.") => discord::handle(code, &install, id, k, &payload).await,
             _ => Handled::Fail(format!("unknown action {kind}")),
@@ -736,6 +760,15 @@ async fn run_action(code: &Arc<Code>, id: &str, expected: i64) {
     };
     let now = code_sql::now_ms();
     let (state, next, error) = match handled {
+        Handled::Again(ms) => {
+            let next = now + ms.max(1);
+            match code.db.sql().execute("UPDATE chat_actions SET next_at = ?, attempts = 0, error = NULL WHERE id = ? AND next_at = ?", params![next, id, until]) {
+                Ok(1) => spawn_action_in(code, id.to_string(), next, ms),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "rescheduling a chat action"),
+            }
+            return;
+        }
         Handled::Done => ("done", now, None),
         Handled::Fail(why) => {
             tracing::warn!(action = id, kind = %kind, error = %why, "a chat action failed");
@@ -752,6 +785,10 @@ async fn run_action(code: &Arc<Code>, id: &str, expected: i64) {
     };
     if let Err(e) = code.db.sql().execute("UPDATE chat_actions SET state = ?, next_at = ?, error = ? WHERE id = ? AND next_at = ?", params![state, next, error, id, until]) {
         tracing::warn!(error = %e, "recording a chat action's outcome");
+    }
+    // A follower that gave up still leaves its agent conversation ready for the next message.
+    if state == "failed" && kind == agent::FOLLOW {
+        agent::gave_up(code, &install_id, &payload);
     }
 }
 

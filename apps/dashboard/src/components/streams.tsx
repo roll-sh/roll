@@ -1,4 +1,5 @@
 import { DotField, HorizonMark } from "@roll/brand";
+import { useTitle } from "@/lib/use-title";
 import { Check, Copy, KeyRound, Pause, Play, Plus, Send, Trash2 } from "lucide-react";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -101,6 +102,7 @@ export function Streams() {
   const [secret, setSecret] = useState<Connect | null>(null);
 
   const stream = pickStream(list, streamId);
+  useTitle(stream && streamId ? `${stream.name} · Streams` : null);
   const sid = stream?.id;
   const throughput = useThroughput(stream);
   const topic = detail?.topic_list.find((t) => t.name === topicName) ?? detail?.topic_list[0] ?? null;

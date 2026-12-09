@@ -30,6 +30,22 @@ describe("code token", () => {
     expect(withSession({ method: "PATCH" }).headers).toBeUndefined();
   });
 
+  /** A page that writes as it opens (a team preview's visit, reached by a redirect) waits for the
+   *  session's first answer, so its write carries the CSRF token; reads never wait. */
+  it("holds a page's first write until the session's CSRF token is known", async () => {
+    const t = await import("./code-token");
+    let answer!: () => void;
+    const load = vi.fn(() => new Promise<void>((r) => (answer = () => (t.setCsrf("c9"), r()))));
+    t.setSessionLoader(load);
+    await t.readyToWrite("GET");
+    expect(load).not.toHaveBeenCalled();
+    const write = t.readyToWrite("POST").then(() => t.withSession({ method: "POST" }).headers);
+    answer();
+    expect(await write).toEqual({ "x-roll-csrf": "c9" });
+    await t.readyToWrite("POST");
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
   it("stores, trims and clears the token, telling subscribers", async () => {
     const t = await import("./code-token");
     const changed = vi.fn();
