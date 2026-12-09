@@ -3101,9 +3101,12 @@ impl Block {
     /// rows of one), or past the block's end. When it took a row, the last one's user key and
     /// version go into `decided` and `decided_ts`, as `position` leaves a key: its older
     /// versions at the next block's start are passed there.
+    /// A column block's rows are counted the same way (`Scan::fill_count_cols`): it keeps a row
+    /// block's entries, restarts and trailer as they are, and every entry is a stored row (no
+    /// deletion, no value stored out of line: `vf` is never 0 there).
     #[inline(never)]
     pub(crate) fn run_count(&self, pos: &mut BlockPos, ts: u64, max: usize, decided: &mut Vec<u8>, decided_ts: &mut u64) -> usize {
-        debug_assert!(!self.is_cols() && pos.i < self.len);
+        debug_assert!(pos.i < self.len);
         let hk = pos.key();
         if hk.len() < 8 {
             self.step(pos);

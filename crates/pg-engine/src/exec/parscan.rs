@@ -2059,9 +2059,10 @@ impl<'c> Reader<'c> {
     }
 
     /// Whether `next_count` may give the next runs: a fill read a batch at a time, all of it
-    /// taken, by no key and with no rows left unmade.
+    /// taken, by no key and with no rows left unmade (of column blocks too: `Scan::
+    /// fill_count_cols`).
     fn can_count(&self) -> bool {
-        matches!(self.src, Source::Fill(_)) && self.lazy.is_none() && self.want.is_none() && self.batch.remaining() == 0
+        matches!(self.src, Source::Fill(_)) && self.lazy.as_deref().is_none_or(|l| l.is_empty()) && self.want.is_none() && self.batch.remaining() == 0
     }
 
     /// `next_run` for a reader that reads nothing of the rows (`Pre::counts`): how many, none
