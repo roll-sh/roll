@@ -1483,18 +1483,18 @@ mod tests {
         .into_bytes();
         // Nothing is kept without the deployment key (nothing in the clear), and the page's
         // script is told not to record.
-        // A value the preview is given, which its page's error line and address hold.
+        let script = |cookie: String| send(Request::get("/__roll/feedback.js").header(header::HOST, host).header(header::COOKIE, cookie).body(axum::body::Body::empty()).unwrap());
+        assert_eq!(upload(&own, recording.clone()).await, (200, false, "{}".to_string()));
+        assert!(script(cookie(&id)).await.2.contains("recorder = null(host, CANVAS, !!SESSIONS)"));
+        let _ = store.sealer.set(Arc::new(Hex));
+        assert!(script(cookie(&id)).await.2.contains("new MutationObserver"));
+        // A value the preview is given, which its page's error line and address hold (kept sealed: the key is set now).
         store
             .update_vars(&id, |v| {
                 v.insert("SHOP_KEY".into(), "sk_live_hidden".into());
                 Ok(())
             })
             .unwrap();
-        let script = |cookie: String| send(Request::get("/__roll/feedback.js").header(header::HOST, host).header(header::COOKIE, cookie).body(axum::body::Body::empty()).unwrap());
-        assert_eq!(upload(&own, recording.clone()).await, (200, false, "{}".to_string()));
-        assert!(script(cookie(&id)).await.2.contains("recorder = null(host, CANVAS, !!SESSIONS)"));
-        let _ = store.sealer.set(Arc::new(Hex));
-        assert!(script(cookie(&id)).await.2.contains("new MutationObserver"));
         // From the page's own origin only, read no further than its cap, and only a recording.
         assert_eq!(upload("https://evil.example", recording.clone()).await.0, 403);
         assert_eq!(upload(&own, vec![b' '; crate::recording::MAX + 1]).await.0, 413);
