@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// at a desktop's width.
 const SHOP: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Shop</title>
 <meta name="viewport" content="width=device-width"><style>@media (max-width: 600px) { .wide { display: none } }</style></head><body>
-<nav class="wide"><a id="cart" href="#cart">Cart</a></nav><h1>Shop</h1><button id="order">Place order</button><button id="stock">Check stock</button><p id="done"></p><p data-testid="error" style="display:none">Out of stock</p>
+<nav class="wide"><a id="cart" href="/">Cart</a></nav><h1>Shop</h1><button id="order">Place order</button><button id="stock">Check stock</button><p id="done"></p><p data-testid="error" style="display:none">Out of stock</p>
 <script>
 document.getElementById("order").onclick = async () => {
   const n = await (await fetch("/order", { method: "POST" })).text();

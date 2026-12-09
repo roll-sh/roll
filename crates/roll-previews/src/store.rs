@@ -3188,7 +3188,7 @@ impl Store {
             let rows = c.query("SELECT path, errors, prev_head, change_bp, base_bp, report, against, base_sig, base_none, head FROM page_shots WHERE preview_id = ? ORDER BY path", [id], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
             })?;
-            Ok((rows, c.query_row("SELECT head FROM screenshots WHERE preview_id = ?", [id], |r| r.get(0)).optional()?))
+            Ok::<_, Error>((rows, c.query_row("SELECT head FROM screenshots WHERE preview_id = ?", [id], |r| r.get(0)).optional()?))
         })?;
         Ok(rows
             .into_iter()

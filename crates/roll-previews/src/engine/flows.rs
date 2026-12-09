@@ -225,13 +225,12 @@ impl Engine {
         }
         // A service's runs on its own data (it can't run on copies) go one after another.
         let own: HashMap<String, tokio::sync::Mutex<()>> = services.iter().map(|s| (s.name.clone(), tokio::sync::Mutex::new(()))).collect();
-        let mut done: Vec<(usize, anyhow::Result<UnitTaken>)> = futures::stream::iter(run.iter().enumerate().map(|(i, (u, _))| {
+        let mut runs = Vec::with_capacity(run.len());
+        for (i, (u, _)) in run.iter().enumerate() {
             let own = &own[&u.svc.name];
-            async move { (i, self.flows_unit(r, u, base, own, until).await) }
-        }))
-        .buffer_unordered(crate::flows::MAX_FLOW_RUNS)
-        .collect()
-        .await;
+            runs.push(async move { (i, self.flows_unit(r, u, base, own, until).await) });
+        }
+        let mut done: Vec<(usize, anyhow::Result<UnitTaken>)> = futures::stream::iter(runs).buffer_unordered(crate::flows::MAX_FLOW_RUNS).collect().await;
         done.sort_by_key(|(i, _)| *i);
         let mut first_err = None;
         let mut own_said: Vec<(String, Option<String>)> = Vec::new();
