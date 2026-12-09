@@ -688,13 +688,21 @@ phone (its "Account" was the header's crumb, which a phone doesn't show); it has
 Deleting the account comes last, after an admin's sections too. "Add a passkey" no longer clips
 beside its note, and the email's Change is 24 px.
 
+## Light mode on a phone, and a password on Home (#2252)
+
+axe at 390 px in light and in dark, with WCAG 2.2 (`wcag22aa`), is clean on 26 pages
+(`/tmp/polish-tour/a11y-phone.mjs`). Home's agents prompt and Open agents are 24 px. Home showed
+a queue's `amqp://guest:guest@…` under "Not in a project": `maskUri` hid only `postgres://`
+passwords. It hides any scheme's now (`lib/mask-uri.test.ts` fails on main's).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Light mode on a phone.** Every drive since the 12-06 axe sweep ran dark. Run axe (contrast
-   first) and the whole-page target check over the dashboard's pages in the light scheme at
-   390 px (`review-1206/a11y-real.mjs` with `colorScheme: "light"`).
+1. **Credentials shown where nobody asked.** Home showed a password (#2252). Scan every page's
+   text and attributes (`title`s too) on the e2e rolld for a URL with a password and for roll's
+   token prefixes (`rlt_`, `rlo_`, `rlm_`, `rlg_`, `whsec_`, `sk_`…) outside a Reveal or a
+   just-made token.
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
