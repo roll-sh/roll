@@ -847,6 +847,7 @@ impl PreviewVisualReview {
             let named = match engine {
                 Some("firefox") => format!("{name} in Firefox"),
                 Some("webkit") => format!("{name} in WebKit"),
+                Some("webkit-phone") => format!("{name} in WebKit at a phone's size"),
                 Some(e) => format!("{name} in {e}"),
                 None => name.to_string(),
             };
