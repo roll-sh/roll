@@ -207,6 +207,22 @@ impl Objects {
         }
     }
 
+    /// An object's bytes as a stream, or `range` of them (inclusive of the start, exclusive of
+    /// the end, clamped to the object), and the object's total size: what serves a big object
+    /// without holding it in memory (`get_range` returns one `Bytes`). `None` when it doesn't
+    /// exist. A range must be non-empty and start inside the object.
+    pub async fn get_stream(&self, key: &str, range: Option<std::ops::Range<u64>>) -> anyhow::Result<Option<(futures::stream::BoxStream<'static, anyhow::Result<Bytes>>, u64)>> {
+        let opts = GetOptions { range: range.map(GetRange::Bounded), ..Default::default() };
+        match self.store.get_opts(&ObjPath::from(key), opts).await {
+            Ok(r) => {
+                let size = r.meta.size;
+                Ok(Some((r.into_stream().map(|c| c.map_err(anyhow::Error::from)).boxed(), size)))
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// The size of an object, `None` when it doesn't exist.
     pub async fn size(&self, key: &str) -> anyhow::Result<Option<u64>> {
         match self.store.head(&ObjPath::from(key)).await {

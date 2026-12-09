@@ -1,6 +1,6 @@
 import { Check, FileJson, Folder, PenLine, Plus, Search, Upload } from "lucide-react";
 import { Suggestions } from "./suggestions";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "@/components/link";
 import { needsApproval, type Cell, type GridRow } from "@/lib/secrets-api";
 import { misfit } from "@/lib/secrets-required";
@@ -8,7 +8,7 @@ import { countStatus, filterRows, folderName, type StatusFilter } from "@/lib/se
 import { Segmented } from "../agents/ui/toggle-group";
 import { FolderCrumbs } from "./folders";
 import { secretsHref, useSecrets } from "./secrets-page";
-import { ago, button, Chip, CommentMark, ErrorNote, errorText, ExpiryMark, field, ghost, LinkChip, PersonalMark, primary, RefMark, SourceMark, Teach, useLoad } from "./ui";
+import { ago, button, Chip, CommentMark, ErrorNote, errorText, ExpiryMark, field, ghost, LinkChip, PersonalMark, primary, RefMark, SourceMark, Teach, useLoad, useRowWindow } from "./ui";
 
 /**
  * The overview: every key in the folder as a row, the standard environments as columns in order.
@@ -38,11 +38,16 @@ export function OverviewGrid() {
   }, [grid.data]);
 
   const rows = grid.data?.rows ?? [];
-  const shown = useMemo(() => filterRows(rows, query, status), [rows, query, status]);
-  const counts = countStatus(rows);
+  // Filtered once per settled query (typing stays responsive with thousands of keys), and mounted a
+  // page of rows at a time.
+  const filterText = useDeferredValue(query);
+  const shown = useMemo(() => filterRows(rows, filterText, status), [rows, filterText, status]);
+  const rowWindow = useRowWindow(shown.length, `${path}\n${filterText}\n${status}`);
+  const counts = useMemo(() => countStatus(rows), [rows]);
   // The grid's own columns are the standard environments in order; fall back to the overview's.
-  const cols = grid.data?.environments ?? standard.map((e) => e.slug);
-  const names = new Map(standard.map((e) => [e.slug, e.name]));
+  const cols = useMemo(() => grid.data?.environments ?? standard.map((e) => e.slug), [grid.data, standard]);
+  const names = useMemo(() => new Map(standard.map((e) => [e.slug, e.name])), [standard]);
+  const openKey = useMemo(() => (key: string, env: string) => go({ env, path: path === "/" ? undefined : path, key }), [go, path]);
   // Where the empty state sends you to add the first secret: development, else the first environment.
   const first = standard.find((e) => e.slug === "development") ?? standard[0];
 
@@ -114,7 +119,7 @@ export function OverviewGrid() {
                 <th className="sticky left-0 z-[1] w-[32%] bg-canvas py-1.5 pr-3 pl-2 font-medium">Key</th>
                 {cols.map((c) => (
                   <th key={c} className="px-2 py-1.5 font-medium">
-                    <Link href={secretsHref(project.id, { env: c, path: path === "/" ? undefined : path })} className="hover:text-fg">
+                    <Link href={secretsHref(project.id, { env: c, path: path === "/" ? undefined : path })} className="inline-flex min-h-6 items-center hover:text-fg">
                       {names.get(c) ?? c}
                     </Link>
                   </th>
@@ -129,11 +134,12 @@ export function OverviewGrid() {
               </tr>
             </thead>
             <tbody>
-              {shown.map((r) => (
-                <Row key={r.key} row={r} cols={cols} path={path} names={names} onSet={grid.reload} onOpen={(env) => go({ env, path: path === "/" ? undefined : path, key: r.key })} />
+              {shown.slice(0, rowWindow.limit).map((r) => (
+                <Row key={r.key} row={r} cols={cols} path={path} names={names} onSet={grid.reload} onOpen={openKey} />
               ))}
             </tbody>
           </table>
+          {rowWindow.sentinel}
           {shown.length === 0 && <p className="px-2 py-6 text-center text-[12px] text-subtle">No key matches.</p>}
           {shown.some((r) => r.status === "different") && (
             <p className="px-2 pt-3 text-[11px] text-subtle">
@@ -156,7 +162,8 @@ function groups(row: GridRow, cols: string[]): Map<string, string> {
   return out;
 }
 
-function Row({ row, cols, path, names, onOpen, onSet }: { row: GridRow; cols: string[]; path: string; names: Map<string, string>; onOpen: (env: string) => void; onSet: () => void }) {
+/** Memoised: a filter that keeps a row on screen doesn't render it again. */
+const Row = memo(function Row({ row, cols, path, names, onOpen, onSet }: { row: GridRow; cols: string[]; path: string; names: Map<string, string>; onOpen: (key: string, env: string) => void; onSet: () => void }) {
   const letters = row.status === "different" ? groups(row, cols) : null;
   const missingIn = cols.filter((c) => !row.cells[c]);
   const [setting, setSetting] = useState(false);
@@ -172,7 +179,7 @@ function Row({ row, cols, path, names, onOpen, onSet }: { row: GridRow; cols: st
             onClick={() => setSetting((s) => !s)}
             aria-label={`Set ${row.key} in several environments`}
             title="Set in several environments"
-            className="ml-auto shrink-0 rounded p-0.5 text-subtle opacity-0 transition-opacity hover:text-fg focus-visible:opacity-100 group-hover/row:opacity-100"
+            className="ml-auto grid size-6 shrink-0 place-items-center rounded text-subtle opacity-0 transition-opacity hover:text-fg focus-visible:opacity-100 group-hover/row:opacity-100 [@media(hover:none)]:opacity-100"
           >
             <PenLine className="size-3.5" />
           </button>
@@ -180,7 +187,7 @@ function Row({ row, cols, path, names, onOpen, onSet }: { row: GridRow; cols: st
       </td>
       {cols.map((c) => (
         <td key={c} className="border-t border-line p-0 group-hover/row:bg-fg/[0.02]">
-          <CellView cell={row.cells[c]} letter={letters && row.cells[c] ? letters.get(row.cells[c]!.fp) : undefined} onClick={() => onOpen(c)} />
+          <CellView cell={row.cells[c]} letter={letters && row.cells[c] ? letters.get(row.cells[c]!.fp) : undefined} onClick={() => onOpen(row.key, c)} />
         </td>
       ))}
       <td className="border-t border-line px-2 py-1.5 text-right text-[11px] group-hover/row:bg-fg/[0.02]">
@@ -218,7 +225,7 @@ function Row({ row, cols, path, names, onOpen, onSet }: { row: GridRow; cols: st
     )}
     </>
   );
-}
+});
 
 /** One key's value written to several environments: one change each (a request where protected). */
 function SetAcross({ keyName, path, cols, names, initial, seen, onDone, onCancel }: { keyName: string; path: string; cols: string[]; names: Map<string, string>; initial: string[]; seen: Record<string, Cell | null>; onDone: () => void; onCancel: () => void }) {

@@ -128,6 +128,8 @@ impl Engine {
         let since = self.store.now_ms()? - crate::store::days_ms(days);
         f.since = f.since.max(since);
         let readable: std::collections::HashMap<&str, &Row> = rows.iter().filter(|r| r.project_id == project && r.desired != crate::Desired::Deleted).map(|r| (r.id.as_str(), r)).collect();
+        // Only theirs are read: another preview's row never reaches a page, its `next` or its count.
+        let ids: Vec<String> = readable.keys().map(|id| id.to_string()).collect();
         let q = q.to_lowercase();
         let mut out = Vec::new();
         // Where the next page starts: after the last session listed when another follows it, or
@@ -135,7 +137,7 @@ impl Engine {
         let mut next: Option<(i64, String)> = None;
         let mut scanned = 0;
         'scan: loop {
-            let batch = self.store.project_sessions(project, &f, SCAN_BATCH.min(SESSIONS_SCANNED - scanned))?;
+            let batch = self.store.project_sessions(project, &ids, &f, SCAN_BATCH.min(SESSIONS_SCANNED - scanned))?;
             let ended = batch.len() < SCAN_BATCH.min(SESSIONS_SCANNED - scanned);
             for row in batch {
                 scanned += 1;

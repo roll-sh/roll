@@ -45,7 +45,7 @@ function Commits() {
     <div className="space-y-6">
       <KeysTarget rev={rev} permalink={page.items[0] ? commitsHref(repo, page.items[0].id, path) : null} />
       <div className="flex flex-wrap items-center gap-3">
-        <RefPicker repo={repo} rev={rev} kind="commits" path={path} />
+        <RefPicker repo={repo} rev={rev} kind="commits" path={path} defaultBranch={Route.useRouteContext().repo.default_branch} />
         {path ? (
           <p className="flex min-w-0 items-center gap-2 text-[13px] text-muted">
             History of{" "}

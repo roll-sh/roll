@@ -1,0 +1,36 @@
+{
+  "about": "When a watch renews a dynamic credential's lease (docs/secrets.md, \"Renewing leases\"). Every implementation's tests read this file: roll-cli (crates/roll-cli/src/secrets/leases.rs) and the six runtime clients. Times are ms. renew: from a lease's end (null: the answer didn't say) and now, the wait before renewing it (null: it has ended, so it isn't renewed). retry: after `failures` failed renewals in a row, with a 429's Retry-After (ms) and the jitter's random number in [0, 1), the wait before trying again (null: it has ended). retryable: whether a renewal that failed with this status (0: no answer) is tried again.",
+  "renew": [
+    { "end": null, "now": 1000000, "in": 600000 },
+    { "end": 4600000, "now": 1000000, "in": 2400000 },
+    { "end": 1900000, "now": 1000000, "in": 600000 },
+    { "end": 2000000, "now": 1000000, "in": 666666 },
+    { "end": 1001200, "now": 1000000, "in": 1000 },
+    { "end": 1000000, "now": 1000000, "in": null },
+    { "end": 999999, "now": 1000000, "in": null }
+  ],
+  "retry": [
+    { "failures": 1, "end": null, "now": 0, "retry_after": null, "random": 0, "in": 500 },
+    { "failures": 1, "end": null, "now": 0, "retry_after": null, "random": 0.5, "in": 750 },
+    { "failures": 3, "end": null, "now": 0, "retry_after": null, "random": 0.999, "in": 3998 },
+    { "failures": 10, "end": null, "now": 0, "retry_after": null, "random": 0.5, "in": 45000 },
+    { "failures": 40, "end": null, "now": 0, "retry_after": null, "random": 0, "in": 30000 },
+    { "failures": 1, "end": null, "now": 0, "retry_after": 120000, "random": 0, "in": 120000 },
+    { "failures": 10, "end": 300000, "now": 0, "retry_after": null, "random": 0.5, "in": 45000 },
+    { "failures": 10, "end": 20000, "now": 0, "retry_after": null, "random": 0.5, "in": 10000 },
+    { "failures": 1, "end": 60000, "now": 0, "retry_after": 120000, "random": 0, "in": 30000 },
+    { "failures": 5, "end": 1500, "now": 0, "retry_after": null, "random": 0, "in": 1000 },
+    { "failures": 1, "end": 5000, "now": 5000, "retry_after": null, "random": 0, "in": null }
+  ],
+  "retryable": [
+    { "status": 0, "retry": true },
+    { "status": 429, "retry": true },
+    { "status": 500, "retry": true },
+    { "status": 503, "retry": true },
+    { "status": 400, "retry": false },
+    { "status": 401, "retry": false },
+    { "status": 403, "retry": false },
+    { "status": 404, "retry": false },
+    { "status": 409, "retry": false }
+  ]
+}

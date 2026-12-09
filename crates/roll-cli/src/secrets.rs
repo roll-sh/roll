@@ -1,6 +1,7 @@
 //! `roll secrets …` and `roll run` (docs/secrets.md, "Consumption"): a project's secrets and
 //! environment variables, and a command run with them in its environment, without files.
 
+mod leases;
 mod local_agent;
 mod mount;
 mod vm_login;
@@ -1198,7 +1199,23 @@ pub enum Syncs {
         #[arg(long)]
         preview: bool,
     },
-    /// Push it now, every key.
+    /// Edit a sync's target and options, keeping its id (and so its subject a cloud's trust names):
+    /// the whole definition, as `add` takes it. A URL shown by host only keeps the sync's own.
+    Edit {
+        id: String,
+        /// The target's fields as `name=value` (repeat): every one, as `add` takes them.
+        #[arg(long = "target", value_name = "NAME=VALUE")]
+        target: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        keys: Vec<String>,
+        #[arg(long)]
+        prefix: Option<String>,
+        #[arg(long)]
+        template: Option<String>,
+        #[arg(long)]
+        keep_removed: bool,
+    },
+    /// Queue a push of every key now (the next pass, in seconds; `syncs ls` shows how it went).
     Run { id: String },
     /// Delete a sync. What it pushed stays at the target, unless --remove (certificate syncs:
     /// deletes the certificate and private key there first, and keeps the sync if that fails).
@@ -1985,6 +2002,17 @@ pub enum CasCmd {
         #[arg(long)]
         unconstrained: bool,
     },
+    /// Renew a root CA: a new certificate with the same subject (ten years, or --days), on the
+    /// same key, or with --rekey a new one, cross-signed with the old both ways. Prints the new
+    /// certificate for clients to trust; certificates the old root signed keep verifying.
+    Renew {
+        id: String,
+        /// A new key (its certificate cross-signed by the old one while that lasts).
+        #[arg(long)]
+        rekey: bool,
+        #[arg(long)]
+        days: Option<u32>,
+    },
     /// Print a CA's certificate (PEM), for clients to trust.
     Cert { id: String },
     /// Sign a CSR (PEM, from a file or stdin) for names the CA allows; prints the certificate. The
@@ -2169,9 +2197,20 @@ pub enum EabCmd {
 pub enum TransitCmd {
     #[command(alias = "list")]
     Ls,
-    Add { name: String },
+    Add {
+        name: String,
+        /// aes256-gcm96 (the default: encrypts, signs Ed25519, HMACs), rsa-2048, rsa-3072,
+        /// rsa-4096 (sign RS256/PS256, encrypt with OAEP) or ecdsa-p256 (signs ES256).
+        #[arg(long = "type")]
+        key_type: Option<String>,
+        /// Rotate it on a schedule: 24h, 30d… (an hour at least).
+        #[arg(long)]
+        auto_rotate: Option<String>,
+    },
     /// A new version that encryptions use from now on.
     Rotate { name: String },
+    /// Rotate a key on a schedule (24h, 30d…; an hour at least), or `off`.
+    AutoRotate { name: String, period: String },
     /// Encrypt stdin (any bytes); prints the ciphertext.
     Encrypt {
         name: String,
@@ -2193,10 +2232,20 @@ pub enum TransitCmd {
         #[arg(long)]
         vault_version: Option<u32>,
     },
-    /// Sign stdin (any bytes) with the key's newest version (Ed25519); prints the signature.
-    Sign { name: String },
+    /// Sign stdin (any bytes) with the key's newest version (Ed25519, RSA or ECDSA, by its type);
+    /// prints the signature.
+    Sign {
+        name: String,
+        #[command(flatten)]
+        how: SignHow,
+    },
     /// Check a signature of stdin; fails when it doesn't match.
-    Verify { name: String, signature: String },
+    Verify {
+        name: String,
+        signature: String,
+        #[command(flatten)]
+        how: SignHow,
+    },
     /// HMAC-SHA256 of stdin; the same input always gives the same HMAC (a blind index).
     Hmac { name: String },
     /// Check an HMAC of stdin; fails when it doesn't match.
@@ -2235,6 +2284,31 @@ pub enum TransitCmd {
         #[arg(long)]
         confirm: String,
     },
+}
+
+/// How an RSA or ECDSA key signs (Vault's names; each left out takes Vault's default).
+#[derive(clap::Args)]
+pub struct SignHow {
+    /// sha2-256 (default), sha2-384 or sha2-512 (RSA).
+    #[arg(long = "hash")]
+    hash_algorithm: Option<String>,
+    /// pss (default) or pkcs1v15 (RSA).
+    #[arg(long = "signature-algorithm")]
+    signature_algorithm: Option<String>,
+    /// asn1 (default) or jws: r ‖ s, as a JWS carries it (ECDSA).
+    #[arg(long = "marshaling")]
+    marshaling_algorithm: Option<String>,
+}
+
+impl SignHow {
+    fn into_body(self, mut body: Value) -> Value {
+        for (k, v) in [("hash_algorithm", self.hash_algorithm), ("signature_algorithm", self.signature_algorithm), ("marshaling_algorithm", self.marshaling_algorithm)] {
+            if let Some(v) = v {
+                body[k] = json!(v);
+            }
+        }
+        body
+    }
 }
 
 #[derive(Subcommand)]
@@ -4443,6 +4517,22 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 let domains: Vec<&str> = v["domains"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 println!("{} is active: it signs for {}; its certificates come with the chain up to your root (ca_chain, TLS_CA_CHAIN).", s(&v["name"]), domains.join(", "));
             }
+            CasCmd::Renew { id, rekey, days } => {
+                let v = c.call(Method::POST, &format!("{}/cas/{}/renew", c.base(), enc(&ca_id(&c, &id).await?)), Some(json!({ "rekey": rekey, "days": days }))).await?;
+                if json_out {
+                    return print(&v);
+                }
+                print!("{}", s(&v["certificate"]));
+                if rekey {
+                    eprintln!(
+                        "{} has a new key (its key {}): trust the certificate above beside the old root until that ends; servers present ca_chain (TLS_CA_CHAIN), cross-signed by the old root, meanwhile. `roll secrets cas ls --json` has both cross-signed certificates.",
+                        s(&v["name"]),
+                        v["generation"]
+                    );
+                } else {
+                    eprintln!("{} renewed on the same key: what it signed verifies against the old certificate and this one.", s(&v["name"]));
+                }
+            }
             CasCmd::Cert { id } => {
                 let v = c.call(Method::GET, &format!("{}/cas", c.base()), None).await?;
                 let ca = v.as_array().into_iter().flatten().find(|a| a["id"] == id.as_str() || a["name"] == id.as_str()).ok_or_else(|| anyhow::anyhow!("no CA {id}"))?;
@@ -4499,15 +4589,38 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     return print(&v);
                 }
                 for k in v.as_array().into_iter().flatten() {
-                    println!("{:<20} v{}  decrypts from v{}", s(&k["name"]), k["latest_version"], k["min_decrypt_version"]);
+                    let every = k["auto_rotate_period"].as_u64().filter(|p| *p > 0).map(|p| format!("  rotates every {}", period(p))).unwrap_or_default();
+                    println!("{:<20} {:<13} v{}  decrypts from v{}{every}", s(&k["name"]), s(&k["type"]), k["latest_version"], k["min_decrypt_version"]);
                 }
             }
-            TransitCmd::Add { name } => {
-                let v = c.call(Method::POST, &format!("{}/transit", c.base()), Some(json!({ "name": name }))).await?;
+            TransitCmd::Add { name, key_type, auto_rotate } => {
+                let mut body = json!({ "name": name });
+                if let Some(t) = key_type {
+                    body["type"] = json!(t);
+                }
+                if let Some(p) = auto_rotate {
+                    body["auto_rotate_period"] = json!(p);
+                }
+                let v = c.call(Method::POST, &format!("{}/transit", c.base()), Some(body)).await?;
                 if json_out {
                     return print(&v);
                 }
-                println!("Made encryption key {}: `roll secrets transit encrypt {}` encrypts stdin.", s(&v["name"]), s(&v["name"]));
+                if s(&v["type"]) == "aes256-gcm96" {
+                    println!("Made encryption key {}: `roll secrets transit encrypt {}` encrypts stdin.", s(&v["name"]), s(&v["name"]));
+                } else {
+                    println!("Made {} key {}: `roll secrets transit sign {}` signs stdin; `roll secrets transit public {}` prints its public key.", s(&v["type"]), s(&v["name"]), s(&v["name"]), s(&v["name"]));
+                }
+            }
+            TransitCmd::AutoRotate { name, period: p } => {
+                let p = if p == "off" { "0".to_string() } else { p };
+                let v = c.call(Method::PATCH, &format!("{}/transit/{}", c.base(), enc(&name)), Some(json!({ "auto_rotate_period": p }))).await?;
+                if json_out {
+                    return print(&v);
+                }
+                match v["auto_rotate_period"].as_u64().filter(|p| *p > 0) {
+                    Some(p) => println!("{} rotates every {}, next on {}", s(&v["name"]), period(p), day(v["next_rotation"].as_i64().unwrap_or_default())),
+                    None => println!("{} rotates only by hand", s(&v["name"])),
+                }
             }
             TransitCmd::Rotate { name } => {
                 let v = c.call(Method::POST, &format!("{}/transit/{}/rotate", c.base(), enc(&name)), None).await?;
@@ -4542,13 +4655,21 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 };
                 println!("{} is at version {} (brought{})", s(&v["name"]), v["latest_version"], vault_version.map(|n| format!(", Vault's version {n}")).unwrap_or_default());
             }
-            TransitCmd::Sign { name } => println!("{}", transit_stdin(&c, &name, "sign", "signature").await?),
-            TransitCmd::Hmac { name } => println!("{}", transit_stdin(&c, &name, "hmac", "hmac").await?),
-            TransitCmd::Verify { name, signature } => {
+            TransitCmd::Sign { name, how } => {
                 use base64::Engine;
                 let mut input = Vec::new();
                 std::io::stdin().read_to_end(&mut input).context("reading stdin")?;
-                let v = c.call(Method::POST, &format!("{}/transit/{}/verify", c.base(), enc(&name)), Some(json!({ "input": base64::engine::general_purpose::STANDARD.encode(&input), "signature": signature }))).await?;
+                let body = how.into_body(json!({ "input": base64::engine::general_purpose::STANDARD.encode(&input) }));
+                let v = c.call(Method::POST, &format!("{}/transit/{}/sign", c.base(), enc(&name)), Some(body)).await?;
+                println!("{}", s(&v["signature"]));
+            }
+            TransitCmd::Hmac { name } => println!("{}", transit_stdin(&c, &name, "hmac", "hmac").await?),
+            TransitCmd::Verify { name, signature, how } => {
+                use base64::Engine;
+                let mut input = Vec::new();
+                std::io::stdin().read_to_end(&mut input).context("reading stdin")?;
+                let body = how.into_body(json!({ "input": base64::engine::general_purpose::STANDARD.encode(&input), "signature": signature }));
+                let v = c.call(Method::POST, &format!("{}/transit/{}/verify", c.base(), enc(&name)), Some(body)).await?;
                 if v["valid"] != true {
                     bail!("the signature doesn't match");
                 }
@@ -6096,24 +6217,10 @@ async fn syncs(c: &Client<'_>, cmd: Syncs, json_out: bool) -> anyhow::Result<()>
             eprintln!("Kinds: {}", kinds.join(", "));
         }
         Syncs::Add { kind, target, keys, prefix, template, keep_removed, preview } => {
-            let mut t = serde_json::Map::new();
-            for kv in target {
-                let (k, v) = kv.split_once('=').with_context(|| format!("{kv}: --target is name=value"))?;
-                t.insert(k.into(), json!(v));
-            }
-            let mut body = json!({ "environment": c.at.env, "path": c.at.path, "kind": kind, "target": t });
-            if !keys.is_empty() {
-                body["keys"] = json!(keys);
-            }
-            if let Some(p) = prefix {
-                body["prefix"] = json!(p);
-            }
-            if let Some(t) = template {
-                body["template"] = json!(t);
-            }
-            if keep_removed {
-                body["keep_removed"] = json!(true);
-            }
+            let mut body = sync_definition(target, keys, prefix, template, keep_removed)?;
+            body["environment"] = json!(c.at.env);
+            body["path"] = json!(c.at.path);
+            body["kind"] = json!(kind);
             if preview {
                 let v = c.call(Method::POST, &format!("{base}/preview"), Some(body)).await?;
                 if json_out {
@@ -6144,9 +6251,17 @@ async fn syncs(c: &Client<'_>, cmd: Syncs, json_out: bool) -> anyhow::Result<()>
                 eprintln!("That's its signing secret (X-Roll-Signature), shown this once.");
             }
         }
+        Syncs::Edit { id, target, keys, prefix, template, keep_removed } => {
+            let v = c.call(Method::PUT, &format!("{base}/{}", enc(&id)), Some(sync_definition(target, keys, prefix, template, keep_removed)?)).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            println!("Edited {id} ({} of {}:{}); it pushes at the next pass", s(&v["kind"]), s(&v["environment"]), s(&v["path"]));
+        }
         Syncs::Run { id } => {
-            let v = c.call(Method::POST, &format!("{base}/{}/run", enc(&id)), None).await?;
-            println!("{} is {}{}", id, s(&v["status"]), v["error"].as_str().map(|e| format!(": {e}")).unwrap_or_default());
+            c.call(Method::POST, &format!("{base}/{}/run", enc(&id)), None).await?;
+            println!("Queued a push of every key of {id}: `roll secrets syncs ls` shows how it went");
         }
         Syncs::Rm { id, remove } => {
             let q = if remove { "?remove=true" } else { "" };
@@ -6158,6 +6273,29 @@ async fn syncs(c: &Client<'_>, cmd: Syncs, json_out: bool) -> anyhow::Result<()>
         }
     }
     Ok(())
+}
+
+/// A sync's target and options as `syncs add` and `syncs edit` send them.
+fn sync_definition(target: Vec<String>, keys: Vec<String>, prefix: Option<String>, template: Option<String>, keep_removed: bool) -> anyhow::Result<serde_json::Value> {
+    let mut t = serde_json::Map::new();
+    for kv in target {
+        let (k, v) = kv.split_once('=').with_context(|| format!("{kv}: --target is name=value"))?;
+        t.insert(k.into(), json!(v));
+    }
+    let mut body = json!({ "target": t });
+    if !keys.is_empty() {
+        body["keys"] = json!(keys);
+    }
+    if let Some(p) = prefix {
+        body["prefix"] = json!(p);
+    }
+    if let Some(t) = template {
+        body["template"] = json!(t);
+    }
+    if keep_removed {
+        body["keep_removed"] = json!(true);
+    }
+    Ok(body)
 }
 
 async fn sinks(c: &Client<'_>, cmd: Sinks, json_out: bool) -> anyhow::Result<()> {
@@ -7199,7 +7337,7 @@ async fn project_or_create(api: &Api, name: &str, create: bool) -> anyhow::Resul
 
 /// The template filled from the environment, and the leases of the dynamic credentials in it.
 /// `watch`: the answers carry their digests (`digest=1`), for a watch to compare from.
-async fn render_env(c: &Client<'_>, env: &str, file: &str, tpl: &str, watch: bool) -> anyhow::Result<(String, Vec<String>, Digests)> {
+async fn render_env(c: &Client<'_>, env: &str, file: &str, tpl: &str, watch: bool) -> anyhow::Result<(String, Vec<leases::Lease>, Digests)> {
     let v = c.call(Method::GET, &format!("{env}/values?{}{}", c.q(), if watch { "&digest=1" } else { "" }), None).await?;
     let unresolved: std::collections::BTreeMap<String, String> = v["problems"].as_array().into_iter().flatten().map(|p| (s(&p["key"]), s(&p["problem"]))).collect();
     // `roll://…` references are resolved where they stand; `${KEY}` is filled only around them,
@@ -7222,7 +7360,7 @@ async fn render_env(c: &Client<'_>, env: &str, file: &str, tpl: &str, watch: boo
         at = *b;
     }
     text.push_str(&fill(&tpl[at..])?);
-    leases.extend(v["leases"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(|l| format!("{}/leases/{}", c.base(), enc(l)))));
+    leases.extend(leases::of_answer(&v, &format!("{}/leases", c.base())));
     follow.insert(format!("{env}/digest?{}", c.q()), answered(&v));
     Ok((text, leases, follow))
 }
@@ -7254,29 +7392,28 @@ fn replace_private(path: &str, text: &str) -> anyhow::Result<()> {
 }
 
 /// `roll secrets render --watch`: write the file again when the environment's digest changes and
-/// the text with it, then run `exec`; renew dynamic credentials' leases every 10 minutes.
+/// the text with it, then run `exec`; renew dynamic credentials' leases before they end
+/// (`leases::Renewals`).
 #[allow(clippy::too_many_arguments)]
-async fn render_watch(c: &Client<'_>, env: &str, file: &str, tpl: &str, out: &str, mut text: String, mut leases: Vec<String>, follow: Digests, interval: u64, exec: Option<&str>) -> anyhow::Result<()> {
+async fn render_watch(c: &Client<'_>, env: &str, file: &str, tpl: &str, out: &str, mut text: String, leases: Vec<leases::Lease>, follow: Digests, interval: u64, exec: Option<&str>) -> anyhow::Result<()> {
     // The environment's digest, and every one its references read, as the first render's answers
     // gave them (a second render would read and issue everything again).
     let mut last = digests_since(c, &Digests::new(), &follow).await;
     let mut follow: Vec<String> = follow.into_keys().collect();
     let every = std::time::Duration::from_secs(interval.max(1));
-    let mut renew = tokio::time::interval_at(tokio::time::Instant::now() + RENEW_EVERY, RENEW_EVERY);
+    // Each lease at its own project (a reference may read another one's).
+    let mut renewals = leases::Renewals::new(&leases);
     // A change whose read failed: read again at the deadline, backing off.
     let mut retry: Option<(Digests, tokio::time::Instant)> = None;
     let mut backoff = Backoff::new(every);
     loop {
         let at = retry.as_ref().map_or_else(tokio::time::Instant::now, |r| r.1);
+        let due = renewals.next();
         let now = tokio::select! {
             _ = tokio::signal::ctrl_c() => return Ok(()),
-            _ = renew.tick(), if !leases.is_empty() => {
-                // Each lease at its own project (a reference may read another one's).
-                for l in &leases {
-                    if let Err(e) = c.call(Method::POST, &format!("{l}/renew"), None).await {
-                        refused_ends_watch(&e)?;
-                        eprintln!("roll secrets render: couldn't renew lease {l} ({e})");
-                    }
+            _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
+                if let Err(e) = renewals.renew_due(c, "roll secrets render").await {
+                    refused_ends_watch(&e)?;
                 }
                 continue;
             }
@@ -7304,7 +7441,7 @@ async fn render_watch(c: &Client<'_>, env: &str, file: &str, tpl: &str, out: &st
             }
         };
         backoff.reset();
-        leases = next_leases;
+        renewals.replace(&next_leases);
         // As this read's answers gave them; references may have changed.
         last = digests_since(c, &now, &next_follow).await;
         follow = next_follow.into_keys().collect();
@@ -8014,7 +8151,7 @@ fn render(tpl: &str, get: impl Fn(&str) -> Option<String>) -> Result<String, Vec
 /// already sets (unless `--override`). Fails on a problem unless `--allow-unresolved`.
 /// `held`: the folder's last answer under `--watch` (its values, stamps, digest and basis), so a
 /// read after a change asks only for what changed (`…/values/delta`).
-async fn run_env(c: &Client<'_>, at: &At, r: &Run, held: &mut Option<Value>) -> anyhow::Result<(Vec<Var>, Vec<String>, Digests)> {
+async fn run_env(c: &Client<'_>, at: &At, r: &Run, held: &mut Option<Value>) -> anyhow::Result<(Vec<Var>, Vec<leases::Lease>, Digests)> {
     let digest = if r.watch { "&digest=1" } else { "" };
     let codes = if r.totp_codes { "&codes=1" } else { "" };
     let path = format!("{}/values?{}{digest}{codes}", c.env(&at.env), c.q());
@@ -8056,7 +8193,7 @@ async fn run_env(c: &Client<'_>, at: &At, r: &Run, held: &mut Option<Value>) -> 
         bail!("{} of {}:{} didn't resolve (pass --allow-unresolved to run anyway):\n  {}", problems.len(), at.env, at.path, problems.join("\n  "));
     }
     let values: Vec<(String, String)> = v["values"].as_object().into_iter().flatten().map(|(k, val)| (k.clone(), val.as_str().unwrap_or_default().to_string())).collect();
-    let mut leases: Vec<String> = v["leases"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(|l| format!("{}/leases/{}", c.base(), enc(l)))).collect();
+    let mut leases = leases::of_answer(&v, &format!("{}/leases", c.base()));
     let mut follow = Digests::from([(digest_path.clone(), answered(&v))]);
     let withheld: Vec<&str> = v["withheld"].as_array().into_iter().flatten().filter_map(|k| k.as_str()).collect();
     if !withheld.is_empty() {
@@ -8150,7 +8287,7 @@ async fn read_delta(c: &Client<'_>, delta: &str, get: &str, held: &mut Option<Va
 /// `roll run` started from the fallback file (`why`: what rolld didn't answer): the values kept
 /// for `want`, and the env files' references as they resolved then.
 #[allow(clippy::too_many_arguments)]
-fn from_fallback(c: &Client<'_>, r: &Run, file: &std::path::Path, want: &crate::fallback::Header, why: &str, files: &[Vec<(String, String)>], shell: &[(String, crate::secret_refs::Ref)], refs: &[crate::secret_refs::Ref], digest_path: String) -> anyhow::Result<(Vec<Var>, Vec<String>, Digests)> {
+fn from_fallback(c: &Client<'_>, r: &Run, file: &std::path::Path, want: &crate::fallback::Header, why: &str, files: &[Vec<(String, String)>], shell: &[(String, crate::secret_refs::Ref)], refs: &[crate::secret_refs::Ref], digest_path: String) -> anyhow::Result<(Vec<Var>, Vec<leases::Lease>, Digests)> {
     let secret = crate::fallback::secret(c.api.key.as_deref())?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as i64;
     let (values, h) = crate::fallback::read(file, &secret, want, now, crate::fallback::duration_ms(&r.fallback_max_age)?).with_context(|| format!("{why}; and the fallback didn't do"))?;
@@ -8212,7 +8349,7 @@ pub(crate) struct Var {
 /// Resolve `roll://` references: one read per project, environment and folder. Their values,
 /// the leases those hold (each as its renew route, at its own project), and the digests to follow
 /// (`--watch`).
-async fn resolve_refs(c: &Client<'_>, refs: &[crate::secret_refs::Ref], watch: bool) -> anyhow::Result<(std::collections::HashMap<crate::secret_refs::Ref, String>, Vec<String>, Digests)> {
+async fn resolve_refs(c: &Client<'_>, refs: &[crate::secret_refs::Ref], watch: bool) -> anyhow::Result<(std::collections::HashMap<crate::secret_refs::Ref, String>, Vec<leases::Lease>, Digests)> {
     let mut groups: std::collections::BTreeMap<(Option<String>, String, String), Vec<&crate::secret_refs::Ref>> = Default::default();
     for rf in refs {
         groups.entry((rf.project.clone(), rf.env.clone(), rf.path.clone())).or_default().push(rf);
@@ -8239,7 +8376,7 @@ async fn resolve_refs(c: &Client<'_>, refs: &[crate::secret_refs::Ref], watch: b
             values.insert(rf.clone(), value.to_string());
         }
         // A lease is renewed where it was issued: its project's own route.
-        leases.extend(v["leases"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(|l| format!("/v1/secrets/projects/{}/leases/{}", enc(&id), enc(l)))));
+        leases.extend(leases::of_answer(&v, &format!("/v1/secrets/projects/{}/leases", enc(&id))));
         follow.insert(format!("{base}/digest?path={}", enc(&path)), answered(&v));
     }
     Ok((values, leases, follow))
@@ -8351,7 +8488,7 @@ pub async fn run_command(api: &Api, r: Run) -> anyhow::Result<()> {
     if r.watch {
         return watch(&c, &at, &r, env, leases, follow, streams, held).await;
     }
-    unrenewed(&c, &leases, &r.command[0]).await;
+    unrenewed(&c, &leases::routes(&leases), &r.command[0]).await;
     if streams.any() {
         return run_masked(&r, &env, streams).await;
     }
@@ -8509,15 +8646,16 @@ fn roll_credentials_to_drop(r: &Run, env: &[Var]) -> Vec<std::ffi::OsString> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: Vec<String>, follow: Digests, streams: crate::mask::Streams, mut held: Option<Value>) -> anyhow::Result<()> {
+async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: Vec<leases::Lease>, follow: Digests, streams: crate::mask::Streams, mut held: Option<Value>) -> anyhow::Result<()> {
     // The environment's digest, and every referenced one's (an env file's `roll://…`), as the
     // first read's answers gave them (started from a fallback: one that reloads at the first
     // answer).
     let mut last = digests_since(c, &Digests::new(), &follow).await;
     let mut follow: Vec<String> = follow.into_keys().collect();
     let every = std::time::Duration::from_secs(r.interval.max(1));
-    // Dynamic credentials outlive their first lease: renewed every 10 minutes while it runs.
-    let mut renew = tokio::time::interval_at(tokio::time::Instant::now() + RENEW_EVERY, RENEW_EVERY);
+    // Dynamic credentials outlive their first lease: each renewed at two thirds of the life it has
+    // left while the command runs, a failed renewal tried again well before it ends.
+    let mut renewals = leases::Renewals::new(&leases);
     let mut signals = crate::mask::Signals::new()?;
     // A change whose read failed: read again at the deadline, backing off.
     let mut retry: Option<(Digests, tokio::time::Instant)> = None;
@@ -8536,6 +8674,7 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
         }
         loop {
             let deadline = retry.as_ref().map_or_else(tokio::time::Instant::now, |r| r.1);
+            let due = renewals.next();
             let now = tokio::select! {
                 status = run.child.wait() => {
                     let status = status?;
@@ -8550,12 +8689,9 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
                     run.signal(sig);
                     continue;
                 }
-                _ = renew.tick(), if !leases.is_empty() => {
-                    for l in &leases {
-                        if let Err(e) = c.call(Method::POST, &format!("{l}/renew"), None).await {
-                            refused!(&e);
-                            eprintln!("roll run: couldn't renew lease {l} ({e})");
-                        }
+                _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
+                    if let Err(e) = renewals.renew_due(c, "roll run").await {
+                        refused!(&e);
                     }
                     continue;
                 }
@@ -8602,7 +8738,8 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
                     backoff.reset();
                     env = next;
                     // The command that held the old credentials is stopped before they're ended.
-                    let superseded: Vec<String> = leases.drain(..).filter(|l| !next_leases.contains(l)).collect();
+                    let superseded: Vec<leases::Lease> = leases.drain(..).filter(|l| !next_leases.iter().any(|n| n.route == l.route)).collect();
+                    renewals.replace(&next_leases);
                     leases = next_leases;
                     // As this read's answers gave them; references may have changed.
                     last = digests_since(c, &now, &next_follow).await;
@@ -8625,10 +8762,10 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
     }
 }
 
-/// Ends `leases` (each its route, `…/leases/{id}`) now, once nothing uses them: best effort, a
-/// failure said by the lease's route, never the run's.
-async fn revoke_leases(c: &Client<'_>, leases: &[String]) {
-    for l in leases {
+/// Ends `leases` now, once nothing uses them: best effort, a failure said by the lease's route,
+/// never the run's.
+async fn revoke_leases(c: &Client<'_>, leases: &[leases::Lease]) {
+    for leases::Lease { route: l, .. } in leases {
         if let Err(e) = c.call(Method::DELETE, l, None).await {
             eprintln!("roll run: couldn't revoke lease {l} ({e}); it ends with its TTL");
         }
@@ -8657,9 +8794,6 @@ async fn unrenewed(c: &Client<'_>, leases: &[String], command: &str) {
     let which = if named.is_empty() { format!("{} dynamic credential{}", leases.len(), if leases.len() == 1 { "" } else { "s" }) } else { named.join(", ") };
     eprintln!("roll run: {which}: nothing renews a dynamic credential once {command} runs (roll hands over to it), so it stops working when its lease ends. Use --watch to keep it renewed, or link it with a longer ttl");
 }
-
-/// How often `roll run --watch` renews its dynamic credentials' leases.
-const RENEW_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// A watch's waits after failed reads: 1 s doubling up to its interval, each with jitter (between
 /// half and all of it), as the runtime clients' watches back off.
@@ -9158,6 +9292,12 @@ async fn rotators(c: &Client<'_>, cmd: RotatorsCmd, json_out: bool) -> anyhow::R
         }
     }
     Ok(())
+}
+
+/// Seconds as people say them: 30 days, 24 hours.
+fn period(s: u64) -> String {
+    let (n, unit) = if s.is_multiple_of(86_400) { (s / 86_400, "day") } else if s.is_multiple_of(3600) { (s / 3600, "hour") } else if s.is_multiple_of(60) { (s / 60, "minute") } else { (s, "second") };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
 async fn transit_stdin(c: &Client<'_>, name: &str, route: &str, field: &str) -> anyhow::Result<String> {

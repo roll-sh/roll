@@ -9,6 +9,7 @@
 import { getToken, requestSignIn } from "./code-token";
 import { ApiError, codeCall } from "./code-call";
 import { ROLL_API } from "./roll-api";
+import type { WorkPerson } from "./bots-api";
 import { streamSse } from "./sse";
 
 // ── owners and names ──
@@ -23,6 +24,94 @@ export interface Owner {
   url: string | null;
   created_at: number;
   repos_count: number;
+  /** On `GET /owners/{owner}`: landings a day for the last 365 days, oldest first, across the repos the caller reads. */
+  merges_yearly?: number[];
+  /** A person's choice: whether their agent and token usage is on their profile for everyone. */
+  show_usage?: boolean;
+}
+
+/** A count in one repo; `repo` is null for the repos this caller can't read, summed. */
+export interface RepoCount {
+  repo: string | null;
+  count: number;
+}
+
+/** An organisation as a profile names it: only one whose membership the person made public. */
+export interface ProfileOrg {
+  name: string;
+  display_name: string;
+  bio: string | null;
+  repos_count: number;
+  members_count: number;
+}
+
+/** One kind of contribution a day, oldest first, from `start` (a unix day, UTC). */
+export interface ProfileContributions {
+  start: number;
+  landings: number[];
+  agent_landings: number[];
+  changes: number[];
+  reviews: number[];
+}
+
+export interface ProfileTotals {
+  landings: number;
+  agent_landings: number;
+  changes: number;
+  reviews: number;
+}
+
+/** A month (`2026-12`) of contributions by repo. Landings include the ones an agent wrote. */
+export interface ProfileMonth {
+  month: string;
+  landings: RepoCount[];
+  changes: RepoCount[];
+  reviews: RepoCount[];
+}
+
+/** One day by repo (`?day=`); here landings leave out the ones an agent wrote. */
+export interface ProfileDay {
+  day: number;
+  landings: RepoCount[];
+  agent_landings: RepoCount[];
+  changes: RepoCount[];
+  reviews: RepoCount[];
+}
+
+export interface ProfileUsageDay {
+  runs: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+}
+
+/** Agent and token usage, the last 30 days oldest first. `public` false: only its owner is reading it. */
+export interface ProfileUsage {
+  public: boolean;
+  days: ProfileUsageDay[];
+  models: { model: string; tokens: number }[];
+}
+
+/** A person's public profile (`GET /owners/{owner}/profile`): the last 365 days, or one calendar year. */
+export interface OwnerProfile {
+  followers: number;
+  following: number;
+  viewer_follows: boolean;
+  orgs: ProfileOrg[];
+  pins: Repo[];
+  /** A person's: the repos of others they contributed to that the caller reads, the most first (what they can pin besides their own). */
+  contributed?: Repo[];
+  contributions: ProfileContributions;
+  /** The years with a contribution, newest first. */
+  years: number[];
+  totals: ProfileTotals;
+  activity: ProfileMonth[];
+  usage: ProfileUsage | null;
+  /** How many repos they starred (that this caller can read). */
+  stars?: number;
+  /** An organisation's people: how many, and the ones this caller may see (who show their membership). */
+  people?: { count: number; items: Owner[] };
+  day?: ProfileDay | null;
 }
 
 export type NameReason = "taken" | "reserved" | "invalid";
@@ -227,6 +316,8 @@ export interface RepoImport {
 export interface Repo {
   id: string;
   owner: string;
+  /** Whether its owner is a person or an organisation (an organisation's portrait is a rounded square); absent from an older API. */
+  owner_kind?: OwnerKind;
   name: string;
   /** `owner/name` */
   full_name: string;
@@ -256,6 +347,11 @@ export interface Repo {
   /** Path of the README at head, if any. */
   readme: string | null;
   stats: RepoStats;
+  /** How many people starred it, and whether this caller is one of them. */
+  stars_count?: number;
+  viewer_starred?: boolean;
+  /** What it's about, as its owner tagged it: lowercase words, sorted. */
+  topics?: string[];
 }
 
 export type RepoSource =
@@ -280,6 +376,8 @@ export interface RepoSettings {
   land_policy?: LandPolicy;
   required_checks?: string[];
   default_branch?: string;
+  /** Replaces the repo's topics: at most 20, each `a-z0-9-`. */
+  topics?: string[];
 }
 
 export interface Ref {
@@ -880,8 +978,8 @@ export interface PreviewEnvironment {
     head?: string;
     /** Each page that differs (`path` `""`: the first page) and who accepted it at this head; `failed`: a flow's checkpoint waiting because its flow failed there where main's didn't ("step 4: click #pay: nothing matched"). */
     pages?: { path: string; percent: number; by: string | null; unstable?: boolean; failed?: string }[];
-    /** Each of the project's flows replayed at its head; `step` and `why` where it failed (or `why` where roll stopped it); `retried`: how its first try failed on timing, when it was replayed once more ("step 3: its 20 s were up"). */
-    flows?: { name: string; state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky"; step?: number; why?: string; retried?: string }[];
+    /** Each of the project's flows replayed at its head; `step` and `why` where it failed (or `why` where roll stopped it); `retried`: how its first try failed on timing, when it was replayed once more ("step 3: its 20 s were up"); `steady_on_main`: flaky here where main never was, how many of main's runs of its steps there are (none flaky; said, never held). */
+    flows?: { name: string; state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky"; step?: number; why?: string; retried?: string; steady_on_main?: number }[];
   };
   /** The notes left with the preview page's Feedback button that nobody resolved (newest first, a few): untrusted text; `crop_url` a public preview's signed picture of the note's element. */
   notes?: { path: string; note: string; by: string; crop_url?: string }[];
@@ -1074,6 +1172,8 @@ export interface Reviewer {
   name: string;
   /** The review app's id, for apps registered on roll. */
   app: string | null;
+  /** In a review status: an agent reviewer that's one of the repo owner's bots (roll bots). */
+  bot?: { id: string; handle: string };
 }
 
 export type Verdict = "approve" | "request_changes" | "comment";
@@ -1708,8 +1808,18 @@ export interface WorkItem {
   outside?: boolean;
   claimed_by: string | null;
   lease_until: number | null;
+  /** The person who answers for it (roll bots, docs/code/bots.md §2.1); absent from an API without bots. */
+  assignee?: WorkPerson | null;
+  /** The bot that does it, under the assignee; absent from an API without bots. */
+  delegate?: WorkPerson | null;
   /** Change ids. */
   changes: string[];
+  /** The same changes, named; absent from an API without bots. */
+  linked?: { id: string; number: number; title: string; state: ChangeState }[];
+  /** The goal it's part of (roll bots' leads). */
+  parent_id?: string | null;
+  /** What done means for it; [] when none. */
+  acceptance?: { id: string; text: string; check: string | null }[];
   created_at: number;
   updated_at: number;
 }
@@ -1820,6 +1930,12 @@ export interface CodeEvents {
   budget: { budget: { project: string; project_name: string; percent: number; spent_usd_month: number; max_usd_month: number }; dashboard_url: string | null };
   /** Columns of a workspace project's parents its previews masked by default, each said once (roll previews). */
   masking: { masking: { project: string; project_name: string; resources: { resource: string; columns: number }[] }; dashboard_url: string | null };
+  /** A comment on a change or an issue (roll bots): its subject is `{kind, id, repo}`. */
+  comment: { action: "created" | "edited" | "deleted"; comment: { id: string }; subject: { kind: "change" | "work"; id: string; repo: string } };
+  /** A bot's session in the repo moved (roll bots: `SessionSummary` and `Turn` of `bots-api.ts`; a chat's words are empty). */
+  bot: { action: string; bot: { id: string; owner: string; handle: string }; session: { id: string; subject: { kind: string; id: string } }; turn: unknown };
+  /** One of a bot session's requests opened or moved on. */
+  bot_request: { action: "opened" | "answered" | "expired" | "withdrawn"; bot: { id: string; owner: string; handle: string }; session: { id: string; subject: { kind: string; id: string } }; request: { id: string } };
 }
 
 // ── client ──
@@ -1882,8 +1998,19 @@ export function createCodeApi(
     owner: (name: string) => call<Owner & { repos: Repo[] }>("GET", `/v1/code/owners/${enc(name)}`),
     createOwner: (name: string, kind: OwnerKind, display_name?: string) =>
       call<Owner>("POST", "/v1/code/owners", { name, kind, display_name }),
-    updateOwner: (name: string, patch: { display_name?: string; bio?: string; url?: string }) =>
+    updateOwner: (name: string, patch: { display_name?: string; bio?: string; url?: string; show_usage?: boolean }) =>
       call<Owner>("PATCH", `/v1/code/owners/${enc(name)}`, patch),
+    ownerProfile: (name: string, at: { year?: number; day?: number } = {}) =>
+      call<OwnerProfile>("GET", `/v1/code/owners/${enc(name)}/profile${qs(at)}`),
+    follow: (name: string) => call<void>("PUT", `/v1/code/owners/${enc(name)}/follow`),
+    unfollow: (name: string) => call<void>("DELETE", `/v1/code/owners/${enc(name)}/follow`),
+    followers: (name: string) => call<{ items: Owner[] }>("GET", `/v1/code/owners/${enc(name)}/followers`),
+    following: (name: string) => call<{ items: Owner[] }>("GET", `/v1/code/owners/${enc(name)}/following`),
+    setPins: (name: string, repos: string[]) => call<{ pins: Repo[] }>("PUT", `/v1/code/owners/${enc(name)}/pins`, { repos }),
+    starred: (name: string) => call<{ items: Repo[] }>("GET", `/v1/code/owners/${enc(name)}/starred`),
+    star: (repo: string) => call<void>("PUT", `${rp(repo)}/star`),
+    unstar: (repo: string) => call<void>("DELETE", `${rp(repo)}/star`),
+    stargazers: (repo: string) => call<{ items: Owner[] }>("GET", `${rp(repo)}/stargazers`),
 
     repos: (owner?: string) => call<Repo[]>("GET", `/v1/code/repos${qs({ owner })}`),
     repo: (repo: string) => call<Repo>("GET", rp(repo)),
@@ -2154,7 +2281,7 @@ export const isNotFound = (e: unknown) => e instanceof ApiError && e.status === 
 
 export type EventHandlers = { [K in keyof CodeEvents]?: (data: CodeEvents[K]) => void } & { open?: (open: boolean) => void };
 
-const EVENT_KINDS: (keyof CodeEvents)[] = ["landed", "change", "work", "check", "preview", "queue", "review", "thread", "push", "budget", "masking"];
+const EVENT_KINDS: (keyof CodeEvents)[] = ["landed", "change", "work", "check", "preview", "queue", "review", "thread", "push", "budget", "masking", "comment", "bot", "bot_request"];
 
 /** Route one raw event to its handler; unknown kinds and bad JSON are dropped. */
 export function dispatchEvent(handlers: EventHandlers, kind: string, data: string) {

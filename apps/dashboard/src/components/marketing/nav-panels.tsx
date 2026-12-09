@@ -196,7 +196,7 @@ export function MobileSheet({ open, id, onNavigate }: { open: boolean; id: strin
       id={id}
       inert={!open}
       onClick={(e) => (e.target as HTMLElement).closest("a") && onNavigate()}
-      className={`fixed inset-x-0 top-16 bottom-0 z-40 flex flex-col bg-bg transition-[opacity,transform,visibility] duration-200 ease-out-soft motion-reduce:transform-none motion-reduce:transition-none lg:hidden ${
+      className={`fixed inset-x-0 top-16 bottom-0 z-40 flex flex-col bg-bg transition-[opacity,translate,visibility] duration-200 ease-out-soft motion-reduce:translate-none motion-reduce:transition-none lg:hidden ${
         open ? "visible translate-y-0 opacity-100" : "invisible -translate-y-2 opacity-0"
       }`}
     >
@@ -249,7 +249,7 @@ export function MobileSheet({ open, id, onNavigate }: { open: boolean; id: strin
           Sign in
         </Link>
         <Link href="/app" className={`rounded-lg bg-fg py-2.5 text-center text-[14px] font-medium text-bg ${FOCUS}`}>
-          Start rolling
+          Get started
         </Link>
       </div>
     </div>

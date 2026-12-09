@@ -1340,6 +1340,7 @@ static TOOLS: &[Tool] = &[
     t("search_browser_key_usage", "Browser key usage", "One browser key's requests, 429s by reason (key_rate, address_rate, user_rate, concurrency, cluster_ceiling) and other refusals (origin, policy, body_too_large, invalid_key) over window 1h, 24h (default) or 14d, with a derived key's top users and the top refused origins: tells a broken page, a scraper or a limit set too low apart.", "search", "GET", "/v1/search/clusters/{cluster}/browser-keys/{key}/usage", &[req("cluster", "Cluster id or name"), req("key", "Browser key id (from search_list_browser_keys)"), q("window", Ty::Choice(&["1h", "24h", "14d"]), "How far back")]),
     t("search_revoke_browser_key", "Revoke a browser key", "Revoke one of a cluster's browser keys at once: pages shipping it stop getting answers (on a deleted cluster the revoke is applied by its restore).", "search", "DELETE", "/v1/search/clusters/{cluster}/browser-keys/{key}", &[req("cluster", "Cluster id or name"), req("key", "Browser key id (from search_list_browser_keys)")]),
     t("search_create_inference_endpoint", "Create an inference endpoint keyed by a roll secret", "An inference endpoint (embeddings for semantic_text, sparse embeddings, reranking, completion) whose provider's API key comes from a roll secret of the project the cluster is in: roll reads the key as you (reveal on that secret), creates the endpoint with it and keeps it following the secret (a rotated value reaches the endpoint within seconds). The key is never in the call or the answer: config is {service, service_settings (model_id and the like; no api_key), task_settings?, chunking_settings?}, secret is {environment, key, path?, project?}. Services whose key is service_settings.api_key: openai, azureopenai, anthropic, cohere, mistral, voyageai, jinaai, googleaistudio, hugging_face, deepseek (not Bedrock's access keys or Vertex's service account; roll's own E5 needs no endpoint). It needs reveal on that secret allowed, not asked: roll reads it as you again at every rotation, so an approval can't stand in for it. The cluster then calls the provider.", "search", "POST", "/v1/search/clusters/{cluster}/inference/secrets", &[req("cluster", "Cluster id or name"), breq("inference_id", Ty::Str, "The endpoint's id, e.g. my-embeddings"), breq("task_type", Ty::Choice(&["text_embedding", "sparse_embedding", "embedding", "rerank", "completion", "chat_completion"]), "What the endpoint does"), breq("config", Ty::Obj, "{service, service_settings (no api_key), task_settings?, chunking_settings?}"), breq("secret", Ty::Obj, "The roll secret holding the key: {environment, key, path?, project?}")]).open_world(),
+    t("search_link_stream", "Index a roll stream's topic", "Link a topic of one of your roll streams to an index of the cluster: a stream connector reads the topic from its cursor on a schedule and indexes each record's JSON value (its _id partition-offset, or the record's key with id_from: key, where a record without a value deletes its key's document); a value that isn't one JSON object goes to <index>-dead-letter. It needs write on the cluster and read on the stream (a stream or topic you can't read is the same 403 as one that doesn't exist), and reads as you on every page, so losing read on the stream stops it. Its first sync starts at once. A sleeping cluster is woken when the topic has records past the cursor. The answer is the connector (as GET _connector/{id}); its jobs are in _connector/_sync_job.", "search", "POST", "/v1/search/clusters/{cluster}/connectors/roll-stream", &[req("cluster", "Cluster id or name"), breq("stream", Ty::Str, "The stream, by id or name"), breq("topic", Ty::Str, "The topic"), b("index_name", Ty::Str, "The index (made when missing; content-<topic> by default, and it must start with content-)"), b("id", Ty::Str, "The connector's id (letters, digits, - and _; generated when absent)"), b("name", Ty::Str, "The connector's name"), b("start", Ty::Choice(&["earliest", "latest"]), "Where a new link starts: earliest (default) or latest"), b("id_from", Ty::Choice(&["offset", "key"]), "offset (default: one document per record) or key (one per key, its latest record)"), b("interval", Ty::Str, "How often it reads while the cluster is loaded, a Quartz cron (every minute by default: 0 * * * * ?)")]),
     t("search_list_inference_secrets", "Inference endpoints keyed by a roll secret", "A cluster's inference endpoints whose API key comes from a roll secret, with the project and key each follows (a rotated value reaches the endpoint within seconds; never the value), and the projects whose secrets it could use.", "search", "GET", "/v1/search/clusters/{cluster}/inference/secrets", &[req("cluster", "Cluster id or name")]),
     t("search_branch_cluster", "Branch a search cluster", "A copy-on-write branch of a cluster, now or at a time within its history.", "search", "POST", "/v1/search/clusters/{cluster}/branches", &[req("cluster", "Cluster id or name"), breq("name", Ty::Str, "Branch name"), b("at", Ty::Int, "Unix seconds")]),
     t("search_reset_branch", "Reset a search cluster in place", "Put a search cluster's indices, data streams and their aliases back, in place, to a moment inside its history window (at, Unix seconds: undoes a bad _delete_by_query or migration) or to a copy of it (from: the undo copy a reset to a moment kept, or a branch of it made without at, with search_branch_cluster). Its id, name, URL, password, users, API keys, roles and settings stay as they are now, so a key made since keeps working; whatever was written after the moment or the copy is gone from it. A reset with at keeps what the cluster held as an undo copy (the answer's undo: {id, name, expires_at}; reset from it to undo; it is deleted at expires_at unless updated with expires_at null). Open scrolls and points in time are dropped. Read the answer's reset, not just the status: applied (200, with the cluster); dropped (409, final: the cluster was written meanwhile and stays as it was); pending (503, recorded and applied on its next load: don't send it again). Any other 409, 503 or 5xx: send it again, it converges. 400 and 404 are final.", "search", "POST", "/v1/search/clusters/{cluster}/reset", &[req("cluster", "The cluster's id or name"), b("at", Ty::Int, "Unix seconds inside its history window (history_window_s back)"), b("from", Ty::Str, "Or the copy to put back: its id or name")]).destructive(),
@@ -1499,9 +1500,9 @@ static TOOLS: &[Tool] = &[
     t("secrets_set_required", "Set the keys every environment needs", "The keys every standard environment of a project must define, replacing the list: [{key, path, comment, type?, pattern?, owner?, password?}] (password: how a generated value is made).", "secrets", "PUT", "/v1/secrets/projects/{project}/required", &[SECRET_PROJECT, P { name: "required", ty: Ty::Arr, at: At::RawJson, required: true, desc: "[{key, path, comment, type?, pattern?, owner?, password?}]" }]),
     t("secrets_apply_changes", "Change several keys at once", "Set and delete several keys of a folder in one change (one entry in the history): ops [{op: set, key, value?, comment?, tags?, link?, if_version?} | {op: delete, key, if_version?, retire_now?} | {op: move, key, to, path?, if_version?, replace?}]; a move takes a shared key to another folder on the server, value and history along (a sensitive key's too). if_seq refuses it when the environment changed since. A protected environment refuses it (409 approval_required): propose it there with secrets_propose.", "secrets", "POST", "/v1/secrets/projects/{project}/environments/{env}/changes", &[SECRET_PROJECT, ENV, b("path", Ty::Str, "Folder"), b("message", Ty::Str, "Why"), breq("ops", Ty::Arr, "The set, delete and move operations"), b("if_seq", Ty::Int, "Only if the environment's last change is this")]).destructive(),
     t("secrets_revoke_share", "Revoke a share link", "Revoke one of a project's one-off share links at once (secrets_list_shares lists them): it opens nothing after. Only the person who made it (from any of their sessions and tokens) or an admin of the project may; anyone else gets 403.", "secrets", "DELETE", "/v1/secrets/projects/{project}/shares/{id}", &[SECRET_PROJECT, req("id", "Share id")]),
-    t("secrets_create_transit_key", "Make a transit key", "A key roll keeps to encrypt and sign for an app (secrets_transit_encrypt, secrets_transit_sign and the like), whose material never leaves roll. Bringing your own material is a person's (no tool).", "secrets", "POST", "/v1/secrets/projects/{project}/transit", &[SECRET_PROJECT, breq("name", Ty::Str, "Key name")]),
+    t("secrets_create_transit_key", "Make a transit key", "A key roll keeps to encrypt and sign for an app (secrets_transit_encrypt, secrets_transit_sign and the like), whose material never leaves roll. type: aes256-gcm96 (the default: encrypts, signs Ed25519, HMACs), rsa-2048, rsa-3072 or rsa-4096 (signs RS256/PS256, encrypts with OAEP) or ecdsa-p256 (signs ES256). Bringing your own material is a person's (no tool).", "secrets", "POST", "/v1/secrets/projects/{project}/transit", &[SECRET_PROJECT, breq("name", Ty::Str, "Key name"), b("type", Ty::Choice(&["aes256-gcm96", "rsa-2048", "rsa-3072", "rsa-4096", "ecdsa-p256"]), "The key's type (aes256-gcm96 by default)"), b("auto_rotate_period", Ty::Str, "Rotate on a schedule: 24h, 30d… (an hour at least), or seconds")]),
     t("secrets_rotate_transit_key", "Rotate a transit key", "A new version of a transit key, made by roll: new ciphertexts use it, old ones still decrypt until min_decrypt_version moves past them.", "secrets", "POST", "/v1/secrets/projects/{project}/transit/{name}/rotate", &[SECRET_PROJECT, req("name", "Key name")]).undoable().bodiless(),
-    t("secrets_update_transit_key", "Set a transit key's oldest version", "Stop older versions of a transit key from decrypting: min_decrypt_version is the oldest that still does (ciphertexts made with older ones stop opening).", "secrets", "PATCH", "/v1/secrets/projects/{project}/transit/{name}", &[SECRET_PROJECT, req("name", "Key name"), breq("min_decrypt_version", Ty::Int, "The oldest version that still decrypts")]).destructive(),
+    t("secrets_update_transit_key", "Set a transit key's oldest version or schedule", "Stop older versions of a transit key from decrypting (min_decrypt_version: the oldest that still does; ciphertexts made with older ones stop opening), or rotate it on a schedule (auto_rotate_period: 24h, 30d…, an hour at least; 0 turns it off).", "secrets", "PATCH", "/v1/secrets/projects/{project}/transit/{name}", &[SECRET_PROJECT, req("name", "Key name"), b("min_decrypt_version", Ty::Int, "The oldest version that still decrypts"), b("auto_rotate_period", Ty::Str, "24h, 30d… or seconds; 0 turns it off")]).destructive(),
     t("secrets_backup_schedule", "A project's backup schedule", "Where and how often a project's values are saved as a sealed copy (to a recipient key, in one of its buckets): bucket, every_hours, keep, next and last run, last error. Setting or stopping it is a person's.", "secrets", "GET", "/v1/secrets/projects/{project}/backup/schedule", &[SECRET_PROJECT]),
     t("secrets_list", "List secrets", "Secret names and metadata in an environment (never values).", "secrets", "GET", "/v1/secrets/projects/{project}/environments/{env}/secrets", &[SECRET_PROJECT, ENV, q("path", Ty::Str, "Folder, e.g. /api")]),
     t("secrets_get", "Get a secret's metadata", "One secret's metadata in an environment: its type (shared or a person's own), version, link, tags, comment, where it comes from (its own, imported, a base), what it references and who changed it last (never its value: secrets_reveal reads that).", "secrets", "GET", "/v1/secrets/projects/{project}/environments/{env}/secrets/{name}", &[SECRET_PROJECT, ENV, req("name", "Secret name"), q("path", Ty::Str, "Folder"), q("type", Ty::Choice(&["shared", "personal"]), "shared (default); personal: your own override")]),
@@ -1555,8 +1556,8 @@ static TOOLS: &[Tool] = &[
     t("secrets_propose", "Propose a change", "Propose changes to an environment for another person to review and apply (not the one who connected this agent: their approval doesn't count for what it proposes; an admin can apply it with bypass, audited): ops [{op: set, key, value?, if_version?} or {op: delete, key, if_version?}]; if_version keeps each op from applying over a change made meanwhile. The way to change a protected environment.", "secrets", "POST", "/v1/secrets/projects/{project}/environments/{env}/requests", &[SECRET_PROJECT, ENV, breq("ops", Ty::Arr, "[{op: set|delete, key, value?, comment?, if_version?}]"), b("message", Ty::Str, "Why"), b("path", Ty::Str, "Folder"), b("if_seq", Ty::Int, "Only if the environment's last change is still this one (seq; a 409 otherwise)")]),
     t("secrets_transit_encrypt", "Encrypt with a key", "Encrypt with one of a project's encryption keys; the key never leaves roll. plaintext is base64. Returns ciphertext (roll:v<n>:…) to store.", "secrets", "POST", "/v1/secrets/projects/{project}/transit/{name}/encrypt", &[SECRET_PROJECT, req("name", "Encryption key name"), breq("plaintext", Ty::Str, "Base64"), b("context", Ty::Str, "Base64 context, if the key derives per context")]),
     t("secrets_transit_decrypt", "Decrypt with a key", "Decrypt a ciphertext (roll:v<n>:…, or vault:v<n>:… for a key brought from Vault). Returns plaintext as base64. Audited.", "secrets", "POST", "/v1/secrets/projects/{project}/transit/{name}/decrypt", &[SECRET_PROJECT, req("name", "Encryption key name"), breq("ciphertext", Ty::Str, "roll:v<n>:…"), b("context", Ty::Str, "Base64 context")]),
-    t("secrets_transit_sign", "Sign with a key", "An Ed25519 signature over input's raw bytes, by a project's signing key. input is base64. Returns signature (roll:v<n>:…).", "secrets", "POST", "/v1/secrets/projects/{project}/transit/{name}/sign", &[SECRET_PROJECT, req("name", "Signing key name"), breq("input", Ty::Str, "Base64")]),
-    t("secrets_transit_verify", "Verify a signature", "Whether signature (roll:v<n>:…) is the key's over input (base64): valid true or false; a retired version is false.", "secrets", "POST", "/v1/secrets/projects/{project}/transit/{name}/verify", &[SECRET_PROJECT, req("name", "Signing key name"), breq("input", Ty::Str, "Base64"), breq("signature", Ty::Str, "roll:v<n>:…")]),
+    t("secrets_transit_sign", "Sign with a key", "A signature over input's raw bytes by a project's key: Ed25519 for an aes256-gcm96 key, RSA (PSS by default, or pkcs1v15) or ECDSA P-256 (DER by default, or jws: r‖s) by the key's type. input is base64. Returns signature (roll:v<n>:<base64url>).", "secrets", "POST", "/v1/secrets/projects/{project}/transit/{name}/sign", &[SECRET_PROJECT, req("name", "Signing key name"), breq("input", Ty::Str, "Base64"), b("hash_algorithm", Ty::Str, "sha2-256 (default), sha2-384, sha2-512: RSA"), b("signature_algorithm", Ty::Str, "pss (default) or pkcs1v15: RSA"), b("marshaling_algorithm", Ty::Str, "asn1 (default) or jws: ECDSA")]),
+    t("secrets_transit_verify", "Verify a signature", "Whether signature (roll:v<n>:…) is the key's over input (base64): valid true or false; a retired version is false. RSA and ECDSA keys take the options it was signed with.", "secrets", "POST", "/v1/secrets/projects/{project}/transit/{name}/verify", &[SECRET_PROJECT, req("name", "Signing key name"), breq("input", Ty::Str, "Base64"), breq("signature", Ty::Str, "roll:v<n>:…"), b("hash_algorithm", Ty::Str, "As signed: RSA"), b("signature_algorithm", Ty::Str, "As signed: RSA"), b("marshaling_algorithm", Ty::Str, "As signed: ECDSA")]),
     t("secrets_transit_public_key", "A signing key's public key", "Each version's public key (raw base64, PEM and JWK), for checking signatures outside roll.", "secrets", "GET", "/v1/secrets/projects/{project}/transit/{name}/public", &[SECRET_PROJECT, req("name", "Signing key name")]),
     t("secrets_list_transit_keys", "List encryption keys", "A project's encryption and signing keys: names, kinds, versions and dates (never key material).", "secrets", "GET", "/v1/secrets/projects/{project}/transit", &[SECRET_PROJECT]),
     t("secrets_transit_rewrap", "Rewrap a ciphertext", "Re-encrypt a ciphertext under the key's newest version, without the plaintext leaving roll (after a rotation).", "secrets", "POST", "/v1/secrets/projects/{project}/transit/{name}/rewrap", &[SECRET_PROJECT, req("name", "Encryption key name"), breq("ciphertext", Ty::Str, "roll:v<n>:…"), b("context", Ty::Str, "Base64, as given when encrypting")]),
@@ -1880,7 +1881,7 @@ static TOOLS: &[Tool] = &[
     t("apps_check_screenshot", "A browser check's failure, as it looked", "The page as it looked when an environment's browser check last failed (its check_states' failure_at says one is kept), as an image you can look at: for when the check's error doesn't show what broke. 404 when none is kept.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/checks/{check}/screenshot", &[SERVICE, ENV, req("check", "The browser check's name")]),
     t("apps_set_error_state", "Resolve, mute or reopen an error", "Triage an error group (its fingerprint from apps_errors): resolved goes quiet until it's seen again, which reopens it as a regression naming the deploy it came back in; muted stays quiet; open reopens it.", "apps", "PATCH", "/v1/apps/services/{service}/environments/{env}/errors/{fingerprint}", &[SERVICE, ENV, req("fingerprint", "The error group's fingerprint"), breq("state", Ty::Choice(&["open", "resolved", "muted"]), "The error's new state")]),
     t("apps_rotate_config", "Rotate the runtime config's address", "Give an environment's runtime config a new read token (a leaked ROLL_CONFIG_URL): the old address reads until a deploy made after the rotation is live, so redeploy to finish it. 409 while the last rotation's old address still reads.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/config/rotate", &[SERVICE, ENV]).destructive(),
-    t("apps_rotate_template", "Rotate a template database's password", "Give a MySQL, MongoDB or RabbitMQ service made from a template a new password for the user its links hand out (a leaked DATABASE_URL, MONGODB_URL or AMQP_URL; RDS's in-place rotation): changed in the running server (MySQL keeps both passwords meanwhile; MongoDB and RabbitMQ make a second user, app and app_2 in turn), stored sealed, and every service that links it in the environment redeployed with it. The old one is revoked once nothing that linked it before runs. 409 while the last rotation's old password still waits, when nothing runs, or when the server refused (nothing changed); 403 when the token may not redeploy a linked service; 202 while a redeploy is still going. A MongoDB service made before it had an app user gets one, and links stop getting root.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/template/rotate", &[SERVICE, ENV]).destructive(),
+    t("apps_rotate_template", "Rotate a template database's password", "Give a MySQL, MongoDB or RabbitMQ service made from a template a new password for the user its links hand out (a leaked DATABASE_URL, MONGODB_URL or AMQP_URL; RDS's in-place rotation): changed in the running server (MySQL keeps both passwords meanwhile; MongoDB and RabbitMQ make a second user and take turns between the two), stored sealed, and every service that links it in the environment redeployed with it. The old one is revoked once nothing that linked it before runs. 409 while the last rotation's old password still waits, when nothing runs, or when the server refused (nothing changed); 403 when the token may not redeploy a linked service; 202 while a redeploy is still going. A MongoDB or RabbitMQ service made before it had an app user gets one, and links stop getting the administrator.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/template/rotate", &[SERVICE, ENV]).destructive(),
     t("apps_traces", "Traces of slow requests", "An environment's recent traces (traces on), newest first, at most 100: each one's root span, service, duration, span count and whether any span failed; min_ms keeps the slow ones. apps_get_trace has one's spans.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/traces", &[SERVICE, ENV, q("minutes", Ty::Int, "How far back (default 60)"), q("min_ms", Ty::Int, "Only traces at least this slow")]),
     t("apps_get_trace", "Get a trace", "One trace by its id (from apps_traces): its spans in start order, from the last week.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/traces/{trace}", &[SERVICE, ENV, req("trace", "Trace id")]),
     t("apps_profiles", "Where the CPU or memory goes", "An environment's merged profile (run.profiling on) over the last minutes (default 60) as a flamegraph: a tree from root of {name, self, total, children}, the largest frames first (1,000 named, the rest folded into other), in CPU nanoseconds or bytes in use, with the deployments it has profiles of. Read it for why a service is slow or growing; deployment compares one.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/profiles", &[SERVICE, ENV, q("type", Ty::Choice(&["cpu", "heap"]), "cpu (default) or heap"), q("minutes", Ty::Int, "How far back, 5-10080 (default 60)"), q("deployment", Ty::Str, "Only this deployment's profiles")]),
@@ -2167,7 +2168,74 @@ static TOOLS: &[Tool] = &[
     t("previews_list_flows", "A project's flows", "The project's flows: steps a team member took on a preview (clicks, typing, keys, scrolls), made from their session's replay and replayed by every screenshot run, each checkpoint a page of the visual review (flow:<name>.<n>). Each with its page, steps (a typed step's value null when nobody gave one: the replay stops there; {set: true} when one was given, which only the project's admins read), who made and changed it, its version and its last run (where each checkpoint stopped); and the latest makes, changes and deletes. Making and editing them is a person's, in the dashboard.", "previews", "GET", "/v1/previews/projects/{project}/flows", &[req("project", "Workspace project")]),
     t("previews_delete_hook", "Delete a deploy hook", "Delete one of a project's preview deploy hooks: its URL stops working.", "previews", "DELETE", "/v1/previews/projects/{project}/hooks/{hook}", &[req("project", "Workspace project"), req("hook", "Hook id")]).destructive(),
     t("previews_delete", "Delete a preview", "Tear a preview down with its branches.", "previews", "DELETE", "/v1/previews/{id}", &[req("id", "Preview id")]),
+    // roll packages (docs/packages/http-api.md): an OCI registry under roll code's owners. Pushing
+    // and pulling are the registry's (docker, helm, oras), never a tool.
+    t("packages_owner", "An owner's packages at a glance", "An owner's registry: how many packages it has, the registry host to push to (`<host>/<owner>/<name>`), and the bytes it stores (for its managers).", "packages", "GET", "/v1/packages/owners/{owner}", &[PKG_OWNER]),
+    t(
+        "packages_list",
+        "List an owner's packages",
+        "The packages of an owner you can read, newest change first: name, kind, visibility, linked repo, latest tags, pulls and size. deleted=true lists the trash instead (managers), which packages_restore brings back within 7 days.",
+        "packages",
+        "GET",
+        "/v1/packages/owners/{owner}/packages",
+        &[
+            PKG_OWNER,
+            q("q", Ty::Str, "Only packages whose name or description holds this"),
+            q("kind", Ty::Choice(&["container", "helm", "wasm", "artifact"]), "Only packages of this kind"),
+            q("visibility", Ty::Choice(&["public", "private"]), "Only public or only private packages"),
+            q("sort", Ty::Choice(&["updated", "name", "pulls"]), "Order: updated (default), name or pulls"),
+            q("deleted", Ty::Bool, "The trash instead (managers only)"),
+            q("limit", Ty::Int, "At most this many (1-200, default 50)"),
+            q("after", Ty::Str, "The X-Roll-Next-After of the previous page"),
+        ],
+    ),
+    t("packages_get", "Get a package", "A package: its kind, visibility (and whether it follows its linked repo's), description, tags, versions, pulls, size, retention, the pull command and what the caller may do.", "packages", "GET", "/v1/packages/owners/{owner}/packages/{name}", &[PKG_OWNER, PKG_NAME]),
+    t(
+        "packages_list_versions",
+        "List a package's versions",
+        "A package's versions (manifests pushed as themselves), newest push first: digest, tags, platforms, size, who pushed it and pulls. An index's children and referrers (signatures, SBOMs) are under their version, never versions.",
+        "packages",
+        "GET",
+        "/v1/packages/owners/{owner}/packages/{name}/versions",
+        &[
+            PKG_OWNER,
+            PKG_NAME,
+            q("tagged", Ty::Bool, "true: only tagged versions; false: only untagged ones"),
+            q("kind", Ty::Choice(&["container", "helm", "wasm", "artifact"]), "Only versions of this kind"),
+            q("limit", Ty::Int, "At most this many (1-200, default 50)"),
+            q("after", Ty::Str, "The X-Roll-Next-After of the previous page"),
+        ],
+    ),
+    t("packages_get_version", "Get a package version", "One manifest of a package (a child of an index too): its media type, config, layers or children, platforms, annotations, referrers, tags and the pull command.", "packages", "GET", "/v1/packages/owners/{owner}/packages/{name}/versions/{digest}", &[PKG_OWNER, PKG_NAME, PKG_DIGEST]),
+    t("packages_delete_version", "Delete a package version", "Delete a manifest and its tags: a pull by its digest or those tags fails from then on. Its layers go once nothing else uses them. Can't be undone.", "packages", "DELETE", "/v1/packages/owners/{owner}/packages/{name}/versions/{digest}", &[PKG_OWNER, PKG_NAME, PKG_DIGEST]).destructive(),
+    t(
+        "packages_list_tags",
+        "List a package's tags",
+        "A package's tags by name: the digest each points at, when it last moved and who moved it.",
+        "packages",
+        "GET",
+        "/v1/packages/owners/{owner}/packages/{name}/tags",
+        &[PKG_OWNER, PKG_NAME, q("limit", Ty::Int, "At most this many (1-200, default 50)"), q("after", Ty::Str, "The last tag of the previous page")],
+    ),
+    t("packages_untag", "Remove a tag", "Remove one tag from a package; the version it pointed at stays (retention may delete it later once it's untagged).", "packages", "DELETE", "/v1/packages/owners/{owner}/packages/{name}/tags/{tag}", &[PKG_OWNER, PKG_NAME, req("tag", "The tag")]),
+    t("packages_pulls", "A package's pulls", "Pulls of a package a day, for the last days, and by version.", "packages", "GET", "/v1/packages/owners/{owner}/packages/{name}/pulls", &[PKG_OWNER, PKG_NAME, q("days", Ty::Int, "Days back (1-365, default 30)")]),
+    t(
+        "packages_set_retention",
+        "Set a package's retention",
+        "Delete untagged versions older than some days (a version a kept one needs, its children and referrers, stays); clear it to keep every version.",
+        "packages",
+        "PUT",
+        "/v1/packages/owners/{owner}/packages/{name}/retention",
+        &[PKG_OWNER, PKG_NAME, bnull("untagged_days", Ty::Int, "Days an untagged version is kept (1-3650); clear it to keep every version")],
+    ),
+    t("packages_restore", "Restore a deleted package", "Bring a package back from the trash (7 days after its delete), with its versions and tags.", "packages", "POST", "/v1/packages/owners/{owner}/packages/{name}/restore", &[PKG_OWNER, PKG_NAME]).undoable(),
+    t("packages_for_repo", "A repo's packages", "The packages linked to a roll code repo that you can read (at most 100).", "packages", "GET", "/v1/packages/repos/{owner}/{repo}", &[req("owner", "The repo's owner"), req("repo", "The repo's name")]),
 ];
+
+/// A package's owner and name (`acme/shop/web` is owner `acme`, name `shop/web`).
+const PKG_OWNER: P = req("owner", "The package's owner: a person's handle or an org's name");
+const PKG_NAME: P = req("name", "The package's name after its owner (`shop/web` for acme/shop/web); slashes are fine");
+const PKG_DIGEST: P = req("digest", "A version's digest (sha256:…)");
 
 /// Read-only tools whose answer is what customers stored or what their code and visitors wrote
 /// (rows, values, objects, documents, messages and payloads, logs and error samples, pages, mail and
@@ -2266,6 +2334,14 @@ mod tests {
             let exchanges = quoted(include_str!("../../mq-core/src/exchange.rs"), "fn name(", "\n    }\n", "=> \"");
             // `any` matches every task in a lookup; an endpoint is made for one.
             let tasks = quoted(include_str!("../../search-es/src/xpack/inference/mod.rs"), "pub fn name(self)", "\n    }\n", "=> \"").into_iter().filter(|t| t != "any").collect();
+            // `search_link_stream`'s, as roll search's link takes them.
+            let stream_list = |name: &str| -> Vec<String> {
+                let src = include_str!("../../search-control/src/streams.rs");
+                let list = src.split(&format!("pub const {name}")).nth(1).and_then(|r| r.split("];").next()).unwrap_or_else(|| panic!("{name} moved"));
+                let mut v: Vec<String> = list.split('"').skip(1).step_by(2).map(str::to_string).collect();
+                v.sort();
+                v
+            };
             let roles: Vec<String> = roll_auth::roles::Role::ALL.iter().map(|r| r.as_str().to_string()).collect();
             let actions: Vec<String> = roll_auth::scope::Action::ALL.iter().map(|a| a.as_str().to_string()).collect();
             let sets: Vec<(&str, &str, Vec<String>)> = vec![
@@ -2283,6 +2359,8 @@ mod tests {
                 ("previews_project_notes", "state", noted),
                 ("queues_declare_exchange", "type", exchanges),
                 ("search_create_inference_endpoint", "task_type", tasks),
+                ("search_link_stream", "start", stream_list("STARTS")),
+                ("search_link_stream", "id_from", stream_list("ID_FROM")),
                 ("workspace_invite_member", "role", roles.clone()),
                 ("workspace_set_member_role", "role", roles.clone()),
                 ("workspace_set_group_role", "role", roles.into_iter().filter(|r| r != "owner").collect()),
@@ -2339,6 +2417,7 @@ mod tests {
                 ("secrets_versions", "type", types.clone()),
                 ("secrets_version_value", "type", types),
                 ("secrets_list_requests", "state", list(between(include_str!("../../roll-secrets/src/requests.rs"), "const STATES", "];"))),
+                ("secrets_create_transit_key", "type", after(between(include_str!("../../roll-secrets/src/transit_asym.rs"), "pub enum KeyType {", "\n}\n"), "rename = \"")),
                 ("apps_rollout", "action", variants(between(include_str!("../../apps-control/src/model.rs"), "pub enum RolloutAction {", "}"))),
                 ("apps_set_error_state", "state", variants(between(include_str!("../../apps-control/src/errors.rs"), "pub enum Lifecycle {", "}"))),
                 ("apps_logs", "stream", variants(between(include_str!("../../apps-control/src/logs.rs"), "pub enum Stream {", "}"))),
@@ -2355,6 +2434,10 @@ mod tests {
                 ("apps_deploy_vulnerabilities", "severity", severity),
                 ("storage_presign", "method", after(between(include_str!("../../s3-control/src/control.rs"), "pub fn presign(", "\n    }\n"), "!= \"")),
                 ("previews_screenshot", "diff", list(between(include_str!("../../roll-previews/src/api.rs"), "Some(d @ (", "))"))),
+                ("packages_list", "kind", list(between(include_str!("../../packages-control/src/api.rs"), "pub const KINDS", "];"))),
+                ("packages_list_versions", "kind", list(between(include_str!("../../packages-control/src/api.rs"), "pub const KINDS", "];"))),
+                ("packages_list", "visibility", list(between(include_str!("../../packages-control/src/api.rs"), "pub const VISIBILITIES", "];"))),
+                ("packages_list", "sort", list(between(include_str!("../../packages-control/src/api.rs"), "pub const SORTS", "];"))),
             ];
             let sets: Vec<(&str, &str, Vec<String>)> = sets.into_iter().chain(more).collect();
             let mut covered = std::collections::BTreeSet::new();
@@ -2791,6 +2874,7 @@ mod tests {
             (include_str!("../../../docs/search/README.md"), ""),
             (include_str!("../../../docs/nosql/contracts.md"), ""),
             (include_str!("../../../docs/storage/architecture.md"), ""),
+            (include_str!("../../../docs/packages/http-api.md"), ""),
         ];
         let norm = |p: &str| p.split('?').next().unwrap_or("").split('/').map(|s| if s.starts_with('{') { "{}" } else { s }).collect::<Vec<_>>().join("/").trim_end_matches('/').to_string();
         let listed: Vec<(String, String, String)> = include_str!("no-field.txt")

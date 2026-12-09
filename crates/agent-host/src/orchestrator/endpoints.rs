@@ -49,6 +49,33 @@ impl Host {
         }
     }
 
+    /// A bot turn's provider config on the org's pool (docs/code/bots.md §6.3): the daemon's
+    /// config and the machine's settings for the provider, with the pool as its `cliproxy`
+    /// endpoint and none of the machine's own endpoints. Opens the pool's client key (sealed to
+    /// this daemon for this home); the error never holds it.
+    pub(crate) fn pool_use(&self, id: &ProviderId, pool: &agent_proto::BotPool) -> Res<ProviderConfig> {
+        let provider = self.provider(id)?;
+        if !matches!(id.as_str(), "claude" | "codex") {
+            return Err(Fail::Invalid(format!("the org's pool serves Claude and Codex, not {}", provider.name())));
+        }
+        let spec = EndpointSpec {
+            id: "roll-pool".into(),
+            name: "the org's pool".into(),
+            kind: agent_proto::EndpointKind::Cliproxy,
+            base_url: pool.base_url.clone(),
+            providers: vec![id.clone()],
+            url_env: None,
+            key_env: None,
+            key_ref: None,
+            fallback: false,
+        }
+        .check()
+        .map_err(Fail::Invalid)?;
+        let key = self.seal.open_with(&agent_proto::pool::client_context(&pool.client), &pool.sealed).map_err(|_| Fail::Invalid("the pool's client key wasn't sealed to this machine".into()))?;
+        let using = provider.endpoint_use(&spec, Some(key.expose())).map_err(Fail::Invalid)?;
+        Ok(using.apply(self.own_provider_config(id)))
+    }
+
     /// The endpoint a provider uses, for what `hello` says about it.
     pub(crate) fn endpoint_of(&self, id: &ProviderId) -> Option<EndpointInfo> {
         self.endpoints.lock().unwrap().iter().find(|l| l.stored.spec.serves(id)).map(Live::info)

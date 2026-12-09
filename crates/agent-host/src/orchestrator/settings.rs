@@ -45,6 +45,11 @@ impl Host {
         self.with_endpoint(id, cfg)
     }
 
+    /// [`Host::provider_config`] without the machine's endpoints.
+    pub(crate) fn own_provider_config(&self, id: &ProviderId) -> ProviderConfig {
+        merged(self.base_config(id), &self.settings.lock().unwrap().provider(id))
+    }
+
     /// A provider new work may use: on this machine and not turned off in its settings.
     pub(crate) fn offered(&self, id: &ProviderId) -> Res<Arc<dyn Provider>> {
         let provider = self.provider(id)?;

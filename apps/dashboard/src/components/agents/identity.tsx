@@ -117,7 +117,7 @@ export function ColorPicker({ value, auto, onChange, label = "Colour" }: { value
         title={title}
         onClick={() => onChange(c)}
         style={tint(shown)}
-        className={`relative grid size-6 place-items-center rounded-full transition-[box-shadow,transform] duration-150 ease-out active:scale-[0.94] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent/70 ${
+        className={`relative grid size-6 place-items-center rounded-full transition-[box-shadow,scale] duration-150 ease-out active:scale-[0.94] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent/70 ${
           on ? "shadow-[0_0_0_2px_var(--sheet),0_0_0_3.5px_var(--tint)]" : "hover:shadow-[0_0_0_2px_var(--sheet),0_0_0_3px_var(--line-3)]"
         }`}
       >

@@ -1,12 +1,12 @@
 //! When roll can't be reached, work on a connected repo isn't lost (docs/code/architecture.md,
-//! "When roll is down"): `roll code land` and `roll code change create` push their files to a new
+//! "When roll is down"): `roll land -R` and `roll change create` push their files to a new
 //! branch on the repo's host and open a pull request (merge request) there, with the user's own
 //! credentials on this machine: for GitHub `agent_host::github` (`GH_TOKEN`/`GITHUB_TOKEN`,
 //! `gh auth token`, or git's credential helper), for GitLab, Bitbucket, Gitea and Azure DevOps
 //! [`super::host_login`] (`glab`'s or `tea`'s token, or git's credential helper). The credentials
 //! go to the host only: never to roll, never to disk, never to a log. What was meant (land it, or
 //! just open the change) is recorded in `<config>/roll/code/queued.json`; the next `roll code`
-//! command that reaches roll finds the merge request's change (roll ingests it by webhook or
+//! command or source-control verb that reaches roll finds the merge request's change (roll ingests it by webhook or
 //! reconcile) and replays it: a land goes through roll's rules (on a queue repo, the merge
 //! queue). The default branch stays roll's: nothing is ever pushed to it from here.
 //!
@@ -139,7 +139,7 @@ pub(super) struct Intent {
     pub branch: String,
     pub pr: u64,
     pub url: String,
-    /// Land it once it's a change (`roll code land`); otherwise opening the change was all.
+    /// Land it once it's a change (`roll land -R`); otherwise opening the change was all.
     pub land: bool,
     pub title: String,
     pub created_at: i64,
@@ -237,7 +237,7 @@ pub(super) async fn queue(c: &Client<'_>, json_out: bool, spec: &Spec, land: boo
     let message = body.get("message").and_then(Value::as_str).unwrap_or(title).to_string();
     let pr_body = |commit: &str| {
         format!(
-            "roll ({}) was unreachable, so `roll code` queued this here. It lands through roll once roll is back{}.\n\nCommit {commit}.",
+            "roll ({}) was unreachable, so the roll CLI queued this here. It lands through roll once roll is back{}.\n\nCommit {commit}.",
             c.api.base,
             if land { "" } else { " and someone lands it" }
         )

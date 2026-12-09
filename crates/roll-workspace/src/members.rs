@@ -270,7 +270,7 @@ pub struct MemberEvent {
     /// and project a group change may have narrowed or cut off (`subject`), made from the group's
     /// event after its write. An org's (docs/orgs.md) are `org.create`, `org.update`, `org.rename`,
     /// `org.delete`, `org.invite`, `org.invite_revoke`, `org.accept`, `org.decline`, `org.role`,
-    /// `org.remove`, `org.leave`, and `org.lost` (as `group.lost`: the org and its projects, for a
+    /// `org.visibility`, `org.remove`, `org.leave`, and `org.lost` (as `group.lost`: the org and its projects, for a
     /// person removed, gone or demoted), with the org's id as `project`; and `project.transfer`.
     pub action: String,
     pub project: String,

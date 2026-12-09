@@ -28,13 +28,13 @@ describe("roll code on a thread", () => {
     const h = agentsHarness({ reply, entities: [mirrored("project", inRepo, 1), mirrored("thread", t, 2)], follow: ["thr_1"], ctx: { services: fakeServices() } });
     renderAgents(<Conversation thread={t} machine={machine()} />, h);
     await userEvent.click(screen.getByRole("button", { name: "More" }));
-    await userEvent.click(await screen.findByRole("menuitem", { name: "Publish as a change" }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Open a pull request" }));
     const form = screen.getByRole("form", { name: "Publish" });
     await userEvent.click(within(form).getByRole("switch", { name: "and land" }));
     await userEvent.click(within(form).getByRole("button", { name: "Publish" }));
     const done = await screen.findByRole("status", { name: "Published" });
     expect(h.command).toHaveBeenLastCalledWith("mch_1", expect.any(String), { type: "thread.publish", thread: "thr_1", message: "Fix the flaky queue test", land: true });
-    expect(within(done).getByRole("link", { name: /change #42/ })).toHaveAttribute("href", "/acme/roll/changes/42");
+    expect(within(done).getByRole("link", { name: /pull request #42/ })).toHaveAttribute("href", "/acme/roll/changes/42");
     expect(within(done).getByRole("list", { name: "Blockers" })).toHaveTextContent("check `test` hasn't passed");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
@@ -54,21 +54,21 @@ describe("roll code on a thread", () => {
     expect(h.command).toHaveBeenLastCalledWith("mch_1", expect.any(String), { type: "thread.publish", thread: "thr_1", message: "Fix the flaky queue test", land: false });
   });
 
-  it("claims the next work item of the project's repo, or the one named", async () => {
+  it("claims the next issue of the project's repo, or the one named", async () => {
     const t = thread();
     const takeWork = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce(work);
     const h = agentsHarness({ entities: [mirrored("project", inRepo, 1), mirrored("thread", t, 2)], follow: ["thr_1"], ctx: { services: fakeServices({ takeWork }) } });
     renderAgents(<Conversation thread={t} machine={machine()} />, h);
     await userEvent.click(screen.getByRole("button", { name: "More" }));
-    await userEvent.click(await screen.findByRole("menuitem", { name: "Take a work item" }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Take an issue" }));
     await userEvent.click(screen.getByRole("button", { name: "Claim the next in acme/roll" }));
     expect(await screen.findByText("Nothing open to claim in acme/roll.")).toBeInTheDocument();
     expect(takeWork).toHaveBeenLastCalledWith("acme", "thr_1", { repo: "acme/roll" });
-    const field = screen.getByRole("textbox", { name: "Work item" });
+    const field = screen.getByRole("textbox", { name: "Issue" });
     await userEvent.type(field, "acme/roll#7");
     await userEvent.click(screen.getByRole("button", { name: "Take" }));
     expect(takeWork).toHaveBeenLastCalledWith("acme", "thr_1", { work: "acme/roll#7" });
-    await waitFor(() => expect(screen.queryByRole("form", { name: "Take a work item" })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("form", { name: "Take an issue" })).not.toBeInTheDocument());
   });
 
 });

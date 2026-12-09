@@ -7,11 +7,11 @@
  * revealed value for as long as it's shown and no longer.
  */
 
-import type { Action, SecretType, Environment, NewEnvironment, Overview, Folder, Import, Link, Secret, SetSecret, Batch, Change, Written, Applied, ChangeDetail, Version, Problem, Values, HeldValues, ValuesDelta, Grid, Compare, PromotePlan, RequestState, RequestValue, Insights, ChangeRequest, LinkTarget, Lease, Hosts, PlaceholderRecord, Token, Export, Ensure, Ensured, Suggestion, Identity, NewIdentity, NewBootstrap, MadeBootstrap, MachineChain, Required, KeyType, Totp, Share, NewShare, ValueRequest, NewValueRequest, NewToken, AuditEntry, AuditFilter, AuditVerification, AuditFormat, EventsQuery, EventPage, NewNotification, SecretsNotification, Sink, Imported, ImportedAsRequest, ExportFormat, Sync, NewSync, SyncKind, Health, WhoAmI, Place, Found, Rotator, SaasRotator, NewSaasRotator, SaasRotatorChange, PublicCert, NewPublicCert, PublicCertChange, RevokePublicCert, AwsRole, Finding, FindingRef, Dismissal, DismissReason, ProjectFindings, SyncPreview, FileDiff, OutsideDatabase, Directory, NewDirectory, SnowflakeAccount, NewSnowflakeAccount, AtlasProject, NewAtlasProject, AwsUser, CloudAccount, NewCloudAccount, KubernetesCluster, NewKubernetesCluster, KubernetesClusterChange, SignedCertificate, CaCertificate, CaRevokeReason, Ca, AcmeSettings, NewAcmeKey, SshCa, HostCertificate, UserCertificate, TransitKey, TransitPublicKey, Rotation, FolderPolicy, Reach, GitHubApp, SinkFormat, SinkTested, Gateway, MadeGateway, NewDecoy, CutOff, CutOffRequest, ValidityProbe, CheckedCredential, LeakRotate, DeletedProject, Recovered, EnvironmentDeletion, EnvironmentDeleted, RecoveredEnvironment, Guardrails } from "@roll/secrets/types";
+import type { Action, SecretType, Environment, NewEnvironment, Overview, Folder, Import, Link, Secret, SetSecret, Batch, Change, Written, Applied, ChangeDetail, Version, Problem, Values, HeldValues, ValuesDelta, Grid, Compare, PromotePlan, RequestState, RequestValue, Insights, ChangeRequest, LinkTarget, Lease, Hosts, PlaceholderRecord, Token, Export, Ensure, Ensured, Suggestion, Identity, NewIdentity, NewBootstrap, MadeBootstrap, MachineChain, Required, KeyType, Totp, Share, NewShare, ValueRequest, NewValueRequest, NewToken, AuditEntry, AuditFilter, AuditVerification, AuditFormat, EventsQuery, EventPage, NewNotification, SecretsNotification, Sink, Imported, ImportedAsRequest, ExportFormat, Sync, NewSync, SyncEdit, SyncKind, Health, WhoAmI, Place, Found, Rotator, SaasRotator, NewSaasRotator, SaasRotatorChange, PublicCert, NewPublicCert, PublicCertChange, RevokePublicCert, AwsRole, Finding, FindingRef, Dismissal, DismissReason, ProjectFindings, SyncPreview, FileDiff, OutsideDatabase, Directory, NewDirectory, SnowflakeAccount, NewSnowflakeAccount, AtlasProject, NewAtlasProject, AwsUser, CloudAccount, NewCloudAccount, KubernetesCluster, NewKubernetesCluster, KubernetesClusterChange, SignedCertificate, CaCertificate, CaRevokeReason, Ca, AcmeSettings, NewAcmeKey, SshCa, HostCertificate, UserCertificate, TransitKey, TransitKeyType, TransitPublicKey, Rotation, FolderPolicy, Reach, GitHubApp, SinkFormat, SinkTested, Gateway, MadeGateway, NewDecoy, CutOff, CutOffRequest, ValidityProbe, CheckedCredential, LeakRotate, DeletedProject, Recovered, EnvironmentDeletion, EnvironmentDeleted, RecoveredEnvironment, Guardrails } from "@roll/secrets/types";
 import type { Grant, TokenPage } from "./access-api";
 import { withSession } from "./code-token";
 import { grantFor, tokenOf } from "./secrets-tokens";
-import { apiHeaders, onApiStatus, ROLL_API } from "./roll-api";
+import { apiHeaders, onApiStatus, apiUrl } from "./roll-api";
 import { startEarly } from "./prefetch";
 import { earlyKey, req, SecretsError, send } from "./secrets-call";
 
@@ -19,6 +19,15 @@ import { earlyKey, req, SecretsError, send } from "./secrets-call";
 export type * from "@roll/secrets/types";
 
 export const ACTIONS: readonly Action[] = ["read", "reveal", "write", "delete", "admin", "scan"];
+/**
+ * What a folder's `can` (its folders answer) lets the pages offer the caller: actions they may
+ * take, or be asked for at the gate. Not known yet, or a server before `can`: everything, and the
+ * server's refusal says what isn't.
+ */
+export function offered(can: readonly Action[] | undefined): (a: Action) => boolean {
+  const s = new Set(can ?? ACTIONS);
+  return (a) => s.has(a);
+}
 export const KEY_TYPES: readonly KeyType[] = ["url", "int", "port", "bool", "json", "email", "totp"];
 
 export { needsApproval, SecretsError } from "./secrets-call";
@@ -42,7 +51,7 @@ export function qs(q: Record<string, string | number | boolean | undefined | nul
 
 /** A route that answers a file (an export): its text, or the API's error. */
 async function text(url: string): Promise<string> {
-  const res = await fetch(`${ROLL_API}${url}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  const res = await fetch(apiUrl(url), withSession({ headers: apiHeaders(), cache: "no-store" }));
   onApiStatus(res.status);
   const body = await res.text();
   if (!res.ok) {
@@ -109,7 +118,9 @@ export function secretsApi(project: string) {
     /** Back to roll's deployment key alone (the KMS key must still answer). */
     removeKms: () => req<{ key: null }>("DELETE", `${P}/kms`),
 
-    folders: (env: string, path = "/") => req<{ path: string; folders: Folder[] }>("GET", `${E(env)}/folders${qs({ path })}`),
+    /** `can`: what the caller may be offered in the folder (docs/secrets.md's contract); the server still decides every request. */
+    /** `can_environment` and `can_project`: the same over the whole environment and project, for what acts on all of it. */
+    folders: (env: string, path = "/") => req<{ path: string; folders: Folder[]; can: Action[]; can_environment?: Action[]; can_project?: Action[] }>("GET", `${E(env)}/folders${qs({ path })}`),
     createFolder: (env: string, path: string) => req<Folder>("POST", `${E(env)}/folders`, { path }),
     deleteFolder: (env: string, path: string) => req<{ change: Change | null }>("DELETE", `${E(env)}/folders${qs({ path })}`),
     imports: (env: string, path = "/") => req<Import[]>("GET", `${E(env)}/imports${qs({ path })}`),
@@ -242,7 +253,9 @@ export function secretsApi(project: string) {
     deleteSync: (id: string, remove = false) => req<null>("DELETE", `${P}/syncs/${enc(id)}${qs({ remove: remove ? "true" : undefined })}`),
     /** `paused: false` resumes a sync a cut-off paused. */
     setSyncPaused: (id: string, paused: boolean) => req<Sync>("PATCH", `${P}/syncs/${enc(id)}`, { paused }),
-    /** Pushes every key now; 409 `running` while another push holds it. */
+    /** Its definition edited under its id (its subject stays); 409 `running` while a push holds it. */
+    editSync: (id: string, e: SyncEdit) => req<Sync>("PUT", `${P}/syncs/${enc(id)}`, e),
+    /** Queues a push of every key (202, `queued: true`): `listSyncs` shows how it went. */
     runSync: (id: string) => req<Sync>("POST", `${P}/syncs/${enc(id)}/run`),
 
     audit: (f: AuditFilter = {}) => req<AuditEntry[]>("GET", `${P}/audit${qs(f)}`),
@@ -299,12 +312,16 @@ export function secretsApi(project: string) {
     /** A finding isn't to fix, and why (audited): it stays listed, marked dismissed, and stops counting. */
     dismissFinding: (f: FindingRef, reason: DismissReason, comment = "") => req<Dismissal>("POST", `${P}/health/dismiss`, { issue: f.issue, environment: f.environment, path: f.path, key: f.key, reason, comment }),
     /** Take a dismissal back: the finding counts again. */
+    /** An `operator_made` registration made the caller's (`adopt` and `key` of its finding). */
+    adopt: (kind: string, id: string) => req<{ kind: string; id: string; by: string }>("POST", `${P}/adopt`, { kind, id }),
     reopenFinding: (f: FindingRef) => req<null>("POST", `${P}/health/reopen`, { issue: f.issue, environment: f.environment, path: f.path, key: f.key }),
     /** Every managed credential: schedule, last issue, next due, last failure. */
     rotations: () => req<Rotation[]>("GET", `${P}/rotations`),
     /** Encryption keys: apps encrypt and decrypt through roll; the key never leaves it. */
     transitKeys: () => req<TransitKey[]>("GET", `${P}/transit`),
-    addTransitKey: (name: string) => req<TransitKey>("POST", `${P}/transit`, { name }),
+    addTransitKey: (name: string, o: { type?: TransitKeyType; auto_rotate_period?: string | number } = {}) => req<TransitKey>("POST", `${P}/transit`, { name, ...o }),
+    /** Rotate a key on a schedule (`24h`, `30d`, seconds; an hour at least), or 0 to stop. */
+    setTransitAutoRotate: (name: string, period: string | number) => req<TransitKey>("PATCH", `${P}/transit/${enc(name)}`, { auto_rotate_period: period }),
     rotateTransitKey: (name: string) => req<TransitKey>("POST", `${P}/transit/${enc(name)}/rotate`),
     /** Versions before `min` stop decrypting and verifying (rewrap first); a lower `min` brings them back. */
     retireTransitVersions: (name: string, min: number) => req<TransitKey>("PATCH", `${P}/transit/${enc(name)}`, { min_decrypt_version: min }),
@@ -317,6 +334,8 @@ export function secretsApi(project: string) {
     addCa: (c: { name: string; domains: string[]; allow_ip?: boolean; max_days?: number; environments?: string[]; intermediate?: boolean }) => req<Ca>("POST", `${P}/cas`, c),
     /** An intermediate's certificate, signed by the customer's root, and the chain up to that root (PEM): the CA becomes active. */
     installCaChain: (id: string, b: { certificate: string; chain?: string; unconstrained?: boolean }) => req<Ca>("PUT", `${P}/cas/${enc(id)}/chain`, b),
+    /** Renew a root: the same key, or a new one (`rekey`), cross-signed with the old both ways. */
+    renewCa: (id: string, b: { rekey?: boolean; days?: number } = {}) => req<Ca>("POST", `${P}/cas/${enc(id)}/renew`, b),
     deleteCa: (id: string) => req<null>("DELETE", `${P}/cas/${enc(id)}`),
     /** SSH CAs (ssh links): servers trust their public keys. */
     sshCas: () => req<SshCa[]>("GET", `${P}/ssh-cas`),

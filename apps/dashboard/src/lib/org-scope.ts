@@ -12,7 +12,8 @@ import { useEffect, useSyncExternalStore } from "react";
 import type { Repo } from "./code-api";
 import { orgsApi, type Org } from "./orgs-api";
 import type { WorkspaceProject } from "./workspace-api";
-import { resourceKey, type ResourceView } from "./workspace-resources";
+import { resourceKey } from "./resource-key";
+import type { ResourceView } from "./workspace-resources";
 
 /** `personal`, or an org's id (`org_…`). */
 export type Scope = "personal" | `org_${string}`;
@@ -144,10 +145,24 @@ export function inContext(all: WorkspaceProject[], inventory: Map<string, Resour
   const ours = new Set(projects.flatMap((p) => p.resources.map(resourceKey)));
   const known = new Set(all.map((p) => p.id));
   const scoped = new Set(projects.map((p) => p.id));
+  // A branch whose parent (or its parent's parent) a project holds is that resource's (a preview's
+  // copy, a dev branch), not a stray: counted, never listed as "Not in a project".
+  const underPlaced = (v: ResourceView) => {
+    let at: ResourceView | undefined = v;
+    for (let hops = 0; at?.parent && hops < 8; hops++) {
+      const up = resourceKey({ kind: at.kind, ref: at.parent });
+      if (placed.has(up)) return true;
+      at = inventory.get(up);
+    }
+    return false;
+  };
+  const unplaced = personal ? [...inventory.values()].filter((v) => !placed.has(resourceKey(v))) : [];
   return {
     projects,
     inventory: new Map([...inventory].filter(([k]) => ours.has(k) || (personal && !placed.has(k)))),
-    loose: personal ? [...inventory.values()].filter((v) => !placed.has(resourceKey(v))) : [],
+    loose: unplaced.filter((v) => !underPlaced(v)),
+    /** How many resources are branches of a project's resource (counted in `inventory`, not listed). */
+    branches: unplaced.filter(underPlaced).length,
     shows: (project: string) => scoped.has(project) || (personal && !known.has(project)),
   };
 }

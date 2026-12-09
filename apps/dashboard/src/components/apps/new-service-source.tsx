@@ -2,7 +2,7 @@ import { ArrowLeft, ChevronRight, FileText, FolderUp, GitBranch, Image, LoaderCi
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ApiError, codeApi, type GithubInstallation, type Owner, type Repo } from "@/lib/code-api";
 import { STARTERS, starterFiles } from "@/lib/starters";
-import { walkArrows } from "../ui";
+import { walkArrows } from "../menu-keys";
 import { Label } from "../workspace/inspector";
 
 /** The ways to a service that aren't a repository picked from the list. */

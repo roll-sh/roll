@@ -1,13 +1,13 @@
-import { Check, Copy, History, Link2 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Check, Copy, History, Link2, WrapText, X } from "lucide-react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { blameNote, blameRows, isBlameKey, type BlameRow } from "@/lib/blame";
 import { codeApi, type Blame } from "@/lib/code-api";
 import { firstLine, shortId } from "@/lib/code-names";
 import type { Token } from "@/lib/highlight";
 import { ago } from "@/lib/time";
+import { useCopy } from "../ui";
 import { changesetHref } from "./paths";
-import { copyPlain } from "@/lib/clipboard";
 
 type Range = [number, number] | null;
 
@@ -22,41 +22,90 @@ function parseHash(hash: string): Range {
 
 const toHash = (r: Range) => (!r ? "" : r[0] === r[1] ? `#L${r[0]}` : `#L${r[0]}-L${r[1]}`);
 
+/** A button in a file's toolbar; `TOOL_ON` when it's a switch that's on. */
+export const TOOL =
+  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] text-muted outline-none transition-colors duration-150 hover:bg-fg/[0.06] hover:text-fg focus-visible:bg-fg/[0.06] focus-visible:text-fg";
+export const TOOL_ON = "bg-fg/[0.08] text-fg";
+/** The toolbar itself: it stays under the path bar while the file scrolls (`--files-top`, files-shell.tsx). */
+export const TOOLBAR = "sticky top-[var(--files-top,0px)] z-[5] flex h-11 items-center gap-1 border-b border-line bg-bg/85 px-3 backdrop-blur-xl sm:px-4";
+
+// Whether long lines wrap: this browser's choice, kept apart for prose (wrapped until said
+// otherwise) and for code (not), since nobody wants the same answer for a licence and a source file.
+const wrapChanged = new Set<() => void>();
+const wrapKey = (prose: boolean) => `roll.code.wrap.${prose ? "prose" : "code"}`;
+function readWrap(prose: boolean) {
+  try {
+    const v = localStorage.getItem(wrapKey(prose));
+    return v == null ? prose : v === "1";
+  } catch {
+    return prose;
+  }
+}
+function writeWrap(prose: boolean, on: boolean) {
+  try {
+    localStorage.setItem(wrapKey(prose), on ? "1" : "0");
+  } catch {
+    // Storage off: the choice lasts this page.
+  }
+  wrapChanged.forEach((f) => f());
+}
+const onWrap = (f: () => void) => {
+  wrapChanged.add(f);
+  return () => wrapChanged.delete(f);
+};
+
+const typing = (el: EventTarget | null) => el instanceof HTMLElement && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
+
 /**
- * A file with line numbers. Click a number to select a line, shift-click to extend; the
- * selection lives in the URL hash (`#L10-L20`) so it can be shared, and `y` pins it to a
- * changeset. Highlighted tokens come from the server; plain text otherwise. With `blame`, a Blame
- * toggle (or `b`) adds a gutter naming the changeset that last changed each run of lines.
+ * A file with line numbers. Click a number to select a line, shift-click or drag down the numbers
+ * for a range; the selection lives in the URL hash (`#L10-L20`) so it can be shared, a bar at the
+ * foot of the window copies the lines or their permalink, Escape clears it, and `y` pins the URL to
+ * a changeset. Long lines wrap or run off (`w`, kept per browser; `prose` wraps until told not to),
+ * and where they run off the numbers stay put. Highlighted tokens come from the server; plain text
+ * otherwise. With `blame`, a Blame switch (or `b`) adds a gutter naming the changeset that last
+ * changed each run of lines.
  */
 export function CodeLines({
   tokens,
   text,
   permalink,
   info,
+  lead,
   actions,
   blame,
+  prose = false,
 }: {
   tokens: Token[][] | null;
   text: string;
   permalink: string | null;
   /** Left of the toolbar: lines, size, language. */
   info?: ReactNode;
-  /** Extra toolbar buttons (Raw, History). */
+  /** Before it: the switch between a file's views. */
+  lead?: ReactNode;
+  /** Extra toolbar buttons (Raw). */
   actions?: ReactNode;
-  /** Where to read blame from; without it there's no Blame toggle. */
+  /** Where to read blame from; without it there's no Blame switch. */
   blame?: { repo: string; rev: string; path: string };
+  /** Words rather than code (a licence, a text file): its lines wrap unless the viewer said otherwise. */
+  prose?: boolean;
 }) {
-  const lines = useMemo(() => {
-    const plain = text.replace(/\n$/, "").split("\n");
-    return tokens ? tokens.slice(0, plain.length) : plain;
-  }, [tokens, text]);
+  const plain = useMemo(() => text.replace(/\n$/, "").split("\n"), [text]);
+  const lines = useMemo(() => (tokens ? tokens.slice(0, plain.length) : plain), [tokens, plain]);
   const [range, setRange] = useState<Range>(null);
+  const latest = useRef<Range>(null);
   const anchor = useRef<number | null>(null);
-  const [copied, setCopied] = useState<"code" | "link" | null>(null);
+  const dragging = useRef(false);
+  const { copied, copy } = useCopy();
+  const wrap = useSyncExternalStore(
+    onWrap,
+    () => readWrap(prose),
+    () => prose,
+  );
 
   useEffect(() => {
     const read = (scroll: boolean) => {
       const r = parseHash(window.location.hash);
+      latest.current = r;
       setRange(r);
       if (r && scroll) document.getElementById(`L${r[0]}`)?.scrollIntoView({ block: "center" });
     };
@@ -66,103 +115,207 @@ export function CodeLines({
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
-  const select = useCallback((n: number, extend: boolean) => {
-    const r: Range = extend && anchor.current != null ? [Math.min(anchor.current, n), Math.max(anchor.current, n)] : [n, n];
-    if (!extend) anchor.current = n;
+  /** The selection, in the address too once it's settled (a drag writes it when it ends). */
+  const show = useCallback((r: Range, settled: boolean) => {
+    latest.current = r;
     setRange(r);
-    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${toHash(r)}`);
+    if (settled) window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}${toHash(r)}`);
   }, []);
+  const select = useCallback(
+    (n: number, extend: boolean, settled = true) => {
+      if (!extend || anchor.current == null) anchor.current = n;
+      show([Math.min(anchor.current, n), Math.max(anchor.current, n)], settled);
+    },
+    [show],
+  );
+
+  const selected = !!range;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || typing(e.target)) return;
+      if (e.key === "w") {
+        e.preventDefault();
+        writeWrap(prose, !readWrap(prose));
+      } else if (e.key === "Escape" && selected) show(null, true);
+    };
+    const onUp = () => {
+      if (!dragging.current) return;
+      dragging.current = false;
+      show(latest.current, true);
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, [prose, selected, show]);
 
   const bl = useBlame(blame, lines.length);
+  // Numbers that stay put matter only where lines run off, and the blame gutter is left of them.
+  const pin = !wrap && !bl.rows;
 
-  const flash = (k: "code" | "link") => {
-    setCopied(k);
-    setTimeout(() => setCopied((c) => (c === k ? null : c)), 1200);
+  const onDown = (e: PointerEvent<HTMLTableSectionElement>) => {
+    const cell = e.target instanceof Element ? e.target.closest<HTMLElement>("td[data-n]") : null;
+    if (!cell || e.button !== 0) return;
+    // A drag down the numbers selects lines, not their text.
+    e.preventDefault();
+    dragging.current = true;
+    select(Number(cell.dataset.n), e.shiftKey, false);
+  };
+  const onOver = (e: PointerEvent<HTMLTableSectionElement>) => {
+    if (!dragging.current) return;
+    const row = e.target instanceof Element ? e.target.closest("tr") : null;
+    const n = row ? Number(row.id.slice(1)) : 0;
+    if (n) select(n, true, false);
   };
 
   return (
     <div className="min-w-0">
-      <div className="flex flex-wrap items-center gap-1 border-b border-line px-3 py-1.5">
-        <div className="mr-auto min-w-0 pl-1 font-mono text-[11px] text-subtle">{info}</div>
-        {actions}
+      <div className={TOOLBAR}>
+        {lead}
+        <div className="mr-auto min-w-0 pl-1 font-mono text-[11.5px] text-subtle">{info}</div>
+        <button
+          type="button"
+          onClick={() => writeWrap(prose, !wrap)}
+          aria-pressed={wrap}
+          aria-label="Wrap"
+          className={`${TOOL} ${wrap ? TOOL_ON : ""}`}
+          title={wrap ? "Let long lines run off (w)" : "Wrap long lines (w)"}
+        >
+          <WrapText className="size-3.5" />
+          <span className="max-sm:hidden">Wrap</span>
+        </button>
         {blame && <BlameToggle on={bl.on} onToggle={bl.toggle} />}
+        {actions}
         {permalink && (
           <button
             type="button"
-            onClick={() => {
-              copyPlain(`${window.location.origin}${permalink}${toHash(range)}`).catch(() => {});
-              flash("link");
-            }}
-            className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[12px] text-subtle transition hover:bg-panel-2 hover:text-fg"
-            title="Copy permalink (y pins the URL)"
+            onClick={() => copy("link", `${window.location.origin}${permalink}${toHash(range)}`)}
+            aria-label="Permalink"
+            className={TOOL}
+            title="Copy a link to this file as it is now (y pins the URL)"
           >
             {copied === "link" ? <Check className="size-3.5 text-ok" /> : <Link2 className="size-3.5" />}
-            Permalink
+            <span className="max-sm:hidden">Permalink</span>
           </button>
         )}
-        <button
-          type="button"
-          onClick={() => {
-            copyPlain(text).catch(() => {});
-            flash("code");
-          }}
-          className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[12px] text-subtle transition hover:bg-panel-2 hover:text-fg"
-        >
+        <button type="button" onClick={() => copy("code", text)} aria-label="Copy" className={TOOL} title="Copy the file">
           {copied === "code" ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
-          Copy
+          <span className="max-sm:hidden">Copy</span>
         </button>
       </div>
       <BlameNoteBar blame={bl} />
-      <div className="overflow-x-auto py-2">
-        <table className="code w-full border-collapse font-mono text-[12.5px] leading-[1.65]">
-          <tbody>
-            {lines.map((line, i) => {
-              const n = i + 1;
-              const on = !!range && n >= range[0] && n <= range[1];
-              const b = bl.rows?.[i];
-              return (
-                <tr key={n} id={`L${n}`} className={`scroll-mt-36 ${on ? "bg-accent/[0.08]" : ""}`}>
-                  {bl.rows && blame && <BlameCell row={b} repo={blame.repo} now={bl.now} first={i === 0} />}
-                  <td
-                    className={`w-0 border-r pr-3 pl-4 text-right align-top select-none ${
-                      on ? "border-accent/50 text-fg" : "border-line text-subtle"
-                    }`}
-                  >
-                    <a
-                      href={`#L${n}`}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        select(n, e.shiftKey);
-                      }}
-                      className="block min-w-[2.5ch] tabular-nums hover:text-fg"
-                    >
-                      {n}
-                    </a>
-                  </td>
-                  <td className="pr-6 pl-4 whitespace-pre">
-                    {typeof line === "string"
-                      ? line || " "
-                      : line.length === 0
-                        ? " "
-                        : line.map((t, j) =>
-                            t.c ? (
-                              <span key={j} className={t.c}>
-                                {t.t}
-                              </span>
-                            ) : (
-                              t.t
-                            ),
-                          )}
-                  </td>
-                </tr>
-              );
-            })}
+      <div className={`py-3 ${wrap ? "" : "overflow-x-auto"}`}>
+        <table className="code w-full border-separate border-spacing-0 font-mono text-[13px] leading-[1.7] [tab-size:4]">
+          <tbody onPointerDown={onDown} onPointerOver={onOver}>
+            {lines.map((line, i) => (
+              <Line
+                key={i}
+                n={i + 1}
+                line={line}
+                on={!!range && i + 1 >= range[0] && i + 1 <= range[1]}
+                wrap={wrap}
+                pin={pin}
+                blamed={!!bl.rows}
+                row={bl.rows?.[i]}
+                repo={blame?.repo ?? ""}
+                now={bl.now}
+                select={select}
+              />
+            ))}
           </tbody>
         </table>
       </div>
+      {range && (
+        <div role="toolbar" aria-label="Selected lines" className="pop pop-in fixed bottom-6 left-1/2 z-30 flex -translate-x-1/2 items-center gap-0.5 rounded-full py-1 pr-1 pl-1 text-[12.5px] motion-reduce:animate-none sm:pl-4">
+          <span className="mr-2 font-mono text-[12px] whitespace-nowrap text-muted tabular-nums max-sm:hidden">{range[0] === range[1] ? `Line ${range[0]}` : `Lines ${range[0]}–${range[1]}`}</span>
+          <button type="button" onClick={() => copy("lines", plain.slice(range[0] - 1, range[1]).join("\n"))} className={`${TOOL} rounded-full`}>
+            {copied === "lines" ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
+            Copy {range[0] === range[1] ? "line" : "lines"}
+          </button>
+          <button
+            type="button"
+            onClick={() => copy("lines-link", `${window.location.origin}${permalink ?? window.location.pathname}${toHash(range)}`)}
+            className={`${TOOL} rounded-full`}
+          >
+            {copied === "lines-link" ? <Check className="size-3.5 text-ok" /> : <Link2 className="size-3.5" />}
+            Copy {permalink ? "permalink" : "link"}
+          </button>
+          <button type="button" onClick={() => show(null, true)} aria-label="Clear the selection" title="Clear the selection (esc)" className={`${TOOL} rounded-full px-1.5`}>
+            <X className="size-3.5" />
+          </button>
+        </div>
+      )}
     </div>
   );
 }
+
+/** One line: drawn again only when it's selected or unselected, or the view around it changes. */
+const Line = memo(function Line({
+  n,
+  line,
+  on,
+  wrap,
+  pin,
+  blamed,
+  row,
+  repo,
+  now,
+  select,
+}: {
+  n: number;
+  line: string | Token[];
+  on: boolean;
+  wrap: boolean;
+  pin: boolean;
+  blamed: boolean;
+  row: BlameRow | undefined;
+  repo: string;
+  now: number;
+  select: (n: number, extend: boolean) => void;
+}) {
+  return (
+    <tr id={`L${n}`} data-selected={on || undefined} className={`group/line scroll-mt-56 ${on ? "bg-accent/[0.1]" : "hover:bg-fg/[0.035]"}`}>
+      {blamed && <BlameCell row={row} repo={repo} now={now} first={n === 1} />}
+      <td
+        data-n={n}
+        className={`w-0 cursor-pointer pr-4 pl-5 text-right align-top text-[12px] leading-[inherit] select-none sm:pl-6 ${pin ? "sticky left-0 z-[1]" : ""} ${
+          on
+            ? `text-fg shadow-[inset_2px_0_0_var(--accent)] ${pin ? "bg-[color-mix(in_srgb,var(--accent)_10%,var(--bg))]" : ""}`
+            : `text-subtle/70 group-hover/line:text-muted ${pin ? "bg-bg" : ""}`
+        }`}
+      >
+        <a
+          href={`#L${n}`}
+          onClick={(e) => {
+            e.preventDefault();
+            // The pointer selected on its way down; the keyboard (Enter on the number) selects here.
+            if (e.detail === 0) select(n, e.shiftKey);
+          }}
+          className="block min-w-[3ch] leading-[calc(13px*1.7)] tabular-nums outline-none hover:text-fg focus-visible:text-fg focus-visible:underline"
+        >
+          {n}
+        </a>
+      </td>
+      <td className={`pr-8 pl-2 ${wrap ? "whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre"}`}>
+        {typeof line === "string"
+          ? line || " "
+          : line.length === 0
+            ? " "
+            : line.map((t, j) =>
+                t.c ? (
+                  <span key={j} className={t.c}>
+                    {t.t}
+                  </span>
+                ) : (
+                  t.t
+                ),
+              )}
+      </td>
+    </tr>
+  );
+});
 
 // ── blame ──
 
@@ -214,7 +367,9 @@ export function useBlame(blame: { repo: string; rev: string; path: string } | un
   }, [enabled]);
   const rows = useMemo(() => (on && data && !data.binary ? blameRows(data, lines) : null), [on, data, lines]);
   const toggle = useCallback(() => setOn((v) => !v), []);
-  return { on, toggle, rows, data, error, note: on && data ? blameNote(data) : null, now: Date.now() / 1000 };
+  // Ages are as of when the blame was read: the same number on every draw, so lines aren't drawn again for it.
+  const now = useMemo(() => Date.now() / 1000, [data]);
+  return { on, toggle, rows, data, error, note: on && data ? blameNote(data) : null, now };
 }
 
 export function BlameToggle({ on, onToggle }: { on: boolean; onToggle: () => void }) {
@@ -223,11 +378,12 @@ export function BlameToggle({ on, onToggle }: { on: boolean; onToggle: () => voi
       type="button"
       onClick={onToggle}
       aria-pressed={on}
-      className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[12px] transition hover:bg-panel-2 hover:text-fg ${on ? "bg-panel-2 text-fg" : "text-subtle"}`}
-      title="Blame (b)"
+      aria-label="Blame"
+      className={`${TOOL} ${on ? TOOL_ON : ""}`}
+      title="Who last changed each line (b)"
     >
       <History className="size-3.5" />
-      Blame
+      <span className="max-sm:hidden">Blame</span>
     </button>
   );
 }
@@ -236,7 +392,7 @@ export function BlameToggle({ on, onToggle }: { on: boolean; onToggle: () => voi
 export function BlameNoteBar({ blame }: { blame: BlameState }) {
   if (!blame.on || (!blame.error && !blame.note && blame.data)) return null;
   return (
-    <p className="border-b border-line px-4 py-1.5 text-[11px] text-subtle">
+    <p className="border-b border-line px-5 py-1.5 text-[11px] text-subtle sm:px-6">
       {blame.error ? <span className="text-danger">{blame.error}</span> : !blame.data ? <span className="shimmer">Reading history…</span> : blame.note}
     </p>
   );
@@ -246,7 +402,9 @@ export function BlameNoteBar({ blame }: { blame: BlameState }) {
 export function BlameCell({ row, repo, now, first }: { row: BlameRow | undefined; repo: string; now: number; first: boolean }) {
   return (
     <td
-      className={`w-0 max-w-72 min-w-56 border-r border-line px-3 align-top text-[11px] whitespace-nowrap select-none ${row?.band ? "bg-panel-2/50" : ""} ${
+      data-band={row?.band || undefined}
+      data-run={(row?.first && !first) || undefined}
+      className={`w-0 max-w-72 min-w-56 border-r border-line pr-3 pl-5 align-top text-[11px] leading-[calc(13px*1.7)] whitespace-nowrap select-none sm:pl-6 ${row?.band ? "bg-fg/[0.03]" : ""} ${
         row?.first && !first ? "border-t border-t-line/60" : ""
       }`}
     >

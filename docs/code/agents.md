@@ -80,6 +80,10 @@ Machine            a daemon (hostname, os, providers and their auth state, onlin
   keeps each steer's text and when it came (`steers`, `steered_at`), so the transcript shows it
   after the work before it, as T3 does, not under the prompt. The queue
   drains only after a run completes: an interrupt (or a failure) holds it, as T3's Stop does.
+  A run that failed because the CLI rejected it on the account's plan limit (Claude Code's
+  blocking `rate_limit_event` or a 429 result, Muse's quota error) says so in `limit`
+  (`{resets_at?}`, the reset in ms when the CLI said): the adapter's `PlanLimit` event, kept only
+  on a failed run. Bots read it (bots.md §5.8).
   Queued messages are edited, reordered and sent now (`message.edit`, `message.reorder`,
   `message.promote`); "Turns" below has the rest.
 - **Handoffs.** A provider that joins a conversation it hasn't seen (a provider switch, a fork, a
@@ -530,8 +534,9 @@ picker's provider tooltip gives the tightest window, and a model of a provider w
 says "Limit reached".
 
 **Auth is the user's own.** The daemon runs the provider CLIs installed on the machine with the
-logins already there, exactly as T3 Code and Conductor do; roll never reads, copies, pools or
-relays a provider credential in the clear. A provider can instead use an endpoint (a base URL and
+logins already there, exactly as T3 Code and Conductor do; roll never reads, copies or
+relays a provider credential in the clear, and pools none outside an org's own pool on its own
+machine (bots.md, "The org's pool"). A provider can instead use an endpoint (a base URL and
 a key: CLIProxyAPI, a gateway), set in the daemon config or from roll, where the key is sealed to
 the daemon in the browser so roll only ever carries ciphertext ("Endpoints"). A provider's status
 (installed, version, logged in, or "via <endpoint>") is reported in `hello` and refreshed on
@@ -793,6 +798,20 @@ server (`docs/orchestration-v2/orchestrator-mcp-server.md` there), ported in
   user's goal, and its tasks are ordinary subagents on the canvas under it. T3 has no such role
   (its threads delegate when the user asks them to); roll adds it so a goal typed outside any
   conversation becomes agents on the canvas.
+- **A bot's agents** (docs/code/bots.md §5.13). A roll bot's turn (`bot.start`) runs with roll
+  code's MCP as `roll`, and, when `bot.start.agents` isn't 0, this server beside it as `agents`
+  (`mcp::BOT_SERVER_NAME`). Its tasks are bounded tighter than a user's: at most `agents` live at
+  once (and `BOT_AGENTS_MAX` = 4), depth 1 (a child can't delegate: `no_agents`), only the
+  bot's provider (`provider_unavailable`), and a lead's turn gets none (`no_agents`). A child runs
+  with no MCP servers (no roll token, no orchestrator), the bot's isolation and, on an org's pool,
+  the turn's pool endpoint (`Private.bot_child`); its results never wake the bot's thread, and the
+  daemon stops them when the bot's run ends (`Tasks::stop_later` from `finish_run`).
+- **Private threads.** `Thread.private_to` (an owner id; `bot.start.private_to` sets it, a fork and
+  a subagent copy it) marks a chat's thread and its children as one person's. The relay stores it
+  with every record of the thread (`agent_entities.private_to`) and gives those records, their
+  events and shares only to that person (and the operator): an org's token, its other admins and
+  every bot get nothing, and a command or share naming the thread is a 404. The daemon's own
+  store and the machine's disk are the machine owner's as before.
 - **Tested end to end** without a model: `ROLL_AGENT_FAKE=1 roll agent up` also offers
   `orchestrate` (`provider::fake::Script::Orchestrate`), a fake orchestrator model that calls this
   server over HTTP as Codex or Claude would (`orchestrator_capabilities`, then an async
@@ -1261,7 +1280,7 @@ machine (laptops, servers and sandboxes), at any time. Wire: `agent-proto/src/en
 **The rule** (it replaced "API keys and base URLs come only from `config.toml` or a sandbox's
 sealed env"): the owner may set endpoints and keys from roll, and a key is sealed end to end to the
 daemon that uses it, so roll's relay only ever holds ciphertext, in memory, while forwarding it;
-it never stores, logs or returns a key. Nothing is pooled or shared across owners: an endpoint is
+it never stores, logs or returns a key. Nothing is shared across owners (an org's own pool, bots.md "The org's pool", is its members' accounts on its own machine): an endpoint is
 the owner's own, set on the owner's own machines, and a sandbox is one owner's machine.
 
 - **An endpoint** (`EndpointSpec`): an id (the client's, `[a-z0-9_-]`), a name, a kind, a base URL
@@ -1699,8 +1718,8 @@ are browserless flows that print a URL and take a code; the authorization is the
 (PKCE: the code is useless without the verifier only the machine holds), and the login stays on the
 machine (a sandbox's home volume): roll relays the code as it relays any terminal input and keeps
 no credential. An endpoint set on the sandbox ("Endpoints"), sealed to its daemon like any machine's, or
-provider API keys through the sandbox's env at creation, are the alternatives. roll never reads,
-copies or pools these credentials. A subscription login on a machine roll hosts is still the owner's own login
+provider API keys through the sandbox's env at creation, are the alternatives. roll never reads
+or copies these credentials. A subscription login on a machine roll hosts is still the owner's own login
 on a machine they rent, but it isn't their own computer: whether Anthropic's (and OpenAI's)
 consumer terms allow a subscription to be used from a hosted sandbox is an open policy question to
 settle with them before this is marketed; API keys have no such question.

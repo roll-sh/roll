@@ -25,7 +25,7 @@ pub mod share;
 pub mod store;
 
 pub use code::ApiRouter;
-pub(crate) use code::{GRANT_PREFIX, grant};
+pub(crate) use code::{GRANT_PREFIX, grant, grant_for};
 
 use crate::Code;
 use agent_proto::{CodeGrant, Command, ErrorCode, Machine, MachineId, RelayFrame, Reply, ReplyError, StreamEvent};

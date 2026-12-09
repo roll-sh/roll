@@ -1,107 +1,100 @@
 import { useNavigate } from "@tanstack/react-router";
-import { GitMerge, Search } from "lucide-react";
+import { Select } from "@/components/agents/ui/select";
+import { Connecting } from "@/components/ui";
+import { GitMerge, Search, Star } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { VisibilityBadge } from "@/components/code/shared";
 import { Link } from "@/components/link";
-import { Languages, Sparkline } from "@/components/repo/meta";
+import { Sparkline } from "@/components/repo/meta";
+import { StarButton } from "@/components/repo/star";
 import type { Repo } from "@/lib/code-api";
-import { filterQuery, filterRepos, mainLanguage, mergesDaily, ownerLanguages, repoLanguages, topRepos, type RepoFilter, type RepoSort, type RepoType } from "@/lib/owner-page";
+import { languageColor } from "@/lib/language-colors";
+import { filterQuery, filterRepos, mainLanguage, repoLanguages, type RepoFilter, type RepoSort, type RepoType } from "@/lib/owner-page";
 import { formatCount } from "@/lib/redis-api";
 import { ago } from "@/lib/time";
 
-const SIDE = "text-[12px] font-medium tracking-wide text-subtle uppercase";
-
-/** Overview: the busiest repositories as cards, and the owner's activity and languages beside them. */
-export function OwnerOverview({ owner, repos, now }: { owner: string; repos: Repo[]; now: number }) {
-  const top = topRepos(repos);
-  const daily = mergesDaily(repos);
-  const month = daily.reduce((s, n) => s + n, 0);
-  const languages = ownerLanguages(repos);
+/** A topic, as a link to the repositories that carry it. */
+export function Topic({ owner, topic }: { owner: string; topic: string }) {
   return (
-    <div className="grid gap-10 lg:grid-cols-[minmax(0,1fr)_20rem]">
-      <section className="min-w-0">
-        <div className="mb-4 flex items-baseline justify-between gap-4">
-          <h2 className="text-[15px] font-semibold tracking-[-0.02em]">{repos.length > top.length ? "Popular repositories" : "Repositories"}</h2>
-          {repos.length > top.length && (
-            <Link href={`/${owner}?tab=repositories`} className="text-[13px] text-accent hover:underline">
-              All {repos.length}
-            </Link>
-          )}
-        </div>
-        {top.length === 0 ? (
-          <Empty>No repositories here yet.</Empty>
-        ) : (
-          <ul className="grid gap-3 sm:grid-cols-2">
-            {top.map((r) => (
-              <RepoCard key={r.id} repo={r} now={now} />
-            ))}
-          </ul>
-        )}
-      </section>
-      <aside className="min-w-0 space-y-8">
-        <section>
-          <h2 className={SIDE}>Activity</h2>
-          <div className="mt-3 rounded-xl border border-line bg-panel p-4">
-            <p className="text-[13px] text-muted">
-              <span className="font-mono text-[20px] font-semibold tracking-[-0.04em] text-fg tabular-nums">{formatCount(month)}</span>{" "}
-              {month === 1 ? "merge" : "merges"} in the last 30 days
-            </p>
-            <div className="mt-3 text-fg">
-              {daily.length > 1 ? <Sparkline values={daily} width={286} height={44} /> : <p className="text-[12px] text-subtle">Nothing landed yet.</p>}
-            </div>
-          </div>
-        </section>
-        {Object.keys(languages).length > 0 && (
-          <section>
-            <h2 className={SIDE}>Languages</h2>
-            <div className="mt-3">
-              <Languages languages={languages} />
-            </div>
-          </section>
-        )}
-      </aside>
-    </div>
+    <Link
+      href={`/${owner}${filterQuery({ q: topic, language: "", type: "all", sort: "updated" })}`}
+      className="rounded-full bg-accent/10 px-2.5 py-0.5 text-[12px] font-medium text-accent outline-none transition-colors duration-150 hover:bg-accent/20 focus-visible:ring-2 focus-visible:ring-accent/70"
+    >
+      {topic}
+    </Link>
   );
 }
 
-function RepoCard({ repo: r, now }: { repo: Repo; now: number }) {
-  const lang = mainLanguage(r);
+/**
+ * Repositories as open rows, one under another: the name (with its owner when the list crosses
+ * owners), whether the world reads it, what it is and its topics; under that its language in the
+ * language's colour, its stars, a month of landings and when it last changed. At the row's end,
+ * the star and the month as a line in the language's colour.
+ */
+export function RepoList({ repos, now, full = false }: { repos: Repo[]; now: number; full?: boolean }) {
   return (
-    <li className="flex min-w-0 flex-col rounded-xl border border-line bg-panel p-4 transition-colors duration-150 hover:border-line-2">
-      <p className="flex min-w-0 items-center gap-2">
-        <Link href={`/${r.full_name}`} className="truncate text-[14.5px] font-semibold tracking-[-0.02em] hover:text-accent">
-          {r.name}
-        </Link>
-        <VisibilityBadge visibility={r.visibility} />
-      </p>
-      <p className="mt-1.5 line-clamp-2 min-h-[2lh] text-[13px] leading-relaxed text-muted">{r.description ?? ""}</p>
-      <div className="mt-3 flex items-end justify-between gap-3">
-        <Facts repo={r} lang={lang} now={now} />
-        {r.stats.merges_daily && r.stats.merges_daily.length > 1 && (
-          <span className="shrink-0 text-fg">
-            <Sparkline values={r.stats.merges_daily} width={80} height={22} />
-          </span>
-        )}
-      </div>
-    </li>
-  );
-}
-
-function Facts({ repo: r, lang, now }: { repo: Repo; lang: string | null; now: number }) {
-  return (
-    <p className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-subtle">
-      {lang && (
-        <span className="flex items-center gap-1.5">
-          <span className="size-2 rounded-full bg-fg/80" />
-          {lang}
-        </span>
-      )}
-      <span className="flex items-center gap-1" title="Merges today">
-        <GitMerge className="size-3.5" />
-        <span className="font-mono tabular-nums">{formatCount(r.stats.merges_today)}</span>
-      </span>
-      <span>updated {ago(r.updated_at, now)}</span>
-    </p>
+    <ul className="border-t border-line">
+      {repos.map((r) => {
+        const lang = mainLanguage(r);
+        const daily = r.stats.merges_daily ?? [];
+        const month = daily.reduce((s, n) => s + n, 0);
+        return (
+          <li key={r.id} className="flex items-start gap-6 border-b border-line py-6">
+            <div className="min-w-0 flex-1">
+              {/* A heading, not a paragraph: an accent link in running text is underlined (globals.css). */}
+              <h3 className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+                <Link
+                  href={`/${r.full_name}`}
+                  className="min-w-0 truncate text-[19px] leading-tight font-semibold tracking-[-0.03em] text-accent underline-offset-[3px] outline-none hover:underline focus-visible:underline"
+                >
+                  {full && <span className="font-normal">{r.owner}/</span>}
+                  {r.name}
+                </Link>
+                <VisibilityBadge visibility={r.visibility} />
+                {r.remote && <span className="rounded-full border border-line px-2 py-0.5 text-[11px] font-normal tracking-normal text-muted">mirror</span>}
+              </h3>
+              {r.description && <p className="mt-1.5 max-w-[72ch] text-[14px] leading-relaxed text-pretty text-muted">{r.description}</p>}
+              {(r.topics?.length ?? 0) > 0 && (
+                <div className="mt-3 flex flex-wrap gap-1.5">
+                  {r.topics?.map((t) => (
+                    <Topic key={t} owner={r.owner} topic={t} />
+                  ))}
+                </div>
+              )}
+              <p className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px] text-muted">
+                {lang && (
+                  <span className="flex items-center gap-1.5">
+                    <i aria-hidden className="size-2.5 rounded-full" style={{ background: languageColor(lang) }} />
+                    {lang}
+                  </span>
+                )}
+                {(r.stars_count ?? 0) > 0 && (
+                  <span className="flex items-center gap-1" title="Stars">
+                    <Star className="size-3.5" />
+                    <span className="font-mono tabular-nums">{formatCount(r.stars_count)}</span>
+                  </span>
+                )}
+                {month > 0 && (
+                  <span className="flex items-center gap-1" title="Landings in the last 30 days">
+                    <GitMerge className="size-3.5" />
+                    <span className="font-mono tabular-nums">{formatCount(month)}</span>
+                  </span>
+                )}
+                <span>Updated {ago(r.updated_at, now)}</span>
+              </p>
+            </div>
+            <div className="flex shrink-0 flex-col items-end gap-4">
+              <StarButton repo={r} />
+              {daily.length > 1 && month > 0 && (
+                <span className="max-sm:hidden" style={{ color: lang ? languageColor(lang) : undefined }}>
+                  <Sparkline values={daily} width={156} height={28} />
+                </span>
+              )}
+            </div>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
@@ -114,11 +107,14 @@ const TYPES: { value: RepoType; label: string }[] = [
 const SORTS: { value: RepoSort; label: string }[] = [
   { value: "updated", label: "Last updated" },
   { value: "name", label: "Name" },
+  { value: "stars", label: "Stars" },
   { value: "merges", label: "Merges today" },
 ];
 
-const select =
-  "h-8 rounded-md border border-line bg-panel px-2 text-[13px] text-fg outline-none transition-colors duration-150 hover:border-line-2 focus-visible:border-accent";
+/** A filter's button: as tall as the search field beside it, as wide as what it says. */
+const select = "h-8 w-auto min-w-0 font-medium";
+/** The Language filter's "all": the list can't hold an empty value. */
+const ANY = "\u0000any";
 
 /**
  * Repositories: search by name or description, filter by language and type, sort. The filter lives
@@ -142,7 +138,7 @@ export function OwnerRepositories({ owner, repos, filter, now }: { owner: string
   const filtered = filter.q || filter.language || filter.type !== "all";
   return (
     <section>
-      <div className="flex flex-col gap-2 border-b border-line pb-4 sm:flex-row sm:items-center">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
         <label className="relative min-w-0 flex-1">
           <span className="sr-only">Find a repository</span>
           <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-subtle" />
@@ -151,36 +147,35 @@ export function OwnerRepositories({ owner, repos, filter, now }: { owner: string
             value={q}
             onChange={(e) => setQ(e.target.value)}
             placeholder="Find a repository…"
-            className="h-8 w-full rounded-md border border-line bg-panel pr-2 pl-8 text-[13px] text-fg outline-none placeholder:text-subtle hover:border-line-2 focus-visible:border-accent"
+            className="h-8 w-full rounded-lg border border-line-2 bg-bg pr-2 pl-8 text-[13px] text-fg outline-none placeholder:text-subtle focus-visible:border-accent"
           />
         </label>
         <div className="flex flex-wrap gap-2">
-          <select aria-label="Type" className={select} value={filter.type} onChange={(e) => go({ ...filter, type: e.target.value as RepoType })}>
-            {showTypes.map((t) => (
-              <option key={t.value} value={t.value}>
-                {t.value === "all" ? "Type: all" : t.label}
-              </option>
-            ))}
-          </select>
-          <select aria-label="Language" className={select} value={filter.language} onChange={(e) => go({ ...filter, language: e.target.value })}>
-            <option value="">Language: all</option>
-            {[...new Set([...languages, ...(filter.language ? [filter.language] : [])])].map((l) => (
-              <option key={l} value={l}>
-                {l}
-              </option>
-            ))}
-          </select>
-          <select aria-label="Sort" className={select} value={filter.sort} onChange={(e) => go({ ...filter, sort: e.target.value as RepoSort })}>
-            {SORTS.map((s) => (
-              <option key={s.value} value={s.value}>
-                {s.value === "updated" ? "Sort: last updated" : s.label}
-              </option>
-            ))}
-          </select>
+          <Select
+            label="Type"
+            className={select}
+            value={filter.type}
+            onChange={(type) => go({ ...filter, type })}
+            options={showTypes.map((t) => ({ value: t.value, label: t.value === "all" ? "Type: all" : t.label }))}
+          />
+          <Select
+            label="Language"
+            className={select}
+            value={filter.language || ANY}
+            onChange={(l) => go({ ...filter, language: l === ANY ? "" : l })}
+            options={[{ value: ANY, label: "Language: all" }, ...[...new Set([...languages, ...(filter.language ? [filter.language] : [])])].map((l) => ({ value: l, label: l }))]}
+          />
+          <Select
+            label="Sort"
+            className={select}
+            value={filter.sort}
+            onChange={(sort) => go({ ...filter, sort })}
+            options={SORTS.map((o) => ({ value: o.value, label: o.value === "updated" ? "Sort: last updated" : o.label }))}
+          />
         </div>
       </div>
       {filtered && (
-        <p className="flex flex-wrap items-center gap-x-3 border-b border-line py-3 text-[13px] text-muted">
+        <p className="mt-4 flex flex-wrap items-center gap-x-3 text-[13px] text-muted">
           <span>
             <span className="font-mono text-fg tabular-nums">{shown.length}</span> result{shown.length === 1 ? "" : "s"}
             {filter.q && (
@@ -196,34 +191,39 @@ export function OwnerRepositories({ owner, repos, filter, now }: { owner: string
         </p>
       )}
       {shown.length === 0 ? (
-        <Empty>{filtered ? "No repository matches." : "No repositories here yet."}</Empty>
+        <div className="mt-4">
+          <Empty>{filtered ? "No repository matches." : "No repositories here yet."}</Empty>
+        </div>
       ) : (
-        <ul>
-          {shown.map((r) => (
-            <li key={r.id} className="flex items-center gap-6 border-b border-line py-5">
-              <div className="min-w-0 flex-1">
-                <p className="flex min-w-0 items-center gap-2">
-                  <Link href={`/${r.full_name}`} className="truncate text-[16px] font-semibold tracking-[-0.03em] hover:text-accent">
-                    {r.name}
-                  </Link>
-                  <VisibilityBadge visibility={r.visibility} />
-                </p>
-                {r.description && <p className="mt-1 line-clamp-2 text-[13px] leading-relaxed text-muted">{r.description}</p>}
-                <div className="mt-2">
-                  <Facts repo={r} lang={mainLanguage(r)} now={now} />
-                </div>
-              </div>
-              {r.stats.merges_daily && r.stats.merges_daily.length > 1 && (
-                <div className="hidden shrink-0 text-fg sm:block">
-                  <Sparkline values={r.stats.merges_daily} />
-                </div>
-              )}
-            </li>
-          ))}
-        </ul>
+        <div className="mt-4">
+          <RepoList repos={shown} now={now} />
+        </div>
       )}
     </section>
   );
+}
+
+/** The repos a person starred, newest star first: read in the browser, as the viewer. */
+export function StarredRepos({ owner, now, mine }: { owner: string; now: number; mine: boolean }) {
+  const [repos, setRepos] = useState<Repo[] | null>();
+  useEffect(() => {
+    let live = true;
+    setRepos(undefined);
+    void import("@/lib/repo-data")
+      .then((m) => m.viewerCode().starred(owner))
+      .then(
+        (r) => live && setRepos(r.items),
+        () => live && setRepos(null),
+      );
+    return () => {
+      live = false;
+    };
+  }, [owner]);
+  if (repos === undefined)
+    return <Connecting shape="lines" rows={3} label="Loading starred repositories…" />;
+  if (repos === null) return <Empty>Stars can't be read right now.</Empty>;
+  if (repos.length === 0) return <Empty>{mine ? "Star a repository and it's kept here." : "No stars yet."}</Empty>;
+  return <RepoList repos={repos} now={now} full />;
 }
 
 export function Empty({ children }: { children: ReactNode }) {

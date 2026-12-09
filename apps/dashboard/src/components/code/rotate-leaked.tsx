@@ -27,7 +27,7 @@ export function RotateLeaked({ project, k, at }: { project: string; k: string; a
   if (done)
     return (
       <span className="text-[12px] text-muted">
-        {k} ({where}) {done}: remove the old value from the change
+        {k} ({where}) {done}: remove the old value from the pull request
       </span>
     );
   return (

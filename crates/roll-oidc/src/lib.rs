@@ -179,6 +179,31 @@ pub fn github_names_only(issuer: &str, subject: &str, claims: &BTreeMap<String, 
     !GITHUB_ID_CLAIMS.iter().any(|k| pinned(k))
 }
 
+/// GitLab.com's issuer.
+const GITLAB: &str = "https://gitlab.com";
+
+/// The claims that pin a GitHub Actions or GitLab CI identity to a branch, tag, environment or
+/// workflow: (issuer, claims).
+const REF_CLAIMS: [(&str, &[&str]); 2] = [(GITHUB_ACTIONS, &["ref", "job_workflow_ref", "workflow_ref", "environment"]), (GITLAB, &["ref", "ref_protected", "environment"])];
+
+/// Whether a GitHub Actions or GitLab CI identity whose subject names one repository or project
+/// takes any of its refs: the subject's part after the repository has a wildcard (`repo:o/r:*`,
+/// `…:ref:refs/heads/*`), and no claim rule pins one of [`REF_CLAIMS`] without one. Every branch
+/// anyone who may push there makes, every tag, and every environment's job then logs in. A
+/// warning for whoever reviews the identity, never a refusal (identities made before they were
+/// warned about stay as they were): the subject names one repository. The claims to pin answered.
+pub fn any_ref(issuer: &str, subject: &str, claims: &BTreeMap<String, String>) -> Option<&'static [&'static str]> {
+    let issuer = canonical(issuer);
+    let (_, names) = REF_CLAIMS.iter().find(|(i, _)| *i == issuer)?;
+    let (_, prefix, owner_name, _) = SHARED.iter().find(|(i, ..)| *i == issuer)?;
+    if !pinned(subject, prefix, *owner_name) {
+        return None;
+    }
+    let (_, rest) = subject.strip_prefix(prefix)?.split_once(':')?;
+    let pins = claims.iter().any(|(k, v)| names.contains(&k.strip_prefix('/').unwrap_or(k)) && !v.is_empty() && !v.contains('*'));
+    (rest.contains('*') && !pins).then_some(*names)
+}
+
 /// The longest token taken.
 pub const MAX_JWT_BYTES: usize = 16 * 1024;
 pub const MAX_JWKS_BYTES: usize = 256 * 1024;
@@ -1130,6 +1155,21 @@ mod tests {
         for key in ["/a//b", "/a~2", "/", "/sub", "aud", "/exp/x"] {
             assert!(check_identity(issuer, "svc", &rules(&[(key, "x")])).is_err(), "{key}");
         }
+    }
+
+    #[test]
+    fn a_one_repo_identity_that_takes_any_ref_is_named() {
+        let rules = |r: &[(&str, &str)]| r.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>();
+        let gh = "https://token.actions.githubusercontent.com";
+        assert!(super::any_ref(gh, "repo:acme/web:*", &rules(&[])).is_some());
+        assert!(super::any_ref(gh, "repo:acme/web:ref:refs/heads/*", &rules(&[("repository_id", "42")])).is_some());
+        assert!(super::any_ref(&format!("{gh}/"), "repo:acme/web:*", &rules(&[("/environment", "*")])).is_some(), "a wildcard pins nothing");
+        assert!(super::any_ref(gh, "repo:acme/web:*", &rules(&[("job_workflow_ref", "acme/web/.github/workflows/deploy.yml@refs/heads/main")])).is_none());
+        assert!(super::any_ref(gh, "repo:acme/web:ref:refs/heads/main", &rules(&[])).is_none());
+        assert!(super::any_ref(gh, "repo:acme/*", &rules(&[])).is_none(), "wider than one repo: refused, not warned");
+        assert!(super::any_ref("https://gitlab.com", "project_path:acme/web:ref_type:branch:ref:*", &rules(&[])).is_some());
+        assert!(super::any_ref("https://gitlab.com", "project_path:acme/web:ref_type:branch:ref:*", &rules(&[("ref_protected", "true")])).is_none());
+        assert!(super::any_ref("https://app.terraform.io", "organization:acme:*", &rules(&[])).is_none(), "not a repository's");
     }
 
     #[test]

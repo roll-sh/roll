@@ -34,8 +34,8 @@ it("reads the note from roll by its draft's token, posts it whole, and claims th
 
   expect(await screen.findByRole("textbox", { name: "Feedback" })).toHaveValue(note);
   expect(noteDraft).toHaveBeenCalledWith("pv_1", DRAFT);
-  await userEvent.click(screen.getByRole("button", { name: "Post on the change" }));
-  await screen.findByText(/Posted on the change/);
+  await userEvent.click(screen.getByRole("button", { name: "Post on the pull request" }));
+  await screen.findByText(/Posted on the pull request/);
   const body = vi.mocked(codeApi.submitReview).mock.calls[0][1].body ?? "";
   expect(body).toContain(`\n\n${note}\n\n<sub>`);
   // The page's own names stay one inert line each, as they did from the address.
@@ -51,6 +51,6 @@ it("reads the note from roll by its draft's token, posts it whole, and claims th
   vi.mocked(noteDraft).mockResolvedValue(null);
   render(<NotePopup preview="pv_1" query={`?preview=pv_1&fb_draft=${DRAFT}`} />);
   expect(await screen.findByText(/isn't waiting any more/)).toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "Post on the change" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Post on the pull request" })).toBeNull();
   expect(codeApi.submitReview).toHaveBeenCalledTimes(1);
 });

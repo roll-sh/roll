@@ -47,7 +47,7 @@ function RefuseButton({ disabled, busy, onRefuse }: { disabled: boolean; busy: b
         value={why}
         maxLength={200}
         onChange={(ev) => setWhy(ev.target.value)}
-        placeholder="Why, for the change's author"
+        placeholder="Why, for the pull request's author"
         aria-label="Why it's refused"
         className="h-6 w-48 rounded-md border border-line-2 bg-transparent px-2 text-[11.5px] text-fg placeholder:text-subtle"
       />
@@ -266,7 +266,7 @@ export function PreviewSheet({
                       {s.deployed && <span className="ml-auto font-mono text-[10.5px] text-subtle">{s.deployed.slice(0, 8)}</span>}
                     </div>
                     <div className="mt-0.5 flex items-center gap-2">
-                      <a href={openUrl(s)} target="_blank" rel="noreferrer" className="flex min-w-0 items-center gap-1 font-mono text-[11px] text-accent hover:underline">
+                      <a href={openUrl(s)} target="_blank" rel="noreferrer" className="flex min-h-6 min-w-0 items-center gap-1 font-mono text-[11px] text-accent hover:underline">
                         <span className="truncate">{host(s.url)}</span>
                         <ExternalLink className="size-3.5 shrink-0" />
                       </a>
@@ -276,7 +276,8 @@ export function PreviewSheet({
                         aria-pressed={phoneFor === s.name}
                         aria-label={`Open ${s.name} on a phone`}
                         title="Open it on a phone: scan the code"
-                        className="ml-auto shrink-0 text-muted hover:text-fg aria-pressed:text-fg"
+                        // On a phone already, its link is the way: the code is for another one.
+                        className="ml-auto grid size-6 shrink-0 place-items-center rounded-md text-muted hover:text-fg aria-pressed:text-fg max-sm:hidden"
                       >
                         <Smartphone className="size-3.5" strokeWidth={1.5} />
                       </button>
@@ -315,7 +316,7 @@ export function PreviewSheet({
                   .filter(Boolean)
                   .join("; ")}
                 .
-                {p.skipped.by_files && " Its stories were chosen by the change's files alone: build Storybook with --stats-json so a story that imports a changed file is taken first."}
+                {p.skipped.by_files && " Its stories were chosen by the pull request's files alone: build Storybook with --stats-json so a story that imports a changed file is taken first."}
               </p>
             )}
             {!!p.browser_checks?.length && (
@@ -520,7 +521,7 @@ export function PreviewSheet({
                   ))}
                 </pre>
                 {p.schema_overlaps && p.schema_overlaps.length > 0 && (
-                  <ul className="mt-1.5 space-y-0.5 text-[11.5px] text-soft" aria-label="Other changes changing these tables">
+                  <ul className="mt-1.5 space-y-0.5 text-[11.5px] text-soft" aria-label="Other pull requests changing these tables">
                     {p.schema_overlaps.map((o) => (
                       <li key={o.preview} className="break-words">
                         <span className="font-mono text-[11px] text-fg">{o.branch || o.preview}</span> also changes{" "}
@@ -560,7 +561,7 @@ export function PreviewSheet({
                         ? `A flow failed where ${p.visual_review.branch}'s doesn't`
                         : p.visual_review.pages.some((pg) => pg.path !== UNTAKEN_STORIES)
                         ? `Differs from ${p.visual_review.branch} by ${Math.max(p.visual_review.percent, 0.1).toFixed(1)}%`
-                        : `${storiesUntaken(p.visual_review.untaken ?? 0)} the change touched weren't taken (past the run's 40, or out of its time)`}
+                        : `${storiesUntaken(p.visual_review.untaken ?? 0)} the pull request touched weren't taken (past the run's 40, or out of its time)`}
                       : waiting for a review{p.visual_review.required ? " before it can land" : ""}.
                     </span>
                     <button
@@ -615,7 +616,7 @@ export function PreviewSheet({
               </ul>
             )}
             {p.visual_review?.flows && (
-              <FlowResults flows={p.visual_review.flows.map((f) => ({ name: f.name, state: f.state, step: f.failed?.step, why: f.failed?.why ?? f.stop, retried: f.retried ? `step ${f.retried.step}: ${f.retried.why}` : null }))} branch={p.visual_review.branch} />
+              <FlowResults flows={p.visual_review.flows.map((f) => ({ name: f.name, state: f.state, step: f.failed?.step, why: f.failed?.why ?? f.stop, retried: f.retried ? `step ${f.retried.step}: ${f.retried.why}` : null, steady_on_main: f.steady_on_main }))} branch={p.visual_review.branch} />
             )}
             {p.visual_review?.state === "changed" && p.visual_review.pages.some((pg) => pg.unstable && !pg.by) && (
               <p className="mt-1 text-[11.5px] text-subtle">
@@ -734,7 +735,7 @@ export function PreviewSheet({
                       ? `goes ${new Date(p.goes_at).toLocaleString(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" })}`
                       : p.expires_at
                       ? new Date(p.expires_at).toLocaleDateString()
-                      : "with its change",
+                      : "with its pull request",
                 ],
                 ["created by", p.created_by],
                 ...(p.reported_by ? ([["reported by", `${p.reported_by}: the pull request hears from that project's preview, not this one`]] as [string, string][]) : []),
@@ -795,7 +796,7 @@ export function PreviewSheet({
                 <Pin className="size-3.5" /> Release
               </button>
             ) : (
-              <button className={small} disabled={busy !== null} onClick={() => run("keep", () => previewsApi.keep(p.id, 168))} title="Keep it for 7 days past its TTL (a landed or closed change still ends it)">
+              <button className={small} disabled={busy !== null} onClick={() => run("keep", () => previewsApi.keep(p.id, 168))} title="Keep it for 7 days past its TTL (a landed or closed pull request still ends it)">
                 <Pin className="size-3.5" /> Keep 7 days
               </button>
             )}
@@ -1203,7 +1204,7 @@ function Screenshot({
           )}
           {baseChange && (
             <button type="button" onClick={() => setMain((m) => !m)} aria-pressed={main} className="text-muted hover:text-fg" title={`The page on ${baseChange.branch}`}>
-              {main ? "This change" : baseChange.branch}
+              {main ? "This pull request" : baseChange.branch}
             </button>
           )}
           {(baseChange || change) && (
@@ -1266,7 +1267,7 @@ function Screenshot({
       {baseChange && (
         <p className="mb-1 text-[11.5px] text-subtle">
           {main
-            ? `On ${baseChange.branch}${baseChange.head ? ` at ${baseChange.head.replace(/^cs_/, "").slice(0, 10)}, where this change left it` : ""}.`
+            ? `On ${baseChange.branch}${baseChange.head ? ` at ${baseChange.head.replace(/^cs_/, "").slice(0, 10)}, where this pull request left it` : ""}.`
             : (() => {
                 const pct = phone ? baseChange.phone_percent : baseChange.percent;
                 return pct == null ? "" : pct > 0 ? `Differs ${Math.max(pct, 0.1).toFixed(1)}% from ${baseChange.branch}.` : `Looks the same as ${baseChange.branch}.`;
@@ -1830,7 +1831,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
           <button
             type="button"
             disabled={state === "busy" || note === null || made !== null}
-            title="A work item in the repo, with the note and its page: someone, or an agent, picks it up"
+            title="An issue in the repo, with the note and its page: someone, or an agent, picks it up"
             onClick={async () => {
               setState("busy");
               try {
@@ -1844,7 +1845,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
             }}
             className={button}
           >
-            {made !== null ? `Work item #${made}` : "Make a work item"}
+            {made !== null ? `Issue #${made}` : "Make an issue"}
           </button>
         )}
       </div>
@@ -2504,10 +2505,10 @@ function ErrorWork({ preview: p, group }: { preview: Preview; group: ErrorGroup 
   if (typeof state === "object" && "made" in state)
     return (
       <p className="border-t border-line px-2.5 py-1.5 text-[11px] text-soft">
-        Work item #{state.made}
+        Issue #{state.made}
         {" · "}
         <a href={`/${p.repo}/work`} className="text-accent hover:underline">
-          open the repo's work
+          open the repo's issues
         </a>
       </p>
     );
@@ -2529,7 +2530,7 @@ function ErrorWork({ preview: p, group }: { preview: Preview; group: ErrorGroup 
         }}
         className="h-6 rounded-md border border-line-2 px-2 text-fg hover:bg-fg/[0.05] disabled:opacity-40"
       >
-        {state === "busy" ? "Making…" : "Make a work item"}
+        {state === "busy" ? "Making…" : "Make an issue"}
       </button>
     </div>
   );
@@ -2891,7 +2892,7 @@ export function ThreadPopup({ preview, review, close = () => window.close() }: {
 function MainOnChangeLine({ m }: { m: NonNullable<Preview["main_on_change"]> }) {
   const said = (s: number) => (s === 0 ? "no answer" : String(s));
   const broke = m.pages.filter((x) => (x.main_status > 0 && x.main_status < 500) && (x.status === 0 || x.status >= 500));
-  const title = "Main's live build, taking no traffic, on a copy of this change's branches as its release left them: while the change deploys, the version before it serves on this schema";
+  const title = "Main's live build, taking no traffic, on a copy of this pull request's branches as its release left them: while the pull request deploys, the version before it serves on this schema";
   if (m.error) return <span className="min-w-0 break-words text-[11px] text-subtle" title={title}>main's code on this data: {m.error}</span>;
   if (broke.length === 0) return <span className="text-[11px] text-subtle" title={title}>main's code still answers on this data ({m.pages.length} {m.pages.length === 1 ? "page" : "pages"})</span>;
   return (

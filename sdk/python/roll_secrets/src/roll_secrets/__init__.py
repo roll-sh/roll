@@ -146,6 +146,46 @@ def _watch_backoff(error: Exception, failures: int, every: float) -> float:
     return backoff
 
 
+# When a watch renews a dynamic credential's lease (docs/secrets.md, "Renewing leases"), as ``roll
+# run --watch`` and the other clients do; sdk/testdata/lease-schedule.json holds the cases every one
+# of them checks. Times are ms.
+_RENEW_EVERY_MS = 600_000
+
+
+def _renew_in(end: Optional[int], now: int, every: int = _RENEW_EVERY_MS) -> Optional[int]:
+    """The wait before renewing a lease that ends at ``end``, from ``now``: two thirds of the life
+    it has left (as Vault Agent's), at least a second; None once it has ended. Without an end,
+    ``every``."""
+    if end is None:
+        return every
+    if end <= now:
+        return None
+    return max(1000, (end - now) * 2 // 3)
+
+
+def _retry_in(failures: int, end: Optional[int], now: int, retry_after: Optional[int], rand: float) -> Optional[int]:
+    """The wait before trying a renewal again after ``failures`` in a row: 1 s doubling up to a
+    minute, with jitter (``rand`` in [0, 1): between half and all of it), at least a 429's
+    Retry-After (``retry_after``, ms), and never past half the life left, so a lease is tried
+    several times before it ends; None once it has ended."""
+    d = min(60_000.0, 1000.0 * 2.0 ** min(max(failures - 1, 0), 20))
+    wait = int(d / 2 + rand * d / 2)
+    if retry_after is not None:
+        wait = max(wait, retry_after)
+    if end is None:
+        return wait
+    if end <= now:
+        return None
+    return min(wait, max(1000, (end - now) // 2))
+
+
+def _retryable(status: int) -> bool:
+    """Whether a renewal that failed with ``status`` (0: no answer) is tried again: no answer, a
+    429 or a 5xx. Any other refusal won't change by asking again (the lease ended, can't live
+    longer, or isn't the caller's to renew): it ends when it's due."""
+    return status == 0 or status == 429 or status >= 500
+
+
 def _seal_context(project: str, env: str, path: str, consumer: str) -> str:
     """The associated data rolld seals a resolve's values with when asked for ``seal_version`` 2
     (crates/roll-secrets/src/api.rs, ``resolve``): the folder in its one spelling, so a box for
@@ -277,6 +317,9 @@ class Values:
     plain: List[str] = field(default_factory=list)
     sensitive: List[str] = field(default_factory=list)
     digest: str = ""
+    # When each of ``leases`` ends (ms), as the lease list's ``expires_at``; empty from a server
+    # before it.
+    lease_ends: Dict[str, int] = field(default_factory=dict)
 
     def __repr__(self) -> str:
         # Never a value: a logged or printed Values names its keys only.
@@ -288,6 +331,7 @@ class Values:
             values=values if values is not None else dict(d.get("values") or {}),
             problems=[Problem(p["key"], p["problem"]) for p in d.get("problems") or []],
             leases=list(d.get("leases") or []),
+            lease_ends={k: x for k, x in (d.get("lease_ends") or {}).items() if type(x) is int},
             dynamic=list(d.get("dynamic") or []),
             linked=list(d.get("linked") or []),
             followed=[Followed(f["name"], f["kind"], f["parent"], f["field"]) for f in d.get("followed") or []],
@@ -788,17 +832,26 @@ class Client:
         renew_every: float = 600.0,
         on_error: Optional[Callable[[Exception], None]] = None,
         stop: Optional[threading.Event] = None,
+        revoke_on_stop: bool = False,
     ) -> None:
         """Calls ``on_change`` with the values now, then again whenever the digest moves, renewing
-        the latest values' dynamic leases meanwhile (as ``roll run --watch`` does), until ``stop``
-        is set. Values that don't resolve never reach ``on_change``: what's running keeps the
+        the latest values' dynamic leases meanwhile (as ``roll run --watch`` does: each at two
+        thirds of the life it has left, a failed renewal tried again with a backoff well before the
+        lease ends; ``renew_every`` seconds for a lease whose end the answer doesn't say, a server
+        before ``lease_ends``), until ``stop`` is set. With ``revoke_on_stop``, the leases a change
+        replaced are revoked once ``on_change`` has taken the new values, and the current ones when
+        ``stop`` is set, before ``watch`` returns (otherwise each ends with its TTL). Values that don't resolve never reach ``on_change``: what's running keeps the
         previous ones, and they're read again after a backoff until they resolve. Errors go to ``on_error`` and the watch goes on; a read that failed is
         tried again after a wait (``_watch_backoff``), and the watch never stops by itself."""
         stop = stop or threading.Event()
         fail = on_error or (lambda _e: None)
         last: Optional[str] = None
-        leases: List[str] = []
-        renewed = time.monotonic()
+        # The latest values' leases: each one's end (ms), when it's next renewed (monotonic s) and
+        # failures in a row. And those handed to on_change and not revoked (revoke_on_stop).
+        due: Dict[str, List[Any]] = {}
+        handed: set = set()
+        every_ms = int(renew_every * 1000)
+        now_ms = lambda: int(time.time() * 1000)  # noqa: E731
         # The digest moved, so a kept answer is the old one: only what changed since the values
         # this watch holds (``…/resolve`` has no delta route, so a consumer resolves the folder).
         answer = _Held()
@@ -809,7 +862,7 @@ class Client:
             pause = every
             asked = time.monotonic()
             try:
-                until_renew = max(1.0, renew_every - (asked - renewed))
+                until_renew = max(1.0, min((d[1] for d in due.values()), default=asked + 25) - asked)
                 try:
                     now = self.digest(env, path, since=last, wait=min(25.0, until_renew)) if last else self.digest(env, path)
                     if stop.is_set():
@@ -833,24 +886,61 @@ class Client:
                     pause = 0
                 if v is not None:
                     before, last = last, now
-                    leases = v.leases
+                    kept, due = due, {}
+                    for lease in v.leases:
+                        if lease in kept:
+                            due[lease] = kept[lease]
+                        else:
+                            end = v.lease_ends.get(lease)
+                            wait = _renew_in(end, now_ms(), every_ms)
+                            if wait is not None:
+                                due[lease] = [end, time.monotonic() + wait / 1000, 0]
+                    if revoke_on_stop:
+                        handed.update(v.leases)
                     try:
                         on_change(v)
                     except Exception:
                         if before is None:
                             last = None  # nothing running yet: try again next time
                         raise
+                    # Taken: the leases it replaced are no longer in use.
+                    for lease in [x for x in handed if x not in v.leases]:
+                        handed.discard(lease)
+                        try:
+                            self.revoke(lease)
+                        except Exception as e:  # noqa: BLE001
+                            fail(e)
             except Exception as e:  # noqa: BLE001 - the watch goes on, as documented
                 fail(e)
+            # Never past the next renewal.
+            soonest = min((d[1] for d in due.values()), default=None)
+            if soonest is not None:
+                pause = min(pause, max(0.0, soonest - time.monotonic()))
             if pause and stop.wait(pause):
                 break
-            if time.monotonic() - renewed >= renew_every:
-                renewed = time.monotonic()
-                for lease in leases:
-                    try:
-                        self.renew(lease)
-                    except Exception as e:  # noqa: BLE001
-                        fail(e)
+            for lease, d in list(due.items()):
+                if d[1] > time.monotonic() or stop.is_set():
+                    continue
+                try:
+                    end = self.renew(lease).get("expires_at")
+                    d[0] = end if type(end) is int else d[0]
+                    d[2] = 0
+                    wait = _renew_in(d[0], now_ms(), every_ms)
+                except Exception as e:  # noqa: BLE001
+                    fail(e)
+                    d[2] += 1
+                    status = e.status if isinstance(e, SecretsError) else 0
+                    after = min(e.retry_after, 3600) * 1000 if isinstance(e, SecretsError) and e.retry_after is not None else None
+                    wait = _retry_in(d[2], d[0], now_ms(), after, random.random()) if _retryable(status) else None
+                if wait is None:
+                    del due[lease]
+                else:
+                    d[1] = time.monotonic() + wait / 1000
+        for lease in handed:
+            try:
+                self.revoke(lease)
+            except Exception:  # noqa: BLE001 - stopped: nothing more is called back
+                pass
 
 
 @dataclass(frozen=True)

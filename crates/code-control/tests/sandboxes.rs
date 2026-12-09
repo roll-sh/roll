@@ -322,6 +322,16 @@ async fn a_sandbox_runs_on_agent37_from_create_to_delete() {
     let (s, list) = w.req("GET", "/v1/code/agents/acme/sandboxes", None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!((list["backend"].as_str(), list["max"].as_u64(), list["sizes"][0]["name"].as_str(), list["markup_percent"].as_u64()), (Some("agent37"), Some(5), Some("standard"), Some(20)));
+    // A bot's sandbox home offers the CLIs the image carries, not signed in, and takes the
+    // server's sizes (the first when none is named).
+    let (_, opts) = w.req("GET", "/v1/code/agents/acme/bots/options", None).await;
+    let home = opts["homes"].as_array().unwrap().iter().find(|h| h["home"]["kind"] == "sandbox").cloned().unwrap();
+    let carried: Vec<_> = home["providers"].as_array().unwrap().iter().map(|p| (p["id"].as_str().unwrap(), p["auth"].as_str().unwrap())).collect();
+    assert_eq!((home["home"]["size"].as_str(), carried), (Some("standard"), vec![("claude", "missing"), ("codex", "missing")]));
+    let (s, v) = w.req("POST", "/v1/code/agents/acme/bots", Some(json!({ "handle": "rev", "provider": "claude", "home": { "kind": "sandbox", "size": "small" } }))).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some("no_home")), "{v}");
+    let (s, v) = w.req("POST", "/v1/code/agents/acme/bots", Some(json!({ "handle": "rev", "provider": "claude", "home": { "kind": "sandbox" } }))).await;
+    assert_eq!((s, v["home"]["size"].as_str()), (StatusCode::CREATED, Some("standard")), "{v}");
     // A size's hour: what agent37 charges for 2 vCPU, 4 GB and 8 GB of disk ($5.12 a 730-hour
     // month; its disk alone, $0.72, asleep), plus roll's 20%.
     let standard = json!({
@@ -628,6 +638,7 @@ async fn a_sandbox_gets_secrets_only_from_someone_who_may_reveal_them() {
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
     assert!(v["error"].as_str().unwrap().contains("may not reveal development"), "{v}");
     // An agent token never manages the owner, so roll secrets isn't even asked.
+    w.a.bot("acme", "bot", &[], Some(ADMIN)).await;
     let (_, agent) = w.a.req("POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": "agent:bot" })), Some(ADMIN)).await;
     let (s, _) = w.a.req("POST", "/v1/code/agents/acme/sandboxes", Some(body.clone()), agent["token"].as_str()).await;
     assert_eq!(s, StatusCode::FORBIDDEN);

@@ -1,5 +1,7 @@
 import { Check, Copy, ExternalLink, MoreHorizontal, X } from "lucide-react";
-import { Suspense, useEffect, useRef, useState, type ReactNode } from "react";
+import { useNarrow } from "@/lib/use-narrow";
+import { useModal } from "../use-modal";
+import { Suspense, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Link } from "@/components/link";
 import { KIND_BLURB, KIND_LABEL, metered, monthOf, projectMonth, tenantKey, usd, type ResourceView } from "@/lib/workspace-resources";
 import type { Staged } from "@/lib/workspace-store";
@@ -53,18 +55,29 @@ export function Inspector({
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
   }, [open, wide]);
+  // On a phone the sheet covers the page: a modal dialog there (focus in and kept, given back).
+  const narrow = useNarrow();
   return (
     <aside
       ref={el}
       data-panel
       aria-hidden={!open}
-      className={`absolute top-2 right-2 z-20 flex max-w-[calc(100%-1rem)] flex-col max-sm:left-2 max-sm:w-auto overflow-hidden ${shape.current ? "max-h-[calc(100%-1rem)] min-h-24" : "bottom-2"} rounded-xl border border-line-2 bg-sheet shadow-sheet inset-shadow-highlight transition-[transform,width] duration-300 ease-drawer motion-reduce:transition-none ${wide ? "w-[760px]" : roomy ? "w-[460px]" : "w-[340px]"} ${
+      tabIndex={-1}
+      {...(narrow && open ? { role: "dialog", "aria-modal": true } : {})}
+      className={`absolute top-2 right-2 z-20 flex max-w-[calc(100%-1rem)] flex-col max-sm:left-2 max-sm:w-auto overflow-hidden ${shape.current ? "max-h-[calc(100%-1rem)] min-h-24" : "bottom-2"} rounded-xl border border-line-2 bg-sheet shadow-sheet inset-shadow-highlight transition-[translate,width] duration-300 ease-drawer motion-reduce:transition-none ${wide ? "w-[760px]" : roomy ? "w-[460px]" : "w-[340px]"} ${
         open ? "translate-x-0" : "pointer-events-none translate-x-[calc(100%+1rem)]"
       }`}
     >
+      {narrow && open && <ModalKeys panel={el} onClose={() => close.current()} />}
       {children}
     </aside>
   );
+}
+
+/** The phone's sheet's keyboard while it's open (`useModal`). */
+function ModalKeys({ panel, onClose }: { panel: RefObject<HTMLElement | null>; onClose: () => void }) {
+  useModal(panel, onClose);
+  return null;
 }
 
 /**

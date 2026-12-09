@@ -64,6 +64,7 @@ pub mod ci;
 pub mod endpoint;
 pub mod gateway;
 pub mod identity;
+pub mod pool;
 pub mod registry;
 pub mod seal;
 
@@ -76,6 +77,10 @@ pub use gateway::{
     UsageReport, UsageRow, WireFormat, gateway_limits,
 };
 pub use identity::{IdentityColor, MachineAppearance, MachineKind, ProjectIcon, ProjectLogo};
+pub use pool::{
+    BotPool, PoolAccountInfo, PoolAccountSettings, PoolAccountState, PoolClientKey, PoolHealth, PoolSettings, PoolSigninStarted, PoolSigninState, PoolSigninStatus,
+    PoolStatus, PoolStrategy, PoolWindow, pool_limits,
+};
 pub use registry::{RegistryAgent, RegistryInstalled, RegistryIntegrity, RegistryKind, RegistryList, is_registry_id};
 
 /// A provider instance on a machine: `codex`, `claude`, or `acp:<name>` (an ACP agent from the
@@ -514,6 +519,12 @@ pub struct Thread {
     /// Settled, snoozed, seen (docs/code/agents.md, "Settling").
     #[serde(default)]
     pub inbox: Box<Inbox>,
+    /// A roll bot's chat with one person (docs/code/bots.md §2.1, "Agents a bot starts"): that
+    /// person's roll id. The thread, the agents it starts and everything in them are shown only
+    /// to them (the relay filters them out for everyone else); the daemon sets it from
+    /// `bot.start` and on the agents the bot starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_to: Option<String>,
 }
 
 /// Where a thread sits in its owner's inbox: T3 Code's settle and snooze state
@@ -595,6 +606,10 @@ pub struct InboxBefore {
 }
 
 /// For `skip_serializing_if`: a flag that's off isn't written, so records without it read the same.
+fn is_zero_u8(n: &u8) -> bool {
+    *n == 0
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -852,6 +867,18 @@ pub struct Run {
     pub context: Option<ContextUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// A failed run stopped on the provider account's plan limit (the CLI's own rate-limit
+    /// rejection), not on an error of the work. Absent from daemons before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<RunLimit>,
+}
+
+/// The plan limit a run stopped on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunLimit {
+    /// When the limit resets, when the CLI said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<Millis>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2195,6 +2222,52 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "is_false")]
         orchestrator: bool,
     },
+    /// Start a roll bot's turn (docs/code/bots.md §5.2, §7.1): a thread as `thread.create`
+    /// makes one, in its own worktree on `branch` (made from the project's HEAD when the
+    /// repository has no such branch, checked out when it has), in `auto_edit`, with roll code's
+    /// MCP server for the turn and, when `isolated`, the provider started without the
+    /// checkout's own settings, hooks, MCP servers or instructions. Only roll's relay sends it
+    /// (the commands route refuses it); answers `Reply::Created` with the thread.
+    #[serde(rename = "bot.start")]
+    BotStart {
+        /// The repo's project on this machine; none for a lead (`lead`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectId>,
+        provider: ProviderId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        title: String,
+        prompt: String,
+        /// The session's thread on this machine, from an earlier turn: the turn goes on in it
+        /// (its provider restarted with this turn's `mcp`) instead of a new thread.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<ThreadId>,
+        /// The worktree's branch (`bot/<handle>/<short>`, or the change's own branch).
+        branch: String,
+        mcp: BotMcp,
+        #[serde(default, skip_serializing_if = "is_false")]
+        isolated: bool,
+        /// The org's pool (docs/code/bots.md §6.3): the turn's provider goes through it, as an
+        /// endpoint of the `cliproxy` kind for this turn only, with the client key sealed to this
+        /// home. Unset: the provider runs as the credential the relay decided.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pool: Option<BotPool>,
+        /// A lead's turn (docs/code/bots.md §7.5): it writes no code, so it gets no checkout. It
+        /// runs in an empty directory of its thread's own (no project, no worktree, no branch).
+        #[serde(default, skip_serializing_if = "is_false")]
+        lead: bool,
+        /// How many agents the turn may run at once (docs/code/bots.md, "Agents a bot starts"):
+        /// with any, its session also gets this daemon's orchestrator MCP as server `agents`, and
+        /// the agents run on the bot's provider and credential with no MCP server of their own.
+        /// 0 (and a lead's turn, always): none.
+        #[serde(default, skip_serializing_if = "is_zero_u8")]
+        agents: u8,
+        /// The person whose chat this is ([`Thread::private_to`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        private_to: Option<String>,
+    },
     /// Change what future runs use. Switching provider hands the conversation over with a
     /// summary (T3's provider handoff).
     #[serde(rename = "thread.configure")]
@@ -2460,6 +2533,48 @@ pub enum Command {
     #[serde(rename = "gateway.log.body")]
     GatewayLogBody { seq: u64 },
 
+    // The org's pool (docs/code/bots.md §6.3; `pool.rs`). Only roll's relay sends these (the
+    // commands route refuses them): each maps onto one of the proxy's management endpoints.
+    /// Set the pool up on this machine (or check it's up): a management key kept in `agent.db`,
+    /// the proxy's fixed config, the proxy started. Running it again applies `settings` and
+    /// starts the proxy if it stopped. Answers `pool_status`.
+    #[serde(rename = "pool.setup")]
+    PoolSetup { settings: PoolSettings },
+    /// Change the routing (the only setting roll changes after setup).
+    #[serde(rename = "pool.settings")]
+    PoolSettings { settings: PoolSettings },
+    /// The proxy's accounts and their health, with each member's cap held (answers `pool_status`).
+    #[serde(rename = "pool.status")]
+    PoolStatus {},
+    /// Start a provider sign-in (answers `pool_signin`).
+    #[serde(rename = "pool.signin.start")]
+    PoolSigninStart { provider: String },
+    /// Finish one: `sealed` is the address the provider sent the browser to, sealed to this
+    /// daemon with [`pool::signin_context`]`(signin)`; its `state` must be the sign-in's.
+    #[serde(rename = "pool.signin.finish")]
+    PoolSigninFinish { signin: String, state: String, sealed: SealedSecret },
+    #[serde(rename = "pool.signin.status")]
+    PoolSigninStatus { state: String },
+    #[serde(rename = "pool.signin.cancel")]
+    PoolSigninCancel { state: String },
+    /// An account's switch, order and cap (the relay's whole row for it).
+    #[serde(rename = "pool.account.set")]
+    PoolAccountSet { account: String, settings: PoolAccountSettings },
+    /// Delete an account's sign-in from the proxy.
+    #[serde(rename = "pool.account.remove")]
+    PoolAccountRemove { account: String },
+    /// A client key for a bot home, made the first time and kept; sealed to `seal_key` (the
+    /// home's) with [`pool::client_context`]`(client)` (answers `pool_client`).
+    #[serde(rename = "pool.client")]
+    PoolClient { client: String, seal_key: String },
+    #[serde(rename = "pool.client.revoke")]
+    PoolClientRevoke { client: String },
+    #[serde(rename = "pool.cooldown.reset")]
+    PoolCooldownReset {},
+    /// Stop the proxy and delete everything of the pool on this machine, every sign-in included.
+    #[serde(rename = "pool.remove")]
+    PoolRemove {},
+
     // Queries.
     /// The diff of a run (checkpoint before → after), or of the whole thread when `run` is
     /// unset (base → now, including uncommitted work).
@@ -2496,6 +2611,26 @@ pub enum Command {
 }
 
 impl Command {
+    /// The org's pool's commands (`pool.*`): only roll's relay sends them.
+    pub fn is_pool(&self) -> bool {
+        matches!(
+            self,
+            Command::PoolSetup { .. }
+                | Command::PoolSettings { .. }
+                | Command::PoolStatus {}
+                | Command::PoolSigninStart { .. }
+                | Command::PoolSigninFinish { .. }
+                | Command::PoolSigninStatus { .. }
+                | Command::PoolSigninCancel { .. }
+                | Command::PoolAccountSet { .. }
+                | Command::PoolAccountRemove { .. }
+                | Command::PoolClient { .. }
+                | Command::PoolClientRevoke { .. }
+                | Command::PoolCooldownReset {}
+                | Command::PoolRemove {}
+        )
+    }
+
     /// Queries only answer; they never change state. The relay may retry them freely.
     pub fn is_query(&self) -> bool {
         matches!(
@@ -2509,6 +2644,7 @@ impl Command {
                 | Command::GatewayUsage { .. }
                 | Command::GatewayLog { .. }
                 | Command::GatewayLogBody { .. }
+                | Command::PoolSigninStatus { .. }
                 | Command::RegistryList {}
         )
     }
@@ -2556,6 +2692,10 @@ pub enum Reply {
     GatewayUsage(UsageReport),
     GatewayLog { entries: Vec<LogEntry> },
     GatewayLogBody(LogBody),
+    PoolStatus(PoolStatus),
+    PoolSignin(PoolSigninStarted),
+    PoolSigninStatus(PoolSigninStatus),
+    PoolClient(PoolClientKey),
     /// What `registry.list` found.
     Registry(RegistryList),
     Error(ReplyError),
@@ -2916,6 +3056,10 @@ pub struct Mirrored {
     pub cursor: u64,
     pub machine: MachineId,
     pub entity: Entity,
+    /// The person the record's thread is private to ([`Thread::private_to`]), as the relay keeps
+    /// it beside the record: never sent, only used to decide who sees it.
+    #[serde(skip)]
+    pub private_to: Option<String>,
 }
 
 /// `GET /v1/code/agents/{owner}/state`.
@@ -2953,6 +3097,32 @@ pub enum StreamEvent {
     AutomationRun { cursor: u64, run: Box<automation::AutomationRun> },
     /// A `notify` step's notice: ephemeral (no SSE `id:`), for a toast.
     Notice { notice: automation::Notice },
+    /// A roll bot's session moved on (docs/code/bots.md §9.2): the whole `Session` of
+    /// `bots-api.ts`, with `live` (the running step and plan, from the mirror). No SSE `id:`;
+    /// the newest `updated_at` wins, and `GET …/sessions/{id}` reads it again.
+    BotSession { session: Box<Value> },
+    /// A roll bot changed (§9.2): the whole `Bot` of `bots-api.ts` as its owner's members read it
+    /// (its state, busy count, display, why it waits). No SSE `id:`; the newest `updated_at` wins.
+    Bot { bot: Box<Value> },
+    /// A roll bot's request opened or moved on (§9.2): `InboxItem` of `bots-api.ts` (`{owner, bot,
+    /// request, subject}`), upserted by `request.id`. No SSE `id:`.
+    BotRequest { item: Box<Value> },
+}
+
+/// roll code's MCP server for one bot turn: its bearer token (the turn's, docs/code/bots.md
+/// §4.1) is in `headers`. `Debug` never prints the headers' values.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotMcp {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for BotMcp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BotMcp").field("name", &self.name).field("url", &self.url).field("headers", &self.headers.keys().collect::<Vec<_>>()).finish()
+    }
 }
 
 /// `POST /v1/code/agents/{owner}/machines/{machine}/commands`.

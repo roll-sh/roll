@@ -25,8 +25,20 @@ public sealed class WatchOptions
     /// </summary>
     public TimeSpan Every { get; init; } = TimeSpan.FromSeconds(5);
 
-    /// <summary>How often the latest values' dynamic leases are renewed (default 10 minutes).</summary>
+    /// <summary>
+    /// How often a lease whose end the answer doesn't say (a server before <c>lease_ends</c>) is
+    /// renewed (default 10 minutes), until a renewal says when it ends. A lease whose end is known
+    /// is renewed at two thirds of the life it has left, as <c>roll run --watch</c> renews.
+    /// </summary>
     public TimeSpan RenewEvery { get; init; } = TimeSpan.FromMinutes(10);
+
+    /// <summary>
+    /// Revoke the watch's dynamic credentials' leases when it no longer hands them out: the ones a
+    /// change replaced once <see cref="OnChange"/> has taken the new values, and the current ones
+    /// when it's disposed (before <c>Dispose</c> returns). Off by default: a lease then ends with
+    /// its TTL.
+    /// </summary>
+    public bool RevokeOnStop { get; init; }
 
     /// <summary>A check, a fetch, a renewal or an <see cref="OnChange"/> that failed; the watch goes on.</summary>
     public Action<Exception>? OnError { get; init; }
@@ -52,6 +64,16 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
     private readonly Held _held = new();
     private volatile bool _stopped;
     private int _callbackThread = -1;
+    // Leases handed to OnChange and not revoked (RevokeOnStop); under _lock.
+    private readonly HashSet<string> _handed = new();
+
+    /// <summary>A lease of the latest values: its end (ms, null when unknown), when it's next renewed (a Stopwatch timestamp), failures in a row.</summary>
+    private sealed class Due
+    {
+        public long? End;
+        public long At;
+        public int Failures;
+    }
 
     internal SecretsWatch(RollSecretsClient client, string env, WatchOptions o)
     {
@@ -111,8 +133,10 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
     {
         var ct = _stop.Token;
         string? last = null;
-        IReadOnlyList<string> leases = Array.Empty<string>();
-        long renewAt = Stopwatch.GetTimestamp() + Ticks(_o.RenewEvery);
+        var due = new Dictionary<string, Due>();
+        long everyMs = (long)_o.RenewEvery.TotalMilliseconds;
+        static long NowMs() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        TimeSpan UntilDue() => due.Count == 0 ? TimeSpan.MaxValue : Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), due.Values.Min(d => d.At));
         // Rounds that failed in a row: the wait after one grows with them.
         int failures = 0;
         while (!_stopped)
@@ -125,7 +149,10 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
                 SecretValues? v = null;
                 try
                 {
-                    now = await _client.DigestSinceAsync(_env, _o.Path, last, Wait, ct).ConfigureAwait(false);
+                    // A long poll never outlasts the next renewal.
+                    var untilDue = UntilDue();
+                    var wait = untilDue < Wait ? (untilDue > TimeSpan.FromSeconds(1) ? untilDue : TimeSpan.FromSeconds(1)) : Wait;
+                    now = await _client.DigestSinceAsync(_env, _o.Path, last, wait, ct).ConfigureAwait(false);
                     if (now != last)
                     {
                         v = await _client.LoadAsync(_env, _o, _held, ct).ConfigureAwait(false);
@@ -157,12 +184,31 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
                 {
                     string? before = last;
                     last = now;
-                    leases = v.Leases;
+                    var kept = due;
+                    due = new Dictionary<string, Due>();
+                    foreach (var id in v.Leases)
+                    {
+                        if (kept.TryGetValue(id, out var d))
+                        {
+                            due[id] = d;
+                            continue;
+                        }
+                        long? end = v.LeaseEnds.TryGetValue(id, out var at) ? at.ToUnixTimeMilliseconds() : null;
+                        if (LeaseSchedule.RenewIn(end, NowMs(), everyMs) is { } first)
+                        {
+                            due[id] = new Due { End = end, At = Stopwatch.GetTimestamp() + Ticks(TimeSpan.FromMilliseconds(first)) };
+                        }
+                    }
+                    var replaced = new List<string>();
                     lock (_lock)
                     {
                         if (_stopped)
                         {
                             return;
+                        }
+                        if (_o.RevokeOnStop)
+                        {
+                            _handed.UnionWith(v.Leases);
                         }
                         _callbackThread = Environment.CurrentManagedThreadId;
                         try
@@ -177,6 +223,20 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
                         finally
                         {
                             _callbackThread = -1;
+                        }
+                        // Taken: the leases it replaced are no longer in use.
+                        replaced.AddRange(_handed.Where(id => !v.Leases.Contains(id)));
+                        _handed.ExceptWith(replaced);
+                    }
+                    foreach (var id in replaced)
+                    {
+                        try
+                        {
+                            await _client.RevokeAsync(id, ct).ConfigureAwait(false);
+                        }
+                        catch (Exception e) when (e is not OperationCanceledException || !_stopped)
+                        {
+                            Fail(e);
                         }
                     }
                 }
@@ -193,32 +253,50 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
                 }
                 Fail(e);
             }
-            if (Stopwatch.GetTimestamp() - renewAt >= 0)
+            // Each lease that's due, scheduled again from what the answer says: a renewal that got
+            // no answer, a 429 or a 5xx is tried again after a backoff, well before the lease
+            // ends; any other refusal leaves it to end when it's due.
+            foreach (var (id, d) in due.ToArray())
             {
-                renewAt = Stopwatch.GetTimestamp() + Ticks(_o.RenewEvery);
-                foreach (var l in leases)
+                if (d.At > Stopwatch.GetTimestamp())
                 {
-                    if (_stopped)
-                    {
-                        return;
-                    }
-                    try
-                    {
-                        await _client.RenewAsync(l, 0, ct).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) when (_stopped)
-                    {
-                        return;
-                    }
-                    catch (Exception e)
-                    {
-                        Fail(e);
-                    }
+                    continue;
+                }
+                if (_stopped)
+                {
+                    return;
+                }
+                long? wait;
+                try
+                {
+                    var l = await _client.RenewAsync(id, 0, ct).ConfigureAwait(false);
+                    d.End = l.ExpiresAt.ToUnixTimeMilliseconds() > 0 ? l.ExpiresAt.ToUnixTimeMilliseconds() : d.End;
+                    d.Failures = 0;
+                    wait = LeaseSchedule.RenewIn(d.End, NowMs(), everyMs);
+                }
+                catch (OperationCanceledException) when (_stopped)
+                {
+                    return;
+                }
+                catch (Exception e)
+                {
+                    Fail(e);
+                    var r = e as RollSecretsException;
+                    long? after = r?.RetryAfter is { } ra ? (long)Math.Min(ra.TotalSeconds, 3600) * 1000 : null;
+                    wait = LeaseSchedule.Retryable(r?.Status ?? 0) ? LeaseSchedule.RetryIn(++d.Failures, d.End, NowMs(), after, Random.Shared.NextDouble()) : null;
+                }
+                if (wait is { } w)
+                {
+                    d.At = Stopwatch.GetTimestamp() + Ticks(TimeSpan.FromMilliseconds(w));
+                }
+                else
+                {
+                    due.Remove(id);
                 }
             }
             if (next > TimeSpan.Zero)
             {
-                var untilRenew = Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), renewAt);
+                var untilRenew = UntilDue();
                 var pause = untilRenew < next ? untilRenew : next;
                 try
                 {
@@ -246,7 +324,7 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
         return _callbackThread != Environment.CurrentManagedThreadId;
     }
 
-    /// <summary>Stops the watch and waits (up to 5 s) for its loop to end.</summary>
+    /// <summary>Stops the watch and waits (up to 5 s) for its loop to end, then revokes its leases with <see cref="WatchOptions.RevokeOnStop"/>.</summary>
     public void Dispose()
     {
         if (Stop())
@@ -260,9 +338,10 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
                 // it ended
             }
         }
+        RevokeHandedAsync().GetAwaiter().GetResult();
     }
 
-    /// <summary>Stops the watch and waits for its loop to end.</summary>
+    /// <summary>Stops the watch and waits for its loop to end, then revokes its leases with <see cref="WatchOptions.RevokeOnStop"/>.</summary>
     public async ValueTask DisposeAsync()
     {
         if (Stop())
@@ -274,6 +353,30 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
             catch (TimeoutException)
             {
                 // it's stopped: nothing more is called back
+            }
+        }
+        await RevokeHandedAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>Revokes the leases the watch handed out (RevokeOnStop), best effort: each ends with its TTL otherwise.</summary>
+    private async Task RevokeHandedAsync()
+    {
+        string[] last;
+        lock (_lock)
+        {
+            last = _handed.ToArray();
+            _handed.Clear();
+        }
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        foreach (var id in last)
+        {
+            try
+            {
+                await _client.RevokeAsync(id, cts.Token).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // stopped: nothing more is called back
             }
         }
     }
