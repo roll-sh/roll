@@ -3235,6 +3235,17 @@ async fn values_are_sealed_for_services_and_never_appear_in_the_audit_log() {
         // `replace` makes the folder match the file, deletions included, in one change.
     let r = api.ok(Method::POST, "/environments/production/import", Some(json!({ "dotenv": "STRIPE_KEY=sk_live_123\n", "replace": true }))).await;
     assert_eq!((r["items"][0]["key"].as_str(), r["items"][0]["what"][0].as_str()), (Some("PORT"), Some("deleted")));
+    // It never blanks or deletes a key its caller can't reveal: an older `roll secrets edit`
+    // wrote a sensitive key it wasn't shown as `KEY=`, and a file without it says nothing of it.
+    api.ok(Method::PUT, "/environments/production/secrets/FAKE_SENSITIVE", Some(json!({ "value": "sk_test_fake", "tags": ["sensitive"] }))).await;
+    for dotenv in ["STRIPE_KEY=sk_live_123\nFAKE_SENSITIVE=\nLOG_LEVEL=debug\n", "STRIPE_KEY=sk_live_123\n"] {
+        let r = api.ok(Method::POST, "/environments/production/import", Some(json!({ "dotenv": dotenv, "replace": true }))).await;
+        assert_eq!(r["kept"], json!(["FAKE_SENSITIVE"]), "{r}");
+        assert!(r["warnings"].to_string().contains("FAKE_SENSITIVE"), "{r}");
+    }
+    let listed = api.ok(Method::GET, "/environments/production/secrets", None).await;
+    let kept = listed.as_array().unwrap().iter().find(|s| s["key"] == "FAKE_SENSITIVE").unwrap();
+    assert_eq!(kept["version"], 1, "{listed}");
 }
 
 #[tokio::test]

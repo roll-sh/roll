@@ -49,7 +49,7 @@ export function HeartbeatsPanel({ service, env, runner }: { service: string; env
                   {st?.last_ping_at ? ` · last ping ${since(st.last_ping_at, Date.now())}` : " · no ping yet"}
                   {st?.missed ? " · missed" : ""}
                 </span>
-                <SureButton className="p-1 text-subtle hover:text-fg" label={`Remove the heartbeat ${b.name}`} sure="Sure? Remove" disabled={busy} onSure={() => save(beats.filter((x) => x.name !== b.name).map(keep))}>
+                <SureButton className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg" label={`Remove the heartbeat ${b.name}`} sure="Sure? Remove" disabled={busy} onSure={() => save(beats.filter((x) => x.name !== b.name).map(keep))}>
                   <Trash2 className="size-3.5" />
                 </SureButton>
                 {url && (

@@ -576,12 +576,46 @@ the members with its Open and Acknowledge links.
 - roll apps': an email target's Test by the operator's token says "the project's owners has no
   one who can sign in" for a target set to members (`notify.rs`); in #2214's description.
 
+## Making an organisation, on a phone (#2218)
+
+Driven at 390 px. Ada made an org and invited bea by email. Bea got a roll account from the
+operator's invite. Then, signed out, she opened the org's invite link, signed in and accepted.
+
+- **An invite link opened signed out waits while its person signs in.** The page takes the link's
+  token out of the address bar, and its Sign in came back to `/app/invites` without it. A
+  project's invite, which only its link answers, was lost: "No invites waiting". The tokens wait
+  in the tab's `sessionStorage` (never the address bar), are offered once on return, then are
+  forgotten.
+- **Without a roll account there's no way in** (roll is invite-only). The signed-out page says to
+  ask for an invite to roll, and so does the inviter's link note.
+- A pending invite's address is whole above Resend and Revoke on a phone. "2 members",
+  "Customise pins", "Manage" and the People tab's names are 24 px targets.
+- Left: a member sees "Customise pins" on the e2e rolld because it requires no auth
+  (`auth.required: false`: everyone is roll code's admin). Member-only UI can't be checked there.
+
+## A service's tabs on a phone (#2223)
+
+Driven at 390 px with roll apps on: Logs, Metrics, Events, Variables, Domains, Usage, Jobs and
+Settings, on an nginx service with traffic and 404s.
+
+- **A log line's time, source and level are a row above its text** on a phone: beside it, the
+  text had a third of the width, and an nginx error took twenty lines. "context" shows on touch,
+  and the Filter field has a name.
+- **An event names 8 and "and N more"** (all on hover; a variables change named 92), and
+  `deploy.vulnerable` is a sentence. On a phone, an event's time is above it.
+- The quiet icon button (`p-1 text-subtle hover:text-fg`, 22 px, in 18 files) is at least 24 px
+  (`min-h-6 min-w-6`: `SureButton` says "Sure? Remove" in the same element). Domains' links and
+  variable values are 24 px too.
+- `highlight.test.ts` flaked under load: shiki's 500 ms per-line `tokenizeTimeLimit` ran out
+  while the grammar first compiled. The test warms the grammar first.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Making an organisation, on a phone.** New organisation, inviting a member, the member
-   accepting, and the org's billing page: not driven since #2053.
+1. **Billing turned on.** An org's and a person's billing pages with a plan, usage past what's
+   included and a past-due account, on a desktop and a phone (`start-rolld-billing.sh`, Stripe's
+   stand-in; make a fresh org, since the stand-in reuses event ids after a restart).
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.

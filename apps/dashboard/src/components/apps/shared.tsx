@@ -378,7 +378,9 @@ export function logKeys(lines: LogLine[]): string[] {
 
 const LogRow = memo(function LogRow({ line: l, more, columns, onGroup, onBlock, onTrace, onContext }: { line: LogLine; more: LogLine[]; columns: boolean; onGroup?: () => void; onBlock?: (ip: string) => Promise<unknown>; onTrace?: (trace: string) => void; onContext?: (line: LogLine) => void }) {
   return (
-    <div className="group/row flex gap-3 px-3 hover:bg-fg/[0.03]">
+    // On a phone its time, source and level are a row above it (beside, the text had a third of
+    // the width: an nginx error took twenty lines).
+    <div className="group/row flex gap-3 px-3 hover:bg-fg/[0.03] max-sm:flex-wrap max-sm:gap-y-0 max-sm:pb-1.5">
       <span className="shrink-0 text-subtle tabular-nums select-none">{clock(l.t)}</span>
       {columns && (
         <span className="w-24 shrink-0 truncate text-subtle select-none" title={l.instance ?? l.stream}>
@@ -390,12 +392,12 @@ const LogRow = memo(function LogRow({ line: l, more, columns, onGroup, onBlock, 
           {l.level === "fatal" ? "fatal" : l.level === "error" ? "err" : "warn"}
         </span>
       )}
-      <span className={`min-w-0 flex-1 [overflow-wrap:anywhere] whitespace-pre-wrap ${lineTone(l)}`}>
+      <span className={`min-w-0 flex-1 [overflow-wrap:anywhere] whitespace-pre-wrap max-sm:order-last max-sm:basis-full ${lineTone(l)}`}>
         {l.stream === "http" ? <AccessText text={l.text} onBlock={onBlock} onTrace={onTrace} /> : l.text}
         {more.length > 0 && <TraceMore more={more} onGroup={onGroup} />}
       </span>
       {onContext && (
-        <button type="button" className="shrink-0 text-[11px] text-subtle opacity-0 select-none hover:text-fg group-hover/row:opacity-100 focus-visible:opacity-100" onClick={() => onContext(l)} title="The lines around this one">
+        <button type="button" className="shrink-0 text-[11px] text-subtle opacity-0 select-none hover:text-fg group-hover/row:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100" onClick={() => onContext(l)} title="The lines around this one">
           context
         </button>
       )}
@@ -426,7 +428,7 @@ export function LogBar({
     <div className="mb-2 flex flex-wrap items-center gap-2">
       <label className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-lg border border-line bg-panel px-2.5 text-subtle focus-within:border-line-2">
         <Search className="size-3.5 shrink-0" />
-        <input value={filter} onChange={(e) => onFilter(e.target.value)} placeholder="Filter" className="min-w-0 flex-1 bg-transparent font-mono text-[12px] text-fg outline-none placeholder:text-subtle" />
+        <input value={filter} onChange={(e) => onFilter(e.target.value)} placeholder="Filter" aria-label="Filter the lines" className="min-w-0 flex-1 bg-transparent font-mono text-[12px] text-fg outline-none placeholder:text-subtle" />
       </label>
       {extra}
       <button onClick={() => onPause(!paused)} className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line px-2.5 text-[12px] text-muted hover:border-line-2 hover:text-fg" aria-pressed={paused}>
