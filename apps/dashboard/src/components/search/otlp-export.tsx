@@ -129,7 +129,7 @@ export function OtlpExport({ cluster }: { cluster: SearchCluster }) {
           <Share2 size={14} strokeWidth={1.5} aria-hidden />
           Export: the cluster&apos;s numbers in Prometheus, Grafana or Datadog
         </p>
-        <a href={GUIDE} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[12px] text-accent hover:underline">
+        <a href={GUIDE} target="_blank" rel="noreferrer" className="inline-flex min-h-6 items-center gap-1 text-[12px] text-accent hover:underline">
           Guide <ExternalLink size={14} strokeWidth={1.5} aria-hidden />
         </a>
       </div>
