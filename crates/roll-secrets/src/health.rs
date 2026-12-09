@@ -919,10 +919,15 @@ impl Secrets {
             let needs = vec![folder(&env, &path)];
             out.push(Raw::new(found(Issue::OperatorMade, env, path, id, detail), needs));
         }
-        // Syncs whose maker may no longer push them (their last push said so).
+        // Syncs whose maker may no longer push them (their last push said so), and those roll
+        // paused itself (a credential changed by someone who may not make the sync, a day of
+        // failing) until an admin resumes them.
         let stopped: Vec<(String, String, String, String, String)> = self.db.read(|c| {
             c.query(
-                "SELECT e.slug, s.path, s.id, s.kind, s.error FROM syncs s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.project_id = ? AND s.status = 'error' AND s.error LIKE '%make the sync again%' ORDER BY s.id",
+                &format!(
+                    "SELECT e.slug, s.path, s.id, s.kind, COALESCE(s.paused_why, s.error) FROM syncs s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.project_id = ? AND ((s.status = 'error' AND s.error LIKE '%make the sync again%') OR (s.paused_at IS NOT NULL AND s.paused_why LIKE '%{}%')) ORDER BY s.id",
+                    crate::syncs::ADMIN_RESUMES
+                ),
                 [project],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )

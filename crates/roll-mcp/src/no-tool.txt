@@ -235,6 +235,7 @@ POST /v1/secrets/projects/{project}/ssh-cas/{id}/sign-user                     a
 POST /v1/secrets/projects/{project}/syncs/preview                              an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/syncs/{id}                               an outside integration's setup: an admin's, with its credentials
 PATCH /v1/secrets/projects/{project}/syncs/{id}                                an outside integration's setup: an admin's, with its credentials
+PUT /v1/secrets/projects/{project}/syncs/{id}                                  an outside integration's setup: an admin's, with its credentials
 POST /v1/secrets/projects/{project}/syncs/{id}/run                             an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/transit/{name}                           a person's call: every ciphertext of the key stops opening
 POST /v1/secrets/projects/{project}/validity                                   a person's call: it contacts outside providers (#487)

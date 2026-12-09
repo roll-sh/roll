@@ -539,7 +539,7 @@ mod tests {
             let session = roll_secrets::aws::Session { access_key_id: Value::new("ASIAFAKE"), secret_access_key: Value::new("fake-session-secret"), session_token: Value::new("fake-session-token"), expires_at: 0 };
             let aws = t.aws_role(&target).map(|_| &session);
             let values = BTreeMap::new();
-            let p = Push { sync: "syn_1", project: "prj_1", resources: &BTreeSet::new(), environment: "production", path: "/", digest: "d", at: 0, values: &values, changed: &[], removed: &[], secret: None, credentials: &credentials, aws, cloud_token: None, owned: &Default::default() };
+            let p = Push { sync: "syn_1", project: "prj_1", resources: &BTreeSet::new(), environment: "production", path: "/", digest: "d", at: 0, values: &values, changed: &[], removed: &[], secret: None, credentials: &credentials, aws, cloud_token: None, owned: &Default::default(), mark: "" };
             match n {
                 0 => t.remove_certificate(&target, &p, remote.as_deref().unwrap_or_default()).map(|()| String::new()),
                 n => t.push_certificate(&target, &p, &cert(n), remote.as_deref()),
