@@ -1820,7 +1820,7 @@ async fn a_push_to_github_that_adds_a_value_fails_its_check_and_reports_the_leak
         s2.lock().push((text, at));
         1
     }));
-    let token = format!("rlt_{}", "f".repeat(40));
+    let token = "rlt_k7q2m9x4zt3wv8hb6nc5jd2ry7pe4la9suf3gqfake".to_string();
     write(&w, "deploy.sh", &format!("export ROLL_TOKEN={token}\n"));
     git(home, &w, &["add", "-A"]);
     git(home, &w, &["commit", "-qm", "deploy"]);

@@ -31,7 +31,8 @@ it("a sync just made follows its first push: the list reads again while it's pen
 it("offers Create sync only once the chosen folder is one the caller may make a sync in", async () => {
   listSyncs.mockResolvedValue({ syncs: [], kinds: [{ kind: "webhook", label: "Webhook", fields: [], values: true }] });
   render(<SyncsView />);
-  await act(async () => void fireEvent.click(await screen.findByRole("button", { name: /New sync/ })));
+  const make = await screen.findByRole("button", { name: /New sync/ });
+  await act(async () => void fireEvent.click(make));
   // `/`: a writer only there.
   expect(await screen.findByText(/You can't make a sync from staging/)).toBeTruthy();
   expect(screen.getByRole("button", { name: "Create sync" })).toBeDisabled();

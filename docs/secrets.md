@@ -5999,6 +5999,11 @@ has the commit before roll hears of it, so a value found is a leak.
   pull request comes as GitHub's `pull_request`, never a push, and is the Action's to check. Tags
   and roll's own mirror pushes (landings, which roll's blockers checked) aren't read; a push
   missed while roll was down is read when roll compares GitHub's branches with its own.
+- **roll's own tokens, on every connected repository.** A push to a repository no project roll
+  secrets trusts for it stands for is read the same way and within the same bounds, but only for
+  roll's own tokens (`rlt_…` and the other prefixes of docs/permissions.md, "Leaked tokens"): each
+  live one is revoked, as one that lands in roll code is. It gets no check run (there's no
+  project's value to fail it on). On a project's repository the scan above revokes them.
 
 **The `scan` right.** `POST …/scan` answers whether whole candidates are values of the project,
 and in which environment (`{index, environment}`; the key and folder too, `{index, key,

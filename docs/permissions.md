@@ -3292,6 +3292,13 @@ it's found, as GitHub does for its own tokens:
   can't read is skipped, never retried forever. A file that mentions a token prefix goes to
   roll-access, which matches checksums and revokes each live token. A token found in a private
   repository says only that and the repository's id (whoever owns the token may not read it).
+- **Pushed to a connected repository.** A push to a repository connected through roll code's
+  GitHub App (or another git host's connection) doesn't land, so the land log never has it: it's
+  read after it's in roll, in roll code's delivery queue, as roll secrets' push check reads it
+  (docs/secrets.md, "On GitHub.com: roll code's GitHub App", its bounds too), whether or not a roll
+  secrets project stands for the repository. On a project's repository roll secrets' scan revokes
+  the tokens it finds; on any other, the lines that mention a token prefix go to roll-access the
+  same way, with no check run. Named as above: a private repository by its id only.
 - **From GitHub.** `POST /v1/access/leaks/github` takes reports from GitHub's secret scanning
   partner program: tokens found in public repositories, gists and issues. Each report is signed
   with one of GitHub's ECDSA P-256 keys (`Github-Public-Key-Identifier` and
