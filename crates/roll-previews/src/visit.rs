@@ -295,7 +295,7 @@ mod tests {
     /// A signed-in person's session grant, as rolld's gate puts it beside their request on a
     /// route roll-access decides (every one but the ticket's).
     fn session_grant(who: &str) -> roll_auth::Grant {
-        roll_auth::Grant { id: "ses_1".into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(roll_auth::scope::Scope(Vec::new())), user: Some(format!("usr_{who}")), ask_otherwise: false, consented: false }
+        roll_auth::Grant { id: "ses_1".into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(roll_auth::scope::Scope(Vec::new())), user: Some(format!("usr_{who}").into()), ask_otherwise: false, consented: false }
     }
 
     /// roll code, with no changes; `github`: the GitHub repository acme/web mirrors through a
