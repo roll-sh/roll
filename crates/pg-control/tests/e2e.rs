@@ -2139,7 +2139,10 @@ impl Raw {
     async fn login(h: &Harness, user: &str, password: &str, endpoint: &str) -> Raw {
         use pg_proxy::protocol::{Inbox, encode_startup, message};
         use postgres_protocol::authentication::sasl::{ChannelBinding, ScramSha256};
-        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", h.proxy_port)).await.unwrap();
+        // A small receive buffer, so a client that reads slowly holds the proxy back soon.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(64 * 1024).unwrap();
+        let mut s = socket.connect(std::net::SocketAddr::from(([127, 0, 0, 1], h.proxy_port))).await.unwrap();
         let params = [("user", user), ("database", "main"), ("options", &format!("endpoint={endpoint}"))].map(|(k, v)| (k.to_string(), v.to_string()));
         s.write_all(&encode_startup(196608, &params)).await.unwrap();
         let mut inbox = Inbox::default();
@@ -2283,19 +2286,28 @@ async fn pooled_url_shares_backends() {
 
     // A client reading a 10 MiB result a row a second (a consumer doing slow work per row) isn't
     // cut: its backend is held back, as directly, and what the proxy buffers for it stays under
-    // the cap the whole time (the pg-engine coordinator's choice, review 8).
+    // the cap the whole time (the pg-engine coordinator's choice, review 8). It reads off its
+    // socket a row at a time (tokio-postgres would read the whole result into its own buffers
+    // at once, whatever its consumer does).
     let pooler = h.control.pooler.clone().expect("pooled");
-    let none: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
-    let stream = c.query_raw("SELECT repeat('r', 512 * 1024) FROM generate_series(1, 20)", none.iter().copied()).await.unwrap();
-    futures::pin_mut!(stream);
-    let (mut got, mut most) = (0, 0);
-    while let Some(row) = stream.next().await {
-        assert_eq!(row.unwrap().get::<_, String>(0).len(), 512 * 1024);
-        got += 1;
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        most = most.max(pooler.answers(&ep));
+    let mut r = Raw::login(&h, &role, &pw, &format!("{ep}-pooler")).await;
+    r.s.write_all(&pg_proxy::protocol::query("SELECT repeat('r', 512 * 1024) FROM generate_series(1, 20)")).await.unwrap();
+    let (mut rows, mut most) = (0, 0);
+    loop {
+        let (tag, body) = tokio::time::timeout(Duration::from_secs(30), r.inbox.next(&mut r.s, 1 << 20)).await.expect("a row").unwrap();
+        match tag {
+            b'D' => {
+                assert_eq!(body.len(), 2 + 4 + 512 * 1024);
+                rows += 1;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                most = most.max(pooler.answers(&ep));
+            }
+            b'E' => panic!("{:?}", pg_proxy::protocol::error_fields(&body)),
+            b'Z' => break,
+            _ => {}
+        }
     }
-    assert_eq!(got, 20);
+    assert_eq!(rows, 20);
     assert!(most > 0 && most <= pg_proxy::pool::ANSWERS, "the proxy buffered {most} bytes of answers for one slow reader");
 
     // A 4 MiB bytea parameter and a 4 MiB CopyData pass through in pieces, none held whole.
