@@ -1,4 +1,4 @@
-import { createRootRoute, HeadContent, isNotFound, Outlet, Scripts } from "@tanstack/react-router";
+import { createRootRoute, HeadContent, isNotFound, Outlet, Scripts, useRouter } from "@tanstack/react-router";
 import { lazy, Suspense, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import geistMono from "@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2?url";
 import geistSans from "@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?url";
@@ -7,6 +7,7 @@ import { MarkStateProvider } from "@/components/mark-state";
 import { shellPresence } from "@/lib/bots-panel";
 import { NotFound } from "@/components/not-found";
 import { titled } from "@/lib/head";
+import { BOOT_GUARD } from "@/lib/boot-guard";
 import { anySearch } from "@/lib/search";
 import css from "../globals.css?url";
 
@@ -38,9 +39,13 @@ export const Route = createRootRoute({
 });
 
 function Document({ children }: { children: ReactNode }) {
+  // This response's nonce (start.ts); the browser hides it after parsing, hence no hydration warning.
+  const nonce = useRouter().options.ssr?.nonce;
   return (
     <html lang="en" className="h-full antialiased">
       <head>
+        {/* Before the page's code: a script or stylesheet of it that doesn't arrive (lib/boot-guard.ts). */}
+        <script nonce={nonce} suppressHydrationWarning dangerouslySetInnerHTML={{ __html: BOOT_GUARD }} />
         <HeadContent />
       </head>
       <body className="min-h-full flex flex-col font-sans">

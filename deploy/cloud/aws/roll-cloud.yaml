@@ -503,6 +503,14 @@ Resources:
             Prefix: code/runs/
             ExpirationInDays: 1
             NoncurrentVersionExpiration: { NoncurrentDays: 1 }
+          # The dashboard's assets of each build, which a node on an older build serves to a
+          # newer build's pages while a deploy rolls (apps/dashboard/assets.mjs). deploy.sh
+          # uploads a build's again when its list is 25 days old.
+          - Id: dashboard-30-days
+            Status: Enabled
+            Prefix: dashboard/
+            ExpirationInDays: 30
+            NoncurrentVersionExpiration: { NoncurrentDays: 1 }
       OwnershipControls:
         Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
       PublicAccessBlockConfiguration:
@@ -1304,6 +1312,10 @@ Resources:
             - { Name: ROLL_API_URL, Value: "http://127.0.0.1:7070" }
             - { Name: DASHBOARD_HOST, Value: 127.0.0.1 }
             - { Name: DASHBOARD_PORT, Value: "3000" }
+            # Another build's assets during a roll: deploy.sh uploads each build's under
+            # dashboard/assets/ before it rolls, read with the task role (apps/dashboard/assets.mjs).
+            - { Name: ROLL_DASHBOARD_ASSETS_BUCKET, Value: !Ref DataBucket }
+            - { Name: AWS_REGION, Value: !Ref AWS::Region }
           HealthCheck:
             Command: [CMD, /usr/local/bin/roll-health, dashboard]
             Interval: 15
@@ -2077,6 +2089,17 @@ Resources:
                 Action: iam:PassRole
                 Resource: [!GetAtt TaskRole.Arn, !GetAtt ExecutionRole.Arn]
                 Condition: { StringEquals: { iam:PassedToService: ecs-tasks.amazonaws.com } }
+              # Each build's dashboard assets, uploaded before it rolls (deploy.sh, "the
+              # dashboard's assets in the bucket"); nothing else in the bucket.
+              - Sid: DashboardAssets
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub "${DataBucket.Arn}/dashboard/*"
+              - Sid: DashboardAssetsKey
+                Effect: Allow
+                Action: [kms:GenerateDataKey, kms:Decrypt]
+                Resource: !GetAtt Key.Arn
+                Condition: { StringEquals: { kms:ViaService: !Sub "s3.${AWS::Region}.amazonaws.com" } }
               - Sid: Watch
                 Effect: Allow
                 Action: [cloudwatch:DescribeAlarms, cloudwatch:GetMetricData]
