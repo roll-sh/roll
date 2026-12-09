@@ -131,3 +131,9 @@ const reserved = new Set<string>(RESERVED_NAMES);
 export function isReservedName(name: string) {
   return reserved.has(name.toLowerCase());
 }
+
+/**
+ * The reserved names that are roll's own: only an admin takes one (roll's own org, `roll`), and the
+ * others then lead to it, so they're owner pages, not the app's. Mirrors `code_control::names::ROLL_OWN`.
+ */
+export const ROLL_OWN_NAMES = ["roll", "rollsh", "roll-sh"] as const;

@@ -71,7 +71,8 @@ Every repository has a full name, `<owner>/<repo>`, exactly as on GitHub.
   - are case-insensitive, stored lowercase, and first come, first served
   - can't be reserved words: every top-level route of roll.sh (`dashboard`, `api`, `docs`,
     `login`, `new`, `settings`, `explore`, `pricing`, …) is reserved, see
-    `code_control::names::RESERVED`
+    `code_control::names::RESERVED`. roll's own names (`roll`, `rollsh`, `roll-sh`,
+    `names::ROLL_OWN`) are the exception: the operator's org takes one, and the others redirect to it
   - can be checked live with `GET /v1/code/names/{name}`
 - **Repo names**:
   - are 1–100 characters of `[A-Za-z0-9._-]`
