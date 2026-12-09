@@ -174,7 +174,7 @@ export function SearchConsole({ cluster, prefill }: { cluster: SearchCluster; pr
               setText(e.text);
               area.current?.focus();
             }}
-            className="rounded-full border border-line px-2.5 py-0.5 text-[11px] text-muted transition hover:border-line-2 hover:text-fg"
+            className="inline-flex min-h-6 items-center rounded-full border border-line px-2.5 py-0.5 text-[11px] text-muted transition hover:border-line-2 hover:text-fg"
           >
             {e.label}
           </button>

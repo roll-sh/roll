@@ -64,7 +64,7 @@ export function SmPolicies({
                   return (
                     <tr key={p.name} className="border-b border-line align-top last:border-0">
                       <td className="max-w-64 px-5 py-2.5">
-                        <button title={p.name} onClick={() => setEditing(p)} className="block max-w-full truncate text-left font-mono text-[12px] hover:underline">
+                        <button title={p.name} onClick={() => setEditing(p)} className="block max-w-full truncate text-left font-mono text-[12px] leading-6 hover:underline">
                           {p.name}
                         </button>
                         <div className="truncate font-mono text-[11px] text-subtle">→ {pol.snapshot_config.repository}</div>
@@ -90,7 +90,7 @@ export function SmPolicies({
                           <button
                             onClick={() => act(`toggle:${p.name}`, () => esJson(cluster.id, "POST", `/_plugins/_sm/policies/${enc(p.name)}/${enabled ? "_stop" : "_start"}`))}
                             disabled={busy !== null}
-                            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] text-muted transition hover:text-fg disabled:opacity-40"
+                            className="inline-flex items-center gap-1 inline-flex min-h-6 items-center rounded-md px-1.5 py-0.5 text-[12px] text-muted transition hover:text-fg disabled:opacity-40"
                             title={enabled ? "Stop the policy: no snapshot is taken or deleted until it starts again" : "Start the policy"}
                           >
                             {busy === `toggle:${p.name}` ? <span className="shimmer">{enabled ? "Stopping…" : "Starting…"}</span> : enabled ? <><Pause className="size-3.5" /> Stop</> : <><Play className="size-3.5" /> Start</>}

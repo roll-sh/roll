@@ -146,7 +146,7 @@ export function DrainsPanel({ project, projectName, runner }: { project: string;
                   <Send className="size-3.5" /> Test
                 </button>
                 <SureButton
-                  className="p-1 text-subtle hover:text-fg"
+                  className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center text-subtle hover:text-fg"
                   label={`Remove the drain to ${d.host}`}
                   sure="Sure? Remove"
                   disabled={runner.busy !== null}

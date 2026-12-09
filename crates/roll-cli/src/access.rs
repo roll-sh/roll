@@ -219,7 +219,8 @@ pub struct WhoCan {
 }
 
 /// roll's rules for every token: `--max-days 90`, `--require-expiry`, `--no-limit`,
-/// `--max-idle-days 60` (`0` for no idle limit), `--approval-rule secrets:reveal@production=2`
+/// `--max-idle-days 60` (`0` for no idle limit), `--max-rate-per-minute 600` and
+/// `--max-tokens-per-person 20` (caps per person; `0` for none), `--approval-rule secrets:reveal@production=2`
 /// (what needs several approvers), `--unusual ask` (a token's unusual request asks a person);
 /// nothing to show them.
 #[derive(Args)]
@@ -233,6 +234,12 @@ pub struct AccessPolicy {
     /// Tokens unused this many days stop working (0: no limit).
     #[arg(long)]
     max_idle_days: Option<u32>,
+    /// The most requests a minute a token made or changed from now on may make (0: no cap).
+    #[arg(long)]
+    max_rate_per_minute: Option<u32>,
+    /// The most live tokens and connections one person holds, 1 to 100 (0: roll's own 100).
+    #[arg(long)]
+    max_tokens_per_person: Option<u32>,
     /// Add a rule asking several people to approve: `product[:action][@env,…]=N[/approver,…]`,
     /// e.g. `secrets:reveal@production=2` or `postgres:delete=2/usr_a,usr_b`. Repeatable.
     #[arg(long = "approval-rule", value_parser = approval_rule)]
@@ -1779,6 +1786,7 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
                         "tighten" => format!("roll token tighten {} --apply", s(&c["grant"]["id"])),
                         "expire" => format!("roll token edit {} --expires 30d", s(&c["grant"]["id"])),
                         "limit_addresses" => format!("roll token edit {} --ip <cidr>", s(&c["grant"]["id"])),
+                        "limit_rate" => format!("roll token edit {} --rate <n>", s(&c["grant"]["id"])),
                         "rotate_client" => "roll token client list, then roll token client rotate <mcl_…> --github owner/repo (or --public-key key.pub.pem)".to_string(),
                         // Its issuer is shared: the new identity names one project or repository.
                         "rotate_identity" => "roll token client list, then roll token client rotate <mcl_…> --issuer <its issuer> --subject <one project's or repository's subject> (e.g. --issuer https://oidc.circleci.com/org/<org id> --subject 'org/<org id>/project/<project id>/user/*')".to_string(),
@@ -2177,10 +2185,12 @@ pub async fn who_can(api: &Api, json_out: bool, args: WhoCan) -> anyhow::Result<
 
 /// `roll access policy` (and its old name, `roll token policy`).
 pub async fn policy(api: &Api, json_out: bool, args: AccessPolicy) -> anyhow::Result<()> {
-    let AccessPolicy { max_days, require_expiry, no_limit, max_idle_days, approval_rules, no_approval_rules, unusual } = args;
+    let AccessPolicy { max_days, require_expiry, no_limit, max_idle_days, max_rate_per_minute, max_tokens_per_person, approval_rules, no_approval_rules, unusual } = args;
     let mut p = api.get("/v1/access/policy").await?;
-    if let Some(d) = max_idle_days {
-        p["max_idle_days"] = if d == 0 { Value::Null } else { json!(d) };
+    for (key, v) in [("max_idle_days", max_idle_days), ("max_rate_per_minute", max_rate_per_minute), ("max_tokens_per_person", max_tokens_per_person)] {
+        if let Some(n) = v {
+            p[key] = if n == 0 { Value::Null } else { json!(n) };
+        }
     }
     let rules_changed = no_approval_rules || !approval_rules.is_empty();
     if no_approval_rules {
@@ -2194,7 +2204,7 @@ pub async fn policy(api: &Api, json_out: bool, args: AccessPolicy) -> anyhow::Re
     if let Some(u) = &unusual {
         p["unusual"] = json!(u);
     }
-    if max_days.is_some() || require_expiry.is_some() || no_limit || max_idle_days.is_some() || rules_changed || unusual.is_some() {
+    if max_days.is_some() || require_expiry.is_some() || no_limit || max_idle_days.is_some() || max_rate_per_minute.is_some() || max_tokens_per_person.is_some() || rules_changed || unusual.is_some() {
         if let Some(d) = max_days {
             p["max_days"] = json!(d);
         }
@@ -2213,6 +2223,9 @@ pub async fn policy(api: &Api, json_out: bool, args: AccessPolicy) -> anyhow::Re
         let must = if p["require_expiry"].as_bool() == Some(true) { ", and must expire" } else { "" };
         let idle = p["max_idle_days"].as_u64().map(|d| format!("; unused for {d} days, they stop")).unwrap_or_default();
         println!("tokens live {days}{must}{idle}");
+        let rate = p["max_rate_per_minute"].as_u64().map_or_else(|| "no cap".to_string(), |r| format!("at most {r}"));
+        let each = p["max_tokens_per_person"].as_u64().unwrap_or(100);
+        println!("a person holds at most {each} tokens and connections; requests a minute per token: {rate}");
         let asks = if p["unusual"] == "ask" { "alerts and asks a person" } else { "alerts" };
         println!("a token's unusual request {asks}");
         for r in p["approval_rules"].as_array().into_iter().flatten() {
