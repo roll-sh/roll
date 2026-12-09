@@ -6,6 +6,9 @@
 -- another order.
 -- (2) A WHERE over a subquery that keeps its level (OFFSET 0) is the Subquery Scan's Filter; under an ORDER BY
 -- roll showed the scan without it.
+-- (3) cost_subqueryscan charges a Subquery Scan nothing when the query reads the subquery's columns as they
+-- are (trivial_pathtarget: every column, each first named in the subquery's order, no qual), though the scan
+-- shows when it computes expressions over them. roll charged every shown scan cpu_tuple_cost a row.
 CREATE TABLE a361s_t (id int, k int, j int, t text, f float8) WITH (autovacuum_enabled = off);
 INSERT INTO a361s_t SELECT i, i % 1000, i % 7, 'v' || i, i / 3.0 FROM generate_series(1, 30000) i;
 ANALYZE a361s_t;
@@ -46,4 +49,21 @@ RESET work_mem;
 EXPLAIN SELECT k, length(s) FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t GROUP BY 1 OFFSET 0) g WHERE k % 97 = 0 ORDER BY k;
 EXPLAIN SELECT k, length(s) FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t GROUP BY 1 OFFSET 0) g WHERE k % 97 = 0 ORDER BY k DESC;
 SELECT k, length(s) FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t GROUP BY 1 OFFSET 0) g WHERE k % 97 = 0 ORDER BY k DESC;
+-- (3) Read as it is: charged nothing; in another order, in part, or under a qual: cpu_tuple_cost a row.
+EXPLAIN SELECT k + 1 FROM (SELECT k FROM a361s_t OFFSET 0) g;
+EXPLAIN SELECT k + 1, j FROM (SELECT k, j FROM a361s_t OFFSET 0) g;
+EXPLAIN SELECT j, k + 1 FROM (SELECT k, j FROM a361s_t OFFSET 0) g;
+EXPLAIN SELECT k + 1 FROM (SELECT k, j FROM a361s_t OFFSET 0) g;
+EXPLAIN SELECT k + j, k FROM (SELECT k, j FROM a361s_t OFFSET 0) g;
+EXPLAIN SELECT k + 1, j FROM (SELECT k, j FROM a361s_t OFFSET 0) g WHERE j > 2;
+EXPLAIN SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g;
+EXPLAIN SELECT a[1], k FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g;
+EXPLAIN SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g ORDER BY k DESC;
+EXPLAIN SELECT a[1], k FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g ORDER BY k DESC;
+EXPLAIN SELECT a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g ORDER BY k DESC;
+EXPLAIN SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g WHERE k > 5;
+EXPLAIN SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1 ORDER BY 1) g;
+EXPLAIN SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1 ORDER BY j % 2, 1) g;
+EXPLAIN SELECT k + 1, r FROM (SELECT k, row_number() OVER (ORDER BY id) AS r FROM a361s_t) g;
+EXPLAIN SELECT g.k + 1, h.j FROM (SELECT k FROM a361s_t OFFSET 0) g JOIN (SELECT j, k FROM a361s_t WHERE id < 50 OFFSET 0) h ON h.k = g.k;
 DROP TABLE a361s_t;
