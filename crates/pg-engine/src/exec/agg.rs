@@ -3772,9 +3772,34 @@ impl AggNode {
                     }
                     ok.then_some(cols)
                 })();
+                // (The Sort's tuple in PostgreSQL's plan, make_group_input_target: the grouping
+                // keys as they are computed, then the columns the aggregates read. A column
+                // only a computed key reads is none of it, and a tuple of one column is sorted
+                // as a datum: `ExtSort::layout`.)
+                let target = held.as_ref().map(|_| {
+                    use crate::sql::expr::Expr as E;
+                    let mut t: Vec<E> = Vec::new();
+                    for k in keys {
+                        if !t.iter().any(|x| x.same_as(&k.expr)) {
+                            t.push(k.expr.clone());
+                        }
+                    }
+                    for a in &self.aggs {
+                        for e in a.direct.iter().chain(&a.args).chain(a.order_by.iter().map(|k| &k.expr)).chain(a.filter.iter()) {
+                            e.walk(&mut |x| {
+                                if let E::Col(i, _) = x
+                                    && !t.iter().any(|y| matches!(y, E::Col(j, _) if j == i))
+                                {
+                                    t.push(x.clone());
+                                }
+                            });
+                        }
+                    }
+                    t
+                });
                 let types = self.input_types(plan_in);
                 let counted = ctx.instrumented().then_some(Arc::as_ptr(plan_in) as usize);
-                input = super::nodes::sort_all(input, keys, types, held, counted, ctx)?;
+                input = super::nodes::sort_all_as(input, keys, types, held, target, counted, ctx)?;
             } else if let Some(keys) = presort {
                 let mut rows = Vec::new();
                 while let Some(r) = input.next(ctx)? {
