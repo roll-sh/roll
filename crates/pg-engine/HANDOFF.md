@@ -9920,7 +9920,8 @@ What changed:
   on a serial scan of such a table takes the serial path; counts and integer sums keep the
   batch path. An UPDATE's or DELETE's scan reads as stored (their rows' order isn't seen;
   a second UPDATE's new versions are placed in key order, not PostgreSQL's heap order).
-  ctid past the model is still the key's hash.
+  ctid past the model is still the key's hash. (Since then (estkeep, agent 241): the
+  estimate's TID, as PostgreSQL 18.6 gives it; checked 2026-12-09, agent 351.)
 - With workers, chunks are read as stored and their parts merged in chunk order: the result
   is the same from run to run, the key-order sum (`count(*), sum(c)`: 54035714.28571466 in
   three runs), where PostgreSQL's own parallel float sums vary with the workers' timing
@@ -9997,7 +9998,9 @@ Left:
 4. The summaries and places live in memory: after a restart a big table's btrees are their
    last measure again (until CREATE INDEX / REINDEX), and its heap order state starts as
    `Unplaced` (rows as stored). Keeping them would need a record like the kept models'
-   (`kept`), written at close.
+   (`kept`), written at close. (Done: `estkeep` keeps the places, fill and fresh pages and the
+   btrees' leaves with every commit (round 9, agent 241); the pages updates changed
+   (`estpages`) are kept at a clean close since cand/a351-40.)
 5. Inner pages are estimated from the leaf count (one page off at 5,000 leaves).
 6. The write cost (measured: the bulk UPDATE +9.4% user instructions): per index entry the
    key's encoding and tuple size, the leaf's search (a hint for keys in order) and per moved
@@ -10005,7 +10008,7 @@ Left:
    placed in key order (PostgreSQL's in heap order): giving it heap order would cost the
    heap-order merge on every big UPDATE.
 7. ctid past the model: the estimate's TIDs could be shown (`estimated_rank` gives them) for
-   the system column.
+   the system column. (Done: they are; 18.6's ctids before and after restarts, 2026-12-09.)
 
 ## Planner round 9 (agent 155)
 
@@ -10637,6 +10640,100 @@ and confirm on PGO:
 
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
+
+## Tables past the model: the pages updates changed kept across a clean restart; HOT by datum (agent 351)
+
+`cand/a351-41b`: two code commits, the tests' commit and this section, on origin's `e0c398a28c`. (cand/a351-41 failed two `big_tables` crash tests in its train: below, under Left.) BENCH "The pages
+updates past the model changed, kept across a clean restart" has the runs.
+
+**What a table past the model (≈400,000 versions) still did differently, probed.**
+`~/.cache/a351/probes/pastmodel.sh`, 20,000 rows with the limit at 5,000, against PostgreSQL 18.6:
+- **Its rows' places, ctids and btree sizes survive restarts already.** `estkeep` (round 9, agent
+  241) keeps them with every commit. Rows written before a restart keep 18.6's scan order and
+  ctids across it. (The lines saying otherwise in "Size models, round 8" are corrected below.)
+- **The pages updates changed did not** (`estpages::Record`, agent 331: each page's free space,
+  line pointers, LP_DEAD and the dead versions not pruned yet, and updated rows' newest pages).
+  - The record is in memory only, so after a restart every page reads as loaded with no room.
+  - An update whose old page a prune would make room on went to the end: ids 70 / 140 / 350
+    at (313,56) / (313,57) / (313,60), where 18.6 puts them at (1,66) / (2,66) / (307,66).
+  - The next INSERT followed: (318,16) against (314,47).
+  - So did the scan's tail (`19320,19390,…` against `16800,17150,…`).
+  - Without a restart roll matched 18.6 exactly.
+- **EXPLAIN's `Heap Fetches` after VACUUM, and `idx_tup_fetch`, still differ** (1,999 against 0).
+  That's the next item, not this one.
+
+**What changed (1): the record kept across a clean close** (`estpages::encode` / `decode`,
+`kept::persist` / `kept::open`).
+- **Written:** with the kept models, in the same commit, before the marker (key `0x2b`). It
+  holds the occupied page and row slots by position (a slot's set is by its hash) and the free
+  space maps. Then come an FNV-1a hash and a version byte; the whole is zstd-compressed.
+- **Read:** at open, only when the marker is there. It's deleted then with the marker, so it's
+  used once. After a crash (no marker), a torn or damaged record (the hash), or another version,
+  the record starts empty as before. Unlogged relations reset at open are forgotten from it.
+- **Size:**
+  - in memory, as before: the fixed record (16,384 page slots of 48 bytes, 32,768 row slots of
+    8, about 1 MiB a database), allocated by the first update past the model;
+  - on disk at a close: 327 KB for TPC-B at scale 32 after 480,000 transactions (two closes:
+    327,109 and 327,204 bytes).
+
+**What changed (2): an update is HOT only when every indexed column keeps the same datum.** Found
+by agent 352.
+- The model's HOT test (`sizing::same`, through `columns_unchanged`) fell back, past its fast
+  path for the common types, to the index key's encoding. That compares values: numeric's key
+  trims trailing zeros, and float's makes -0 and 0 one.
+- PostgreSQL 18.6's `heap_update` compares the stored images (HeapDetermineColumnsInfo,
+  `datumIsEqual`). So an update from 1.0 to 1.0000, or from 0 to -0, is not HOT: its new index
+  entry is under its new TID, last in the equal keys' run, and `n_tup_hot_upd` doesn't count it.
+- It compares the stored row's encoding now, as `dml::same_image` does.
+- Text was already compared byte for byte, so nondeterministic collations decide as 18.6 does.
+  The integer, date and timestamp fast paths are unchanged.
+
+**Tests** (PostgreSQL 18.6):
+- `models_kept::pages_past_the_model_kept_across_a_clean_restart`: the probe's statements, with
+  18.6's ctids and scan tail after a clean restart, and today's after a crash.
+- `estpages::tests::kept_record_round_trips_and_refuses_damage`: a byte changed in the
+  compressed bytes or under the hash, a truncated record, or an empty one gives none.
+- Golden `a351_hot_image`:
+  - numeric 1.0 / 1.00 / 1.000, then 1.0000, and the same datum written again (HOT);
+  - float 0 → -0 and 0 → 0;
+  - each equal keys' run read as one value (the harness sorts an unordered result's rows):
+    18.6 gives `2=1.00 3=1.000 1=1.0000` and `2=0 3=0 1=-0`, origin gave `1, 2, 3`;
+  - `n_tup_hot_upd`: 1 of 2 for each table; origin counted 2.
+
+**Results:** level; BENCH has the runs.
+- **TPC-B-like, 32 clients, 480,000 seeded:** connection threads b38 264,404 / 271,424, n74
+  263,602 / 263,471; the flush thread 29.9k / 30.6k against 29.7k / 29.5k.
+  - A first pair had n74 at 2.0-2.4 foreign cores against b38's 1.3-1.5 (n74 +3k, its flush
+    +4.6k). The one re-run, at even load, reads level.
+- **The bulk script:** every step level.
+- The HOT change touches only updates whose indexed columns aren't of the fast-path kinds;
+  TPC-B's and the bulk script's are.
+
+Verification:
+- `models_kept` 10 of 10, the estpages unit test, the whole golden suite (golden, golden_wire,
+  golden_shuffled), `heap_order_scan`, `crash_ctids`, `pk_clustered`;
+- `crash_random power_cut_at_every_point`: ok;
+- crash-binary against n74: seeds 1-3, `--power drop` 1-3 and `--power keep --set
+  synchronous_commit=off` 1-3, all ok.
+
+**Left** (HANDOFF "Size models, round 8"'s items, still open):
+- **after a crash the pages record starts empty.** It is written only at a clean close, so an
+  update after a crash, where a prune made room on its own page, still goes to another page
+  where 18.6, whose pages survive the crash, keeps it. `big_tables`' crash tests
+  (`sizes_and_heap_order_past_the_model`, `change_records_restored_after_a_crash`) compare a
+  crash's UPDATE with a clean restart's without the record (`kept::with_kept_pages_dropped`), and
+  the clean restart's with an engine that never restarted. The fix is a record kept with every
+  commit (the next item);
+- writes into space a VACUUM freed past the model stay unplaced;
+- a second UPDATE's versions are placed in key order;
+- the page record's 16,384 pages are short of a big table's pages;
+- SSI's page and index predicate locks past the model;
+- `Heap Fetches` / `idx_tup_fetch` after VACUUM, which is next.
+
+**Lines replaced** (for the push guard):
+- in `exec/sizing.rs`, `same`'s fallback and its comment (2026-10-20, 2026-11-04);
+- in `exec/sizing/estpages.rs`, its "In memory only" doc line (agent 331's, 2026-11-26);
+- HANDOFF's stale lines, which get notes appended.
 
 ## The flush thread: fewer compactions by letting L0's merge go further, probed and dropped (agent 351)
 
@@ -37858,6 +37955,7 @@ Where it differs, and why:
   room (`bulk`'s first pass touched every tenth row of every page).
 - **After a restart** the record starts empty: a page is as loaded, its dead versions unknown,
   so 14 of 399 updates whose old page PostgreSQL's prune makes room on go to another page.
+  (Since cand/a351-40 it is kept across a clean restart; after a crash it still starts empty.)
 - Found on the way, not changed: **roll's pg_stat table counters start from 0 after a clean
   restart**, modelled or not; PostgreSQL keeps them (pgstat's shutdown file): 783 / 15 / 29
   after the restart probe, roll 384 / 15 / 28 (past the model) and 398 / 1 / 8 (modelled).

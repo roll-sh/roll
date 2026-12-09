@@ -2062,6 +2062,43 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## The pages updates past the model changed, kept across a clean restart (2026-12-09, agent 351)
+
+HANDOFF "Tables past the model: the pages updates changed kept across a clean restart; HOT by
+datum" has the change. Plain dist builds:
+- **b38**: `9a392ee3f4`.
+- **n74**: `7db74b680f` on it (the record kept; the HOT commit came after and isn't in n74).
+
+TPC-B-like, 32 clients, 480,000 seeded, exact instructions a transaction (B/N/N/B):
+
+| | b38 | n74 | n74 | b38 |
+|---|---:|---:|---:|---:|
+| connection threads (even load, 2.8-3.3 foreign cores) | 264,404 | 263,602 | 263,471 | 271,424 |
+| flush thread | 29,876 | 29,723 | 29,548 | 30,647 |
+| a first pair: connection threads | 262,475 | 267,497 | 264,013 | 262,955 |
+| its flush thread | 29,388 | 31,953 | 35,531 | 28,789 |
+| its foreign cores | 1.52 | 2.03 | 2.36 | 1.28 |
+
+The record at n74's clean closes: 327,109 and 327,204 bytes.
+
+The bulk script (G a step, b38 / n74, two runs each):
+- copy_in 6.285 / 6.285;
+- create_index 2.219-2.227 / 2.232-2.260;
+- update_half 9.747 / 9.738-9.742;
+- delete_quarter 3.623 / 3.623;
+- vacuum 1.303-1.304 / 1.303-1.304;
+- copy_pk 17.802-17.803 / 17.802-17.807;
+- copy_sx 12.612 / 12.612;
+- the rest equal.
+
+The probe (`~/.cache/a351/probes/pastmodel.sh`; 20,000 rows, limit 5,000): an UPDATE of every 70th
+row and an INSERT of 100 after a clean restart.
+
+| | 18.6 | roll before | roll without a restart | n74 after a clean restart |
+|---|---|---|---|---|
+| ids 70 / 140 / 350 | (1,66) / (2,66) / (307,66) | (313,56) / (313,57) / (313,60) | as 18.6 | as 18.6 |
+| ids 20001 / 20100 | (314,47) / (316,16) | (318,16) / (319,50) | as 18.6 | as 18.6 |
+
 ## The flush thread: L0's merge let go further, probed (2026-12-09, agent 351)
 
 HANDOFF "The flush thread: fewer compactions by letting L0's merge go further, probed and dropped"
