@@ -74,6 +74,7 @@ GET /v1/code/github/installations                                               
 GET /v1/code/github/me                                                          a person's GitHub authorization
 DELETE /v1/code/github/me                                                       a person's GitHub authorization
 POST /v1/code/github/me/authorize                                               a person's GitHub authorization: OAuth in a browser
+POST /v1/code/github/me/install                                                 installing roll's GitHub App: GitHub's pages, in a browser
 GET /v1/code/github/me/repos                                                    a person's GitHub authorization
 GET /v1/code/github/callback                                                    a person's GitHub authorization: GitHub's redirect, in a browser
 GET /v1/code/github/setup                                                       GitHub's redirect after an App install, in a browser

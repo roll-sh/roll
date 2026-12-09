@@ -10,8 +10,9 @@ Go to GitHub → Settings → Developer settings → GitHub Apps → **New GitHu
 under an organisation.
 
 - **Homepage URL**: your roll web app, for example `https://roll.sh`.
-- **Setup URL**: `https://<rolld>/v1/code/github/setup`. After installing, users land back on
-  `/app/code`. Tick *Redirect on update*.
+- **Setup URL**: `https://<rolld>/v1/code/github/setup`. After installing, people land back where
+  they started in the dashboard (the picker they left), or on `/app/code` for an install that
+  started on GitHub. Tick *Redirect on update*, so "Add repositories on GitHub" comes back too.
 - **Webhook URL**: `https://<rolld>/v1/code/github/webhook`. rolld has to be reachable from
   GitHub; for local development, use a tunnel such as `cloudflared` or `ngrok`.
 - **Webhook secret**: a long random string. It becomes `ROLL_GITHUB_WEBHOOK_SECRET`.
@@ -66,10 +67,11 @@ reach. Without it, only the admin token lists installations and imports.
 - *Expire user authorization tokens*: on. roll keeps the refresh token (sealed) and renews the
   8-hour token as it's used; when the refresh token lapses (6 months unused) or is revoked, the
   dashboard asks the person to connect GitHub again.
-- *Request user authorization (OAuth) during installation*: optional. If it's on, GitHub sends
-  people who install the App to the callback without roll's state; roll keeps nothing from that
-  visit (it isn't tied to a roll owner) and sends them on to `/app/code?github=installed`.
-  They then connect from the dashboard as usual.
+- *Request user authorization (OAuth) during installation*: leave it off. roll's flow authorizes
+  first and installs after (the callback goes straight on to the install page when the App is
+  installed nowhere the person reaches), so it isn't needed. If it's on, GitHub sends installs to
+  the callback instead of the setup URL: roll keeps the person's token only when the visit carries
+  roll's state, and otherwise only uses the browser's own trip to go back where it started.
 - *Enable Device Flow*: off (roll uses the web flow).
 - Under the App's **General** page, generate a **client secret**, and note the **Client ID**.
   They become `ROLL_GITHUB_CLIENT_SECRET` and `ROLL_GITHUB_CLIENT_ID`. Tokens are sealed with
@@ -103,9 +105,12 @@ reachable). PR comments and the setup redirect link there.
 
 ## 3. Install and connect
 
-1. In the dashboard, open **New repository → Connect GitHub**. If nothing is installed yet,
-   follow the install link to GitHub and pick the repositories.
-2. Pick a repository. roll imports its history, its open issues and its open PRs; progress shows
+1. In the dashboard, open a project's **Add a repository** and press **Continue with GitHub**.
+   GitHub asks to authorize roll; if the App is installed nowhere you reach, it goes straight on
+   to installing it, where you pick the repositories. Either way you land back in the same list,
+   now showing your repositories. A missing one is **Add repositories on GitHub**, which comes
+   back too.
+2. Pick a repository (**Import**). roll imports its history, its open issues and its open PRs; progress shows
    on the repo page. Commit ids match GitHub's exactly.
 3. On GitHub, protect the default branch and allow only the roll App to push:
    - Settings → Branches → the rule for `main`
