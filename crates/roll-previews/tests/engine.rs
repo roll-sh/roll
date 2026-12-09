@@ -611,7 +611,9 @@ async fn a_fork_waits_for_approval_and_a_failed_step_is_retried() {
 /// to run, is deployed again saying so, though the project doesn't let previews have production.
 #[tokio::test]
 async fn a_change_that_loses_its_trust_is_deployed_again_untrusted_on_roll_apps() {
-    let e = env(json!({ "enabled": true, "access": "public" }));
+    // A fork's code reaches what the project's does (`egress_forks`), so nothing but its trust
+    // tells the two deploys apart.
+    let e = env(json!({ "enabled": true, "access": "public", "egress_forks": "open" }));
     *e.apps.catalog.lock() = Some(vec![roll_previews::ports::CatalogService { name: "web".into(), repo: Some("acme/web".into()), root: String::new(), memory_mb: 512 }]);
     e.code.open(change("chg_tr", 1));
     e.engine.pass().await.unwrap();
