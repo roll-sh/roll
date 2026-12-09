@@ -1086,7 +1086,8 @@ async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &s
 
 /// A preview of a service that links a MySQL template gets a MySQL of its own on real Docker
 /// (README, "Templates in previews"): the preview's worker queries `db.pv-1.internal` with
-/// passwords that aren't production's, on a fresh volume.
+/// passwords that aren't production's, on a fresh volume. Its insert is idempotent: the database
+/// sleeps right after its deploy (nothing used it yet), so a first try can end mid-statement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_preview_reaches_its_own_mysql_on_docker() {
     use apps_control::runtime::docker::{docker, docker_within};
@@ -1096,7 +1097,7 @@ async fn a_preview_reaches_its_own_mysql_on_docker() {
     let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" })), "application/json", None).await;
     assert_eq!(st, StatusCode::CREATED, "{db}");
     let id = db["id"].as_str().unwrap().to_string();
-    let start = r#"until MYSQL_PWD="$MYSQL_PASSWORD" mysql -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" -N -e "CREATE TABLE IF NOT EXISTS t (v INT); INSERT INTO t VALUES (42); SELECT CONCAT('answer=', SUM(v)) FROM t" "$MYSQL_DATABASE"; do sleep 1; done; echo "host=$MYSQL_HOST"; exec sleep 3600"#;
+    let start = r#"until MYSQL_PWD="$MYSQL_PASSWORD" mysql -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" -N -e "CREATE TABLE IF NOT EXISTS t (v INT PRIMARY KEY); INSERT IGNORE INTO t VALUES (42); SELECT CONCAT('answer=', SUM(v)) FROM t" "$MYSQL_DATABASE"; do sleep 1; done; echo "host=$MYSQL_HOST"; exec sleep 3600"#;
     let (st, client) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "client", "source": {"kind": "image", "image": image}, "run": {"type": "worker", "start": start, "memory_mb": 256, "cpu": 0.5}, "links": [{"kind": "service", "ref": id}] })), "application/json", None).await;
     assert_eq!(st, StatusCode::CREATED, "{client}");
     let cid = client["id"].as_str().unwrap().to_string();
