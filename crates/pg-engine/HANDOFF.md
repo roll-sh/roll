@@ -26720,6 +26720,96 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## Planning time, fourth part: a WHERE's way down a FROM list without column lists or unneeded pairs; where a join statement's time goes (agent 361)
+
+The planning round after "Planning time of large join searches, third part", started from a fresh profile.
+cand/a361-21, two commits. Small, exact, and no decision changes; the larger step this round was meant to
+have is dropped with the measurement that says why.
+
+**What changed** (`binder/optimize.rs`, the pushdown of a WHERE through a FROM list's joins,
+`add_filter_as`):
+
+1. A conjunct's sides are found in one walk as it passes a join level. Each conjunct was asked for the
+   list of its columns two or three times at every level it passed (is it constant, is it volatile and
+   constant, which side does it read: `Expr::columns`, a Vec each time). `sides(e, nleft)` answers the three
+   with one walk and no list; `side()` is built on it for its other callers.
+2. A join level with no constant equality on either side builds no join pairs. `ec_constants`
+   (generate_base_implied_equalities_const across an inner join) gathered the join's equi-join pairs (the
+   hash keys and the condition's equalities, cloned, the right side's shifted) before looking for the
+   constant equalities that are its only reason to run; everything it derives, drops or reports comes from
+   the loops over those. It returns before the pairs are made where there are none: a WHERE passes it once
+   a join level, and a constant is at one or two of them. And `ec_clause`, asked of every equality wherever
+   classes are formed, made two column lists to learn whether either operand reads a column: one walk
+   each, no list.
+
+**Measured.** Plain dist builds: **b36** = origin `a17f156bfc`, **n37** = step 1 on it, **n38** = both.
+M user instructions an EXPLAIN (`pinstr.sh`, two readings each, agreeing to 0.01), against PostgreSQL 18.6:
+
+| | 18.6 | b36 | n37 | n38 | n38 / 18.6 (b36) |
+|---|---|---|---|---|---|
+| chain of nine | 5.50 | 7.795 | 7.755 | 7.665 | 1.39 (1.42) |
+| chain of twelve | 17.51 | 22.56 | 22.515 | 22.365 | 1.28 (1.29) |
+| snowflake of seven | 2.85 | 3.86 | 3.86 | 3.85 | 1.35 (1.35) |
+| star of ten | 697.4 | 738.3 | 737.7 | 736.6 | 1.06 (1.06) |
+| star of eight | 70.06 | 76.4 | 76.4 | 76.25 | 1.09 (1.09) |
+| twelve through GEQO | 125.5 | 151.4 | 151.6 | 151.4 | 1.21 (1.21) |
+
+Step 1 alone -0.5% on the chain of nine; both -1.7%, -0.9% on the chain of twelve, -0.3% on the snowflake.
+Level elsewhere (b36 / n38): TPC-H SF1's 22 65.359 -> 65.357 G, hashes equal in every pass; prepared point
+select 25,693 / 25,694; the planned point select the same at each of its levels (BENCH).
+
+**Dropped: the WHERE distributed in one pass.** This round's plan was to build the equivalence classes once
+for a FROM list instead of at each of its n-1 join levels. perf's inclusive ("children") column had
+`add_filter_as` at 8.9% of a chain-of-nine EXPLAIN; counting the sample stacks themselves (`perf script`,
+4,583 samples of 2,400 EXPLAINs on n38, a function counted where it is in the stack) gives 4.4% after the two
+steps above, spread thin: `same_shape` 0.6, `ec_const_order` 0.6, expression walks 0.6, clones 0.35. A
+one-pass rewrite could take at most about 3% of the nine-table EXPLAIN and would move the place every clause
+lands (the level-by-level order is what makes the classes' first members PostgreSQL's). Not done, and not
+worth proposing again unless a profile shows the binder larger than this.
+
+**Where an EXPLAIN of nine joined tables goes** (the same stacks, n38): the join search 70% (the candidates:
+`try_nestloop`, `try_merge`, `try_hash` and their cost functions), EXPLAIN's builder 13.2% (join nodes 5.3 with
+`join_built` 2.9, the grouping node 1.8, expression names 1.7, `assign_refnames_skip` 1.55, `needed_masks`
+0.9, scans 2.2 of which `describe_need` planning each scan again 1.2; the allocator 3.2 inside it), the binder
+7.5% (the pushdown 4.4, the FROM list 1.1, expressions 1.0).
+
+**Where a run of the same statements goes: not planning.** The planning statements run plainly (unprepared,
+whole-statement user instructions, PostgreSQL 18.6 / roll): the chain of nine 229 / 1,332 M (5.8 times), the
+chain of twelve 1,206 / 9,666 M (8.0), the snowflake of seven 32.8 / 108.5 M (3.3), the star of eight 75.2 /
+99.8 M (1.33). Planning is 7.7 M of the first and 76 M of the last: only the star is the search. The chain's
+run is `SELECT count(*)` over a join of 294,738 rows whose plan is `Agg -> Project (21 columns, the join
+group's back in FROM order) -> Join`: `eval_here` 33%, `pipe::joined` 15%, `eval_all` 14%, value drops 11%.
+count(*) reads none of the 21 columns, and for that case the executor's narrowing is off (`exec/nodes.rs`
+`narrow_agg` returns None when nothing is read; the Project then makes a row of 21 NULLs for every joined
+row). Reported to the coordinator for agent 360 (the executor's file); the planner's side of it (the join
+group hands over a full-width reorder projection where PostgreSQL's join target lists carry only what is
+read above) is under "Left".
+
+**Tests.** No new golden: no statement's plan, cost or result changes. The gate is that nothing moves:
+the whole golden suite, the 104 EXPLAINs of "The join search PostgreSQL 18.6 makes" (all PostgreSQL's on
+n38), EXPLAIN of TPC-H's 22 with costs (every line the base's).
+
+**Gates.** quick-check with `QC_CHECKED=1` on the pushed code head itself (`8e4b14c518`, the two commits
+on origin `d39153837a`): all ok (80 tests in 3 binaries, the same on the checked build, regress 51148/51150
+with 0 newly differing, isolation 1647/1648, pg_dump 14609; clippy with nothing new in the changed file). The
+whole golden suite, the 104 EXPLAINs and the plain dist pair on the same two commits on origin `a17f156bfc`.
+`crash-binary` on n38: ok (seed 2719652768, 7 rounds of kills, 52 s).
+
+**Left.**
+
+- A join group's row: the planner hands the executor every column of every relation in FROM order under a
+  reorder projection; an aggregate or projection above that reads few of them (count(*): none) pays for all.
+  `paths/unused.rs` narrows a FROM subquery's outputs; a join group's own are not narrowed. Read-only look
+  next, with the executor's side (agent 360).
+- The search's candidates (70% of a large join's planning; the allocator is 10% of an EXPLAIN): key vectors
+  and clause lists made before a candidate is turned away. Visible in a run only where planning dominates
+  (the stars).
+- EXPLAIN's builder (13% of a nine-table EXPLAIN): `describe_need` planning each scan again, a join node's
+  row named column by column, `assign_refnames_skip`. With the two Sort Key lines of a deterministic ICU
+  collation agent 362 found (`Sort Key: y COLLATE "en-x-icu"` under a DISTINCT's and a UNION's sort).
+- The pipelined point select's planned reading sits at one of four levels a server start (42,958, 43,087,
+  43,140, 43,600 instructions), whatever the binary: compare only runs of one start, or several starts.
+
 ## A grouping under an ORDER BY runs in the form its plan has (agent 361)
 
 Found by agent 362: `SELECT k % 7 AS m, count(*), sum(f), md5(string_agg(id::text, ',')) FROM a362_ab GROUP BY

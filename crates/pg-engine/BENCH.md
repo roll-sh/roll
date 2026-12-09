@@ -3694,6 +3694,87 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## Planning time, fourth part: the plain dist builds, and what a run of the planning statements costs (2026-12-09, agent 361)
+
+HANDOFF "Planning time, fourth part: a WHERE's way down a FROM list without column lists or unneeded pairs;
+where a join statement's time goes" has what changed. Plain dist builds (`tools/dist.sh`): **b36** = origin
+`a17f156bfc`, **n37** = `6d961e06f8` (step 1 on it), **n38** = `acfbaf61f9` (both steps: cand/a361-21's code).
+
+### Planning (M user instructions an EXPLAIN; `pinstr.sh`, two readings each)
+
+| | PostgreSQL 18.6 | b36 | n37 | n38 |
+|---|---|---|---|---|
+| chain of nine | 5.50 | 7.79, 7.80 | 7.75, 7.76 | 7.67, 7.66 |
+| chain of twelve | 17.51 | 22.56, 22.56 | 22.52, 22.51 | 22.37, 22.36 |
+| star of ten | 697.41 | 738.26, 738.34 | 737.61, 737.78 | 736.57, 736.68 |
+| star of eight | 70.06 | 76.37, 76.40 | 76.39, 76.40 | 76.25, 76.24 |
+| snowflake of seven | 2.85 | 3.86, 3.86 | 3.86, 3.86 | 3.85, 3.85 |
+| twelve through GEQO | 125.49 | 151.41, 151.42 | 151.57, 151.58 | 151.37, 151.37 |
+
+### The same statements run plainly (whole statement, M user instructions; unprepared, simple protocol)
+
+| | PostgreSQL 18.6 | roll b36 | roll n38 | roll / 18.6 |
+|---|---|---|---|---|
+| chain of nine | 229.3 | 1,332.5 | 1,332.1 | 5.8 |
+| chain of twelve | 1,206.0 | 9,665.9 | 9,671.2 | 8.0 |
+| snowflake of seven | 32.8 | 108.5 | 108.7 | 3.3 |
+| star of eight | 75.2 | 99.8 | 99.6 | 1.33 |
+| star of ten | 693.1 | | 764.2 | 1.10 |
+| twelve through GEQO | 1,424.8 | | 9,997.7 | 7.0 |
+
+Planning is 0.2 to 4% of the chains' and the snowflake's runs: their cost is execution. Profile of the
+chain-of-nine run on n38 (13,000 samples): `sql::expr::eval_here` 33.3%, `exec::pipe::joined` 14.8%,
+`exec::eval_all` 14.2%, Value drops 10.8%, `AggNode::run` 5.8%, `HashJoinNode::step` 3.9%, `ProjectNode::next`
+2.4%: a 21-column projection of NULLs made and dropped for each of the top join's 294,738 rows under a
+count(*) (HANDOFF; with agent 360).
+
+### Where an EXPLAIN of the chain of nine goes (n38; `perf script` stacks, 4,583 samples of 2,400 EXPLAINs)
+
+A function counted for a sample when it is anywhere in its stack. The join search about 70%; EXPLAIN 13.2%
+(`explained_tree` 12.6: `level_in` 9.4 = join nodes 5.3 [`join_built` 2.9] + the grouping 1.8 + names 1.7;
+`assign_refnames_skip` 1.55; `needed_masks` 0.9; scans 2.2 [`describe_need` 1.2, `Planner::rel` 1.0]; the
+allocator 3.2 of it); `bind_simple_select` 7.5% (`add_filter_as` 4.4: `same_shape` 0.6, `ec_const_order` 0.6,
+walks 0.6, clones 0.35; `bind_from` 1.1; expressions 1.0). perf's own inclusive column had `add_filter_as`
+at 8.9% on the build before (n32): the stacks are the figure to go by.
+
+### Level checks, b36 / n38
+
+TPC-H SF1, the 22 (lane C, two passes each; hashes equal in every pass; EXPLAIN with costs: every line the
+same):
+
+| | b36 -> n38, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9137 -> 5.9138 (+0.00%) | 2 / 2 |
+| q02 | 1.5357 -> 1.5338 (-0.13%) | 2 / 2 |
+| q03 | 3.2299 -> 3.2298 (-0.00%) | 2 / 2 |
+| q04 | 0.9216 -> 0.9214 (-0.02%) | 2 / 2 |
+| q05 | 1.7827 -> 1.7832 (+0.02%) | 2 / 2 |
+| q06 | 2.6919 -> 2.6920 (+0.01%) | 2 / 2 |
+| q07 | 2.2119 -> 2.2116 (-0.01%) | 2 / 2 |
+| q08 | 1.0091 -> 1.0090 (-0.01%) | 2 / 2 |
+| q09 | 6.8856 -> 6.8824 (-0.05%) | 2 / 2 |
+| q10 | 4.2482 -> 4.2448 (-0.08%) | 2 / 2 |
+| q11 | 0.4779 -> 0.4812 (+0.71%) | 2 / 2 |
+| q12 | 5.7075 -> 5.7091 (+0.03%) | 2 / 2 |
+| q13 | 3.5084 -> 3.5055 (-0.08%) | 2 / 2 |
+| q14 | 0.9684 -> 0.9686 (+0.02%) | 2 / 2 |
+| q15 | 1.0573 -> 1.0574 (+0.00%) | 2 / 2 |
+| q16 | 1.9615 -> 1.9614 (-0.01%) | 2 / 2 |
+| q17 | 1.3211 -> 1.3205 (-0.04%) | 2 / 2 |
+| q18 | 13.8848 -> 13.8899 (+0.04%) | 2 / 2 |
+| q19 | 0.3621 -> 0.3620 (-0.01%) | 2 / 2 |
+| q20 | 0.5391 -> 0.5389 (-0.02%) | 2 / 2 |
+| q21 | 4.6952 -> 4.6949 (-0.01%) | 2 / 2 |
+| q22 | 0.4457 -> 0.4457 (-0.00%) | 2 / 2 |
+| sum | 65.359 -> 65.357 (-0.00%) | |
+hashes: equal in every pass
+
+Point select, pipelined (instructions a statement): prepared b36 25,692 to 25,724, n38 25,677 to 25,694.
+Planned each time, by server start: b36 43,140 and 42,960 (first start), 43,594 to 43,602 and 43,084 (second),
+43,590 to 43,601 (third); n37 43,594 to 43,604 and 43,081, then 42,957 and 43,088; n38 43,596 and 43,079, then
+42,957 and 43,095, then 43,589 to 43,601. Four levels (42,958, 43,087, 43,140, 43,600), each binary at each:
+level. A first pass alone (b36 at the low pair, n38 at the high pair) read as +0.3 to +1.1%.
+
 ## A grouping under an ORDER BY: the plain dist pairs (2026-12-08, agent 361)
 
 HANDOFF "A grouping under an ORDER BY runs in the form its plan has" has what changed. Plain dist builds
