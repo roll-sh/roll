@@ -39,8 +39,10 @@ DeleteResult d = await c.DeleteAsync("production", "/billing", "PLAN");         
 using var key = SealKey.Generate();
 v = await c.ResolveSealedAsync("production", "", "app:web", key);
 
-// Reload when the environment changes (a long poll: within a second or two); dynamic
-// credentials' leases are renewed meanwhile. Disposing it stops it. A change that doesn't resolve
+// Reload when the environment changes (a long poll: within a second or two); each dynamic
+// credential's lease is renewed at two thirds of the life it has left (a failed renewal tried
+// again well before it ends), and RevokeOnStop = true revokes the leases a change replaced, then
+// the last ones when it's disposed (docs/secrets.md, "Renewing leases"). Disposing it stops it. A change that doesn't resolve
 // (a link down for a moment) keeps the running values and is read again after a backoff.
 await using var w = c.Watch("production", new WatchOptions
 {

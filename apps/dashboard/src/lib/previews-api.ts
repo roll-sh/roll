@@ -10,7 +10,7 @@ import type { NoteRecording, ReplayData } from "./preview-recording";
  * Here, not in preview-recording.ts: that module is the player, which the canvas doesn't load. */
 const PICTURE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"];
 import { followScreen, type ScreenHandlers } from "./sse";
-import { apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
+import { apiHeaders, call, onApiStatus, apiUrl, ROLL_API } from "./roll-api";
 import { myMail, setMyMail } from "./previews-mail";
 
 export const PREVIEW_STATES = ["queued", "awaiting_approval", "creating", "ready", "sleeping", "updating", "failed", "deleting"] as const;
@@ -833,7 +833,7 @@ function query(params: Record<string, string | number | undefined>) {
 /** What's at `path` (absolute) in a running `roll.toml` service, as a tar (`GET …/files`, admin): a
  * 404 says nothing is there, in the server's words. */
 export async function downloadFiles(id: string, service: string, path: string): Promise<Blob> {
-  const res = await fetch(`${ROLL_API}${one(id)}/files${query({ service, path })}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  const res = await fetch(apiUrl(`${one(id)}/files${query({ service, path })}`), withSession({ headers: apiHeaders(), cache: "no-store" }));
   onApiStatus(res.status);
   if (!res.ok) {
     const data = await res.json().catch(() => null);
@@ -844,7 +844,7 @@ export async function downloadFiles(id: string, service: string, path: string): 
 
 /** A service's link with the preview's access as a QR code (an object URL; revoke it when done): a phone opens it by scanning. */
 export async function qrUrl(id: string, service?: string): Promise<string> {
-  const res = await fetch(`${ROLL_API}${one(id)}/qr.png${service ? `?service=${encodeURIComponent(service)}` : ""}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  const res = await fetch(apiUrl(`${one(id)}/qr.png${service ? `?service=${encodeURIComponent(service)}` : ""}`), withSession({ headers: apiHeaders(), cache: "no-store" }));
   onApiStatus(res.status);
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`.trim());
   return URL.createObjectURL(await res.blob());
@@ -854,7 +854,7 @@ export async function qrUrl(id: string, service?: string): Promise<string> {
  * element as a screenshot run cropped it (`as`: how, when as its reviewer saw it, `390x844, after
  * 2 steps`), or the one its reviewer took of their own tab (`own`). */
 export async function noteCropUrl(id: string, note: string): Promise<{ url: string; as: string | null; own: boolean } | null> {
-  const res = await fetch(`${ROLL_API}${one(id)}/notes/${encodeURIComponent(note)}/crop`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  const res = await fetch(apiUrl(`${one(id)}/notes/${encodeURIComponent(note)}/crop`), withSession({ headers: apiHeaders(), cache: "no-store" }));
   onApiStatus(res.status);
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`.trim());
@@ -865,7 +865,7 @@ export async function noteCropUrl(id: string, note: string): Promise<{ url: stri
  * resolved note keeps none). What a page's recorder kept: untrusted, for the sandboxed player
  * only (`lib/preview-recording.ts`). */
 export async function noteRecording(id: string, note: string): Promise<NoteRecording | null> {
-  const res = await fetch(`${ROLL_API}${one(id)}/notes/${encodeURIComponent(note)}/recording`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  const res = await fetch(apiUrl(`${one(id)}/notes/${encodeURIComponent(note)}/recording`), withSession({ headers: apiHeaders(), cache: "no-store" }));
   onApiStatus(res.status);
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`.trim());
@@ -876,13 +876,13 @@ export async function noteRecording(id: string, note: string): Promise<NoteRecor
  * as a `data:` URL for its player, or `null` when roll serves none (not an image, too big, gone):
  * a private preview's host answers the player's frame nothing, so roll reads its pictures. */
 export async function notePicture(id: string, note: string, n: number): Promise<string | null> {
-  return replayPicture(`${ROLL_API}${one(id)}/notes/${encodeURIComponent(note)}/recording/pictures/${n}`);
+  return replayPicture(`${one(id)}/notes/${encodeURIComponent(note)}/recording/pictures/${n}`);
 }
 
 /** A kept session's replay (`GET …/sessions/{session}`), or `null` when it's gone (past the
  * project's days, or the rule turned off). Untrusted, for the sandboxed player only. */
 export async function sessionRecording(id: string, session: string): Promise<SessionRecording | null> {
-  const res = await fetch(`${ROLL_API}${one(id)}/sessions/${encodeURIComponent(session)}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  const res = await fetch(apiUrl(`${one(id)}/sessions/${encodeURIComponent(session)}`), withSession({ headers: apiHeaders(), cache: "no-store" }));
   onApiStatus(res.status);
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`.trim());
@@ -892,11 +892,11 @@ export async function sessionRecording(id: string, session: string): Promise<Ses
 /** The `n`th picture a kept session's replay shows (`GET …/sessions/{session}/pictures/{n}`), as
  * `notePicture`. */
 export async function sessionPicture(id: string, session: string, n: number): Promise<string | null> {
-  return replayPicture(`${ROLL_API}${one(id)}/sessions/${encodeURIComponent(session)}/pictures/${n}`);
+  return replayPicture(`${one(id)}/sessions/${encodeURIComponent(session)}/pictures/${n}`);
 }
 
-async function replayPicture(url: string): Promise<string | null> {
-  const res = await fetch(url, withSession({ headers: apiHeaders(), cache: "no-store" }));
+async function replayPicture(path: string): Promise<string | null> {
+  const res = await fetch(apiUrl(path), withSession({ headers: apiHeaders(), cache: "no-store" }));
   onApiStatus(res.status);
   const type = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
   if (!res.ok || !PICTURE_TYPES.includes(type)) return null;
@@ -909,7 +909,9 @@ async function replayPicture(url: string): Promise<string | null> {
 /** A team member's visit kept without a note (`GET …/sessions`, the project's `sessions` rule):
  * who, the page, what the page said went wrong (`error`, `request`, `rage`; none: a sample), how
  * long it runs (ms), its size, and when it was kept. `outside`: a fork's preview's (its path is
- * the fork's code's words). */
+ * the fork's code's words). `link`: where roll's dashboard opens its player (`?session=…&of=…`,
+ * and `&at=` a moment; a path alone where rolld doesn't know the dashboard's URL), which only
+ * those who read the preview's notes can follow. */
 export interface PreviewSession {
   id: string;
   by: string;
@@ -919,12 +921,13 @@ export interface PreviewSession {
   ms: number;
   size: number;
   at: number;
+  link?: string;
   outside?: boolean;
 }
 
 /** A kept session as a project's list shows it (`GET …/projects/{project}/sessions`): the session,
- * the preview it's on, and what its timeline holds (its first error's words, how many errors and
- * failed or slow requests). */
+ * the preview it's on, and what its timeline holds (its first error's words, how many errors,
+ * requests and console lines; its `link` opens at its first error). */
 export interface ProjectSession extends PreviewSession {
   preview: string;
   title: string;
@@ -935,12 +938,44 @@ export interface ProjectSession extends PreviewSession {
   error?: string;
   errors: number;
   requests: number;
+  console?: number;
+}
+
+/** What a person did in a session, as a project's list filters by it (`did`, `then`): clicked an
+ * element (its selector), visited a page (its path, exactly), met an uncaught error, or had a
+ * request answered `n` or more. */
+export type SessionStep = { kind: "click"; sel: string } | { kind: "visit"; path: string } | { kind: "error" } | { kind: "status"; n: number };
+
+/** A step as the API's `did`/`then` say it (`click:#pay`, `visit:/checkout`, `error`, `status:500`). */
+export function stepParam(s: SessionStep): string {
+  switch (s.kind) {
+    case "click":
+      return `click:${s.sel}`;
+    case "visit":
+      return `visit:${s.path}`;
+    case "error":
+      return "error";
+    case "status":
+      return `status:${s.n}`;
+  }
+}
+
+/** A kept session's link (`link`, from the API) at another moment (`at`, on its recording's clock),
+ * whole: the dashboard's own origin where the API gave a path. */
+export function sessionLink(link: string, at: number | null, origin: string): string {
+  const url = new URL(link, origin);
+  if (at === null) url.searchParams.delete("at");
+  else url.searchParams.set("at", String(Math.max(0, Math.round(at))));
+  return url.toString();
 }
 
 /** What a project's list of kept sessions is filtered by: a person (their handle), a page (its
  * path, exactly), why it was kept, a preview or branch, kept after `since` and up to `until` (ms),
- * and words in its page or errors (`q`). */
+ * words in its page, errors or requests' paths (`q`), and what its person did (`did`, and `then`
+ * after it: `stepParam`). */
 export type SessionFilter = {
+  did?: string;
+  then?: string;
   by?: string;
   path?: string;
   why?: "error" | "request" | "rage" | "sample";
@@ -976,13 +1011,18 @@ export interface FlowFailure {
 
 /** A flow's result on a change's preview (`visual_review.flows`): `failed` where main's same
  * steps didn't fail the same way (its checkpoint then under review), `broken_on_main` where they
- * did (it holds nothing), `stopped` by roll before a value to give. */
+ * did (it holds nothing), `stopped` by roll before a value to give, `flaky` where it failed on
+ * timing and passed when replayed once more (it holds nothing). `retried`: how its first try
+ * failed, when it was replayed once more. `steady_on_main`: flaky here where main never was, how
+ * many of main's runs of its steps there are (none flaky; said, never held). */
 export interface FlowResult {
   name: string;
-  state: "passed" | "failed" | "broken_on_main" | "stopped";
+  state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky";
   failed?: FlowFailure | null;
   page?: string | null;
   stop?: string | null;
+  retried?: FlowFailure | null;
+  steady_on_main?: number | null;
 }
 
 /** A project's flow (`GET …/projects/{project}/flows`): steps a team member took, from a
@@ -1004,8 +1044,22 @@ export interface PreviewFlow {
   to_give: number;
   /** `on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the
    * preview's own data instead, where what it wrote stays (neither on a run from before copies). */
-  /** `failed`: the step it failed at and why (none: it passed, or stopped before a value to give). */
-  last_run: { preview: string; head: string; at: number; failed?: FlowFailure | null; checkpoints: { page: string; step?: string }[]; on_copy?: boolean; own_data?: string } | null;
+  /** `failed`: the step it failed at and why (none: it passed, or stopped before a value to give).
+   * `retried`: its first try failed so on timing and it was replayed once more (without `failed`,
+   * it passed then: flaky). `recent`: its last 20 runs' outcomes on main's previews since its steps
+   * last changed, oldest first; `recent_changes`: the same, on the other previews. */
+  last_run: {
+    preview: string;
+    head: string;
+    at: number;
+    failed?: FlowFailure | null;
+    checkpoints: { page: string; step?: string }[];
+    on_copy?: boolean;
+    own_data?: string;
+    retried?: FlowFailure | null;
+    recent?: ("passed" | "failed" | "stopped" | "flaky")[];
+    recent_changes?: ("passed" | "failed" | "stopped" | "flaky")[];
+  } | null;
 }
 
 /** A make, change or delete of a project's flow. */
@@ -1048,7 +1102,7 @@ export interface NoteDraft {
 /** The draft a preview page's button kept for roll's window (`fb_draft`, its token), or `null`
  * when none waits: its note was posted already, or its half hour ended. */
 export async function noteDraft(id: string, draft: string): Promise<NoteDraft | null> {
-  const res = await fetch(`${ROLL_API}${one(id)}/drafts/${encodeURIComponent(draft)}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  const res = await fetch(apiUrl(`${one(id)}/drafts/${encodeURIComponent(draft)}`), withSession({ headers: apiHeaders(), cache: "no-store" }));
   onApiStatus(res.status);
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`.trim());
@@ -1057,7 +1111,7 @@ export async function noteDraft(id: string, draft: string): Promise<NoteDraft | 
 
 export async function screenshotUrl(id: string, previous = false, phone = false, base = false, page?: string, diff?: "base" | "previous"): Promise<string> {
   const q = [previous ? "previous=1" : "", phone ? "view=phone" : "", base ? "base=1" : "", page ? `page=${encodeURIComponent(page)}` : "", diff ? `diff=${diff}` : ""].filter(Boolean).join("&");
-  const res = await fetch(`${ROLL_API}${one(id)}/screenshot${q ? `?${q}` : ""}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  const res = await fetch(apiUrl(`${one(id)}/screenshot${q ? `?${q}` : ""}`), withSession({ headers: apiHeaders(), cache: "no-store" }));
   onApiStatus(res.status);
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`.trim());
   return URL.createObjectURL(await res.blob());
@@ -1152,7 +1206,7 @@ export const previewsApi = {
   mail: (id: string) => call<{ mail: CaughtMail[] }>("GET", `${one(id)}/mail`),
   /** One caught message as it was sent, as text. */
   mailText: async (id: string, mail: string) => {
-    const res = await fetch(`${ROLL_API}${one(id)}/mail/${encodeURIComponent(mail)}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+    const res = await fetch(apiUrl(`${one(id)}/mail/${encodeURIComponent(mail)}`), withSession({ headers: apiHeaders(), cache: "no-store" }));
     onApiStatus(res.status);
     if (!res.ok) throw new Error(`${res.status} ${res.statusText}`.trim());
     return res.text();
@@ -1287,7 +1341,7 @@ export type RequestLine = { at: number; service: string; method: string; path: s
  * operator's headers, which EventSource can't send). Resolves when the stream ends or `signal`
  * aborts it. */
 export async function followLogs(id: string, service: string, lines: number, onLine: (l: string, stderr: boolean) => void, signal: AbortSignal): Promise<void> {
-  const res = await fetch(`${ROLL_API}${one(id)}/logs${query({ service, lines, follow: 1 })}`, withSession({ headers: apiHeaders(), cache: "no-store", signal }));
+  const res = await fetch(apiUrl(`${one(id)}/logs${query({ service, lines, follow: 1 })}`), withSession({ headers: apiHeaders(), cache: "no-store", signal }));
   onApiStatus(res.status);
   if (!res.ok || !res.body) {
     const data = await res.json().catch(() => null);

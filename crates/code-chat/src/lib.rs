@@ -66,6 +66,7 @@ impl Error {
                     | "service_unavailable"
                     | "request_timeout"
                     | "ratelimited"
+                    | "rate_limited"
             ),
             Error::Decode(_) => false,
         }

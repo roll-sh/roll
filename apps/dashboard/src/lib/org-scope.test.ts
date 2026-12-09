@@ -25,3 +25,14 @@ it("Home in a context reads that context's projects only", () => {
   expect(mine.loose.map((v) => v.ref)).toEqual(["rdb_loose"]);
   expect([mine.shows("prj_shop"), mine.shows("prj_team"), mine.shows("prj_deleted")]).toEqual([true, false, true]);
 });
+
+/** A branch of a project's resource (a preview's copy, and a copy of that copy) is counted, not
+ *  listed as "Not in a project"; a branch of a stray is a stray too. */
+it("keeps a project's branches out of the strays", () => {
+  const all = [project("prj_shop", "usr_grace", ["rdb_1"])];
+  const branch = (ref: string, parent: string) => [`redis:${ref}`, { kind: "redis", ref, name: ref, parent } as ResourceView] as const;
+  const inventory = new Map([view("rdb_1"), branch("rdb_pv", "rdb_1"), branch("rdb_pv_old", "rdb_pv"), view("rdb_loose"), branch("rdb_loose_dev", "rdb_loose")]);
+  const mine = inContext(all, inventory, "personal");
+  expect(mine.loose.map((v) => v.ref)).toEqual(["rdb_loose", "rdb_loose_dev"]);
+  expect(mine.branches).toBe(2);
+});

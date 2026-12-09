@@ -279,8 +279,19 @@ async fn an_inference_endpoint_keyed_by_a_secret_follows_its_rotation() {
     // cluster that took the old name.
     let (s, b) = send(Method::POST, &format!("/v1/search/clusters/{cluster}/restore"), json!({ "name": "emb-back" })).await;
     assert!(s < 300, "{b}");
+    // Queued (202): the 2-second pass pushes it.
     let (s, b) = send(Method::POST, &format!("{syncs}/{sync}/run"), Value::Null).await;
-    assert_eq!((s, b["status"].as_str()), (200, Some("ok")), "{b}");
+    assert_eq!((s, b["queued"].as_bool()), (202, Some(true)), "{b}");
+    let started = Instant::now();
+    loop {
+        let (_, l) = send(Method::GET, &syncs, Value::Null).await;
+        let row = l["syncs"].as_array().into_iter().flatten().find(|x| x["id"].as_str() == Some(sync.as_str())).cloned().unwrap_or_default();
+        if row.get("queued").is_none() && row["status"] == "ok" {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "the queued run never pushed: {row}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     let infer = json!({ "method": "POST", "path": "/_inference/text_embedding/emb", "body": { "input": "hello" } });
     let (_, b) = send(Method::POST, &format!("/v1/search/clusters/{other}/request"), infer.clone()).await;
     assert_eq!(b["status"].as_u64(), Some(200), "{b}");
@@ -310,4 +321,69 @@ async fn an_inference_endpoint_keyed_by_a_secret_follows_its_rotation() {
     }
     assert!(!seen.lock().unwrap().iter().any(|a| a.contains("sk-third")), "the rotated key reached a recreated endpoint");
     assert!(!rolld.stdout.lock().unwrap().iter().any(|l| ["sk-first", "sk-second", "sk-while-deleted", "sk-third"].iter().any(|v| l.contains(v))), "a value in rolld's log");
+}
+
+/// rolld's own wiring of roll streams into roll search (`search::streams_for_search`): a topic
+/// linked by name lands in an index, read through the streams' records route in process; asleep,
+/// the cluster is woken by the job-wake sweep (the streams' offsets route, as the connector's maker)
+/// once the topic has records past its cursor (docs/search/guides/roll-streams.md, "Waking").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_linked_stream_wakes_its_sleeping_cluster() {
+    use reqwest::Method;
+    use serde_json::json;
+    let home = tempfile::tempdir().unwrap();
+    let (mut rolld, _) = start(home.path(), &[("ROLL_PRODUCTS", "search,streams"), ("ROLL_SECRET_KEY", "node-test-secret-key-0123456789abcdef")]).await;
+    let http = reqwest::Client::new();
+    rolld.info(&http).await;
+    let api = rolld.api.clone();
+    let send = |m: Method, path: String, body: Value| {
+        let r = http.request(m, format!("{api}{path}")).json(&body);
+        async move {
+            let r = r.send().await.unwrap();
+            let status = r.status().as_u16();
+            (status, r.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    let (s, v) = send(Method::POST, "/v1/streams".into(), json!({ "name": "shop" })).await;
+    assert!(s < 300, "{v}");
+    let (s, v) = send(Method::POST, "/v1/streams/shop/topics".into(), json!({ "name": "orders", "partitions": 2 })).await;
+    assert!(s < 300, "{v}");
+    let produce = |from: i64, to: i64| send(Method::POST, "/v1/streams/shop/topics/orders/records".into(), json!({ "records": (from..to).map(|i| json!({ "key": format!("o-{i}"), "value": { "n": i } })).collect::<Vec<_>>() }));
+    let (s, v) = produce(0, 3).await;
+    assert!(s < 300, "{v}");
+    let (s, c) = send(Method::POST, "/v1/search/clusters".into(), json!({ "name": "pipe", "idle_timeout_s": 1 })).await;
+    assert!(s < 300, "{c}");
+    let id = c["id"].as_str().unwrap().to_string();
+    let (s, v) = send(Method::POST, format!("/v1/search/clusters/{id}/connectors/roll-stream"), json!({ "stream": "shop", "topic": "orders", "interval": "* * * * * ?" })).await;
+    assert_eq!(s, 201, "{v}");
+    let count = || {
+        let refresh = send(Method::POST, format!("/v1/search/clusters/{id}/request"), json!({ "method": "POST", "path": "/content-orders/_refresh" }));
+        let counted = send(Method::POST, format!("/v1/search/clusters/{id}/request"), json!({ "method": "GET", "path": "/content-orders/_count" }));
+        async move {
+            refresh.await;
+            let (_, v) = counted.await;
+            serde_json::from_str::<Value>(v["body"].as_str().unwrap_or("null")).unwrap_or(Value::Null)["count"].as_i64()
+        }
+    };
+    let state = || {
+        let r = send(Method::GET, format!("/v1/search/clusters/{id}"), Value::Null);
+        async move { r.await.1["status"]["state"].as_str().unwrap_or_default().to_string() }
+    };
+    wait_until("the topic lands", 30, async || count().await == Some(3)).await;
+    wait_until("the cluster sleeps", 30, async || state().await == "asleep").await;
+    let (s, v) = produce(3, 5).await;
+    assert!(s < 300, "{v}");
+    // Nothing asks for the cluster: the sweep (every 15 s; a row looked at once a minute at most)
+    // wakes it for the new records.
+    wait_until("records past the cursor wake the cluster", 100, async || state().await == "loaded").await;
+    wait_until("the woken cluster reads them", 30, async || count().await == Some(5)).await;
+}
+
+/// Until `ok` holds, for at most `secs` seconds.
+async fn wait_until(what: &str, secs: u64, mut ok: impl AsyncFnMut() -> bool) {
+    let started = Instant::now();
+    while !ok().await {
+        assert!(started.elapsed() < Duration::from_secs(secs), "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }

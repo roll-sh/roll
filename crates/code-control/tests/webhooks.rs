@@ -944,7 +944,7 @@ async fn every_event_is_the_same_on_the_stream_and_in_webhooks() {
     assert_eq!(got, w);
     assert_eq!(
         keys(&got),
-        sorted(vec!["id", "repo_id", "repo", "number", "title", "body", "labels", "priority", "state", "source", "github_url", "origin", "outside", "claimed_by", "lease_until", "changes", "created_at", "updated_at"])
+        sorted(vec!["id", "repo_id", "repo", "number", "title", "body", "labels", "priority", "state", "source", "github_url", "origin", "outside", "claimed_by", "lease_until", "assignee", "delegate", "changes", "parent_id", "acceptance", "linked", "created_at", "updated_at"])
     );
 
     // change = Change
@@ -1026,6 +1026,46 @@ async fn every_event_is_the_same_on_the_stream_and_in_webhooks() {
     let masking = json!({ "masking": { "project": "prj_1", "project_name": "shop", "resources": [{ "resource": "postgres:pg_1", "columns": 2 }] }, "dashboard_url": null });
     a.code.emit_project(&a.code.find_repo("acme", "api").unwrap().id, "masking", masking.clone()).unwrap();
     assert_eq!(ev.next("masking").await, masking);
+
+    // comment = {action, comment: Comment, subject: {kind, id, repo}}: a person's (ada's).
+    let ada = a.code.create_user_owner("ada", "Ada").unwrap().unwrap();
+    let (s, posted) = signed_in(&a, &ada, "POST", &format!("/v1/code/changes/{id}/comments"), Some(json!({ "body": "looks right" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{posted}");
+    let got = ev.next("comment").await;
+    assert_eq!(keys(&got), ["action", "comment", "subject"]);
+    assert_eq!((got["action"].as_str(), &got["comment"]), (Some("created"), &posted));
+    assert_eq!(got["subject"], json!({ "kind": "change", "id": id, "repo": "acme/api" }));
+    assert_eq!(keys(&got["comment"]), sorted(vec!["id", "subject", "author", "body", "tracking", "acks", "created_at", "edited_at"]));
+
+    // bot = {action, bot: PublicBot, session: SessionSummary, turn: Turn | null}: a chat with a
+    // bot that may act here, its words blanked (a repo's webhooks hear that it ran, not what was
+    // said). bot_request = {action, bot, session, request: BotRequest}.
+    let made = json!({ "handle": "helper", "provider": "claude", "home": { "kind": "sandbox" }, "instructions": "Help.", "access": [{ "repo": "acme/api", "level": "write" }] });
+    a.ok("POST", "/v1/code/agents/acme/bots", Some(made)).await;
+    let asked = a.ok("POST", "/v1/code/agents/acme/bots/helper/chat", Some(json!({ "message": "what's in a.txt?", "key": "k1" }))).await;
+    let sid = asked["session"].as_str().unwrap().to_string();
+    let got = ev.next("bot").await;
+    assert_eq!(keys(&got), ["action", "bot", "session", "turn"]);
+    assert_eq!((got["action"].as_str(), got["session"]["id"].as_str(), got["bot"]["handle"].as_str()), (Some("session.opened"), Some(sid.as_str()), Some("helper")), "{got}");
+    assert_eq!((got["turn"]["message"].as_str(), got["turn"]["state"].is_string(), got["session"]["subject"]["title"].as_str()), (Some(""), true, Some("Chat")), "{got}");
+    let rid = "brq_parity";
+    a.code
+        .db
+        .sql()
+        .execute(
+            "INSERT INTO bot_requests (id, session_id, kind, payload, key, created_at) VALUES (?, ?, 'question', ?, ?, 1)",
+            code_sql::params![rid, sid, json!({ "title": "Which file?", "body": "a.txt or b.txt?", "options": [] }).to_string(), "parity"],
+        )
+        .unwrap();
+    a.ok("POST", &format!("/v1/code/agents/acme/bots/requests/{rid}/answer"), Some(json!({ "text": "a.txt" }))).await;
+    let got = loop {
+        let got = ev.next("bot_request").await;
+        if got["request"]["id"] == rid {
+            break got;
+        }
+    };
+    assert_eq!(keys(&got), ["action", "bot", "request", "session"]);
+    assert_eq!((got["action"].as_str(), got["request"]["state"].as_str(), got["request"]["body"].as_str(), &got["request"]["answer"]["text"]), (Some("answered"), Some("answered"), Some(""), &Value::Null), "{got}");
 
     // review = Review, thread = Thread
     let r = a
@@ -1628,4 +1668,55 @@ async fn landings_read_after_a_place() {
     assert_eq!(events.len(), 1, "this repo's one landing since: {feed}");
     assert!(events[0]["kind"] == "landed" && events[0]["seq"].as_i64() > now["next"].as_i64() && feed["next"].as_i64() >= events[0]["seq"].as_i64(), "{feed}");
     assert_eq!(a.req("GET", &format!("{x}/landings?latest=1&after=0"), None, None).await.0, StatusCode::BAD_REQUEST);
+}
+
+/// A request as the person whose roll code owner is `owner`, signed in (an open daemon takes
+/// every token for the admin, and comments are a person's).
+async fn signed_in(a: &App, owner: &str, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let mut req = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
+        .unwrap();
+    req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{owner}"), handle: owner.into(), admin: false, code_owner: Some(owner.into()), session: "ses_1".into() });
+    let r = a.send(req).await;
+    let s = r.status();
+    let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+    (s, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+/// A comment's life reaches the repo's webhooks as `comment` events (docs/code/bots.md §9.1),
+/// each promised in the comment's own write: created (carrying the acks of the bots it summoned,
+/// with each bot's tracking comment created beside it), edited and deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_comments_life_reaches_webhooks() {
+    let a = app_with(|c| c.review_app_retry_ms = 20);
+    let ada = a.code.create_user_owner("ada", "Ada").unwrap().unwrap();
+    a.ok("POST", "/v1/code/repos", Some(json!({ "owner": "ada", "name": "app" }))).await;
+    a.bot("ada", "rev", &["ada/app"], None).await;
+    let rx = receiver().await;
+    a.ok("POST", "/v1/code/repos/ada/app/webhooks", Some(json!({ "url": rx.url, "events": ["comment"] }))).await;
+    let item = a.ok("POST", "/v1/code/repos/ada/app/work", Some(json!({ "title": "flaky" }))).await;
+    let path = format!("/v1/code/work/{}/comments", item["id"].as_str().unwrap());
+    let (s, c) = signed_in(&a, &ada, "POST", &path, Some(json!({ "body": "@rev can you look?" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    let cid = c["id"].as_str().unwrap().to_string();
+    let got = rx.wait("comment", |g| g.body["data"]["comment"]["id"] == cid.as_str()).await;
+    assert_eq!(got.body["data"], json!({ "action": "created", "comment": c, "subject": c["subject"] }));
+    assert_eq!(c["acks"][0]["handle"], "rev", "{c}");
+    let tracking = rx.wait("comment", |g| g.body["data"]["comment"]["tracking"] == true).await;
+    assert_eq!(tracking.body["data"]["comment"]["author"], json!({ "kind": "bot", "bot": c["acks"][0]["bot"], "handle": "rev", "owner": "ada" }));
+    assert_eq!(tracking.body["data"]["comment"]["body"], "Queued.");
+
+    let (s, e) = signed_in(&a, &ada, "PATCH", &format!("{path}/{cid}"), Some(json!({ "body": "never mind" }))).await;
+    assert_eq!(s, StatusCode::OK, "{e}");
+    let got = rx.wait("comment", |g| g.body["data"]["action"] == "edited").await;
+    assert_eq!(got.body["data"]["comment"], e);
+    let (s, _) = signed_in(&a, &ada, "DELETE", &format!("{path}/{cid}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let got = rx.wait("comment", |g| g.body["data"]["action"] == "deleted").await;
+    assert_eq!((got.body["data"]["comment"]["id"].as_str(), got.body["data"]["comment"]["body"].as_str()), (Some(cid.as_str()), Some("")));
+    let (_, list) = signed_in(&a, &ada, "GET", &path, None).await;
+    assert_eq!(list.as_array().map(Vec::len), Some(1), "the bot's tracking comment stays: {list}");
 }

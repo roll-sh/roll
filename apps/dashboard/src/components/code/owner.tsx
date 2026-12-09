@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useState } from "react";
 import { codeApi, type CodeInfo, type Repo, type ReviewApp, type ReviewAppSecrets } from "@/lib/code-api";
 import { canWrite } from "@/lib/queue";
 import { btn, Confirm, CopyButton, ErrorNote, input, panel, Panel, primary, useCopy } from "../ui";
-import { Monogram } from "../repo/avatar";
+import { Portrait } from "../repo/avatar";
 import { BillingUsage, PricingPanel, ProviderCard } from "./billing";
 import { OwnerRunners } from "./ci-runners";
 import { CiUsagePanel } from "./ci-tab";
@@ -13,8 +13,8 @@ import { HostConnections } from "./host-connections";
 import { Field, useAction, type Run } from "./shared";
 
 const EVENTS: { value: string; hint: string }[] = [
-  { value: "change.opened", hint: "a change is opened" },
-  { value: "change.revised", hint: "a change gets a new revision" },
+  { value: "change.opened", hint: "a pull request is opened" },
+  { value: "change.revised", hint: "a pull request gets a new revision" },
   { value: "thread.comment", hint: "someone comments in a thread" },
   { value: "review.requested", hint: "a review is requested from the app (always sent to required apps)" },
 ];
@@ -49,11 +49,11 @@ export function OwnerPanels({
       <ConnectAgent owner={owner} info={info} manage={manage} onTokensChanged={() => setTokensTick((n) => n + 1)} />
       {manage && <AccessTokens owner={owner} reload={tokensTick} />}
       {manage && <OwnerRunners owner={owner} />}
-      <div id="review-apps" className="scroll-mt-24">
+      <div id="review-apps" className="scroll-mt-36">
         <ReviewApps owner={owner} repos={repos} manage={manage} busy={busy} run={run} />
       </div>
       {manage && (
-        <div id="billing" className="scroll-mt-24 space-y-4">
+        <div id="billing" className="scroll-mt-36 space-y-4">
           <BillingUsage owner={owner} busy={busy} run={run} />
           <CiUsagePanel owner={owner} />
           <ProviderCard owner={owner} busy={busy} run={run} />
@@ -127,7 +127,7 @@ export function ReviewApps({ owner, repos, manage, busy, run }: { owner: string;
   };
 
   return (
-    <section id="review-apps" className="scroll-mt-24">
+    <section id="review-apps" className="scroll-mt-36">
       <Panel
         title="Review apps"
         aside={
@@ -141,7 +141,7 @@ export function ReviewApps({ owner, repos, manage, busy, run }: { owner: string;
       >
         <div className="space-y-4 px-5 py-4">
           <p className="max-w-2xl text-[12px] text-subtle">
-            Any reviewer can plug into roll: it gets signed webhooks with diff and blob links for every change, and posts reviews and
+            Any reviewer can plug into roll: it gets signed webhooks with diff and blob links for every pull request, and posts reviews and
             inline comments back with its token, like a person would. A required app owes every new revision a review before it
             lands.
           </p>
@@ -281,7 +281,7 @@ function AppRow({
         <button type="button" onClick={() => setOpen((o) => !o)} className="text-subtle hover:text-fg" aria-label={open ? "Hide deliveries" : "Show deliveries"}>
           {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
         </button>
-        <Monogram name={app.name} size={22} org />
+        <Portrait name={app.name} size={22} org />
         <div className="min-w-0 flex-1">
           <p className="flex items-center gap-2 text-[13px]">
             <span title={app.name} className="truncate">{app.name}</span>

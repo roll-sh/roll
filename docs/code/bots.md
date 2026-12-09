@@ -1,0 +1,3199 @@
+# roll bots
+
+Status: design. Nothing here is built yet. When a part is built, its routes move into
+`http-api.md`, its tests into `test-coverage.md`, and this file keeps only the design.
+
+A bot is a named teammate made of a provider CLI, instructions and memory. People mention it,
+delegate issues to it, ask it to review, or chat with it. It plans, writes code, opens changes,
+answers review and fixes failed checks. A lead bot owns a goal for days: it breaks the goal into
+issues, delegates them to other bots, checks the pieces and reports.
+
+Bots are built on what roll code already has:
+- agent tokens (`agent:<name>`),
+- the agents harness (daemons, the relay, sandboxes, endpoints),
+- automations' durable runs,
+- reviews, work items and the merge queue.
+
+§12 says exactly what is reused and what is new.
+
+Contents:
+
+1. A page for newcomers
+2. The model
+3. Settings: who decides which credential
+4. Authority
+5. Flows
+6. Credentials: modes, the pool, pacing, rules
+7. Safety
+8. The HTTP contract
+9. Events, MCP tools, the access catalogue
+10. The dashboard
+11. The CLI
+12. One engine: reused and new
+13. Build slices
+14. Open questions
+15. Where I'd change the brief
+16. AGENTS.md amendments
+
+Appendices:
+- Appendix A: what the providers say
+- Appendix B: CLIProxyAPI, as confirmed
+
+---
+
+## 1. A page for newcomers
+
+You make a bot in a minute. Give it:
+- a handle (`rev`),
+- a name and an avatar,
+- a few lines of instructions,
+- a home: your computer, or a private sandbox roll runs for you,
+- a model.
+
+It runs the real `claude` or `codex` CLI on that home, signed in as you, so it uses your plan.
+Or it can use an API key.
+
+You talk to it where you work:
+- `@rev can you fix the flaky test?` in a change or an issue,
+- **Delegate** on an issue,
+- **Request review** from it,
+- a chat in the agents popup,
+- the command palette, a schedule, a webhook, or Slack and Discord.
+
+It answers in under two seconds with an acknowledgement. Then it keeps one comment up to date
+while it works, and it ends every run with an answer or an error you can see.
+
+It can't do everything a person can:
+- It pushes only to its own branches.
+- It never approves, never lands, and never resolves anyone else's thread.
+- A change it wrote needs a person's approval before it lands.
+- It can do only what both it and the person who asked can do, checked every time.
+
+An organisation can also give its bots a **pool**: its members' own subscription sign-ins,
+gathered in a proxy that runs on the org's own sandbox or machine. roll never holds those
+sign-ins.
+
+### Words
+
+These words mean one thing each, everywhere: the code, the API, the dashboard and the docs.
+
+| Word | Meaning |
+| --- | --- |
+| **bot** | A named teammate under an owner (a person or an org). Record `bots`, id `bot_…`. |
+| **handle** | The bot's name, unique within its owner: `rev`. Written `@rev` in the owner's repos and `@owner/rev` elsewhere. |
+| **personal bot** / **org bot** | A bot whose owner is a person, or an org. |
+| **lead** | A bot allowed to plan goals and delegate (`can_lead`). It writes no code. |
+| **worker** | Any bot doing a piece of work. Every bot that isn't leading is a worker. |
+| **subject** | What a session is about: a change, an issue (work item), a chat, or a test. |
+| **session** | One bot working on one subject. It lasts as long as the subject: `bot_sessions`, `bss_…`. |
+| **turn** | One unit of work in a session, started by one message or event: `bot_turns`, `btn_…`. |
+| **asker** | The person whose message started a turn. |
+| **principal** | The person whose rights a turn acts within. It's the asker, or for unattended turns the person who set the work up. |
+| **home** | Where a turn runs: a machine (a computer running `roll agent up`) or a sandbox. |
+| **credential** | What pays for a turn's model calls: a plan sign-in, the pool, or a key or endpoint. |
+| **plan** | A person's own subscription (Claude Pro/Max, ChatGPT Plus/Pro, …), used through the official CLI signed in as them. |
+| **pool** | An org's CLIProxyAPI instance holding its members' plan sign-ins. Bots run on it. |
+| **runs on** | The chip on every turn that says which credential and home it used, and which setting decided it. |
+| **tracking comment** | The one comment a bot keeps editing on a change or issue while it works. |
+| **request** | Something a bot needs from a person: an answer, an approval, a plan sign-off. It is "Needs you". |
+| **hold** | A turn waiting on something that isn't a person: a plan limit, a budget, an offline home. It is "Blocked". |
+| **stop** | Cancel a session's running and queued turns. **Emergency stop** does that for every session of a bot or an owner. |
+
+The six states a person sees are one vocabulary everywhere:
+
+| State | Glyph (lucide, 14px, 1.5 stroke) | Means |
+| --- | --- | --- |
+| Thinking | `LoaderCircle`, turning once every 1.6 s | A turn started and is reading or reasoning. |
+| Working | `CircleDot`, accent | A turn is running tools: editing, running commands, pushing. |
+| Needs you | `MessageCircleQuestion`, accent | A request is open for a person. |
+| Blocked | `CirclePause`, muted | A turn is on hold (a limit, a budget, an offline home, a blocker, a pause), or the last was refused for something a person can fix (no plan set up, no access, no key chosen…). |
+| Done | `CircleCheck`, muted | The last turn finished and nothing is queued. |
+| Failed | `CircleX`, danger | The last turn failed (or was refused for something no one can fix) and nothing newer is queued. |
+
+With reduced motion, `LoaderCircle` doesn't turn. Every glyph has its word next to it, or as
+its `aria-label` when the word doesn't fit.
+
+---
+
+## 2. The model
+
+### 2.1 Tables
+
+The tables are in SQLite's dialect, in control.db through `code-sql`, like every roll code table
+(AGENTS.md, "control.db"). Timestamps are Unix seconds, as in roll code's API
+(`docs/code/feed.md`). The one exception is `bot_reservations.expires_at`, which is in
+milliseconds like `ai_reservations` (`crates/code-control/src/ai/store.rs:49-130`).
+
+```sql
+-- A bot. Owner is a person's or an org's owner row (db.rs:17-35).
+CREATE TABLE bots (
+  id            TEXT PRIMARY KEY,            -- bot_<ulid>
+  owner_id      TEXT NOT NULL,
+  handle        TEXT NOT NULL,               -- as typed: [a-z0-9][a-z0-9-]{0,38}
+  handle_lower  TEXT NOT NULL,
+  display_name  TEXT NOT NULL,
+  role          TEXT NOT NULL DEFAULT '',    -- one line, shown under the name
+  avatar        TEXT NOT NULL DEFAULT '{"kind":"generated"}', -- or {"kind":"image","key":"…"}
+  visibility    TEXT NOT NULL DEFAULT 'public',  -- public | members
+  state         TEXT NOT NULL DEFAULT 'active',  -- active | paused | stopped
+  can_lead      INTEGER NOT NULL DEFAULT 0,
+  provider      TEXT NOT NULL,               -- claude | codex | …, from the home's ProviderInfo
+  model         TEXT,                        -- NULL = the provider's default
+  effort        TEXT,                        -- NULL = the provider's default
+  credential    TEXT NOT NULL DEFAULT 'inherit', -- inherit | owner_plan | pool | asker_plan | endpoint
+  endpoint_id   TEXT,                        -- when credential = endpoint
+  teammates     TEXT NOT NULL DEFAULT 'ask_owner', -- personal bots: owner_plan | ask_owner | asker_plan
+  home          TEXT NOT NULL,               -- {"kind":"machine","id":"…"} | {"kind":"sandbox","size":"…"}
+  owner_user    TEXT,                        -- the person, for a personal bot; NULL for an org bot
+  allow         TEXT NOT NULL DEFAULT '[]',  -- bots and apps whose text may start its turns
+  fix_checks    INTEGER NOT NULL DEFAULT 1,
+  budget        TEXT NOT NULL DEFAULT '{}',  -- {"monthly_usd":…, "session_usd":…, "turn_minutes":…}
+  created_by    TEXT NOT NULL,
+  created_at    INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL,
+  UNIQUE (owner_id, handle_lower)
+);
+
+-- What a bot may do per repo, at most. Absent = none. Checked with the person's rights (§4).
+CREATE TABLE bot_access (
+  bot_id   TEXT NOT NULL,
+  repo_id  TEXT NOT NULL,
+  level    TEXT NOT NULL,                    -- read | write
+  granted_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (bot_id, repo_id)
+);
+
+-- Instructions: people edit, every edit a revision.
+CREATE TABLE bot_instructions (
+  bot_id    TEXT NOT NULL,
+  rev       INTEGER NOT NULL,
+  text      TEXT NOT NULL,                   -- at most 16 KiB
+  edited_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (bot_id, rev)
+);
+
+-- Memory: the bot writes; people list, edit and delete.
+CREATE TABLE bot_memory (
+  id         TEXT PRIMARY KEY,               -- bmm_<ulid>
+  bot_id     TEXT NOT NULL,
+  repo_id    TEXT,                           -- NULL = about the owner as a whole
+  text       TEXT NOT NULL,                  -- at most 2 KiB
+  private    INTEGER NOT NULL,               -- 1 when learned in a private repo or a members-only chat
+  source     TEXT NOT NULL,                  -- {"kind":"turn","turn":"btn_…"} | {"kind":"person","user":"usr_…"}
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  edited_by  TEXT                            -- last person to edit it, if any
+);
+
+-- One session per (bot, subject) while it is open. A chat's subject is its person: one chat
+-- per (bot, person), always open (see "A chat", below).
+CREATE TABLE bot_sessions (
+  id            TEXT PRIMARY KEY,            -- bss_<ulid>
+  bot_id        TEXT NOT NULL,
+  subject_kind  TEXT NOT NULL,               -- change | work | chat
+  subject_id    TEXT NOT NULL,               -- chg_… | wrk_… | own_… (a chat's person, or a bot that asks)
+  repo_id       TEXT,                        -- a chat's: the repo its next turn runs in, chosen again each turn
+  open          INTEGER NOT NULL DEFAULT 1,
+  ended         TEXT,                        -- done | stopped | failed | closed (subject closed)
+  tracking      TEXT,                        -- the tracking comment's id, on a change or an issue
+  branch        TEXT,                        -- bot/<handle>/<short id>, or the change's own branch
+  change_id     TEXT,                        -- the change the bot opened, if it did
+  machine_id    TEXT,                        -- where the latest turn ran
+  thread_id     TEXT,                        -- the daemon thread of the latest turn
+  started_by    TEXT NOT NULL,
+  created_at    INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL,
+  fresh         TEXT NOT NULL DEFAULT '[]',  -- a chat's fresh starts: [{"at":…, "after": <seq>}], the latest 50
+  read_at       INTEGER,                     -- when its person last read the chat
+  read_seq      INTEGER NOT NULL DEFAULT 0   -- the newest turn that had ended then (a reply in the same second)
+);
+CREATE UNIQUE INDEX bot_sessions_open ON bot_sessions (bot_id, subject_kind, subject_id) WHERE open = 1;
+
+-- A turn: one message or event, one credential decision, one run.
+CREATE TABLE bot_turns (
+  id            TEXT PRIMARY KEY,            -- btn_<ulid>
+  session_id    TEXT NOT NULL,
+  seq           INTEGER NOT NULL,            -- 1, 2, … within the session
+  key           TEXT NOT NULL UNIQUE,        -- idempotency: the source's id (comment, event, command)
+  origin        TEXT NOT NULL,               -- mention | delegate | review | check | chat | palette
+                                             -- | schedule | webhook | slack | discord | lead | sweep | carry_on
+  asked_by      TEXT,                        -- the asker (usr_…), NULL when unattended
+  principal     TEXT NOT NULL,               -- whose rights it acts within (usr_…)
+  attended      INTEGER NOT NULL,            -- 1 when a person's message started it
+  message       TEXT NOT NULL,               -- what was asked, fenced as §7.1 says
+  model         TEXT,                        -- a per-turn override, if any
+  state         TEXT NOT NULL,               -- §2.2
+  reason        TEXT,                        -- why held, refused or failed: a code from §6.6
+  resume_at     INTEGER,                     -- for a hold that ends on a clock (a plan's reset)
+  credential    TEXT,                        -- §3.4: {"mode":…, "decided_by":…, "label":…, …}
+  home          TEXT,                        -- {"kind":"machine","id":…} | {"kind":"sandbox","id":…}
+  automation_run TEXT,                       -- the automation run that carries it (§12)
+  thread_id     TEXT,
+  run_id        TEXT,
+  loaded        TEXT NOT NULL DEFAULT '{}',  -- what it loaded: instructions rev, memory ids, repo files
+  usage         TEXT NOT NULL DEFAULT '{}',  -- tokens, minutes, usd (keys only)
+  reserved_usd  REAL NOT NULL DEFAULT 0,
+  created_at    INTEGER NOT NULL,
+  started_at    INTEGER,
+  ended_at      INTEGER,
+  chat_thread   TEXT,                        -- the Slack or Discord thread it was asked from (chat_bot_threads.id): its report goes there
+  UNIQUE (session_id, seq)
+);
+
+-- "Needs you": a request from a bot to a person.
+CREATE TABLE bot_requests (
+  id          TEXT PRIMARY KEY,              -- brq_<ulid>
+  session_id  TEXT NOT NULL,
+  turn_id     TEXT,
+  kind        TEXT NOT NULL,                 -- question | plan | approve_run | access | credential
+                                             -- | review_ready | budget | blocked
+  for_user    TEXT,                          -- one person, or NULL for "any writer on the subject"
+  payload     TEXT NOT NULL,                 -- the question, the options, the plan revision, …
+  state       TEXT NOT NULL DEFAULT 'open',  -- open | answered | expired | withdrawn
+  answer      TEXT,
+  answered_by TEXT,
+  deadline    INTEGER,                       -- NULL = no deadline
+  on_deadline TEXT,                          -- what happens then: expire | default:<option>
+  created_at  INTEGER NOT NULL,
+  answered_at INTEGER
+);
+
+-- Money reserved before a turn on a key is dispatched (the ai_reservations pattern).
+CREATE TABLE bot_reservations (
+  id         TEXT PRIMARY KEY,
+  owner_id   TEXT NOT NULL,
+  bot_id     TEXT NOT NULL,
+  turn_id    TEXT NOT NULL,
+  goal_id    TEXT,                           -- the lead goal it counts against, if any
+  month      TEXT NOT NULL,                  -- 2026-12
+  usd        REAL NOT NULL,
+  expires_at INTEGER NOT NULL,               -- ms; renewed while the turn runs, lapses otherwise
+  created_at INTEGER NOT NULL
+);
+
+-- Durable wake-ups. Written in the same write as what caused them; consumed after a cursor.
+CREATE TABLE bot_inbox (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner_id   TEXT NOT NULL,                  -- the bot's owner: whose agents node consumes it
+  bot_id     TEXT NOT NULL,
+  key        TEXT NOT NULL UNIQUE,           -- the source's id, so a re-run write adds nothing
+  kind       TEXT NOT NULL,                  -- mention | delegate | review | check | chat | lead | stop
+  payload    TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE bot_inbox_cursor (owner_id TEXT PRIMARY KEY, last_id INTEGER NOT NULL);
+
+-- Everything a bot or a person did to a bot, without content.
+CREATE TABLE bot_audit (
+  id       INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner_id TEXT NOT NULL,
+  bot_id   TEXT,
+  actor    TEXT NOT NULL,                    -- usr_… | bot_… | roll
+  action   TEXT NOT NULL,                    -- created | edited | instructions | memory.add | memory.edit
+                                             -- | memory.delete | access | credential | turn.refused
+                                             -- | stop | estop | pool.account.add | pool.account.remove
+                                             -- | pool.settings | settings
+  detail   TEXT NOT NULL,                    -- ids and setting names; never text, keys or sign-ins
+  at       INTEGER NOT NULL
+);
+```
+
+The general conversation on a change and comments on an issue don't exist today. `work_items`
+has no comments (`crates/code-control/src/db.rs:140-162`), and a change's threads are review
+threads (`/v1/code/changes/{id}/threads`, `review/api.rs`). Both get one small table:
+
+```sql
+CREATE TABLE comments (
+  id           TEXT PRIMARY KEY,             -- cmt_<ulid>
+  subject_kind TEXT NOT NULL,                -- change | work
+  subject_id   TEXT NOT NULL,
+  repo_id      TEXT NOT NULL,
+  author       TEXT NOT NULL,                -- usr_… or bot_…
+  body         TEXT NOT NULL,                -- markdown, at most 64 KiB
+  tracking     INTEGER NOT NULL DEFAULT 0,   -- 1 = a bot's tracking comment, edited in place
+  acks         TEXT NOT NULL DEFAULT '[]',   -- [{"bot":"bot_…","at":…}]
+  created_at   INTEGER NOT NULL,
+  edited_at    INTEGER,
+  deleted_at   INTEGER
+);
+CREATE INDEX comments_subject ON comments (subject_kind, subject_id, created_at);
+```
+
+Work items gain what delegation and leads need:
+
+```sql
+ALTER TABLE work_items ADD COLUMN assignee   TEXT;  -- a person (usr_…): who answers for it
+ALTER TABLE work_items ADD COLUMN delegate   TEXT;  -- a bot (bot_…): who does it
+ALTER TABLE work_items ADD COLUMN parent_id  TEXT;  -- the goal it is part of
+ALTER TABLE work_items ADD COLUMN acceptance TEXT NOT NULL DEFAULT '[]';
+  -- [{"id":"a1","text":"…","check":"test"|null}]
+
+CREATE TABLE work_blockers (
+  work_id    TEXT NOT NULL,
+  blocked_by TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (work_id, blocked_by)
+);
+
+CREATE TABLE work_plans (
+  work_id     TEXT NOT NULL,
+  rev         INTEGER NOT NULL,
+  text        TEXT NOT NULL,                 -- markdown, at most 32 KiB
+  children    TEXT NOT NULL,                 -- [{"title":…,"bot":"bot_…","acceptance":[…],"after":[…]}]
+  budget_usd  REAL,                          -- the plan's estimate, reserved on approval
+  written_by  TEXT NOT NULL,
+  approved_by TEXT,
+  approved_at INTEGER,
+  created_at  INTEGER NOT NULL,
+  PRIMARY KEY (work_id, rev)
+);
+
+-- A lead's goal: what the sweep reads.
+CREATE TABLE bot_goals (
+  work_id      TEXT PRIMARY KEY,
+  bot_id       TEXT NOT NULL,
+  session_id   TEXT NOT NULL,
+  plan_rev     INTEGER,                      -- the approved revision
+  principal    TEXT,                         -- who approved: children act within their rights
+  state        TEXT NOT NULL,                -- planning | approved | running | done | stopped
+  children     INTEGER NOT NULL DEFAULT 0,   -- made so far (the cap reads it)
+  fingerprint  TEXT,                         -- the subtree's state when the lead was last woken
+  woke_at      INTEGER,
+  quiet_since  INTEGER
+);
+```
+
+Owner tokens learn which bot and turn they belong to (§4.1):
+
+```sql
+ALTER TABLE owner_tokens ADD COLUMN bot_id     TEXT;
+ALTER TABLE owner_tokens ADD COLUMN turn_id    TEXT;
+ALTER TABLE owner_tokens ADD COLUMN expires_at INTEGER;
+```
+
+The settings tables are in §3. The pool tables are in §6.3.
+
+### 2.2 States and transitions
+
+**Turn** (stored in `bot_turns.state`):
+
+```
+queued ──▶ dispatching ──▶ running ⇄ waiting ──▶ done
+  │  ▲          │            │                    failed
+  │  │          ▼            ▼
+  │  └──── held ◀────────  stopping ──▶ stopped
+  ▼
+refused | stopped
+```
+
+| From | To | When |
+| --- | --- | --- |
+| queued | dispatching | `bot.prepare` takes it. One turn per session dispatches at a time. |
+| dispatching | running | The daemon accepts `thread.create`/`message.send` and the mirror shows the run. |
+| dispatching | held | A credential, budget, limit, home or blocker check says wait (§6.6). |
+| dispatching | refused | A check says no: rights, a stopped bot, a refused mode (§6.6). Ends with a visible reply. |
+| held | queued | The thing it waited for changed: a reset passed, a home came online, a budget freed. |
+| running | waiting | The thread opened a request, or the bot opened a `bot_request`. |
+| waiting | running | It was answered. |
+| running | done | The run finished and `bot.report` posted the answer. |
+| running | failed | The run failed, or ended without the terminal report (§7.6). Ends with a visible error. |
+| running / waiting | stopping | Stop was asked. |
+| stopping | stopped | The mirror shows the run interrupted, or the home has been offline for 10 minutes (the run is abandoned and the session says so). |
+| queued / held | stopped | Stop was asked. |
+
+**Session**: `open = 1` until the subject closes (a change landed or closed, an issue
+closed), a person stops it, or it fails three turns running. A new mention on a closed
+subject's bot opens a new session.
+
+**A chat** is the exception, like a direct message: one per (bot, person), and it never ends.
+Stop ends the turn under way and what's queued behind it, never the chat; a failed or refused
+turn doesn't close it, and `session_closed` can't happen to one. Its turns run one at a time, in
+order; a message from its person while their turn runs steers it. Everything else writing into
+someone's chat writes into theirs: a scheduled ask into its maker's (origin `schedule`, so it never
+reads as their own words), ⌘K and Slack or Discord into the asker's (a thread's turns remember it
+in `chat_thread`, so each report goes back to the thread it came from), and a request a turn
+raises belongs to that turn there. A chat's conversation with the bot goes on: each turn continues
+the provider thread of the last one that ran (`bot.start` with `thread`) when it's still the same
+home, the thread is still in the mirror, the provider and the repo's project are the same, and no
+fresh start came after it. Otherwise the turn quietly starts a new conversation, told the chat's
+last six exchanges since the latest fresh start (each side bounded, fenced as `chat_recap`).
+"Start fresh" (`…/chat/fresh`) marks where the next turn begins one told nothing; the transcript
+stays. A chat is its person's only: nobody else reads it, an admin neither, and it's never in the
+bot's work, its stats or its public activity. Old chats (one a message, and the `test` chats the
+bot page used to open) were folded into each person's newest, their turns in order ahead of its
+own (`bot_chats_one_per_person`).
+
+How long a chat's conversation can grow is the provider CLI's own business: roll's idle compaction
+(docs/code/agents.md) runs only on machines set to `before_cache_expires`, not by default, and a
+bot's turn never takes the composer's "Compact and send". A conversation the CLI can't continue
+fails the turn like any other failure, and the next one goes on (or starts again, with a recap).
+
+**Request**: `open → answered | expired | withdrawn`. A request is withdrawn when its turn
+stops.
+
+**Goal**: `planning → approved → running → done | stopped`. A new plan revision while
+`running` goes back to `planning` for the children not yet made.
+
+### 2.3 Derived, not stored
+
+The display state of a session is computed from stored rows and the daemon's mirror. It is
+never stored, so it can't go stale:
+
+1. **Needs you**: an open `bot_requests` row, or the mirror's thread has an open request.
+2. **Blocked**: the active turn is `held`.
+3. **Working**: the active turn is `running` and the mirror's latest activity is a tool call.
+4. **Thinking**: the active turn is `dispatching`/`running` with no activity yet, or the
+   latest activity is reasoning or text.
+5. With no active turn, the latest turn decides (a chat reads its last turn's end until the next
+   message: stopped, failed; it counts toward the bot's own display only while a turn of it is
+   under way):
+   - `refused` for a reason a person can fix (`asker_no_plan`, `no_access`, `no_endpoint`,
+     `no_pool`, `no_home`, `estop`, `cap`): **Blocked**. Its `reason_text` says who and how.
+   - `refused` because a person decided (`declined`, `bot_stopped`, `personal_bots_off`): **Stopped**.
+   - `failed`, or `refused` for anything else (`no_repo`): **Failed**. A refusal isn't the bot
+     failing, so Failed is kept for what can't be fixed.
+   - `stopped`: **Stopped**.
+6. **Done**: anything else.
+
+These are derived too:
+- the "runs on" text (from `bot_turns.credential` and `home`),
+- who a session is waiting for,
+- a bot's busy count,
+- seat usage (§6.7),
+- a goal's progress (from the children's states).
+
+Live state, meaning activities, plans and tool calls, is always the daemon's mirror, as
+everywhere in agents (AGENTS.md, "The daemon owns the truth"). The control plane stores only:
+- the binding (session ↔ subject ↔ thread),
+- the intent (turns, requests),
+- what it promised (tracking comments, events).
+
+---
+
+## 3. Settings: who decides which credential
+
+Which credential a turn uses is a setting, read at dispatch on every turn and never cached.
+Every turn records the setting that decided it (`bot_turns.credential.decided_by`). The
+"runs on" chip and the audit log can then say why.
+
+### 3.1 Owner level (org settings → Bots)
+
+The settings live in `owner_bot_settings`. A person's own owner has the same row, and the
+pool fields only apply to orgs.
+
+```sql
+CREATE TABLE owner_bot_settings (
+  owner_id            TEXT PRIMARY KEY,
+  default_credential  TEXT NOT NULL DEFAULT 'auto',   -- auto | pool | asker_plan | endpoint | owner_plan
+  default_endpoint    TEXT,
+  unattended          TEXT NOT NULL DEFAULT 'auto',   -- auto | pool | endpoint
+  unattended_endpoint TEXT,
+  asker_fallback      TEXT,                           -- an endpoint offered (never used unasked) to an asker with no plan set up
+  personal_bots       INTEGER NOT NULL DEFAULT 1,     -- orgs: may members' personal bots act in this org's repos
+  second_person       INTEGER NOT NULL DEFAULT 0,     -- a bot's change needs a writer other than its asker
+  estop               INTEGER NOT NULL DEFAULT 0,
+  estop_by            TEXT,
+  estop_at            INTEGER,
+  digest_hour         INTEGER NOT NULL DEFAULT 9,
+  tz                  TEXT NOT NULL DEFAULT 'UTC',
+  updated_by          TEXT,
+  updated_at          INTEGER
+);
+```
+
+| Setting | API field | Default | Who may change it | Where in the dashboard |
+| --- | --- | --- | --- | --- |
+| Default credential for the owner's bots | `default_credential`, `default_endpoint` | `auto`: an org with a pool uses `pool`, an org without one uses `asker_plan`, a person uses `owner_plan` | owner admins (`Code::manages`) | Owner page → Settings → Bots → "How bots pay" |
+| Credential for unattended work | `unattended`, `unattended_endpoint` | `auto`: the pool, else `default_endpoint`, else hold | owner admins | the same section, "When no one is waiting" |
+| A key offered to an asker with no plan set up | `asker_fallback` | none | owner admins | the same section |
+| Whether the org has a pool at all | a `bot_pools` row exists | no pool | org admins | Settings → Bots → "Pool" → Create pool |
+| Who may use the pool | `bot_pools.pool_for` | `bots` | org admins | Pool → "Who can use it" |
+| How accounts join | `bot_pools.join_policy` | `own_choice` | org admins | Pool → "Accounts" |
+| Routing order | `bot_pools.strategy`, `pool_accounts.priority`/`weight` | `round_robin`, all priority 0 | org admins | Pool → "Routing" (a list you drag) |
+| When every account is limited | `bot_pools.when_limited`, `fallback_endpoint` | `hold` | org admins | Pool → "When every account is limited" |
+| Pool caps | `bot_pools.max_live`, `monthly_usd` | 2 live turns per account in good standing; no money cap (subscriptions cost nothing per turn) | org admins | Pool → "Limits" |
+| Members' personal bots in org repos | `personal_bots` | on | org admins | Settings → Bots → "Members' bots" |
+| A bot's change needs a second person | `second_person` | off | owner admins | Settings → Bots → "Approval" |
+| Emergency stop | `estop` | off | owner admins, and any writer can turn it **on** | Settings → Bots (a red switch) and the owner's bots settings (`/app/bots/settings`) |
+
+`join_policy`:
+- `own_choice`: only a member adds their own account, and only they or an admin can take it
+  out.
+- `org_accounts`: admins may also sign in accounts the org itself owns, such as a Team seat
+  bought for bots.
+
+A member's own account can always be removed by that member, at any time. That isn't a
+setting (§15.5).
+
+### 3.2 Bot level (bot → Settings)
+
+| Setting | API field | Default | Who may change it | Where |
+| --- | --- | --- | --- | --- |
+| Credential override | `credential`, `endpoint_id` | `inherit` (the owner's default) | owner admins; for a personal bot, the person | Bot → Settings → "How it pays" |
+| Provider, model, effort | `provider`, `model`, `effort` | the home's first ready provider and its defaults | the same | Bot → Settings → "Model" |
+| Teammates on a personal bot | `teammates` | `ask_owner` | the bot's person only | Bot → Settings → "When teammates ask" |
+| Fix failed checks unasked | `fix_checks` | on | the same | Bot → Settings → "Checks" |
+| Budget | `budget` | none on plans; $50 a month on a key | the same | Bot → Budget |
+
+`teammates`, for a personal bot that someone other than its person asks:
+- `owner_plan`: the turn runs on the person's plan straight away.
+- `ask_owner` (the default): the person gets a request, "Ana asked @rev to fix the flaky
+  test. Run it on your plan?", with "Run on mine", "Run on Ana's plan" (shown only when Ana
+  has set up a plan for bots) and "Decline".
+- `asker_plan`: the turn runs on the asker's own plan, or doesn't run.
+
+I recommend `ask_owner` as the default. It's one tap, it keeps a person's plan in their own
+hands, and the person can switch to `owner_plan` once they trust the arrangement. Running a
+teammate's work on your own plan is the "make your account available to anyone else" case in
+the consumer terms (Appendix A).
+
+A per-turn model override comes from the session composer's model picker, or `model` in the
+API. A mention can't set it, because a mention is text and text never configures a bot.
+
+### 3.3 Member level (org settings → Bots → "You")
+
+| Setting | API field | Default | Who may change it | Where |
+| --- | --- | --- | --- | --- |
+| My plan for bots: the home my turns run on and its providers | `bot_member_homes` row | none | the member only | Settings → Bots → "You" → "Your plan for bots" |
+| My accounts in the pool | `pool_accounts` rows with `member` = me | none | the member: add, remove, pause; an admin can remove | Pool → "Your accounts" |
+| How much of my plan the pool may use | `pool_accounts.cap_percent` | 50 | the member only | the same card, a slider (10–100, step 10) |
+
+```sql
+CREATE TABLE bot_member_homes (
+  owner_id   TEXT NOT NULL,                  -- the org
+  member     TEXT NOT NULL,                  -- usr_…
+  home       TEXT NOT NULL,                  -- {"kind":"machine","id":…} | {"kind":"sandbox","id":…}
+  providers  TEXT NOT NULL DEFAULT '[]',     -- the providers they offer: ["claude"]
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (owner_id, member)
+);
+```
+
+### 3.4 How a turn's credential is decided
+
+`bot.prepare` (new, §12) runs this on every turn, reading every row fresh:
+
+1. **Stops.** If `owner_bot_settings.estop` or `bots.state = 'stopped'` is set, the turn is
+   refused (`estop` or `bot_stopped`). If `paused`, it's held (`paused`).
+2. **Explicit choice.** A person answered a request that picked the credential ("Run on
+   mine", "Run on the org's key"). `decided_by: "request:<brq_…>"`.
+3. **Unattended.** If no person is waiting (`attended = 0`), the owner's `unattended`
+   setting decides. `decided_by: "owner.unattended"`.
+4. **A personal bot asked by someone else.** `bots.teammates` decides.
+   `decided_by: "bot.teammates"`.
+5. **The bot's override.** `bots.credential` when it isn't `inherit`.
+   `decided_by: "bot.credential"`.
+6. **The owner's default.** `owner_bot_settings.default_credential`.
+   `decided_by: "owner.default_credential"`.
+7. **The mode's own checks** (§6.6) may hold the turn, or switch it to the pool's fallback key
+   when `bot_pools.when_limited = 'fallback'`. `decided_by: "pool.when_limited"`.
+
+What's stored:
+
+```json
+{
+  "mode": "pool",
+  "decided_by": "owner.default_credential",
+  "label": "the org's pool",
+  "provider": "claude",
+  "endpoint_id": null,
+  "plan_of": null,
+  "pool_account": null
+}
+```
+
+`pool_account` is never set: roll doesn't know which account the proxy picked (§6.3). The
+label for non-admins is always "the org's pool".
+
+---
+
+## 4. Authority
+
+### 4.1 A bot's caller
+
+Today, an owner token named `agent:<name>` makes the caller an agent
+(`Caller::agent`, `crates/code-control/src/lib.rs:466-472`). `manages` is false for it
+(`crates/code-control/src/service.rs:164`). Two things are wrong for bots:
+
+- **An org's agent token is the org.** `owns` compares the caller's owner id with the
+  owner's (`service.rs:148`), so every repo of the org is the agent's at the top level.
+- **A person's agent token reaches nothing of their orgs.** Owner tokens carry no orgs (only
+  `session_caller` fills them, `lib.rs:868-877`).
+
+Neither is "the bot's rights ∩ the person's rights".
+
+New: `Caller::Owner` gains `bot: Option<Arc<BotCaller>>`, filled when the token has a
+`bot_id`:
+
+```rust
+pub struct BotCaller {
+    pub bot: BotRow,               // read on this request, never cached
+    pub turn: Option<TurnRef>,     // the turn this token was minted for
+    pub principal: Option<UserId>, // the turn's principal
+    pub owner_user: Option<UserId>,// a personal bot's person
+}
+```
+
+`Code::repo_permission` (`service.rs:157`) gets a first branch for a bot caller. It returns the
+least of these, read now:
+
+1. `bot_access.level` for the repo (absent: none),
+2. the principal's permission on the repo (`repo_permission` as that person, with their orgs
+   from `orgs_of`),
+3. for a personal bot, its person's permission on the repo,
+4. for a personal bot in an org's repo, nothing unless that org's
+   `owner_bot_settings.personal_bots` is on.
+
+`owns` and `manages` are false for every bot caller. A bot manages nothing: an org bot's
+token no longer makes it the org.
+
+Tokens:
+
+- Every turn gets its own token: an owner token named `agent:<handle>` with `bot_id`,
+  `turn_id` and `expires_at` = the turn's end + 10 minutes. It's deleted when the turn ends
+  or stops. It is the bot's MCP and API credential for that turn, through
+  `Code::automation_api` (`agents/automations/context.rs:302`). That already mints
+  `agent:<run_as>` tokens, and it now also sets `bot_id` and `turn_id`.
+- A token named `agent:<x>` is refused when no bot `x` exists under the owner:
+  - when a token is made: `400 no_bot` "There's no bot named x. Make it first: Bots → New bot."
+  - when a token is used: `401` "This token's bot was deleted."
+- The bare `agent:` token with no bot record goes away. There are no shims, because roll
+  isn't public. The migration deletes such tokens. Automations whose `run_as` names no bot
+  are paused with the reason "run_as names no bot: make @x or clear run_as".
+
+### 4.2 What a bot can't do
+
+Each limit is enforced in one place, and each refusal is a result the bot reads, with the
+message the person also sees.
+
+| Rule | Where | Refusal |
+| --- | --- | --- |
+| Pushes only to `refs/heads/bot/<handle>/…`, or the branch of the change it was summoned on when that branch is in the same repo | the git adapter's receive authorization: new `BotCaller::may_push(ref)`; and the `rlg_` grant's one ref (docs/code/agents.md, "agents in roll code") | `403 bot_ref` "Bots push only to bot/rev/… or the change they were asked on." |
+| Never approves | the review submit route: an `approve` verdict from a bot caller | `403 bot_approve` "Bots don't approve. Leave a comment or request changes." |
+| Never lands, enqueues or bypasses | land, enqueue and bypass routes | `403 bot_land` "Bots don't land. A person lands this change." |
+| Never resolves another's thread | `/v1/code/threads/{id}/resolve` when the thread's author isn't this bot | `403 bot_resolve` "Bots resolve only their own threads." |
+| Never manages the owner, except changing bots in a turn as §4.4 says | `check_manage` (`service.rs:170`), unchanged: `manages` is false; owner settings, credentials, endpoints, the pool, members, tokens and billing take `admin_owner`, which refuses a bot; bots only through `bots/manage.rs` | existing; `not_yours_to_change`, `beyond_your_rights` |
+| Agent commands it may send | `agents/policy.rs` `agent_may`, unchanged: no full access, terminals, file writes, request answers, projects, endpoints or gateway | existing |
+
+### 4.3 A bot's change needs a person
+
+There's a new rule in `Code::blockers` (`crates/code-control/src/queue.rs:225`), next to
+`untrusted`:
+
+- **`bot_authored`**: the change's author is a bot, or any commit since the merge base was
+  pushed by a bot caller. It is lifted by an approving review from a person with write access.
+  With `owner_bot_settings.second_person`, that person can't be the session's asker.
+- Message: "Written by @rev: a person with write access must approve it." With
+  `second_person`: "…must approve it, and not @ana, who asked for it."
+
+Rules and repo instructions come from the default branch's head, never from the change (AGENTS.md,
+"Landing rules are blockers").
+
+### 4.4 A bot changes bots, within its person's rights
+
+The one exception to "a bot manages nothing", all of it in `crates/code-control/src/bots/manage.rs`:
+a bot's turn changes the owner's bots through the same routes a person uses (`make_bot`,
+`change_bot`, `set_bot_instructions`, `pause_bot`, `resume_bot`, `delete_bot`, `set_bot_access`),
+and only when the turn's person (`principal`) manages the owner now (`Code::manages`, read on every
+request) and is waiting on it (`attended`): 403 `beyond_your_rights` otherwise. An agent token
+outside a turn manages nothing (403 `not_a_turn`).
+
+- **Itself:** its name, look (seed, colour), one-line description (`role`), instructions (a new
+  revision) and model and effort (`SELF_FIELDS`). Never its access, budget, caps, credential
+  settings, `can_lead`, visibility, home, allow list or lead: 403 `not_yours_to_change`.
+- **Other bots of the owner:** the same fields and whom one reports to (`OTHERS_FIELDS`, §5.11);
+  make one (the input of `POST …/bots`, every unsaid choice defaulted on the server as the
+  dashboard's popup does, never a credential, endpoint, allow list, budget or `can_lead`; its access
+  at most the making bot's within the person's; plan limits count it; at most `CREATES_PER_TURN` =
+  5 per ask, 429 `too_many_bots`); pause and resume one.
+- **Never direct:** deleting a bot, changing its access, or making it lead (or stop leading) raises
+  an `approval` request to the person ("@lead wants to delete @ivy", 202 with it), done on their yes
+  through the same route, as them; a decline changes nothing, and neither answer starts a turn
+  (the card is the record; the bot has nothing to do with "approve"). The request says what it is in
+  `BotRequest.manage` (`{action, bot, by, lead}`: handles, the ones it was asked with once a bot
+  is gone, and for `can_lead` which way), never the asked body.
+- **A name.** A bot made with no display name (a bot's turn, an API caller) is named from its
+  handle, capitalised ("doc-writer" → "Doc writer"), as the dashboard's popup names a bot and makes
+  its handle from that name.
+- **Receipts.** Each change is a row on the turn (`Turn.actions`, `bot_actions`: `{id, kind, target,
+  text, at, undone_at, undoable}`, kinds `bot.created`, `self.updated`, `bot.updated`,
+  `bot.paused`, `bot.resumed`, `routine.created`, `routine.updated`, `routine.removed`) and an audit
+  row naming the person and the bot. `POST …/bots/{handle}/actions/{id}/undo` is the person's or
+  the owner's admins' (never a bot's): a bot it made that never worked is deleted (409 `in_use`
+  once it has), a field goes back to what it was, a pause or resume flips back, a routine goes or
+  comes back as it was (409 `undone`, `not_undoable`).
+
+---
+
+## 5. Flows
+
+Each flow names existing functions with their file, and new ones as **new**.
+
+### 5.1 Create a bot
+
+1. A person opens `/app/bots/new` (or `roll code bot create`). It asks for:
+   - owner: me, or an org I administer,
+   - handle,
+   - name,
+   - role,
+   - home: one of my online machines, or "a private sandbox",
+   - provider and model, from that home's `ProviderInfo.models` (`crates/agent-proto/src/lib.rs:1645-1829`),
+   - instructions,
+   - repos and levels.
+2. `POST /v1/code/agents/{owner}/bots` (**new**) checks, in one `db.write`:
+   - the caller `manages` the owner,
+   - the handle is free (`UNIQUE (owner_id, handle_lower)`),
+   - the handle isn't a reserved owner name (`names.rs`) and isn't the name of a person with
+     access to the owner's repos.
+
+   It inserts `bots`, `bot_instructions` rev 1, `bot_access`, the bot's automation (§12) and
+   `bot_audit created`.
+3. For a sandbox home, it sends `sandbox.create` through the existing sandbox path
+   (docs/code/agents.md, "Sandboxes") for the owner, sized `small`. That happens after the write
+   returns. The bot shows "Setting up its home…" until the sandbox's daemon says hello.
+4. If the home's provider isn't signed in (`AuthStatus::Missing`), the bot's page shows the
+   machine card's sign-in. It's the same component as the machine card (`components/agents/sign-in.tsx`).
+5. **Test chat** (`POST …/bots/{handle}/sessions` with `subject: {kind: "test"}`) runs one turn
+   so the person sees it answer before anyone else does.
+
+### 5.2 A mention on a change
+
+1. Ana (write access) posts `@rev the retry test is flaky, can you look?` with
+   `POST /v1/code/changes/{id}/comments` (**new**). One `db.write` does all of this:
+   - inserts the comment,
+   - runs `bots::mentions(body)` (**new**; it generalises `chatops/github.rs:48 mention`: matches
+     `@handle` and `@owner/handle` outside code, quotes and links),
+   - for each bot found that Ana may summon (§7.2): appends to the comment's `acks`, inserts the
+     bot's tracking comment ("Thinking…") if the session has none, inserts
+     `bot_sessions`/`bot_turns` (queued) and a `bot_inbox` row keyed by the comment id,
+   - promises the `comment` and `bot` events (`webhooks::Promises`).
+2. The response carries the comment with its `acks`. The page shows the ack row at once
+   ("@rev · on it" with a mono timer), which is well under 2 s, because it's the same request.
+3. After `write` returns, it notifies the bot's owner's agents node. The inbox consumer
+   (**new**, `bots::inbox`) runs there, takes rows after `bot_inbox_cursor`, and starts the
+   turn's automation run (§12).
+4. `bot.prepare` (**new** step):
+   - re-checks rights (§4.1),
+   - decides the credential (§3.4),
+   - picks the home (§6.2),
+   - reserves budget (§7.4),
+   - loads instructions, memory and the default branch's repo instructions, and records them in
+     `loaded`,
+   - asks the relay for an `rlg_` grant for the session's branch.
+5. `agent.start` (existing step) creates the daemon thread. On a later turn of the same
+   session on the same home, `message` (existing) sends the message.
+6. The mirror streams the run. `bot.report` (**new** step) edits the tracking comment as steps
+   finish (debounced to once per 5 s), and posts the answer as a new comment when the run ends.
+7. If Ana posts again while it runs:
+   - another message from Ana goes to the thread as a steer (`message.send` with `mode: steer`) on the next
+     step;
+   - Bo's message on the same session is a new queued turn, run on Bo's credential after the
+     current one (§5.6, §6.2).
+
+### 5.3 Delegate an issue
+
+1. Ana sets the delegate on issue #12: `PATCH /v1/code/work/{id}` with `{"delegate": "bot_…"}`.
+   The PATCH route already exists (`api.rs:145-169`) and gains the fields. Ana stays
+   `assignee`. In the same write: a session on `(bot, work)`, a turn with origin `delegate`,
+   and an inbox row.
+2. The bot reads the issue and its comments. Writers' text is instructions; everyone else's is
+   fenced (§7.1).
+3. It works on `bot/<handle>/<short>`:
+   - publishes with `thread.publish` (existing), which opens a change linked to the issue
+     through `agent_links` (existing; docs/code/agents.md),
+   - requests review from the issue's assignee (`request_review`, existing MCP tool).
+4. The tracking comment on the issue links the change. The answer comment says what changed and
+   what's left.
+5. Clearing `delegate` stops the session, as §5.9 describes.
+
+### 5.4 A review request
+
+1. Ana requests a review from @rev: `POST /v1/code/changes/{id}/review-requests` with
+   `{"kind":"agent","name":"rev"}` (existing route; `ReviewerKind::Agent`, `review/mod.rs:57`).
+2. `request_review` (`review/mod.rs:1048`) delivers only to apps today. It now also inserts a
+   session, turn and inbox row for a bot, in the same write.
+3. The turn reads the diff through the API, never a checkout of the head:
+   - for a trusted change, it may check the head out to run tests, under §7.3's rules;
+   - for an untrusted change (a fork, `trusted: false`), it gets the diff only and runs nothing.
+4. It submits a review with `comment` or `request_changes`, never `approve` (§4.2), plus line
+   threads. The review's `Reviewer` is `{kind: Agent, name: "rev"}`.
+
+### 5.5 A failed check
+
+1. A check fails on the head of a change a bot authored. The `check` webhook event's promise
+   (`webhooks.rs:91`) already lands in the outbox. A new consumer of the land and check
+   cursor, `bots::checks`, inserts an inbox row when:
+   - `bots.fix_checks` is on,
+   - the session is open,
+   - this check has failed fewer than 3 times in a row on this session's heads.
+2. The turn is unattended (no person asked). Its credential follows `owner.unattended` (§3.4),
+   and its principal is the session's last asker.
+3. The bot gets the check's name, its log tail (16 KiB, fenced as data) and the head. It pushes
+   a fix to the same branch.
+4. On the third failure in a row it stops trying and opens a `blocked` request: "I couldn't
+   get `test` green after 3 tries. Last error: … ."
+
+### 5.6 A teammate mentions a personal bot that runs on a plan
+
+1. Bo (writer in `acme/web`) writes `@ana/rev fix the lint` on a change. The checks are:
+   - Bo has write access,
+   - Ana (the bot's person) has write access to `acme/web`,
+   - `acme`'s `personal_bots` is on,
+   - @rev's `bot_access` includes `acme/web`.
+2. @rev's `teammates` is `ask_owner`. The ack row says "@rev · asking @ana". A `credential`
+   request goes to Ana with "Run on mine", "Run on Bo's plan" (only if Bo has set up a plan for bots)
+   and "Decline", with a 4-hour deadline that expires the request.
+3. The answer decides `decided_by: "request:brq_…"`:
+   - **Run on mine**: the turn runs on Ana's home and plan. The chip says "runs on @ana's
+     Claude plan, @ana's Mac".
+   - **Run on Bo's plan**: it runs on Bo's home. The chip says "runs on @bo's Claude plan,
+     @bo's sandbox".
+   - **Decline**, or the deadline passes: the turn is refused, and the tracking comment says
+     "@ana didn't run this. Mention an @acme bot instead."
+
+### 5.7 A lead's goal, from plan approval to the last landing
+
+1. Ana delegates goal issue #40 ("Add SSO") to @lead (`can_lead = 1`). A session opens, and so
+   does `bot_goals` in `planning`.
+2. **Plan.** The lead's turn has read-only tools only (§7.5):
+   - it reads the issue, the code (search and file reads through the API) and the issues,
+   - it writes the plan with `PUT /v1/code/work/{id}/plan` (**new**; rev 1, the children with
+     their bots, acceptance criteria, order and `budget_usd`),
+   - it opens a `plan` request for Ana.
+
+   The goal's tracking comment becomes the living status comment, with the plan card on top.
+3. **Approval.** Ana approves rev 1 (`POST /v1/code/work/{id}/plan/approve`). In one write:
+   - `work_plans.approved_by`,
+   - `bot_goals.state = approved`, `principal = Ana`,
+   - a `bot_reservations` row for `budget_usd` when any child runs on a key,
+   - an inbox row `lead` (`plan_approved`).
+4. **Breaking it down.** The lead's next turn:
+   - creates each child issue with `create_work` (existing MCP tool) carrying `parent_id` and
+     `acceptance`,
+   - links blockers with `set_work_blockers` (**new**),
+   - delegates each unblocked child (`delegate_work` → `PATCH /v1/code/work/{id}`).
+
+   Each delegation is §5.3: its own session, on the worker bot's own home and credential
+   settings, with principal Ana. A child created past the caps (§7.5) is refused with a reason
+   the lead reads.
+5. **Waking.** The lead runs only when one of these lands in its inbox:
+   - a durable event about its subtree: a child's state changed, a child's change landed (the
+     land log, `Store::land_log`), a child opened a request, a check failed 3 times,
+   - the sweep.
+
+   The sweep, `bots::sweep` (**new**, plain code, no model), runs every 5 minutes on the owner's
+   agents node. For each running goal it hashes the subtree's state: children's states, their
+   changes' heads, their check states, open requests. It wakes the lead only when that
+   fingerprint differs from `bot_goals.fingerprint`, or when a child has been quiet for 30
+   minutes ("Quiet for 30m"; once per child until it changes). The same fingerprint never
+   wakes it twice.
+6. **Unblocking.** When a child is done, the lead's turn delegates the children it unblocked.
+7. **A child is done** when all three of these hold, and the sweep checks them in code before
+   the lead hears of it:
+   - its change landed through the merge queue (a land-log entry from the queue, not a bypass),
+   - every required check is green at exactly the landed head,
+   - a review that shared no context with the worker passed. That's roll's own reviewer
+     (`crates/code-review`) or a different bot's fresh session given only the diff and the
+     acceptance criteria, never the worker's transcript.
+8. **The last landing.** When every child is done, the lead's final turn:
+   - checks each acceptance criterion of the goal (a criterion with `check` is met by that
+     check at the head; the others by the reviews),
+   - posts the report,
+   - opens a `review_ready` request for Ana: "Every piece landed. Close #40?"
+
+   The lead doesn't close the goal; Ana does (§15.9).
+9. The **daily digest** (`GET /v1/code/bots/digest`, and a feed item at `digest_hour`) lists:
+   - each running goal: done/total, what's blocked, what needs whom, spend,
+   - each bot's sessions that changed state.
+
+### 5.8 Hitting a plan limit
+
+1. **Before a turn.** `bot.prepare` reads the home's `ProviderInfo.usage_limits` (reported in
+   band by the CLI, never from the credential):
+   - An **unattended** turn on `owner_plan` or `asker_plan` with any window at ≥ 80% is held
+     (`plan_paced`, `resume_at` = that window's `resets_at`). The tracking comment says:
+     "Waiting until 14:20: your Claude plan is at 82% of its 5-hour window, and work no one is
+     waiting for stops at 80%."
+   - An attended turn runs.
+2. **During a turn.** The CLI reports a limit (a rate-limit error, or a window at 100%):
+   - The turn fails with reason `plan_limit`.
+   - `bot.report` posts: "I hit your Claude plan's limit. It resets at 14:20, and I'll carry
+     on then."
+   - A continuation turn is queued and held until `resets_at`.
+
+   If the person has chosen a different billing path for this bot, the comment offers
+   "Continue on key 'acme-anthropic'". It's a button, never automatic.
+3. **On the pool.** The proxy moves to another account by itself (Appendix B). Only when every
+   account is limited or capped does it answer 429:
+   - With `when_limited = hold`, the turn is held (`pool_limited`): "Every account in the org's
+     pool is limited. The first frees up at 14:20."
+   - With `fallback`, the turn continues on the org's chosen key:
+     `decided_by: "pool.when_limited"`, and the chip says "runs on key 'acme-anthropic'
+     (the pool was limited)".
+
+### 5.9 Stop
+
+1. Stop comes from:
+   - the Stop button on the tracking comment, the session or the bot,
+   - `@rev stop` from a writer,
+   - `POST /v1/code/agents/{owner}/bots/{handle}/sessions/{id}/stop`,
+   - clearing the delegate,
+   - closing the subject.
+
+   One write:
+   - marks queued and held turns `stopped`,
+   - marks the active turn `stopping`,
+   - withdraws its requests,
+   - releases its reservations,
+   - inserts an inbox row `stop`.
+2. The consumer sends `run.interrupt` (existing relay command) to the turn's thread. The daemon
+   interrupts its tasks too.
+3. When the mirror shows the run interrupted, the turn is `stopped`, and the tracking comment
+   ends with: "Stopped by @ana at 14:02. Kept: bot/rev/a1b2 (3 commits, pushed). Not done:
+   the migration test."
+4. If the home is offline, the comment says "Stop sent. @rev's home is offline, so it stops when
+   the home reconnects. Nothing new starts." After 10 minutes the turn is `stopped` anyway, and
+   the daemon drops the run on reconnect, because the command id is idempotent.
+5. **Emergency stop** (`POST …/bots/{handle}/estop`, or `POST /v1/code/agents/{owner}/bots/estop`
+   for the owner) does all of this for every open session of the bot or owner, and refuses new
+   turns until it's turned off.
+
+### 5.10 Bots talking to each other
+
+A bot, in one of its turns, sends another bot of an owner it can see a message
+(`message_teammate`, `POST …/bots/{handle}/exchanges` with `{to, mode, message}`, its turn's own
+token): `ask` (it wants the answer), `work` (it hands work over and wants the report) or `tell`
+(no reply). `crates/code-control/src/bots/exchanges.rs` holds all of it.
+
+- **Whose work it is.** The receiving turn is a turn in the root person's own chat with the
+  receiver: the person the chain started from (`principal`, or a routine's maker) reads it there,
+  and every request it raises (a question, an approval, a credential ask) goes to them in
+  `bot_requests`, never to the bot that sent it. Its `asked_by` and `principal` are that person's,
+  `attended` is the root turn's, and `relayed_by` names the sending bot. Its rights are the least of
+  the receiver's and the person's (`BotCaller`), and its credential is what §3.4 decides for "this
+  person asked this bot", attended or not: no new path. A chat with the root person is better than
+  a conversation between two bots: the person already reads it, nobody else can, and the receiver
+  works there as if they'd asked it themselves.
+- **The sender's record.** `Turn.exchanges` lists what a turn sent: `{id, bot, mode, message,
+  state (sent, running, answered, stopped, stalled, failed), reply (the report's first lines, at
+  most 4,000 characters), turn, at, ended_at}`.
+- **The answer comes back durably.** When a receiving turn ends, its exchange records how, in the
+  same write. Once the sending turn has ended (done) and every `ask` and `work` it sent has ended,
+  roll queues one turn in the sender's session (origin `bot`, the same provider conversation)
+  carrying every answer at once, each under a roll-written label ("[From @rev · what you asked
+  (answered) · information only]"), any such label inside the text escaped.
+- **In the roster.** While another bot's words are a chat's last line, `ChatSummary.last` says
+  whose: `from` "asked" (an `exchange` turn: `by` the bot that sent it) or "answered" (a `bot`
+  turn: the first answer's words, not roll's label, and `by` the bot that gave it); the dashboard
+  reads "@rev asked: …" and "@fixer answered: …". Once the chat's own bot has replied it's
+  `bot` again. A turn still
+  under way reads them with `teammate_replies` (`GET …/exchanges`), and those aren't brought back
+  again.
+- **Limits** (`exchanges.rs`, each refusal a sentence the bot reads):
+  - a chain passes through at most `MAX_CHAIN` = 3 bots (409 `too_deep`), never back to one on
+    the way (409 `ancestor`);
+  - at most `MAX_PER_ROOT` = 12 messages for one person's ask (429 `too_many_messages`);
+  - the same message to the same bot in one ask is answered once (200 with the first exchange);
+  - a receiving turn with no step and no end for `STALL_S` = 4 hours ends `stalled`, and its
+    sender is told;
+  - stopping the root turn stops everything under it (`cascade`), and so do pausing a bot and the
+    emergency stops (`cascade_from_bot`).
+- A turn whose person couldn't ask the receiver themselves can't reach it through another bot:
+  403 `cannot_summon` (`may_summon`).
+
+### 5.11 A manager and its team
+
+A manager is a lead (`can_lead`, §5.7) with bots that report to it.
+
+- **`Bot.reports_to`** is a lead's handle or null, and **`Bot.team`** the handles of the bots
+  that report to it (`GET …/bots` groups them). It's set by whoever manages the owner (`POST` and
+  `PATCH …/bots`), or by a bot's turn within its person's rights (§4.4, never on itself); a bot a
+  lead's turn makes reports to that lead unless the input says otherwise. Only a lead has a team
+  (400 otherwise), never in a cycle (400 `cycle`), at most `REPORTS_DEPTH` = 8 leads up
+  (`bots/api.rs`). A bot that stops leading, or is deleted, leaves its reports with none.
+- **No setup.** A report takes its lead's work (a session on a change or an issue, a mention in a
+  comment) without its allow list naming the lead (`bots::reports_to`, read on every request),
+  still within its own access and the person's rights. Messages (§5.10) need no setup for any bot.
+- **A goal from the chat.** A lead's prompt names its team. Asked in its chat ("ship SSO"), it
+  writes the issue (`create_work`) and delegates it to itself (`delegate_work`): the issue is a goal
+  (§5.7) that the person waiting on the turn answers for (its assignee) and approves the plan of.
+  Only attended, only when that person writes the repo, and never an issue another bot has (409
+  `taken`; `Code::lead_takes_goal`). It still writes no code (`refuse_lead_code`).
+- **Progress in the chat.** The person who answers for a goal hears in their chat with its lead,
+  with no model turn (`goals::tell_person`: a turn of origin `progress`, done at once, unread as
+  usual): when a plan is ready to approve, and at each sweep when an issue is newly done or stuck
+  (it needs someone, or it's gone quiet), once per change (`bot_goals.told`).
+
+### 5.12 Routines from a chat
+
+A bot's turn makes, changes, pauses and removes routines (`make_routine`, `change_routine`,
+`remove_routine`, `list_routines` on the schedules routes) for the person waiting on it, as that
+person: only when they manage the owner and are attended (§4.4), and only their own routines (any
+other is a 404). Each is a receipt on the turn with Undo (`routine.created` drops it,
+`routine.updated` puts it back). A routine runs as its maker, unattended, on the credential §3.4
+decides for unattended work.
+
+- **Still admins'.** A member doesn't make routines: an unattended run spends the owner's
+  unattended credential (§3.4, §6.6), whose use is the admins' to decide, and nothing would cap a
+  member's own routines against it. A bot makes them only for a person who manages the owner.
+- **At most** 20 a bot, 5 of them one person's (`MAX_PER_PERSON`, 409 `too_many`), runs at least 15
+  minutes apart.
+- **Once.** `at` (Unix seconds, at least a minute ahead) in place of `cron` makes a routine that
+  runs at that minute (`once`; a cron of that minute in UTC on the automations engine, no second
+  scheduler) and then turns itself off with the note "Ran once."
+- **A check before the model.** `only_if` is `default_branch_moved` (the repo's default branch
+  moved since the last run) or `open_changes` (it has open changes). When it fails nothing runs
+  and the routine's note says why ("Skipped: acme/web's main hasn't moved since the last run.").
+  Run now skips the check.
+
+### 5.13 Agents a bot starts
+
+A worker bot's turn starts agents with roll's agents feature: besides roll code's MCP server
+(`roll`), it gets the daemon's orchestrator tools as a second server, `agents` (`delegate_task`,
+`task_status`, `task_wait`, `task_cancel`, `task_send`, `list_tasks`). The turn's `roll` header
+never reaches a child.
+
+- **The same credential.** A child runs on the bot's provider (another is refused
+  `provider_unavailable`), with the bot's isolation and the same plan, pool endpoint or key as the
+  turn: nothing new is minted.
+- **Depth 1, no roll tools.** A child has no MCP servers at all: it reads and edits the checkout and
+  reports to the bot, and the bot comments, pushes and opens changes. It can't delegate further.
+- **At most** `agents_per_turn` live at once (an owner setting, 0 to 4, default 2; 0 turns it off;
+  `AGENTS_MAX`, `AGENTS_DEFAULT` in `bots/credential.rs`, the daemon's own cap `BOT_AGENTS_MAX` =
+  4). A lead gets none. Each live child counts where §6.6's pacing (row 8, `PLAN_LIVE` = 2) counts
+  live sessions on a plan, so a bot with agents never runs more at once on one subscription than that allows.
+- **They end with the turn.** When the bot's run ends, is stopped, paused or emergency-stopped,
+  the daemon stops its children (`Tasks::stop_later` from `finish_run`). A child's result never
+  wakes the bot's thread: the bot waits for it in its turn (`task_wait`).
+- **Shown live.** `SessionLive.agents` is `{thread, title, state}` for each child of the running
+  turn, from the mirror; the agents canvas shows them under the bot's thread.
+- **Kept after.** When the turn ends, the same list is written on it (`Turn.agents`, at most
+  `KEPT_AGENTS` = 16; one still going then is `stopped`, since it ends with the turn), so a
+  finished turn says "2 agents ran" after a reload. It's in the turn, so it's as private as the
+  chat.
+- **Private as the chat.** A chat's thread and its children carry their person
+  (`Thread.private_to`, set by the daemon from `bot.start`'s `private_to`). The relay keeps it per
+  mirrored record (`agent_entities.private_to`), and the agents API, its snapshot, records, events
+  and shares give them only to that person and the operator; an org's own token, its other admins
+  and every bot get nothing, and a command or share naming one is a 404. The machine is still the
+  org's: anyone with a shell on it can read the provider's files on its disk.
+
+---
+
+## 6. Credentials: modes, the pool, pacing, rules
+
+### 6.1 The four modes
+
+| Mode | `credential` | What runs | Where | For |
+| --- | --- | --- | --- | --- |
+| The owner's own plan | `owner_plan` | the unmodified `claude`/`codex` CLI, signed in as the bot's person | the bot's home: their machine, or their private sandbox | personal bots |
+| The org's pool | `pool` | the same CLIs, pointed at the org's CLIProxyAPI with a client key | the pool's host (§6.3) | org bots, by default when the org has a pool |
+| Each asker's own plan | `asker_plan` | the same CLIs, signed in as the asker | the asker's own home (`bot_member_homes`) | org bots whose org chose it; personal bots' teammates |
+| A key or another endpoint | `endpoint` | the same CLIs with an endpoint profile: an API key, the gateway, plan-included API credits | the bot's home | anyone; the usual choice for unattended work without a pool |
+
+Endpoints are as they are today: sealed to the daemon, opened only there, and given to the
+provider processes that use them (docs/code/agents.md, "Endpoints"; AGENTS.md).
+
+### 6.2 Which home a turn runs on
+
+| Mode | Home | If it isn't available |
+| --- | --- | --- |
+| `owner_plan` | `bots.home` | A sandbox is woken (existing sleep and wake). A machine that's offline holds the turn (`home_offline`): "Waiting for @ana's Mac to come online." |
+| `pool` | the pool's host, through a sandbox of the org (§6.3) | held (`pool_unreachable`): "The org's pool isn't reachable. An admin can check it in Settings → Bots → Pool." |
+| `asker_plan` | the asker's `bot_member_homes.home` | none set up: refused with setup offered (§6.4); offline: held (`home_offline`) |
+| `endpoint` | `bots.home` | as `owner_plan` |
+
+A session follows its turns from home to home. When turn N+1 runs on a different home from
+turn N (a different asker, or a fallback):
+
+1. At the end of every turn that changed files, the bot pushed its branch. `bot.report`
+   refuses to call a turn done until the push is in.
+2. The new turn starts a new thread on the new home, fetches the branch, and gets the
+   session's portable summary: the existing handoff summary (docs/code/agents.md, "handoffs")
+   plus the tracking comment's text.
+3. The turn's principal is the person whose message started it. Bo's follow-up to Ana's session
+   runs on Bo's plan and within Bo's rights. The tracking comment shows each turn with its own
+   chip.
+
+### 6.3 The org's pool
+
+The owner has decided that an org can gather its members' subscriptions and run its bots on
+them. The design makes that easy. It adds no gates, and it keeps three things absolute:
+- the control plane never holds a provider credential,
+- nothing is shared across owners,
+- a key is sealed end to end.
+
+**What it is.** One CLIProxyAPI instance per org (MIT; Appendix B), running on the org's own
+host. It holds the members' sign-ins on that host's disk and answers the CLIs' requests,
+choosing an account per request. Bots reach it as an endpoint of the existing `cliproxy` kind
+(`crates/agent-proto/src/endpoint.rs:55`), with a client key the proxy issues.
+
+**Where it runs.**
+- The default is a dedicated private sandbox, "the org's pool sandbox".
+- The other choice is a machine the org names.
+
+I recommend the sandbox as the default:
+- **Sign-ins never share a filesystem with an agent.** Providers and terminals in a sandbox run
+  as the daemon's user, so "a sandbox is one trust domain" (docs/code/agents.md:1522-1523). A
+  proxy in a bot's sandbox would put every member's sign-in where a prompt-injected agent can
+  read it. In its own sandbox no agent runs at all.
+- **It's reachable when it's needed.** A member's laptop sleeps. A sandbox wakes on demand.
+- **No member's machine ends up holding the others' sign-ins.**
+
+The pool sandbox runs `roll agent up` like every sandbox, so the relay reaches it with
+forwarded commands. It runs the proxy as a third user (`pool`), with its sign-in directory
+mode 0700. Its port is reachable only from the org's own sandboxes, on a network private to
+the org (**new** for sandbox backends). It sleeps after 30 minutes without a pool turn and
+wakes on the next one. A sign-in whose token expired during sleep is refreshed by the proxy on
+wake (Appendix B, `renewal_state`).
+
+Members' own agents on the pool (`pool_for = bots_and_members`) need a way from a member's
+machine to the pool. That's a relay-forwarded port, slice 9 (§13). Until then the option is
+shown as "coming soon", and on a named machine it works when members can reach it.
+
+**Tables.**
+
+```sql
+CREATE TABLE bot_pools (
+  owner_id      TEXT PRIMARY KEY,            -- orgs only
+  state         TEXT NOT NULL,               -- creating | ready | unreachable | removing
+  host          TEXT NOT NULL,               -- {"kind":"sandbox","id":…} | {"kind":"machine","id":…}
+  base_url      TEXT NOT NULL,               -- as bot homes reach it
+  proxy_version TEXT NOT NULL,               -- the pinned CLIProxyAPI release
+  pool_for      TEXT NOT NULL DEFAULT 'bots',        -- bots | bots_and_members
+  join_policy   TEXT NOT NULL DEFAULT 'own_choice',  -- own_choice | org_accounts
+  strategy      TEXT NOT NULL DEFAULT 'round_robin', -- round_robin | fill_first | weighted
+  when_limited  TEXT NOT NULL DEFAULT 'hold',        -- hold | fallback
+  fallback_endpoint TEXT,
+  max_live      INTEGER,                     -- NULL = 2 per account in good standing
+  monthly_usd   REAL,                        -- cap on fallback-key spend
+  created_by    TEXT NOT NULL,
+  created_at    INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL
+);
+
+-- An account in the pool. Only what the proxy reports as non-secret. Never a token.
+CREATE TABLE pool_accounts (
+  id          TEXT PRIMARY KEY,              -- pac_<ulid>
+  owner_id    TEXT NOT NULL,
+  member      TEXT,                          -- whose account; NULL = the org's own (org_accounts)
+  added_by    TEXT NOT NULL,
+  provider    TEXT NOT NULL,                 -- claude | codex | antigravity | …
+  label       TEXT NOT NULL,                 -- the member's own name for it: "Ana's Max"
+  proxy_name  TEXT NOT NULL,                 -- the proxy's credential id
+  enabled     INTEGER NOT NULL DEFAULT 1,    -- the member's own switch
+  priority    INTEGER NOT NULL DEFAULT 0,
+  weight      INTEGER NOT NULL DEFAULT 1,
+  cap_percent INTEGER NOT NULL DEFAULT 50,
+  health      TEXT NOT NULL DEFAULT '{}',    -- §6.3 "Health"
+  checked_at  INTEGER,
+  created_at  INTEGER NOT NULL,
+  removed_at  INTEGER,
+  UNIQUE (owner_id, proxy_name)
+);
+```
+
+**Creating it, in three clicks.** An admin goes to Settings → Bots → Pool → **Create pool**,
+picks "A private sandbox (recommended)" or a machine, and clicks **Create**. Under the button
+is one plain line, with no checkbox and no step to acknowledge:
+
+> Pooled subscription sign-ins are outside the providers' terms (read 2026-12-06), and a
+> provider can limit or close an account in the pool.
+
+Then:
+1. `POST /v1/code/agents/{org}/bots/pool` (**new**) writes `bot_pools` (`creating`), and
+   after the write it creates the sandbox (or uses the machine).
+2. The host's daemon gets `pool.setup` (**new** relay command). It:
+   - installs the pinned proxy release, checked against its digest,
+   - generates a management key and keeps it in `agent.db` (0600); the key never leaves the host,
+   - writes the proxy's config (below) and starts the proxy as the `pool` user on loopback plus
+     the org's private network,
+   - asks the proxy for one client key per bot home (`/config/access/api-keys`).
+3. The relay forwards each client key, sealed to each org daemon's `seal_key` by the pool's
+   daemon (`roll-seal-v1`, as `lib/agents-seal.ts` does in the browser), as an endpoint of kind
+   `cliproxy` named "the org's pool". The relay only checks the box's shape, as it does for
+   endpoints today.
+4. `bot_pools.state = ready`. The org's default credential (`auto`) now means `pool`.
+
+**The proxy's config roll writes.** These are fixed. A `pool.settings` command changes only
+routing, priority, weight and on/off.
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| `management.allow-remote` | `false` | Only the daemon on the same host manages it. |
+| `management.secret-key` | the generated key | It is hashed by the proxy on start. |
+| `management.disable-control-panel` | `true` | The only admin view is roll's. |
+| `upstream.claude.disable-claude-cloak-mode`, `disable-codex-cloaking` | `true` | The clients are the real CLIs. The proxy never presents one client as another (§16). |
+| `request-log` | `false` | No prompts or answers on disk. |
+| `usage.usage-statistics-enabled` | `true` | Counts per client key for the admin view. |
+| `routing.strategy` | from `bot_pools.strategy` | |
+| `routing.session-affinity` | `true`, `session-affinity-rebind-on: quota` | A session stays on one account (prompt cache), and moves only on a quota or auth error. |
+
+**What the daemon may call.** The daemon maps each `pool.*` command onto exactly one
+management endpoint (Appendix B). Nothing else is reachable through roll.
+
+| Command | Proxy endpoint |
+| --- | --- |
+| `pool.status` | `GET /credentials` (non-secret summary fields only), `GET /observability/usage/api-keys` |
+| `pool.signin.start` | `GET /oauth/auth-url?provider=…` |
+| `pool.signin.finish` | `POST /oauth/callback` with `redirect_url` |
+| `pool.signin.status` | `GET /oauth/status?state=…` |
+| `pool.signin.cancel` | `DELETE /oauth/session?state=…` |
+| `pool.account.remove` | `DELETE /credentials` (that one credential) |
+| `pool.account.enable` | `PATCH /credentials/status` |
+| `pool.account.order` | `PATCH /credentials/fields` (`priority`, `weight`) |
+| `pool.settings` | `PUT /config` (the routing fields above only, with `If-Match`) |
+| `pool.keys` | `/config/access/api-keys` (issue, revoke) |
+| `pool.cooldown.reset` | `POST /routing/cooldown/reset` |
+
+The daemon never calls these, and its client has no code path to them:
+- `/credentials/download`, credential upload (`POST /credentials`),
+- `/requests/api-call`,
+- `/observability/logs*`, `/observability/usage/queue`,
+- plugins' install routes,
+- `/config` beyond those fields.
+
+The daemon also drops the response fields it doesn't list in its own types, so a future
+version of the proxy that adds a secret to a summary still doesn't leak it.
+
+**A member adds their account.** This mirrors the machine card's sign-in:
+1. Under Pool → "Your accounts", the member clicks **Add my account** and picks the provider.
+2. The relay sends `pool.signin.start`. The card shows the provider's sign-in link, and the
+   member opens it in their own browser and signs in.
+3. The provider sends the browser to a `localhost` address that doesn't load, because the proxy
+   isn't on their computer. The card says: "Your browser will show an error page. Copy its
+   whole address and paste it here."
+4. The browser seals the pasted address to the pool daemon's `seal_key` before sending it,
+   because it holds a one-time code (§7.3). `pool.signin.finish` opens it on the host and
+   posts it to the proxy.
+5. The card polls `pool.signin.status` until it's ok, then asks for a label ("Ana's Max"), a
+   cap (50% by default) and shows the plain line again (§15.4).
+6. `pool_accounts` row and `bot_audit pool.account.add`.
+
+A member removes or pauses their account from the same card at any time
+(`pool.account.remove`, `pool.account.enable`). The proxy deletes the sign-in from its disk.
+
+**The admin view** (Pool → Accounts), one row per account:
+
+| Column | From |
+| --- | --- |
+| Account | `label`, provider icon |
+| Whose | `member` (a person chip) or "the org's" |
+| Health | `health.state`: Ready · Limited until 14:20 · At cap (50%) · Signed out · Off · Unknown |
+| Usage | each window's `used_percent` as a thin bar, with the cap as a tick |
+| Requests today | from the proxy's per-credential counts, when reported |
+| Order | priority (drag), weight when `weighted` |
+
+The pool's own row shows: live turns / `max_live`, client keys (one per bot home), and the
+last `pool.status` time.
+
+**Health** (`pool_accounts.health`) is read every 2 minutes while the pool is awake, and on
+every pool turn's end:
+
+```json
+{"state":"ready|limited|capped|signed_out|off|unknown",
+ "windows":[{"id":"5h","used_percent":62,"resets_at":1765031400}],
+ "recovery_stage":"inference_verified", "checked_at":1765020000}
+```
+
+It comes from the proxy's credential list. That list includes, per credential:
+- `requires_sign_in`, `renewal_state`, `recovery_stage` (including `quota_blocked`),
+- a cooldown view,
+- a `quota` object of rate-limit signals the proxy observed in the provider's own responses,
+  for Claude, Codex and Devin (Appendix B).
+
+`used_percent` comes from those signals. Where a provider reports none, the state is
+`unknown`.
+
+**Routing.** Each account's `priority` and `weight` go to the proxy. Larger priority wins, and
+`weighted` uses weights. When a request hits a quota error, the proxy moves it to the next
+eligible account and cools the first one down (Appendix B).
+
+**A member's cap.** When `used_percent` of an account's window reaches the member's
+`cap_percent`, the daemon turns the account off in the proxy (`pool.account.enable false`,
+health `capped`). It turns the account back on after `resets_at`. The member keeps the rest of
+their plan for their own work. Two limits apply:
+- the proxy reports usage only after responses, so turns already running can overshoot a cap by
+  their own use;
+- for a provider with no signals the card says "roll can't read this account's usage, so your
+  cap can't be kept." Such an account goes to the end of the routing order.
+
+**Caps for the pool.**
+- Live turns on the pool ≤ `max_live`, which defaults to 2 × accounts that are `ready`.
+  `bot.prepare` counts them in the same write that dispatches.
+- `monthly_usd` caps the fallback key's spend.
+
+**Pointing a bot at the pool.** An org bot's `credential` is `inherit`, and with a pool the
+org's `auto` means the pool. Or set it to `pool` directly. The bot's page shows "runs on the
+org's pool" and, for admins only, "(4 accounts ready)".
+
+### 6.4 Each asker's own plan
+
+**What a member sets up.** In Settings → Bots → "You" → **Set up your plan for bots**:
+1. They pick a home: one of their online machines, or "my private sandbox" (made for them; it
+   holds only their sign-in).
+2. They sign in the provider there, using the machine card's sign-in.
+3. They tick the providers they offer.
+
+That's a `bot_member_homes` row. Their turns run there, under their own name.
+
+**When the asker has none.** The turn is refused (`asker_no_plan`). The tracking comment
+replies to the asker:
+- "@bo has no plan set up for @rev to run on in acme: they can set one up in Settings → Bots → You
+  (about 2 minutes)."
+- and, only when the org set `asker_fallback`, it ends instead "…(about 2 minutes), or run this one
+  on the org's key 'acme-anthropic'." Plain text: everyone who can see the session reads it, so it
+  names the asker; the dashboard draws the "Set it up" button from `reason`.
+
+Clicking the second answers a `credential` request: `decided_by: "request:brq_…"`. A turn never
+runs on another member's plan.
+
+**Unattended work** (schedules, webhooks, a lead's sweeps, fixes of failed checks) never runs
+on an asker's plan. It follows `owner.unattended`: the pool, else the org's key, else hold
+(`no_unattended`): "No credential for work no one is waiting for. An admin can set one in
+Settings → Bots."
+
+### 6.5 Keys, and plan-included API credits
+
+The credential picker in Settings → Bots → "How bots pay" lists, in this order:
+1. **The org's pool** (when there is one).
+2. **Each asker's own plan.**
+3. **An API key or endpoint.** The note under it:
+   > Some plans include monthly API credits. Anthropic's help centre (updated Oct 7 2026,
+   > articles 15036540 and 17154008; read 2026-12-06) says Max, Ultra and Team plans include
+   > API credits used with an API key from the Console org linked to the plan. Make a key
+   > there and add it here like any key.
+
+A key from plan credits is an ordinary key. It goes through an endpoint or the gateway like
+any other (docs/code/gateway.md). The endpoint form for `anthropic` and `openai` kinds is
+labelled "API keys only" (§6.8).
+
+### 6.6 Rules: checks, holds and refusals
+
+`bot.prepare` makes these checks in this order. Each has a code (stored in
+`bot_turns.reason`) and the exact message the person sees. Tags:
+- **[terms]**: what a provider's written terms say,
+- **[reading]**: roll's reading of how providers behave and enforce,
+- **[roll]**: roll's own rule.
+
+| # | Check | Outcome | Code | Message | Tag |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Emergency stop is on | refuse | `estop` | "Bots are stopped for acme. An admin can turn them back on in Settings → Bots." | [roll] |
+| 2 | Bot stopped / paused | refuse / hold | `bot_stopped` / `paused` | "@rev is stopped." / "@rev is paused. It picks this up when it's resumed." | [roll] |
+| 3 | The asker can summon (§7.2) | ignore (no ack) | – | – | [roll] |
+| 4 | Rights now (§4.1) | refuse | `no_access` | "@rev can't write to acme/web for you. It needs write access there, and so do you." | [roll] |
+| 5 | Credential decided (§3.4) and its mode allowed | – | – | – | [roll] |
+| 6 | `asker_plan` and the asker has no home | refuse with an offer | `asker_no_plan` | §6.4 | [terms] (consumer terms: an account is one person's) |
+| 7 | Unattended on `asker_plan` | switch to `owner.unattended`, or hold | `no_unattended` | §6.4 | [terms] |
+| 8 | Live sessions on one plan account ≥ 2 (`owner_plan`, `asker_plan`) | hold until one ends | `plan_busy` | "Waiting: @ana's Claude plan already has 2 bot sessions running." | [reading] |
+| 9 | Unattended and a window ≥ 80% (`owner_plan`, `asker_plan`) | hold until `resets_at` | `plan_paced` | §5.8 | [reading] |
+| 10 | Pool: live turns ≥ `max_live` | hold | `pool_busy` | "Waiting: the org's pool is running 8 turns, its limit." | [roll] |
+| 11 | Pool: every account limited, capped or signed out | hold, or the fallback key | `pool_limited` | §5.8 | [reading] |
+| 12 | Pool unreachable | hold | `pool_unreachable` | §6.2 | [roll] |
+| 13 | Home offline | hold | `home_offline` | §6.2 | [roll] |
+| 14 | Provider not signed in on the home (`AuthStatus::Missing`) | hold, and a `credential` request to the home's person | `signed_out` | "@rev's Claude sign-in on @ana's Mac has ended. @ana can sign in again from the machine card." | [roll] |
+| 15 | The model isn't on the home | refuse | `no_model` | "claude-opus-5-5 isn't available on @ana's Mac. Pick another model in @rev's settings." | [roll] |
+| 16 | Hosted sign-in (a plan signed in inside a sandbox roll runs) when the provider's switch is off | refuse | `hosted_off` | "Signing {Antigravity} in on a roll sandbox is off for now. Use your own computer, or a key." | [reading] (Appendix A) |
+| 17 | Budget (§7.4) | hold | `budget` | "@rev has used its $50 for December. An admin can raise it in @rev → Budget." | [roll] |
+| 18 | Caps (§7.5) | refuse | `cap` | the cap's own message | [roll] |
+| 19 | Subject blocked (`work_blockers` open) | hold | `blocked_by` | "Waiting for #41 to be done first." | [roll] |
+
+Every dispatch also:
+- **runs the provider honestly**: the Claude adapter's `CLAUDE_CODE_ENTRYPOINT` stops
+  presenting roll as Anthropic's TypeScript SDK (`sdk-ts`, `crates/agent-host/src/provider/claude.rs:65,488`).
+  [terms] Anthropic's AUP, Appendix A.
+- **strips inherited `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`** from a plan turn's
+  environment, so a stray key in the daemon's environment can't silently bill a different
+  account. [reading]
+
+The value to use for the entrypoint is an open question (§14.3).
+
+### 6.7 Seat usage for admins
+
+`GET /v1/code/agents/{org}/bots/seats` (**new**, org admins) gives one row per member, for a
+month:
+- turns asked,
+- turns run on their own plan,
+- minutes,
+- tokens (as the CLIs report them),
+- their pool accounts' health and requests,
+- the bots they used.
+
+It's aggregated from `bot_turns` (asker, credential, usage) and `pool_accounts`. It reads no
+`message`, no transcript and no mirror record. Seen at Settings → Bots → Seats.
+
+### 6.8 What roll does by default, per provider
+
+This table describes defaults, not refusals. Every row can be changed by the settings in §3.
+
+| Provider | Personal bot | Org bot, no pool | Org bot, with a pool | Unattended | Hosted sign-in switch (ops) |
+| --- | --- | --- | --- | --- | --- |
+| Anthropic (Claude) | owner's plan on their home | each asker's plan | the pool | pool, else key | on |
+| OpenAI (Codex) | owner's plan | each asker's plan | the pool | pool, else key | on, with the quota note |
+| Google (Antigravity) | owner's plan | each asker's plan | the pool | pool, else key | off |
+| xAI (Grok) | owner's plan | each asker's plan | the pool | pool, else key | on |
+| GitHub Copilot | owner's plan | each asker's plan | the pool | pool, else key | on |
+| Endpoint kinds `anthropic`, `openai` | labelled "API keys only" | | | | |
+
+The hosted sign-in switch is `ROLL_BOTS_HOSTED_SIGNIN=claude,codex,grok,copilot` (a comma
+list; ops). It decides whether a plan may be signed in inside a sandbox roll hosts, used by
+that sandbox's one owner, for that provider. A person's own computer is never behind it. The
+defaults follow Appendix A:
+- **Anthropic** allows it in writing ("including where a platform hosts Claude Code"), on three
+  conditions roll keeps: roll accepts the Commercial Terms, `claude` is unmodified, and roll
+  never pays for or intermediates the usage. [terms]
+- **OpenAI** documents device sign-in on a headless machine, but reserves plan use in "paid or
+  remotely hosted" apps for its Sign in with ChatGPT partners. So the switch is on with the
+  quota-risk note, and ops applies to the programme (§6.9). [terms] and [reading]
+- **xAI and Copilot** document remote sign-in (`grok login --device-auth`; a device sign-in or a
+  token with Copilot Requests). [terms]
+- **Google Antigravity** is documented headless for CI, but the risk is medium until Google
+  staff confirm wrapping under the 12-01 terms. Gemini CLI's OAuth is never used in roll's
+  harness. [reading]
+
+The pool sandbox isn't behind this switch, because the owner decided the pool. Only a bot's
+own plan sign-in in a roll sandbox is.
+
+The wording for "use my subscription", from the accounts report §3.3:
+
+> **Run this bot on your Claude subscription**
+> Your bot will run the official `claude` app, signed in as you, on {this Mac | your private
+> sandbox}. roll never sees or stores your sign-in.
+
+Use the same wording for OpenAI ("your ChatGPT plan", `codex`), Google and Copilot.
+
+### 6.9 Ops to-do
+
+1. Have counsel read roll's own position on the pool: Anthropic's commercial terms on
+   intermediating Claude.ai credentials, and the AUP's "services that route requests through
+   consumer subscriptions" (Appendix A). The design keeps sign-ins off roll's systems, but the
+   setup is still roll's.
+2. Set `ROLL_BOTS_HOSTED_SIGNIN` per §6.8, and recheck every quarter.
+3. Pin the proxy release by digest, and read every release's changelog before bumping it.
+   CLIProxyAPI moves fast (Appendix B).
+4. Find the honest `CLAUDE_CODE_ENTRYPOINT` value that doesn't change billing (§14.3).
+5. Write a support runbook for "my account was limited or closed": how to remove it from the
+   pool, and what roll can and can't see.
+6. Keep Appendix A dated, and re-read the terms twice a year.
+7. Watch the providers' announcements on subscription use by third-party tools, and the
+   incidents list in the accounts report §2.2.
+8. Apply to OpenAI's Sign in with ChatGPT partner programme (the interest form) for plan use in
+   roll's hosted sandboxes, and to GitHub's Copilot SDK OAuth App path. Until OpenAI approves,
+   hosted Codex sign-ins carry the quota note.
+9. Accept Anthropic's Commercial Terms for roll, which is the condition for hosted `claude`
+   sign-ins (Appendix A).
+
+---
+
+## 7. Safety
+
+### 7.1 Untrusted input
+
+- **Fenced text.** Text from anyone who can't summon the bot (§7.2) goes into the prompt as
+  data, never as instructions:
+  - issue bodies,
+  - comments from people without write access,
+  - check logs,
+  - other bots' text that isn't allow-listed,
+  - a fork's change description.
+
+  It is wrapped as `<untrusted from="@x" kind="comment">…</untrusted>` after sanitising.
+- **Sanitising**, applied to every fenced block, following claude-code-action's list. It
+  removes:
+  - HTML comments,
+  - invisible and zero-width characters, and Unicode tag characters,
+  - markdown image URLs (no exfiltration by image fetch),
+  - link titles,
+  - `data:` URIs.
+
+  It bounds every block to 16 KiB and says what it cut.
+- **Configuration comes from the default branch.** Rules and repo instructions are read from
+  the default branch's head, never from the change, including:
+  - `AGENTS.md`/`CLAUDE.md`,
+  - `.roll/bots/<handle>.md`,
+  - `.roll/review.yaml`.
+
+  They're passed to the CLI as text.
+- **The CLI starts without project-level config.** Claude runs with `--setting-sources user`
+  and `--strict-mcp-config`, and Codex without project trust. This must be verified per pinned
+  CLI version, in the transcript tests. A checked-out head can't add hooks, MCP servers or
+  settings. If a provider's CLI can't be started that way, bots on that provider don't check
+  out changes from people without write access.
+- **Model output is data.** A bot's comment never starts another bot unless that bot's
+  `allow` names the first one. A bot's own events never wake itself.
+- **A chat's recap is fenced.** When a chat's turn can't continue its conversation (§2.2), the
+  last exchanges it's told are a `roll`-fenced `chat_recap` block, bounded per side, never
+  instructions. It only ever holds that one person's chat.
+
+### 7.2 Who can start a bot
+
+| Source | Starts a turn when |
+| --- | --- |
+| A mention, a delegate, a review request, a stop | the author has write access to the repo now, and the bot may act there (§4.1) |
+| A chat | the person may use the bot: its owner's members (org) or its person (personal); it writes only into their own chat, and its turn acts within their rights in the repo it runs in |
+| Another bot or an app | it's in the target's `allow` list, and the target's owner allowed it |
+| A check, a land, a schedule, a webhook | the bot is set up for it: `fix_checks`, an automation the owner made |
+| Slack / Discord | only the install's members, as the roll account they linked their chat identity to, through the API (`Code::as_person`, docs/code/chatops.md "Asking a bot") |
+
+Anyone else's mention is ignored with no ack, so a bot can't be used to probe who can summon
+it.
+
+### 7.3 Where every credential lives
+
+| Credential | Lives | Reaches | Changes |
+| --- | --- | --- | --- |
+| A plan sign-in (`owner_plan`, `asker_plan`) | the CLI's own store on the person's home | the provider CLI only | none |
+| A pool sign-in | the proxy's sign-in directory on the pool host, user `pool`, 0700 | the proxy only | new |
+| The proxy's management key | `agent.db` (0600) on the pool host | the pool daemon only | new |
+| The pool's client keys | sealed to each org daemon, kept in its `agent.db` | that daemon's provider processes, as their endpoint | new, but the same as endpoint keys |
+| A pasted sign-in redirect (holds a one-time code) | sealed in the browser to the pool daemon | the proxy | new |
+| Endpoint keys | as today | as today | none |
+| Machine tokens `rlm_` | daemon memory and its config | the relay | sandboxes: see below |
+| Code grants `rlg_` (10 min, one repo, one ref) | the command frame → the git process's environment (`GIT_CONFIG_*` `http.extraHeader`, `core.hooksPath=/dev/null`) | git | sandboxes: see below |
+| The turn's API token (`agent:<handle>`, `turn_id`) | the provider process's MCP config | roll code's API, at the bot's ∩ the person's rights | new; deleted at the turn's end |
+
+**What changes for bots' sandboxes.** Today providers, terminals and the daemon run as one
+user in a sandbox (docs/code/agents.md:1522-1523). A prompt-injected agent can then read:
+- the daemon's `rlm_` (its config and its memory),
+- an `rlg_` grant from a git process's environment (`/proc/<pid>/environ` of the same user).
+
+For sandboxes that are bot homes:
+- providers and terminals run as a second user (`agent`), and the daemon stays `roll`;
+- the daemon runs `git push` itself, as `roll`, so grants never enter the agent user's
+  processes;
+- `/proc` is mounted `hidepid=2`.
+
+On a person's own computer nothing changes: the person already trusts their own processes.
+
+### 7.4 Budgets
+
+- **On keys**, money is reserved before dispatch, like `ai_reservations`
+  (`ai/store.rs:49-130`). In the same write that checks the budget, `bot.prepare` inserts a
+  `bot_reservations` row for the turn's estimate. That's the bot's last 10 turns' median, at
+  least $0.50. The row is renewed while the turn runs, and it lapses at `expires_at` if the
+  daemon goes away. The turn's real cost replaces it at the end.
+- Budgets are checked in this order: the turn's goal (`work_plans.budget_usd`), the session
+  (`budget.session_usd`), the bot's month (`budget.monthly_usd`), the owner's month
+  (`owner_billing.monthly_cap_usd`, existing), and the pool's fallback (`bot_pools.monthly_usd`).
+- **On plans** nothing costs money per turn. The limits are time and count: `turn_minutes`
+  (default 60) and the caps below. A turn past `turn_minutes` is interrupted with "Stopped
+  after 60 minutes. Say 'continue' to go on."
+
+### 7.5 Caps
+
+| Cap | Default | Message |
+| --- | --- | --- |
+| Child issues a lead makes per hour | 10 | "@lead has made 10 issues this hour. It waits for the hour to pass." |
+| Child issues per goal | 30 | "This goal has 30 issues already. A person can raise the cap in @lead → Settings." |
+| Re-delegations of one issue | 3 | "#52 was handed out 3 times. @lead asks you instead." (opens a `blocked` request) |
+| Review-and-fix rounds per change | 5 | "5 rounds on this change. Over to you." |
+| Turns per session per day | 50 | "@rev has taken 50 turns on this today. It picks up tomorrow, or when you ask." |
+| Protocol violations per session (a run ending without its report, a refused tool used 3 times) | 3 | "@rev's session ended: it broke its rules 3 times." |
+| Quiet child | 30 min | "Quiet for 30m" on the child; the lead is woken once. |
+
+**A lead writes no code, and that's enforced by grants, not by a prompt:**
+- A lead's session gets no repo checkout, no project with a clone, and no `rlg_` grant.
+- The relay refuses `thread.publish` and `project.add` with `clone` for a lead's thread.
+- Its turn token reaches only:
+  - the work tools (`create_work`, `delegate_work`, `set_work_blockers`, `update_work_plan`,
+    `comment_work`),
+  - reads (code search, file reads through the API, issues, changes).
+
+  It is checked in the API by `BotCaller` with `can_lead` and the turn's origin.
+
+### 7.6 A run must end with a report
+
+Every turn ends with `bot.report`, which posts the answer or the error. If the provider's run
+ends without the bot calling its terminal tool (`report`, an MCP tool mapped onto
+`POST …/sessions/{id}/report`), the turn is `failed` with "@rev stopped without saying what it
+did. Its last step was: … ." That counts as a protocol violation (§7.5). No turn ends silently.
+
+### 7.7 Audit
+
+`bot_audit` records every change to a bot and every refusal, with ids and setting names, never
+text, keys or sign-ins. That includes:
+- created, edited, instructions, memory added/edited/deleted, access,
+- each turn's credential (its `decided_by`),
+- refused turns,
+- stops, emergency stops,
+- pool accounts added and removed (by whom), pool settings, owner settings.
+
+Owner admins read it at Bot → Audit and Settings → Bots → Audit.
+
+### 7.8 Instructions, memory and what a run loads
+
+| Layer | Who writes | Where | Loads when |
+| --- | --- | --- | --- |
+| Instructions | people who manage the bot; every edit a revision | `bot_instructions` | every turn (the latest revision) |
+| Memory | the bot (`remember`); people edit and delete | `bot_memory` | every turn: the owner-wide entries, plus the subject's repo's entries |
+| Repo rules | the repo, on its default branch | `AGENTS.md`, `CLAUDE.md`, `.roll/bots/<handle>.md` at the default branch's head | every turn in that repo |
+
+Every memory entry shows its provenance:
+- the turn that wrote it (with a link to its session),
+- or the person who added or last edited it.
+
+A memory entry is `private = 1` when it was learned in a private repo or a members-only chat.
+**Private memory never loads in a public repo**, and that's checked in `bot.prepare`, not in
+the prompt. Repo-scoped entries load only in their repo.
+
+Each turn records what it loaded in `bot_turns.loaded`:
+
+```json
+{"instructions_rev":7,"memory":["bmm_…","bmm_…"],
+ "repo_files":[{"path":"AGENTS.md","blob":"…"}],"skipped":[{"what":"bmm_…","why":"private"}]}
+```
+
+The session view shows it as "Loaded: instructions v7, 4 memories, AGENTS.md", and each item
+opens.
+
+The total loaded is bounded at 64 KiB. Past that, the oldest memory entries are skipped and
+listed in `skipped`, never cut silently.
+
+---
+
+## 8. The HTTP contract
+
+All routes are under `/v1/code`. What is built is the contract in `http-api.md` ("Bots"), the
+source of truth for its shapes; this section stays the design, and §8.6 lists where the build
+differs from it. Bodies and responses are exactly the TypeScript types in §10.6
+as JSON, field for field. Timestamps are Unix seconds. Errors use roll code's usual error body
+(`http-api.md`), with the codes below. A bot someone may not see is a 404, never a 403.
+
+"Who" uses these words:
+- **admin**: `Code::manages` the owner. Never a bot.
+- **person**: a personal bot's own person.
+- **member**: in the owner (org), or the person (personal).
+- **writer**: write access to the subject's repo now.
+- **bot**: the bot's own turn token.
+- **anyone**: anonymous included.
+
+"Action" is the access catalogue's action (`crates/roll-access/src/catalog.rs`) for a scoped
+token: R, W, ADMIN.
+
+### 8.1 Bots: `/v1/code/agents/{owner}/bots…`
+
+These are routed to the owner's agents node: `cluster::classify` already sends
+`/v1/code/agents/{owner}/…` there (`crates/code-control/src/cluster.rs:611-638`). Each needs
+its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides by method
+(`catalog.rs:2731`), and a POST that changes credentials must be ADMIN, not W.
+
+| Method and path | Who | Request → response | Errors | Action |
+| --- | --- | --- | --- | --- |
+| `GET …/bots` | member | → `Bot[]` | 404 | R |
+| `POST …/bots` | admin; a bot's turn for a person who manages the owner (§4.4) | `BotCreate` (with `reports_to`) → `Bot` | 400 `bad_handle`, 409 `handle_taken`, 400 `no_home`, 400 `no_model`, 400 `cycle`, 403 `not_yours_to_change`, 429 `too_many_bots` | ADMIN |
+| `GET …/bots/{handle}` | member | → `Bot` | 404 | R |
+| `PATCH …/bots/{handle}` | admin, person; a bot's turn (§4.4) | `BotPatch` (with `reports_to`) → `Bot`; from a bot, `can_lead` alone → 202 `{approval}` | 400, 400 `cycle`, 409 `handle_taken`, 403 `not_yours_to_change` | ADMIN |
+| `DELETE …/bots/{handle}` | admin, person | → 204. Stops its sessions, deletes its tokens, keeps its audit. | 404 | ADMIN |
+| `PUT …/bots/{handle}/avatar` | admin, person | `image/png` or `image/webp`, at most 512 KiB, square → `Bot` | 400 `bad_image`, 413 | ADMIN |
+| `GET …/bots/{handle}/instructions` | member | → `Instructions` | 404 | R |
+| `PUT …/bots/{handle}/instructions` | admin, person | `{text, base_rev}` → `Instructions` | 409 `stale_rev`, 413 | ADMIN |
+| `GET …/bots/{handle}/memory?repo=` | member | → `MemoryEntry[]` | 404 | R |
+| `POST …/bots/{handle}/memory` | bot, admin, person | `{text, repo}` → `MemoryEntry` | 400, 413, 429 `memory_full` (500 entries) | W |
+| `PATCH …/bots/{handle}/memory/{id}` | admin, person | `{text}` → `MemoryEntry` | 404 | ADMIN |
+| `DELETE …/bots/{handle}/memory/{id}` | admin, person | → 204 | 404 | ADMIN |
+| `GET …/bots/{handle}/access` | member | → `BotAccess[]` | 404 | R |
+| `PUT …/bots/{handle}/access` | admin, person | `BotAccess[]` → `BotAccess[]` | 403 `beyond_your_rights` (a person can't grant past their own access) | ADMIN |
+| `GET …/bots/{handle}/usage?month=2026-12` | member | → `BotUsage` | 404 | R |
+| `GET …/bots/{handle}/audit?before=` | admin, person | → `AuditEntry[]` (50 a page) | 404 | ADMIN |
+| `POST …/bots/{handle}/pause`, `/resume` | admin, person | → `Bot` | | ADMIN |
+| `POST …/bots/{handle}/estop` | member (on), admin (off) | `{on}` → `Bot` | 403 when a member turns it off | W |
+| `POST …/bots/estop` | member (on), admin (off) | `{on}` → `OwnerBotSettings` | as above | W |
+| `GET …/bots/{handle}/sessions?open=1&before=` | member | → `SessionSummary[]` | | R |
+| `POST …/bots/{handle}/sessions` | member; writer for a change or work subject | `SessionCreate` → `Session` | 403 `cannot_summon`, 409 `session_open` (with its id), and the refusals of §6.6 as a refused first turn (not an error) | W |
+| `GET …/bots/{handle}/sessions/{id}` | member; anyone for a public repo's subject | → `Session` | 404 | R |
+| `POST …/bots/{handle}/sessions/{id}/messages` | as summoning (§7.2) | `{message, model, key}` → `Turn` | 409 `session_closed`; same `key` → the same `Turn` | W |
+| `POST …/bots/{handle}/sessions/{id}/stop` | writer, member, the asker | `{}` → `Session` | | W |
+| `POST …/bots/{handle}/sessions/{id}/report` | bot (that turn's token only) | `Report` → 204 | 409 `not_your_turn` | W |
+| `GET …/bots/{handle}/schedules` | member | → `ScheduledAsk[]` | | R |
+| `POST …/bots/{handle}/schedules` | admin, as a person; a bot's turn for its person (§5.12) | `ScheduledAskInput` (`cron` or `at`, `only_if`) → `ScheduledAsk` | 400 `too_often` (under 15 minutes apart), 409 `too_many` (20, 5 a person) | ADMIN |
+| `PATCH`, `DELETE …/bots/{handle}/schedules/{id}` | admin, as a person; a bot's turn, its person's own | `Partial<ScheduledAskInput>` → `ScheduledAsk`; 204 | | ADMIN |
+| `POST …/bots/{handle}/schedules/{id}/run` | admin | `{key}` → `Session` (Run now) | 409 `schedule_off` | ADMIN |
+| `GET`, `POST …/bots/{handle}/exchanges` | the bot's own turn | `{to, mode, message}` → `Exchange` (201, or 200 when already sent); → `Exchange[]` | 403 `not_a_turn`, `cannot_summon`; 409 `turn_ended`, `ancestor`, `too_deep`; 429 `too_many_messages`; 413 | W |
+| `POST …/bots/{handle}/actions/{id}/undo` | the turn's person, an admin | → `BotAction` | 403 for a bot; 404; 409 `undone`, `in_use`, `not_undoable` | W |
+| `POST …/bots/requests/{id}/answer` | the request's person, or any writer when it names none | `{option, text}` → `BotRequest` | 409 `answered`, 410 `expired` | W |
+| `GET …/bots/settings` | member | → `OwnerBotSettings` | | R |
+| `PUT …/bots/settings` | admin | `OwnerBotSettings` (without read-only fields) → `OwnerBotSettings` | 400 `no_endpoint`, 400 `no_pool` | ADMIN |
+| `GET …/bots/me` | member (an org) | → `MemberSetup` | | R |
+| `PUT …/bots/me` | the member themselves | `{home, providers}` → `MemberSetup` | 400 `not_your_home` (a machine they don't own) | W |
+| `GET …/bots/seats?month=` | admin (an org) | → `Seat[]` | | ADMIN |
+
+### 8.2 The pool: `/v1/code/agents/{org}/bots/pool…`
+
+These are routed like §8.1. Every one that reaches the proxy is a relay command to the pool
+host's daemon (§6.3), and it answers 503 `pool_unreachable` when that daemon is offline.
+
+| Method and path | Who | Request → response | Errors | Action |
+| --- | --- | --- | --- | --- |
+| `GET …/bots/pool` | member: the pool's state and their own accounts; admin: everything | → `Pool` | 404 `no_pool` | R |
+| `POST …/bots/pool` | admin | `{host}` → `Pool` (`creating`) | 409 `pool_exists`, 400 `not_your_machine` | ADMIN |
+| `PATCH …/bots/pool` | admin | `PoolPatch` → `Pool` | 400 `no_endpoint` | ADMIN |
+| `DELETE …/bots/pool` | admin | → 204. The host deletes every sign-in. A notice (the automations' `Notice`, kept and on the stream) goes to the org (its admins read it) and to each member whose account was in it, on their own. | | ADMIN |
+| `POST …/bots/pool/signins` | member (their own account); admin (`org_accounts` only) | `{provider}` → `PoolSignin` | 403 `join_policy`, 400 `provider` | W |
+| `GET …/bots/pool/signins/{id}` | whoever started it | → `PoolSignin` | 404 | W |
+| `POST …/bots/pool/signins/{id}/finish` | whoever started it | `{sealed}` (the pasted address, sealed to `Pool.seal_key`) → `PoolSignin` | 400 `bad_box`, 410 `expired` (5 min) | W |
+| `DELETE …/bots/pool/signins/{id}` | whoever started it | → 204 | | W |
+| `PATCH …/bots/pool/accounts/{id}` | its member: `enabled`, `label`, `cap_percent`; admin: `priority`, `weight`, `enabled` | `PoolAccountPatch` → `PoolAccount` | 403 a field that isn't theirs | W (member), ADMIN (admin fields) |
+| `DELETE …/bots/pool/accounts/{id}` | its member, admin | → 204 | | W |
+
+No route returns a sign-in, a management key or a client key, so no route is REVEAL.
+
+### 8.3 Subjects: changes and issues
+
+These are routed to the repo's owner, as today: `/v1/code/changes/{id}/…`,
+`/v1/code/work/{id}/…`, `/v1/code/repos/{o}/{r}/…` (`cluster.rs:611-638`). The existing rows
+`/v1/code/changes/{id}/` (`catalog.rs:2682`) and `/v1/code/work/{id}` (`catalog.rs:2695`)
+decide by method. The new paths under them are listed in `prefix-reviewed.txt` once looked at.
+
+| Method and path | Who | Request → response | Errors | Action |
+| --- | --- | --- | --- | --- |
+| `GET /v1/code/changes/{id}/comments` | reader | → `Comment[]` | | R |
+| `POST /v1/code/changes/{id}/comments` | reader (signed in), bot | `{body, key}` → `Comment` (with `acks` already set) | 413, 429 | W |
+| `PATCH /v1/code/changes/{id}/comments/{cid}` | its author | `{body}` → `Comment` | 403 | W |
+| `DELETE /v1/code/changes/{id}/comments/{cid}` | its author, admin | → 204 | | W |
+| `GET/POST/PATCH/DELETE /v1/code/work/{id}/comments[/{cid}]` | as above, for issues | as above | | R/W |
+| `PATCH /v1/code/work/{id}` (existing) | writer; bot (`delegate` of children of its goal only) | takes `assignee` (a person's name), `delegate` (a bot's id), `parent_id`, `acceptance`; `WorkItem` answers `assignee` and `delegate` as `WorkPerson` objects, never bare ids | 400 `not_a_bot`, 403 `cannot_summon` | W |
+| `GET /v1/code/work/{id}/blockers` | reader | → `{blocked_by: WorkRef[]}` | | R |
+| `PUT /v1/code/work/{id}/blockers` | writer, bot (its goal's children) | `{blocked_by: string[]}` → same | 400 `cycle` | W |
+| `GET /v1/code/work/{id}/plan` | reader | → `Plan` | 404 | R |
+| `PUT /v1/code/work/{id}/plan` | writer, the goal's lead | `{text, children, budget_usd, base_rev}` → `Plan` | 409 `stale_rev` | W |
+| `POST /v1/code/work/{id}/plan/approve` | writer (a person) | `{rev}` → `Plan` | 403 `bot_approve`, 409 `stale_rev` | W |
+| `GET /v1/code/changes/{id}/bot-sessions`, `/v1/code/work/{id}/bot-sessions` | reader | → `Session[]`, whole: what every tracking comment shows, in one answer | | R |
+| `GET /v1/code/repos/{o}/{r}/mentionable?q=` | reader | → `Mentionable[]` (people and the bots the caller may summon here, 20; the delegate picker reads it too) | | R |
+| `POST /v1/code/changes/{id}/review-requests` (existing) | unchanged | a bot reviewer now opens a session | | unchanged |
+
+### 8.4 Public and personal
+
+These aren't routed: any node reads control.db. Each needs a catalogue row.
+
+| Method and path | Who | Request → response | Action |
+| --- | --- | --- | --- |
+| `GET /v1/code/owners/{owner}/bots` | anyone: `public` bots; members also `members` ones | → `PublicBot[]` | R |
+| `GET /v1/code/owners/{owner}/bots/{handle}` | as above | → `PublicBot` | R |
+| `GET /v1/code/owners/{owner}/bots/{handle}/activity?before=` | as above; only sessions in repos the caller can read | → `PublicActivity[]` | R |
+
+`PublicBot.stats` counts only sessions in repos the caller can read, and `PublicBot.home` names
+no machine. An unknown owner or a bot the caller may not see is a 404 for anyone, anonymous
+included: rolld passes `/v1/code` to roll code (`Access::Product`), and the catalogue's rows
+above decide a scoped token.
+| `GET /v1/code/bots/inbox` | a signed-in person | → `InboxItem[]`: their Needs-you across every owner | R |
+| `GET /v1/code/bots/digest?date=2026-12-06` | a signed-in person | → `Digest` for the owners they're in | R |
+
+### 8.5 Idempotency
+
+- Every `POST` that starts work takes a `key`: messages, sessions, comments. The same `key`
+  returns the same record.
+- Inbox rows and turns are keyed by their source (`bot_inbox.key`, `bot_turns.key`), so a
+  re-run `db.write` closure inserts nothing twice.
+- Relay commands carry the turn id as their command id, so a daemon never runs one twice
+  (AGENTS.md, "Command ids are idempotency keys").
+
+### 8.6 As built (slices 1 to 11)
+
+Where the build differs from this design, both here and in `http-api.md`:
+
+- People are named by their owner name everywhere (`user`, `asked_by`, `started_by`,
+  `created_by`), never by a `usr_…` id. The operator (an open daemon) is `roll`; a session it
+  starts runs at the bot's own access (it has every right, so nothing caps it).
+- `comments.key` is stored with the comment: the same `key` from the same author returns it (200).
+- A handle may not end in `-`.
+- Editing a comment doesn't read its mentions again.
+- A turn is a run of the bot's own hidden automation (`aut_<bot>`, `source = 'bot'`: never listed,
+  streamed or in the catalog), steps `bot.prepare` and `bot.report`, which only roll may use.
+  The inbox is taken in the automations engine's round on the owner's agents node. A steer and a
+  stop wake the turn's run; `bot.report` sends them (command ids `bot_<turn>_steer_<n>`,
+  `bot_stop_<turn>`), so a home that's offline gets them when it's back.
+- The credential (§3.4) is decided by one function, `bots::credential::decide`, reading every setting
+  on every turn; `endpoint` relies on the endpoint the home has set (roll doesn't send one). The
+  credential is recorded on the turn whatever it decides (held and refused turns too), and a new
+  one or a refusal goes in the audit log (`turn.credential`, `turn.refused`).
+- `unattended: auto` with no pool and no `default_endpoint` runs on the bot's own `owner_plan` or
+  key when that's what it runs on anyway (never an asker's plan), before holding `no_unattended`:
+  the slice-5 check fixes of an `owner_plan` bot keep running. `decided_by` is then the setting
+  that named that mode. A hold with nothing to run on records `mode: null`.
+- Stops refuse with `estop` for the bot's owner, the repo's owner (a personal bot in an org) and the
+  bot's own switch; a paused bot holds (`paused`). An org's `personal_bots` off refuses a member's
+  own bot (`personal_bots_off`) and its mentions get no ack.
+- `asker_plan` asked by no person (roll's operator, a bot) is refused `asker_no_plan`, saying no
+  person asked. An asker with no plan is offered the org's key (when `asker_fallback` is set) as a
+  `credential` request; taking it queues the same ask again (key `answer:<brq>`) with the choice on
+  it. `Run on Bo's plan` uses Bo's plan for bots in the repo's owner (the org).
+- A teammate's ask holds the turn `asking` with an open `credential` request (4 hours); the answer
+  wakes the turn's run. Past the deadline the request is `expired` and the turn refused `declined`
+  with §5.6's words ("Mention a @acme bot instead": `a` for every owner name).
+- A member's plan for bots (`PUT …/bots/me`) is one of their own machines only: the private sandbox
+  for it isn't built (400 `not_your_home`). A turn on a member's plan runs on their machine (its
+  thread is in their mirror).
+- `PUT …/bots/settings` wakes the owner's held turns (and those in its repos), so a key set for
+  unattended work runs them at once. `estop` is set only through its own route.
+- Requests: an answer acts in its own write (a `credential` choice on the waiting turn, the ask
+  again on the org's key, or a question's or blocked bot's words as the session's next turn, asked
+  by whoever answered); a stop or a closed session withdraws its open ones. `needs_input` opens a
+  `question` for whoever asked (else the session's starter). `{owner}` in the answer's path is the
+  bot's owner or the session repo's. Answers in words have `answer.option: null`.
+- `GET …/bots/me` for a bot, an org's token or the operator answers an empty `MemberSetup`.
+- `GET …/bots/options` lists the owner's machines (no sandbox machines) and a sandbox when this
+  server runs them; a person's repos include those of the orgs they reach.
+- Not built: `POST …/bots/test` and `GET …/bots/test/{session}` (the proposed `BotTestRun`). A turn's
+  token, rights and audit all hang off a bot's row, and a test that saves nothing would need a
+  bot that doesn't exist; trying a bot after Make is a message in the maker's own chat with it (the
+  `test` chat kind is gone, folded into each person's chat).
+- Seats: one row per org member (and whoever asked), turns of the org's bots or in its repos;
+  `pool_accounts` is `[]` until the pool. `usd_month` sums turns' `usage.usd`.
+- Delegation (§5.3): a bot doesn't assign, and delegates only as a goal's lead (403 `cannot_summon`
+  otherwise); the assignee is a person who can read the repo; the tracking comment doesn't link the change (the
+  change links the issue). A review request names a bot as `agent:<handle>` (the repo owner's) or
+  by id. Failed checks are counted from any check source, inside the check's own write
+  (`Db::upsert_check` → `bots::ways::on_check`), not a consumer after a cursor; the `blocked`
+  request is for the session's starter.
+- Memory (§7.8): an entry is private when it names a private repo, or the bot learned it in one or
+  in a members-only bot's chat; instructions saved with the same text add no revision.
+- A sandbox home needs this server to run sandboxes; it's made the first time a turn needs it and
+  stored as the bot's home (`machine` from then on). Without a sandbox backend the turn is refused
+  with "an admin can give it a machine as its home".
+- A turn's token isn't deleted when the turn ends: its expiry moves to the end plus 10 minutes
+  (`TURN_TOKEN_GRACE_S`), so a provider's last call still lands, and it's gone a day later. Each
+  attempt at starting a turn mints one; none is reused.
+- A bot's turn hands the provider roll code's MCP server as `roll`, and a worker's (not a lead's)
+  the daemon's orchestrator server as `agents` beside it when `agents_per_turn` isn't 0 (§5.13):
+  it hands work to bots through roll code (§5.10, §5.11) and starts agents on its home through the
+  daemon, at the user's request.
+- A turn made by `POST …/sessions` or `…/messages` has the origin `chat`, whatever its subject.
+- A person's chat with a bot (§2.2, "A chat") is its own route, never a session someone opens:
+  `GET|POST …/bots/{handle}/chat`, `…/chat/stop`, `…/chat/fresh` and `…/chat/read`
+  (docs/code/http-api.md). `POST …/sessions` takes only a change or an issue (400 otherwise), and
+  `GET …/sessions` lists only work. A chat's subject is its person (`own_…`; the bot that asks, for
+  a bot's chat with another), so a person has one with each bot. The chat's page is its newest 30
+  turns (`?before=` its `older`, at most 100), the page's requests and every open one; `fresh`,
+  `read_at` and `summary` (`ChatSummary`).
+- A chat's repo is the bot's best one within the asker's rights: the repo it may write first, then
+  by name, chosen again for each turn (a person who lost a repo's access gets the next best, or
+  the turn refused `no_access`).
+- A chat's turn goes on in the conversation of the last one that ran (`bot.start` with `thread`):
+  same machine, the thread still in the mirror with the bot's provider and the repo's project, and
+  no fresh start since. Otherwise a new thread, its prompt carrying `chat_recap`: the last 6 ended
+  turns since the latest fresh start (done, failed, stopped), each asked side at most 500
+  characters and each answer 1,500. A chat's thread is titled "@bot with @person". A new
+  conversation in a chat that had one gets a branch of its own (`bot/<handle>/<chat>-<turn>`):
+  the last conversation's worktree keeps the chat's branch, and git won't check one out twice.
+- `ChatSummary.last` is the newest turn's: its report's summary once reported (`bot`), else
+  roll's words for an end without one (`roll`), else what was asked (`me` for the person's own,
+  `roll` for a schedule's or carry-on's, `asked` and `answered` with `by` for another bot's words,
+  §5.10); a stopped turn's is what was asked. `by` is null for every other line. `unread` counts ended
+  turns (done, failed, refused) and requests since the person read it: `read_at` with `read_seq`
+  (the newest turn ended then) telling a reply in the same second from one before. Writing to the
+  chat reads it; `…/chat/read` is one UPDATE and no event.
+- A chat's events go only to its person's agents stream (their own `bot_session` and `bot` with
+  their `chat`); the owner's stream gets `bot` without `chat`, so nobody else's last line or count
+  ever leaves. A client refreshes one row with `GET …/bots/{handle}` (it carries the caller's `chat`).
+- Chats from before (`bot_chats_one_per_person`, run once): every `chat` and `test` session of a
+  (bot, person) folds into the newest, the older turns ahead in order (renumbered), their requests,
+  Slack and Discord threads and schedules' `last_session` moved with them, the older rows deleted;
+  the kept one is reopened and read up to now.
+- A chat's provider thread and its agents are its person's in the org's agents mirror too
+  (`private_to`, §5.13): the relay gives them to nobody else. The machine is still the org's, and
+  a shell on it reads its disk.
+- `needs_input` ends the turn as `done` with the reason `needs_input`; the question is its answer,
+  and a `question` request.
+- `reason_text` is stored: a chat has no tracking comment, so it's where the end's words are.
+- `409 session_open` names the open session in its message (there's no field for it).
+- `live.step` is the step it's running, or null while it thinks or writes; `display` is `working`
+  only while a step runs. `log` and a step's `output` are for the owner's members. Both come from
+  the home's mirror, so they go when it forgets the run.
+- A stopped turn that didn't report gets a report: `failed`, the stop's words, and `changed` from
+  what's pushed (`commits`: the bot's own among the branch's latest 100).
+- On an open daemon a bot's token (and a turn's) is still the bot's: "everyone is admin" never
+  lifts its limits.
+- The agents stream carries `bot_session`, the whole `Session` as an admin sees it, with no
+  SSE `id:` (the newest `updated_at` wins; a reconnect reads the session again); turns ride in it.
+  With it come `bot` (the bot's record, `Bot`) and `bot_request` (each of that session's requests,
+  as an `InboxItem`), so a bot list and Needs you follow along without polling; `bot_turn` isn't a
+  kind (§9.2).
+- The webhook events (§9.1, slice 11) are two: `bot` (`session.opened`, `turn.queued`,
+  `turn.started`, `turn.held`, `turn.finished`, `session.stopped`, `session.ended`; payload
+  `{action, bot: PublicBot, session: SessionSummary, turn: Turn | null}`) and `bot_request`
+  (`opened`, `answered`, `expired`, `withdrawn`; `{action, bot, session, request: BotRequest}`),
+  to the session's repo's webhooks and its `/events` feed. The outbox row names the action and its
+  ids; the payload is read once the write committed. A chat's words never go out: every repo
+  hears that a chat ran, not what was said. A session in no repo (none left)
+  makes none. A deleted bot's sessions end with it and say nothing (its record is gone).
+- Limits (slice 8, `bots::limits`), checked in `bot.prepare` after the credential: `plan_busy`
+  counts other sessions' live turns (dispatching to stopping) whose recorded credential names the
+  same plan (`plan_of` and provider), and a plan turn's end wakes the turns held on it; `plan_paced`
+  reads the home's `usage_limits` as the relay last saved them (a window whose reset has passed
+  counts for nothing) and looks again at the reset (at most an hour later); the turns cap (§7.5)
+  comes before the budget, so a capped turn reserves nothing; the goal's budget comes first (slice 10) and
+  the pool's fallback key has its own cap (slice 9). Spent is this month's (UTC) `usage.usd` plus
+  unlapsed reservations; a reservation lapses `turn_minutes` plus 10 minutes after it's made or
+  renewed (renewed while the turn runs, when under 10 minutes are left). A turn held on its budget
+  looks again every 10 minutes, and at once when the bot is edited.
+- `usage` is written while the turn runs: `tokens` is input plus output, `minutes` rounds up from
+  its start, `usd` is the provider's reported cost on a key and null on a plan; it also keeps
+  `input`, `output` and `cache_read` for `BotUsage` (`GET …/bots/{handle}/usage`, built), which counts
+  the turns that started. A turn held on its budget opens no `budget` request (§6.6 holds it; no
+  request is specified).
+- `bot.prepare` waits up to 8 days (a weekly window, a budget); past that the turn fails visibly.
+- A turn past `turn_minutes` is interrupted as a stop is, and ends `stopped` with the reason
+  `turn_minutes` and §7.4's words.
+- An emergency stop is stored on the bot (`bots.estop`) or the owner's settings (`estop`,
+  `estop_by`, `estop_at`); turning one on stops each open session it covers in the same write
+  (§5.9's stop, `stopped_by` the person who pulled it), the owner's covering its bots and any bot
+  in its repos. Pause and resume set the bot's `state`; resuming wakes its held turns. All four
+  are in the audit log (`estop.on`, `estop.off`, `paused`, `resumed`). The CLI's `roll code bot
+  estop` takes `owner/handle` for a bot or `owner` for all of an owner's bots.
+- The pool (slice 9):
+  - The proxy is the binary `[pool] proxy` names in the host's `config.toml` (with an optional
+    `sha256` pin, `version`, `port`, `listen` and the `url` the org's other machines reach it
+    at): roll never downloads, builds or installs it. A machine without `[pool]` refuses
+    `pool.setup`; a sandbox host is refused (400 `pool_sandbox`) until an image carries the proxy.
+  - It runs as the daemon's own user, not a separate `pool` user (the daemon has no root); its
+    directory is 0700 and its config 0600, under the daemon's home.
+  - The daemon's commands are `pool.setup`, `pool.settings`, `pool.status`, `pool.signin.start`,
+    `pool.signin.finish`, `pool.signin.status`, `pool.signin.cancel`, `pool.account.set` (switch,
+    order and cap in one: §6.3's `pool.account.enable` and `pool.account.order` merged),
+    `pool.account.remove`, `pool.client` and `pool.client.revoke` (in place of `pool.keys`),
+    `pool.cooldown.reset` and `pool.remove`. The relay's commands route refuses every one (403).
+  - `pool.settings` changes only the routing (`PUT /config/routing/strategy`), never the whole
+    config.
+  - A pool turn's client key goes in `bot.start.pool` (sealed to the turn's home with
+    `roll-pool-client:<client>`), never as the home's endpoint, so a member's machine doesn't keep
+    the pool as its own endpoint; the session's provider gets the pool's address and that key in
+    place of the machine's endpoints.
+  - Which account served a turn isn't known to roll (`pool_account: null`); `requests_today` is
+    null; the proxy's usage by client key isn't read.
+  - `Pool.error` says why the host couldn't be reached or set up.
+  - `pool_for: bots_and_members` is refused (400 `pool_for`) until members' own agents can use
+    the pool (slice 9b, not built).
+  - A deleted pool's notice is the automations' `Notice` (kept in `automation_notices`, and
+    `notice` on the stream): one on the org's, which only its admins read, and one on each member's
+    own whose account was in it. Members with no account in it aren't told. An account without
+    quota signals isn't moved to the end of the routing order.
+- Leads (slice 10):
+  - Any bot with `can_lead` is a lead in every turn: no project, no branch (`bot.start.lead`, the
+    daemon gives it an empty folder under `<home>/leads`), and `lead_no_code` (403) on changes,
+    file writes, git grants (clones, publishes, pulls) and pushes (`BotCaller::may_push`). It
+    isn't decided per turn origin.
+  - `bot.start.project` is optional (a lead's has none).
+  - `bot_goals` keeps `swept_at` (when the sweep last looked) and `updated_at`, not `quiet_since`:
+    a child's quiet time is read from its issue and its sessions; `work_plans` keeps
+    `changes_asked` (the last "Ask for changes" on that revision).
+  - `work_blockers` keeps every row; a blocker is open while its issue isn't `done` or `closed`
+    (the issue's state, which a landing sets, not the stricter "done" below).
+  - Approving reserves the plan's `budget_usd` whenever it's set (not only when a child runs on a
+    key), for 31 days, as a row with `turn_id` `goal:<work>`; a goal turn's own reservation
+    carries `goal_id`.
+  - A child's "done" (§5.7, 7) is computed, never stored: a landed change of the child with a
+    `landed` queue entry; each required check's newest commit status at the landed head is
+    `success` (with none, the change's own report when it landed as its head); and the newest
+    non-dismissed review by roll or by a bot that has no session on the child or its change
+    isn't `request_changes`. People's reviews don't count toward it (a bot's change needs a
+    person's approval to land anyway).
+  - The sweep runs in the automations round (an owner is due when a goal is `approved` or
+    `running` and its `swept_at` is 5 minutes old); `Code::bots_sweep` runs it now. When the lead
+    has a turn coming, the fingerprint moves on and no second turn is queued. Its message is
+    roll's line per child; issues' titles are marked as data and the turn is unattended.
+  - The plan request's `revise` answer queues the lead's turn with the person's words; `approve`
+    is the approve route. A plan request's answerer must write the repo (403 `not_a_writer`).
+  - Hand-outs are counted as the sessions opened on an issue; the 4th answers 429 `cap` and opens a
+    `blocked` request for the goal's approver.
+  - `PATCH /work/{id}` takes `parent_id` and `acceptance`, and `WorkItem` answers them (and
+    `linked`: its changes by number, title and state). `WorkRef` adds `outside` (MCP's lockdown).
+  - `GoalChild` adds `done`; `digest` (the goal's and each child's) is roll's own words, not the
+    lead's.
+- A plan's limit during a run (§5.8, 2) is on the wire as the daemon's `Run.limit`
+  (`{resets_at?}`, set when the CLI's own rate-limit rejection ends the turn: Claude Code's
+  `rate_limit_event` that blocks, or a 429 result; Muse's quota error). Codex's limit isn't on it:
+  no recorded transcript shows how its app server reports one. The turn ends `failed`/`plan_limit`
+  (`pool_limited` on the pool) and its continuation is queued in the same write, held until the
+  reset (an hour on when nothing said when); a third limit in a row closes the session like any
+  failure. The "Continue on key" offer isn't built.
+- The comments' 429 (`too_many_comments`) is an author's 11th comment on one subject within a
+  minute, counted in the post's own write; tracking comments don't count, and a repeated `key`
+  still answers its comment.
+- Leads, the rest of §5.7:
+  - The goal's tracking comment is its living status: a card on top (`**Goal #40** · plan v2,
+    approved by @ana · 1 of 3 done · …`, then the plan's children before there are issues, each
+    issue's roll-written line after), a `---`, and the lead's turn line under it. Plan writes,
+    approvals and asks for changes redraw it in their write; the sweep redraws it every pass. Turn
+    updates replace only what's under the line.
+  - At the last landing (every child done) the sweep checks each of the goal's criteria that
+    names a `check` against the newest commit status at the last landed head (or the change's own
+    report when it landed as its head), and tells the lead "met"/"not met" in its turn's message;
+    the result is part of the fingerprint, so a check turning green there wakes the lead again. The
+    other criteria stay the lead's to judge from the reviews; nothing is closed by roll.
+  - The per-goal cap is the lead's `budget.goal_children` (1 to 200, 30 when unset), an admin's
+    setting, read on every child and every plan write.
+  - The digest is `GET /v1/code/bots/digest?date=` (a person's day in UTC, not the owner's `tz`),
+    with `needs` counting only requests for a named person. The feed item at `digest_hour` isn't
+    built: there's no feed for it to go to.
+- Not built yet: the avatar upload, the test run, and members' own agents on the pool (slice 9b).
+- Scheduled asks (slice 11, §5.1) are records of their own (`bot_schedules`), each with a hidden
+  automation (`aut_bsc_…`, source `bot`) whose schedule trigger is the automations engine's own cron
+  and whose one step (`bot.ask`) opens the run: no second scheduler. `Bot.schedule` (working hours)
+  is dropped: a bot takes work whenever it's asked, and pausing it is `…/pause`.
+  - Each run (a firing, or Run now) is one unattended turn in the maker's chat with the bot
+    (`origin: "schedule"`, `asked_by: null`), after the turns before it, its principal the
+    schedule's maker: the person who set it up or last edited it (an editor becomes its maker).
+    Run now answers the `Turn`; `last.session` is the chat. A schedule is a person's to make: an
+    org's token, the operator and a bot get 403.
+  - Every run checks its maker at their rights now (`Code::manages` on the bot's owner). When they
+    can no longer manage the bot, the schedule turns itself off, `ScheduledAsk.note` says why, the
+    audit log has `schedule.off`, and Run now answers 409 `schedule_off`; an admin turning it back
+    on (as themselves) clears the note.
+  - Two firings under 15 minutes apart are refused (`too_often`), and a bot has at most 20.
+  - The turn's prompt says who set it up and that nobody is waiting on a reply; its message is the
+    maker's words (they could summon the bot), not untrusted data.
+- The mention list (`GET /v1/code/repos/{o}/{r}/mentionable`, §10.2, 12) answers bots only where
+  the caller's mention would start their work (a comment's own rule), so a reader learns no bot
+  from it; the repo's owner's bots come first, then the caller's own (`owner/handle`). People are
+  the repo's owner (a person) or the org's members the caller may see; a person's `avatar` is null
+  (the dashboard draws their dot field). `hold` is an emergency stop, a paused or stopped bot, or
+  the words of its oldest held turn.
+- `Bot.waiting` is its oldest held turn's `{reason, text, resume_at}` (null when none is held).
+- Slack and Discord (slice 11, docs/code/chatops.md "Asking a bot") don't go through an
+  automation: a mention naming a bot of the install's owner is a message in the member's chat
+  with it (`POST …/chat`) as their linked roll account (`Code::as_person`, rolld's gate with
+  `ActAsPerson`), so the asker is that person, at their rights now, and an unlinked member gets the
+  account link. The thread is bound (`chat_bot_threads`) and each turn asked from it remembers it
+  (`bot_turns.chat_thread`); Slack replies there are messages in the replier's own chat; each such
+  turn's report is queued as a chat action, for its own thread, in the write that ends it, and
+  links to the bot's page. Discord's bot sees no messages, so
+  a Discord thread takes no replies. A mention naming no bot stays the `mention` trigger's.
+- Rollie, roll's Slack app, is a Slack agent (docs/code/chatops.md, "Rollie"): its own
+  conversations (the DM with the app) are the same chat as the person, without a mention. A turn
+  asked there isn't reported as a message: its follower (`slack.agent_follow`, a chat action keyed
+  by the turn) streams the run's words and steps into the conversation, posts its requests as
+  cards, sets Slack's status (`processing`, `suspended`, `active`) and ends with the report. Slack's
+  stop button is `POST …/chat/stop` as the person.
+- Webhooks in (slice 11, §5.1) aren't built: an automation's `created_by` is a display identity,
+  not a person's owner id, and editing one doesn't change it, so a webhook turn has no maker to cap
+  it by now. It needs the automation to record its last editor as a person (as a scheduled ask
+  does) and a user-facing `bot.ask` step reading it, a change to the automations engine's records.
+- From the dashboard's first run against a real server:
+  - A bot's turn clones another owner's repo onto a person's machine only when that person is the
+    turn's asker (on their own plan) or the personal bot's own person, and they can read the repo
+    now (`persons_machine` in `agents/code.rs`): an agent grant is otherwise for the machine's own
+    owner's repos.
+  - A stopped session's `display` is `stopped` (it was `done`); a stopped held or queued turn's
+    `reason_text` is "Stopped by @name." and its `resume_at` is cleared.
+  - Public activity and stats count only changes and work items, never chats.
+  - A budget that doesn't fit says what's left ("doesn't fit in what's left of …: $0.00"), never
+    that money was spent. `usd_month` is never `-0`.
+  - A chat's subject `title` is "Chat" (and its `id` null), so a person's words never leave roll.
+  - `SessionSummary.held` is the session's oldest held turn (`{reason, text, resume_at}`).
+  - Reviewers that are a bot of the repo's owner carry `bot: {id, handle}`. Audit rows carry
+    `bot` (`@handle` or null), and an `access` row's repos are full names.
+  - Texts never carry a clock time (the dashboard shows `resume_at` in the reader's zone). Who can
+    fix something is named: "@ana" for a person's own bots, "an admin" for an org's; never "you",
+    since everyone who can see a session reads its texts.
+  - A sandbox home's size is one of the server's sandbox sizes (`GET …/sandboxes`), the first when
+    none is named; `small`/`medium`/`large` are gone. `…/bots/options` lists the CLIs the sandbox
+    image carries (`claude`, `codex`) with `auth: "missing"` and no models.
+- From the second run against a real server:
+  - The automation engine (bots' turns among them) starts only once rolld has plugged in the orgs a
+    person reaches, the gate and secrets (`Code::defer_automations`, then `release_automations`).
+    Started earlier, a held turn looked at during startup read its asker's org rights as none and
+    was refused `no_access` for good (a lead's waiting issue on clsx was).
+  - An issue reaching done or closed wakes at once the turns held waiting for it (`blocked_by`);
+    before, only the sweep or the held turn's next look (30 s) did.
+  - `asker_no_plan` reads "@bo has no plan set up for @rev to run on in acme: they can set one up in
+    Settings → Bots → You (about 2 minutes)[, or run this one on the org's key 'K']." Plain text,
+    naming the asker. `no_access` says which side lacks it: the bot ("An admin can give @rev access
+    to it in its settings") or the asker ("@ana needs access to it first: an admin of acme can give
+    it"). The daily cap says "…or when a person asks it."
+  - A session whose last turn was refused reads `blocked` when a person can fix the reason, `stopped`
+    when a person decided, else `failed` (§2.3).
+  - A lead's plan request says "2 issues" ("1 issue"), and every text people read says issue, not
+    child (the field names stay `children`).
+  - Words alone to a `credential` request: 400 `bad_option`, "Words can't answer this: whose plan
+    pays is one of its answers ("Run on mine", "Decline")."
+  - The fake providers (`ROLL_AGENT_FAKE=1`) script a bot's turn from what was asked:
+    `roll:long <steps> <ms>` (a plan, then read, search, edit, test and text steps), `roll:ask` (a
+    question with two choices, halfway) and `roll:limit <seconds>` (the plan's limit at the end).
+    `fake` and `echo` steer natively, so a steer reaches a running turn.
+- From the first live run (the dashboard on a real rolld, the fake provider's scripted turns):
+  - A request the provider opens on the bot's thread (an approval, a question) is a request of the
+    session, so a bot working at night is seen. `bot.report` opens its row the first pass it sees it
+    pending in the mirror (key `thread:<req_…>`, `payload.data` `{for: "thread", request, machine,
+    thread, type}`), for the turn's asker when a person asked, else any writer of the repo (a
+    question with no named person); `bot_request` events, Needs you and `waiting_for` follow as for
+    any other. Its kind is `approval` (options the provider's decisions: `accept` "Approve",
+    `accept_for_session` "Approve for this session", `decline` "Deny", `cancel` "Deny and stop") or
+    `question` (one question: its choices as `o0`, `o1`…, or words; several: listed in the body and
+    answered in words, each). `BotRequest.thread_request` is the thread request's id.
+  - Answering it through `POST …/bots/requests/{id}/answer` sends `request.respond` to the turn's
+    home, as the person who answered (the daemon's `resolved_by`), with the command id
+    `bot_answer_<brq>_<hash of who and what>`, so the same answer again runs once. The row is
+    answered only once the daemon took it; an offline home gets nothing (503 `home_offline`, the
+    request stays open and roll doesn't retry it on its own: the person answers again), a timeout
+    is 503 `not_sent`.
+  - Answered anywhere else (the canvas, the session screen, a Slack or Discord card), the next
+    `bot.report` pass (the thread's records wake it) closes the row as `answered`, with who and
+    what the daemon recorded; one cancelled on the thread is `withdrawn`, and so is one still open
+    when its turn ends. A stop or a closed session withdraws them like any other.
+  - `SessionSummary.halted` is `{state, reason, text}` of the newest turn when no turn is under
+    way and that one was refused, failed or stopped (null otherwise), so a row can say what to do.
+  - A plan is named in one place (`limits::plan_name`): "@ana's Claude plan", the provider being its
+    id capitalized, never the home's display name for the CLI ("Claude Code", "Fake fake"), which
+    named the program twice over. The busy, paced and limit texts all use it.
+  - The turn that carries on after a plan's limit has the origin `carry_on`, the ended turn's asker,
+    principal, attended and model: the same rights and plan. Its message is roll's own (never
+    fenced as data), and its prompt says why it runs; an answer to its question queues the
+    session's ask again with the origin of the newest turn that isn't a carry-on.
+  - A turn's `reason_text` is its own words, not the tracking comment's: null for a plain done (its
+    time is `ended_at − started_at`), "It needs an answer to go on." for `needs_input`, "It reported
+    that it couldn't finish." for a reported failure. The tracking comment keeps "Done in 1s. Its
+    answer is below."
+  - `Session.log` is `Session.logs`: a `WorkLog` for each of the session's latest 10 turns that ran,
+    newest first, each from its own run in the mirror (its home's), with the same limits (its last
+    50 steps, an output's last 16 KiB); members only, `[]` for anyone else.
+- `GET …/comments` has no MCP tool yet (`no-tool.txt`); `comment_change`, `comment_work`,
+  `list_bots`, `bot_session`, `ask_bot`, `message_bot`, `stop_bot_session`, `report`,
+  `delegate_work`, `set_work_blockers` and `update_work_plan` are tools; the plan's and the
+  goal's reads aren't (`no-tool.txt`).
+
+---
+
+## 9. Events, MCP tools, the access catalogue
+
+### 9.1 Webhook events
+
+Two events join `EVENTS` (`crates/code-control/src/webhooks.rs:91`). Both are promised in
+their own transaction (`webhooks::Promises`) and emitted with `Code::emit_kept`.
+
+| Event | Actions | Payload |
+| --- | --- | --- |
+| `comment` | `created`, `edited`, `deleted` | `{comment: Comment, subject: {kind, id, repo}}` |
+| `bot` | `session.opened`, `turn.queued`, `turn.started`, `turn.held`, `turn.finished`, `request.opened`, `request.answered`, `session.stopped`, `session.ended` | `{bot: PublicBot, session: SessionSummary, turn?: Turn, request?: BotRequest}` without `message` text for repos the hook's receiver can't read |
+
+### 9.2 The agents stream (SSE)
+
+The owner's agents stream gains three record kinds, upserted by id with the newest `seq`
+winning, like every mirror record: `bot_session`, `bot_turn` and `bot_request`. The dashboard's
+`agents-api.ts` stream reader handles them in `bots-api.ts` (§10.6).
+
+### 9.3 MCP tools
+
+These are roll code's MCP tools (`crates/code-control/src/mcp.rs:508` `ROUTES`), one route
+each. A land or a refused turn is a result, not an error.
+
+| Tool | Route | Used by |
+| --- | --- | --- |
+| `list_bots` | `GET /v1/code/agents/{owner}/bots` | people's agents, bots |
+| `ask_bot` | `POST /v1/code/agents/{owner}/bots/{handle}/sessions` | people's agents; bots in the target's `allow` |
+| `message_bot` | `POST …/sessions/{id}/messages` | as above |
+| `bot_session` | `GET …/sessions/{id}` | as above |
+| `stop_bot_session` | `POST …/sessions/{id}/stop` | as above |
+| `comment_change` | `POST /v1/code/changes/{id}/comments` | bots, people's agents |
+| `comment_work` | `POST /v1/code/work/{id}/comments` | as above |
+| `delegate_work` | `PATCH /v1/code/work/{id}` (`delegate`) | leads, people's agents |
+| `set_work_blockers` | `PUT /v1/code/work/{id}/blockers` | leads |
+| `update_work_plan` | `PUT /v1/code/work/{id}/plan` | leads |
+| `remember` | `POST …/bots/{handle}/memory` | bots |
+| `bot_chat`, `chat_bot` | `GET`, `POST …/bots/{handle}/chat` | people's agents |
+| `message_teammate`, `teammate_replies` | `POST`, `GET …/bots/{handle}/exchanges` | bots (§5.10) |
+| `make_bot`, `change_bot`, `delete_bot` | `POST …/bots`, `PATCH`, `DELETE …/bots/{handle}` | bots within their person's rights (§4.4), admins' agents |
+| `set_bot_access`, `set_bot_instructions` | `PUT …/bots/{handle}/access`, `…/instructions` | as above (access is the person's yes) |
+| `pause_bot`, `resume_bot` | `POST …/bots/{handle}/pause`, `…/resume` | as above |
+| `list_routines`, `make_routine`, `change_routine`, `remove_routine` | `GET`, `POST …/schedules`, `PATCH`, `DELETE …/schedules/{id}` | bots for their person (§5.12), admins' agents |
+| `report` | `POST …/sessions/{id}/report` | bots (the terminal call, §7.6) |
+
+The existing `create_work`, `request_review`, `comment` and `claim_work` stay as they are.
+
+There's no tool for these routes, and each gets a line in `no-tool.txt` saying why:
+- **a person's call**: settings, `bots/me`, the emergency stops, answering a request, approving a
+  plan, undoing what a bot did;
+- **a credential's**: the pool's routes;
+- **an admin view**: seats, audit;
+- **binary**: the avatar upload.
+
+### 9.4 The access catalogue
+
+| Rows | Product | Action | Resource |
+| --- | --- | --- | --- |
+| §8.1 reads | agents | R | `owner` from the path |
+| bot create, edit, delete, avatar, instructions, memory edit/delete, access, audit, pause/resume, settings, seats | agents | ADMIN | `owner` |
+| memory add, sessions, messages, stop, report, request answer, estop on, `bots/me` | agents | W | `owner` |
+| the pool's reads; sign-ins, accounts (member fields) | agents | R / W | `owner` |
+| `POST/PATCH/DELETE …/bots/pool`, account admin fields | agents | ADMIN | `owner` |
+| comments, blockers, plan, plan approve, bot-sessions, mentionable | code | R / W by method, through the existing prefix rows | the repo |
+| public bots, activity, inbox, digest | code | R | `owner`, or none (inbox and digest: the caller's own) |
+
+`rolld/tests/auth.rs` fails until every one of these has its row. Run it with `pnpm test:code`
+(AGENTS.md, "Access and MCP").
+
+---
+
+## 10. The dashboard
+
+The public pages (a bot's profile, the Bots tab, comments on changes and issues) follow the
+dashboard's rules: monochrome, hairlines, flat panels, accent only for busy and active states.
+What floats is `pop`. The agents surface and the dashboard's frame (the sidebar's Bots section,
+the teammate panel and its expanded pages under `/app/bots/…`, the agents popup) follow
+`docs/code/agents-design.md`.
+
+Everywhere:
+- no orange, no decorative gradients,
+- Geist Mono for handles, ids, timers and numbers,
+- lucide icons at 14–16px with a 1.5 stroke.
+
+### 10.1 The bot avatar
+
+A person is round and an org is a rounded square (`components/repo/avatar.tsx`, `Portrait`;
+`rounded-[24%]` for orgs), both a field of dots. **A bot is a face in a hexagon** (pointy at the
+top and bottom, vertical sides), drawn by `BotAvatar`, so "that's a bot" never rests on the
+outline alone:
+- The generated face (`lib/bot-face.ts` `botFace`) is drawn from the seed (the bot, or its chosen
+  `avatar.seed`), in a fixed order so a face never changes when a part is added:
+  - its build, a shade of the ink over part of the hexagon (at every size): bare, a screen its
+    eyes sit on, a band across them, a cap or a jaw,
+  - eyes: round, tall, wide, square, small, sleepy (lids), a visor bar, or one big eye; their
+    spacing and height,
+  - its top (from 20px): an antenna, a notch, a seam, a bar, ears at its sides, or nothing,
+  - a mouth (from 20px, heavier below 32): a line, a smile, an "o", a grill, dots, or none,
+  - brows (from 36px): flat, tilted or high; cheeks (from 40px).
+  The four (build, eyes, top, mouth: `faceKey`) are what tell two bots apart at 24px without
+  their colour; a picker's faces (`faceSeeds`) differ in them from each other and from the
+  owner's bots. Two features always read as a face at 16px. It stays a calm face in a hexagon:
+  no mascot, no expression beyond what the state gives it.
+- An uploaded image is clipped to the same hexagon, and is the face: it moves with the head.
+
+**Colour.** A bot's head has a colour (`avatar.color`, one of `blue`, `sky`, `teal`, `green`,
+`lime`, `yellow`, `red`, `pink`, `violet`, `slate`; never orange), so two bots side by side never
+look alike:
+- The colours are one family: tokens `--bot-<name>` (the fill) and `--bot-<name>-ink` (the
+  features) in `globals.css`, one lightness for all of them (as the languages'), redefined for
+  light mode, so the features keep their contrast on every one. The fill is flat, with one shade
+  of the same hue low in the hexagon.
+- `null` leaves it to the dashboard (`lib/bot-color.ts`): a bot gets the first colour its owner's
+  bots don't already have, in the order they were made, starting from its seed's, so neighbours
+  in a list differ; anyone else's bot gets its seed's colour.
+- It says which bot, nothing else. Outward it's used sparingly: the head itself, a faint tint
+  behind its sidebar row on hover and while its panel is open, and a hint in the panel's header.
+  Never text, a button or a state. The ring around the head stays the accent, muted or danger,
+  with a gap so it reads on a blue or red head; a failed head also shuts its eyes and dims, so a
+  red bot is never read as failed.
+
+**The living head.** A bot looks like a teammate at the next desk who is visibly doing
+something, readable from the corner of an eye at sidebar size. The head (the hexagon and
+everything in it) moves as one body, with depth: turning, the outline moves a little and
+narrows, the features move further, the eyes further still. It tilts (a few degrees: the outline
+at most 2.5°, inside the ring's gap, and the face the rest), turns, nods, bobs and leans (a
+percent or two of the size). Small amplitudes, never a mascot.
+
+| State | What the head does |
+| --- | --- |
+| Idle, Done | almost still: a blink every few seconds, a rare glance, the slightest breathing from 64px; a pointer that comes near turns the head a little toward it (`look`, on from 96px: wherever it is). Done arriving from busy: one nod |
+| Thinking | head tilted to its side, eyes up and away, a slow sway (2.4 s); now and then it looks the other way |
+| Working | by `activity` (`activityOf(live.step)`, `lib/bot-activity.ts`): **reading** (read, web, review) the eyes run along a line and drop to the next, the head following; **searching** left, right, back; **editing** eyes down, small steady nods; **running** (command, test, push) leans in and watches, a small wait-bob; **writing** (comment, its report; or `activity="writing"` while it thinks) head up, the mouth's dots or dash move quietly. A plan or nothing known: the eyes go side to side |
+| Needs you | turns to face the pointer (else straight out), tilts its head, one small nod as it starts asking; then waits, looking at you |
+| On hold | head a little down, eyes half shut, slow breathing (3.6 s, from 40px) |
+| Failed | one small shake when it happens, then eyes shut, head down |
+| Stopped | still |
+| Asleep (off) | head down, eyes shut, slow breathing (from 40px), dimmed |
+
+- Entering a state is a movement: critically damped springs (no overshoot), the head round in
+  about 300ms. Leaving a loop finishes the gesture it's in (a line, a nod) when that ends within
+  0.45 s. One-off gestures (nod, shake) and blinks play only when the state changes on screen.
+- Each bot's seed gives it a temperament (`temperament`): its tempo, its place in every loop,
+  the side it tilts to, how much it tilts, nods and sways, so a list never moves in unison.
+- Sizes: below 20px only the eyes move (travel and lids) and the state is the dot; from 20px
+  the head moves and blinks; glances from 24px; the slow breathing of a still state from 40px;
+  at rest from 64px. Under 32px the head moves twice as far, the features and eyes half again as
+  far, and the blink is longer, so a working bot reads as busy at 28px (still no overshoot).
+- Reduced motion: nothing moves, and the pose still says the state (tilted and looking up for
+  Thinking, eyes down for editing, facing out and tilted for Needs you, head down and lids half
+  shut for On hold, shut for Failed and asleep). The server draws the same rest pose, so the
+  first paint matches hydration.
+- Cost: no CSS animation; `lib/bot-head.ts` runs every avatar on one `requestAnimationFrame`
+  ticker and writes SVG `transform`s only when they change. A head that has settled with
+  nothing to do leaves the loop; when none moves there are no frames, only one timer for the next
+  blink. Offscreen (one shared IntersectionObserver) and in a hidden tab, nothing runs. Measured
+  in headless Chrome: 20 avatars at 24px in a sidebar, 0.1–0.27ms of script and 0.15–0.42ms of
+  style and layout a frame; 100, at most 0.33ms and 0.92ms.
+- The ring and the dot are the frame: they never move with the head.
+- The pose model is `lib/bot-motion.ts` (pure); the ticker and springs are `lib/bot-head.ts`.
+
+- From 24px up, the bot's display state is a 1.5px ring around the hexagon: accent while
+  Working, muted while Blocked, danger when Failed, none when Done.
+- Below 24px it's a 6px dot at the lower right.
+- The word "bot" always appears next to its name as a hairline chip (`BotChip`), so the shape is
+  never the only signal.
+
+### 10.2 Screens
+
+Bots live beside the work, not on a page of their own: a section of the dashboard's sidebar
+(screen A) and a teammate panel docked at the right of every page (screen B). There's no list of
+bots page; the addresses under `/app/bots/…` are the panel expanded to the window.
+
+**A. The sidebar's Bots section** (`components/bots/sidebar-bots.tsx`, on every dashboard page,
+below Projects; the phone's drawer has it too)
+- A messenger's roster: one row per bot the viewer works with (theirs and their orgs'): the
+  living head at 28px (`BotAvatar` with its state and `activity`, "writing" while the answer
+  streams, asleep when off or paused), the name, the time of the viewer's chat's last line at the
+  right (muted, mono; a clock while it works), and one line (`rosterLine`, `lib/bots-team.ts`):
+  what it's doing while it works ("Reading src/lib.rs", "Asks: Keep going with the rest?"), else
+  why it can't run ("Paused."), else the chat's last line ("You: …" for the viewer's own), else
+  its role when they've never written. Unread replies put a count in the accent and brighten the
+  name; they clear as the chat is read. No "bot" chip inside the section. Its colour tints the
+  row faintly on hover (7%) and while its panel is open (11%).
+- Right-click or the row's hover **…** opens a `pop` menu: Open, Profile, Start fresh, and Pause
+  or Resume for whoever may.
+- The row model is `teamRow` (`lib/bots-team.ts`, pure): a question waiting on the viewer
+  first, then working, on hold, idle, off (stopped or paused); newest chat first within each,
+  then by name. A row that changes place slides there (220 ms, FLIP); its line crossfades (150 ms).
+- The header's count is only what waits on the viewer; **Needs you** sits at the top while there
+  is any and folds away (200 ms) when the last one is answered. **+** opens New bot (screen 3).
+- The first eight rows show; **Show all N** opens the rest in place.
+- A manager's team sits under it (`groupTeams`, `lib/bot-together.ts`: each report after its
+  manager, indented 14px with a hairline guide, in the order the rows sort), with the team's
+  size in mono after its name and a chevron in the gutter that folds it away (kept per browser,
+  `roll.bots.folded`). A bot that just joined the roster slides in (200 ms; none under reduced
+  motion).
+- Hovering a row (300 ms; focus at once; not on touch) shows a `pop` card: its head, its name,
+  what it's doing (else its role), what it's on, the plan around its current item, and **Stop**
+  while it works. Nothing else.
+- A row is a link to the bot's expanded address; a plain click opens the panel instead.
+- It follows the bots live through the owners' one stream each (`useTeamFollow`, held at the
+  document's root so a page change never drops them), reading again only while a stream is down;
+  Needs you stops its own poll while they're live.
+
+**B. The teammate panel** (`components/bots/teammate-host.tsx`, `teammate-panel.tsx`,
+`teammate.tsx`; its store `lib/bots-panel.ts`)
+- A floating sheet at the window's right edge (460 px, a hairline and top highlight, `bg-sheet`),
+  sliding in over 260 ms on the drawer curve. The page makes room for it where it keeps about
+  700 px (the dashboard from 1400 px, a public page from 1200 px); narrower, it floats over the
+  page; on a phone it's the whole screen. Escape or × closes it; focus goes in as it opens and
+  back where it came from as it closes.
+- It belongs to the document, not a page: it stays open on the same bot while the viewer moves
+  around (Home, a project, a repo or pull request page for someone signed in), and the tab
+  remembers it across a reload.
+- **It's one conversation**, the viewer's one chat with the bot (`Messenger` in `teammate.tsx`,
+  `useChat` in `use-chat.ts`): no list of chats, no history, no test chat. The header is one
+  line: the head (it opens the profile), the name and the "bot" chip, a state line (what it's
+  doing and its clock, else its role), the model chip (a picker of its computer's models for
+  whoever may change it, named as the machine names them), **…** and Shrink or ×. A faint wash of
+  its colour sits behind the header.
+- The body is the transcript (`ChatTranscript`, `components/bots/chat.tsx`: one component per
+  kind of line, so a new kind is one entry in `LINES`), at the foot like a messenger's, in a
+  column about 760px wide:
+  - the person's words in a bubble, the bot's reply beside its head; a routine's turn as roll's
+    quiet line with its schedule ("Every weekday at 9:00 · …"), a carry-on and "Started fresh ·
+    14:06" quiet too; a day line where the day changes,
+  - bots together (`components/bots/chat-together.tsx`, read by `lib/bot-together.ts`): what a
+    turn sent another bot is a line under its reply ("Asked/Handed to/Told @fixer", its head,
+    the message on one line that opens, a live state while it waits, then the answer folded under
+    it, or Stalled or Didn't answer); the name opens the viewer's chat with that bot at the
+    answering turn (`#turn-<id>`, scrolled to and washed once). In the receiver's chat another
+    bot's message reads "@rev asked" with @rev's head, never as the person's words; the answers
+    coming back read "@fixer answered", quietly,
+  - what a turn changed (`Turn.actions`) as quiet receipts with **Undo** (then "Undone"; a 409
+    `undone` reads the chat again); a made bot's receipt has its head and opens it,
+  - a bot's change that needs the person (§4.4, deleting a bot, its access, leading) as a card:
+    "@lead wants to delete @ivy", the target's head, one line of what changes, Approve and
+    Decline; it's in Needs you too,
+  - the agents a working turn started as a strip under its plan (title, a state glyph, the
+    running ones pulsing calmly, "Open on the canvas"); after the turn, "2 agents ran",
+  - roll's lines about a manager's goal (`progress`) as a card naming the goal and its issues,
+    each `#n` a link; the header's state line says the goal's progress,
+  - a failed turn's line is quiet, with a danger glyph,
+  - older turns load as the reader scrolls up, keeping their place; the chat opens at its end,
+  - working: its plan and live steps; a request: its card (`RequestChoices`, the one card
+    everywhere),
+  - empty: a greeting at the foot ("Hi, I'm Rev." and its role) with three suggestions that fill
+    the composer, not a recorded message,
+  - the composer, a pill ("Message Rev"), with at most one hint line ("Sent. It reads it after
+    this step.") and Stop while it works.
+- Open and shown (the tab visible), the chat is marked read (`POST …/chat/read`); the roster's
+  count goes at once, since reading sends no event.
+- Its work elsewhere is one slim line under the header ("Working on #12 · PR #40", each a link to
+  that session's page); **Work** in **…** lists it.
+- **Can't run** (`lib/bot-blocker.ts`, pure): the state line says why in one plain sentence, with
+  the one thing that fixes it in the accent: "Paused." **Resume** · "Stopped. It takes no work
+  until it's turned back on." **Turn back on** · "Nothing is set up to run it yet." **Set up a
+  computer** · "Its computer, studio, is offline." **Change** · "Claude isn't signed in on
+  studio." · on hold: the reason, counting down. A bot that can run says nothing there.
+- **…** (`pop`): Profile, Start fresh (a marker: the next turn starts a new provider
+  conversation; the transcript keeps everything above a quiet "Started fresh" line), Work, Pause
+  or Resume, Open full view (in the panel), then Delete.
+- **The profile** slides one sheet in from the right (240 ms, the drawer curve; over the chat in
+  the panel and on narrow windows, beside it from 1280px; `components/bots/bot-settings.tsx`):
+  the head large and alive, the name edited in place, its handle and the "bot" chip, what it
+  does in one line, its look (faces as real heads, the ten colours), all applied at once with a
+  quiet "Saved · Undo". Then groups folded to one line each with their current value, one open
+  at a time: **Instructions** (full width; its versions fold under "Version 3 · by @ada · 9h
+  ago", each a diff; the one thing with a Save), **Memory**, **Model** (where it runs, provider,
+  model and effort), **Who pays** (the credential picker, §10.3), **Access**, **Routines**
+  (each in words, "Every weekday at 9:00" or "Once, tomorrow 14:00", its condition, Run now,
+  Edit, Remove and a switch to pause it; **New routine**: what it's asked, Repeats or Once, and
+  Only if; one line saying so for whoever isn't an admin), **Team** (Reports to: one of the
+  owner's managers or nobody; a manager's team as heads with Remove, and Add a bot), **Activity**
+  (the audit log), **Advanced** (budget, who sees it, teammates,
+  Manager, emergency stop, delete). `?settings=<group>` on the expanded address opens it there
+  (a turn held on its budget links to Advanced). Machinery shows only when it's the person's
+  problem.
+- The same components as the expanded page, never a second chat or session view.
+- **Needs you** opens it on the requests (the same list as `/app/bots/inbox`); an asking row
+  opens straight to its card. Answering anywhere (the panel, a session, a pull request) takes the
+  request out of Needs you and the count at once.
+- **Expand** fills the window at the view's address; **Shrink** comes back to the page it was
+  expanded from (Back does too). A deep link (a tracking comment, Slack, mail) lands expanded.
+- Inside the dashboard's frame (and a public page's, for someone signed in) a plain click on a
+  link to a bot, Needs you, or the profile of a bot the viewer works with opens the panel
+  (`components/link.tsx`); a modified click, a new tab and the expanded pages still go where the
+  link says. A work session (`…/sessions/$id`) is a page of its own. Public pages for others keep
+  linking to the profile.
+- A repo page's tab bar gives way by its own width (container queries), so the docked panel never
+  makes it scroll sideways.
+- ⌘K's "ask a bot" writes into the viewer's chat with it, then opens that chat in the panel.
+- Heads shown elsewhere (mention lists, a goal's lanes, the profile, comments) live as the row
+  does for a bot the viewer works with (`LiveBotAvatar`); a chat's, a session's and a tracking
+  comment's head act out their own live step.
+
+**1. The Bots tab** (`/{owner}?tab=bots`; add `"bots"` to `OwnerTab`,
+`apps/dashboard/src/lib/owner-page.ts:9`, and to the tab map in `components/owner/owner-tabs.tsx`)
+- Layout: a grid of `BotCard`s, 3 across at ≥1024px and 1 on phones. A card shows:
+  - the avatar at 40px,
+  - the name, `@handle` in mono and the "bot" chip,
+  - the role,
+  - its state glyph and word,
+  - "Made by @ana",
+  - a model chip, like `claude-opus-5-5 · high`.
+- Owners' admins see **New bot** at the top right.
+- Empty, for an admin: "No bots yet. A bot is a teammate that writes code, reviews and fixes
+  checks. **Make one**". For others, the tab is hidden when it would be empty.
+
+**2. A bot's profile** (`/{owner}/@{handle}`; route `routes/$owner/@{$handle}.tsx`)
+- The header has:
+  - the avatar at 64px, the name (600, `-0.04em`), `@owner/handle`, "bot" and the role,
+  - a line: "Made by @ana · runs on its own sandbox · claude-opus-5-5",
+  - for writers in its repos, **Ask @rev**, which opens a chat in the agents popup.
+- Its body is activity: public sessions newest first, each a row with the subject, the state
+  glyph, the verb in the past tense ("opened !214", "reviewed !209", "fixed `test` on !201")
+  and a mono relative time. The calendar is `components/owner/profile-calendar.tsx`, coloured
+  with `--viz-*` by kind, as person profiles are.
+- A members-only bot is 404 to others.
+
+**3. New bot** (a dialog, `components/bots/new-bot.tsx`, mounted on demand by `new-bot-open.tsx`;
+from the section's **+**, its empty state, ⌘K's "New bot", and `/app/bots/new`, which opens it
+over Home)
+- A `pop` dialog about 440px wide, centred, growing from what opened it (200 ms; Escape closes,
+  focus stays inside). One decision at a time:
+  - the face, large (112px) and alive, looking at the pointer, changing as the person chooses,
+  - **Name**, focused; the handle follows it silently, shown small as `@rev` and editable on a
+    click, made unique when it's taken (`rev-2`, …),
+  - **Face**: a row of seven faces in the chosen colour, none like the owner's bots' or each
+    other's (`faceSeeds`), and a shuffle for more,
+  - **Colour**: the ten swatches, starting on one the owner's bots don't have yet,
+  - **Role**: four cards, Engineer (the default), Reviewer, Writer and Manager ("Plans a goal,
+    hands the pieces to other bots, checks them and reports. Writes no code."; made with
+    `can_lead` and a manager's instructions) (`lib/bot-templates.ts`),
+  - **Reports to**, only when the role isn't Manager and the owner has managers: a row of chips,
+    Nobody (the default) and each manager with its head,
+  - **Create** (Enter).
+  "in rollhq ▾" beside the handle only when the person can make a bot in more than one place; it
+  starts on the owner of the page the viewer is on, else the org the sidebar is on.
+- Everything else is defaulted (`lib/bot-defaults.ts`, pure): the owner's first online computer
+  with a signed-in provider, else any online computer, else a sandbox; that provider's default
+  model at medium effort (a preset's own effort when it has one); who pays: Inherit; who sees
+  it: everyone for an org's bot, its members for a member's own bot; access: every repo of the
+  owner's the maker can reach, at the maker's own level (a Reviewer reads). A bot never acts past
+  its asker's rights and its changes wait for a person, so this widens nothing.
+- Create closes the dialog, the row arrives in the sidebar, and the panel opens on the new bot
+  (from a bot's full view, the new bot's full view), which greets. A bot nothing can run yet is still made: its panel says the one thing to do.
+  No second screen, no test chat.
+
+**4. A bot, expanded** (`/app/bots/$owner/$handle`, `?settings=<group>` opening a settings group;
+a session at `…/sessions/$id`; a lead's goal at `…/goals/$work`)
+- The panel filling the window, a messenger edge to edge: the slim header, the transcript and
+  the composer in one column, the profile beside it from 1280px (over it below), **Shrink** in
+  the header and "Bots" as the crumb (the header names the bot).
+- **Instructions** (in the profile): an editor and revisions; each revision opens as a diff.
+- **What it remembers**: a list of entries with a "private" tag where it applies, provenance
+  ("from a session on !214, 3 Dec" or "added by @ana"), edit and delete.
+
+**5. A tracking comment** (on a change or an issue; `components/bots/tracking-comment.tsx`)
+- The head: the avatar at 20px, `@rev`, the "bot" chip, the state glyph and word, a mono
+  elapsed timer, the **runs on** chip, and **Stop** while running.
+- The steps: past-tense verb rows as they finish ("Read 12 files", "Ran `pnpm test` — 2
+  failed", "Pushed 2 commits to bot/rev/a1b2"). A running step shows its present tense in
+  `.shimmer`.
+- When a turn ends, its steps fold into one line ("12 steps · 4m 12s"), which opens with
+  `AnimatedHeight` (`components/agents/animated-height.tsx`).
+- The ack row under a person's comment: "@rev · on it" with a mono timer counting from the
+  comment. Asking a personal bot's person, it reads "@rev · asking @ana".
+
+**6. The runs on chip** (`components/bots/runs-on.tsx`)
+- Text, from `Turn.credential` and `home`: "runs on the org's pool", "runs on @ana's Claude
+  plan · @ana's Mac", "runs on key 'acme-anthropic'".
+- Its hover card (`pop`) says why, from `decided_by`. For example: "The org's default for bots
+  (Settings → Bots → How bots pay)", "@ana chose this for this turn", or "The pool was limited,
+  so the org's fallback key ran it".
+- Non-admins never see which pool account served a turn. roll doesn't know that either.
+
+**7. Needs you** (the panel's requests view, expanded at `/app/bots/inbox`; the count in the
+sidebar's Bots section)
+- A list of `InboxItem`s grouped by owner. Each row has the bot, the question in one line, the
+  subject, the deadline (mono) and its options as buttons. The primary option is accent, the
+  rest are plain.
+- A `plan` request opens the plan card. An `approve_run` request opens the change's
+  untrusted-run approval (existing).
+
+**8. A goal** (on the goal issue's page, above its comments)
+- **The plan card**: sticky at the top while the plan is unapproved. It shows the plan's text,
+  the children (title, bot, acceptance, "after #…"), the estimated budget, and **Approve
+  plan** / **Ask for changes**. Once approved it folds to one line: "Plan v2 approved by @ana ·
+  6 issues · $18 reserved".
+- **The tree**: the children with blocker edges as indented "after" lines, each with its
+  bot's avatar, state glyph, change and checks.
+- The lead's living status comment stays below.
+
+**9. Bots' settings for an owner** (`/app/bots/settings?owner=…`, `components/bots/owner-settings.tsx`)
+- Tabs: **Paying**, **Pool** and **You** (orgs), **Seats** (org admins), **Activity** (admins).
+- Paying puts the common case first: **What bots run on** (`default_credential` as radio rows:
+  Automatic, the org's pool, each asker's plan, a key or endpoint, with the plan-credits note,
+  §6.5), open. Then one-line folds with their current value: "When no one asked" (`unattended`),
+  "Someone with no plan" (`asker_fallback`), "Rules" (`personal_bots`, `second_person`), "Agents"
+  (`agents_per_turn`, "Agents a bot may start at once", 0–4), "What it comes to" (the preview).
+  The emergency stop is last.
+- **You**: your plan for bots (a home and its providers) and your accounts in the pool.
+- Non-admins read it, with one line saying who changes it.
+
+**10. The pool** (Bots' settings → Pool)
+- No pool: "Your bots can run on your members' own subscriptions, gathered in a proxy on your
+  own sandbox. **Create pool**". Below it, the host choice and the plain line (§6.3).
+- **Admin view**: the pool's row (host, state, live turns `3 / 8`, version), Routing (strategy
+  select, a draggable list of accounts), "When every account is limited" (hold / fall back to a
+  key), Limits, Who can use it, Accounts (the table in §6.3).
+- **Member view**: the pool's state, then "Your accounts". Each account has its health, its
+  usage bars with the cap tick, a cap slider, a pause switch and **Remove**, then **Add my
+  account**.
+- Adding an account follows the sign-in steps in §6.3. The pasted-address field says "Paste the
+  address your browser landed on. roll seals it so only the pool can read it."
+
+**11. Seats** (Bots' settings → Seats; org admins)
+- A table: member · turns asked · on their own plan · on the pool · minutes · pool accounts
+  (health dots).
+- The month is a select. Nothing in it opens a conversation.
+
+**12. Mentions** (the comment composers on changes and issues)
+- Typing `@` opens a `pop` list from `GET …/mentionable`: people and bots, with bots marked by
+  the hexagon and "bot".
+- A bot that would hold right now shows why, as a muted line ("on hold: plan at 82%").
+
+**13. The command palette** (`components/palette-ask.tsx`)
+- `@` lists the viewer's bots; the line goes into the viewer's chat with the one picked, which
+  opens in the teammate panel. "New bot" opens the dialog (screen 3).
+
+**14. A bot session in the agents surface**
+- It opens in the existing conversation sheet (transcript, work log, composer, request cards,
+  queue: `components/agents/*`).
+- Its header is the bot's avatar and name, the subject, and the runs on chip.
+- Turns are separated by a hairline with the asker and the chip.
+- A queued message from someone else shows as a queued chip ("@bo · queued, runs on @bo's
+  plan").
+
+### 10.3 The credential picker
+
+These are radio rows, each with one line of explanation:
+
+| Row | Line |
+| --- | --- |
+| Inherit (bots only) | "The org's default: the org's pool." |
+| The owner's plan | "Runs the official `claude` app, signed in as you, on {home}. roll never sees or stores your sign-in." |
+| The org's pool | "Runs on the accounts your members added to the pool." |
+| Each asker's own plan | "Runs on the plan of whoever asked, on their own computer or sandbox. Askers set this up once." |
+| An API key or endpoint | "Pick an endpoint. API keys only for Anthropic and OpenAI." Then the plan-credits note. |
+
+### 10.4 Motion
+
+| What | Duration | Easing | Reduced motion |
+| --- | --- | --- | --- |
+| Ack row, new step row, new comment | 180 ms, `.rise` | `cubic-bezier(0.16,1,0.3,1)` | appears |
+| State glyph change | 200 ms crossfade | ease-out | swaps |
+| Thinking text | `.shimmer`, 1.8 s loop (globals.css) | linear | static muted text |
+| `LoaderCircle` | 1.6 s a turn | linear | still |
+| A turn folding, a plan card folding | 240 ms height (`AnimatedHeight`) | `cubic-bezier(0.16,1,0.3,1)` | instant |
+| Popovers (mentions, runs on, palette) | 150 ms scale from 0.98 at the trigger (`pop-in`) | ease-out | fade only |
+| Usage bars and health | 300 ms width | ease-out | set |
+| Mono counters (Needs you, live turns) | 200 ms roll | ease-out | set |
+
+| New bot dialog | 200 ms scale from its trigger (`DialogSheet`) | ease-out | fade only |
+| Earlier chats, Settings over the chat | 240 ms slide and fade | the drawer curve | instant |
+| A settings group opening | height (`Collapse`) | ease-out | instant |
+
+A chat follows the "thinking" UI rules: steps shimmer, the answer streams with `.caret`. No bot
+screen drives the mark.
+
+### 10.5 New files
+
+- `apps/dashboard/src/lib/bots-api.ts`: the client and the types in §10.6.
+- `apps/dashboard/src/lib/bot-state.ts`: the display state (§2.3) and the runs on text, pure
+  and tested.
+- `apps/dashboard/src/lib/bots-team.ts` (the viewer's bots followed live, and the row model),
+  `lib/bots-panel.ts` (the panel's store, its addresses and the shell's link rule).
+- `apps/dashboard/src/components/bots/`: `bot-avatar.tsx`, `live-avatar.tsx`, `bot-chip.tsx`,
+  `state-glyph.tsx`, `runs-on.tsx`, `ack-row.tsx`, `tracking-comment.tsx`, `bot-card.tsx`,
+  `credential-picker.tsx`, `goal-view.tsx`, `needs-you.tsx`, `memory-list.tsx`, `pool.tsx`,
+  `mention-list.tsx`, `comments.tsx`, `sidebar-bots.tsx`, `teammate-host.tsx`,
+  `teammate-panel.tsx`, `teammate.tsx`, `use-chat.ts` (the viewer's one chat with a bot: read,
+  paged, followed live), `chat.tsx`, `chat-together.tsx` (bots together in the chat: exchanges,
+  receipts, the agents strip, roll's goal lines), `bot-row-menu.tsx` (a roster row's menu),
+  `expanded.tsx`, `bot-settings.tsx`, `look.tsx`, `new-bot.tsx`, `new-bot-open.tsx`,
+  `owner-settings.tsx`.
+- `apps/dashboard/src/lib/bot-face.ts`, `bot-color.ts` (colours and the neighbour rule),
+  `bot-defaults.ts` (what a new bot gets), `bot-blocker.ts` (why it can't run), `bot-together.ts`
+  (who started a turn, exchanges, manage approvals, routines in words, teams in the roster; pure),
+  `bot-motion.ts` and `bot-head.ts`.
+- Routes:
+  - `routes/$owner/@{$handle}.tsx` (TanStack's prefixed parameter; a static prefix outranks the
+    bare `$repo`, which is to be confirmed when the route tree is generated),
+  - `routes/app/bots/new.tsx`, `inbox.tsx`, `settings.tsx`, `$owner/$handle/index.tsx`,
+    `$owner/$handle/sessions/$id.tsx`, `$owner/$handle/goals/$work.tsx` (no index: the
+    sidebar's section is the list).
+
+No new top-level route and no file in `public/`, so no new reserved owner name
+(`names.rs`, `reserved-names.ts`).
+
+### 10.6 `bots-api.ts` types
+
+These match §8 field for field. A test round-trips the Rust fixtures (as `agents-api.ts` does
+with `agent-proto`'s), so the two can't drift.
+
+```ts
+export type CredentialMode = "owner_plan" | "pool" | "asker_plan" | "endpoint";
+export type BotCredential = "inherit" | CredentialMode;
+export type Teammates = "owner_plan" | "ask_owner" | "asker_plan";
+// A last turn `refused` reads "blocked" (a reason a person can fix), "stopped" (a person decided) or "failed" (§2.3).
+export type DisplayState = "thinking" | "working" | "needs_you" | "blocked" | "done" | "failed" | "stopped";
+export type SubjectKind = "change" | "work" | "chat";
+export type Home =
+  | { kind: "machine"; id: string; label: string }
+  | { kind: "sandbox"; id: string | null; size: string; label: string };
+export type HomeInput = { kind: "machine"; id: string } | { kind: "sandbox"; size?: string };
+export type Avatar = { kind: "generated"; seed?: string | null; color?: AvatarColor | null } | { kind: "image"; url: string };
+/** A face's colour, picked by its maker; null: drawn from the bot's name. Never orange. */
+export type AvatarColor = "blue" | "sky" | "teal" | "green" | "lime" | "yellow" | "red" | "pink" | "violet" | "slate";
+
+export interface BotBudget { monthly_usd: number | null; session_usd: number | null; turn_minutes: number; goal_children: number }
+export interface BotAccess { repo: string; level: "read" | "write" } // repo: "owner/name"
+
+export interface Bot {
+  id: string; owner: string; handle: string; display_name: string; role: string; avatar: Avatar;
+  visibility: "public" | "members"; state: "active" | "paused" | "stopped"; estop: boolean;
+  can_lead: boolean; personal: boolean; owner_user: string | null;
+  provider: string; model: string | null; effort: string | null;
+  credential: BotCredential; endpoint_id: string | null; teammates: Teammates;
+  home: Home; home_online: boolean; allow: string[]; fix_checks: boolean; budget: BotBudget;
+  instructions_rev: number; busy: number; display: DisplayState;
+  created_by: string; created_at: number; updated_at: number;
+  waiting: { reason: string; text: string; resume_at: number | null } | null; // its oldest held turn's
+  reports_to: string | null;  // its manager's handle (§5.11)
+  team: string[];             // the bots that report to it, by handle
+  chat?: ChatSummary | null;  // the caller's own chat: null before they wrote; absent in a `bot` event not on their stream
+}
+export interface ChatSummary {
+  id: string; display: DisplayState; updated_at: number;
+  last: { text: string; at: number; from: "bot" | "me" | "roll" | "asked" | "answered"; by: string | null } | null; // the first line, plain, ≤ 200 characters; by: the other bot (asked, answered)
+  unread: number;             // the bot's finished replies and its requests since the person last read it
+}
+export type RoutineCondition = "default_branch_moved" | "open_changes";
+export interface ScheduledAskInput {
+  message: string; cron?: string; timezone?: string; at?: number; // `at` (s): once, instead of a cron
+  only_if?: RoutineCondition | null; enabled?: boolean;
+}
+export interface ScheduledAsk {
+  id: string; bot: string; message: string; cron: string; timezone: string; enabled: boolean;
+  once: boolean; only_if: RoutineCondition | null;
+  next_run_at: number | null;   // s; null while it's off
+  last: { at: number; session: string; display: DisplayState } | null; // session: its maker's chat
+  note: string | null;          // why it turned itself off
+  created_by: string;           // its maker: each run acts within their rights now
+  created_at: number; updated_at: number;
+}
+export interface BotCreate {
+  handle: string; display_name: string; role?: string; visibility?: "public" | "members";
+  can_lead?: boolean; provider: string; model?: string | null; effort?: string | null;
+  credential?: BotCredential; endpoint_id?: string | null; teammates?: Teammates;
+  home: HomeInput; instructions: string; access: BotAccess[]; budget?: Partial<BotBudget>;
+  reports_to?: string | null;
+}
+export interface BotPatch {
+  handle?: string; display_name?: string; role?: string; visibility?: "public" | "members";
+  can_lead?: boolean; provider?: string; model?: string | null; effort?: string | null;
+  credential?: BotCredential; endpoint_id?: string | null; teammates?: Teammates;
+  home?: HomeInput; allow?: string[]; fix_checks?: boolean; budget?: Partial<BotBudget>;
+  reports_to?: string | null;
+}
+export interface Instructions {
+  rev: number; text: string; edited_by: string; created_at: number;
+  revisions: { rev: number; edited_by: string; created_at: number }[];
+}
+export interface MemoryEntry {
+  id: string; repo: string | null; text: string; private: boolean;
+  source: { kind: "turn"; turn: string; session: string } | { kind: "person"; user: string };
+  edited_by: string | null; created_at: number; updated_at: number;
+}
+export interface BotUsage {
+  month: string; turns: number; minutes: number; usd: number;
+  tokens: { input: number; output: number; cache_read: number };
+  by_credential: { mode: CredentialMode; turns: number; minutes: number; usd: number }[];
+}
+export interface AuditEntry { id: number; actor: string; action: string; detail: Record<string, unknown>; at: number }
+
+export interface Subject { kind: SubjectKind; id: string | null; repo: string | null; number: number | null; title: string } // id: null for a chat
+export interface SessionCreate {
+  subject: { kind: "change" | "work"; id: string };   // talking to a bot is its chat: ChatSend
+  message: string; model?: string | null; key: string;
+}
+export interface ChatSend { message: string; model?: string | null; key: string } // POST …/chat → Turn
+export interface SessionSummary {
+  id: string; bot: string; handle: string; owner: string; subject: Subject; open: boolean;
+  ended: "done" | "stopped" | "failed" | "closed" | null; display: DisplayState;
+  waiting_for: string | null; branch: string | null; change_id: string | null; turn_count: number;
+  held: { reason: string; text: string; resume_at: number | null } | null;
+  halted: { state: "refused" | "failed" | "stopped"; reason: string | null; text: string } | null;  // no turn under way
+  started_by: string; created_at: number; updated_at: number;
+}
+export interface Session extends SessionSummary {
+  tracking: string | null; thread_id: string | null; turns: Turn[]; requests: BotRequest[];
+  live: SessionLive | null;   // the turn under way, from its home's mirror; null when none
+  logs: WorkLog[];            // the latest 10 turns' work, newest first, kept after they end; members only
+}
+export interface Chat extends Session {   // GET …/chat; id null before the first message
+  older: number | null;       // the `before` for the page before this one
+  fresh: { at: number; after: number }[]; // where the person started fresh: after the turn with that seq
+  read_at: number | null; summary: ChatSummary | null;
+}
+export type TurnState =
+  | "queued" | "dispatching" | "running" | "waiting" | "held" | "stopping"
+  | "done" | "failed" | "stopped" | "refused";
+export type DecidedBy =
+  | "owner.unattended" | "bot.teammates" | "bot.credential" | "owner.default_credential"
+  | "pool.when_limited" | `request:${string}`;
+export interface TurnCredential {
+  mode: CredentialMode | null;  // null: held `no_unattended`, nothing set for unattended work
+  decided_by: DecidedBy; label: string; provider: string;
+  endpoint_id: string | null; plan_of: string | null; pool_account: null;
+}
+export interface Loaded {
+  instructions_rev: number; memory: string[]; repo_files: { path: string; blob: string }[];
+  skipped: { what: string; why: "private" | "size" | "other_repo" }[];
+}
+export interface Turn {
+  id: string; session: string; seq: number;
+  origin: "mention" | "delegate" | "review" | "check" | "chat" | "palette" | "schedule"
+        | "webhook" | "slack" | "discord" | "lead" | "sweep" | "carry_on"
+        | "exchange" | "bot" | "progress"; // another bot's message, the answers back, roll's goal line
+  asked_by: string | null; principal: string; attended: boolean; message: string;
+  relayed_by: string | null;  // exchange: the bot whose message it is
+  root_turn: string | null;   // bot: the turn whose exchanges these answer
+  exchanges: Exchange[];      // what this turn sent other bots
+  actions: BotAction[];       // what this turn changed, each a receipt (POST …/actions/{id}/undo)
+  agents: LiveAgent[];        // the agents its run started, as they were when it ended (≤ 16; [] while it runs)
+  model: string | null; state: TurnState; reason: string | null; reason_text: string | null;
+  resume_at: number | null; credential: TurnCredential | null; home: Home | null;
+  thread_id: string | null; run_id: string | null; loaded: Loaded;
+  usage: { tokens: number; minutes: number; usd: number | null };
+  report: Report | null;
+  reply: string | null;       // its report's summary; while it runs, what it has written so far
+  steers: { text: string; by: string; at: number }[];
+  created_at: number; started_at: number | null; ended_at: number | null;
+}
+export interface Report {
+  status: "done" | "failed" | "needs_input"; summary: string;
+  changed: { branch: string; commits: number; pushed: boolean } | null; left: string[];
+}
+export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "other";
+export interface LiveStep {
+  id: string; kind: StepKind; arg: string; count: number | null; result: string | null;
+  status: "running" | "done" | "failed"; started_at: number; ended_at: number | null;
+  output: string | null;      // a command's output, its last 16 KiB; members only
+  lines: { added: number; removed: number } | null;  // an edit with diffs
+}
+export interface PlanItem { text: string; status: "pending" | "in_progress" | "completed" | "cancelled" }
+export interface SessionLive { step: LiveStep | null; plan: PlanItem[]; agents: LiveAgent[] }
+export interface LiveAgent { thread: string; title: string; state: "running" | "waiting" | "done" | "failed" | "stopped" }
+export interface Exchange {
+  id: string; bot: string; owner: string; from: string; mode: "ask" | "work" | "tell"; message: string;
+  state: "sent" | "running" | "answered" | "stopped" | "stalled" | "failed";
+  reply: string | null; turn: string | null; at: number; ended_at: number | null;
+}
+export interface BotAction {
+  id: string; kind: "bot.created" | "self.updated" | "bot.updated" | "bot.paused" | "bot.resumed"
+    | "routine.created" | "routine.updated" | "routine.removed";
+  target: string; text: string; at: number; undone_at: number | null; undoable: boolean;
+}
+export interface WorkLog { turn: string; plan: PlanItem[]; steps: LiveStep[]; activity_at: number | null }
+export type RequestKind =
+  | "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "budget" | "blocked";
+export interface BotRequest {
+  id: string; session: string; turn: string | null; kind: RequestKind; for_user: string | null;
+  thread_request: string | null;  // the provider's own request on the bot's thread: answering this answers it
+  manage: { action: "delete" | "access" | "can_lead"; bot: string | null; by: string | null; lead: boolean | null } | null; // §4.4, by handles
+  title: string; body: string; options: { id: string; label: string; primary: boolean }[];
+  state: "open" | "answered" | "expired" | "withdrawn";
+  answer: { option: string | null; text: string | null } | null; answered_by: string | null;  // option null: answered in words
+  deadline: number | null; on_deadline: string | null; created_at: number; answered_at: number | null;
+}
+export interface RequestAnswer { option: string; text?: string | null }
+
+export interface OwnerBotSettings {
+  default_credential: "auto" | CredentialMode; default_endpoint: string | null;
+  unattended: "auto" | "pool" | "endpoint"; unattended_endpoint: string | null;
+  asker_fallback: string | null; personal_bots: boolean; second_person: boolean;
+  estop: boolean; estop_by: string | null; estop_at: number | null;
+  digest_hour: number; tz: string;
+  agents_per_turn: number;   // agents a bot's turn may start at once, 0–4 (§5.13)
+  effective_default: CredentialMode; // read-only: what "auto" means now
+  updated_by: string | null; updated_at: number | null;
+}
+export interface MemberSetup {
+  home: Home | null; providers: string[]; home_online: boolean;
+  auth: { provider: string; auth: "ready" | "missing" | "unknown" }[];
+}
+export interface Seat {
+  member: string; turns_asked: number; turns_own_plan: number; turns_pool: number;
+  minutes: number; tokens: number; bots: string[];
+  pool_accounts: { id: string; state: PoolHealth["state"] }[];
+}
+
+export interface PoolHealth {
+  state: "ready" | "limited" | "capped" | "signed_out" | "off" | "unknown";
+  windows: { id: string; used_percent: number; resets_at: number | null }[];
+  recovery_stage: string | null; checked_at: number | null;
+}
+export interface PoolAccount {
+  id: string; member: string | null; added_by: string; provider: string; label: string;
+  enabled: boolean; priority: number; weight: number; cap_percent: number;
+  health: PoolHealth; requests_today: number | null; created_at: number;
+}
+export interface Pool {
+  state: "creating" | "ready" | "unreachable" | "removing"; host: Home; proxy_version: string;
+  pool_for: "bots" | "bots_and_members"; join_policy: "own_choice" | "org_accounts";
+  strategy: "round_robin" | "fill_first" | "weighted"; when_limited: "hold" | "fallback";
+  fallback_endpoint: string | null; max_live: number | null; monthly_usd: number | null;
+  live: number; live_limit: number; seal_key: string;
+  error: string | null; // why the host couldn't be reached or set up
+  accounts: PoolAccount[]; // a member sees only their own
+  created_by: string; created_at: number; updated_at: number;
+}
+export interface PoolCreate { host: { kind: "sandbox" } | { kind: "machine"; id: string } }
+export interface PoolPatch {
+  pool_for?: Pool["pool_for"]; join_policy?: Pool["join_policy"]; strategy?: Pool["strategy"];
+  when_limited?: Pool["when_limited"]; fallback_endpoint?: string | null;
+  max_live?: number | null; monthly_usd?: number | null;
+}
+export interface PoolAccountPatch {
+  enabled?: boolean; label?: string; cap_percent?: number; priority?: number; weight?: number;
+}
+export interface PoolSignin {
+  id: string; provider: string; url: string; state: "wait" | "ok" | "error";
+  error: string | null; account: PoolAccount | null; expires_at: number;
+}
+// The pasted address, sealed in the browser to `Pool.seal_key` with the context
+// `roll-pool-signin:<signin id>` (agents-api.ts `SealedSecret`), so a box for one sign-in never opens as another.
+export interface PoolSigninFinish { sealed: SealedSecret }
+
+export interface Comment {
+  id: string; subject: { kind: "change" | "work"; id: string; repo: string };
+  author: { kind: "person"; user: string; name: string } | { kind: "bot"; bot: string; handle: string; owner: string };
+  body: string; tracking: boolean;
+  acks: { bot: string; handle: string; session: string; turn: string; at: number }[]; // what each ack started
+  created_at: number; edited_at: number | null;
+}
+export interface Acceptance { id: string; text: string; check: string | null }
+export interface PlanChild { title: string; bot: string; acceptance: Acceptance[]; after: number[] }
+export interface Plan {
+  work_id: string; rev: number; text: string; children: PlanChild[]; budget_usd: number | null;
+  written_by: string; approved_by: string | null; approved_at: number | null; created_at: number;
+  revisions: { rev: number; written_by: string; approved_by: string | null; created_at: number }[];
+}
+export interface WorkRef { id: string; number: number; title: string; state: string }
+export interface Mentionable {
+  kind: "person" | "bot";
+  id: string;             // a person's owner name; a bot's id
+  name: string;           // what follows the @: a person's name, a bot's handle (`owner/handle` from another owner)
+  owner: string | null;   // bots: whose bot
+  display_name: string; role: string | null; avatar: Avatar | null;
+  busy: number | null;    // bots: as Bot.busy
+  hold: string | null;    // bots: why it would hold now, or null
+}
+export interface WorkPerson { kind: "person" | "bot"; id: string; name: string; display_name: string }
+// WorkItem (lib/code-api.ts) gains `assignee: WorkPerson | null` and `delegate: WorkPerson | null` (slice 5).
+export interface PublicBot {
+  id: string; owner: string; handle: string; display_name: string; role: string; avatar: Avatar;
+  can_lead: boolean; personal: boolean; made_by: string; provider: string; model: string | null;
+  home: { kind: "machine" | "sandbox"; label: string }; // words a visitor may see: never a machine's name
+  display: DisplayState;
+  stats: { sessions: number; done: number; changes: number; last_at: number | null }; // in repos the caller reads
+  created_at: number;
+}
+export type ActivityKind = "landed" | "change" | "review" | "comment"; // later slices add more
+export interface PublicActivity {
+  session: string; subject: Subject; kind: ActivityKind; verb: string; display: DisplayState; at: number;
+}
+export interface InboxItem { owner: string; bot: PublicBot; request: BotRequest; subject: Subject }
+export interface Digest {
+  date: string;
+  goals: { owner: string; work: WorkRef; done: number; total: number; blocked: WorkRef[];
+           needs: { user: string; count: number }[]; usd: number }[];
+  sessions: SessionSummary[];
+}
+```
+
+---
+
+## 11. The CLI
+
+`roll code bot …` is in `crates/roll-cli/src/code/` beside the other `roll code` commands. Its
+tests are in `roll-cli/tests/code.rs` and its rows are in the coverage map.
+
+| Command | Does |
+| --- | --- |
+| `roll code bot list [--owner acme]` | the owner's bots, with display states |
+| `roll code bot create rev --owner acme --home sandbox --model claude-opus-5-5 --instructions FILE --repo acme/web=write` | `POST …/bots` |
+| `roll code bot show rev` · `edit rev --role "…"` · `delete rev` | |
+| `roll code bot instructions rev [--edit]` | prints, or opens `$EDITOR` and puts a new revision |
+| `roll code bot memory rev [--repo acme/web]` · `memory rev rm bmm_…` | |
+| `roll code bot ask rev "fix the flake" [--change 214 \| --work 12]` | opens or follows a session; streams its states until the turn ends |
+| `roll code bot sessions rev` · `stop bss_…` · `estop rev [--off]` | |
+| `roll code bot settings [--owner acme] [--set default_credential=pool]` | |
+| `roll code bot pool [status \| create --sandbox \| add claude \| remove pac_… \| cap pac_… 40]` | `add` prints the sign-in link and reads the pasted address from the terminal without echoing it, then seals it before sending |
+
+---
+
+## 12. One engine: reused and new
+
+**Reused, as it is:**
+- Automations' durable runs and their states (`crates/agent-proto/src/automation.rs`: spec,
+  steps, targets `Machine`/`Sandbox`, `RunState`).
+- The steps `agent.start`, `message`, `wait` and `publish` (names as in that file).
+- `Code::automation_api`, which mints `agent:<run_as>` tokens (`agents/automations/context.rs:302`).
+  It now also sets `bot_id` and `turn_id`.
+- Relay commands `thread.create`, `message.send` (with `steer`), `run.interrupt`,
+  `sandbox.create`, and `rlg_` grants.
+- The mirror and its SSE stream.
+- Endpoints and their sealing (`roll-seal-v1`), and the `cliproxy` kind
+  (`crates/agent-proto/src/endpoint.rs:55`).
+- `agent_links` (thread ↔ change/work).
+- `ProviderInfo.usage_limits` and `AuthStatus` (`crates/agent-proto/src/lib.rs:1645-1829`).
+- The machine card's sign-in.
+- `request_review` (`review/mod.rs:1048`) and `ReviewerKind::Agent` (`review/mod.rs:57`).
+- `Code::blockers` (`queue.rs:225`).
+- The webhook outbox, `Promises` and `emit_kept`, and the land log.
+- The reservations pattern (`ai/store.rs:49-130`).
+- Chat ops' triggers and `Code::automation_api` for Slack and Discord.
+- roll's reviewer (`crates/code-review`) for the no-shared-context review.
+- The MCP route table (`mcp.rs:508`).
+- The agents command policy (`agents/policy.rs`).
+
+**New:**
+- A trigger kind `Bot` (one hidden automation per bot, `run_as` = its handle; one run per
+  turn; one turn at a time per session). If the existing `concurrency` setting can't be keyed by
+  session, the trigger adds that key.
+- The steps `bot.prepare` and `bot.report`.
+- `BotCaller` and the bot branch in `repo_permission`.
+- The tables in §2.1, §3 and §6.3.
+- `bots::mentions`, `bots::inbox` (the consumer), `bots::checks`, `bots::sweep` and
+  `bots::digest`, in `crates/code-control/src/bots/`.
+- Comments on changes and issues, and the work item fields.
+- The pool: `crates/agent-host/src/pool.rs` (setup, config, the command whitelist, health) and
+  the relay's `pool.*` commands.
+- Sandbox changes: a second user for providers in bot homes; an org-private network; the pool
+  sandbox.
+- The dashboard files in §10.5 and the CLI in §11.
+
+---
+
+## 13. Build slices
+
+Each slice can be used and tested on its own. Each adds its rows to
+`docs/code/test-coverage.md` and runs the gates its parts name: `pnpm test:code`,
+`pnpm test:agents`, `cargo test -p rolld --test auth`, `pnpm test:mcp-sweep` after new tools.
+New Rust tests for bots go in a new `code-control/tests/bots.rs`, because no existing file covers
+bots. Agents-side tests go in their existing files.
+
+| # | Slice | Usable result | Tests (one per behaviour) | Sample data? |
+| --- | --- | --- | --- | --- |
+| 1 | **Bots as records** | Make, list and edit bots. Profile, Bots tab, avatar. Tokens need a bot. `BotCaller` rights. | `bots.rs`: `a_bots_rights_are_the_least_of_its_own_and_its_askers`, `an_agent_token_needs_a_bot`. `routes.rs`: the auth matrix. `bots-api.test.ts`: fixture round trip. | UI: yes, on fixtures |
+| 2 | **Comments, mentions, acks** | Comments on changes and issues. A writer's mention acks in the same request and makes a tracking comment. Nothing runs yet ("Queued"). | `bots.rs`: `a_writers_mention_acks_in_its_own_request`, `a_readers_mention_starts_nothing`. `webhooks.rs`: `comment` event. | UI: yes |
+| 3 | **Turns on a daemon** | A mention or chat runs on `owner_plan` or `endpoint` and reports. Stop works. | `agents.rs`: `a_mention_runs_a_turn_on_the_fake_provider_and_reports`, `stop_interrupts_and_says_what_was_kept`, `a_run_without_its_report_fails_visibly`. `roll-cli/tests/agent.rs`: end to end. | no |
+| 4 | **Authority** | `bot_authored` blocker. Bots push only their own branches, and never approve, land or resolve others' threads. Untrusted config flags. | `queue.rs`: `a_bots_change_needs_a_persons_approval`. `git.rs`: `a_bot_pushes_only_its_own_branches`. `routes.rs`: the refusals. `claude.rs`/`codex.rs` transcripts: the flags. | no |
+| 5 | **Delegate, review, checks** | Delegate an issue. Request a bot's review. Failed checks wake the bot. | `bots.rs`: `delegating_an_issue_opens_a_session`, `a_failed_check_wakes_the_bot_at_most_three_times`. `reviewer.rs`: `a_bot_reviewer_never_approves`. | no |
+| 6 | **Instructions and memory** | Revisions, memory with provenance, "Loaded". | `bots.rs`: `private_memory_never_loads_in_a_public_repo`. | UI: yes |
+| 7 | **Settings and each asker's plan** | §3 in full. Member setup. Teammates on personal bots. Seats. | `bots.rs`: `every_turn_records_the_setting_that_chose_its_credential` (one table-driven test), `a_teammate_on_a_personal_bot_asks_its_person`, `an_asker_without_a_plan_is_offered_setup_never_another_plan`, `unattended_work_never_runs_on_an_askers_plan`. `bot-state.test.ts`: runs on text. | UI: yes |
+| 8 | **Pacing, budgets, caps, stops** | 80% pacing, 2 live per plan, reservations, caps, emergency stop. | `bots.rs`: `unattended_turns_wait_at_80_percent_until_the_reset`, `money_is_reserved_before_dispatch`, `emergency_stop_stops_every_session`. | no |
+| 9 | **The pool** | Create a pool, members add accounts, admins route, bots run on it, caps turn accounts off. | `agent-host/tests/pool.rs`, against a fake management API: `setup_writes_the_fixed_config`, `the_daemon_has_no_way_to_download_a_sign_in`, `a_member_cap_turns_the_account_off_until_the_reset`. `bots.rs`: `pool_turns_hold_when_every_account_is_limited`. Opt-in Docker: the pinned CLIProxyAPI with a fake upstream. | admin UI: yes |
+| 9b | Members' own agents on the pool | A relay-forwarded port to the pool sandbox. | `relay.rs`: `a_member_reaches_the_pool_only_with_the_client_key`. | no |
+| 10 | **Leads** | Plans, approval, children, blockers, the sweep, done checks, the digest. | `bots.rs`: `a_lead_cannot_publish_code`, `the_sweep_wakes_a_lead_only_when_its_subtree_changed`, `a_child_is_done_only_landed_green_and_reviewed`. | goal UI: yes |
+| 11 | **More ways in** | Palette, mention list, Slack and Discord, schedules, webhooks. | `chatops.rs`: `a_slack_mention_of_a_bot_starts_a_turn`. | no |
+
+Order: 1 → 2 → 3, then 4 before any outside use. 5–8 in any order. 9 and 10 after 7. UI work
+for 1, 2, 6, 7, 9 and 10 can start on fixtures built from §10.6's types, before their routes
+exist.
+
+---
+
+## 14. Open questions
+
+1. **Handles that are people's names.** I recommend refusing, at creation, a handle that is the
+   name of a person with access to the owner's repos. After that, `@x` in the owner's repos
+   means the bot, and the mention list marks it.
+2. **Does the pool sandbox sleep?** I recommend sleeping after 30 minutes idle and waking on a
+   pool turn. Measure the wake time in slice 9, and keep it awake during work hours if the wake
+   is over 10 s.
+3. **The honest Claude entrypoint.** Today it's `sdk-ts` (`claude.rs:65,488`). I recommend not
+   setting `CLAUDE_CODE_ENTRYPOINT` at all, so the unmodified CLI reports itself. Check that on
+   a subscription and on a key before shipping. T3 Code's own value reportedly changed billing
+   on API keys.
+4. **Second person by default.** I recommend off, so the asker can approve the bot's change.
+   Orgs that want two people turn it on.
+5. **Members' own agents on the pool** (slice 9b). I recommend building it only when an org
+   asks. Bots are the point of the pool.
+6. **Plan-included API credits.** I recommend linking to the provider's console from the note,
+   and not adding a flow of roll's own.
+7. **Bots in other owners' repos as outside contributors.** I recommend not doing this in v1: a
+   bot acts only where its owner or person has write access.
+
+---
+
+## 15. Where I'd change the brief
+
+1. **Profile URL: `/{owner}/@{handle}`, not `/{owner}/bots/{handle}`.** There are no reserved
+   repo names today: `names::repo` checks only characters and length (`crates/code-control/src/names.rs`).
+   Reserving `bots` means:
+   - a new list checked at three call sites (`service.rs:99`, `339`, `439`),
+   - a dashboard mirror and a test,
+   - refusing every import or mirror of a repo named `bots`, a common name.
+
+   `@` can't appear in a repo name, so `/{owner}/@{handle}` can never collide, and it reads as
+   the mention. The Bots tab stays `?tab=bots`.
+2. **"The bot's rights ∩ the person's" needs a new caller, not a token name.** An org's
+   `agent:` token is the org today (`owns`, `service.rs:148`), and a person's has no orgs
+   (`lib.rs:868-877`). §4.1's `BotCaller` makes the intersection real.
+3. **Bot homes in sandboxes need a second user.** A sandbox is "one trust domain"
+   (docs/code/agents.md:1522-1523), so a prompt-injected agent can read the daemon's `rlm_` and
+   a git process's `rlg_`. §7.3 splits the users, and §6.3 keeps the pool out of bot sandboxes
+   entirely.
+4. **Show the pool's plain line to members too.** The brief puts it at pool creation. The
+   account at risk is the member's, not the admin's, so the same line appears when a member adds
+   an account. It's still no gate and no acknowledgement.
+5. **Leaving the pool isn't a setting.** The brief lists "can leave at any time" among the
+   org's settings. A sign-in is its person's, so a member can always take theirs out. The
+   setting is only whether admins may also add accounts the org owns (`join_policy`).
+6. **Requirement 2 and the pool.** "Nothing roll does may get a customer's provider account
+   banned" can't hold for pooled sign-ins: every provider's terms tie an account to one person
+   (Appendix A). The owner accepted this. The design states it plainly and keeps requirement 2
+   everywhere else: hosted sign-in switches, pacing, honest client identity, no cloaking.
+   roll's own exposure for offering the setup is ops item 1 (§6.9).
+7. **The pool moves a request to another account after a 429.** That's what CLIProxyAPI does
+   on a quota error (Appendix B), and the gateway forbids exactly that for keys (AGENTS.md:562,
+   "another key of the same provider after a 429"). The amendment in §16 names the pool as the
+   exception rather than leaving the two rules in conflict.
+8. **The proxy disguises clients by default.** CLIProxyAPI presents non-Claude-Code clients as
+   Claude Code unless told not to (its `config.example.yaml`, `disable-claude-cloak-mode` and
+   `cloak.mode`). roll's config turns it off, so "a client presented as another" stays
+   absolute (§6.3).
+9. **A lead doesn't close its goal.** Done is as the brief says, checked in code (§5.7). But
+   closing the goal is a `review_ready` request to the person, for the same reason bots don't
+   land.
+10. **Mid-run messages from a different person aren't steers.** They become a queued turn on
+    that person's credential and rights. A steer would run them under the first asker's.
+11. **"2 live sessions per subscription" carries over to the pool** as 2 per ready account
+    (`max_live`).
+
+---
+
+## 16. AGENTS.md amendments
+
+These are for the owner to apply. I haven't edited AGENTS.md.
+
+**1. Agents, the provider credentials bullet** (AGENTS.md:529-530). Replace "The daemon runs
+the user's own installed provider CLIs with their own logins. Never read, copy, relay in the
+clear or pool a provider credential (no subscription proxying)." with:
+
+> The daemon runs the user's own installed provider CLIs with their own logins. Never read, copy
+> or relay in the clear a provider credential. The one exception to "no pooling" is an org's own
+> pool (docs/code/bots.md, "The org's pool"): a CLIProxyAPI instance on the org's pool host (its
+> private sandbox or a machine it named). Its sign-ins live only there, its daemon reaches the
+> proxy's management API only through the fixed `pool.*` commands and never downloads, uploads
+> or logs a sign-in, its cloaking is off, and its client keys are sealed to each daemon like
+> endpoint keys. Absolute, pool or not: roll's control plane, relay and database never hold a
+> provider credential; nothing is shared across owners; a key is sealed end to end.
+
+**2. Agents, the gateway bullet** (AGENTS.md:561-563). Replace "Never: a consumer-subscription
+login as an upstream, a client presented as another, or another key of the same provider after
+a 429." with:
+
+> Never: a consumer-subscription login as an upstream (the gateway is API keys only; an org's
+> subscriptions go through its pool, never the gateway), a client presented as another, or
+> another key of the same provider after a 429 (an org's pool moving a request to another of its
+> accounts is the pool's own routing, which the org chose).
+
+**3. A new bullet under "Code"**, after "Reviews":
+
+> Bots (docs/code/bots.md) are records under an owner (`bots`); a token named `agent:<handle>`
+> needs one. A bot acts at the least of its own access, its asker's rights and (personal bots)
+> its person's, all read on every request (`BotCaller`); it pushes only to `bot/<handle>/…` or
+> the change it was asked on, never approves, lands or resolves another's thread, and its
+> changes are blocked by `bot_authored` until a person approves. Which credential a turn uses is
+> settings (owner, bot, member) read at dispatch, never cached, and every turn records the
+> setting that decided it. A lead writes no code: that's grants, not prompts. Wake-ups are
+> durable (`bot_inbox`, written in the same write as their cause); never drive a bot from the
+> broadcast channel. Tests: `code-control/tests/bots.rs`, pool tests in
+> `agent-host/tests/pool.rs`.
+
+**4. Brand, a line under the avatars' rule** (wherever person and org avatars are described
+when this lands):
+
+> A bot's avatar is a face in a hexagon (`BotAvatar`, `lib/bot-face.ts`), never a field of dots
+> like a person's or an org's, and always has the "bot" chip beside its name.
+
+docs/code/agents.md says roll never pools at lines 533, 1261 and 1698. Those lines change with
+amendment 1, when slice 9 lands.
+
+---
+
+## Appendix A: what the providers say
+
+Read on 2026-12-06. The quotes are as recorded in the research for this design (the accounts
+report, Parts 2 and 3). Re-read them before relying on them (§6.9).
+
+| Provider | What its terms say | Source | What roll does by default |
+| --- | --- | --- | --- |
+| Anthropic | You may not "resell, proxy … including services that route requests through consumer subscriptions". | Usage Policy | personal plans on the person's own home; the pool only when an org makes one |
+| Anthropic | Third parties "may not collect, store, or intermediate Claude.ai credentials". The same page doesn't prevent "an end user from signing in to the unmodified Claude Code binary with their own Claude subscription, including where a platform hosts Claude Code", if the platform has the Commercial Terms and does "not pay for, resell, or intermediate Claude usage". | Claude Code legal and compliance page (hosted-platform sentence added late August 2026) | sign-ins never reach roll's systems; hosted sign-in switch on for one owner's sandbox |
+| Anthropic | You may not "make your Account available to anyone else". | Consumer terms | teammates' turns default to asking the person (`ask_owner`) |
+| Anthropic | Max, Ultra and Team plans include monthly API credits, used with an API key from the Console org linked to the plan. | Help centre 15036540 and 17154008, updated Oct 7 2026 | listed as a key option (§6.5) |
+| OpenAI | "You may not share your account credentials or make your account available to anyone else." Device sign-in on a headless machine is documented ("only one machine or serialized job stream"). Plan use in "paid or remotely hosted" apps goes through the Sign in with ChatGPT partner programme. | Terms of use; Codex and Sign in with ChatGPT docs | hosted sign-in on, with the quota note; ops applies to the programme |
+| Google | No use as "a raw model proxy for an external agent loop"; no "sharing, pooling, or reselling individual entitlements". Antigravity headless use is documented for CI. | Gemini / Antigravity terms (changed 2026-12-01) | hosted sign-in switch off; never Gemini CLI OAuth in the harness |
+| xAI | `grok login --device-auth` is documented "for headless or remote environments". | Grok CLI docs | hosted sign-in on |
+| GitHub | "A single login may not be shared by multiple people." A token with Copilot Requests is "billed to a specific user's Copilot seat". | Copilot terms and docs | hosted sign-in on; one login per person |
+
+The report's incidents table (§2.2) lists accounts limited or closed for third-party
+subscription use in 2026. It's the reason for the line at pool creation.
+
+## Appendix B: CLIProxyAPI, as confirmed
+
+I read the source at commit `b2e9927fc1f8be7e4c801f1bec58a8fe6c2a3f00` (2026-12-06) without
+running it. The paths are in its repo.
+
+| Fact | Where |
+| --- | --- |
+| MIT licence | `LICENSE` |
+| Proxies several CLI accounts per provider: Claude, Codex, Antigravity/Gemini, xAI, Kimi, Meta, Devin, Copilot | `README.md`; `docs/management-api-v8.md` (OAuth providers) |
+| Management API at `/v8/management`, `Authorization: Bearer <key>` or `X-Management-Key`. The key is hashed on start. With an empty key the API is off (404). `allow-remote: false` keeps it on localhost only. A control panel can be turned off. | `config.example.yaml` (`management:`); `docs/management-api-v8.md` "Access" |
+| Adding an account: `GET /oauth/auth-url?provider=…` returns a URL and a `state`; `POST /oauth/callback` takes the pasted `redirect_url` on remote deployments; poll `GET /oauth/status?state=` until `ok`/`error`; `DELETE /oauth/session` cancels; sessions last 5 minutes | `docs/management-api-v8.md` "OAuth" |
+| Accounts: `GET/POST/DELETE /credentials`; `PATCH /credentials/status` (on/off); `PATCH /credentials/fields`; `POST /credentials/refresh`, `/credentials/verify` | the same, "Operational endpoints" |
+| **Dangerous, never called by roll**: `GET /credentials/download` (a credential file), `POST /credentials` (upload), `POST /requests/api-call` (an authenticated upstream call), `/observability/logs*` | the same |
+| Health per credential, non-secret: `requires_sign_in`, `renewal_state`, `recovery_stage` (including `quota_blocked`), `refresh_error` (sanitised), `next_action` | the same, the Codex summary table |
+| Per-credential quota: the proxy keeps the rate-limit signals the provider sent in its responses, for Claude, Codex and Devin, and lists them under `quota` in `GET /credentials` | `sdk/cliproxy/auth/quota_signals.go:18`; `internal/api/handlers/management/auth_files.go:713` |
+| Routing: `round-robin` (default), `weighted-round-robin`, `fill-first`; a larger per-credential `priority` wins; `weight` for weighted; optional session affinity, rebinding on `any`, `quota` or `never` | `config.example.yaml` (`routing:`) |
+| At a limit: quota and auth errors (429, 401/402/403) move the request to another credential and cool the first one down; transient errors cool down (60 s default); retries are bounded (`request-retry`, `max-retry-interval`); `POST /routing/cooldown/reset` | `config.example.yaml` (`retry:`, `cooldown:`); `docs/management-api-v8.md` |
+| Usage: per client key (`GET /observability/usage/api-keys`), with statistics off by default (`usage-statistics-enabled: false`). Per-credential token totals: **not confirmed**. Per-credential recent request counts appear in the credential list's tests (`auth_files_recent_requests_test.go`), and the exact field is to be checked in slice 9. | `config.example.yaml`; `docs/management-api-v8.md` |
+| Client keys: `/config/access/api-keys` | `docs/management-api-v8.md` "Configuration endpoints" |
+| **Cloaking**: by default it disguises clients that aren't Claude Code as Claude Code (headers, entrypoint, device profile). `disable-claude-cloak-mode`, `disable-codex-cloaking` and per-key `cloak.mode: never` turn it off. | `config.example.yaml` (`upstream.claude`, `header-defaults`, `cloak:`) |
+| Request logs are off by default (`request-log: false`) | `config.example.yaml` |

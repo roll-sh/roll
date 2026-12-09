@@ -89,7 +89,7 @@ pub struct Rotation {
     /// Environments that use the link and weren't redeployed (one was named): they run with the
     /// old credential, which is revoked only after their next deploy.
     pub waiting: Vec<String>,
-    /// Every redeploy is live (false: one is still going, or waits for an approval).
+    /// Every redeploy is live (false: one is still going, waits for an approval, or failed).
     pub live: bool,
 }
 
@@ -347,7 +347,7 @@ impl Apps {
             self.changed(service);
             return Err(Error::Conflict(message));
         }
-        let live = settled.iter().all(|d| !d.status.pending() && d.status != DeployStatus::Ready);
+        let live = settled.iter().all(|d| d.status == DeployStatus::Active);
         Ok(Rotation { kind, r#ref: r#ref.to_string(), deployments: settled, waiting, live })
     }
 

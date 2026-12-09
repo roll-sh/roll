@@ -45,6 +45,12 @@ pub enum Source {
 
 impl Source {
     pub fn check(&self) -> Result<()> {
+        self.check_for(None)
+    }
+
+    /// [`Source::check`], with roll's own registry's host (roll packages), which roll vouches
+    /// for and resolves in process: never refused as a private one.
+    pub fn check_for(&self, roll_registry: Option<&str>) -> Result<()> {
         match self {
             Source::Repo { repo, root } => {
                 let ok = repo.split_once('/').is_some_and(|(o, n)| !o.is_empty() && !n.is_empty() && !n.contains('/')) && repo.len() <= 200;
@@ -65,6 +71,7 @@ impl Source {
                 // private network (it would speak plain HTTP to loopback, and say what answered).
                 if let Some(host) = registry_host(image)
                     && private_host(host)
+                    && roll_registry.is_none_or(|r| registry_key(r) != registry_key(host))
                 {
                     return Err(Error::BadRequest(format!("source.image: {host} isn't a public registry")));
                 }
@@ -937,6 +944,7 @@ pub struct Run {
     pub memory_mb: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub health_path: Option<String>,
+    /// [`DEFAULT_HEALTH_TIMEOUT_S`] unless set.
     pub health_timeout_s: u32,
     /// Seconds between two health checks of a running instance (its `health_path`, or a
     /// worker's `health_command`); none: the node's (10).
@@ -1796,7 +1804,7 @@ impl Default for Run {
             memory_mb: 512,
             health_path: None,
             health_grpc: None,
-            health_timeout_s: 60,
+            health_timeout_s: DEFAULT_HEALTH_TIMEOUT_S,
             health_every_s: None,
             health_failures: None,
             health_command: None,
@@ -2326,6 +2334,9 @@ pub struct Canary {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub waiting: bool,
 }
+
+/// How long a start has to answer, unless the service says.
+pub const DEFAULT_HEALTH_TIMEOUT_S: u32 = 60;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Service {

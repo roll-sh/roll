@@ -26,12 +26,12 @@ const stateLabel: Record<WorkItem["state"], string> = {
 };
 
 /** Work items (≈ issues): what agents pull, who holds what, and what it became. */
-export const Route = createFileRoute("/$owner/$repo/work")({
+export const Route = createFileRoute("/$owner/$repo/work/")({
   loader: async ({ context: { repo } }) => {
     const data = await import("@/lib/repo-data");
     return data.work(repo);
   },
-  head: ({ match }) => repoHead(match, "Work"),
+  head: ({ match }) => repoHead(match, "Issues"),
   component: Work,
   pendingComponent: () => <TableSkeleton rows={8} />,
 });
@@ -62,7 +62,7 @@ function WorkList() {
 
   return (
     <div className="space-y-4">
-      <nav className="flex flex-wrap items-center gap-1 text-[13px]" aria-label="Filter work">
+      <nav className="flex flex-wrap items-center gap-1 text-[13px]" aria-label="Filter issues">
         {FILTERS.map((f) => {
           const on = f.key === filter.key;
           return (
@@ -76,7 +76,7 @@ function WorkList() {
           );
         })}
         <p className="ml-auto text-[12px] text-subtle">
-          Agents pull work with <span className="font-mono">POST …/work/claim</span>.
+          Agents claim issues with <span className="font-mono">POST …/work/claim</span>.
         </p>
       </nav>
       {shown.length === 0 ? (
@@ -86,7 +86,7 @@ function WorkList() {
           {shown.map((w) => {
             const left = w.lease_until != null ? w.lease_until - now : null;
             return (
-              <li key={w.id} id={`w${w.number}`} className="scroll-mt-16 border-b border-line last:border-0">
+              <li key={w.id} id={`w${w.number}`} className="scroll-mt-28 border-b border-line last:border-0">
                 <details className="group">
                   <summary className="flex cursor-pointer list-none items-start gap-3 px-4 py-3 transition hover:bg-panel-2/40">
                     <span
@@ -96,7 +96,9 @@ function WorkList() {
                     </span>
                     <div className="min-w-0 flex-1">
                       <p className="flex flex-wrap items-center gap-2 text-[14px] font-medium">
-                        <span className="min-w-0">{w.title}</span>
+                        <Link href={`/${repo}/work/${w.number}`} className="min-w-0 outline-none hover:underline focus-visible:underline">
+                          {w.title}
+                        </Link>
                         {w.labels.map((l) => (
                           <span key={l} className="rounded-full border border-line px-2 py-px text-[11px] font-normal text-muted">
                             {l}

@@ -457,8 +457,191 @@ second).
   merge. This is a backlog that clears, not unbounded growth: the quiet bench found 11 segments
   29 s after the writes stopped. Repro: `RATE=34000 CHECKPOINTS_GIB=1 SKIP_COLD=1 EXTRA="--stats-file …"`
   `scripts/bench-search-size.sh`, then read the stats file's `reserved` and `merging` while
-  `_stats`' `merges.total` stops moving. The fix is in "Next".
+  `_stats`' `merges.total` stops moving. Fixed: "Small merges beside a large one" below.
 - `_count` matched the acknowledged documents in every run, and nothing failed.
+
+#### Small merges beside a large one
+
+The fix for the stall above. An eighth of the merge memory is now kept for small merges (those
+reserving at most half of it), and a natural merge is planned to fit the other seven eighths
+(architecture.md, "Write path"): BP is left out when its phase doesn't fit, and the spill
+streams keep less in memory when the writer's doesn't. Large merges start only within those
+seven eighths, or alone among large merges; small ones start in their own room whatever the
+large ones hold. On this node that is 448 MiB for large merges and 64 MiB kept for merges of
+32 MiB or less (a first-tier merge here reserves 12–35 MiB).
+
+The same paced run, once, from `main` with #2133 plus this change (`640e37bc05`), against the
+two paced runs above:
+
+| | paced 34,000 (1), before | paced 34,000 (2), before | paced 34,000, after |
+| --- | ---: | ---: | ---: |
+| documents, indexing time | 7.2M, 210 s | 7.2M, 210 s | 7.2M, 210 s |
+| docs/s | 33,881 | 34,071 | 34,071 |
+| foreign cores (mean), load | 1.65, 20–39 | 1.8, 33–55 | 2.6, 30–157 |
+| most reserved at once (limit 512 MiB) | not recorded | 511 MiB | 452 MiB |
+| longest time with no merge finishing (5 s samples) | **55 s, to the end of indexing** | 5 s | 5 s |
+| merges finished while indexing | 84 | 104 | 113 |
+| segments past the first minute | **14–305** | 10–56 | 13–41 |
+| segments at the 1 GiB checkpoint | **314** | 26 | 29 |
+| `text_match` p50, 1 client, checkpoint / quiet | **36.3** / 3.8 ms | 4.5 / 2.7 ms | 4.6 / 1.7 ms |
+| `filter_count` p50, 1 client, checkpoint / quiet | 16.6 / 3.4 ms | 4.1 / 3.9 ms | 5.1 / 2.5 ms |
+| anonymous memory, peak | 1,538 MiB | 970 MiB | 1,108 MiB |
+| merges written without BP to fit | 0 | 0 | 1 (5,190,470 documents) |
+
+- **The merge that stalled run (1) ran beside the small ones.** Run (1)'s stall began at 155 s,
+  when a merge of about 5.2M documents started. The after run reached the same merge at about
+  170 s: 5,190,470 documents. Its BP phase (768 MiB of forward index, plus 44 bytes a
+  document) didn't fit the 448 MiB, so it was planned without BP and reserved 399–415 MiB.
+  While it ran, `merges_total` went from 90 to 113 and segments stayed at 18–30.
+- **Within the limit.** The most reserved at any one-second check was 452 MiB: the large
+  merges' 448 MiB at most, plus small ones. `_count` matched the 7,155,000 acknowledged
+  documents, and nothing failed.
+- **The reservations were the right size; the rule was the problem.** In run (1) the 5.2M-document
+  merge grew the process's anonymous memory by about 830 MiB (707 → 1,537 MiB at 150–155 s):
+  BP built its forward index to its 768 MiB budget. In run (2) the merge that reserved 482 MiB
+  grew it by 300–330 MiB in the 5 s samples, which can miss BP's peak. #1677's probe measured
+  1.0× on a 2^18-document merge sampled every 2 ms. The part that can overstate is the
+  quarter of headroom on BP's list. That headroom is capacity that is never written, so it
+  isn't resident: BP's part of a reservation is at most 1.25× what BP holds. It stays, because
+  the merge's whole reservation measured 1.0×. So the stall came from one rule, not from an
+  overestimate: one merge that the limit let run alone could hold the whole limit.
+- **The cost: BP on the largest merges of a small node.** With a 4 GiB node budget, BP now
+  reorders merges whose phase fits 448 MiB (about 2M of these documents), where before it
+  went up to its own 768 MiB cap. At 1 GiB, the quiet bench found no loss (`text_match` 1.7 ms
+  against 2.7–3.8). The share grows with the node: with an 8 GiB node budget it is 896 MiB,
+  more than BP's cap. Since then BP's forward index is 4 bytes a posting, and BP fits merges
+  of about 4.1M of these documents there ("BP's forward index at half the cost" below).
+- **What the kept room doesn't cover.** A merge that can't be fitted (only HNSW graphs and doc
+  maps can't) still runs alone among large merges, past the 448 MiB. Small merges still run
+  beside it, and their room bounds what they add. BP's fan-out still borrows every free pool
+  thread while it runs (up to about 10 s here, `lent` 4). That time is spent merging, not
+  waiting, so it was left as it is.
+
+Gate: the deterministic test `search_index::merge::budget::tests::small_merges_run_beside_a_large_one_within_the_limit`
+(a large merge holds the most it may, or 510 of 512 MiB unfitted; small merges on its pool
+threads and on another shard start and finish 100 times while it runs, within the limit, or
+within the large one plus the room). It fails with #1677's rule put back. Raw outputs:
+`~/.cache/rsearch/t3-77576928-merge/` on the machine that ran it.
+
+#### BP's forward index at half the cost
+
+The follow-up to "Small merges beside a large one". BP's forward index now costs 4 bytes a kept
+posting in the reservation, instead of 10: 8 for the term-major list and its transposed copy,
+plus a quarter of headroom on the list. BP used to build a term-major list of postings and
+transpose it. Now it builds the document-major index directly in two passes over the merge's
+postings. The first pass counts each document's kept postings. The second reads the kept terms'
+postings again and writes each term id into place. It allocates the term ids once, at their exact
+length. The permutation is the same, entry for entry
+(`search_codec::bp::tests::the_two_pass_forward_index_is_the_transposed_one`, on a `MergeSource`
+of three inputs, one with deletes, whose dictionary skips terms that BP then drops by their live
+doc freq, with and without parent blocks).
+
+**BP alone, first version against `main`.** This used `search-codec`'s `merge_bench`, BP only,
+3 runs, pinned to 8 CPUs. Both binaries read the same segments: the access-log index of the
+16 GB run below, 18.4 kept postings a document. The `main` binary had its postings hint set as a
+shard sets it. Foreign load was 37–97:
+
+| merge | kept postings | BP peak heap, `main` | first version | BP time, `main` | first version |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2,468,100 docs | 45.4M | 436.7 MiB (10.09 B a posting) | 281.5 MiB (6.50) | 3.6–5.5 s | 3.8–5.8 s |
+| 7,315,000 docs | 134.5M | 1,294 MiB (10.09) | 834 MiB (6.50) | 22.6–26.2 s | 14.7–22.3 s |
+
+The first version held 4 bytes a kept posting plus 46 a document. #2169's review traced the 46:
+- the term ids' offsets, 8 bytes a document;
+- unit starts and order, 4 each;
+- the main thread's bias scratch, 12;
+- 18 more of bias scratch: each thread spawned at the top three levels kept its first partition's
+  scratch for its whole life (N/2 + 2·N/4 + 4·N/8 units at 8 threads).
+
+**BP alone, as merged.** BP now holds 4 bytes a kept posting plus 24 a document. The offsets are
+`u32` (4 bytes). Each thread holds only its own part's bias scratch, 12 bytes a document for all
+threads together. The term ids and offsets are freed before the reordering's doc map is built
+(16 bytes a document). The per-thread term arrays (12 bytes a kept term a thread, at most a 170th
+of the term ids at 8 threads) are counted as a 128th of BP's budget. This used a
+fresh index from the same harness (its two largest segments; all 11), 3 runs, foreign load 20–36:
+
+| merge | kept postings | BP peak heap | beside the term ids | BP time | forward index |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3,502,919 docs | 64.4M | **326.0 MiB** | 24.0 B a doc | 7.6–8.6 s | 2.2–3.3 s |
+| 7,170,000 docs | 131.9M | **667.2 MiB** | 24.0 B a doc | 14.6–15.7 s | 5.7–6.6 s |
+
+- **The reservation counts what BP holds.** `merge_bytes` counts BP's phase as its budget (the
+  term ids) and a 128th of it, plus 24 bytes a document, plus the 16 bytes a document of doc maps
+  it always counted. It used to count 28 a document. `search-codec`'s `merge_bench.rs` has a
+  test, not ignored, that checks the 24 at 1 and at 8 threads.
+- **The forward index** column is `merge_bench`'s `ROLL_BENCH_FORWARD_ONLY`: both passes plus
+  one partition's counts, with no swap iterations. The second pass decodes the same kept
+  postings as the first, so it is at most half of that column: about 1.1–1.6 s of BP's 8 s on
+  3.5M documents. That is the time the smaller index costs. An index kept on disk, as Lucene's
+  `BPIndexReorderer` keeps it, reads it back on every iteration instead.
+
+**What the merges BP now reorders pay.** With a 4 GiB node budget (448 MiB for a large merge),
+every natural merge of about 2.06M to 4.1M of these documents now runs BP. Measured on the
+3.5M-document merge above, BP adds 8.2–10.5 s, and the reordered write takes 43.0 s against
+23.5 s for the plain merge. The merge takes about twice as long, and BP's fan-out borrows the
+node's free pool threads while it runs. That is BP's price, not something this change adds. It
+was measured and accepted for every BP merge in ["When to BP-reorder at merge time"](#when-to-bp-reorder-at-merge-time-2026-11-13-measured-nothing-adopted):
+61.4 against 41.5 µs of settled CPU a document on the ECS log, for a 24× faster
+`@timestamp`-desc sort. This change extends it to the largest merges of a small node.
+
+**What fits.** With a 4 GiB node budget and these documents, BP's phase used to fit up to about
+2.06M documents (228 bytes a document: 18.4 kept postings at 10 bytes, 28 more for BP and 16 of
+doc maps). Now it fits up to about 4.1M (114 bytes a document: 18.4 at 4 bytes, 24 for BP and 16
+of doc maps), twice as many. BP's own 768 MiB cap used to stop at about 80M kept postings (4.4M of
+these documents); it now stops at about 200M (10.9M). A merge whose estimate is past the cap with
+no deleted documents is no longer planned with BP: BP would only read its postings up to the cap
+to find out (it is counted in `merges.bp_skipped` like any merge left out).
+
+**The paced run** of "Small merges beside a large one" (34,000 docs/s to 1 GiB, one shard), from
+`main` (`bbfa93a84b`) and this change's first version (BP at 46 bytes a document, so up to about
+3.6M documents at 448 MiB), with the merges that were written without BP to fit (`_stats`'
+`merges.bp_skipped`, from the shard's warnings):
+
+| | before, 8 GB | after, 8 GB (1) | after, 8 GB (2) | after, 16 GB |
+| --- | ---: | ---: | ---: | ---: |
+| merge memory, of which large merges | 512, 448 MiB | 512, 448 MiB | 512, 448 MiB | 1,024, 896 MiB |
+| documents | 7.2M | 7.3M | 7.2M | 7.3M |
+| merges written without BP | **2: 3,452,536 and 2,226,196 docs** (the second again after the restart for the quiet bench) | 0 | 1: 4,715,000 docs | 0 |
+| most reserved at once | 459 MiB | 407 MiB | 458 MiB | 403 MiB |
+| anonymous memory, peak | 1,006 MiB | 943 MiB | 989 MiB | 1,010 MiB |
+| foreign load (1-minute) | 30–75 | 9–14 | 47–62 | 24–38 |
+
+The merge schedule differs from run to run (the largest merge was 2.5M documents in one, 4.7M in
+another), and the runs' query latencies moved with the foreign load more than with anything else.
+So the query speed was measured on one index instead.
+
+**The largest merge's query speed, with and without BP.** The 16 GB run's index was force-merged
+into one 7,315,000-document segment, once by each binary. The after binary reorders it (134.5M
+kept postings, 513 MiB, within the cap). The before binary can't (past its 768 MiB cap) and wrote
+it in merge order. Then the quiet bench (10 s at 1 and at 8 clients) ran on each, alternately,
+twice, at a foreign load of 26–28. p50 in ms; the two rounds agreed within 0.1 ms or about 1%:
+
+| query | 1 client, BP | without | 8 clients, BP | without |
+| --- | ---: | ---: | ---: | ---: |
+| `filter_count` | **1.5–1.6** | 1.9–2.0 | **2.4** | 2.8 |
+| `text_match` | **0.9** | 1.0 | **1.3** | 1.5 |
+| `agg_terms_all` | 111–112 | 112–114 | **244** | 254 |
+| `agg_histo_all` | 180 | **172** | 362 | **344–346** |
+
+- **On filters and term queries BP pays on the largest merges**: 15–20%, and 4% on a terms
+  aggregation under load. The store is 1.4% smaller (1,079.7 against 1,094.6 MB).
+- **A date histogram over every document is 5% slower with BP.** In merge order, the documents
+  are close to time order; BP breaks that up, so `@timestamp`'s doc values are read less in order.
+  An index sorted by time doesn't run BP at all.
+- **Logs' time-relative queries weren't measured here.** `discover_60s` and `agg_recent_5m` match
+  nothing in this bench (the documents are an hour old by then), and the mix has no
+  newest-first sort. The earlier study measured both on the ECS log
+  (["When to BP-reorder at merge time"](#when-to-bp-reorder-at-merge-time-2026-11-13-measured-nothing-adopted)):
+  a range with a `date_histogram` took 2.18 ms with BP and 1.19 without, and a sort on
+  `@timestamp` desc took 1.30 ms with BP and 31.2 without. BP stayed on for that sort.
+- **The force merge took 77 s with BP and 42 s without.** That is BP's bisection and the
+  reordered write, the price measured above, on the 8 server CPUs next to other work.
+
+These ran on the first version, which reorders exactly as the merged one does; only its memory
+differs.
+
+Raw outputs: `~/.cache/rsearch/t3-26273d15-bp/` on the machine that ran it (`mb-*.log`, the
+merged version's `mb-review.log`, `size/out/`, `ab/`).
 
 #### Several shards
 
@@ -505,10 +688,10 @@ Probe, p50 / p90 / p99 in ms (`took` p99 is the server's own time). The load was
 - **A top-10 search stays fast up to 20,000 docs/s: 4 shards answer like 1** (p99 16 ms). At
   full speed, a 4-shard search takes about twice as long as a 1-shard one (p50 27.5 against
   12.5 ms, p99 80 against 46). The server's own time doubles with it (`took` p99 60 against
-  30), so the extra time is spent in the server, not before the request is read. These runs
-  can't tell whether the 4-shard search's slices wait on the search pool behind bulk preparation
-  (#1888's leftover) or only share the CPU. Even so, it's 80 ms at p99 with all 8 threads busy,
-  where #1888 measured 0.7–1.2 s before its fix.
+  30), so the extra time is spent in the server, not before the request is read. Part of it was
+  the search pool's queue: the 4-shard search's helper jobs waited behind `_bulk`'s work there
+  (11–17 ms on average, measured later). Searches now go first ("Searches first on the pool" below). Even so, it's 80 ms
+  at p99 with all 8 threads busy, where #1888 measured 0.7–1.2 s before its fix.
 - **The WAL stays about a minute of writes, but with several shards it's the full minute.** A
   shard commits once it holds 64 MiB in memory or its log is 60 s old. One shard written at
   100,000 docs/s crossed 64 MiB every few seconds, so its WAL stayed at 21–76 MiB. Each of 4
@@ -519,6 +702,131 @@ Probe, p50 / p90 / p99 in ms (`took` p99 is the server's own time). The load was
   acknowledged documents.
 - The cgroup's `memory.peak` reached the 8 GiB limit in every run. That is page cache (the
   segments and the WAL, reclaimable): anonymous memory peaked at 0.97–1.9 GiB.
+
+#### Searches first on the pool
+
+A search of several shards runs its shards' query phases on the search pool
+(`search_index::search::pool`, one worker per core). `_bulk` uses the same pool to prepare
+documents (`api/bulk_ahead.rs`) and, on an index of several shards, to apply each shard's items
+(`api/bulk.rs`). A refresh broadcast to several shards uses it too, and so does a large response's
+gzip. With `search-dev --stats-file` the pool counts each job's time in the queue by kind
+(`pool::waits`), plus how many of a fan-out's indices its calling thread ran itself because no
+worker had started them. Off, the counters cost one relaxed load a job.
+
+**What it found.** With one queue in arrival order (as on `main`, measured with
+`ROLL_PERF_POOL_FIFO`: `main` has no counters), a 4-shard top-10 search's helper jobs waited 11–17
+ms on average while `_bulk` ran at full speed, behind bulk preparation's and bulk apply's helpers,
+and the search's own thread ran 79–83% of the shards itself (25% when its 3 helpers start at
+once). So the slices didn't only share the CPU: they queued behind bulk work and
+the shards ran one after another. A 1-shard top-10 search queues no job: it runs on its own thread.
+
+**The fix** (`pool.rs`):
+
+- A search's slices and a response's gzip chunks are urgent: workers take them first. While other
+  jobs wait, one other job goes after every 4 urgent ones (`OTHER_EVERY`), so neither kind waits
+  forever.
+- Other work reaches the pool only as a fan-out's helpers, and a fan-out's caller runs every index
+  no helper started. So a helper only speeds its fan-out up: a helper of `_bulk` or a refresh runs
+  one waiting urgent job between its indices, then goes back to its fan-out (a bulk-preparation
+  index is a 32-document chunk, about a millisecond).
+- A fan-out that ends takes its never-started helpers back out of the queue, so none pile up
+  behind steady searches.
+- A served job runs under its own request's CPU sink. A response's gzip has none, and gets a region
+  of its own, so a `_bulk` request is never charged for another request's compression.
+- The order is by kind, process-wide: tenants share both queues in arrival order. Under one
+  tenant's search load, another tenant's explicit refresh of several shards (`_refresh`,
+  `refresh=true`, `wait_for`) can run its shards one after another. Scheduled refreshes don't use
+  the pool.
+- The pool stays one thread per core, with nothing reserved for searches: an idle node lends all of
+  them to `_bulk`. Bulk preparation didn't get a pool of its own: held to one thread per core in
+  total, it would cap indexing even when nobody searches, and the queue's order removed the wait
+  without that cost.
+
+**Measured** (2026-12-08). `search-dev` (release) pinned as above, 4 shards, the probe of
+"Searches ahead of bulk" with `_bulk` as fast as the node takes it. Three builds, each built after
+touching its checkout's sources in the shared target: `main` (`730e86100d`, sha256 `74cb21fb…`),
+the fix (`f0334d061f`, `4d206445…`) and the fix with `ROLL_PERF_POOL_FIFO` (one queue in arrival
+order, as `main`, plus the take-back), interleaved, 3 runs each. Median [range]; the probe and
+`took` in ms; docs/s during the 30 s of bulk; "wait" and "ran itself" are the search jobs' mean
+queue time and the share of shards the search's own thread ran (`main` has no counters). Load
+29–60:
+
+| arm | build | wait | ran itself | probe p50 / p90 / p99 | `_bulk` `took` p50 | docs/s | searchers: per s, p99 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| probe only | `main` | | | 30.7 / 72.1 [47–73] / 306 | 283 | 105,768 [87,147–116,122] | |
+| probe only | FIFO | 13.3 [12.2–15.5] | 83% | 28.9 / 58.8 / 285 | 280 | 102,787 [93,675–103,855] | |
+| probe only | the fix | 3.7 [3.4–3.9] | 45% | 21.8 / 42.0 [40–43] / 248 | 284 | 102,395 [98,748–106,196] | |
+| 8 more searchers | `main` | | | 42.7 / 81.6 / 268 | 390 [307–395] | 71,862 [69,429–96,317] | 202, 136 |
+| 8 more searchers | FIFO | 9.6 [8.7–12.2] | 87% | 37.9 / 77.6 / 152 | 321 [305–406] | 94,053 [70,403–95,816] | 252, 100 |
+| 8 more searchers | the fix | 5.0 [4.0–5.1] | 60% | 37.3 / 68.0 / 133 | 421 [380–533] | 70,739 [55,819–80,330] | 240, 115 |
+| 16 more searchers, 1 run | `main` / FIFO / the fix | — / 9.7 / 4.9 | — / 87% / 64% | 57 / 52 / 48 p50 | 373 / 354 / 422 | 77,687 / 80,700 / 67,447 | 306 / 324 / 394 |
+
+The 8-searcher arm's bulk numbers were the question, so the next window ran it again on one binary
+of the fix (`7763a87a45`, `274d27b2…`) with switches for the rule, interleaved, 3 runs each, load
+11–38: 1-in-4 (the default), 1-in-1, helpers that don't serve, both, and FIFO:
+
+| setting | wait | ran itself | probe p90 | `_bulk` `took` p50 | docs/s | bulk preparation: wait, ran itself | searchers: per s, p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1-in-4, serving (kept) | 3.9 | 60% | 49.4 | 323 [316–338] | 94,016 [88,459–96,512] | 63.6, 49% | 313, 78 |
+| 1-in-1, serving | 3.7 | 60% | 57.6 | 337 | 90,963 [89,168–97,065] | 61.2, 49% | 320, 83 |
+| 1-in-4, no serving | 7.4 | 73% | 66.0 | 341 | 84,238 [54,598–96,827] | 57.4, 38% | 287, 90 |
+| 1-in-1, no serving | 9.2 | 79% | 74.8 | 346 | 84,064 [62,232–98,851] | 52.6, 35% | 259, 104 |
+| FIFO | 9.5 | 84% | 68.5 | 336 [287–351] | 85,800 [83,584–102,061] | 49.5, 33% | 244, 108 |
+
+- **The wait is a third or less.** A search job waits 3.7–5.0 ms on average against 9.5–14.2 ms in
+  arrival order, the spreads apart in every arm. The search's own thread runs 42–48% of the shards
+  instead of 79–83% with the probe alone, and 58–64% instead of 81–89% beside 8–16 searchers. With the probe alone its p90 fell from 72 (`main`) and 59 (FIFO) to 42 ms,
+  and its p50 from 29–31 to 22 ms.
+- **Indexing next to many searches gives up CPU to them.** With 8–16 searchers keeping the node
+  busy, serving moves CPU from bulk preparation to searches (its helpers wait 63–87 ms against
+  42–59, and its caller runs 42–51% of the preparation against 32–33%): at the same server CPU,
+  5–17% fewer docs/s for 14–29% more searches a second and a 24–28% lower searchers' p99 (CPU from
+  the stats file's per-cluster `cpu_us`, runs paired by load). A search costs the same CPU as
+  before (fit over all 21 runs: about 40 µs a document, 6.6 ms a search, every run within ±9%, no
+  arm apart), so the fix wastes none, and searchers arriving at a fixed rate shouldn't cost
+  indexing throughput (an inference; no run measured it). Without concurrent searchers docs/s is
+  unchanged. The raw docs/s rows above also carry host noise: the fix's lowest run got 3.8 of the
+  8 CPUs where FIFO's got 5.4, and FIFO ran last in every round of the tuning window. The ratio
+  (1-in-1) changed nothing measurable; not serving gave part of bulk preparation back at the same
+  exchange rate (no more docs/s per CPU) and halved the searches' gain, so the default stays 1-in-4
+  with serving. Elasticsearch splits the CPU the same way, with separate search and write pools.
+- **The tail.** The probe's p99 is no worse than `main`'s in any arm (248 against 306, 133 against
+  268). The p99 of 150 probes is two samples, and runs of one build spread 77–345 ms.
+- **Many searches, nothing writing** (16 searchers, 1M documents, 2 runs each): 3,187 against
+  3,175 searches a second, p99 12.3 ms on both. Taking back never-started helpers costs nothing
+  measurable there.
+- **Two tenants** (`--tenants 2`, 2 runs each): `t1` indexing 4 shards with `refresh=wait_for`, `t2`
+  running 8 searchers: 56,821 against 57,332 docs/s, `_bulk` p50 632 against 640 ms (client time,
+  the wait included), refresh helpers waiting 0.28 ms, `t2`'s searchers p99 27.1 against 26.7 ms.
+  Each tenant's pools are sized for one processor there, so the search pool stays short.
+- **Large gzipped pages** (`t2` searching 1,000 hits a page with gzip while `t1` indexes at full
+  speed, 1 run each): the response gzip's jobs wait 0.36 ms, about as long as searches (0.57). That
+  a bulk helper serving `t2`'s gzip doesn't charge it to `t1` is
+  `a_served_job_without_a_sink_is_not_charged_to_the_fanout`'s; the run is consistent with it (`t1`'s
+  metered CPU 74.9 s against 76.8 s on `main`).
+- **Quiet searches, counters off** (1M documents, 300 probes each, 5 runs a build): a 4-shard
+  top-10 at p50 2.0–2.9 ms on `main` and 2.1–2.9 ms with the fix, a `size: 0` 1.8–2.6 and 2.1–2.5
+  ms. One run with the counters on answered in 2.8 and 2.4 ms: their cost (two clock reads and a
+  few relaxed adds a job) is below what these runs resolve.
+- **Correctness.** Every run's `_count` matched the acknowledged documents, and no bulk job ran
+  after a bulk stopped (no queue left behind).
+
+`pool.rs`'s tests check the rules, each holding the pool's only worker on a channel, with no
+timing: a search queued while a helper is inside a `_bulk` index starts at the helper's next
+index, ahead of a refresh queued before it, then the helper goes back to the bulk; a fan-out that
+ends takes back its never-started helpers; a refresh queued behind ten searches runs after exactly
+4; a served job without a CPU sink isn't charged to the bulk's request. Each fails with its rule
+taken out.
+
+Raw outputs (`busy.jsonl` and `node-stats.jsonl` per run, `ab4.py`, the summaries) are in
+`~/.cache/rsearch/t3-878a2dd3-wait/ab4` and `ab5` on the machine that ran them.
+
+```sh
+cargo build --release -p search-server --bin search-dev
+scripts/bench-search-busy.sh target/release/search-dev ~/busy Q8 SHARDS=4 RATE=0 SEARCHERS=8
+# EXTRA="--stats-file ~/busy/node-stats.jsonl" for the pool's queue time; QUIET=1, BULK_WORKERS=0,
+# TENANTS=2 (with EXTRA="--tenants 2"), BULK_REFRESH, SEARCH_SIZE and SEARCH_GZIP for the other arms
+```
 
 #### Several tenants
 
@@ -719,9 +1027,8 @@ After review round 1 (2026-12-05), one interleaved pair of D on one load window,
 Several shards and tenants: "Several shards" and "Several tenants" above (2026-12-07; `SHARDS`
 in this harness). A 4-shard top-10 search answers like a 1-shard one at 20,000 docs/s. At full
 speed it takes about twice as long (p99 80 against 46 ms), with the server's own time doubled
-too. Whether its slices queue on the search pool behind bulk preparation (`api/bulk_ahead.rs`
-runs on the same pool) or only share the CPU isn't decided yet. A separate pool for bulk
-preparation is the next step if it's the queue.
+too. Part of that was its shards queueing on the search pool behind `_bulk`'s work; searches
+go first there now ("Searches first on the pool" above), and what's left is CPU.
 
 ```sh
 cargo build --release -p search-server --bin search-dev

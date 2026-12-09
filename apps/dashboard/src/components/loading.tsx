@@ -266,3 +266,30 @@ export function RouteBusy() {
   useMarkBusy(pending, 150);
   return null;
 }
+
+/**
+ * A page's content while its first answer is on the way: the shared skeleton (components/loading.tsx)
+ * in the content's shape, faded in only if the wait passes 150 ms, with the marks thinking.
+ * `shape`: `rows` a list panel (the default); `list` a product's figures and list (Redis, NoSQL,
+ * search); `detail` one database's page; `lines` rows inside a panel or form that's already drawn.
+ */
+export function Connecting({
+  rows = 3,
+  shape = "rows",
+  label = "Loading",
+}: {
+  rows?: number;
+  shape?: "rows" | "list" | "detail" | "lines";
+  /** What a screen reader hears ("Loading rules…"). */
+  label?: string;
+}) {
+  useMarkBusy(true);
+  return (
+    <div aria-busy="true" className={`skeleton-in ${shape === "lines" ? "" : shape === "detail" ? "mt-2" : "mt-6"}`}>
+      <span className="sr-only" role="status">
+        {label}
+      </span>
+      {shape === "lines" ? <SkeletonLines rows={rows} /> : shape === "rows" ? <SkeletonList rows={rows} /> : <SkeletonPage shape={shape} />}
+    </div>
+  );
+}

@@ -144,8 +144,8 @@ impl Image {
         let port = listener.local_addr()?.port();
         let repository = format!("{REPOSITORY_PREFIX}{}", crate::model::random(26));
         let reference = format!("127.0.0.1:{port}/{repository}@{}", self.root);
-        let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let registry = Arc::new(Registry { image: self, prefix: format!("/v2/{repository}/"), sent: sent.clone() });
+        let (sent, requests) = (Arc::new(std::sync::atomic::AtomicU64::new(0)), Arc::new(std::sync::atomic::AtomicU64::new(0)));
+        let registry = Arc::new(Registry { image: self, prefix: format!("/v2/{repository}/"), sent: sent.clone(), requests: requests.clone() });
         let task = tokio::spawn(async move {
             // Dropped with the task: every connection ends with the pull.
             let mut connections = tokio::task::JoinSet::new();
@@ -159,7 +159,7 @@ impl Image {
                 while connections.try_join_next().is_some() {}
             }
         });
-        Ok(OnePull { reference, task, sent })
+        Ok(OnePull { reference, task, sent, requests })
     }
 }
 
@@ -169,12 +169,18 @@ pub struct OnePull {
     pub reference: String,
     task: tokio::task::JoinHandle<()>,
     sent: Arc<std::sync::atomic::AtomicU64>,
+    requests: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl OnePull {
     /// The bytes of blobs sent so far: what the daemon didn't have.
     pub fn sent(&self) -> u64 {
         self.sent.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The requests answered so far (none: the daemon never reached the registry).
+    pub fn requests(&self) -> u64 {
+        self.requests.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -189,6 +195,7 @@ struct Registry {
     /// `/v2/<repository>/`.
     prefix: String,
     sent: Arc<std::sync::atomic::AtomicU64>,
+    requests: Arc<std::sync::atomic::AtomicU64>,
 }
 
 type Body = UnsyncBoxBody<Bytes, std::io::Error>;
@@ -225,6 +232,7 @@ async fn connection(registry: Arc<Registry>, mut stream: tokio::net::TcpStream) 
 
 impl Registry {
     async fn answer<B>(&self, req: &Request<B>) -> Response<Body> {
+        self.requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if req.method() != Method::GET && req.method() != Method::HEAD {
             let mut r = empty(StatusCode::METHOD_NOT_ALLOWED);
             r.headers_mut().insert("allow", "GET, HEAD".parse().expect("a header value"));
@@ -284,21 +292,52 @@ fn chunks(file: tokio::io::Take<tokio::fs::File>, sent: Arc<std::sync::atomic::A
     })
 }
 
+/// Why [`into_daemon`] didn't put the image in the daemon.
+#[derive(Debug)]
+pub enum PullError {
+    /// The registry got no request: the daemon can't reach this host's loopback (the node's
+    /// fault, not the image's).
+    Unreached(anyhow::Error),
+    /// The image's own: it couldn't be served (too deep, too many descriptors, a damaged
+    /// manifest), or the daemon refused what it pulled (a missing blob, another platform's).
+    Image(anyhow::Error),
+    /// The build was canceled.
+    Canceled,
+}
+
+impl std::fmt::Display for PullError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PullError::Unreached(e) | PullError::Image(e) => write!(f, "{e:#}"),
+            PullError::Canceled => f.write_str("canceled"),
+        }
+    }
+}
+
+impl std::error::Error for PullError {}
+
 /// The image `root` of the layout at `dir` into the daemon as `tag`: pulled by digest from a
-/// [`OnePull`] within `within`, then given its name. The pull's own name is removed whatever
-/// happened, so a failed pull leaves nothing. What the image reaches, for [`prune`], and the bytes
-/// of blobs the daemon took.
-pub async fn into_daemon(dir: &Path, root: &str, tag: &str, within: Duration) -> anyhow::Result<(HashSet<String>, u64)> {
+/// [`OnePull`] within `within` (or until `cancel`), then given its name. The pull's own name is
+/// removed whatever happened, so a failed pull leaves nothing. What the image reaches, for
+/// [`prune`], and the bytes of blobs the daemon took.
+pub async fn into_daemon(dir: &Path, root: &str, tag: &str, within: Duration, cancel: &tokio_util::sync::CancellationToken) -> Result<(HashSet<String>, u64), PullError> {
     let (dir_, root_) = (dir.to_path_buf(), root.to_string());
-    let image = tokio::task::spawn_blocking(move || Image::open(&dir_, &root_)).await??;
+    let image = tokio::task::spawn_blocking(move || Image::open(&dir_, &root_)).await.map_err(|e| PullError::Image(e.into()))?.map_err(PullError::Image)?;
     let digests = image.digests();
-    let pull = image.serve().await?;
+    let pull = image.serve().await.map_err(PullError::Unreached)?;
     let r = pull.reference.clone();
-    let pulled = super::docker::docker_within(&["pull", "-q", &r], Some(within)).await;
+    let args = ["pull", "-q", r.as_str()];
+    let pulled = tokio::select! {
+        p = super::docker::docker_within(&args, Some(within)) => p.map_err(|e| match pull.requests() {
+            0 => PullError::Unreached(e),
+            _ => PullError::Image(e),
+        }),
+        _ = cancel.cancelled() => Err(PullError::Canceled),
+    };
     let sent = pull.sent();
     drop(pull);
     let named = match pulled {
-        Ok(_) => super::docker::docker(&["tag", &r, tag]).await.map(|_| ()),
+        Ok(_) => super::docker::docker(&["tag", &r, tag]).await.map(|_| ()).map_err(PullError::Image),
         Err(e) => Err(e),
     };
     let _ = super::docker::docker(&["image", "rm", &r]).await;
@@ -307,18 +346,15 @@ pub async fn into_daemon(dir: &Path, root: &str, tag: &str, within: Duration) ->
 }
 
 /// After a pull, with no build writing to the layout at `dir`: its index (buildx adds an entry
-/// each export, and nothing here reads it) and unfinished writes go, and when its blobs are over
-/// `max` bytes, every blob `keep` doesn't name.
-pub fn prune(dir: &Path, keep: &HashSet<String>, max: u64) {
+/// each export, and nothing here reads it), unfinished writes and every blob `keep` doesn't name
+/// go. The daemon has the image now; only its blobs spare the next export writing them again.
+pub fn prune(dir: &Path, keep: &HashSet<String>) {
     let _ = std::fs::remove_file(dir.join("index.json"));
     let _ = std::fs::remove_dir_all(dir.join("ingest"));
     let blobs = dir.join("blobs").join("sha256");
     let Ok(listed) = std::fs::read_dir(&blobs) else { return };
-    let entries: Vec<(String, u64)> = listed.filter_map(|e| e.ok()).filter_map(|e| Some((e.file_name().into_string().ok()?, e.metadata().ok()?.len()))).collect();
-    if entries.iter().map(|(_, n)| n).sum::<u64>() <= max {
-        return;
-    }
-    for (hex, _) in entries {
+    for e in listed.filter_map(|e| e.ok()) {
+        let Ok(hex) = e.file_name().into_string() else { continue };
         if !keep.contains(&format!("sha256:{hex}")) {
             let _ = std::fs::remove_file(blobs.join(hex));
         }

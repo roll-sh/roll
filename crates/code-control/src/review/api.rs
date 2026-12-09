@@ -63,11 +63,18 @@ async fn submit(State(code): S, caller: Caller, headers: HeaderMap, Path(id): Pa
     code.check_comment(&caller, &r)?;
     let reviewer = code.reviewer(&caller, &headers)?;
     let decides = b.get("verdict").and_then(Value::as_str).is_some_and(|v| v != "comment" && v != "commented");
+    if b.get("verdict").and_then(Value::as_str).and_then(super::Verdict::parse) == Some(super::Verdict::Approve) {
+        Code::refuse_bot_approve(&caller)?;
+    }
     if decides && !Code::may_decide(&caller, &r) {
         return Err(Error::Forbidden(format!("approving or requesting changes on {} needs write access", r.full_name())));
     }
     code.prepare_review(&r, &c).await;
     let mut review = code.submit_review(&r, &c, &reviewer, &b, &by(&caller, &r)).await?;
+    // A person's review counts on their profile; an agent's, an app's and roll's own don't.
+    if reviewer.kind == super::ReviewerKind::User {
+        code.contributed(&caller, &r.id, crate::profile::Contribution::Review, 1);
+    }
     review.stale = false;
     Ok((StatusCode::CREATED, Json(serde_json::to_value(review).map_err(|e| Error::Internal(e.into()))?)))
 }
@@ -116,7 +123,10 @@ async fn request(State(code): S, caller: Caller, Path(id): Path<String>, B(b): B
         Some(Value::Bool(v)) => *v,
         Some(_) => return Err(Error::Invalid("required must be true or false".into())),
     };
-    code.request_review(&r, &c, &reviewer, required)?;
+    // A bot reviewer opens its session in the same write as the request (bots.md §5.4).
+    if code.request_bot_review(&caller, &r, &c, &reviewer, required)?.is_none() {
+        code.request_review(&r, &c, &reviewer, required)?;
+    }
     Ok((StatusCode::CREATED, Json(code.review_requests_view(&c)?)))
 }
 
@@ -157,7 +167,9 @@ async fn reply(State(code): S, caller: Caller, headers: HeaderMap, Path(id): Pat
 
 /// Writers resolve any thread; others (apps, readers who comment) only threads they started.
 fn may_resolve(code: &Code, caller: &Caller, r: &crate::model::RepoRow, th: &super::Thread, reviewer: &Reviewer) -> Result<()> {
-    if Code::repo_permission(caller, &r.owner_id) >= Some(crate::RepoPermission::Write) || th.comments.first().is_some_and(|c| c.author.same(reviewer)) {
+    let started_it = th.comments.first().is_some_and(|c| c.author.same(reviewer));
+    Code::refuse_bot_resolve(caller, started_it)?;
+    if Code::permission_on(caller, r) >= Some(crate::RepoPermission::Write) || started_it {
         return Ok(());
     }
     code.check_write(caller, r)

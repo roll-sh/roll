@@ -1,7 +1,7 @@
 import { Check, Copy, Plus, RefreshCw, Send } from "lucide-react";
 import { copySecret } from "@/lib/clipboard";
 import { useEffect, useRef, useState } from "react";
-import { FOLDER_PATH, SECRET_KEY, type NewSync, type Sync, type SyncKind, type SyncPreview } from "@/lib/secrets-api";
+import { FOLDER_PATH, offered, SECRET_KEY, type Action, type NewSync, type Sync, type SyncKind, type SyncPreview } from "@/lib/secrets-api";
 import { useSecrets } from "./secrets-page";
 import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, label, primary, Section, Teach, useLoad } from "./ui";
 
@@ -29,9 +29,27 @@ export function SyncsView() {
   const [error, setError] = useState<string | null>(null);
   const syncs = list.data?.syncs ?? [];
   const kinds = list.data?.kinds ?? [];
-  // A sync just made (or due) pushes within seconds: its row follows, read again every 2 s while
-  // one is pending, for 30 s at most (a paused or stuck one waits for Run now or a reload).
-  const pending = syncs.some((s) => s.status === "pending");
+  // What the caller may do in each sync's folder (its folders answer's `can`), asked once per folder.
+  const places = [...new Set(syncs.map((s) => `${s.environment}\n${s.path}`))].sort().join("\t");
+  const cans = useLoad(
+    () =>
+      Promise.all(
+        places
+          .split("\t")
+          .filter(Boolean)
+          .map((k) => {
+            const [env, path] = k.split("\n");
+            return api.folders(env, path).then(
+              (f) => [k, f.can] as const,
+              () => [k, undefined] as const,
+            );
+          }),
+      ).then((all) => new Map(all)),
+    [api, places],
+  );
+  // A sync just made (or due, or a Run now queued) pushes within seconds: its row follows, read
+  // again every 2 s while one is pending, for 30 s at most (a paused or stuck one waits for a reload).
+  const pending = syncs.some((s) => s.status === "pending" || s.queued);
   const reads = useRef(0);
   useEffect(() => {
     if (!pending) {
@@ -91,7 +109,7 @@ export function SyncsView() {
           syncs.length > 0 && (
             <div className={`${card} divide-y divide-line`}>
               {syncs.map((s) => (
-                <SyncRow key={s.id} sync={s} kind={kinds.find((k) => k.kind === s.kind)} onChanged={list.reload} onError={setError} />
+                <SyncRow key={s.id} sync={s} kind={kinds.find((k) => k.kind === s.kind)} can={offered(cans.data?.get(`${s.environment}\n${s.path}`))} onChanged={list.reload} onError={setError} />
               ))}
             </div>
           )
@@ -157,7 +175,10 @@ const STATUS: Record<Sync["status"], { text: string; tone: string }> = {
   error: { text: "error", tone: "text-danger" },
 };
 
-function SyncRow({ sync: s, kind, onChanged, onError }: { sync: Sync; kind?: SyncKind; onChanged: () => void; onError: (e: string) => void }) {
+/** Running, pausing and deleting a sync take what making it did: `admin` in its folder, `reveal` for roll's own targets (a roll search cluster's inference). */
+const manages = (s: Sync, can: (a: Action) => boolean) => (s.kind === "search-inference" ? can("reveal") : can("admin"));
+
+function SyncRow({ sync: s, kind, can, onChanged, onError }: { sync: Sync; kind?: SyncKind; can: (a: Action) => boolean; onChanged: () => void; onError: (e: string) => void }) {
   const { api } = useSecrets();
   const [running, setRunning] = useState(false);
   const [sure, setSure] = useState(false);
@@ -200,7 +221,7 @@ function SyncRow({ sync: s, kind, onChanged, onError }: { sync: Sync; kind?: Syn
           {/* The time is the last push that worked: beside "error" it says so, never as when it failed. */}
           <span>{s.last_synced_at ? `${s.status === "error" ? "last synced " : ""}${ago(s.last_synced_at)} · ${s.synced} at the target` : "never synced"}</span>
         </span>
-        {s.paused_at ? (
+        {!manages(s, can) ? null : s.paused_at ? (
           <button className={ghost} onClick={() => api.setSyncPaused(s.id, false).then(onChanged, (e) => onError(errorText(e)))} title="Push again; what changed while it was paused goes out">
             <RefreshCw className="size-3.5" /> Resume
           </button>
@@ -209,7 +230,7 @@ function SyncRow({ sync: s, kind, onChanged, onError }: { sync: Sync; kind?: Syn
             <RefreshCw className={`size-3.5 ${running ? "animate-spin motion-reduce:animate-none" : ""}`} /> Run now
           </button>
         )}
-        {sure ? (
+        {!manages(s, can) ? null : sure ? (
           <span className="flex items-center gap-1">
             {removable && (
               <label className="mr-1 flex items-center gap-1.5 text-[11.5px] text-muted" title="Delete the certificate and its private key there first; the sync stays if that fails">

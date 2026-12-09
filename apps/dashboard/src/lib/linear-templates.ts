@@ -136,7 +136,7 @@ const ISSUE = "{{event.data.issue.identifier}}: {{event.data.issue.title}}\n{{ev
 
 const labelAgent = spec({
   name: "Label an issue for roll",
-  description: "Add the roll label to a Linear issue: an agent works on it in the team's repo, publishes a change, links it to the issue and sums up what it did.",
+  description: "Add the roll label to a Linear issue: an agent works on it in the team's repo, opens a pull request, links it to the issue and sums up what it did.",
   trigger: { type: "integration", source: "linear", events: ["issue.updated"], config: { label_added: ["roll"] } },
   defaults: inTheTeamsRepo,
   steps: [
@@ -197,7 +197,7 @@ const bugTriage = spec({
 /** A change's preview, linked on the Linear issue the change names (Vercel's Linear integration). */
 const previewOnIssue = spec({
   name: "Preview on the Linear issue",
-  description: "A change's preview, once ready, is linked on the Linear issue its title or branch names (ENG-123), with how its pages compare with main's.",
+  description: "A pull request's preview, once ready, is linked on the Linear issue its title or branch names (ENG-123), with how its pages compare with main's.",
   trigger: { type: "code", events: ["preview"] },
   filters: [
     { field: "event.data.preview.environment.state", op: "equals", value: "ready" },
@@ -220,8 +220,8 @@ const previewOnIssue = spec({
 export const linearTemplates: LinearTemplate[] = [
   {
     id: "linear-agent",
-    title: "Linear issue assigned to roll: an agent in a worktree, its change linked back",
-    description: "Assign or mention roll on an issue: an agent works on it, its progress and questions show in Linear, and its change is linked.",
+    title: "Linear issue assigned to roll: an agent in a worktree, its pull request linked back",
+    description: "Assign or mention roll on an issue: an agent works on it, its progress and questions show in Linear, and its pull request is linked.",
     spec: linearAgent,
   },
   {
@@ -239,7 +239,7 @@ export const linearTemplates: LinearTemplate[] = [
   {
     id: "linear-label-agent",
     title: "Label an issue for roll",
-    description: "The roll label starts an agent on the issue; it links its change and sums up. Works with an API key too.",
+    description: "The roll label starts an agent on the issue; it links its pull request and sums up. Works with an API key too.",
     spec: labelAgent,
   },
   {
@@ -250,8 +250,8 @@ export const linearTemplates: LinearTemplate[] = [
   },
   {
     id: "linear-preview-on-issue",
-    title: "A change's preview on its Linear issue",
-    description: "The preview of a change that names ENG-123 is linked on that issue once it's ready, with its visual review.",
+    title: "A pull request's preview on its Linear issue",
+    description: "The preview of a pull request that names ENG-123 is linked on that issue once it's ready, with its visual review.",
     spec: previewOnIssue,
   },
 ];

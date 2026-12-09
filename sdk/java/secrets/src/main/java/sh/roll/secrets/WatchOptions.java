@@ -12,6 +12,7 @@ public final class WatchOptions {
     boolean dynamic = true;
     Duration every = Duration.ofSeconds(5);
     Duration renewEvery = Duration.ofMinutes(10);
+    boolean revokeOnStop;
     Consumer<RuntimeException> onError = e -> { };
 
     private WatchOptions(Consumer<Values> onChange) {
@@ -57,9 +58,24 @@ public final class WatchOptions {
         return this;
     }
 
-    /** How often the latest values' dynamic leases are renewed (default 10 minutes). */
+    /**
+     * How often a lease whose end the answer doesn't say (a server before {@code lease_ends}) is
+     * renewed (default 10 minutes), until a renewal says when it ends. A lease whose end is known
+     * is renewed at two thirds of the life it has left, as {@code roll run --watch} renews.
+     */
     public WatchOptions renewEvery(Duration renewEvery) {
         this.renewEvery = positive(renewEvery, "renewEvery");
+        return this;
+    }
+
+    /**
+     * True: the watch's dynamic credentials' leases are revoked when it no longer hands them out:
+     * the ones a change replaced once {@code onChange} has taken the new values, and the current
+     * ones when it's closed (before {@link Watch#close()} returns). Off by default: a lease then
+     * ends with its TTL.
+     */
+    public WatchOptions revokeOnStop(boolean revokeOnStop) {
+        this.revokeOnStop = revokeOnStop;
         return this;
     }
 

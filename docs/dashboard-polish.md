@@ -525,7 +525,8 @@ Fixed (2026-11-29):
   In light mode the accent, ok and danger colours were too light to read as text on white
   (`#4c8dff` 3.2:1, `#3ddc84` 1.6:1, `#ff3b30` 3.1:1). Light mode takes the same hues a step
   darker: `#2065df` (4.66:1, and 5.27:1 under white text), `#167b43` (4.71:1), `#d61c11`
-  (4.61:1). Dark mode keeps `#4c8dff`, which passes there.
+  (4.61:1), since `#bf160c` (#2153: an error box's red text on its own 10% tint, `bg-danger/10`,
+  was 3.9:1; 4.71:1 now). Dark mode keeps `#4c8dff`, which passes there.
 
   Ratios are the worst case over the surfaces each sits on. To go back, restore the left-hand
   values in globals.css (four lines a mode) and docs/code/agents-design.md's "Text levels"; the
@@ -539,21 +540,26 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Other threads' dashboard work as it lands**: previews' flaky flows (#2120) put a second try's
-   first failure in the row's right-hand slot (the ragged wrap #2117 took out) and say "…were up on
-   timing" and the same reason twice when a retry failed the same way: a line of its own, and one
-   reason. apps' template password rotation (#2125): "0 redeployed" when nothing links it, and no
-   word for why Rotate is off without an active deployment. The CI runner on people's own machines
-   (#2082). On the e2e's kept rolld: `pv-restart.sh`, then `review-1206/flows-real.py` (turn
-   `github.baseline` back on first).
-   Sweep, axe and drive each; CI's harness is `review-1206/ci.mjs` on a change with `roll.toml`
-   checks.
-2. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+1. **The last strays are copies too.** Home's 11 left are previews' copies of a stream, queue vhosts
+   and tasks tenants. `GET /v1/streams` leaves out the `branch_of` a stream's own answer has, and
+   queue vhosts and tasks tenants say no parent: each product's list saying what a copy branched
+   from (streams, queues and tasks threads; the dashboard reads it as `parent`, #2184).
+2. Smaller ones, each a few lines:
+   - The changes list's empty state says "Open one by pushing a branch, or POST …/changes" (the API
+     in a person's hint; `roll push`'s words instead).
+   - The Account page is a narrow panel in the middle of an empty content area (pages fill it).
+   - The tasks overview shows the operator's "AWS cost estimate" (Fargate nodes) on a product page.
+   - An idle debug rolld with every product on reached 6.9 GB: measure it the next time one is up
+     for a drive, and file it with whichever product holds the memory.
+3. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+   `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
+   dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
+4. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-3. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+5. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
@@ -958,6 +964,65 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   (`focus-return.mjs`): the ⌘K palette closes from its own Escape, and Base UI only gives focus back
   when it closed the dialog itself, so focus fell to the page's body; every `DialogSheet` now gives
   it back to what opened it, however it closed (#2128).
+- Every overlay with a scrim is a modal dialog now. Five were hand-rolled with no role, no name and
+  no focus handling, so Tab walked the page behind the scrim and closing them left focus nowhere:
+  tasks' and storage's detail drawer (#2131), the phone's navigation (Escape didn't close it either),
+  a repo's Go to file and its `?` keys sheet (#2132), and roll code's token sign-in (#2140). They
+  share `components/use-modal.ts`: focus in and kept there (past an `inert` closed menu), Escape
+  closes, focus back to what opened it; no Base UI on those pages. Their scrims are `--scrim`.
+- apps' template password rotation (#2125): Rotate is off before a deploy and now says why, and
+  "0 redeployed" is "nothing links it yet" (#2143).
+- previews' linked sessions (#2130) took `?of=` and `?session=` from the address into API paths.
+  `encodeURIComponent` keeps dots, so `of=..` walked the browser's call to another route of roll's
+  API with the viewer's session (GETs only, the answer dropped). `lib/api-path.ts` refuses a dot
+  segment in any spelling where requests leave the dashboard (`roll-api`, `code-call`, previews'
+  replay fetches), and the route takes only `pvs_…`/`pv_…` ids (SECURITY, #2148). My first try threw
+  while rendering and showed the next bug: a page's error under the dashboard's frame drew a whole
+  second frame inside the content area (`InFrame` under a layout that had drawn `AppShell`); inside
+  a frame it's only the content area now (#2149).
+- previews' flaky flows (#2120): a second try's first failure is on a line of its own, not in the
+  row's right-hand slot; "failed twice" for one reason; "failed on timing at" (#2150). Its session
+  filters (#2130) wrap at 390 px and pass axe; light mode's red text was 3.9:1 on its own tint in
+  every error box (`#bf160c` now), and a failed load also said "No kept session matches" (#2153).
+- Every request to roll's API checks its path now, not only the two call layers: `apiUrl(path)`
+  (`lib/roll-api.ts`) for the 26 direct fetches and the upload a codemod rewrote (it parses nested
+  template literals), `streamSse` refusing a walking URL once instead of retrying it, and a
+  conventions rule against `fetch(`${ROLL_API}…`)` anywhere in `src/` (SECURITY, #2156).
+- The entry every page loads had grown from 438 KiB by source (12-05, cd2aa1c349) to 451: the
+  public header's account menu (#2049, mine) imported two key helpers from `components/ui.tsx`, and
+  with them the whole module, `DotField`, the clipboard and `lib/time`. They're
+  `components/menu-keys.ts` now, `Connecting` lives with its skeletons in `loading.tsx`, and a
+  conventions rule keeps `ui.tsx` out of what the entry reaches: 436 KiB by source, 452 KiB in
+  chunks (149 gzipped, from 156) (#2161). Measured by building both commits and diffing
+  `tools/srctop.cjs` over `--sourcemap` builds.
+- Read: code hosting's CI runner device login (#2151; the page names the login that's actually
+  waiting, not the link's `for=`, and warns a runner gets secret values) and secrets' 75th review
+  (#2147; a revealed value is text the toggle describes, read out by a screen reader). Nothing to
+  change; the e2e rolld runs without secrets, so #2147 wasn't driven.
+- A page-by-page pass against Linear and Vercel on the e2e's kept rolld (2026-12-08, every product
+  with data, a change with reviews, a team-access preview). The project canvas showed one card of
+  ten: everything added through the API, the CLI or an agent is stored at (0, 0), and the canvas drew
+  cards where they're kept, nine under the tenth. Cards that cover an earlier one, or share a spot
+  exactly, are drawn in the next free cell of the grid now (`untangle`, nothing saved), #2167.
+  Opening a team-access preview as a signed-in person failed at once: the visit page writes as it
+  opens, after a redirect, before the session's CSRF token is known. A page's first write waits for
+  it now (`readyToWrite`), and `session-fetch.test.ts` checks `apiUrl`'s fetches again (it matched
+  nothing after #2156), #2179. Past it, previews' router answers that person 404 for the visit
+  (`Visible` on a POST route); with the previews thread.
+- The e2e rolld left up after that drive spun for 21 hours at 3+ cores (6.9 GB over its unit's 6 GB
+  `MemoryHigh`, the kernel reclaiming nonstop) and starved every thread's builds until the watchdog
+  caught it. It's stopped at the end of each drive now.
+- Tabs name what's open: "shop · roll", "Previews · shop · roll", "cache · Redis · roll",
+  "assets · Storage · roll", "catalog · Search · roll", "clicks · Streams · roll". A bucket's route
+  says it from its address; the rest set it once their data is in (`lib/use-title.ts`), held over
+  the router's own title while the page is up (it writes it again whenever a loader settles: a
+  deferred set lost to the project's Logs tab), and let go on leaving (#2183).
+- Home's "Not in a project" listed 27 resources, almost all previews' copies of the project's
+  databases and buckets. A branch whose parent (or its parent's) a project holds is counted, not
+  listed ("16 of them are branches of your projects' resources"): 11 left (#2184).
+- A resource's page keeps its project: "shop / Redis / cache" in the crumb, linked to its canvas
+  (Redis, NoSQL, search, buckets; a service's did already), and the project's row lit in the
+  sidebar on the page of anything it holds (#2186).
 - Read and nothing to change: roll CI's follow-up (an outside reporter's link http(s) only, why a
   log is incomplete), access's checkup saying when its scan looked (#2084), and the cut-off naming
   code tokens and machine links (#2093).

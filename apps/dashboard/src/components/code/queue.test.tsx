@@ -90,7 +90,7 @@ describe("QueueTab", () => {
     expect(headline().querySelector(".shimmer")).not.toBeNull();
     const flight = panel("In flight");
     expect(within(flight).getByText(/Testing the batch rebased on the default branch/)).toBeInTheDocument();
-    const order = within(flight).getByRole("list", { name: "Changes in the batch, in landing order" });
+    const order = within(flight).getByRole("list", { name: "Pull requests in the batch, in landing order" });
     const segs = within(order).getAllByRole("link");
     expect(segs.map((a) => a.getAttribute("title"))).toEqual(["Two", "One"]);
     for (const s of segs) {
@@ -118,7 +118,7 @@ describe("QueueTab", () => {
     );
     expect(headline()).toHaveTextContent("Bisecting a batch of 3");
     const flight = panel("In flight");
-    expect(within(flight).getByText(/Testing the first 1 of 3 to find the change that broke it/)).toBeInTheDocument();
+    expect(within(flight).getByText(/Testing the first 1 of 3 to find the pull request that broke it/)).toBeInTheDocument();
     const segs = within(within(flight).getByRole("list", { name: /landing order/ })).getAllByRole("link");
     expect(segs.map((s) => s.classList.contains("opacity-50"))).toEqual([false, true, true]);
     expect(flight.querySelectorAll("[aria-hidden].w-px")).toHaveLength(1);

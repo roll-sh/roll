@@ -46,7 +46,7 @@ pub(crate) struct Row {
 
 impl Row {
     /// The references in its value, decrypting only a row from before they were kept.
-    fn references(&self, dek: &Dek, project: &str) -> Vec<String> {
+    pub(crate) fn references(&self, dek: &Dek, project: &str) -> Vec<String> {
         match (&self.refs, &self.value) {
             (Some(r), _) => r.clone(),
             (None, Some(ct)) => dek.open(&value_aad(project, &self.id, self.version), ct).map(|v| refs::refs(v.expose()).iter().map(refs::Ref::display).collect()).unwrap_or_default(),
@@ -168,6 +168,10 @@ pub struct Values {
     pub values: BTreeMap<String, Value>,
     pub problems: Vec<Problem>,
     pub leases: Vec<String>,
+    /// When each of `leases` ends (ms), as the lease list's `expires_at` says: a consumer renews
+    /// before then without asking. Absent with no leases.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub lease_ends: BTreeMap<String, i64>,
     /// Keys whose value is a dynamic link's short-lived credential (it ends with its lease: a
     /// consumer that can't renew it, such as a service that scales to zero, should refuse them).
     pub dynamic: Vec<String>,
@@ -1467,7 +1471,8 @@ impl Secrets {
             }
             values.insert(e.row.key.clone(), v);
         }
-        let leases = r.finish(slug)?;
+        let lease_ends = r.finish_with_ends(slug)?;
+        let leases: Vec<String> = lease_ends.keys().cloned().collect();
         let mut placeholders = vec![];
         if !to_issue.is_empty() {
             let env_id = self.db.read(|c| envs::by_slug(c, project, slug))?.id;
@@ -1499,7 +1504,7 @@ impl Secrets {
         let links: Vec<Linked> = entries.iter().filter(ours).filter_map(|e| e.row.link.as_ref().map(|l| Linked::of(&e.row.key, l))).collect();
         let linked = links.iter().map(|l| l.name.clone()).collect();
         let plain = entries.iter().filter(ours).filter(|e| names::plain(&e.row.tags) || e.row.link.as_ref().is_some_and(|l| self.plain_field(l))).map(|e| e.row.key.clone()).collect();
-        Ok(Values { values, problems, leases, dynamic, linked, links, plain, withheld, sensitive, followed, placeholders })
+        Ok(Values { values, problems, leases, lease_ends, dynamic, linked, links, plain, withheld, sensitive, followed, placeholders })
     }
 
     /// A folder's own values as they were after change `seq` (or at time `at`): what was stored
@@ -1572,7 +1577,7 @@ impl Secrets {
         }
         let keys: Vec<String> = values.keys().cloned().collect();
         self.audit_read(project, caller, "secrets.export", Some(slug), Some(&path), &keys, &format!("exported {} as of change #{seq}", crate::write::plural(keys.len(), "value")))?;
-        Ok((seq, Values { values, problems, leases: vec![], dynamic: vec![], linked, links, plain, withheld, sensitive: vec![], followed, placeholders: vec![] }))
+        Ok((seq, Values { values, problems, leases: vec![], lease_ends: BTreeMap::new(), dynamic: vec![], linked, links, plain, withheld, sensitive: vec![], followed, placeholders: vec![] }))
     }
 
     /// What moves when the project's values may have: its change counter and its resources'
@@ -2028,7 +2033,7 @@ impl Secrets {
             let sensitive = stamps.keys.iter().filter(|k| k.flags & TAINTED != 0 && answered(k)).map(|k| k.key.to_string()).collect();
             let links: Vec<Linked> = stamps.keys.iter().filter_map(|k| k.link.as_ref().map(|l| Linked { name: k.key.to_string(), kind: l.0.to_string(), r#ref: l.1.to_string() })).collect();
             let linked = links.iter().map(|l| l.name.clone()).collect();
-            let v = Values { values, problems, leases: vec![], dynamic: named(DYNAMIC), withheld, sensitive, linked, links, plain: named(PLAIN), followed: vec![], placeholders: vec![] };
+            let v = Values { values, problems, leases: vec![], lease_ends: BTreeMap::new(), dynamic: named(DYNAMIC), withheld, sensitive, linked, links, plain: named(PLAIN), followed: vec![], placeholders: vec![] };
             Delta { delta: true, digest: d.digest.clone(), basis: basis.clone(), removed, stamps: sent, values: v }
         };
         // The stamp the caller holds for a key, if it's the key's now.
@@ -2062,7 +2067,8 @@ impl Secrets {
             }
             values.insert(e.row.key.clone(), v);
         }
-        let leases = r.finish(slug)?;
+        let lease_ends = r.finish_with_ends(slug)?;
+        let leases: Vec<String> = lease_ends.keys().cloned().collect();
         // Gone since the stamps were taken: no longer answered.
         removed.extend(changed.iter().filter(|k| !values.contains_key(&*k.key) && held.stamps.contains_key(&*k.key)).map(|k| k.key.to_string()));
         let all: Vec<String> = stamps.keys.iter().map(|k| k.key.to_string()).collect();
@@ -2078,6 +2084,7 @@ impl Secrets {
         let sent = changed.iter().filter(|k| values.contains_key(&*k.key)).map(|k| (k.key.to_string(), hex16(k.stamp))).collect();
         let mut out = lists(values, problems, removed, sent);
         out.values.leases = leases;
+        out.values.lease_ends = lease_ends;
         Ok(out)
     }
 
@@ -2674,11 +2681,16 @@ impl<'a> Resolver<'a> {
 
     /// Record the leases of the dynamic credentials this resolve issued; revoke them if that
     /// fails. Returns their ids.
-    pub fn finish(self, _slug: &str) -> Result<Vec<String>> {
+    pub fn finish(self, slug: &str) -> Result<Vec<String>> {
+        Ok(self.finish_with_ends(slug)?.into_keys().collect())
+    }
+
+    /// [`Resolver::finish`], with when each lease ends (ms), for an answer's `lease_ends`.
+    pub fn finish_with_ends(self, _slug: &str) -> Result<BTreeMap<String, i64>> {
         self.s.note_read(self.project, &self.read, self.caller);
         let issued: Vec<_> = self.issued.into_iter().filter_map(|((env_id, _, _, _), r)| r.ok().map(|(_, handle, link, at, id)| (env_id, handle, link, at, id))).collect();
         if issued.is_empty() {
-            return Ok(vec![]);
+            return Ok(BTreeMap::new());
         }
         let now = self.s.db.now_ms()?;
         let consumer = self.consumer.clone();
@@ -2686,13 +2698,13 @@ impl<'a> Resolver<'a> {
         // Under an approval that ends: the lease ends then too (the sweeper revokes it).
         let cap = |id: &str| self.capped.get(id).and_then(|(a, ..)| a.until).unwrap_or(i64::MAX);
         let project = self.project.to_string();
-        let ids: Vec<String> = issued.iter().map(|i| i.4.clone()).collect();
-        crate::metrics::Counters::add(&self.s.counters.dynamic_issued, ids.len() as u64);
+        let ends: BTreeMap<String, i64> = issued.iter().map(|(_, _, link, _, id)| (id.clone(), (now + link.ttl_minutes() as i64 * 60_000).min(cap(id)))).collect();
+        crate::metrics::Counters::add(&self.s.counters.dynamic_issued, ends.len() as u64);
         let res = self.s.db.write(|c| {
             for (env_id, handle, link, (key, path), id) in &issued {
                 c.execute(
                     "INSERT INTO leases (id, project_id, env_id, key, path, kind, link, handle, consumer, issued_at, expires_at, revoked_at, issued_by) VALUES (?, ?, ?, ?, ?, 'dynamic', ?, ?, ?, ?, ?, NULL, ?)",
-                    params![id, project, env_id, key, path, json(link), json(handle), consumer, now, (now + link.ttl_minutes() as i64 * 60_000).min(cap(id)), by],
+                    params![id, project, env_id, key, path, json(link), json(handle), consumer, now, ends[id], by],
                 )?;
             }
             Ok::<_, Error>(())
@@ -2714,7 +2726,7 @@ impl<'a> Resolver<'a> {
                 self.s.audit_now(&project, &named, "lease.issue", Some(env), Some(path), std::slice::from_ref(key), &format!("issued {key}'s dynamic credential ({id}) under elevation {}, ending by {until}", a.id));
             }
         }
-        Ok(ids)
+        Ok(ends)
     }
 }
 

@@ -11,6 +11,7 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as BrandRouteImport } from './routes/brand'
+import { Route as FeedRouteImport } from './routes/feed'
 import { Route as SigninRouteImport } from './routes/signin'
 import { Route as OwnerIndexRouteImport } from './routes/$owner/index'
 import { Route as OwnerRepoRouteRouteImport } from './routes/$owner/$repo/route'
@@ -30,13 +31,15 @@ import { Route as ProductsIndexRouteImport } from './routes/products/index'
 import { Route as ProductsProductRouteImport } from './routes/products/$product'
 import { Route as RequestTokenRouteImport } from './routes/request/$token'
 import { Route as ShareIdRouteImport } from './routes/share/$id'
+import { Route as V2IndexRouteImport } from './routes/v2/index'
+import { Route as V2SplatRouteImport } from './routes/v2/$'
 import { Route as OwnerRepoIndexRouteImport } from './routes/$owner/$repo/index'
 import { Route as OwnerRepoGitReceivePackRouteImport } from './routes/$owner/$repo/git-receive-pack'
 import { Route as OwnerRepoGitUploadPackRouteImport } from './routes/$owner/$repo/git-upload-pack'
 import { Route as OwnerRepoQueueRouteImport } from './routes/$owner/$repo/queue'
 import { Route as OwnerRepoSearchRouteImport } from './routes/$owner/$repo/search'
 import { Route as OwnerRepoSettingsRouteImport } from './routes/$owner/$repo/settings'
-import { Route as OwnerRepoWorkRouteImport } from './routes/$owner/$repo/work'
+import { Route as OwnerAtChar123handleChar125IndexRouteImport } from './routes/$owner/@{$handle}/index'
 import { Route as AppAccessIndexRouteImport } from './routes/app/access/index'
 import { Route as AppAccessApprovalsRouteImport } from './routes/app/access/approvals'
 import { Route as AppAccessAuditRouteImport } from './routes/app/access/audit'
@@ -48,6 +51,9 @@ import { Route as AppAppsIndexRouteImport } from './routes/app/apps/index'
 import { Route as AppAppsIdRouteImport } from './routes/app/apps/$id'
 import { Route as AppAppsAlertsRouteImport } from './routes/app/apps/alerts'
 import { Route as AppAppsVisitRouteImport } from './routes/app/apps/visit'
+import { Route as AppBotsInboxRouteImport } from './routes/app/bots/inbox'
+import { Route as AppBotsNewRouteImport } from './routes/app/bots/new'
+import { Route as AppBotsSettingsRouteImport } from './routes/app/bots/settings'
 import { Route as AppCodeIndexRouteImport } from './routes/app/code/index'
 import { Route as AppNosqlIndexRouteImport } from './routes/app/nosql/index'
 import { Route as AppNosqlIdRouteImport } from './routes/app/nosql/$id'
@@ -70,6 +76,7 @@ import { Route as AppSearchIdRouteImport } from './routes/app/search/$id'
 import { Route as AppSettingsBillingRouteImport } from './routes/app/settings/billing'
 import { Route as AppStorageIndexRouteImport } from './routes/app/storage/index'
 import { Route as AppStorageBucketRouteImport } from './routes/app/storage/$bucket'
+import { Route as PackagesOwnerSplatRouteImport } from './routes/packages/$owner/$'
 import { Route as OwnerRepoChangesIndexRouteImport } from './routes/$owner/$repo/changes/index'
 import { Route as OwnerRepoChangesNumberRouteImport } from './routes/$owner/$repo/changes/$number'
 import { Route as OwnerRepoChangesetIdRouteImport } from './routes/$owner/$repo/changeset/$id'
@@ -77,6 +84,8 @@ import { Route as OwnerRepoCiIndexRouteImport } from './routes/$owner/$repo/ci/i
 import { Route as OwnerRepoCiNumberRouteImport } from './routes/$owner/$repo/ci/$number'
 import { Route as OwnerRepoCommitsRevRouteImport } from './routes/$owner/$repo/commits/$rev'
 import { Route as OwnerRepoInfoRefsRouteImport } from './routes/$owner/$repo/info/refs'
+import { Route as OwnerRepoWorkIndexRouteImport } from './routes/$owner/$repo/work/index'
+import { Route as OwnerRepoWorkNumberRouteImport } from './routes/$owner/$repo/work/$number'
 import { Route as AgentsSIdIndexRouteImport } from './routes/agents/s/$id/index'
 import { Route as AgentsSIdOpengraphImageRouteImport } from './routes/agents/s/$id/opengraph-image'
 import { Route as AppAccessTokensIdRouteImport } from './routes/app/access/tokens.$id'
@@ -93,7 +102,10 @@ import { Route as AppStorageChar91Char93IamRouteImport } from './routes/app/stor
 import { Route as AppStorageChar91Char93SigninRouteImport } from './routes/app/storage/[-]/signin'
 import { Route as OwnerRepoBlobRevSplatRouteImport } from './routes/$owner/$repo/blob/$rev/$'
 import { Route as OwnerRepoTreeRevSplatRouteImport } from './routes/$owner/$repo/tree/$rev/$'
+import { Route as AppBotsOwnerHandleIndexRouteImport } from './routes/app/bots/$owner/$handle/index'
 import { Route as AppQueuesQueuesVhostNameRouteImport } from './routes/app/queues/queues/$vhost/$name'
+import { Route as AppBotsOwnerHandleGoalsWorkRouteImport } from './routes/app/bots/$owner/$handle/goals/$work'
+import { Route as AppBotsOwnerHandleSessionsIdRouteImport } from './routes/app/bots/$owner/$handle/sessions/$id'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -103,6 +115,11 @@ const IndexRoute = IndexRouteImport.update({
 const BrandRoute = BrandRouteImport.update({
   id: '/brand',
   path: '/brand',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const FeedRoute = FeedRouteImport.update({
+  id: '/feed',
+  path: '/feed',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SigninRoute = SigninRouteImport.update({
@@ -200,6 +217,16 @@ const ShareIdRoute = ShareIdRouteImport.update({
   path: '/share/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
+const V2IndexRoute = V2IndexRouteImport.update({
+  id: '/v2/',
+  path: '/v2/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const V2SplatRoute = V2SplatRouteImport.update({
+  id: '/v2/$',
+  path: '/v2/$',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const OwnerRepoIndexRoute = OwnerRepoIndexRouteImport.update({
   id: '/',
   path: '/',
@@ -230,11 +257,12 @@ const OwnerRepoSettingsRoute = OwnerRepoSettingsRouteImport.update({
   path: '/settings',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
-const OwnerRepoWorkRoute = OwnerRepoWorkRouteImport.update({
-  id: '/work',
-  path: '/work',
-  getParentRoute: () => OwnerRepoRouteRoute,
-} as any)
+const OwnerAtChar123handleChar125IndexRoute =
+  OwnerAtChar123handleChar125IndexRouteImport.update({
+    id: '/$owner/@{$handle}/',
+    path: '/$owner/@{$handle}/',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const AppAccessIndexRoute = AppAccessIndexRouteImport.update({
   id: '/app/access/',
   path: '/app/access/',
@@ -288,6 +316,21 @@ const AppAppsAlertsRoute = AppAppsAlertsRouteImport.update({
 const AppAppsVisitRoute = AppAppsVisitRouteImport.update({
   id: '/app/apps/visit',
   path: '/app/apps/visit',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AppBotsInboxRoute = AppBotsInboxRouteImport.update({
+  id: '/app/bots/inbox',
+  path: '/app/bots/inbox',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AppBotsNewRoute = AppBotsNewRouteImport.update({
+  id: '/app/bots/new',
+  path: '/app/bots/new',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AppBotsSettingsRoute = AppBotsSettingsRouteImport.update({
+  id: '/app/bots/settings',
+  path: '/app/bots/settings',
   getParentRoute: () => rootRouteImport,
 } as any)
 const AppCodeIndexRoute = AppCodeIndexRouteImport.update({
@@ -400,6 +443,11 @@ const AppStorageBucketRoute = AppStorageBucketRouteImport.update({
   path: '/app/storage/$bucket',
   getParentRoute: () => rootRouteImport,
 } as any)
+const PackagesOwnerSplatRoute = PackagesOwnerSplatRouteImport.update({
+  id: '/packages/$owner/$',
+  path: '/packages/$owner/$',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const OwnerRepoChangesIndexRoute = OwnerRepoChangesIndexRouteImport.update({
   id: '/changes/',
   path: '/changes/',
@@ -433,6 +481,16 @@ const OwnerRepoCommitsRevRoute = OwnerRepoCommitsRevRouteImport.update({
 const OwnerRepoInfoRefsRoute = OwnerRepoInfoRefsRouteImport.update({
   id: '/info/refs',
   path: '/info/refs',
+  getParentRoute: () => OwnerRepoRouteRoute,
+} as any)
+const OwnerRepoWorkIndexRoute = OwnerRepoWorkIndexRouteImport.update({
+  id: '/work/',
+  path: '/work/',
+  getParentRoute: () => OwnerRepoRouteRoute,
+} as any)
+const OwnerRepoWorkNumberRoute = OwnerRepoWorkNumberRouteImport.update({
+  id: '/work/$number',
+  path: '/work/$number',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
 const AgentsSIdIndexRoute = AgentsSIdIndexRouteImport.update({
@@ -519,16 +577,34 @@ const OwnerRepoTreeRevSplatRoute = OwnerRepoTreeRevSplatRouteImport.update({
   path: '/tree/$rev/$',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
+const AppBotsOwnerHandleIndexRoute = AppBotsOwnerHandleIndexRouteImport.update({
+  id: '/app/bots/$owner/$handle/',
+  path: '/app/bots/$owner/$handle/',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const AppQueuesQueuesVhostNameRoute =
   AppQueuesQueuesVhostNameRouteImport.update({
     id: '/app/queues/queues/$vhost/$name',
     path: '/app/queues/queues/$vhost/$name',
     getParentRoute: () => rootRouteImport,
   } as any)
+const AppBotsOwnerHandleGoalsWorkRoute =
+  AppBotsOwnerHandleGoalsWorkRouteImport.update({
+    id: '/app/bots/$owner/$handle/goals/$work',
+    path: '/app/bots/$owner/$handle/goals/$work',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const AppBotsOwnerHandleSessionsIdRoute =
+  AppBotsOwnerHandleSessionsIdRouteImport.update({
+    id: '/app/bots/$owner/$handle/sessions/$id',
+    path: '/app/bots/$owner/$handle/sessions/$id',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/brand': typeof BrandRoute
+  '/feed': typeof FeedRoute
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
   '/app/account': typeof AppAccountRoute
@@ -545,15 +621,16 @@ export interface FileRoutesByFullPath {
   '/products/$product': typeof ProductsProductRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
+  '/v2/$': typeof V2SplatRoute
   '/$owner/': typeof OwnerIndexRoute
   '/app/': typeof AppIndexRoute
   '/products/': typeof ProductsIndexRoute
+  '/v2/': typeof V2IndexRoute
   '/$owner/$repo/git-receive-pack': typeof OwnerRepoGitReceivePackRoute
   '/$owner/$repo/git-upload-pack': typeof OwnerRepoGitUploadPackRoute
   '/$owner/$repo/queue': typeof OwnerRepoQueueRoute
   '/$owner/$repo/search': typeof OwnerRepoSearchRoute
   '/$owner/$repo/settings': typeof OwnerRepoSettingsRoute
-  '/$owner/$repo/work': typeof OwnerRepoWorkRoute
   '/app/access/approvals': typeof AppAccessApprovalsRoute
   '/app/access/audit': typeof AppAccessAuditRoute
   '/app/access/new': typeof AppAccessNewRoute
@@ -562,6 +639,9 @@ export interface FileRoutesByFullPath {
   '/app/apps/$id': typeof AppAppsIdRoute
   '/app/apps/alerts': typeof AppAppsAlertsRoute
   '/app/apps/visit': typeof AppAppsVisitRoute
+  '/app/bots/inbox': typeof AppBotsInboxRoute
+  '/app/bots/new': typeof AppBotsNewRoute
+  '/app/bots/settings': typeof AppBotsSettingsRoute
   '/app/nosql/$id': typeof AppNosqlIdRoute
   '/app/orgs/new': typeof AppOrgsNewRoute
   '/app/previews/note': typeof AppPreviewsNoteRoute
@@ -578,7 +658,9 @@ export interface FileRoutesByFullPath {
   '/app/search/$id': typeof AppSearchIdRoute
   '/app/settings/billing': typeof AppSettingsBillingRoute
   '/app/storage/$bucket': typeof AppStorageBucketRoute
+  '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
+  '/$owner/@{$handle}/': typeof OwnerAtChar123handleChar125IndexRoute
   '/app/access/': typeof AppAccessIndexRoute
   '/app/agents/': typeof AppAgentsIndexRoute
   '/app/apps/': typeof AppAppsIndexRoute
@@ -593,6 +675,7 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/ci/$number': typeof OwnerRepoCiNumberRoute
   '/$owner/$repo/commits/$rev': typeof OwnerRepoCommitsRevRoute
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
+  '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRoute
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
   '/app/access/tokens/$id': typeof AppAccessTokensIdRoute
   '/app/orgs/$org/billing': typeof AppOrgsOrgBillingRoute
@@ -607,15 +690,20 @@ export interface FileRoutesByFullPath {
   '/app/storage/-/signin': typeof AppStorageChar91Char93SigninRoute
   '/$owner/$repo/changes/': typeof OwnerRepoChangesIndexRoute
   '/$owner/$repo/ci/': typeof OwnerRepoCiIndexRoute
+  '/$owner/$repo/work/': typeof OwnerRepoWorkIndexRoute
   '/agents/s/$id/': typeof AgentsSIdIndexRoute
   '/app/queues/queues/': typeof AppQueuesQueuesIndexRoute
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
   '/app/queues/queues/$vhost/$name': typeof AppQueuesQueuesVhostNameRoute
+  '/app/bots/$owner/$handle/': typeof AppBotsOwnerHandleIndexRoute
+  '/app/bots/$owner/$handle/goals/$work': typeof AppBotsOwnerHandleGoalsWorkRoute
+  '/app/bots/$owner/$handle/sessions/$id': typeof AppBotsOwnerHandleSessionsIdRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/brand': typeof BrandRoute
+  '/feed': typeof FeedRoute
   '/signin': typeof SigninRoute
   '/app/account': typeof AppAccountRoute
   '/app/chat-link': typeof AppChatLinkRoute
@@ -631,15 +719,16 @@ export interface FileRoutesByTo {
   '/products/$product': typeof ProductsProductRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
+  '/v2/$': typeof V2SplatRoute
   '/$owner': typeof OwnerIndexRoute
   '/app': typeof AppIndexRoute
   '/products': typeof ProductsIndexRoute
+  '/v2': typeof V2IndexRoute
   '/$owner/$repo/git-receive-pack': typeof OwnerRepoGitReceivePackRoute
   '/$owner/$repo/git-upload-pack': typeof OwnerRepoGitUploadPackRoute
   '/$owner/$repo/queue': typeof OwnerRepoQueueRoute
   '/$owner/$repo/search': typeof OwnerRepoSearchRoute
   '/$owner/$repo/settings': typeof OwnerRepoSettingsRoute
-  '/$owner/$repo/work': typeof OwnerRepoWorkRoute
   '/app/access/approvals': typeof AppAccessApprovalsRoute
   '/app/access/audit': typeof AppAccessAuditRoute
   '/app/access/new': typeof AppAccessNewRoute
@@ -648,6 +737,9 @@ export interface FileRoutesByTo {
   '/app/apps/$id': typeof AppAppsIdRoute
   '/app/apps/alerts': typeof AppAppsAlertsRoute
   '/app/apps/visit': typeof AppAppsVisitRoute
+  '/app/bots/inbox': typeof AppBotsInboxRoute
+  '/app/bots/new': typeof AppBotsNewRoute
+  '/app/bots/settings': typeof AppBotsSettingsRoute
   '/app/nosql/$id': typeof AppNosqlIdRoute
   '/app/orgs/new': typeof AppOrgsNewRoute
   '/app/previews/note': typeof AppPreviewsNoteRoute
@@ -664,7 +756,9 @@ export interface FileRoutesByTo {
   '/app/search/$id': typeof AppSearchIdRoute
   '/app/settings/billing': typeof AppSettingsBillingRoute
   '/app/storage/$bucket': typeof AppStorageBucketRoute
+  '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo': typeof OwnerRepoIndexRoute
+  '/$owner/@{$handle}': typeof OwnerAtChar123handleChar125IndexRoute
   '/app/access': typeof AppAccessIndexRoute
   '/app/agents': typeof AppAgentsIndexRoute
   '/app/apps': typeof AppAppsIndexRoute
@@ -679,6 +773,7 @@ export interface FileRoutesByTo {
   '/$owner/$repo/ci/$number': typeof OwnerRepoCiNumberRoute
   '/$owner/$repo/commits/$rev': typeof OwnerRepoCommitsRevRoute
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
+  '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRoute
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
   '/app/access/tokens/$id': typeof AppAccessTokensIdRoute
   '/app/orgs/$org/billing': typeof AppOrgsOrgBillingRoute
@@ -693,16 +788,21 @@ export interface FileRoutesByTo {
   '/app/storage/-/signin': typeof AppStorageChar91Char93SigninRoute
   '/$owner/$repo/changes': typeof OwnerRepoChangesIndexRoute
   '/$owner/$repo/ci': typeof OwnerRepoCiIndexRoute
+  '/$owner/$repo/work': typeof OwnerRepoWorkIndexRoute
   '/agents/s/$id': typeof AgentsSIdIndexRoute
   '/app/queues/queues': typeof AppQueuesQueuesIndexRoute
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
   '/app/queues/queues/$vhost/$name': typeof AppQueuesQueuesVhostNameRoute
+  '/app/bots/$owner/$handle': typeof AppBotsOwnerHandleIndexRoute
+  '/app/bots/$owner/$handle/goals/$work': typeof AppBotsOwnerHandleGoalsWorkRoute
+  '/app/bots/$owner/$handle/sessions/$id': typeof AppBotsOwnerHandleSessionsIdRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/brand': typeof BrandRoute
+  '/feed': typeof FeedRoute
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
   '/app/account': typeof AppAccountRoute
@@ -719,15 +819,16 @@ export interface FileRoutesById {
   '/products/$product': typeof ProductsProductRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
+  '/v2/$': typeof V2SplatRoute
   '/$owner/': typeof OwnerIndexRoute
   '/app/': typeof AppIndexRoute
   '/products/': typeof ProductsIndexRoute
+  '/v2/': typeof V2IndexRoute
   '/$owner/$repo/git-receive-pack': typeof OwnerRepoGitReceivePackRoute
   '/$owner/$repo/git-upload-pack': typeof OwnerRepoGitUploadPackRoute
   '/$owner/$repo/queue': typeof OwnerRepoQueueRoute
   '/$owner/$repo/search': typeof OwnerRepoSearchRoute
   '/$owner/$repo/settings': typeof OwnerRepoSettingsRoute
-  '/$owner/$repo/work': typeof OwnerRepoWorkRoute
   '/app/access/approvals': typeof AppAccessApprovalsRoute
   '/app/access/audit': typeof AppAccessAuditRoute
   '/app/access/new': typeof AppAccessNewRoute
@@ -736,6 +837,9 @@ export interface FileRoutesById {
   '/app/apps/$id': typeof AppAppsIdRoute
   '/app/apps/alerts': typeof AppAppsAlertsRoute
   '/app/apps/visit': typeof AppAppsVisitRoute
+  '/app/bots/inbox': typeof AppBotsInboxRoute
+  '/app/bots/new': typeof AppBotsNewRoute
+  '/app/bots/settings': typeof AppBotsSettingsRoute
   '/app/nosql/$id': typeof AppNosqlIdRoute
   '/app/orgs/new': typeof AppOrgsNewRoute
   '/app/previews/note': typeof AppPreviewsNoteRoute
@@ -752,7 +856,9 @@ export interface FileRoutesById {
   '/app/search/$id': typeof AppSearchIdRoute
   '/app/settings/billing': typeof AppSettingsBillingRoute
   '/app/storage/$bucket': typeof AppStorageBucketRoute
+  '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
+  '/$owner/@{$handle}/': typeof OwnerAtChar123handleChar125IndexRoute
   '/app/access/': typeof AppAccessIndexRoute
   '/app/agents/': typeof AppAgentsIndexRoute
   '/app/apps/': typeof AppAppsIndexRoute
@@ -767,6 +873,7 @@ export interface FileRoutesById {
   '/$owner/$repo/ci/$number': typeof OwnerRepoCiNumberRoute
   '/$owner/$repo/commits/$rev': typeof OwnerRepoCommitsRevRoute
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
+  '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRoute
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
   '/app/access/tokens/$id': typeof AppAccessTokensIdRoute
   '/app/orgs/$org/billing': typeof AppOrgsOrgBillingRoute
@@ -781,17 +888,22 @@ export interface FileRoutesById {
   '/app/storage/-/signin': typeof AppStorageChar91Char93SigninRoute
   '/$owner/$repo/changes/': typeof OwnerRepoChangesIndexRoute
   '/$owner/$repo/ci/': typeof OwnerRepoCiIndexRoute
+  '/$owner/$repo/work/': typeof OwnerRepoWorkIndexRoute
   '/agents/s/$id/': typeof AgentsSIdIndexRoute
   '/app/queues/queues/': typeof AppQueuesQueuesIndexRoute
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
   '/app/queues/queues/$vhost/$name': typeof AppQueuesQueuesVhostNameRoute
+  '/app/bots/$owner/$handle/': typeof AppBotsOwnerHandleIndexRoute
+  '/app/bots/$owner/$handle/goals/$work': typeof AppBotsOwnerHandleGoalsWorkRoute
+  '/app/bots/$owner/$handle/sessions/$id': typeof AppBotsOwnerHandleSessionsIdRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
     | '/brand'
+    | '/feed'
     | '/signin'
     | '/$owner/$repo'
     | '/app/account'
@@ -808,15 +920,16 @@ export interface FileRouteTypes {
     | '/products/$product'
     | '/request/$token'
     | '/share/$id'
+    | '/v2/$'
     | '/$owner/'
     | '/app/'
     | '/products/'
+    | '/v2/'
     | '/$owner/$repo/git-receive-pack'
     | '/$owner/$repo/git-upload-pack'
     | '/$owner/$repo/queue'
     | '/$owner/$repo/search'
     | '/$owner/$repo/settings'
-    | '/$owner/$repo/work'
     | '/app/access/approvals'
     | '/app/access/audit'
     | '/app/access/new'
@@ -825,6 +938,9 @@ export interface FileRouteTypes {
     | '/app/apps/$id'
     | '/app/apps/alerts'
     | '/app/apps/visit'
+    | '/app/bots/inbox'
+    | '/app/bots/new'
+    | '/app/bots/settings'
     | '/app/nosql/$id'
     | '/app/orgs/new'
     | '/app/previews/note'
@@ -841,7 +957,9 @@ export interface FileRouteTypes {
     | '/app/search/$id'
     | '/app/settings/billing'
     | '/app/storage/$bucket'
+    | '/packages/$owner/$'
     | '/$owner/$repo/'
+    | '/$owner/@{$handle}/'
     | '/app/access/'
     | '/app/agents/'
     | '/app/apps/'
@@ -856,6 +974,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/ci/$number'
     | '/$owner/$repo/commits/$rev'
     | '/$owner/$repo/info/refs'
+    | '/$owner/$repo/work/$number'
     | '/agents/s/$id/opengraph-image'
     | '/app/access/tokens/$id'
     | '/app/orgs/$org/billing'
@@ -870,15 +989,20 @@ export interface FileRouteTypes {
     | '/app/storage/-/signin'
     | '/$owner/$repo/changes/'
     | '/$owner/$repo/ci/'
+    | '/$owner/$repo/work/'
     | '/agents/s/$id/'
     | '/app/queues/queues/'
     | '/$owner/$repo/blob/$rev/$'
     | '/$owner/$repo/tree/$rev/$'
     | '/app/queues/queues/$vhost/$name'
+    | '/app/bots/$owner/$handle/'
+    | '/app/bots/$owner/$handle/goals/$work'
+    | '/app/bots/$owner/$handle/sessions/$id'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
     | '/brand'
+    | '/feed'
     | '/signin'
     | '/app/account'
     | '/app/chat-link'
@@ -894,15 +1018,16 @@ export interface FileRouteTypes {
     | '/products/$product'
     | '/request/$token'
     | '/share/$id'
+    | '/v2/$'
     | '/$owner'
     | '/app'
     | '/products'
+    | '/v2'
     | '/$owner/$repo/git-receive-pack'
     | '/$owner/$repo/git-upload-pack'
     | '/$owner/$repo/queue'
     | '/$owner/$repo/search'
     | '/$owner/$repo/settings'
-    | '/$owner/$repo/work'
     | '/app/access/approvals'
     | '/app/access/audit'
     | '/app/access/new'
@@ -911,6 +1036,9 @@ export interface FileRouteTypes {
     | '/app/apps/$id'
     | '/app/apps/alerts'
     | '/app/apps/visit'
+    | '/app/bots/inbox'
+    | '/app/bots/new'
+    | '/app/bots/settings'
     | '/app/nosql/$id'
     | '/app/orgs/new'
     | '/app/previews/note'
@@ -927,7 +1055,9 @@ export interface FileRouteTypes {
     | '/app/search/$id'
     | '/app/settings/billing'
     | '/app/storage/$bucket'
+    | '/packages/$owner/$'
     | '/$owner/$repo'
+    | '/$owner/@{$handle}'
     | '/app/access'
     | '/app/agents'
     | '/app/apps'
@@ -942,6 +1072,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/ci/$number'
     | '/$owner/$repo/commits/$rev'
     | '/$owner/$repo/info/refs'
+    | '/$owner/$repo/work/$number'
     | '/agents/s/$id/opengraph-image'
     | '/app/access/tokens/$id'
     | '/app/orgs/$org/billing'
@@ -956,15 +1087,20 @@ export interface FileRouteTypes {
     | '/app/storage/-/signin'
     | '/$owner/$repo/changes'
     | '/$owner/$repo/ci'
+    | '/$owner/$repo/work'
     | '/agents/s/$id'
     | '/app/queues/queues'
     | '/$owner/$repo/blob/$rev/$'
     | '/$owner/$repo/tree/$rev/$'
     | '/app/queues/queues/$vhost/$name'
+    | '/app/bots/$owner/$handle'
+    | '/app/bots/$owner/$handle/goals/$work'
+    | '/app/bots/$owner/$handle/sessions/$id'
   id:
     | '__root__'
     | '/'
     | '/brand'
+    | '/feed'
     | '/signin'
     | '/$owner/$repo'
     | '/app/account'
@@ -981,15 +1117,16 @@ export interface FileRouteTypes {
     | '/products/$product'
     | '/request/$token'
     | '/share/$id'
+    | '/v2/$'
     | '/$owner/'
     | '/app/'
     | '/products/'
+    | '/v2/'
     | '/$owner/$repo/git-receive-pack'
     | '/$owner/$repo/git-upload-pack'
     | '/$owner/$repo/queue'
     | '/$owner/$repo/search'
     | '/$owner/$repo/settings'
-    | '/$owner/$repo/work'
     | '/app/access/approvals'
     | '/app/access/audit'
     | '/app/access/new'
@@ -998,6 +1135,9 @@ export interface FileRouteTypes {
     | '/app/apps/$id'
     | '/app/apps/alerts'
     | '/app/apps/visit'
+    | '/app/bots/inbox'
+    | '/app/bots/new'
+    | '/app/bots/settings'
     | '/app/nosql/$id'
     | '/app/orgs/new'
     | '/app/previews/note'
@@ -1014,7 +1154,9 @@ export interface FileRouteTypes {
     | '/app/search/$id'
     | '/app/settings/billing'
     | '/app/storage/$bucket'
+    | '/packages/$owner/$'
     | '/$owner/$repo/'
+    | '/$owner/@{$handle}/'
     | '/app/access/'
     | '/app/agents/'
     | '/app/apps/'
@@ -1029,6 +1171,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/ci/$number'
     | '/$owner/$repo/commits/$rev'
     | '/$owner/$repo/info/refs'
+    | '/$owner/$repo/work/$number'
     | '/agents/s/$id/opengraph-image'
     | '/app/access/tokens/$id'
     | '/app/orgs/$org/billing'
@@ -1043,16 +1186,21 @@ export interface FileRouteTypes {
     | '/app/storage/-/signin'
     | '/$owner/$repo/changes/'
     | '/$owner/$repo/ci/'
+    | '/$owner/$repo/work/'
     | '/agents/s/$id/'
     | '/app/queues/queues/'
     | '/$owner/$repo/blob/$rev/$'
     | '/$owner/$repo/tree/$rev/$'
     | '/app/queues/queues/$vhost/$name'
+    | '/app/bots/$owner/$handle/'
+    | '/app/bots/$owner/$handle/goals/$work'
+    | '/app/bots/$owner/$handle/sessions/$id'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   BrandRoute: typeof BrandRoute
+  FeedRoute: typeof FeedRoute
   SigninRoute: typeof SigninRoute
   OwnerRepoRouteRoute: typeof OwnerRepoRouteRouteWithChildren
   AppAccountRoute: typeof AppAccountRoute
@@ -1069,9 +1217,11 @@ export interface RootRouteChildren {
   ProductsProductRoute: typeof ProductsProductRoute
   RequestTokenRoute: typeof RequestTokenRoute
   ShareIdRoute: typeof ShareIdRoute
+  V2SplatRoute: typeof V2SplatRoute
   OwnerIndexRoute: typeof OwnerIndexRoute
   AppIndexRoute: typeof AppIndexRoute
   ProductsIndexRoute: typeof ProductsIndexRoute
+  V2IndexRoute: typeof V2IndexRoute
   AppAccessApprovalsRoute: typeof AppAccessApprovalsRoute
   AppAccessAuditRoute: typeof AppAccessAuditRoute
   AppAccessNewRoute: typeof AppAccessNewRoute
@@ -1080,6 +1230,9 @@ export interface RootRouteChildren {
   AppAppsIdRoute: typeof AppAppsIdRoute
   AppAppsAlertsRoute: typeof AppAppsAlertsRoute
   AppAppsVisitRoute: typeof AppAppsVisitRoute
+  AppBotsInboxRoute: typeof AppBotsInboxRoute
+  AppBotsNewRoute: typeof AppBotsNewRoute
+  AppBotsSettingsRoute: typeof AppBotsSettingsRoute
   AppNosqlIdRoute: typeof AppNosqlIdRoute
   AppOrgsNewRoute: typeof AppOrgsNewRoute
   AppPreviewsNoteRoute: typeof AppPreviewsNoteRoute
@@ -1096,6 +1249,8 @@ export interface RootRouteChildren {
   AppSearchIdRoute: typeof AppSearchIdRoute
   AppSettingsBillingRoute: typeof AppSettingsBillingRoute
   AppStorageBucketRoute: typeof AppStorageBucketRoute
+  PackagesOwnerSplatRoute: typeof PackagesOwnerSplatRoute
+  OwnerAtChar123handleChar125IndexRoute: typeof OwnerAtChar123handleChar125IndexRoute
   AppAccessIndexRoute: typeof AppAccessIndexRoute
   AppAgentsIndexRoute: typeof AppAgentsIndexRoute
   AppAppsIndexRoute: typeof AppAppsIndexRoute
@@ -1116,6 +1271,9 @@ export interface RootRouteChildren {
   AgentsSIdIndexRoute: typeof AgentsSIdIndexRoute
   AppQueuesQueuesIndexRoute: typeof AppQueuesQueuesIndexRoute
   AppQueuesQueuesVhostNameRoute: typeof AppQueuesQueuesVhostNameRoute
+  AppBotsOwnerHandleIndexRoute: typeof AppBotsOwnerHandleIndexRoute
+  AppBotsOwnerHandleGoalsWorkRoute: typeof AppBotsOwnerHandleGoalsWorkRoute
+  AppBotsOwnerHandleSessionsIdRoute: typeof AppBotsOwnerHandleSessionsIdRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -1132,6 +1290,13 @@ declare module '@tanstack/react-router' {
       path: '/brand'
       fullPath: '/brand'
       preLoaderRoute: typeof BrandRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/feed': {
+      id: '/feed'
+      path: '/feed'
+      fullPath: '/feed'
+      preLoaderRoute: typeof FeedRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/signin': {
@@ -1267,6 +1432,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ShareIdRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/v2/': {
+      id: '/v2/'
+      path: '/v2'
+      fullPath: '/v2/'
+      preLoaderRoute: typeof V2IndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/v2/$': {
+      id: '/v2/$'
+      path: '/v2/$'
+      fullPath: '/v2/$'
+      preLoaderRoute: typeof V2SplatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/$owner/$repo/': {
       id: '/$owner/$repo/'
       path: '/'
@@ -1309,12 +1488,12 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoSettingsRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
-    '/$owner/$repo/work': {
-      id: '/$owner/$repo/work'
-      path: '/work'
-      fullPath: '/$owner/$repo/work'
-      preLoaderRoute: typeof OwnerRepoWorkRouteImport
-      parentRoute: typeof OwnerRepoRouteRoute
+    '/$owner/@{$handle}/': {
+      id: '/$owner/@{$handle}/'
+      path: '/$owner/@{$handle}'
+      fullPath: '/$owner/@{$handle}/'
+      preLoaderRoute: typeof OwnerAtChar123handleChar125IndexRouteImport
+      parentRoute: typeof rootRouteImport
     }
     '/app/access/': {
       id: '/app/access/'
@@ -1391,6 +1570,27 @@ declare module '@tanstack/react-router' {
       path: '/app/apps/visit'
       fullPath: '/app/apps/visit'
       preLoaderRoute: typeof AppAppsVisitRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/app/bots/inbox': {
+      id: '/app/bots/inbox'
+      path: '/app/bots/inbox'
+      fullPath: '/app/bots/inbox'
+      preLoaderRoute: typeof AppBotsInboxRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/app/bots/new': {
+      id: '/app/bots/new'
+      path: '/app/bots/new'
+      fullPath: '/app/bots/new'
+      preLoaderRoute: typeof AppBotsNewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/app/bots/settings': {
+      id: '/app/bots/settings'
+      path: '/app/bots/settings'
+      fullPath: '/app/bots/settings'
+      preLoaderRoute: typeof AppBotsSettingsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/app/code/': {
@@ -1547,6 +1747,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppStorageBucketRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/packages/$owner/$': {
+      id: '/packages/$owner/$'
+      path: '/packages/$owner/$'
+      fullPath: '/packages/$owner/$'
+      preLoaderRoute: typeof PackagesOwnerSplatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/$owner/$repo/changes/': {
       id: '/$owner/$repo/changes/'
       path: '/changes'
@@ -1594,6 +1801,20 @@ declare module '@tanstack/react-router' {
       path: '/info/refs'
       fullPath: '/$owner/$repo/info/refs'
       preLoaderRoute: typeof OwnerRepoInfoRefsRouteImport
+      parentRoute: typeof OwnerRepoRouteRoute
+    }
+    '/$owner/$repo/work/': {
+      id: '/$owner/$repo/work/'
+      path: '/work'
+      fullPath: '/$owner/$repo/work/'
+      preLoaderRoute: typeof OwnerRepoWorkIndexRouteImport
+      parentRoute: typeof OwnerRepoRouteRoute
+    }
+    '/$owner/$repo/work/$number': {
+      id: '/$owner/$repo/work/$number'
+      path: '/work/$number'
+      fullPath: '/$owner/$repo/work/$number'
+      preLoaderRoute: typeof OwnerRepoWorkNumberRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
     '/agents/s/$id/': {
@@ -1708,11 +1929,32 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoTreeRevSplatRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
+    '/app/bots/$owner/$handle/': {
+      id: '/app/bots/$owner/$handle/'
+      path: '/app/bots/$owner/$handle'
+      fullPath: '/app/bots/$owner/$handle/'
+      preLoaderRoute: typeof AppBotsOwnerHandleIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/app/queues/queues/$vhost/$name': {
       id: '/app/queues/queues/$vhost/$name'
       path: '/app/queues/queues/$vhost/$name'
       fullPath: '/app/queues/queues/$vhost/$name'
       preLoaderRoute: typeof AppQueuesQueuesVhostNameRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/app/bots/$owner/$handle/goals/$work': {
+      id: '/app/bots/$owner/$handle/goals/$work'
+      path: '/app/bots/$owner/$handle/goals/$work'
+      fullPath: '/app/bots/$owner/$handle/goals/$work'
+      preLoaderRoute: typeof AppBotsOwnerHandleGoalsWorkRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/app/bots/$owner/$handle/sessions/$id': {
+      id: '/app/bots/$owner/$handle/sessions/$id'
+      path: '/app/bots/$owner/$handle/sessions/$id'
+      fullPath: '/app/bots/$owner/$handle/sessions/$id'
+      preLoaderRoute: typeof AppBotsOwnerHandleSessionsIdRouteImport
       parentRoute: typeof rootRouteImport
     }
   }
@@ -1724,15 +1966,16 @@ interface OwnerRepoRouteRouteChildren {
   OwnerRepoQueueRoute: typeof OwnerRepoQueueRoute
   OwnerRepoSearchRoute: typeof OwnerRepoSearchRoute
   OwnerRepoSettingsRoute: typeof OwnerRepoSettingsRoute
-  OwnerRepoWorkRoute: typeof OwnerRepoWorkRoute
   OwnerRepoIndexRoute: typeof OwnerRepoIndexRoute
   OwnerRepoChangesNumberRoute: typeof OwnerRepoChangesNumberRoute
   OwnerRepoChangesetIdRoute: typeof OwnerRepoChangesetIdRoute
   OwnerRepoCiNumberRoute: typeof OwnerRepoCiNumberRoute
   OwnerRepoCommitsRevRoute: typeof OwnerRepoCommitsRevRoute
   OwnerRepoInfoRefsRoute: typeof OwnerRepoInfoRefsRoute
+  OwnerRepoWorkNumberRoute: typeof OwnerRepoWorkNumberRoute
   OwnerRepoChangesIndexRoute: typeof OwnerRepoChangesIndexRoute
   OwnerRepoCiIndexRoute: typeof OwnerRepoCiIndexRoute
+  OwnerRepoWorkIndexRoute: typeof OwnerRepoWorkIndexRoute
   OwnerRepoBlobRevSplatRoute: typeof OwnerRepoBlobRevSplatRoute
   OwnerRepoTreeRevSplatRoute: typeof OwnerRepoTreeRevSplatRoute
 }
@@ -1743,15 +1986,16 @@ const OwnerRepoRouteRouteChildren: OwnerRepoRouteRouteChildren = {
   OwnerRepoQueueRoute: OwnerRepoQueueRoute,
   OwnerRepoSearchRoute: OwnerRepoSearchRoute,
   OwnerRepoSettingsRoute: OwnerRepoSettingsRoute,
-  OwnerRepoWorkRoute: OwnerRepoWorkRoute,
   OwnerRepoIndexRoute: OwnerRepoIndexRoute,
   OwnerRepoChangesNumberRoute: OwnerRepoChangesNumberRoute,
   OwnerRepoChangesetIdRoute: OwnerRepoChangesetIdRoute,
   OwnerRepoCiNumberRoute: OwnerRepoCiNumberRoute,
   OwnerRepoCommitsRevRoute: OwnerRepoCommitsRevRoute,
   OwnerRepoInfoRefsRoute: OwnerRepoInfoRefsRoute,
+  OwnerRepoWorkNumberRoute: OwnerRepoWorkNumberRoute,
   OwnerRepoChangesIndexRoute: OwnerRepoChangesIndexRoute,
   OwnerRepoCiIndexRoute: OwnerRepoCiIndexRoute,
+  OwnerRepoWorkIndexRoute: OwnerRepoWorkIndexRoute,
   OwnerRepoBlobRevSplatRoute: OwnerRepoBlobRevSplatRoute,
   OwnerRepoTreeRevSplatRoute: OwnerRepoTreeRevSplatRoute,
 }
@@ -1781,6 +2025,7 @@ const AppProjectsIdRouteWithChildren = AppProjectsIdRoute._addFileChildren(
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   BrandRoute: BrandRoute,
+  FeedRoute: FeedRoute,
   SigninRoute: SigninRoute,
   OwnerRepoRouteRoute: OwnerRepoRouteRouteWithChildren,
   AppAccountRoute: AppAccountRoute,
@@ -1797,9 +2042,11 @@ const rootRouteChildren: RootRouteChildren = {
   ProductsProductRoute: ProductsProductRoute,
   RequestTokenRoute: RequestTokenRoute,
   ShareIdRoute: ShareIdRoute,
+  V2SplatRoute: V2SplatRoute,
   OwnerIndexRoute: OwnerIndexRoute,
   AppIndexRoute: AppIndexRoute,
   ProductsIndexRoute: ProductsIndexRoute,
+  V2IndexRoute: V2IndexRoute,
   AppAccessApprovalsRoute: AppAccessApprovalsRoute,
   AppAccessAuditRoute: AppAccessAuditRoute,
   AppAccessNewRoute: AppAccessNewRoute,
@@ -1808,6 +2055,9 @@ const rootRouteChildren: RootRouteChildren = {
   AppAppsIdRoute: AppAppsIdRoute,
   AppAppsAlertsRoute: AppAppsAlertsRoute,
   AppAppsVisitRoute: AppAppsVisitRoute,
+  AppBotsInboxRoute: AppBotsInboxRoute,
+  AppBotsNewRoute: AppBotsNewRoute,
+  AppBotsSettingsRoute: AppBotsSettingsRoute,
   AppNosqlIdRoute: AppNosqlIdRoute,
   AppOrgsNewRoute: AppOrgsNewRoute,
   AppPreviewsNoteRoute: AppPreviewsNoteRoute,
@@ -1824,6 +2074,8 @@ const rootRouteChildren: RootRouteChildren = {
   AppSearchIdRoute: AppSearchIdRoute,
   AppSettingsBillingRoute: AppSettingsBillingRoute,
   AppStorageBucketRoute: AppStorageBucketRoute,
+  PackagesOwnerSplatRoute: PackagesOwnerSplatRoute,
+  OwnerAtChar123handleChar125IndexRoute: OwnerAtChar123handleChar125IndexRoute,
   AppAccessIndexRoute: AppAccessIndexRoute,
   AppAgentsIndexRoute: AppAgentsIndexRoute,
   AppAppsIndexRoute: AppAppsIndexRoute,
@@ -1844,6 +2096,9 @@ const rootRouteChildren: RootRouteChildren = {
   AgentsSIdIndexRoute: AgentsSIdIndexRoute,
   AppQueuesQueuesIndexRoute: AppQueuesQueuesIndexRoute,
   AppQueuesQueuesVhostNameRoute: AppQueuesQueuesVhostNameRoute,
+  AppBotsOwnerHandleIndexRoute: AppBotsOwnerHandleIndexRoute,
+  AppBotsOwnerHandleGoalsWorkRoute: AppBotsOwnerHandleGoalsWorkRoute,
+  AppBotsOwnerHandleSessionsIdRoute: AppBotsOwnerHandleSessionsIdRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

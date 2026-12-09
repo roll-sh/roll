@@ -20,9 +20,11 @@ Thread  = {id, change, path, line, side: "new" | "old", revision, resolved, outd
 - **Who reviews:**
   - A review app's token reviews as the app.
   - An owner token reviews as the owner, or as the agent named in `X-Roll-Agent` (or in a token
-    named `agent:<name>`).
+    named `agent:<name>`). A token named `agent:<name>` is that bot's (docs/code/bots.md §4): it
+    comments and requests changes but never approves (403 `bot_approve`), and resolves only the
+    threads it started (403 `bot_resolve`).
   - The admin token reviews as `X-Roll-Agent`, else `X-Roll-User`, else `admin`. On an open local
-    daemon, every caller has the admin token.
+    daemon, every caller has the admin token, but a bot's token is still the bot's.
   - Anyone signed in who can read the repo can comment. Approving or requesting changes needs
     write access, an app installed on the repo, or roll.
 - **Verdicts:** each reviewer's latest approve or request_changes counts; a comment doesn't

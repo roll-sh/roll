@@ -75,8 +75,8 @@ it("lists the kept sessions, plays one, and notes the moment shown with its repl
 
   await userEvent.click(screen.getByRole("button", { name: "Note this moment" }));
   await userEvent.type(screen.getByRole("textbox", { name: "Feedback" }), "The pay button fails");
-  await userEvent.click(screen.getByRole("button", { name: "Post on the change" }));
-  await screen.findByText(/Posted on the change/);
+  await userEvent.click(screen.getByRole("button", { name: "Post on the pull request" }));
+  await screen.findByText(/Posted on the pull request/);
   const body = vi.mocked(codeApi.submitReview).mock.calls[0][1].body ?? "";
   expect(body).toContain("`/checkout`");
   expect(body).toContain("The pay button fails");
@@ -128,10 +128,12 @@ it("filters the project's sessions, and a timeline line seeks the replay to its 
   await userEvent.click(screen.getByRole("button", { name: /ada on \/checkout, error: TypeError: price is undefined/ }));
   const frame = (await screen.findByTitle("The page as its reviewer had it")) as HTMLIFrameElement;
   await waitFor(() => expect(frame.contentDocument?.body.textContent).toBe("Payment failed"));
-  const lines = within(screen.getByRole("region", { name: "Errors and requests" }));
+  const lines = within(screen.getByRole("region", { name: "Console and network" }));
+  await userEvent.click(lines.getByRole("tab", { name: /Network/ }));
   await userEvent.click(lines.getByRole("button", { name: /Request: POST \/api\/pay 502 · 1\.2 s/ }));
   expect(frame.contentDocument?.body.textContent).toBe("Pay now");
   expect(screen.getByRole("slider", { name: "Where in the replay" })).toHaveAttribute("aria-valuetext", "0:01 of 0:05");
+  await userEvent.click(lines.getByRole("tab", { name: /Console/ }));
   await userEvent.click(lines.getByRole("button", { name: /Error: TypeError: price is undefined/ }));
   expect(frame.contentDocument?.body.textContent).toBe("Payment failed");
 });

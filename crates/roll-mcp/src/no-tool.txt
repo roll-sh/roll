@@ -121,7 +121,6 @@ POST /v1/search/clusters/{id}/browser-keys                                     a
 POST /v1/search/clusters/{id}/browser-keys/from-parent                         answers or sets a credential (a branch's own browser keys and signing secrets; roll previews' call)
 POST /v1/search/clusters/{id}/browser-keys/from-parent/prune                   roll previews' upkeep of a preview's search branch (the operator's): revokes copies of revoked parent keys
 POST /v1/search/clusters/{id}/browser-keys/{key}/rotate                        answers or sets a credential (a derivable browser key's signing secret)
-POST /v1/search/clusters/{id}/connectors/roll-stream                           no tool yet (docs/search/README.md, Next: a roll stream into search)
 PUT /v1/search/clusters/{id}/export                                            sets a credential (a collector's key in its headers: the caller's, sealed, never answered) and sends the cluster's logs out of roll: an admin's setup
 POST /v1/search/clusters/{id}/export/streams/{stream}/skip                     the cluster admin's call (what the collector never gets), never an agent's, as an audit sink's skip is
 GET /v1/search/clusters/{id}/indices/{index}/docs                              no such handler (only POST exists)
@@ -163,6 +162,7 @@ PATCH /v1/secrets/projects/{project}/cas/{id}/acme                             a
 POST /v1/secrets/projects/{project}/cas/{id}/acme/eab                          an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/cas/{id}/acme/eab/{eab}                  an outside integration's setup: an admin's, with its credentials
 PUT /v1/secrets/projects/{project}/cas/{id}/chain                              a person's call: installing a CA chain
+POST /v1/secrets/projects/{project}/cas/{id}/renew                             a person's call: renewing a root CA (clients that trust it move to the new one)
 POST /v1/secrets/projects/{project}/cas/{id}/revoke                            answers no credential: revokes a certificate of an outside integration's CA
 POST /v1/secrets/projects/{project}/cas/{id}/sign                              answers no credential: signs a CSR, its private key staying with the caller
 POST /v1/secrets/projects/{project}/cloud-accounts                             an outside integration's setup: an admin's, with its credentials
@@ -236,6 +236,7 @@ POST /v1/secrets/projects/{project}/ssh-cas/{id}/sign-user                     a
 POST /v1/secrets/projects/{project}/syncs/preview                              an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/syncs/{id}                               an outside integration's setup: an admin's, with its credentials
 PATCH /v1/secrets/projects/{project}/syncs/{id}                                an outside integration's setup: an admin's, with its credentials
+PUT /v1/secrets/projects/{project}/syncs/{id}                                  an outside integration's setup: an admin's, with its credentials
 POST /v1/secrets/projects/{project}/syncs/{id}/run                             an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/transit/{name}                           a person's call: every ciphertext of the key stops opening
 POST /v1/secrets/projects/{project}/validity                                   a person's call: it contacts outside providers (#487)
@@ -257,6 +258,7 @@ POST /v1/storage/session-keys/rotate                                           a
 POST /v1/streams/{s}/groups/{g}/commit                                         the data plane (clients' own protocol)
 DELETE /v1/streams/{s}/groups/{g}/consumers/{c}                                the data plane (clients' own protocol)
 POST /v1/streams/{s}/keys                                                      answers or sets a credential
+GET /v1/streams/{s}/topics/{t}/offsets                                         streams_get_topic answers each partition's offsets (with its stats)
 GET /v1/streams/{s}/topics/{t}/partitions/{p}/records                          the data plane (clients' own protocol)
 GET /v1/streams/{s}/topics/{t}/tail                                            the data plane (clients' own protocol)
 POST /v1/tasks/api-keys                                                        answers or sets a credential
@@ -283,6 +285,7 @@ POST /v1/orgs                                                                  a
 PATCH /v1/orgs/{org}                                                           a person's call: an org's name and base permissions reach every member's access at once (docs/orgs.md)
 DELETE /v1/orgs/{org}                                                          a person's call: deleting an org frees its name (docs/orgs.md)
 DELETE /v1/orgs/{org}/members/me                                               a person's call: leaving an org is the person's own (docs/orgs.md)
+PATCH /v1/orgs/{org}/members/me                                                a person's call: showing an org on their profile is the person's own (docs/orgs.md)
 PATCH /v1/orgs/{org}/members/{user}                                            a person's call: an org role is access to everything the org holds (docs/orgs.md)
 DELETE /v1/orgs/{org}/members/{user}                                           a person's call: taking someone out of an org ends their access to everything it holds (docs/orgs.md)
 GET /v1/orgs/{org}/invites                                                     a person's call: invites are a signed-in person's (docs/orgs.md)
@@ -326,3 +329,14 @@ POST /v1/mcp/upstreams/{id}/prompts/{prompt}/complete                          e
 POST /v1/mcp/upstreams/{id}/resources/{resource}/read                          each pinned resource is a resource of its own, roll://upstream/<upstream>/<resource>/… (resources/read)
 PUT /v1/mcp/upstreams/{id}/prompts/{prompt}/curation                           a person's call (it decides what every agent is offered, and under what name)
 PUT /v1/mcp/upstreams/{id}/resources/{resource}/curation                       a person's call (it decides what every agent is offered, and under what name)
+GET /v1/packages                                                               the CLI's login reads it (the registry's host and realm)
+GET /v1/packages/owners/{owner}/usage                                          the dashboard's (billing figures)
+PATCH /v1/packages/owners/{owner}/packages/{name}                              a person's call (it can make a package public or link it to a repo)
+DELETE /v1/packages/owners/{owner}/packages/{name}                             a person's call (a whole package and every version, into the trash)
+GET /v2/token                                                                  answers no credential beyond the one presented: Docker's token exchange, a registry token for five minutes of what it may already do
+POST /v2/token                                                                 answers no credential beyond the one presented: Docker's token exchange, a registry token for five minutes of what it may already do
+GET /v2/{*rest}                                                                the registry's wire protocol (docker, helm, oras), never a tool
+POST /v2/{*rest}                                                               the registry's wire protocol (docker, helm, oras), never a tool
+PUT /v2/{*rest}                                                                the registry's wire protocol (docker, helm, oras), never a tool
+PATCH /v2/{*rest}                                                              the registry's wire protocol (docker, helm, oras), never a tool
+DELETE /v2/{*rest}                                                             the registry's wire protocol (docker, helm, oras), never a tool

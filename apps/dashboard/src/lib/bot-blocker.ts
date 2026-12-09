@@ -1,0 +1,62 @@
+/**
+ * Why a bot can't take work right now, in one plain sentence, and the one thing that fixes it
+ * (docs/code/bots.md §10.2, the panel's state line). Machinery shows only when it's the person's
+ * problem: a bot that can run says nothing here. Pure: the panel and its test read it.
+ */
+
+import type { BotRow, HomeOption } from "./bots-api";
+import type { Decision } from "./bot-credential";
+import { heldWhy, providerName } from "./bot-state";
+
+/** What fixes it: resume it, turn its stop off, open its Model settings, or set up a computer. */
+export type Fix = "resume" | "unstop" | "model" | "setup";
+
+export interface Blocker {
+  text: string;
+  fix: { label: string; kind: Fix } | null;
+  /** On hold until then (Unix seconds): the line counts down. */
+  until: number | null;
+}
+
+export interface BlockerContext {
+  /** Every bot of the owner is stopped. */
+  ownerStopped: boolean;
+  /** The owner's homes and what each has signed in, when read. */
+  homes: HomeOption[] | null;
+  /** What a turn the viewer asks for would run on now. */
+  decision: Decision | null;
+  /** The viewer may pause and resume it (its person, or an admin). */
+  pauses: boolean;
+  /** The viewer is an admin: turns a stop off, changes where it runs. */
+  admin: boolean;
+}
+
+const sameHome = (o: HomeOption, b: BotRow) => (b.home.kind === "machine" ? o.home.kind === "machine" && o.home.id === b.home.id : o.home.kind === "sandbox");
+
+export function blockerOf(b: BotRow, c: BlockerContext): Blocker | null {
+  const say = (text: string, fix: Blocker["fix"] = null, until: number | null = null): Blocker => ({ text, fix, until });
+  if (c.ownerStopped) return say("Every bot here is stopped for now.");
+  if (b.estop || b.state === "stopped") return say("Stopped. It takes no work until it's turned back on.", c.admin ? { label: "Turn back on", kind: "unstop" } : null);
+  if (b.state === "paused") return say("Paused.", c.pauses ? { label: "Resume", kind: "resume" } : null);
+  const model = c.admin || b.personal ? { label: "Change", kind: "model" as const } : null;
+  if (c.homes && !c.homes.length) return say("Nothing is set up to run it yet.", { label: "Set up a computer", kind: "setup" });
+  const home = c.homes?.find((o) => sameHome(o, b)) ?? null;
+  if (b.home.kind === "machine" && (!b.home_online || (home && !home.online))) return say(`Its computer, ${b.home.label}, is offline.`, model);
+  if (home && home.providers.length) {
+    const p = home.providers.find((x) => x.id === b.provider);
+    if (!p) return say(`${providerName(b.provider)} isn't on ${home.label}.`, model);
+    if (p.auth === "missing") return say(`${p.name} isn't signed in on ${home.label}.`, model);
+  }
+  if (c.decision && (c.decision.kind === "refuse" || c.decision.kind === "hold")) return say(plain(c.decision.text), model);
+  if (b.waiting) {
+    const why = heldWhy(b.waiting, b.handle);
+    return say(why ? plain(why.text) : "On hold.", null, b.waiting.resume_at);
+  }
+  return null;
+}
+
+/** The first sentence, without a settings path: the line is short. */
+function plain(text: string): string {
+  const first = /^.*?[.!?](\s|$)/.exec(text)?.[0].trim() ?? text;
+  return first.replace(/\s*\(Settings[^)]*\)/, "");
+}

@@ -160,7 +160,7 @@ export type StateRow = { key: string; path: string; version: number; fp: string;
 export type ChangeDetail = Change & { items: Item[]; state?: StateRow[] };
 export type Version = { version: number; seq: number; op: "set" | "delete"; what: string[]; purged: boolean; fp: string | null; comment: string; tags: string[]; link: Link | null; at: number; by: string; expires_at: number | null };
 export type Problem = { key: string; problem: string };
-/** `leases`: ids of dynamic credentials issued. */
+/** `leases`: ids of dynamic credentials issued; `lease_ends`: when each ends (ms), as the lease list's `expires_at` (absent with no leases, and from a server before it). */
 /** `dynamic`: the keys holding a dynamic link's short-lived credential. */
 /** `dynamic`: keys holding a dynamic link's short-lived credential; `linked`: keys whose value comes from any link. */
 /** `withheld`: sensitive keys left out (only roll's runtimes and syncs read them); `sensitive`: those included (a runtime's read), never to be shown. */
@@ -170,7 +170,7 @@ export type Problem = { key: string; problem: string };
 /** `GET …/secrets/{key}/totp`: a TOTP key's code (a credential), valid until `expires_at` (ms: the end of its step). */
 export type Totp = { code: string; expires_at: number; period: number };
 /** Printed, logged or stringified (`console.log`, `util.inspect`, `JSON.stringify`, `String`), a `Values` the client returns names its keys only; read values through `values`. */
-export type Values = { values: Record<string, string>; problems: Problem[]; leases: string[]; dynamic: string[]; linked: string[]; links?: Linked[]; plain?: string[]; withheld?: string[]; sensitive?: string[]; followed?: Followed[]; placeholders?: Placeholder[]; digest?: string };
+export type Values = { values: Record<string, string>; problems: Problem[]; leases: string[]; lease_ends?: Record<string, number>; dynamic: string[]; linked: string[]; links?: Linked[]; plain?: string[]; withheld?: string[]; sensitive?: string[]; followed?: Followed[]; placeholders?: Placeholder[]; digest?: string };
 /** What a watcher holds, for `POST …/values/delta`: its last answer's digest, basis and each key's stamp (`{}`: nothing held). */
 export type HeldValues = { digest?: string; basis?: string; stamps?: Record<string, string> };
 /**
@@ -524,9 +524,11 @@ export type Sync = {
   signed: boolean;
   created_at: number;
   created_by: string;
-  /** When a cut-off paused it, and why: it pushes nothing until an admin resumes it. */
+  /** When it was paused, and why (a cut-off; roll, for a credential changed by someone who may not make the sync, or a day of failing): it pushes nothing until an admin resumes it. */
   paused_at: number | null;
   paused_why: string | null;
+  /** A run `…/run` queued that hasn't pushed yet. */
+  queued?: true;
   /** A certificate kind's: what the target calls what it pushed (an ACM ARN, a Key Vault certificate's latest version, a Cloudflare custom certificate's id). */
   remote_id?: string;
   /** A sync that signs in with roll's issuer (workload identity federation, a federated credential): the subject its cloud's trust names, `roll-secrets:<project>:sync:<id>`. */
@@ -535,6 +537,8 @@ export type Sync = {
 /** What a sync would push before it exists (`POST …/syncs/preview`): names only. */
 export type SyncPreview = { names: string[]; credentials: string[]; missing_credentials: string[]; unknown_keys: string[] };
 export type NewSync = { environment: string; path?: string; kind: string; target: Record<string, unknown>; keys?: string[]; prefix?: string; template?: string; keep_removed?: boolean };
+/** A sync's definition, edited under its id (`PUT …/syncs/{id}`): its kind, environment and folder stay. */
+export type SyncEdit = Pick<NewSync, "target" | "keys" | "prefix" | "template" | "keep_removed">;
 export type SyncField = { name: string; label: string; required: boolean; placeholder: string };
 /** A kind the server registered: its target's fields, whether pushes carry values, whether it has a signing secret, whether it pushes one managed `pki` key's certificate (named alone in `keys`). */
 export type SyncKind = { kind: string; label: string; values: boolean; signed: boolean; certificate: boolean; fields: SyncField[] };
@@ -577,8 +581,32 @@ export type ProjectFindings = { project: string; project_name: string; findings:
 export type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
 /** An encryption key (encryption as a service): its versions, never its material. */
 /** A transit key version's public signing key (Ed25519): raw base64, PEM (SPKI) and a JWK. */
-export type TransitPublicKey = { version: number; public_key: string; pem: string; jwk: { kty: "OKP"; crv: "Ed25519"; x: string; kid: string; alg: "EdDSA"; use: "sig" } };
-export type TransitKey = { id: string; name: string; latest_version: number; min_decrypt_version: number; versions: { version: number; created_at: number; imported?: boolean; vault_version?: number }[]; created_at: number; created_by: string };
+/** A version's public key: base64 (raw for Ed25519, SPKI DER for RSA and ECDSA), SPKI PEM and a JWK (`kid` `<name>:v<version>`). */
+export type TransitPublicKey = {
+  version: number;
+  public_key: string;
+  pem: string;
+  jwk:
+    | { kty: "OKP"; crv: "Ed25519"; x: string; kid: string; alg: "EdDSA"; use: "sig" }
+    | { kty: "RSA"; n: string; e: string; kid: string }
+    | { kty: "EC"; crv: "P-256"; x: string; y: string; kid: string; alg: "ES256"; use: "sig" };
+};
+/** Vault's transit names: AES (encrypts, signs Ed25519, HMACs), RSA (signs RS256/PS256, encrypts with OAEP), ECDSA P-256 (signs ES256). */
+export type TransitKeyType = "aes256-gcm96" | "rsa-2048" | "rsa-3072" | "rsa-4096" | "ecdsa-p256";
+export type TransitKey = {
+  id: string;
+  name: string;
+  type: TransitKeyType;
+  /** Seconds between automatic rotations; 0: only by hand. */
+  auto_rotate_period: number;
+  /** When the sweeper next rotates it (unix ms), with a period. */
+  next_rotation?: number;
+  latest_version: number;
+  min_decrypt_version: number;
+  versions: { version: number; created_at: number; imported?: boolean; vault_version?: number }[];
+  created_at: number;
+  created_by: string;
+};
 /** A project's certificate authority: what it signs for, and its certificate (PEM) for clients to trust. */
 /** A certificate a CA signed for a CSR (`POST …/cas/{id}/sign`): the device keeps its key. */
 /** A certificate a CA signed and that hasn't expired (`GET …/cas/{id}/certificates`). */
@@ -602,6 +630,12 @@ export type Ca = {
   ca_chain?: string;
   /** Installed without name constraints within its domains (`unconstrained: true` on `…/chain`). */
   unconstrained: boolean;
+  /** Which key a root signs with: 1 for its first, one more at each renewal with a new key (`…/renew {rekey: true}`). */
+  generation: number;
+  /** A root renewed with a new key: its certificate signed by the previous root (PEM), while that lasts. */
+  cross_signed?: string;
+  /** Roots a renewal with a new key replaced, until they end: each also signed by the newer key (`cross_signed`). */
+  previous?: { generation: number; certificate: string; not_after: number; cross_signed?: string }[];
   domains: string[];
   allow_ip: boolean;
   max_days: number;
@@ -692,4 +726,4 @@ export type WhoAmI = { principal: string; project?: string | null; scopes?: unkn
 /** A `roll-seal-v1` box (base64url fields): X25519 to the recipient, HKDF-SHA256, AES-256-GCM. */
 export type Sealed = { v: number; epk: string; nonce: string; ct: string };
 /** A resolve sealed to the caller's key: `sealed` opens to the JSON of `Values.values`, with `context` as the associated data. */
-export type SealedValues = { sealed: Sealed; context: string; problems: Problem[]; leases: string[]; dynamic: string[]; linked: string[]; followed?: Followed[] };
+export type SealedValues = { sealed: Sealed; context: string; problems: Problem[]; leases: string[]; lease_ends?: Record<string, number>; dynamic: string[]; linked: string[]; followed?: Followed[] };

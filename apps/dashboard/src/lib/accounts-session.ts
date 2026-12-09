@@ -8,10 +8,10 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 import type { SessionState, SignInAnswer } from "./accounts-api";
-import { forgetOperatorToken, getToken, notifyTokenChanged, operatorHeaders, setCsrf, setSignedInCheck, withSession } from "./code-token";
+import { forgetOperatorToken, getToken, notifyTokenChanged, operatorHeaders, setCsrf, setSignedInCheck, withSession, setSessionLoader } from "./code-token";
 import { writeHint } from "./signed-in-hint";
 import { withReauth } from "./reauth";
-import { ROLL_API } from "./roll-api";
+import { apiUrl } from "./roll-api";
 
 /** An error from the accounts API, with its `code` (`bad_code`, `invite_invalid`, `csrf`…). */
 export class AccountsError extends Error {
@@ -34,7 +34,7 @@ export function accountsCall<T>(method: string, path: string, body?: unknown): P
 async function callOnce<T>(method: string, path: string, body?: unknown): Promise<T> {
   const headers = { ...operatorHeaders(), ...(body === undefined ? {} : { "content-type": "application/json" }) };
   const res = await fetch(
-    `${ROLL_API}/v1/accounts${path}`,
+    apiUrl(`/v1/accounts${path}`),
     withSession({
       method,
       headers: Object.keys(headers).length ? headers : undefined,
@@ -91,6 +91,9 @@ export function refreshSession(): Promise<void> {
     .finally(() => (loading = null));
   return loading;
 }
+
+// A write waits for the session's first answer (its CSRF token), asking it if nothing has yet.
+setSessionLoader(() => (state.status === "loading" ? refreshSession() : Promise.resolve()));
 
 // A 401 sends to sign-in only when nobody is signed in now (`requestSignIn`).
 setSignedInCheck(() => refreshSession().then(() => state.status === "signed_in"));

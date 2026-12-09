@@ -6,7 +6,7 @@
 import { operatorHeaders, withSession } from "./code-token";
 import { readDotenv } from "./dotenv";
 import { deployStatus, enc, env, PRODUCTION, qs, servicesApi, sshInfo, svc } from "./apps-services";
-import { ApiError, apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
+import { ApiError, apiHeaders, call, onApiStatus, apiUrl, ROLL_API } from "./roll-api";
 
 export { deployStatus, hostOf, instanceStateLabel, instanceTone, mainEnvironment, PRODUCTION, servicesApi, sourceLabel } from "./apps-services";
 import { followScreen, streamSse, type ScreenHandlers } from "./sse";
@@ -2408,7 +2408,7 @@ export const appsApi = {
     e: string,
     q: { q?: string; where?: string; since?: number; before?: number; instance?: string; deployment?: string; stream?: string; level?: LogLevel; http?: boolean; by?: string; status?: string; min_ms?: number; tail?: number },
   ): Promise<{ lines: LogLine[]; truncated: boolean }> => {
-    const res = await fetch(`${ROLL_API}${env(id, e)}/logs${qs({ ...q, http: q.http || undefined, tail: q.tail ?? 500 })}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+    const res = await fetch(apiUrl(`${env(id, e)}/logs${qs({ ...q, http: q.http || undefined, tail: q.tail ?? 500 })}`), withSession({ headers: apiHeaders(), cache: "no-store" }));
     onApiStatus(res.status);
     const data = await res.json().catch(() => null);
     if (!res.ok) throw refusal(res, data);
@@ -2416,7 +2416,7 @@ export const appsApi = {
   },
   /** What's at `path` (absolute) in a running instance, as a tar (`GET …/files`, admin); the instance answering is `X-Roll-Instance`. */
   downloadFiles: async (id: string, e: string, path: string, instance?: string): Promise<{ tar: Blob; instance: string | null }> => {
-    const res = await fetch(`${ROLL_API}${env(id, e)}/files${qs({ path, instance })}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+    const res = await fetch(apiUrl(`${env(id, e)}/files${qs({ path, instance })}`), withSession({ headers: apiHeaders(), cache: "no-store" }));
     onApiStatus(res.status);
     if (!res.ok) {
       const data = await res.json().catch(() => null);
@@ -2426,7 +2426,7 @@ export const appsApi = {
   },
   /** A browser check's last failure: its screenshot (PNG) or Playwright trace (zip). */
   checkFailure: async (id: string, e: string, check: string, which: "screenshot" | "trace"): Promise<Blob> => {
-    const res = await fetch(`${ROLL_API}${env(id, e)}/checks/${encodeURIComponent(check)}/${which}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+    const res = await fetch(apiUrl(`${env(id, e)}/checks/${encodeURIComponent(check)}/${which}`), withSession({ headers: apiHeaders(), cache: "no-store" }));
     onApiStatus(res.status);
     if (!res.ok) {
       const data = await res.json().catch(() => null);
@@ -2436,7 +2436,7 @@ export const appsApi = {
   },
   /** A tar written under the directory `path` in a running instance (`PUT …/files`, admin: what's written runs next). */
   uploadFiles: async (id: string, e: string, path: string, tar: Blob, instance?: string): Promise<{ instance: string; path: string }> => {
-    const res = await fetch(`${ROLL_API}${env(id, e)}/files${qs({ path, instance })}`, withSession({ method: "PUT", headers: { ...apiHeaders(), "content-type": "application/x-tar" }, body: tar }));
+    const res = await fetch(apiUrl(`${env(id, e)}/files${qs({ path, instance })}`), withSession({ method: "PUT", headers: { ...apiHeaders(), "content-type": "application/x-tar" }, body: tar }));
     onApiStatus(res.status);
     const data = await res.json().catch(() => null);
     if (!res.ok) throw refusal(res, data);
@@ -2448,7 +2448,7 @@ export const appsApi = {
   uploadDeploy: async (id: string, e: string, body: Blob, message?: string): Promise<Deployment> => {
     const headers: Record<string, string> = { ...apiHeaders(), "content-type": "application/gzip" };
     if (message) headers["x-roll-message"] = encodeURIComponent(message);
-    const res = await fetch(`${ROLL_API}${env(id, e)}/deploys`, withSession({ method: "POST", headers, body }));
+    const res = await fetch(apiUrl(`${env(id, e)}/deploys`), withSession({ method: "POST", headers, body }));
     onApiStatus(res.status);
     const data = await res.json().catch(() => null);
     if (!res.ok) throw refusal(res, data);

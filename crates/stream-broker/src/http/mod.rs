@@ -168,6 +168,7 @@ pub fn router(b: Arc<Broker>) -> Router {
         .route("/v1/streams/{s}/keys/{username}", delete(delete_key))
         .route("/v1/streams/{s}/topics", get(list_topics).post(create_topic))
         .route("/v1/streams/{s}/topics/{t}", get(get_topic).patch(update_topic).delete(delete_topic))
+        .route("/v1/streams/{s}/topics/{t}/offsets", get(topic_offsets))
         .route("/v1/streams/{s}/groups", get(list_groups))
         .route("/v1/streams/{s}/groups/{g}", get(get_group).delete(delete_group))
         .route("/v1/streams/{s}/groups/{g}/reset", post(reset_group))
@@ -625,6 +626,19 @@ async fn get_topic(State(api): S, Path((key, name)): Path<(String, String)>) -> 
     let s = stream_of(&api, &key)?;
     let t = topic_of(&s, &name)?;
     Ok(Json(topic_view(&api.b, &t)))
+}
+
+/// Each partition's log start and end offset, opening none ([`Broker::offsets`]): what roll
+/// search's job-wake sweep asks of a sleeping cluster's `roll_stream` topics.
+async fn topic_offsets(State(api): S, Path((key, name)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+    let s = stream_of(&api, &key)?;
+    let t = topic_of(&s, &name)?;
+    let mut parts = vec![];
+    for p in t.partitions() {
+        let (start, end) = api.b.offsets(&t, &p).map_err(KafkaError::storage)?;
+        parts.push(json!({ "partition": p.index, "log_start_offset": start, "end_offset": end }));
+    }
+    Ok(Json(json!({ "topic": t.name, "partitions": parts })))
 }
 
 #[derive(Deserialize)]

@@ -4,7 +4,7 @@
  * Times are Unix milliseconds. Contract: docs/storage/architecture.md.
  */
 
-import { ROLL_API } from "./roll-api";
+import { apiUrl, ROLL_API } from "./roll-api";
 import { agoMs as since } from "./time";
 import { bucketPath as bucket, bucketsApi } from "./storage-buckets";
 import { accountQuery, assertSessionLive, clearSession, getSession, storageCall as call, storageHeaders, StorageError } from "./storage-session";
@@ -695,7 +695,7 @@ export function uploadObject(
       return;
     }
     const xhr = new XMLHttpRequest();
-    xhr.open("PUT", `${ROLL_API}${bucket(name)}/upload${q({ key })}`);
+    xhr.open("PUT", apiUrl(`${bucket(name)}/upload${q({ key })}`));
     if (file.type) xhr.setRequestHeader("content-type", file.type);
     let auth: Record<string, string>;
     const signedIn = Boolean(getSession());

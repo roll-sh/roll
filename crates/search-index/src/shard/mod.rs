@@ -74,6 +74,7 @@ use search_codec::{
 use crate::buffer::source::BufferSource;
 use crate::buffer::{Buffer, DocMeta};
 use crate::error::{Error, Result};
+use crate::merge::budget::MergePlan;
 use crate::merge::policy::{MergePolicyConfig, SegInfo};
 use crate::merge::sort::block_sort_map;
 use crate::schema::{ID_FIELD, PRIMARY_TERM_FIELD, SEQ_NO_FIELD, Schema, VERSION_FIELD};
@@ -748,12 +749,10 @@ struct MergeState {
 /// A claimed merge and what it needs ([`Shard::plan`]).
 struct Job {
     group: Vec<Arc<SegEntry>>,
-    /// Its memory reservation ([`crate::merge::budget::merge_bytes`]).
-    bytes: usize,
     /// Its inputs' size: pool threads take the smallest first.
     size: u64,
-    /// BP's postings hint and RAM budget when it reorders ([`crate::merge::budget::bp_budget`]).
-    bp: Option<(usize, usize)>,
+    /// Its memory reservation, BP's budget and spill streams ([`crate::merge::budget::fit_merge`]).
+    plan: MergePlan,
 }
 
 /// Segments of merges that failed, by uid ([`Shard::note_failure`]): each its own count and
@@ -2224,17 +2223,24 @@ impl Shard {
         Ok(n)
     }
 
-    /// What a merge of `group` needs: its memory reservation, its size, and BP's postings hint
-    /// and budget when it reorders (BP holds no more than reserved). Reads the inputs' term
-    /// dictionaries: never under the merges lock.
+    /// What a merge of `group` needs: its memory reservation, its size, BP's RAM
+    /// budget when it reorders (BP holds no more than reserved), and its spill streams. A natural
+    /// merge is fitted to the node budget's [`MergeBudget::largest`](crate::merge::budget::MergeBudget::largest),
+    /// so it leaves room for small merges. Reads the inputs' term dictionaries: never under the
+    /// merges lock.
     fn plan(&self, group: Vec<Arc<SegEntry>>, forced: bool) -> Job {
         let docs = docs_of(&group);
         let size: u64 = group.iter().map(|e| e.size).sum();
-        let bp = self.reorders(docs, forced).then(|| crate::merge::budget::bp_budget(bp_postings(&group)));
-        let bp_ram = bp.map(|(_, ram)| ram);
-        let bytes = match &self.inner.cfg.merge_share {
-            None => 0,
-            Some(_) => {
+        let deletes = group.iter().any(|e| e.del_count() > 0);
+        let bp = self.reorders(docs, forced).then(|| crate::merge::budget::bp_budget(bp_postings(&group), deletes));
+        let spill = SpillOptions::default().memory_bytes;
+        let plan = match &self.inner.cfg.merge_share {
+            // No node budget: only BP's own cap leaves it out.
+            None => {
+                let dropped = bp.is_some_and(|ram| ram > crate::merge::budget::BP_MAX_BYTES);
+                MergePlan { bytes: 0, bp: bp.filter(|_| !dropped), bp_dropped: dropped, spill }
+            }
+            Some(share) => {
                 let mut hnsw = 0usize;
                 for e in &group {
                     let r = e.reader();
@@ -2244,10 +2250,12 @@ impl Shard {
                         }
                     }
                 }
-                crate::merge::budget::merge_bytes(docs, size, bp_ram, SpillOptions::default().memory_bytes, hnsw)
+                // Forced merges start whatever the limit (their slots bound them): fitted to none.
+                let cap = if forced { usize::MAX } else { share.budget().largest() };
+                crate::merge::budget::fit_merge(docs, size, bp, spill, hnsw, cap)
             }
         };
-        Job { group, bytes, size, bp }
+        Job { group, size, plan }
     }
 
     /// Runs claimed groups on this thread (inline and forced merges), each reserving its memory;
@@ -2256,9 +2264,9 @@ impl Shard {
         let mut groups = groups.into_iter();
         while let Some(g) = groups.next() {
             let job = self.plan(g, forced);
-            self.count_inline(job.bytes, true);
-            let r = self.run_merge(job.group, forced, false, job.bp);
-            self.count_inline(job.bytes, false);
+            self.count_inline(job.plan.bytes, true);
+            let r = self.run_merge(job.group, forced, false, job.plan);
+            self.count_inline(job.plan.bytes, false);
             if let Err(e) = r {
                 groups.for_each(|g| unclaim(&g));
                 return Err(e);
@@ -2277,7 +2285,7 @@ impl Shard {
         while m.running < self.inner.cfg.merge_threads && m.queue.len() > m.running - m.active {
             // A worker beside the running one would take the smallest job on a pool thread:
             // don't start one the budget would refuse.
-            let smallest = m.queue.iter().map(|j| j.bytes).min().unwrap_or(0);
+            let smallest = m.queue.iter().map(|j| j.plan.bytes).min().unwrap_or(0);
             if m.running > 0 && self.inner.cfg.merge_share.as_ref().is_some_and(|s| !s.would_lend(smallest)) {
                 break;
             }
@@ -2309,7 +2317,7 @@ impl Shard {
     fn count_inline(&self, bytes: usize, start: bool) {
         let mut m = self.inner.merges.lock();
         if let Some(s) = &self.inner.cfg.merge_share {
-            if start { s.reserve(bytes) } else { s.release(bytes) }
+            if start { s.reserve_unlimited(bytes) } else { s.release_unlimited(bytes) }
         }
         if start {
             m.reserved += bytes;
@@ -2500,8 +2508,8 @@ impl Shard {
     /// `forced`: a forced merge (to a segment count, or expunging deletes), which BP-reorders
     /// smaller results than natural merges do.
     /// `extra`: a background merge on a pool thread, which fans out to no more threads.
-    /// `bp`: BP's postings hint and budget when it reorders ([`Shard::plan`]).
-    fn run_merge(&self, group: Vec<Arc<SegEntry>>, forced: bool, extra: bool, bp: Option<(usize, usize)>) -> Result<()> {
+    /// `plan.bp`: BP's RAM budget when it reorders ([`Shard::plan`]).
+    fn run_merge(&self, group: Vec<Arc<SegEntry>>, forced: bool, extra: bool, plan: MergePlan) -> Result<()> {
         let docs: u64 = group.iter().map(|e| e.max_doc as u64).sum();
         let bytes: u64 = group.iter().map(|e| e.size).sum();
         {
@@ -2512,7 +2520,7 @@ impl Shard {
         let t = Instant::now();
         // A panic fails this merge only: its segments, counts and budget come back as for an
         // error, and the shard keeps merging.
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.do_merge(&group, forced, extra, bp))).unwrap_or_else(|p| {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.do_merge(&group, forced, extra, plan))).unwrap_or_else(|p| {
             let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
             Err(Error::Io(std::io::Error::other(format!("merge panicked: {why}"))))
         });
@@ -2540,7 +2548,7 @@ impl Shard {
         r
     }
 
-    fn do_merge(&self, group: &[Arc<SegEntry>], forced: bool, extra: bool, bp_plan: Option<(usize, usize)>) -> Result<()> {
+    fn do_merge(&self, group: &[Arc<SegEntry>], forced: bool, extra: bool, plan: MergePlan) -> Result<()> {
         let inner = &self.inner;
         if self.merges_stopped() {
             return Err(Error::Closed);
@@ -2557,7 +2565,7 @@ impl Shard {
         let nested = group.iter().any(|e| e.nested);
         let schema = inner.state.read().schema.clone();
         let mut ms = MergeSource::new(inputs, id)?;
-        let spill = SpillOptions { dir: inner.cfg.dir.clone(), ..SpillOptions::default() };
+        let spill = SpillOptions { dir: inner.cfg.dir.clone(), memory_bytes: plan.spill };
         ms.set_spill(spill.clone());
         if nested {
             let mut a = std::collections::BTreeMap::new();
@@ -2603,14 +2611,16 @@ impl Shard {
                     Some(m)
                 }
             } else if self.reorders(docs, forced) {
-                let over_budget = Arc::new(AtomicBool::new(false));
-                let reordered = {
+                // Left out by the plan to fit the node budget: as if over BP's budget.
+                let over_budget = Arc::new(AtomicBool::new(plan.bp_dropped));
+                let reordered = if plan.bp_dropped {
+                    None
+                } else {
                     let threads = fan(BpOptions::default().threads);
                     let bp = BpOptions {
                         parents: parents.as_ref().map(|p| p.words().to_vec()),
                         threads: threads.threads(),
-                        ram_budget_bytes: bp_plan.map_or(BpOptions::default().ram_budget_bytes, |(_, ram)| ram),
-                        postings_hint: bp_plan.map(|(hint, _)| hint),
+                        ram_budget_bytes: plan.bp.unwrap_or(BpOptions::default().ram_budget_bytes),
                         abort: Some(inner.merges_stopped.clone()),
                         over_budget: Some(over_budget.clone()),
                         ..Default::default()
@@ -3019,7 +3029,7 @@ fn merge_worker(weak: Weak<Inner>) {
             // the oldest job. On a pool thread: the smallest, so the pool turns over quickly.
             let extra = share.is_some() && m.active > m.extras;
             let at = if extra { (0..m.queue.len()).min_by_key(|&i| (m.queue[i].size, i)).expect("not empty") } else { 0 };
-            let bytes = m.queue[at].bytes;
+            let bytes = m.queue[at].plan.bytes;
             if let Some(s) = share {
                 if extra {
                     if !s.try_take(bytes) {
@@ -3037,7 +3047,7 @@ fn merge_worker(weak: Weak<Inner>) {
             m.active += 1;
             m.extras += usize::from(extra);
             m.reserved += bytes;
-            RunningMerge { shard: shard.clone(), bytes, bp: job.bp, group: Some(job.group), extra }
+            RunningMerge { shard: shard.clone(), plan: job.plan, group: Some(job.group), extra }
         };
         // `run_merge` turns a merge's panic into its error; this covers the bookkeeping around it,
         // so the worker lives on (the guard gives everything back during the unwind).
@@ -3067,8 +3077,7 @@ fn wake_merges(weak: Weak<Inner>) -> bool {
 /// (its pool thread goes back at once).
 struct RunningMerge {
     shard: Shard,
-    bytes: usize,
-    bp: Option<(usize, usize)>,
+    plan: MergePlan,
     group: Option<Vec<Arc<SegEntry>>>,
     extra: bool,
 }
@@ -3077,7 +3086,7 @@ impl RunningMerge {
     /// Whether the merge succeeded.
     fn run(mut self) -> bool {
         let group = self.group.take().expect("a job");
-        self.shard.run_merge(group, false, self.extra, self.bp).is_ok()
+        self.shard.run_merge(group, false, self.extra, self.plan).is_ok()
     }
 }
 
@@ -3090,9 +3099,9 @@ impl Drop for RunningMerge {
         {
             let mut m = inner.merges.lock();
             m.active -= 1;
-            m.reserved -= self.bytes;
+            m.reserved -= self.plan.bytes;
             if let Some(s) = inner.cfg.merge_share.as_ref() {
-                s.release(self.bytes);
+                s.release(self.plan.bytes);
                 // One of the merges left runs on the own thread: hold one pool thread fewer.
                 if m.extras > m.active.saturating_sub(1) {
                     m.extras -= 1;

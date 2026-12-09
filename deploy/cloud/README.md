@@ -205,6 +205,11 @@ Every later `aws cloudformation deploy` of the stack takes the same `--s3-bucket
   `https://api.<Domain>/v1/code/github/callback`) once `roll-cloud/github-app-client-secret` holds
   the App's client secret. `GET https://api.<Domain>/v1/code/github` then says `configured` and
   `user_auth`.
+- roll's Slack app, Rollie (docs/code/chatops.md, "Rollie's manifest"), is off until
+  `SlackClientId` is set: first put the app's client secret in `roll-cloud/slack-client-secret` and
+  its signing secret in `roll-cloud/slack-signing-secret`. Its OAuth redirect is
+  `https://api.<Domain>/v1/code/chat/slack/oauth` (the edge sets `ROLL_CODE_PUBLIC_URL` to
+  `https://api.<Domain>`).
 
 Read the outputs:
 

@@ -44,6 +44,8 @@ export function ProjectPreviews({
   resolve,
   reviewPage,
   onFeedbackPosted,
+  session: linked,
+  onSessionClosed,
 }: {
   project: WorkspaceProject;
   inventory: Map<string, ResourceView>;
@@ -59,6 +61,10 @@ export function ProjectPreviews({
   reviewPage?: string;
   /** The note was posted: drop it from the address, so it isn't offered again. */
   onFeedbackPosted?: () => void;
+  /** A kept session a link names (`?session=…&of=…&at=…`): the sessions open on its player. */
+  session?: { session: string; of: string; at?: number };
+  /** Its player was closed: drop it from the address. */
+  onSessionClosed?: () => void;
 }) {
   const { list, error, reload, put } = usePreviews(project.id);
   useWarm(SHEET, !!list);
@@ -68,7 +74,7 @@ export function ProjectPreviews({
   // The project's open notes in the list's place, and the one whose thread the sheet shows.
   const [inNotes, setInNotes] = useState(!!notesFirst);
   // The project's kept sessions in the list's place (as its notes are).
-  const [inSessions, setInSessions] = useState(false);
+  const [inSessions, setInSessions] = useState(!!linked);
   const listing = !inNotes && !inSessions;
   const [picked, setPicked] = useState<{ preview: string; note: string } | null>(null);
   const [resolved, setResolved] = useState(0);
@@ -174,7 +180,7 @@ export function ProjectPreviews({
                 Notes
                 {noted.open > 0 && <span className={`font-mono tabular-nums ${noted.unanswered ? "text-accent" : "text-subtle"}`}>{noted.open}</span>}
               </button>
-              {settings?.sessions?.on && (
+              {(settings?.sessions?.on || linked) && (
                 <button
                   className={`${btn} ${inSessions ? "border-line-3 bg-fg/[0.07]" : ""}`}
                   onClick={() => {
@@ -203,7 +209,7 @@ export function ProjectPreviews({
           {settings && !settings.enabled && (
             <div className="rise mt-4 flex flex-wrap items-center gap-3 rounded-xl border border-line-2 bg-panel px-3 py-2.5 inset-shadow-highlight">
               <p className="min-w-0 flex-1 text-[12.5px] text-muted">
-                Previews are off for {project.name}. Changes and pull requests get none until they're on; you can still preview a branch.
+                Previews are off for {project.name}. Pull requests get none until they're on; you can still preview a branch.
               </p>
               <button onClick={turnOn} className="h-7 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90">
                 Turn on
@@ -237,7 +243,7 @@ export function ProjectPreviews({
               }}
             />
           )}
-          {inSessions && <ProjectSessions projectId={project.id} previews={list ?? []} onOpen={(id) => setOpenId(id)} />}
+          {inSessions && <ProjectSessions projectId={project.id} previews={list ?? []} onOpen={(id) => setOpenId(id)} linked={linked} onCloseLinked={onSessionClosed} />}
           {listing && list && list.length >= FILTER_FROM && <ListFilter list={list} text={text} show={show} onText={setText} onShow={setShow} />}
           {listing && list && list.length > 0 && (() => {
             // Filtered only once there are enough to need it (a short list is read at a glance).
@@ -465,7 +471,7 @@ function Row({ preview: p, open, onOpen }: { preview: Preview; open: boolean; on
             </span>
           )}
           {p.baseline && (
-            <span className="shrink-0 rounded border border-line-2 px-1 text-[10.5px] text-muted" title="roll keeps it to compare the project's changes with">
+            <span className="shrink-0 rounded border border-line-2 px-1 text-[10.5px] text-muted" title="roll keeps it to compare the project's pull requests with">
               baseline
             </span>
           )}
@@ -534,11 +540,11 @@ function Empty({ repos, onBranch }: { repos: string[]; onBranch: () => void }) {
       <p className="mt-1 max-w-[440px] text-[12.5px] text-muted">
         {repos.length ? (
           <>
-            A change or pull request in <span className="font-mono text-soft">{repos.join(", ")}</span> gets its own copy of this project: every service at its head and a branch of
+            A pull request in <span className="font-mono text-soft">{repos.join(", ")}</span> gets its own copy of this project: every service at its head and a branch of
             every database, asleep when nobody looks.
           </>
         ) : (
-          "Add a repository to this project: each change or pull request in it gets its own copy of the project, with a branch of every database."
+          "Add a repository to this project: each pull request in it gets its own copy of the project, with a branch of every database."
         )}
       </p>
       {repos.length > 0 && (

@@ -498,6 +498,7 @@ async fn world_full(setup: impl FnOnce(&mut AppsConfig), objects: bool, deps_set
     let mut cfg = AppsConfig::new(dir.path().to_path_buf());
     cfg.live.worker_grace = Duration::from_millis(20);
     cfg.live.probe_every = Duration::from_millis(2);
+    cfg.live.loopback_grace = Duration::ZERO;
     cfg.live.drain = Duration::from_millis(50);
     cfg.supersede_every = Duration::from_millis(50);
     cfg.notify_every = Duration::from_millis(20);
@@ -2192,8 +2193,9 @@ async fn a_deploy_that_fails_its_health_check_leaves_the_old_one_serving() {
     call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"pre_deploy": "exit 0"}}))).await;
     let (_, d4) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({}))).await;
     assert_eq!(settled(&w, id, "production", d4["id"].as_str().unwrap()).await["status"], "active");
-    // An app on its port but only on loopback fails at once (nothing can ever reach it), not at
-    // the end of its health timeout, and says where to listen.
+    // An app on its port but only on loopback fails once it stays so (`loopback_grace`, none
+    // here; nothing can ever reach it), not at the end of its health timeout, and says where to
+    // listen.
     let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "local", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 8080, "min_instances": 1, "health_timeout_s": 4}, "variables": {"FAKE_LISTEN": "127.0.0.1:8080"} }))).await;
     assert_eq!(st, StatusCode::CREATED, "{svc}");
     let t = Instant::now();
@@ -2674,7 +2676,8 @@ async fn a_template_password_rotates_in_place_and_the_old_one_goes_after_the_swi
     let ran = || w.fake.commands_env.lock().clone();
     let before = ran().len();
     let (st, r) = call(&w.api, "POST", &rotate, None).await;
-    assert_eq!((st, &r["user"]), (StatusCode::OK, &json!("app")), "{r}");
+    // (A 202: jobs's redeploy failed, so not every one is live.)
+    assert_eq!((st, &r["user"], &r["live"]), (StatusCode::ACCEPTED, &json!("app"), &json!(false)), "{r}");
     // The server took the new one first: a statement on mysql's stdin, the password only in its
     // environment.
     let (_, command, env) = ran()[before].clone();
@@ -2696,6 +2699,8 @@ async fn a_template_password_rotates_in_place_and_the_old_one_goes_after_the_swi
     assert_eq!(ran().len(), before + 1, "nothing revoked: {:?}", &ran()[before..]);
     let (st, e) = call(&w.api, "POST", &rotate, None).await;
     assert!(st == StatusCode::CONFLICT && e.to_string().contains("jobs"), "{e}");
+    let first = db["environments"][0]["latest"]["id"].as_str().unwrap().to_string();
+    let rollback = format!("/v1/apps/services/{id}/environments/production/deploys/{first}/rollback");
     // jobs deployed again: once nothing from before runs, the old password is discarded.
     call(&w.api, "PATCH", &format!("/v1/apps/services/{jobs}/environments/production/variables"), Some(json!({"unset": ["FAKE_UNHEALTHY"]}))).await;
     let (_, d) = call(&w.api, "POST", &format!("/v1/apps/services/{jobs}/environments/production/redeploy"), Some(json!({}))).await;
@@ -2709,6 +2714,13 @@ async fn a_template_password_rotates_in_place_and_the_old_one_goes_after_the_swi
     }
     let (_, command, _) = ran()[before + 1].clone();
     assert!(command.contains("DISCARD OLD PASSWORD"), "{command}");
+    // Rolled back to its deployment from before the rotation, db keeps the password the server
+    // takes now (links' next deploys carry it), and says so.
+    let (st, rb) = call(&w.api, "POST", &rollback, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{rb}");
+    settled(&w, &id, "production", rb["id"].as_str().unwrap()).await;
+    let (_, v) = call(&w.api, "GET", &format!("/v1/apps/services/{}/environments/production/variables/values", linked[0].0), None).await;
+    assert_eq!(v["MYSQL_PASSWORD"], new.as_str(), "the rollback kept the server's password: {v}");
     for (app_id, _, was) in &linked {
         assert!(!w.fake.instances(app_id).iter().any(|(_, d, _)| d == was), "revoked only once {app_id}'s old deployment stopped");
     }
@@ -3347,6 +3359,27 @@ async fn a_volume_is_backed_up_and_restored() {
     assert!(trail.to_string().contains("audit.volume.restored"), "{trail}");
     let (st, _) = call(&w.api, "POST", &format!("{base}/123/restore"), None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
+    // A template's users and passwords come back with its files: once it runs on the restored
+    // ones, its server is set to the variables (root signing in, the passwords in the command's
+    // environment only).
+    let (_, t) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "mysql", "template": "mysql" }))).await;
+    let tid = t["id"].as_str().unwrap().to_string();
+    settled(&w, &tid, "production", t["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let tbase = format!("/v1/apps/services/{tid}/environments/production/volume/backups");
+    let (_, tb) = call(&w.api, "POST", &tbase, None).await;
+    let before = w.fake.commands_env.lock().len();
+    assert_eq!(call(&w.api, "POST", &format!("{tbase}/{}/restore", tb["id"].as_str().unwrap()), None).await.0, StatusCode::OK);
+    let converged = || w.fake.commands_env.lock().iter().skip(before).find(|(_, c, _)| c.contains("ALTER USER 'root'")).cloned();
+    for _ in 0..400 {
+        if converged().is_some() {
+            break;
+        }
+        w.apps.revoke_pass(code_sql::now_ms()).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (_, command, env) = converged().expect("the restored server set to the variables");
+    let root = env.iter().find(|(k, _)| k == "ROLL_ROOT_PASSWORD").map(|(_, v)| v.clone()).unwrap();
+    assert!(root.len() == 32 && !command.contains(&root) && env.iter().any(|(k, v)| k == "ROLL_USER" && v == "app"), "{command}");
     // Staging seeded from production's backup (Fly's restore elsewhere): production's files on
     // staging's volume, what staging had backed up first under its own name.
     let staging_volume = apps_control::volume_name(&id, "staging");
@@ -7628,7 +7661,7 @@ async fn a_team_visitors_note_carries_a_session_replay() {
     }
     assert_eq!(send("pv-team", "GET", "/__roll/recording", &team, Body::empty()).await.unwrap().status(), StatusCode::NOT_FOUND, "nothing of one goes out");
     let anyone = "roll_access_pv-open=junk";
-    assert!(text(send("pv-open", "GET", "/__roll/feedback.js", anyone, Body::empty()).await.unwrap()).await.contains("recorder = null(host, CANVAS)"), "an outsider's button records nothing");
+    assert!(text(send("pv-open", "GET", "/__roll/feedback.js", anyone, Body::empty()).await.unwrap()).await.contains("recorder = null(host, CANVAS, !!SESSIONS)"), "an outsider's button records nothing");
     assert_eq!(send("pv-open", "POST", "/__roll/recording", anyone, Body::from("{}")).await.unwrap().status(), StatusCode::NOT_FOUND, "nor uploads");
     // Past 2 MiB, in chunks with no length said: refused, nothing handed on.
     let chunks = futures::stream::iter((0..33).map(|_| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b' '; 64 << 10]))));
@@ -9597,7 +9630,7 @@ async fn the_rabbitmq_template_makes_a_private_broker_a_link_reaches() {
     let (_, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
     settled(&w, &id, "production", d["id"].as_str().unwrap()).await;
     assert_eq!(call(&w.api, "GET", &format!("{base}/variables"), None).await.1["store"]["state"], "folder");
-    for k in KEYS.lock().iter_mut().filter(|k| k.0 == id && k.1 == "RABBITMQ_DEFAULT_PASS") {
+    for k in KEYS.lock().iter_mut().filter(|k| k.0 == id && k.1 == "RABBITMQ_APP_PASSWORD") {
         k.2 = "moved-0123456789".into();
     }
     call(&w.api, "PATCH", &format!("{app_base}/variables"), Some(json!({"set": {"FAKE_ECHO": "AMQP_URL"}}))).await;
@@ -12933,8 +12966,9 @@ async fn a_forks_preview_pages_load_only_from_the_preview() {
 /// never with its command. Signing in: a key tried after a refused one counts no failure, keys
 /// probed one by one end the connection at the seventh, a key removed ends the connection it
 /// signed in, and a balancer's connections need a PROXY v2 header whose client is the address
-/// used. A client's signal reaches the command, a closed session hangs its command up, and one
-/// person takes at most 4 of an environment's shell places.
+/// used. A security key signs in only with a touch. A client's signal reaches the command, a
+/// closed session hangs its command up, one person takes at most 4 of an environment's shell
+/// places, and a person cut off has what they opened before it end, on every node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     use russh::ChannelMsg;
@@ -12973,6 +13007,7 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     }
     /// A signer for keys offered and never signed with (a probe).
     struct NoSign;
+    #[derive(Debug)]
     struct Unsigned;
     impl From<russh::SendError> for Unsigned {
         fn from(_: russh::SendError) -> Self {
@@ -12983,6 +13018,29 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
         type Error = Unsigned;
         async fn auth_sign(&mut self, _: &russh::keys::agent::AgentIdentity, _: Option<HashAlg>, _: Vec<u8>) -> Result<Vec<u8>, Unsigned> {
             Err(Unsigned)
+        }
+    }
+    /// A software security key: it signs as PROTOCOL.u2f says, `SHA-256(application) ‖ flags ‖
+    /// counter ‖ SHA-256(data)`, with these flags (0x01: touched).
+    struct SoftSk(russh::keys::ssh_key::private::Ed25519Keypair, u8);
+    impl russh::Signer for SoftSk {
+        type Error = Unsigned;
+        async fn auth_sign(&mut self, _: &russh::keys::agent::AgentIdentity, _: Option<HashAlg>, mut data: Vec<u8>) -> Result<Vec<u8>, Unsigned> {
+            use russh::keys::signature::Signer as _;
+            use sha2::Digest as _;
+            let string = |out: &mut Vec<u8>, b: &[u8]| {
+                out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+                out.extend_from_slice(b);
+            };
+            let trailer = [[self.1].as_slice(), &7u32.to_be_bytes()].concat();
+            let signed = [sha2::Sha256::digest(b"ssh:").as_slice(), &trailer, &sha2::Sha256::digest(&data)].concat();
+            let sig: russh::keys::ssh_key::Signature = self.0.try_sign(&signed).map_err(|_| Unsigned)?;
+            let mut blob = Vec::new();
+            string(&mut blob, b"sk-ssh-ed25519@openssh.com");
+            string(&mut blob, sig.as_bytes());
+            blob.extend_from_slice(&trailer);
+            string(&mut data, &blob);
+            Ok(data)
         }
     }
     struct Client;
@@ -13137,12 +13195,20 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
         }
     }
     assert_eq!(refused, 6, "six refused offers, then the connection ended");
-    // A security key on her account is refused when offered: russh doesn't show the listener
-    // whether it was touched, so the listener takes none.
-    let sk = russh::keys::PublicKey::from(russh::keys::ssh_key::public::SkEd25519::new(*ada.public_key().key_data().ed25519().unwrap(), "ssh:"));
+    // A security key on her account signs in when it was touched for the signature, and not when
+    // it wasn't.
+    let pair = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[9; 32]);
+    let sk = russh::keys::PublicKey::from(russh::keys::ssh_key::public::SkEd25519::new(pair.public, "ssh:"));
     keys.0.lock().insert(sk.fingerprint(HashAlg::Sha256).to_string(), "usr_ada".into());
-    let mut h = russh::client::connect(Arc::new(russh::client::Config::default()), addr, Client).await.unwrap();
-    assert!(matches!(h.authenticate_publickey_with(slug.clone(), sk, None, &mut NoSign).await, Ok(r) if !r.success()), "a security key is refused before it signs");
+    for (flags, touched) in [(0x00, false), (0x04, false), (0x01, true)] {
+        let mut h = russh::client::connect(Arc::new(russh::client::Config::default()), addr, Client).await.unwrap();
+        let r = h.authenticate_publickey_with(slug.clone(), sk.clone(), None, &mut SoftSk(pair.clone(), flags)).await;
+        assert!(matches!(r, Ok(ref r) if r.success() == touched), "flags {flags:#04x}: {r:?}");
+        if touched {
+            assert_eq!(run(&h, "echo touched", None).await.2, Some(0));
+        }
+        let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+    }
 
     // A key removed from her account mid-connection: the next session is refused and the
     // connection ends.
@@ -13204,6 +13270,41 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     for ch in held {
         ch.close().await.unwrap();
     }
+
+    // Ada cut off (docs/permissions.md, "Cutting a person off"): the command she has running and
+    // her connections end at once. One she opens after it works (the gate let her in as she is
+    // now), and ends when another node records a cut-off and this one reads it.
+    let ch = h.channel_open_session().await.unwrap();
+    ch.exec(true, "sleep 300").await.unwrap();
+    let (mut rx, _tx) = ch.split();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(w.apps.cut_off("usr_ada").await.unwrap() >= 2, "her connection and her command");
+    while let Some(m) = tokio::time::timeout(Duration::from_secs(10), rx.wait()).await.expect("her command ran on") {
+        if matches!(m, ChannelMsg::Close) {
+            break;
+        }
+    }
+    let closed = |h: &russh::client::Handle<Client>| h.is_closed();
+    for _ in 0..100 {
+        if closed(&h) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(closed(&h), "her connection ended");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let (h, _) = connect(ada.clone(), slug.clone()).await;
+    assert_eq!(run(&h, "echo back again", None).await.2, Some(0));
+    let at = code_sql::now_ms();
+    w.apps.db(move |s| s.cut_off("usr_ada", at)).await.unwrap();
+    w.apps.cut_offs_pass().await;
+    for _ in 0..100 {
+        if closed(&h) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(closed(&h), "a cut-off another node recorded ends it here too");
 
     // Behind a balancer: its connections start with a PROXY v2 header, or are refused, and its
     // client's address is the one every rule sees.
@@ -13387,4 +13488,66 @@ async fn a_closed_build_never_gets_the_layer_cache() {
     settled(&w, &id, "production", d["id"].as_str().unwrap()).await;
     assert_eq!(w.fake.build_networks.lock().last().cloned().flatten(), Some(format!("roll-apps-build-{}", w.project.strip_prefix("prj_").unwrap_or(&w.project))));
     assert_eq!(w.fake.build_layers.lock().last().cloned(), Some(None), "a closed build reads and writes no layers of the project's");
+}
+
+/// roll packages as roll apps' registry: images there resolve in process, by digest.
+#[derive(Default)]
+struct FakePackages {
+    tags: Mutex<BTreeMap<String, String>>,
+    asked: Mutex<Vec<(String, String)>>,
+}
+
+#[async_trait]
+impl apps_control::integrations::Packages for FakePackages {
+    fn host(&self) -> &str {
+        "127.0.0.1:7171"
+    }
+
+    async fn pull(&self, project: &str, service: &str, image: &str) -> anyhow::Result<Option<apps_control::integrations::Pull>> {
+        self.asked.lock().push((project.to_string(), service.to_string()));
+        let (name, digest) = match image.split_once('@') {
+            Some((name, digest)) => (name, Some(digest.to_string())),
+            None => {
+                let (name, tag) = image.rsplit_once(':').filter(|(_, t)| !t.contains('/')).unwrap_or((image, "latest"));
+                (name, self.tags.lock().get(tag).cloned())
+            }
+        };
+        let Some(digest) = digest else { anyhow::bail!("{image} isn't in roll's registry") };
+        Ok(Some(apps_control::integrations::Pull { pinned: format!("{name}@{digest}"), login: Some(apps_control::runtime::RegistryLogin { server: self.host().into(), username: "roll-apps".into(), password: "rlpk_minted".into() }) }))
+    }
+}
+
+/// An image in roll's own registry (roll packages; docs/packages/README.md, "roll apps"): its
+/// address isn't refused as a private host, it's pinned in process and pulled with the login
+/// minted for the service, and a moved tag deploys the environments following it at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_image_in_rolls_registry_pulls_pinned_with_a_minted_login() {
+    let w = world().await;
+    let reg = Arc::new(FakePackages::default());
+    let (d1, d2) = (format!("sha256:{}", "a".repeat(64)), format!("sha256:{}", "b".repeat(64)));
+    reg.tags.lock().insert("v1".into(), d1.clone());
+    w.apps.set_packages(reg.clone());
+    let image = "127.0.0.1:7171/acme/web:v1";
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "web", "source": {"kind": "image", "image": image}, "run": {"port": 80} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let sid = svc["id"].as_str().unwrap().to_string();
+    let d = settled(&w, &sid, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    assert_eq!((d["status"].as_str(), d["image"].as_str()), (Some("active"), Some(format!("127.0.0.1:7171/acme/web@{d1}").as_str())), "{d}");
+    assert_eq!(w.fake.pulled_as.lock().as_deref(), Some("roll-apps"));
+    assert_eq!(reg.asked.lock().last().cloned(), Some((w.project.clone(), sid.clone())));
+    // Following the tag: a push that moves it deploys now, not at the next watch pass.
+    let env = format!("/v1/apps/services/{sid}/environments/production");
+    assert_eq!(call(&w.api, "PUT", &env, Some(json!({"follow_tag": true}))).await.1["follow_tag"], true);
+    reg.tags.lock().insert("v1".into(), d2.clone());
+    assert!(w.apps.roll_tag_moved("127.0.0.1:7171/acme/other").await.is_empty(), "another package's tag");
+    let started = w.apps.roll_tag_moved("127.0.0.1:7171/acme/web").await;
+    assert_eq!(started.len(), 1, "one deploy for the move");
+    let d = settled(&w, &sid, "production", &started[0]).await;
+    assert_eq!((d["status"].as_str(), d["image"].as_str()), (Some("active"), Some(format!("127.0.0.1:7171/acme/web@{d2}").as_str())), "{d}");
+    // An image roll's registry won't give the service fails its deploy, saying why.
+    let (_, svc) = call(&w.api, "PATCH", &format!("/v1/apps/services/{sid}"), Some(json!({"source": {"kind": "image", "image": "127.0.0.1:7171/acme/web:gone"}}))).await;
+    assert_eq!(svc["source"]["image"], "127.0.0.1:7171/acme/web:gone", "{svc}");
+    let (_, d) = call(&w.api, "POST", &format!("{env}/deploys"), Some(json!({}))).await;
+    let d = settled(&w, &sid, "production", d["id"].as_str().unwrap()).await;
+    assert_eq!(d["status"], "failed", "{d}");
 }

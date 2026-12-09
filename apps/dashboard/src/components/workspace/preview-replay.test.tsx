@@ -2,10 +2,10 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import type { NoteRecording } from "@/lib/preview-recording";
-import { noteRecording } from "@/lib/previews-api";
-import { NoteReplay } from "./preview-replay";
+import { noteRecording, sessionRecording } from "@/lib/previews-api";
+import { NoteReplay, SessionReplay } from "./preview-replay";
 
-vi.mock("@/lib/previews-api", async (orig) => ({ ...(await orig<typeof import("@/lib/previews-api")>()), noteRecording: vi.fn() }));
+vi.mock("@/lib/previews-api", async (orig) => ({ ...(await orig<typeof import("@/lib/previews-api")>()), noteRecording: vi.fn(), sessionRecording: vi.fn() }));
 
 const ORIGIN = "https://web-pr7-shop.preview.roll.site";
 
@@ -92,4 +92,29 @@ it("plays a recording with everything active stripped, in a frame where nothing 
   expect(doc.querySelector("base")).toBeNull();
   // It opens on the note's moment, and the scrubber goes back to before the mutation.
   expect(screen.getByLabelText("Where in the replay")).toHaveValue("1000");
+});
+
+/** A session's link opens its player at the link's moment, not at its end; "Copy link" copies the
+ * session's link at the moment shown, made whole on the dashboard's origin. */
+it("opens a linked session at its moment, and copies a link to the moment shown", async () => {
+  vi.mocked(sessionRecording).mockResolvedValue({
+    session: "pvs_1",
+    origin: ORIGIN,
+    recording: {
+      v: 1,
+      path: "/checkout",
+      at: 5000,
+      events: [
+        { k: "snap", t: 0, w: 1280, h: 800, x: 0, y: 0, nodes: [{ i: 1, p: 0, n: "html" }, { i: 2, p: 1, n: "body" }] },
+        { k: "error", t: 2500, m: "TypeError: boom" },
+      ],
+    },
+  });
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  render(<SessionReplay previewId="pv_1" session="pvs_1" at={2500} link="/app/projects/prj_1/previews?session=pvs_1&of=pv_1&at=900" />);
+  const scrubber = await screen.findByLabelText("Where in the replay");
+  await waitFor(() => expect(scrubber).toHaveValue("500"));
+  await userEvent.click(screen.getByRole("button", { name: "Copy link" }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/app/projects/prj_1/previews?session=pvs_1&of=pv_1&at=2500`));
 });

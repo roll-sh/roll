@@ -40,18 +40,21 @@ module RollSecrets
   # +values+. +withheld+ are sensitive keys left out (only roll's runtimes and syncs read them);
   # +sensitive+ are those included (a runtime's read): never show them. +digest+ is the folder's
   # digest the values were read against, when the read asked for it (a cached or delta read does).
+  # +lease_ends+ says when each of +leases+ ends (ms), as the lease list's +expires_at+; empty from
+  # a server before it.
   #
   # +inspect+ and +to_s+ name the keys, never the values, so a log line or an error report doesn't
   # carry one.
   class Values
-    FIELDS = %i[problems leases dynamic linked links plain followed withheld sensitive].freeze
+    FIELDS = %i[problems leases lease_ends dynamic linked links plain followed withheld sensitive].freeze
 
     attr_reader :values, :digest, *FIELDS
 
-    def initialize(values:, problems: [], leases: [], dynamic: [], linked: [], links: [], plain: [], followed: [], withheld: [], sensitive: [], digest: "")
+    def initialize(values:, problems: [], leases: [], lease_ends: {}, dynamic: [], linked: [], links: [], plain: [], followed: [], withheld: [], sensitive: [], digest: "")
       @values = values
       @problems = problems
       @leases = leases
+      @lease_ends = lease_ends
       @dynamic = dynamic
       @linked = linked
       @links = links
@@ -76,6 +79,7 @@ module RollSecrets
         values: values || (d["values"] || {}).to_h,
         problems: list.call("problems").map { |p| Problem.new(p["key"], p["problem"]) },
         leases: list.call("leases"),
+        lease_ends: (d["lease_ends"].is_a?(Hash) ? d["lease_ends"] : {}).select { |_, x| x.is_a?(Integer) },
         dynamic: list.call("dynamic"),
         linked: list.call("linked"),
         links: list.call("links").map { |l| Linked.new(l["name"], l["kind"], l["ref"]) },

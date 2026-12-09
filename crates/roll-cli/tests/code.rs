@@ -1,7 +1,8 @@
-//! `roll code …`, the real binary against a real roll code API on a free port: every
-//! subcommand, its exit codes (1 unavailable/error, 2 conflict, 3 no work), `--json`, files from
-//! disk and stdin, `watch` following landings, and `delete` refusing to run unattended
-//! without `--yes`.
+//! `roll code …` and the source-control verbs (`roll clone`, `commit`, `push`, `pull`, `land`,
+//! `status`, `log`, `show`, `diff`, `change`), the real binary against a real roll code API on a
+//! free port: every subcommand, its exit codes (1 unavailable/error, 2 conflict, 3 no work),
+//! `--json`, files from disk and stdin, a checkout's flow over git, `watch` following landings,
+//! and `delete` refusing to run unattended without `--yes`.
 
 use code_control::{Code, Config};
 use pg_storage::{Objects, StorageConfig};
@@ -29,7 +30,11 @@ async fn env(admin_token: Option<&str>) -> Env {
 async fn env_with(f: impl FnOnce(&mut Config)) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let objects = Objects::new(&StorageConfig::Local(dir.path().join("objects"))).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
     let mut config = Config::local(dir.path().join("home"));
+    // Clone URLs are this API's own, so `roll clone` and a checkout's `origin` reach it.
+    config.git_url = format!("{api}/git");
     // Review apps are refused without the deployment key.
     config.review.secret_key = Some("test-deployment-key-0123456789abcdef".into());
     f(&mut config);
@@ -50,8 +55,6 @@ async fn env_with(f: impl FnOnce(&mut Config)) -> Env {
             next.run(req).await
         }
     }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let api = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let work = dir.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
@@ -114,6 +117,24 @@ impl Env {
         stderr(&out)
     }
 
+    /// `roll` in a checkout, with a git that knows Ada and none of this machine's config.
+    fn at(&self, dir: &std::path::Path, args: &[&str]) -> Command {
+        let mut c = self.cmd(args);
+        c.current_dir(dir)
+            .env("HOME", self._dir.path())
+            .env("XDG_CONFIG_HOME", self._dir.path().join("xdg"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Ada")
+            .env("GIT_AUTHOR_EMAIL", "ada@example.com")
+            .env("GIT_COMMITTER_NAME", "Ada")
+            .env("GIT_COMMITTER_EMAIL", "ada@example.com")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_CONFIG_COUNT");
+        c
+    }
+
     fn write(&self, path: &str, content: &str) {
         let p = self.work.join(path);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -161,7 +182,7 @@ async fn owners_repos_and_reading() {
     let repos = e.json(&["code", "repos", "--owner", "acme"]).await;
     assert_eq!(repos.as_array().unwrap().len(), 2);
     assert!(e.ok(&["code", "repos"]).await.contains("acme/web"));
-    assert_eq!(e.ok(&["code", "clone-url", "acme/web.git"]).await.trim(), "http://127.0.0.1:7070/git/acme/web.git");
+    assert_eq!(e.json(&["code", "repo", "acme/web.git"]).await["clone_url"], format!("{}/git/acme/web.git", e.api));
     assert!(e.ok(&["code", "repo", "acme/web"]).await.contains("acme/web"));
 
     // Land from local files (path and local=repo/path), then read it back every way.
@@ -174,7 +195,7 @@ async fn owners_repos_and_reading() {
         std::fs::set_permissions(e.work.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let landed = e
-        .json(&["code", "land", "acme/web", "--base", "main", "-m", "init", "--author", "Ada <ada@x.dev>", "README.md", "local/app.ts=src/app.ts", "run.sh"])
+        .json(&["land", "-R", "acme/web", "--base", "main", "-m", "init", "--author", "Ada <ada@x.dev>", "README.md", "local/app.ts=src/app.ts", "run.sh"])
         .await;
     assert_eq!(landed["status"], "landed");
     let cs = landed["changeset"].as_str().unwrap().to_string();
@@ -188,12 +209,12 @@ async fn owners_repos_and_reading() {
     let modes = e.json(&["code", "ls", "acme/web"]).await;
     let run = modes["entries"].as_array().unwrap().iter().find(|x| x["name"] == "run.sh").unwrap();
     assert_eq!(run["mode"], "100755", "the exec bit travels");
-    let log = e.ok(&["code", "log", "acme/web", "-n", "5"]).await;
+    let log = e.ok(&["log", "acme/web", "-n", "5"]).await;
     assert!(log.contains("init"), "{log}");
-    let log = e.json(&["code", "log", "acme/web", "--path", "src/app.ts"]).await;
+    let log = e.json(&["log", "acme/web", "src/app.ts"]).await;
     assert_eq!(log["items"].as_array().unwrap().len(), 1);
     assert_eq!(log["items"][0]["author"]["name"], "Ada");
-    let show = e.ok(&["code", "show", "acme/web", &cs]).await;
+    let show = e.ok(&["show", "acme/web", &cs]).await;
     assert!(show.contains("+export const app = 1;"), "{show}");
     let out = e.run(&["code", "cat", "acme/web", "missing.txt"], None).await;
     assert_eq!(out.status.code(), Some(1));
@@ -219,7 +240,7 @@ async fn landing_changes_checks_and_conflicts() {
     e.ok(&["code", "create", "acme/api"]).await;
     let notes = (0..10).map(|i| format!("line {i}\n")).collect::<String>();
     let body = json!({ "message": "init", "files": { "notes.txt": { "content": notes } } }).to_string();
-    let base = e.run(&["--json", "code", "land", "acme/api", "--base", "main", "--stdin-json"], Some(&body)).await;
+    let base = e.run(&["--json", "land", "-R", "acme/api", "--base", "main", "--stdin-json"], Some(&body)).await;
     assert!(base.status.success(), "{}", stderr(&base));
     let base: Value = serde_json::from_str(&stdout(&base)).unwrap();
     let base = base["changeset"].as_str().unwrap().to_string();
@@ -227,55 +248,55 @@ async fn landing_changes_checks_and_conflicts() {
     // A bare files map on stdin, plus a deletion and a binary file from disk.
     std::fs::write(e.work.join("logo.bin"), [0u8, 159, 146, 150, 255]).unwrap();
     let files = json!({ "a.txt": { "content": "a\n" } }).to_string();
-    let out = e.run(&["code", "land", "acme/api", "--base", &base, "-m", "more", "--stdin-json", "logo.bin"], Some(&files)).await;
+    let out = e.run(&["land", "-R", "acme/api", "--base", &base, "-m", "more", "--stdin-json", "logo.bin"], Some(&files)).await;
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(e.ok(&["code", "cat", "acme/api", "a.txt"]).await, "a\n");
     let bin = e.cmd(&["code", "cat", "acme/api", "logo.bin"]).output().unwrap();
     assert_eq!(bin.stdout, [0u8, 159, 146, 150, 255], "binary files round-trip");
-    e.ok(&["code", "land", "acme/api", "--base", "main", "-m", "rm a", "--delete", "a.txt"]).await;
+    e.ok(&["land", "-R", "acme/api", "--base", "main", "-m", "rm a", "--delete", "a.txt"]).await;
     assert_eq!(e.run(&["code", "cat", "acme/api", "a.txt"], None).await.status.code(), Some(1));
 
     // Same line from a stale base: exit 2 with the path.
     e.write("notes.txt", &notes.replace("line 1\n", "line one\n"));
-    e.ok(&["code", "land", "acme/api", "--base", &base, "-m", "one", "notes.txt"]).await;
+    e.ok(&["land", "-R", "acme/api", "--base", &base, "-m", "one", "notes.txt"]).await;
     e.write("notes.txt", &notes.replace("line 1\n", "line uno\n"));
-    let out = e.run(&["code", "land", "acme/api", "--base", &base, "-m", "uno", "notes.txt"], None).await;
+    let out = e.run(&["land", "-R", "acme/api", "--base", &base, "-m", "uno", "notes.txt"], None).await;
     assert_eq!(out.status.code(), Some(2), "{} {}", stdout(&out), stderr(&out));
     assert!(stderr(&out).contains("notes.txt"), "{}", stderr(&out));
-    let out = e.run(&["--json", "code", "land", "acme/api", "--base", &base, "-m", "uno", "notes.txt"], None).await;
+    let out = e.run(&["--json", "land", "-R", "acme/api", "--base", &base, "-m", "uno", "notes.txt"], None).await;
     assert_eq!(out.status.code(), Some(2));
     // Usage errors.
-    let out = e.run(&["code", "land", "acme/api", "--base", "main", "notes.txt"], None).await;
+    let out = e.run(&["land", "-R", "acme/api", "--base", "main", "notes.txt"], None).await;
     assert!(!out.status.success() && stderr(&out).contains("message"), "{}", stderr(&out));
-    let out = e.run(&["code", "land", "acme/api", "--base", "main", "-m", "x", "../outside"], None).await;
+    let out = e.run(&["land", "-R", "acme/api", "--base", "main", "-m", "x", "../outside"], None).await;
     assert!(!out.status.success());
 
     // Changes: create from files, list, show by number, check, revise, land; close another.
     e.write("feature.txt", "f1\n");
-    let c = e.json(&["code", "change", "create", "acme/api", "-t", "Add feature", "--body", "Why", "--base", "main", "-m", "feature", "feature.txt"]).await;
+    let c = e.json(&["change", "create", "acme/api", "-t", "Add feature", "--body", "Why", "--base", "main", "-m", "feature", "feature.txt"]).await;
     let id = c["id"].as_str().unwrap().to_string();
     let num = format!("acme/api#{}", c["number"]);
     assert_eq!(c["title"], "Add feature");
     assert_eq!(c["author"], "roll");
-    assert!(e.ok(&["code", "change", "list", "acme/api"]).await.contains("Add feature"));
-    assert_eq!(e.json(&["code", "change", "list", "acme/api", "--state", "open"]).await.as_array().unwrap().len(), 1);
-    assert_eq!(e.json(&["code", "change", "show", &num]).await["id"], id);
+    assert!(e.ok(&["change", "list", "acme/api"]).await.contains("Add feature"));
+    assert_eq!(e.json(&["change", "list", "acme/api", "--state", "open"]).await.as_array().unwrap().len(), 1);
+    assert_eq!(e.json(&["change", "show", &num]).await["id"], id);
     let c = e.json(&["code", "check", &id, "test", "success", "--url", "https://ci/1", "--summary", "ok"]).await;
     assert_eq!(c["checks"][0]["status"], "success");
     assert!(!e.run(&["code", "check", &id, "test", "great"], None).await.status.success(), "statuses are validated");
     e.write("feature.txt", "f2\n");
-    let c = e.json(&["code", "change", "revise", &id, "--base", "main", "-m", "feature v2", "feature.txt"]).await;
+    let c = e.json(&["change", "revise", &id, "--base", "main", "-m", "feature v2", "feature.txt"]).await;
     assert_eq!(c["revision"], 2);
-    let l = e.json(&["code", "change", "land", &num]).await;
+    let l = e.json(&["change", "land", &num]).await;
     assert_eq!(l["status"], "landed");
     assert_eq!(e.ok(&["code", "cat", "acme/api", "feature.txt"]).await, "f2\n");
-    let other = e.json(&["code", "change", "create", "acme/api", "-t", "Nope", "--changeset", "main"]).await;
-    let closed = e.json(&["code", "change", "close", other["id"].as_str().unwrap()]).await;
+    let other = e.json(&["change", "create", "acme/api", "-t", "Nope", "--changeset", "main"]).await;
+    let closed = e.json(&["change", "close", other["id"].as_str().unwrap()]).await;
     assert_eq!(closed["state"], "closed");
     // A conflicting change exits 2 on land.
     e.write("notes.txt", &notes.replace("line 1\n", "line ichi\n"));
-    let stale = e.json(&["code", "change", "create", "acme/api", "-t", "Stale", "--base", &base, "-m", "stale", "notes.txt"]).await;
-    let out = e.run(&["code", "change", "land", stale["id"].as_str().unwrap()], None).await;
+    let stale = e.json(&["change", "create", "acme/api", "-t", "Stale", "--base", &base, "-m", "stale", "notes.txt"]).await;
+    let out = e.run(&["change", "land", stale["id"].as_str().unwrap()], None).await;
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
 }
 
@@ -344,7 +365,7 @@ async fn work_queue_tokens_and_watch() {
     });
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     e.write("w.txt", "w\n");
-    run(t(&["code", "land", "acme/q", "--base", "main", "-m", "watched landing", "w.txt"])).await;
+    run(t(&["land", "-R", "acme/q", "--base", "main", "-m", "watched landing", "w.txt"])).await;
     let line = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("a watch line");
     let line = if line.contains("watched landing") { line } else { rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap() };
     assert!(line.contains("✓") && line.contains("watched landing") && line.contains("cs_"), "{line}");
@@ -377,7 +398,7 @@ async fn merge_queue_commands() {
     e.ok(&["code", "owners", "create", "acme", "--org"]).await;
     e.ok(&["code", "create", "acme/api"]).await;
     e.write("a.txt", "a\n");
-    e.ok(&["code", "land", "acme/api", "--base", "main", "-m", "init", "a.txt"]).await;
+    e.ok(&["land", "-R", "acme/api", "--base", "main", "-m", "init", "a.txt"]).await;
     let out = e.run(&["code", "queue"], None).await;
     assert!(!out.status.success(), "a repo is required");
     // Switch the repo to the queue.
@@ -387,7 +408,7 @@ async fn merge_queue_commands() {
 
     // `land` on a queue repo queues (exit 0) and says how to watch.
     e.write("b.txt", "b\n");
-    let out = e.ok(&["code", "land", "acme/api", "--base", "main", "-m", "add b", "b.txt"]).await;
+    let out = e.ok(&["land", "-R", "acme/api", "--base", "main", "-m", "add b", "b.txt"]).await;
     assert!(out.contains("queued acme/api #1 at position 1"), "{out}");
     assert!(out.contains("roll code queue acme/api --watch"), "{out}");
     let q = e.json(&["code", "queue", "acme/api"]).await;
@@ -397,23 +418,23 @@ async fn merge_queue_commands() {
 
     // A change: draft blocks it, ready lets it in; urgent goes first; dequeue takes it out.
     e.write("c.txt", "c\n");
-    let c = e.json(&["code", "change", "create", "acme/api", "-t", "add c", "--base", "main", "c.txt"]).await;
-    e.ok(&["code", "change", "draft", "acme/api#2"]).await;
-    let out = e.run(&["code", "change", "enqueue", "acme/api#2"], None).await;
+    let c = e.json(&["change", "create", "acme/api", "-t", "add c", "--base", "main", "c.txt"]).await;
+    e.ok(&["change", "draft", "acme/api#2"]).await;
+    let out = e.run(&["change", "enqueue", "acme/api#2"], None).await;
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("draft"), "{}", stderr(&out));
-    assert!(e.ok(&["code", "change", "ready", "acme/api#2"]).await.contains("ready"));
-    let v = e.json(&["code", "change", "enqueue", "acme/api#2", "--urgent"]).await;
+    assert!(e.ok(&["change", "ready", "acme/api#2"]).await.contains("ready"));
+    let v = e.json(&["change", "enqueue", "acme/api#2", "--urgent"]).await;
     assert_eq!(v["position"], 1);
     assert_eq!(v["change"]["queue"]["lane"], "urgent");
-    let out = e.ok(&["code", "change", "dequeue", c["id"].as_str().unwrap()]).await;
+    let out = e.ok(&["change", "dequeue", c["id"].as_str().unwrap()]).await;
     assert!(out.contains("dequeued acme/api #2"), "{out}");
-    let out = e.ok(&["code", "change", "land", "acme/api#2"]).await;
+    let out = e.ok(&["change", "land", "acme/api#2"]).await;
     assert!(out.contains("queued acme/api #2"), "{out}");
     // An admin can land around the queue.
     e.write("d.txt", "d\n");
-    e.ok(&["code", "change", "create", "acme/api", "-t", "hotfix", "--base", "main", "d.txt"]).await;
-    let out = e.ok(&["code", "change", "land", "acme/api#3", "--bypass"]).await;
+    e.ok(&["change", "create", "acme/api", "-t", "hotfix", "--base", "main", "d.txt"]).await;
+    let out = e.ok(&["change", "land", "acme/api#3", "--bypass"]).await;
     assert!(out.contains("✓ landed"), "{out}");
 
     // Pause and resume print the queue.
@@ -421,6 +442,14 @@ async fn merge_queue_commands() {
     assert_eq!(e.ok(&["code", "ci", "reset", "acme/api"]).await.trim(), "reset what CI keeps for acme/api");
     let v = e.json(&["code", "queue", "resume", "acme/api"]).await;
     assert_eq!(v["paused"], false);
+
+    // A checkout's push to the default branch is queued as a change too: exit 0, and its place.
+    let co = e.work.join("api");
+    assert!(e.at(&e.work, &["clone", "acme/api"]).output().unwrap().status.success());
+    std::fs::write(co.join("e.txt"), "e\n").unwrap();
+    assert!(e.at(&co, &["commit", "-m", "add e"]).output().unwrap().status.success());
+    let out = e.at(&co, &["push"]).output().unwrap();
+    assert!(out.status.success() && stdout(&out).contains("queued acme/api #4 at position"), "{}\n{}", stdout(&out), stderr(&out));
 
     // Start the queue: everything lands.
     e._code.start_queues().unwrap();
@@ -434,12 +463,12 @@ async fn merge_queue_commands() {
     assert_eq!(q["stats"]["depth"], 0, "{q}");
     let text = e.ok(&["code", "queue", "acme/api"]).await;
     assert!(text.contains("recently:") && text.contains("landed"), "{text}");
-    let log = e.ok(&["code", "log", "acme/api", "-n", "10"]).await;
-    for subject in ["add b", "add c", "hotfix"] {
+    let log = e.ok(&["log", "acme/api", "-n", "10"]).await;
+    for subject in ["add b", "add c", "hotfix", "add e"] {
         assert!(log.contains(subject), "{log}");
     }
     // Approving a run (here: a trusted change, which is a no-op but allowed).
-    let out = e.ok(&["code", "change", "approve", "acme/api#3"]).await;
+    let out = e.ok(&["change", "approve", "acme/api#3"]).await;
     assert!(out.contains("approved running acme/api #3"), "{out}");
     let _ = r;
 }
@@ -450,7 +479,7 @@ async fn reviews_threads_and_review_apps() {
     e.ok(&["code", "owners", "create", "acme", "--org"]).await;
     e.ok(&["code", "create", "acme/api"]).await;
     e.write("notes.txt", "1\n2\n3\n");
-    e.ok(&["code", "land", "acme/api", "--base", "main", "-m", "init", "notes.txt"]).await;
+    e.ok(&["land", "-R", "acme/api", "--base", "main", "-m", "init", "notes.txt"]).await;
 
     // Rules: one approval.
     let s = e.json(&["code", "review-settings", "acme/api", "--set", "required_approvals=1", "--set", "auto_approve=[{\"paths\":[\"docs/**\"]}]"]).await;
@@ -460,12 +489,12 @@ async fn reviews_threads_and_review_apps() {
     assert_eq!(out.status.code(), Some(1));
 
     e.write("notes.txt", "1\ntwo\n3\n");
-    let c = e.json(&["code", "change", "create", "acme/api", "-t", "Two", "--base", "main", "-m", "two", "notes.txt"]).await;
+    let c = e.json(&["change", "create", "acme/api", "-t", "Two", "--base", "main", "-m", "two", "notes.txt"]).await;
     let id = c["id"].as_str().unwrap().to_string();
     let status = e.ok(&["code", "review", &id]).await;
     assert!(status.contains("review pending") && status.contains("0/1 approvals") && status.contains("blocked: needs 1 approval"), "{status}");
     // Landing says why it can't.
-    let out = e.run(&["code", "change", "land", &id], None).await;
+    let out = e.run(&["change", "land", &id], None).await;
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("needs 1 approval"), "{}", stderr(&out));
 
@@ -565,7 +594,7 @@ async fn ai_reviewer_commands() {
     e.ok(&["code", "owners", "create", "acme", "--org"]).await;
     e.ok(&["code", "create", "acme/api", "--private"]).await;
     e.write("notes.txt", "1\n2\n3\n");
-    e.ok(&["code", "land", "acme/api", "--base", "main", "-m", "init", "notes.txt"]).await;
+    e.ok(&["land", "-R", "acme/api", "--base", "main", "-m", "init", "notes.txt"]).await;
 
     // Settings.
     let off = e.ok(&["code", "reviewer", "acme/api"]).await;
@@ -579,7 +608,7 @@ async fn ai_reviewer_commands() {
 
     // A change is reviewed on its own; --ai asks again.
     e.write("notes.txt", "1\ntwo\n3\n");
-    let c = e.json(&["code", "change", "create", "acme/api", "-t", "Two", "--base", "main", "-m", "two", "notes.txt"]).await;
+    let c = e.json(&["change", "create", "acme/api", "-t", "Two", "--base", "main", "-m", "two", "notes.txt"]).await;
     let id = c["id"].as_str().unwrap().to_string();
     let mut reviewed = false;
     for _ in 0..200 {
@@ -678,9 +707,9 @@ async fn webhooks_statuses_blame_jobs_and_tokens() {
     ok(a(&["code", "owners", "create", "acme", "--org"])).await;
     ok(a(&["code", "create", "acme/w"])).await;
     e.write("f.txt", "one\ntwo\n");
-    ok(a(&["code", "land", "acme/w", "--base", "main", "-m", "first", "f.txt", "--author", "Ada <ada@roll.sh>"])).await;
+    ok(a(&["land", "-R", "acme/w", "--base", "main", "-m", "first", "f.txt", "--author", "Ada <ada@roll.sh>"])).await;
     e.write("f.txt", "one\nTWO\nthree\n");
-    let landed = js(a(&["code", "land", "acme/w", "--base", "main", "-m", "second", "f.txt", "--author", "Bo <bo@roll.sh>"])).await;
+    let landed = js(a(&["land", "-R", "acme/w", "--base", "main", "-m", "second", "f.txt", "--author", "Bo <bo@roll.sh>"])).await;
     let head = landed["changeset"].as_str().unwrap().to_string();
 
     // A webhook receiver that answers with a short body.
@@ -757,7 +786,7 @@ async fn webhooks_statuses_blame_jobs_and_tokens() {
 
     // jobs: none yet.
     e.write("g.txt", "g\n");
-    let ch = js(a(&["code", "change", "create", "acme/w", "--title", "t", "--base", "main", "g.txt"])).await;
+    let ch = js(a(&["change", "create", "acme/w", "--title", "t", "--base", "main", "g.txt"])).await;
     let num = format!("acme/w#{}", ch["number"]);
     assert!(ok(a(&["code", "jobs", &num])).await.contains("no AI review jobs"));
     assert_eq!(js(a(&["code", "jobs", &num])).await, json!([]));
@@ -780,6 +809,117 @@ async fn webhooks_statuses_blame_jobs_and_tokens() {
     let out = e.run(&mine(&["code", "repo", "acme/w"]).iter().map(String::as_str).collect::<Vec<_>>(), None).await;
     assert_eq!(out.status.code(), Some(1), "a revoked token is refused");
     assert!(got.lock().unwrap().iter().any(|ev| ev == "ping"));
+}
+
+/// `roll code bot list|create|show|edit|delete|instructions|memory`: an org's bots, their access,
+/// renames, instructions and memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bots_are_made_changed_and_deleted() {
+    let e = env(None).await;
+    e.ok(&["code", "owners", "create", "acme", "--org"]).await;
+    e.ok(&["code", "create", "acme/web"]).await;
+    assert!(e.ok(&["code", "bot", "list", "acme"]).await.contains("no bots"));
+
+    // Its instructions from stdin; write access unless `:read`.
+    let out = e.run(&["code", "bot", "create", "acme/rev", "--role", "Reviews changes", "--repo", "acme/web", "--instructions-file", "-"], Some("Be brief.")).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("@rev"), "{}", stdout(&out));
+    let shown = e.json(&["code", "bot", "show", "acme/rev"]).await;
+    assert_eq!((shown["bot"]["role"].as_str(), shown["bot"]["instructions_rev"].as_i64()), (Some("Reviews changes"), Some(1)), "{shown}");
+    assert_eq!(shown["access"], json!([{ "repo": "acme/web", "level": "write" }]));
+    assert!(e.ok(&["code", "bot", "list", "acme"]).await.contains("@rev"));
+
+    // A rename, members only, read access: the new path answers.
+    let edited = e.json(&["code", "bot", "edit", "acme/rev", "--handle", "reviewer", "--members-only", "--repo", "acme/web:read"]).await;
+    assert_eq!((edited["bot"]["handle"].as_str(), edited["bot"]["visibility"].as_str()), (Some("reviewer"), Some("members")), "{edited}");
+    assert_eq!(edited["access"], json!([{ "repo": "acme/web", "level": "read" }]));
+    assert!(e.fails(&["code", "bot", "show", "acme/rev"], 1).await.contains("not found"));
+    assert!(e.fails(&["code", "bot", "create", "acme/bad-"], 1).await.contains("handle"));
+    assert!(e.fails(&["code", "bot", "edit", "acme/reviewer"], 1).await.contains("nothing to change"));
+
+    // Its instructions: a new revision from stdin, then printed.
+    let out = e.run(&["code", "bot", "instructions", "acme/reviewer", "--file", "-"], Some("Be brief. Say what you ran.")).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(e.ok(&["code", "bot", "instructions", "acme/reviewer"]).await.contains("Say what you ran."));
+    assert_eq!(e.json(&["code", "bot", "instructions", "acme/reviewer"]).await["rev"], 2);
+    // Its memory: added, listed, forgotten.
+    let m = e.json(&["code", "bot", "memory", "acme/reviewer", "add", "Prefer small commits.", "--repo", "acme/web"]).await;
+    assert_eq!((m["repo"].as_str(), m["source"]["kind"].as_str()), (Some("acme/web"), Some("person")), "{m}");
+    assert!(e.ok(&["code", "bot", "memory", "acme/reviewer", "--repo", "acme/web"]).await.contains("Prefer small commits."));
+    e.ok(&["code", "bot", "memory", "acme/reviewer", "rm", m["id"].as_str().unwrap()]).await;
+    assert!(e.ok(&["code", "bot", "memory", "acme/reviewer"]).await.contains("nothing remembered yet"));
+
+    e.ok(&["code", "bot", "delete", "acme/reviewer"]).await;
+    assert_eq!(e.json(&["code", "bot", "list", "acme"]).await, json!([]));
+}
+
+/// `roll code bot settings|ask|sessions|stop|estop`: the owner's settings are read and set; an ask
+/// is a message in the caller's chat with the bot and the CLI follows its turn to its end (here
+/// refused: a sandbox home on a server without sandboxes, which it says, exit 1); `--no-wait`
+/// prints the chat; sessions list only work; a stop with no session stops the chat, which stays;
+/// an emergency stop (a bot's, an owner's) refuses the next ask until it's off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bot_is_asked_listed_and_stopped() {
+    let e = env(None).await;
+    e.ok(&["code", "owners", "create", "acme", "--org"]).await;
+    e.ok(&["code", "create", "acme/web"]).await;
+    e.ok(&["code", "bot", "create", "acme/rev", "--repo", "acme/web"]).await;
+    // An org's bots run on each asker's own plan by default; roll's operator has none, so acme's
+    // own plan pays here.
+    assert!(e.ok(&["code", "bot", "settings", "acme"]).await.contains("effective_default: asker_plan"));
+    let set = e.json(&["code", "bot", "settings", "acme", "--set", "default_credential=owner_plan", "--set", "digest_hour=8"]).await;
+    assert_eq!((set["default_credential"].as_str(), set["digest_hour"].as_i64()), (Some("owner_plan"), Some(8)), "{set}");
+    assert!(e.fails(&["code", "bot", "settings", "acme", "--set", "default_credential=pool"], 1).await.contains("no pool"));
+    let session = e.ok(&["code", "bot", "ask", "acme/rev", "what does main do?", "--no-wait"]).await.trim().to_string();
+    assert!(session.starts_with("bss_"), "{session}");
+    let err = e.fails(&["code", "bot", "ask", "acme/rev", "and the tests?"], 1).await;
+    assert!(err.contains("this server has none"), "it follows the turn to its end: {err}");
+    // Both asks are one chat, which isn't work, and stays when stopped.
+    let listed = e.ok(&["code", "bot", "sessions", "acme/rev"]).await;
+    assert!(listed.contains("no work yet"), "{listed}");
+    let stopped = e.json(&["code", "bot", "stop", "acme/rev"]).await;
+    assert_eq!((stopped["id"].as_str(), stopped["open"].as_bool(), stopped["turns"].as_array().map(Vec::len)), (Some(session.as_str()), Some(true), Some(2)), "{stopped}");
+    // The emergency stop: rev's own, then all of acme's; a turn is refused while one is on.
+    assert_eq!(e.json(&["code", "bot", "estop", "acme/rev"]).await["estop"].as_bool(), Some(true));
+    let err = e.fails(&["code", "bot", "ask", "acme/rev", "still there?"], 1).await;
+    assert!(err.contains("its emergency stop is on"), "{err}");
+    assert_eq!(e.json(&["code", "bot", "estop", "acme/rev", "--off"]).await["estop"].as_bool(), Some(false));
+    assert!(e.ok(&["code", "bot", "estop", "acme"]).await.contains("acme's bots: stopped"));
+    let err = e.fails(&["code", "bot", "ask", "acme/rev", "and now?"], 1).await;
+    assert!(err.contains("Bots are stopped for acme"), "{err}");
+    assert_eq!(e.json(&["code", "bot", "estop", "acme", "--off"]).await["estop"].as_bool(), Some(false));
+}
+
+/// `roll code bot schedule`: a person's own bot asked on a schedule (theirs to set up: the
+/// operator's token is refused), changed, run now (a turn in their chat), turned off and removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bot_is_asked_on_a_schedule() {
+    let e = env(Some("admin-secret")).await;
+    let op = |args: &[&'static str]| -> Vec<&'static str> { ["--token", "admin-secret"].into_iter().chain(args.iter().copied()).collect() };
+    e.ok(&op(&["code", "owners", "create", "ada", "--user"])).await;
+    e.ok(&op(&["code", "create", "ada/notes"])).await;
+    let token = e.ok(&op(&["code", "token", "create", "ada", "cli"])).await.trim().to_string();
+    fn as_ada<'a>(token: &'a str, args: &[&'a str]) -> Vec<&'a str> {
+        ["--token", token].into_iter().chain(args.iter().copied()).collect()
+    }
+    let token = token.as_str();
+    let ada = |args: &[&'static str]| as_ada(token, args);
+    e.ok(&ada(&["code", "bot", "create", "ada/helper", "--repo", "ada/notes"])).await;
+    assert!(e.ok(&ada(&["code", "bot", "schedule", "ada/helper"])).await.contains("no schedules"));
+    assert!(e.fails(&op(&["code", "bot", "schedule", "ada/helper", "add", "0 9 * * *", "tidy up"]), 1).await.contains("as a person"));
+    let err = e.fails(&ada(&["code", "bot", "schedule", "ada/helper", "add", "* * * * *", "tidy up"]), 1).await;
+    assert!(err.contains("15 minutes"), "{err}");
+    let made = e.json(&ada(&["code", "bot", "schedule", "ada/helper", "add", "0 9 * * 1-5", "tidy up", "--timezone", "Europe/Budapest"])).await;
+    let id: &'static str = Box::leak(made["id"].as_str().unwrap().to_string().into_boxed_str());
+    assert_eq!((made["enabled"].as_bool(), made["timezone"].as_str(), made["created_by"].as_str()), (Some(true), Some("Europe/Budapest"), Some("ada")), "{made}");
+    assert!(e.ok(&ada(&["code", "bot", "schedule", "ada/helper"])).await.contains("next "));
+    let run = e.json(&ada(&["code", "bot", "schedule", "ada/helper", "run", id])).await;
+    assert_eq!((run["origin"].as_str(), run["session"].as_str().map(|s| s.starts_with("bss_"))), (Some("schedule"), Some(true)), "a turn in ada's chat: {run}");
+    let off = e.json(&ada(&["code", "bot", "schedule", "ada/helper", "edit", id, "--enabled", "false", "--message", "tidy up, then say so"])).await;
+    assert_eq!((off["enabled"].as_bool(), off["next_run_at"].as_i64(), off["message"].as_str()), (Some(false), None, Some("tidy up, then say so")), "{off}");
+    assert!(e.ok(&ada(&["code", "bot", "schedule", "ada/helper"])).await.contains(" off "));
+    e.ok(&ada(&["code", "bot", "schedule", "ada/helper", "rm", id])).await;
+    assert_eq!(e.json(&ada(&["code", "bot", "schedule", "ada/helper"])).await, json!([]));
 }
 
 /// `roll code … | head`: a reader that goes away must end `roll` quietly, not with a panic.
@@ -831,53 +971,64 @@ async fn repo_land_and_usage_edges() {
 
     // --ref lands on a branch; the default branch doesn't change.
     e.write("a.txt", "a\n");
-    e.ok(&["code", "land", "acme/api", "--base", "main", "-m", "init", "a.txt"]).await;
+    e.ok(&["land", "-R", "acme/api", "--base", "main", "-m", "init", "a.txt"]).await;
     e.write("b.txt", "b\n");
-    let out = e.ok(&["code", "land", "acme/api", "--base", "main", "-m", "on a branch", "--ref", "feature/x", "b.txt"]).await;
+    let out = e.ok(&["land", "-R", "acme/api", "--base", "main", "-m", "on a branch", "--ref", "feature/x", "b.txt"]).await;
     assert!(out.contains("✓ landed cs_") && out.contains("on feature/x"), "{out}");
     assert_eq!(e.ok(&["code", "cat", "acme/api@feature/x", "b.txt"]).await, "b\n");
     e.fails(&["code", "cat", "acme/api", "b.txt"], 1).await;
-    assert!(e.ok(&["code", "log", "acme/api@feature/x", "-n", "1"]).await.contains("on a branch"));
-    assert!(!e.ok(&["code", "log", "acme/api"]).await.contains("on a branch"));
+    assert!(e.ok(&["log", "acme/api@feature/x", "-n", "1"]).await.contains("on a branch"));
+    assert!(!e.ok(&["log", "acme/api"]).await.contains("on a branch"));
     assert!(e.ok(&["code", "ls", "acme/api@feature/x"]).await.contains("b.txt"));
-    let log = e.json(&["code", "log", "acme/api", "-n", "1"]).await;
+    let log = e.json(&["log", "acme/api", "-n", "1"]).await;
     let cs = log["items"][0]["id"].as_str().unwrap().to_string();
-    let show = e.json(&["code", "show", "acme/api", &cs]).await;
+    let show = e.json(&["show", "acme/api", &cs]).await;
     assert_eq!((show["id"].as_str(), show["files"][0]["path"].as_str()), (Some(cs.as_str()), Some("a.txt")));
-    e.fails(&["code", "show", "acme/api", "cs_00000000"], 1).await;
+    e.fails(&["show", "acme/api", "cs_00000000"], 1).await;
 
     // land usage errors, each with what's wrong.
     for (args, want) in [
-        (vec!["-m", "x", "a.txt"], "--base is required"),
         (vec!["--base", "main", "-m", "x"], "nothing to write"),
         (vec!["--base", "main", "-m", "x", "missing.txt"], "can't read"),
         (vec!["--base", "main", "-m", "x", "--author", "nobody", "a.txt"], "Name <email>"),
         (vec!["--base", "main", "-m", "x", "a.txt", "--delete", "a.txt"], "given twice"),
         (vec!["--base", "main", "-m", "x", "/etc/hostname"], "relative"),
     ] {
-        let mut all = vec!["code", "land", "acme/api"];
+        let mut all = vec!["land", "-R", "acme/api"];
         all.extend(args);
         let err = e.fails(&all, 1).await;
         assert!(err.contains(want), "{all:?}: {err}");
     }
     for (stdin, want) in [("nope", "stdin is not JSON"), ("[1]", "must be an object"), (r#"{"files": [1]}"#, "`files` must be an object")] {
-        let out = e.run(&["code", "land", "acme/api", "--base", "main", "-m", "x", "--stdin-json"], Some(stdin)).await;
+        let out = e.run(&["land", "-R", "acme/api", "--base", "main", "-m", "x", "--stdin-json"], Some(stdin)).await;
         assert_eq!(out.status.code(), Some(1), "{stdin}");
         assert!(stderr(&out).contains(want), "{stdin}: {}", stderr(&out));
     }
+    // A change's edits say what they were made against; `roll land -R` may leave it to roll.
+    let err = e.fails(&["change", "create", "acme/api", "-t", "x", "a.txt"], 1).await;
+    assert!(err.contains("--base is required"), "{err}");
     // An unknown ref to build on is the API's error.
-    e.fails(&["code", "land", "acme/api", "--base", "no-such-branch", "-m", "x", "a.txt"], 1).await;
+    e.fails(&["land", "-R", "acme/api", "--base", "no-such-branch", "-m", "x", "a.txt"], 1).await;
 
     // Usage errors exit 1, since agents read 2 as a conflict and 3 as no work; help exits 0.
-    let err = e.fails(&["code", "land", "acme/api", "--bogus"], 1).await;
+    let err = e.fails(&["land", "-R", "acme/api", "--bogus"], 1).await;
     assert!(err.contains("--bogus"), "{err}");
-    e.fails(&["code", "change", "frobnicate"], 1).await;
+    e.fails(&["change", "frobnicate"], 1).await;
     e.fails(&["code", "work", "claim", "acme/api"], 1).await;
-    e.fails(&["--token", "t", "--json", "code", "change", "land"], 1).await;
+    e.fails(&["--token", "t", "--json", "change", "land"], 1).await;
     e.fails(&["code"], 1).await;
-    let help = e.run(&["code", "--help"], None).await;
-    assert_eq!(help.status.code(), Some(0));
-    assert!(stdout(&help).contains("land"));
+    e.fails(&["push", "--bogus"], 1).await;
+    // Files without the repository, a change that isn't one, a checkout that isn't there.
+    let err = e.fails(&["land", "-m", "x", "a.txt"], 1).await;
+    assert!(err.contains("roll land -R owner/repo"), "{err}");
+    e.fails(&["land", "a.txt"], 1).await;
+    let err = e.fails(&["land"], 1).await;
+    assert!(err.contains("not in a git checkout"), "{err}");
+    for verb in ["code", "land"] {
+        let help = e.run(&[verb, "--help"], None).await;
+        assert_eq!(help.status.code(), Some(0));
+        assert!(stdout(&help).contains("--json"));
+    }
 
     // Tokens: an unknown owner, an unknown token.
     e.fails(&["code", "token", "create", "nobody", "t"], 1).await;
@@ -906,7 +1057,7 @@ async fn change_and_work_edges() {
     e.ok(&["code", "owners", "create", "acme", "--org"]).await;
     e.ok(&["code", "create", "acme/api"]).await;
     e.write("a.txt", "a\n");
-    e.ok(&["code", "land", "acme/api", "--base", "main", "-m", "init", "a.txt"]).await;
+    e.ok(&["land", "-R", "acme/api", "--base", "main", "-m", "init", "a.txt"]).await;
 
     // Work.
     let out = e.ok(&["code", "work", "create", "acme/api", "Fix it", "--label", "bug"]).await;
@@ -943,52 +1094,52 @@ async fn change_and_work_edges() {
     // A change for a work item, by id and by number: the item goes to review.
     let wid = docs["id"].as_str().unwrap().to_string();
     e.write("doc.md", "d\n");
-    let c = e.json(&["code", "change", "create", "acme/api", "-t", "Docs", "--base", "main", "--work", &wid, "doc.md"]).await;
+    let c = e.json(&["change", "create", "acme/api", "-t", "Docs", "--base", "main", "--work", &wid, "doc.md"]).await;
     assert_eq!(c["work_item"], wid.as_str());
     assert_eq!(e.json(&["code", "work", "show", &wid]).await["state"], "review");
     let num = format!("acme/api#{}", c["number"]);
-    let shown = e.ok(&["code", "change", "show", &num]).await;
+    let shown = e.ok(&["change", "show", &num]).await;
     assert!(shown.contains(&format!("resolves {wid}")) && shown.contains("Docs") && shown.contains("revision 1"), "{shown}");
     let third = e.json(&["code", "work", "create", "acme/api", "Third"]).await;
-    let c2 = e.json(&["code", "change", "create", "acme/api", "-t", "Third", "--changeset", "main", "--work", &third["number"].to_string()]).await;
+    let c2 = e.json(&["change", "create", "acme/api", "-t", "Third", "--changeset", "main", "--work", &third["number"].to_string()]).await;
     assert_eq!(c2["work_item"], third["id"]);
-    e.fails(&["code", "change", "create", "acme/api", "-t", "x", "--changeset", "main", "--work", "99"], 1).await;
-    assert_eq!(e.json(&["code", "change", "ls", "acme/api", "--state", "open"]).await.as_array().unwrap().len(), 2);
+    e.fails(&["change", "create", "acme/api", "-t", "x", "--changeset", "main", "--work", "99"], 1).await;
+    assert_eq!(e.json(&["change", "ls", "acme/api", "--state", "open"]).await.as_array().unwrap().len(), 2);
 
     // revise --changeset points a change at an existing changeset (a branch's head); revise
     // from files takes the title as the message.
     e.write("b.txt", "b\n");
-    let br = e.json(&["code", "land", "acme/api", "--base", "main", "-m", "topic", "--ref", "topic", "b.txt"]).await;
-    let r = e.json(&["code", "change", "revise", c["id"].as_str().unwrap(), "--changeset", br["changeset"].as_str().unwrap()]).await;
+    let br = e.json(&["land", "-R", "acme/api", "--base", "main", "-m", "topic", "--ref", "topic", "b.txt"]).await;
+    let r = e.json(&["change", "revise", c["id"].as_str().unwrap(), "--changeset", br["changeset"].as_str().unwrap()]).await;
     assert_eq!((r["revision"].as_u64(), r["head"].as_str()), (Some(2), br["changeset"].as_str()), "{r}");
     e.write("doc.md", "d2\n");
-    let out = e.ok(&["code", "change", "revise", &num, "--base", "main", "doc.md"]).await;
+    let out = e.ok(&["change", "revise", &num, "--base", "main", "doc.md"]).await;
     assert!(out.contains("revision 3"), "{out}");
 
     // check by number, and what show prints of it.
     let out = e.ok(&["code", "check", &num, "lint", "running", "--summary", "linting", "--url", "https://ci.example/9"]).await;
     assert!(out.contains("lint running"), "{out}");
-    let shown = e.ok(&["code", "change", "show", &num]).await;
+    let shown = e.ok(&["change", "show", &num]).await;
     assert!(shown.contains("check lint") && shown.contains("running") && shown.contains("linting") && shown.contains("https://ci.example/9"), "{shown}");
     e.fails(&["code", "check", "chg_nope", "lint", "success"], 1).await;
 
     // Not queued: dequeue refuses. A draft can't land; ready, it lands; again is exit 1.
-    e.fails(&["code", "change", "dequeue", &num], 1).await;
-    assert!(e.ok(&["code", "change", "draft", &num]).await.contains("is a draft"));
-    let err = e.fails(&["code", "change", "land", &num], 1).await;
+    e.fails(&["change", "dequeue", &num], 1).await;
+    assert!(e.ok(&["change", "draft", &num]).await.contains("is a draft"));
+    let err = e.fails(&["change", "land", &num], 1).await;
     assert!(err.contains("draft"), "{err}");
-    assert!(e.ok(&["code", "change", "ready", &num]).await.contains("is ready"));
-    assert!(e.ok(&["code", "change", "land", &num]).await.contains("✓ landed"));
-    let err = e.fails(&["code", "change", "land", &num], 1).await;
+    assert!(e.ok(&["change", "ready", &num]).await.contains("is ready"));
+    assert!(e.ok(&["change", "land", &num]).await.contains("✓ landed"));
+    let err = e.fails(&["change", "land", &num], 1).await;
     assert!(!err.contains("conflict on"), "a landed change isn't a conflict: {err}");
-    let out = e.run(&["--json", "code", "change", "land", &num], None).await;
+    let out = e.run(&["--json", "change", "land", &num], None).await;
     assert_eq!(out.status.code(), Some(1));
     // Closed: text, then landing it is exit 1 too; a closed change can't be revised.
     let c2n = format!("acme/api#{}", c2["number"]);
-    assert!(e.ok(&["code", "change", "close", &c2n]).await.contains(&format!("closed {c2n}").replace('#', " #")));
-    e.fails(&["code", "change", "land", &c2n], 1).await;
-    e.fails(&["code", "change", "revise", &c2n, "--changeset", "main"], 1).await;
-    e.fails(&["code", "change", "show", "acme/api#99"], 1).await;
+    assert!(e.ok(&["change", "close", &c2n]).await.contains(&format!("closed {c2n}").replace('#', " #")));
+    e.fails(&["change", "land", &c2n], 1).await;
+    e.fails(&["change", "revise", &c2n, "--changeset", "main"], 1).await;
+    e.fails(&["change", "show", "acme/api#99"], 1).await;
 }
 
 /// `roll code queue <repo> --watch`: the queue, then its events as they happen; with `--json`,
@@ -999,7 +1150,7 @@ async fn queue_watch_follows_the_queue() {
     e.ok(&["code", "owners", "create", "acme", "--org"]).await;
     e.ok(&["code", "create", "acme/api"]).await;
     e.write("a.txt", "a\n");
-    e.ok(&["code", "land", "acme/api", "--base", "main", "-m", "init", "a.txt"]).await;
+    e.ok(&["land", "-R", "acme/api", "--base", "main", "-m", "init", "a.txt"]).await;
     e._code.update_repo(&code_control::Caller::Admin, "acme", "api", &json!({ "land_policy": "queue" })).await.unwrap();
     e.fails(&["code", "queue", "acme/nope", "--watch"], 1).await;
     e.fails(&["code", "watch", "acme/nope"], 1).await;
@@ -1033,7 +1184,7 @@ async fn queue_watch_follows_the_queue() {
     assert!(first.starts_with("acme/api · ") && first.contains("0 queued"), "{first}");
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     e.write("b.txt", "b\n");
-    assert!(e.ok(&["code", "land", "acme/api", "--base", "main", "-m", "add b", "b.txt"]).await.contains("queued"));
+    assert!(e.ok(&["land", "-R", "acme/api", "--base", "main", "-m", "add b", "b.txt"]).await.contains("queued"));
     let line = next(&rx, &|l| l.starts_with("· change #1 queued") || l.starts_with("· queue "));
     assert!(line.contains("queued"), "{line}");
     child.kill().unwrap();
@@ -1042,7 +1193,7 @@ async fn queue_watch_follows_the_queue() {
     let (mut child, rx) = follow(&["--json", "code", "queue", "acme/api", "--watch"]);
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     e.write("c.txt", "c\n");
-    e.ok(&["code", "land", "acme/api", "--base", "main", "-m", "add c", "c.txt"]).await;
+    e.ok(&["land", "-R", "acme/api", "--base", "main", "-m", "add c", "c.txt"]).await;
     let line = next(&rx, &|l| l.contains("add c"));
     let v: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("not JSON: {line}"));
     assert!(v["event"].is_string() && v["data"].is_object(), "{v}");
@@ -1064,7 +1215,7 @@ async fn reviewer_webhook_and_thread_edges() {
     e.write("notes.txt", "1\n2\n3\n");
     e.write("src/x.rs", "Two two\n");
     e.write("docs/y.md", "two\n");
-    e.ok(&["code", "land", "acme/api", "--base", "main", "-m", "init", "notes.txt", "src/x.rs", "docs/y.md"]).await;
+    e.ok(&["land", "-R", "acme/api", "--base", "main", "-m", "init", "notes.txt", "src/x.rs", "docs/y.md"]).await;
 
     // reviewer: --disable, and its usage and value errors.
     assert_eq!(e.json(&["code", "reviewer", "acme/api", "--enable"]).await["effective"]["enabled"], true);
@@ -1131,7 +1282,7 @@ async fn reviewer_webhook_and_thread_edges() {
 
     // threads: a range on the old side; applying one comment's suggestion out of two.
     e.write("notes.txt", "1\ntwo\n3\n");
-    let c = e.json(&["code", "change", "create", "acme/api", "-t", "Two", "--base", "main", "-m", "two", "notes.txt"]).await;
+    let c = e.json(&["change", "create", "acme/api", "-t", "Two", "--base", "main", "-m", "two", "notes.txt"]).await;
     let id = c["id"].as_str().unwrap().to_string();
     let t = e.json(&["code", "thread", "open", &id, "--path", "notes.txt", "--line", "2", "--start-line", "1", "--side", "old", "-m", "was 1-2"]).await;
     assert_eq!((t["start_line"].as_u64(), t["line"].as_u64(), t["side"].as_str()), (Some(1), Some(2), Some("old")), "{t}");
@@ -1145,7 +1296,7 @@ async fn reviewer_webhook_and_thread_edges() {
     e.fails(&["code", "thread", "apply", &th_id, "--comment", "cm_nope"], 1).await;
     let applied = e.ok(&["code", "thread", "apply", &th_id, "--comment", &first]).await;
     assert!(applied.contains("applied: change #1 is at revision 2"), "{applied}");
-    let head = e.json(&["code", "change", "show", &id]).await["head"].as_str().unwrap().to_string();
+    let head = e.json(&["change", "show", &id]).await["head"].as_str().unwrap().to_string();
     assert_eq!(e.ok(&["code", "cat", &format!("acme/api@{head}"), "notes.txt"]).await, "1\nTWO\n3\n", "the first suggestion, not the latest");
     assert!(e.ok(&["code", "thread", "resolve", &th_id]).await.contains("resolved"));
     assert!(!e.ok(&["code", "thread", "list", &id, "--open"]).await.contains(&th_id));
@@ -1255,7 +1406,7 @@ async fn land_falls_back_to_a_github_pull_request_while_roll_is_down() {
 
     e.down.store(true, std::sync::atomic::Ordering::SeqCst);
     e.write("new.txt", "written while roll was down\n");
-    let out = e.cmd(&["code", "land", "acme/app", "new.txt", "-m", "while roll was down", "--base", "main"]).env("GH_TOKEN", &gh_token).env("ROLL_GITHUB_API_URL", &rest).output().unwrap();
+    let out = e.cmd(&["land", "-R", "acme/app", "new.txt", "-m", "while roll was down", "--base", "main"]).env("GH_TOKEN", &gh_token).env("ROLL_GITHUB_API_URL", &rest).output().unwrap();
     assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
     assert!(stdout(&out).contains("queued on GitHub as pull request #7"), "{}", stdout(&out));
     let (auth, pr) = opened.lock().unwrap()[0].clone();
@@ -1265,19 +1416,19 @@ async fn land_falls_back_to_a_github_pull_request_while_roll_is_down() {
     assert!(branch.starts_with("roll/queued-"), "{branch}");
     assert_eq!(gh.ok(&["code", "cat", &format!("acme/app@{branch}"), "new.txt"]).await, "written while roll was down\n");
     assert!(!e.auth_seen.lock().unwrap().iter().any(|a| a.contains(&gh_token)), "the GitHub token went to roll");
-    let native = e.cmd(&["code", "land", "acme/lib", "new.txt", "-m", "x", "--base", "main"]).env("GH_TOKEN", &gh_token).output().unwrap();
+    let native = e.cmd(&["land", "-R", "acme/lib", "new.txt", "-m", "x", "--base", "main"]).env("GH_TOKEN", &gh_token).output().unwrap();
     assert_eq!(native.status.code(), Some(1));
     assert!(stderr(&native).contains("native roll repo"), "{}", stderr(&native));
     assert!(e.ok(&["code", "queued"]).await.contains("PR #7"));
 
     // roll is back and has ingested the pull request (a webhook or the reconcile; here, by hand).
     e.down.store(false, std::sync::atomic::Ordering::SeqCst);
-    let c = e.json(&["code", "change", "create", "acme/app", "-t", "while roll was down", "new.txt", "--base", "main"]).await;
+    let c = e.json(&["change", "create", "acme/app", "-t", "while roll was down", "new.txt", "--base", "main"]).await;
     e._code.db.sql().execute("UPDATE changes SET github_pr = 7 WHERE id = ?", [c["id"].as_str().unwrap()]).unwrap();
     let out = e.run(&["code", "queued"], None).await;
     assert!(stderr(&out).contains("pull request #7") && stderr(&out).contains("landed"), "{}", stderr(&out));
     assert!(stdout(&out).contains("nothing queued"), "{}", stdout(&out));
-    assert_eq!(e.json(&["code", "change", "show", c["id"].as_str().unwrap()]).await["state"], "landed");
+    assert_eq!(e.json(&["change", "show", c["id"].as_str().unwrap()]).await["state"], "landed");
 }
 
 /// GitLab, as far as the fallback uses it: merge requests opened (token, body) on its REST API,
@@ -1359,7 +1510,7 @@ async fn land_falls_back_to_a_merge_request_on_another_host() {
     e.write("new.txt", "written while roll was down\n");
     let helper = format!("!f() {{ test \"$1\" = get && echo username=oauth2 && echo password={token}; }}; f");
     let out = e
-        .cmd(&["code", "land", "acme/app", "new.txt", "-m", "while roll was down", "--base", "main"])
+        .cmd(&["land", "-R", "acme/app", "new.txt", "-m", "while roll was down", "--base", "main"])
         // A GITLAB_TOKEN is gitlab.com's (no GITLAB_HOST): never sent to this host.
         .env("GITLAB_TOKEN", "glpat-for-gitlab-com")
         .env_remove("GITLAB_HOST")
@@ -1379,6 +1530,147 @@ async fn land_falls_back_to_a_merge_request_on_another_host() {
     assert!(!e.auth_seen.lock().unwrap().iter().any(|a| a.contains(&token)), "the host's token went to roll");
     assert!(opened.lock().unwrap().iter().all(|(a, _)| !a.contains("glpat-for-gitlab-com")), "gitlab.com's token went to another host");
     assert!(e.ok(&["code", "queued"]).await.contains("MR #7"));
+}
+
+/// A checkout on the default branch, as its owner's token on a daemon that needs one: `roll clone`
+/// of a private, empty repo, `roll commit` and `roll push` land the first commit; then, with
+/// another landing in between, a push from the stale base lands rebased and the checkout ends on
+/// the landed head with its uncommitted work as it was; `roll pull` takes a later landing under
+/// that work; a landing that conflicts exits 2 with the path. The token is never in the
+/// checkout's config.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_checkout_lands_from_a_stale_base_and_keeps_uncommitted_work() {
+    let e = env(Some("admin-secret")).await;
+    e.ok(&["--token", "admin-secret", "code", "owners", "create", "acme", "--org"]).await;
+    let token = e.ok(&["--token", "admin-secret", "code", "token", "create", "acme", "ada"]).await.trim().to_string();
+    let roll = |dir: &std::path::Path, args: &[&str]| e.at(dir, args).env("ROLL_CODE_TOKEN", &token).stdin(Stdio::null()).output().unwrap();
+    let ok = |dir: &std::path::Path, args: &[&str]| {
+        let out = roll(dir, args);
+        assert!(out.status.success(), "roll {args:?} failed ({:?}):\n{}\n{}", out.status.code(), stdout(&out), stderr(&out));
+        stdout(&out)
+    };
+    ok(&e.work, &["code", "create", "acme/web", "--private"]);
+    assert!(!e.at(&e.work, &["clone", "acme/web", "anonymous"]).stdin(Stdio::null()).output().unwrap().status.success(), "a private repo needs the token");
+
+    // An empty repo: clone it, commit everything in one call, push: it lands.
+    assert!(ok(&e.work, &["clone", "acme/web"]).contains("cloned acme/web into web (empty"));
+    let web = e.work.join("web");
+    let notes: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(web.join("notes.txt"), &notes).unwrap();
+    std::fs::write(web.join("README.md"), "# web\n").unwrap();
+    let out = ok(&web, &["commit", "-m", "initial"]);
+    assert!(out.contains("on main · 2 files changed"), "{out}");
+    assert!(ok(&web, &["commit", "-m", "again"]).contains("nothing to commit"));
+    assert!(ok(&web, &["push"]).contains("✓ landed"));
+    assert!(ok(&web, &["push"]).contains("nothing to push"));
+
+    // Someone lands on main meanwhile; this checkout, behind it, edits another line with other
+    // work in progress, and commits only that file.
+    e.write("notes.txt", &notes.replace("line 1\n", "line one\n"));
+    ok(&e.work, &["land", "-R", "acme/web", "--base", "main", "-m", "api edit", "notes.txt"]);
+    std::fs::write(web.join("notes.txt"), notes.replace("line 18\n", "line eighteen\n")).unwrap();
+    std::fs::write(web.join("README.md"), "# web\n\nwip\n").unwrap();
+    std::fs::write(web.join("scratch.txt"), "untracked\n").unwrap();
+    let diff: Value = serde_json::from_str(&ok(&web, &["--json", "diff"])).unwrap();
+    assert_eq!(diff["files"].as_array().unwrap().len(), 2, "{diff}");
+    assert!(ok(&web, &["commit", "-m", "b edit", "notes.txt"]).contains("1 file changed"));
+    let status = ok(&web, &["status"]);
+    assert!(status.contains("acme/web  main  1 ahead of origin/main") && status.contains(" M README.md") && status.contains("?? scratch.txt"), "{status}");
+    let shown: Value = serde_json::from_str(&ok(&web, &["--json", "show"])).unwrap();
+    assert_eq!((shown["message"].as_str(), shown["files"][0]["path"].as_str()), (Some("b edit"), Some("notes.txt")), "{shown}");
+    let out = ok(&web, &["push"]);
+    assert!(out.contains("✓ landed") && out.contains("rebased onto newer landings") && out.contains("this checkout is on it"), "{out}");
+    let head_git = |e: &Env| serde_json::from_str::<Value>(&ok(&e.work, &["--json", "code", "repo", "acme/web"])).unwrap()["head_git"].as_str().unwrap().to_string();
+    assert_eq!(git_in(&web, &["rev-parse", "HEAD"]), head_git(&e), "the checkout is on the landed head");
+    let merged = std::fs::read_to_string(web.join("notes.txt")).unwrap();
+    assert!(merged.contains("line one\n") && merged.contains("line eighteen\n"), "{merged}");
+    assert_eq!(std::fs::read_to_string(web.join("README.md")).unwrap(), "# web\n\nwip\n", "uncommitted work is kept");
+    assert_eq!(git_in(&web, &["status", "--porcelain"]), "M README.md\n?? scratch.txt");
+
+    // A later landing comes in under the uncommitted work.
+    e.write("notes.txt", &merged.replace("line 5\n", "line five\n"));
+    ok(&e.work, &["land", "-R", "acme/web", "-m", "five", "notes.txt"]);
+    let out = ok(&web, &["pull"]);
+    assert!(out.contains("1 commit from roll"), "{out}");
+    assert_eq!(git_in(&web, &["rev-parse", "HEAD"]), head_git(&e));
+    assert_eq!(std::fs::read_to_string(web.join("README.md")).unwrap(), "# web\n\nwip\n");
+    assert!(ok(&web, &["pull"]).contains("up to date"));
+
+    // The same line changed on both sides: exit 2 with the path, and the checkout as it was.
+    let now = std::fs::read_to_string(web.join("notes.txt")).unwrap();
+    e.write("notes.txt", &now.replace("line 7\n", "line seven\n"));
+    ok(&e.work, &["land", "-R", "acme/web", "-m", "seven", "notes.txt"]);
+    std::fs::write(web.join("notes.txt"), now.replace("line 7\n", "line siete\n")).unwrap();
+    ok(&web, &["commit", "-m", "siete", "notes.txt"]);
+    let mine = git_in(&web, &["rev-parse", "HEAD"]);
+    let out = roll(&web, &["push"]);
+    assert_eq!(out.status.code(), Some(2), "{}\n{}", stdout(&out), stderr(&out));
+    assert!(stderr(&out).contains("✗ conflict on main") && stderr(&out).contains("  notes.txt") && stderr(&out).contains("roll pull"), "{}", stderr(&out));
+    assert_eq!(git_in(&web, &["rev-parse", "HEAD"]), mine);
+
+    // The credential went to git in its environment: never into the checkout.
+    let config = std::fs::read_to_string(web.join(".git/config")).unwrap();
+    assert!(!config.contains(&token) && !config.to_lowercase().contains("extraheader") && !config.contains("x-access-token"), "{config}");
+    // A checkout of something that isn't this roll's is refused, not guessed at.
+    git_in(&web, &["remote", "set-url", "origin", "https://git.example.com/acme/web.git"]);
+    let out = roll(&web, &["status"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("this checkout is of another roll"), "{}", stderr(&out));
+}
+
+/// Any other branch, on an open daemon: `roll commit` takes a new file with it, `roll push` opens
+/// the branch's change and says where, `roll status` shows it, `roll land` lands it, and the
+/// history reads from the checkout (git's) and from roll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_opens_a_change_that_status_shows_and_land_lands() {
+    let e = env(None).await;
+    let ok = |dir: &std::path::Path, args: &[&str]| {
+        let out = e.at(dir, args).stdin(Stdio::null()).output().unwrap();
+        assert!(out.status.success(), "roll {args:?} failed ({:?}):\n{}\n{}", out.status.code(), stdout(&out), stderr(&out));
+        stdout(&out)
+    };
+    ok(&e.work, &["code", "owners", "create", "acme", "--org"]);
+    ok(&e.work, &["code", "create", "acme/web"]);
+    e.write("README.md", "# web\n");
+    // No --base: onto the head as it is.
+    ok(&e.work, &["land", "-R", "acme/web", "-m", "init", "README.md"]);
+    ok(&e.work, &["clone", "acme/web", "site"]);
+    let site = e.work.join("site");
+    git_in(&site, &["switch", "-q", "-c", "feature/login"]);
+    std::fs::create_dir_all(site.join("src")).unwrap();
+    std::fs::write(site.join("src/login.ts"), "export const login = () => {};\n").unwrap();
+    let out = ok(&site, &["commit", "-m", "Add login"]);
+    assert!(out.contains("on feature/login · 1 file changed"), "{out}");
+    assert!(ok(&site, &["status"]).contains("not on roll yet (1 commit)"));
+    let err = e.at(&site, &["land"]).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(err.status.code(), Some(1), "nothing pushed, nothing to land");
+
+    let out = ok(&site, &["push"]);
+    assert!(out.contains("pushed feature/login") && out.contains("change #1  open") && out.contains("http://localhost:3000/acme/web/changes/1"), "{out}");
+    let status = ok(&site, &["status"]);
+    assert!(status.contains("acme/web  feature/login  up to date with origin/feature/login · clean") && status.contains("change #1  open"), "{status}");
+    let status: Value = serde_json::from_str(&ok(&site, &["--json", "status"])).unwrap();
+    assert_eq!((status["change"]["number"].as_u64(), status["change"]["branch"].as_str()), (Some(1), Some("feature/login")), "{status}");
+    assert!(ok(&site, &["push"]).contains("nothing to push"));
+
+    // A second commit revises the change; a commit roll hasn't seen stops `roll land`.
+    std::fs::write(site.join("src/login.ts"), "export const login = () => true;\n").unwrap();
+    ok(&site, &["commit", "-m", "tweak"]);
+    let err = e.at(&site, &["land"]).stdin(Stdio::null()).output().unwrap();
+    assert!(stderr(&err).contains("roll push, then roll land"), "{}", stderr(&err));
+    let pushed: Value = serde_json::from_str(&ok(&site, &["--json", "push"])).unwrap();
+    assert_eq!((pushed["status"].as_str(), pushed["change"]["revision"].as_u64()), (Some("pushed"), Some(2)), "{pushed}");
+    assert!(ok(&site, &["land"]).contains("✓ landed"));
+    assert!(ok(&site, &["status"]).contains("change #1  landed"));
+    assert_eq!(e.json(&["change", "show", "acme/web#1"]).await["state"], "landed");
+    assert_eq!(e.ok(&["code", "cat", "acme/web", "src/login.ts"]).await, "export const login = () => true;\n");
+
+    // History: the checkout's is git's own; `owner/repo` reads roll.
+    let log: Value = serde_json::from_str(&ok(&site, &["--json", "log", "-n", "1"])).unwrap();
+    assert_eq!(log["items"][0]["message"], "tweak", "{log}");
+    assert!(ok(&site, &["log", "src/login.ts"]).contains("Add login"));
+    assert!(ok(&site, &["log", "acme/web", "-n", "5"]).contains("init"));
+    assert!(ok(&site, &["show"]).contains("+export const login = () => true;"));
 }
 
 /// A runner whose one check, `t`, prints a line with a terminal control sequence in it (a title
@@ -1407,9 +1699,9 @@ async fn ci_runs_show_logs_rerun_and_usage() {
     e.ok(&["code", "owners", "create", "acme", "--org"]).await;
     e.ok(&["code", "create", "acme/api"]).await;
     e.write("roll.toml", "[checks.t]\nimage = \"busybox\"\nrun = \"true\"\n");
-    e.ok(&["code", "land", "acme/api", "--base", "main", "-m", "init", "roll.toml"]).await;
+    e.ok(&["land", "-R", "acme/api", "--base", "main", "-m", "init", "roll.toml"]).await;
     e.write("x.txt", "x\n");
-    e.ok(&["code", "change", "create", "acme/api", "-t", "x", "--base", "main", "x.txt"]).await;
+    e.ok(&["change", "create", "acme/api", "-t", "x", "--base", "main", "x.txt"]).await;
     let code = e._code.clone();
     let r = code.find_repo("acme", "api").unwrap();
     let c = code.db.change_by_number(&r.id, 1).unwrap().unwrap();
@@ -1449,7 +1741,7 @@ async fn ci_runner_commands_and_up() {
     e.ok(&["code", "owners", "create", "acme", "--org"]).await;
     e.ok(&["code", "create", "acme/api"]).await;
     e.write("roll.toml", "[checks.t]\nimage = \"busybox\"\nrun = \"echo built by $CI\"\n");
-    e.ok(&["code", "land", "acme/api", "--base", "main", "-m", "init", "roll.toml"]).await;
+    e.ok(&["land", "-R", "acme/api", "--base", "main", "-m", "init", "roll.toml"]).await;
     let reg = e.json(&["ci", "runner", "add", "acme", "box"]).await;
     let token = reg["token"].as_str().unwrap().to_string();
     assert!(token.starts_with("rlci_"), "{reg}");
@@ -1472,7 +1764,7 @@ async fn ci_runner_commands_and_up() {
     }
     assert!(online, "`roll ci runner up` never came online");
     e.write("x.txt", "x\n");
-    e.ok(&["code", "change", "create", "acme/api", "-t", "x", "--base", "main", "x.txt"]).await;
+    e.ok(&["change", "create", "acme/api", "-t", "x", "--base", "main", "x.txt"]).await;
     let code = e._code.clone();
     let r = code.find_repo("acme", "api").unwrap();
     let c = code.db.change_by_number(&r.id, 1).unwrap().unwrap();

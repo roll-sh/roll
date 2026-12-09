@@ -498,7 +498,7 @@ fn files_schema() -> Value {
 /// Tools that reach outside roll (MCP's `openWorldHint`): a model provider (an AI review, a coding
 /// agent's turns and automations) or a branch's remote (publishing an agent's work).
 /// Tools whose effect can't be undone: clients ask a person first.
-const DESTRUCTIVE: [&str; 3] = ["close_change", "stop_preview", "delete_agent_automation"];
+const DESTRUCTIVE: [&str; 4] = ["close_change", "stop_preview", "delete_agent_automation", "delete_bot"];
 const OPEN_WORLD: [&str; 9] = ["request_ai_review", "create_agent_thread", "send_agent_message", "respond_agent_request", "claim_agent_work", "run_agent_automation", "retry_agent_automation_run", "enable_agent_automation", "publish_agent_thread"];
 
 /// The routes each tool calls, as `(tool, method, route)` in the router's pattern: a lookup it
@@ -531,6 +531,31 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("get_change", "GET", "/v1/code/repos/{owner}/{repo}/changes/{number}"),
     ("list_changes", "GET", "/v1/code/repos/{owner}/{repo}/changes"),
     ("claim_work", "POST", "/v1/code/repos/{owner}/{repo}/work/claim"),
+    ("comment_change", "POST", "/v1/code/changes/{id}/comments"),
+    ("comment_work", "POST", "/v1/code/work/{id}/comments"),
+    ("list_bots", "GET", "/v1/code/agents/{owner}/bots"),
+    ("mentionable", "GET", "/v1/code/repos/{owner}/{repo}/mentionable"),
+    ("bot_session", "GET", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}"),
+    ("ask_bot", "POST", "/v1/code/agents/{owner}/bots/{handle}/sessions"),
+    ("bot_chat", "GET", "/v1/code/agents/{owner}/bots/{handle}/chat"),
+    ("chat_bot", "POST", "/v1/code/agents/{owner}/bots/{handle}/chat"),
+    ("message_bot", "POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/messages"),
+    ("stop_bot_session", "POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/stop"),
+    ("report", "POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/report"),
+    ("remember", "POST", "/v1/code/agents/{owner}/bots/{handle}/memory"),
+    ("message_teammate", "POST", "/v1/code/agents/{owner}/bots/{handle}/exchanges"),
+    ("teammate_replies", "GET", "/v1/code/agents/{owner}/bots/{handle}/exchanges"),
+    ("make_bot", "POST", "/v1/code/agents/{owner}/bots"),
+    ("change_bot", "PATCH", "/v1/code/agents/{owner}/bots/{handle}"),
+    ("delete_bot", "DELETE", "/v1/code/agents/{owner}/bots/{handle}"),
+    ("set_bot_access", "PUT", "/v1/code/agents/{owner}/bots/{handle}/access"),
+    ("set_bot_instructions", "PUT", "/v1/code/agents/{owner}/bots/{handle}/instructions"),
+    ("pause_bot", "POST", "/v1/code/agents/{owner}/bots/{handle}/pause"),
+    ("resume_bot", "POST", "/v1/code/agents/{owner}/bots/{handle}/resume"),
+    ("list_routines", "GET", "/v1/code/agents/{owner}/bots/{handle}/schedules"),
+    ("make_routine", "POST", "/v1/code/agents/{owner}/bots/{handle}/schedules"),
+    ("change_routine", "PATCH", "/v1/code/agents/{owner}/bots/{handle}/schedules/{id}"),
+    ("remove_routine", "DELETE", "/v1/code/agents/{owner}/bots/{handle}/schedules/{id}"),
     ("heartbeat_work", "POST", "/v1/code/work/{id}/heartbeat"),
     ("heartbeat_work", "GET", "/v1/code/repos/{owner}/{repo}/work/{number}"),
     ("complete_work", "POST", "/v1/code/work/{id}/complete"),
@@ -560,6 +585,9 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("get_commit_statuses", "GET", "/v1/code/repos/{owner}/{repo}/statuses/{rev}"),
     ("get_work", "GET", "/v1/code/work/{id}"),
     ("update_work", "PATCH", "/v1/code/work/{id}"),
+    ("delegate_work", "PATCH", "/v1/code/work/{id}"),
+    ("set_work_blockers", "PUT", "/v1/code/work/{id}/blockers"),
+    ("update_work_plan", "PUT", "/v1/code/work/{id}/plan"),
     ("release_agent_work", "DELETE", "/v1/code/agents/{owner}/threads/{thread}/work"),
     ("get_ai_review_pricing", "GET", "/v1/code/pricing"),
     ("get_review_usage", "GET", "/v1/code/owners/{owner}/usage"),
@@ -632,6 +660,7 @@ fn every_tool() -> Vec<Value> {
     let rev = s("Revision: a branch, tag, changeset (cs_…) or git commit; default: the default branch");
     let change = s("Change: \"chg_…\" or \"owner/repo#N\"");
     let work = s("Work item: \"wi_…\" or \"owner/repo#N\"");
+    let acceptance = json!({ "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "text": { "type": "string" }, "check": { "type": ["string", "null"], "description": "The check that proves it" } }, "required": ["text"] }, "description": "Acceptance criteria" });
     let owner = s("Owner whose agents these are");
     let machine = s("Machine: its id (mch_…) or name");
     let command_id = s("Idempotency key: retrying with the same id never runs it twice (default: a new one)");
@@ -640,7 +669,7 @@ fn every_tool() -> Vec<Value> {
             "list_repos",
             "List repositories",
             "The repositories this caller can read, as `owner/repo` (`full_name`) with each one's default branch and description: where to start before naming a repo.",
-            json!({ "owner": s("Only this owner's repositories") }),
+            json!({ "owner": s("Only this owner's repositories"), "topic": s("Only repositories filed under this topic") }),
             &[],
             true,
         ),
@@ -786,8 +815,11 @@ fn every_tool() -> Vec<Value> {
         tool(
             "create_work",
             "Create work",
-            "Open a work item (like an issue).",
-            json!({ "repo": repo, "title": s("Title"), "body": s("Description (markdown)"), "labels": json!({ "type": "array", "items": { "type": "string" } }), "priority": int("0 (P0, most urgent) to 3") }),
+            "Open a work item (like an issue). A goal's lead makes the goal's issues with parent_id (the goal) and their acceptance criteria.",
+            json!({
+                "repo": repo, "title": s("Title"), "body": s("Description (markdown)"), "labels": json!({ "type": "array", "items": { "type": "string" } }), "priority": int("0 (P0, most urgent) to 3"),
+                "parent_id": s("The goal it's part of (its id or #number), for a lead's child issue"), "acceptance": acceptance.clone(),
+            }),
             &["repo", "title"],
             false,
         ),
@@ -795,9 +827,49 @@ fn every_tool() -> Vec<Value> {
         tool(
             "update_work",
             "Update a work item",
-            "Change a work item's title, body, labels or priority. Only what's given changes. Its state moves through claim_work, release_work and complete_work, which hold to who claimed it.",
-            json!({ "work": work.clone(), "title": s("New title"), "body": s("New body (markdown)"), "labels": json!({ "type": "array", "items": { "type": "string" }, "description": "The labels it should have (replaces them)" }), "priority": int("0 (P0, most urgent) to 3") }),
+            "Change a work item's title, body, labels or priority, who answers for it (assignee) or the bot it's delegated to (delegate: the bot starts on it; null stops it). Only what's given changes. Its state moves through claim_work, release_work and complete_work, which hold to who claimed it.",
+            json!({
+                "work": work.clone(), "title": s("New title"), "body": s("New body (markdown)"),
+                "labels": json!({ "type": "array", "items": { "type": "string" }, "description": "The labels it should have (replaces them)" }), "priority": int("0 (P0, most urgent) to 3"),
+                "assignee": json!({ "type": ["string", "null"], "description": "The person who answers for it (their name), or null for nobody" }),
+                "delegate": json!({ "type": ["string", "null"], "description": "The bot that does it (its handle, owner/handle or id), or null to take it back" }),
+                "parent_id": json!({ "type": ["string", "null"], "description": "The goal it's part of (its id or #number), or null for none" }),
+                "acceptance": acceptance.clone(),
+            }),
             &["work"],
+            false,
+        ),
+        // A goal's lead (docs/code/bots.md §5.7): its plan, its issues' order, who does each.
+        tool(
+            "delegate_work",
+            "Delegate a work item",
+            "Hand a work item to a bot (it starts on it), or take it back with null. A goal's lead hands out the goal's issues once its plan is approved; the 4th hand-out of one issue asks a person instead. A lead hands a top-level issue to itself to take it as a goal, while the person who asked waits.",
+            json!({ "work": work.clone(), "bot": json!({ "type": ["string", "null"], "description": "The bot (its handle, owner/handle or id), or null" }) }),
+            &["work", "bot"],
+            false,
+        ),
+        tool(
+            "set_work_blockers",
+            "Set what a work item waits for",
+            "The issues of the same repo this one waits for (replaces them; [] for none). A bot's turn on it holds until they're done. Two issues can't wait for each other.",
+            json!({ "work": work.clone(), "blocked_by": json!({ "type": "array", "items": { "type": ["string", "integer"] }, "description": "Issue ids or numbers" }) }),
+            &["work", "blocked_by"],
+            false,
+        ),
+        tool(
+            "update_work_plan",
+            "Write a goal's plan",
+            "Write the next revision of a goal's plan: its text, its child issues (title, bot, acceptance criteria, and after: the 1-based positions of earlier children it follows) and its budget. A lead's revision asks the person who answers for the goal to approve it. base_rev is the revision you read (0 for none): a newer one answers stale_rev.",
+            json!({
+                "work": work.clone(), "text": s("The plan (markdown, at most 32 KiB)"),
+                "children": json!({ "type": "array", "items": { "type": "object", "properties": {
+                    "title": { "type": "string" }, "bot": { "type": "string", "description": "The bot that does it (handle, owner/handle or id)" },
+                    "acceptance": acceptance.clone(), "after": { "type": "array", "items": { "type": "integer" }, "description": "1-based positions of earlier children" },
+                }, "required": ["title"] } }),
+                "budget_usd": json!({ "type": ["number", "null"], "description": "What the goal may spend on keys, set aside on approval" }),
+                "base_rev": int("The revision you read (0 when there's none)"),
+            }),
+            &["work", "base_rev"],
             false,
         ),
         tool(
@@ -806,6 +878,235 @@ fn every_tool() -> Vec<Value> {
             "Reply in a thread (thread), or start one on a line of a change (change + path + line).",
             json!({ "thread": s("Thread id (th_…) to reply in"), "change": change, "path": s("File (new thread)"), "line": int("Line (new thread)"), "start_line": int("First line of a range (new thread)"), "side": json!({ "type": "string", "enum": ["new", "old"] }), "body": s("Comment (markdown; ```suggestion blocks allowed)") }),
             &["body"],
+            false,
+        ),
+        // roll bots (docs/code/bots.md): the conversation on changes and issues, and the bots in it.
+        tool(
+            "comment_change",
+            "Comment on a change",
+            "Post in a change's conversation (comment starts a thread on a line). An @bot or @owner/bot in it summons that bot when you may write the repo: the answer's acks name each bot that took it.",
+            json!({ "change": change, "body": s("The comment (markdown)"), "key": s("Idempotency key: the same key again answers the comment it made (default: none)") }),
+            &["change", "body"],
+            false,
+        ),
+        tool(
+            "comment_work",
+            "Comment on a work item",
+            "Post in a work item's comments. An @bot or @owner/bot in it summons that bot when you may write the repo: the answer's acks name each bot that took it.",
+            json!({ "work": work, "body": s("The comment (markdown)"), "key": s("Idempotency key: the same key again answers the comment it made (default: none)") }),
+            &["work", "body"],
+            false,
+        ),
+        tool(
+            "list_bots",
+            "List bots",
+            "An owner's bots (named teammates that work on changes and issues when mentioned): each one's handle, role, model, home, what it's doing now (display) and how many sessions are busy.",
+            json!({ "owner": s("Owner whose bots these are") }),
+            &["owner"],
+            true,
+        ),
+        tool(
+            "mentionable",
+            "Who you can mention",
+            "The people and bots an @mention in a repo's comments can name: people by name; bots only when your mention would start their work (with how many sessions each has busy and why it would wait now).",
+            json!({ "repo": repo, "q": s("Narrow by name (default: everyone, at most 20)") }),
+            &["repo"],
+            true,
+        ),
+        tool(
+            "bot_session",
+            "Read a bot's session",
+            "One bot's work on one subject (a change or an issue): whether it's open, its turns (who asked, what, and each one's state) and its tracking comment.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "session": s("Session id (bss_…)") }),
+            &["owner", "bot", "session"],
+            true,
+        ),
+        tool(
+            "ask_bot",
+            "Ask a bot",
+            "Put a bot to work on a change or an issue you may write (subject). Its turn runs on the bot's home and reports back on the subject; follow it with bot_session. The same key again answers the same session. To talk to a bot, use chat_bot.",
+            json!({
+                "owner": s("Owner of the bot"), "bot": s("The bot's handle"),
+                "subject": json!({ "type": "object", "description": "{\"kind\": \"change\" | \"work\", \"id\": …}" }),
+                "message": s("What you ask it"), "model": s("A model id for this turn (default: the bot's)"), "key": s("Idempotency key"),
+            }),
+            &["owner", "bot", "subject", "message", "key"],
+            false,
+        ),
+        tool(
+            "bot_chat",
+            "Read your chat with a bot",
+            "Your one ongoing chat with a bot, newest page of turns first: each turn's message, state and the bot's reply, its open requests, and where you started fresh. older is the cursor for the page before (pass it as before).",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "before": int("Turns before this seq (the last page's older)"), "limit": int("At most this many turns (default 30, at most 100)") }),
+            &["owner", "bot"],
+            true,
+        ),
+        tool(
+            "chat_bot",
+            "Message a bot",
+            "Say something in your chat with a bot. While your turn runs it steers that turn; otherwise it's the next turn, continuing the same conversation. Follow it with bot_chat. The same key again answers the same turn.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "message": s("What you say"), "model": s("A model id for this turn (default: the bot's)"), "key": s("Idempotency key") }),
+            &["owner", "bot", "message", "key"],
+            false,
+        ),
+        tool(
+            "message_bot",
+            "Message a bot's session",
+            "Send a bot more in an open session: while your own turn runs it steers that turn; otherwise it's a new turn after the current one. The same key again answers the same turn.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "session": s("Session id (bss_…)"), "message": s("What you say"), "model": s("A model id for this turn"), "key": s("Idempotency key") }),
+            &["owner", "bot", "session", "message", "key"],
+            false,
+        ),
+        tool(
+            "stop_bot_session",
+            "Stop a bot's session",
+            "Stop a bot's work on a subject: queued turns don't start, the running one is interrupted, and its tracking comment says what was kept.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "session": s("Session id (bss_…)") }),
+            &["owner", "bot", "session"],
+            false,
+        ),
+        tool(
+            "report",
+            "Report a bot's turn",
+            "For a bot, with its turn's own token: the terminal call of every turn, exactly once and last. status is done, failed or needs_input; summary is the answer the people on the thread read. A turn that ends without it fails.",
+            json!({
+                "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "session": s("Session id (bss_…)"),
+                "status": json!({ "type": "string", "enum": ["done", "failed", "needs_input"] }), "summary": s("What you did, or what you need (markdown)"),
+                "changed": json!({ "type": ["object", "null"], "description": "{branch, commits, pushed}, or null when nothing changed" }),
+                "left": json!({ "type": "array", "items": { "type": "string" }, "description": "What's not done" }),
+            }),
+            &["owner", "bot", "session", "status", "summary"],
+            false,
+        ),
+        tool(
+            "remember",
+            "Remember",
+            "For a bot, with its turn's token (or its admins): keep a short note for its later turns (at most 2 KiB, 500 notes). With repo, it loads only in that repo; without, everywhere. Learned in a private repo, it never loads in a public one. Never a secret.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "text": s("The note"), "repo": json!({ "type": ["string", "null"], "description": "\"owner/name\" it's about, or null for everywhere" }) }),
+            &["owner", "bot", "text"],
+            false,
+        ),
+        tool(
+            "message_teammate",
+            "Message another bot",
+            "For a bot, with its turn's own token: send another bot a message. mode ask wants its answer, work hands it work and wants its report, tell wants no reply. It runs as a turn in your person's chat with that bot, within their rights; once your turn has ended, roll starts your next turn with every answer. A chain passes through at most 3 bots and never back up itself; at most 12 messages for one ask; the same message to the same bot is answered once. A refusal (cannot_summon, too_deep, ancestor, too_many_messages) is a sentence to act on.",
+            json!({
+                "owner": s("Owner of the sending bot (you)"), "bot": s("Your handle"), "to": s("The bot's handle (your owner's), or owner/handle"),
+                "mode": json!({ "type": "string", "enum": ["ask", "work", "tell"] }), "message": s("What you send (markdown)"),
+            }),
+            &["owner", "bot", "to", "message"],
+            false,
+        ),
+        tool(
+            "teammate_replies",
+            "Read your teammates' replies",
+            "For a bot, with its turn's own token: what you sent other bots for this ask, and how each went (sent, running, answered, failed, stalled, stopped) with the first lines of each reply. Answers read here aren't brought to you again.",
+            json!({ "owner": s("Owner of the bot (you)"), "bot": s("Your handle") }),
+            &["owner", "bot"],
+            true,
+        ),
+        tool(
+            "make_bot",
+            "Make a bot",
+            "Make a bot for the owner, as its admins do, or (a bot, with its turn's token) for the person waiting on you when they manage the owner's bots: within their rights, at most 5 a turn. Only handle is required; roll fills in the rest (a home, a provider, a face and colour, what it may reach). A bot never chooses how a bot pays, a budget, an allow-list or a lead. Each one is a receipt on your turn the person can undo.",
+            json!({
+                "owner": s("Owner of the new bot"), "handle": s("Its handle (lowercase)"), "display_name": s("Its name"), "role": s("What it's for, in a line"),
+                "instructions": s("What it's told on every turn (markdown)"), "reports_to": json!({ "type": ["string", "null"], "description": "The lead it reports to (its handle); a lead making a bot is its lead unless this says otherwise" }),
+                "avatar": json!({ "type": "object", "description": "{kind: generated, seed, color}" }),
+            }),
+            &["owner", "handle"],
+            false,
+        ),
+        tool(
+            "change_bot",
+            "Change a bot",
+            "Change a bot's settings, as its admins do. A bot (with its turn's token, for a person who manages the owner's bots and is waiting) changes only name, look, description, instructions, model and effort, its own or another's; a lead or what pays is a person's yes. A receipt on your turn the person can undo.",
+            json!({
+                "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "display_name": s("Its name"), "role": s("What it's for"),
+                "avatar": json!({ "type": "object", "description": "{kind: generated, seed, color}" }), "model": s("Its model"), "effort": s("Its effort"),
+                "reports_to": json!({ "type": ["string", "null"], "description": "The lead it reports to (its handle), or null" }),
+            }),
+            &["owner", "bot"],
+            false,
+        ),
+        tool(
+            "delete_bot",
+            "Delete a bot",
+            "Delete a bot, as its admins do. From a bot this asks the person waiting on it (an approval in their chat) and nothing happens until they say yes.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle") }),
+            &["owner", "bot"],
+            false,
+        ),
+        tool(
+            "set_bot_access",
+            "Set what a bot may reach",
+            "Set the repos a bot may reach and at what level (within the setter's own rights). From a bot this asks the person waiting on it and nothing happens until they say yes.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "access": json!({ "type": "array", "items": { "type": "object", "properties": { "repo": { "type": "string" }, "level": { "type": "string", "enum": ["read", "write"] } }, "required": ["repo", "level"] } }) }),
+            &["owner", "bot", "access"],
+            false,
+        ),
+        tool(
+            "set_bot_instructions",
+            "Set a bot's instructions",
+            "Replace what a bot is told on every turn (markdown), as its admins do, or from a bot's turn for a person who manages the owner's bots and is waiting. base_rev is the revision you're replacing (list_bots answers each bot's instructions_rev; 0 for none): another edit since is stale_rev. Kept as a revision; a receipt the person can undo.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "text": s("The instructions"), "base_rev": json!({ "type": "integer", "description": "The revision you're replacing" }) }),
+            &["owner", "bot", "text", "base_rev"],
+            false,
+        ),
+        tool(
+            "pause_bot",
+            "Pause a bot",
+            "Pause a bot: it takes no new work, and what it's waiting on from other bots stops. As its admins do, or from a bot's turn for a person who manages the owner's bots and is waiting; a receipt the person can undo.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle") }),
+            &["owner", "bot"],
+            false,
+        ),
+        tool(
+            "resume_bot",
+            "Resume a bot",
+            "Resume a paused bot, as pause_bot.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle") }),
+            &["owner", "bot"],
+            false,
+        ),
+        tool(
+            "list_routines",
+            "List a bot's routines",
+            "A bot's routines (scheduled asks): what each asks, when (cron or once), its check before the model (only_if), who made it, its last run and why it's off.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle") }),
+            &["owner", "bot"],
+            true,
+        ),
+        tool(
+            "make_routine",
+            "Make a routine",
+            "Have a bot ask itself something on a schedule, unattended, within its maker's rights. Its admins make one; a bot's turn makes one for the person waiting on it when they manage the owner's bots (at most 5 of theirs on one bot, 20 in all; never more often than every 15 minutes). cron repeats (with timezone); at (Unix seconds) runs once then turns itself off. only_if skips a firing without asking the model: default_branch_moved (since its last run) or open_changes (in the bot's repo).",
+            json!({
+                "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "message": s("What it asks (markdown)"),
+                "cron": s("When it repeats (five fields)"), "timezone": s("IANA timezone for cron (default UTC)"), "at": json!({ "type": "integer", "description": "Once, at this time (Unix seconds)" }),
+                "only_if": json!({ "type": ["string", "null"], "enum": ["default_branch_moved", "open_changes", null] }),
+            }),
+            &["owner", "bot", "message"],
+            false,
+        ),
+        tool(
+            "change_routine",
+            "Change a routine",
+            "Change a bot's routine (message, cron, timezone, at, only_if, enabled). A bot's turn changes only its person's own routines; a receipt they can undo.",
+            json!({
+                "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "id": s("The routine's id"), "message": s("What it asks"),
+                "cron": s("When it repeats"), "timezone": s("IANA timezone"), "at": json!({ "type": "integer", "description": "Once, at this time (Unix seconds)" }),
+                "only_if": json!({ "type": ["string", "null"], "enum": ["default_branch_moved", "open_changes", null] }), "enabled": json!({ "type": "boolean" }),
+            }),
+            &["owner", "bot", "id"],
+            false,
+        ),
+        tool(
+            "remove_routine",
+            "Remove a routine",
+            "Remove a bot's routine. A bot's turn removes only its person's own routines.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "id": s("The routine's id") }),
+            &["owner", "bot", "id"],
             false,
         ),
         tool(
@@ -1549,7 +1850,7 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
             let path = str_arg(args, "path").map(path_segs).unwrap_or_default();
             pass(c.get(&format!("{base}/tree/{}/{path}", seg(&rev))).await)
         }
-        "list_repos" => pass(c.get(&format!("/v1/code/repos{}", query(&[("owner", opt(args, "owner"))]))).await),
+        "list_repos" => pass(c.get(&format!("/v1/code/repos{}", query(&[("owner", opt(args, "owner")), ("topic", opt(args, "topic"))]))).await),
         "search" => {
             let q = str_arg(args, "query").ok_or_else(|| fail("query is required"))?;
             pass(c.get(&format!("/v1/code/search{}", query(&[("q", Some(q.to_string())), ("kinds", opt(args, "kinds"))]))).await)
@@ -1666,6 +1967,97 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 pass(c.post(&format!("/v1/code/changes/{}/threads", seg(&id)), body_of(args, &["change", "thread"])).await)
             }
         }
+        "comment_change" => {
+            let id = c.change_id(args).await?;
+            pass(c.post(&format!("/v1/code/changes/{}/comments", seg(&id)), body_of(args, &["change"])).await)
+        }
+        "comment_work" => {
+            let id = c.work_id(args).await?;
+            pass(c.post(&format!("/v1/code/work/{}/comments", seg(&id)), body_of(args, &["work"])).await)
+        }
+        "list_bots" => {
+            let owner = c.owner(args)?;
+            pass(c.get(&format!("/v1/code/agents/{}/bots", seg(owner))).await)
+        }
+        "mentionable" => {
+            let base = c.repo(args)?;
+            pass(c.get(&format!("{base}/mentionable{}", query(&[("q", opt(args, "q"))]))).await)
+        }
+        "bot_session" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (its handle)"))?;
+            let session = str_arg(args, "session").ok_or_else(|| fail("session is required (bss_…)"))?;
+            pass(c.get(&format!("/v1/code/agents/{}/bots/{}/sessions/{}", seg(owner), seg(bot), seg(session))).await)
+        }
+        "ask_bot" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (its handle)"))?;
+            pass(c.post(&format!("/v1/code/agents/{}/bots/{}/sessions", seg(owner), seg(bot)), body_of(args, &["owner", "bot"])).await)
+        }
+        "bot_chat" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (its handle)"))?;
+            let q = query(&[("before", opt(args, "before")), ("limit", opt(args, "limit"))]);
+            pass(c.get(&format!("/v1/code/agents/{}/bots/{}/chat{q}", seg(owner), seg(bot))).await)
+        }
+        "chat_bot" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (its handle)"))?;
+            pass(c.post(&format!("/v1/code/agents/{}/bots/{}/chat", seg(owner), seg(bot)), body_of(args, &["owner", "bot"])).await)
+        }
+        "message_bot" | "stop_bot_session" | "report" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (its handle)"))?;
+            let session = str_arg(args, "session").ok_or_else(|| fail("session is required (bss_…)"))?;
+            let verb = match name {
+                "message_bot" => "messages",
+                "stop_bot_session" => "stop",
+                _ => "report",
+            };
+            pass(c.post(&format!("/v1/code/agents/{}/bots/{}/sessions/{}/{verb}", seg(owner), seg(bot), seg(session)), body_of(args, &["owner", "bot", "session"])).await)
+        }
+        "remember" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (its handle)"))?;
+            pass(c.post(&format!("/v1/code/agents/{}/bots/{}/memory", seg(owner), seg(bot)), body_of(args, &["owner", "bot"])).await)
+        }
+        "message_teammate" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (your handle)"))?;
+            pass(c.post(&format!("/v1/code/agents/{}/bots/{}/exchanges", seg(owner), seg(bot)), body_of(args, &["owner", "bot"])).await)
+        }
+        "teammate_replies" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (your handle)"))?;
+            pass(c.get(&format!("/v1/code/agents/{}/bots/{}/exchanges", seg(owner), seg(bot))).await)
+        }
+        "make_bot" => {
+            let owner = c.owner(args)?;
+            pass(c.post(&format!("/v1/code/agents/{}/bots", seg(owner)), body_of(args, &["owner"])).await)
+        }
+        "change_bot" | "delete_bot" | "set_bot_access" | "set_bot_instructions" | "pause_bot" | "resume_bot" | "list_routines" | "make_routine" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (its handle)"))?;
+            let base = format!("/v1/code/agents/{}/bots/{}", seg(owner), seg(bot));
+            let body = body_of(args, &["owner", "bot"]);
+            pass(match name {
+                "change_bot" => c.api(Method::PATCH, &base, Some(body)).await,
+                "delete_bot" => c.delete(&base).await,
+                "set_bot_access" => c.api(Method::PUT, &format!("{base}/access"), Some(body["access"].clone())).await,
+                "set_bot_instructions" => c.api(Method::PUT, &format!("{base}/instructions"), Some(body)).await,
+                "pause_bot" => c.post(&format!("{base}/pause"), json!({})).await,
+                "resume_bot" => c.post(&format!("{base}/resume"), json!({})).await,
+                "list_routines" => c.get(&format!("{base}/schedules")).await,
+                _ => c.post(&format!("{base}/schedules"), body).await,
+            })
+        }
+        "change_routine" | "remove_routine" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (its handle)"))?;
+            let id = str_arg(args, "id").ok_or_else(|| fail("id is required (the routine's)"))?;
+            let path = format!("/v1/code/agents/{}/bots/{}/schedules/{}", seg(owner), seg(bot), seg(id));
+            pass(if name == "remove_routine" { c.delete(&path).await } else { c.api(Method::PATCH, &path, Some(body_of(args, &["owner", "bot", "id"]))).await })
+        }
         "review" => {
             let id = c.change_id(args).await?;
             pass(c.post(&format!("/v1/code/changes/{}/reviews", seg(&id)), body_of(args, &["change"])).await)
@@ -1739,6 +2131,19 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
         "update_work" => {
             let id = c.work_id(args).await?;
             pass(c.api(Method::PATCH, &format!("/v1/code/work/{}", seg(&id)), Some(body_of(args, &["work"]))).await)
+        }
+        "delegate_work" => {
+            let id = c.work_id(args).await?;
+            let bot = args.get("bot").cloned().unwrap_or(Value::Null);
+            pass(c.api(Method::PATCH, &format!("/v1/code/work/{}", seg(&id)), Some(json!({ "delegate": bot }))).await)
+        }
+        "set_work_blockers" => {
+            let id = c.work_id(args).await?;
+            pass(c.api(Method::PUT, &format!("/v1/code/work/{}/blockers", seg(&id)), Some(body_of(args, &["work"]))).await)
+        }
+        "update_work_plan" => {
+            let id = c.work_id(args).await?;
+            pass(c.api(Method::PUT, &format!("/v1/code/work/{}/plan", seg(&id)), Some(body_of(args, &["work"]))).await)
         }
         "queue_status" => {
             let base = c.repo(args)?;

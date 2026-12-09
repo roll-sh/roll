@@ -1,16 +1,18 @@
-import { createFileRoute, Outlet } from "@tanstack/react-router";
+import { createFileRoute, Outlet, useMatches } from "@tanstack/react-router";
+import { FilesWorkspace } from "@/components/repo/files-shell";
 import { FinderButton, RepoKeys } from "@/components/repo/finder";
 import { RepoLive } from "@/components/repo/live";
 import { PAGE, PublicShell } from "@/components/repo/public-header";
-import { RepoCrumb, RepoHeader } from "@/components/repo/repo-header";
+import { ImportNote, RepoBar, RepoCrumb } from "@/components/repo/repo-header";
 import { ownerOr404, repoOr404 } from "@/lib/public-pages";
 
 /**
- * Every repo page, for everyone: the roll.sh frame (no dashboard sidebar), the repo header with
- * its live strip and tabs, and the repo keys. The repo is looked up before any page under it loads,
+ * Every repo page, for everyone: the roll.sh frame (no dashboard sidebar), whose header names the
+ * repo and holds its tabs, live numbers and actions, and the repo keys. The repo is looked up before any page under it loads,
  * as the viewer: anonymously on the server, and with their session in a signed-in browser, so a
  * private repo they can read is here and stays a 404 for everyone else. A renamed repo is a 308.
- * The pages read it from the route context.
+ * The pages read it from the route context. A file's and a folder's pages sit in the files
+ * workspace (the tree beside them), which is here so it stays while the page inside it changes.
  */
 export const Route = createFileRoute("/$owner/$repo")({
   beforeLoad: async ({ params, location }) => {
@@ -23,24 +25,43 @@ export const Route = createFileRoute("/$owner/$repo")({
   pendingComponent: RepoFallback,
 });
 
+/** The files workspace's routes, and whether each reads a folder. */
+const FILES: Record<string, boolean> = { "/$owner/$repo/blob/$rev/$": false, "/$owner/$repo/tree/$rev/$": true };
+
 function RepoFrame() {
   const { repo: r } = Route.useRouteContext();
+  // What the page inside is reading, when it's a file or a folder: `dir`, the ref and the path, as one string.
+  const reading = useMatches({
+    select: (ms) => {
+      const m = ms[ms.length - 1];
+      const dir = FILES[m.routeId];
+      const at = m.params as { rev?: string; _splat?: string };
+      return dir === undefined || !at.rev ? null : `${dir ? "d" : "f"}\n${at.rev}\n${at._splat ?? ""}`;
+    },
+  });
+  const [kind, rev, path] = reading?.split("\n") ?? [];
   return (
     <RepoKeys repo={r.full_name} defaultRev={r.default_branch}>
-      <PublicShell crumb={<RepoCrumb repo={r} />} search={<FinderButton />}>
-        <RepoLive
-          repo={r.full_name}
-          mergesToday={r.stats.merges_today}
-          rate={r.stats.merges_per_s}
-          queueDepth={r.land_policy === "post_merge" ? null : r.stats.queue_depth}
-          queueBatch={r.stats.queue_batch ?? 0}
-        >
-          <RepoHeader repo={r} />
-          <main className={`${PAGE} py-8`}>
-            <Outlet />
-          </main>
-        </RepoLive>
-      </PublicShell>
+      <RepoLive
+        repo={r.full_name}
+        mergesToday={r.stats.merges_today}
+        rate={r.stats.merges_per_s}
+        queueDepth={r.land_policy === "post_merge" ? null : r.stats.queue_depth}
+        queueBatch={r.stats.queue_batch ?? 0}
+      >
+        <PublicShell crumb={<RepoCrumb repo={r} />} search={<FinderButton />} tabs={<RepoBar repo={r} />} flush={reading !== null}>
+          <ImportNote repo={r} />
+          {reading !== null ? (
+            <FilesWorkspace repo={r} rev={rev} path={path} dir={kind === "d"}>
+              <Outlet />
+            </FilesWorkspace>
+          ) : (
+            <main className={`${PAGE} py-8`}>
+              <Outlet />
+            </main>
+          )}
+        </PublicShell>
+      </RepoLive>
     </RepoKeys>
   );
 }
@@ -48,18 +69,16 @@ function RepoFrame() {
 /** The frame's shape while the repo is looked up: no shift when it arrives. */
 function RepoFallback() {
   return (
-    <PublicShell>
-      <div className="border-b border-line">
-        <div className={`${PAGE} pt-7`}>
-          <div className="h-7 w-56 rounded-md bg-panel-2" />
-          <div className="mt-4 h-4 w-80 max-w-full rounded-md bg-panel-2/70" />
-          <div className="mt-6 flex gap-4 pb-3">
-            {[56, 72, 72, 52, 60].map((w, i) => (
-              <div key={i} className="h-4 rounded bg-panel-2/70" style={{ width: w }} />
-            ))}
-          </div>
+    <PublicShell
+      crumb={<span className="h-4 w-40 rounded bg-panel-2" />}
+      tabs={
+        <div className="flex gap-5 pb-3.5">
+          {[52, 68, 68, 48, 56].map((w, i) => (
+            <div key={i} className="h-4 rounded bg-panel-2/70" style={{ width: w }} />
+          ))}
         </div>
-      </div>
+      }
+    >
       <main className={`${PAGE} py-8`}>
         <p className="text-[13px] text-subtle">
           <span className="shimmer">Loading repository…</span>

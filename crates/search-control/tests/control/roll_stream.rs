@@ -12,6 +12,9 @@ struct Streams {
     /// Who roll-access lets read which stream here: (maker, stream id). The operator reads all; a
     /// token links as `tok_t` and reads as `operator-token:tok_t`.
     readers: Arc<Mutex<HashSet<(String, String)>>>,
+    /// Added to every partition's end in the offsets the connector's side reads: ends a read from
+    /// the cursor never reaches (a topic made again, records retention dropped).
+    phantom: Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl Streams {
@@ -28,8 +31,28 @@ async fn streams(e: &Env) -> Streams {
     // Its background work: group-committed fsyncs (acknowledged writes), uploads.
     tokio::spawn(broker.clone().run());
     let router = stream_broker::http::router(broker.clone());
+    let phantom: Arc<std::sync::atomic::AtomicI64> = Arc::default();
+    let by = phantom.clone();
+    let inflated = router.clone().layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
+        let by = by.load(std::sync::atomic::Ordering::SeqCst);
+        async move {
+            let offsets = req.uri().path().ends_with("/offsets");
+            let resp = next.run(req).await;
+            if !offsets || by == 0 {
+                return resp;
+            }
+            use http_body_util::BodyExt;
+            let (mut parts, body) = resp.into_parts();
+            let mut v: Value = serde_json::from_slice(&body.collect().await.unwrap().to_bytes()).unwrap();
+            for p in v["partitions"].as_array_mut().into_iter().flatten() {
+                p["end_offset"] = json!(p["end_offset"].as_i64().unwrap() + by);
+            }
+            parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+            axum::response::Response::from_parts(parts, axum::body::Body::from(v.to_string()))
+        }
+    }));
     let routes = Arc::new(std::sync::OnceLock::new());
-    let _ = routes.set(router.clone());
+    let _ = routes.set(inflated);
     let readers: Arc<Mutex<HashSet<(String, String)>>> = Arc::default();
     let (b, r, l) = (broker.clone(), readers.clone(), readers.clone());
     let reads = move |set: &Mutex<HashSet<(String, String)>>, maker: &str, stream: &str| maker == "operator" || set.lock().unwrap().contains(&(maker.to_string(), stream.to_string()));
@@ -46,7 +69,7 @@ async fn streams(e: &Env) -> Streams {
             Box::pin(async move { ok })
         }),
     }));
-    Streams { broker, router, readers }
+    Streams { broker, router, readers, phantom }
 }
 
 impl Streams {
@@ -338,4 +361,82 @@ async fn a_cluster_that_pushes_back_keeps_the_cursor() {
     let j = e.job_done(&id, "busy").await;
     assert_eq!((j["status"].as_str(), j["indexed_document_count"].as_i64()), (Some("completed"), Some(2)), "{j}");
     assert_eq!(e.count(&id, "content-orders").await, 2);
+}
+
+/// A node whose sweep looks often (a test's override of the one-minute floor).
+async fn waking_env() -> Env {
+    env_with(|c| {
+        c.job_wake_interval = Some(Duration::from_millis(100));
+        c.stream_wake_look = Duration::from_millis(200);
+    })
+    .await
+}
+
+/// Cluster `name` (idle after a second) with topic `orders` of a new stream linked by a token that
+/// reads it, its first records indexed, asleep. The cluster's id and the stream's.
+async fn linked_and_asleep(e: &Env, s: &Streams, name: &str) -> (String, String) {
+    let c = e.post("/v1/search/clusters", json!({ "name": name, "idle_timeout_s": 1 })).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let (st, _key, _secret) = s.broker.create_stream(name, Default::default()).unwrap();
+    let sid = st.id.clone();
+    let (code, v) = s.call("POST", &format!("/v1/streams/{sid}/topics"), json!({ "name": "orders", "partitions": 1 })).await;
+    assert!(code < 300, "{code} {v}");
+    s.produce(&sid, json!([{ "key": "a", "value": { "n": 1 } }, { "key": "b", "value": { "n": 2 } }])).await;
+    s.allow("operator-token:tok_t", &sid);
+    let token = json!([{ "product": "search", "resources": [{ "id": id }], "actions": { "write": "allow", "read": "allow" } }]).to_string();
+    let link = json!({ "stream": sid, "topic": "orders", "id": "feed", "interval": "* * * * * ?" });
+    let r = e.http.post(format!("{}/v1/search/clusters/{id}/connectors/roll-stream", e.api)).header("x-test-grant", token.as_str()).json(&link).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 201, "{}", r.text().await.unwrap());
+    e.job_done(&id, "feed").await;
+    assert_eq!(e.count(&id, "content-orders").await, 2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while loaded(e, name) {
+        assert!(std::time::Instant::now() < deadline, "the cluster never slept");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    (id, sid)
+}
+
+fn loaded(e: &Env, name: &str) -> bool {
+    e.control.node.loaded().iter().any(|l| **l == *name)
+}
+
+/// How many times cluster `name` loads within `secs` seconds (nothing else asks for it).
+async fn wakes_within(e: &Env, name: &str, secs: u64) -> usize {
+    let (mut n, mut was) = (0, loaded(e, name));
+    let end = std::time::Instant::now() + Duration::from_secs(secs);
+    while std::time::Instant::now() < end {
+        let now = loaded(e, name);
+        n += usize::from(now && !was);
+        was = now;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    n
+}
+
+/// A maker who can no longer read the stream wakes nothing, however many records arrive, and their
+/// row backs off rather than ask roll-access at every look.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_maker_who_lost_read_wakes_nothing() {
+    let e = waking_env().await;
+    let s = streams(&e).await;
+    let (id, sid) = linked_and_asleep(&e, &s, "revoked").await;
+    s.readers.lock().unwrap().clear();
+    s.produce(&sid, json!([{ "key": "c", "value": { "n": 3 } }])).await;
+    assert_eq!(wakes_within(&e, "revoked", 3).await, 0, "woken for a maker who can't read the stream");
+    let rows = e.control.store.stream_wakes(&id).await.unwrap();
+    assert!(rows[0].fails >= 2 && rows[0].woke_for.is_none(), "refused looks back off: {rows:?}");
+}
+
+/// A wake whose sync can't move the cursor (the topic's ends past anything a read from it gets)
+/// isn't asked for again for the same ends: one wake, not one a look.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_that_reads_nothing_isnt_repeated() {
+    let e = waking_env().await;
+    let s = streams(&e).await;
+    let (id, _) = linked_and_asleep(&e, &s, "stuck").await;
+    s.phantom.store(5, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(wakes_within(&e, "stuck", 8).await, 1, "a wake that read nothing was repeated");
+    let rows = e.control.store.stream_wakes(&id).await.unwrap();
+    assert!(rows[0].woke_for.is_some() && rows[0].fails >= 1, "{rows:?}");
 }

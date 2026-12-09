@@ -6,7 +6,7 @@
  * everything else through the request console.
  */
 
-import { ApiError, apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
+import { ApiError, apiHeaders, call, onApiStatus, apiUrl, ROLL_API } from "./roll-api";
 import { withSession } from "./code-token";
 import { clusterPath as cl, clustersApi } from "./search-clusters";
 import { analyticsQuery, type AnalyticsRange, type SearchAnalytics } from "./search-analytics";
@@ -795,7 +795,7 @@ async function perIndexCall(id: string, route: { method: string; path: string },
   const text = body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body);
   const ndjson = route.path.includes("/bulk");
   const headers = { ...(apiHeaders(text) ?? {}), ...(text !== undefined ? { "content-type": ndjson ? "application/x-ndjson" : "application/json" } : {}) };
-  const res = await fetch(`${ROLL_API}/v1/search/clusters/${encodeURIComponent(id)}${route.path}`, withSession({ method: route.method, headers, body: text, cache: "no-store" }));
+  const res = await fetch(apiUrl(`/v1/search/clusters/${encodeURIComponent(id)}${route.path}`), withSession({ method: route.method, headers, body: text, cache: "no-store" }));
   onApiStatus(res.status);
   return { status: res.status, body: await res.text() };
 }
@@ -809,7 +809,7 @@ async function perIndexCall(id: string, route: { method: string; path: string },
  */
 export async function esStream(id: string, req: { method: string; path: string; body: string }, onText: (text: string) => void, signal?: AbortSignal): Promise<void> {
   const payload = JSON.stringify({ method: req.method, path: req.path, body: JSON.parse(req.body) });
-  const res = await fetch(`${ROLL_API}/v1/search/clusters/${encodeURIComponent(id)}/request`, withSession({ method: "POST", headers: apiHeaders(payload), body: payload, cache: "no-store", signal }));
+  const res = await fetch(apiUrl(`/v1/search/clusters/${encodeURIComponent(id)}/request`), withSession({ method: "POST", headers: apiHeaders(payload), body: payload, cache: "no-store", signal }));
   onApiStatus(res.status);
   const type = res.headers.get("content-type") ?? "";
   if (type.startsWith("text/event-stream") && res.body) {

@@ -241,6 +241,54 @@ pub fn host_state(check: &Check) -> (code_forge::CommitState, Option<String>) {
     }
 }
 
+/// What roll CI says of a landed head of the default branch (its post-merge run), for a product
+/// that waits on it (roll apps' `wait_for_ci`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Landed {
+    /// roll runs no checks on it: no runner here, or the default branch declares none.
+    None,
+    Pending,
+    Passed,
+    /// The check that didn't pass.
+    Failed(String),
+}
+
+impl Code {
+    /// roll CI's verdict on `rev` (a commit or changeset of `r`) from its post-merge run's records.
+    /// Each check's newest record counts (a retry or a person's rerun replaces it). A head with no
+    /// record yet is pending (its run hasn't decided it), and so is a check roll itself couldn't
+    /// run (its run is tried again). Anything else that didn't pass fails it, as it counts against
+    /// the default branch.
+    pub async fn landed_ci(&self, r: &RepoRow, rev: &str) -> crate::Result<Landed> {
+        if self.runner.read().is_none() || self.settings(r).await.declared_checks.is_empty() {
+            return Ok(Landed::None);
+        }
+        let cs = self.store.resolve(&r.id, rev.trim())?.ok_or_else(|| crate::Error::NotFound(format!("commit {rev}")))?;
+        let rows = self.db.ci_runs(&r.id, &RunFilter { stage: Some(Stage::Main.as_str().into()), changeset: Some(cs_id(&cs)), limit: 200, ..Default::default() })?;
+        let mut newest: BTreeMap<&str, &RunRow> = BTreeMap::new();
+        for row in &rows {
+            let kept = newest.entry(row.check.as_str()).or_insert(row);
+            if row.number > kept.number {
+                *kept = row;
+            }
+        }
+        if newest.is_empty() {
+            return Ok(Landed::Pending);
+        }
+        let mut pending = false;
+        for (name, row) in newest {
+            match row.status.as_str() {
+                "queued" | "running" => pending = true,
+                "success" => {}
+                "skipped" if matches!(row.decision.as_str(), "skipped" | "removed") => {}
+                _ if row.whose.as_deref() == Some("roll") => pending = true,
+                _ => return Ok(Landed::Failed(name.to_string())),
+            }
+        }
+        Ok(if pending { Landed::Pending } else { Landed::Passed })
+    }
+}
+
 /// The keys of a check's table `about` covers; `None`: the whole table.
 fn about_keys(about: crate::About) -> Option<&'static [&'static str]> {
     match about {

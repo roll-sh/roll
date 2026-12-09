@@ -6,7 +6,7 @@
 
 import { withSession } from "./code-token";
 import { approvalPath as approval, approvalsApi, askedBecause, isRoot, PRODUCT_NAMES, productName, query } from "./access-approvals";
-import { apiHeaders, call, ROLL_API } from "./roll-api";
+import { apiHeaders, call, apiUrl, ROLL_API } from "./roll-api";
 
 export { approvableTogether, approvalsApi, approvalWhere, askedBecause, productName, RISKY } from "./access-approvals";
 
@@ -162,7 +162,8 @@ export interface AgentSees {
 }
 
 /** What cutting a person off ended (`POST /v1/access/people/{user}/revoke`). `sessions`,
- *  `upstream_sign_ins`, `code_tokens` and `machine_links` are there when this server ended them. */
+ *  `upstream_sign_ins`, `code_tokens`, `machine_links`, `chat_links`, `ssh_keys` and `apps_sessions` are there
+ *  when this server ended them. */
 export interface PersonRevoked {
   user: string;
   ended: {
@@ -176,6 +177,12 @@ export interface PersonRevoked {
     code_tokens?: number;
     /** Agent machines whose link closed (their `rlm_` token revoked). */
     machine_links?: number;
+    /** Slack and Discord identities they linked, unlinked. */
+    chat_links?: number;
+    /** SSH keys removed from their account (roll apps' SSH listener). */
+    ssh_keys?: number;
+    /** roll apps shells, commands, tunnels and SSH connections ended on this server. */
+    apps_sessions?: number;
   };
   revoked: Grant[];
 }
@@ -1442,7 +1449,7 @@ export const accessApi = {
   audit: (f: AuditFilter = {}) => call<AuditEvent[]>("GET", `/v1/access/audit${query(f)}`),
   /** The log as CSV (a spreadsheet) or JSON lines (a log tool), for a download. */
   auditExport: async (f: AuditFilter = {}, format: "csv" | "jsonl" = "csv") => {
-    const res = await fetch(`${ROLL_API}/v1/access/audit${query({ ...f, format })}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+    const res = await fetch(apiUrl(`/v1/access/audit${query({ ...f, format })}`), withSession({ headers: apiHeaders(), cache: "no-store" }));
     if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
     return res.blob();
   },

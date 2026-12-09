@@ -6,8 +6,8 @@
  */
 
 import { createServerFn } from "@tanstack/react-start";
-import { createCodeApi, type Owner, type Repo } from "./code-api";
-import { nowSeconds, orNull, readDirectory } from "./repo-read";
+import { createCodeApi, type Repo } from "./code-api";
+import { readDirectory, readOwner } from "./repo-read";
 import { serverApi } from "./roll-api";
 
 export const serverCode = () => createCodeApi(serverApi());
@@ -36,7 +36,7 @@ export const lookupRepo = createServerFn({ method: "GET" })
 
 export const loadOwner = createServerFn({ method: "GET" })
   .validator((name: string) => name)
-  .handler(async ({ data: name }) => ({ owner: await orNull<Owner & { repos: Repo[] }>(serverCode().owner(name)), now: nowSeconds() }));
+  .handler(({ data: name }) => readOwner(serverCode(), name));
 
 export const loadDirectory = createServerFn({ method: "GET" })
   .validator((d: { repo: string; rev: string; path: string }) => d)

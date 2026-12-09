@@ -60,7 +60,7 @@ pub fn chat_accounts(sessions: Arc<dyn roll_auth::Sessions>, access: Arc<roll_ac
         record: Arc::new(move |e| {
             let (method, status) = if e.action == "chat.unlink" { ("DELETE", 204) } else { ("POST", 201) };
             audit.record(roll_accounts::audit::AccountEvent {
-                actor: e.account.clone(),
+                actor: e.by.unwrap_or_else(|| e.account.clone()),
                 action: e.action.into(),
                 method: method.into(),
                 target: Some(e.account),

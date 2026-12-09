@@ -165,6 +165,7 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{P}/ssh-cas/{{id}}/sign-user"), post(sign_user_key))
         .route(&format!("{P}/cas/{{id}}/sign"), post(sign_csr))
         .route(&format!("{P}/cas/{{id}}/chain"), axum::routing::put(install_chain))
+        .route(&format!("{P}/cas/{{id}}/renew"), post(renew_ca))
         .route(&format!("{P}/cas/{{id}}/certificates"), get(ca_certificates))
         .route(&format!("{P}/cas/{{id}}/revoke"), post(revoke_certificate))
         .route(&format!("{P}/cas/{{id}}/acme"), get(acme_settings).patch(set_acme))
@@ -198,7 +199,7 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{P}/value-requests/{{id}}"), axum::routing::delete(cancel_value_request))
         .route(&format!("{P}/syncs"), get(list_syncs).post(create_sync))
         .route(&format!("{P}/syncs/preview"), post(preview_sync))
-        .route(&format!("{P}/syncs/{{id}}"), axum::routing::delete(delete_sync).patch(update_sync))
+        .route(&format!("{P}/syncs/{{id}}"), axum::routing::delete(delete_sync).patch(update_sync).put(edit_sync))
         .route(&format!("{P}/syncs/{{id}}/run"), post(run_sync))
         // Public: a share's link (docs/secrets.md, "Sharing a value once").
         .route("/v1/secrets/shares/{id}", get(peek_share))
@@ -562,8 +563,8 @@ async fn policy(State(s): S, Who(c): Who, Path((project, env)): Path<(String, St
 async fn folders(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, Query(q): Q) -> crate::Result<Response> {
     let path = crate::names::path(&path_of(&q))?;
     let p = path.clone();
-    let folders = blocking(s, move |s| s.folders(&project, &env, &p, &c)).await?;
-    Ok(ok(json!({ "path": path, "folders": folders })))
+    let (folders, can) = blocking(s, move |s| Ok::<_, Error>((s.folders(&project, &env, &p, &c)?, c.can(&project, &env, &p)))).await?;
+    Ok(ok(json!({ "path": path, "folders": folders, "can": can })))
 }
 
 #[derive(Deserialize)]
@@ -1107,7 +1108,7 @@ async fn resolve(State(s): S, Who(c): Who, Path((project, env)): Path<(String, S
         Some((to, context)) => {
             let plain = zeroize::Zeroizing::new(serde_json::to_vec(&v.values).expect("JSON"));
             let sealed = crate::crypto::seal_to(&to, &context, &plain).map_err(|e| Error::BadRequest(e.to_string()))?;
-            ok(json!({ "sealed": sealed, "context": context, "problems": v.problems, "leases": v.leases, "dynamic": v.dynamic, "linked": v.linked, "followed": v.followed, "placeholders": v.placeholders }))
+            ok(json!({ "sealed": sealed, "context": context, "problems": v.problems, "leases": v.leases, "lease_ends": v.lease_ends, "dynamic": v.dynamic, "linked": v.linked, "followed": v.followed, "placeholders": v.placeholders }))
         }
     };
     Ok(secret_response(out))
@@ -2015,6 +2016,11 @@ async fn delete_ssh_ca(State(s): S, Who(c): Who, Path((project, id)): Path<(Stri
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn renew_ca(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let r: crate::pki::Renew = if b.is_empty() { Default::default() } else { body(&b)? };
+    Ok(ok(blocking(s, move |s| s.renew_ca(&project, &id, r, &c)).await?))
+}
+
 async fn install_chain(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
     let req: crate::pki::Chain = body(&b)?;
     Ok(ok(blocking(s, move |s| s.install_chain(&project, &id, req, &c)).await?))
@@ -2073,7 +2079,9 @@ async fn revoke_acme_binding(State(s): S, Who(c): Who, Path((project, id, eab)):
 /// A CA's CRL, without a token: DER (`application/pkix-crl`), or PEM with `?format=pem`.
 async fn crl(State(s): S, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> crate::Result<Response> {
     use base64::Engine as _;
-    let der = blocking(s, move |s| s.crl(&id)).await?;
+    // `?g=`: a root renewed with a new key names each key's own CRL in the leaves it signs.
+    let key = q.get("g").and_then(|g| g.parse::<u32>().ok());
+    let der = blocking(s, move |s| s.crl(&id, key)).await?;
     let pem = q.get("format").is_some_and(|f| f == "pem");
     let (kind, body) = if pem {
         let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_slice());
@@ -2116,12 +2124,18 @@ struct NewTransitKey {
     key: Option<String>,
     #[serde(default)]
     vault_version: Option<u32>,
+    /// Vault's names: aes256-gcm96 (the default), rsa-2048, rsa-3072, rsa-4096, ecdsa-p256.
+    #[serde(default, rename = "type")]
+    key_type: crate::transit::KeyType,
+    #[serde(default)]
+    auto_rotate_period: Option<crate::transit::Period>,
 }
 
 async fn add_transit_key(State(s): S, Who(c): Who, Path(project): Path<String>, b: Bytes) -> crate::Result<Response> {
     let n: NewTransitKey = body(&b)?;
     let brought = bring(n.key, n.vault_version)?;
-    Ok(created(blocking(s, move |s| s.add_transit_key(&project, &n.name, brought, &c)).await?))
+    let new = crate::transit::NewKey { key_type: n.key_type, auto_rotate_period: n.auto_rotate_period.as_ref().map(crate::transit::Period::seconds).transpose()?.unwrap_or(0) };
+    Ok(created(blocking(s, move |s| s.add_transit_key(&project, &n.name, new, brought, &c)).await?))
 }
 
 fn bring(key: Option<String>, vault_version: Option<u32>) -> crate::Result<Option<crate::transit::Brought>> {
@@ -2137,15 +2151,9 @@ async fn rotate_transit_key(State(s): S, Who(c): Who, Path((project, name)): Pat
     Ok(ok(blocking(s, move |s| s.rotate_transit_key(&project, &name, brought, &c)).await?))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TransitConfig {
-    min_decrypt_version: u32,
-}
-
 async fn config_transit_key(State(s): S, Who(c): Who, Path((project, name)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
-    let t: TransitConfig = body(&b)?;
-    Ok(ok(blocking(s, move |s| s.set_min_decrypt_version(&project, &name, t.min_decrypt_version, &c)).await?))
+    let t: crate::transit::KeyConfig = body(&b)?;
+    Ok(ok(blocking(s, move |s| s.configure_transit_key(&project, &name, t, &c)).await?))
 }
 
 #[derive(Deserialize)]
@@ -2274,6 +2282,13 @@ async fn update_sync(State(s): S, Who(c): Who, Path((project, id)): Path<(String
     Ok(ok(blocking(s, move |s| s.update_sync(&project, &id, ch, &c)).await?))
 }
 
+async fn edit_sync(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let e: crate::SyncEdit = body(&b)?;
+    Ok(ok(blocking(s, move |s| s.edit_sync(&project, &id, e, &c)).await?))
+}
+
+/// 202: queued for the next pass; `GET …/syncs` shows it `queued` until it pushed.
 async fn run_sync(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>) -> crate::Result<Response> {
-    Ok(ok(blocking(s, move |s| s.run_sync(&project, &id, &c)).await?))
+    let v = blocking(s, move |s| s.run_sync(&project, &id, &c)).await?;
+    Ok((StatusCode::ACCEPTED, axum::Json(v)).into_response())
 }

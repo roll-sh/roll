@@ -632,6 +632,9 @@ pub struct LiveConfig {
     pub scale_down_after: Duration,
     /// Between two probes of a starting instance.
     pub probe_every: Duration,
+    /// How long a starting instance may listen on its port on loopback only before its start
+    /// fails saying so (an image's init phase, MongoDB's, listens on 127.0.0.1 for a while).
+    pub loopback_grace: Duration,
     /// Requests that may wait for one environment's wake; more get a 503 at once.
     pub max_waiters: u32,
     /// Between two health checks of a running web instance (its `health_path`, when set).
@@ -651,6 +654,7 @@ impl Default for LiveConfig {
             drain: Duration::from_secs(30),
             scale_down_after: Duration::from_secs(60),
             probe_every: Duration::from_millis(10),
+            loopback_grace: Duration::from_secs(10),
             max_waiters: 1000,
             health_every: Duration::from_secs(10),
             health_failures: 3,
@@ -1056,7 +1060,11 @@ impl EnvLive {
         *inst.started_at.lock() = Some(now_ms());
         inst.health_fails.store(0, Ordering::SeqCst);
         *inst.cpu_seen.lock() = None;
-        let (mut looked, mut hint) = (Instant::now(), None);
+        let (mut looked, mut hint, mut on_loopback) = (Instant::now(), None, None::<Instant>);
+        // A start the service says is slow (a template's 300 s: its database initializes its data
+        // directory, on 127.0.0.1, before the server proper listens) may be on loopback until its
+        // deadline: stopped part way through that init, the image never runs it again.
+        let loopback_grace = if run.health_timeout_s > crate::model::DEFAULT_HEALTH_TIMEOUT_S { Duration::from_secs(run.health_timeout_s.into()) } else { self.cfg.loopback_grace };
         match (run.kind, addr) {
             (RunType::Web, Some(a)) => loop {
                 // A TCP service is up when its port accepts; a UDP one once it runs (nothing to
@@ -1074,16 +1082,23 @@ impl EnvLive {
                     break;
                 }
                 // Not answering for a while: where it listens instead, if anywhere (the most common
-                // first-deploy mistake). On its port but only on loopback can never be reached.
+                // first-deploy mistake). On its port but only on loopback can never be reached, once
+                // it stays so: an image's init phase (MongoDB's, as its root user is made) listens
+                // on 127.0.0.1 for a while before the server proper starts.
                 if looked.elapsed() >= Duration::from_secs(2) {
                     looked = Instant::now();
                     match self.port_hint(&inst.name, run).await {
-                        Some((why, true)) => {
+                        Some((why, true)) if on_loopback.get_or_insert(looked).elapsed() >= loopback_grace => {
                             self.crashed(inst, &why);
                             return Err(WakeError::Failed(why));
                         }
-                        Some((why, false)) => hint = Some(why),
-                        None => {}
+                        Some((why, fatal)) => {
+                            if !fatal {
+                                on_loopback = None;
+                            }
+                            hint = Some(why);
+                        }
+                        None => on_loopback = None,
                     }
                 }
                 if Instant::now() >= deadline {

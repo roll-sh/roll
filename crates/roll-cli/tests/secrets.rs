@@ -93,6 +93,18 @@ struct Polls {
     values_down: std::sync::atomic::AtomicBool,
     /// How many of the next reads made with a token (`/values` or `/values/delta`) fail (503).
     token_reads_failing: std::sync::atomic::AtomicUsize,
+    /// When set (ms), a values answer says each of its leases ends that long from now (and the
+    /// ends it said are kept here), so a watch renews within the test's time.
+    lease_ends_in: std::sync::atomic::AtomicU64,
+    lease_ends: std::sync::Mutex<Vec<i64>>,
+    /// How many of the next lease renewals fail (503), and every renewal asked: when (ms) and how
+    /// it was answered.
+    renewals_failing: std::sync::atomic::AtomicUsize,
+    renewals: std::sync::Mutex<Vec<(i64, u16)>>,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
 }
 
 async fn flaky_digest(axum::extract::State(p): axum::extract::State<Arc<Polls>>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
@@ -115,7 +127,27 @@ async fn flaky_digest(axum::extract::State(p): axum::extract::State<Arc<Polls>>,
     if read && roll_auth::bearer(req.headers()).is_some() && p.token_reads_failing.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    next.run(req).await
+    if req.uri().path().ends_with("/renew") {
+        let failed = p.renewals_failing.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+        let res = if failed { axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response() } else { next.run(req).await };
+        p.renewals.lock().unwrap().push((now_ms(), res.status().as_u16()));
+        return res;
+    }
+    let ends_in = p.lease_ends_in.load(Ordering::SeqCst);
+    let res = next.run(req).await;
+    if !read || ends_in == 0 {
+        return res;
+    }
+    let (mut parts, body) = res.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return axum::response::Response::from_parts(parts, axum::body::Body::from(bytes)) };
+    if let Some(ends) = v["lease_ends"].as_object_mut() {
+        let end = now_ms() + ends_in as i64;
+        ends.values_mut().for_each(|e| *e = end.into());
+        p.lease_ends.lock().unwrap().push(end);
+    }
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    axum::response::Response::from_parts(parts, axum::body::Body::from(serde_json::to_vec(&v).unwrap()))
 }
 
 /// The workspace, secrets and access routers on a local port, with the project `shop`.
@@ -2000,4 +2032,49 @@ async fn roll_run_watch_revokes_the_leases_a_restart_replaced_and_its_last_at_th
     let status = tokio::time::timeout(Duration::from_secs(10), roll.wait()).await.expect("roll exits with its command").unwrap();
     assert_eq!(status.code(), Some(0));
     assert_eq!(live(), 0, "the last credential's lease ends with the command");
+}
+
+/// `roll run --watch` renews a lease at two thirds of the life the answer says it has left, and a
+/// renewal that fails is tried again soon, before the lease ends, not at the next 10-minute tick.
+#[cfg(unix)]
+#[tokio::test]
+async fn roll_run_watch_renews_before_the_end_after_a_failed_renewal() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    let s = start().await;
+    let prj = s.projects.list(roll_workspace::Scope::All).unwrap().into_iter().find(|p| p.name == "shop").unwrap().id;
+    let http = reqwest::Client::new();
+    let placed = http.put(format!("{}/v1/workspace/projects/{prj}/resources/bucket/k1", s.api)).json(&serde_json::json!({ "x": 0, "y": 0 })).send().await.unwrap();
+    assert!(placed.status().is_success(), "{}", placed.text().await.unwrap());
+    let link = serde_json::json!({ "link": { "kind": "bucket", "ref": "k1", "field": "secret", "mode": "dynamic" } });
+    let linked = http.put(format!("{}/v1/secrets/projects/{prj}/environments/production/secrets/API_KEY", s.api)).json(&link).send().await.unwrap();
+    assert!(linked.status().is_success(), "{}", linked.text().await.unwrap());
+    // The lease ends 9 s after the read (as the answer says): renewed at 6 s, which fails once.
+    s.polls.lease_ends_in.store(9000, Ordering::SeqCst);
+    s.polls.renewals_failing.store(1, Ordering::SeqCst);
+    let mut roll = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll"))
+        .args(["run", "-p", "shop", "-e", "production", "--watch", "--interval", "1", "--no-mask", "--", "sh", "-c", "trap 'exit 0' TERM; while :; do sleep 0.05; done"])
+        .env("ROLL_API_URL", &s.api)
+        .env_remove("ROLL_TOKEN")
+        .env_remove("ROLL_ADMIN_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let begun = std::time::Instant::now();
+    while s.polls.renewals.lock().unwrap().len() < 2 {
+        assert!(begun.elapsed() < Duration::from_secs(30), "renewals: {:?}", s.polls.renewals.lock().unwrap());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let end = s.polls.lease_ends.lock().unwrap()[0];
+    let renewals = s.polls.renewals.lock().unwrap().clone();
+    assert_eq!(renewals.iter().map(|r| r.1).collect::<Vec<_>>(), [503, 200]);
+    assert!(renewals[0].0 >= end - 9000 + 5000, "renewed at two thirds of its life, not at once: {renewals:?}, ending {end}");
+    assert!(renewals[1].0 < end, "tried again before the lease ended: {renewals:?}, ending {end}");
+    // SAFETY: kill(2) on the roll process this test started.
+    unsafe { libc::kill(roll.id().unwrap() as libc::pid_t, libc::SIGTERM) };
+    let status = tokio::time::timeout(Duration::from_secs(10), roll.wait()).await.expect("roll exits with its command").unwrap();
+    assert_eq!(status.code(), Some(0));
 }

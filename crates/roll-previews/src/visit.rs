@@ -714,7 +714,7 @@ mod tests {
         let (id, other) = (previews[0].clone(), previews[1].clone());
         let cfg = RuntimeConfig { domain: "preview.test".into(), dashboard: Some("https://roll.test".into()), ..Default::default() };
         let rt = Runtime::new(cfg, Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store.clone());
-        let engine = Engine::new(crate::engine::Config { domain: "preview.test".into(), ..Default::default() }, store.clone(), ws, Arc::new(NoCode::default()), Vec::new(), rt.clone(), Arc::new(NoSecrets), Box::new(|| false));
+        let engine = Engine::new(crate::engine::Config { domain: "preview.test".into(), web_url: Some("https://roll.test".into()), ..Default::default() }, store.clone(), ws, Arc::new(NoCode::default()), Vec::new(), rt.clone(), Arc::new(NoSecrets), Box::new(|| false));
         rt.attach(&engine);
         let app = crate::api::router(engine.clone()).layer(axum::middleware::from_fn_with_state(rt.clone(), crate::runtime::route));
         Pair { _dir: dir, db, store, engine, app, id, other, rt }
@@ -1049,13 +1049,15 @@ mod tests {
         assert!(status == 404 && !body.contains("Pay now"), "{status} {body}");
     }
 
-    /// A kept session carries its timeline: the page's errors as its recorder heard them, each a
-    /// line as a note's is (one line, 200 characters, the preview's secrets masked), the last 20;
-    /// and Ada's own failed or slow requests through roll from the time it covers, each a note's
-    /// request line with its path masked as a note's is, at most 50, in time with the replay.
-    /// Never a request the page claims, nor her quick ones, earlier ones or anyone else's.
+    /// A kept session carries its timeline: the page's errors and its console's errors and
+    /// warnings as its recorder heard them, each a line as a note's is (one line, 200 characters,
+    /// the preview's secrets masked), the last 20 errors and 50 console lines; where its page went,
+    /// masked too; and Ada's every request through roll sent in the time it covers, a waterfall
+    /// on the replay's clock at when each was sent, each a note's request line with its path
+    /// masked as a note's is, within the bytes a session adds, the failed and slow ones kept first.
+    /// Never a request the page claims, an earlier one or anyone else's, nor a `console.log`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_kept_session_carries_its_errors_and_requests_cleaned_and_capped() {
+    async fn a_kept_session_carries_its_console_and_waterfall_cleaned_and_capped() {
         let p = pair();
         let cookie = ada_on_team(&p, true).await;
         p.store
@@ -1067,17 +1069,21 @@ mod tests {
         let (ada, bob) = ("aaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbb");
         let now = p.store.now_ms().unwrap();
         let line = |ago: i64, path: &str, status: u16, ms: u64| crate::RequestLine { at: now - ago, service: "web".into(), method: "POST".into(), path: path.into(), status, ms, trace: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()) };
-        // The session covers the last 4 s: 60 failed requests in it, a slow one, a quick one,
-        // one from before it, and Bob's.
+        // The session covers the last 4 s: one from before it, 250 quick ones with long paths (more
+        // than a session's bytes hold), 10 failed ones among them, a slow one, and Bob's.
         p.rt.log_request(&p.id, line(10_000, "/api/before", 500, 15), ada);
-        for i in 0..60 {
-            p.rt.log_request(&p.id, line(3_000 - i * 10, &format!("/api/pay/{i}"), 502, 20), ada);
+        for i in 0..250 {
+            let failed = i % 25 == 0;
+            p.rt.log_request(&p.id, line(3_500 - i * 10, &format!("/api/item/{i}/{}", "x".repeat(200)), if failed { 502 } else { 200 }, 20), ada);
         }
-        p.rt.log_request(&p.id, line(2_000, "/api/slow/sk_live_hidden", 200, 1_500), ada);
-        p.rt.log_request(&p.id, line(1_000, "/api/quick", 200, 15), ada);
+        p.rt.log_request(&p.id, line(1_000, "/api/slow/sk_live_hidden", 200, 1_500), ada);
         p.rt.log_request(&p.id, line(1_000, "/api/bobs", 500, 15), bob);
         let mut events = vec![serde_json::json!({ "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [{ "i": 1, "p": 0, "n": "html" }, { "i": 2, "p": 1, "n": "body" }] })];
+        events.push(serde_json::json!({ "k": "nav", "t": 0, "path": "/orders/sk_live_hidden?q=in_the_query" }));
         events.extend((0..25).map(|i| serde_json::json!({ "k": "error", "t": 100 + i, "m": format!("TypeError:\n   boom {i} {}", "é".repeat(300)) })));
+        events.extend((0..60).map(|i| serde_json::json!({ "k": "console", "t": 200 + i, "l": if i % 2 == 0 { "error" } else { "warn" }, "m": format!("Payment\n  retry {i} {}", "é".repeat(300)) })));
+        events.push(serde_json::json!({ "k": "console", "t": 3_400, "l": "warn", "m": "key sk_live_hidden expired" }));
+        events.push(serde_json::json!({ "k": "console", "t": 3_450, "l": "log", "m": "just a log" }));
         events.push(serde_json::json!({ "k": "error", "t": 3_500, "m": "fetch failed with sk_live_hidden" }));
         events.push(serde_json::json!({ "k": "req", "t": 500, "method": "GET", "path": "/api/forged", "status": 500, "ms": 1 }));
         let body = serde_json::json!({ "v": 1, "path": "/checkout", "at": 4000, "events": events }).to_string();
@@ -1087,29 +1093,132 @@ mod tests {
         let session = serde_json::from_str::<serde_json::Value>(&body).unwrap()["session"].as_str().unwrap().to_string();
         let (status, _, body) = call(&p.app, as_person(Request::get(format!("/v1/previews/{}/sessions/{session}", p.id)).body(axum::body::Body::empty()).unwrap(), "ada")).await;
         assert_eq!(status, 200, "{body}");
-        assert!(!body.contains("sk_live_hidden") && !body.contains("4bf92f35"), "masked, and no trace kept: {body}");
+        assert!(!body.contains("sk_live_hidden") && !body.contains("4bf92f35") && !body.contains("in_the_query"), "masked, and no trace or query kept: {body}");
         let got: serde_json::Value = serde_json::from_str(&body).unwrap();
         let events = got["recording"]["events"].as_array().unwrap();
         let of = |k: &str| events.iter().filter(|e| e["k"] == k).collect::<Vec<_>>();
+        let one_line = |m: &str| m.chars().count() <= 200 && !m.contains('\n') && !m.contains("  ");
         let errors = of("error");
         assert_eq!(errors.len(), crate::recording::LOG_ERRORS, "the last 20 errors");
-        assert!(errors.iter().all(|e| { let m = e["m"].as_str().unwrap(); m.chars().count() <= 200 && !m.contains('\n') && !m.contains("  ") }), "each a note's line: {errors:?}");
+        assert!(errors.iter().all(|e| one_line(e["m"].as_str().unwrap())), "each a note's line: {errors:?}");
         assert_eq!(errors.last().unwrap()["m"], "fetch failed with ***", "its words masked as a note's");
+        let console = of("console");
+        assert_eq!(console.len(), crate::recording::LOG_CONSOLE, "the last 50 console lines, never a log: {console:?}");
+        assert!(console.iter().all(|e| one_line(e["m"].as_str().unwrap()) && (e["l"] == "error" || e["l"] == "warn")), "{console:?}");
+        assert_eq!(console.last().unwrap()["m"], "key *** expired", "its words masked as a note's");
+        assert_eq!(of("nav")[0]["path"], "/orders/***", "where it went, masked, without its query");
         let requests = of("req");
-        assert_eq!(requests.len(), crate::notes::NOTE_REQUESTS, "as many as a note carries");
+        let bytes: usize = requests.iter().map(|r| r.to_string().len() + 1).sum();
+        assert!(requests.len() < 250 && bytes <= crate::recording::LOG_BYTES, "within the bytes a session adds: {} requests, {bytes} bytes", requests.len());
+        assert!(requests.len() > 100, "the waterfall holds the quick ones too: {}", requests.len());
         let paths: Vec<&str> = requests.iter().map(|r| r["path"].as_str().unwrap()).collect();
-        assert!(paths.contains(&"/api/slow/***") && paths.contains(&"/api/pay/59") && !paths.contains(&"/api/pay/0"), "the slow one and the newest failed ones: {paths:?}");
-        for gone in ["/api/forged", "/api/quick", "/api/before", "/api/bobs"] {
+        assert_eq!(requests.iter().filter(|r| r["status"] == 502).count(), 10, "every failed one kept first: {paths:?}");
+        assert!(paths.contains(&"/api/slow/***"), "the slow one, masked: {paths:?}");
+        for gone in ["/api/forged", "/api/before", "/api/bobs"] {
             assert!(!paths.contains(&gone), "{gone}: {paths:?}");
         }
         let at = |e: &serde_json::Value| e["t"].as_u64().unwrap();
-        assert!(requests.iter().all(|r| (900..=2_100).contains(&at(r))), "on the replay's clock: {requests:?}");
+        let slow = requests.iter().find(|r| r["path"] == "/api/slow/***").unwrap();
+        assert!((1_400..=1_600).contains(&at(slow)), "on the replay's clock at when it was sent: {slow}");
         assert!(events.windows(2).all(|w| at(&w[0]) <= at(&w[1])), "in time with the replay");
-        // Its list says what the timeline holds.
-        let (_, _, body) = call(&p.app, as_person(Request::get(format!("/v1/previews/projects/{}/sessions", p.store.row(&p.id).unwrap().project_id)).body(axum::body::Body::empty()).unwrap(), "ada")).await;
+        // Its list says what the timeline holds, and searches its requests' paths.
+        let project = p.store.row(&p.id).unwrap().project_id;
+        let (_, _, body) = call(&p.app, as_person(Request::get(format!("/v1/previews/projects/{project}/sessions?q=API/SLOW")).body(axum::body::Body::empty()).unwrap(), "ada")).await;
         let listed: serde_json::Value = serde_json::from_str(&body).unwrap();
         let s = &listed["sessions"][0];
-        assert!(s["id"] == session.as_str() && s["errors"] == 20 && s["requests"] == 50 && s["error"].as_str().is_some_and(|e| e.starts_with("TypeError: boom 6 ")), "{s}");
+        assert!(s["id"] == session.as_str() && s["errors"] == 20 && s["console"] == 50 && s["requests"] == requests.len() && s["error"].as_str().is_some_and(|e| e.starts_with("TypeError: boom 6 ")), "{listed}");
+    }
+
+    /// What people did, as a project's list filters its sessions (PostHog's event filters): those
+    /// where its person clicked an element, visited a page, met an error or had a request answered
+    /// with a status at least so high, and one thing then another, each read from the session's
+    /// sealed summary and never its recording (these sessions' recordings aren't recordings at
+    /// all); a session kept before summaries had them still lists, and matches no such filter.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_projects_sessions_filter_by_what_people_did_without_opening_recordings() {
+        let p = pair();
+        ada_on_team(&p, true).await;
+        let project = p.store.row(&p.id).unwrap().project_id;
+        let now = p.store.now_ms().unwrap();
+        // A summary as roll makes it from a page's recording and Ada's requests (`(sent ms ago, status)`).
+        let rec = |events: serde_json::Value, requests: &[(i64, u16)]| {
+            let json = crate::recording::clean(serde_json::json!({ "v": 1, "path": "/", "at": 5000, "events": events }).to_string().as_bytes(), None, false).unwrap();
+            let lines: Vec<_> = requests.iter().map(|&(ago, status)| crate::RequestLine { at: -ago, service: "web".into(), method: "GET".into(), path: "/api".into(), status, ms: 0, trace: None }).collect();
+            crate::recording::log_summary(&crate::recording::session_log(&json, Some(&[][..]), &lines, 0))
+        };
+        let snap = serde_json::json!({ "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [] });
+        // On /checkout, a 404, clicked #pay, then an error.
+        let paid = rec(serde_json::json!([snap, { "k": "nav", "t": 0, "path": "/checkout" }, { "k": "click", "t": 1000, "x": 1, "y": 1, "sel": "#pay" }, { "k": "error", "t": 2000, "m": "boom" }]), &[(3500, 404)]);
+        // An error first, then to /checkout.
+        let broke = rec(serde_json::json!([snap, { "k": "error", "t": 500, "m": "boom" }, { "k": "nav", "t": 1500, "path": "/checkout" }]), &[]);
+        // A 503 on /home.
+        let down = rec(serde_json::json!([snap, { "k": "nav", "t": 0, "path": "/home" }]), &[(4900, 503)]);
+        let mut ids = std::collections::HashMap::new();
+        for (n, (name, log)) in [("paid", paid), ("broke", broke), ("down", down), ("old", crate::recording::LogSummary::default())].into_iter().enumerate() {
+            let k = crate::store::NewSession { preview: &p.id, project: &project, user: "usr_ada", handle: "ada", service: "web", path: "/", why: &["error"], ms: 4000, log: &log };
+            let id = p.store.keep_session(&k, r#"{"v":1}"#).unwrap().unwrap();
+            p.store.kept_at(&p.id, &id, now - 1000 * (n as i64 + 1));
+            ids.insert(id, name);
+        }
+        let list = |query: &str| {
+            let (app, project, ids, query) = (p.app.clone(), project.clone(), ids.clone(), query.to_string());
+            async move {
+                let (status, _, body) = call(&app, as_person(Request::get(format!("/v1/previews/projects/{project}/sessions{query}")).body(axum::body::Body::empty()).unwrap(), "ada")).await;
+                if status != 200 {
+                    return Err(status);
+                }
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                Ok(v["sessions"].as_array().unwrap().iter().map(|s| ids[s["id"].as_str().unwrap()]).collect::<Vec<_>>())
+            }
+        };
+        assert_eq!(list("").await, Ok(vec!["paid", "broke", "down", "old"]));
+        assert_eq!(list("?did=click:%23pay").await, Ok(vec!["paid"]));
+        assert_eq!(list("?did=visit:/checkout").await, Ok(vec!["paid", "broke"]));
+        assert_eq!(list("?did=error").await, Ok(vec!["paid", "broke"]));
+        assert_eq!(list("?did=status:500").await, Ok(vec!["down"]));
+        assert_eq!(list("?did=status:400").await, Ok(vec!["paid", "down"]));
+        assert_eq!(list("?did=visit:/checkout&then=error").await, Ok(vec!["paid"]), "visited, then errored");
+        assert_eq!(list("?did=error&then=visit:/checkout").await, Ok(vec!["broke"]), "errored, then visited");
+        assert_eq!(list("?did=click:%23pay&then=status:500").await, Ok(vec![]));
+        assert_eq!(list("?did=click:not%20a%20selector%7B").await, Err(400));
+        assert_eq!(list("?then=error").await, Err(400), "then needs a did");
+    }
+
+    /// A kept session's link (`link`): roll's dashboard's previews page naming the session and
+    /// its preview, at its first error's moment in a project's list (none in a preview's own); and
+    /// what it opens, the session's recording, is there for whoever reads the preview's notes and
+    /// a 404 for anyone else.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sessions_link_opens_at_its_moment_for_note_readers_only() {
+        let p = pair();
+        let cookie = ada_on_team(&p, true).await;
+        let page = serde_json::json!({ "v": 1, "path": "/checkout", "at": 4000, "events": [
+            { "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [{ "i": 1, "p": 0, "n": "html" }] },
+            { "k": "error", "t": 1500, "m": "TypeError: boom" },
+        ] });
+        let send = Request::post(format!("{}?why=error", crate::runtime::SESSION_PATH)).header(header::HOST, SESSION_HOST).header(header::ORIGIN, format!("http://{SESSION_HOST}")).header(header::COOKIE, &cookie).body(axum::body::Body::from(page.to_string())).unwrap();
+        let (status, _, body) = call(&p.app, send).await;
+        assert_eq!(status, 201, "{body}");
+        let session = serde_json::from_str::<serde_json::Value>(&body).unwrap()["session"].as_str().unwrap().to_string();
+        let project = p.store.row(&p.id).unwrap().project_id;
+        let get = |path: String, who: &str| call(&p.app, as_person(Request::get(path).body(axum::body::Body::empty()).unwrap(), who));
+        let (_, _, body) = get(format!("/v1/previews/projects/{project}/sessions"), "ada").await;
+        let listed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let link = listed["sessions"][0]["link"].as_str().unwrap().to_string();
+        assert_eq!(link, format!("https://roll.test/app/projects/{project}/previews?session={session}&of={}&at=1500", p.id), "at its first error");
+        let (_, _, body) = get(format!("/v1/previews/{}/sessions", p.id), "ada").await;
+        let own: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(own["sessions"][0]["link"], format!("https://roll.test/app/projects/{project}/previews?session={session}&of={}", p.id));
+        // What the link opens: the session, by its preview, as the dashboard reads it.
+        let url = url::Url::parse(&link).unwrap();
+        let q: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        let opens = format!("/v1/previews/{}/sessions/{}", q["of"], q["session"]);
+        let (status, _, body) = get(opens.clone(), "ada").await;
+        assert!(status == 200 && body.contains("TypeError: boom"), "{status} {body}");
+        let (status, _, body) = get(opens, "bob").await;
+        assert!(status == 404 && !body.contains("TypeError"), "{status} {body}");
+        let (_, _, body) = get(format!("/v1/previews/projects/{project}/sessions"), "bob").await;
+        assert!(!body.contains(&session), "nobody else is handed the link: {body}");
     }
 
     /// A project's sessions in one list (`GET /v1/previews/projects/{project}/sessions`): those
@@ -1124,7 +1233,7 @@ mod tests {
         let project = p.store.row(&p.id).unwrap().project_id;
         let now = p.store.now_ms().unwrap();
         let keep = |preview: &str, handle: &str, path: &str, why: &[&str], error: Option<&str>, ago: i64| {
-            let log = crate::recording::LogSummary { errors: error.map(str::to_string).into_iter().collect(), requests: 2 };
+            let log = crate::recording::LogSummary { errors: error.map(str::to_string).into_iter().collect(), requests: 2, ..Default::default() };
             let k = crate::store::NewSession { preview, project: &project, user: &format!("usr_{handle}"), handle, service: "web", path, why, ms: 4000, log: &log };
             let id = p.store.keep_session(&k, r#"{"v":1}"#).unwrap().unwrap();
             p.store.kept_at(preview, &id, now - ago);
@@ -1191,17 +1300,18 @@ mod tests {
         let project = p.store.row(&p.id).unwrap().project_id;
         let now = p.store.now_ms().unwrap();
         let keep = |preview: &str, path: &str, ago: i64| {
-            let log = crate::recording::LogSummary { errors: vec!["TypeError: boom".into()], requests: 0 };
+            let log = crate::recording::LogSummary { errors: vec!["TypeError: boom".into()], ..Default::default() };
             let k = crate::store::NewSession { preview, project: &project, user: "usr_ada", handle: "ada", service: "web", path, why: &["error"], ms: 4000, log: &log };
             let id = p.store.keep_session(&k, r#"{"v":1}"#).unwrap().unwrap();
             p.store.kept_at(preview, &id, now - ago);
             id
         };
         let needle = keep(&p.id, "/needle", 100_000);
-        // Newer than it, more than a page reads: other previews' (nobody here reads them).
+        // Newer than it, more than a page reads: other previews' of the project, which Ada reads.
         let scanned = crate::engine::SESSIONS_SCANNED;
+        let others = more_previews(&p, (scanned + 20).div_ceil(crate::recording::SESSIONS_KEPT));
         for i in 0..scanned + 20 {
-            keep(&format!("pv_elsewhere{}", i / crate::recording::SESSIONS_KEPT), "/haystack", 1_000 + i as i64);
+            keep(&others[i / crate::recording::SESSIONS_KEPT], "/haystack", 1_000 + i as i64);
         }
         let list = |query: String| {
             let app = p.app.clone();
@@ -1216,6 +1326,82 @@ mod tests {
         assert!(first["sessions"].as_array().unwrap().is_empty() && first["next"].is_string(), "the first page stops where it got to: {first}");
         let rest = list(format!("?q=needle&after={}", first["next"].as_str().unwrap())).await;
         assert!(rest["sessions"][0]["id"] == needle.as_str() && rest["next"].is_null(), "{rest}");
+    }
+
+    /// `n` more previews of `p`'s project (changes 10 on), ready: their ids.
+    fn more_previews(p: &Pair, n: usize) -> Vec<String> {
+        let row = p.store.row(&p.id).unwrap();
+        (0..n)
+            .map(|i| {
+                let new = crate::store::New {
+                    project_id: row.project_id.clone(),
+                    key: format!("pr{}", 10 + i),
+                    project_name: "shop".into(),
+                    repo: "acme/web".into(),
+                    change_id: Some(format!("chg_{}", 10 + i)),
+                    branch: None,
+                    number: Some(10 + i as i64),
+                    title: "t".into(),
+                    github_pr: Some(10 + i as i64),
+                    head: "cs_1".into(),
+                    trusted: true,
+                    state: crate::State::Ready,
+                    expires_at: None,
+                    created_by: "roll".into(),
+                };
+                p.store.create(&new).unwrap().0.id
+            })
+            .collect()
+    }
+
+    /// A grant that reads one of the project's previews lists only that preview's sessions: a page
+    /// of them never holds another's, nor a `next` past what it reads, however many newer sessions
+    /// the project's other previews keep; and asked for one preview (`?preview=`), a quiet one's
+    /// older sessions are found past a busy one's, whoever asks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_grant_on_one_preview_never_pages_through_anothers_sessions() {
+        let p = pair();
+        ada_on_team(&p, true).await;
+        let project = p.store.row(&p.id).unwrap().project_id;
+        let now = p.store.now_ms().unwrap();
+        let keep = |preview: &str, path: &str, ago: i64| {
+            let log = crate::recording::LogSummary { errors: vec!["TypeError: boom".into()], ..Default::default() };
+            let k = crate::store::NewSession { preview, project: &project, user: "usr_ada", handle: "ada", service: "web", path, why: &["error"], ms: 4000, log: &log };
+            let id = p.store.keep_session(&k, r#"{"v":1}"#).unwrap().unwrap();
+            p.store.kept_at(preview, &id, now - ago);
+            id
+        };
+        // The quiet preview's one session, older than more than a page reads of busy ones'.
+        let quiet = keep(&p.id, "/quiet", 100_000);
+        let scanned = crate::engine::SESSIONS_SCANNED;
+        let busy = more_previews(&p, (scanned + 20).div_ceil(crate::recording::SESSIONS_KEPT));
+        for i in 0..scanned + 20 {
+            keep(&busy[i / crate::recording::SESSIONS_KEPT], "/busy", 1_000 + i as i64);
+        }
+        let list = |query: String, only: Option<String>| {
+            let app = p.app.clone();
+            let project = project.clone();
+            async move {
+                let mut req = as_person(Request::get(format!("/v1/previews/projects/{project}/sessions{query}")).body(axum::body::Body::empty()).unwrap(), "ada");
+                if let Some(only) = only {
+                    req.extensions_mut().insert(roll_auth::Reach(Arc::new(move |id: &str, _| id == only)));
+                }
+                let (status, _, body) = call(&app, req).await;
+                assert_eq!(status, 200, "{body}");
+                serde_json::from_str::<serde_json::Value>(&body).unwrap()
+            }
+        };
+        // A grant on the quiet preview: its session at once, nothing else, no page after it, for a
+        // search and a filter alike.
+        for query in ["", "?q=busy", "?by=ada", "?path=/busy", "?why=error"] {
+            let page = list(query.into(), Some(p.id.clone())).await;
+            let ids: Vec<&str> = page["sessions"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
+            let want: Vec<&str> = if query.contains("busy") { vec![] } else { vec![quiet.as_str()] };
+            assert!(ids == want && page["next"].is_null(), "{query}: {page}");
+        }
+        // Ada reads them all: asked for the quiet preview, its session is on the first page.
+        let page = list(format!("?preview={}", p.id), None).await;
+        assert!(page["sessions"][0]["id"] == quiet.as_str() && page["sessions"].as_array().unwrap().len() == 1 && page["next"].is_null(), "{page}");
     }
 
     /// A note's session replay: the page's recording comes in with the note from the page's own
@@ -1276,7 +1462,7 @@ mod tests {
         // script is told not to record.
         let script = |cookie: String| send(Request::get("/__roll/feedback.js").header(header::HOST, host).header(header::COOKIE, cookie).body(axum::body::Body::empty()).unwrap());
         assert_eq!(upload(&own, recording.clone()).await, (200, false, "{}".to_string()));
-        assert!(script(cookie(&id)).await.2.contains("recorder = null(host, CANVAS)"));
+        assert!(script(cookie(&id)).await.2.contains("recorder = null(host, CANVAS, !!SESSIONS)"));
         let _ = store.sealer.set(Arc::new(Hex));
         assert!(script(cookie(&id)).await.2.contains("new MutationObserver"));
         // From the page's own origin only, read no further than its cap, and only a recording.

@@ -1386,6 +1386,8 @@ const PG: &[&str] = &["id"];
 /// A judgment list's index is `roll-judgments-<name>` (search-control's `judgments::index_name`).
 const JUDGMENTS: &str = "roll-judgments-";
 const REPO: &[&str] = &["owner", "repo"];
+/// A roll packages package: its owner and its (decoded) name.
+const PACKAGE: &[&str] = &["owner", "name"];
 
 static ROWS: &[Row] = &[
     // ── access (this crate) ──
@@ -1559,6 +1561,9 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/orgs/{org}", "workspace", ADMIN, one(&["org"], "org")),
     row("DELETE", "/v1/orgs/{org}", "workspace", D, one(&["org"], "org")),
     row("GET", "/v1/orgs/{org}/members", "workspace", R, one(&["org"], "org")),
+    // A member's own, whatever their role (a member only reads the org): showing the membership on
+    // their public profile, and leaving.
+    row("PATCH", "/v1/orgs/{org}/members/me", "workspace", R, one(&["org"], "org")),
     row("DELETE", "/v1/orgs/{org}/members/me", "workspace", R, one(&["org"], "org")),
     row("PATCH", "/v1/orgs/{org}/members/{user}", "workspace", ADMIN, one(&["org"], "org")),
     row("DELETE", "/v1/orgs/{org}/members/{user}", "workspace", ADMIN, one(&["org"], "org")),
@@ -1658,6 +1663,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/streams/{s}/topics", "streams", R, one(&["s"], "stream")),
     row("POST", "/v1/streams/{s}/topics", "streams", W, one(&["s"], "stream")),
     row("GET", "/v1/streams/{s}/topics/{t}", "streams", R, one(&["s"], "stream")),
+    row("GET", "/v1/streams/{s}/topics/{t}/offsets", "streams", R, one(&["s"], "stream")),
     row("PATCH", "/v1/streams/{s}/topics/{t}", "streams", Act::Body(topic_change_action), one(&["s"], "stream")),
     row("DELETE", "/v1/streams/{s}/topics/{t}", "streams", D, one(&["s"], "stream")),
     row("GET", "/v1/streams/{s}/groups", "streams", R, one(&["s"], "stream")),
@@ -2132,6 +2138,7 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/secrets/projects/{project}/cas", "secrets", ADMIN, one(&["project"], "project")),
     row("POST", "/v1/secrets/projects/{project}/cas/{id}/sign", "secrets", W, one(&["project"], "project")),
     row("PUT", "/v1/secrets/projects/{project}/cas/{id}/chain", "secrets", ADMIN, one(&["project"], "project")),
+    row("POST", "/v1/secrets/projects/{project}/cas/{id}/renew", "secrets", ADMIN, one(&["project"], "project")),
     row("GET", "/v1/secrets/projects/{project}/cas/{id}/certificates", "secrets", R, one(&["project"], "project")),
     row("POST", "/v1/secrets/projects/{project}/cas/{id}/revoke", "secrets", W, one(&["project"], "project")),
     row("DELETE", "/v1/secrets/projects/{project}/cas/{id}", "secrets", ADMIN, one(&["project"], "project")),
@@ -2227,6 +2234,8 @@ static ROWS: &[Row] = &[
     row("*", "/v1/secrets/projects/{project}/syncs", "secrets", ADMIN, one(&["project"], "project")).reveals(&["signing_secret"]),
     row("GET", "/v1/secrets/projects/{project}/syncs", "secrets", R, one(&["project"], "project")),
     row("*", "/v1/secrets/projects/{project}/syncs/", "secrets", ADMIN, one(&["project"], "project")),
+    // Editing a sync chooses where its values go, as making one does.
+    row("PUT", "/v1/secrets/projects/{project}/syncs/{id}", "secrets", ADMIN, one(&["project"], "project")),
     // The events feed (docs/secrets.md, "Events"): names, kinds and counts, never a value. Secrets
     // asks the caller's `Grant` for each event's environment (and for `environment=`'s), so a token
     // limited to some environments reads only theirs.
@@ -2746,6 +2755,25 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/code/owners/{owner}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/owners/{owner}/", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/owners/{owner}/usage", "code", R, Tgt::Product),
+    // An owner's public page (roll code shows each caller only the repos they read, and usage only
+    // when the owner shows it or the caller manages it): reads. Following is the person's own
+    // write, refused by roll code to anyone who isn't one. Pins are the owner's managers' (the
+    // prefix row's admin).
+    row("GET", "/v1/code/owners/{owner}/profile", "code", R, Tgt::Product),
+    row("GET", "/v1/code/owners/{owner}/followers", "code", R, Tgt::Product),
+    row("GET", "/v1/code/owners/{owner}/following", "code", R, Tgt::Product),
+    row("GET", "/v1/code/owners/{owner}/starred", "code", R, Tgt::Product),
+    row("PUT", "/v1/code/owners/{owner}/follow", "code", W, Tgt::Product),
+    row("DELETE", "/v1/code/owners/{owner}/follow", "code", W, Tgt::Product),
+    // An owner's public bots and what they did (docs/code/bots.md §8.4): roll code shows each
+    // caller only the bots and the repos' sessions they may see.
+    row("GET", "/v1/code/owners/{owner}/bots", "code", R, Tgt::Product),
+    // A person's Needs you across every owner: only what they may answer.
+    row("GET", "/v1/code/bots/inbox", "code", R, Tgt::Product),
+    // A person's day of goals and sessions across the owners they're in: only what they may read.
+    row("GET", "/v1/code/bots/digest", "code", R, Tgt::Product),
+    row("GET", "/v1/code/owners/{owner}/bots/{handle}", "code", R, Tgt::Product),
+    row("GET", "/v1/code/owners/{owner}/bots/{handle}/activity", "code", R, Tgt::Product),
     // What the owner's CI runs cost: spend, as their review usage (roll code asks for a manager).
     row("GET", "/v1/code/owners/{owner}/ci/usage", "code", R, Tgt::Product),
     // An owner's CI runners (machines that run its repos' code): registering one answers its
@@ -2791,8 +2819,106 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/agents/{owner}/linear", "agents", R, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/linear/", "agents", ADMIN, one(&["owner"], "owner")),
     row("PUT", "/v1/code/agents/{owner}/settings", "agents", ADMIN, one(&["owner"], "owner")),
+    // roll bots (docs/code/bots.md §9.4): reading them is read; making, changing and deleting one
+    // and choosing what it may reach are its owner's admins' (they decide what it can do).
+    row("GET", "/v1/code/agents/{owner}/bots", "agents", R, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots", "agents", ADMIN, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/{handle}", "agents", ADMIN, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}", "agents", R, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/{handle}/access", "agents", ADMIN, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/access", "agents", R, one(&["owner"], "owner")),
+    // What a bot is told (every edit a revision) and what it remembers (§7.8): reading them is
+    // read; its admins edit both. A bot adds to its own memory from a turn: write.
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/instructions", "agents", R, one(&["owner"], "owner")),
+    row("PUT", "/v1/code/agents/{owner}/bots/{handle}/instructions", "agents", ADMIN, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/instructions/{rev}", "agents", R, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/memory", "agents", R, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/memory", "agents", W, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/{handle}/memory/{id}", "agents", ADMIN, one(&["owner"], "owner")),
+    // Its audit log is its admins' (§7.7).
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/audit", "agents", ADMIN, one(&["owner"], "owner")),
+    // What a bot used this month: its members read it (no message, no transcript).
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/usage", "agents", R, one(&["owner"], "owner")),
+    // An owner's bot settings (§3): reading them is read; which credential its bots use is its
+    // admins'. A member's own plan for bots is theirs to set: write. Seats and the audit log are
+    // the admins'. Answering a request a bot made (a credential choice, a question) is write.
+    row("GET", "/v1/code/agents/{owner}/bots/settings", "agents", R, one(&["owner"], "owner")),
+    row("PUT", "/v1/code/agents/{owner}/bots/settings", "agents", ADMIN, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/me", "agents", R, one(&["owner"], "owner")),
+    row("PUT", "/v1/code/agents/{owner}/bots/me", "agents", W, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/seats", "agents", ADMIN, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/audit", "agents", ADMIN, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/options", "agents", R, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/requests/{id}/answer", "agents", W, one(&["owner"], "owner")),
+    // Stopping (§5.9): any member pulls an emergency stop (write; the route lets only an admin
+    // turn one off); pausing and resuming a bot is its admins'.
+    row("POST", "/v1/code/agents/{owner}/bots/estop", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/estop", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/pause", "agents", ADMIN, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/resume", "agents", ADMIN, one(&["owner"], "owner")),
+    // Scheduled asks (§5.1): its members read them; setting one up, changing, removing and running
+    // one now are its admins' (each run acts within its maker's rights, checked when it runs).
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/schedules", "agents", R, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/{handle}/schedules", "agents", ADMIN, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/{handle}/schedules/{id}", "agents", ADMIN, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/schedules/{id}/run", "agents", ADMIN, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/sessions", "agents", R, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}", "agents", R, one(&["owner"], "owner")),
+    // Asking a bot for work, steering and stopping it are write (its turn runs at no more than
+    // the asker's rights, §4.1); `report` is a turn's own token ending its turn.
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/messages", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/stop", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/report", "agents", W, one(&["owner"], "owner")),
+    // A person's chat with a bot (§2.1): reading it is read; saying something, stopping it,
+    // starting it fresh and marking it read are write. Only the caller's own chat is reached.
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/chat", "agents", R, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/chat", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/chat/stop", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/chat/fresh", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/chat/read", "agents", W, one(&["owner"], "owner")),
+    // Bots talking to each other (§5.10): only a bot's own turn sends or reads its messages (a
+    // grant's caller is a person, refused by the route), and sending is write.
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/exchanges", "agents", R, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/exchanges", "agents", W, one(&["owner"], "owner")),
+    // Undoing what a bot's turn changed (§4.4): the person it worked for, or the owner's admins,
+    // as the route decides; a grant needs write.
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo", "agents", W, one(&["owner"], "owner")),
+    // An org's pool (§6.3): reading it is read, setting it up, changing and removing it its
+    // admins'. A member adds and tunes their own account (write); the sign-in's poll is write
+    // too, because its answer is what files the account. Nothing here answers a credential: a
+    // sign-in stays inside the pool's host.
+    row("GET", "/v1/code/agents/{owner}/bots/pool", "agents", R, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/pool", "agents", ADMIN, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/pool/signins", "agents", W, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/pool/signins/{id}", "agents", W, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/pool/signins/{id}/finish", "agents", W, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/pool/accounts/{id}", "agents", W, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/automations/{id}/secrets/{name}", "agents", ADMIN, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/automations/{id}/webhook/secret", "agents", REVEAL, one(&["owner"], "owner")),
+    // roll packages (docs/packages/http-api.md, "Access catalogue"): a package by its full name,
+    // `{owner}` and the decoded `{name}` joined (`acme/shop/web`). The registry's token exchange
+    // answers only what the presented credential could already do; the registry itself asks
+    // `Grant::allows` for the package each path names, with the registry's action.
+    row("GET", "/v2/token", "packages", R, Tgt::AnyGrant),
+    row("POST", "/v2/token", "packages", R, Tgt::AnyGrant),
+    row("*", "/v2/", "packages", M, Tgt::AnyGrant),
+    row("GET", "/v1/packages", "packages", R, Tgt::AnyGrant),
+    row("GET", "/v1/packages/owners/{owner}", "packages", R, Tgt::Product),
+    row("GET", "/v1/packages/owners/{owner}/packages", "packages", R, list("full_name")),
+    row("GET", "/v1/packages/owners/{owner}/usage", "packages", ADMIN, Tgt::Product),
+    row("GET", "/v1/packages/owners/{owner}/packages/{name}", "packages", R, one(PACKAGE, "package")),
+    row("PATCH", "/v1/packages/owners/{owner}/packages/{name}", "packages", ADMIN, one(PACKAGE, "package")),
+    row("PUT", "/v1/packages/owners/{owner}/packages/{name}/retention", "packages", ADMIN, one(PACKAGE, "package")),
+    row("DELETE", "/v1/packages/owners/{owner}/packages/{name}", "packages", D, one(PACKAGE, "package")),
+    row("POST", "/v1/packages/owners/{owner}/packages/{name}/restore", "packages", ADMIN, one(PACKAGE, "package")),
+    row("GET", "/v1/packages/owners/{owner}/packages/{name}/versions", "packages", R, one(PACKAGE, "package")),
+    row("GET", "/v1/packages/owners/{owner}/packages/{name}/versions/{digest}", "packages", R, one(PACKAGE, "package")),
+    row("DELETE", "/v1/packages/owners/{owner}/packages/{name}/versions/{digest}", "packages", D, one(PACKAGE, "package")),
+    row("GET", "/v1/packages/owners/{owner}/packages/{name}/tags", "packages", R, one(PACKAGE, "package")),
+    row("DELETE", "/v1/packages/owners/{owner}/packages/{name}/tags/{tag}", "packages", W, one(PACKAGE, "package")),
+    row("GET", "/v1/packages/owners/{owner}/packages/{name}/pulls", "packages", R, one(PACKAGE, "package")),
+    row("GET", "/v1/packages/repos/{owner}/{repo}", "packages", R, list("full_name")),
 ];
 
 /// One ref update in a push, and the action it takes.
