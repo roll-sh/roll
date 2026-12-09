@@ -62,6 +62,8 @@ pub enum Issue {
     /// its name, `environment` empty): roll can't issue or revoke its keys any more.
     Expired,
     /// Its scheduled rotation fails (the database, vendor or rotator refused or didn't answer).
+    /// An encryption key's too (`key` its name, `environment` and `path` empty): it's tried again
+    /// after a backoff, the time `detail` gives.
     RotationFailing,
     /// A link to another product's resource (a database, a bucket) whose writer may no longer do
     /// what it hands out there (they left, were narrowed, or their token ended): it reads and
@@ -993,6 +995,11 @@ impl Secrets {
         }
         for (env, path, id, ca) in bindings {
             out.push(whole(found(Issue::OperatorMade, env, path, id, format!("ACME binding on CA {ca} made by the operator account: its key gets certificates whoever made it; make a new one from a person's session and revoke this one"))));
+        }
+        // Encryption keys whose scheduled rotation failed: each backs off, tried again later.
+        for (name, why, next) in self.transit_rotations_failing(project)? {
+            let detail = format!("encryption key {name}'s scheduled rotation failed: {why}; it's tried again from {}", chrono_day(next));
+            out.push(whole(found(Issue::RotationFailing, "", "", name, detail)));
         }
         let owners = required.into_iter().filter(|r| r.owner.is_some()).collect();
         let position = envs.iter().map(|e| (e.slug.clone(), e.position)).collect();
