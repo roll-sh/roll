@@ -31045,6 +31045,97 @@ part's processes each run once were not measured on PostgreSQL and are not count
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
 
+## Sorts and groupings, round 37: a HashAggregate's memory follows the states that grow (`cand/a362-30`, agent 362)
+
+`cand/a362-30`: one code commit and this section; BENCH "Sorts and groupings, round 37" has
+the table. Found writing round 35's golden: `Memory Usage: 393kB` on PostgreSQL 18.6 for a
+HashAggregate with `string_agg`, 57kB here.
+
+**What was wrong.** nodeAgg counts the aggregates' context with the hash table
+(hash_agg_check_limits at each new group, hash_agg_update_metrics at the input's end: the
+meta context, the tuples' context, and `hashcontext`'s per-tuple memory, where by-reference
+transition states live). `workmem::HashAggMem` counted such a state's first chunks when its
+group started (`paths::parallel::agg_state_chunks`) and nothing after: "what grows afterwards
+with the values isn't counted". So EXPLAIN ANALYZE read 57kB against 553kB for 8 groups of
+3,750 values under string_agg, and the like for array_agg and json_agg. The same figure
+decides when the aggregation enters spill mode, so a HashAggregate spilled at other moments
+than PostgreSQL's: with `work_mem = 64kB` and 1,000 groups of 30 rows, `string_agg(t, ',')`
+and `array_agg(id)` gave **every one of the 1,000 groups' rows in another order** than 18.6
+(the rows a group took in memory before it spilled, then its spilled ones, by batch).
+
+**What changed** (`exec/agg.rs` only). `Accum::grown` tells what a growing state holds now,
+and `feed_held` (the feed of a HashAggregate with states its memory follows, min / max's
+kept values until now) gives the table's memory each step as aset.c would take it, through
+`HashAggMem::swap` (the larger chunk taken, then the smaller freed to its size's list; a
+block of its own past the chunk limit):
+- `Grown::Room(room, state)`, a StringInfo: 24 bytes for makeStringInfo's struct and a
+  1024-byte buffer when the first value comes, then enlargeStringInfo's doubling
+  (`string_info_room`: the bytes and a NUL). string_agg's buffer has the first row's
+  delimiter in it too (the final function skips it); json_agg's has its `[`, its `, `
+  separators, and a 64-byte JsonAggState before it.
+- `Grown::Elems(n, last)`, array_agg's ArrayBuildState (initArrayResult in the aggregate's
+  context: 48 bytes, 8 Datums, 8 flags): both arrays doubled when full, and a by-reference
+  element copied with a 4-byte header (PG_DETOAST_DATUM_COPY).
+- Such a state is made when its first value comes, not at the group's start: `followed`
+  leaves these aggregates out of `agg_state_chunks_but`'s list, and a group whose values
+  are all NULL has no state, as string_agg_transfn leaves it.
+- Plain aggregates only (no DISTINCT, no ORDER BY, not a user aggregate); array_agg of
+  scalars (an array of arrays is accumArrayResultArr's).
+
+**PostgreSQL's own figure can depend on the session's history.** `SELECT k % 8,
+array_agg(id) FROM t GROUP BY 1` (8 groups of 3,750) at `work_mem = 64kB` prints 337kB in a
+session whose HashAggregates ran at 64kB from the start, and 513kB after earlier statements
+ran at 4MB (`~/.cache/a362/runs/mu4.sql` against `mu-probe.sql`). The reading of aset.c that
+fits both: AllocSetContextCreate recycles a freed context of the default sizes and updates
+only its maxBlockSize ("everything else should be OK"), so a recycled context keeps the
+allocChunkLimit it was made with. `hashcontext` is made by CreateWorkExprContext with
+maxBlockSize = work_mem / 16 (at least 8 kB): made new at 64kB its chunk limit is 1 kB, so
+the array's 2, 4 and 8 kB steps are blocks of their own, freed as it grows; recycled from a
+4MB statement the limit is 8 kB and those steps stay in the context's blocks, an 8 kB chunk
+in a 16 kB block. Not read in the source here: inferred from the two figures and the code as
+remembered. The engine keeps the new-context rule (`HashAggMem::new`'s `tval_limit`), which
+every earlier golden was recorded against. It shows only below `work_mem = 1MB` (at 1MB and
+up both limits are 8 kB) and for states with chunks between the two limits; the golden
+stays outside that.
+
+**Checks.** Golden `a362_agg_grown`, recorded from PostgreSQL 18.6: 33 EXPLAIN ANALYZE
+statements (8, 64 and 1,000 groups; text, bytea, numeric and float elements, NULLs; two
+growing states in one grouping; a string_agg buffer one byte under and over a doubling by
+its first delimiter, a json_agg one by its separators, json_agg's struct at a block's edge; work_mem 4MB, 1MB with 9 batches,
+64kB with 21 batches), every `Batches / Memory Usage / Disk Usage` line as 18.6 prints it,
+and a spilled grouping's rows by group (md5 of each group's string and array, the grouping
+planned by itself). Unit test `a_string_infos_room_doubles_from_1024`. Checked quick-check on `6666cd0f54` (the code with the golden's
+first 31 statements, on origin `50fa100ecc`), compiled in its own run (933 s): all ok (458
+tests in 10 binaries, the same under `verify-checked`, regress 51148/51150 with none newly
+differing, isolation 1647/1648, pg_dump 14609). The golden then grew by two statements for
+a mutant that passed it; it was recorded again and passes, the code unchanged. Mutants, each
+failing the golden: a string_agg buffer that never grows; the first delimiter not counted;
+json_agg's separators not counted; its struct not counted; a by-reference array element not
+copied; the array's flags not doubled with its Datums; the growing states counted at a
+group's start as well; a smaller buffer not given back when it doubles. The struct one
+passed the golden as first written: with 1,000 groups its 72 kB fall inside the blocks the
+context has anyway. A sweep of group counts on the mutant found where they don't (700
+groups of one item: 1089kB on 18.6, 833kB without the struct), and that statement is in.
+
+**Measured** (BENCH; plain dist b41 = `cand/a362-29`'s tip against n41). A step of a
+state's growth is one comparison a row and a few chunk moves a doubling: hashed groupings
+over 1M rows with string_agg +0.06%, with array_agg -0.16%, with max(text) -0.02%; the
+100,000 groups, text groups, count(DISTINCT) and the int sort 0.00% to -0.01%; TPC-H SF1's
+22 65.357 -> 65.371 G (+0.02%) with every hash equal.
+
+**Left.**
+- The same spilling grouping directly under an outer aggregate (`SELECT count(*),
+  md5(string_agg(.. ORDER BY k)) FROM (SELECT k, string_agg(t, ',') .. GROUP BY 1) g` at
+  64kB) still gives each group's rows in scan order where 18.6 gives the spilled order (at
+  1MB both agree): the inner grouping doesn't run the spill model in that shape.
+- jsonb_agg's state (a JsonbParseState: 2089kB on 18.6 against 113kB for 8 groups of 3,750
+  integers), json_object_agg's, and array_agg of arrays are not followed.
+- An aggregate with DISTINCT or ORDER BY under a HashAggregate, and hashed grouping sets
+  (`groupsets.rs` has its own memory), are as they were.
+- For agent 361 (reported): `.. GROUP BY 1) g ORDER BY k DESC LIMIT 12` at 64kB with
+  `enable_sort = off` plans Sort over HashAggregate on 18.6 and GroupAggregate over Sort
+  here; EXPLAIN of a Subquery Scan over an OFFSET 0 subquery lacks its `Filter` line.
+
 ## Sorts and groupings, round 36: a sorted grouping's keys under their collations; the key a subtotal shows (`cand/a362-29`, agent 362)
 
 `cand/a362-29`: one code commit and this section; BENCH "Sorts and groupings, round 36" has

@@ -7074,6 +7074,46 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## Sorts and groupings, round 37: a HashAggregate's memory follows the states that grow (2026-12-09, agent 362)
+
+HANDOFF "Sorts and groupings, round 37" has what it means: a correctness fix (EXPLAIN
+ANALYZE's Memory Usage, and when a HashAggregate spills), measured for its cost. Plain dist
+builds, G user instructions a statement, the bulk script's 1M rows, alternated twice in one
+hold: **b41** `cand/a362-29`'s tip (`d052567967`), **n41** the fix on it.
+
+Lane C at 2.5 foreign cores. Results equal in every cell.
+
+| statement | b41 | n41 | |
+|---|---|---|---|
+| `a % 1000, string_agg(b, ',')` hashed, 1M rows | 2.1685 | 2.1697 | +0.06% |
+| `a % 1000, array_agg(id)` hashed | 1.2157 | 1.2138 | -0.16% |
+| `a % 1000, max(b), count(*)` hashed (a kept value, as before) | 2.6564 | 2.6560 | -0.02% |
+| the 100,000 groups | 1.4463 | 1.4462 | -0.01% |
+| groups by a text column | 0.8607 | 0.8607 | +0.00% |
+| `count(DISTINCT b)` | 5.2363 | 5.2363 | +0.00% |
+| `SELECT a ... ORDER BY a OFFSET 999999` | 2.2181 | 2.2181 | +0.00% |
+
+TPC-H SF1's 22 (a warm-up pass, each query in its own window): 65.357 -> 65.371 G (+0.02%),
+every result hash equal; q11 -1.30%, q19 +0.23%, q10 +0.19%, the rest within 0.15%.
+
+**Memory Usage against PostgreSQL 18.6** (30,000 rows, `EXPLAIN (ANALYZE, ..)`, work_mem 4MB
+unless said):
+
+| statement | 18.6 | before | now |
+|---|---|---|---|
+| `k % 8, string_agg(id::text, ',')` (8 groups of 3,750) | 553kB | 57kB | 553kB |
+| `k % 8, string_agg(t, ','), string_agg(id::text, '')` | 1065kB | 72kB | 1065kB |
+| `k % 8, array_agg(id)` | 553kB | 49kB | 553kB |
+| `k, array_agg(id)` (1,000 groups of 30) | 881kB | 369kB | 881kB |
+| `k % 8, array_agg(t)` | 1321kB | 49kB | 1321kB |
+| `k % 8, json_agg(id)` | 553kB | 57kB | 553kB |
+| `k % 8, jsonb_agg(id)` (not followed) | 2089kB | 113kB | 113kB |
+| `k, string_agg(t, ',')` at 1MB | Batches: 9, 432kB, Disk 1424kB | | the same |
+| `k, string_agg(t, ',')` at 64kB | Batches: 21, 144kB, Disk 1560kB | | the same |
+
+At 64kB with 1,000 groups, groups whose rows came in another order than 18.6's (md5 a
+group): string_agg 1,000 of 1,000 before, 0 now; array_agg 1,000 before, 0 now.
+
 ## Sorts and groupings, round 36: a sorted grouping's keys under their collations (2026-12-08, agent 362)
 
 HANDOFF "Sorts and groupings, round 36" has what it means: a correctness fix, measured for
