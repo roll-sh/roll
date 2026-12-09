@@ -359,3 +359,14 @@ describe("sponsors", () => {
     expect(byConcern([c("a", "no_sponsor"), c("b", "narrower"), c("c", "suspended")]).map((x: { grant: { id: string } }) => x.grant.id)).toEqual(["c", "b", "a"]);
   });
 });
+
+/** A new token offers only lifetimes the token policy allows (the API refuses the rest): none past
+ *  `max_days`, whose exact length is offered when no preset matches, and no "Never" while they
+ *  must expire. */
+it("offers a new token only the lifetimes the policy allows", async () => {
+  const { expiriesUnder } = await import("./access-api");
+  expect(expiriesUnder(null).map((x) => x.label)).toEqual(["7 days", "30 days", "90 days", "1 year", "Never"]);
+  expect(expiriesUnder({ max_days: 45 }).map((x) => x.label)).toEqual(["7 days", "30 days", "45 days (the policy's longest)"]);
+  expect(expiriesUnder({ max_days: 90 }).map((x) => x.label)).toEqual(["7 days", "30 days", "90 days"]);
+  expect(expiriesUnder({ require_expiry: true }).map((x) => x.label)).toEqual(["7 days", "30 days", "90 days", "1 year"]);
+});

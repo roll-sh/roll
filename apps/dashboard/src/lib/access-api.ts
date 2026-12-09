@@ -1658,6 +1658,15 @@ export const EXPIRIES: { label: string; ms: number | null }[] = [
   { label: "Never", ms: null },
 ];
 
+/** The lifetimes a new token may pick under the token policy: none past `max_days` (its exact
+ *  length is offered when no preset matches it), and never "Never" while tokens must expire. */
+export function expiriesUnder(p: Pick<Policy, "max_days" | "require_expiry"> | null): { label: string; ms: number | null }[] {
+  const max = p?.max_days ? p.max_days * 86_400_000 : null;
+  const kept = EXPIRIES.filter((x) => (x.ms === null ? max === null && !p?.require_expiry : max === null || x.ms <= max));
+  if (max !== null && !kept.some((x) => x.ms === max)) kept.push({ label: `${p!.max_days} days (the policy's longest)`, ms: max });
+  return kept.sort((a, b) => (a.ms ?? Infinity) - (b.ms ?? Infinity));
+}
+
 /** Checked CIDR-ish entries (`10.0.0.0/8`, `203.0.113.4`, `2001:db8::/32`); the API checks for real. */
 /** The most requests a minute a token may be allowed (roll-access's `MAX_RATE`). */
 export const MAX_RATE = 100_000;
