@@ -40,3 +40,11 @@ export function retryIn(failures: number, end: number | null, now: number, retry
  * the caller's to renew): it ends when it's due.
  */
 export const retryable = (status: number) => status === 0 || status === 429 || status >= 500;
+
+/**
+ * Whether a renewal refused with `status` means the lease can't be renewed but a new read can issue
+ * another credential: a 400 (GitHub App tokens, cloud access tokens and AWS sessions don't renew)
+ * or a 409 (it has ended, or would outlive its 30 days). The watch then reads its folder again, at
+ * the renewal's time, well before the lease ends.
+ */
+export const rereads = (status: number) => status === 400 || status === 409;

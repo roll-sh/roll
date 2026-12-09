@@ -59,4 +59,12 @@ internal static class LeaseSchedule
     /// can't live longer, or isn't the caller's to renew): it ends when it's due.
     /// </summary>
     internal static bool Retryable(int status) => status == 0 || status == 429 || status >= 500;
+
+    /// <summary>
+    /// Whether a renewal refused with <paramref name="status"/> means the lease can't be renewed but
+    /// a new read can issue another credential: a 400 (GitHub App tokens, cloud access tokens and
+    /// AWS sessions don't renew) or a 409 (it has ended, or would outlive its 30 days). The watch
+    /// then reads its folder again, at the renewal's time, well before the lease ends.
+    /// </summary>
+    internal static bool Rereads(int status) => status == 400 || status == 409;
 }

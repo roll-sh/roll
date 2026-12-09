@@ -111,6 +111,16 @@ pub(crate) struct Once<'a> {
     pub to: Option<&'static str>,
 }
 
+/// Where a key's value is stored: the row a read found, which may be a base's or an import's.
+pub(crate) struct Stored {
+    pub id: String,
+    pub project: String,
+    /// The slug of its environment.
+    pub environment: String,
+    pub path: String,
+    pub version: i64,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
     pub row: Row,
@@ -1197,7 +1207,7 @@ impl Secrets {
     /// for a check that never hands the value out (a TOTP verify answers only whether a code
     /// matches), so a sensitive key's value is used there too.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn entry_value(&self, project: &str, slug: &str, path: &str, key: &str, resolve: bool, caller: &Caller, action: Action) -> Result<(String, Value, Vec<Problem>, Vec<String>)> {
+    pub(crate) fn entry_value(&self, project: &str, slug: &str, path: &str, key: &str, resolve: bool, caller: &Caller, action: Action) -> Result<(Stored, Value, Vec<Problem>, Vec<String>)> {
         let dek = self.project(project)?;
         crate::metrics::Counters::add(&self.counters.reads, 1);
         let entries = self.view(project, slug, path, caller, false, action)?;
@@ -1211,7 +1221,8 @@ impl Secrets {
         }
         let (v, problem) = r.entry(e);
         let leases = r.finish(slug)?;
-        Ok((e.row.id.clone(), v, problem.into_iter().map(|p| Problem { key: key.into(), problem: p }).collect(), leases))
+        let stored = Stored { id: e.row.id.clone(), project: e.row.project_id.clone(), environment: e.env.clone(), path: e.row.path.clone(), version: e.row.version };
+        Ok((stored, v, problem.into_iter().map(|p| Problem { key: key.into(), problem: p }).collect(), leases))
     }
 
     /// Where `key` comes from for another roll product (`consumers.rs`), and the caller it reads
