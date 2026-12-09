@@ -32,10 +32,25 @@ pub struct Row {
     /// A CA's certificates that haven't ended, revoked ones too: its CRL stays whole.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub certificates: Vec<Columns>,
+    /// A root's older keys a renewal replaced, while their certificates last: the leaves they
+    /// signed keep CRLs and OCSP answers signed by the key that issued them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub older: Vec<OlderKey>,
     /// A sync whose credential stayed behind (a token's backup): no signing secret, its target's
     /// URLs by host only. It's restored paused until it's made again (`syncs::NO_CREDENTIAL`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub without_credential: bool,
+}
+
+/// A root's older key (`ca_previous`), opened (`Value` redacts itself in `Debug`).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct OlderKey {
+    pub generation: u32,
+    pub certificate: String,
+    /// That certificate as the next key signed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_signed: Option<String>,
+    pub key: Value,
 }
 
 impl Row {
@@ -68,7 +83,7 @@ pub(crate) const REGISTRATIONS: &[Table] = &[
         what: "CA",
         prefix: "ca",
         len: 16,
-        plain: &["name", "certificate", "policy", "csr", "chain", "unconstrained", "acme_preauthorize"],
+        plain: &["name", "certificate", "policy", "csr", "chain", "unconstrained", "acme_preauthorize", "generation", "cross_signed"],
         sealed: &[("private_key", |p, id, _| crate::pki::aad(p, id))],
     },
     Table { kind: crate::ssh::KIND, table: "ssh_cas", what: "SSH CA", prefix: "sca", len: 16, plain: &["name", "public_key", "policy"], sealed: &[("private_key", |p, id, _| crate::ssh::aad(p, id))] },
@@ -202,7 +217,7 @@ pub(crate) fn export(c: &Conn<'_>, t: &Table, project: &str, dek: &Dek, now: i64
             Some(Cell::Text(id)) => id,
             _ => return Err(Error::Internal(format!("a {} row without an id", t.table))),
         };
-        let mut r = Row { kind: t.kind.to_string(), id, columns: Columns::new(), sealed: BTreeMap::new(), certificates: vec![], without_credential: false };
+        let mut r = Row { kind: t.kind.to_string(), id, columns: Columns::new(), sealed: BTreeMap::new(), certificates: vec![], older: vec![], without_credential: false };
         for column in t.plain {
             let v = cells.next().unwrap_or(Cell::Null);
             r.columns.insert(column.to_string(), to_json(t.table, column, v)?);
@@ -218,6 +233,12 @@ pub(crate) fn export(c: &Conn<'_>, t: &Table, project: &str, dek: &Dek, now: i64
             })?;
             for cert in certs {
                 r.certificates.push(CA_CERTS.iter().zip(cert).map(|(k, v)| Ok((k.to_string(), to_json("ca_certs", k, v)?))).collect::<Result<_>>()?);
+            }
+            let older: Vec<(i64, String, Option<String>, Vec<u8>)> =
+                c.query("SELECT generation, certificate, cross_signed, private_key FROM ca_previous WHERE ca_id = ? AND not_after > ? ORDER BY generation", code_sql::params![r.id, now], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)))?;
+            for (g, certificate, cross_signed, key) in older {
+                let key = dek.open(&crate::pki::previous_aad(project, &r.id, g as u32), &key)?;
+                r.older.push(OlderKey { generation: g as u32, certificate, cross_signed, key });
             }
         }
         out.push(r);
@@ -251,6 +272,18 @@ pub(crate) fn import(c: &Conn<'_>, t: &Table, project: &str, id: &str, by: &str,
             values.push(to_cell("CA certificate", column, cert.get(*column))?);
         }
         c.execute(&format!("INSERT INTO ca_certs (ca_id, project_id, {}) VALUES (?, ?, {})", CA_CERTS.join(", "), vec!["?"; CA_CERTS.len()].join(", ")), values)?;
+    }
+    // A root's older keys, as admitted (`pki::admit_older`): sealed again for the new project
+    // and id, until their certificates end.
+    for o in &r.older {
+        let end = crate::pki::not_after(&o.certificate)?.unix_timestamp() * 1000;
+        if end > now {
+            let sealed = dek.seal(&crate::pki::previous_aad(project, id, o.generation), &o.key);
+            c.execute(
+                "INSERT INTO ca_previous (ca_id, project_id, generation, certificate, private_key, cross_signed, not_after) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                code_sql::params![id, project, o.generation, o.certificate, sealed, o.cross_signed, end],
+            )?;
+        }
     }
     Ok(())
 }

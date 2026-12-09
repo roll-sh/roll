@@ -1,14 +1,27 @@
 /**
  * A cluster's metrics outside roll (the Performance tab): the Prometheus scrape target to copy,
  * and the push over OTLP (`/v1/search/clusters/{id}/export`, crates/search-control/src/exports.rs)
- * with its status, each stream's state, a test send, a skip of a batch the collector refuses and
- * removal. Header values are write-only: the API answers their names, and a value typed here
+ * to up to `max_targets` collectors, each with its status, each stream's state, a test send, a
+ * skip of a batch the collector refuses and removal. Header values are write-only: the API answers their names, and a value typed here
  * replaces the one it has. docs/search/guides/metrics-prometheus-datadog.md is the guide.
  */
 
 import { ExternalLink, Pencil, Plus, Send, Share2, SkipForward, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { EXPORT_STREAMS, formatCount, searchApi, type ExportStream, type SearchCluster, type SearchExport, type SearchExportBody, type SearchExportStream } from "@/lib/search-api";
+import {
+  DEFAULT_EXPORT_TARGET,
+  EXPORT_STREAMS,
+  exactStreamsError,
+  exportTargetNameError,
+  formatCount,
+  searchApi,
+  type ExportStream,
+  type SearchCluster,
+  type SearchExport,
+  type SearchExportBody,
+  type SearchExports,
+  type SearchExportStream,
+} from "@/lib/search-api";
 import { agoMs } from "@/lib/time";
 import { usePageVisible } from "../apps/live";
 import { btn, Connecting, CopyButton, danger, input, primary, useCopy } from "../ui";
@@ -60,12 +73,13 @@ function Sure({ children, action, busy, onConfirm, onCancel }: { children: React
 
 export function OtlpExport({ cluster }: { cluster: SearchCluster }) {
   const id = cluster.id;
-  const [ex, setEx] = useState<SearchExport | null | undefined>(undefined);
+  const [data, setData] = useState<SearchExports | undefined>(undefined);
   const [loadErr, setLoadErr] = useState<string | null>(null);
-  const [editing, setEditing] = useState(false);
+  /** The target being changed, or `null` for a new one. */
+  const [editing, setEditing] = useState<string | null | undefined>(undefined);
   const [note, setNote] = useState<string | null>(null);
   const [actErr, setActErr] = useState<string | null>(null);
-  const [asking, setAsking] = useState<null | "remove" | ExportStream>(null);
+  const [asking, setAsking] = useState<Asking | null>(null);
   const [busy, setBusy] = useState(false);
   const { copied, copy } = useCopy();
   const visible = usePageVisible();
@@ -73,8 +87,7 @@ export function OtlpExport({ cluster }: { cluster: SearchCluster }) {
 
   const load = useCallback(async () => {
     try {
-      const r = await searchApi.export(id);
-      setEx(r.export);
+      setData(await searchApi.export(id));
       setLoadErr(null);
     } catch (e) {
       setLoadErr(message(e));
@@ -82,7 +95,8 @@ export function OtlpExport({ cluster }: { cluster: SearchCluster }) {
   }, [id]);
 
   // Looked at again every 30 s, and every 3 s while a test waits for the collector's answer.
-  const queued = ex?.test && "state" in ex.test;
+  const targets = data?.targets ?? [];
+  const queued = targets.some((t) => t.test && "state" in t.test);
   useEffect(() => {
     if (!visible) return;
     void load();
@@ -105,7 +119,9 @@ export function OtlpExport({ cluster }: { cluster: SearchCluster }) {
     }
   };
 
-  const test = ex?.test;
+  const max = data?.max_targets ?? 0;
+  const many = targets.length > 1;
+  const changing = editing === undefined ? undefined : editing === null ? null : targets.find((t) => t.name === editing) ?? null;
   return (
     <section className="min-w-0 overflow-hidden rounded-xl border border-line bg-panel" aria-label="Export">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5">
@@ -133,72 +149,64 @@ export function OtlpExport({ cluster }: { cluster: SearchCluster }) {
 
       <div className="space-y-3 px-4 py-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <p className="text-[12px] text-muted">Push over OTLP: metrics, the slow log and the audit log to your collector</p>
-          {ex && !editing && (
-            <div className="flex flex-wrap gap-2">
-              <button type="button" className={btn} disabled={busy || !!queued} onClick={() => void act(async () => (await searchApi.testExport(id), null))}>
-                <Send size={14} strokeWidth={1.5} aria-hidden /> Send test
+          <p className="text-[12px] text-muted">Push over OTLP: metrics, the slow log and the audit log to your collectors</p>
+          {targets.length > 0 && editing === undefined &&
+            (targets.length < max ? (
+              <button type="button" className={btn} onClick={() => setEditing(null)}>
+                <Plus size={14} strokeWidth={1.5} aria-hidden /> Add a collector
               </button>
-              <button type="button" className={btn} onClick={() => setEditing(true)}>
-                <Pencil size={14} strokeWidth={1.5} aria-hidden /> Change
-              </button>
-              <button type="button" className={btn} onClick={() => setAsking("remove")}>
-                <Trash2 size={14} strokeWidth={1.5} aria-hidden /> Remove
-              </button>
-            </div>
-          )}
+            ) : (
+              <span className="text-[12px] text-subtle">Up to {max} collectors: remove one to add another</span>
+            ))}
         </div>
 
-        {ex === undefined && !loadErr && <Connecting shape="lines" rows={2} label="Reading the export…" />}
+        {data === undefined && !loadErr && <Connecting shape="lines" rows={2} label="Reading the export…" />}
         {loadErr && <p className="text-[12.5px] text-danger">The export didn&apos;t load: {loadErr}</p>}
 
-        {ex === null && !editing && (
+        {data && targets.length === 0 && editing === undefined && (
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="max-w-xl text-[12.5px] text-subtle">Not set. roll sends each finished minute and every new slow log and audit entry over OTLP/HTTP to a collector on a public https address, at least once, and keeps its place across restarts.</p>
-            <button type="button" className={btn} onClick={() => setEditing(true)}>
+            <button type="button" className={btn} onClick={() => setEditing(null)}>
               <Plus size={14} strokeWidth={1.5} aria-hidden /> Set up push
             </button>
           </div>
         )}
 
-        {ex && !editing && (
-          <>
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px]" aria-label="Export status">
-              <State state={ex.status} />
-              <code className="min-w-0 truncate font-mono text-[12px]" title={ex.url}>{ex.url}</code>
-              <span className="text-subtle">{ex.headers.length ? `headers ${ex.headers.join(", ")} (values hidden)` : "no headers"}</span>
-            </div>
-            {ex.paused && <p className="text-[12.5px] text-danger">Paused: {ex.paused.replace(/^paused: /, "")}. Each stream keeps its place; it goes on once they can again, or set it again yourself.</p>}
-            {test && (
-              <p role="status" className={`text-[12.5px] ${"ok" in test && !test.ok ? "text-danger" : "text-subtle"}`}>
-                {"state" in test ? <span className="shimmer">Test queued…</span> : test.ok ? `The collector took the test record ${agoMs(test.at)}.` : `The test failed ${agoMs(test.at)}: ${test.error ?? "no answer"}`}
-              </p>
-            )}
-            <StreamList ex={ex} asking={asking} busy={busy} onAsk={setAsking} onSkip={(s) => void act(async () => {
-              const r = await searchApi.skipExport(id, s);
-              return r.skipped == null ? `Skipped the ${STREAM_LABEL[s].toLowerCase()}'s unreadable audit object.` : `Skipped ${formatCount(r.skipped)} ${r.skipped === 1 ? "record" : "records"} of the ${STREAM_LABEL[s].toLowerCase()}: the collector never gets them.`;
-            })} />
-            {asking === "remove" && (
-              <Sure action="Remove the export" busy={busy} onCancel={() => setAsking(null)} onConfirm={() => void act(async () => (await searchApi.deleteExport(id), "Export removed."))}>
-                Pushing stops and each stream&apos;s place goes with it: set it again and it starts from then. The scrape keeps working.
-              </Sure>
-            )}
-          </>
-        )}
+        {editing === undefined &&
+          targets.map((ex) => (
+            <Target
+              key={ex.name}
+              ex={ex}
+              named={many || ex.name !== DEFAULT_EXPORT_TARGET}
+              asking={asking?.target === ex.name ? asking.what : null}
+              busy={busy}
+              onAsk={(what) => setAsking(what ? { target: ex.name, what } : null)}
+              onChange={() => setEditing(ex.name)}
+              onTest={() => void act(async () => (await searchApi.testExport(id, ex.name), null))}
+              onRemove={() => void act(async () => (await searchApi.deleteExport(id, ex.name), many ? `Collector ${ex.name} removed.` : "Export removed."))}
+              onSkip={(s) =>
+                void act(async () => {
+                  const r = await searchApi.skipExport(id, ex.name, s);
+                  return r.skipped == null ? `Skipped the ${STREAM_LABEL[s].toLowerCase()}'s unreadable audit object.` : `Skipped ${formatCount(r.skipped)} ${r.skipped === 1 ? "record" : "records"} of the ${STREAM_LABEL[s].toLowerCase()}: the collector never gets them.`;
+                })
+              }
+            />
+          ))}
 
-        {editing && ex !== undefined && (
+        {changing !== undefined && data && (
           <ExportForm
-            current={ex}
+            current={changing}
+            taken={targets.map((t) => t.name)}
             busy={busy}
             onCancel={() => {
-              setEditing(false);
+              setEditing(undefined);
               setActErr(null);
             }}
-            onSave={(body) =>
+            onSave={(name, body) =>
               void act(async () => {
-                await searchApi.setExport(id, body);
-                setEditing(false);
-                return ex ? "Saved. Each stream is tried again at once." : "Saved. Send a test to check the collector takes it.";
+                await searchApi.setExport(id, name, body);
+                setEditing(undefined);
+                return changing ? "Saved. Each stream is tried again at once." : "Saved. Send a test to check the collector takes it.";
               })
             }
           />
@@ -211,7 +219,77 @@ export function OtlpExport({ cluster }: { cluster: SearchCluster }) {
   );
 }
 
-function StreamList({ ex, asking, busy, onAsk, onSkip }: { ex: SearchExport; asking: string | null; busy: boolean; onAsk: (s: ExportStream | null) => void; onSkip: (s: ExportStream) => void }) {
+/** What a target's confirm is about: removing it, or skipping a stream's held batch. */
+interface Asking {
+  target: string;
+  what: "remove" | ExportStream;
+}
+
+/** One collector: its status, URL and header names, its last test, its streams and its actions. */
+function Target({
+  ex,
+  named,
+  asking,
+  busy,
+  onAsk,
+  onChange,
+  onTest,
+  onRemove,
+  onSkip,
+}: {
+  ex: SearchExport;
+  named: boolean;
+  asking: Asking["what"] | null;
+  busy: boolean;
+  onAsk: (what: Asking["what"] | null) => void;
+  onChange: () => void;
+  onTest: () => void;
+  onRemove: () => void;
+  onSkip: (s: ExportStream) => void;
+}) {
+  const test = ex.test;
+  const queued = !!test && "state" in test;
+  return (
+    <div className="space-y-3" role="group" aria-label={`Collector ${ex.name}`}>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[12.5px]">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-1" aria-label="Export status">
+          {named && <span className="font-mono text-[12px]">{ex.name}</span>}
+          <State state={ex.status} />
+          <code className="min-w-0 truncate font-mono text-[12px]" title={ex.url}>
+            {ex.url}
+          </code>
+          {ex.exact && <span className="text-subtle">as is</span>}
+          <span className="text-subtle">{ex.headers.length ? `headers ${ex.headers.join(", ")} (values hidden)` : "no headers"}</span>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className={btn} disabled={busy || queued} onClick={onTest}>
+            <Send size={14} strokeWidth={1.5} aria-hidden /> Send test
+          </button>
+          <button type="button" className={btn} onClick={onChange}>
+            <Pencil size={14} strokeWidth={1.5} aria-hidden /> Change
+          </button>
+          <button type="button" className={btn} onClick={() => onAsk("remove")}>
+            <Trash2 size={14} strokeWidth={1.5} aria-hidden /> Remove
+          </button>
+        </div>
+      </div>
+      {ex.paused && <p className="text-[12.5px] text-danger">Paused: {ex.paused.replace(/^paused: /, "")}. Each stream keeps its place; it goes on once they can again, or set it again yourself.</p>}
+      {test && (
+        <p role="status" className={`text-[12.5px] ${"ok" in test && !test.ok ? "text-danger" : "text-subtle"}`}>
+          {"state" in test ? <span className="shimmer">Test queued…</span> : test.ok ? `The collector took the test record ${agoMs(test.at)}.` : `The test failed ${agoMs(test.at)}: ${test.error ?? "no answer"}`}
+        </p>
+      )}
+      <StreamList ex={ex} asking={asking} busy={busy} onAsk={onAsk} onSkip={onSkip} />
+      {asking === "remove" && (
+        <Sure action={named ? `Remove ${ex.name}` : "Remove the export"} busy={busy} onCancel={() => onAsk(null)} onConfirm={onRemove}>
+          Pushing to this collector stops and each of its streams&apos; places goes with it: set it again and it starts from then. Other collectors and the scrape keep working.
+        </Sure>
+      )}
+    </div>
+  );
+}
+
+function StreamList({ ex, asking, busy, onAsk, onSkip }: { ex: SearchExport; asking: Asking["what"] | null; busy: boolean; onAsk: (s: ExportStream | null) => void; onSkip: (s: ExportStream) => void }) {
   const on = EXPORT_STREAMS.filter((s) => ex.streams[s]);
   return (
     <ul className="divide-y divide-line rounded-lg border border-line" aria-label="Streams">
@@ -261,10 +339,12 @@ interface Row {
   value: string;
 }
 
-/** Sets or changes the export. On a change, the headers stay unless replaced; replacing them
- * sends every value again. */
-function ExportForm({ current, busy, onSave, onCancel }: { current: SearchExport | null; busy: boolean; onSave: (b: SearchExportBody) => void; onCancel: () => void }) {
+/** Sets a new target or changes one. On a change, the headers stay unless replaced; replacing
+ * them sends every value again. The first target is `default` unless named. */
+function ExportForm({ current, taken, busy, onSave, onCancel }: { current: SearchExport | null; taken: string[]; busy: boolean; onSave: (name: string, b: SearchExportBody) => void; onCancel: () => void }) {
+  const [name, setName] = useState(current?.name ?? (taken.length ? "" : DEFAULT_EXPORT_TARGET));
   const [url, setUrl] = useState(current?.url ?? "");
+  const [exact, setExact] = useState(current?.exact ?? false);
   const [streams, setStreams] = useState<ExportStream[]>(current ? EXPORT_STREAMS.filter((s) => current.streams[s]) : [...EXPORT_STREAMS]);
   const [replace, setReplace] = useState(!current);
   const [rows, setRows] = useState<Row[]>(current?.headers.length ? current.headers.map((name) => ({ name, value: "" })) : [{ name: "", value: "" }]);
@@ -275,13 +355,22 @@ function ExportForm({ current, busy, onSave, onCancel }: { current: SearchExport
   const submit = () => {
     const filled = rows.filter((r) => r.name.trim() || r.value);
     const empty = filled.find((r) => !r.name.trim() || !r.value);
+    const target = name.trim();
+    if (!current) {
+      const bad = exportTargetNameError(target);
+      if (bad) return setErr(bad);
+      if (taken.includes(target)) return setErr(`There's a collector named ${target} already: change it instead.`);
+    }
     if (!url.trim()) return setErr("Give the collector's URL.");
     if (!streams.length) return setErr("Pick at least one stream.");
+    const mixed = exactStreamsError(exact, streams);
+    if (mixed) return setErr(mixed);
     if (replace && empty) return setErr(empty.name.trim() ? `Give ${empty.name.trim()} a value.` : "Give each header a name.");
     setErr(null);
-    const body: SearchExportBody = { url: url.trim(), streams };
+    // Always said: a change that leaves it out keeps the target's.
+    const body: SearchExportBody = { url: url.trim(), exact, streams };
     if (replace) body.headers = Object.fromEntries(filled.map((r) => [r.name.trim(), r.value]));
-    onSave(body);
+    onSave(current?.name ?? target, body);
   };
 
   return (
@@ -293,9 +382,21 @@ function ExportForm({ current, busy, onSave, onCancel }: { current: SearchExport
         submit();
       }}
     >
+      {!current && taken.length > 0 && (
+        <label className="block space-y-1">
+          <span className="block text-[12px] text-muted">Name (a-z, 0-9 and -)</span>
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="datadog-logs" className={`${input} w-full font-mono text-[12px] sm:w-64`} spellCheck={false} autoFocus />
+        </label>
+      )}
       <label className="block space-y-1">
-        <span className="block text-[12px] text-muted">Collector URL (the base you&apos;d give OTEL_EXPORTER_OTLP_ENDPOINT: roll adds /v1/metrics and /v1/logs)</span>
-        <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://otlp.example.com:4318" className={`${input} w-full font-mono text-[12px]`} spellCheck={false} autoFocus />
+        <span className="block text-[12px] text-muted">
+          {exact ? "Endpoint URL (one signal's, used as is, as you'd give OTEL_EXPORTER_OTLP_LOGS_ENDPOINT or _METRICS_ENDPOINT)" : "Collector URL (the base you'd give OTEL_EXPORTER_OTLP_ENDPOINT: roll adds /v1/metrics and /v1/logs)"}
+        </span>
+        <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://otlp.example.com:4318" className={`${input} w-full font-mono text-[12px]`} spellCheck={false} autoFocus={!!current || !taken.length} />
+      </label>
+      <label className="inline-flex items-center gap-1.5 text-[13px]">
+        <input type="checkbox" className="accent-accent" checked={exact} onChange={(e) => setExact(e.target.checked)} />
+        Use the URL as is (an intake whose paths aren&apos;t OTLP&apos;s own takes one signal at its URL: add a collector for each)
       </label>
 
       <fieldset className="space-y-1">
@@ -351,7 +452,7 @@ function ExportForm({ current, busy, onSave, onCancel }: { current: SearchExport
       {err && <p className="text-[12.5px] text-danger">{err}</p>}
       <div className="flex gap-2">
         <button type="submit" className={primary} disabled={busy}>
-          {busy ? <span className="shimmer">Saving…</span> : current ? "Save changes" : "Start pushing"}
+          {busy ? <span className="shimmer">Saving…</span> : current ? "Save changes" : taken.length ? "Add collector" : "Start pushing"}
         </button>
         <button type="button" className={btn} onClick={onCancel}>
           Cancel

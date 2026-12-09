@@ -1,4 +1,5 @@
 import { HorizonMark } from "@roll/brand";
+import { ProjectCrumb } from "@/components/workspace/project-crumb";
 import { ArrowLeft, GitBranch, RotateCcw } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { Suspense, useCallback, useEffect, useState } from "react";
@@ -66,6 +67,7 @@ export function StorageBucket({ name }: { name: string }) {
 
   const crumb = (
     <>
+      <ProjectCrumb kind="bucket" refId={name} />
       <Link href="/app/storage" className="text-muted hover:text-fg">
         Storage
       </Link>{" "}

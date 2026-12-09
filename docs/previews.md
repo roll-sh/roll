@@ -664,6 +664,14 @@ behind the `Apps` trait:
     `signed_in: true`, the bypass secret's `bypass_sha256`, the preview key's `key_sha256`
     (`null`: none), `untrusted` (the code is a fork's) and its webhook URLs (`webhooks`). Hashes
     only, never a secret (`Target::apps_access`).
+  - Every deploy also says `untrusted` at the top, whatever the preview's access: a public
+    preview sends no `access`, and roll apps treats a `pv-` environment that was never told as
+    untrusted (a fork's: no OIDC tokens from roll's issuer, no service worker, no data seeded from
+    production). A roll apps that predates the field refuses it (`unknown field untrusted`), and
+    the environment is made without it, as for `report`, `preview_host`, `closed_by` and
+    `scheduled` (`droppable`, which reads roll apps' refusal whatever else it lists). A change
+    whose trust drops at the same head (still approved to run) is deployed again at once saying
+    so: its trust is part of what a deploy to roll apps compares, and the discover pass wakes it.
   - Every variable of a link to a branched resource comes from the branch, under roll apps'
     names (a stream's `KAFKA_BROKERS`/`KAFKA_USERNAME`/`KAFKA_PASSWORD`, a bucket's
     `AWS_ENDPOINT_URL`, a search cluster's `ELASTICSEARCH_API_KEY` or `OPENSEARCH_URL`/
@@ -2011,7 +2019,11 @@ thirty-fourth review found them in the clear.
       is a 401. The preview's host never sees roll's session cookie (another site), so the
       dashboard asks `POST /v1/previews/{id}/visit {to}` as the person for a one-use ticket (a
       minute) to the page they wanted: only for a URL at one of the preview's own service
-      hosts, and only for a person's session, never a token.
+      hosts, and only for a person's session, never a token. roll-access decides no role on
+      that route (it has no row: a browser session, never a token's), so the person finds the
+      previews of every project they're a member of there, and their role decides the ticket
+      (`may_open`). Elsewhere a request with no role decided reaches only the projects they own;
+      the ticket's route once did too, which turned away every teammate who wasn't an owner.
     - *A session of its own.* The ticket goes back to the preview's host (`/__roll/visit`),
       which trades it for a host-only `HttpOnly`, `SameSite=Lax` cookie, `roll_visit_<preview>`
       (`__Host-` over HTTPS; only on a top-level navigation, above),

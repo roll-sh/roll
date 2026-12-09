@@ -1,4 +1,5 @@
 import { Bot, Eye, KeyRound, Plus, Settings } from "lucide-react";
+import { useTitle } from "@/lib/use-title";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { secretsApi } from "@/lib/secrets-api";
@@ -19,7 +20,8 @@ import { AppShell } from "../app-shell";
 import { SkeletonCrumb, SkeletonList } from "../loading";
 import { onDemand, useWarm } from "../on-demand";
 import { useMarkBusy } from "../mark-state";
-import { Board, useNarrow, type Card } from "./board";
+import { Board, type Card } from "./board";
+import { useNarrow } from "@/lib/use-narrow";
 import { GhostCard, ResourceCard, SecretsCard, StagedCard, type SecretsSummary } from "./cards";
 import { KindTile } from "./kind";
 import { Inspector, ResourceMenu, ResourceSheet, SheetLoading, StagedSheet } from "./inspector";
@@ -124,6 +126,8 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
   const navigate = useNavigate();
   // An org's project is that org's context: the sidebar follows it there, and back on one of yours.
   useFollowScope(project.owner || null);
+  // The tab says which project, and which of its pages ("Previews · shop").
+  useTitle(tab === "canvas" ? project.name : `${{ previews: "Previews", logs: "Logs", metrics: "Metrics", members: "Members" }[tab]} · ${project.name}`);
   const [selected, setSelected] = useState<string | null>(null);
   /** The Add list, open: over the dock's button, or (`screen`) where the canvas was right-clicked, for a card `at` that spot. */
   const [adding, setAdding] = useState<{ at?: Spot; screen?: Spot } | null>(null);

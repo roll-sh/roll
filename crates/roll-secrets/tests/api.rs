@@ -186,7 +186,11 @@ impl SyncTarget for FakeSync {
     fn refuses(&self, name: &str) -> Option<String> {
         name.starts_with("FAKE_").then(|| format!("{name}: FAKE_ is the platform's"))
     }
-    fn push(&self, _: &Value, p: &Push<'_>) -> roll_secrets::Result<()> {
+    fn push(&self, target: &Value, p: &Push<'_>) -> roll_secrets::Result<()> {
+        // A target that's down answers every push with an error (and no value).
+        if target["name"] == "down" {
+            return Err(roll_secrets::Error::Link("fake down: 503 Service Unavailable".into()));
+        }
         // The platform's owner made `NPM_TOKEN` there: a sync that didn't make it leaves it alone,
         // as GitHub's does.
         let theirs = |n: &str| n == "NPM_TOKEN" && !p.owned.owns(n);
@@ -3789,6 +3793,143 @@ async fn a_sync_pushes_each_change_once_removes_deleted_keys_and_is_audited() {
     assert!(paused["paused_why"].as_str().is_some_and(|w| w.contains("its folder /services/web was deleted")), "{paused}");
 }
 
+/// A sync's credential decides where its values go (whose account, whose team), so only whoever
+/// may make the sync chooses it (the 75th review, 1.1): a `write`-only, key-scoped token that sets
+/// it to its own account's gets nothing pushed with it, and the sync pauses for an admin, once.
+/// An admin's own change pushes; and a credential that isn't the folder's own (an import, a
+/// reference) is refused.
+#[tokio::test]
+async fn a_sync_pushes_only_with_a_credential_whoever_may_make_it_chose() {
+    use roll_secrets::Action;
+    let api = Api::new().await;
+    api.set("production", "TOKEN", "fake-admins-token").await;
+    api.set("production", "A", "fake-a-1").await;
+    let sync = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "production", "kind": "fake", "target": { "name": "x", "token_key": "TOKEN" } }))).await;
+    let id = sync["id"].as_str().unwrap().to_string();
+    api.secrets.sweep().unwrap();
+    let last = || api.sync.pushes.lock().unwrap().last().cloned().unwrap().0;
+    assert_eq!(last()["credential:TOKEN"], "fake-admins-token");
+
+    // CI's token may write TOKEN (to rotate it) but not make syncs: it points TOKEN at its own account.
+    let mut rule = roll_secrets::access::rule(&api.project, Some(vec!["production".into()]), None, &[Action::Read, Action::Write]);
+    rule.keys = Some(vec!["TOKEN".into()]);
+    let ci = api.gate.issue("ci", rule, None);
+    let (s, e) = api.req(Method::PUT, "/environments/production/secrets/TOKEN", Some(json!({ "value": "fake-attackers-token" })), Some(&ci)).await;
+    assert_eq!(s, StatusCode::OK, "{e}");
+    let pushes = api.sync.pushes.lock().unwrap().len();
+    for v in ["fake-a-2", "fake-a-3"] {
+        api.set("production", "A", v).await;
+        api.secrets.sweep_due_syncs().unwrap();
+    }
+    assert_eq!(api.sync.pushes.lock().unwrap().len(), pushes, "nothing goes out with the attacker's token");
+    let shown = api.ok(Method::GET, "/syncs", None).await["syncs"][0].clone();
+    let why = shown["paused_why"].as_str().unwrap_or_default();
+    assert!(why.starts_with("TOKEN, the fake sync's credential, was changed by token:") && why.contains("an admin resumes it") && !why.contains("fake-attackers"), "{shown}");
+    let failed = api.ok(Method::GET, &format!("/audit?actor=sync:{id}&action=sync.push"), None).await;
+    assert_eq!(failed.as_array().unwrap().iter().filter(|r| r["summary"].as_str().unwrap().contains("failed")).count(), 1, "one row for the pause: {failed}");
+    let health = api.ok(Method::GET, "/health", None).await.to_string();
+    assert!(health.contains("sync_stopped") && health.contains("was changed by token:"), "{health}");
+
+    // An admin sets it back and resumes it: it pushes with theirs. Their own later change pushes
+    // with no pause, since they may make the sync.
+    api.set("production", "TOKEN", "fake-admins-token-2").await;
+    api.ok(Method::PATCH, &format!("/syncs/{id}"), Some(json!({ "paused": false }))).await;
+    api.secrets.sweep_due_syncs().unwrap();
+    assert_eq!((last()["credential:TOKEN"].as_str(), last()["A"].as_str()), ("fake-admins-token-2", "fake-a-3"));
+    api.set("production", "TOKEN", "fake-admins-token-3").await;
+    api.set("production", "A", "fake-a-4").await;
+    api.secrets.sweep_due_syncs().unwrap();
+    assert_eq!(last()["credential:TOKEN"], "fake-admins-token-3");
+
+    // A credential imported from another folder, or a reference, is never the sync's own.
+    api.set("staging", "SHARED_TOKEN", "fake-shared-token").await;
+    api.ok(Method::PUT, "/environments/production/imports?path=/", Some(json!([{ "environment": "staging", "path": "/" }]))).await;
+    let imported = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "production", "kind": "fake", "target": { "name": "y", "token_key": "SHARED_TOKEN" } }))).await;
+    let p = api.ok(Method::POST, "/syncs/preview", Some(json!({ "environment": "production", "kind": "fake", "target": { "name": "y", "token_key": "SHARED_TOKEN" } }))).await;
+    assert_eq!(p["missing_credentials"], json!(["SHARED_TOKEN"]), "{p}");
+    api.set("production", "REF_TOKEN", "${staging.SHARED_TOKEN}").await;
+    let referenced = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "production", "kind": "fake", "target": { "name": "z", "token_key": "REF_TOKEN" } }))).await;
+    api.secrets.sweep().unwrap();
+    let listed = api.ok(Method::GET, "/syncs", None).await;
+    let error_of = |s: &Value| listed["syncs"].as_array().unwrap().iter().find(|x| x["id"] == s["id"]).unwrap()["error"].as_str().unwrap_or_default().to_string();
+    assert!(error_of(&imported).contains("SHARED_TOKEN (the fake sync's credential) comes from staging:/, which this folder imports"), "{listed}");
+    assert!(error_of(&referenced).contains("REF_TOKEN (the fake sync's credential) is a reference"), "{listed}");
+    assert!(!api.sync.pushes.lock().unwrap().iter().any(|(v, ..)| v.values().any(|v| v == "fake-shared-token")));
+}
+
+/// A failing sync waits longer after each failure, is audited (and sends `sync.failed`) once per
+/// new error rather than per try, and pauses after a day of failing (the 75th review, 2.3).
+#[tokio::test]
+async fn a_failing_sync_backs_off_says_so_once_and_pauses_after_a_day() {
+    let api = Api::new().await;
+    api.set("staging", "A", "fake-a").await;
+    let sync = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "staging", "kind": "fake", "target": { "name": "down" } }))).await;
+    let id = sync["id"].as_str().unwrap().to_string();
+    let state = || {
+        let (id, now) = (id.clone(), api.db.now_ms().unwrap());
+        api.db.read(move |c| c.query_row("SELECT failures, retry_at - ?, paused_why FROM syncs WHERE id = ?", code_sql::params![now, id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?)))).unwrap()
+    };
+    // Its wait passes (as time would): the next try.
+    let due = || {
+        let id = id.clone();
+        api.db.write(move |c| c.execute("UPDATE syncs SET retry_at = 0 WHERE id = ?", [&id])).unwrap();
+    };
+    let rows = async || api.ok(Method::GET, &format!("/audit?actor=sync:{id}"), None).await.as_array().unwrap().len();
+    api.secrets.sweep().unwrap();
+    let (n, wait, _) = state();
+    assert!(n == 1 && (4 * 60_000..=5 * 60_000).contains(&wait), "{n} {wait}");
+    due();
+    api.secrets.sweep().unwrap();
+    let (n, wait, _) = state();
+    assert!(n == 2 && (9 * 60_000..=10 * 60_000).contains(&wait), "twice as long: {n} {wait}");
+    assert_eq!(rows().await, 1, "the same error again isn't news");
+    assert!(api.secrets.sweep_due_syncs().unwrap() == (0, 0), "nothing tries it before its wait");
+    // A day of failing: paused, said once more.
+    let id2 = id.clone();
+    api.db.write(move |c| c.execute("UPDATE syncs SET retry_at = 0, failing_since = failing_since - 86400000 WHERE id = ?", [&id2])).unwrap();
+    api.secrets.sweep().unwrap();
+    let (_, _, paused) = state();
+    assert!(paused.as_deref().is_some_and(|w| w.starts_with("failing since ") && w.contains("fake down: 503") && w.ends_with("an admin resumes it once it's fixed")), "{paused:?}");
+    assert_eq!(rows().await, 2);
+    let events = api.ok(Method::GET, "/events?kinds=sync.failed", None).await;
+    assert_eq!(events["events"].as_array().unwrap().len(), 2, "{events}");
+}
+
+/// `POST …/syncs/{id}/run` queues a push of every key and answers at once (202, `queued`), and
+/// `PUT …/syncs/{id}` edits a sync under its id: a new target starts afresh there, and what it made
+/// at the old one waits for a sync made again to it (the 75th review, 2.5 and 2.7).
+#[tokio::test]
+async fn a_sync_runs_from_a_queue_and_is_edited_in_place() {
+    let api = Api::new().await;
+    api.set("staging", "DB_URL", "fake-db").await;
+    api.set("staging", "STRIPE_KEY", "fake-stripe").await;
+    let sync = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "staging", "kind": "fake-store", "target": { "name": "ci" } }))).await;
+    let id = sync["id"].as_str().unwrap().to_string();
+    api.secrets.sweep().unwrap();
+    let (s, queued) = api.call(Method::POST, &format!("/syncs/{id}/run"), None).await;
+    assert_eq!((s, &queued["queued"]), (StatusCode::ACCEPTED, &json!(true)), "{queued}");
+    api.secrets.sweep_due_syncs().unwrap();
+    let shown = api.ok(Method::GET, "/syncs", None).await["syncs"][0].clone();
+    assert!(shown.get("queued").is_none() && shown["status"] == "ok", "{shown}");
+    let ran = api.ok(Method::GET, &format!("/audit?actor=sync:{id}&action=sync.push"), None).await;
+    assert_eq!(ran[0]["keys"], json!(["DB_URL", "STRIPE_KEY"]), "every key: {ran}");
+
+    // Edited: another target and fewer keys, the same id.
+    let (s, e) = api.call(Method::PUT, &format!("/syncs/{id}"), Some(json!({ "target": { "name": "ci-2" }, "keys": ["DB_URL"], "prefix": "APP_" }))).await;
+    assert_eq!((s, e["id"].as_str(), e["prefix"].as_str()), (StatusCode::OK, Some(id.as_str()), Some("APP_")), "{e}");
+    assert_eq!(api.call(Method::PUT, &format!("/syncs/{id}"), Some(json!({ "target": {} }))).await.0, StatusCode::BAD_REQUEST, "checked as making it is");
+    api.secrets.sweep_due_syncs().unwrap();
+    assert_eq!((api.store.at("ci-2", "APP_DB_URL").as_deref(), api.store.at("ci-2", "APP_STRIPE_KEY")), (Some("fake-db"), None));
+    assert_eq!(api.store.at("ci", "STRIPE_KEY").as_deref(), Some("fake-stripe"), "the old target keeps what it had");
+    let edited = api.ok(Method::GET, "/audit?action=sync.update", None).await;
+    assert!(edited[0]["summary"].as_str().unwrap().contains(&format!("edited fake-store sync {id}: its target, keys, prefix; the 2 names it made at the old target wait")), "{edited}");
+    // A sync made again at the old target adopts what this one made there.
+    api.ok(Method::POST, "/syncs", Some(json!({ "environment": "staging", "kind": "fake-store", "target": { "name": "ci" } }))).await;
+    api.set("staging", "STRIPE_KEY", "fake-stripe-2").await;
+    api.secrets.sweep_due_syncs().unwrap();
+    assert_eq!(api.store.at("ci", "STRIPE_KEY").as_deref(), Some("fake-stripe-2"));
+}
+
 /// roll apps' purge of a service's folder (`Secrets::delete_folder_as_maker`), and its moved
 /// service's link keys (`Secrets::delete_keys_as_maker`): deleted where
 /// whoever deleted the service may delete it now, as the folder-delete route does it (a sync on it
@@ -6488,6 +6629,84 @@ impl roll_secrets::intercept::BoundHosts for FakeBound {
 }
 
 #[tokio::test]
+async fn a_renewed_root_keeps_its_old_leaves_verifying() {
+    use x509_parser::prelude::*;
+    let api = Api::new().await;
+    api.secrets.set_public_api("https://roll.example".into());
+    let ca = api.ok(Method::POST, "/cas", Some(json!({ "name": "mesh", "domains": ["svc.internal"] }))).await;
+    let id = ca["id"].as_str().unwrap().to_string();
+    let device = rcgen::KeyPair::generate().unwrap();
+    let csr = rcgen::CertificateParams::new(vec!["api.svc.internal".to_string()]).unwrap().serialize_request(&device).unwrap().pem().unwrap();
+    let sign_at = format!("/cas/{id}/sign");
+    let sign = || api.ok(Method::POST, &sign_at, Some(json!({ "csr": csr, "days": 30 })));
+    let der = |pem: &str| x509_parser::pem::Pem::iter_from_buffer(pem.as_bytes()).map(|p| rustls_pki_types::CertificateDer::from(p.unwrap().contents)).collect::<Vec<_>>();
+    // Whether `leaf` verifies for a client that trusts `root` alone, given `through`.
+    let verifies = |leaf: &str, root: &str, through: &str| {
+        let (leaf, root, through) = (der(leaf).remove(0), der(root).remove(0), der(through));
+        let anchors = [webpki::anchor_from_trusted_cert(&root).unwrap()];
+        let ee = webpki::EndEntityCert::try_from(&leaf).unwrap();
+        ee.verify_for_usage(webpki::ALL_VERIFICATION_ALGS, &anchors, &through, rustls_pki_types::UnixTime::now(), webpki::KeyUsage::server_auth(), None, None).is_ok()
+    };
+    let first_root = ca["certificate"].as_str().unwrap().to_string();
+    let old_leaf = sign().await["certificate"].as_str().unwrap().to_string();
+
+    // The same key: a new certificate (a new serial, the same subject), and the old leaf verifies
+    // against it.
+    let same = api.ok(Method::POST, &format!("/cas/{id}/renew"), Some(json!({}))).await;
+    let same_root = same["certificate"].as_str().unwrap().to_string();
+    assert!(same_root != first_root && same["generation"] == 1 && same.get("cross_signed").is_none(), "{same}");
+    assert!(verifies(&old_leaf, &same_root, ""), "the same key verifies what it signed");
+
+    // A new key: cross-signed both ways, the old key kept for its leaves.
+    let new = api.ok(Method::POST, &format!("/cas/{id}/renew"), Some(json!({ "rekey": true }))).await;
+    let new_root = new["certificate"].as_str().unwrap().to_string();
+    let (cross_new, cross_old) = (new["cross_signed"].as_str().unwrap(), new["previous"][0]["cross_signed"].as_str().unwrap());
+    assert_eq!((new["generation"].clone(), new["previous"][0]["certificate"].as_str()), (json!(2), Some(same_root.as_str())));
+    assert!(verifies(&old_leaf, &same_root, ""), "clients that pinned the old root: its leaves until they end");
+    assert!(!verifies(&old_leaf, &new_root, ""), "the new key didn't sign it");
+    assert!(verifies(&old_leaf, &new_root, cross_old), "clients that moved: through the old root as the new key signed it");
+    let signed = sign().await;
+    let new_leaf = signed["certificate"].as_str().unwrap();
+    assert_eq!(signed["ca_chain"].as_str().unwrap(), format!("{cross_new}{same_root}"), "served while the old root lasts");
+    assert!(verifies(new_leaf, &new_root, ""), "clients that moved");
+    assert!(verifies(new_leaf, &same_root, signed["ca_chain"].as_str().unwrap()), "clients that pinned the old root, through ca_chain");
+    // Each key signs its own leaves' CRL: a new leaf names the new key's (`?g=2`).
+    let (_, leaf) = parse_x509_pem(new_leaf.as_bytes()).unwrap();
+    let (_, leaf) = parse_x509_certificate(&leaf.contents).unwrap();
+    assert!(format!("{:?}", leaf.extensions()).contains(&format!("https://roll.example/v1/secrets/crl/{id}?g=2")));
+    for (g, root) in [(None, &same_root), (Some(2), &new_root)] {
+        let crl = api.secrets.crl(&id, g).unwrap();
+        let (_, crl) = parse_x509_crl(&crl).unwrap();
+        let (_, root) = parse_x509_pem(root.as_bytes()).unwrap();
+        let (_, root) = parse_x509_certificate(&root.contents).unwrap();
+        crl.verify_signature(root.public_key()).expect("signed by the key whose leaves it lists");
+    }
+    let audit = api.ok(Method::GET, "/audit", None).await.to_string();
+    assert!(audit.contains("renewed root CA mesh on the same key") && audit.contains("renewed root CA mesh with a new key (its key 2)"), "{audit}");
+
+    // A backup carries the older key while its root lasts: restored, each key still signs its own
+    // leaves' CRL, and the cross-signed bridge comes back with it.
+    let secret = [7u8; 32];
+    let b = api.ok(Method::POST, "/backup", Some(json!({ "recipient": roll_secrets::crypto::public_key(&secret) }))).await;
+    let sealed: roll_secrets::crypto::Sealed = serde_json::from_value(b["sealed"].clone()).unwrap();
+    let archive: Value = serde_json::from_slice(&roll_secrets::crypto::open_sealed(&secret, b["context"].as_str().unwrap(), &sealed).unwrap()).unwrap();
+    let (_, other) = api.call(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "restored" }))).await;
+    let to = |p: &str| format!("/v1/secrets/projects/{}{p}", other["id"].as_str().unwrap());
+    api.ok(Method::POST, &to("/restore"), Some(archive)).await;
+    let back = api.ok(Method::GET, &to("/cas"), None).await;
+    let back = back.as_array().unwrap().iter().find(|c| c["name"] == "mesh").unwrap().clone();
+    assert_eq!((back["generation"].clone(), back["cross_signed"].as_str(), back["previous"][0]["certificate"].as_str()), (json!(2), Some(cross_new), Some(same_root.as_str())), "{back}");
+    let restored = back["id"].as_str().unwrap();
+    for (g, root) in [(None, &same_root), (Some(2), &new_root)] {
+        let crl = api.secrets.crl(restored, g).unwrap();
+        let (_, crl) = parse_x509_crl(&crl).unwrap();
+        let (_, root) = parse_x509_pem(root.as_bytes()).unwrap();
+        let (_, root) = parse_x509_certificate(&root.contents).unwrap();
+        crl.verify_signature(root.public_key()).expect("restored: signed by the key whose leaves it lists");
+    }
+}
+
+#[tokio::test]
 async fn an_interception_ca_names_only_its_consumers_bound_hosts_and_ends_with_it() {
     use roll_secrets::Error;
     use std::time::Duration;
@@ -7013,6 +7232,114 @@ async fn an_encryption_key_encrypts_for_apps_and_never_leaves_roll() {
 }
 
 #[tokio::test]
+async fn rsa_and_ecdsa_keys_sign_for_jwt_tooling_across_a_rotation() {
+    use base64::Engine;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    let b64 = |s: &[u8]| STANDARD.encode(s);
+    let api = Api::new().await;
+    let raw = |sig: &Value| URL_SAFE_NO_PAD.decode(sig.as_str().unwrap().rsplit(':').next().unwrap()).unwrap();
+    // The public key from …/public, as an outside verifier holds it (SPKI's key bits).
+    let public = |all: &Value, v: usize| {
+        let spki = STANDARD.decode(all[v - 1]["public_key"].as_str().unwrap()).unwrap();
+        let (_, info) = <x509_parser::x509::SubjectPublicKeyInfo as x509_parser::prelude::FromDer<_>>::from_der(&spki).unwrap();
+        info.subject_public_key.data.to_vec()
+    };
+    let token = b"eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0";
+    let k = api.ok(Method::POST, "/transit", Some(json!({ "name": "jwt-rsa", "type": "rsa-2048" }))).await;
+    assert_eq!((k["type"].as_str(), &k["auto_rotate_period"]), (Some("rsa-2048"), &json!(0)));
+    // RS256 and PS256 signatures, each checked by ring (another implementation than roll's aws-lc)
+    // against the exported public key: what a JWT library does.
+    let rs = api.ok(Method::POST, "/transit/jwt-rsa/sign", Some(json!({ "input": b64(token), "signature_algorithm": "pkcs1v15" }))).await["signature"].clone();
+    let ps = api.ok(Method::POST, "/transit/jwt-rsa/sign", Some(json!({ "input": b64(token), "hash_algorithm": "sha2-512" }))).await["signature"].clone();
+    let pk = api.ok(Method::GET, "/transit/jwt-rsa/public", None).await;
+    assert_eq!((pk[0]["jwk"]["kty"].as_str(), pk[0]["jwk"]["kid"].as_str()), (Some("RSA"), Some("jwt-rsa:v1")));
+    ring::signature::UnparsedPublicKey::new(&ring::signature::RSA_PKCS1_2048_8192_SHA256, public(&pk, 1)).verify(token, &raw(&rs)).expect("RS256");
+    ring::signature::UnparsedPublicKey::new(&ring::signature::RSA_PSS_2048_8192_SHA512, public(&pk, 1)).verify(token, &raw(&ps)).expect("PS512, PSS being the default");
+    // OAEP from outside (the rsa crate, with the context as its label) opens in roll.
+    let outside = {
+        use rsa::pkcs8::DecodePublicKey;
+        let key = rsa::RsaPublicKey::from_public_key_pem(pk[0]["pem"].as_str().unwrap()).unwrap();
+        key.encrypt(&mut rand::thread_rng(), rsa::Oaep::new_with_label::<sha2::Sha256, _>("order:42"), b"a data key").unwrap()
+    };
+    let opened = api.ok(Method::POST, "/transit/jwt-rsa/decrypt", Some(json!({ "ciphertext": format!("roll:v1:{}", URL_SAFE_NO_PAD.encode(&outside)), "context": "order:42" }))).await;
+    assert_eq!(opened["plaintext"], b64(b"a data key"));
+    let (s, _) = api.call(Method::POST, "/transit/jwt-rsa/encrypt", Some(json!({ "plaintext": b64(&[0u8; 191]) }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "past OAEP's limit for 2048 bits");
+    // Across a rotation the old signature still verifies, the new one is v2's, and retiring v1
+    // stops it.
+    assert_eq!(api.ok(Method::POST, "/transit/jwt-rsa/rotate", None).await["latest_version"], 2);
+    let check = |sig: Value, how: Value| {
+        let mut body = json!({ "input": b64(token), "signature": sig });
+        body.as_object_mut().unwrap().extend(how.as_object().unwrap().clone());
+        api.ok(Method::POST, "/transit/jwt-rsa/verify", Some(body))
+    };
+    assert_eq!(check(rs.clone(), json!({ "signature_algorithm": "pkcs1v15" })).await["valid"], true);
+    assert_eq!(check(rs.clone(), json!({})).await["valid"], false, "checked as PSS, it isn't one");
+    let rs2 = api.ok(Method::POST, "/transit/jwt-rsa/sign", Some(json!({ "input": b64(token), "signature_algorithm": "pkcs1v15" }))).await["signature"].clone();
+    assert!(rs2.as_str().unwrap().starts_with("roll:v2:"));
+    let pk = api.ok(Method::GET, "/transit/jwt-rsa/public", None).await;
+    ring::signature::UnparsedPublicKey::new(&ring::signature::RSA_PKCS1_2048_8192_SHA256, public(&pk, 2)).verify(token, &raw(&rs2)).expect("v2's key");
+    api.ok(Method::PATCH, "/transit/jwt-rsa", Some(json!({ "min_decrypt_version": 2 }))).await;
+    assert_eq!(check(rs, json!({ "signature_algorithm": "pkcs1v15" })).await["valid"], false, "a retired version");
+
+    // ECDSA P-256: ES256 as a JWS carries it (r ‖ s) and as DER.
+    api.ok(Method::POST, "/transit", Some(json!({ "name": "jwt-ec", "type": "ecdsa-p256" }))).await;
+    let jws = api.ok(Method::POST, "/transit/jwt-ec/sign", Some(json!({ "input": b64(token), "marshaling_algorithm": "jws" }))).await["signature"].clone();
+    let der = api.ok(Method::POST, "/transit/jwt-ec/sign", Some(json!({ "input": b64(token) }))).await["signature"].clone();
+    let pk = api.ok(Method::GET, "/transit/jwt-ec/public", None).await;
+    let jwk = &pk[0]["jwk"];
+    assert_eq!((jwk["crv"].as_str(), jwk["alg"].as_str(), raw(&jws).len()), (Some("P-256"), Some("ES256"), 64));
+    let point = [vec![4u8], URL_SAFE_NO_PAD.decode(jwk["x"].as_str().unwrap()).unwrap(), URL_SAFE_NO_PAD.decode(jwk["y"].as_str().unwrap()).unwrap()].concat();
+    assert_eq!(point, public(&pk, 1), "the JWK and the PEM are the same key");
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, &point).verify(token, &raw(&jws)).expect("ES256 (JWS)");
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, &point).verify(token, &raw(&der)).expect("ES256 (DER)");
+    api.ok(Method::POST, "/transit/jwt-ec/rotate", None).await;
+    let verify = |sig: &Value, m: &str| api.ok(Method::POST, "/transit/jwt-ec/verify", Some(json!({ "input": b64(token), "signature": sig, "marshaling_algorithm": m })));
+    assert_eq!((verify(&jws, "jws").await["valid"].clone(), verify(&der, "asn1").await["valid"].clone()), (json!(true), json!(true)), "v1's, after the rotation");
+    // What a key of each type doesn't do is a 400 that says so.
+    for (path, body) in [
+        ("/transit/jwt-ec/encrypt", json!({ "plaintext": b64(b"x") })),
+        ("/transit/jwt-ec/hmac", json!({ "input": b64(b"x") })),
+        ("/transit/jwt-ec/sign", json!({ "input": b64(b"x"), "signature_algorithm": "pss" })),
+        ("/transit/jwt-rsa/sign", json!({ "input": b64(b"x"), "hash_algorithm": "sha1" })),
+        ("/transit", json!({ "name": "brought", "type": "rsa-2048", "key": b64(&[1u8; 32]) })),
+    ] {
+        assert_eq!(api.call(Method::POST, path, Some(body)).await.0, StatusCode::BAD_REQUEST, "{path}");
+    }
+    let aes = api.ok(Method::POST, "/transit", Some(json!({ "name": "plain" }))).await;
+    assert_eq!(aes["type"], "aes256-gcm96");
+    assert_eq!(api.call(Method::POST, "/transit/plain/sign", Some(json!({ "input": b64(b"x"), "hash_algorithm": "sha2-256" }))).await.0, StatusCode::BAD_REQUEST, "Ed25519 takes no options");
+    assert!(!api.ok(Method::GET, "/transit", None).await.to_string().contains("PRIVATE KEY"));
+}
+
+#[tokio::test]
+async fn an_encryption_key_rotates_on_its_schedule() {
+    let api = Api::new().await;
+    assert_eq!(api.call(Method::POST, "/transit", Some(json!({ "name": "tokens", "auto_rotate_period": "30m" }))).await.0, StatusCode::BAD_REQUEST, "an hour at least, as Vault's");
+    let k = api.ok(Method::POST, "/transit", Some(json!({ "name": "tokens", "type": "ecdsa-p256", "auto_rotate_period": "24h" }))).await;
+    assert_eq!(k["auto_rotate_period"], 86_400);
+    let next = k["next_rotation"].as_i64().unwrap();
+    assert_eq!(next, k["versions"][0]["created_at"].as_i64().unwrap() + 86_400_000);
+    assert_eq!(api.secrets.sweep_transit_rotations().unwrap(), 0, "not due");
+    // A day on: due. Another node's claim holds it off; once that's the sweeper's own, it rotates.
+    let back = |ms: i64, claim: Option<i64>| api.db.write(move |c| c.execute("UPDATE transit_keys SET next_rotation = next_rotation - ?, rotate_claim = ?", code_sql::params![ms, claim]));
+    back(86_400_001, Some(api.db.now_ms().unwrap())).unwrap();
+    assert_eq!(api.secrets.sweep_transit_rotations().unwrap(), 0, "claimed by another node");
+    back(0, None).unwrap();
+    assert_eq!(api.secrets.sweep_transit_rotations().unwrap(), 1);
+    let k = api.ok(Method::GET, "/transit", None).await[0].clone();
+    assert_eq!(k["latest_version"], 2);
+    assert!(k["next_rotation"].as_i64().unwrap() > next, "the next is a period from now");
+    assert_eq!(api.secrets.sweep_transit_rotations().unwrap(), 0, "once");
+    let audit = api.ok(Method::GET, "/audit", None).await;
+    assert!(audit.to_string().contains("rotated encryption key tokens on its schedule (every 1 day), version 2"), "{audit}");
+    // Off, and back on by duration in seconds.
+    let k = api.ok(Method::PATCH, "/transit/tokens", Some(json!({ "auto_rotate_period": 0 }))).await;
+    assert!(k["auto_rotate_period"] == 0 && k.get("next_rotation").is_none(), "{k}");
+    assert_eq!(api.ok(Method::PATCH, "/transit/tokens", Some(json!({ "auto_rotate_period": 7200 }))).await["auto_rotate_period"], 7200);
+}
+
+#[tokio::test]
 async fn reads_unlike_the_reader_are_alerted() {
     let api = Api::new().await;
     api.ok(Method::PUT, "/environments/production/secrets/API_KEY", Some(json!({ "value": "fake-alert-value" }))).await;
@@ -7501,21 +7828,23 @@ async fn a_rotated_data_key_re_encrypts_everything_then_the_older_one_is_destroy
     api.set("production", "STRIPE_KEY", "fake-new").await;
     api.secrets.set_public_api("https://roll.example".into());
     let ca = api.ok(Method::POST, "/cas", Some(json!({ "name": "internal", "domains": ["svc.internal"] }))).await;
+    // Renewed with a new key: the older key is sealed beside it while its root lasts.
+    let renewed = api.ok(Method::POST, &format!("/cas/{}/renew", ca["id"].as_str().unwrap()), Some(json!({ "rekey": true }))).await;
     let p = api.project.clone();
     let (id, old): (String, Vec<u8>) = api.db.read(move |c| c.query_row("SELECT secret_id, value FROM versions WHERE project_id = ? AND key = 'STRIPE_KEY' AND version = 1", [p.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
     assert_eq!(api.ok(Method::GET, "/kms", None).await["data_key"], json!({ "current": 0, "older": [], "rotated_at": null, "left": 0, "unreadable": 0 }));
 
     let r = api.ok(Method::POST, "/kms/rotate-data-key", None).await;
     assert_eq!((&r["data_key"]["current"], &r["data_key"]["older"]), (&json!(1), &json!([0])), "{r}");
-    // Both versions, the current value and the CA's key.
-    assert_eq!(r["data_key"]["left"], 4, "{r}");
+    // Both versions, the current value and the CA's two keys.
+    assert_eq!(r["data_key"]["left"], 5, "{r}");
     let (s, e) = api.call(Method::POST, "/kms/rotate-data-key", None).await;
     assert_eq!((s, &e["code"]), (StatusCode::CONFLICT, &json!("rekeying")), "{e}");
     assert_eq!(api.secrets.health().unwrap()["rekeying"], 1);
     // Everything reads before the sweep, and what's written now is sealed by the new key.
     assert_eq!(api.values("production", "/").await["values"]["STRIPE_KEY"], "fake-new");
     api.set("production", "OTHER", "fake-other").await;
-    assert_eq!(api.ok(Method::GET, "/kms", None).await["data_key"]["left"], 4);
+    assert_eq!(api.ok(Method::GET, "/kms", None).await["data_key"]["left"], 5);
 
     api.secrets.set_rekey_grace_ms(0);
     api.secrets.sweep().unwrap();
@@ -7528,7 +7857,33 @@ async fn a_rotated_data_key_re_encrypts_everything_then_the_older_one_is_destroy
     let link = json!({ "kind": "pki", "ref": ca["id"], "field": "certificate", "mode": "dynamic", "options": { "names": ["api.svc.internal"], "ttl_minutes": 60 } });
     api.ok(Method::PUT, "/environments/production/secrets/TLS_CERT", Some(json!({ "link": link }))).await;
     let cert = api.values("production", "/").await["values"]["TLS_CERT"].clone();
-    assert!(cert.as_str().is_some_and(|c| c.starts_with("-----BEGIN CERTIFICATE-----")), "the CA's key re-encrypted: {cert}");
+    assert!(cert.as_str().is_some_and(|c| c.starts_with("-----BEGIN CERTIFICATE-----")), "the CA's keys re-encrypted: {cert}");
+    // The older key still signs its leaves' CRL and answers OCSP about them.
+    let ca_id = ca["id"].as_str().unwrap();
+    for g in [None, Some(2)] {
+        assert!(api.secrets.crl(ca_id, g).is_ok(), "key {g:?}'s CRL");
+    }
+    {
+        use der::{Decode, Encode};
+        let (_, pem) = x509_parser::pem::parse_x509_pem(renewed["previous"][0]["certificate"].as_str().unwrap().as_bytes()).unwrap();
+        let first = x509_cert::Certificate::from_der(&pem.contents).unwrap();
+        let sha1 = |b: &[u8]| der::asn1::OctetString::new(ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, b).as_ref().to_vec()).unwrap();
+        let ask = x509_ocsp::Request {
+            req_cert: x509_ocsp::CertId {
+                hash_algorithm: x509_cert::spki::AlgorithmIdentifierOwned { oid: der::oid::ObjectIdentifier::new_unwrap("1.3.14.3.2.26"), parameters: None },
+                issuer_name_hash: sha1(&first.tbs_certificate.subject.to_der().unwrap()),
+                issuer_key_hash: sha1(first.tbs_certificate.subject_public_key_info.subject_public_key.raw_bytes()),
+                serial_number: x509_cert::serial_number::SerialNumber::new(&[1, 2, 3]).unwrap(),
+            },
+            single_request_extensions: None,
+        };
+        let request = x509_ocsp::OcspRequest { tbs_request: x509_ocsp::TbsRequest { version: Default::default(), requestor_name: None, request_list: vec![ask], request_extensions: None }, optional_signature: None };
+        let (answer, _) = api.secrets.ocsp(ca_id, &request.to_der().unwrap()).unwrap();
+        let answer = x509_ocsp::OcspResponse::from_der(&answer).unwrap();
+        let basic = x509_ocsp::BasicOcspResponse::from_der(answer.response_bytes.expect("answered").response.as_bytes()).unwrap();
+        let public = first.tbs_certificate.subject_public_key_info.subject_public_key.raw_bytes();
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, public).verify(&basic.tbs_response_data.to_der().unwrap(), basic.signature.raw_bytes()).expect("signed by the older key");
+    }
     let audit = api.ok(Method::GET, "/audit?action=project.data_key", None).await;
     let said: Vec<&str> = audit.as_array().unwrap().iter().map(|a| a["summary"].as_str().unwrap()).collect();
     assert!(said.len() == 2 && said.iter().any(|s| s.starts_with("destroyed data key 0")), "{said:?}");
@@ -7867,6 +8222,8 @@ async fn a_workload_logs_in_with_its_oidc_token_for_a_short_lived_scoped_token()
     // It trusts acme/web by name only (no repository_owner_id): a warning naming the claim, not a refusal.
     let health = api.ok(Method::GET, "/health", None).await;
     assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "identity_by_name" && f["key"] == id.as_str() && f["level"] == "warning" && f["detail"].as_str().unwrap().contains("repository_owner_id")), "{health}");
+    // And it takes any branch of it (its ref rule is a wildcard too): a warning naming what to pin.
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "identity_any_ref" && f["key"] == id.as_str() && f["level"] == "warning" && f["detail"].as_str().unwrap().contains("job_workflow_ref")), "{health}");
 
     let claims = |sub: &str, git_ref: &str, exp: i64| json!({ "iss": ISSUER, "aud": "roll", "sub": sub, "ref": git_ref, "exp": exp, "iat": now, "event_name": "push", "run_id": 4242 });
     let login = |token: String| api.call(Method::POST, "/v1/secrets/login", Some(json!({ "identity": id, "token": token })));
@@ -9148,6 +9505,37 @@ async fn a_sync_made_from_an_admins_session_acts_as_them_and_stops_when_theyre_d
     let flagged: std::collections::BTreeSet<&str> = found.as_array().unwrap().iter().filter(|f| f["issue"] == "operator_made").map(|f| f["key"].as_str().unwrap()).collect();
     assert_eq!(flagged, std::collections::BTreeSet::from([old["id"].as_str().unwrap(), old_share["id"].as_str().unwrap()]), "{found}");
 
+}
+
+/// docs/secrets.md, "Adopting what the operator account made": a registration a link acts through
+/// and a host binding made as the operator account are `operator_made`, with what to adopt each as;
+/// a standing admin who is a person adopts one (it acts as them from then on), audited. The
+/// operator account adopts nothing, and what a person made is never adopted.
+#[tokio::test]
+async fn an_admin_adopts_what_the_operator_account_registered() {
+    let api = Api::new().await;
+    let ca = api.ok(Method::POST, "/cas", Some(json!({ "name": "mesh", "domains": ["svc.internal"] }))).await;
+    let ca_id = ca["id"].as_str().unwrap().to_string();
+    api.set("staging", "STRIPE_KEY", "sk_test_fake_adopt").await;
+    api.ok(Method::PUT, "/environments/staging/secrets/STRIPE_KEY/hosts", Some(json!({ "hosts": ["api.stripe.com"] }))).await;
+    let adoptable = || async {
+        let h = api.ok(Method::GET, "/health", None).await;
+        h.as_array().unwrap().iter().filter(|f| f["issue"] == "operator_made").map(|f| (f["adopt"].as_str().unwrap_or_default().to_string(), f["key"].as_str().unwrap().to_string())).collect::<Vec<_>>()
+    };
+    let found = adoptable().await;
+    assert!(found.contains(&("ca".to_string(), ca_id.clone())), "{found:?}");
+    let binding = found.iter().find(|(k, _)| k == "host_binding").map(|(_, id)| id.clone()).expect("the host binding");
+    let adopt = |kind: &str, id: &str| Some(json!({ "kind": kind, "id": id }));
+    assert_eq!(api.call(Method::POST, "/adopt", adopt("ca", &ca_id)).await.0, StatusCode::BAD_REQUEST, "it binds nothing to a person");
+    api.member("lead", "admin", None).await;
+    let (s, a) = api.as_member("lead", Method::POST, "/adopt", adopt("ca", &ca_id)).await;
+    assert_eq!((s, a["by"].as_str()), (StatusCode::OK, Some("usr_lead")), "{a}");
+    assert_eq!(api.as_member("lead", Method::POST, "/adopt", adopt("host_binding", &binding)).await.0, StatusCode::OK);
+    let left = adoptable().await;
+    assert!(!left.iter().any(|(_, id)| *id == ca_id || *id == binding), "{left:?}");
+    assert_eq!(api.as_member("lead", Method::POST, "/adopt", adopt("ca", &ca_id)).await.0, StatusCode::NOT_FOUND, "a person's now");
+    let audit = api.ok(Method::GET, "/audit?action=registration.adopt", None).await.to_string();
+    assert!(audit.contains(&format!("adopted CA {ca_id} made by the operator account: it acts as usr_lead")), "{audit}");
 }
 
 /// An answer as the request's page makes it: each value sealed to the request's public key.

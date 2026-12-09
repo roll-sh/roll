@@ -7,7 +7,7 @@
  */
 
 import type { BotRequest, Exchange, ScheduledAsk, Turn } from "./bots-api";
-import { cronText } from "./automations-ui";
+import { cronText } from "./cron-text";
 
 // ── who started a turn ──
 

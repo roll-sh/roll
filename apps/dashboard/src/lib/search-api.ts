@@ -552,13 +552,17 @@ export interface SearchExportStream {
   rejected: number;
 }
 
-/** A cluster's push over OTLP/HTTP. Header values are never answered: `headers` holds their names. */
+/** One target of a cluster's push over OTLP/HTTP. Header values are never answered: `headers` holds their names. */
 export interface SearchExport {
+  /** a-z, 0-9 and -; `default` is the one an export set before targets became. */
+  name: string;
   /** `failing`: a stream holds a batch; `paused`: whoever set it may no longer administer the cluster. */
   status: "ok" | "failing" | "paused";
   paused: string | null;
   /** The collector's origin and path (never its query). */
   url: string;
+  /** `url` is one signal's endpoint, used as is (no /v1/metrics or /v1/logs added). */
+  exact: boolean;
   headers: string[];
   streams: Partial<Record<ExportStream, SearchExportStream>>;
   made_by: string;
@@ -567,8 +571,36 @@ export interface SearchExport {
   test: { asked_at: number; state: "queued" } | { at: number; ok: boolean; error?: string } | null;
 }
 
+/** `GET …/export`: every target, and `export`, the one `?target=` names (default `default`). */
+export interface SearchExports {
+  export: SearchExport | null;
+  /** Targets besides `export`. */
+  other_targets: number;
+  targets: SearchExport[];
+  max_targets: number;
+}
+
+/** A cluster's default target, the one a call naming none acts on. */
+export const DEFAULT_EXPORT_TARGET = "default";
+
+/** Why a target name won't do (the API's rule: 1 to 32 of a-z, 0-9 and -, not starting with -), or null. */
+export function exportTargetNameError(name: string): string | null {
+  return /^[a-z0-9][a-z0-9-]{0,31}$/.test(name) ? null : "A name is 1 to 32 of a-z, 0-9 and -, not starting with -.";
+}
+
+/** Why streams won't go to a URL used as is, or null: it is one signal's endpoint, so metrics alone or the logs. */
+export function exactStreamsError(exact: boolean, streams: readonly ExportStream[]): string | null {
+  return exact && streams.includes("metrics") && streams.some((s) => s !== "metrics")
+    ? "A URL used as is takes one signal: metrics alone, or the slow log and audit log. Add another target for the other."
+    : null;
+}
+
+const target = (name: string) => `?target=${encodeURIComponent(name)}`;
+
 export interface SearchExportBody {
   url: string;
+  /** `url` is used as is: the streams are then metrics alone, or slowlog and/or audit. Left out on a change: the target's stays. */
+  exact?: boolean;
   /** Replaces every header; `{}` sends none. Left out: the ones it has stay (same collector only). */
   headers?: Record<string, string>;
   streams?: ExportStream[];
@@ -576,6 +608,7 @@ export interface SearchExportBody {
 
 /** `skipped`: records the collector never gets (`null`: an audit object that wouldn't read, skipped unread). */
 export interface SearchExportSkip {
+  target: string;
   stream: ExportStream;
   skipped: number | null;
   through: unknown;
@@ -609,15 +642,15 @@ export const searchApi = {
   /** Queues a test delivery to each of the rule's targets. */
   testAlert: (id: string, rule: string) => call<{ queued: string[] }>("POST", `${cl(id)}/alerts/${encodeURIComponent(rule)}/test`, {}),
   alertDeliveries: (id: string, rule: string) => call<{ deliveries: AlertDelivery[] }>("GET", `${cl(id)}/alerts/${encodeURIComponent(rule)}/deliveries`),
-  /** The cluster's OTLP export with each stream's state (docs/search/guides/metrics-prometheus-datadog.md, "Push over OTLP"). */
-  export: (id: string) => call<{ export: SearchExport | null }>("GET", `${cl(id)}/export`),
-  /** Without `headers` the ones it has stay, on the same collector only (scheme, host and port): another one answers 400. */
-  setExport: (id: string, body: SearchExportBody) => call<{ export: SearchExport }>("PUT", `${cl(id)}/export`, body),
-  deleteExport: (id: string) => call<null>("DELETE", `${cl(id)}/export`),
-  /** Queues one log record to the collector; the export's `test` says how it went (409 within 30 s of the last). */
-  testExport: (id: string) => call<{ queued: boolean; asked_at: number }>("POST", `${cl(id)}/export/test`, {}),
-  /** Moves a stream past the batch its collector refuses, which the collector then never gets. */
-  skipExport: (id: string, stream: ExportStream) => call<SearchExportSkip>("POST", `${cl(id)}/export/streams/${stream}/skip`, {}),
+  /** The cluster's OTLP export targets with each stream's state (docs/search/guides/metrics-prometheus-datadog.md, "Push over OTLP"). */
+  export: (id: string) => call<SearchExports>("GET", `${cl(id)}/export`),
+  /** Sets or adds target `name` (409 past `max_targets`). Without `headers` the ones it has stay, on the same collector only (scheme, host and port): another one answers 400. */
+  setExport: (id: string, name: string, body: SearchExportBody) => call<SearchExports & { export: SearchExport }>("PUT", `${cl(id)}/export${target(name)}`, body),
+  deleteExport: (id: string, name: string) => call<null>("DELETE", `${cl(id)}/export${target(name)}`),
+  /** Queues one test record to the target's collector; its `test` says how it went (409 within 30 s of the last). */
+  testExport: (id: string, name: string) => call<{ queued: boolean; asked_at: number }>("POST", `${cl(id)}/export/test${target(name)}`, {}),
+  /** Moves a target's stream past the batch its collector refuses, which the collector then never gets. */
+  skipExport: (id: string, name: string, stream: ExportStream) => call<SearchExportSkip>("POST", `${cl(id)}/export/streams/${stream}/skip${target(name)}`, {}),
   /** The cluster's Prometheus (OpenMetrics) scrape target, read with a token that may read it. */
   prometheusUrl: (id: string) => `${ROLL_API}${cl(id)}/metrics/prometheus`,
   analytics: (id: string, index: string | null, range: AnalyticsRange) => call<SearchAnalytics>("GET", `${cl(id)}/analytics?${analyticsQuery(index, range)}`),

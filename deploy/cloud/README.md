@@ -303,6 +303,23 @@ touches the other's records. The global names (`roll.sh`, `api.roll.sh`, `git.ro
 
 From now on every merge to `main` deploys.
 
+## Mail
+
+Sign-in codes and invites go out through SES from the stack's domain (docs/accounts.md, "Mail").
+The stack makes the domain an SES identity whether or not mail is on, so the slow parts can
+finish first; mail itself turns on with `MailFrom`.
+
+1. Put the records from the outputs in the domain's DNS (DNS only, not proxied):
+   `MailDkimRecords` (three CNAMEs for Easy DKIM) and `MailFromRecords` (an MX and an SPF TXT on
+   `mail.<Domain>`, the MAIL FROM domain bounces come back to). SES checks them by itself:
+   `aws sesv2 get-email-identity --email-identity <Domain>` then says
+   `VerifiedForSendingStatus: true` and `MailFromAttributes.MailFromDomainStatus: SUCCESS`.
+2. A new AWS account's SES is in the sandbox: it sends only to verified addresses, 200 a day.
+   Once the domain is verified, ask for production access (`aws sesv2 put-account-details`, mail
+   type `TRANSACTIONAL`, or the SES console). AWS reviews the request by hand, usually within a
+   day; `aws sesv2 get-account` reads its status.
+3. Turn mail on with a stack update that sets `MailFrom` (e.g. `roll <noreply@roll.sh>`).
+
 ## Deploys
 
 Every merge to `main` runs `.github/workflows/deploy.yml`. It runs one deploy at a time; a newer
