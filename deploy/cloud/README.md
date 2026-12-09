@@ -401,21 +401,29 @@ for the capacity provider's spare instance, then a minute a node). A swap keeps 
    and runs the build as its child, the sockets inherited. It fetches `next` in the background
    (checked against the manifest), and starts it beside the one serving, on the same sockets, in a
    slot of its own (rolld: its own home, node id `<instance>-b` and cluster port 7071 to 7073),
-   **held**: it joins the cluster but takes no connection. Each node reports to
-   `fleet/nodes/<instance>/<component>.json`, naming the record (`id`) and its ECS task.
+   **held**: it joins the cluster held (a member no node places a key on, owning nothing) and
+   takes no connection; its cluster port listens from its first moment, so a forward to it is
+   never refused. A spare (staged, or handing over) has a higher OOM score than the process
+   serving, so the kernel kills it first. Each node reports to
+   `fleet/nodes/<instance>/<component>.json`, naming the record (`id`) and its ECS task; a node whose
+   reports never name its task (no task metadata) is replaced, not swapped.
 3. Once every node has it ready, the nodes switch one at a time: the record's `nodes` names the
-   next node, whose new process takes connections (SIGHUP), says so, and only then the old one
-   stops accepting and hands its leases over as on SIGTERM (new owners load from object storage,
-   as on any handoff). The sockets stay open in the supervisor throughout, so nothing is refused
+   next node, whose new process takes keys and connections (SIGHUP), says so, and only then the
+   old one stops accepting and hands its leases over as on SIGTERM (new owners load from object
+   storage, as on any handoff). The old dashboard server keeps its connections (the edge may reuse
+   an idle one), answers on them with `Connection: close`, and exits once they're gone (40 s at
+   most). The sockets stay open in the supervisor throughout, so nothing is refused
    or reset. `deploy.sh` moves on once that node's old processes are gone (its leases moved), then
    waits `FLIP_GAP` (5 s): Kafka, CQL, AMQP and MQTT clients of one node reconnect and its keys
    move before the next node's do, as in a roll, but in seconds.
 4. `deploy.sh` watches the deploy alarms for `WATCH_SECONDS` (300), then lets scaling go. Any
    alarm, a stopped node or a failure on the way swaps back the same way: the build before starts
    beside the new one on every node that switched (from disk; a rollback isn't held to the memory
-   check), then those nodes switch back one at a time, `ROLLBACK_GAP` (2 s) apart, in about half a
-   minute; past `ROLLBACK_STAGE_TIMEOUT` (60 s) they all switch at once. A deploy given up before
-   any switch drops the held builds, which took nothing.
+   check), held, then those nodes switch back one at a time, `ROLLBACK_GAP` (2 s) apart, in
+   seconds; past `ROLLBACK_STAGE_TIMEOUT` (60 s), each of the rest switches back once it's ready. A
+   node never runs a third rolld (the system database's connections are sized for two per node): on
+   a node still handing over, the build before starts once the old process is gone. A deploy
+   given up before any switch drops the held builds, which took nothing.
 
 A build is named by the commit its image was built from (`ROLL_COMMIT`, which `/v1/info`
 reports), not the tag: a commit that changed nothing the image is built from gets the last

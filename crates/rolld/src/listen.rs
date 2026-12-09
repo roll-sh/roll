@@ -18,12 +18,14 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use tokio::net::{TcpListener, TcpSocket};
 
-/// Sockets [`reserve`] bound for port-0 listeners and no product took yet, the address of
-/// every listener [`bind`] opened, and the supervisor's sockets not taken yet.
-static STATE: Mutex<State> = Mutex::new(State { reserved: Vec::new(), listening: Vec::new(), inherited: Vec::new() });
+/// Sockets [`reserve`] bound for port-0 listeners and no product took yet, `--cluster-listen`'s
+/// listener (listening from the start), the address of every listener [`bind`] opened, and the
+/// supervisor's sockets not taken yet.
+static STATE: Mutex<State> = Mutex::new(State { reserved: Vec::new(), early: Vec::new(), listening: Vec::new(), inherited: Vec::new() });
 
 struct State {
     reserved: Vec<TcpSocket>,
+    early: Vec<TcpListener>,
     listening: Vec<SocketAddr>,
     inherited: Vec<(SocketAddr, RawFd)>,
 }
@@ -124,6 +126,10 @@ pub fn names(a: &mut Args) -> Vec<(&'static str, SocketAddr)> {
 ///
 /// Under the supervisor, every listener it didn't hand over, but `--cluster-listen` (the
 /// process's own address for the other nodes), is given port 0 first.
+///
+/// `--cluster-listen` listens from here on: the node joins the cluster long before its API
+/// serves, and another node that forwards to it meanwhile waits in the backlog rather than be
+/// refused.
 pub fn reserve(args: &mut Args) -> anyhow::Result<()> {
     take_inherited()?;
     let shared = SHARED.get().cloned().unwrap_or_default();
@@ -131,6 +137,18 @@ pub fn reserve(args: &mut Args) -> anyhow::Result<()> {
     for (name, addr) in named(args) {
         if !shared.is_empty() && name != "cluster-listen" && !shared.contains(addr) {
             addr.set_port(0);
+        }
+        if name == "cluster-listen" && !shared.contains(addr) {
+            let socket = if addr.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }?;
+            // As `bind` makes a fixed port's: the last process on it may have left TIME_WAITs.
+            if addr.port() != 0 {
+                socket.set_reuseaddr(true)?;
+            }
+            socket.bind(*addr).map_err(|e| anyhow::anyhow!("bind {name} {addr}: {e}"))?;
+            let listener = socket.listen(1024).map_err(|e| anyhow::anyhow!("listen {name} {addr}: {e}"))?;
+            *addr = listener.local_addr()?;
+            state.early.push(listener);
+            continue;
         }
         if addr.port() != 0 || shared.contains(addr) {
             continue;
@@ -144,7 +162,8 @@ pub fn reserve(args: &mut Args) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A listener on `addr`: the supervisor's socket for it, else the socket [`reserve`] bound for
+/// A listener on `addr`: the supervisor's socket for it, else the one [`reserve`] bound (and, for
+/// `--cluster-listen`, listened on) for
 /// it, else a new one (as `TcpListener::bind` makes it: SO_REUSEADDR, a backlog of 1024).
 pub fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
     let inherited = {
@@ -158,6 +177,15 @@ pub fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
         let std = unsafe { std::net::TcpListener::from_raw_fd(fd) };
         std.set_nonblocking(true)?;
         let listener = TcpListener::from_std(std)?;
+        STATE.lock().unwrap().listening.push(addr);
+        return Ok(listener);
+    }
+    let early = {
+        let mut state = STATE.lock().unwrap();
+        let i = state.early.iter().position(|l| l.local_addr().ok() == Some(addr));
+        i.map(|i| state.early.swap_remove(i))
+    };
+    if let Some(listener) = early {
         STATE.lock().unwrap().listening.push(addr);
         return Ok(listener);
     }

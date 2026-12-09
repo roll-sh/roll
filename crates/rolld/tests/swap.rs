@@ -400,8 +400,9 @@ async fn two_nodes_switch_one_at_a_time_and_fail_no_request() {
 }
 
 /// A rollback after one node of two has switched, as deploy.sh's `swap_back` makes it: the build
-/// before starts beside the new one on the switched node (and the other drops the new build it
-/// staged), then that node switches back. Both serve the build before; nothing is left beside it.
+/// before starts beside the new one on the switched node, held (and the other drops the new build
+/// it staged), then that node switches back when its turn comes. Both serve the build before;
+/// nothing is left beside it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rollback_after_a_half_done_switch_puts_every_node_back() {
     let dir = tempfile::tempdir().unwrap();
@@ -416,10 +417,18 @@ async fn a_rollback_after_a_half_done_switch_puts_every_node_back() {
     record(&source, json!({ "image": IMAGE, "serve": IMAGE, "next": "new", "nodes": { "n1": "new" } }));
     n1.wait("the switch", |r| r["serving"] == "new" && r["retiring"] == 0).await;
 
-    // An alarm: back.
+    // An alarm: back. The record names each component that switched (`<node>/<component>`), as
+    // `swap_back` writes it: the build before starts beside the new one, held, and the node goes
+    // on serving the new one, poll after poll, until its entry goes.
     record(&source, json!({ "image": IMAGE, "serve": IMAGE, "next": IMAGE, "nodes": { "n1/rolld": "new" }, "back": true }));
     n1.wait("the build before beside the new one", |r| r["serving"] == "new" && r["staged"] == IMAGE && r["staged_ready"] == true).await;
     n2.wait("the staged build dropped", |r| r["serving"] == IMAGE && r["staged"].is_null() && r["retiring"] == 0).await;
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let r = report_of(&source, "n1");
+        assert!(r["serving"] == "new" && r["staged"] == IMAGE && r["retiring"] == 0, "n1 switched back before its turn: {r}");
+    }
+    assert_eq!(n1.answering().await, ["new".to_string()].into());
     record(&source, json!({ "image": IMAGE, "serve": IMAGE, "back": true }));
     n1.wait("the switch back", |r| r["serving"] == IMAGE && r["staged"].is_null() && r["retiring"] == 0).await;
     assert_eq!(n1.commit().await, IMAGE);

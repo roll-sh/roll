@@ -10,8 +10,9 @@
 // server shares its accept queue with this one. Started beside the one serving (`ROLL_SWAP_HOLD`),
 // it loads, writes `ROLL_READY_FILE` and takes no connection until SIGHUP (SIGUSR1 would start
 // Node's inspector); then it listens and writes `ROLL_SERVING_FILE`. On SIGUSR2 (the next build
-// serves) it stops accepting, finishes what it has and exits.
+// serves) it stops accepting, lets its connections end and exits (below).
 import { writeFileSync } from "node:fs";
+import net from "node:net";
 import { extname } from "node:path";
 import { parseArgs } from "node:util";
 import { serve } from "srvx";
@@ -59,17 +60,35 @@ if (http) {
   http.keepAliveTimeout = 65_000;
   http.headersTimeout = 66_000;
 }
-// Held, it has taken nothing: SIGUSR2 then just ends it.
+// The handover (SIGUSR2: the next build serves). Held, it has taken nothing, so it just ends.
+// Serving, it stops accepting but keeps every connection it has: the edge may be about to reuse an
+// idle one (and a POST on one closed under it would fail), so none is closed here. A request on
+// one gets its answer with `Connection: close`; the edge drops the rest after 30 s idle. It exits
+// once none is left, or past the edge's idle time and a margin (a long stream is cut then).
+// Node's own `close()` closes idle connections at once (closeIdleConnections), so the listener is
+// closed as a plain net.Server.
+let serving = false;
 process.on("SIGUSR2", () => {
-  // A request still running after this long is cut: the supervisor's own stop waits less.
-  setTimeout(() => process.exit(0), 20_000).unref();
-  server.close().catch(() => {}).finally(() => process.exit(0));
+  if (!serving || !http) process.exit(0);
+  setTimeout(() => process.exit(0), 40_000).unref();
+  http.prependListener("request", (_request, response) => {
+    response.shouldKeepAlive = false;
+  });
+  net.Server.prototype.close.call(http, () => process.exit(0));
 });
 const say = (variable, what) => process.env[variable] && writeFileSync(process.env[variable], what);
-const go = held ? new Promise((resolve) => process.once("SIGHUP", resolve)) : Promise.resolve();
+// A signal handler alone doesn't keep Node's loop alive: held, a timer does (else Node ends the
+// process at the unsettled await, code 13).
+const go = held
+  ? new Promise((resolve) => {
+      const alive = setInterval(() => {}, 1 << 30);
+      process.once("SIGHUP", () => resolve(clearInterval(alive)));
+    })
+  : Promise.resolve();
 if (held) say("ROLL_READY_FILE", "ready\n");
 await go;
 await server.serve();
 await server.ready();
+serving = true;
 say("ROLL_READY_FILE", "ready\n");
 say("ROLL_SERVING_FILE", "serving\n");

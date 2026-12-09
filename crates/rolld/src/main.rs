@@ -1333,6 +1333,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                 info!("ready, held: taking connections once the supervisor switches to this process");
                 go.recv().await;
             }
+            // Joined held (a cluster), it was placed nothing: now the other nodes may place keys
+            // here (its own API has answered since the products started). It fails, and the
+            // supervisor keeps the old process serving, rather than serve out of placement.
+            let c = cluster.clone();
+            tokio::task::spawn_blocking(move || c.serve()).await??;
             if let Some(d) = &edge_drain {
                 d.set_held(false);
             }

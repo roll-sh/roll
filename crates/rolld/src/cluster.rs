@@ -198,6 +198,7 @@ pub fn handle(code: Option<&code_control::Code>, args: &crate::code::CodeArgs, d
         let url = r.advertise_url.unwrap_or_else(|| default_url.to_string());
         let mut cfg = ClusterConfig::new(r.node_id.unwrap_or_else(ClusterConfig::random_node_id), url.trim_end_matches('/'), secret.into_bytes());
         cfg.zone = args.cluster.zone();
+        cfg.held = crate::listen::held();
         let code_control::ClusterBackend::DynamoDb(d) = args.cluster.code_backend(r.backend) else { unreachable!("dynamodb") };
         // Joining blocks on the backend.
         return Ok(tokio::task::block_in_place(|| Cluster::join(Box::new(roll_cluster::DynamoDb::connect(d)?), cfg))?);

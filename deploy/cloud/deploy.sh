@@ -36,7 +36,8 @@
 # every time), WATCH_SECONDS (300: the alarms watched after a swap), STAGE_TIMEOUT (600: for every
 # node to have the new build ready), FLIP_GAP (5 s between nodes), NODE_SWAP_TIMEOUT (150: for one
 # node to switch), SWAP_TIMEOUT (300: for the whole fleet), ROLLBACK_GAP (2), ROLLBACK_STAGE_TIMEOUT
-# (60: for the build before to be ready again; past it, every node switches back at once).
+# (60: for the build before to be ready again; past it, each node switches back once it's ready),
+# TASK_MISMATCH_GRACE (30: a node whose reports never name its task is replaced, not swapped).
 set -euo pipefail
 
 STACK=${ROLL_CLOUD_STACK:-roll-cloud}
@@ -407,9 +408,13 @@ node_report() { aws s3 cp --only-show-errors "s3://$BUCKET/fleet/nodes/$1/$2.jso
 # <task> [<component>,…]` lines, both components by default; every node if none) have build $2 $4: `staged` (started beside the one serving,
 # held, and ready) or `serving` (and the old one gone). Only reports answering the record last
 # written (RECORD_ID), from the task ECS runs on that instance, count. Fails at once on a node that
-# couldn't start $2 (status 3 when for want of memory: that's the slow path's to do).
+# couldn't start $2 (status 3 when for want of memory: that's the slow path's to do). Status 3 too
+# when a node answers this record but never as the task ECS runs there for TASK_MISMATCH_GRACE
+# (its supervisor couldn't read its task's metadata): it can't be told from another, so replace it.
+TASK_MISMATCH_GRACE=${TASK_MISMATCH_GRACE:-30}
 wait_nodes() {
-  local image=$1 want=$2 timeout=$3 state=$4 test start=$SECONDS nodes node task comps c r waiting failed
+  local image=$1 want=$2 timeout=$3 state=$4 test start=$SECONDS nodes node task comps c r raw waiting failed
+  local mismatched mismatch_from=''
   shift 4
   # shellcheck disable=SC2016 # jq's variables
   case "$state" in
@@ -420,12 +425,18 @@ wait_nodes() {
     if (( $# > 0 )); then nodes=$(printf '%s\n' "$@"); else nodes=$(fleet_nodes); fi
     [ -n "$nodes" ] || die "no running nodes"
     waiting=()
+    mismatched=''
     while read -r node task comps <&3; do
       [ -n "$node" ] || continue
       comps=${comps:-rolld,dashboard}
       for c in ${comps//,/ }; do
+        raw=$(node_report "$node" "$c")
         r=$(jq -c --arg id "$RECORD_ID" --arg image "$image" --arg task "$task" \
-          'select(.record == $id and .image == $image and .task == $task)' <<<"$(node_report "$node" "$c")" 2>/dev/null || true)
+          'select(.record == $id and .image == $image and .task == $task)' <<<"$raw" 2>/dev/null || true)
+        if [ -z "$r" ] && jq -e --arg id "$RECORD_ID" --arg image "$image" --arg task "$task" \
+          '.record == $id and .image == $image and .task != $task' <<<"$raw" >/dev/null 2>&1; then
+          mismatched="$node $c answers as task $(jq -r '.task' <<<"$raw"), not $task (the one ECS runs there)"
+        fi
         failed=$(jq -r --arg want "$want" 'select(.failed == $want) | .error // "failed"' <<<"${r:-null}" 2>/dev/null || true)
         if [ -n "$failed" ]; then
           log "$node $c couldn't start $want: $failed"
@@ -436,6 +447,15 @@ wait_nodes() {
       done
     done 3<<<"$nodes"
     (( ${#waiting[@]} > 0 )) || return 0
+    if [ -n "$mismatched" ]; then
+      mismatch_from=${mismatch_from:-$SECONDS}
+      if (( SECONDS - mismatch_from > TASK_MISMATCH_GRACE )); then
+        log "$mismatched"
+        return 3
+      fi
+    else
+      mismatch_from=''
+    fi
     if (( SECONDS - start > timeout )); then
       log "after ${timeout}s, still waiting for: ${waiting[*]}"
       return 1
@@ -461,6 +481,7 @@ deploy_swap() {
   write_record "$image" "$live" "$tag" || die "couldn't write fleet/release.json"
   wait_nodes "$image" "$tag" "$STAGE_TIMEOUT" staged || rc=$?
   if (( rc == 3 )); then
+    # Nothing switched: the record goes back, and the tasks are replaced.
     write_record "$image" "$live" || die "couldn't write fleet/release.json"
     release_scaling
     return 3
@@ -499,7 +520,9 @@ deploy_swap() {
 # Puts the record back for task definition $1's image to serve $2 (and nothing beside it), and
 # moves the nodes still on another build back, one at a time: on every node that serves another
 # build, $2 starts beside it (from disk, whatever memory is free), then those nodes switch back,
-# ROLLBACK_GAP apart. Past ROLLBACK_STAGE_TIMEOUT for that, or for a node, all switch at once.
+# ROLLBACK_GAP apart. Past ROLLBACK_STAGE_TIMEOUT for that, or for a node, each of the rest
+# switches back as soon as it's ready. A node starts the build before only once an old process of
+# its own has handed over (two rolld processes at most), which takes seconds.
 swap_back() {
   local image=$1 serve=$2 nodes node task c r away='{}' staging=() line
   nodes=$(fleet_nodes)
@@ -526,12 +549,12 @@ swap_back() {
         away=$(jq -c --arg n "$node" 'with_entries(select(.key | startswith($n + "/") | not))' <<<"$away")
         put_record "$(jq -nc --arg image "$image" --arg serve "$serve" --argjson nodes "$away" \
           '{image: $image, serve: $serve, next: $serve, nodes: $nodes, back: true}')" || return 1
-        wait_nodes "$image" "$serve" "$NODE_SWAP_TIMEOUT" serving "${line% *}" || { log "rollback: $node didn't switch back; switching the rest at once"; break; }
+        wait_nodes "$image" "$serve" "$NODE_SWAP_TIMEOUT" serving "${line% *}" || { log "rollback: $node didn't switch back; the rest switch back each once it's ready"; break; }
         log "rollback: $node serves $serve"
         sleep "$ROLLBACK_GAP"
       done
     else
-      log "rollback: $serve didn't start everywhere in ${ROLLBACK_STAGE_TIMEOUT}s; switching every node at once"
+      log "rollback: $serve wasn't ready everywhere in ${ROLLBACK_STAGE_TIMEOUT}s; the rest switch back each once it's ready"
     fi
   fi
   put_record "$(jq -nc --arg image "$image" --arg serve "$serve" '{image: $image, serve: $serve, back: true}')" || return 1

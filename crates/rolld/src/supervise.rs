@@ -84,8 +84,8 @@ pub struct SuperviseArgs {
     /// Write the shared listeners' addresses here once bound (`{"<variable or address>": "<address>"}`).
     #[arg(long, env = "ROLL_SWAP_ADDR_FILE")]
     addr_file: Option<PathBuf>,
-    /// rolld: each slot's own API port (`--cluster-listen`, what `ROLL_ADVERTISE_URL` names). Three:
-    /// a rollback may start while the build it goes back to is still handing over.
+    /// rolld: each slot's own API port (`--cluster-listen`, what `ROLL_ADVERTISE_URL` names). Three,
+    /// of which at most two run at once: no child starts while an old one hands over.
     #[arg(long, env = "ROLL_SWAP_SLOT_PORTS", value_delimiter = ',', default_value = "7071,7072,7073")]
     slot_ports: Vec<u16>,
     /// Where releases, the slots' homes (rolld) and the ready files go.
@@ -128,7 +128,8 @@ pub struct Desired {
     /// A build every node starts beside the one it serves, held, to serve next.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
-    /// Nodes serving another build than `serve`: deploy.sh moves them one at a time.
+    /// Nodes (`<node>`, or `<node>/<component>`) serving another build than `serve`: deploy.sh
+    /// moves them one at a time.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub nodes: BTreeMap<String, String>,
     /// A rollback: its builds start whatever memory is free.
@@ -160,11 +161,13 @@ pub struct Target<'a> {
     pub back: bool,
 }
 
-/// What the record `d` asks of node `node` of image `image`: nothing for another image's.
-pub fn target<'a>(d: Option<&'a Desired>, image: &str, node: &str) -> Option<Target<'a>> {
+/// What the record `d` asks of component `component` (`rolld`, `dashboard`) of node `node` of
+/// image `image`: nothing for another image's. `nodes` names it as `<node>/<component>` (a
+/// rollback, which knows what each one serves) or `<node>` (both).
+pub fn target<'a>(d: Option<&'a Desired>, image: &str, node: &str, component: &str) -> Option<Target<'a>> {
     let d = d?;
     if d.image == image {
-        let serve = d.nodes.get(node).unwrap_or(&d.serve).as_str();
+        let serve = d.nodes.get(&format!("{node}/{component}")).or_else(|| d.nodes.get(node)).unwrap_or(&d.serve).as_str();
         return Some(Target { serve, next: d.next.as_deref().filter(|n| *n != serve), back: d.back });
     }
     let b = d.before.as_ref().filter(|b| b.image == image)?;
@@ -316,6 +319,26 @@ struct Failed {
 }
 
 const RETRY_FAILED: Duration = Duration::from_secs(300);
+
+/// Who the kernel's OOM killer picks first (`oom_score_adj`, highest first): a spare (a staged
+/// child, or one handing over) before the child serving, which is at [`OOM_SERVING`] like the
+/// supervisor (whose resident set is small, so it's never the pick: if it were, the node's
+/// listeners would go with it). Raised and lowered back as children move, which needs no
+/// privilege down to 0 (the kernel's `oom_score_adj_min`). Linux only.
+const OOM_SERVING: i32 = 0;
+const OOM_STAGED: i32 = 500;
+const OOM_RETIRING: i32 = 1000;
+
+fn set_oom_score(child: &Child, score: i32) {
+    let Some(pid) = child.proc.id() else { return };
+    let path = format!("/proc/{pid}/oom_score_adj");
+    if !Path::new("/proc/self/oom_score_adj").exists() {
+        return;
+    }
+    if let Err(e) = std::fs::write(&path, score.to_string()) {
+        warn!(tag = %child.tag, score, error = %e, "supervise: couldn't set a child's OOM score");
+    }
+}
 /// How long a staged child has, after SIGHUP, to say it takes connections.
 const PROMOTE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -372,6 +395,9 @@ struct Supervisor {
     promoting: Option<Instant>,
     fetching: Option<Fetching>,
     previous: Option<String>,
+    /// A build fetched and checked that waits for room ([`Supervisor::room`]): checked again
+    /// from disk, once, when there is.
+    prepared: Option<String>,
     failed: Option<Failed>,
     desired: Option<Desired>,
     read_at: Option<Instant>,
@@ -588,7 +614,7 @@ impl Supervisor {
         }
         let desired = desired.context("fleet/release.json can't be read: not starting a build the fleet may have left")?;
         let ctx = Arc::new(Ctx { args, source, _shared: shared, fds, listen_fds, share_env, image, node, known: Mutex::new(HashMap::new()) });
-        let want = target(desired.as_ref(), &ctx.image, &ctx.node).map(|t| t.serve.to_string()).unwrap_or_else(|| ctx.image.clone());
+        let want = target(desired.as_ref(), &ctx.image, &ctx.node, component.name()).map(|t| t.serve.to_string()).unwrap_or_else(|| ctx.image.clone());
         let release = prepare(ctx.clone(), want.clone()).await.with_context(|| format!("the fleet serves {want} on this image, and it can't run here"))?;
         let mut slots = slots;
         // The slots' homes are what a process before this one left (rolld's are caches).
@@ -598,6 +624,7 @@ impl Supervisor {
             }
         }
         let current = spawn(&ctx, &mut slots, &release, 0, false).await?;
+        set_oom_score(&current, OOM_SERVING);
         let mut sup = Supervisor {
             ctx,
             slots,
@@ -606,6 +633,7 @@ impl Supervisor {
             promoting: None,
             fetching: None,
             previous: None,
+            prepared: None,
             failed: None,
             desired,
             read_at: Some(Instant::now()),
@@ -815,9 +843,18 @@ impl Supervisor {
         self.slots.iter().position(|s| !s.busy)
     }
 
+    /// Whether another child may start now: a free slot, and (rolld) no old child still handing
+    /// over. At most two rolld processes on a node, so the system database's connection budget
+    /// (two per node, docs/cloud/README.md) holds through a rollback in the middle of a switch;
+    /// the drain it waits for takes seconds. The dashboard's spares wait only for a slot.
+    fn room(&self) -> bool {
+        self.free_slot().is_some() && (self.component() != Component::Rolld || self.retiring == 0)
+    }
+
     /// Stop `child` with `sig` (SIGUSR2: hand over; SIGTERM: stop), and free its slot once it's
     /// gone (rolld: its home, a cache, goes with it).
     fn retire(&mut self, mut child: Child, sig: libc::c_int) {
+        set_oom_score(&child, OOM_RETIRING);
         child.signal(sig);
         self.retiring += 1;
         let home = (self.component() == Component::Rolld).then(|| self.home_of(child.slot));
@@ -841,7 +878,7 @@ impl Supervisor {
 
     fn decide(&self) -> Action {
         decide(
-            target(self.desired.as_ref(), &self.ctx.image, &self.ctx.node),
+            target(self.desired.as_ref(), &self.ctx.image, &self.ctx.node, self.component().name()),
             &self.current.tag,
             self.staged.as_ref().map(|c| (c.tag.as_str(), c.ready)),
             self.failed.as_ref().map(|f| f.tag.as_str()),
@@ -930,6 +967,7 @@ impl Supervisor {
             if serving {
                 self.promoting = None;
                 let new = self.staged.take().expect("promoting a staged child");
+                set_oom_score(&new, OOM_SERVING);
                 let old = std::mem::replace(&mut self.current, new);
                 info!(from = %old.tag, to = %self.current.tag, ms = at.elapsed().as_millis() as u64, "supervise: handing over");
                 self.previous = Some(old.tag.clone());
@@ -965,9 +1003,18 @@ impl Supervisor {
         if self.failed.as_ref().is_some_and(|f| f.at.elapsed() > RETRY_FAILED || f.desired != self.desired) {
             self.failed = None;
         }
-        match self.decide() {
+        let action = self.decide();
+        if !matches!(&action, Action::Stage { tag, .. } if self.prepared.as_ref() == Some(tag)) {
+            self.prepared = None;
+        }
+        match action {
             Action::Nothing => {}
-            Action::Stage { tag, urgent } => self.stage(tag, urgent),
+            // Fetched and checked already: started (checked again) once there's room.
+            Action::Stage { .. } if self.prepared.is_some() && !self.room() => {}
+            Action::Stage { tag, urgent } => {
+                self.prepared = None;
+                self.stage(tag, urgent);
+            }
             Action::Handover => {
                 // It takes connections first (it started held); the old one goes once it says so.
                 self.staged.as_ref().expect("handover with a staged child").signal(libc::SIGHUP);
@@ -1014,10 +1061,12 @@ impl Supervisor {
         if self.staged.is_some() || !matches!(self.decide(), Action::Stage { ref tag, .. } if *tag == f.tag) {
             return;
         }
-        // Three slots: one is free but while two old children still hand over.
-        let Some(slot) = self.free_slot() else {
-            return warn!(tag = %f.tag, "supervise: no free slot yet (old children still handing over)");
-        };
+        if !self.room() {
+            info!(tag = %f.tag, retiring = self.retiring, "supervise: starting it once the old child has handed over");
+            self.prepared = Some(f.tag);
+            return;
+        }
+        let slot = self.free_slot().expect("room");
         if !f.urgent && self.ctx.args.min_memory_mb > 0 {
             let need = self.current.proc.id().and_then(rss_mb).unwrap_or(0).max(self.ctx.args.min_memory_mb);
             if let Some(mb) = free_memory_mb().filter(|mb| *mb < need) {
@@ -1027,7 +1076,10 @@ impl Supervisor {
             }
         }
         match spawn(&self.ctx, &mut self.slots, &release, slot, true).await {
-            Ok(child) => self.staged = Some(child),
+            Ok(child) => {
+                set_oom_score(&child, OOM_STAGED);
+                self.staged = Some(child);
+            }
             Err(e) => {
                 let error = format!("{e:#}");
                 error!(tag = %f.tag, %error, "supervise: a new build can't start");
@@ -1126,7 +1178,7 @@ mod tests {
     }
 
     fn on(d: &Desired, node: &str, serving: &str, staged: Option<(&str, bool)>, failed: Option<&str>) -> Action {
-        decide(target(Some(d), "img", node), serving, staged, failed)
+        decide(target(Some(d), "img", node, "rolld"), serving, staged, failed)
     }
 
     fn stage(tag: &str, urgent: bool) -> Action {
@@ -1153,11 +1205,17 @@ mod tests {
         assert_eq!(on(&d("a", None), "n1", "b", None, None), stage("a", true));
         // A rollback node by node: the flipped ones stage the build before (urgently), the rest
         // drop the staged build.
+        // `nodes` names a rollback's components one by one: it holds the build before, held,
+        // until its entry goes.
         let mut back = d("a", Some("a"));
         back.back = true;
-        back.nodes.insert("n1".into(), "b".into());
+        back.nodes.insert("n1/rolld".into(), "b".into());
         assert_eq!(on(&back, "n1", "b", None, None), stage("a", true));
+        assert_eq!(on(&back, "n1", "b", Some(("a", true)), None), Action::Nothing);
         assert_eq!(on(&back, "n2", "a", Some(("b", true)), None), Action::StopStaged);
+        assert_eq!(decide(target(Some(&back), "img", "n1", "dashboard"), "a", None, None), Action::Nothing);
+        back.nodes.clear();
+        assert_eq!(on(&back, "n1", "b", Some(("a", true)), None), Action::Handover);
         // A deploy given up before the flip, or changed to another build: the staged one goes.
         assert_eq!(on(&d("a", None), "n1", "a", Some(("b", true)), None), Action::StopStaged);
         assert_eq!(on(&d("a", Some("c")), "n1", "a", Some(("b", true)), None), Action::StopStaged);
@@ -1168,11 +1226,11 @@ mod tests {
     #[test]
     fn another_images_record_is_ignored_but_for_the_slow_paths_before() {
         let other = Desired { image: "other".into(), ..d("b", None) };
-        assert_eq!(target(Some(&other), "img", "n1"), None);
+        assert_eq!(target(Some(&other), "img", "n1", "rolld"), None);
         assert_eq!(decide(None, "img", Some(("b", true)), None), Action::StopStaged);
         let replacing = Desired { before: Some(Before { image: "img".into(), serve: "x".into() }), ..other };
-        assert_eq!(target(Some(&replacing), "img", "n1"), Some(Target { serve: "x", next: None, back: true }));
-        assert_eq!(decide(target(Some(&replacing), "img", "n1"), "img", None, None), stage("x", true));
+        assert_eq!(target(Some(&replacing), "img", "n1", "rolld"), Some(Target { serve: "x", next: None, back: true }));
+        assert_eq!(decide(target(Some(&replacing), "img", "n1", "rolld"), "img", None, None), stage("x", true));
     }
 
     #[test]

@@ -44,10 +44,20 @@ from_meta() {
 }
 
 # The ECS task this container is in (supervised: its reports name it, and deploy.sh reads a
-# node's report only when its task is the one ECS runs on that instance).
+# node's report only when its task is the one ECS runs on that instance). Under ECS it's asked
+# for until it answers (about 30 s): a node whose reports name no task would never count, so it
+# exits instead and ECS starts it again.
 task_arn() {
-  [ -n "${ROLL_SWAP_TASK:-}" ] || [ -z "${ECS_CONTAINER_METADATA_URI_V4:-}" ] ||
-    ROLL_SWAP_TASK=$(curl -sf -m 2 "$ECS_CONTAINER_METADATA_URI_V4/task" | sed -n 's/.*"TaskARN": *"\([^"]*\)".*/\1/p') || true
+  local i
+  if [ -z "${ROLL_SWAP_TASK:-}" ] && [ -n "${ECS_CONTAINER_METADATA_URI_V4:-}" ]; then
+    for i in $(seq 1 15); do
+      ROLL_SWAP_TASK=$(curl -sf -m 2 "$ECS_CONTAINER_METADATA_URI_V4/task" | sed -n 's/.*"TaskARN": *"\([^"]*\)".*/\1/p') || true
+      [ -z "$ROLL_SWAP_TASK" ] || break
+      echo "roll-cloud: the task metadata endpoint didn't answer (try $i)" >&2
+      sleep 1
+    done
+    [ -n "$ROLL_SWAP_TASK" ] || { echo "roll-cloud: no task ARN from $ECS_CONTAINER_METADATA_URI_V4/task" >&2; exit 1; }
+  fi
   export ROLL_SWAP_TASK=${ROLL_SWAP_TASK:-}
 }
 

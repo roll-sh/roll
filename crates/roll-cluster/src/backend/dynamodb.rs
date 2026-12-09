@@ -400,7 +400,7 @@ impl DynamoDb {
         item.insert("hb".into(), s(token()));
         item.insert("gen".into(), n(0));
         item.insert("rel".into(), n(0));
-        item.insert("draining".into(), AttributeValue::Bool(false));
+        item.insert("draining".into(), AttributeValue::Bool(reg.draining));
         item.insert("left".into(), AttributeValue::Bool(false));
         let (c, table, cond) = (self.client.clone(), self.table.clone(), condition.to_string());
         let vals = Some(vals).filter(|v| !v.is_empty());
@@ -660,8 +660,8 @@ impl Backend for DynamoDb {
         Ok(v)
     }
 
-    fn set_draining(&self) -> Result<()> {
-        self.update("node", self.id(), "SET draining = :t", "inc = :inc", values(vec![(":t", yes()), (":inc", s(self.inc()))]), &[])?;
+    fn set_draining(&self, draining: bool) -> Result<()> {
+        self.update("node", self.id(), "SET draining = :t", "inc = :inc", values(vec![(":t", AttributeValue::Bool(draining)), (":inc", s(self.inc()))]), &[])?;
         Ok(())
     }
 
