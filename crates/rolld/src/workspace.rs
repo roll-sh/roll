@@ -39,7 +39,7 @@ fn refusal(e: code_control::Error) -> roll_workspace::Refusal {
 }
 
 impl roll_workspace::OrgOwners for OrgOwners {
-    fn check_name(&self, name: &str) -> Result<(), roll_workspace::Refusal> {
+    fn check_name(&self, name: &str, operator: bool) -> Result<(), roll_workspace::Refusal> {
         let taken = |m: String| roll_workspace::Refusal { status: 409, code: "taken".into(), message: m };
         match self.accounts.user_by_handle(name) {
             Ok(None) => {}
@@ -47,20 +47,20 @@ impl roll_workspace::OrgOwners for OrgOwners {
             Err(e) => return Err(roll_workspace::Refusal { status: 503, code: "unavailable".into(), message: format!("reading accounts: {e}") }),
         }
         match &self.code {
-            Some(c) => c.check_org_owner_name(name).map(|_| ()).map_err(refusal),
-            None => code_control::names::owner(name).map(|_| ()).map_err(|(_, m)| roll_workspace::Refusal { status: 400, code: "invalid".into(), message: m }),
+            Some(c) => c.check_org_owner_name(name, operator).map(|_| ()).map_err(refusal),
+            None => code_control::names::owner_as(name, operator).map(|_| ()).map_err(|(_, m)| roll_workspace::Refusal { status: 400, code: "invalid".into(), message: m }),
         }
     }
 
-    fn create(&self, name: &str, display_name: &str) -> Result<String, roll_workspace::Refusal> {
+    fn create(&self, name: &str, display_name: &str, operator: bool) -> Result<String, roll_workspace::Refusal> {
         match &self.code {
-            Some(c) => c.create_org_owner(name, display_name).map_err(refusal),
+            Some(c) => c.create_org_owner(name, display_name, operator).map_err(refusal),
             None => Err(roll_workspace::Refusal { status: 503, code: "unavailable".into(), message: "roll code isn't running here".into() }),
         }
     }
 
-    fn rename(&self, code_owner: &str, name: &str) -> Result<(), roll_workspace::Refusal> {
-        self.code.as_ref().map_or(Ok(()), |c| c.rename_owner(code_owner, name).map_err(refusal))
+    fn rename(&self, code_owner: &str, name: &str, operator: bool) -> Result<(), roll_workspace::Refusal> {
+        self.code.as_ref().map_or(Ok(()), |c| c.rename_owner(code_owner, name, operator).map_err(refusal))
     }
 
     /// Asked before an org is deleted: its owner's packages (the trash's too) hold it back as its
