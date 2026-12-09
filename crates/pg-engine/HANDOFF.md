@@ -34929,6 +34929,20 @@ check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALY
   table only read is never. Format 5's gains and costs apply to tables written through the
   memtable and compacted.
 
+**`cand/a356-20`** (plain dist, **r52** on `817aad1e89`; an aggregating scan's row path reads a
+column block's row from its columns): on the row path format 5 is now under format 4, the wide scan
+-10.4%, the LIKE-filtered one -8.4% and agent 362's mm_filter -1.2% (they were +8.8%, +11.6% and
++2.4%). Format 4 level. Found on the way for the next flip table: on `c0ec2c4d22` format 5's
+`count(*)` steps over column blocks are 0.128 G against format 4's 0.077 (+66%). Agent 352's
+`f044cf93ed` counts a row block's rows without making them (`Scan::fill_count`,
+`Block::run_count`), and a reader of column blocks never counts (`Reader::can_count`: `lazy` none;
+`fill_count` returns at `merge.cols`). The column-block counterpart is the next candidate. Left as
+well, sized on agent 361's star-of-eight probe (107.6 M user instructions a statement, 63% of it
+planning, the scans' path about 20%): `ScanNode::emit`'s `stored_tid` for every row (0.77%),
+`scan_row_need`'s TID varints decoded and dropped (part of `split_header_tid`, 0.81%), and the
+per-row `sizing::tracked` test (0.42%), about 2-3% of the statement in all. That small candidate
+waits behind the flip table; `exec/sizing.rs` is agent 351's. The default stays off.
+
 **`cand/a356-19`** (plain dist, **r48** on `9538b9b509`; a projecting parallel scan of column blocks
 sends its columns flat, taken from the blocks): format 5's q14 **-15.9%** (1.155 -> 0.972 G), now
 +0.6% against format 4's 0.966 G (the flip table had +20.7%); q13 -3.4 / -2.3%, the 22 -0.5%. Format 4
@@ -35223,6 +35237,78 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Storage format 5: an aggregating scan's row path reads a column block's row from its columns (`cand/a356-20`, agent 356)
+
+Measured on origin's `817aad1e89` (agent 362's `cand/a362-31` in). Builds, plain dist: **h28** that
+head, **r52** this candidate. BENCH "Storage format 5, cand/a356-20" has every cell. This is the
+format 5 wide read. Agent 362 (`exec/parscan.rs`) agreed the lines before the build, and set
+`ColLazy`'s three `Cols` methods' contract.
+
+**Where it was.** The wide scan of agent 362's scout is `SELECT sum(c37), count(c50), max(c2) FROM
+wide`: 50 columns, alternately int and text, 200,000 rows, loaded by 8 INSERTs so a compaction
+writes column blocks. A `CREATE TABLE AS` never reaches them (the flip table's correction). It was
++7.2% with format 5 against format 4 (816.6 against 761.6 M user instructions a query, origin
+`b210741bcb`):
+- sum and count alone take the batch path (`Pre`), where format 5 was already -21%;
+- max over a text column had no batch kernel, so the whole query took the row path
+  (`Pre::worth` turns the batch off; `next_row` then `partial_row`);
+- there format 5 made each 50-column row whole (`ColDir::rows_into`, 4.7%) and `LazyBuf::
+  find_wanted` walked it (31%).
+
+**What changed** (format 5's own copies; `Lazy`, `LazyBuf::read` and format 4's path keep their
+text):
+- **`ColLazy`**: `Lazy` of a column block's row left unmade. A column is decoded from the block's
+  columns when something first reads it (`ColDir::decoded`), a text read in place
+  (`ColDir::text_bytes`). It is NULL where the scan doesn't read the column, and the `missing`
+  value past the block's stored columns. A column block holds no values stored out of line: a
+  block with one stays a row block.
+  - `text_bytes`, `null` and `has` (agent 362's `cand/a362-31`): `text_bytes` and `null` read the
+    block's NULL bitmap, which holds every NULL of a single-tag layout (fixed-size, numeric,
+    string, dictionary). A boolean's or a raw column's byte can be a NULL's tag: those are
+    decoded. A column the block lacks goes through `col`.
+- **`LazyBuf::read_col`**: clears the cells of the columns the scan reads, and the key's.
+- **`partial_chunk`'s row-by-row branch** (not a scan reading its rows' keys) reads through
+  `next_col_proj` (Step 2c's reader) in **`partial_col_next`**, out of line. An unmade row goes to
+  **`partial_col_row`**, `partial_row`'s copy for `ColLazy` (comments on each name the other); a
+  made one goes to `partial_row` as before. `COL_PART_ROWS` counts them.
+- The batch path's made rows (`make_cols` before `partial_row`) are unchanged.
+
+**A new branch in `partial_chunk` changed its batch loop.** In the first form the branch's body
+sat in `partial_chunk`. `vector::Lanes::eval` (19 KB, out of line before) was then inlined there
+(`partial_chunk` 11 -> 33 KB), and the batch path's `SELECT sum(a) FROM bulk` was +0.29% with
+format 4 and +0.31% with format 5 (gate2's `seq_sum` / `sum_a` +0.27 to +0.40%). With the body in
+`partial_col_next` (r50), `Lanes::eval` is out of line again, `partial_chunk` is 12 KB, and `sum(a)`
+is level (-0.01%, +0.01%).
+
+**Measured** (r52 against h28, exact counts, user instructions a query):
+
+| query | format 4 | format 5 | r52: format 5 against format 4 |
+|---|---|---|---|
+| wide: sum, count, max over a text | 625.2 -> 625.4 M (+0.02%) | 680.1 -> 560.5 M (**-17.58%**) | -10.37% (h28: +8.8%) |
+| wide, LIKE-filtered: max, min over texts, count(*) | 513.0 -> 513.2 M (+0.05%) | 572.6 -> 470.0 M (**-17.93%**) | -8.43% (h28: +11.6%) |
+| 362's mm_filter (`bulk`, 1M rows) | 1,436.0 -> 1,437.0 M (+0.07%) | 1,470.4 -> 1,419.3 M (**-3.47%**) | -1.23% (h28: +2.4%) |
+| wide: sum, count (the batch path) | -0.02% | +0.00% | -20.58% |
+| `SELECT sum(a) FROM bulk` (the batch path) | -0.04% | -0.02% | -1.72% |
+
+- Format 4's row path gains about one instruction a row (mm_filter +0.07%, 0.9 M over 1M rows):
+  the per-row test of the new branch.
+- gate2, two alternating pairs: format 4's 22, bulk script and TPC-H-data reads level; format 5's
+  22 -0.02 / -0.05%, its bulk script level (`update_half` +0.25 / +0.31%, within that step's
+  pair-to-pair spread of ±0.6% in these gates).
+- Agent 362's batch kernel for min / max over text (building) moves the unfiltered wide query to
+  the batch path in both formats. The filtered cells and mm_filter stay on the row path.
+
+**Tests:** `parallel_scan::col_rows_aggregate_as_made_rows` covers agent 362's `a362_minmax_text`
+shapes on a table a compaction put in column blocks:
+- NULLs, NULL-only filters, char(4) ties;
+- a column dropped between two read ones, and columns added after the blocks' rows with a default
+  and without;
+- grouped, and below a join.
+
+It compares the serial scan, the parallel one and the parallel one without vectors, and with the
+switch on asserts the rows were read from the blocks' columns. Golden `a362_minmax_text` passes with
+the switch on.
 
 ## Storage format 5: a hash join's build side (and every projecting parallel scan) takes its columns from the blocks into flat batches (`cand/a356-19`, agent 356)
 

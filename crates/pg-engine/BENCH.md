@@ -9715,6 +9715,43 @@ ways within 0.25%. So are the 22 (format 5 57.627 / 57.628 G and 57.654 / 57.632
 switch off, the TPC-H-data reads (range -0.07 / +0.10% and -0.22 / -0.00%; point +0.22% in pair 1,
 pair 2's -22% under 3.4 cores of foreign load).
 
+## Storage format 5, cand/a356-20: an aggregating scan's row path reads a column block's row from its columns (2026-12-09, agent 356)
+
+HANDOFF "Storage format 5: an aggregating scan's row path reads a column block's row from its
+columns". Plain dist on `817aad1e89`: **h28** that head, **r52** the candidate. Earlier forms on
+`388eec2748` (before `cand/a362-31`): **h26** that head, **r49** with the branch's body in
+`partial_chunk`, **r50** with it in `partial_col_next`.
+
+**Cells** (`s344/bench/gq.sh`, a fresh server; `wide` is agent 362's scout table and `bulk` is 1M rows
+of mm_filter's shape (`'value ' || (g % 9973)`, `(g % 1000) / 1000.0`), each loaded by 8 INSERTs so
+a compaction writes column blocks; each query 10 times in one message under perf stat, user
+instructions of the server's cgroup a query, after a warm-up of the same):
+
+| query | h28 format 4 | r52 format 4 | h28 format 5 | r52 format 5 |
+|---|---|---|---|---|
+| `SELECT sum(c37), count(c50), max(c2) FROM wide` | 625,219,839 | 625,352,673 | 680,087,673 | 560,519,093 |
+| `SELECT max(c2), min(c4), count(*) FROM wide WHERE c37 > 100 AND c2 LIKE 'v1%'` | 512,978,760 | 513,235,955 | 572,647,636 | 469,991,086 |
+| `SELECT max(b), min(b), count(*) FROM bulk WHERE c > 0.5 AND b LIKE 'value 1%'` | 1,436,015,834 | 1,436,986,122 | 1,470,352,783 | 1,419,299,365 |
+| `SELECT sum(c37), count(c50) FROM wide` | 362,837,966 | 362,775,734 | 288,115,154 | 288,127,914 |
+| `SELECT sum(a) FROM bulk` | 315,235,146 | 315,122,383 | 309,743,833 | 309,692,468 |
+| `SELECT count(*), sum(id) FROM bulk WHERE a > 100` | 394,641,320 | 394,584,500 | 388,870,668 | 388,897,001 |
+
+The forms before it, the same cells (h26 / r49 / r50; format 4 then format 5):
+- `sum(a)`: format 4 315.21 / 316.13 (+0.29%) / 315.19 M; format 5 309.70 / 310.65 (+0.31%) /
+  309.73 M.
+- r49's `partial_chunk` was 33,012 bytes with `vector::Lanes::eval` inlined (19,115 bytes out of
+  line in h26, whose `partial_chunk` was 11,016). r50's is 11,959, with `Lanes::eval` out of line
+  again.
+- The wide cell on h26: format 4 761.6 M, format 5 816.6 M. r50 format 5 701.6 M (-14.10%).
+
+**gate2** (h28 against r52, two alternating pairs):
+- Switch off: the 22 level (q13 +0.24 / -1.05%, q11 +0.61 / -0.22%, the rest within ±0.2%); the
+  bulk script level (`create_index` -0.79 / -0.43%, `update_half` -0.04 / -0.59%); the TPC-H-data
+  reads level (range -0.01%, and pair 2's +55% from a low h28 run under 3.1 cores of foreign load;
+  -0.13 / -0.48%; point -0.03 / +0.04%).
+- Format 5: the 22 -0.02 / -0.05% (57.611 -> 57.602 G, 57.602 -> 57.573 G); the bulk script level
+  (`update_half` +0.25 / +0.31%, `analyze` +1.07 / +0.01%).
+
 ## Storage format 5, cand/a356-19: a column block's rows' projected columns into flat batches (2026-12-09, agent 356)
 
 HANDOFF "Storage format 5: a hash join's build side (and every projecting parallel scan) takes its
