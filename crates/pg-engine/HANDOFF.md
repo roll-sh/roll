@@ -29908,6 +29908,54 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
 
+## Joins under count(*): an aggregate reading none of its projection's columns reads rows of none (agent 360)
+
+BENCH "Joins under count(*)" has the tables. Measured on origin `c889303f2a`, handed in as `cand/a360-17` on
+`50fa100ecc`. Between them landed agent 362's parallel scan reading only its columns and its groupings sorted under
+their collations (`exec/agg.rs`: a grouping over a narrowed input of no columns has only constant keys, so it reads no
+column's collation), agent 352's memtable trim, agent 361's binder and planning work, and the locks' release.
+
+Agent 361 found the cost: `SELECT count(*)` over a chain of nine joins ran 1,332.9 M user instructions a statement
+against PostgreSQL 18.6's 229 M (5.8x), a chain of twelve 9,672.6 M against 1,206 M (8.0x), planning under 1% of it.
+perf on the chain of nine: `eval_here` 33%, `pipe::joined` 15%, `eval_all` 14%, Value drops 11%. The plan is
+`Aggregate -> Project (21 columns) -> Join (21 columns) ...`.
+
+**What changed** (`exec/nodes.rs`: `narrow_agg`).
+
+- `narrow_agg` gives an Aggregate whose groups and aggregates read some of its Project's outputs a Project of those
+  alone (TPC-H q11's 3 of 16). It left one that reads none of them (count(*) over joins) to the Project's
+  arm under an all-false mask. The arm made each unread output a constant NULL, evaluated it and built a 21-wide row
+  for each of the 294,738 joined rows, which the Aggregate dropped.
+- Now an Aggregate that reads none of its Project's outputs gets a Project of no outputs, so its rows are of none,
+  when every output is a plain column. An output that isn't one still goes through the Project's arm and is
+  evaluated as before. PostgreSQL 18.6 evaluates an unread `nextval` for each row and never evaluates an unread
+  `1/0`; roll's base already matched both (the golden's last statements), and still does.
+- The joins below are unchanged: they already compute only what is read above them (`compute_below`), their other
+  slots NULL (Left, (ii)). Not under EXPLAIN ANALYZE (nothing is masked there), so EXPLAIN is unchanged.
+
+**Tests.** Golden `a360_agg_narrow` (extended), recorded from PostgreSQL 18.6: count(*) over a chain of four joins and
+of three through nested loops, a count with a FILTER and a constant group, the chain's EXPLAIN VERBOSE, and an unread
+`1/0` and an unread `nextval` (its `currval` after).
+
+**Measured** (BENCH has the tables; plain dist builds, the arms alternated in both orders; outputs hashed, equal):
+
+- **Agent 361's probes:** the chain of nine 1,332.9 -> 620.2 M a statement (-53.5%; 5.8x -> 2.7x PostgreSQL 18.6),
+  of twelve 9,672.6 -> 3,762.4 M (-61.1%; 8.0x -> 3.1x), a snowflake of seven 108.5 -> 96.4 M (-11.1%). The stars of
+  eight and ten are level (-0.14%, -0.02%): their plans have no all-column Project under the count.
+- **The 22:** 65.379 -> 65.399 G (+0.03%), hashes equal. q13 +0.73% on the two passes is its own spread (the base's
+  passes 0.8% apart); on 5 runs a window q13 -0.04%, q04 / q11 / q16 / q21 / q22 within ±0.06%.
+- **TPC-B** (T8, 160,000 transactions): 394,143 -> 394,130 user instructions a transaction (-0.003%).
+- **Checks:** `crash-binary.py` seeds 1-3 and `--power drop` seed 1 against c21n: ok. `quick-check.sh` with
+  `QC_CHECKED=1` on this head: see the hand-in report.
+
+**Left.**
+
+- **(ii) Joined rows of only their kept columns.** A Plan::Join row is nleft + nright slots at every level (21 at the
+  top of the chain of nine), the unread ones NULL (`joined_from`'s `keep`). Rows holding only the kept columns would
+  take most of `pipe::joined`'s 15% on the chain of nine, more on twelve: a row-layout change in `exec/pipe.rs` and
+  the join nodes, its own candidate.
+- **(a) A batched hash join's probe in the scan's workers** (round 35's Left).
+
 ## Analytic CPU, round 33: the multi-batch hash join's build through the scan's workers; a fixed-width tuple's length kept (agent 360)
 
 BENCH "Analytic CPU, round 33" has the tables. Same cell as round 32: agent 362's scouting join

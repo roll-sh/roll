@@ -5884,6 +5884,76 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
 
+## Joins under count(*): an aggregate reading none of its projection's columns reads rows of none (2026-12-09, agent 360)
+
+HANDOFF "Joins under count(*)" has what it means.
+- **Plain dist builds on `c889303f2a`:** **c21b** = the base (origin), **c21n** = + `narrow_agg` taking an
+  Aggregate that reads none of its Project's plain columns (`cand/a360-17`'s code).
+- **The probes:** agent 361's (`pi-run-chain9.sql` and the others, on a copy of its probe data, tables a361_a..e),
+  through `bench/pi.sh`: the file once to warm, then once inside a perf stat window of the server's cgroup.
+  PostgreSQL 18.6's figures are agent 361's, on the same data.
+
+### Agent 361's join probes (M user instructions a statement, two runs an arm, c21b / c21n / c21n / c21b; outputs hashed)
+
+| probe | c21b runs | c21n runs | change | PostgreSQL 18.6 (361) | roll / 18.6 |
+|---|---:|---:|---:|---:|---|
+| chain of nine (40 statements) | 1332.89 / 1332.89 | 620.22 / 620.22 | -53.47% | 229 | 5.8x -> 2.7x |
+| chain of twelve (20) | 9675.35 / 9669.75 | 3762.35 / 3762.36 | -61.10% | 1206 | 8.0x -> 3.1x |
+| snowflake of seven (60) | 108.47 / 108.47 | 96.41 / 96.41 | -11.12% | 32.8 | 3.3x -> 2.9x |
+| star of eight (10) | 99.95 / 99.87 | 99.77 / 99.77 | -0.14% |  |  |
+| star of ten (3) | 760.81 / 760.69 | 760.59 / 760.55 | -0.02% |  |  |
+
+One hash a probe across all four runs.
+
+### TPC-H SF1, the 22 (lane C, c21b / c21n / c21n / c21b)
+
+| | c21b -> c21n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9138 -> 5.9139 (+0.00%) | 2 / 2 |
+| q02 | 1.5345 -> 1.5338 (-0.04%) | 2 / 2 |
+| q03 | 3.2296 -> 3.2293 (-0.01%) | 2 / 2 |
+| q04 | 0.9217 -> 0.9216 (-0.01%) | 2 / 2 |
+| q05 | 1.7832 -> 1.7835 (+0.02%) | 2 / 2 |
+| q06 | 2.6921 -> 2.6921 (+0.00%) | 2 / 2 |
+| q07 | 2.2124 -> 2.2131 (+0.03%) | 2 / 2 |
+| q08 | 1.0091 -> 1.0099 (+0.08%) | 2 / 2 |
+| q09 | 6.8858 -> 6.8866 (+0.01%) | 2 / 2 |
+| q10 | 4.2461 -> 4.2486 (+0.06%) | 2 / 2 |
+| q11 | 0.4828 -> 0.4811 (-0.34%) | 2 / 2 |
+| q12 | 5.7072 -> 5.7101 (+0.05%) | 2 / 2 |
+| q13 | 3.5167 -> 3.5426 (+0.73%) | 2 / 2 |
+| q14 | 0.9690 -> 0.9692 (+0.02%) | 2 / 2 |
+| q15 | 1.0573 -> 1.0574 (+0.01%) | 2 / 2 |
+| q16 | 1.9596 -> 1.9595 (-0.01%) | 2 / 2 |
+| q17 | 1.3196 -> 1.3207 (+0.08%) | 2 / 2 |
+| q18 | 13.8962 -> 13.8844 (-0.09%) | 2 / 2 |
+| q19 | 0.3620 -> 0.3621 (+0.04%) | 2 / 2 |
+| q20 | 0.5385 -> 0.5388 (+0.05%) | 2 / 2 |
+| q21 | 4.6965 -> 4.6952 (-0.03%) | 2 / 2 |
+| q22 | 0.4457 -> 0.4456 (-0.02%) | 2 / 2 |
+| sum | 65.379 -> 65.399 (+0.03%) | |
+
+q13's passes: c21b 3,502.9 / 3,530.6 M, c21n 3,537.2 / 3,547.9 M; its 5-run windows below are level.
+
+### 5 runs a window, both orders
+
+| | c21b -> c21n, G user instructions | passes |
+|---|---|---|
+| q04 | 0.9206 -> 0.9204 (-0.02%) | 2 / 2 |
+| q11 | 0.4840 -> 0.4837 (-0.06%) | 2 / 2 |
+| q13 | 3.5166 -> 3.5151 (-0.04%) | 2 / 2 |
+| q16 | 1.9582 -> 1.9582 (+0.00%) | 2 / 2 |
+| q21 | 4.6903 -> 4.6901 (-0.00%) | 2 / 2 |
+| q22 | 0.4467 -> 0.4467 (-0.01%) | 2 / 2 |
+| sum | 12.016 -> 12.014 (-0.02%) | |
+
+### TPC-B (`bench/oltp.sh` T8: 160,000 transactions, 8 clients; user instructions a transaction)
+
+| run | c21b | c21n |
+|---|---:|---:|
+| runs | 394039 / 394248 | 393845 / 394415 |
+| mean | 394143 | 394130 (-0.003%) |
+
 ## Analytic CPU, round 33: the multi-batch hash join's build through the scan's workers; a fixed-width tuple's length kept (2026-12-07, agent 360)
 
 HANDOFF "Analytic CPU, round 33" has what it means.
