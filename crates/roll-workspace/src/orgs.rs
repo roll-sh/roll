@@ -741,7 +741,7 @@ impl Workspace {
         });
         if done.is_err()
             && let (Some(_), Some(h), Some(o)) = (&rename, &hook, &code_owner)
-            && let Err(e) = h.rename(o, &old)
+            && let Err(e) = h.rename(o, &old, true)
         {
             tracing::warn!(code_owner = %o, error = %e.message, "workspace: an org's rename failed after its roll code owner's; it keeps the new name");
         }
