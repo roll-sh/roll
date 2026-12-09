@@ -1,0 +1,557 @@
+> CREATE TABLE a361s_t (id int, k int, j int, t text, f float8) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361s_t SELECT i, i % 1000, i % 7, 'v' || i, i / 3.0 FROM generate_series(1, 30000) i
+-- INSERT 0 30000
+
+> ANALYZE a361s_t
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SET enable_sort = off
+-- SET
+
+> SET work_mem = '64kB'
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT k, a[1], md5(a::text) FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g ORDER BY k DESC LIMIT 12
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Disabled: true
+        Sort Key: g.k DESC
+        ->  Subquery Scan on g
+              ->  HashAggregate
+                    Group Key: a361s_t.k
+                    ->  Seq Scan on a361s_t
+-- EXPLAIN
+
+> SELECT k, a[1], md5(a::text) FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g ORDER BY k DESC LIMIT 12
+k:int4 | a:int4 | md5:text
+999 | 999 | c5fd6deaf5642d7d1ce2845449314201
+998 | 998 | 147d7fdb99376aa3ff367bb0c926cea8
+997 | 997 | a2ecc6401f6fa4b37318e4ec2349f764
+996 | 996 | 9cc9274abe779a4c0854705c6d8e5ae9
+995 | 995 | 1984080bfa896a68b1a5cb89ea527ade
+994 | 994 | 6756faa114f98ffd68733abcf453d0df
+993 | 993 | 2a847ad9fa22fd80d13f35124878d71e
+992 | 992 | 0ccac8308babbc1f923e320bf1f2dd51
+991 | 991 | 52d3fc7ae84251c7e41ab645c0dea5ce
+990 | 990 | df73057e87e6498d7419df8a375bf51c
+989 | 989 | 124fbe7d543b155766697a71f393f118
+988 | 988 | 53fba722230a18b1022feb5709fae4fd
+-- SELECT 12
+
+> EXPLAIN (COSTS OFF) SELECT k, a[1], md5(a::text) FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g ORDER BY k LIMIT 12
+QUERY PLAN:text
+Limit
+  ->  Subquery Scan on g
+        ->  GroupAggregate
+              Group Key: a361s_t.k
+              ->  Sort
+                    Disabled: true
+                    Sort Key: a361s_t.k
+                    ->  Seq Scan on a361s_t
+-- EXPLAIN
+
+> SELECT k, a[1], md5(a::text) FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g ORDER BY k LIMIT 12
+k:int4 | a:int4 | md5:text
+0 | 1000 | 136492303ceca548efd8e591b64084b9
+1 | 24001 | 12566a2efb87337758b2183fe9af8a10
+2 | 29002 | 5e0f52e24fbaee0d845b010bdbdd7d43
+3 | 2003 | aebe14cb5ea1c60de57ae96e581b0ea7
+4 | 21004 | 26f32e0155a3ae92684c81a3aa467d26
+5 | 29005 | 9ad436dc6aed7feb381c23156a9e0b91
+6 | 8006 | 900b3f627f14836d3cbee00bbf3ef343
+7 | 23007 | bec5c71c16e7d81d15e0400a5eae9486
+8 | 29008 | aef8948e96e6f76fd038d7bde9650bed
+9 | 5009 | e68888f4bba86be52d5d684507d02352
+10 | 17010 | b8ccc962c791d3edf5910cea9a97875a
+11 | 29011 | cc3e74bc9a0584180726dfdb64c0ae01
+-- SELECT 12
+
+> EXPLAIN (COSTS OFF) SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g ORDER BY k NULLS FIRST LIMIT 12
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Disabled: true
+        Sort Key: g.k NULLS FIRST
+        ->  Subquery Scan on g
+              ->  HashAggregate
+                    Group Key: a361s_t.k
+                    ->  Seq Scan on a361s_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g ORDER BY k DESC NULLS LAST LIMIT 12
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Disabled: true
+        Sort Key: g.k DESC NULLS LAST
+        ->  Subquery Scan on g
+              ->  HashAggregate
+                    Group Key: a361s_t.k
+                    ->  Seq Scan on a361s_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g ORDER BY k DESC
+QUERY PLAN:text
+Sort
+  Disabled: true
+  Sort Key: g.k DESC
+  ->  Subquery Scan on g
+        ->  HashAggregate
+              Group Key: a361s_t.k
+              ->  Seq Scan on a361s_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k, j, a[1] FROM (SELECT k, j, array_agg(id) AS a FROM a361s_t GROUP BY 1, 2) g ORDER BY k, j DESC LIMIT 12
+QUERY PLAN:text
+Limit
+  ->  Incremental Sort
+        Sort Key: g.k, g.j DESC
+        Presorted Key: g.k
+        ->  Subquery Scan on g
+              ->  GroupAggregate
+                    Group Key: a361s_t.k, a361s_t.j
+                    ->  Sort
+                          Disabled: true
+                          Sort Key: a361s_t.k, a361s_t.j
+                          ->  Seq Scan on a361s_t
+-- EXPLAIN
+
+> SELECT k, j, a[1] FROM (SELECT k, j, array_agg(id) AS a FROM a361s_t GROUP BY 1, 2) g ORDER BY k, j DESC LIMIT 12
+k:int4 | j:int4 | a:int4
+0 | 6 | 1000
+0 | 5 | 23000
+0 | 4 | 17000
+0 | 3 | 4000
+0 | 2 | 26000
+0 | 1 | 20000
+0 | 0 | 7000
+1 | 6 | 23001
+1 | 5 | 17001
+1 | 4 | 11001
+1 | 3 | 26001
+1 | 2 | 20001
+-- SELECT 12
+
+> EXPLAIN (COSTS OFF) SELECT k, j, a[1] FROM (SELECT k, j, array_agg(id) AS a FROM a361s_t GROUP BY 1, 2) g ORDER BY k, j LIMIT 12
+QUERY PLAN:text
+Limit
+  ->  Subquery Scan on g
+        ->  GroupAggregate
+              Group Key: a361s_t.k, a361s_t.j
+              ->  Sort
+                    Disabled: true
+                    Sort Key: a361s_t.k, a361s_t.j
+                    ->  Seq Scan on a361s_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k FROM (SELECT DISTINCT k FROM a361s_t) g ORDER BY k DESC LIMIT 12
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Disabled: true
+        Sort Key: a361s_t.k DESC
+        ->  HashAggregate
+              Group Key: a361s_t.k
+              ->  Seq Scan on a361s_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k FROM (SELECT DISTINCT k FROM a361s_t) g ORDER BY k LIMIT 12
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Disabled: true
+        Sort Key: a361s_t.k
+        ->  HashAggregate
+              Group Key: a361s_t.k
+              ->  Seq Scan on a361s_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k, (array_agg(id))[1] FROM a361s_t GROUP BY 1 ORDER BY k DESC LIMIT 12
+QUERY PLAN:text
+Limit
+  ->  GroupAggregate
+        Group Key: k
+        ->  Sort
+              Disabled: true
+              Sort Key: k DESC
+              ->  Seq Scan on a361s_t
+-- EXPLAIN
+
+> SELECT k, (array_agg(id))[1] FROM a361s_t GROUP BY 1 ORDER BY k DESC LIMIT 12
+k:int4 | array_agg:int4
+999 | 999
+998 | 23998
+997 | 29997
+996 | 1996
+995 | 20995
+994 | 29994
+993 | 6993
+992 | 21992
+991 | 29991
+990 | 4990
+989 | 16989
+988 | 29988
+-- SELECT 12
+
+> RESET enable_sort
+-- RESET
+
+> EXPLAIN (COSTS OFF) SELECT k, a[1], md5(a::text) FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g ORDER BY k DESC LIMIT 12
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Sort Key: g.k DESC
+        ->  Subquery Scan on g
+              ->  GroupAggregate
+                    Group Key: a361s_t.k
+                    ->  Sort
+                          Sort Key: a361s_t.k
+                          ->  Seq Scan on a361s_t
+-- EXPLAIN
+
+> EXPLAIN SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g ORDER BY k DESC LIMIT 12
+QUERY PLAN:text
+Limit  (cost=3838.33..3838.36 rows=12 width=8)
+  ->  Sort  (cost=3838.33..3840.83 rows=1000 width=8)
+        Sort Key: g.k DESC
+        ->  Subquery Scan on g  (cost=3577.90..3815.40 rows=1000 width=8)
+              ->  GroupAggregate  (cost=3577.90..3815.40 rows=1000 width=36)
+                    Group Key: a361s_t.k
+                    ->  Sort  (cost=3577.90..3652.90 rows=30000 width=8)
+                          Sort Key: a361s_t.k
+                          ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=8)
+-- EXPLAIN
+
+> RESET work_mem
+-- RESET
+
+> EXPLAIN SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g ORDER BY k DESC LIMIT 12
+QUERY PLAN:text
+Limit  (cost=706.42..706.45 rows=12 width=8)
+  ->  Sort  (cost=706.42..708.92 rows=1000 width=8)
+        Sort Key: g.k DESC
+        ->  Subquery Scan on g  (cost=671.00..683.50 rows=1000 width=8)
+              ->  HashAggregate  (cost=671.00..683.50 rows=1000 width=36)
+                    Group Key: a361s_t.k
+                    ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g ORDER BY k LIMIT 12
+QUERY PLAN:text
+Limit  (cost=706.42..706.45 rows=12 width=8)
+  ->  Sort  (cost=706.42..708.92 rows=1000 width=8)
+        Sort Key: g.k
+        ->  Subquery Scan on g  (cost=671.00..683.50 rows=1000 width=8)
+              ->  HashAggregate  (cost=671.00..683.50 rows=1000 width=36)
+                    Group Key: a361s_t.k
+                    ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=8)
+-- EXPLAIN
+
+> SET enable_sort = off
+-- SET
+
+> SET work_mem = '64kB'
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT k, length(s), md5(s) FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t GROUP BY 1 OFFSET 0) g WHERE k % 97 = 0 ORDER BY k
+QUERY PLAN:text
+Subquery Scan on g
+  Filter: ((g.k % 97) = 0)
+  ->  GroupAggregate
+        Group Key: a361s_t.k
+        ->  Sort
+              Disabled: true
+              Sort Key: a361s_t.k
+              ->  Seq Scan on a361s_t
+-- EXPLAIN
+
+> SELECT k, length(s), md5(s) FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t GROUP BY 1 OFFSET 0) g WHERE k % 97 = 0 ORDER BY k
+k:int4 | length:int4 | md5:text
+0 | 200 | f50aaf9f730bf11f0f9542c4a810622f
+97 | 197 | 6c764bd07167c67e344ad9a016f95383
+194 | 198 | 4647123ccedac30511e4d4e370a2a5f0
+291 | 198 | ddfc64ca37313bbe55cb30080bdaed27
+388 | 198 | 3c860df61600dd780e5f573deba50415
+485 | 198 | 173ad734fe1a002309f2ea82d0bd8ef5
+582 | 198 | 86b9fc19a3db673656f99d2343a7b455
+679 | 198 | c52bb6ab24ae203a23bd8632b2686e1f
+776 | 198 | 34509286fa5d14dcaf9248bb543c1f0c
+873 | 198 | a6de4f8a91e3e42a7a162b1918985fc8
+970 | 198 | 4ce3d73f87e858331b8ef801f2515937
+-- SELECT 11
+
+> EXPLAIN (COSTS OFF) SELECT k, length(s) FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t GROUP BY 1 OFFSET 0) g WHERE k % 97 = 0 ORDER BY k DESC
+QUERY PLAN:text
+Sort
+  Disabled: true
+  Sort Key: g.k DESC
+  ->  Subquery Scan on g
+        Filter: ((g.k % 97) = 0)
+        ->  HashAggregate
+              Group Key: a361s_t.k
+              ->  Seq Scan on a361s_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k, length(s) FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t GROUP BY 1 OFFSET 0) g WHERE k % 97 = 0
+QUERY PLAN:text
+Subquery Scan on g
+  Filter: ((g.k % 97) = 0)
+  ->  HashAggregate
+        Group Key: a361s_t.k
+        ->  Seq Scan on a361s_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k, length(s) FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t GROUP BY 1 OFFSET 0) g WHERE k % 97 = 0 AND length(s) > 100 ORDER BY k LIMIT 3
+QUERY PLAN:text
+Limit
+  ->  Subquery Scan on g
+        Filter: ((length(g.s) > 100) AND ((g.k % 97) = 0))
+        ->  GroupAggregate
+              Group Key: a361s_t.k
+              ->  Sort
+                    Disabled: true
+                    Sort Key: a361s_t.k
+                    ->  Seq Scan on a361s_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k, s FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t GROUP BY 1 OFFSET 0) g WHERE k % 97 = 0 AND s > 'a'
+QUERY PLAN:text
+Subquery Scan on g
+  Filter: ((g.s > 'a'::text) AND ((g.k % 97) = 0))
+  ->  HashAggregate
+        Group Key: a361s_t.k
+        ->  Seq Scan on a361s_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k, s FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t GROUP BY 1 OFFSET 0) g WHERE s > 'a' AND k % 97 = 0 AND k > 3 AND md5(s) > 'a'
+QUERY PLAN:text
+Subquery Scan on g
+  Filter: ((g.s > 'a'::text) AND (g.k > 3) AND (md5(g.s) > 'a'::text) AND ((g.k % 97) = 0))
+  ->  HashAggregate
+        Group Key: a361s_t.k
+        ->  Seq Scan on a361s_t
+-- EXPLAIN
+
+> SELECT k, length(s) FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t GROUP BY 1 OFFSET 0) g WHERE k % 97 = 0 AND length(s) > 100 ORDER BY k LIMIT 3
+k:int4 | length:int4
+0 | 200
+97 | 197
+194 | 198
+-- SELECT 3
+
+> RESET enable_sort
+-- RESET
+
+> RESET work_mem
+-- RESET
+
+> EXPLAIN SELECT k, length(s) FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t GROUP BY 1 OFFSET 0) g WHERE k % 97 = 0 ORDER BY k
+QUERY PLAN:text
+Sort  (cost=698.57..698.58 rows=5 width=8)
+  Sort Key: g.k
+  ->  Subquery Scan on g  (cost=671.00..698.51 rows=5 width=8)
+        Filter: ((g.k % 97) = 0)
+        ->  HashAggregate  (cost=671.00..683.50 rows=1000 width=36)
+              Group Key: a361s_t.k
+              ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=10)
+-- EXPLAIN
+
+> EXPLAIN SELECT k, length(s) FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t GROUP BY 1 OFFSET 0) g WHERE k % 97 = 0 ORDER BY k DESC
+QUERY PLAN:text
+Sort  (cost=698.57..698.58 rows=5 width=8)
+  Sort Key: g.k DESC
+  ->  Subquery Scan on g  (cost=671.00..698.51 rows=5 width=8)
+        Filter: ((g.k % 97) = 0)
+        ->  HashAggregate  (cost=671.00..683.50 rows=1000 width=36)
+              Group Key: a361s_t.k
+              ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=10)
+-- EXPLAIN
+
+> SELECT k, length(s) FROM (SELECT k, string_agg(t, ',') AS s FROM a361s_t GROUP BY 1 OFFSET 0) g WHERE k % 97 = 0 ORDER BY k DESC
+k:int4 | length:int4
+970 | 198
+873 | 198
+776 | 198
+679 | 198
+582 | 198
+485 | 198
+388 | 198
+291 | 198
+194 | 198
+97 | 197
+0 | 200
+-- SELECT 11
+
+> EXPLAIN SELECT k + 1 FROM (SELECT k FROM a361s_t OFFSET 0) g
+QUERY PLAN:text
+Subquery Scan on g  (cost=0.00..596.00 rows=30000 width=4)
+  ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT k + 1, j FROM (SELECT k, j FROM a361s_t OFFSET 0) g
+QUERY PLAN:text
+Subquery Scan on g  (cost=0.00..596.00 rows=30000 width=8)
+  ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT j, k + 1 FROM (SELECT k, j FROM a361s_t OFFSET 0) g
+QUERY PLAN:text
+Subquery Scan on g  (cost=0.00..896.00 rows=30000 width=8)
+  ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT k + 1 FROM (SELECT k, j FROM a361s_t OFFSET 0) g
+QUERY PLAN:text
+Subquery Scan on g  (cost=0.00..896.00 rows=30000 width=4)
+  ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT k + j, k FROM (SELECT k, j FROM a361s_t OFFSET 0) g
+QUERY PLAN:text
+Subquery Scan on g  (cost=0.00..596.00 rows=30000 width=8)
+  ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT k, 1 FROM (SELECT k FROM a361s_t OFFSET 0) g
+QUERY PLAN:text
+Subquery Scan on g  (cost=0.00..521.00 rows=30000 width=8)
+  ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT k, (SELECT 1) FROM (SELECT k FROM a361s_t OFFSET 0) g
+QUERY PLAN:text
+Subquery Scan on g  (cost=0.01..521.01 rows=30000 width=8)
+  InitPlan 1
+    ->  Result  (cost=0.00..0.01 rows=1 width=4)
+  ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT k, j, k FROM (SELECT k, j FROM a361s_t OFFSET 0) g
+QUERY PLAN:text
+Subquery Scan on g  (cost=0.00..521.00 rows=30000 width=12)
+  ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT k::bigint, j FROM (SELECT k, j FROM a361s_t OFFSET 0) g
+QUERY PLAN:text
+Subquery Scan on g  (cost=0.00..596.00 rows=30000 width=12)
+  ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT k, j FROM (SELECT k, j FROM a361s_t OFFSET 0) g ORDER BY j + 1
+QUERY PLAN:text
+Sort  (cost=2826.90..2901.90 rows=30000 width=12)
+  Sort Key: ((g.j + 1))
+  ->  Subquery Scan on g  (cost=0.00..596.00 rows=30000 width=12)
+        ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM (SELECT 1 AS one) a LEFT JOIN (SELECT k, 2 AS two FROM (SELECT k FROM a361s_t OFFSET 0) g) b ON true
+QUERY PLAN:text
+Nested Loop Left Join  (cost=0.00..1121.01 rows=30000 width=12)
+  ->  Result  (cost=0.00..0.01 rows=1 width=0)
+  ->  Subquery Scan on g  (cost=0.00..821.00 rows=30000 width=8)
+        ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT k + 1, j FROM (SELECT k, j FROM a361s_t OFFSET 0) g WHERE j > 2
+QUERY PLAN:text
+Subquery Scan on g  (cost=0.00..938.86 rows=17143 width=8)
+  Filter: (g.j > 2)
+  ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g
+QUERY PLAN:text
+Subquery Scan on g  (cost=671.00..683.50 rows=1000 width=8)
+  ->  HashAggregate  (cost=671.00..683.50 rows=1000 width=36)
+        Group Key: a361s_t.k
+        ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT a[1], k FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g
+QUERY PLAN:text
+Subquery Scan on g  (cost=671.00..693.50 rows=1000 width=8)
+  ->  HashAggregate  (cost=671.00..683.50 rows=1000 width=36)
+        Group Key: a361s_t.k
+        ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g ORDER BY k DESC
+QUERY PLAN:text
+Sort  (cost=733.33..735.83 rows=1000 width=8)
+  Sort Key: g.k DESC
+  ->  Subquery Scan on g  (cost=671.00..683.50 rows=1000 width=8)
+        ->  HashAggregate  (cost=671.00..683.50 rows=1000 width=36)
+              Group Key: a361s_t.k
+              ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT a[1], k FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g ORDER BY k DESC
+QUERY PLAN:text
+Sort  (cost=743.33..745.83 rows=1000 width=8)
+  Sort Key: g.k DESC
+  ->  Subquery Scan on g  (cost=671.00..693.50 rows=1000 width=8)
+        ->  HashAggregate  (cost=671.00..683.50 rows=1000 width=36)
+              Group Key: a361s_t.k
+              ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g ORDER BY k DESC
+QUERY PLAN:text
+Sort  (cost=743.33..745.83 rows=1000 width=8)
+  Sort Key: g.k DESC
+  ->  Subquery Scan on g  (cost=671.00..693.50 rows=1000 width=8)
+        ->  HashAggregate  (cost=671.00..683.50 rows=1000 width=36)
+              Group Key: a361s_t.k
+              ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1) g WHERE k > 5
+QUERY PLAN:text
+Subquery Scan on g  (cost=745.09..757.59 rows=1000 width=8)
+  ->  HashAggregate  (cost=745.09..757.59 rows=1000 width=36)
+        Group Key: a361s_t.k
+        ->  Seq Scan on a361s_t  (cost=0.00..596.00 rows=29817 width=8)
+              Filter: (k > 5)
+-- EXPLAIN
+
+> EXPLAIN SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1 ORDER BY 1) g
+QUERY PLAN:text
+Subquery Scan on g  (cost=733.33..735.83 rows=1000 width=8)
+  ->  Sort  (cost=733.33..735.83 rows=1000 width=36)
+        Sort Key: a361s_t.k
+        ->  HashAggregate  (cost=671.00..683.50 rows=1000 width=36)
+              Group Key: a361s_t.k
+              ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT k, a[1] FROM (SELECT k, array_agg(id) AS a FROM a361s_t GROUP BY 1 ORDER BY max(j), 1) g
+QUERY PLAN:text
+Subquery Scan on g  (cost=808.33..820.83 rows=1000 width=8)
+  ->  Sort  (cost=808.33..810.83 rows=1000 width=40)
+        Sort Key: (max(a361s_t.j)), a361s_t.k
+        ->  HashAggregate  (cost=746.00..758.50 rows=1000 width=40)
+              Group Key: a361s_t.k
+              ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=12)
+-- EXPLAIN
+
+> EXPLAIN SELECT k + 1, r FROM (SELECT k, row_number() OVER (ORDER BY id) AS r FROM a361s_t) g
+QUERY PLAN:text
+Subquery Scan on g  (cost=2751.92..3651.90 rows=30000 width=12)
+  ->  WindowAgg  (cost=2751.92..3276.90 rows=30000 width=16)
+        Window: w1 AS (ORDER BY a361s_t.id ROWS UNBOUNDED PRECEDING)
+        ->  Sort  (cost=2751.90..2826.90 rows=30000 width=8)
+              Sort Key: a361s_t.id
+              ->  Seq Scan on a361s_t  (cost=0.00..521.00 rows=30000 width=8)
+-- EXPLAIN
+
+> DROP TABLE a361s_t
+-- DROP TABLE
+
