@@ -629,13 +629,103 @@ A top-10 `match` is probed twice a second on every tenant throughout. The server
   the shared pool, but each bulk's indexing is serial. So on this node one tenant's indexing
   tops out at about 47,000 docs/s, even with CPU free. Elasticsearch sizes the write pool from
   the node's processors. Here a node shared by several tenants gives each one processor's worth
-  of write threads.
+  of write threads. Since then writes are work-conserving: "Writes on idle CPU" below.
 - **Merge memory stayed within the node's limit.** The most reserved at any 100 ms check was
   532.5 MB, against a limit of 536.9 MB (512 MiB). Merges waited for memory (at most 1 shard
   waiting), up to 4 merged at once, and the pool lent all 4 threads. Anonymous memory peaked at
   1,455 MiB. With 4 tenants, no merge's reservation filled the limit alone, so the stall in
   "#1677's final version" didn't occur. Every tenant's `_count` matched its acknowledged
   documents (4,370,000 and 2,230,000–2,245,000), and nothing failed.
+
+#### Writes on idle CPU (2026-12-09)
+
+Decided (the user delegated it): **writes are work-conserving**. A cluster may index on the
+node's idle CPU. When tenants compete, the node's `FairScheduler` hands out the writes' slots
+round-robin by cluster, so shares stay even. CPU is metered per request (#1604), so a tenant
+pays for what it uses. What protects searches stays: writes take a slot of their own share
+before a running slot, and searches may use any running slot.
+
+**What changed.** A cluster's `write` pool on a shared node is sized for the writes' share of
+the node's slots (`ClusterConfig::write_processors`), not for its one processor. The writes'
+share is now `cores / 2` (a quarter of the `2 × cores` slots), not `cores`. Its other pools,
+`allocated_processors` and node stats stay as they were. `_cat/thread_pool` and `_nodes` report
+the write pool's real size (4 here).
+
+**Why a quarter, not half.** The first version gave writes `cores` slots (8 here), and a lone
+tenant used all 8. Measured on the same harness:
+
+- with 8 writes, a tenant alone indexed 67,348 docs/s on 7.1 threads (the one quiet flood);
+- with 8 writes when four tenants all wrote, the node used the same CPU for fewer documents
+  (96,165-96,744 docs/s against 101,931-102,122 with one write each), and every tenant's probe
+  p50 went from 9.4-12.0 ms to 17.0-27.2 ms.
+
+Four tenants writing one bulk each already kept 7.7 of the 8 threads busy. A write keeps more
+than one hardware thread busy: its own thread, its preparation fanned out on the shared pool,
+and the refreshes and merges it causes. So more than `cores / 2` writes only queue on the CPU in
+front of searches. With `cores / 2`, four tenants writing get one slot each, as before. A tenant
+alone gets all four.
+
+**Is one shard serial?** No. A shard's index operations share its state lock and each takes a
+buffer of its own. Seq_nos come from the shard, operations on one `_id` are serialized by its
+version-map stripe, and a bulk applies each shard's items in request order (`api/bulk.rs`). None
+of that depends on the pool size, and on a fleet a write is acknowledged once its WAL batch is
+durable, fenced by the ownership markers, whatever else runs. So several bulks on one shard run
+at once, and this harness's one-shard indices show the gain.
+
+**Measured.** `scripts/bench-search-fairness.sh` as in "Several tenants" (4 tenants, `search-dev`
+pinned to 8 threads, clients on 8 others, under lane locks b and c), on one binary
+(`794cb7603b`). The "before" arm is `-E thread_pool.write.size=1`, which is the old pool exactly
+(size 1, queue 10,000). With four tenants, writes never held more than four slots before either,
+so that arm reproduces the old node. Pairs alternated before/after. "Foreign" is busy time on the
+server's 8 threads that wasn't the server: other sessions' unpinned builds. A phase with more
+than about 0.7 foreign cores is marked and left out of the conclusions.
+
+| pair | arm | flood: t1 docs/s | flood: threads busy | flood: foreign | flood: others' probe p50 / p99 ms | all: docs/s each (spread) | all: total | all: probe p50 ms | all: probe p99 ms | all: foreign | load |
+| --- | --- | ---: | ---: | ---: | --- | --- | ---: | --- | --- | ---: | --- |
+| 1 | before | 24,035 | 2.96 | **5.02** | 9.3-14.7 / 45-62 | 20,426-20,977 (2.7%) | 82,642 | 11.3-13.8 | 67/106/207/102 | **1.10** | 25-76 |
+| 1 | after | 78,265 | 7.23 | 0.57 | 9.3-11.1 / 35-54 | 26,695-26,805 (0.4%) | 107,000 | 9.3-11.1 | 38/45/41/298 | 0.01 | 16-26 |
+| 2 | before | 54,825 | 4.29 | 0.37 | 5.2-5.9 / 15-18 | 19,877-20,262 (1.9%) | 80,278 | 11.3-14.4 | 48/66/89/100 | **1.14** | 29-30 |
+| 2 | after | 96,292 | 6.40 | 0.46 | 7.5-14.0 / 29-49 | 26,273-26,383 (0.4%) | 105,312 | 10.0-12.4 | 353/37/48/356 | 0.16 | 28-33 |
+| 3 | before | 64,247 | 4.11 | **1.06** | 5.1-7.9 / 16-38 | 32,416-32,914 (1.5%) | 130,439 | 10.4-11.7 | 390/369/398/384 | 0.04 | 8-15 |
+| 3 | after | 42,243 | 4.42 | **3.52** | 12.8-15.4 / 72-96 | 14,313-14,422 (0.8%) | 57,416 | 12.4-15.0 | 61/163/438/277 | **2.91** | 31-55 |
+| 4 | before | 66,124 | 4.14 | 0.20 | 4.6-5.2 / 12-18 | 27,620-28,449 (3.0%) | 112,082 | 8.3-10.0 | 38/43/60/329 | 0.09 | 12-16 |
+| 4 | after | 96,303 | 6.57 | 0.68 | 8.9-14.7 / 32-67 | 31,069-31,180 (0.4%) | 124,442 | 9.5-11.2 | 32/55/345/271 | 0.02 | 17-31 |
+
+- **One tenant alone: 54,825-66,124 docs/s before, 78,265-96,303 after** (the quiet floods).
+  The node's threads went from 4.1-4.3 busy to 6.4-7.2. These runs don't say what leaves the
+  last 1-1.6 idle: the 8 Python clients or the one shard. Per busy thread it's about the same: 12,800-15,700
+  docs a thread-second before, 10,700-15,800 after (with all 8 threads busy, hyperthread
+  siblings share a core).
+- **Four tenants stay fair.** Each tenant was within 0.4% of the others after (1.5-3.0% before),
+  at 105,312-124,442 docs/s in all against 112,082-130,439 before on the quiet runs. The host's
+  quiet runs spread more than that themselves (one build's own totals spread 16%), so a cost
+  smaller than that isn't ruled out.
+- **Probe p99 no worse when every tenant writes.** Each quiet run's worst tenant: 298, 356 and
+  345 ms after, against 398 and 329 before. Below the worst, after had 32-55 ms on 8 of its 12
+  tenants; before had 38-60 ms on 3 of 8 (pair 3 was at 369-398 on every tenant). p50: 9.3-12.4
+  ms after against 8.3-11.7 before. As in "Several tenants", the slow p99s were searches that met their own shard's
+  refresh or merge.
+- **The cost: a quiet tenant's searches while another floods.** They no longer wait for slots,
+  but they now share CPU the flooder would have left idle: their p50 went from 4.6-5.9 ms to
+  7.5-14.7 ms and their p99 from 12-18 ms to 29-67 ms. That is what they see in the all-tenants
+  phase before (8.3-14.4 ms p50), and the size the "Several tenants" run measured on a busier host
+  (5.8-8.7 ms p50, 33-43 ms p99).
+- **Nothing lost.** Every run's `_count` matched its acknowledged documents, with no errors.
+  Merges stayed within their memory (at most 529.5 MB reserved against 536.9 MB), and anonymous
+  memory peaked at 1,180-1,868 MiB.
+- **The host.** The 1-minute load was 8-76 across runs. Pair 3's after arm and the before arm's
+  flood in pair 1 had 3.5-5 foreign cores (other sessions' builds landing on the server's threads)
+  and are left out. So are pairs 1 and 2 before for the all-tenants totals (1.1 foreign cores).
+  Earlier runs on the first version (8 write slots, `d58fb8a82b`) are the 8-write numbers above;
+  their before arm's all-tenants phases (101,931 and 102,122 docs/s, p99 37-318 ms) were quiet too.
+
+Raw outputs: `~/.cache/rsearch/t3-e5e62714-writeidle/work/` on the machine that ran them.
+
+```sh
+# before: one write slot a cluster (the old fleet size); after: the default
+RUN=before EXTRA="-E thread_pool.write.size=1" scripts/bench-search-fairness.sh target/release/search-dev ~/tenants
+RUN=after scripts/bench-search-fairness.sh target/release/search-dev ~/tenants
+```
 
 #### On S3
 

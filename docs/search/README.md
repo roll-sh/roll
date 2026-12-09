@@ -1986,10 +1986,14 @@ on the watchdog's machine, are folded in):
     Halve BP's forward index (built in two passes over the postings, 4 bytes a posting instead
     of 8), or keep it on disk as Lucene's `BPIndexReorderer` does, and measure the largest
     merges' query speed with and without BP;
-  - a cluster on the fleet runs one write at a time, so one tenant alone indexed 47,000 docs/s
-    with half the node idle (four tenants together: 24,000 each, fairly shared). Whether a
-    cluster's write pool should follow its plan or the node's idle CPU is a pricing and
-    fairness call (the user's);
+  - a cluster on the fleet ran one write at a time, so one tenant alone indexed 47,000 docs/s
+    with half the node idle. Decided: writes are work-conserving (CPU is metered per request,
+    so a tenant pays for what it uses). A cluster's write pool spans the node's writes' share,
+    now `cores / 2` slots granted round-robin by cluster. Measured: a tenant alone indexes
+    78,000-96,000 docs/s (55,000-66,000 before), four tenants writing stay within 0.4% of one
+    another, and their probe p99 is no worse. A quiet tenant's searches while another floods
+    now share that CPU: p50 5 to 8-15 ms ([benchmarks, "Writes on idle CPU"](../benchmarks/search.md#writes-on-idle-cpu-2026-12-09)).
+    Left: what keeps the last 1-1.6 threads idle in the flood (the clients or the one shard);
   - a 4-shard top-10 search at full indexing speed takes twice a 1-shard one (p99 80 against
     46 ms; the same at 20,000 docs/s). Measure the search pool's queue time there. Give bulk
     preparation a pool of its own if the slices queue behind it (#1888's leftover);
