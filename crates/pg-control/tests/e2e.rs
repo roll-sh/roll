@@ -2281,6 +2281,23 @@ async fn pooled_url_shares_backends() {
     let rows = c.query("SELECT g, repeat('x', 100) FROM generate_series(1, 200000) g", &[]).await.unwrap();
     assert_eq!(rows.len(), 200_000);
 
+    // A client reading a 10 MiB result a row a second (a consumer doing slow work per row) isn't
+    // cut: its backend is held back, as directly, and what the proxy buffers for it stays under
+    // the cap the whole time (the pg-engine coordinator's choice, review 8).
+    let pooler = h.control.pooler.clone().expect("pooled");
+    let none: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
+    let stream = c.query_raw("SELECT repeat('r', 512 * 1024) FROM generate_series(1, 20)", none.iter().copied()).await.unwrap();
+    futures::pin_mut!(stream);
+    let (mut got, mut most) = (0, 0);
+    while let Some(row) = stream.next().await {
+        assert_eq!(row.unwrap().get::<_, String>(0).len(), 512 * 1024);
+        got += 1;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        most = most.max(pooler.answers(&ep));
+    }
+    assert_eq!(got, 20);
+    assert!(most > 0 && most <= pg_proxy::pool::ANSWERS, "the proxy buffered {most} bytes of answers for one slow reader");
+
     // A 4 MiB bytea parameter and a 4 MiB CopyData pass through in pieces, none held whole.
     let blob = vec![7u8; 4 << 20];
     c.batch_execute("CREATE TABLE blobs (b bytea)").await.unwrap();
@@ -2391,6 +2408,21 @@ async fn pooled_prepared_statements_follow_the_client() {
     }
     assert_eq!(seen[0], seen[1], "pooled, then direct");
     assert_eq!(seen[1], ["one", "error 26000", "two", "one", "error 26000", "two"]);
+
+    // A 64 KiB statement sent at full speed with one 20 s pause in the middle isn't cut: the floor
+    // for a statement read whole is measured across it, not per read (the pg-engine
+    // coordinator's condition on round 7).
+    {
+        use wire::*;
+        let mut r = Raw::login(&h, &role, &pw, &format!("{ep}-pooler")).await;
+        let big = parse("paused", &format!("SELECT '{}'", "p".repeat(64 * 1024)));
+        r.s.write_all(&big[..32 * 1024]).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let got = r.send(&[bytes::BytesMut::from(&big[32 * 1024..]), sync()]).await;
+        assert_eq!(got.iter().map(|m| m.0).collect::<Vec<_>>(), [b'1', b'Z'], "{got:?}");
+        let got = r.send(&[&run("paused")[..], &[sync()][..]].concat()).await;
+        assert_eq!(answered(&got), ["p".repeat(64 * 1024)]);
+    }
 
     // An unnamed statement bound after the transaction that prepared it ended, on the next
     // backend, resolves its names as Postgres does when it plans one again (the coordinator's

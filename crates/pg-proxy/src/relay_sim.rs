@@ -906,7 +906,10 @@ fn run_pool(seed: u64, mixes: &[(Kind, usize)], later: u64, size: usize, steps: 
                 client.start = later;
             }
             let tag = Tag::set(id + 1);
-            let relay = Some(Relay::new(1000, Ledger::new(budget.clone(), CONNECTION)));
+            // The well-behaved are one role, each kind of misbehaviour another (review 8: no role
+            // takes more than half the admissions).
+            let role = if good(kind) { "app".to_string() } else { format!("{kind:?}") };
+            let relay = Some(Relay::new(1000, Ledger::new(budget.clone(), CONNECTION, &role)));
             drop(tag);
             conns.push(Conn {
                 id: id + 1,
@@ -941,14 +944,22 @@ fn run_pool(seed: u64, mixes: &[(Kind, usize)], later: u64, size: usize, steps: 
                 // makes less than the allocation, nor texts per clone, which share one).
                 let mine = counting::live(c.id);
                 assert!(
-                    mine <= CONNECTION + BACKEND_OVERSHOOT * usize::from(held_now) + FIXED,
+                    mine <= CONNECTION + ANSWERS + BACKEND_OVERSHOOT * usize::from(held_now) + FIXED,
                     "seed {seed} step {now}: a {:?} connection holds {mine} bytes (invariant A)",
                     c.client.kind
                 );
+                // Review 8 (the pg-engine coordinator's choice): what it buffers of answers is
+                // capped, apart from the budget.
+                assert!(r.answer_bytes() <= ANSWERS, "seed {seed} step {now}: a {:?} connection buffers {} bytes of answers", c.client.kind, r.answer_bytes());
                 total += mine;
             }
         }
-        assert!(total <= ENDPOINT + held * BACKEND_OVERSHOOT + conns.len() * FIXED, "seed {seed} step {now}: the endpoint holds {total} bytes with {held} backends held, its budget says {} (invariant A)", budget.used());
+        assert!(
+            total <= ENDPOINT + budget.answers() + held * BACKEND_OVERSHOOT + conns.len() * FIXED,
+            "seed {seed} step {now}: the endpoint holds {total} bytes with {held} backends held, its budget says {} and answers {} (invariant A)",
+            budget.used(),
+            budget.answers()
+        );
         if now % 200 == 0 && std::env::var("ROLL_SIM_DEBUG").is_ok() {
             let open = conns.iter().filter(|c| c.ended.is_none()).count();
             let good_left = conns.iter().filter(|c| good(c.client.kind) && !c.client.finished && c.ended.is_none()).count();
@@ -959,6 +970,10 @@ fn run_pool(seed: u64, mixes: &[(Kind, usize)], later: u64, size: usize, steps: 
         }
     }
     for c in &conns {
+        // Slow readers are held back, never cut (the pg-engine coordinator's choice, review 8).
+        if matches!(c.client.kind, Kind::SlowRead | Kind::PartRead) {
+            assert!(c.ended.is_none(), "seed {seed}: a {:?} client was cut: {:?}", c.client.kind, c.ended);
+        }
         if good(c.client.kind) {
             assert!(c.ended.is_none() || c.client.finished, "seed {seed}: a {:?} client was ended: {:?} (endpoint budget used {} of {ENDPOINT})", c.client.kind, c.ended, budget.used());
             assert!(c.client.finished, "seed {seed}: a {:?} client never completed (liveness; endpoint budget used {} of {ENDPOINT})", c.client.kind, budget.used());
@@ -1000,7 +1015,7 @@ fn step(c: &mut Conn, now: u64, rng: &mut Rng, pool: &mut Pool) {
     let mut moved = r.moved(wrote);
     let wrote = wrote > 0;
     let first = c.plan.is_none();
-    let plan = c.plan.unwrap_or(Plan { client: 0, backend: 0, timer: false, retry: false });
+    let plan = c.plan.unwrap_or(Plan { client: 0, backend: 0, timer: false, retry: false, restart: false });
     let active = now >= c.client.start;
     // A trickle sends its header at once, then a byte just inside the idle limit, every time; a
     // steady sender 1 KiB every 5 s (the idle limit is 60).
@@ -1097,6 +1112,10 @@ fn step(c: &mut Conn, now: u64, rng: &mut Rng, pool: &mut Pool) {
     if plan.retry {
         c.retry_at = now + RETRY;
     }
+    // As `pooled.rs`: the proxy reads the client again after waiting for room.
+    if plan.restart {
+        c.quiet = 0;
+    }
     c.plan = Some(plan);
     check_b(c, &plan);
 }
@@ -1116,7 +1135,7 @@ fn check_b(c: &mut Conn, plan: &Plan) {
             .map(|i| match i {
                 Item::Parse(_) => "Parse",
                 Item::Sync(_) => "Sync",
-                Item::Query(_) => "Query",
+                Item::Query(..) => "Query",
                 Item::Execute(true, _) => "Execute(flushed)",
                 Item::Execute(..) => "Execute",
                 Item::Setup => "Setup",

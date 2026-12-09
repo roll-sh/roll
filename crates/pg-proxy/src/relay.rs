@@ -13,33 +13,36 @@
 //! Two invariants hold by construction (docs/postgres/pooled-url.md, "Built (phase 2)"):
 //!
 //! - **A: one ledger per connection.** Every byte the proxy keeps for a client is charged to its
-//!   [`Ledger`] and so to the endpoint's budget ([`Relay::flow_bytes`]): its buffers both ways and
-//!   its backend's, as allocated (what an `advance` passed is taken back, [`reclaim`]), the answers
-//!   it's owed, its statements' names and texts with a fixed cost each (the unnamed one's too, and
-//!   the backend's copies), the maps' capacity and the reported settings. What's freed is given
-//!   back. A client's read reserves its room first (512 bytes when nothing is in flight, so an idle
-//!   client holds about 3 KiB); out of room, the proxy stops reading the client and looks again
-//!   shortly, never ending it for that ([`Relay::read_rooms`]); a client holding a backend reads
-//!   within its own cap, counted past the budget when that's full. What the proxy writes itself (an
-//!   answer with no backend, a statement copied to prepare it again) is reserved before it's
-//!   written ([`grow`]), one copy at a time. A message read whole (a statement, kept to prepare
-//!   again) is admitted with its whole room, within a quarter of the endpoint's budget for
-//!   admissions together, read no further until then, and must arrive at [`AHEAD`] a minute
-//!   ([`Relay::client_read`]); kept statements may hold three quarters. A statement too large ever
-//!   to fit is refused by its size (`54000`); every other message passes through in pieces. A
-//!   backend's read is never held back (only its answers drain what's owed): it's counted after,
-//!   and with the client's output full it reads only the rest of the message in progress, so with
-//!   the held client's own reads it adds at most about 256 KiB of allocation per held backend.
+//!   [`Ledger`] ([`Relay::flow_bytes`]): its buffers, as allocated (what an `advance` passed is
+//!   taken back, [`reclaim`]), the answers it's owed, its statements' names and texts with a fixed
+//!   cost each (the unnamed one's too, and the backend's copies), the maps' capacity and the
+//!   reported settings. What's freed is given back. The endpoint's budget is shared out: reads,
+//!   copies and kept statements take at most three quarters (kept statements half), and whole
+//!   messages being admitted the last quarter, no role more than half of it. What a connection
+//!   buffers of answers for its client (its output, its backend's input) is capped at [`ANSWERS`]
+//!   by construction and counted apart ([`Relay::answer_bytes`]): a client that reads slowly holds
+//!   back its own backend, as a direct session does, and takes no one's budget. A client's read
+//!   reserves its room first (512 bytes when nothing is in flight, never held back, so an idle
+//!   client can always send its next message's head); out of room, the proxy stops reading the
+//!   client and looks again shortly, never ending it for that ([`Relay::read_rooms`]); a client
+//!   holding a backend reads within its own cap, counted past the budget when that's full. A
+//!   statement is kept before a backend is asked for, a copy to prepare one again is reserved
+//!   before it's made ([`grow`]), one at a time. A message read whole is admitted with its whole
+//!   room, read no further until then, and must arrive at [`AHEAD`] a minute, measured across it
+//!   ([`Relay::client_read`]). A statement too large ever to fit is refused by its size
+//!   (`54000`); every other message passes through in pieces.
 //! - **B: no wait without a timer.** A held backend waits under the proxy's idle limit (no bytes
 //!   moving, Postgres taking what it was sent included) in every state but one: an answer
 //!   Postgres is known to owe (a `Sync`, a `Query`, or an `Execute` a `Flush` or `Sync` followed),
 //!   outside a copy-in, the client not in the middle of a message ([`Relay::backend_owes`]); and a
-//!   message partly arrived, or answers not taken, are under it too with no backend, unless it's
-//!   the proxy that isn't reading ([`Relay::plan`]). A copy-in ends at the client's first copy end
-//!   after its command, in the client's own order ([`Item::Sync`]). Where the proxy couldn't tell
-//!   whose answer is whose, it refuses the protocol rather than guess: a `Query` while
-//!   extended-protocol messages that can fail wait for their `Sync` is `08P01`. A `Sync` in a
-//!   copy-in is passed on as nothing owed, as Postgres ignores it.
+//!   message partly arrived is under it too with no backend, unless it's the proxy that isn't
+//!   reading, the clock starting over when it reads again ([`Relay::plan`]). A client that stops
+//!   reading what Postgres owes it holds its backend, as a direct session holds its Postgres. A
+//!   copy-in ends at the client's first copy end after its command, in the client's own order,
+//!   those Postgres skips included ([`Item::Sync`]). Where the proxy couldn't tell whose answer is
+//!   whose, it refuses the protocol rather than guess: a `Query` while extended-protocol messages
+//!   that can fail wait for their `Sync` is `08P01`. A `Sync` in a copy-in is passed on as nothing
+//!   owed, as Postgres ignores it.
 //!
 //! `relay_sim.rs` drives this module with many clients misbehaving on one endpoint against a
 //! backend model, and checks both invariants by measuring what each connection allocated after
@@ -74,6 +77,12 @@ const MAX_PARSE: usize = 16 << 20;
 /// that doesn't read, its connection holds about three times this (docs/postgres/pooled-url.md,
 /// "Built (phase 2)").
 pub(crate) const AHEAD: usize = 32 * 1024;
+/// The most a connection buffers of answers for its client, as allocated: its output and its
+/// backend's input (the backend is read no further once its output is at [`AHEAD`], but for the
+/// message in progress, at most [`WHOLE`]). A client that reads slowly holds back its backend at
+/// this, as a direct session holds back its Postgres; it's counted apart from the budget (review
+/// 8, the pg-engine coordinator's choice).
+pub const ANSWERS: usize = 256 * 1024;
 /// A portal no client names: closing it answers `CloseComplete` and touches nothing, which is
 /// what a client's `Close` of a statement turns into (its statement stays for others).
 const NO_PORTAL: &[u8] = b"_roll_none";
@@ -88,8 +97,9 @@ enum Item {
     /// `Sync` sent before that end is ignored by Postgres (libpq and tokio-postgres send one right
     /// after a COPY's `Execute`), and so is answered by no `ReadyForQuery`.
     Sync(u64),
-    /// `Query` or `FunctionCall`: answered up to a `ReadyForQuery` of its own.
-    Query(u64),
+    /// `Query` or `FunctionCall`: answered up to a `ReadyForQuery` of its own. With the number of
+    /// simple queries the client sent before it.
+    Query(u64, u64),
     /// `Execute`: once a `Flush` or `Sync` follows it (`true`), owed until its `CommandComplete`,
     /// `EmptyQueryResponse`, `PortalSuspended` or error; before, the backend may keep its answer
     /// buffered, and the client is waited on.
@@ -182,14 +192,14 @@ impl Held {
         Some(i)
     }
 
-    /// The connection stopped keeping `body` (or every text, `None`): a pending `Parse` that holds
-    /// it is all that's left of it, charged in the flow until it's answered.
-    fn orphan(&mut self, body: Option<&Bytes>) {
+    /// The connection stopped keeping `body`: a pending `Parse` that holds it is all that's left of
+    /// it, charged in the flow until it's answered.
+    fn orphan(&mut self, body: &Bytes) {
         for i in self.pending.iter_mut() {
             if let Item::Parse(p) = i
                 && !p.charged
                 && !p.body.is_empty()
-                && body.is_none_or(|b| b.as_ptr() == p.body.as_ptr())
+                && body.as_ptr() == p.body.as_ptr()
             {
                 p.charged = true;
                 self.pending_bytes += p.body.len();
@@ -229,6 +239,9 @@ pub(crate) struct Plan {
     pub timer: bool,
     /// Look again shortly, though no I/O comes.
     pub retry: bool,
+    /// The proxy reads the client again after it couldn't for want of room: the idle clock starts
+    /// over (the wait was the proxy's, not the client's).
+    pub restart: bool,
 }
 
 /// Where client input stands.
@@ -251,6 +264,16 @@ fn fatal(code: &str, text: &str) -> Close {
 pub(crate) struct Relay {
     /// The client's named statements: its name → `Parse` body (text and parameter types).
     stmts: HashMap<Bytes, Bytes>,
+    /// For each, how many simple queries the client had sent before it: a `DEALLOCATE ALL` drops
+    /// only those sent before its own, in the client's order (review 8).
+    born: HashMap<Bytes, u64>,
+    /// Simple queries the client sent, and the number of one that drops every statement
+    /// (`DEALLOCATE ALL`, `DISCARD ALL`) still to be answered.
+    queries: u64,
+    dropall: Option<u64>,
+    /// What the statement at the head of `cin` was kept with before a backend was asked for
+    /// (review 8: a statement that waits for room holds no backend).
+    prekept: usize,
     /// Those whose text hints at session state ([`hints`]), and the unnamed one's.
     hinting: std::collections::HashSet<Bytes>,
     unnamed_hints: bool,
@@ -281,9 +304,11 @@ pub(crate) struct Relay {
     progress: usize,
     /// The last client read found no room: the loop looks again shortly.
     refused: bool,
-    /// A message waits for room in the ledger for what the proxy writes itself (its own answer, a
-    /// statement prepared again): the loop looks again shortly.
+    /// A message waits for room in the ledger (a statement to keep, or one prepared again): the
+    /// loop looks again shortly.
     waits_room: bool,
+    /// The last plan had the proxy waiting for room.
+    pressed: bool,
     pub held: Option<Held>,
 }
 
@@ -291,6 +316,10 @@ impl Relay {
     pub fn new(max_stmts: usize, ledger: Ledger) -> Relay {
         Relay {
             stmts: HashMap::new(),
+            born: HashMap::new(),
+            queries: 0,
+            dropall: None,
+            prekept: 0,
             hinting: Default::default(),
             unnamed_hints: false,
             ledger,
@@ -309,6 +338,7 @@ impl Relay {
             progress: 0,
             refused: false,
             waits_room: false,
+            pressed: false,
             held: None,
         }
     }
@@ -369,14 +399,20 @@ impl Relay {
     pub fn flow_bytes(&self) -> usize {
         let params = |m: &BTreeMap<String, String>| m.iter().map(|(k, v)| k.len() + v.len() + 64).sum::<usize>();
         self.cin.capacity().max(self.admitted)
-            + self.cout.capacity()
             + self.stmts.capacity() * 64
+            + self.born.capacity() * 48
             + self.hinting.capacity() * 32
             + params(&self.seen)
             + params(&self.settings)
             + self.held.as_ref().map_or(0, |h| {
-                h.bout.capacity() + h.st.inbox.capacity() + h.pending.capacity() * ITEM_COST + h.pending_bytes + h.st.stmts.capacity() * 64 + h.st.stmts.len() * STMT_COST + params(&h.st.params)
+                h.bout.capacity() + h.pending.capacity() * ITEM_COST + h.pending_bytes + h.st.stmts.capacity() * 64 + h.st.stmts.len() * STMT_COST + params(&h.st.params)
             })
+    }
+
+    /// What this connection buffers of answers for its client (its output, its backend's input):
+    /// at most [`ANSWERS`], counted apart from the budget.
+    pub fn answer_bytes(&self) -> usize {
+        self.cout.capacity() + self.held.as_ref().map_or(0, |h| h.st.inbox.capacity())
     }
 
     /// How much to read from the client and from the backend now (invariant A). The ledger is
@@ -386,15 +422,19 @@ impl Relay {
     pub fn read_rooms(&mut self) -> (usize, usize) {
         self.trim();
         let flow = self.flow_bytes();
-        self.ledger.settle(flow);
-        // A client with nothing in flight reads a little first: an idle one holds no more.
-        let chunk = if self.held.is_none() && self.cin.is_empty() && self.cout.is_empty() { IDLE_READ } else { READ_CHUNK };
+        self.ledger.settle(flow, self.answer_bytes());
+        // A client with nothing in flight reads a little first: an idle one holds no more, and
+        // that read is never held back, so an idle client can always send its next message's head
+        // (review 8). One with no backend and answers it hasn't taken reads as little (what it
+        // sends waits on its answers).
+        let idle = self.held.is_none() && self.cin.is_empty() && self.cout.is_empty();
+        let chunk = if self.held.is_none() && (idle || !self.cout.is_empty()) { IDLE_READ } else { READ_CHUNK };
         self.refused = false;
         let client = if self.admitted_room() > 0 {
             self.admitted_room()
         } else if !self.wants_client() {
             0
-        } else if if self.held.is_some() { self.ledger.reserve_held(chunk) } else { self.ledger.reserve(chunk) } {
+        } else if if self.held.is_some() || idle { self.ledger.reserve_held(chunk) } else { self.ledger.reserve(chunk) } {
             chunk.min(self.read_cap() - self.cin.len())
         } else {
             // Out of room now: the loop looks again shortly (another connection may give some).
@@ -417,17 +457,20 @@ impl Relay {
     /// `relay_sim.rs` both follow it.
     pub fn plan(&mut self) -> Plan {
         let (client, backend) = self.read_rooms();
-        // The proxy not reading the client for want of room isn't the client idling (review 7).
+        // The proxy not reading the client for want of room isn't the client idling (review 7),
+        // and once it reads again the client's clock starts over (review 8).
         let backpressure = self.awaiting_room() || self.refused || self.waits_room;
+        let restart = std::mem::replace(&mut self.pressed, backpressure) && !backpressure && self.held.is_none();
         let timer = match self.held.as_ref() {
-            // With no backend: a message partly arrived (a half-sent one holds its room), or
-            // answers of the proxy's own the client doesn't take.
-            None => !backpressure && (self.need > 0 || !self.cout.is_empty()),
+            // With no backend: a message partly arrived (a half-sent one holds its room). Answers
+            // the client takes slowly, or not at all, aren't timed: they're capped ([`ANSWERS`]),
+            // and the client holds nothing else (the pg-engine coordinator's choice, review 8).
+            None => !backpressure && self.need > 0,
             // Invariant B: a held backend waits under the limit unless Postgres owes an answer, or
             // is working on what it was sent (it reads nothing more meanwhile).
             Some(h) => self.need > 0 || h.bout.len() < AHEAD && !self.backend_owes(),
         };
-        Plan { client, backend, timer, retry: backpressure }
+        Plan { client, backend, timer, retry: backpressure, restart }
     }
 
     /// The client sent `n` bytes: whether that starts the idle clock again. A message admitted
@@ -443,6 +486,11 @@ impl Relay {
             return true;
         }
         false
+    }
+
+    /// The size of the message being admitted whole, while one is (0 otherwise).
+    pub fn admitting(&self) -> usize {
+        self.admitted
     }
 
     /// Bytes moved that weren't the client's (a write either way, a backend's read): they start the
@@ -589,6 +637,14 @@ impl Relay {
             let len = usize::try_from(len).ok().filter(|l| *l <= MAX_MESSAGE).ok_or_else(|| fatal("08P01", "invalid message length"))?;
             let skipping = self.held.as_ref().is_some_and(|h| h.skipping);
             if (self.skip || skipping) && tag != b'S' && tag != b'X' {
+                // A copy end Postgres skips too still counts, in the client's order (review 8: the
+                // next copy in the transaction waited for one more).
+                if skipping
+                    && (tag == b'c' || tag == b'f')
+                    && let Some(h) = self.held.as_mut()
+                {
+                    h.ends += 1;
+                }
                 self.cin.advance(5);
                 self.drop = len;
                 continue;
@@ -661,24 +717,36 @@ impl Relay {
                     }
                     // psycopg 3 (with libpq before 17) evicts its statements with SQL: the
                     // backend has them under the proxy's names, so it's answered here.
+                    let mut drops_all = false;
                     if tag == b'Q' && len <= DEALLOCATE_MAX {
                         if !self.whole(len)? {
                             return Ok(Flow::More);
                         }
-                        if let Some(name) = deallocated(&self.cin[5..5 + len]).filter(|n| self.stmts.contains_key(&n[..])) {
+                        let sql = &self.cin[5..5 + len];
+                        drops_all = drops_every_statement(sql);
+                        if let Some(name) = deallocated(sql).filter(|n| self.stmts.contains_key(&n[..])) {
                             let done = message(b'C', b"DEALLOCATE\0").freeze();
                             if self.held.is_none() && !self.answer(&[&done[..], &ready(b'I')[..]].concat()) {
                                 return Ok(Flow::More);
                             }
                             self.cin.advance(5 + len);
-                            let body = self.stmts.remove(&name[..]).expect("kept");
-                            self.ledger.unkeep(stmt_cost(&name, body.len()));
-                            self.hinting.remove(&name[..]);
+                            self.queries += 1;
+                            // In a failed transaction Postgres refuses it (`25P02`, at its turn), and
+                            // the statement stays (review 8), when that's known now.
+                            let failed = self.held.as_ref().is_some_and(|h| h.status == b'E' && h.pending.is_empty());
+                            if !failed {
+                                let body = self.stmts.remove(&name[..]).expect("kept");
+                                self.ledger.unkeep(stmt_cost(&name, body.len()));
+                                self.hinting.remove(&name[..]);
+                                self.born.remove(&name[..]);
+                                if let Some(h) = self.held.as_mut() {
+                                    h.orphan(&body);
+                                }
+                            }
                             // A simple query drops the unnamed statement, as Postgres does.
                             set_unnamed(&mut self.unnamed, &mut self.ledger, Unnamed::None, self.held.as_mut());
                             self.unnamed_hints = false;
                             if let Some(h) = self.held.as_mut() {
-                                h.orphan(Some(&body));
                                 h.unnamed_here = false;
                                 h.push(Item::Answer(done));
                                 h.answer(&mut self.cout);
@@ -693,7 +761,11 @@ impl Relay {
                         self.unnamed_hints = false;
                         h.unnamed_here = false;
                     }
-                    h.push(Item::Query(h.ends));
+                    if drops_all {
+                        self.dropall = Some(self.queries);
+                    }
+                    h.push(Item::Query(h.ends, self.queries));
+                    self.queries += 1;
                     h.unsynced = false;
                     h.open = false;
                     self.forward(len);
@@ -746,8 +818,8 @@ impl Relay {
         // within the endpoint's share for admissions (with none free now, nothing more is read,
         // and the loop asks again). Its buffer is made exactly that size, read in one go.
         if need > AHEAD && need > self.admitted && self.ledger.admit(need, self.cin.capacity()) {
+            // (Its progress isn't started over: it's measured across the message, review 8.)
             self.admitted = need;
-            self.progress = 0;
             let mut exact = BytesMut::with_capacity(need);
             exact.extend_from_slice(&self.cin);
             self.cin = exact;
@@ -757,6 +829,7 @@ impl Relay {
 
     /// The message waited on whole is in (or no longer waited on): its admission is given back.
     fn done_waiting(&mut self) {
+        self.progress = 0;
         if self.admitted > 0 {
             self.admitted = 0;
             self.ledger.unadmit();
@@ -765,6 +838,7 @@ impl Relay {
 
     /// Pass the current message on to the backend, as it arrives.
     fn forward(&mut self, len: usize) {
+        self.done_waiting();
         let h = self.held.as_mut().expect("a held backend");
         h.bout.extend_from_slice(&self.cin.split_to(5));
         self.pass = len;
@@ -774,6 +848,7 @@ impl Relay {
     /// `ERROR` and messages up to the next `Sync` are dropped, as Postgres does; with one held
     /// (mid-pipeline, or in a transaction the backend would have to fail too) the session ends.
     fn refuse(&mut self, len: usize, code: &str, text: &str) -> Result<Option<Flow>, Close> {
+        self.done_waiting();
         if self.held.is_some() {
             return Err(fatal(code, text));
         }
@@ -786,16 +861,12 @@ impl Relay {
         Ok(None)
     }
 
-    /// Write an answer of the proxy's own with no backend held, if there's room for it (invariant
-    /// A, review 7: reserved like a read, never counted after), and the client has taken what it
-    /// was told up to [`AHEAD`]. `false`: the message waits, unhandled (for the client to read, or
-    /// for room, looked at again shortly).
+    /// Write an answer of the proxy's own with no backend held, if the client has taken what it
+    /// was told up to [`AHEAD`]: it's among the connection's answers, capped ([`ANSWERS`]) and
+    /// counted apart from the budget, as a backend's are (review 8). `false`: the message waits,
+    /// unhandled, and the client is read no further, till it reads.
     fn answer(&mut self, m: &[u8]) -> bool {
         if self.cout.len() >= AHEAD {
-            return false;
-        }
-        if !grow(&mut self.cout, m.len(), |n| self.ledger.reserve(n)) {
-            self.waits_room = true;
             return false;
         }
         self.cout.extend_from_slice(m);
@@ -803,7 +874,8 @@ impl Relay {
     }
 
     /// The `n` names (each ended by a 0) at the start of the current message's body, once they've
-    /// arrived; `Err` when they can't be read.
+    /// arrived; `Err` when they can't be read. An admission made for them is kept for the message
+    /// (review 8: given back and taken again, another connection could take it between).
     fn names(&mut self, len: usize, n: usize) -> Result<Option<Vec<std::ops::Range<usize>>>, Close> {
         let avail = &self.cin[5..self.cin.len().min(5 + len)];
         let mut out = Vec::with_capacity(n);
@@ -821,7 +893,6 @@ impl Relay {
                 }
             }
         }
-        self.done_waiting();
         Ok(Some(out))
     }
 
@@ -832,16 +903,14 @@ impl Relay {
         if name.is_empty() {
             // Kept like a named one, to prepare again on another backend (read whole before a
             // backend is asked for); one too large ever to hold passes through, kept nowhere.
-            let mut keepable = body_len <= MAX_PARSE && self.ledger.fits_message(5 + len + stmt_cost(b"", body_len));
+            let mut keepable = self.prekept > 0 || body_len <= MAX_PARSE && self.ledger.fits_message(5 + len + stmt_cost(b"", body_len));
             if keepable && !self.whole(len)? {
                 return Ok(Some(Flow::More));
             }
-            if self.held.is_none() {
-                return Ok(Some(Flow::NeedBackend));
-            }
-            if keepable {
+            // Kept before a backend is asked for: one that waits for room holds none (review 8).
+            if keepable && self.prekept == 0 {
                 match self.ledger.keep(stmt_cost(b"", body_len)) {
-                    Keep::Kept => {}
+                    Keep::Kept => self.prekept = stmt_cost(b"", body_len),
                     Keep::Later => {
                         self.waits_room = true;
                         return Ok(Some(Flow::More));
@@ -849,6 +918,10 @@ impl Relay {
                     Keep::Refused => keepable = false,
                 }
             }
+            if self.held.is_none() {
+                return Ok(Some(Flow::NeedBackend));
+            }
+            self.prekept = 0;
             let h = self.held.as_mut().unwrap();
             if !keepable {
                 set_unnamed(&mut self.unnamed, &mut self.ledger, Unnamed::TooBig, Some(&mut *h));
@@ -874,6 +947,18 @@ impl Relay {
             h.bout.extend_from_slice(&m);
             return Ok(None);
         }
+        // A name a `DEALLOCATE ALL` sent before this drops is free again, in the client's order
+        // (review 8: it was refused, pipelined).
+        if self.dropall.is_some_and(|q| self.born.get(&name).is_some_and(|b| *b <= q))
+            && let Some(body) = self.stmts.remove(&name)
+        {
+            self.ledger.unkeep(stmt_cost(&name, body.len()));
+            self.hinting.remove(&name);
+            self.born.remove(&name);
+            if let Some(h) = self.held.as_mut() {
+                h.orphan(&body);
+            }
+        }
         if self.stmts.contains_key(&name) {
             return self.refuse(len, "42P05", &format!("prepared statement \"{}\" already exists", String::from_utf8_lossy(&name)));
         }
@@ -883,29 +968,35 @@ impl Relay {
         }
         // A named statement is read whole and kept, to prepare again on another backend: one
         // that can't be is refused by its size, before any of it is read.
-        if body_len > MAX_PARSE || !self.ledger.fits_message(5 + len + stmt_cost(&name, body_len)) {
+        if self.prekept == 0 && (body_len > MAX_PARSE || !self.ledger.fits_message(5 + len + stmt_cost(&name, body_len))) {
             let text = format!("a prepared statement of {body_len} bytes is more than the pooled URL keeps (at most {MAX_PARSE}): use the direct URL (DATABASE_URL)");
             return self.refuse(len, "54000", &text);
         }
         if !self.whole(len)? {
             return Ok(Some(Flow::More));
         }
+        // Kept before a backend is asked for: one that waits for room holds none, and runs no
+        // timer (review 8: it was cut with 25P03 holding a pool's backend).
+        if self.prekept == 0 {
+            match self.ledger.keep(stmt_cost(&name, body_len)) {
+                Keep::Kept => self.prekept = stmt_cost(&name, body_len),
+                // The endpoint's budget is full of what's in flight now: it waits for room, as a
+                // read does (review 7: a client in a transaction was ended for others' load).
+                Keep::Later => {
+                    self.waits_room = true;
+                    return Ok(Some(Flow::More));
+                }
+                Keep::Refused => return self.refuse(len, "54000", &refusal("statement text")),
+            }
+        }
         if self.held.is_none() {
             return Ok(Some(Flow::NeedBackend));
         }
-        match self.ledger.keep(stmt_cost(&name, body_len)) {
-            Keep::Kept => {}
-            // The endpoint's budget is full of what's in flight now: it waits for room, as a read
-            // does (review 7: a client in a transaction was ended for others' load).
-            Keep::Later => {
-                self.waits_room = true;
-                return Ok(Some(Flow::More));
-            }
-            Keep::Refused => return self.refuse(len, "54000", &refusal("statement text")),
-        }
+        self.prekept = 0;
         let m = self.cin.split_to(5 + len);
         let body = Bytes::copy_from_slice(&m[5 + name.len() + 1..]);
         self.stmts.insert(name.clone(), body.clone());
+        self.born.insert(name.clone(), self.queries);
         let hinted = hints(&body);
         if hinted {
             self.hinting.insert(name.clone());
@@ -1003,6 +1094,8 @@ impl Relay {
         let hinted = if stmt.is_empty() { self.unnamed_hints } else { self.hinting.contains(&stmt) };
         let portal = Bytes::copy_from_slice(&self.cin[5..][names[0].clone()]);
         let prefix = names[1].end + 1;
+        // The rest passes through in pieces: its names' admission is done.
+        self.done_waiting();
         self.cin.advance(5 + prefix);
         let rest = len - prefix;
         let h = self.held.as_mut().unwrap();
@@ -1065,8 +1158,9 @@ impl Relay {
                 } else if let Some(body) = self.stmts.remove(&name) {
                     self.ledger.unkeep(stmt_cost(&name, body.len()));
                     self.hinting.remove(&name);
+                    self.born.remove(&name);
                     if let Some(h) = self.held.as_mut() {
-                        h.orphan(Some(&body));
+                        h.orphan(&body);
                     }
                     // The last of the client's names for this text: the backend's copy goes too.
                     if !self.stmts.values().any(|b| *b == body) {
@@ -1122,7 +1216,7 @@ impl Relay {
     }
 
     fn handle_backend(&mut self) -> Result<(), Close> {
-        let Relay { held, stmts, unnamed, settings, seen, cout, ledger, hinting, .. } = self;
+        let Relay { held, stmts, born, dropall, unnamed, settings, seen, cout, ledger, hinting, .. } = self;
         let Some(h) = held.as_mut() else { return Ok(()) };
         loop {
             h.answer(cout);
@@ -1207,18 +1301,23 @@ impl Relay {
                 }
                 b'Z' => {
                     while let Some(i) = h.pop() {
-                        if matches!(i, Item::Sync(_) | Item::Query(_)) {
+                        if let Item::Query(_, q) = i
+                            && *dropall == Some(q)
+                        {
+                            *dropall = None;
+                        }
+                        if matches!(i, Item::Sync(_) | Item::Query(..)) {
                             break;
                         }
                     }
                     h.status = body.first().copied().unwrap_or(b'I');
                 }
-                b'E' if !matches!(h.pending.front(), Some(Item::Query(_))) => {
+                b'E' if !matches!(h.pending.front(), Some(Item::Query(..))) => {
                     // An extended-protocol error: the backend skips to the next Sync, so what
                     // was prepared since never was; with no Sync on its way, what the client
                     // sends until one is dropped here too.
                     h.skipping = true;
-                    while matches!(h.pending.front(), Some(Item::Parse(_) | Item::Query(_) | Item::Execute(..))) {
+                    while matches!(h.pending.front(), Some(Item::Parse(_) | Item::Query(..) | Item::Execute(..))) {
                         if let Some(Item::Parse(p)) = h.pop() {
                             if p.client.as_deref() == Some(b"") {
                                 set_unnamed(unnamed, ledger, Unnamed::None, Some(&mut *h));
@@ -1227,6 +1326,7 @@ impl Relay {
                             {
                                 stmts.remove(name);
                                 hinting.remove(name);
+                                born.remove(name);
                                 ledger.unkeep(stmt_cost(name, p.body.len()));
                             }
                             if p.name.is_empty() {
@@ -1246,7 +1346,7 @@ impl Relay {
                 // The Syncs sent before that end are ignored, as Postgres does.
                 b'G' => {
                     let since = match h.pending.front() {
-                        Some(Item::Query(s) | Item::Execute(_, s)) => *s,
+                        Some(Item::Query(s, _) | Item::Execute(_, s)) => *s,
                         _ => h.ends,
                     };
                     let end = since.max(h.last_end) + 1;
@@ -1270,13 +1370,21 @@ impl Relay {
                     // so the client's, as directly (review 7: a name used again got 42P05). A
                     // single DEALLOCATE of one of the client's is answered by the proxy; another
                     // name is no statement of the proxy's.
+                    // Those the client prepared after its query stay, as there (review 8).
                     if tag_text == b"DEALLOCATE ALL" || tag_text == b"DISCARD ALL" {
+                        let q = match h.pending.front() {
+                            Some(Item::Query(_, q)) => *q,
+                            _ => u64::MAX,
+                        };
                         h.st.stmts.clear();
-                        for (name, body) in stmts.drain() {
+                        let gone: Vec<Bytes> = stmts.keys().filter(|n| born.get(*n).is_none_or(|b| *b <= q)).cloned().collect();
+                        for name in gone {
+                            let body = stmts.remove(&name).expect("listed");
                             ledger.unkeep(stmt_cost(&name, body.len()));
+                            hinting.remove(&name);
+                            born.remove(&name);
+                            h.orphan(&body);
                         }
-                        hinting.clear();
-                        h.orphan(None);
                     }
                     // SET (SET ROLE too), RESET, a cursor, PREPARE, CREATE TABLE (a temporary one),
                     // SELECT INTO and CREATE TABLE AS (`SELECT n`, as any SELECT: not a hint).
@@ -1346,7 +1454,7 @@ fn set_unnamed(unnamed: &mut Unnamed, ledger: &mut Ledger, new: Unnamed, held: O
     if let Unnamed::Some(old) = unnamed {
         ledger.unkeep(stmt_cost(b"", old.len()));
         if let Some(h) = held {
-            h.orphan(Some(old));
+            h.orphan(old);
         }
     }
     *unnamed = new;
@@ -1377,6 +1485,14 @@ fn reclaim(buf: &mut BytesMut) {
     if !buf.try_reclaim(buf.capacity() - buf.len() + 1) {
         *buf = BytesMut::from(&buf[..]);
     }
+}
+
+/// Whether `sql` is exactly `DEALLOCATE [PREPARE] ALL` or `DISCARD ALL`.
+fn drops_every_statement(sql: &[u8]) -> bool {
+    let Some(sql) = sql.strip_suffix(b"\0") else { return false };
+    let sql = sql.trim_ascii();
+    let words: Vec<_> = sql.strip_suffix(b";").unwrap_or(sql).split(|c| c.is_ascii_whitespace()).filter(|w| !w.is_empty()).map(|w| w.to_ascii_lowercase()).collect();
+    matches!(&words.join(&b' ')[..], b"deallocate all" | b"deallocate prepare all" | b"discard all")
 }
 
 /// The longest simple query read whole to see whether it's a `DEALLOCATE`.
@@ -1493,7 +1609,7 @@ mod tests {
     }
 
     fn relay() -> Relay {
-        Relay::new(3, Ledger::new(Budget::new(usize::MAX), 1 << 20))
+        Relay::new(3, Ledger::new(Budget::new(usize::MAX), 1 << 20, "r"))
     }
 
     /// The client's input as one buffer, handled until it needs a backend; then `st` is attached.
@@ -1681,7 +1797,7 @@ mod tests {
     /// drain what's owed and the batch completes.
     #[test]
     fn a_batch_larger_than_the_ledger_completes() {
-        let mut r = Relay::new(10, Ledger::new(Budget::new(usize::MAX), 256 * 1024));
+        let mut r = Relay::new(10, Ledger::new(Budget::new(usize::MAX), 256 * 1024, "r"));
         r.attach(BackendState::default());
         let mut input = BytesMut::new();
         for _ in 0..8000 {
@@ -1783,8 +1899,8 @@ mod tests {
         assert!(r.flow_bytes() < 1 << 20, "and leave it as they're answered");
         assert!(r.flow_bytes() < 1 << 20);
         // An endpoint's connections share one budget: what one keeps, another can't.
-        let budget = Budget::new(4000);
-        let (mut a, mut b) = (Relay::new(10, Ledger::new(budget.clone(), 1 << 20)), Relay::new(10, Ledger::new(budget.clone(), 1 << 20)));
+        let budget = Budget::new(6000);
+        let (mut a, mut b) = (Relay::new(10, Ledger::new(budget.clone(), 1 << 20, "r")), Relay::new(10, Ledger::new(budget.clone(), 1 << 20, "r")));
         a.attach(BackendState::default());
         b.attach(BackendState::default());
         feed(&mut a, &[parse("s", &"x".repeat(2000))]);
@@ -1792,9 +1908,9 @@ mod tests {
         assert!(b.client().is_ok() && { b.cin.extend_from_slice(&parse("s", &"x".repeat(1000))); b.client().is_err() }, "past the endpoint's share for statements");
         drop(a);
         // A connection out of room isn't read (backpressure), and has room again as it's freed.
-        let mut ledger = Ledger::new(Budget::new(usize::MAX), 64 * 1024);
+        let mut ledger = Ledger::new(Budget::new(usize::MAX), 64 * 1024, "r");
         assert!(ledger.reserve(32 * 1024) && ledger.reserve(32 * 1024) && !ledger.reserve(1));
-        ledger.settle(16 * 1024);
+        ledger.settle(16 * 1024, 0);
         assert!(ledger.reserve(16 * 1024));
     }
 

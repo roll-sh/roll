@@ -295,7 +295,7 @@ impl<R: Router> Proxy<R> {
             return Ok(());
         }
 
-        let mut relay = Relay::new(pooler.limits.statements, crate::pool::Ledger::new(pooler.budget(&endpoint), pooler.limits.connection_bytes));
+        let mut relay = Relay::new(pooler.limits.statements, crate::pool::Ledger::new(pooler.budget(&endpoint), pooler.limits.connection_bytes, &key.role));
         // What it's told at login: the pool's, unless it asked for settings a backend must read.
         let cached = pooler.params(&endpoint, &key).filter(|p| asked.iter().all(|(k, v)| p.get(k) == Some(v)));
         let params = match cached {
@@ -618,6 +618,10 @@ impl<R: Router> Proxy<R> {
             // Both invariants, decided by the relay (`Relay::plan`): what to read, whether the idle
             // limit runs (invariant B), whether to look again shortly (room that may free).
             let plan = relay.plan();
+            // The proxy waited for room, and reads the client again: the wait wasn't the client's.
+            if plan.restart {
+                quiet = tokio::time::Instant::now();
+            }
             let (read_client, read_backend, waits_on_client, awaiting_room) = (plan.client, plan.backend, plan.timer, plan.retry);
             let event = tokio::select! {
                 r = client_io(&mut cr, &mut cw, &mut relay.cin, &relay.cout, read_client) => match r {
@@ -673,9 +677,15 @@ impl<R: Router> Proxy<R> {
                     verdict = None;
                     doomed = v;
                 }
-                Event::Idle if quiet.elapsed() >= idle_limit && relay.held.is_none() && relay.need == 0 => {
-                    let text = format!("the client read none of its answers for {}s: the pooled URL ends the connection", idle_limit.as_secs());
-                    break Some(error_response("08006", &text));
+                // A statement read whole arriving under the floor (the pg-engine coordinator's
+                // condition: an error naming the rate, then the close).
+                Event::Idle if quiet.elapsed() >= idle_limit && relay.admitting() > 0 => {
+                    let text = format!(
+                        "a statement of {} bytes arrived at less than 32 KiB in {}s: the pooled URL reads one that large at 32 KiB a minute or more, and ends the connection",
+                        relay.admitting(),
+                        idle_limit.as_secs()
+                    );
+                    break Some(error_response("08P01", &text));
                 }
                 Event::Idle if quiet.elapsed() >= idle_limit && relay.held.is_none() => {
                     let text = format!("a message stopped arriving for {}s: the pooled URL ends the connection", idle_limit.as_secs());
