@@ -3632,7 +3632,8 @@ async fn a_flow_replays_in_each_engine_the_project_asks_for_and_fails_there_by_n
     let v = e.engine.store.preview(&id).unwrap().visual_review.unwrap();
     assert!(v.flows.iter().all(|f| f.engine.is_none() && f.state == FlowState::Passed) && v.state == VisualState::Unchanged, "{v:?}");
     let said: Vec<String> = e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect();
-    assert!(said.iter().any(|m| m.starts_with("its flows on web couldn't be replayed in Firefox:")), "{said:?}");
+    let first = e.engine.store.services(&id).unwrap()[0].name.clone();
+    assert!(said.iter().any(|m| m.starts_with(&format!("its flows on {first} couldn't be replayed in Firefox:"))), "{said:?}");
 }
 
 /// Main's flows' run in another engine that broke (a timeout, a crash) is asked once more at the
@@ -3899,7 +3900,8 @@ async fn a_branch_that_cant_be_copied_runs_flows_on_the_previews_own_data_and_sa
     assert!(said.iter().any(|m| m == "its flows ran on the preview's own data, and what they wrote stays: search:srch_logs can't be copied"), "{said:?}");
     // Nor in another engine: it would write into what people use once more.
     assert!(!e.apps.flow_runs.lock().iter().any(|(p, _, engine, _)| *p == id && engine.is_some()), "never in Firefox");
-    assert!(said.iter().any(|m| m.starts_with("its flows on web weren't replayed in Firefox: they ran on the preview's own data")), "{said:?}");
+    let first = e.engine.store.services(&id).unwrap()[0].name.clone();
+    assert!(said.iter().any(|m| m.starts_with(&format!("its flows on {first} weren't replayed in Firefox: they ran on the preview's own data"))), "{said:?}");
     assert!(!e.pg.branches.lock().iter().any(|b| b.ends_with("-f")), "the Postgres copy made first is gone: {:?}", e.pg.branches.lock());
 }
 
