@@ -5,6 +5,7 @@
  * the same rate carried to its end.
  */
 
+import { resourceKey } from "./resource-key";
 import type { Upstream } from "./mcp-gateway-api";
 import { upstreamsApi } from "./mcp-upstreams";
 import type { Service, TrafficEdge } from "./apps-api";
@@ -88,7 +89,7 @@ const KIND_PRODUCT: Record<ResourceKind, Product | "mcp"> = {
 };
 
 const key = (kind: ResourceKind, ref: string) => `${kind}:${ref}`;
-export const resourceKey = (r: { kind: ResourceKind; ref: string }) => key(r.kind, r.ref);
+export { resourceKey };
 
 const maskRedis = (url: string) => url.replace(/(rediss?:\/\/[^:]*:)[^@]+@/, "$1••••••••@");
 

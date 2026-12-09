@@ -47,9 +47,19 @@ public sealed class RollSecretsOptions
     /// <c>AllowAutoRedirect = false</c>: a 3xx is then a <see cref="RollSecretsException"/> with the
     /// code <c>redirect</c>. An answer a following client got from where a redirect pointed is the
     /// same error, never read, but the request (without <c>Authorization</c>; a 307's or 308's body
-    /// with it) has gone there.
+    /// with it) has gone there. Prefer <see cref="Handler"/>, which the client keeps from following.
     /// </summary>
     public HttpClient? HttpClient { get; set; }
+
+    /// <summary>
+    /// The handler requests go through (a proxy, client certificates, a delegating handler of your
+    /// own), in place of <see cref="HttpClient"/> (not both). The client turns redirects off on the
+    /// handler at the end of its chain (a <c>SocketsHttpHandler</c> or <c>HttpClientHandler</c>),
+    /// whatever it was given, so a 3xx is a <see cref="RollSecretsException"/> with the code
+    /// <c>redirect</c> and nothing goes where it points; a handler that has already sent a request
+    /// can't be changed, and is refused. The client doesn't dispose it.
+    /// </summary>
+    public HttpMessageHandler? Handler { get; set; }
 
     /// <summary>Each request's timeout (default 30 s); a long poll gets its wait on top.</summary>
     public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(30);

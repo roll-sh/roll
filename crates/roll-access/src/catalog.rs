@@ -2067,6 +2067,7 @@ static ROWS: &[Row] = &[
     // environment and folder (`filters_itself`).
     row("POST", "/v1/secrets/projects/{project}/health/dismiss", "secrets", W, one(&["project"], "project")).filters_itself(),
     row("POST", "/v1/secrets/projects/{project}/health/reopen", "secrets", W, one(&["project"], "project")).filters_itself(),
+    row("POST", "/v1/secrets/projects/{project}/adopt", "secrets", ADMIN, one(&["project"], "project")),
     // Which candidates are this project's stored values (`roll secrets scan`): read on the
     // project. Secrets keeps only matches in folders the caller may reveal, so it's no oracle.
     row("POST", "/v1/secrets/projects/{project}/leaks", "secrets", R, one(&["project"], "project")).filters_itself(),

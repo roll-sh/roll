@@ -45,7 +45,7 @@ function RepoHome() {
       <div className="min-w-0 space-y-4">
         <div className="flex flex-wrap items-center gap-3">
           <RefPicker repo={r.full_name} rev={r.default_branch} kind="tree" defaultBranch={r.default_branch} />
-          <Link href={`/${r.full_name}/commits/${encodeURIComponent(r.default_branch)}`} className="flex items-center gap-1.5 text-[13px] text-muted hover:text-fg">
+          <Link href={`/${r.full_name}/commits/${encodeURIComponent(r.default_branch)}`} className="flex min-h-6 items-center gap-1.5 text-[13px] text-muted hover:text-fg">
             <GitBranch className="size-4" />
             <span className="font-mono tabular-nums">{formatCount(r.stats.changesets)}</span> changesets
           </Link>

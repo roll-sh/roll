@@ -6697,6 +6697,27 @@ async fn a_renewed_root_keeps_its_old_leaves_verifying() {
     }
     let audit = api.ok(Method::GET, "/audit", None).await.to_string();
     assert!(audit.contains("renewed root CA mesh on the same key") && audit.contains("renewed root CA mesh with a new key (its key 2)"), "{audit}");
+
+    // A backup carries the older key while its root lasts: restored, each key still signs its own
+    // leaves' CRL, and the cross-signed bridge comes back with it.
+    let secret = [7u8; 32];
+    let b = api.ok(Method::POST, "/backup", Some(json!({ "recipient": roll_secrets::crypto::public_key(&secret) }))).await;
+    let sealed: roll_secrets::crypto::Sealed = serde_json::from_value(b["sealed"].clone()).unwrap();
+    let archive: Value = serde_json::from_slice(&roll_secrets::crypto::open_sealed(&secret, b["context"].as_str().unwrap(), &sealed).unwrap()).unwrap();
+    let (_, other) = api.call(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "restored" }))).await;
+    let to = |p: &str| format!("/v1/secrets/projects/{}{p}", other["id"].as_str().unwrap());
+    api.ok(Method::POST, &to("/restore"), Some(archive)).await;
+    let back = api.ok(Method::GET, &to("/cas"), None).await;
+    let back = back.as_array().unwrap().iter().find(|c| c["name"] == "mesh").unwrap().clone();
+    assert_eq!((back["generation"].clone(), back["cross_signed"].as_str(), back["previous"][0]["certificate"].as_str()), (json!(2), Some(cross_new), Some(same_root.as_str())), "{back}");
+    let restored = back["id"].as_str().unwrap();
+    for (g, root) in [(None, &same_root), (Some(2), &new_root)] {
+        let crl = api.secrets.crl(restored, g).unwrap();
+        let (_, crl) = parse_x509_crl(&crl).unwrap();
+        let (_, root) = parse_x509_pem(root.as_bytes()).unwrap();
+        let (_, root) = parse_x509_certificate(&root.contents).unwrap();
+        crl.verify_signature(root.public_key()).expect("restored: signed by the key whose leaves it lists");
+    }
 }
 
 #[tokio::test]
@@ -7852,21 +7873,23 @@ async fn a_rotated_data_key_re_encrypts_everything_then_the_older_one_is_destroy
     api.set("production", "STRIPE_KEY", "fake-new").await;
     api.secrets.set_public_api("https://roll.example".into());
     let ca = api.ok(Method::POST, "/cas", Some(json!({ "name": "internal", "domains": ["svc.internal"] }))).await;
+    // Renewed with a new key: the older key is sealed beside it while its root lasts.
+    let renewed = api.ok(Method::POST, &format!("/cas/{}/renew", ca["id"].as_str().unwrap()), Some(json!({ "rekey": true }))).await;
     let p = api.project.clone();
     let (id, old): (String, Vec<u8>) = api.db.read(move |c| c.query_row("SELECT secret_id, value FROM versions WHERE project_id = ? AND key = 'STRIPE_KEY' AND version = 1", [p.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
     assert_eq!(api.ok(Method::GET, "/kms", None).await["data_key"], json!({ "current": 0, "older": [], "rotated_at": null, "left": 0, "unreadable": 0 }));
 
     let r = api.ok(Method::POST, "/kms/rotate-data-key", None).await;
     assert_eq!((&r["data_key"]["current"], &r["data_key"]["older"]), (&json!(1), &json!([0])), "{r}");
-    // Both versions, the current value and the CA's key.
-    assert_eq!(r["data_key"]["left"], 4, "{r}");
+    // Both versions, the current value and the CA's two keys.
+    assert_eq!(r["data_key"]["left"], 5, "{r}");
     let (s, e) = api.call(Method::POST, "/kms/rotate-data-key", None).await;
     assert_eq!((s, &e["code"]), (StatusCode::CONFLICT, &json!("rekeying")), "{e}");
     assert_eq!(api.secrets.health().unwrap()["rekeying"], 1);
     // Everything reads before the sweep, and what's written now is sealed by the new key.
     assert_eq!(api.values("production", "/").await["values"]["STRIPE_KEY"], "fake-new");
     api.set("production", "OTHER", "fake-other").await;
-    assert_eq!(api.ok(Method::GET, "/kms", None).await["data_key"]["left"], 4);
+    assert_eq!(api.ok(Method::GET, "/kms", None).await["data_key"]["left"], 5);
 
     api.secrets.set_rekey_grace_ms(0);
     api.secrets.sweep().unwrap();
@@ -7879,7 +7902,33 @@ async fn a_rotated_data_key_re_encrypts_everything_then_the_older_one_is_destroy
     let link = json!({ "kind": "pki", "ref": ca["id"], "field": "certificate", "mode": "dynamic", "options": { "names": ["api.svc.internal"], "ttl_minutes": 60 } });
     api.ok(Method::PUT, "/environments/production/secrets/TLS_CERT", Some(json!({ "link": link }))).await;
     let cert = api.values("production", "/").await["values"]["TLS_CERT"].clone();
-    assert!(cert.as_str().is_some_and(|c| c.starts_with("-----BEGIN CERTIFICATE-----")), "the CA's key re-encrypted: {cert}");
+    assert!(cert.as_str().is_some_and(|c| c.starts_with("-----BEGIN CERTIFICATE-----")), "the CA's keys re-encrypted: {cert}");
+    // The older key still signs its leaves' CRL and answers OCSP about them.
+    let ca_id = ca["id"].as_str().unwrap();
+    for g in [None, Some(2)] {
+        assert!(api.secrets.crl(ca_id, g).is_ok(), "key {g:?}'s CRL");
+    }
+    {
+        use der::{Decode, Encode};
+        let (_, pem) = x509_parser::pem::parse_x509_pem(renewed["previous"][0]["certificate"].as_str().unwrap().as_bytes()).unwrap();
+        let first = x509_cert::Certificate::from_der(&pem.contents).unwrap();
+        let sha1 = |b: &[u8]| der::asn1::OctetString::new(ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, b).as_ref().to_vec()).unwrap();
+        let ask = x509_ocsp::Request {
+            req_cert: x509_ocsp::CertId {
+                hash_algorithm: x509_cert::spki::AlgorithmIdentifierOwned { oid: der::oid::ObjectIdentifier::new_unwrap("1.3.14.3.2.26"), parameters: None },
+                issuer_name_hash: sha1(&first.tbs_certificate.subject.to_der().unwrap()),
+                issuer_key_hash: sha1(first.tbs_certificate.subject_public_key_info.subject_public_key.raw_bytes()),
+                serial_number: x509_cert::serial_number::SerialNumber::new(&[1, 2, 3]).unwrap(),
+            },
+            single_request_extensions: None,
+        };
+        let request = x509_ocsp::OcspRequest { tbs_request: x509_ocsp::TbsRequest { version: Default::default(), requestor_name: None, request_list: vec![ask], request_extensions: None }, optional_signature: None };
+        let (answer, _) = api.secrets.ocsp(ca_id, &request.to_der().unwrap()).unwrap();
+        let answer = x509_ocsp::OcspResponse::from_der(&answer).unwrap();
+        let basic = x509_ocsp::BasicOcspResponse::from_der(answer.response_bytes.expect("answered").response.as_bytes()).unwrap();
+        let public = first.tbs_certificate.subject_public_key_info.subject_public_key.raw_bytes();
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, public).verify(&basic.tbs_response_data.to_der().unwrap(), basic.signature.raw_bytes()).expect("signed by the older key");
+    }
     let audit = api.ok(Method::GET, "/audit?action=project.data_key", None).await;
     let said: Vec<&str> = audit.as_array().unwrap().iter().map(|a| a["summary"].as_str().unwrap()).collect();
     assert!(said.len() == 2 && said.iter().any(|s| s.starts_with("destroyed data key 0")), "{said:?}");
@@ -8249,6 +8298,8 @@ async fn a_workload_logs_in_with_its_oidc_token_for_a_short_lived_scoped_token()
     // It trusts acme/web by name only (no repository_owner_id): a warning naming the claim, not a refusal.
     let health = api.ok(Method::GET, "/health", None).await;
     assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "identity_by_name" && f["key"] == id.as_str() && f["level"] == "warning" && f["detail"].as_str().unwrap().contains("repository_owner_id")), "{health}");
+    // And it takes any branch of it (its ref rule is a wildcard too): a warning naming what to pin.
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "identity_any_ref" && f["key"] == id.as_str() && f["level"] == "warning" && f["detail"].as_str().unwrap().contains("job_workflow_ref")), "{health}");
 
     let claims = |sub: &str, git_ref: &str, exp: i64| json!({ "iss": ISSUER, "aud": "roll", "sub": sub, "ref": git_ref, "exp": exp, "iat": now, "event_name": "push", "run_id": 4242 });
     let login = |token: String| api.call(Method::POST, "/v1/secrets/login", Some(json!({ "identity": id, "token": token })));
@@ -9537,6 +9588,37 @@ async fn a_sync_made_from_an_admins_session_acts_as_them_and_stops_when_theyre_d
     let flagged: std::collections::BTreeSet<&str> = found.as_array().unwrap().iter().filter(|f| f["issue"] == "operator_made").map(|f| f["key"].as_str().unwrap()).collect();
     assert_eq!(flagged, std::collections::BTreeSet::from([old["id"].as_str().unwrap(), old_share["id"].as_str().unwrap()]), "{found}");
 
+}
+
+/// docs/secrets.md, "Adopting what the operator account made": a registration a link acts through
+/// and a host binding made as the operator account are `operator_made`, with what to adopt each as;
+/// a standing admin who is a person adopts one (it acts as them from then on), audited. The
+/// operator account adopts nothing, and what a person made is never adopted.
+#[tokio::test]
+async fn an_admin_adopts_what_the_operator_account_registered() {
+    let api = Api::new().await;
+    let ca = api.ok(Method::POST, "/cas", Some(json!({ "name": "mesh", "domains": ["svc.internal"] }))).await;
+    let ca_id = ca["id"].as_str().unwrap().to_string();
+    api.set("staging", "STRIPE_KEY", "sk_test_fake_adopt").await;
+    api.ok(Method::PUT, "/environments/staging/secrets/STRIPE_KEY/hosts", Some(json!({ "hosts": ["api.stripe.com"] }))).await;
+    let adoptable = || async {
+        let h = api.ok(Method::GET, "/health", None).await;
+        h.as_array().unwrap().iter().filter(|f| f["issue"] == "operator_made").map(|f| (f["adopt"].as_str().unwrap_or_default().to_string(), f["key"].as_str().unwrap().to_string())).collect::<Vec<_>>()
+    };
+    let found = adoptable().await;
+    assert!(found.contains(&("ca".to_string(), ca_id.clone())), "{found:?}");
+    let binding = found.iter().find(|(k, _)| k == "host_binding").map(|(_, id)| id.clone()).expect("the host binding");
+    let adopt = |kind: &str, id: &str| Some(json!({ "kind": kind, "id": id }));
+    assert_eq!(api.call(Method::POST, "/adopt", adopt("ca", &ca_id)).await.0, StatusCode::BAD_REQUEST, "it binds nothing to a person");
+    api.member("lead", "admin", None).await;
+    let (s, a) = api.as_member("lead", Method::POST, "/adopt", adopt("ca", &ca_id)).await;
+    assert_eq!((s, a["by"].as_str()), (StatusCode::OK, Some("usr_lead")), "{a}");
+    assert_eq!(api.as_member("lead", Method::POST, "/adopt", adopt("host_binding", &binding)).await.0, StatusCode::OK);
+    let left = adoptable().await;
+    assert!(!left.iter().any(|(_, id)| *id == ca_id || *id == binding), "{left:?}");
+    assert_eq!(api.as_member("lead", Method::POST, "/adopt", adopt("ca", &ca_id)).await.0, StatusCode::NOT_FOUND, "a person's now");
+    let audit = api.ok(Method::GET, "/audit?action=registration.adopt", None).await.to_string();
+    assert!(audit.contains(&format!("adopted CA {ca_id} made by the operator account: it acts as usr_lead")), "{audit}");
 }
 
 /// An answer as the request's page makes it: each value sealed to the request's public key.
