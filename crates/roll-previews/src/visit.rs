@@ -371,7 +371,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
         let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
-        let project = ws.create("usr_ada", "shop", "", None).unwrap().id;
+        // Ada is a developer of someone else's project, as a teammate is: the ticket's route has no
+        // role decided (roll-access has no row for a person's browser session), and still finds it.
+        let project = ws.create("usr_owner", "shop", "", None).unwrap().id;
+        struct Addresses;
+        impl roll_workspace::People for Addresses {
+            fn person(&self, user: &str) -> Option<roll_workspace::Person> {
+                let h = user.strip_prefix("usr_")?;
+                Some(roll_workspace::Person { handle: h.into(), email: Some(format!("{h}@example.com")), admin: false })
+            }
+        }
+        ws.set_people(Arc::new(Addresses));
+        let (_, invite) = ws.invite(&roll_workspace::Actor::operator(), &project, "ada@example.com", "developer", None).unwrap();
+        ws.accept("usr_ada", invite.split("token=").nth(1).unwrap(), None).unwrap();
         let new = crate::store::New {
             project_id: project.clone(),
             key: "pr1".into(),
