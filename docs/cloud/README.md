@@ -255,6 +255,12 @@ when `ROLL_EDGE=1` (without it rolld is unchanged).
      stops;
   3. **rollback**: any alarm, failed health check or ECS circuit breaker puts the previous image
      back the same way.
+- **The dashboard during a roll.** A page can come from a node of one build and its chunks from
+  a node of another. Each image carries the last 10 builds' assets, for tabs older than the node,
+  and every build's own are in the data bucket (`dashboard/assets/`, uploaded before it rolls,
+  kept 30 days), for pages newer than the node: a local miss is that one object, fetched with the
+  task role and cached for good, and a real miss is a 404 nothing caches
+  (`apps/dashboard/assets.mjs`, deploy/cloud/README.md "Deploys").
 - **Version skew.** Old and new nodes run side by side during a deploy. Schema migrations are
   expand-then-contract (add now, remove a release later), internal routes accept the previous
   version's shapes, and a node refuses to start against a schema newer than it understands.
@@ -559,6 +565,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_ACME_DIRECTORY`, `ROLL_ACME_EMAIL` | Let's Encrypt production, ops address | |
 | `ROLL_CLOUDFLARE_API_TOKEN` | from Secrets Manager | DNS edit on both zones, for DNS-01 only |
 | `ROLL_DASHBOARD_UPSTREAM` | `http://127.0.0.1:3000` | the dashboard container in the same task |
+| `ROLL_DASHBOARD_ASSETS_BUCKET` (the dashboard container) | `ROLL_S3_BUCKET` | where a local miss under `/assets/` is looked up, at `dashboard/assets/<name>` (`ROLL_DASHBOARD_ASSETS_PREFIX`): another build's chunks during a roll. Unset: a miss is a 404 |
 | `ROLL_EDGE_DRAIN_DELAY` | `15` | seconds the public listeners keep serving after `/healthz` starts failing |
 | `ROLL_EDGE_ORIGIN_PULL` | `1` (the default outside dev mode) | Cloudflare's origin-pull certificate required on proxied hostnames |
 | `ROLL_DRAIN_TIMEOUT` | `90` | seconds a stopping node waits for its leases to move; `ROLL_CODE_DRAIN_TIMEOUT` stays an alias |
