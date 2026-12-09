@@ -6007,7 +6007,7 @@ impl SortedSetOpNode {
         let instr = ctx.instr.borrow().clone();
         let key = Arc::as_ptr(plan) as usize + 1;
         ctx.statement(|| {
-            let sorted = sort_counted(open(plan, ctx)?, &self.keys, self.types.clone(), None, Some(key), ctx)?;
+            let sorted = sort_counted(open(plan, ctx)?, &self.keys, self.types.clone(), None, None, Some(key), ctx)?;
             Ok(match instr {
                 Some(instr) => super::InstrNode::wrap(sorted, key, instr),
                 None => sorted,
