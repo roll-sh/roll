@@ -28,6 +28,12 @@ pub enum Partial {
     Floats(Vec<f64>),
 }
 
+/// What `Partials::row` was told of an aggregate's column where the row is stored: nothing;
+/// the row leaves the state as it is; a non-NULL for a count.
+const IN_PLACE_NO: u8 = 0;
+const IN_PLACE_SAME: u8 = 1;
+const IN_PLACE_COUNT: u8 = 2;
+
 /// min / max's state without an ordering operator of its own: the best value so far, and
 /// how the type compares and keeps ties (`replaces`).
 #[derive(Clone, Debug)]
@@ -55,6 +61,30 @@ impl Best {
         if self.best.as_ref().is_none_or(|b| self.replaces(v, b)) {
             self.best = Some(v.clone());
         }
+    }
+
+    /// Whether the string of bytes `s`, read where it is stored, would change the best so
+    /// far: what `replaces` says of its value, but false for a string the same as the best
+    /// byte for byte (taking it changes nothing). None: the best isn't a string (the value
+    /// decides).
+    #[inline]
+    pub fn changed_by(&self, s: &[u8]) -> Option<bool> {
+        let b = match &self.best {
+            None => return Some(true),
+            Some(Value::Text(b)) => b.as_bytes(),
+            Some(_) => return None,
+        };
+        // (bpchar: without trailing spaces, which are single bytes in UTF-8.)
+        let trim = |x: &'_ [u8]| -> usize { x.iter().rposition(|&c| c != b' ').map_or(0, |i| i + 1) };
+        let ord = match self.bpchar {
+            true => s[..trim(s)].cmp(&b[..trim(b)]),
+            false => s.cmp(b),
+        };
+        Some(match ord {
+            Ordering::Equal => !self.keep_old && s != b,
+            Ordering::Greater => self.max,
+            Ordering::Less => !self.max,
+        })
     }
 }
 
@@ -723,6 +753,15 @@ pub struct Partials<'a> {
     /// Per aggregate, a numeric sum's column read as its exact number (`Cols::num`: a
     /// stored row read in place makes no value; Some(None): NULL).
     cols: Vec<Option<Option<(i128, u32)>>>,
+    /// Per aggregate of the row being taken, what was told of its column where the row is
+    /// stored, no value made (`IN_PLACE_*`): nothing (the value decides), a row that leaves
+    /// the state as it is (a NULL it skips; a string that doesn't change min's / max's
+    /// best), or a non-NULL to count.
+    texts: Vec<u8>,
+    /// Whether some aggregate is one that can be told so: a min / max or a count over a
+    /// column. Without one, a row is taken as before (a join's rows under two sums paid
+    /// for the asking: TPC-H q14 +0.9%).
+    told_any: bool,
     /// An ungrouped aggregation whose arguments are columns (or none) and whose states are
     /// counts and exact sums: rows taken by `fast_row`, their columns read as numbers in
     /// place. `vals` holds a row's numbers (None: NULL).
@@ -872,6 +911,8 @@ impl<'a> Partials<'a> {
             args: Vec::with_capacity(spec.aggs.len()),
             nums: Vec::with_capacity(spec.aggs.len()),
             cols: Vec::with_capacity(spec.aggs.len()),
+            texts: Vec::with_capacity(spec.aggs.len()),
+            told_any: spec.aggs.iter().any(|(a, _, p)| matches!((a, p), (Some(K::Col(_)), Partial::Best(_) | Partial::Count(_)))),
             fast: spec.keys.is_empty()
                 && !spec.seq
                 && spec.aggs.iter().all(|(a, _, p)| {
@@ -968,6 +1009,7 @@ impl<'a> Partials<'a> {
         self.args.clear();
         self.nums.clear();
         self.cols.clear();
+        self.texts.clear();
         for (a, _, p) in self.spec.aggs.iter() {
             self.cols.push(match (a, p) {
                 (Some(a @ K::Col(_)), Partial::SumNum(_)) => a.num(row),
@@ -994,8 +1036,14 @@ impl<'a> Partials<'a> {
         }
         // (Columns past the row's end: left to the serial path, as `run` would.)
         let present = |k: &K| !matches!(k, K::Col(i) if row.col(*i).is_none());
+        // (min's, max's and count's columns asked without their values: `Cols::has`.)
+        let there = |(a, _, p): &(Option<K>, bool, Partial)| match (a, p) {
+            (Some(K::Col(c)), Partial::Best(_) | Partial::Count(_)) => row.has(*c),
+            (Some(k), _) => present(k),
+            (None, _) => true,
+        };
         let args = self.spec.aggs.iter().zip(&self.cols).filter(|(_, c)| c.is_none());
-        if !self.spec.keys.iter().all(present) || !args.filter_map(|(a, _)| a.0.as_ref()).all(present) {
+        if !self.spec.keys.iter().all(present) || !args.map(|(a, _)| a).all(there) {
             return false;
         }
         // (A column's number stands in for its value: NULL or not is what's read of it.)
@@ -1011,13 +1059,35 @@ impl<'a> Partials<'a> {
         let skipped = |a: &Option<K>, skip: bool, v: &Value| a.is_some() && skip && v.is_null();
         let mut at = 0;
         for (i, (a, skip, empty)) in self.spec.aggs.iter().enumerate() {
-            let v = match &self.cols[i] {
-                Some(c) => stand_in(c),
-                None => arg(a, row, &self.args, &mut at),
-            };
             let st = match g {
                 Some(g) => &self.groups[g].1[i],
                 None => empty,
+            };
+            // (Told where the row is stored, once: a count's NULL or not; whether a string
+            // would change min's / max's best. The value is made only for one that does.)
+            let told = match (a, st) {
+                _ if !self.told_any || self.cols[i].is_some() => IN_PLACE_NO,
+                (Some(K::Col(c)), Partial::Count(_)) if *skip => match row.null(*c) {
+                    Some(true) => IN_PLACE_SAME,
+                    Some(false) => IN_PLACE_COUNT,
+                    None => IN_PLACE_NO,
+                },
+                (Some(K::Col(c)), Partial::Best(b)) => match row.text_bytes(*c) {
+                    Some(None) if *skip => IN_PLACE_SAME,
+                    Some(Some(s)) if b.changed_by(s) == Some(false) => IN_PLACE_SAME,
+                    _ => IN_PLACE_NO,
+                },
+                _ => IN_PLACE_NO,
+            };
+            if self.told_any {
+                self.texts.push(told);
+            }
+            if told != IN_PLACE_NO {
+                continue;
+            }
+            let v = match &self.cols[i] {
+                Some(c) => stand_in(c),
+                None => arg(a, row, &self.args, &mut at),
             };
             if !skipped(a, *skip, v) && !st.takes(v) {
                 return false;
@@ -1056,6 +1126,14 @@ impl<'a> Partials<'a> {
                     }
                 }
                 continue;
+            }
+            match if self.told_any { self.texts[i] } else { IN_PLACE_NO } {
+                IN_PLACE_SAME => continue,
+                IN_PLACE_COUNT => {
+                    self.groups[g].1[i].add(&Value::Bool(true));
+                    continue;
+                }
+                _ => {}
             }
             let ci = at;
             let v = arg(a, row, &self.args, &mut at);
@@ -1969,5 +2047,33 @@ impl<'a> Partials<'a> {
         let part = Part { groups, seq: std::mem::take(&mut self.seq), read: self.nread, rows: self.rows };
         (self.nread, self.rows) = (0, 0);
         Some(part)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Best::changed_by` says of a string what `replaces` says of its value, except for one
+    /// the same as the best byte for byte.
+    #[test]
+    fn a_string_in_place_changes_the_best_as_its_value_would() {
+        // (A tab sorts below the space bpchar's rule trims off.)
+        let strings = ["", "a", "a ", "a  ", "a\t", "a\t ", "A", "ab", "b", "é", "v10", "v9", "zz ", "zz\t"];
+        for max in [false, true] {
+            for (bpchar, keep_old) in [(false, false), (true, true), (false, true)] {
+                for b in strings {
+                    let best = Best { best: Some(Value::text(b)), max, bpchar, keep_old };
+                    for s in strings {
+                        let want = best.replaces(&Value::text(s), &Value::text(b)) && s != b;
+                        assert_eq!(best.changed_by(s.as_bytes()), Some(want), "{s:?} against {b:?} max={max} bpchar={bpchar} keep_old={keep_old}");
+                    }
+                }
+            }
+        }
+        let none = Best { best: None, max: true, bpchar: false, keep_old: false };
+        assert_eq!(none.changed_by(b"x"), Some(true));
+        let other = Best { best: Some(Value::Int4(1)), max: true, bpchar: false, keep_old: false };
+        assert_eq!(other.changed_by(b"x"), None);
     }
 }

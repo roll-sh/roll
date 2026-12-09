@@ -3147,6 +3147,37 @@ impl super::kernel::Cols for Lazy<'_> {
         }
     }
 
+    fn text_bytes(&self, i: usize) -> Option<Option<&[u8]>> {
+        use crate::storage::row::tag;
+        let cell = self.buf.cells.get(i)?;
+        if cell.get().is_none() && i < self.buf.upto && self.needed(i) && self.buf.offs[i] != u32::MAX && !self.ext {
+            let p = self.buf.offs[i] as usize;
+            match self.data.get(p) {
+                Some(&tag::NULL) => return Some(None),
+                Some(&tag::TEXT) => {
+                    let mut q = p + 1;
+                    let n = crate::storage::sst::get_varint(self.data, &mut q).ok()? as usize;
+                    return self.data.get(q..q + n).map(Some);
+                }
+                _ => {}
+            }
+        }
+        self.text(i).map(|t| t.map(str::as_bytes))
+    }
+
+    fn null(&self, i: usize) -> Option<bool> {
+        let cell = self.buf.cells.get(i)?;
+        if cell.get().is_none() && i < self.buf.upto && self.needed(i) && self.buf.offs[i] != u32::MAX {
+            // (A value stored out of line has its pointer here: not NULL.)
+            return self.data.get(self.buf.offs[i] as usize).map(|&t| t == crate::storage::row::tag::NULL);
+        }
+        self.col(i).map(Value::is_null)
+    }
+
+    fn has(&self, i: usize) -> bool {
+        i < self.buf.cells.len()
+    }
+
     fn num(&self, i: usize) -> Option<Option<(i128, u32)>> {
         let cell = self.buf.cells.get(i)?;
         if cell.get().is_none()
