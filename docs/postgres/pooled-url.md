@@ -790,9 +790,10 @@ re-`Parse` counted three times; a busy backend taken for an idle client). Unit t
     backend isn't checked: it's closed. If its transaction was one the check would have read, the
     client's next message is answered with `0A000` saying the state can't be known.
   - **Throughput** (`pooled_throughput`: 8 clients, `pool_size` 4, three prepared statements in
-    turn, one transaction each, 3 s a run, a 0.25 CU compute): three runs of three, medians 728,
-    840 and 662 transactions/s (all nine's median 728; 2026-12-09, after the eighth review
-    round, host load about 30-50); 831, 798 and 767 (median 797) after the seventh (host load
+    turn, one transaction each, 3 s a run, a 0.25 CU compute): four runs of three, medians 698,
+    635, 629 and 748 transactions/s (all twelve's median 660, from 584 to 784; 2026-12-10, after
+    the ninth review round, host load about 10-70); 728, 840 and 662 (median 728) after the eighth
+    (host load about 30-50); 831, 798 and 767 (median 797) after the seventh (host load
     about 20-30); 642, 687 and 793 (median 696) after the sixth (host load about
     30-35); 674, 697 and 740 (median 697) after the fifth (host load about
     30-40); 760, 721 and
