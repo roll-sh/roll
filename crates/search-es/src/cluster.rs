@@ -106,6 +106,11 @@ pub struct ClusterConfig {
     /// shared nodes, where they would reveal other tenants' activity and the host's layout: the
     /// node then reports fixed synthetic figures.
     pub host_metrics: bool,
+    /// The processors the `write` pool is sized for, when the node bounds writes rather than
+    /// the cluster: on a shared node, the writes' share of its running slots, granted fairly
+    /// across clusters, so a cluster alone may index on the node's idle CPU. `None`: the
+    /// allocated processors, as for every other pool. `thread_pool.write.size` still overrides it.
+    pub write_processors: Option<usize>,
     /// Seals the secrets the cluster stores ([`crate::seal`]); `None`: stored as given.
     pub sealer: Option<std::sync::Arc<crate::seal::Sealer>>,
     /// The name roll's default repository is registered under
@@ -196,6 +201,7 @@ impl ClusterConfig {
             http_settings: Default::default(),
             test_features: false,
             host_metrics: false,
+            write_processors: None,
             sealer: None,
             default_repository: None,
             links: None,

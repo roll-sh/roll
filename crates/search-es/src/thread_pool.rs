@@ -12,7 +12,8 @@
 //! execution time and its EWMA that appear in the rejection text.
 //!
 //! Sizes follow Elasticsearch 9.5.5 for the node's allocated processors (`node.processors`,
-//! else what the node reports), and `thread_pool.<name>.size` / `.queue_size` node settings
+//! else what the node reports; the `write` pool for [`ClusterConfig::write_processors`] when the
+//! node sets it), and `thread_pool.<name>.size` / `.queue_size` node settings
 //! override them as they do on Elasticsearch. Pools gate one request per slot (Elasticsearch
 //! takes one per shard and phase), so a single request never queues behind itself.
 //!
@@ -308,6 +309,10 @@ impl ThreadPools {
     pub fn new(config: &ClusterConfig) -> ThreadPools {
         let p = allocated_processors(config);
         let pool = |name: PoolName, tracked: bool| {
+            let p = match name {
+                PoolName::Write => config.write_processors.unwrap_or(p),
+                _ => p,
+            };
             let (mut size, mut queue) = default_size(config.dialect, name, p);
             if let Some(s) = config.node_setting(&format!("thread_pool.{}.size", name.as_str())).and_then(|v| v.trim().parse::<usize>().ok()) {
                 size = s.max(1);
@@ -446,6 +451,13 @@ mod tests {
         let pools = ThreadPools::new(&config(&[("node.processors", "2"), ("thread_pool.search.size", "3"), ("thread_pool.search.queue_size", "-1")]));
         assert_eq!((pools.search.size, pools.search.queue_size), (3, None));
         assert_eq!((pools.write.size, pools.write.queue_size), (2, Some(10_000)));
+        // A shared node sizes the write pool for the writes' share; the others keep theirs.
+        let mut c = config(&[]);
+        c.write_processors = Some(16);
+        let pools = ThreadPools::new(&c);
+        assert_eq!((pools.write.size, pools.write.queue_size, pools.search.size), (16, Some(12_000), 2));
+        c.node_settings.push(("thread_pool.write.size".into(), "1".into()));
+        assert_eq!(ThreadPools::new(&c).write.size, 1);
     }
 
     #[tokio::test]

@@ -1687,6 +1687,11 @@ impl Node {
         cfg.item_charge = Some(Arc::new(Charger { node: Arc::downgrade(self), name: spec.name.clone() }));
         cfg.test_features = self.cfg.test_features;
         cfg.host_metrics = self.cfg.host_metrics;
+        // Writes are work-conserving: a cluster's write pool spans the writes' share of the
+        // node's slots, which `fair_write` grants round-robin across clusters, so a cluster
+        // alone indexes on the node's idle CPU and several share it evenly (docs/search/
+        // architecture.md, "Write path"). Every other pool stays sized for one processor.
+        cfg.write_processors = self.fair_write.as_ref().map(|w| w.capacity());
         cfg.sealer = self.cfg.sealer.clone();
         cfg.unsealed_secrets = self.cfg.unsealed_secrets;
         cfg.links = self.cfg.links.clone();

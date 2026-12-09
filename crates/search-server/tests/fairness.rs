@@ -79,8 +79,8 @@ async fn a_quiet_tenant_is_served_while_a_noisy_one_saturates_the_node() {
     assert!(worst < bound, "quiet tenant waited {worst:?} (one heavy request alone: {alone:?})");
 }
 
-/// Several tenants bulk-index at once, as many as fill a node's slots on the fleet (each
-/// cluster runs one write at a time): a search, of one of those tenants too, takes a slot
+/// Several tenants bulk-index at once, as many as fill a node's slots (here one write slot,
+/// so each cluster runs one write at a time): a search, of one of those tenants too, takes a slot
 /// writes may not hold instead of waiting for their turns (docs/benchmarks/search.md,
 /// "Searches ahead of bulk").
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -130,6 +130,46 @@ async fn searches_never_wait_behind_the_nodes_writes() {
     // Waiting for the writes' turns takes at least one heavy request; a search that doesn't
     // wait runs in a fraction of one.
     assert!(worst < alone, "a search waited {worst:?} behind the writes (one heavy request alone: {alone:?})");
+}
+
+/// Writes are work-conserving: a tenant alone runs as many bulks at once as the writes' share
+/// of the node's slots, which its `write` pool reports, not one at a time
+/// (docs/benchmarks/search.md, "Writes on idle CPU").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tenant_alone_writes_on_the_whole_write_share() {
+    let t = start(NodeConfig { max_running: 8, ..NodeConfig::default() }, ListenOptions::default()).await;
+    let auth = basic("c1", "pw1");
+    let json = ("Content-Type", "application/x-ndjson");
+    let body = bulk(2000, 0);
+    let r = send(t.addr, "POST", "/n/_bulk", &[("Authorization", &auth), json], &body).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let writes = t.node.write_scheduler().unwrap().clone();
+    assert_eq!(writes.capacity(), 4);
+    let r = send(t.addr, "GET", "/_cat/thread_pool/write?h=size", &[("Authorization", &auth)], b"").await;
+    assert_eq!(r.text().trim(), "4");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut flood = Vec::new();
+    for _ in 0..6 {
+        let (stop, body, auth, addr) = (stop.clone(), body.clone(), auth.clone(), t.addr);
+        flood.push(tokio::spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                let r = send(addr, "POST", "/n/_bulk", &[("Authorization", &auth), ("Content-Type", "application/x-ndjson")], &body).await;
+                assert_eq!(r.status, 200, "{}", r.text());
+            }
+        }));
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut most = 0;
+    while most < writes.capacity() && Instant::now() < deadline {
+        most = most.max(writes.running());
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    for f in flood {
+        f.await.unwrap();
+    }
+    assert_eq!(most, writes.capacity(), "a lone tenant's bulks ran at most {most} at once");
 }
 
 #[tokio::test]
