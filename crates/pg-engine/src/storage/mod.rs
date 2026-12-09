@@ -7072,7 +7072,7 @@ mod tests {
         let run_here = |plain: bool| -> (Vec<(Vec<u8>, Option<Bytes>)>, u64) {
             PLAIN_TRIMS.with(|p| p.set(plain));
             let dir = tempfile::tempdir().unwrap();
-            let store = Store::open(dir.path(), StoreOptions { sync: true, memtable_bytes: 256 << 20, ..StoreOptions::default() }).unwrap();
+            let store = Store::open(dir.path(), StoreOptions { sync: true, background: false, memtable_bytes: 256 << 20, ..StoreOptions::default() }).unwrap();
             let rel = keys::index_prefix(16_385, 0);
             let end = keys::prefix_end(&rel);
             let key = |i: u32| [rel.as_slice(), &i.to_be_bytes()].concat();
@@ -7109,8 +7109,10 @@ mod tests {
                 std::thread::spawn(move || {
                     let mut n = 0;
                     while !stop.load(Ordering::Acquire) {
-                        let now: Vec<Held> = held.lock().unwrap().clone();
-                        for h in &now {
+                        // (Under the list's lock, nothing cloned out of it: a snapshot the rounds
+                        // release isn't read on after (a scan's slot holds the gc horizon back as
+                        // a pin does), so each commit's trims are the same in both runs.)
+                        for h in held.lock().unwrap().iter() {
                             let got: Vec<_> = store.scan(&rel, &end, h.0.ts).map(|r| r.unwrap()).map(|(k, v)| (k, v.to_vec())).collect();
                             assert_eq!(got, h.1, "the reader at a held snapshot, ts {}", h.0.ts);
                             n += 1;
