@@ -605,6 +605,28 @@ async fn a_fork_waits_for_approval_and_a_failed_step_is_retried() {
     assert_eq!(e.engine.store.row(&p.id).unwrap().state, State::AwaitingApproval);
 }
 
+/// Whether a preview's code is a fork's reaches roll apps on every deploy, a public project's too
+/// (it sends no `access`): roll apps keeps it on the `pv-` environment (what its instances may ask
+/// roll's issuer for, a template's data). A change that loses its trust at the same head, approved
+/// to run, is deployed again saying so, though the project doesn't let previews have production.
+#[tokio::test]
+async fn a_change_that_loses_its_trust_is_deployed_again_untrusted_on_roll_apps() {
+    let e = env(json!({ "enabled": true, "access": "public" }));
+    *e.apps.catalog.lock() = Some(vec![roll_previews::ports::CatalogService { name: "web".into(), repo: Some("acme/web".into()), root: String::new(), memory_mb: 512 }]);
+    e.code.open(change("chg_tr", 1));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_tr").unwrap().unwrap();
+    let web = (p.id.clone(), "web".to_string());
+    assert_eq!(e.apps.access.lock()[&web], None, "a public preview sends no access");
+    assert_eq!(e.apps.untrusted.lock().get(&web), Some(&false), "the repo's own code");
+    e.code.edit("chg_tr", |c| {
+        c.trusted = false;
+        c.approved = true;
+    });
+    e.engine.pass().await.unwrap();
+    assert_eq!(e.apps.untrusted.lock().get(&web), Some(&true), "deployed again as a fork's");
+}
+
 /// A webhook URL of a service roll apps serves reaches roll apps' own gate: made, the service is
 /// deployed again with its path and its token's SHA-256 (never the token); revoked, without it.
 /// So does the key a private preview's services call each other with: its environment gets
