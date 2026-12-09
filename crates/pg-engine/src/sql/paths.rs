@@ -6978,6 +6978,19 @@ impl Planner<'_, '_> {
         !want.keys.is_empty() && !matches!(path.kind, PathKind::Sort(..))
     }
 
+    /// The "<" a DISTINCT's own sort orders column `j` of `x` by where the column's collation
+    /// doesn't sort by bytes (None: the type's own order), as the binder gives an ORDER BY
+    /// key of that column.
+    fn column_lt(&self, x: &Plan, j: usize, ty: &DataType) -> Option<Arc<crate::sql::func::FuncDef>> {
+        if !ty.collatable() {
+            return None;
+        }
+        let name = crate::sql::binder::optimize::output_collation(x, j)?;
+        let c = crate::types::collation::by_name(&self.cat, &name).filter(|c| !c.bytewise())?;
+        let lt = crate::sql::func::resolve_binop("<", ty, ty).ok()?.def;
+        Some(Arc::new(crate::sql::func::FuncDef { coll: Some(c), ..(*lt).clone() }))
+    }
+
     /// transformDistinctClause: an ORDER BY of DISTINCT's columns leads its sort (with its
     /// directions), the other columns after it; an index read in that order makes the
     /// distinct rows come out in the ORDER BY's order (no sort above). Whether `p` was
@@ -6990,10 +7003,18 @@ impl Planner<'_, '_> {
             return false;
         };
         let w = crate::sql::binder::plan_width(x);
+        // (A key ordered under its column's own collation is the column's still: the
+        // distinct step sorts the column so, `column_lt`.)
+        let own_order = |k: &SortKey, j: usize| {
+            k.using.as_ref().is_none_or(|u| {
+                matches!(u.name, "<" | ">")
+                    && u.coll.as_ref().is_some_and(|c| crate::sql::binder::optimize::output_collation(x, j).as_deref() == Some(c.name.as_str()))
+            })
+        };
         let mut cols = Vec::new();
         for k in keys {
             match &k.expr {
-                Expr::Col(j, _) if k.using.is_none() && *j < w && !cols.contains(j) => cols.push(*j),
+                Expr::Col(j, _) if own_order(k, *j) && *j < w && !cols.contains(j) => cols.push(*j),
                 _ => return false,
             }
         }
@@ -7006,12 +7027,8 @@ impl Planner<'_, '_> {
         let mut k2 = keys.clone();
         for j in 0..w {
             if !cols.contains(&j) {
-                k2.push(SortKey {
-                    expr: Expr::Col(j, types.get(j).cloned().unwrap_or(DataType::Unknown)),
-                    desc: false,
-                    nulls_first: false,
-                    using: None,
-                });
+                let ty = types.get(j).cloned().unwrap_or(DataType::Unknown);
+                k2.push(SortKey { using: self.column_lt(x, j, &ty), expr: Expr::Col(j, ty), desc: false, nulls_first: false });
             }
         }
         let mut tmp = Plan::Sort {
