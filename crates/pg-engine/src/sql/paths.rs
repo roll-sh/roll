@@ -5230,19 +5230,30 @@ fn sort_group_dirs(input: &Plan, keys: &[SortKey]) -> Option<GroupDirs> {
                     .collect();
                 cur = input;
             }
-            Plan::Agg { groups, sets: None, .. } => break groups,
+            Plan::Agg { groups, input, sets: None, .. } => break (groups, input),
             // (Through a HAVING, and a FROM subquery planned apart.)
             Plan::Filter { input, .. } if matches!(&**input, Plan::Agg { .. }) => cur = input,
             Plan::Barrier { input, secure: false, .. } => cur = input,
             _ => return None,
         }
     };
+    let (groups, agg_input) = groups;
+    // (A key ordered under its group key's own collation is the GROUP BY's own operator, in
+    // that direction: `explain::sort_group_order` reads it so.)
+    let own = |k: &SortKey, i: usize| {
+        k.using.as_ref().is_none_or(|u| {
+            matches!(u.name, "<" | ">")
+                && u.coll.as_ref().is_some_and(|c| {
+                    crate::sql::explain::group_key_collation(agg_input, &groups[i]).as_deref() == Some(c.name.as_str())
+                })
+        })
+    };
     let mut out = Vec::new();
     let mut all: Vec<(usize, bool, bool)> = Vec::new();
     let mut prefix = true;
     for (e, k) in exprs.iter().zip(keys) {
         match e {
-            Expr::Col(i, _) if *i < groups.len() && k.using.is_none() => {
+            Expr::Col(i, _) if *i < groups.len() && own(k, *i) => {
                 if prefix {
                     out.push((*i, k.desc, k.nulls_first));
                 }
