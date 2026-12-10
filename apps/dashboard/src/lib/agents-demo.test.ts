@@ -21,7 +21,7 @@ describe("agents demo", () => {
     const client = new AgentsClient("demo", demo, (fn) => queueMicrotask(fn));
     const release = client.hold();
     client.follow("test", ["thr_demo_flaky"]);
-    await until("the machines", () => client.data.machines.size === 4);
+    await until("the machines", () => client.data.machines.size === 5);
     // roll, web and infra, plus four with no thread yet (their machines list them).
     expect(client.data.projects.size).toBe(7);
     await until("busy threads", () => busyThreads(client.data).length >= 2);
@@ -86,7 +86,7 @@ describe("agents demo", () => {
     const list = await services.sandboxes.list("demo");
     expect(list.sizes[0]).toMatchObject({ name: "standard", tier: "shared", hourly: { running: { price_usd: 0.006849 } } });
     expect(list.sizes.find((s) => s.name === "vm")).toMatchObject({ tier: "vm", hourly: { running: { price_usd: 0.016438 } } });
-    expect(list.sandboxes.map((s) => s.machine)).toEqual(["mch_demo_box", "mch_demo_dock"]);
+    expect(list.sandboxes.map((s) => s.machine)).toEqual(["mch_demo_box", "mch_demo_dock", "mch_demo_pool"]);
 
     const { sandbox, machine } = await services.sandboxes.create("demo", { name: "scratch", env: { ANTHROPIC_API_KEY: "sk-test" } });
     expect(sandbox.status).toBe("creating");
@@ -117,7 +117,7 @@ describe("agents demo", () => {
     demo = new DemoOwner(0.01, false);
     const client = new AgentsClient("demo", demo, (fn) => queueMicrotask(fn));
     const release = client.hold();
-    await until("the machines", () => client.data.machines.size === 4);
+    await until("the machines", () => client.data.machines.size === 5);
     const goal = "Add dark mode to the settings page";
     const { id } = await client.run<{ type: "created"; id: string }>(
       "mch_demo_ada",

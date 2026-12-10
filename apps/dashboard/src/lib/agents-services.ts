@@ -34,6 +34,8 @@ import { checkEndpoint, ENDPOINT_LIMITS } from "./agents-endpoints";
 import type { AutomationsApi } from "./automations-api";
 import type { GatewayApi } from "./agents-gateway-api";
 import type { PoolSummary } from "./agents-access";
+import type { PoolJoin } from "./bots-api";
+import type { RentStep } from "./pool-host";
 import type { IntegrationsApi } from "./integrations-api";
 import type { LinearApi } from "./linear-api";
 import type { LookupApi } from "./lookup-api";
@@ -113,13 +115,25 @@ export interface AgentsServices {
   endpoints: EndpointProfiles;
   /** The owner's model gateway plan (docs/code/gateway.md); unset: the Gateway section says it isn't here. */
   gateway?: GatewayApi;
-  /**
-   * The org's CLIProxyAPI pool, read only (docs/code/bots.md, "The org's pool"): `null` when it has
-   * none or the caller can't see it. Unset: the canvas shows no pool card.
-   */
-  pool?: { get(owner: string): Promise<PoolSummary | null> };
+  /** The org's CLIProxyAPI pool on the canvas (docs/code/bots.md §6.3). Unset: the canvas shows no pool card. */
+  pool?: PoolService;
   /** The rows pickers show for an integration's things (`lookup-api.ts`): the server looks them up with the owner's token. */
   lookup: LookupApi;
+}
+
+/**
+ * The org's pool as the canvas uses it. `get` is `null` when the owner has none or the caller can't
+ * see it. Joining and leaving are an admin's (the pool's `…/machines`); the host seals each machine's
+ * key to it, so nothing here carries one.
+ */
+export interface PoolService {
+  get(owner: string): Promise<PoolSummary | null>;
+  join?(owner: string, join: PoolJoin): Promise<void>;
+  leave?(owner: string, machine: MachineId): Promise<void>;
+  /** "+ Add → CLIProxyAPI on a sandbox": a pool is an org's, so it asks what the owner is first. */
+  ownerKind?(owner: string): Promise<"org" | "person">;
+  /** Rents the smallest sandbox and makes the pool on it (`lib/pool-host.ts`), saying each step. */
+  onNewSandbox?(owner: string, onStep: (s: RentStep) => void, cancelled: () => boolean): Promise<void>;
 }
 
 /** An owner's endpoint profiles: oldest first; `save` replaces by id, and its `sandbox_default` takes it off the others. */
@@ -231,6 +245,8 @@ const IMPORT_POLL_MS = 1000;
 
 // GitHub is asked only when someone opens it, so the whole code client loads then, not with every page.
 const code = () => import("./code-api").then((m) => m.codeApi);
+// The same for the bots client (the pool).
+const bots = () => import("./bots-api").then((m) => m.viewerBots);
 
 /** `repo` once its history is in (a clone before that would be of an empty repo); `progress` hears the import. */
 async function imported(repo: Repo, progress?: (p: RepoImport) => void): Promise<Repo> {
@@ -289,7 +305,22 @@ export function httpServices(
     gateway: api.gateway,
     pool: {
       // An owner that isn't an org, or a caller who can't see its pool: no card, nothing said.
-      get: async (owner) => (await import("./bots-api")).viewerBots.pool(owner).catch(() => null),
+      get: async (owner) => (await bots()).pool(owner).catch(() => null),
+      join: async (owner, j) => void (await (await bots()).joinPool(owner, j)),
+      leave: async (owner, machine) => void (await (await bots()).leavePool(owner, machine)),
+      ownerKind: async (owner) => ((await (await code()).owner(owner)).kind === "org" ? "org" : "person"),
+      onNewSandbox: async (owner, onStep, cancelled) => {
+        const [{ poolOnNewSandbox }, b] = await Promise.all([import("./pool-host"), bots()]);
+        const deps = {
+          list: () => sandboxes.list(owner),
+          create: (req: Parameters<SandboxesApi["create"]>[1]) => sandboxes.create(owner, req),
+          machines: () => api.machines(owner),
+          createPool: (body: Parameters<typeof b.createPool>[1]) => b.createPool(owner, body),
+          sleep: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)),
+          now: () => Date.now(),
+        };
+        await poolOnNewSandbox(deps, onStep, cancelled);
+      },
     },
   };
 }

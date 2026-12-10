@@ -1198,6 +1198,18 @@ export interface PoolClientKey {
   url: string | null;
   local_url: string;
 }
+/** Where a relay-forwarded stream goes: only ever the org's pool (no port or address). */
+export type TunnelTarget = "pool";
+/** `forward.listen`'s answer: the machine's loopback port carried to `target`. */
+export interface ForwardInfo {
+  forward: string;
+  target: TunnelTarget;
+  port: number;
+  /** The endpoint whose base URL follows the port. */
+  endpoint?: string;
+}
+/** The id of a machine's forward to the org's pool, and of the endpoint at it. */
+export const POOL_ENDPOINT = "roll-pool";
 /** `bot.start`'s pool: the turn's provider goes through it with this client key. */
 export interface BotPool {
   base_url: string;
@@ -1542,10 +1554,14 @@ export type Command =
   | { type: "pool.signin.cancel"; state: string }
   | { type: "pool.account.set"; account: string; settings: PoolAccountSettings }
   | { type: "pool.account.remove"; account: string }
-  | { type: "pool.client"; client: string; seal_key: string }
+  /** `endpoint`: sealed as that endpoint's key (a machine on the pool), not as a home's client key. */
+  | { type: "pool.client"; client: string; seal_key: string; endpoint?: string }
   | { type: "pool.client.revoke"; client: string }
   | { type: "pool.cooldown.reset" }
   | { type: "pool.remove" }
+  /** A loopback port carried over the relay to the org's pool (docs/code/bots.md §6.3); the relay's only. */
+  | { type: "forward.listen"; forward: string; target: TunnelTarget; endpoint?: string }
+  | { type: "forward.close"; forward: string }
   /** Install an agent of the ACP registry on the machine; replies once it's offered as `acp:<agent>`. */
   | { type: "registry.install"; agent: string }
   /** Remove an agent the daemon installed from the registry. */
@@ -1645,6 +1661,7 @@ export type Reply =
   | ({ type: "pool_signin" } & PoolSigninStarted)
   | ({ type: "pool_signin_status" } & PoolSigninStatus)
   | ({ type: "pool_client" } & PoolClientKey)
+  | ({ type: "forward" } & ForwardInfo)
   | ({ type: "registry" } & RegistryList)
   | { type: "error"; code: ErrorCode; message: string };
 
@@ -2635,10 +2652,12 @@ export const commandD: Decoder<Command> = tagged("type", {
     obj({ account: str, settings: obj<PoolAccountSettings>({ enabled: bool, priority: int, weight: int, cap_percent: int }) }),
   ),
   "pool.account.remove": cmd<"pool.account.remove">(obj({ account: str })),
-  "pool.client": cmd<"pool.client">(obj({ client: str, seal_key: str })),
+  "pool.client": cmd<"pool.client">(obj({ client: str, seal_key: str, endpoint: optional(str) })),
   "pool.client.revoke": cmd<"pool.client.revoke">(obj({ client: str })),
   "pool.cooldown.reset": cmd<"pool.cooldown.reset">(obj({})),
   "pool.remove": cmd<"pool.remove">(obj({})),
+  "forward.listen": cmd<"forward.listen">(obj({ forward: str, target: literal("pool"), endpoint: optional(str) })),
+  "forward.close": cmd<"forward.close">(obj({ forward: str })),
   "registry.install": cmd<"registry.install">(obj({ agent: str })),
   "registry.remove": cmd<"registry.remove">(obj({ agent: str })),
   "registry.list": cmd<"registry.list">(obj({})),
@@ -2684,6 +2703,7 @@ export const replyD: Decoder<Reply> = tagged("type", {
   pool_signin: obj<PoolSigninStarted>({ url: str, state: str }),
   pool_signin_status: obj<PoolSigninStatus>({ state: literal("wait", "ok", "error"), error: opt(str), account: opt(str) }),
   pool_client: obj<PoolClientKey>({ client: str, sealed: sealedSecretD, url: opt(str), local_url: str }),
+  forward: obj<ForwardInfo>({ forward: str, target: literal("pool"), port: int, endpoint: optional(str) }),
   registry: registryListD,
   pulled: pullResultD,
   cleaned: obj<CleanupReport>({ removed: array(str), kept: array(obj<{ thread: string; reason: KeptReason }>({ thread: str, reason: keptReasonD })) }),

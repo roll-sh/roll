@@ -209,7 +209,7 @@ async fn the_daemon_has_no_way_to_download_a_sign_in() {
     replies.push(run(&host, Command::PoolAccountSet { account: "claude-bo.json".into(), settings }).await);
     // The home's own key pair: the client key opens only there, and only as that client's.
     let home_key = agent_host::endpoints::SealKey::generate();
-    let issued = run(&host, Command::PoolClient { client: "mch_home".into(), seal_key: home_key.public() }).await;
+    let issued = run(&host, Command::PoolClient { client: "mch_home".into(), seal_key: home_key.public(), endpoint: None }).await;
     let Reply::PoolClient(k) = &issued else { panic!("{issued:?}") };
     let client_key = home_key.open_with(&agent_proto::pool::client_context("mch_home"), &k.sealed).unwrap();
     assert!(home_key.open_with(&agent_proto::pool::client_context("mch_other"), &k.sealed).is_err());

@@ -2,21 +2,27 @@
  * Model access on the canvas (docs/code/agents.md, "Endpoints" › "On the canvas"): a card for each
  * way the owner's machines reach models (an endpoint profile or an endpoint set on a machine, the
  * model gateway, the org's CLIProxyAPI pool) and a line from each machine to what it goes through.
- * Pure: the lines come from what the machines report (`MachineConfig.endpoints`) and the gateway
- * plan's members, never from what the page guesses; a connect or disconnect still on its way is a
+ * Pure: the lines come from what the machines report (`MachineConfig.endpoints`), the gateway
+ * plan's members and the pool's machines, never from what the page guesses; a connect or disconnect still on its way is a
  * `Pending` that shows until the machine's record agrees.
  */
 
-import { GATEWAY_LIMITS, type EndpointInfo, type EndpointProfile, type EndpointSpec, type GatewayPlan, type Machine, type MachineId, type ProviderId } from "./agents-api";
+import { GATEWAY_LIMITS, POOL_ENDPOINT, type EndpointInfo, type EndpointProfile, type EndpointSpec, type GatewayPlan, type Machine, type MachineId, type ProviderId } from "./agents-api";
 import { incompatible, KIND_LABEL } from "./agents-endpoints";
 import type { Graph, GraphNode } from "./agents-graph";
-import type { Pool, PoolAccount } from "./bots-api";
+import type { Pool, PoolAccount, PoolMachine } from "./bots-api";
 
 /** What a card stands for. `cliproxy` is an endpoint of that kind (a profile or one machine's). */
 export type AccessKind = "endpoint" | "cliproxy" | "gateway" | "pool";
 
-/** The org's pool as the canvas shows it (bots-api `Pool`, the part it reads). */
-export type PoolSummary = Pick<Pool, "state" | "host" | "pool_for"> & { accounts: readonly Pick<PoolAccount, "provider">[] };
+/** The org's pool as the canvas shows it (bots-api `Pool`, the part it reads; `machines` an admin's). */
+export type PoolSummary = Pick<Pool, "state" | "host" | "pool_for"> & {
+  accounts: readonly Pick<PoolAccount, "provider">[];
+  machines?: readonly Pick<PoolMachine, "machine" | "providers" | "error">[];
+};
+
+/** The providers the pool serves (its accounts are Claude and ChatGPT ones). */
+export const POOL_PROVIDERS: readonly ProviderId[] = ["claude", "codex"];
 
 export interface AccessCard {
   /** Its canvas key: `a:e:<endpoint id>`, `a:gateway`, `a:pool`. */
@@ -33,8 +39,10 @@ export interface AccessCard {
   profile: boolean;
   /** The owner's machine it runs on (the gateway's computer, the pool's host). */
   host?: MachineId;
-  /** Why machines can't be connected to it here (the pool: bots only today). */
+  /** Why machines can't be connected to it here (the pool while it serves bots only). */
   readOnly?: string;
+  /** The pool's host is a sandbox (it wakes for what goes through it). */
+  sandbox?: boolean;
 }
 
 /**
@@ -85,6 +93,20 @@ export const linkKey = (machine: MachineId, card: string, kind: AccessLink["kind
 /** Whether an endpoint is the gateway's (the relay sets it when a machine joins). */
 export const isGatewayEndpoint = (e: Pick<EndpointInfo, "id" | "kind">) => e.kind === "gateway" || e.id === GATEWAY_LIMITS.endpointId;
 
+/** Whether an endpoint is the org's pool's (the relay sets it when an admin puts the machine on it). */
+export const isPoolEndpoint = (e: Pick<EndpointInfo, "id">) => e.id === POOL_ENDPOINT;
+
+/**
+ * What a machine on the pool is told, wherever it uses it (`PoolNotice`): whose accounts its
+ * requests run on and where they go out from. `who`: the machine itself, or the machines named.
+ */
+export function poolNoticeText(host: string | null, who: "this" | readonly string[], sandbox: boolean): string {
+  const at = host ?? "the pool's machine";
+  const subject = who === "this" ? "This machine's" : who.length ? `${who.join(", ").replace(/, ([^,]*)$/, " and $1")}'s` : "Machines'";
+  const away = sandbox ? `${at} wakes for them when it's asleep.` : `While ${at} is offline, they fail.`;
+  return `${subject} Claude Code and Codex requests go through the org's pool on ${at}: they run on the accounts the org's members added to it, and go out from ${at}'s network. ${away}`;
+}
+
 /** The spec part of a machine's endpoint (never its key state, models or check). */
 function specOfInfo(e: EndpointInfo): EndpointSpec {
   const out: EndpointSpec = { id: e.id, name: e.name, kind: e.kind, base_url: e.base_url };
@@ -128,12 +150,15 @@ export function deriveAccess({ machines, profiles, plan, pool, pending }: Access
   const sorted = [...machines].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   const reported = new Map<string, AccessLink>();
   let gatewayUsed = false;
+  let poolUsed = false;
   for (const m of sorted) {
     for (const e of m.info?.settings?.endpoints ?? []) {
       const gateway = isGatewayEndpoint(e);
-      const card = gateway ? GATEWAY_CARD : endpointCard(e.id);
-      if (!gateway && !cards.has(card)) cards.set(card, endpointCardOf(specOfInfo(e), false));
+      const onPool = !gateway && isPoolEndpoint(e);
+      const card = gateway ? GATEWAY_CARD : onPool ? POOL_CARD : endpointCard(e.id);
+      if (!gateway && !onPool && !cards.has(card)) cards.set(card, endpointCardOf(specOfInfo(e), false));
       if (gateway) gatewayUsed = true;
+      if (onPool) poolUsed = true;
       // An endpoint no provider uses carries nothing: no line.
       if (!e.providers?.length) continue;
       const key = linkKey(m.id, card);
@@ -155,16 +180,18 @@ export function deriveAccess({ machines, profiles, plan, pool, pending }: Access
       ...(plan ? { host: plan.host } : {}),
     });
   }
-  if (pool) {
+  if (pool || poolUsed) {
+    const open = pool?.pool_for === "bots_and_members";
+    const n = pool?.accounts.length ?? 0;
     cards.set(POOL_CARD, {
       key: POOL_CARD,
       kind: "pool",
       label: KIND_LABEL.cliproxy,
       name: "Org pool",
-      detail: `${pool.accounts.length} ${pool.accounts.length === 1 ? "account" : "accounts"} · ${pool.state === "ready" ? "bots only" : pool.state}`,
+      detail: pool ? `${n} ${n === 1 ? "account" : "accounts"} · ${pool.state === "ready" ? (open ? "bots and machines" : "bots only") : pool.state}` : "The org's pool",
       profile: false,
-      host: pool.host.id,
-      readOnly: "The pool serves the org's bots only: your machines can't use it yet.",
+      ...(pool ? { host: pool.host.id, sandbox: pool.host.kind === "sandbox" } : {}),
+      ...(open ? {} : { readOnly: "The pool serves the org's bots only: an admin lets machines use it in its settings." }),
     });
   }
 
@@ -184,6 +211,12 @@ export function deriveAccess({ machines, profiles, plan, pool, pending }: Access
     const key = linkKey(mem.machine, GATEWAY_CARD);
     if (reported.has(key)) continue;
     add({ key, machine: mem.machine, card: GATEWAY_CARD, kind: "uses", providers: mem.providers ?? [], state: mem.error ? "failed" : "pending", ...(mem.error ? { error: mem.error } : {}) });
+  }
+  // The same for the machines an admin put on the pool.
+  for (const mem of pool?.machines ?? []) {
+    const key = linkKey(mem.machine, POOL_CARD);
+    if (reported.has(key)) continue;
+    add({ key, machine: mem.machine, card: POOL_CARD, kind: "uses", providers: mem.providers, state: mem.error ? "failed" : "pending", ...(mem.error ? { error: mem.error } : {}) });
   }
   for (const [key, p] of pending ?? []) {
     if (p.op !== "connect" || reported.has(key)) continue;
@@ -246,14 +279,18 @@ export interface ProviderChoice {
 
 /** The providers a machine has, as the connect popover offers them for `card`. */
 export function connectChoices(card: AccessCard, machine: Machine, link?: AccessLink): ProviderChoice[] {
-  const kind = card.kind === "gateway" ? "gateway" : (card.spec?.kind ?? "custom");
-  const ownId = card.kind === "gateway" ? GATEWAY_LIMITS.endpointId : card.spec?.id;
+  const pool = card.kind === "pool";
+  const kind = card.kind === "gateway" ? "gateway" : pool ? "cliproxy" : (card.spec?.kind ?? "custom");
+  const ownId = card.kind === "gateway" ? GATEWAY_LIMITS.endpointId : pool ? POOL_ENDPOINT : card.spec?.id;
   const endpoints = machine.info?.settings?.endpoints ?? [];
   const listed = (machine.info?.providers ?? []).filter((p) => p.installed || link?.providers.includes(p.id));
   return listed.map((p) => {
     const other = endpoints.find((e) => e.id !== ownId && e.providers?.includes(p.id));
-    const why = incompatible(p.id, kind) ?? (card.kind !== "gateway" && other && isGatewayEndpoint(other) ? "Uses the gateway here: change it in Gateway settings" : null);
-    const wanted = link ? link.providers.includes(p.id) : card.kind === "gateway" ? !other : card.spec?.providers?.length ? card.spec.providers.includes(p.id) : true;
+    const why =
+      (pool && !POOL_PROVIDERS.includes(p.id) ? "The pool serves Claude Code and Codex" : null) ??
+      incompatible(p.id, kind) ??
+      (card.kind !== "gateway" && other && isGatewayEndpoint(other) ? "Uses the gateway here: change it in Gateway settings" : null);
+    const wanted = link ? link.providers.includes(p.id) : card.kind === "gateway" || pool ? !other : card.spec?.providers?.length ? card.spec.providers.includes(p.id) : true;
     return { id: p.id, name: p.name, on: !why && wanted, why, ...(other && !why ? { now: other.name } : {}) };
   });
 }

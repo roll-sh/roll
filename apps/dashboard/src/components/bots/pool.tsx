@@ -8,6 +8,7 @@ import { agentsApi } from "@/lib/agents-api";
 import { sealTo } from "@/lib/agents-seal";
 import { viewerBots, type BotOptions, type Pool, type PoolAccount, type PoolAccountState, type PoolCreate, type PoolPatch, type PoolProvider, type PoolSignin } from "@/lib/bots-api";
 import { poolOnNewSandbox, poolSandboxes, smallestSize, type PoolSandbox, type RentStep } from "@/lib/pool-host";
+import { POOL_TERMS, RentProgress } from "./pool-rent";
 import { formatHourly, sandboxesApi, type NewSandbox, type SandboxOffer } from "@/lib/sandboxes-api";
 import { copyPlain } from "@/lib/clipboard";
 import { ApiError } from "@/lib/code-call";
@@ -27,8 +28,6 @@ import { EndpointSelect } from "./credential-picker";
  * may use, and can take it out.
  */
 
-/** §6.3's one line, where the pool is made and where an account is added: small and plain. */
-export const POOL_TERMS = "Pooled subscription sign-ins are outside the providers' terms (read 2026-12-06), and a provider can limit or close an account in the pool.";
 
 const HEALTH: Record<PoolAccountState, { word: string; tone: string; dot: string }> = {
   ready: { word: "Ready", tone: "text-fg/85", dot: "bg-ok" },
@@ -82,7 +81,7 @@ function PoolNeeds({ org, sandbox = false }: { org: string; sandbox?: boolean })
   if (sandbox)
     return (
       <p className="text-[12.5px] leading-relaxed text-muted">
-        A sandbox runs the proxy release its image carries, pinned and checked before every start. roll never downloads or installs it at runtime. Sandboxes share no network yet, so only bots at home on this sandbox reach its pool.
+        A sandbox runs the proxy release its image carries, pinned and checked before every start. roll never downloads or installs it at runtime. The org's other machines reach it through roll's relay.
       </p>
     );
   return (
@@ -93,33 +92,6 @@ function PoolNeeds({ org, sandbox = false }: { org: string; sandbox?: boolean })
 }
 
 // ── making one ──
-
-/** The new sandbox's steps, in order, as the person reads them. */
-const RENT_STEPS: { step: Exclude<RentStep["step"], "done">; words: string }[] = [
-  { step: "renting", words: "Rent a sandbox" },
-  { step: "starting", words: "Wait for it to start (about a minute)" },
-  { step: "making", words: "Set the pool up on it" },
-];
-
-function RentProgress({ at, failed }: { at: RentStep["step"]; failed: boolean }) {
-  const reached = at === "done" ? RENT_STEPS.length : RENT_STEPS.findIndex((s) => s.step === at);
-  return (
-    <ol aria-label="Renting a sandbox for the pool" className="space-y-1.5 pt-1">
-      {RENT_STEPS.map((s, i) => {
-        const done = i < reached;
-        const now = i === reached;
-        return (
-          <li key={s.step} className={`flex items-center gap-2 text-[12.5px] ${done ? "text-fg/85" : now ? (failed ? "text-danger" : "text-fg") : "text-subtle"}`} aria-current={now ? "step" : undefined}>
-            <span aria-hidden className="grid size-3.5 place-items-center">
-              {done ? <Check className="size-3.5 text-ok" strokeWidth={1.5} /> : <span className={`size-1.5 rounded-full ${now ? (failed ? "bg-danger" : "bg-accent") : "bg-subtle/60"}`} />}
-            </span>
-            {now && !failed ? <span className="shimmer">{s.words}…</span> : s.words}
-          </li>
-        );
-      })}
-    </ol>
-  );
-}
 
 const NEW_SANDBOX = "new-sandbox";
 const sandboxValue = (machine: string) => `sandbox:${machine}`;
@@ -156,7 +128,7 @@ export function CreatePool({ org, options, onMade }: { org: string; options: Bot
     ...sandboxes.map((s) => ({
       value: sandboxValue(s.id),
       label: s.label,
-      means: "A sandbox whose image carries the proxy. It wakes for pool turns; only bots at home on it reach the pool.",
+      means: "A sandbox whose image carries the proxy. It wakes for pool turns; the org's other machines reach it through roll's relay.",
       disabled: !s.can,
       why: s.why ?? undefined,
     })),
@@ -165,7 +137,7 @@ export function CreatePool({ org, options, onMade }: { org: string; options: Bot
           {
             value: NEW_SANDBOX,
             label: "Rent a new sandbox for it",
-            means: `The smallest size (${offer.name}${formatHourly(offer.hourly) ? `, ${formatHourly(offer.hourly)}` : ""}), paid by ${org}, with nothing else on it. It sleeps when no pool turn runs. Sandboxes share no network yet, so bots on other machines wait for the pool, saying why.`,
+            means: `The smallest size (${offer.name}${formatHourly(offer.hourly) ? `, ${formatHourly(offer.hourly)}` : ""}), paid by ${org}, with nothing else on it. It sleeps when no pool turn runs.`,
           },
         ]
       : []),
@@ -797,7 +769,7 @@ export function AddAccount({ org, pool, onAdded }: { org: string; pool: Pick<Poo
 }
 
 function PoolSettings({ org, pool, options, onSaved }: { org: string; pool: Pool; options: BotOptions | null; onSaved: (p: Pool) => void }) {
-  const keys = ["strategy", "when_limited", "fallback_endpoint", "join_policy", "max_live", "monthly_usd"] as const;
+  const keys = ["pool_for", "strategy", "when_limited", "fallback_endpoint", "join_policy", "max_live", "monthly_usd"] as const;
   const [v, setV] = useState<PoolPatch>(() => Object.fromEntries(keys.map((k) => [k, pool[k]])));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -842,6 +814,24 @@ function PoolSettings({ org, pool, options, onSaved }: { org: string; pool: Pool
           options={[
             { value: "hold", label: "Wait", means: "Turns wait and start when the first account frees up. Nothing costs money." },
             { value: "fallback", label: "Use the org's key", means: "Turns run on a key until an account frees up. Keys cost money per turn.", more: <EndpointSelect value={v.fallback_endpoint ?? null} onChange={(id) => setV({ ...v, fallback_endpoint: id })} options={options} /> },
+          ]}
+        />
+      </div>
+      <div>
+        <p className="mb-2 text-[12.5px] font-medium">Who can use it</p>
+        <ChoiceList
+          name="pool-for"
+          label="Who can use it"
+          value={v.pool_for!}
+          onChange={(pool_for) => setV({ ...v, pool_for })}
+          options={[
+            { value: "bots", label: "The org's bots", means: "Only bots set to the pool run on its accounts." },
+            {
+              value: "bots_and_members",
+              label: "Bots and the org's machines",
+              means: `Admins can also connect ${org}'s machines to it on the agents canvas: their Claude Code and Codex then run on the pool's accounts, with a key of their own.`,
+              ...(pool.machines.length && v.pool_for === "bots_and_members" ? { more: <span className="block text-[12px] text-subtle">{pool.machines.length} {pool.machines.length === 1 ? "machine is" : "machines are"} on it: disconnect them on the canvas before it serves bots alone.</span> } : {}),
+            },
           ]}
         />
       </div>

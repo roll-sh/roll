@@ -130,7 +130,7 @@ fn machine_patch(b: &Value) -> Result<store::MachinePatch> {
     })
 }
 
-pub(super) fn random_hex(bytes: usize) -> String {
+pub(crate) fn random_hex(bytes: usize) -> String {
     let mut b = vec![0u8; bytes];
     getrandom::fill(&mut b).expect("system randomness");
     hex::encode(b)
@@ -685,6 +685,7 @@ async fn command(
         agent_proto::Command::BotStart { .. } => return Err(Error::Forbidden("bot.start comes from roll's relay only".into())),
         // The org's pool is managed only through its routes (docs/code/bots.md §8.2).
         c if c.is_pool() => return Err(Error::Forbidden("the pool's commands come from roll's relay only".into())),
+        c if c.is_relay_only() => return Err(Error::Forbidden("forwarded ports come from roll's relay only".into())),
         agent_proto::Command::GatewayUpstreamKey { .. } => return Err(Error::Forbidden("gateway.upstream_key comes from roll's relay only".into())),
         // The gateway's settings hold no secret; an upstream's key arrives sealed to the host, and
         // a client key leaves it sealed to the machine named by `seal_key` (docs/code/gateway.md).
@@ -732,7 +733,7 @@ fn check_seal_key(key: &str) -> Result<()> {
 }
 
 /// Who a command is from, for the daemon: the owner's name, `agent:<name>`, or `admin`.
-pub(super) fn sender(caller: &Caller) -> String {
+pub(crate) fn sender(caller: &Caller) -> String {
     match caller.agent() {
         Some(a) => format!("agent:{a}"),
         None => caller.identity().unwrap_or_else(|| "anonymous".into()),

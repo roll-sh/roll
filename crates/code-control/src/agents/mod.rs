@@ -23,6 +23,7 @@ mod pull;
 pub mod sandbox;
 pub mod share;
 pub mod store;
+pub mod tunnel;
 
 pub use code::ApiRouter;
 pub(crate) use code::{GRANT_PREFIX, grant, grant_for};
@@ -42,6 +43,9 @@ pub use store::SCHEMA;
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Commands waiting to go out on one link.
 const LINK_QUEUE: usize = 1024;
+/// Stream frames waiting to go out on one link. Credit keeps what waits within the streams'
+/// windows; a stream whose frame finds it full closes.
+const STREAM_QUEUE: usize = 4096;
 /// Events an owner's channel buffers for slow streams (past it they catch up from the table).
 const OWNER_EVENTS: usize = 4096;
 
@@ -80,12 +84,16 @@ pub struct Agents {
     pulls: Mutex<HashMap<(String, String), (String, std::time::Instant)>>,
     /// Integration lookups served lately and sources cooling off a rate limit (`lookup.rs`).
     pub(crate) lookups: lookup::Cache,
+    /// Relay-forwarded streams (`tunnel.rs`).
+    pub tunnels: tunnel::Tunnels,
 }
 
 struct LinkHandle {
     conn: u64,
     owner_id: String,
     tx: mpsc::Sender<RelayFrame>,
+    /// Forwarded streams' frames (binary messages), in order.
+    streams: mpsc::Sender<bytes::Bytes>,
     close: Arc<Closer>,
 }
 
@@ -139,6 +147,7 @@ struct Pending {
 pub(crate) struct Attached {
     pub(crate) conn: u64,
     pub(crate) rx: mpsc::Receiver<RelayFrame>,
+    pub(crate) streams: mpsc::Receiver<bytes::Bytes>,
     pub(crate) close: Arc<Closer>,
 }
 
@@ -273,8 +282,9 @@ impl Agents {
     pub(crate) fn attach(&self, machine_id: &str, owner_id: &str) -> Attached {
         let conn = self.next_conn.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::channel(LINK_QUEUE);
+        let (stx, streams) = mpsc::channel(STREAM_QUEUE);
         let close = Arc::new(Closer::default());
-        let old = self.links.lock().insert(machine_id.to_string(), LinkHandle { conn, owner_id: owner_id.into(), tx: tx.clone(), close: close.clone() });
+        let old = self.links.lock().insert(machine_id.to_string(), LinkHandle { conn, owner_id: owner_id.into(), tx: tx.clone(), streams: stx, close: close.clone() });
         if let Some(old) = old {
             old.close.kick(Kick::Replaced);
         }
@@ -284,7 +294,15 @@ impl Agents {
             }
         }
         self.linked.notify_waiters();
-        Attached { conn, rx, close }
+        Attached { conn, rx, streams, close }
+    }
+
+    /// A stream frame to a machine's link, if it has one with room.
+    pub(crate) fn send_stream(&self, machine_id: &str, f: &agent_proto::TunnelFrame) -> bool {
+        match self.links.lock().get(machine_id) {
+            Some(l) => l.streams.try_send(bytes::Bytes::from(f.encode())).is_ok(),
+            None => false,
+        }
     }
 
     /// The link `conn` ended. True if it was still the machine's link (it's offline now).

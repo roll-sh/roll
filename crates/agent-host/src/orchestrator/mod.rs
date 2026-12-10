@@ -18,6 +18,7 @@
 
 mod cleanup;
 mod endpoints;
+mod forwards;
 mod gateway;
 mod handoff;
 mod idle;
@@ -98,6 +99,10 @@ pub struct Host {
     gateway: gateway::Hosting,
     /// An org's pool, when this machine hosts it (`pool.rs`).
     pool: pool::Pooling,
+    /// Ports forwarded over the relay link (`forwards.rs`, `crate::tunnel`).
+    forwards: Arc<crate::tunnel::Forwards>,
+    /// One `forward.*` at a time.
+    forwarding: AsyncMutex<()>,
     /// Whether the gateways this machine's endpoints use answer (their fallback).
     gateway_health: crate::gateway::Health,
     /// Each thread's idle compaction timer (`idle.rs`).
@@ -364,6 +369,8 @@ impl Host {
             endpoints: std::sync::Mutex::new(endpoints),
             gateway: gateway::Hosting::default(),
             pool: pool::Pooling::default(),
+            forwards: crate::tunnel::Forwards::new(),
+            forwarding: AsyncMutex::new(()),
             gateway_health: crate::gateway::Health::default(),
             idle_timers: std::sync::Mutex::new(HashMap::new()),
             whole_diff: whole_diff::Pending::default(),
@@ -375,6 +382,7 @@ impl Host {
         host.spawn_endpoints_start();
         host.spawn_gateway_start();
         host.spawn_pool_start();
+        host.spawn_forwards_start();
         host.recover()?;
         host.mcp.start(Arc::downgrade(&host), listener);
         tasks::spawn_worker(Arc::downgrade(&host), task_work);
@@ -752,7 +760,9 @@ impl Host {
             Command::PoolSigninCancel { state } => self.pool_signin_cancel(&state).await,
             Command::PoolAccountSet { account, settings } => self.pool_account_set(&account, settings).await,
             Command::PoolAccountRemove { account } => self.pool_account_remove(&account).await,
-            Command::PoolClient { client, seal_key } => self.pool_client(&client, &seal_key).await,
+            Command::PoolClient { client, seal_key, endpoint } => self.pool_client(&client, &seal_key, endpoint.as_deref()).await,
+            Command::ForwardListen { forward, target, endpoint } => self.forward_listen(&forward, target, endpoint).await,
+            Command::ForwardClose { forward } => self.forward_close(&forward).await,
             Command::PoolClientRevoke { client } => self.pool_client_revoke(&client).await,
             Command::PoolCooldownReset {} => self.pool_cooldown_reset().await,
             Command::PoolRemove {} => self.pool_remove().await,
@@ -907,6 +917,14 @@ impl crate::Daemon for Host {
 
     async fn run(&self, id: String, by: String, command: Command) -> Reply {
         self.run_granted(id, by, command, None).await
+    }
+
+    fn forwards(&self) -> Option<Arc<crate::tunnel::Forwards>> {
+        Some(self.forwards.clone())
+    }
+
+    async fn tunnel_target(&self, target: TunnelTarget) -> Result<u16, String> {
+        self.tunnel_port(target).await
     }
 
     /// A command runs at most once per (sender, id): its receipt is recorded as started before it

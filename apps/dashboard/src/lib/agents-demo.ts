@@ -9,6 +9,7 @@ import { avatarSvg } from "@roll/brand/geometry";
 import { checkProjectIcon } from "./agents-identity";
 import type {
   EndpointInfo,
+  ProviderId,
   NodeId,
   EndpointSpec,
   PullOutcome,
@@ -52,7 +53,7 @@ import type {
   ThreadId,
   Todo,
 } from "./agents-api";
-import { DEFAULT_AUTO_SETTLE, EMPTY_INBOX, NO_SETTINGS, reachable } from "./agents-api";
+import { DEFAULT_AUTO_SETTLE, EMPTY_INBOX, NO_SETTINGS, POOL_ENDPOINT, reachable } from "./agents-api";
 import type { AgentsTransport } from "./agents-client";
 import { DemoAutomations } from "./automations-demo";
 import { memoryCanvas, memoryEndpoints, memorySettings, type AgentsServices, type RepoChoice } from "./agents-services";
@@ -429,6 +430,19 @@ const BOX = "mch_demo_box";
 const SRV = "mch_demo_srv";
 /** A local Docker sandbox on ai-server: it has no login of its own and uses the gateway. */
 const DOCK = "mch_demo_dock";
+/** A sandbox that hosts the org's CLIProxyAPI pool; build-box and ai-sandbox reach it through roll's relay. */
+const POOLBOX = "mch_demo_pool";
+/** A machine's endpoint at its port forwarded to the pool (the relay sets it on joining). */
+const poolEndpoint = (providers: ProviderId[], at: number): EndpointInfo => ({
+  id: POOL_ENDPOINT,
+  name: "demo's pool",
+  kind: "cliproxy",
+  base_url: "http://127.0.0.1:41873",
+  providers,
+  key: "sealed",
+  models: demoModels("cliproxy"),
+  checked_at: at,
+});
 /** The demo owner's CLIProxyAPI: set on ada-mbp for Gemini CLI, and kept as a profile (the default for new sandboxes). */
 const DEMO_CLIPROXY: EndpointSpec = { id: "cliproxy", name: "CLIProxyAPI", kind: "cliproxy", base_url: "http://100.64.0.7:8317", providers: ["acp:gemini"] };
 
@@ -867,6 +881,8 @@ export class DemoOwner implements AgentsTransport {
   private lookup = demoLookup();
   /** Every provider each demo machine has, on or off (its info lists the ones on). */
   private allProviders = new Map<MachineId, ProviderInfo[]>();
+  /** The machines on the org's pool, and what each sends through it (their `roll-pool` endpoint). */
+  private poolMachines = new Map<MachineId, ProviderId[]>();
   /** The demo's model gateway on ai-server (`agents-gateway-demo.ts`): the host's commands and the plan routes. */
   private gateway = new DemoGateway({
     machines: () => (this.start(), this.machines),
@@ -1310,8 +1326,32 @@ export class DemoOwner implements AgentsTransport {
       lookup: owner.lookup,
       endpoints: owner.endpoints,
       gateway: owner.gateway.api(),
-      // The org's pool, for its bots, on ai-server (the canvas shows it read only).
-      pool: { get: async () => (owner.empty ? null : { state: "ready", host: { kind: "machine", id: SRV, label: "ai-server" }, pool_for: "bots", accounts: [{ provider: "claude" }, { provider: "claude" }, { provider: "codex" }] }) },
+      // The org's pool on a sandbox, for its bots and its machines: build-box and ai-sandbox are on it.
+      pool: {
+        get: async () => {
+          if (owner.empty) return null;
+          owner.start();
+          const machines = [...owner.poolMachines].map(([machine, providers]) => ({ machine, providers, error: null }));
+          return { state: "ready", host: { kind: "sandbox", id: POOLBOX, label: "pool" }, pool_for: "bots_and_members", accounts: [{ provider: "claude" }, { provider: "claude" }, { provider: "codex" }], machines };
+        },
+        join: async (_o, { machine, providers }) => {
+          const m = owner.machines.get(machine);
+          if (!m?.info?.settings) throw new ApiError("no such machine", 404, null);
+          if (machine === POOLBOX) throw new ApiError("pool hosts the pool: its own bots reach it there.", 400, null);
+          const ps = (providers ?? ["claude", "codex"]) as ProviderId[];
+          owner.poolMachines.set(machine, ps);
+          // As the relay does it: the port first, then the endpoint a moment later.
+          owner.after(600, () => owner.layEndpoints(machine, setEndpoint(owner.machines.get(machine)?.info?.settings?.endpoints ?? [], poolEndpoint(ps, now()))));
+        },
+        leave: async (_o, machine) => {
+          owner.poolMachines.delete(machine);
+          owner.after(400, () => owner.layEndpoints(machine, (owner.machines.get(machine)?.info?.settings?.endpoints ?? []).filter((e) => e.id !== POOL_ENDPOINT)));
+        },
+        ownerKind: async () => "org",
+        onNewSandbox: async () => {
+          throw new Error("The demo has its pool already: it's on the sandbox called pool.");
+        },
+      },
     };
   }
 
@@ -1407,13 +1447,46 @@ export class DemoOwner implements AgentsTransport {
       account: null,
       plan_limit: null,
     });
-    // Claude Code on build-box isn't signed in: it goes through the CLIProxyAPI too.
-    this.layEndpoints(BOX, [{ ...DEMO_CLIPROXY, providers: ["claude"], key: "sealed", models: demoModels("cliproxy"), checked_at: t0 }], false);
-    this.gateway.seed(SRV, [{ machine: SRV }, { machine: MBP, providers: ["claude", "codex"] }, { machine: DOCK }]);
+    // The org's pool, on a sandbox of its own (its image carries the proxy).
+    this.machines.set(POOLBOX, {
+      id: POOLBOX,
+      name: "pool",
+      online: true,
+      info: { hostname: "pool", os: "linux", arch: "x86_64", version: "0.1.0", home: "/home/roll", seal_key: DEMO_SEAL_KEY, pool: "v8.1.4", ...this.catalog(POOLBOX, "/home/roll", [claude("missing"), codex("missing")]) },
+      sandbox: { size: "standard", tier: "shared", status: "running", hourly: DEMO_SIZES[0].hourly },
+      appearance: {},
+      created_at: t0,
+      last_seen: now(),
+    });
+    this.sandboxes.set("sbx_demo_pool", {
+      id: "sbx_demo_pool",
+      name: "pool",
+      machine: POOLBOX,
+      size: DEMO_SIZES[0],
+      hourly: DEMO_SIZES[0].hourly,
+      status: "running",
+      desired: "running",
+      stopped_reason: null,
+      error: null,
+      created_at: t0 - 2 * 86_400_000,
+      updated_at: t0,
+      last_active_at: t0,
+      project: null,
+      account: null,
+      plan_limit: null,
+    });
+    // Claude Code on build-box isn't signed in: it goes through the CLIProxyAPI too, and its Codex
+    // through the org's pool.
+    this.poolMachines.set(BOX, ["codex"]);
+    this.poolMachines.set(DOCK, ["claude"]);
+    this.layEndpoints(BOX, [{ ...DEMO_CLIPROXY, providers: ["claude"], key: "sealed", models: demoModels("cliproxy"), checked_at: t0 }, poolEndpoint(["codex"], t0)], false);
+    this.gateway.seed(SRV, [{ machine: SRV }, { machine: MBP, providers: ["claude", "codex"] }, { machine: DOCK, providers: ["codex"] }]);
     for (const mid of [SRV, MBP, DOCK]) {
       const ep = this.gateway.endpointFor(mid);
       if (ep) this.layEndpoints(mid, setEndpoint(this.machines.get(mid)?.info?.settings?.endpoints ?? [], ep), false);
     }
+    // ai-sandbox's Claude Code runs on the pool's accounts.
+    this.layEndpoints(DOCK, setEndpoint(this.machines.get(DOCK)?.info?.settings?.endpoints ?? [], poolEndpoint(["claude"], t0)), false);
     this.cursor = 4;
     this.nap();
 
@@ -2524,6 +2597,9 @@ export class DemoOwner implements AgentsTransport {
       case "pool.cooldown.reset":
       case "pool.remove":
         return { type: "error", code: "invalid", message: "the pool's commands come from roll's relay only" };
+      case "forward.listen":
+      case "forward.close":
+        return { type: "error", code: "invalid", message: "forwarded ports come from roll's relay only" };
       case "endpoint.check": {
         const e = this.machines.get(machine)?.info?.settings?.endpoints?.find((x) => x.id === c.endpoint);
         if (!e) return notFound("endpoint");
