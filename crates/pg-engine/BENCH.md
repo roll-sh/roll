@@ -3848,6 +3848,42 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## The Sort below a GroupAggregate: its tuple as PostgreSQL lists it (2026-12-10, agent 361)
+
+HANDOFF "The Sort below a GroupAggregate sorts the grouping's input target list: its Memory, its Disk, and
+where it leaves work_mem" has the change. Plain dist builds (`tools/dist.sh`): **b48** = origin `c89ab1e66b`,
+**n49** = `be953e8e19` (the list kept on the grouping's node: dropped), **n50** = `eaee426f4d` (the list kept
+with the plan node's estimate; cand/a361-25's code). M user instructions of the server a statement
+(`pinstr.sh`), one figure a server start.
+
+| | b48 | n49 | n50 |
+|---|---|---|---|
+| grouping of 1M rows by `k % 7`, sum(f), sorted in memory | 3,430.2, 3,430.3, 3,430.4, 3,430.1 | 3,386.3, 3,386.4 | 3,388.3, 3,389.1 (-1.2%) |
+| the same at work_mem 4MB (on tape) | 5,207.8 (four starts) | 4,238.0, 4,238.0 | 4,235.0, 4,235.1 (-18.7%) |
+| grouping of 1M rows by a plain column, sum(f) | 3,015.4, 3,005.8, 3,005.8, 3,015.3 | 3,006.8, 3,016.4 | 3,007.2, 3,007.5 |
+| correlated: count(DISTINCT v) GROUP BY t, 20,000 runs (362's corr_group) | 924.0, 929.1, 929.4, 924.0 | 924.5, 931.0 | 919.6, 929.1 |
+| correlated: string_agg(t, ',' ORDER BY t) GROUP BY v (362's corr_ordagg) | 1,000.1, 1,007.9, 1,008.2, 999.6 | 1,034.0, 1,040.5 (+3.3%) | 1,001.8, 1,009.4 |
+| the same GROUP BY v % 3 | 1,131.4, 1,134.6, 1,134.8, 1,131.4 | 1,200.3, 1,206.8 (+6.1%) | 1,139.9, 1,147.2 (+0.7 to +1.1%) |
+
+n49 built the list in a cell on the AggNode. In the two last rows the grouping sits below the sub-select's top
+aggregate and the list was built at each of the 20,000 runs (about 1,650 and 3,400 instructions): that node
+keeps nothing from one run to the next. n50 asks for no list where every sort key is a column and otherwise
+keeps it with the plan node's estimate for the statement; what the computed-key row still pays, 400 to 650
+instructions a run, is the estimate's lookup and `ExtSort::layout` at each sort.
+
+### Level checks, b48 / n50
+
+TPC-H SF1, the 22 (lane C; b48 four passes, n50 two; hashes equal in every pass; the 582 plan lines of EXPLAIN
+with costs all the same): 65.162 -> 65.155 G (-0.01%); the largest moves q02 -0.53%, q13 -0.50%, q11 -0.26%,
+q18 +0.15% (their pass-to-pass spread; b48 / n49 before: 65.149 -> 65.137, q13 -0.76%).
+
+Point select, pipelined (instructions a statement, five readings a start): prepared b48 25,873 to 25,884 and
+25,960 to 25,977 and 25,875 to 25,881 (three starts), n50 25,905 to 25,913 and 25,870 to 25,879 and 25,871 to
+25,879; planned each time b48 43,215 to 43,218, n50 43,212 to 43,216. Agent 362's join (M): no workers b48
+8,255.4, 8,298.2, 8,250.2 (three starts), n50 8,298.1, 8,298.3, 8,250.1, n49 8,298.3: two levels a binary,
+the same two in each; two workers, work_mem 4MB b48 6,972.3 to 6,974.8, n50 6,981.4 to 6,983.5; 1MB b48 7,136.1
+to 7,139.2, n50 7,134.5 to 7,139.7.
+
 ## A FROM subquery's Subquery Scan (order, Filter, quals' order, charge): level checks (2026-12-09, agent 361)
 
 HANDOFF "A FROM subquery's Subquery Scan: its grouping's order under the query's ORDER BY, its Filter and the
@@ -5021,6 +5057,33 @@ transaction's total: -0.75% (meas107's means, 324,491 -> 322,056) and -1.99% (me
 314,960) at 32 clients, -1.92% at one; origin's own runs spread 3.6% (contention: the totals moved with
 the lane's load over the session, 1,394 to 4,417 tps), so the totals' ranges overlap. The one-level
 variant: 327,528 / 324,653, its trims 5.4k / 6.4k against origin's 6.4k, no clear win.
+
+## A modelled table's serial index-only scan: the plain dist pair (2026-12-09, agent 352)
+
+HANDOFF "A modelled table's serial index-only scan makes its rows from the index entries" has what
+changed. Plain dist builds (`tools/dist.sh`): **b111** = origin `b210741bcb`, **n114** = this
+candidate's code on it (`8024ed7341`; replayed onto origin `0a5a5a91ed` with the same lines). User
+instructions a statement, counted exactly, lane A, B / N / N / B, no parallel workers.
+
+Agent 361's repro (t: id int, y text md5, k text of 1,000 values, m int of 1,000 values; 300,000 rows,
+an index on each, VACUUM ANALYZE), 10 executions a pass:
+
+| statement | PostgreSQL 18.6 | b111 | n114 |
+|---|---:|---:|---:|
+| `SELECT m, count(*) FROM t GROUP BY m`, Index Only Scan | 202 M | 2,050 / 2,028 M | 740 / 762 M (-63%) |
+| the same, Seq Scan | 342 M | 307 / 307 M | 307 / 307 M |
+| `SELECT DISTINCT m FROM t`, Index Only Scan | 166 M | 1,900 / 1,900 M | 788 / 802 M (-58%) |
+| the same, Seq Scan | 328 M | 916 / 766 M | 919 / 919 M |
+
+Agent 362's correlated cells (`scout4.sh`'s, rebuilt: kv 100,000 rows, a primary key, never
+vacuumed; an index-only outer side, a point index scan inside, 20,000 runs): corr_group 951.0 / 951.3
+-> 945.7 / 945.1 M (-0.6%), corr_ordagg 1,026.8 / 1,026.9 -> 1,016.0 / 1,015.9 M (-1.1%). (The first
+build, without `ios_location`, looked each row up in the model twice there: +1.5% / +1.0%.)
+
+TPC-H SF1, the 22 (lane C, b111 / n114 / n114 / b111, hashes equal): 65.168 -> 65.165 G; q13 3.530 /
+3.503 -> 3.503 / 3.507 G, inside b111's own spread. l0probe (on the first build, n112): every cell
+within ±0.1% but none/point_cold (-4.7%, its b111 passes spread 7.1%). TPC-B, 32 clients (n112):
+310,690 / 306,457 -> 310,050 / 305,281 user instructions a transaction.
 
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
@@ -9714,6 +9777,43 @@ The steps before the DELETE (copy_in, the two index builds, copy_out, insert_sel
 ways within 0.25%. So are the 22 (format 5 57.627 / 57.628 G and 57.654 / 57.632 G) and, with the
 switch off, the TPC-H-data reads (range -0.07 / +0.10% and -0.22 / -0.00%; point +0.22% in pair 1,
 pair 2's -22% under 3.4 cores of foreign load).
+
+## Storage format 5, cand/a356-20: an aggregating scan's row path reads a column block's row from its columns (2026-12-09, agent 356)
+
+HANDOFF "Storage format 5: an aggregating scan's row path reads a column block's row from its
+columns". Plain dist on `817aad1e89`: **h28** that head, **r52** the candidate. Earlier forms on
+`388eec2748` (before `cand/a362-31`): **h26** that head, **r49** with the branch's body in
+`partial_chunk`, **r50** with it in `partial_col_next`.
+
+**Cells** (`s344/bench/gq.sh`, a fresh server; `wide` is agent 362's scout table and `bulk` is 1M rows
+of mm_filter's shape (`'value ' || (g % 9973)`, `(g % 1000) / 1000.0`), each loaded by 8 INSERTs so
+a compaction writes column blocks; each query 10 times in one message under perf stat, user
+instructions of the server's cgroup a query, after a warm-up of the same):
+
+| query | h28 format 4 | r52 format 4 | h28 format 5 | r52 format 5 |
+|---|---|---|---|---|
+| `SELECT sum(c37), count(c50), max(c2) FROM wide` | 625,219,839 | 625,352,673 | 680,087,673 | 560,519,093 |
+| `SELECT max(c2), min(c4), count(*) FROM wide WHERE c37 > 100 AND c2 LIKE 'v1%'` | 512,978,760 | 513,235,955 | 572,647,636 | 469,991,086 |
+| `SELECT max(b), min(b), count(*) FROM bulk WHERE c > 0.5 AND b LIKE 'value 1%'` | 1,436,015,834 | 1,436,986,122 | 1,470,352,783 | 1,419,299,365 |
+| `SELECT sum(c37), count(c50) FROM wide` | 362,837,966 | 362,775,734 | 288,115,154 | 288,127,914 |
+| `SELECT sum(a) FROM bulk` | 315,235,146 | 315,122,383 | 309,743,833 | 309,692,468 |
+| `SELECT count(*), sum(id) FROM bulk WHERE a > 100` | 394,641,320 | 394,584,500 | 388,870,668 | 388,897,001 |
+
+The forms before it, the same cells (h26 / r49 / r50; format 4 then format 5):
+- `sum(a)`: format 4 315.21 / 316.13 (+0.29%) / 315.19 M; format 5 309.70 / 310.65 (+0.31%) /
+  309.73 M.
+- r49's `partial_chunk` was 33,012 bytes with `vector::Lanes::eval` inlined (19,115 bytes out of
+  line in h26, whose `partial_chunk` was 11,016). r50's is 11,959, with `Lanes::eval` out of line
+  again.
+- The wide cell on h26: format 4 761.6 M, format 5 816.6 M. r50 format 5 701.6 M (-14.10%).
+
+**gate2** (h28 against r52, two alternating pairs):
+- Switch off: the 22 level (q13 +0.24 / -1.05%, q11 +0.61 / -0.22%, the rest within ±0.2%); the
+  bulk script level (`create_index` -0.79 / -0.43%, `update_half` -0.04 / -0.59%); the TPC-H-data
+  reads level (range -0.01%, and pair 2's +55% from a low h28 run under 3.1 cores of foreign load;
+  -0.13 / -0.48%; point -0.03 / +0.04%).
+- Format 5: the 22 -0.02 / -0.05% (57.611 -> 57.602 G, 57.602 -> 57.573 G); the bulk script level
+  (`update_half` +0.25 / +0.31%, `analyze` +1.07 / +0.01%).
 
 ## Storage format 5, cand/a356-19: a column block's rows' projected columns into flat batches (2026-12-09, agent 356)
 
