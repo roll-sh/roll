@@ -7,6 +7,10 @@
     "kib": 920,
     "why": "the dashboard's first page: 884 KiB on 2026-12-09 (#2199)"
   },
+  "repo": {
+    "kib": 630,
+    "why": "a repository's page, public: 604 KiB on 2026-12-10, after the owner's Repositories tab (its Base UI filters) left it (314 → 260 KiB compressed)"
+  },
   "change": {
     "kib": 1120,
     "why": "a change's page: 1,076 KiB on 2026-12-10, after it stopped loading the whole preview sheet, the access client and the bots' live heads (567 → 475 KiB compressed)"

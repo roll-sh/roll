@@ -1,11 +1,11 @@
 import { useReducedMotion } from "@roll/brand";
 import { BookMarked, Bot, CalendarDays, Eye, Flame, GitMerge, GitPullRequest, Link2, Users, type LucideIcon } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ACTION_QUIET } from "@/components/header-actions";
 import { HoverCard, tip, Tips } from "@/components/hover";
 import { Link } from "@/components/link";
 import { FollowButton, FollowCounts, quiet, useFollow } from "@/components/owner/follow";
-import { Empty, OwnerRepositories, StarredRepos } from "@/components/owner/owner-repos";
+import { Empty, StarredRepos } from "@/components/owner/owner-repos";
 import { Pinned } from "@/components/owner/pins";
 import { ActivityOverview, AgentsTokens, ContributionActivity, KnownRepos } from "@/components/owner/profile-activity";
 import { Contributions } from "@/components/owner/profile-calendar";
@@ -30,6 +30,9 @@ import {
   type ProfileDayCount,
 } from "@/lib/profile";
 import { useViewer } from "@/lib/viewer";
+
+// The Repositories tab: loaded when it opens (its filters are Base UI selects the Overview doesn't need).
+const OwnerRepositories = lazy(() => import("@/components/owner/repositories-tab").then((m) => ({ default: m.OwnerRepositories })));
 
 const H2 = "text-[14.5px] font-semibold tracking-[-0.02em]";
 const QUIET = "text-[12.5px] text-muted outline-none transition-colors duration-150 hover:text-fg focus-visible:text-fg focus-visible:underline";
@@ -352,7 +355,13 @@ export function PersonProfile({
 
             {tab !== "overview" && (
               <div className="min-w-0 max-w-[1080px] lg:row-span-2">
-                {tab === "repositories" ? <OwnerRepositories owner={o.name} repos={o.repos} filter={filter} now={now} /> : <StarredRepos owner={o.name} now={now} mine={mine} />}
+                {tab === "repositories" ? (
+                  <Suspense fallback={null}>
+                    <OwnerRepositories owner={o.name} repos={o.repos} filter={filter} now={now} />
+                  </Suspense>
+                ) : (
+                  <StarredRepos owner={o.name} now={now} mine={mine} />
+                )}
               </div>
             )}
             <div className={`min-w-0 max-w-[1080px] space-y-10 lg:row-span-2 ${tab === "overview" ? "" : "hidden"}`}>

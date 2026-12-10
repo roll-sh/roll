@@ -29,6 +29,8 @@ const loads = {
   entry: closure(null),
   home: closure(/^src\/routes\/app\/index\.tsx\?tsr-split=component$/),
   // A change's page: what reviewers open most, and public.
+  // A repository's page: public, what someone outside the team sees first.
+  repo: closure(/^src\/routes\/\$owner\/\$repo\/index\.tsx\?tsr-split=component$/),
   change: closure(/^src\/routes\/\$owner\/\$repo\/changes\/\$number\.tsx\?tsr-split=component$/),
 };
 let over = false;
