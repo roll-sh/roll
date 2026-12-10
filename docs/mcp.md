@@ -172,7 +172,13 @@ a call by its name does, and answers the gate's refusal: what it needs and where
 for word what the direct call gets (decided 2026-12-05, gap review 8: "no tool on this connection"
 told the agent nothing it could act on, and the refusal tells it nothing a direct call wouldn't).
 A name roll has no tool by, or an upstream's tool the rules hide (its name is the operator's), is
-still "no tool on this connection". Search mode only changes what
+still "no tool on this connection". What an answer tells the agent to call next is a tool the
+connection lists, since a client sends no call of a tool it wasn't listed: an approval's retry is
+the run tool the call came through, with the same `tool` and `arguments` plus `approval`
+(`structuredContent.retry`, see [Approvals](#approvals)), and a refusal's way to ask for access
+names `access_request_access` while search mode lists it, else says to find it with
+`roll_find_tools` (decided 2026-12-07, gap review 10: "call postgres_delete_project again" named a
+tool the client would refuse to send). Search mode only changes what
 `tools/list` answers. Toolsets and read-only narrow what it searches. Prompts stay the same, and
 the instructions say to run named tools through the three run tools, by what each does. `GET
 /v1/mcp/toolsets` reports search mode's cost (`search`), and the connect panel has a checkbox for it.
@@ -2705,7 +2711,12 @@ Still waiting, the result is not an error:
 ```
 
 The agent tells the user, then calls the same tool again with the same arguments (`"approval":
-"apr_…"` too, though the same call finds its approval without it). That waits again and runs the
+"apr_…"` too, though the same call finds its approval without it). `structuredContent.retry` is
+that call, `{tool, arguments}` with `approval` in the arguments; in search mode it's the run tool
+the call came through, `{tool: "roll_run_destructive", arguments: {tool: "postgres_delete_project",
+arguments: {…, approval}}}`, and the text says to call that run tool (the tool itself isn't
+listed there). A tool of an upstream's with an `approval` argument of its own has no `retry`: the
+same call finds roll's approval. That waits again and runs the
 call once it's approved. Only a tool whose call can wait for a person takes the `approval`
 argument: one of its actions is `ask` in the token's rules, or the token asks for anything else
 and its rules don't allow all of them everywhere, or the policy's `agents_ask` covers one (it holds
