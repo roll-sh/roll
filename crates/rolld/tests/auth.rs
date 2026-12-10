@@ -608,6 +608,7 @@ async fn every_control_plane_route_needs_the_operator_token() {
         ("/v1/code/names", "public name lookups"),
         ("/v1/accounts", "people's accounts: sign-in, sessions and invites are a person's, never a token's"),
         ("/v1/workspace/invites", "a person's own project invites: their session, never a token"),
+        ("/v1/workspace/shortcuts", "a person's own shortcuts to what's in their orgs: their session, never a token"),
         ("/v1/org-invites", "a person's own org invites: their session, never a token"),
         ("/v1/billing/me", "a person's own billing account (their personal org): their session, never a token"),
         ("/v1/billing/plans", "roll's plans and list prices: public"),
@@ -1683,8 +1684,8 @@ async fn an_orgs_private_repo_is_its_members_and_follows_its_base_and_name() {
 
 /// An org's billing (docs/billing.md) through the gate: its members read where it stands, only its
 /// owners and admins see statements and set the cap, Checkout and the portal are a person's
-/// signed-in session's (never a token's), every account is the operator's, and someone outside
-/// the org finds nothing.
+/// signed-in session's (never a token's), every account is the operator's, someone outside
+/// the org finds nothing, and roll's own (an admin's, roll's org) is free.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_orgs_billing_is_read_by_its_members_and_run_by_its_admins() {
     let home = tempfile::tempdir().unwrap();
@@ -1735,7 +1736,7 @@ async fn an_orgs_billing_is_read_by_its_members_and_run_by_its_admins() {
     assert_eq!(s, 200, "{v}");
     // A member reads the summary; statements and the cap are the owners' and admins'.
     let (s, v) = does(bob, get.clone(), "/v1/orgs/acme/billing", None).await;
-    assert_eq!((s, v["plan"].as_str(), v["account"].as_str()), (200, Some("free"), org["id"].as_str()), "{v}");
+    assert_eq!((s, v["plan"].as_str(), v["account"].as_str(), &v["internal"]), (200, Some("free"), org["id"].as_str(), &serde_json::Value::Null), "a person's org is a customer's: {v}");
     assert_eq!(does(bob, get.clone(), "/v1/orgs/acme/billing/statements/current", None).await.0, 403);
     assert_eq!(does(bob, put.clone(), "/v1/orgs/acme/billing/cap", Some(serde_json::json!({ "cap_usd": "10" }))).await.0, 403);
     assert_eq!(does(bob, post.clone(), "/v1/orgs/acme/billing/portal", None).await.0, 403);
@@ -1748,6 +1749,16 @@ async fn an_orgs_billing_is_read_by_its_members_and_run_by_its_admins() {
     // A person's own account is theirs; every account is the operator's.
     let (s, v) = does(cy, get.clone(), "/v1/billing/me", None).await;
     assert_eq!((s, v["kind"].as_str()), (200, Some("person")), "{v}");
+    // roll's own is free (docs/billing.md, "roll's own accounts"): an admin's own account, and the
+    // org the operator makes under roll's name.
+    let r = http.patch(format!("{api}/v1/accounts/users/{}", v["account"].as_str().unwrap())).bearer_auth(TOKEN).json(&serde_json::json!({ "admin": true })).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let (s, v) = does(cy, get.clone(), "/v1/billing/me", None).await;
+    assert_eq!((s, v["plan"].as_str(), v["internal"].as_str()), (200, Some("internal"), Some("admin")), "{v}");
+    let r = http.post(format!("{api}/v1/orgs")).bearer_auth(TOKEN).json(&serde_json::json!({ "name": "roll" })).send().await.unwrap();
+    assert_eq!(r.status(), 201);
+    let v: serde_json::Value = http.get(format!("{api}/v1/orgs/roll/billing")).bearer_auth(TOKEN).send().await.unwrap().json().await.unwrap();
+    assert_eq!((v["plan_name"].as_str(), v["internal"].as_str(), v["capped"].as_bool()), (Some("Internal"), Some("roll"), Some(false)), "{v}");
     assert_eq!(does(ada, get.clone(), "/v1/billing/accounts", None).await.0, 403);
     let all = http.get(format!("{api}/v1/billing/accounts")).bearer_auth(TOKEN).send().await.unwrap();
     assert_eq!(all.status(), 200);

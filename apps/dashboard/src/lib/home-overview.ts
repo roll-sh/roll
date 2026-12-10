@@ -11,17 +11,17 @@ type Spend = ReadonlyMap<string, number | null>;
 
 /** Where a kind's own page is (the list of every one of them). */
 export const KIND_HOME: Record<ResourceKind, string> = {
-  service: "/app/apps",
-  postgres: "/app/databases",
-  redis: "/app/redis",
-  nosql: "/app/nosql",
-  search: "/app/search",
-  stream: "/app/streams",
-  bucket: "/app/storage",
-  queue: "/app/queues",
-  tasks: "/app/tasks",
-  repo: "/app/code",
-  mcp_upstream: "/app/access",
+  service: "/dashboard/apps",
+  postgres: "/dashboard/databases",
+  redis: "/dashboard/redis",
+  nosql: "/dashboard/nosql",
+  search: "/dashboard/search",
+  stream: "/dashboard/streams",
+  bucket: "/dashboard/storage",
+  queue: "/dashboard/queues",
+  tasks: "/dashboard/tasks",
+  repo: "/dashboard/code",
+  mcp_upstream: "/dashboard/access",
 };
 
 /** The order Home lists kinds in: what runs your code, then data, then messaging, then source, then the MCP servers agents reach. */
@@ -85,7 +85,7 @@ export function attention(projects: WorkspaceProject[], inventory: Inventory): A
   const changes: Attention[] = [];
   for (const p of projects) {
     const views = viewsOf(p, inventory);
-    const href = `/app/projects/${p.id}`;
+    const href = `/dashboard/projects/${p.id}`;
     const failed = views.filter((v) => v.state === "failed");
     if (failed.length) failing.push({ key: `failing:${p.id}`, tone: "danger", text: failed.length === 1 ? `${failed[0].name} in ${p.name}: ${failed[0].stateLabel.toLowerCase()}` : `${failed.length} failing in ${p.name}`, href });
     const staged = views.reduce((n, v) => n + (v.toDeploy?.length ?? 0), 0);

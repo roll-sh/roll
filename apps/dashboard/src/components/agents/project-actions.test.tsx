@@ -41,7 +41,7 @@ describe("a project's actions", () => {
     });
     expect(labels(h, { remove: () => {} })).toEqual([
       "New agent here",
-      "New sandbox for this project",
+      "Run on another machine or a sandbox…",
       "Focus on this project only",
       "Pull",
       "Open in roll code",
@@ -51,7 +51,7 @@ describe("a project's actions", () => {
     ]);
     // A folder that isn't a roll repo can't be cloned onto a sandbox; a share's replay only looks.
     const folder = projectActions({ ...h.ctx, canvas: NO_CANVAS }, project({ git: null }), {}).map((a) => a.label);
-    expect(folder).not.toContain("New sandbox for this project");
+    expect(folder).not.toContain("Run on another machine or a sandbox…");
     expect(folder).not.toContain("Pull");
     expect(projectActions({ ...h.ctx, readOnly: true, canvas: NO_CANVAS }, ROLL, { remove: () => {} }).map((a) => a.label)).toEqual(["Focus on this project only", "Open in roll code", "Settings", "Settled and archived (1)"]);
     // On the canvas, pinning it onto the view.
@@ -61,20 +61,21 @@ describe("a project's actions", () => {
 
 });
 
-describe("a new sandbox for a project", () => {
-  const BOX: Machine = { ...machine(), id: "mch_box", name: "roll-sandbox", online: false, info: null, sandbox: { backend: "docker", size: "standard", tier: "shared", status: "creating" } };
+describe("putting a project's repo on a machine or a new sandbox", () => {
+  const BOX: Machine = { ...machine(), id: "mch_box", name: "roll-sandbox", online: false, info: null, sandbox: { local: true, size: "standard", tier: "shared", status: "creating" } };
 
-  function setup() {
+  function setup(machines?: Machine[]) {
     const create = vi.fn(async () => ({ sandbox: { id: "sbx_1" } as never, machine: BOX }));
     const reload = vi.fn();
     const startNew = vi.fn();
     const h = agentsHarness({
+      machines,
       entities: [mirrored("project", ROLL, 1)],
       reply: (c: Command) => (c.type === "project.add" ? { type: "created", id: "prj_on_box" } : { type: "ok" }),
       ctx: {
         startNew,
         services: fakeServices({ sandboxes: { create } }),
-        sandboxes: { list: { sandboxes: [], sizes: [SIZE], markup_percent: 20, max: 5, backend: "docker" }, error: null, byMachine: new Map(), usage: new Map(), reload },
+        sandboxes: { list: { sandboxes: [], sizes: [SIZE], max: 5, enabled: true, local: true }, error: null, byMachine: new Map(), usage: new Map(), reload },
       },
     });
     // Strict, as in development: effects run twice.
@@ -89,11 +90,12 @@ describe("a new sandbox for a project", () => {
 
   it("rents one for the workspace project that holds the repo, waits for it to say hello, clones the repo onto it, then starts an agent there", async () => {
     const { h, create, startNew } = setup();
-    act(() => openProjectDialog({ kind: "sandbox", project: ROLL.id }));
-    const dialog = await screen.findByRole("dialog", { name: "New sandbox for roll" });
+    act(() => openProjectDialog({ kind: "place", repo: ROLL.repo!, name: ROLL.name }));
+    const dialog = await screen.findByRole("dialog", { name: "Run roll on…" });
+    await userEvent.click(within(dialog).getByRole("button", { name: /Rent a new sandbox/ }));
     expect(within(dialog).getByRole("radio", { name: /standard/ })).toBeChecked();
     expect(within(dialog).getByRole("textbox", { name: "Sandbox name" })).toHaveValue("roll-sandbox");
-    await userEvent.click(within(dialog).getByRole("button", { name: "Rent for 3¢/h and clone" }));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Rent for $0.03/h and clone" }));
     expect(create).toHaveBeenCalledWith("acme", { name: "roll-sandbox", size: "standard", project: "prj_roll" });
     const steps = within(dialog).getByRole("list", { name: "Progress" });
     await waitFor(() => expect(within(steps).getAllByRole("listitem")[1]).toHaveAttribute("aria-current", "step"));
@@ -109,4 +111,20 @@ describe("a new sandbox for a project", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   });
 
+
+  it("clones it onto a sandbox the owner has that's asleep (the command wakes it), then starts an agent there; one that has it already goes straight to it", async () => {
+    const asleep: Machine = { ...BOX, id: "mch_nap", name: "nap", sandbox: { local: true, size: "standard", tier: "shared", status: "stopped" } };
+    const { h, create, startNew } = setup([machine(), asleep]);
+    act(() => openProjectDialog({ kind: "place", repo: ROLL.repo!, name: ROLL.name }));
+    const dialog = await screen.findByRole("dialog", { name: "Run roll on…" });
+    const mine = within(dialog).getByRole("list", { name: "Your machines" });
+    // The machine the project is on already says so; the asleep one says picking it wakes it.
+    expect(within(mine).getByRole("button", { name: /ada-mbp/ })).toHaveTextContent("Has it already");
+    await userEvent.click(within(mine).getByRole("button", { name: /nap.*wakes it/ }));
+    await within(dialog).findByText("roll is ready on nap.", { exact: false });
+    expect(h.command.mock.calls.find(([, , c]) => c.type === "project.add")?.slice(0, 1)).toEqual(["mch_nap"]);
+    expect(create).not.toHaveBeenCalled();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Start an agent" }));
+    expect(startNew).toHaveBeenCalledWith("prj_on_box");
+  });
 });

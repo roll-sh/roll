@@ -146,7 +146,7 @@ export function requestSignIn() {
 function openSignIn() {
   // In the dashboard, the sign-in page (it also takes an admin token); elsewhere, the token prompt.
   const { pathname, search } = window.location;
-  if (pathname === "/app" || pathname.startsWith("/app/")) {
+  if (pathname === "/dashboard" || pathname.startsWith("/dashboard/")) {
     window.location.assign(`/signin?return_to=${encodeURIComponent(pathname + search)}`);
     return;
   }

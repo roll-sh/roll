@@ -148,7 +148,7 @@ mod tests {
         for case in fixture["cases"].as_array().unwrap() {
             let out = comment(case);
             let state = case["preview"]["state"].as_str().unwrap_or("ready");
-            let lead = format!("**roll preview** · {state} · [open in roll](https://roll.sh/app/projects/prj_x/previews?preview=pv_1)\n\n{}\n\n", case["line"].as_str().unwrap());
+            let lead = format!("**roll preview** · {state} · [open in roll](https://roll.sh/dashboard/projects/prj_x/previews?preview=pv_1)\n\n{}\n\n", case["line"].as_str().unwrap());
             assert!(out.starts_with(&lead), "{}: {out}", case["name"]);
             if case["name"] == "a failed browser check and pages waiting for review" {
                 failed = out;
@@ -158,7 +158,7 @@ mod tests {
         let at = |what: &str| failed.find(what).unwrap_or_else(|| panic!("no {what:?} in: {failed}"));
         let checks = at("Production's browser checks on this head: **1 failed** (`web: checkout`), 1 passed.");
         assert_eq!(failed.matches("Production's browser checks").count(), 1, "said once: {failed}");
-        let review = at("**Visual review:** its pages differ from `main` by 8.0%. [Review it in roll](https://roll.sh/app/projects/prj_x/previews?preview=pv_1)");
+        let review = at("**Visual review:** its pages differ from `main` by 8.0%. [Review it in roll](https://roll.sh/dashboard/projects/prj_x/previews?preview=pv_1)");
         let services = at("| web | https://web-pr7-shop.preview.roll.site |");
         let picture = at("![The preview's first page](https://api.roll.sh/v1/previews/pv_1/screenshot.png?exp=1&sig=ab)");
         let cost = at("Costs about $0.01 a month asleep");

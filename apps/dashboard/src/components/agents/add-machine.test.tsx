@@ -9,11 +9,11 @@ import { type SandboxesState } from "./sandbox";
 import { machine } from "@/test/agents";
 import { agentsHarness, fakeServices, PRICE, renderAgents, SIZE } from "@/test/agents-render";
 
-const LARGE = { name: "large", cpu: 4, memory_gb: 8, disk_gb: 40, tier: "shared" as const, hourly: { ...PRICE, running: { cost_usd: 0.05, price_usd: 0.06 } } };
+const LARGE = { name: "large", cpu: 4, memory_gb: 8, disk_gb: 40, tier: "shared" as const, hourly: { ...PRICE, running: { price_usd: 0.06 } } };
 
 function state(over: Partial<SandboxesState> = {}): SandboxesState {
   return {
-    list: { sandboxes: [], sizes: [SIZE, LARGE], markup_percent: 20, max: 3, backend: "docker" },
+    list: { sandboxes: [], sizes: [SIZE, LARGE], max: 3, enabled: true, local: true },
     error: null,
     byMachine: new Map(),
     usage: new Map(),
@@ -22,8 +22,8 @@ function state(over: Partial<SandboxesState> = {}): SandboxesState {
   };
 }
 
-const booting: Machine = machine({ id: "mch_new", name: "scratch", online: false, info: null, sandbox: { backend: "docker", size: "large", tier: "shared", status: "creating" } });
-const sandbox = { id: "sbx_1", name: "scratch", machine: "mch_new", backend: "docker", size: LARGE, hourly: LARGE.hourly, status: "creating", desired: "running", stopped_reason: null, error: null, created_at: 0, updated_at: 0, last_active_at: 0, project: null, account: null, plan_limit: null } satisfies Sandbox;
+const booting: Machine = machine({ id: "mch_new", name: "scratch", online: false, info: null, sandbox: { local: true, size: "large", tier: "shared", status: "creating" } });
+const sandbox = { id: "sbx_1", name: "scratch", machine: "mch_new", size: LARGE, hourly: LARGE.hourly, status: "creating", desired: "running", stopped_reason: null, error: null, created_at: 0, updated_at: 0, last_active_at: 0, project: null, account: null, plan_limit: null } satisfies Sandbox;
 
 describe("AddMachinePaths", () => {
   it("rents the chosen size with only the keys given, and the machine is on the canvas at once", async () => {
@@ -34,12 +34,13 @@ describe("AddMachinePaths", () => {
     const onCreated = vi.fn();
     renderAgents(<AddMachinePaths onCreated={onCreated} />, h);
     await userEvent.click(screen.getByRole("radio", { name: /large/ }));
-    // The price comes with what it's made of: the server's cost and roll's markup.
-    expect(screen.getByLabelText("Price breakdown")).toHaveTextContent("6¢ an hour: this server's 5¢ plus roll's 20% (1¢). Asleep, nothing.");
+    expect(screen.getByLabelText("Price")).toHaveTextContent("$0.06 an hour while it runs. It sleeps when its agents are idle: then nothing.");
+    // A name and keys are folded away: most people leave them.
+    expect(screen.queryByRole("textbox", { name: "Sandbox name" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Name and API keys" }));
     await userEvent.type(screen.getByRole("textbox", { name: "Sandbox name" }), "scratch");
-    await userEvent.click(screen.getByRole("button", { name: /Add provider API keys/ }));
     await userEvent.type(screen.getByLabelText("Anthropic API key"), " sk-ant-test ");
-    await userEvent.click(screen.getByRole("button", { name: "Rent for 6¢/h" }));
+    await userEvent.click(screen.getByRole("button", { name: "Rent for $0.06/h" }));
     await waitFor(() => expect(onCreated).toHaveBeenCalledWith(booting));
     expect(create).toHaveBeenCalledWith("acme", { name: "scratch", size: "large", env: { ANTHROPIC_API_KEY: "sk-ant-test" } });
     expect(h.client.data.machines.get("mch_new")?.value.sandbox?.status).toBe("creating");
@@ -47,7 +48,7 @@ describe("AddMachinePaths", () => {
   });
 
   it("says so when sandboxes are off, the caller can't rent, or the owner is at the limit", () => {
-    const h = agentsHarness({ ctx: { services: fakeServices(), sandboxes: state({ list: { sandboxes: [], sizes: [SIZE], markup_percent: 20, max: 3, backend: null } }) } });
+    const h = agentsHarness({ ctx: { services: fakeServices(), sandboxes: state({ list: { sandboxes: [], sizes: [SIZE], max: 3, enabled: false, local: false } }) } });
     const { unmount } = renderAgents(<AddMachinePaths />, h);
     expect(screen.getByText("Sandboxes aren't on for this roll server.")).toBeInTheDocument();
     unmount();
@@ -66,24 +67,25 @@ describe("AddMachinePaths", () => {
     expect(broken.reload).toHaveBeenCalled();
     third.unmount();
 
-    const full = agentsHarness({ ctx: { services: fakeServices(), sandboxes: state({ list: { sandboxes: [sandbox, sandbox, sandbox], sizes: [SIZE], markup_percent: 20, max: 3, backend: "docker" } }) } });
+    const full = agentsHarness({ ctx: { services: fakeServices(), sandboxes: state({ list: { sandboxes: [sandbox, sandbox, sandbox], sizes: [SIZE], max: 3, enabled: true, local: true } }) } });
     renderAgents(<AddMachinePaths />, full);
-    expect(screen.getByRole("button", { name: "Rent for 3¢/h" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Rent for $0.03/h" })).toBeDisabled();
     expect(screen.getByText(/Delete one to rent another/)).toBeInTheDocument();
   });
 
-  it("shows roll's own machines at their list price, with no markup to break down, and says what a VM is", async () => {
-    const list = { ...PRICE, markup_percent: 0 };
-    const shared = { ...SIZE, hourly: { ...list, running: { cost_usd: 0.006849, price_usd: 0.006849 }, stopped: { cost_usd: 0.000986, price_usd: 0.000986 } } };
-    const vm = { ...SIZE, name: "vm", tier: "vm" as const, hourly: { ...list, running: { cost_usd: 0.016438, price_usd: 0.016438 }, stopped: { cost_usd: 0.000986, price_usd: 0.000986 } } };
-    const h = agentsHarness({ ctx: { services: fakeServices(), sandboxes: state({ list: { sandboxes: [], sizes: [shared, vm], markup_percent: 0, max: 3, backend: "machines" } }) } });
-    renderAgents(<AddMachinePaths />, h);
-    expect(screen.getByLabelText("Price breakdown")).toHaveTextContent("0.68¢ an hour, roll's own machines' list price. Asleep, 0.1¢ an hour for its disk.");
-    expect(screen.queryByText(/\+ 0%/)).toBeNull();
+  it("shows one price running and one asleep, never what it's made of, and says what a VM is", async () => {
+    const shared = { ...SIZE, hourly: { running: { price_usd: 0.008416 }, stopped: { price_usd: 0.001184 } } };
+    const vm = { ...SIZE, name: "vm", tier: "vm" as const, hourly: { running: { price_usd: 0.016438 }, stopped: { price_usd: 0.000986 } } };
+    const h = agentsHarness({ ctx: { services: fakeServices(), sandboxes: state({ list: { sandboxes: [], sizes: [shared, vm], max: 3, enabled: true, local: false } }) } });
+    const { container } = renderAgents(<AddMachinePaths />, h);
+    expect(screen.getByLabelText("Price")).toHaveTextContent("$0.0084 an hour while it runs. It sleeps when its agents are idle: then $0.0012 an hour for its disk.");
+    // No supplier, cost or markup anywhere on it (the person's request).
+    expect(container.textContent).not.toMatch(/%|\+ |agent37|markup|list price|provider's/i);
     const option = screen.getByRole("radio", { name: /^vm/ });
-    expect(option.closest("label")).toHaveTextContent("Docker runs natively");
+    expect(option.closest("label")).toHaveTextContent("VM");
     await userEvent.click(option);
-    expect(screen.getByLabelText("Price breakdown")).toHaveTextContent("1.64¢ an hour, roll's own machines' list price.");
+    expect(screen.getByLabelText("Price")).toHaveTextContent("$0.0164 an hour while it runs.");
+    expect(screen.getByLabelText("Price")).toHaveTextContent("Docker runs natively");
   });
 
   it("says a reached spend cap with its limit and a link to the org's billing, and makes nothing", async () => {
@@ -96,7 +98,7 @@ describe("AddMachinePaths", () => {
     await userEvent.click(screen.getByRole("button", { name: /^Rent for/ }));
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("This month's spend cap is reached. Raise the cap, or wait for next month.");
-    expect(within(alert).getByRole("link", { name: "Raise the cap" })).toHaveAttribute("href", "/app/orgs/org_acme/billing");
+    expect(within(alert).getByRole("link", { name: "Raise the cap" })).toHaveAttribute("href", "/dashboard/orgs/org_acme/billing");
     expect(h.client.data.machines.size).toBe(0);
   });
 });

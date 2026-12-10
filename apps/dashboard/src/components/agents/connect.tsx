@@ -1,7 +1,7 @@
 import { HorizonMark, RollMark } from "@roll/brand";
 import { Check, KeyRound, Laptop } from "lucide-react";
 import { useEffect, useState } from "react";
-import { agentsApi, type MintedMachine, type PendingLogin } from "@/lib/agents-api";
+import { agentsApi, osName, type MintedMachine, type PendingLogin } from "@/lib/agents-api";
 import { ApiError, codeApi, type Owner } from "@/lib/code-api";
 import { useInstallLine } from "@/lib/install-line";
 import { ROLL_API } from "@/lib/roll-api";
@@ -24,13 +24,12 @@ export function tokenLogin(m: MintedMachine, masked: boolean, api: string = ROLL
 }
 
 
-const OS_NAMES: Record<string, string> = { macos: "macOS", linux: "Linux", windows: "Windows", freebsd: "FreeBSD" };
 
 /** "ada-laptop (ada-mbp, macOS)": what a pending login will be called (`--name`, else its hostname), and what it is. */
 export function machineLabel(p: Pick<PendingLogin, "name" | "hostname" | "os">): string {
   const host = p.hostname?.replace(/\.local$/, "") || null;
   const who = p.name || host || "A machine";
-  const about = [host !== who && host, p.os && (OS_NAMES[p.os] ?? p.os)].filter(Boolean);
+  const about = [host !== who && host, p.os && osName(p.os)].filter(Boolean);
   return about.length ? `${who} (${about.join(", ")})` : who;
 }
 
@@ -59,7 +58,7 @@ function useOwners() {
 }
 
 /**
- * `/app/agents/connect`: approve a device login (`roll agent login` opens this page with
+ * `/dashboard/agents/connect`: approve a device login (`roll agent login` opens this page with
  * `?code=`), or add a machine: the install steps, a code typed in by hand, or a token minted here.
  */
 export function ConnectAgents({ code }: { code?: string }) {
@@ -236,7 +235,7 @@ function AddMachine() {
           onSubmit={(e) => {
             e.preventDefault();
             const c = typed.trim().toUpperCase();
-            if (c) window.location.assign(`/app/agents/connect?code=${encodeURIComponent(c)}`);
+            if (c) window.location.assign(`/dashboard/agents/connect?code=${encodeURIComponent(c)}`);
           }}
         >
           <input value={typed} onChange={(e) => setTyped(e.target.value)} placeholder="ABCD-EFGH" aria-label="Code" className={`${input} flex-1 font-mono tracking-[0.1em] uppercase`} />

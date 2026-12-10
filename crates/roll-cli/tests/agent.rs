@@ -118,7 +118,7 @@ impl Env {
                 break c.trim().to_string();
             }
         };
-        assert!(printed.iter().any(|l| l.contains("/app/agents/connect?code=")), "{printed:?}");
+        assert!(printed.iter().any(|l| l.contains("/dashboard/agents/connect?code=")), "{printed:?}");
         // It said which machine it is, for the dashboard to show before approving.
         let (s, p) = self.req("GET", &format!("/v1/code/agents/acme/login/{code}"), None).await;
         assert_eq!(s, 200, "{p}");
@@ -460,7 +460,7 @@ async fn sigterm_parks_a_waiting_run_and_the_answer_resumes_it_after_a_restart()
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // SIGTERM (`docker stop`, agent37's stop): a clean exit, the run still waiting on roll.
+    // SIGTERM (`docker stop`, a machine's stop): a clean exit, the run still waiting on roll.
     // SAFETY: signalling the child this test started.
     unsafe { libc::kill(daemon.id() as i32, libc::SIGTERM) };
     let status = tokio::task::spawn_blocking(move || wait_for(&mut daemon, Duration::from_secs(10))).await.unwrap().expect("stopped on SIGTERM");

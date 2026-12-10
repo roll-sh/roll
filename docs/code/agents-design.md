@@ -1,6 +1,6 @@
 # roll code agents: design system
 
-The visual system of the agents surface: the popup over every dashboard page, `/app/agents`,
+The visual system of the agents surface: the popup over every dashboard page, `/dashboard/agents`,
 and the desktop app's Agents window. Everything else in the dashboard follows AGENTS.md's
 "Aesthetics" (quiet, flat, no shadows). The agents surface is the one place that has depth,
 because the user asked for it: "better designed than Linear", with T3 Code's look and motion.
@@ -348,7 +348,7 @@ state, or draw a project's logo inline (only in an `<img>`).
   chat is the face at 80px looking at you, one 15px/590 line and three or four suggestion chips
   (`h-8`, hairline, rounded-full). Earlier chats and Settings are `bg-sheet` slide-overs inside
   the panel with a back arrow; settings groups are one 13px row each (title, muted value, a
-  chevron). The … menu is `pop`. At `/app/bots/…` the chat fills the window with the settings in a
+  chevron). The … menu is `pop`. At `/dashboard/bots/…` the chat fills the window with the settings in a
   400px column beside it (from 1024px), Shrink in the top bar.
 - **New bot** (`components/bots/new-bot.tsx`): a `pop` dialog (440px, radius 16, grows from its
   trigger), the face at 112px looking at the pointer, the name as a 22px/600 centred input with

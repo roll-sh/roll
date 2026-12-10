@@ -248,7 +248,7 @@ export function MobileSheet({ open, id, onNavigate }: { open: boolean; id: strin
         <Link href="/signin" className={`rounded-lg border border-line-2 py-2.5 text-center text-[14px] font-medium text-fg ${FOCUS}`}>
           Sign in
         </Link>
-        <Link href="/app" className={`rounded-lg bg-fg py-2.5 text-center text-[14px] font-medium text-bg ${FOCUS}`}>
+        <Link href="/dashboard" className={`rounded-lg bg-fg py-2.5 text-center text-[14px] font-medium text-bg ${FOCUS}`}>
           Get started
         </Link>
       </div>

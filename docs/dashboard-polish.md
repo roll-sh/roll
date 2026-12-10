@@ -154,7 +154,7 @@ asks for them.
     pages already did).
 
 - A page that breaks is roll's own page, not TanStack's "Something went wrong!" with a raw red box
-  (seen on roll.sh/app/code during a deploy, 2026-11-29; `components/error-page.tsx`):
+  (seen on roll.sh/dashboard/code during a deploy, 2026-11-29; `components/error-page.tsx`):
   - The sidebar and the header stay; only the content area says "This page didn't load", with
     Try again (`router.invalidate()`) and Reload. Every Horizon mark shows `error` while it's up
     (`MarkStateProvider`). What the error said, the page and the first lines of its stack are
@@ -170,11 +170,11 @@ asks for them.
     already show as an error, so it needs nothing more.
   - The crumb names the page that broke ("Code", "Project"), from the route's own head, which is in
     the route tree rather than the code that didn't arrive.
-  - Off `/app` (a repo, a share, sign-in), the error page sits under the public header and
+  - Off `/dashboard` (a repo, a share, sign-in), the error page sits under the public header and
     above its footer, as those pages' 404 does.
   - Errors reach someone (chosen 2026-11-29; the watchdog: a reversible choice, so pick and
     write it down). The error page and the agents popup's failure note send one report per
-    error to the dashboard's own server (`POST /app/client-errors`, `lib/client-errors.ts`),
+    error to the dashboard's own server (`POST /dashboard/client-errors`, `lib/client-errors.ts`),
     which writes one JSON line (`"event":"dashboard_client_error"`: kind, page, error name,
     message, the first stack lines, whether it was a replaced build) on stderr. On the fleet that
     is the `NodeLogs` group, stream `dashboard/…`, beside the server's own logs. Chosen over a rolld
@@ -582,7 +582,7 @@ Driven at 390 px. Ada made an org and invited bea by email. Bea got a roll accou
 operator's invite. Then, signed out, she opened the org's invite link, signed in and accepted.
 
 - **An invite link opened signed out waits while its person signs in.** The page takes the link's
-  token out of the address bar, and its Sign in came back to `/app/invites` without it. A
+  token out of the address bar, and its Sign in came back to `/dashboard/invites` without it. A
   project's invite, which only its link answers, was lost: "No invites waiting". The tokens wait
   in the tab's `sessionStorage` (never the address bar), are offered once on return, then are
   forgotten.
@@ -826,23 +826,104 @@ It makes two quiet GETs per project, and only for projects with a service. Home 
 920 KiB. Access approvals and bots stay where they already show on every page: the header and the
 sidebar. Driven on the e2e rolld with a real log alert firing.
 
+## What needs you, from every page (#2288)
+
+The sidebar's project rows now say what waits in each project, as Linear's sidebar counts the
+Inbox and Vercel marks a failed project:
+
+- "1 alert open" (danger) comes before agents at work.
+- "1 preview needs you" (accent) comes after them.
+
+Home's pills read the same store (`lib/home-waiting.ts`). It asks once a minute while the tab is
+visible, when the tab comes back, and right after an acknowledge from any of the three places
+that make one. Driven on the e2e rolld: a log alert showed on `/dashboard/databases`, and Acknowledge on
+the service page turned the row to its preview without a reload.
+
+## A new alert reaches you in the background (#2293)
+
+The header's approvals already notified the browser when one arrived while roll was in another
+tab. Alerts now do too. While the browser may notify, the store keeps asking in the background,
+and a new alert nobody acknowledged becomes a notification: its words, the project, and a click
+that opens its service in its environment. The first answer only learns what's there, and nothing
+is shown while the tab is visible.
+
+"Notify me" asks for the permission in its own row of the project's notifications, for everyone.
+"Your notifications" is a signed-in person's email, so the operator never saw a line placed
+there.
+
+## The workspace keeps up (#2296)
+
+The projects, their resources and the month's spend were read once per page load, so Home, the
+sidebar, the canvas and ⌘K never showed what a teammate, the CLI or an agent made. They're read
+again when the tab comes back and once a minute while it's visible; the spend, which is a call per
+resource, every five minutes. A read that overlaps a write to the workspace is dropped, so a card
+just moved never jumps back. Unchanged data keeps its objects, so nothing renders for nothing.
+Driven on the e2e rolld: a database made and placed through the API showed on Home ("12
+resources") on coming back to the tab.
+
+## The audit log keeps what you paged to (#2297)
+
+Its 15-second refresh replaced the list with the newest 100, so the older pages opened during an
+incident vanished. Older pages are kept apart now and merged under the refreshed newest page, with
+nothing lost between them, as a service's deployments are. A component test pages back, adds
+events, and counts every row once.
+
+## Postgres does what its API does (#2300)
+
+A branch's panel restores it to a moment in its history, in place, keeping what it held as a
+branch of its own, or resets it from its parent (Neon's Restore and Reset from parent). Both ask
+for the branch's name, and deleting a database asks for its name, as Redis does. The SQL box says
+when it shows 200 of more rows, says that only the last statement's rows show, and shows a cell's
+whole value on hover. Driven on the e2e rolld: after a restore to a moment between two writes, the
+count read 1. Left: branching from a moment, and replicas.
+
+## Bucket uploads survive a tab change (#2303)
+
+The upload queue lived in the object browser, so Usage or Settings dropped every file that hadn't
+started. It's a store of its own now (`lib/upload-queue.ts`): three at a time whatever page is
+open, cancel and retry per file, and a leave warning while any is going. Driven on the e2e rolld:
+eight 8 MB files, Usage 150 ms in, all eight uploaded.
+
+## The data pages say when they're stale (#2308)
+
+Postgres, Redis, NoSQL and Streams each polled every 2.5 s with a loop of their own, in a hidden
+tab too, and a failed refresh only greyed New. One loop now (`lib/use-poll-loop.ts`) waits while
+the tab is hidden and refreshes when it's back: 5 polls in 6 s visible, none in 8 s hidden, one on
+return. A refresh the product refuses while the page shows older data says so ("Couldn't
+refresh: showing what roll said at 09:41 · Try again"). The review said these pages were silent
+when rolld is away, but the shell's line already says that on every page, so the note stays out of
+its way.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **What needs you, from every page.** Home's pills are seen only on Home. Linear's sidebar
-   gives the Inbox a count, and Vercel marks a project whose deployment failed. The sidebar's
-   project rows get a mark for an open alert or a preview that needs someone. It uses the same
-   calls as Home, refreshed while the tab is visible and never more than once a minute.
-2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+1. **A member isn't told a live database was deleted.** A signed-in person who isn't an admin gets
+   403 `operator_only` from Postgres, Redis, NoSQL, Streams, storage and queues
+   (`roll-auth`, `MEMBER_PRODUCTS`). The workspace reads that as an empty list, so a shared
+   project's cards say "Deleted outside this project" and Home counts them failing. Their pages say
+   "Can't reach roll". Read a refusal as "Admins only", as services already are, keep the last view
+   on any other error (the store re-reads every minute now), and offer in Add only what the person
+   may make.
+2. **Pull requests past the newest 200.** The list is the newest 200 of every state, filtered in
+   the browser, so an older open one is missing from Open while the badge counts it. Ask per state,
+   page, and search, as GitHub does.
+3. **Unsaved edits ask before they go.** A service's tab or environment switch remounts Variables
+   and drops what was pasted, and settings' Save bars have no guard either. Ask through
+   `confirmAction` on tab, environment and route changes, and on `beforeunload`.
+4. **A stream, a vhost and a queue with messages ask for their name to delete,** as every other
+   product's delete does.
+5. **Review requests reach the reviewer.** Nobody is told a pull request waits on their review
+   until they open the repo. This needs a by-reviewer route in roll code, then a pill on Home.
+6. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+7. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+8. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
@@ -850,7 +931,7 @@ Ranked by what a person notices first. The top item is in progress.
    three marks shown are 5 of it, and the file is generated), `hosts.ts` on Home (4.6, for
    `hostName`; the hosts thread's file). Measure with `tools/srctop.cjs` over the
    chunks the manifest says a route loads (`review-1204/closure.mjs`; a route's key is
-   `src/routes/…?tsr-split=component`, so `routes/app/index\.tsx` is Home).
+   `src/routes/…?tsr-split=component`, so `routes/dashboard/index\.tsx` is Home).
 
 Looked at and fixed on 2026-12-05, driving the last of the 12-04 flows on real daemons (previews'
 own `scripts/preview-cost.sh` kept running, people signed in through a mail outbox):
@@ -1137,8 +1218,8 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   Postgres's version and branch, an argument's value) and `conventions.test.ts` fails a native
   `<select>` with no name: no `aria-label`, `aria-labelledby` or `id`, and no `<label>` (or a
   `Field` that renders one) around it (#2032).
-- Orgs, billing, `/app` and the GitHub-like pages (#1996), swept and scanned the hour they landed
-  (the harnesses moved to `/app` and took in the new org, billing, owner and repo pages): every
+- Orgs, billing, `/dashboard` and the GitHub-like pages (#1996), swept and scanned the hour they landed
+  (the harnesses moved to `/dashboard` and took in the new org, billing, owner and repo pages): every
   page holds at 390 and 1440 px. `/dashboard/…` is a 404 now, by the stack's own choice (roll
   isn't released, so no redirects). axe found an owner's header facts in a `<dl>` with no terms (a
   list now, #2037), and an empty, nameless link in every README heading whose `#x` went nowhere: the
@@ -1470,7 +1551,7 @@ Looked at and fixed on 2026-12-02:
 - What the dashboard's own server answers with, against Vercel's and Linear's: only `/oauth/`
   refused framing, so any site could overlay an approval's Allow, a token's Revoke or a secret's
   reveal in an invisible iframe and steal a click (shown: a page on another origin rendered
-  `/app/access` inside its frame). Every answer now says `frame-ancestors 'none'` and
+  `/dashboard/access` inside its frame). Every answer now says `frame-ancestors 'none'` and
   `X-Frame-Options: DENY` (the same page is refused), `nosniff`, and a referrer policy that keeps
   a page's path from the sites it links to (#1752).
 - A full Content-Security-Policy, reported but not enforced yet: scripts only with a nonce made per

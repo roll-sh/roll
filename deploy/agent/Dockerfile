@@ -7,10 +7,9 @@
 #
 # Build from the repository root:
 #   docker build -f deploy/agent/Dockerfile -t roll-agent-sandbox .
-# On agent37, register it as the workspace template ROLL_AGENT37_TEMPLATE names (default
-# `roll-agent-sandbox`): `npx agent37 templates build` from a context holding this build's
-# output, or a registry `image_ref`. It serves no HTTP, so it has no `default_port`. The instance's
-# disk is mounted on /home/roll (the image user's home), so nothing the image needs lives there.
+# On roll's machines, push it and pin it by digest in ROLL_MACHINES_IMAGE. It serves no HTTP. The
+# machine's disk is mounted on /home/roll (the image user's home), so nothing the image needs
+# lives there.
 FROM rust:1-trixie AS build
 # `dev` builds faster for tests; images you deploy use `release`.
 ARG PROFILE=release
@@ -26,7 +25,7 @@ RUN --mount=type=cache,id=roll-agent-target,sharing=locked,target=/src/target \
  && strip --strip-debug /usr/local/bin/roll
 
 FROM node:24-trixie-slim
-# The provider CLIs, pinned: a new version is a new image (and a template revision on agent37).
+# The provider CLIs, pinned: a new version is a new image (and a new ROLL_MACHINES_IMAGE digest).
 ARG CODEX_VERSION=0.164.0
 ARG CLAUDE_CODE_VERSION=2.1.310
 # tini reaps what agents leave behind and forwards SIGTERM so `roll agent up` stops cleanly.

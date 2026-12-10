@@ -19,10 +19,11 @@ import {
 import { operatorHeaders } from "@/lib/code-token";
 import { streamSse } from "@/lib/sse";
 import { AppShell } from "./app-shell";
-import { Connecting, Offline as SharedOffline, pressable } from "./ui";
+import { Connecting, Offline as SharedOffline, pressable, StaleNote } from "./ui";
 import { useMarkActions } from "./mark-state";
 import { confirmAction } from "@/components/confirm-dialog";
 import { copyPlain } from "@/lib/clipboard";
+import { usePollLoop } from "@/lib/use-poll-loop";
 
 const POLL_MS = 2500;
 const TAIL_ROWS = 40;
@@ -97,7 +98,7 @@ export function Streams() {
   const [streamId, setStreamIdState] = useState<string | null>(linked ?? null);
   const setStreamId = (id: string | null) => {
     setStreamIdState(id);
-    void navigate({ href: id ? `/app/streams?stream=${encodeURIComponent(id)}` : "/app/streams", replace: true, resetScroll: false });
+    void navigate({ href: id ? `/dashboard/streams?stream=${encodeURIComponent(id)}` : "/dashboard/streams", replace: true, resetScroll: false });
   };
   const [detail, setDetail] = useState<StreamDetail | null>(null);
   const [topicName, setTopicName] = useState<string | null>(null);
@@ -129,19 +130,7 @@ export function Streams() {
     }
   }, [streamId]);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
+  usePollLoop(refresh, POLL_MS);
 
   useEffect(() => {
     if (!sid) return;
@@ -217,6 +206,7 @@ export function Streams() {
 
       {secret && <SecretOnce connect={secret} onDone={() => setSecret(null)} />}
 
+      {offline && list !== null && <StaleNote onRetry={() => void refresh()} />}
       {offline && list === null ? (
         <Offline />
       ) : list === null ? (

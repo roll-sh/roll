@@ -11,7 +11,7 @@ const row = "flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-[
 
 /**
  * The app's context, atop the sidebar (Vercel's team switcher, Linear's workspace menu): you or
- * one of your orgs. Picking one scopes `/app`'s lists to it (lib/org-scope.ts); the menu also
+ * one of your orgs. Picking one scopes `/dashboard`'s lists to it (lib/org-scope.ts); the menu also
  * makes an org and opens the current one's settings. The menu spans the row it sits in (the
  * sidebar's top row is `relative`), so it never runs past the sidebar.
  */
@@ -104,7 +104,7 @@ export function OrgSwitcher() {
             </Link>
           )
         )}
-        <Link href="/app/orgs/new" onClick={() => setOpen(false)} className={`${row} text-muted hover:text-fg`}>
+        <Link href="/dashboard/orgs/new" onClick={() => setOpen(false)} className={`${row} text-muted hover:text-fg`}>
           <Plus className="size-3.5" strokeWidth={1.5} /> New organisation
         </Link>
       </div>

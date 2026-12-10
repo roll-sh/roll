@@ -165,6 +165,24 @@ impl Code {
         }
     }
 
+    /// Sandboxes owner `owner_id` may have: the server's limit (`ROLL_SANDBOX_MAX_PER_OWNER`), or
+    /// as many as an owner may have machines when roll billing says its account is held to no
+    /// plan (roll's own: docs/billing.md, "roll's own accounts"). Without roll billing, the
+    /// server's limit; a question it can't answer keeps it too.
+    pub(crate) fn sandbox_max(&self, owner_id: &str) -> u32 {
+        let max = self.config.sandboxes.max_per_owner;
+        let Some(b) = self.sandboxes.billing.get() else { return max };
+        let unlimited = self.sandbox_account(owner_id, None).map_err(|e| e.to_string()).and_then(|a| b.unlimited(&a).map_err(|e| e.to_string()));
+        match unlimited {
+            Ok(true) => max.max(crate::agents::store::MAX_MACHINES as u32),
+            Ok(false) => max,
+            Err(e) => {
+                tracing::warn!(owner = owner_id, error = %e, "asking roll billing whether an owner's sandboxes are held to a plan");
+                max
+            }
+        }
+    }
+
     /// Roll billing makes `account` (on `free`) and sets its quotas at machines, if it hasn't yet:
     /// before a machine is made or moved there.
     pub(crate) async fn ensure_account(&self, account: &str) -> Result<(), String> {

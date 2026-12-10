@@ -1,8 +1,9 @@
 /**
  * What waits on a person in each project (Linear's Inbox, gathered): the alerts nobody has
  * acknowledged and the previews someone has to look at. Home's pills and the sidebar's project
- * rows read it from one store, asked once a minute while the tab is visible and again after an
- * alert is acknowledged (`refreshNeedsYou`). Access approvals and bots aren't here: the header and
+ * rows read it from one store, asked once a minute while the tab is visible (in the background
+ * too once the browser may notify: a new alert then says so, as a new approval does) and again
+ * after an alert is acknowledged (`refreshNeedsYou`). Access approvals and bots aren't here: the header and
  * the sidebar show those on every page.
  */
 
@@ -40,10 +41,10 @@ export function pills(p: WorkspaceProject, w: Waiting): Attention[] {
       tone: "danger",
       text: open.length === 1 ? `${open[0].about} · ${p.name}` : `${plural(open.length, "open alert", "open alerts")} in ${p.name}`,
       // One environment's: its service's page there, whose conditions say each with Acknowledge; else the project's notifications.
-      href: places.size === 1 ? `/app/apps/${encodeURIComponent(open[0].service)}?env=${encodeURIComponent(open[0].environment)}` : `/app/projects/${p.id}?settings=services`,
+      href: places.size === 1 ? `/dashboard/apps/${encodeURIComponent(open[0].service)}?env=${encodeURIComponent(open[0].environment)}` : `/dashboard/projects/${p.id}?settings=services`,
     });
   }
-  if (w.previews) out.push({ key: `previews:${p.id}`, tone: "accent", text: `${plural(w.previews, "preview needs", "previews need")} you in ${p.name}`, href: `/app/projects/${p.id}/previews?show=you` });
+  if (w.previews) out.push({ key: `previews:${p.id}`, tone: "accent", text: `${plural(w.previews, "preview needs", "previews need")} you in ${p.name}`, href: `/dashboard/projects/${p.id}/previews?show=you` });
   return out;
 }
 
@@ -58,6 +59,8 @@ let loadedAt = 0;
 /** Which load is the latest: an older one's answer is dropped. */
 let generation = 0;
 const listeners = new Set<() => void>();
+/** The alerts already seen (null until the first answer, which only learns what's there). */
+let seen: Set<string> | null = null;
 const EMPTY: ReadonlyMap<string, Waiting> = new Map();
 
 async function load(): Promise<void> {
@@ -77,6 +80,7 @@ async function load(): Promise<void> {
   );
   if (mine !== generation) return;
   state = new Map(each);
+  tell(projects);
   listeners.forEach((l) => l());
 }
 
@@ -85,22 +89,42 @@ export function refreshNeedsYou(): Promise<void> {
   return asked.length ? load() : Promise.resolve();
 }
 
-function ask(projects: WorkspaceProject[]) {
+/** Ask about these projects (the workspace's, by `useNeedsYou`), when they aren't the ones asked about already. */
+export function askNeedsYou(projects: WorkspaceProject[]): Promise<void> {
   const withService = projects.filter((p) => p.resources.some((r) => r.kind === "service"));
   const key = withService.map((p) => p.id).join(",");
-  if (key === askedKey) return;
+  if (key === askedKey) return Promise.resolve();
   askedKey = key;
   asked = withService;
-  if (withService.length) void load();
-  else {
-    generation++;
-    state = EMPTY;
-    listeners.forEach((l) => l());
+  // Another set of projects: their alerts aren't new, only learned.
+  seen = null;
+  if (withService.length) return load();
+  generation++;
+  state = EMPTY;
+  listeners.forEach((l) => l());
+  return Promise.resolve();
+}
+
+const mayNotify = () => typeof Notification !== "undefined" && Notification.permission === "granted";
+
+/** A new alert nobody acknowledged, while roll is in the background: the browser says it, and its
+ * click opens the alert's service in its environment. */
+function tell(projects: WorkspaceProject[]) {
+  const open = [...state].flatMap(([id, w]) => w.alerts.map((a) => ({ a, project: projects.find((p) => p.id === id) })));
+  const before = seen;
+  seen = new Set(open.map(({ a }) => a.id));
+  if (!before || document.visibilityState === "visible" || !mayNotify()) return;
+  for (const { a, project } of open.filter(({ a }) => !before.has(a.id))) {
+    const n = new Notification(a.about, { body: project ? `Open in ${project.name}` : undefined, tag: a.id });
+    n.onclick = () => {
+      window.focus();
+      window.location.assign(`/dashboard/apps/${encodeURIComponent(a.service)}?env=${encodeURIComponent(a.environment)}`);
+    };
   }
 }
 
 const tick = () => {
-  if (document.visibilityState === "visible" && asked.length && Date.now() - loadedAt >= EVERY_MS) void load();
+  if ((document.visibilityState === "visible" || mayNotify()) && asked.length && Date.now() - loadedAt >= EVERY_MS) void load();
 };
 let timer: ReturnType<typeof setInterval> | undefined;
 
@@ -123,7 +147,7 @@ function subscribe(l: () => void) {
 export function useNeedsYou(): ReadonlyMap<string, Waiting> {
   const ws = useWorkspace();
   useEffect(() => {
-    if (ws.status === "ready") ask(ws.projects);
+    if (ws.status === "ready") void askNeedsYou(ws.projects);
   }, [ws.status, ws.projects]);
   return useSyncExternalStore(subscribe, () => state, () => EMPTY);
 }

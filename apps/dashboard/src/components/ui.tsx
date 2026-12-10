@@ -8,6 +8,7 @@ import { ago as since } from "@/lib/time";
 // without the rest of this module (its icons, `DotField`, the clipboard) on every page.
 export { Connecting } from "./loading";
 import { copyPlain } from "@/lib/clipboard";
+import { useUnreachableSince } from "@/lib/reach";
 
 /** Shared building blocks of the dashboard pages (Postgres, Redis). */
 
@@ -208,6 +209,25 @@ export function Offline({ what = "roll", api = ROLL_API, children }: { what?: st
         </div>
       )}
     </EmptyPanel>
+  );
+}
+
+/**
+ * A page whose refresh fails while it shows what it read before: one quiet line saying since when
+ * what's shown is old, and a way to try now. Not while rolld can't be reached at all: the shell's
+ * line says that on every page. It counts from when it first showed.
+ */
+export function StaleNote({ onRetry }: { onRetry: () => void }) {
+  const [since] = useState(() => new Date());
+  if (useUnreachableSince() !== null) return null;
+  return (
+    <p role="status" className="rise mb-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-muted">
+      <i aria-hidden className="size-1.5 rounded-full bg-subtle" />
+      Couldn&apos;t refresh: showing what roll said at {since.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+      <button type="button" onClick={onRetry} className="text-fg underline-offset-2 hover:underline">
+        Try again
+      </button>
+    </p>
   );
 }
 

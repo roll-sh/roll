@@ -175,7 +175,7 @@ pub async fn org(api: &Api, as_json: bool, cmd: Org) -> anyhow::Result<()> {
         Org::Accept { invite } => {
             let web = std::env::var("ROLL_WEB_URL").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| api.base.clone());
             let key = invite.rsplit("org_invite=").next().unwrap_or(&invite).to_string();
-            let url = format!("{}/app/invites?org_invite={key}", web.trim_end_matches('/'));
+            let url = format!("{}/dashboard/invites?org_invite={key}", web.trim_end_matches('/'));
             (json!({ "url": url }), Some(format!("answer it signed in: {url}")))
         }
         Org::SetRole { org, user, role } => {

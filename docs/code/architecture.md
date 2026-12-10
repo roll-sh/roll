@@ -57,7 +57,7 @@ Previews branch the repository's linked roll Postgres project and roll Redis dat
 | `code-forge`   | the other git hosts behind one `Forge` trait: GitLab, Bitbucket Cloud, Gitea/Forgejo and Azure DevOps REST clients, webhook verification, host-neutral drafts ([hosts/](hosts/)) | HTTP client (handed in) |
 | `code-control` | control plane: repos, changes, work items, checks, previews, events, API router; adapts `code-store` to `code-git::GitBackend` | yes |
 
-`rolld` mounts `code_control::api::router`. `roll code …` (roll-cli) and `/app/code` both
+`rolld` mounts `code_control::api::router`. `roll code …` (roll-cli) and `/dashboard/code` both
 use the HTTP API.
 
 
@@ -103,7 +103,7 @@ Every repository has a full name, `<owner>/<repo>`, exactly as on GitHub.
   These are the only repo pages: everyone reads public repos there, and someone signed in sees
   the private ones they can read (looked up in their browser with their session, since the
   server renders as nobody) and gets their actions in the same pages. They use the whole screen,
-  with no dashboard sidebar. `/app/code` lists your repositories and links here.
+  with no dashboard sidebar. `/dashboard/code` lists your repositories and links here.
 - **Status codes**: a missing owner or repo answers a real 404, and a renamed repo answers a 308
   to its new name with the rest of the path kept. The route loaders look the owner, repo or
   share up before anything renders (`apps/dashboard/src/lib/public-pages.ts`), so the status goes

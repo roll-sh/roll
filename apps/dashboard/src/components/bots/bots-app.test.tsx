@@ -125,6 +125,6 @@ describe("a bot's schedules", () => {
     render(<Schedules bot={rev} manage />);
     await userEvent.click(await screen.findByRole("button", { name: "Run now: List the flaky tests" }));
     expect(bots.runSchedule).toHaveBeenCalledWith("acme", "rev", "bsc_1");
-    expect(await screen.findByRole("link", { name: "Open the chat" })).toHaveAttribute("href", "/app/bots/acme/rev");
+    expect(await screen.findByRole("link", { name: "Open the chat" })).toHaveAttribute("href", "/dashboard/bots/acme/rev");
   });
 });

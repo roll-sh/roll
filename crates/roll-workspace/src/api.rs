@@ -103,6 +103,8 @@ pub fn router(ws: Arc<Workspace>) -> Router {
         .route("/v1/workspace/invites/{token}/accept", post(accept))
         .route("/v1/workspace/invites/{token}/decline", post(decline))
         .route("/v1/workspace/projects/{id}/transfer", post(transfer))
+        .route("/v1/workspace/shortcuts", get(shortcuts))
+        .route("/v1/workspace/shortcuts/{kind}/{ref}", put(add_shortcut).delete(remove_shortcut))
         // Orgs (docs/orgs.md).
         .route("/v1/orgs", get(orgs).post(create_org))
         .route("/v1/orgs/{org}", get(org).patch(update_org).delete(delete_org))
@@ -384,6 +386,24 @@ async fn decline(State(ws): S, me: Caller, Path(token): Path<String>) -> crate::
     let user = me.session_person()?.to_string();
     let ip = me.ip.clone();
     blocking(ws, move |ws| ws.decline(&user, &token, ip)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ── Shortcuts (docs/workspace.md, "Shortcuts"): a signed-in person's own, with their session. ──
+
+async fn shortcuts(State(ws): S, me: Caller) -> crate::Result<Response> {
+    let user = me.session_person()?.to_string();
+    Ok(Json(blocking(ws, move |ws| ws.shortcuts(&user)).await?).into_response())
+}
+
+async fn add_shortcut(State(ws): S, me: Caller, Path((kind, r#ref)): Path<(String, String)>) -> crate::Result<Response> {
+    let user = me.session_person()?.to_string();
+    Ok(Json(blocking(ws, move |ws| ws.add_shortcut(&user, &kind, &r#ref)).await?).into_response())
+}
+
+async fn remove_shortcut(State(ws): S, me: Caller, Path((kind, r#ref)): Path<(String, String)>) -> crate::Result<StatusCode> {
+    let user = me.session_person()?.to_string();
+    blocking(ws, move |ws| ws.remove_shortcut(&user, &kind, &r#ref)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

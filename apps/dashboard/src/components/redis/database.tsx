@@ -38,6 +38,7 @@ import {
   SecretField,
   Stats,
   useCopy,
+  StaleNote,
 } from "../ui";
 import { DataBrowser } from "./data";
 import {
@@ -53,6 +54,7 @@ import {
   useAction,
   type Run,
 } from "./shared";
+import { usePollLoop } from "@/lib/use-poll-loop";
 
 const TABS = ["overview", "data", "replicas", "branches", "restore", "usage", "settings"] as const;
 type Tab = (typeof TABS)[number];
@@ -73,19 +75,7 @@ function useDatabase(id: string) {
     }
   }, []);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
+  usePollLoop(refresh, POLL_MS);
 
   const db = all?.find((d) => d.id === id || d.name === id) ?? null;
   return { info, all, db, offline, refresh };
@@ -120,7 +110,7 @@ export function RedisDatabase({ id }: { id: string }) {
   const crumb = (
     <>
       <ProjectCrumb kind="redis" refId={id} />
-      <Link href="/app/redis" className="text-muted hover:text-fg">
+      <Link href="/dashboard/redis" className="text-muted hover:text-fg">
         Redis
       </Link>{" "}
       <span className="text-subtle">/</span> {db?.name ?? id}
@@ -149,7 +139,7 @@ export function RedisDatabase({ id }: { id: string }) {
           <HorizonMark state="sleep" size={40} />
           <h2 className="text-[15px] font-medium">No Redis database {id}</h2>
           <p className="max-w-md text-[13px] text-muted">It may have been deleted, or the link is wrong.</p>
-          <Link href="/app/redis" className={btn}>
+          <Link href="/dashboard/redis" className={btn}>
             <ArrowLeft className="size-3.5" /> All Redis databases
           </Link>
         </EmptyPanel>
@@ -177,6 +167,7 @@ export function RedisDatabase({ id }: { id: string }) {
         )
       }
     >
+      {offline && <StaleNote onRetry={() => void refresh()} />}
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
           <h1 className="flex items-center gap-3 text-2xl font-semibold tracking-[-0.04em]">
@@ -193,7 +184,7 @@ export function RedisDatabase({ id }: { id: string }) {
                 <span className="flex items-center gap-1 text-[12px] text-subtle">
                   <GitBranch className="size-3.5" /> branch of{" "}
                   {parent ? (
-                    <Link href={`/app/redis/${parent.id}`} className="text-accent hover:underline">
+                    <Link href={`/dashboard/redis/${parent.id}`} className="text-accent hover:underline">
                       {parent.name}
                     </Link>
                   ) : (
@@ -243,7 +234,7 @@ export function RedisDatabase({ id }: { id: string }) {
             db={db}
             busy={busy}
             run={run}
-            onDeleted={() => navigate({ href: "/app/redis" })}
+            onDeleted={() => navigate({ href: "/dashboard/redis" })}
           />
         )}
       </div>
@@ -565,7 +556,7 @@ function BranchesTab({ db, all, busy, run }: { db: RedisDb; all: RedisDb[]; busy
             {children.map((b) => (
               <li key={b.id} className="rise border-b border-line last:border-0">
                 <Link
-                  href={`/app/redis/${b.id}`}
+                  href={`/dashboard/redis/${b.id}`}
                   className="flex items-center gap-3 px-5 py-3 transition hover:bg-panel-2/60"
                 >
                   <RedisStateDot state={b.status.state} />
@@ -590,7 +581,7 @@ function BranchesTab({ db, all, busy, run }: { db: RedisDb; all: RedisDb[]; busy
             e.preventDefault();
             if (!valid) return;
             const b = await run("branch", () => redisApi.branch(db.id, name, mode === "past" ? at : undefined));
-            if (b) navigate({ href: `/app/redis/${b.id}` });
+            if (b) navigate({ href: `/dashboard/redis/${b.id}` });
           }}
         >
           <label className="block space-y-1">

@@ -99,7 +99,7 @@ export function QueueDetail({ vhost, name }: { vhost: string; name: string }) {
   const remove = async () => {
     if (!q || !(await confirmAction(`Delete queue ${q.name}${q.messages ? ` and its ${q.messages.toLocaleString("en-US")} messages` : ""}?`))) return;
     const out = await run("delete", () => qapi.deleteQueue(vhost, name));
-    if (out !== undefined) navigate({ href: `/app/queues/queues?vhost=${encodeURIComponent(vhost)}` });
+    if (out !== undefined) navigate({ href: `/dashboard/queues/queues?vhost=${encodeURIComponent(vhost)}` });
   };
 
   const notFound = poll.error && !q;
@@ -136,7 +136,7 @@ export function QueueDetail({ vhost, name }: { vhost: string; name: string }) {
         )
       }
     >
-      <Link href="/app/queues/queues" className="inline-flex items-center gap-1.5 text-[12px] text-subtle hover:text-fg">
+      <Link href="/dashboard/queues/queues" className="inline-flex items-center gap-1.5 text-[12px] text-subtle hover:text-fg">
         <ArrowLeft {...ICON} className="size-3.5" /> All queues
       </Link>
       {notFound && <ErrorNote error={poll.error} />}
