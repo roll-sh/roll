@@ -1889,3 +1889,23 @@ async fn an_approval_in_search_mode_retries_through_its_run_tool() {
     let said = refused["content"][0]["text"].as_str().unwrap_or_default();
     assert!(said.contains("call access_request_access with"), "{said}");
 }
+
+/// Argument errors say what was wrong: a value of the wrong type says so (quoted only when it's
+/// short and not named like a secret), a missing one is required, and a tool's 404 for an id
+/// points at `roll_find`. All are tool errors the model reads.
+#[tokio::test]
+async fn tool_argument_errors() {
+    let d = Daemon::with_products(vec!["postgres".into(), "workspace".into()]);
+    let text = |r: &Value| r["content"][0]["text"].as_str().unwrap_or_default().to_string();
+    let typed = d.tool(OPERATOR, "workspace_create_project", json!({ "name": 1 })).await;
+    assert_eq!((typed["isError"].as_bool(), typed["structuredContent"]["code"].as_str()), (Some(true), Some("invalid_arguments")), "{typed}");
+    assert!(text(&typed).contains("name must be a string (got a number: 1)"), "{typed}");
+    let missing = d.tool(OPERATOR, "workspace_create_project", json!({})).await;
+    assert!(text(&missing).contains("name is required"), "{missing}");
+    let secret = d.tool(OPERATOR, "access_simulate", json!({ "token": 9_876_543_210u64, "rules": [] })).await;
+    assert!(text(&secret).contains("token must be a string (got a number)") && !text(&secret).contains("9876543210"), "{secret}");
+
+    let gone = d.tool(OPERATOR, "workspace_get_project", json!({ "id": "prj_nope" })).await;
+    assert_eq!((gone["isError"].as_bool(), gone["structuredContent"]["http_status"].as_u64()), (Some(true), Some(404)), "{gone}");
+    assert!(text(&gone).contains("Find it by name with roll_find (query: \"prj_nope\")"), "{gone}");
+}

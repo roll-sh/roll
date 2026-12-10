@@ -3163,7 +3163,15 @@ project, is theirs to make).
   this token can't delete postgres prj_…"). Bad arguments are results too (`isError: true`,
   `invalid_arguments`, saying which, what the tool takes, and the nearest name for a slip:
   "unknown argument \"stauts\" (did you mean \"status\"?)"), so the model can correct them, as
-  the spec asks. A tool the connection doesn't have is one too (`unknown_tool`, naming the nearest
+  the spec asks. A value of the wrong type says so rather than that it's missing: "change must be
+  a string (got a number: 1)", on roll code's own server too (`roll_auth::mcp::check_types`). The
+  value is quoted only when it's a number, a boolean or a short string that doesn't look like a
+  credential, and never for an argument named like a secret (the audit log's rule): "token must be
+  a string (got a number)". roll's own tools take any scalar in a path, a query or a header (`1`
+  for an id is `"1"`), and a JSON document as the JSON itself. A 404 to a tool that took an id (a
+  path parameter, or an argument named `*_id`) adds one line, "Find it by name with roll_find
+  (query: \"prj_nope\")", for a connection that has `roll_find`, the query left out when the id is
+  named like a secret. A tool the connection doesn't have is one too (`unknown_tool`, naming the nearest
   one it has, as `?tools=` does for a name it doesn't know), as the official SDKs answer it and
   SEP-2145 writes down; roll code's own server (`/v1/code/mcp`) answers the same. Only arguments
   that aren't an object are a JSON-RPC error. A refusal's text is what the product said in any of its shapes: `error` as text, search's

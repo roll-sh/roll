@@ -11,9 +11,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The shop: "Place order" posts an order (counted) and says it was placed, at `/orders`; "Check
 /// stock" asks `/stock`, which answers after 8 s, and says what it answered. At `/?poll` it keeps
-/// a long poll open from its load (`/poll` answers after a minute).
-const SHOP: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Shop</title></head><body>
-<h1>Shop</h1><button id="order">Place order</button><button id="stock">Check stock</button><p id="done"></p><p data-testid="error" style="display:none">Out of stock</p>
+/// a long poll open from its load (`/poll` answers after a minute). Its cart link is shown only
+/// at a desktop's width.
+const SHOP: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Shop</title>
+<meta name="viewport" content="width=device-width"><style>@media (max-width: 600px) { .wide { display: none } }</style></head><body>
+<nav class="wide"><a id="cart" href="/">Cart</a></nav><h1>Shop</h1><button id="order">Place order</button><button id="stock">Check stock</button><p id="done"></p><p data-testid="error" style="display:none">Out of stock</p>
 <script>
 document.getElementById("order").onclick = async () => {
   const n = await (await fetch("/order", { method: "POST" })).text();
@@ -178,18 +180,18 @@ async fn an_assertion_that_doesnt_hold_fails_the_flow_at_its_step() {
     assert_eq!(failed(&pages, "flow:missing.1"), (Some(1), Some("click #gone: nothing matched".to_string())));
 }
 
-/// A project at its checkpoint budget (8 flows of 5 checkpoints) has every checkpoint taken in its
-/// flows' run: 40 pages, past the 10 a screenshot run's other pages are cut at.
+/// A flows' run at its page budget (8 flows of 5 checkpoints, its share of a project's) has every
+/// checkpoint taken: 40 pages, past the 10 a screenshot run's other pages are cut at.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_flows_run_takes_every_checkpoint_at_the_limits() {
     if !browser_or_skip() {
         return;
     }
-    use roll_previews::flows::{MAX_CHECKPOINTS, MAX_FLOW_PAGES};
-    let names: Vec<String> = (1..=MAX_FLOW_PAGES / MAX_CHECKPOINTS).map(|n| format!("f{n}")).collect();
+    use roll_previews::flows::{MAX_CHECKPOINTS, RUN_PAGES};
+    let names: Vec<String> = (1..=RUN_PAGES / MAX_CHECKPOINTS).map(|n| format!("f{n}")).collect();
     let flows: Vec<(&str, Vec<FlowStep>)> = names.iter().map(|n| (n.as_str(), std::iter::once(Present("#order".into())).chain(std::iter::repeat_n(Shot, MAX_CHECKPOINTS)).collect())).collect();
     let (pages, _) = replay(&flows).await;
-    assert_eq!(pages.len(), MAX_FLOW_PAGES, "{pages:?}");
+    assert_eq!(pages.len(), RUN_PAGES, "{pages:?}");
     for n in &names {
         for k in 1..=MAX_CHECKPOINTS {
             assert_eq!(failed(&pages, &format!("flow:{n}.{k}")), (None, None));
@@ -283,6 +285,31 @@ async fn a_flow_replays_in_firefox_and_webkit_as_in_chromium() {
     }
 }
 
+/// A flow recorded at a desktop's width replays in WebKit at a phone's size (`webkit-phone`): its
+/// checkpoints are pictures at a phone's width, a step on what's shown there passes, and a click on
+/// what only a desktop's width shows (the shop's cart link, there but hidden) fails at its step,
+/// saying so, never clicked through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flow_at_a_phones_size_fails_where_a_step_needs_a_desktops_width() {
+    if !browsers_or_skip() {
+        return;
+    }
+    let checkout = vec![Click("#order".into()), Text("Order 1 placed".into()), Shot];
+    let cart = vec![Present("#order".into()), Click("#cart".into()), Shot];
+    let (app, _) = shop();
+    let runs: Vec<roll_previews::flows::FlowRun> = [("checkout", checkout), ("cart", cart)].iter().map(|(n, s)| roll_previews::flows::FlowRun::of(n, "/", s)).collect();
+    let pages: Vec<String> = runs.iter().flat_map(|f| f.pages_in(Some("webkit-phone"))).collect();
+    let env = [("BROWSERS", json!(["webkit-phone"]).to_string()), ("PAGES", serde_json::to_string(&pages).unwrap()), ("FLOWS", flows_env(&runs)), ("OUT", "/o/f".to_string())];
+    let out = run_in(app, roll_previews::runtime::BROWSERS_IMAGE, r#"node -e "$ROLL_BROWSERS_JS""#, ("ROLL_BROWSERS_JS", include_str!("../src/browsers.js")), &env).await;
+    let said: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(out.path().join("f.pages.json")).unwrap()).unwrap();
+    assert_eq!(failed(&said, "flow:checkout.1@webkit-phone"), (None, None), "{said:?}");
+    let (at, why) = failed(&said, "flow:cart.1@webkit-phone");
+    assert_eq!(at, Some(2), "{said:?}");
+    assert!(why.as_deref().is_some_and(|w| w.starts_with("click #cart: it isn't shown at a phone's size")), "{why:?}");
+    let (w, _) = image::image_dimensions(out.path().join("f.0.png")).unwrap();
+    assert_eq!(w, 390 * 2, "a phone's width, at twice its density");
+}
+
 /// A kept session's console and error lines never carry what a person typed, nor what a
 /// `[data-roll-mask]` region holds: the page logs a card number typed into a field and a masked
 /// name, as `console.warn`'s argument, inside `console.error`'s words and in an uncaught error,
@@ -334,4 +361,66 @@ document.getElementById("pay").onclick = () => {
     for m in &lines {
         assert!(!m.contains("4242") && !m.contains("Lovelace"), "a line holds what was typed or masked: {m}");
     }
+}
+
+/// A page's own fonts go in its recording by URL, made whole, for roll to keep (once a preview)
+/// instead of as `data:` URLs inside the recorder's budget; another host's that's past that budget
+/// goes by URL too, for roll to keep when the host is one of the preview's. Only the families the
+/// page loaded: a face nothing uses isn't sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pages_own_fonts_are_recorded_by_url() {
+    if !browser_or_skip() {
+        return;
+    }
+    const PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Type</title><script src="/recorder.js"></script>
+<style>@font-face{font-family:Own;src:url(/own.ttf) format("truetype")}@font-face{font-family:Unused;src:url(/unused.ttf)}.own{font-family:Own}.far{font-family:Far}</style>
+<script>document.head.insertAdjacentHTML("beforeend", '<style>@font-face{font-family:Far;src:url(http://localhost:' + location.port + '/far.ttf)}</style>');</script>
+</head><body><p class="own">Own type</p><p class="far">Far type</p>
+<script>
+setTimeout(async () => {
+  const b = window.__rec.take("/");
+  await fetch("/got", { method: "POST", body: b ? await b.text() : "none" });
+}, 4500);
+</script></body></html>"#;
+    const FONT: &[u8] = include_bytes!("../../../apps/dashboard/src/assets/Geist-Regular.ttf");
+    let got = Arc::new(parking_lot::Mutex::new(String::new()));
+    let kept = got.clone();
+    let recorder = format!("window.__rec = ({}\n)(null, false, true);", include_str!("../src/recorder.js"));
+    let font = |cors: bool| {
+        move || async move {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert(axum::http::header::CONTENT_TYPE, "font/ttf".parse().unwrap());
+            if cors {
+                h.insert(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
+            }
+            (h, FONT)
+        }
+    };
+    let app = axum::Router::new()
+        .route("/", axum::routing::get(|| async { axum::response::Html(PAGE) }))
+        .route("/own.ttf", axum::routing::get(font(false)))
+        .route("/unused.ttf", axum::routing::get(font(false)))
+        .route("/far.ttf", axum::routing::get(font(true)))
+        .route(
+            "/recorder.js",
+            axum::routing::get(move || {
+                let js = recorder.clone();
+                async move { ([(axum::http::header::CONTENT_TYPE, "text/javascript")], js) }
+            }),
+        )
+        .route(
+            "/got",
+            axum::routing::post(move |body: String| {
+                let kept = kept.clone();
+                async move { *kept.lock() = body }
+            }),
+        );
+    let tried = json!({ "path": "/", "steps": [{ "wait": 6000 }] });
+    shot(app, &[("TRY", tried.to_string())]).await;
+    let rec = got.lock().clone();
+    let v: serde_json::Value = serde_json::from_str(&rec).unwrap_or_else(|_| panic!("the page sent no recording: {rec}"));
+    let css: String = v["events"][0]["nodes"].as_array().unwrap().iter().filter_map(|n| n["x"].as_str()).filter(|x| x.contains("@font-face")).collect();
+    assert!(css.contains("url(\"http://127.0.0.1:") && css.contains("/own.ttf\")"), "the page's own font by its whole URL: {css}");
+    assert!(css.contains("url(\"http://localhost:") && css.contains("/far.ttf\")"), "another host's past the budget by its URL: {css}");
+    assert!(!css.contains("data:font") && !css.contains("unused.ttf"), "{css}");
 }

@@ -114,13 +114,16 @@ it("tells a change's failed flow from one broken on main", () => {
   expect(lines[5]).toHaveTextContent("checkout flow in Firefox failed at step 1: click #add: nothing matched");
   rerender(<FlowResults branch="main" flows={[{ name: "signup", state: "passed" }]} />);
   expect(screen.queryByRole("list", { name: "Flows" })).toBeNull();
+  // A flow not replayed at this head is said, though it passed: whose result it keeps.
+  rerender(<FlowResults branch="main" flows={[{ name: "signup", engine: "webkit-phone", state: "passed", kept_from: "cs_abcdef123" }]} />);
+  expect(screen.getByRole("listitem")).toHaveTextContent("signup flow in WebKit at a phone's size passed at cs_abcd, not replayed since: nothing its run starts from changed");
 });
 
-/** The list says where each flow runs and how many of the project's 40 checkpoints its flows take;
+/** The list says where each flow runs and how many of the project's 200 checkpoints its flows take;
  * at the budget, the editor refuses a checkpoint more before anything is sent. */
-it("shows each flow's service and refuses a checkpoint past the project's 40", async () => {
+it("shows each flow's service and refuses a checkpoint past the project's 200", async () => {
   const five: PreviewFlow["steps"] = [{ click: "#a" }, "shot", { click: "#b" }, "shot", { click: "#c" }, "shot", { click: "#d" }, "shot", { scroll: 400 }, "shot"];
-  const full = Array.from({ length: 7 }, (_, n) => ({ ...flow, id: `pvf_${n}`, name: `flow-${n}`, to_give: 0, steps: five, from: { preview: "pv_1", service: "admin" } }));
+  const full = Array.from({ length: 39 }, (_, n) => ({ ...flow, id: `pvf_${n}`, name: `flow-${n}`, to_give: 0, steps: five, from: { preview: "pv_1", service: "admin" } }));
   const two: PreviewFlow["steps"] = [{ click: "#a" }, "shot", { click: "#b" }, "shot", { click: "#c" }, { click: "#d" }, { scroll: 400 }];
   const extra = { ...flow, id: "pvf_extra", name: "extra", to_give: 0, steps: two };
   const short = { ...flow, id: "pvf_short", name: "short", to_give: 0, steps: two };
@@ -128,16 +131,31 @@ it("shows each flow's service and refuses a checkpoint past the project's 40", a
   vi.mocked(previewsApi.flow).mockResolvedValue({ flow: short });
   vi.mocked(previewsApi.updateFlow).mockClear();
   render(<Flows projectId="prj_1" />);
-  expect(await screen.findByText("39 of 40 checkpoints")).toBeVisible();
+  expect(await screen.findByText("199 of 200 checkpoints")).toBeVisible();
   expect(screen.getByRole("button", { name: /flow-0/ })).toHaveTextContent("admin:/checkout");
   await userEvent.click(screen.getByRole("button", { name: /short/ }));
-  // One checkpoint more fits; then the project is at its 40 and the next is refused, though the
+  // One checkpoint more fits; then the project is at its 200 and the next is refused, though the
   // flow itself takes 5.
   const boxes = await screen.findAllByRole("checkbox", { name: "checkpoint" });
   await userEvent.click(boxes[2]);
   const unchecked = screen.getAllByRole("checkbox", { name: "checkpoint" }).filter((b) => !(b as HTMLInputElement).checked);
   expect(unchecked).toHaveLength(2);
   expect(unchecked.every((b) => (b as HTMLInputElement).disabled)).toBe(true);
-  expect(screen.getByText(/take 40 checkpoints in all, and its other flows have 37/)).toBeVisible();
+  expect(screen.getByText(/take 200 checkpoints in all, and its other flows have 197/)).toBeVisible();
   expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+});
+
+/** A project holds up to 100 flows: the failing ones come first (the count in the header), and
+ *  past eight a search finds one by its name or page. */
+it("lists failing flows first, and finds a flow among many", async () => {
+  const ran = { preview: "pv_1", head: "cs_abcdef1", at: Date.now(), checkpoints: [] };
+  const many: PreviewFlow[] = Array.from({ length: 10 }, (_, i) => ({ ...flow, id: `pvf_${i}`, name: `flow-${i}`, page: `/page-${i}`, last_run: { ...ran } }));
+  many[7] = { ...many[7], name: "checkout", page: "/cart", last_run: { ...ran, failed: { step: 2, why: "its 20 s were up" } } };
+  vi.mocked(previewsApi.flows).mockResolvedValue({ flows: many, log: [] });
+  render(<Flows projectId="prj_1" />);
+  const rows = await screen.findAllByRole("button", { name: /flow-|checkout/ });
+  expect(rows[0]).toHaveTextContent("checkout");
+  expect(screen.getByText("1 failing")).toBeInTheDocument();
+  await userEvent.type(screen.getByRole("textbox", { name: "Find a flow" }), "page-3");
+  expect(screen.getAllByRole("button", { name: /flow-|checkout/ }).map((b) => b.textContent)).toEqual([expect.stringContaining("flow-3")]);
 });

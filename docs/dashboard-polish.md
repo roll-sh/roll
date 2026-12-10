@@ -756,13 +756,68 @@ An owner's pinned names, latest landings and "Search and filter", a repo's lates
 "Delete database" / "Delete stream" were small at desktop widths (fixed only for phones, or never);
 they're 24 px at every width. The canvas at 768 is a board scaled to fit: its sizes are its zoom's.
 
+## Links to things that are gone (#2271)
+
+Fourteen links to things that don't exist. Redis, NoSQL, search, a bucket, a project and a
+service name what's missing and link back; unknown routes and the public pages are a 404 with a
+way home. A link to a stream that isn't there silently showed another stream: it says so now
+(`missingStream`, tested). A missing token showed the API's "no token tok_…": the access pages'
+`usePoll` notes a 404 (`missing`), and the page says what may have happened. Left: change #999
+gets the general public 404, as GitHub's missing pull request does.
+
+## A hundred flows (#2275)
+
+Previews raised a project's flows from 20 to 100. The Flows list puts failing flows first (in any
+browser), then flaky ones, counts the failing in its header, and past eight has a search by name,
+page or service (`shownFlows`, tested).
+
+## Lists that grow (#2277)
+
+Previews, sessions and a bucket's objects had a search, and notes have their All open and
+Unanswered tabs. A project's members had nothing, and a repo's issues only state tabs: past eight,
+both have a search now (handle or address; title, number or label, on the list and the writers'
+board). `lib/find.ts` (`found`, `FIND_FROM`) is shared with the flows'.
+
+## ⌘K reaches everything (#2279)
+
+Typed in ⌘K: billing, invite, flows, tokens, organisation, notifications, alerts, passkey,
+sessions and spend limit found nothing (only the ask suggestions). `lib/jump.ts` has Billing,
+Invites, New organisation and a project's Notifications (`?settings=services`) now, and an `also`
+field of other words a page is found by ("tokens" for MCP and access, "passkeys" for Account,
+"flows" for a project's Previews), matched but not shown; a page's own name still ranks first.
+
+## ⌘K kept in step (#2281)
+
+`conventions.test.ts` fails on an app route without a parameter that is neither one of `lib/jump.ts`'s
+`PAGES` (exported now) nor in its `NOT_IN_PALETTE` with a reason. On main's pages it listed 16:
+People, Chat identities, Connect a machine, Shared threads, Storage's IAM, accounts and API, and
+the queues' pages, which are ⌘K places now. Left out with why: pages only a link opens (an alert's
+Acknowledge, a preview's note and visit, Deploy to roll, storage's IAM sign-in) and the bots'
+pages (`botJumps`).
+
+## Every tab names what's open (#2283)
+
+Thirty-two pages' titles after their data loads. A project's secrets said "Secrets" without the
+project ("Secrets · shop" now, as its other tabs), Home said "Dashboard" beside its Home heading
+("Home"), and a repo's `/commits` was a 404 (it goes to the default branch's history now, as
+GitHub's does). Every app and repo route sets a title in its `head`, so no rule is needed. iPhone
+safe areas need nothing either: without `viewport-fit=cover` iOS keeps the page inside them.
+
+## Reduced motion, everywhere: honoured
+
+Fifteen pages and five popups with reduced motion on (`/tmp/polish-tour/motion.mjs`,
+`motion-pop.mjs`): no `requestAnimationFrame` loop anywhere (the canvases draw a still frame), and
+the only running animations are `scroll-fade-x` (a scroll-driven fade, no duration) and the New
+project sheet's 150 ms colour fades on its fields (colour, not movement). Nothing to change.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Links to things that are gone.** A deleted Redis, a project, a service, a search cluster, a
-   change #999, a repo or owner that doesn't exist, a token: each page's not-found, with a way back
-   (Vercel's and Linear's), on a desktop and a phone.
+1. **Home says what needs you.** Linear's Inbox gathers what waits on a person; here it's spread
+   out: open alerts in a project's settings, access approvals in the header, unanswered preview
+   notes, bots waiting. Home gets one line each (a count and where to go), only when there is one,
+   from calls it can afford.
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.

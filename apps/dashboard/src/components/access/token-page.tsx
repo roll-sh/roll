@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { accessApi, auditWho, describeRule, productName, proposedRule, RISKY, statusOf, type AgentSees, type Approval, type AuditEvent, type Grant, type Tightened } from "@/lib/access-api";
 import { Link } from "../link";
 import { useResourceNames } from "./use-names";
-import { btn, Connecting, ErrorNote, Panel, primary } from "../ui";
+import { btn, Connecting, EmptyPanel, ErrorNote, Panel, primary } from "../ui";
 import { ClientDiff } from "./client-change";
 import { GrantRow } from "./overview";
 import { AccessShell, relative } from "./shell";
@@ -40,7 +40,7 @@ function ClientChanged({ g, change, approvals }: { g: Grant; change: NonNullable
 }
 
 function Token({ id }: { id: string }) {
-  const { data: g, error, refresh } = usePoll(() => accessApi.token(id), 10_000);
+  const { data: g, error, missing, refresh } = usePoll(() => accessApi.token(id), 10_000);
   const { data: events } = usePoll(() => accessApi.audit({ grant: id, limit: 30 }), 15_000);
   const { data: approvals } = usePoll(() => accessApi.approvals(undefined, id), 15_000);
   const { data: networks } = usePoll(() => accessApi.networks(id), 30_000);
@@ -55,7 +55,18 @@ function Token({ id }: { id: string }) {
         </Link>
         {g && error && <ErrorNote error={`Couldn't refresh this token (${error}): what's below may be out of date.`} />}
         {!g ? (
-          error ? <ErrorNote error={error} /> : <Connecting />
+          missing ? (
+            <EmptyPanel>
+              <h2 className="text-[15px] font-medium">
+                No token <span className="font-mono">{id}</span>
+              </h2>
+              <p className="max-w-md text-[13px] text-muted">It may have been revoked and removed, or the link is wrong.</p>
+            </EmptyPanel>
+          ) : error ? (
+            <ErrorNote error={error} />
+          ) : (
+            <Connecting />
+          )
         ) : (
           <>
             {statusOf(g) !== "active" && (

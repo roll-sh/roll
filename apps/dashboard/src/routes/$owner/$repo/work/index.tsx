@@ -8,7 +8,9 @@ import type { WorkItem } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
 import { ago } from "@/lib/time";
 import { canChange, useViewer } from "@/lib/viewer";
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useState } from "react";
+import { FIND_FROM, found } from "@/lib/find";
+import { input } from "@/components/ui";
 
 const FILTERS = [
   { key: "active", label: "Active", match: (w: WorkItem) => w.state === "open" || w.state === "claimed" || w.state === "review" },
@@ -55,9 +57,11 @@ function WorkList() {
   const { state } = Route.useSearch();
   const { items, now } = Route.useLoaderData();
   const filter = FILTERS.find((f) => f.key === state) ?? FILTERS[0];
+  const [find, setFind] = useState("");
   const order: Record<WorkItem["state"], number> = { claimed: 0, review: 1, open: 2, done: 3, closed: 4 };
   const shown = items
     .filter(filter.match)
+    .filter((w) => found(find, w.title, `#${w.number}`, ...w.labels))
     .sort((a, b) => order[a.state] - order[b.state] || a.priority - b.priority || b.updated_at - a.updated_at);
 
   return (
@@ -79,6 +83,9 @@ function WorkList() {
           Agents claim issues with <span className="font-mono">POST …/work/claim</span>.
         </p>
       </nav>
+      {items.length > FIND_FROM && (
+        <input value={find} onChange={(e) => setFind(e.target.value)} placeholder="Find an issue by its title, number or label" aria-label="Find an issue" spellCheck={false} className={`${input} w-full max-w-sm`} />
+      )}
       {shown.length === 0 ? (
         <p className="rounded-xl border border-line bg-panel px-5 py-12 text-center text-[13px] text-subtle">Nothing here.</p>
       ) : (

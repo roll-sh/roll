@@ -140,7 +140,7 @@ impl Engine {
     /// `path`'s status there: 0 when nothing answered (refused, timed out); `None` where the
     /// backend can't read it (no page).
     async fn status_of(&self, preview: &str, service: &str, url: &str, access: Option<&str>, path: &str) -> Option<u16> {
-        self.apps.fetch(preview, service, url, access, path, false).await.map(|f| f.map(|f| f.status)).unwrap_or(Some(0))
+        self.apps.fetch(preview, service, url, access, path, false, crate::ports::FETCH_MAX).await.map(|f| f.map(|f| f.status)).unwrap_or(Some(0))
     }
 }
 
