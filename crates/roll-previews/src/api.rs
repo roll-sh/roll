@@ -88,9 +88,12 @@ pub fn router(engine: Arc<Engine>) -> Router {
                 .route("/v1/previews/{id}/try/{run}/screenshot", get(try_screenshot))
                 // A page read through roll (roll MCP's `previews_fetch`): its services are here.
                 .route("/v1/previews/{id}/fetch", get(fetch_page))
-                // A session replay's pictures, read through roll as a page is.
+                // A session replay's pictures and fonts, as roll kept them (or read through roll as
+                // a page is).
                 .route("/v1/previews/{id}/notes/{note}/recording/pictures/{n}", get(note_picture))
+                .route("/v1/previews/{id}/notes/{note}/recording/fonts/{n}", get(note_font))
                 .route("/v1/previews/{id}/sessions/{session}/pictures/{n}", get(session_picture))
+                .route("/v1/previews/{id}/sessions/{session}/fonts/{n}", get(session_font))
                 // A preview's spans, kept on its holder: the intake (its token the credential) and the reads.
                 .route("/v1/previews/{id}/otlp/{token}/v1/traces", post(otlp_traces).layer(axum::extract::DefaultBodyLimit::max(8 << 20)))
                 .route("/v1/previews/{id}/traces", get(traces))
@@ -994,13 +997,31 @@ async fn session_recording(AxState(e): S, Path((id, session)): Path<(String, Str
 /// One picture a kept session's replay shows from its page's own origin, as a note's
 /// ([`note_picture`]).
 async fn session_picture(AxState(e): S, Path((id, session, n)): Path<(String, String, String)>) -> crate::Result<Response> {
+    session_asset(e, id, session, crate::recording::assets::Kind::Picture, n).await
+}
+
+/// One font a kept session's replay loads from the preview's own hosts, as a note's
+/// ([`note_font`]).
+async fn session_font(AxState(e): S, Path((id, session, n)): Path<(String, String, String)>) -> crate::Result<Response> {
+    session_asset(e, id, session, crate::recording::assets::Kind::Font, n).await
+}
+
+async fn session_asset(e: Arc<crate::Engine>, id: String, session: String, kind: crate::recording::assets::Kind, n: String) -> crate::Result<Response> {
     check_id(&id)?;
-    let n = n.parse::<usize>().ok().filter(|n| *n < crate::recording::MAX_PICTURES);
-    let (Some(n), true) = (n, session_id_ok(&session)) else {
-        return Err(Error::NotFound("that replay shows no such picture".into()));
+    let (Some(n), true) = (asset_n(kind, &n), session_id_ok(&session)) else {
+        return Err(Error::NotFound("that replay shows no such picture or font".into()));
     };
-    let (kind, bytes) = e.session_picture(&id, &session, n).await?;
-    Ok(picture_response(&e, &id, kind, bytes))
+    let (t, bytes) = e.session_asset(&id, &session, kind, n).await?;
+    Ok(picture_response(&e, &id, t, bytes))
+}
+
+/// The `n` of a replay's picture or font: within its list's most.
+fn asset_n(kind: crate::recording::assets::Kind, n: &str) -> Option<usize> {
+    let most = match kind {
+        crate::recording::assets::Kind::Picture => crate::recording::MAX_PICTURES,
+        crate::recording::assets::Kind::Font => crate::recording::assets::MAX_FONTS,
+    };
+    n.parse::<usize>().ok().filter(|n| *n < most)
 }
 
 /// A draft's token as links carry it (`rdr_…`).
@@ -1076,17 +1097,27 @@ async fn note_recording(AxState(e): S, Path((id, note)): Path<(String, String)>)
 /// host answers the player's frame nothing. Only an image, never cached, and never anything a
 /// browser opening this address would run (its own policy, a sandbox).
 async fn note_picture(AxState(e): S, Path((id, note, n)): Path<(String, String, String)>) -> crate::Result<Response> {
-    check_id(&id)?;
-    let n = n.parse::<usize>().ok().filter(|n| *n < crate::recording::MAX_PICTURES);
-    let (Some(n), true) = (n, crate::store::note_id_ok(&note)) else {
-        return Err(Error::NotFound("that replay shows no such picture".into()));
-    };
-    let (kind, bytes) = e.note_picture(&id, &note, n).await?;
-    Ok(picture_response(&e, &id, kind, bytes))
+    note_asset(e, id, note, crate::recording::assets::Kind::Picture, n).await
 }
 
-/// A replay's picture as the player gets it: only an image, never cached, and nothing a browser
-/// opening its address would run (its own policy, a sandbox). Outside on a fork's preview.
+/// One font a note's session replay loads from the preview's own hosts (the `n`th of its
+/// `fonts`), for the player, which makes a `data:` URL of it, as of a picture ([`note_picture`]).
+async fn note_font(AxState(e): S, Path((id, note, n)): Path<(String, String, String)>) -> crate::Result<Response> {
+    note_asset(e, id, note, crate::recording::assets::Kind::Font, n).await
+}
+
+async fn note_asset(e: Arc<crate::Engine>, id: String, note: String, kind: crate::recording::assets::Kind, n: String) -> crate::Result<Response> {
+    check_id(&id)?;
+    let (Some(n), true) = (asset_n(kind, &n), crate::store::note_id_ok(&note)) else {
+        return Err(Error::NotFound("that replay shows no such picture or font".into()));
+    };
+    let (t, bytes) = e.note_asset(&id, &note, kind, n).await?;
+    Ok(picture_response(&e, &id, t, bytes))
+}
+
+/// A replay's picture or font as the player gets it: only an image or a font, never cached, and
+/// nothing a browser opening its address would run (its own policy, a sandbox). Outside on a
+/// fork's preview.
 fn picture_response(e: &crate::Engine, id: &str, kind: String, bytes: Vec<u8>) -> Response {
     let resp = (
         [

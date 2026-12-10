@@ -1831,9 +1831,10 @@ impl Runtime {
     }
 
     /// `method` `path` (with `body`) to the service through its proxy, as roll reads a page: its
-    /// status, the headers worth seeing, and its body up to [`crate::ports::FETCH_MAX`].
-    async fn ask(self: &Arc<Self>, preview: &str, service: &str, method: axum::http::Method, path: &str, content_type: Option<&str>, body: Vec<u8>) -> anyhow::Result<crate::ports::Fetched> {
-        Ok(read_answer(self.asked(preview, service, crate::ports::Ask { method: method.as_str(), path, content_type, body, session: None }).await?).await)
+    /// status, the headers worth seeing, and its body up to `most` bytes.
+    #[allow(clippy::too_many_arguments)]
+    async fn ask(self: &Arc<Self>, preview: &str, service: &str, method: axum::http::Method, path: &str, content_type: Option<&str>, body: Vec<u8>, most: usize) -> anyhow::Result<crate::ports::Fetched> {
+        Ok(read_answer(self.asked(preview, service, crate::ports::Ask { method: method.as_str(), path, content_type, body, session: None }).await?, most).await)
     }
 
     /// [`Self::ask`]'s request sent, with its session (a replay's sign-in's, only ever to a
@@ -2513,7 +2514,7 @@ fn browser_story_shots(out: &str, ids: &[&String], browsers: &[&String]) -> Vec<
     shots
 }
 
-const SHOT_OUTPUT_MAX: usize = BODIES_LINE_MAX + (crate::flows::MAX_FLOW_PAGES + 2) * SCREENSHOT_MAX * 4 / 3 + 2 * SHOT_REPORT_MAX + crate::flows::MAX_FLOW_PAGES * PAGE_SAID_MAX + crate::store::CROPS_PER_RUN * crate::store::CROP_MAX * 4 / 3 + (64 << 10);
+const SHOT_OUTPUT_MAX: usize = BODIES_LINE_MAX + (crate::flows::RUN_PAGES + 2) * SCREENSHOT_MAX * 4 / 3 + 2 * SHOT_REPORT_MAX + crate::flows::RUN_PAGES * PAGE_SAID_MAX + crate::store::CROPS_PER_RUN * crate::store::CROP_MAX * 4 / 3 + (64 << 10);
 /// What a run may say of one of its other pages (`pages.json`): its words (40,000 characters,
 /// escaped), its checks and its step, with room to spare.
 const PAGE_SAID_MAX: usize = 320 << 10;
@@ -3012,14 +3013,14 @@ impl Apps for Runtime {
         Ok(true)
     }
 
-    async fn fetch(&self, preview: &str, service: &str, _url: &str, _access: Option<&str>, path: &str, head: bool) -> anyhow::Result<Option<crate::ports::Fetched>> {
+    async fn fetch(&self, preview: &str, service: &str, _url: &str, _access: Option<&str>, path: &str, head: bool, most: usize) -> anyhow::Result<Option<crate::ports::Fetched>> {
         let me = self.me.upgrade().ok_or_else(|| anyhow::anyhow!("the preview runtime is stopping"))?;
-        Ok(Some(me.ask(preview, service, if head { axum::http::Method::HEAD } else { axum::http::Method::GET }, path, None, Vec::new()).await?))
+        Ok(Some(me.ask(preview, service, if head { axum::http::Method::HEAD } else { axum::http::Method::GET }, path, None, Vec::new(), most).await?))
     }
 
     async fn send(&self, preview: &str, service: &str, ask: crate::ports::Ask<'_>) -> anyhow::Result<Option<crate::ports::Fetched>> {
         let me = self.me.upgrade().ok_or_else(|| anyhow::anyhow!("the preview runtime is stopping"))?;
-        Ok(Some(read_answer(me.asked(preview, service, ask).await?).await))
+        Ok(Some(read_answer(me.asked(preview, service, ask).await?, crate::ports::FETCH_MAX).await))
     }
 
     async fn sign_in(&self, preview: &str, service: &str, method: &str, path: &str, body: Vec<u8>) -> anyhow::Result<Option<crate::ports::SignInAnswer>> {
@@ -3031,7 +3032,7 @@ impl Apps for Runtime {
         let text = |v: &HeaderValue| v.to_str().ok().filter(|s| s.len() <= SIGN_IN_HEADER_MAX).map(str::to_string);
         let set_cookies = resp.headers().get_all(header::SET_COOKIE).iter().filter_map(text).take(SIGN_IN_COOKIES).collect();
         let authorization = resp.headers().get(header::AUTHORIZATION).and_then(text);
-        let read = read_answer(resp).await;
+        let read = read_answer(resp, crate::ports::FETCH_MAX).await;
         Ok(Some(crate::ports::SignInAnswer { status: read.status, set_cookies, authorization, body: if read.truncated { Vec::new() } else { read.body } }))
     }
 
@@ -3294,6 +3295,8 @@ impl Runtime {
         let state_pages = pages.iter().filter(|p| crate::settings::state_entry(p).is_some() || crate::flows::flow_entry(p).is_some()).count() as u64;
         // A crop loads its page again: about 15 s each.
         let within = Duration::from_secs(90 + 30 * pages.len() as u64 + 25 * state_pages + 15 * crops.len() as u64 + if endpoints.is_empty() { 0 } else { 25 });
+        // A flows' run ends by its screenshot run's flows' time too.
+        let within = opts.within_ms.map_or(within, |ms| within.min(Duration::from_millis(ms)));
         let chromium = std::time::Instant::now();
         // The other browsers the project asked for, in a run of their own alongside Chromium's (a
         // container each in the service's network): the slot is held for the longer, not both.
@@ -3537,7 +3540,7 @@ impl Runtime {
     /// browsers' run is, signed in first as Chromium's is. Under the same page budget and time
     /// as Chromium's flows' run, and read back the same way (`page_shots`).
     async fn flows_in_engine(&self, name: &str, port: u16, opts: &crate::ports::ShotOptions, engine: &str) -> anyhow::Result<crate::ports::Shot> {
-        anyhow::ensure!(crate::flows::FLOW_BROWSERS.contains(&engine), "flows replay in Chromium, Firefox and WebKit only");
+        anyhow::ensure!(crate::flows::FLOW_BROWSERS.contains(&engine), "flows replay in Chromium, Firefox and WebKit (at a desktop's or a phone's size) only");
         self.browsers_image().await?;
         let (asked, cut) = shot_pages(opts);
         let pages: Vec<&String> = asked.into_iter().filter(|p| crate::flows::flow_key(p).is_some_and(|f| f.engine == Some(engine))).collect();
@@ -3564,6 +3567,7 @@ impl Runtime {
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
         // As long as Chromium's flows' run may take for as many checkpoints.
         let within = Duration::from_secs(90 + 55 * pages.len() as u64);
+        let within = opts.within_ms.map_or(within, |ms| within.min(Duration::from_millis(ms)));
         let max = said_max(opts) + pages.len() * (SCREENSHOT_MAX * 4 / 3 + 1) + BODIES_LINE_MAX + 4096;
         let started = std::time::Instant::now();
         let out = match tokio::time::timeout(within, docker_with_input(&argv, login_line(opts)?, max)).await {
@@ -3975,10 +3979,10 @@ fn flows_env(opts: &crate::ports::ShotOptions) -> std::collections::BTreeMap<&st
 }
 
 /// How many pages a screenshot run takes: 10 (`settings::MAX_PAGES`), or a flows' run's every
-/// checkpoint (`flows::MAX_FLOW_PAGES`: a project's flows at their limits, none ever cut).
+/// checkpoint (`flows::RUN_PAGES`: its share of a project's flows, none ever cut).
 /// `shot.js` takes the same.
 pub fn pages_budget(opts: &crate::ports::ShotOptions) -> usize {
-    if opts.pages_only { crate::flows::MAX_FLOW_PAGES } else { crate::settings::MAX_PAGES }
+    if opts.pages_only { crate::flows::RUN_PAGES } else { crate::settings::MAX_PAGES }
 }
 
 /// The pages a screenshot run takes of those `opts` asks for (the ones roll checks), and those
@@ -4356,8 +4360,8 @@ fn replay_run(service: &str) -> bool {
 }
 
 /// A service's answer as roll reads a page: its status, the headers worth seeing, and its body
-/// up to [`crate::ports::FETCH_MAX`].
-async fn read_answer(resp: Response) -> crate::ports::Fetched {
+/// up to `most` bytes.
+async fn read_answer(resp: Response, most: usize) -> crate::ports::Fetched {
     let status = resp.status().as_u16();
     const SHOWN: [&str; 4] = ["content-type", "location", "cache-control", "content-length"];
     let headers = SHOWN.iter().filter_map(|h| resp.headers().get(*h).and_then(|v| v.to_str().ok()).map(|v| (h.to_string(), v.chars().take(500).collect()))).collect();
@@ -4366,7 +4370,7 @@ async fn read_answer(resp: Response) -> crate::ports::Fetched {
     let mut stream = resp.into_body().into_data_stream();
     while let Some(chunk) = stream.next().await {
         let Ok(chunk) = chunk else { break };
-        let room = crate::ports::FETCH_MAX - body.len();
+        let room = most - body.len();
         if chunk.len() > room {
             body.extend_from_slice(&chunk[..room]);
             truncated = true;
@@ -5118,10 +5122,10 @@ mod tests {
             }
         });
         // Link access (the default): a visitor without the token gets a 401; roll reads the page.
-        let page = rt.fetch(&row.id, "web", "", None, "/cart", false).await.unwrap().unwrap();
+        let page = rt.fetch(&row.id, "web", "", None, "/cart", false, crate::ports::FETCH_MAX).await.unwrap().unwrap();
         assert_eq!((page.status, String::from_utf8_lossy(&page.body).to_string(), page.truncated), (200, "<h1>Cart</h1>".to_string(), false));
         assert!(page.headers.iter().any(|(k, v)| k == "content-type" && v == "text/html") && !page.headers.iter().any(|(k, _)| k == "set-cookie"), "{:?}", page.headers);
-        let big = rt.fetch(&row.id, "web", "", None, "/big", false).await.unwrap().unwrap();
+        let big = rt.fetch(&row.id, "web", "", None, "/big", false, crate::ports::FETCH_MAX).await.unwrap().unwrap();
         assert_eq!((big.body.len(), big.truncated), (crate::ports::FETCH_MAX, true));
     }
 
