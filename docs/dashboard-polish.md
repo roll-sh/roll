@@ -826,14 +826,27 @@ It makes two quiet GETs per project, and only for projects with a service. Home 
 920 KiB. Access approvals and bots stay where they already show on every page: the header and the
 sidebar. Driven on the e2e rolld with a real log alert firing.
 
+## What needs you, from every page (#2288)
+
+The sidebar's project rows now say what waits in each project, as Linear's sidebar counts the
+Inbox and Vercel marks a failed project:
+
+- "1 alert open" (danger) comes before agents at work.
+- "1 preview needs you" (accent) comes after them.
+
+Home's pills read the same store (`lib/home-waiting.ts`). It asks once a minute while the tab is
+visible, when the tab comes back, and right after an acknowledge from any of the three places
+that make one. Driven on the e2e rolld: a log alert showed on `/app/databases`, and Acknowledge on
+the service page turned the row to its preview without a reload.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **What needs you, from every page.** Home's pills are seen only on Home. Linear's sidebar
-   gives the Inbox a count, and Vercel marks a project whose deployment failed. The sidebar's
-   project rows get a mark for an open alert or a preview that needs someone. It uses the same
-   calls as Home, refreshed while the tab is visible and never more than once a minute.
+1. **A new alert reaches you in the background.** The header's approvals notify the browser
+   when one arrives while the tab is hidden (once allowed). An alert that opens while the
+   dashboard sits in another tab says nothing until someone looks. The store already asks once a
+   minute; a new alert nobody acknowledged gets the same notification, which opens its service.
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
