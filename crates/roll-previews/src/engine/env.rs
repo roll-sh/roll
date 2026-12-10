@@ -41,7 +41,7 @@ impl EnvSource for Engine {
             // Main's revision, or the preview's own, on a copy of its data (main_on_change.rs,
             // replay.rs), trusted only; a fork's flows at the head a writer approved (checked
             // above), on a copy of its own data (engine/flows.rs).
-            Some(tag) if crate::on_a_copy(tag) && (r.trusted || tag == crate::FLOWS_RUN) => {
+            Some(tag) if crate::on_a_copy(tag) && (r.trusted || crate::is_flows_run(tag)) => {
                 let host = self.store.service_host(preview, service)?.ok_or_else(|| anyhow::anyhow!("no service {name}"))?;
                 (main_run.as_ref().map(|(rev, _)| rev.clone()).unwrap_or_default(), host, svc.url.clone())
             }

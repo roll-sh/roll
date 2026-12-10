@@ -1293,6 +1293,10 @@ pub struct PageCheck {
     /// merge base): never under review for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_none: Option<String>,
+    /// A flow's checkpoint not replayed at the screenshot's head (docs/previews.md, "The flows a
+    /// change touches"): the head it was taken at, whose result it keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_from: Option<String>,
 }
 
 /// What a page's session found besides its picture: the first page's checks, for another page.
@@ -2039,17 +2043,28 @@ pub struct Activity {
 /// migrated data; `replay-<change's preview>`: replayed writes; [`FLOWS_RUN`]: the project's
 /// flows), not an earlier push.
 pub fn on_a_copy(tag: &str) -> bool {
-    tag == "main" || tag == FLOWS_RUN || shut_in(tag)
+    tag == "main" || shut_in(tag)
 }
 
-/// The tag of the first service's run on a copy of the preview's data that a screenshot run's
-/// flows replay in (`web@flows`; docs/previews.md, "On a copy of its data").
+/// The tag of the run on a copy of the preview's data that a screenshot run's flows replay in
+/// (`web@flows`; docs/previews.md, "On a copy of its data"): its first share's.
 pub const FLOWS_RUN: &str = "flows";
+
+/// The tag of a preview's `n`th flows' run ([`crate::flows::run_index`]: 0 on, `flows`, then
+/// `flows-2` on), each on copies of its own, side by side.
+pub fn flows_run(n: usize) -> String {
+    if n == 0 { FLOWS_RUN.to_string() } else { format!("{FLOWS_RUN}-{}", n + 1) }
+}
+
+/// Whether `tag` is a flows' run's ([`flows_run`]).
+pub fn is_flows_run(tag: &str) -> bool {
+    tag == FLOWS_RUN || tag.strip_prefix("flows-").and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| (2..=crate::flows::RUN_TAGS).contains(&n) && tag == flows_run(n - 1))
+}
 
 /// Whether a run on a copy (`web@<tag>`) reaches nothing a write could act on outside its copy: a
 /// replay's and the flows' (no egress, no crons, mail caught, none of the services' URLs).
 pub fn shut_in(tag: &str) -> bool {
-    tag == FLOWS_RUN || tag.starts_with("replay-")
+    is_flows_run(tag) || tag.starts_with("replay-")
 }
 
 /// The name every branch of a preview has (on its parent): the idempotency key of branching.

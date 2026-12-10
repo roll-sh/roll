@@ -45,7 +45,7 @@ function Pin({ repo: r, owner }: { repo: Repo; owner: string }) {
     <li className="flex min-h-[132px] min-w-0 flex-col rounded-xl border border-line bg-panel px-5 pt-[18px] pb-4 transition-colors duration-150 hover:border-line-2">
       <p className="flex min-w-0 items-center gap-2.5">
         <BookMarked className="size-[15px] shrink-0 text-subtle" strokeWidth={1.5} />
-        <RepoLink full={r.full_name} block className="text-[15px] font-semibold tracking-[-0.02em]">
+        <RepoLink full={r.full_name} block className="text-[15px] leading-6 font-semibold tracking-[-0.02em]">
           {r.owner.toLowerCase() !== owner.toLowerCase() && <span className="font-normal text-muted">{r.owner}/</span>}
           {r.name}
         </RepoLink>

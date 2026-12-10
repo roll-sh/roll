@@ -10,9 +10,12 @@
 //! it sent as untrusted data all the same (a page's code shares the recorder's realm, and a
 //! fork's preview's code is a stranger's): parsed by shape, bounded by the bytes present, masked
 //! again by the same rules, and with everything active left out, before it's kept: its CSS too
-//! ([`css`]), which the recorder inlines with its fonts so a replay loads no stylesheet. The
-//! player (`apps/dashboard/src/lib/preview-recording.ts`) trusts neither.
+//! ([`css`]), which the recorder inlines so a replay loads no stylesheet, with the fonts it
+//! could read from other hosts. The pictures and fonts it shows from the preview's own hosts
+//! are listed here and kept by roll, once a preview each ([`assets`]). The player
+//! (`apps/dashboard/src/lib/preview-recording.ts`) trusts neither.
 
+pub mod assets;
 mod css;
 
 use serde::{Deserialize, Serialize};
@@ -98,11 +101,17 @@ pub struct Recording {
     at: u64,
     events: Vec<Event>,
     /// The pictures it shows from its page's own origin, outside a masked region, as roll lists
-    /// them when it keeps it ([`clean`]; never the page's to say): what roll serves its player
-    /// (`GET …/notes/{note}/recording/pictures/{n}`), by their place here, so a private
-    /// preview's replay shows them.
-    #[serde(default, skip_deserializing, skip_serializing_if = "Vec::is_empty")]
+    /// them when it keeps it ([`clean`] makes the list whatever the page sent: never the page's to
+    /// say): what roll serves its player (`GET …/notes/{note}/recording/pictures/{n}`), by their
+    /// place here, so a private preview's replay shows them. Read back as kept ([`for_note`],
+    /// [`session_log`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pictures: Vec<String>,
+    /// The fonts its `@font-face` rules load from the preview's own hosts (its page's origin and
+    /// its other services'), listed and served as its pictures are
+    /// (`GET …/notes/{note}/recording/fonts/{n}`), [`assets::MAX_FONTS`] at most.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fonts: Vec<String>,
 }
 
 /// The keys a recording names for a flow to press (`{k: "key"}`).
@@ -135,11 +144,24 @@ pub fn selector_ok(sel: &str) -> bool {
     !sel.is_empty() && sel.len() <= 200 && steps.len() <= 8 && steps.iter().all(|p| step(p))
 }
 
-/// A kept recording's pictures, read without the rest of it.
+/// A kept recording's pictures and fonts, read without the rest of it.
 #[derive(Deserialize)]
-pub struct Pictures {
+pub struct Assets {
     #[serde(default)]
     pub pictures: Vec<String>,
+    #[serde(default)]
+    pub fonts: Vec<String>,
+}
+
+impl Assets {
+    /// The `n`th URL of `kind`'s list.
+    pub fn nth(&self, kind: assets::Kind, n: usize) -> Option<&str> {
+        match kind {
+            assets::Kind::Picture => self.pictures.get(n),
+            assets::Kind::Font => self.fonts.get(n),
+        }
+        .map(String::as_str)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -361,10 +383,11 @@ fn attr(name: &str, value: &str, of: &Known) -> Option<String> {
     Some(value.to_string())
 }
 
-/// A text node's text as it's kept, by what it's under: CSS cleaned, a masked region's masked.
-fn text_of(under: &Known, text: &str) -> String {
+/// A text node's text as it's kept, by what it's under: CSS cleaned (its fonts by URL only from
+/// `hosts`), a masked region's masked.
+fn text_of(under: &Known, text: &str, hosts: &[String]) -> String {
     if under.css {
-        css::sheet(text)
+        css::sheet(text, hosts)
     } else if under.masked {
         mask(text)
     } else {
@@ -383,8 +406,9 @@ fn copies_of(known: &HashMap<u32, Known>, id: u32) -> usize {
     known.get(&id).map_or(0, |k| k.copies)
 }
 
-/// Reads one node in: what's kept of it (`None`: left out, with everything under it).
-fn node(mut n: Node, known: &mut HashMap<u32, Known>, kept: &mut Kept) -> Option<Node> {
+/// Reads one node in: what's kept of it (`None`: left out, with everything under it). `hosts`:
+/// the preview's origins, the only ones a `<style>` keeps a font from by URL.
+fn node(mut n: Node, known: &mut HashMap<u32, Known>, kept: &mut Kept, hosts: &[String]) -> Option<Node> {
     // The document itself has no state; any other parent must be an element or a shadow root
     // that was kept.
     let parent = if n.p == 0 { Known::default() } else { known.get(&n.p).copied().filter(|p| !p.text)? };
@@ -411,7 +435,7 @@ fn node(mut n: Node, known: &mut HashMap<u32, Known>, kept: &mut Kept) -> Option
         if parent.field == Field::Textarea {
             return None;
         }
-        let text = text_of(&parent, &text);
+        let text = text_of(&parent, &text, hosts);
         if parent.css && !copy_text(known, kept, n.p, text.len(), 0) {
             return None;
         }
@@ -476,13 +500,31 @@ struct Listed {
     origin: String,
     base: Option<url::Url>,
     list: Vec<String>,
+    /// The preview's origins (the page's first): where a font is listed from.
+    hosts: Vec<String>,
+    fonts: Vec<String>,
 }
 
 impl Listed {
-    fn new(origin: Option<&str>, path: &str) -> Listed {
+    fn new(origin: Option<&str>, others: &[String], path: &str) -> Listed {
         let origin = origin.and_then(|o| url::Url::parse(o).ok()).filter(|o| matches!(o.scheme(), "http" | "https"));
         let base = origin.as_ref().and_then(|o| o.join(path).ok());
-        Listed { origin: origin.map(|o| o.origin().ascii_serialization()).unwrap_or_default(), base, list: Vec::new() }
+        let origin = origin.map(|o| o.origin().ascii_serialization()).unwrap_or_default();
+        let mut hosts: Vec<String> = Vec::new();
+        for h in std::iter::once(&origin).chain(others).filter(|h| !h.is_empty()) {
+            if !hosts.contains(h) {
+                hosts.push(h.clone());
+            }
+        }
+        Listed { origin, base, list: Vec::new(), hosts, fonts: Vec::new() }
+    }
+
+    /// A font a kept `@font-face` loads (made whole already, on one of the preview's hosts).
+    fn font(&mut self, url: &str) {
+        let on_host = url::Url::parse(url).is_ok_and(|u| self.hosts.contains(&u.origin().ascii_serialization()));
+        if on_host && self.fonts.len() < assets::MAX_FONTS && !self.fonts.iter().any(|f| f == url) {
+            self.fonts.push(url.to_string());
+        }
     }
 
     fn add(&mut self, raw: &str) {
@@ -531,17 +573,14 @@ impl Listed {
         }
     }
 
-    /// The URLs a cleaned stylesheet keeps (`url("…")`, as [`css`] writes them; one it had to
-    /// escape is no plain URL, and isn't one).
+    /// The URLs a cleaned stylesheet keeps, read as [`css`] reads them: its fonts, and its
+    /// pictures (one it had to escape is no plain URL, and isn't one).
     fn css(&mut self, text: &str) {
-        let mut rest = text;
-        while let Some(at) = rest.find("url(\"") {
-            rest = &rest[at + 5..];
-            let Some(end) = rest.find("\")") else { return };
-            if !rest[..end].contains('\\') {
-                self.add(&rest[..end]);
+        for (font, u) in css::urls(text, &self.hosts) {
+            if u.contains(['"', '\\']) {
+                continue;
             }
-            rest = &rest[end..];
+            if font { self.font(&u) } else { self.add(&u) }
         }
     }
 }
@@ -563,10 +602,11 @@ pub fn picture_path_ok(path: &str) -> bool {
 
 /// What a page sent as its recording, checked and made safe to keep: its shape and size, masked
 /// by the recorder's own rules whatever the recorder did, and nothing active in it, with the
-/// pictures it shows from `origin` (where its page was served from) listed. Canvases' pictures
+/// pictures it shows from `origin` (where its page was served from) listed, and the fonts it
+/// loads from there or from `hosts` (the preview's other services' origins). Canvases' pictures
 /// only with `canvas` (the project's `replay_canvas`, read as it's kept: never the page's word);
 /// without, a canvas plays as a box. The JSON that's kept.
-pub fn clean(bytes: &[u8], origin: Option<&str>, canvas: bool) -> Result<String, String> {
+pub fn clean(bytes: &[u8], origin: Option<&str>, hosts: &[String], canvas: bool) -> Result<String, String> {
     if bytes.len() > MAX {
         return Err(format!("a recording is {} MiB at most", MAX >> 20));
     }
@@ -583,7 +623,8 @@ pub fn clean(bytes: &[u8], origin: Option<&str>, canvas: bool) -> Result<String,
     // The page's path only, as a note's is.
     rec.path = page_path(&rec.path);
     let mut known: HashMap<u32, Known> = HashMap::new();
-    let mut listed = Listed::new(origin, &rec.path);
+    let mut listed = Listed::new(origin, hosts, &rec.path);
+    let hosts = listed.hosts.clone();
     let mut kept = Kept::default();
     // Canvases' pictures kept: how many, and their bytes, from the recording's start.
     let (mut pictures, mut picture_bytes) = (0usize, 0usize);
@@ -599,13 +640,13 @@ pub fn clean(bytes: &[u8], origin: Option<&str>, canvas: bool) -> Result<String,
                 count(nodes.len())?;
                 known.clear();
                 kept = Kept::default();
-                *nodes = std::mem::take(nodes).into_iter().filter_map(|n| node(n, &mut known, &mut kept)).collect();
+                *nodes = std::mem::take(nodes).into_iter().filter_map(|n| node(n, &mut known, &mut kept, &hosts)).collect();
                 list(nodes, &known, &mut listed);
             }
             Event::Mut { rm, add, attr: attrs, text, .. } => {
                 count(rm.len() + add.len() + attrs.len() + text.len())?;
                 // A node taken out and put back keeps what was known of it until it's added again.
-                *add = std::mem::take(add).into_iter().filter_map(|n| node(n, &mut known, &mut kept)).collect();
+                *add = std::mem::take(add).into_iter().filter_map(|n| node(n, &mut known, &mut kept, &hosts)).collect();
                 list(add, &known, &mut listed);
                 *attrs = std::mem::take(attrs)
                     .into_iter()
@@ -637,7 +678,7 @@ pub fn clean(bytes: &[u8], origin: Option<&str>, canvas: bool) -> Result<String,
                     .into_iter()
                     .filter_map(|(id, value)| {
                         let k = known.get(&id).copied().filter(|k| k.text)?;
-                        let value = text_of(&k, &value);
+                        let value = text_of(&k, &value, &hosts);
                         if k.css && !copy_text(&mut known, &mut kept, k.of, value.len(), k.len) {
                             return None;
                         }
@@ -702,6 +743,7 @@ pub fn clean(bytes: &[u8], origin: Option<&str>, canvas: bool) -> Result<String,
     let mut keep = keep.into_iter();
     rec.events.retain(|_| keep.next().unwrap_or(false));
     rec.pictures = listed.list;
+    rec.fonts = listed.fonts;
     serde_json::to_string(&rec).map_err(|e| e.to_string())
 }
 
@@ -1060,12 +1102,47 @@ mod tests {
             ] },
             { "k": "mut", "t": 5, "text": [[4, "@import url(https://evil.example/later.css); p{color:blue}"]] },
         ] });
-        let out = super::clean(rec.to_string().as_bytes(), None, true).unwrap();
+        let out = super::clean(rec.to_string().as_bytes(), None, &[], true).unwrap();
         for gone in ["@import", "69mport", "evil.example", "javascript", "EXPRESSION", "BINDING", "x-evil", "\"link\"", "app.css"] {
             assert!(!out.contains(gone), "{gone} in {out}");
         }
         for kept in ["data:font/woff2;base64,d09GMgABAAAAAA", "https://cdn.example/hero.png", "data:image/png;base64,iVBORw0KGgo=", "url(\\\"#grad\\\")", "local(Far)", "color:red", "p{color:blue}"] {
             assert!(out.contains(kept), "{kept} not in {out}");
+        }
+    }
+
+    /// A replay's fonts from the preview's own hosts (its page's origin and its other services')
+    /// are kept by URL and listed for roll to keep; another host's is left out (`none`: its text
+    /// plays in a fallback font), as is one at roll's own path, and a page's own list is never
+    /// what's kept. The lists survive what keeping does next (a note's masking, a session's
+    /// timeline), which masks the lines too: until 2026-12-09 a recording that listed a picture
+    /// didn't read back there (`pictures` was a field it refused), so its lines went unmasked.
+    #[test]
+    fn a_replays_fonts_are_kept_only_from_the_previews_own_hosts() {
+        let (own, api) = ("http://web.pv.test", "http://api.pv.test");
+        let css = format!(
+            "@font-face{{font-family:A;src:url(\"{own}/a.woff2\") format(\"woff2\")}}@font-face{{font-family:B;src:url({api}/fonts/b.woff2),local(B)}}\
+             @font-face{{font-family:C;src:url(\"https://fonts.example/c.woff2\")}}@font-face{{font-family:D;src:url(\"{own}/__roll/d.woff2\")}}"
+        );
+        let rec = serde_json::json!({ "v": 1, "path": "/", "at": 10, "fonts": ["https://fonts.example/c.woff2"], "events": [
+            { "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": [
+                { "i": 1, "p": 0, "n": "html" }, { "i": 2, "p": 1, "n": "head" }, { "i": 3, "p": 2, "n": "style" }, { "i": 4, "p": 3, "x": css },
+                { "i": 5, "p": 1, "n": "body" }, { "i": 6, "p": 5, "n": "img", "a": { "src": "/hero.png" } },
+            ] },
+            { "k": "console", "t": 5, "l": "error", "m": "refused sk_live_123" },
+            { "k": "error", "t": 6, "m": "bad sk_live_123" },
+        ] });
+        let out = super::clean(rec.to_string().as_bytes(), Some(own), &[api.to_string()], false).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["fonts"], serde_json::json!([format!("{own}/a.woff2"), format!("{api}/fonts/b.woff2")]), "{out}");
+        let style = v["events"][0]["nodes"][3]["x"].as_str().unwrap();
+        assert!(style.contains(&format!("url(\"{api}/fonts/b.woff2\")")) && !style.contains("fonts.example") && !style.contains("__roll"), "{style}");
+        let masks = ["sk_live_123".to_string()];
+        let note: serde_json::Value = serde_json::from_str(&super::for_note(&out, Some(&masks))).unwrap();
+        let session: serde_json::Value = serde_json::from_str(&super::session_log(&out, Some(&masks), &[], 0)).unwrap();
+        for kept in [&note, &session] {
+            assert_eq!((&kept["fonts"], &kept["pictures"]), (&v["fonts"], &v["pictures"]), "{kept}");
+            assert!(!kept.to_string().contains("sk_live_123"), "{kept}");
         }
     }
 
@@ -1087,7 +1164,7 @@ mod tests {
             ] },
             { "k": "mut", "t": 5, "attr": [[7, "style", format!("background:url(\"{own}/secret-later.png\")")], [6, "src", "/secret-later.png"]] },
         ] });
-        let out = super::clean(rec.to_string().as_bytes(), Some(own), true).unwrap();
+        let out = super::clean(rec.to_string().as_bytes(), Some(own), &[], true).unwrap();
         assert!(!out.contains("secret"), "{out}");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["pictures"], serde_json::json!([format!("{own}/hero.png"), format!("{own}/badge.png")]), "{out}");
@@ -1130,7 +1207,7 @@ mod tests {
             { "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": nodes },
             { "k": "mut", "t": 5, "add": later, "attr": [[51, "onclick", "steal()"], [62, "onmouseover", "steal()"]] },
         ] });
-        let out = super::clean(rec.to_string().as_bytes(), None, true).unwrap();
+        let out = super::clean(rec.to_string().as_bytes(), None, &[], true).unwrap();
         for gone in ["script", "steal", "onclick", "onmouseover", "@import", "evil.example", "javascript", "depth 17;"] {
             assert!(!out.contains(gone), "{gone} in {out}");
         }
@@ -1178,7 +1255,7 @@ mod tests {
             { "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": nodes },
             { "k": "mut", "t": 5, "attr": [[7, "data-roll-same", "5"], [10, "data-roll-same", "20"]] },
         ] });
-        let out: serde_json::Value = serde_json::from_str(&super::clean(rec.to_string().as_bytes(), None, true).unwrap()).unwrap();
+        let out: serde_json::Value = serde_json::from_str(&super::clean(rec.to_string().as_bytes(), None, &[], true).unwrap()).unwrap();
         let named: Vec<(u64, &str)> = out["events"][0]["nodes"].as_array().unwrap().iter().filter_map(|n| Some((n["i"].as_u64()?, n["a"]["data-roll-same"].as_str()?))).collect();
         assert_eq!(&named[..1], &[(10, "5")], "{named:?}");
         assert!(named[1..].iter().all(|&(i, of)| (100..160).contains(&i) && of == "20"), "{named:?}");
@@ -1223,7 +1300,7 @@ mod tests {
             { "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": nodes },
             { "k": "mut", "t": 5, "rm": [4], "add": later, "attr": [[70, "onclick", "steal()"]] },
         ] });
-        let out = super::clean(rec.to_string().as_bytes(), None, true).unwrap();
+        let out = super::clean(rec.to_string().as_bytes(), None, &[], true).unwrap();
         for gone in ["script", "steal", "onload", "onclick", "masked words", "not a frame's", "own name", "both kinds"] {
             assert!(!out.contains(gone), "{gone} in {out}");
         }
@@ -1269,7 +1346,7 @@ mod tests {
         let each = 60 << 10;
         events.extend((0..12).map(|k| canvas(20 + k, 3, pic("jpeg", each))));
         let rec = serde_json::json!({ "v": 1, "path": "/", "at": 40, "events": events });
-        let out: serde_json::Value = serde_json::from_str(&super::clean(rec.to_string().as_bytes(), None, true).unwrap()).unwrap();
+        let out: serde_json::Value = serde_json::from_str(&super::clean(rec.to_string().as_bytes(), None, &[], true).unwrap()).unwrap();
         let kept: Vec<u64> = out["events"].as_array().unwrap().iter().filter(|e| e["k"] == "canvas").map(|e| e["t"].as_u64().unwrap()).collect();
         let fit = (super::MAX_CANVAS_BYTES - pic("webp", 100).len() - pic("png", 100).len() - pic("jpeg", 100).len()) / pic("jpeg", each).len();
         let mut want = vec![1, 2, 3];
@@ -1290,7 +1367,7 @@ mod tests {
             { "k": "error", "t": 10, "m": line },
             { "k": "console", "t": 20, "l": "error", "m": line },
         ] });
-        let json = super::clean(rec.to_string().as_bytes(), None, false).unwrap();
+        let json = super::clean(rec.to_string().as_bytes(), None, &[], false).unwrap();
         let kept: serde_json::Value = serde_json::from_str(&super::session_log(&json, Some(std::slice::from_ref(&jwt)), &[], 0)).unwrap();
         let lines: Vec<&str> = kept["events"].as_array().unwrap().iter().filter_map(|e| e["m"].as_str()).collect();
         assert_eq!(lines.len(), 2, "{kept}");
@@ -1307,7 +1384,7 @@ mod tests {
         let mut events = vec![serde_json::json!({ "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [] })];
         events.extend((0..super::DID_CLICKS + 20).map(|n| serde_json::json!({ "k": "click", "t": 10 + n, "x": 1, "y": 1, "sel": format!("#b{n}") })));
         let rec = serde_json::json!({ "v": 1, "path": "/", "at": 1000, "events": events });
-        let log = super::log_summary(&super::clean(rec.to_string().as_bytes(), None, false).unwrap());
+        let log = super::log_summary(&super::clean(rec.to_string().as_bytes(), None, &[], false).unwrap());
         let clicked = |n: usize| super::did(&log, &super::Step::parse(&format!("click:#b{n}")).unwrap(), None);
         assert_eq!(log.did.iter().filter(|d| d.k == "click").count(), super::DID_CLICKS);
         assert!(clicked(0) && clicked(super::DID_CLICKS + 19), "its first and its last");

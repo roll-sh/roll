@@ -1,8 +1,9 @@
 //! A recording's CSS (a `<style>`'s text, a `style=` attribute), cleaned before it's kept. The
 //! recorder inlines a page's stylesheets and fonts so a replay loads nothing (docs/previews.md,
 //! "Feedback on the preview page"); what it sent is still the page's own words. Kept: rules
-//! as they are, images by `https:` or as `data:` images, fonts only as `data:` fonts. Left out:
-//! `@import`, any other URL (`javascript:`, `http:`, a font from anywhere), `expression()`, a
+//! as they are, images by `https:` or as `data:` images, fonts as `data:` fonts or by a URL on
+//! one of the preview's own hosts (roll keeps those: [`super::assets`]). Left out: `@import`,
+//! any other URL (`javascript:`, `http:`, another host's font), `expression()`, a
 //! `var()` or another function a browser fills in inside an `image-set()` (its strings are URLs),
 //! and the properties that once ran code (`behavior`, `-moz-binding`).
 //!
@@ -13,8 +14,8 @@
 #[cfg(test)]
 mod differential;
 
-/// The longest `<style>` text kept: a stylesheet's 256 KiB of CSS with fonts as `data:` URLs
-/// (the recorder's budgets). A longer one is kept empty.
+/// The longest `<style>` text kept: a stylesheet's 256 KiB of CSS with other hosts' fonts as
+/// `data:` URLs (the recorder's budgets). A longer one is kept empty.
 pub const MAX: usize = 640 << 10;
 /// The longest `data:` URL kept: a 96 KiB font in base64, with its type.
 const DATA_MAX: usize = (128 << 10) + 64;
@@ -30,15 +31,25 @@ const NONE: &str = "none ";
 /// Properties that ran code in some browser: renamed to one nobody knows.
 const VECTORS: &[&str] = &["behavior", "-ms-behavior", "-moz-binding", "binding", "-o-link", "-o-link-source"];
 
-/// A `<style>`'s text as it's kept.
-pub fn sheet(text: &str) -> String {
-    if text.len() > MAX { String::new() } else { clean(text, true) }
+/// A `<style>`'s text as it's kept: its fonts by URL only from `hosts` (the origins of the
+/// preview's services, `https://host[:port]`).
+pub fn sheet(text: &str, hosts: &[String]) -> String {
+    if text.len() > MAX { String::new() } else { clean(text, true, hosts, None) }
+}
+
+/// What a kept sheet's text (or a kept `style=`) names: each URL it keeps but a `data:` one or a
+/// place in the document, and whether it's a font's (in a `@font-face`), in the order it names
+/// them. Read as [`sheet`] reads it, so a URL in a comment or a string is none.
+pub fn urls(text: &str, hosts: &[String]) -> Vec<(bool, String)> {
+    let mut found = Vec::new();
+    clean(text, true, hosts, Some(&mut found));
+    found
 }
 
 /// A `style=` attribute as it's kept (its length is bounded as every attribute's is): with no
 /// picture when it's a masked region's (`masked`), as its `src` isn't kept either.
 pub fn inline(text: &str, masked: bool) -> String {
-    clean(text, !masked)
+    clean(text, !masked, &[], None)
 }
 
 #[derive(Debug)]
@@ -397,8 +408,21 @@ fn skip_at_rule(toks: &[T], mut j: usize) -> usize {
     j
 }
 
-/// Whether `value` is a URL a replay may load: in a `@font-face`, a `data:` font only;
-/// elsewhere an `https:` URL, a `data:` image, or a place in the document (SVG's `url(#id)`).
+/// A font's URL on one of `hosts`, made whole as a browser makes it (what's kept, and what roll
+/// lists and asks that host for).
+fn host_font(value: &str, hosts: &[String]) -> Option<String> {
+    let v = value.trim_matches(ws);
+    if v.len() > URL_MAX || v.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let u = url::Url::parse(v).ok().filter(|u| matches!(u.scheme(), "http" | "https") && u.username().is_empty() && u.password().is_none())?;
+    let origin = u.origin().ascii_serialization();
+    (hosts.contains(&origin) && super::picture_path_ok(&u[url::Position::BeforePath..])).then(|| u.to_string())
+}
+
+/// Whether `value` is a URL a replay may load: in a `@font-face`, a `data:` font only (one on the
+/// preview's own hosts is [`host_font`]'s); elsewhere an `https:` URL, a `data:` image, or a
+/// place in the document (SVG's `url(#id)`).
 fn url_ok(value: &str, font: bool, images: bool) -> bool {
     let v = value.trim_matches(ws);
     if v.is_empty() || v.chars().any(|c| c.is_control()) {
@@ -428,10 +452,17 @@ fn url_ok(value: &str, font: bool, images: bool) -> bool {
 }
 
 /// A URL as it's written back: quoted, or `none` when it's not one to keep (the declaration it's
-/// in then means nothing, or nothing loads).
-fn url(value: Option<&str>, font: bool, images: bool) -> String {
-    match value.filter(|v| url_ok(v, font, images)) {
+/// in then means nothing, or nothing loads). A font on one of `hosts` is written whole; each kept
+/// URL that isn't `data:` or `#…` goes in `found` (with whether it's a font's).
+fn url(value: Option<&str>, font: bool, images: bool, hosts: &[String], found: &mut Option<&mut Vec<(bool, String)>>) -> String {
+    let own = value.filter(|_| font).and_then(|v| host_font(v, hosts));
+    let value = own.as_deref().or(value);
+    match value.filter(|v| own.is_some() || url_ok(v, font, images)) {
         Some(v) => {
+            let t = v.trim_matches(ws);
+            if let Some(found) = found.as_deref_mut().filter(|_| !t.starts_with('#') && !t.get(..5).is_some_and(|h| h.eq_ignore_ascii_case("data:"))) {
+                found.push((font, t.to_string()));
+            }
             let mut s = String::from("url(\"");
             for c in v.trim_matches(ws).chars() {
                 match c {
@@ -461,8 +492,9 @@ enum Frame {
 /// nobody read.
 const SUBSTITUTIONS: &[&str] = &["var", "env", "attr", "if", "inherit"];
 
-/// `images`: an image's URL may stay (never in a masked region's own `style=`).
-fn clean(text: &str, images: bool) -> String {
+/// `images`: an image's URL may stay (never in a masked region's own `style=`). `hosts`: where
+/// a font may be kept from by URL ([`host_font`]); `found`: what's kept, by [`urls`].
+fn clean(text: &str, images: bool, hosts: &[String], mut found: Option<&mut Vec<(bool, String)>>) -> String {
     let chars = preprocess(text);
     let toks = lex(&chars);
     let mut out = String::with_capacity(text.len());
@@ -506,7 +538,7 @@ fn clean(text: &str, images: bool) -> String {
                     "url" | "src" => {
                         let end = skip_block(&toks, i + 1, ')');
                         let value = toks[i + 1..end].iter().find_map(|t| if let Tok::Str(s) = &t.tok { Some(s.as_str()) } else { None });
-                        out.push_str(&url(value, font, images));
+                        out.push_str(&url(value, font, images, hosts, &mut found));
                         i = end;
                         continue;
                     }
@@ -521,8 +553,8 @@ fn clean(text: &str, images: bool) -> String {
                 }
                 out.push_str(&t.raw);
             }
-            Tok::Url(value) => out.push_str(&url(value.as_deref(), font, images)),
-            Tok::Str(value) if in_images => out.push_str(&url(Some(value), font, images)),
+            Tok::Url(value) => out.push_str(&url(value.as_deref(), font, images, hosts, &mut found)),
+            Tok::Str(value) if in_images => out.push_str(&url(Some(value), font, images, hosts, &mut found)),
             Tok::Ident(name) if VECTORS.iter().any(|v| name.eq_ignore_ascii_case(v)) => out.push_str("-roll-dropped"),
             Tok::Open(c) => {
                 let frame = if *c == '{' { Frame::Block(face.take_if(|d| *d == stack.len()).is_some()) } else { Frame::Other(closer(*c)) };

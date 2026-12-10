@@ -2,8 +2,8 @@ import { useReducedMotion } from "@roll/brand";
 import { ArrowLeftRight, Check, CircleAlert, Link2, MessageSquarePlus, MousePointer2, Navigation, Pause, Play, TriangleAlert } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { copyPlain } from "@/lib/clipboard";
-import { type NoteRecording, type Pictures, type ReplayData, Stage, isShell, shell, timeline, type TimelineEntry } from "@/lib/preview-recording";
-import { notePicture, noteRecording, sessionLink, sessionPicture, sessionRecording } from "@/lib/previews-api";
+import { fontsNotShown, type NoteRecording, type Pictures, type ReplayData, Stage, isShell, shell, timeline, type TimelineEntry } from "@/lib/preview-recording";
+import { noteFont, notePicture, noteRecording, sessionFont, sessionLink, sessionPicture, sessionRecording } from "@/lib/previews-api";
 import { MakeFlow } from "./preview-flows";
 import { errorText } from "./previews-common";
 import { Connecting } from "../ui";
@@ -57,9 +57,10 @@ function Replay({ previewId, note }: { previewId: string; note: string }) {
     };
   }, [previewId, note]);
   const picture = useCallback((n: number) => notePicture(previewId, note, n), [previewId, note]);
+  const font = useCallback((n: number) => noteFont(previewId, note, n), [previewId, note]);
   if (error) return <p className="mt-1 text-subtle">{error}</p>;
   if (!data) return <div className="mt-1 text-muted"><Connecting shape="lines" rows={2} label="Reading the replay…" /></div>;
-  return <Player data={data} picture={picture} ends="Ends at the note." />;
+  return <Player data={data} picture={picture} font={font} ends="Ends at the note." />;
 }
 
 /**
@@ -83,21 +84,23 @@ export function SessionReplay({ previewId, session, onNote, at, link }: { previe
     };
   }, [previewId, session]);
   const picture = useCallback((n: number) => sessionPicture(previewId, session, n), [previewId, session]);
+  const font = useCallback((n: number) => sessionFont(previewId, session, n), [previewId, session]);
   if (error) return <p className="mt-1 text-[11.5px] text-subtle">{error}</p>;
   if (!data) return <div className="mt-1 text-muted"><Connecting shape="lines" rows={2} label="Reading the session…" /></div>;
-  return <Player data={data} picture={picture} ends="Ends a few seconds after what went wrong." onNote={onNote} at={at} link={link} />;
+  return <Player data={data} picture={picture} font={font} ends="Ends a few seconds after what went wrong." onNote={onNote} at={at} link={link} />;
 }
 
-/** The pictures roll serves a replay (`pictures`), as `data:` URLs by their URL in the recording,
- * four asked at a time; one roll serves none of is left out. */
-async function readPictures(read: (n: number) => Promise<string | null>, urls: string[], live: () => boolean): Promise<Map<string, string>> {
+/** The fonts and pictures roll serves a replay (`fonts`, `pictures`), as `data:` URLs by their URL
+ * in the recording, fonts first, four asked at a time; one roll serves none of is left out. */
+async function readPictures(lists: [(n: number) => Promise<string | null>, string[]][], live: () => boolean): Promise<Map<string, string>> {
   const got = new Map<string, string>();
+  const asks = lists.flatMap(([read, urls]) => urls.map((url, n) => [read, url, n] as const));
   let next = 0;
   const worker = async () => {
-    while (live() && next < urls.length) {
-      const n = next++;
-      const picture = await read(n).catch(() => null);
-      if (picture) got.set(urls[n], picture);
+    while (live() && next < asks.length) {
+      const [read, url, n] = asks[next++];
+      const served = await read(n).catch(() => null);
+      if (served) got.set(url, served);
     }
   };
   await Promise.all([worker(), worker(), worker(), worker()]);
@@ -110,7 +113,7 @@ async function readPictures(read: (n: number) => Promise<string | null>, urls: s
  * makes every node), with the pointer and clicks drawn over it. The frame takes no pointer and
  * no focus: it's a picture of the page, not the page.
  */
-function Player({ data, picture, ends, onNote, at: opening, link }: { data: ReplayData; picture: (n: number) => Promise<string | null>; ends: string; onNote?: (at: number) => void; at?: number; link?: string }) {
+function Player({ data, picture, font, ends, onNote, at: opening, link }: { data: ReplayData; picture: (n: number) => Promise<string | null>; font: (n: number) => Promise<string | null>; ends: string; onNote?: (at: number) => void; at?: number; link?: string }) {
   const reduced = useReducedMotion();
   const frame = useRef<HTMLIFrameElement>(null);
   const wrap = useRef<HTMLDivElement>(null);
@@ -152,14 +155,25 @@ function Player({ data, picture, ends, onNote, at: opening, link }: { data: Repl
     if (frame.current?.contentDocument?.readyState === "complete") build();
   }, [build]);
 
-  // The page's own pictures, from roll (a private preview's host answers the frame nothing):
-  // once they're here, the moment shown is made again with them.
+  // The page's own pictures and fonts, from roll (a private preview's host answers the frame
+  // nothing): once they're here, the moment shown is made again with them. Then how many of its
+  // fonts it can't show.
+  const [fallbacks, setFallbacks] = useState(0);
   useEffect(() => {
-    const urls = Array.isArray(data.recording.pictures) ? data.recording.pictures.filter((u) => typeof u === "string") : [];
-    if (!urls.length) return;
+    const list = (v: unknown) => (Array.isArray(v) ? v.filter((u): u is string => typeof u === "string") : []);
+    const urls = list(data.recording.pictures);
+    const fonts = list(data.recording.fonts);
     let live = true;
-    void readPictures(picture, urls, () => live).then((got) => {
-      if (!live || !got.size) return;
+    void readPictures(
+      [
+        [font, fonts],
+        [picture, urls],
+      ],
+      () => live,
+    ).then((got) => {
+      if (!live) return;
+      setFallbacks(fontsNotShown(data.recording, got));
+      if (!got.size) return;
       pictures.current = got;
       if (stage.current) {
         stage.current.show(got);
@@ -169,7 +183,7 @@ function Player({ data, picture, ends, onNote, at: opening, link }: { data: Repl
     return () => {
       live = false;
     };
-  }, [data, picture, go]);
+  }, [data, picture, font, go]);
 
   // The player's width, to fit the recorded viewport in.
   useEffect(() => {
@@ -302,6 +316,7 @@ function Player({ data, picture, ends, onNote, at: opening, link }: { data: Repl
           <p className="mt-1 text-[10.5px] text-subtle">
             {empty ? "This replay holds nothing to show." : `${ends} Nothing they typed is in it, and nothing in it runs or loads from anywhere but the preview.`}
             {data.outside && " Its page's words are from outside the team."}
+            {!empty && fallbacks > 0 && ` ${fallbacks === 1 ? "One of its fonts wasn't" : `${fallbacks} of its fonts weren't`} kept (another site's that didn't let the page read it, or past the replay's budget): that text shows in a fallback font.`}
           </p>
         </div>
         {lines.length > 0 && start !== null && (

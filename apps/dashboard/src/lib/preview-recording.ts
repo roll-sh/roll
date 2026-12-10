@@ -9,11 +9,13 @@
  * the preview's own origin's, so nothing is asked of any other host. The document they go in is
  * the player's (`shell`): a sandboxed frame without scripts, under a policy that allows none.
  *
- * Styles come only from the recording: the recorder inlines each stylesheet with its fonts as
- * `data:` URLs, so the frame loads no stylesheet and no font (the dashboard's own policy, which
- * an `about:srcdoc` frame inherits, allows neither from a preview's host). A recording made
- * before the recorder inlined them names its stylesheets by `<link>`: never made, so it plays
- * unstyled.
+ * Styles come only from the recording: the recorder inlines each stylesheet, so the frame loads
+ * no stylesheet and no font (the dashboard's own policy, which an `about:srcdoc` frame inherits,
+ * allows neither from a preview's host). Another host's font it could read is a `data:` URL in
+ * it; one from the preview's own hosts is a URL roll lists (`fonts`), keeps and serves, played
+ * as a `data:` font in its place; any other font plays as a fallback, and the player says so
+ * (`fontsNotShown`). A recording made before the recorder inlined them names its stylesheets by
+ * `<link>`: never made, so it plays unstyled.
  *
  * A web component's open shadow root is a node of its own (`r`) under its host: played as an open
  * shadow root of the frame's (`attachShadow`), its nodes and its `<style>`s inside it, made and
@@ -118,6 +120,9 @@ export interface Recording {
   /** The pictures it shows from its page's own origin, as roll listed them (never the page):
    * `GET …/notes/{note}/recording/pictures/{n}` serves the `n`th. */
   pictures?: string[];
+  /** The fonts it loads from the preview's own hosts, as roll listed them:
+   * `GET …/notes/{note}/recording/fonts/{n}` serves the `n`th. */
+  fonts?: string[];
 }
 
 /** A served picture as the player plays it: base64 of a type it shows, nothing else in it. */
@@ -128,8 +133,47 @@ const PICTURE = /^data:image\/(png|jpeg|gif|webp|avif|svg\+xml);base64,[A-Za-z0-
 const CANVAS = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]*={0,2}$/;
 const CANVAS_MAX = 64 << 10;
 
-/** A picture roll served, by its URL in the recording: a `data:` image of a type this plays. */
+/** A served font as the player plays it: base64 of a font type, nothing else in it. */
+const FONT = /^data:font\/(woff2|woff|ttf|otf|sfnt|collection);base64,[A-Za-z0-9+/]*={0,2}$/;
+
+/** A picture or a font roll served, by its URL in the recording: a `data:` image or font of a type
+ * this plays. */
 export type Pictures = ReadonlyMap<string, string>;
+
+/** How many of the page's fonts a replay can't show, so its text plays in a fallback font: each
+ * `@font-face` whose font isn't here (another host's the recorder couldn't read, which roll's
+ * cleaner left out as `none`; one roll lists but didn't serve), and those the recorder said it
+ * left out (`data-roll-dropped`, "2 fonts"). `served`: what roll served, by URL. */
+export function fontsNotShown(recording: Recording, served: Pictures): number {
+  const styles = new Set<number>();
+  const texts = new Map<number, string>();
+  const dropped = new Map<number, number>();
+  const said = (v: unknown) => Number(/(\d+) fonts?\b/.exec(typeof v === "string" ? v : "")?.[1] ?? 0);
+  const read = (n: RecordedNode) => {
+    if (!n || typeof n !== "object") return;
+    if (typeof n.n === "string" && n.n.toLowerCase() === "style") {
+      styles.add(n.i);
+      dropped.set(n.i, said(n.a?.["data-roll-dropped"]));
+    } else if (typeof n.x === "string" && styles.has(n.p)) texts.set(n.i, n.x);
+  };
+  for (const e of Array.isArray(recording.events) ? recording.events : []) {
+    if (e?.k === "snap" && Array.isArray(e.nodes)) e.nodes.forEach(read);
+    else if (e?.k === "mut") {
+      if (Array.isArray(e.add)) e.add.forEach(read);
+      for (const [id, v] of Array.isArray(e.text) ? e.text : []) if (texts.has(id) && typeof v === "string") texts.set(id, v);
+      for (const [id, name, v] of Array.isArray(e.attr) ? e.attr : []) if (name === "data-roll-dropped" && styles.has(id)) dropped.set(id, said(v));
+    }
+  }
+  const faces = new Set<string>();
+  for (const text of texts.values())
+    for (const [, body] of text.matchAll(/@font-face\s*\{([^}]*)\}/gi)) {
+      const src = /(?:^|[;\s])src\s*:\s*([^;}]*)/i.exec(body)?.[1] ?? "";
+      const urls = [...src.matchAll(/url\("([^"\\]*)"\)/g)].map((u) => u[1]);
+      const shown = urls.some((u) => /^data:font\//i.test(u) || FONT.test(served.get(u) ?? ""));
+      if (!shown && (urls.length > 0 || /(^|[\s,])none(?=[\s,]|$)/i.test(src))) faces.add(body.trim());
+    }
+  return faces.size + [...dropped.values()].reduce((a, b) => a + b, 0);
+}
 
 /** A recording as the player gets it: a note's (`GET …/notes/{note}/recording`) or a kept
  * session's (`GET …/sessions/{session}`). */
@@ -224,8 +268,10 @@ export class Stage {
 
   private readonly events: RecordedEvent[];
   private readonly origin: string;
-  /** The pictures roll served, and their `data:` URLs (to tell them from a page's own). */
+  /** The pictures roll served, and their `data:` URLs (to tell them from a page's own); the fonts
+   * it served, by their URL as the recording's CSS has it. */
   private pictures: Pictures = new Map();
+  private fonts: Pictures = new Map();
   private served = new Set<string>();
   private readonly base: string | null;
   private readonly nodes = new Map<number, Node>();
@@ -280,6 +326,7 @@ export class Stage {
     const ok = [...pictures].filter(([, v]) => PICTURE.test(v));
     this.pictures = new Map(ok);
     this.served = new Set(ok.map(([, v]) => v));
+    this.fonts = new Map([...pictures].filter(([, v]) => FONT.test(v)));
   }
 
   /** A picture roll served for `url` (the preview's own, resolved), if it served one. */
@@ -289,10 +336,13 @@ export class Stage {
     return this.pictures.get(u.href);
   }
 
-  /** CSS with each picture roll served in place of its URL (the recording's are absolute). */
+  /** CSS with each picture and font roll served in place of its URL (the recording's are
+   * absolute). */
   private css(text: string): string {
-    if (!this.pictures.size) return text;
+    if (!this.pictures.size && !this.fonts.size) return text;
     return text.replace(/url\("([^"\\]*)"\)/g, (m, u: string) => {
+      const font = this.fonts.get(u);
+      if (font) return `url("${font}")`;
       let url: URL;
       try {
         url = new URL(u);
