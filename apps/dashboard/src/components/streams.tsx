@@ -19,7 +19,7 @@ import {
 import { operatorHeaders } from "@/lib/code-token";
 import { streamSse } from "@/lib/sse";
 import { AppShell } from "./app-shell";
-import { Connecting, Offline as SharedOffline, pressable, StaleNote } from "./ui";
+import { Connecting, Offline as SharedOffline, pressable, StaleNote, AdminsOnly, adminsOnly } from "./ui";
 import { useMarkActions } from "./mark-state";
 import { confirmAction } from "@/components/confirm-dialog";
 import { copyPlain } from "@/lib/clipboard";
@@ -90,7 +90,7 @@ function pickStream(list: StreamInfo[] | null, id: string | null) {
 export function Streams() {
   const { play, setState } = useMarkActions();
   const [info, setInfo] = useState<KafkaInfo | null>(null);
-  const [offline, setOffline] = useState(false);
+  const [offline, setOffline] = useState<boolean | "admins">(false);
   const [list, setList] = useState<StreamInfo[] | null>(null);
   // The stream in the address (`?stream=`), as the databases page keeps its project.
   const navigate = useNavigate();
@@ -125,8 +125,8 @@ export function Streams() {
       setOffline(false);
       const pick = pickStream(ls, streamId);
       setDetail(pick ? await streams.get(pick.id) : null);
-    } catch {
-      setOffline(true);
+    } catch (e) {
+      setOffline(adminsOnly(e) ? "admins" : true);
     }
   }, [streamId]);
 
@@ -165,7 +165,7 @@ export function Streams() {
     <AppShell
       crumb="Streams"
       actions={
-        <button onClick={() => setCreating((c) => !c)} disabled={offline} className={primary}>
+        <button onClick={() => setCreating((c) => !c)} disabled={!!offline} className={primary}>
           <Plus className="size-3.5" /> New stream
         </button>
       }
@@ -208,7 +208,7 @@ export function Streams() {
 
       {offline && list !== null && <StaleNote onRetry={() => void refresh()} />}
       {offline && list === null ? (
-        <Offline />
+        offline === "admins" ? <AdminsOnly what="streams" /> : <Offline />
       ) : list === null ? (
         <Connecting shape="list" />
       ) : list.length === 0 || !stream ? (
