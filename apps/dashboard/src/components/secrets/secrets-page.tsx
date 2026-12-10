@@ -1,4 +1,5 @@
 import { useLocation, useNavigate } from "@tanstack/react-router";
+import { useTitle } from "@/lib/use-title";
 import { ArrowLeftRight, ChevronDown, ChevronRight, FileKey, HeartPulse, Keyboard, KeyRound, Lock, Plug, Radio, RefreshCw, ScrollText, Settings2, ShieldCheck, type LucideIcon } from "lucide-react";
 import { createContext, Suspense, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
@@ -81,6 +82,8 @@ const VIEWS = [HealthView, CompareView, EnvironmentsView, AccessView, SyncsView,
 export function SecretsPage({ id, search }: { id: string; search: Search }) {
   const ws = useWorkspace();
   const project = ws.projects.find((p) => p.id === id);
+  // Its tab names the project, as a project's other tabs do ("Members · shop").
+  useTitle(project ? `Secrets · ${project.name}` : null);
   if (!project) return <MissingProject crumb="Secrets" to={(p) => secretsHref(p)} />;
   return <Surface key={project.id} project={project} search={search} />;
 }
