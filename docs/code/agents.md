@@ -1432,6 +1432,35 @@ any endpoint). Everywhere a machine uses it, the dashboard says that its AI requ
 that computer (`GatewayNotice`). The gateway never holds a Claude.ai or ChatGPT login: those stay
 on each machine, as above.
 
+### On the canvas
+
+Model access is on the canvas too (`components/agents/access.tsx`, `lib/agents-access.ts`): a card
+for each endpoint profile (and each endpoint a machine has without one), the gateway when the owner
+has one, and the org's CLIProxyAPI pool when there is one. Each card shows its kind, name and
+address, and "Runs on <machine>" when it's hosted on one of the owner's machines. The pool's card is
+read only: it serves the org's bots only, and it links to the pool's settings.
+
+- **Lines come from records.** `deriveAccess` draws a line from a machine to a card for every
+  endpoint the machine reports (`settings.endpoints`, labelled with the providers it carries), and
+  one for each gateway member whose machine hasn't reported it yet (pending, or failed with the
+  member's error). A dotted line runs from a gateway's or pool's host to its card. The dashboard
+  never draws a line from what it asked for alone. Until the machine's record says so, a connect or
+  disconnect it sent is a dashed line ("connecting…", "disconnecting…"), and after 90 s without an
+  answer it is given up with a notice. A machine card says "via <name>" for each card it goes
+  through.
+- **Connect** by dragging the port on a machine card's right edge onto a card, or from the card's
+  ⋯ menu ("Connect to…"). Both open a small popover offering the providers the card can serve and
+  the machine has, each one it can't serve shown with the reason. It asks for a key only when the
+  profile has no key reference and the machine has none for it. It sends what the settings send:
+  `endpoint.set` with the key sealed in the browser to that machine (`setEndpointOn`; the field is
+  emptied before anything is sent), or, for the gateway, the relay's join (its client key is sealed
+  by the gateway's computer, so no key is asked for; `GatewayNotice` is in the popover).
+- **Disconnect** from the button on a hovered line, asked once more: `endpoint.remove`, or the
+  gateway's leave. Machine settings work as before.
+- **+ Add** in the canvas toolbar adds a machine (a sandbox, or your computer: the add-machine
+  dialog on that tab), the gateway (its setup, or its settings once there is one), or an endpoint
+  profile (the owner's settings with a new profile open).
+
 ## Owner settings
 
 What follows the user to every device (T3's client settings that roll has a use for) is one

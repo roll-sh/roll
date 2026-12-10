@@ -10,6 +10,7 @@
 import { Check, KeyRound, Pencil, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { reachable, type EndpointCheck, type EndpointInfo, type EndpointKind, type EndpointProfile, type EndpointSpec, type KeyState, type Machine, type ProviderId, type Reply } from "@/lib/agents-api";
+import { accessChanged } from "@/lib/agents-access";
 import type { AgentsClient } from "@/lib/agents-client";
 import { checkEndpoint, endpointId, endpointOf, incompatible, KIND_LABEL, KIND_URL, keyChange, keyLabel } from "@/lib/agents-endpoints";
 import { useEscapeLayer } from "./escape-layers";
@@ -780,6 +781,8 @@ export function EndpointProfilesSection() {
     if (!api) return;
     try {
       setProfiles(await api.list(owner));
+      // The canvas's access cards read them too.
+      accessChanged();
     } catch (e) {
       setProblem(message(e));
     }
@@ -838,7 +841,7 @@ export function EndpointProfilesSection() {
       <SettingRow
         s={ENDPOINT_SETTINGS.owner}
         control={
-          <button type="button" disabled={!api || editing === "new"} onClick={() => setEditing("new")} className={smallBtn}>
+          <button type="button" data-add-profile disabled={!api || editing === "new"} onClick={() => setEditing("new")} className={smallBtn}>
             <Plus className="size-3.5" /> Add profile
           </button>
         }

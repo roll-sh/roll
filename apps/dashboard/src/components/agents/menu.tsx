@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { Menu as Root, MenuItem as Item, MenuPopup, MenuTrigger } from "./ui/menu";
+import { Menu as Root, MenuItem as Item, MenuPopup, MenuSub, MenuSubPopup, MenuSubTrigger, MenuTrigger } from "./ui/menu";
 
 export interface MenuItem {
   label: string;
@@ -9,6 +9,8 @@ export interface MenuItem {
   danger?: boolean;
   /** Ask once more before `onSelect` ("Delete" → "Delete thread?"). */
   confirm?: string;
+  /** A submenu of these in place of `onSelect` ("Connect to…" → each access card). */
+  items?: { label: string; hint?: string; disabled?: boolean; onSelect: () => void }[];
 }
 
 /**
@@ -54,6 +56,23 @@ export function Menu({
         </MenuTrigger>
         <MenuPopup aria-label={label} align={align} sideOffset={6} className="min-w-48">
           {shown.map((i) => {
+            if (i.items)
+              return (
+                <MenuSub key={i.label}>
+                  <MenuSubTrigger disabled={i.disabled || !i.items.length}>
+                    <span className="grid size-3.5 place-items-center text-muted [&>svg]:size-3.5 [&>svg]:stroke-[1.75]">{i.icon}</span>
+                    {i.label}
+                  </MenuSubTrigger>
+                  <MenuSubPopup aria-label={i.label} className="min-w-48">
+                    {i.items.map((s) => (
+                      <Item key={s.label} disabled={s.disabled} onClick={s.onSelect}>
+                        <span className="min-w-0 flex-1 truncate">{s.label}</span>
+                        {s.hint && <span className="ms-3 shrink-0 font-mono text-[10.5px] tracking-[0.04em] text-subtle uppercase">{s.hint}</span>}
+                      </Item>
+                    ))}
+                  </MenuSubPopup>
+                </MenuSub>
+              );
             const asking = armed === i.label;
             return (
               <Item
