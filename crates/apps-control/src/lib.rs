@@ -1505,7 +1505,7 @@ impl Apps {
                 Ok(false) => {}
                 Ok(true) => {
                     tracing::warn!(service = %svc.id, env, "apps: an earlier environment's volume was still there: removed before this one was made");
-                    self.logs.sink(format!("env:{}/{env}", svc.id), crate::logs::Stream::System).line("an earlier environment of this name left its volume: removed before this one was made".to_string());
+                    self.logs.sink(format!("env:{}/{env}", svc.id), crate::logs::Stream::System).line("an earlier environment of this name left its volume: removed before this one was made");
                 }
                 Err(err) => {
                     tracing::warn!(service = %svc.id, env, error = %format!("{err:#}"), "apps: an environment isn't made over an earlier one's volume");
