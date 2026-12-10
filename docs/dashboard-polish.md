@@ -771,13 +771,20 @@ Previews raised a project's flows from 20 to 100. The Flows list puts failing fl
 browser), then flaky ones, counts the failing in its header, and past eight has a search by name,
 page or service (`shownFlows`, tested).
 
+## Lists that grow (#2277)
+
+Previews, sessions and a bucket's objects had a search, and notes have their All open and
+Unanswered tabs. A project's members had nothing, and a repo's issues only state tabs: past eight,
+both have a search now (handle or address; title, number or label, on the list and the writers'
+board). `lib/find.ts` (`found`, `FIND_FROM`) is shared with the flows'.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Lists that grow.** What a team with a hundred of each sees: previews, notes, sessions,
-   members, work items, a bucket's objects, a project's secrets. Which have no search or filter,
-   and which load everything at once.
+1. **⌘K reaches everything.** This month added billing, account, invites, an org's settings,
+   access, a project's members and the previews settings: check ⌘K finds each by what a person
+   would type ("billing", "members", "invite", "flows", "tokens").
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
