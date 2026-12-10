@@ -6,7 +6,8 @@
  * the canvas's "+ Add" menu.
  *
  * What it sends is what the settings send: `endpoint.set` with a key sealed in the browser to the
- * one machine (`setEndpointOn`), `endpoint.remove`, and the gateway's join and leave. A key typed
+ * one machine (`setEndpointOn`), `endpoint.remove`, the gateway's join and leave, and the pool's
+ * (the host seals the machine's key to it: no key is asked for). A key typed
  * here is never kept, shown or logged: it's sealed on Connect and the field empties first. The
  * lines are the machines' own reports (`deriveAccess`); what was asked and isn't reported yet is a
  * dashed line until it is.
@@ -35,6 +36,8 @@ import type { CanvasLink } from "./agents-canvas";
 import { endpointsLocked, setEndpointOn, specOf } from "./endpoint-settings";
 import { GatewayNotice } from "./gateway/notice";
 import { GatewaySetup } from "./gateway/wizard";
+import { PoolNotice } from "./pool-notice";
+import { PoolOnSandbox, poolSettingsHref } from "./pool-sandbox";
 import { Card, HoverActions, Tool } from "./nodes";
 import { openSettings } from "./provider-setup";
 import { field } from "./settings-ui";
@@ -106,6 +109,9 @@ export interface AccessState {
   layer: ReactNode;
   /** "+ Add" (Gateway on a machine): the gateway's setup, or its settings once there's one. */
   addGateway: () => void;
+  /** "+ Add" (CLIProxyAPI on a sandbox): the pool made on a new sandbox, or its settings once there's one. */
+  addPool: () => void;
+  hasPool: boolean;
 }
 
 /**
@@ -173,6 +179,11 @@ export function useAccess(machines: readonly Machine[], reveal?: (key: string) =
         const url = defaultUrl(plan, host?.info?.settings?.gateway?.settings.port ?? GATEWAY_PORT, machine.id);
         await services.gateway.join(owner, { machine: machine.id, ...(url ? { url } : {}), ...(all ? {} : { providers }) });
         await reload();
+      } else if (card.kind === "pool") {
+        if (!services?.pool?.join) throw new Error("Machines can't be connected to the pool here.");
+        // Always named: the server's default counts providers the machine lists but hasn't installed.
+        await services.pool.join(owner, { machine: machine.id, providers });
+        await reload();
       } else if (card.spec) {
         await setEndpointOn(client, machine, specOf(card.spec, providers), key);
       }
@@ -189,12 +200,17 @@ export function useAccess(machines: readonly Machine[], reveal?: (key: string) =
       const c = l && cards.get(l.card);
       if (!l || !m || !c) return;
       const what = `disconnect ${m.name} from ${c.name}`;
-      const locked = c.kind === "gateway" ? null : endpointsLocked(m);
+      // The gateway's and the pool's endpoints are the relay's to set and remove.
+      const locked = c.kind === "gateway" || c.kind === "pool" ? null : endpointsLocked(m);
       if (locked) return showInboxToast({ text: `Couldn't ${what}: ${locked}`, error: true });
       mark(key, { op: "disconnect", providers: l.providers, at: Date.now() });
       const run = async () => {
         if (c.kind === "gateway") {
           await services!.gateway!.leave(owner, m.id);
+          await reload();
+        } else if (c.kind === "pool") {
+          if (!services?.pool?.leave) throw new Error("machines can't be disconnected from the pool here");
+          await services.pool.leave(owner, m.id);
           await reload();
         } else await client.run(m.id, { type: "endpoint.remove", endpoint: c.spec!.id }, "ok");
       };
@@ -214,7 +230,7 @@ export function useAccess(machines: readonly Machine[], reveal?: (key: string) =
         const c = cards.get(l.card);
         const m = byId.get(l.machine);
         const label = l.kind === "hosts" ? undefined : l.state === "pending" ? "connecting…" : l.state === "leaving" ? "disconnecting…" : l.state === "failed" ? "couldn't join" : providerWords(l.providers) || "every provider";
-        const cut = editable && l.kind === "uses" && l.state !== "leaving" && !c?.readOnly && (l.state !== "pending" || c?.kind === "gateway") ? `Disconnect ${m?.name ?? l.machine} from ${c?.name ?? "it"}?` : undefined;
+        const cut = editable && l.kind === "uses" && l.state !== "leaving" && !c?.readOnly && (l.state !== "pending" || c?.kind === "gateway" || c?.kind === "pool") ? `Disconnect ${m?.name ?? l.machine} from ${c?.name ?? "it"}?` : undefined;
         return { key: l.key, from: `m:${l.machine}`, to: l.card, kind: l.kind, state: l.state, ...(label ? { label } : {}), ...(cut ? { cut } : {}) };
       }),
     [access.links, cards, byId, editable],
@@ -232,6 +248,9 @@ export function useAccess(machines: readonly Machine[], reveal?: (key: string) =
   const [setup, setSetup] = useState(false);
   const wizard = useKept(setup);
   const addGateway = useCallback(() => (plan ? openSettings("owner", "Gateway") : setSetup(true)), [plan]);
+  const [rent, setRent] = useState(false);
+  const renting = useKept(rent);
+  const addPool = useCallback(() => (pool ? window.location.assign(poolSettingsHref(owner)) : setRent(true)), [pool, owner]);
   const layer = (
     <>
       <Popover
@@ -256,9 +275,10 @@ export function useAccess(machines: readonly Machine[], reveal?: (key: string) =
         )}
       </Popover>
       {wizard.value && <GatewaySetup key={wizard.key} open={wizard.open} onExited={wizard.onExited} machines={[...machines].sort((a, b) => a.name.localeCompare(b.name))} onClose={() => (setSetup(false), void reload())} onDone={() => void reload()} />}
+      {renting.value && <PoolOnSandbox key={renting.key} open={renting.open} onExited={renting.onExited} onClose={() => (setRent(false), void reload())} />}
     </>
   );
-  return { ctx, cards: access.cards, links, onDisconnect, layer, addGateway };
+  return { ctx, cards: access.cards, links, onDisconnect, layer, addGateway, addPool, hasPool: !!pool };
 }
 
 const KIND_ICON: Record<AccessCard["kind"], LucideIcon> = { cliproxy: ArrowLeftRight, endpoint: Link2, gateway: Network, pool: UsersRound };
@@ -309,8 +329,8 @@ export function AccessNode({ cardKey }: { cardKey: string }) {
         )}
         {c.readOnly ? (
           <p data-line className="text-[11.5px] leading-snug text-subtle">
-            Bots only today.{" "}
-            <a data-nodrag href={`/dashboard/bots/settings?owner=${encodeURIComponent(owner)}&tab=pool`} className="text-accent hover:underline">
+            Bots only.{" "}
+            <a data-nodrag href={poolSettingsHref(owner)} className="text-accent hover:underline">
               Pool settings
             </a>
           </p>
@@ -327,6 +347,16 @@ export function AccessNode({ cardKey }: { cardKey: string }) {
             who={{ kind: "machines", names: users.filter((u) => u.machine !== c.host).map((u) => name(u.machine)) }}
             fallback={false}
           />
+        )}
+        {c.kind === "pool" && !c.readOnly && (
+          <>
+            {users.some((u) => u.machine !== c.host) && (
+              <PoolNotice variant="inline" className="[[data-density=compact]_&]:hidden" host={host} who={users.filter((u) => u.machine !== c.host).map((u) => name(u.machine))} sandbox={!!c.sandbox} />
+            )}
+            <a data-nodrag data-line href={poolSettingsHref(owner)} className="block text-[11.5px] text-accent hover:underline">
+              Pool settings
+            </a>
+          </>
         )}
       </div>
       {open && (
@@ -422,9 +452,23 @@ export function ConnectPopover({
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const gateway = card.kind === "gateway";
+  const pool = card.kind === "pool";
   const host = gateway && plan ? machines.find((m) => m.id === plan.host) : undefined;
-  const blocked = gateway ? (!plan ? "Set up the gateway first." : !reachable(machine) ? `${machine.name} isn't reachable now.` : reachProblem(machine, plan)) : endpointsLocked(machine);
-  const askKey = !gateway && asksKey(card, machine);
+  const poolHost = pool && card.host ? machines.find((m) => m.id === card.host) : undefined;
+  const blocked = gateway
+    ? !plan
+      ? "Set up the gateway first."
+      : !reachable(machine)
+        ? `${machine.name} isn't reachable now.`
+        : reachProblem(machine, plan)
+    : pool
+      ? machine.id === card.host
+        ? `${machine.name} hosts the pool: its own bots reach it there.`
+        : !reachable(machine)
+          ? `${machine.name} isn't reachable now.`
+          : null
+      : endpointsLocked(machine);
+  const askKey = !gateway && !pool && asksKey(card, machine);
   const usable = choices.filter((c) => !c.why);
   const chosen = usable.filter((c) => picked.has(c.id)).map((c) => c.id);
   const anchor = typeof document === "undefined" ? undefined : (document.querySelector<HTMLElement>(`[data-card][data-key="${CSS.escape(card.key)}"]`) ?? document.querySelector<HTMLElement>(`[data-card][data-key="m:${CSS.escape(machine.id)}"]`) ?? undefined);
@@ -454,7 +498,13 @@ export function ConnectPopover({
           <p className="text-[13px] font-[590] tracking-[-0.01em]">
             Connect {machine.name} to {card.name}
           </p>
-          <p className="mt-1 leading-snug text-muted">{gateway ? "Its agents send these providers through the gateway instead of their own logins." : `Its agents send these providers to ${card.name} instead of their own logins.`}</p>
+          <p className="mt-1 leading-snug text-muted">
+            {gateway
+              ? "Its agents send these providers through the gateway instead of their own logins."
+              : pool
+                ? "Its agents send these providers through the org's pool, with a key of their own that the pool's machine seals to it."
+                : `Its agents send these providers to ${card.name} instead of their own logins.`}
+          </p>
         </div>
         {choices.length === 0 ? (
           <p className="text-subtle">No provider is installed on {machine.name} yet.</p>
@@ -507,6 +557,7 @@ export function ConnectPopover({
           </label>
         )}
         {gateway && host && <GatewayNotice host={host.name} self={machine.id === host.id} who={{ kind: "this" }} fallback={!!plan?.fallback} />}
+        {pool && machine.id !== card.host && <PoolNotice host={poolHost?.name ?? null} who="this" sandbox={!!card.sandbox} />}
         {blocked && <p className="text-[12px] text-subtle">{blocked}</p>}
         {problem && (
           <p role="alert" className="text-[12px] text-danger">
@@ -540,7 +591,19 @@ function AddRow({ icon, title, line, onClick }: { icon: ReactNode; title: string
 }
 
 /** The canvas toolbar's "+ Add": a machine (a sandbox or your computer), or a way to reach models. */
-export function AddMenu({ onMachine, onGateway, hasGateway }: { onMachine: (way: "sandbox" | "computer") => void; onGateway: () => void; hasGateway: boolean }) {
+export function AddMenu({
+  onMachine,
+  onGateway,
+  hasGateway,
+  onPool,
+  hasPool,
+}: {
+  onMachine: (way: "sandbox" | "computer") => void;
+  onGateway: () => void;
+  hasGateway: boolean;
+  onPool: () => void;
+  hasPool: boolean;
+}) {
   return (
     <Menu>
       <MenuTrigger aria-label="Add" title="Add a machine or model access" className="flex h-7 items-center gap-1 rounded-md px-2 text-[12px] text-fg/85 transition-colors duration-150 hover:bg-panel-2 hover:text-fg data-popup-open:bg-fg/[0.07]">
@@ -555,8 +618,7 @@ export function AddMenu({ onMachine, onGateway, hasGateway }: { onMachine: (way:
         <MenuSeparator />
         <MenuGroup>
           <MenuGroupLabel>Model access</MenuGroupLabel>
-          {/* "CLIProxyAPI on a sandbox" goes here (your subscriptions, shared by your machines):
-              its backend is being built; show it once a sandbox can run CLIProxyAPI. */}
+          <AddRow icon={<UsersRound />} title={hasPool ? "Pool settings" : "CLIProxyAPI on a sandbox"} line="Your org's subscriptions, shared by its machines" onClick={onPool} />
           <AddRow icon={<Network />} title={hasGateway ? "Gateway settings" : "Gateway on a machine"} line="Your API keys, with failover and usage" onClick={onGateway} />
           <AddRow icon={<Link2 />} title="Endpoint" line="Any URL and key: OpenRouter, a proxy…" onClick={addEndpoint} />
         </MenuGroup>

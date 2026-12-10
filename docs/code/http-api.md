@@ -1358,8 +1358,9 @@ pool is a proxy (CLIProxyAPI) on one of the org's machines, whose `config.toml` 
 proxy = …`), or on one of its sandboxes, whose image carries a pinned release (the sandbox's
 daemon says so in `hello`: `MachineInfo.pool`); roll sets it up and manages it only through the
 daemon's fixed `pool.*` commands. A sandbox's pool listens on loopback only (sandboxes share no
-network), so only bots at home on that sandbox reach it; a pool turn on another home is held
-`pool_unreachable`. Sign-ins live only inside that proxy on that host: never in roll's database, the relay or a
+network): the org's other machines reach it through a port the relay forwards (bots.md §6.3, "the
+relay-forwarded port"), which roll opens on a bot's home for a pool turn and on a machine an admin
+puts on the pool (`…/pool/machines`, once `pool_for` is `bots_and_members`). Sign-ins live only inside that proxy on that host: never in roll's database, the relay or a
 reply. A member adds their own account: the dashboard (or `roll code bot pool add`) opens the
 provider's sign-in, and the address the provider sends them to is sealed in their browser to the
 host's `seal_key` (`roll-pool-signin:<signin id>` as the context) and passed on unopened. Nothing
@@ -1383,10 +1384,13 @@ PoolAccount = {id /* pac_… */, member: string | null /* null: the org's own */
                         recovery_stage: string | null, checked_at: number | null},
                requests_today: null, created_at}
 Pool        = {state: "creating" | "ready" | "unreachable" | "removing", host: {kind: "machine" | "sandbox", id /* its machine */, label}, proxy_version,
-               pool_for: "bots", join_policy: "own_choice" | "org_accounts", strategy: "round_robin" | "fill_first" | "weighted",
+               pool_for: "bots" | "bots_and_members" /* also the machines an admin puts on it */, join_policy: "own_choice" | "org_accounts", strategy: "round_robin" | "fill_first" | "weighted",
                when_limited: "hold" | "fallback", fallback_endpoint: string | null, max_live: number | null, monthly_usd: number | null,
                live, live_limit, seal_key /* the host's: seal a sign-in's address to it */, error: string | null,
-               accounts: PoolAccount[] /* an admin sees all; a member their own */, created_by, created_at, updated_at}
+               accounts: PoolAccount[] /* an admin sees all; a member their own */,
+               machines: PoolMachine[] /* an admin's only; [] to others */, created_by, created_at, updated_at}
+PoolMachine = {machine /* mch_… */, name, providers: string[] /* the ones the endpoint serves */, joined_at,
+               error: string | null /* the last join or leave that failed, and why */}
 PoolSignin  = {id /* psi_… */, provider, url /* the provider's sign-in page */, state: "wait" | "ok" | "error", error: string | null,
                account: PoolAccount | null /* once ok */, expires_at /* 5 minutes after it started */}
 
@@ -1397,8 +1401,8 @@ POST   /v1/code/agents/{owner}/bots/pool {host: {kind: "machine" | "sandbox", id
        machine's id (400 `not_your_sandbox`); a sandbox only once its daemon said it can run the proxy (400 `pool_sandbox`:
        it hasn't connected yet, or its image has none); 409 `pool_exists`. Set up on the host now when it's online (a
        sandbox is woken), else at the next read or pool turn.
-PATCH  /v1/code/agents/{owner}/bots/pool Partial<{join_policy, strategy, when_limited, fallback_endpoint, max_live, monthly_usd}> → Pool
-       admin; 400 `pool_for` (`bots_and_members`: not built), 400 `no_endpoint` (not one of the org's endpoints, or
+PATCH  /v1/code/agents/{owner}/bots/pool Partial<{pool_for, join_policy, strategy, when_limited, fallback_endpoint, max_live, monthly_usd}> → Pool
+       admin; 400 `pool_for` (not one of the two), 409 `machines_on_pool` (back to `bots` while machines are on it), 400 `no_endpoint` (not one of the org's endpoints, or
        `fallback` without one). A new strategy goes to the host first. Held turns look again.
 DELETE /v1/code/agents/{owner}/bots/pool → 204                               admin: the host stops the proxy and deletes every sign-in, then the rows go
        A `Notice` (`notice` on the stream, kept for `…/automations/notices`) goes to the org's and to
@@ -1416,6 +1420,15 @@ PATCH  /v1/code/agents/{owner}/bots/pool/accounts/{id} Partial<{enabled, label, 
        its member sets `label` and `cap_percent`, an admin `priority` and `weight` (403 the other's fields), either `enabled`;
        404 anyone else. Goes to the host first. Turned on: held turns look again.
 DELETE /v1/code/agents/{owner}/bots/pool/accounts/{id} → 204                 its member or an admin (404 others): the host deletes its sign-in
+POST   /v1/code/agents/{owner}/bots/pool/machines {machine, providers?: string[]} → Pool
+       admin; puts one of the org's machines on the pool: a forwarded port on it (`forward.listen`), its own client key
+       (`machine:<id>`) sealed by the host straight to it as the endpoint's key (`pool.client` with `endpoint`), and the
+       endpoint `roll-pool` (kind `cliproxy`, `http://127.0.0.1:<port>`, `providers` or its Claude Code and Codex). 409
+       `pool_for` (the pool serves bots only), 404 (no pool; not the org's machine: a member's own machines are another
+       owner's), 400 `pool_host`, 409 (it seals no keys yet; neither provider), 503 `pool_unreachable`. Again: the same
+       port, a new key. A step that fails undoes the ones before it and is kept in `error`.
+DELETE /v1/code/agents/{owner}/bots/pool/machines/{machine} → Pool          admin: the key revoked on the host (that must
+       work), the endpoint and port removed from the machine (if it's online), its streams closed. 404 not on the pool.
 ```
 
 A host that's away is 503 `pool_unreachable`; a host that lost its pool (its `[pool]` taken out, its

@@ -2910,6 +2910,8 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/agents/{owner}/bots/pool/signins/{id}", "agents", W, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/bots/pool/signins/{id}/finish", "agents", W, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/bots/pool/accounts/{id}", "agents", W, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/pool/machines", "agents", ADMIN, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/pool/machines/{machine}", "agents", ADMIN, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/automations/{id}/secrets/{name}", "agents", ADMIN, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/automations/{id}/webhook/secret", "agents", REVEAL, one(&["owner"], "owner")),
     // roll packages (docs/packages/http-api.md, "Access catalogue"): a package by its full name,

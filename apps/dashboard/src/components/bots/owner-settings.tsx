@@ -17,7 +17,8 @@ import { BotsCrumb } from "./expanded";
 import { useNow } from "./clock";
 import { EndpointSelect, MEANS, Preview } from "./credential-picker";
 import { readOwnerContext } from "./owner-context";
-import { CreatePool, PoolView, POOL_TERMS } from "./pool";
+import { CreatePool, PoolView } from "./pool";
+import { POOL_TERMS } from "./pool-rent";
 
 import type { OwnerTab } from "@/lib/bots-tabs";
 

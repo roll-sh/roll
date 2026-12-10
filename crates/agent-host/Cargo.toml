@@ -28,9 +28,9 @@ libc.workspace = true
 # roll's model gateway, hosted by the daemon (`gateway.rs`).
 model-gateway.workspace = true
 rand.workspace = true
-# Endpoints' model lists (`endpoints.rs`); the fake orchestrator (`provider/fake.rs`) calls the
+# Endpoints' model lists (`endpoints.rs`), the pool's front (`pool/front.rs`); the fake orchestrator (`provider/fake.rs`) calls the
 # MCP server the way an agent does; OpenCode 2's HTTP API (`provider/opencode`).
-reqwest = { workspace = true, features = ["rustls"] }
+reqwest = { workspace = true, features = ["rustls", "stream"] }
 rusqlite.workspace = true
 rustls-native-certs.workspace = true
 serde.workspace = true

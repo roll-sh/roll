@@ -11,6 +11,8 @@ import { useMemo } from "react";
 import type { Command, EndpointInfo, EndpointProfile, GatewayPlan, Machine, Reply } from "@/lib/agents-api";
 import { setEndpoint } from "@/lib/agents-endpoints";
 import type { GatewayApi } from "@/lib/agents-gateway-api";
+import { accessChanged, type PoolSummary } from "@/lib/agents-access";
+import type { PoolService } from "@/lib/agents-services";
 import { machine, machineConfig, provider, SEAL_KEY } from "@/test/agents";
 import { agentsHarness, fakeServices, renderAgents, type AgentsHarness } from "@/test/agents-render";
 import { AccessNode, AccessProvider, useAccess } from "./access";
@@ -51,7 +53,7 @@ function Access() {
 }
 
 /** ada-mbp, whose daemon keeps endpoints as `endpoint.set`/`remove` say and says `hello` again. */
-function setup(over: { endpoints?: EndpointInfo[]; gateway?: GatewayApi; host?: Machine } = {}) {
+function setup(over: { endpoints?: EndpointInfo[]; gateway?: GatewayApi; pool?: PoolService; host?: Machine } = {}) {
   let m = machine({ id: "mch_mbp", name: "ada-mbp", info: { ...machine().info!, seal_key: SEAL_KEY, providers, settings: machineConfig({}, { endpoints: over.endpoints ?? [] }) } });
   let cursor = 10;
   const hello = (list: EndpointInfo[]) => {
@@ -66,7 +68,7 @@ function setup(over: { endpoints?: EndpointInfo[]; gateway?: GatewayApi; host?: 
       if (c.type === "endpoint.remove") hello(list.filter((e) => e.id !== c.endpoint));
       return { type: "ok" };
     },
-    ctx: { services: fakeServices({ endpoints: { seed: [OPENROUTER] }, ...(over.gateway ? { gateway: over.gateway } : {}) }) },
+    ctx: { services: fakeServices({ endpoints: { seed: [OPENROUTER] }, ...(over.gateway ? { gateway: over.gateway } : {}), ...(over.pool ? { pool: over.pool } : {}) }) },
   });
   renderAgents(<Access />, h);
   return h;
@@ -127,5 +129,38 @@ describe("model access on the canvas", () => {
     await waitFor(() => expect(gateway.join).toHaveBeenCalledWith(h.ctx.owner, { machine: "mch_mbp", url: "http://ai-server.tail.ts.net:8790" }));
     expect(sentOf(h, "endpoint.set")).toEqual([]);
     await waitFor(() => expect(line("m:mch_mbp>a:gateway")?.closest("li")).toHaveAttribute("data-state", "pending"));
+  });
+
+  it("joins the org's pool once it takes machines: no key, the notice, a line per machine on it, and Disconnect leaves", async () => {
+    const host = machine({ id: "mch_pool", name: "pool", sandbox: { size: "s", tier: "shared", status: "running" }, info: { ...machine().info!, seal_key: SEAL_KEY, pool: "v8.1.4", providers, settings: machineConfig() } });
+    let pool: PoolSummary = { state: "ready", host: { kind: "sandbox", id: "mch_pool", label: "pool" }, pool_for: "bots", accounts: [{ provider: "claude" }], machines: [] };
+    const service: PoolService = {
+      get: vi.fn(async () => pool),
+      join: vi.fn(async (_o, j) => void (pool = { ...pool, machines: [{ machine: j.machine, providers: j.providers ?? [], error: null }] })),
+      leave: vi.fn(async () => void (pool = { ...pool, machines: [] })),
+    };
+    const h = setup({ host, pool: service });
+    // Bots only: the card says so, and nothing connects.
+    expect(await screen.findByText(/^Bots only\./)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Connect ada-mbp to Org pool" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // An admin lets machines use it: the card takes them.
+    pool = { ...pool, pool_for: "bots_and_members" };
+    accessChanged();
+    await waitFor(() => expect(screen.queryByText(/^Bots only\./)).toBeNull());
+    await userEvent.click(screen.getByRole("button", { name: "Connect ada-mbp to Org pool" }));
+    const pop = await screen.findByRole("dialog", { name: "Connect ada-mbp to Org pool" });
+    expect(within(pop).queryByLabelText("Key")).toBeNull();
+    expect(pop.querySelector("[data-pool-notice]")?.textContent).toContain("go through the org's pool on pool");
+    expect(within(pop).getByRole("checkbox", { name: "Claude Code" })).toBeChecked();
+    await userEvent.click(within(pop).getByRole("button", { name: "Connect" }));
+    await waitFor(() => expect(service.join).toHaveBeenCalledWith(h.ctx.owner, { machine: "mch_mbp", providers: ["claude", "codex"] }));
+    expect(sentOf(h, "endpoint.set")).toEqual([]);
+    // The pool's record has it before the machine reports its endpoint: pending, with Disconnect.
+    await waitFor(() => expect(line("m:mch_mbp>a:pool")?.closest("li")).toHaveAttribute("data-state", "pending"));
+    await userEvent.click(screen.getByRole("button", { name: "Disconnect m:mch_mbp>a:pool" }));
+    await waitFor(() => expect(service.leave).toHaveBeenCalledWith(h.ctx.owner, "mch_mbp"));
+    await waitFor(() => expect(line("m:mch_mbp>a:pool")).toBeNull());
   });
 });

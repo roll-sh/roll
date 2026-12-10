@@ -213,7 +213,20 @@ relay  → daemon  command {id, by, command, grant?}      by: who sent it (owner
                                                         ("Agents in roll code")
 daemon → relay   reply {id, result}                     exactly one per command id
 relay ↔ daemon   ping / pong                            every 20 s; 60 s silence drops the link
+relay ↔ daemon   binary: a forwarded stream's frame     docs/code/bots.md §6.3, below
 ```
+
+**Forwarded ports.** Binary frames carry streams between two machines of one owner, today only to
+the org's pool (docs/code/bots.md §6.3, "the relay-forwarded port"; `agent_proto::tunnel`): a kind
+byte, a stream id (u32, big-endian, each side's own), then `open` (JSON `{"target": "pool"}`, at
+most 1 KiB; no port or address can be named), `opened`, `data` (1 byte to 16 KiB), `window`
+(credit back, u32), `end` (half-close) or `close` (a reason, at most 256 bytes). Each direction of
+a stream has 256 KiB of credit: a side never has more unacknowledged data out, and the relay closes
+a stream that goes past it. The relay forwards frames without reading what they carry, decides
+each `open` from what's stored, and closes a stream when either link drops. Only the relay sends
+`forward.listen {forward, target, endpoint?}` (a loopback port on the machine, kept across
+restarts; answers `forward`) and `forward.close {forward}`; the commands route refuses them, like
+`pool.*`.
 
 **The mirror's quota.** The relay keeps at most 250,000 records and 512 MB of record JSON per
 machine, and 2 GB over all of an owner's machines (`store::QUOTA`; counted from the records
@@ -1437,13 +1450,17 @@ on each machine, as above.
 Model access is on the canvas too (`components/agents/access.tsx`, `lib/agents-access.ts`): a card
 for each endpoint profile (and each endpoint a machine has without one), the gateway when the owner
 has one, and the org's CLIProxyAPI pool when there is one. Each card shows its kind, name and
-address, and "Runs on <machine>" when it's hosted on one of the owner's machines. The pool's card is
-read only: it serves the org's bots only, and it links to the pool's settings.
+address, and "Runs on <machine>" when it's hosted on one of the owner's machines. The pool's card
+takes machines once an admin lets it (`pool_for: bots_and_members`): connecting one is the pool's
+join (`POST …/bots/pool/machines`; the host seals the machine's key to it, so no key is asked for,
+and `PoolNotice` says the machine's requests go out through the org's pool and its members'
+accounts), a line runs to it from each machine on it, and disconnecting is the pool's leave.
+Otherwise it says it serves the org's bots only and links to the pool's settings.
 
 - **Lines come from records.** `deriveAccess` draws a line from a machine to a card for every
   endpoint the machine reports (`settings.endpoints`, labelled with the providers it carries), and
-  one for each gateway member whose machine hasn't reported it yet (pending, or failed with the
-  member's error). A dotted line runs from a gateway's or pool's host to its card. The dashboard
+  one for each gateway member or machine on the pool whose machine hasn't reported it yet (pending,
+  or failed with the error the relay kept). A machine's `roll-pool` endpoint is the pool's card. A dotted line runs from a gateway's or pool's host to its card. The dashboard
   never draws a line from what it asked for alone. Until the machine's record says so, a connect or
   disconnect it sent is a dashed line ("connecting…", "disconnecting…"), and after 90 s without an
   answer it is given up with a notice. A machine card says "via <name>" for each card it goes
@@ -1458,8 +1475,11 @@ read only: it serves the org's bots only, and it links to the pool's settings.
 - **Disconnect** from the button on a hovered line, asked once more: `endpoint.remove`, or the
   gateway's leave. Machine settings work as before.
 - **+ Add** in the canvas toolbar adds a machine (a sandbox, or your computer: the add-machine
-  dialog on that tab), the gateway (its setup, or its settings once there is one), or an endpoint
-  profile (the owner's settings with a new profile open).
+  dialog on that tab), the gateway (its setup, or its settings once there is one), an endpoint
+  profile (the owner's settings with a new profile open), or "CLIProxyAPI on a sandbox": for an org
+  with no pool, a sandbox rented for it and the pool made there (`lib/pool-host.ts`), then its
+  sign-ins open; with one, its settings. A person's own owner is told that a pool is an org's, with a
+  link to making one.
 
 ## Owner settings
 

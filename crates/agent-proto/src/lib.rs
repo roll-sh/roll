@@ -67,6 +67,7 @@ pub mod identity;
 pub mod pool;
 pub mod registry;
 pub mod seal;
+pub mod tunnel;
 
 pub use endpoint::{
     EndpointCheck, EndpointInfo, EndpointKind, EndpointModel, EndpointProfile, EndpointSpec, KeyChange, KeyState, RefKey, SEAL_VERSION, SealedSecret, endpoint_limits,
@@ -81,6 +82,7 @@ pub use pool::{
     BotPool, PoolAccountInfo, PoolAccountSettings, PoolAccountState, PoolClientKey, PoolHealth, PoolSettings, PoolSigninStarted, PoolSigninState, PoolSigninStatus,
     PoolStatus, PoolStrategy, PoolWindow, pool_limits,
 };
+pub use tunnel::{BadFrame, ForwardInfo, TunnelFrame, TunnelOpen, TunnelTarget, tunnel_limits};
 pub use registry::{RegistryAgent, RegistryInstalled, RegistryIntegrity, RegistryKind, RegistryList, is_registry_id};
 
 /// A provider instance on a machine: `codex`, `claude`, or `acp:<name>` (an ACP agent from the
@@ -2567,10 +2569,17 @@ pub enum Command {
     /// Delete an account's sign-in from the proxy.
     #[serde(rename = "pool.account.remove")]
     PoolAccountRemove { account: String },
-    /// A client key for a bot home, made the first time and kept; sealed to `seal_key` (the
-    /// home's) with [`pool::client_context`]`(client)` (answers `pool_client`).
+    /// A client key for a bot home or a machine on the pool, made the first time and kept;
+    /// sealed to `seal_key` (the home's) with [`pool::client_context`]`(client)`, or, with
+    /// `endpoint`, as that endpoint's key ([`SealedSecret::context`]: a machine on the pool gets it
+    /// in `endpoint.set`). Answers `pool_client`.
     #[serde(rename = "pool.client")]
-    PoolClient { client: String, seal_key: String },
+    PoolClient {
+        client: String,
+        seal_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+    },
     #[serde(rename = "pool.client.revoke")]
     PoolClientRevoke { client: String },
     #[serde(rename = "pool.cooldown.reset")]
@@ -2578,6 +2587,22 @@ pub enum Command {
     /// Stop the proxy and delete everything of the pool on this machine, every sign-in included.
     #[serde(rename = "pool.remove")]
     PoolRemove {},
+
+    // Relay-forwarded ports (docs/code/bots.md §6.3, "the relay-forwarded port"; `tunnel.rs`).
+    // Only roll's relay sends these (the commands route refuses them).
+    /// Listen on 127.0.0.1 (a port the daemon picks, kept across restarts) and carry each
+    /// connection over the link to `target`. Again with the same id: the same port. `endpoint`:
+    /// the endpoint whose base URL follows the port (answers `forward`).
+    #[serde(rename = "forward.listen")]
+    ForwardListen {
+        forward: String,
+        target: TunnelTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+    },
+    /// Stop listening, and close its streams.
+    #[serde(rename = "forward.close")]
+    ForwardClose { forward: String },
 
     // Queries.
     /// The diff of a run (checkpoint before → after), or of the whole thread when `run` is
@@ -2633,6 +2658,12 @@ impl Command {
                 | Command::PoolCooldownReset {}
                 | Command::PoolRemove {}
         )
+    }
+
+    /// Commands only roll's relay sends (the commands route refuses them): the pool's, and
+    /// forwarded ports.
+    pub fn is_relay_only(&self) -> bool {
+        self.is_pool() || matches!(self, Command::ForwardListen { .. } | Command::ForwardClose { .. })
     }
 
     /// Queries only answer; they never change state. The relay may retry them freely.
@@ -2700,6 +2731,8 @@ pub enum Reply {
     PoolSignin(PoolSigninStarted),
     PoolSigninStatus(PoolSigninStatus),
     PoolClient(PoolClientKey),
+    /// `forward.listen`'s listener.
+    Forward(ForwardInfo),
     /// What `registry.list` found.
     Registry(RegistryList),
     Error(ReplyError),
