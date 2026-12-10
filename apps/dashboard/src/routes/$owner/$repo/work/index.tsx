@@ -11,6 +11,7 @@ import { canChange, useViewer } from "@/lib/viewer";
 import { lazy, Suspense, useState } from "react";
 import { FIND_FROM, found } from "@/lib/find";
 import { input } from "@/components/ui";
+import { Markdown } from "@/components/code/markdown";
 
 const FILTERS = [
   { key: "active", label: "Active", match: (w: WorkItem) => w.state === "open" || w.state === "claimed" || w.state === "review" },
@@ -126,7 +127,7 @@ function WorkList() {
                   </summary>
                   <div className="space-y-3 border-t border-line bg-panel-2/30 px-4 py-4 pl-13">
                     {w.body.trim() ? (
-                      <p className="text-[13px] leading-relaxed whitespace-pre-wrap text-muted">{w.body}</p>
+                      <Markdown source={w.body} className="text-[13px] text-muted" />
                     ) : (
                       <p className="text-[12px] text-subtle">No description.</p>
                     )}

@@ -13,8 +13,11 @@ import {
   type Attempt,
   type Command,
   type EndpointInfo,
+  type GatewayAccount,
   type GatewayClient,
   type GatewayInfo,
+  type GatewaySigninStatus,
+  type SubscriptionProvider,
   type GatewayPlan,
   type GatewaySettings,
   type LogEntry,
@@ -183,6 +186,8 @@ export class DemoGateway {
       keys: ups.map((u) => ({ upstream: u.id, key: u.key_ref ? "reference" : (this.keys.get(u.id) ?? "none") })),
       clients: [...this.clients],
       run: this.settings.enabled ? { state: "running", addresses, since: this.since } : { state: "stopped" },
+      signins: [...DEMO_SIGNINS],
+      accounts: [...this.accounts],
     };
   }
 
@@ -338,6 +343,9 @@ export class DemoGateway {
       return { type: "ok" };
     }
     if (machine !== this.host || !this.settings) return missing;
+    // Not in the Command union until agent-proto has them (`lib/model-access.ts`).
+    const type: string = c.type;
+    if (type.startsWith("gateway.signin.") || type === "gateway.account.remove") return this.signin(c as unknown as Record<string, unknown>);
     switch (c.type) {
       // roll's relay sends it from roll secrets; the demo has no relay.
       case "gateway.upstream_key":
@@ -471,11 +479,21 @@ export class DemoGateway {
         const p = need();
         const m = this.h.machines().get(join.machine);
         if (!m) throw new ApiError(`no machine ${join.machine}`, 404, null);
-        const url = join.url ?? (join.machine === p.host ? loopbackUrl(this.settings?.port ?? GATEWAY_PORT) : p.urls?.[0]?.url);
+        // As the relay decides: a hosted sandbox, any machine of a gateway on a sandbox, or a plan
+        // with no address joins through a port the relay forwards to the host (`relay`).
+        const host = this.h.machines().get(p.host);
+        const mustRelay = (!!m.sandbox && !m.sandbox.local) || !!host?.sandbox;
+        const relay = join.machine !== p.host && (mustRelay || (!join.url && !(p.urls ?? []).length));
+        const earlier = p.members?.find((x) => x.machine === join.machine);
+        const url = relay
+          ? earlier?.relay
+            ? earlier.url
+            : loopbackUrl(RELAY_PORT + (p.members ?? []).filter((x) => x.relay).length)
+          : (join.url ?? (join.machine === p.host ? loopbackUrl(this.settings?.port ?? GATEWAY_PORT) : p.urls?.[0]?.url));
         if (!url) throw new ApiError("the plan has no URL for members to use", 422, null);
         const record = (error?: string, client?: string) => {
           const members = (p.members ?? []).filter((x) => x.machine !== join.machine);
-          p.members = [...members, { machine: join.machine, url, ...(join.providers?.length ? { providers: join.providers } : {}), ...(client ? { client } : {}), joined_at: now(), ...(error ? { error } : {}) }];
+          p.members = [...members, { machine: join.machine, url, ...(join.providers?.length ? { providers: join.providers } : {}), ...(client ? { client } : {}), ...(relay ? { relay } : {}), joined_at: now(), ...(error ? { error } : {}) }];
         };
         if (!m.online || !m.info?.seal_key) return record("the machine isn't connected");
         const issued = await this.h.command(p.host, { type: "gateway.client.issue", name: m.name, machine: m.id, seal_key: m.info.seal_key });
@@ -504,4 +522,68 @@ export class DemoGateway {
   start() {
     if (this.settings?.enabled) this.tick();
   }
+
+  /** A new sandbox said hello: it joins, as the relay's `sandbox_hello` does with `new_sandboxes` on. */
+  async joinNew(machine: MachineId) {
+    if (!this.plan?.new_sandboxes || !this.settings?.enabled || machine === this.plan.host) return;
+    if (this.plan.members?.some((m) => m.machine === machine)) return;
+    await this.api().join("demo", { machine });
+  }
+
+  // ── subscription sign-ins on the host (`gateway.signin.*`; docs/code/gateway.md, "One click") ──
+
+  private accounts: GatewayAccount[] = [];
+  private signins = new Map<string, { provider: SubscriptionProvider; device: boolean; state: GatewaySigninStatus["state"]; account?: string }>();
+
+  private status(id: string): Reply {
+    const s = this.signins.get(id);
+    if (!s) return { type: "error", code: "not_found", message: `no sign-in ${id}` };
+    return { type: "gateway_signin_status", id, state: s.state, ...(s.account ? { account: s.account } : {}) };
+  }
+
+  private signedIn(id: string) {
+    const s = this.signins.get(id);
+    if (!s || s.state !== "waiting") return;
+    const account: GatewayAccount = { id: `gwa_demo${this.accounts.length + 1}`, provider: s.provider, email: `ada+${s.provider}@example.com`, state: "ready", created_at: now() };
+    this.accounts = [...this.accounts, account];
+    this.signins.set(id, { ...s, state: "done", account: account.id });
+    this.publish();
+  }
+
+  /** The demo opens nothing: a device flow finishes on its own after a few seconds, a pasted address at once. */
+  private signin(c: Record<string, unknown>): Reply {
+    switch (c.type) {
+      case "gateway.signin.start": {
+        const provider = c.provider as SubscriptionProvider;
+        if (!DEMO_SIGNINS.includes(provider)) return { type: "error", code: "invalid", message: `this gateway can't sign in to ${provider}` };
+        const id = `gsi_demo${this.signins.size + 1}`;
+        const device = provider !== "claude" && c.flow !== "browser";
+        this.signins.set(id, { provider, device, state: "waiting" });
+        if (device) this.h.after(5000, () => this.signedIn(id));
+        return { type: "gateway_signin", id, provider, flow: device ? "device" : "browser", url: `https://example.com/demo-sign-in/${provider}`, ...(device ? { code: "DEMO-4F2K" } : {}), expires_at: now() + 15 * 60_000 };
+      }
+      case "gateway.signin.status":
+        return this.status(String(c.id));
+      case "gateway.signin.finish": {
+        // The pasted address arrives sealed to the host: the demo can't open it, and needn't.
+        this.signedIn(String(c.id));
+        return this.status(String(c.id));
+      }
+      case "gateway.signin.cancel":
+        this.signins.delete(String(c.id));
+        return { type: "ok" };
+      case "gateway.account.remove":
+        this.accounts = this.accounts.filter((a) => a.id !== c.account);
+        this.publish();
+        return { type: "ok" };
+      default:
+        return { type: "error", code: "invalid", message: `unknown command ${String(c.type)}` };
+    }
+  }
 }
+
+/** The subscriptions the demo's gateway reports it can sign in to. */
+const DEMO_SIGNINS: SubscriptionProvider[] = ["claude", "codex", "copilot"];
+
+/** The first port a member's daemon listens on for the relay's forward (the daemon picks any free one). */
+const RELAY_PORT = 41875;

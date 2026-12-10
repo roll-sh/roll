@@ -171,6 +171,7 @@ export function ShareView({ share }: { share: Share }) {
       case "terminal":
       case "pin":
       case "group":
+      case "access":
         return null;
     }
   };
@@ -192,6 +193,7 @@ export function ShareView({ share }: { share: Share }) {
         case "terminal":
         case "pin":
         case "group":
+        case "access":
           return { w: 0, h: 0 };
       }
     },

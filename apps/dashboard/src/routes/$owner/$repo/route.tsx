@@ -1,4 +1,5 @@
 import { createFileRoute, Outlet, useMatches } from "@tanstack/react-router";
+import { ConfirmHost } from "@/components/confirm-dialog";
 import { FilesWorkspace } from "@/components/repo/files-shell";
 import { FinderButton, RepoKeys } from "@/components/repo/finder";
 import { RepoLive } from "@/components/repo/live";
@@ -51,6 +52,8 @@ function RepoFrame() {
       >
         <PublicShell crumb={<RepoCrumb repo={r} />} search={<FinderButton />} tabs={<RepoBar repo={r} />} flush={reading !== null}>
           <ImportNote repo={r} />
+          {/* roll's own "Are you sure?" for every repo page's deletes, closes and resets (the browser's box otherwise). */}
+          <ConfirmHost />
           {reading !== null ? (
             <FilesWorkspace repo={r} rev={rev} path={path} dir={kind === "d"}>
               <Outlet />

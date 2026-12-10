@@ -8,7 +8,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 pub fn info() -> MachineInfo {
-    MachineInfo { hostname: "box".into(), os: "linux".into(), arch: "x86_64".into(), version: "0.1.0".into(), home: "/home/me".into(), providers: vec![], settings: None, seal_key: None }
+    MachineInfo { hostname: "box".into(), os: "linux".into(), arch: "x86_64".into(), version: "0.1.0".into(), home: "/home/me".into(), providers: vec![], settings: None, seal_key: None, pool: None }
 }
 
 pub struct Daemon {
@@ -26,8 +26,13 @@ pub async fn dial(url: &str, bearer: &str) -> Result<Daemon, tokio_tungstenite::
 impl Daemon {
     /// Connect and say hello: the welcome's `resume_from`.
     pub async fn connect(url: &str, bearer: &str) -> (Daemon, u64) {
+        Daemon::connect_with(url, bearer, info()).await
+    }
+
+    /// Connect and say hello with `info`.
+    pub async fn connect_with(url: &str, bearer: &str, info: MachineInfo) -> (Daemon, u64) {
         let mut d = dial(url, bearer).await.unwrap();
-        d.send(&DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info: info() }).await;
+        d.send(&DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info }).await;
         match d.recv().await {
             Some(RelayFrame::Welcome { resume_from, owner, .. }) => {
                 assert_eq!(owner, "acme");

@@ -28,8 +28,8 @@ export const loadChangeset = createServerFn({ method: "GET" })
   .handler(({ data: { repo, id } }) => readChangeset(serverCode(), repo, id));
 
 export const loadChanges = createServerFn({ method: "GET" })
-  .validator((d: { repo: string; tab: ChangeTab }) => d)
-  .handler(({ data: { repo, tab } }) => readChanges(serverCode(), repo, tab));
+  .validator((d: { repo: string; tab: ChangeTab; before?: number; q?: string }) => d)
+  .handler(({ data: { repo, tab, before, q } }) => readChanges(serverCode(), repo, tab, { before, q }));
 
 export const loadChange = createServerFn({ method: "GET" })
   .validator((d: { repo: string; number: string }) => d)

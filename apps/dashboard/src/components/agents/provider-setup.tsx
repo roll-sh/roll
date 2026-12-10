@@ -6,12 +6,15 @@
  * opened at that section), or check again after doing it elsewhere.
  */
 
-import { Cable, LogIn, Plus } from "lucide-react";
+import { Cable, LogIn, Plus, Sparkles } from "lucide-react";
 import { useState } from "react";
-import type { Machine, ProviderInfo } from "@/lib/agents-api";
+import { reachable, type Machine, type ProviderInfo } from "@/lib/agents-api";
 import { readiness } from "@/lib/agents-setup";
 import { setAgentsView } from "@/lib/agents-surface";
+import { accessOffer, type AccessOffer } from "@/lib/model-access";
 import { primary } from "../ui";
+import { useCanvasAccess } from "./access";
+import { ONE_CLICK_LINE } from "./model-access";
 import { SignInPanel, startSignIn, useSignIns } from "./sign-in";
 import { useAgents } from "./use-agents";
 
@@ -45,14 +48,34 @@ export function openSettings(target: string, section?: string, then?: (el: HTMLE
 export const openRegistry = (machine: string) =>
   openMachineSettings(machine, "Providers", (el) => [...el.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === "Add agent")?.click());
 
-/** The panel, or nothing when an agent can run there (or it's offline: the card says so). */
+/**
+ * The panel, or nothing when an agent can run there (or it's offline: the card says so). On the
+ * canvas, a machine whose providers need a login is offered model access first (docs/code/gateway.md,
+ * "One click"): "Set up model access", or "Use <gateway>" when the owner has one, or, for a new
+ * sandbox the relay is joining, that it is; signing in on the machine alone is the quiet way.
+ */
 export function ProviderSetup({ machine, className = "" }: { machine: Machine; className?: string }) {
   const { client, focus, readOnly } = useAgents();
+  const access = useCanvasAccess();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [alone, setAlone] = useState(false);
   const r = readiness(machine);
   const signIns = useSignIns().filter((s) => s.machine === machine.id);
   if (readOnly || (r.state !== "none" && r.state !== "login")) return null;
+  if (r.state === "login" && access?.editable && access.planKnown && !alone && !signIns.length) {
+    const machines = [...client.data.machines.values()].map((x) => x.value);
+    return (
+      <AccessOfferPanel
+        machine={machine}
+        offer={accessOffer(machine, access.plan, machines)}
+        className={className}
+        onSetUp={() => access.setUpAccess()}
+        onUse={() => access.joinGateway(machine.id)}
+        onAlone={() => setAlone(true)}
+      />
+    );
+  }
   const run = async (key: string, fn: () => Promise<unknown>) => {
     setBusy(key);
     setError(null);
@@ -122,6 +145,49 @@ export function ProviderSetup({ machine, className = "" }: { machine: Machine; c
           </p>
         </>
       )}
+      {error && (
+        <p role="alert" className="text-[12px] text-danger">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** The card's model access offer: one primary button, the notice's line, and signing in here alone. */
+function AccessOfferPanel({ machine, offer, className, onSetUp, onUse, onAlone }: { machine: Machine; offer: AccessOffer; className: string; onSetUp: () => void; onUse: () => Promise<void>; onAlone: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const link = "text-[11.5px] text-muted underline-offset-2 hover:text-fg hover:underline";
+  const use = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await onUse();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div data-nodrag role="group" aria-label="Model access" className={`space-y-2 rounded-lg border border-accent/35 px-3 py-2.5 ${className}`}>
+      {offer.kind === "joining" ? (
+        <p data-line className="text-[12px]">
+          <span className="shimmer">Joining {offer.name}…</span>
+        </p>
+      ) : (
+        <>
+          <p data-line className="text-[12px]">{offer.kind === "use" ? `Use ${offer.name} to start working on ${machine.name}.` : `Give ${machine.name} and your other machines their models, in one click.`}</p>
+          <button type="button" disabled={busy || (offer.kind === "use" && !reachable(machine))} onClick={offer.kind === "use" ? () => void use() : onSetUp} className={primary}>
+            <Sparkles className="size-3.5" /> {busy ? <span className="shimmer">Joining…</span> : offer.kind === "use" ? `Use ${offer.host?.name ?? "the gateway"}` : "Set up model access"}
+          </button>
+          <p className="text-[11px] leading-snug text-subtle">{offer.kind === "use" ? (offer.host ? `Its AI requests go out from ${offer.host.name}.` : null) : ONE_CLICK_LINE}</p>
+        </>
+      )}
+      <button type="button" onClick={onAlone} className={link}>
+        Sign in on this machine only
+      </button>
       {error && (
         <p role="alert" className="text-[12px] text-danger">
           {error}

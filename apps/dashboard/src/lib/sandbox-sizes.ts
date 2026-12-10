@@ -63,3 +63,25 @@ export function formatMonthly(hourlyUsd: number): string {
   const month = hourlyUsd * HOURS_A_MONTH;
   return month < 0.01 ? "<$0.01" : `$${month.toFixed(2)}`;
 }
+
+/**
+ * The sizes as cards, one a power: each with its plain and its dedicated size (either may be
+ * missing), in the server's order. The cards stay put when the person turns dedicated on: a power
+ * with no dedicated size is shown, and can't be picked then.
+ */
+export interface SizeRow {
+  label: string;
+  plain: SandboxOffer | null;
+  dedicated: SandboxOffer | null;
+}
+
+export function sizeRows(sizes: readonly SandboxOffer[]): SizeRow[] {
+  const { plain, dedicated } = sizeChoices(sizes);
+  const rows: SizeRow[] = plain.map((p) => ({ label: p.label, plain: p.size, dedicated: null }));
+  for (const d of dedicated) {
+    const row = rows.find((r) => r.label === d.label && !r.dedicated);
+    if (row) row.dedicated = d.size;
+    else rows.push({ label: d.label, plain: null, dedicated: d.size });
+  }
+  return rows;
+}

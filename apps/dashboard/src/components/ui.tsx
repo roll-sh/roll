@@ -235,6 +235,9 @@ export function StaleNote({ onRetry }: { onRetry: () => void }) {
 /** A product's answer to a signed-in person who isn't roll's admin (403, `operator_only`). */
 export const adminsOnly = (e: unknown) => (e as { status?: unknown } | null)?.status === 403;
 
+/** The gate's sentence to such a person, where a page kept only an error's words (roll-auth's `operator_only`). */
+export const adminsOnlyText = (text: string | null | undefined) => !!text && /this API is for roll's admins/.test(text);
+
 /** In a product page's place for a person its product refuses: what's true, never "can't reach". */
 export function AdminsOnly({ what }: { what: string }) {
   return (

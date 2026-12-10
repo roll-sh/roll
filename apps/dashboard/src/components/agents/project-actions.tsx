@@ -26,7 +26,7 @@ import { setAgentsView } from "@/lib/agents-surface";
 import { formatHourly, sandboxProjectFor } from "@/lib/sandboxes-api";
 import { workspaceState } from "@/lib/workspace-store";
 import { btn, input, primary } from "../ui";
-import { SandboxSizePicker } from "./sandbox-size";
+import { SandboxCheckout, SandboxSizePicker } from "./sandbox-size";
 import { SandboxesProblem } from "./sandbox";
 import { MachineIcon } from "./identity";
 import { RenameMachineDialog } from "./machine-actions";
@@ -323,18 +323,26 @@ function PlaceRepo({ repo, name }: { repo: RepoRef; name: string }) {
         }}
       >
         {back}
-        <SandboxSizePicker sizes={list.sizes} value={chosen?.name ?? null} onChange={setSize} />
+        <SandboxSizePicker
+          sizes={list.sizes}
+          value={chosen?.name ?? null}
+          onChange={setSize}
+          aside={
+            !list.unlimited && (
+              <span className="text-[11.5px] text-subtle">
+                {list.sandboxes.length} of {list.max} in use
+              </span>
+            )
+          }
+        />
         <input value={sbName} onChange={(e) => setSbName(e.target.value)} placeholder="Name (optional)" aria-label="Sandbox name" className={`${input} w-full`} />
-        <div className="flex items-center gap-2">
-          <button type="submit" className={primary} disabled={full || !chosen}>
-            Rent and clone
-          </button>
-          {!list.unlimited && (
-            <span className="text-[11.5px] text-subtle">
-              {list.sandboxes.length} of {list.max} in use
-            </span>
-          )}
-        </div>
+        {chosen && (
+          <SandboxCheckout size={chosen}>
+            <button type="submit" className={`${primary} shrink-0`} disabled={full}>
+              Rent and clone
+            </button>
+          </SandboxCheckout>
+        )}
         {full && <p className="text-[12px] text-muted">You have as many sandboxes as you can. Delete one to rent another.</p>}
       </form>,
     );

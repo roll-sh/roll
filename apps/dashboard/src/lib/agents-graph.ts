@@ -12,9 +12,10 @@ import { colorToken, machineColor, projectColor } from "./agents-identity";
 /**
  * `pin`: a card pinned onto a canvas view (`lib/agents-views.ts` adds them; `deriveGraph` never does).
  * `fold`: a project's quiet threads folded into one card (`foldQuiet`). `group`: a status header
- * inside a project's space (`groupByStatus`).
+ * inside a project's space (`groupByStatus`). `access`: a way the machines reach models (an
+ * endpoint, the gateway, the org's pool; `lib/agents-access.ts` adds them, `deriveGraph` never does).
  */
-export type GraphKind = "machine" | "project" | "group" | "thread" | "subagent" | "request" | "terminal" | "pin" | "fold";
+export type GraphKind = "machine" | "project" | "group" | "thread" | "subagent" | "request" | "terminal" | "pin" | "fold" | "access";
 
 export interface GraphNode {
   /** `m:` machine, `p:` project, `t:` thread, `s:` subagent node, `r:` request, `x:` terminal; `pc:`/`pd:`/`px:` a pinned conversation, diff, terminal. */

@@ -71,6 +71,11 @@ export function sealUpstreamKey(sealKey: string, upstream: string, key: string, 
   return seal(sealKey, `roll-gateway-upstream:${upstream}`, key, fixed);
 }
 
+/** Seals what a person pasted after a browser sign-in (`gateway.signin.finish`) to the gateway's daemon, for that sign-in only. */
+export function sealGatewaySignin(sealKey: string, signin: string, pasted: string, fixed?: SealFixed): Promise<SealedSecret> {
+  return seal(sealKey, `roll-gateway-signin:${signin}`, pasted, fixed);
+}
+
 async function seal(sealKey: string, context: string, key: string, fixed?: SealFixed, bad = "the machine's seal key isn't a seal key"): Promise<SealedSecret> {
   const daemon = fromB64url(sealKey);
   if (daemon.length !== 32 && daemon.length !== 65) throw new Error(bad);

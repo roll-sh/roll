@@ -191,6 +191,8 @@ DELETE /v1/code/agents/{owner}/bots/pool/signins/{id}                           
 POST /v1/code/agents/{owner}/bots/pool/signins/{id}/finish                      a credential's: the address a person pastes, sealed in their browser
 PATCH /v1/code/agents/{owner}/bots/pool/accounts/{id}                           a credential's: a person's account in the pool
 DELETE /v1/code/agents/{owner}/bots/pool/accounts/{id}                          a credential's: a person's account in the pool
+POST /v1/code/agents/{owner}/bots/pool/machines                                 a credential's: a machine gets a key to the org's pool
+DELETE /v1/code/agents/{owner}/bots/pool/machines/{machine}                     a credential's: revoking a machine's key to the org's pool
 GET /v1/code/agents/{owner}/bots/{handle}/sessions                              no tool yet (bot_session reads one; a chat is bot_chat)
 POST /v1/code/agents/{owner}/bots/{handle}/chat/stop                            a person's: the Stop button in their chat
 POST /v1/code/agents/{owner}/bots/{handle}/chat/fresh                           a person's: starting their chat over is their call
@@ -212,3 +214,4 @@ GET /v1/code/work/{id}/bot-sessions                                             
 GET /v1/code/work/{id}/comments                                                 no tool yet (comment_work posts)
 DELETE /v1/code/work/{id}/comments/{cid}                                        a person's: removing a comment on an issue
 PATCH /v1/code/work/{id}/comments/{cid}                                         a person's: editing their comment (a bot's tracking comment is edited by roll)
+GET /v1/code/review-requests                                                    a person's own inbox, read by the dashboard's Home; an agent reads a change's requests through get_change

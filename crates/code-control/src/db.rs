@@ -1213,6 +1213,31 @@ impl Db {
         rows.into_iter().map(|c| self.with_checks(c)).collect()
     }
 
+    /// A page of a repo's changes, newest first: in any of `states` (none: every state), numbered
+    /// below `before`, and whose title holds `q` (any case). What the changes list's route answers.
+    pub fn change_page(&self, repo_id: &str, states: &[ChangeState], before: Option<i64>, q: Option<&str>, limit: usize) -> Result<Vec<Change>> {
+        let mut sql = format!("SELECT {CHANGE_COLS} FROM changes WHERE repo_id = ?");
+        let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Text(repo_id.to_string())];
+        if !states.is_empty() {
+            sql.push_str(&format!(" AND state IN ({})", vec!["?"; states.len()].join(", ")));
+            args.extend(states.iter().map(|s| code_sql::Value::Text(s.as_str().to_string())));
+        }
+        if let Some(before) = before {
+            sql.push_str(" AND number < ?");
+            args.push(code_sql::Value::Int(before));
+        }
+        if let Some(q) = q.map(str::trim).filter(|q| !q.is_empty()) {
+            // The words as typed: `%` and `_` match themselves.
+            let escaped = q.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            sql.push_str(" AND LOWER(title) LIKE ? ESCAPE '\\'");
+            args.push(code_sql::Value::Text(format!("%{escaped}%")));
+        }
+        sql.push_str(" ORDER BY number DESC LIMIT ?");
+        args.push(code_sql::Value::Int(crate::db::limit(limit)));
+        let rows = self.sql.query(&sql, args, change_row)?;
+        rows.into_iter().map(|c| self.with_checks(c)).collect()
+    }
+
     /// Open changes in every repo, oldest first: what a restarted daemon resumes checks for.
     pub fn open_changes(&self, limit: usize) -> Result<Vec<Change>> {
         let rows = self.sql.query(
