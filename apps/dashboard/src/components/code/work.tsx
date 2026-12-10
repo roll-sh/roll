@@ -1,5 +1,6 @@
 import { Bot, GitPullRequest, Plus, X } from "lucide-react";
 import { useEffect, useState } from "react";
+import { FIND_FROM, found } from "@/lib/find";
 import { Link } from "@/components/link";
 import { codeApi, type Repo, type WorkItem, type WorkState } from "@/lib/code-api";
 import { HOSTS, remoteHost } from "@/lib/hosts";
@@ -45,7 +46,8 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
     setVersion((v) => v + 1);
   };
 
-  const closed = items?.filter((i) => i.state === "closed") ?? [];
+  const [find, setFind] = useState("");
+  const closed = items?.filter((i) => i.state === "closed" && found(find, i.title, `#${i.number}`, ...i.labels)) ?? [];
 
   return (
     <div className="space-y-4">
@@ -75,6 +77,10 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
 
       {error && <p className="text-[13px] text-danger">{error}</p>}
 
+      {items && items.length > FIND_FROM && (
+        <input value={find} onChange={(e) => setFind(e.target.value)} placeholder="Find an issue by its title, number or label" aria-label="Find an issue" spellCheck={false} className={`${input} w-full max-w-sm`} />
+      )}
+
       {items === null ? (
         <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading issues…" /></div>
       ) : (
@@ -82,6 +88,7 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
           {COLUMNS.map((col) => {
             const list = items
               .filter((i) => i.state === col.state)
+              .filter((i) => found(find, i.title, `#${i.number}`, ...i.labels))
               .sort((a, b) => a.priority - b.priority || a.created_at - b.created_at);
             return (
               <section key={col.state} className={`${panel} flex min-h-40 flex-col`}>

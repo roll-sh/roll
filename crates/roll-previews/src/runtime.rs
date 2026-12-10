@@ -2514,7 +2514,7 @@ fn browser_story_shots(out: &str, ids: &[&String], browsers: &[&String]) -> Vec<
     shots
 }
 
-const SHOT_OUTPUT_MAX: usize = BODIES_LINE_MAX + (crate::flows::MAX_FLOW_PAGES + 2) * SCREENSHOT_MAX * 4 / 3 + 2 * SHOT_REPORT_MAX + crate::flows::MAX_FLOW_PAGES * PAGE_SAID_MAX + crate::store::CROPS_PER_RUN * crate::store::CROP_MAX * 4 / 3 + (64 << 10);
+const SHOT_OUTPUT_MAX: usize = BODIES_LINE_MAX + (crate::flows::RUN_PAGES + 2) * SCREENSHOT_MAX * 4 / 3 + 2 * SHOT_REPORT_MAX + crate::flows::RUN_PAGES * PAGE_SAID_MAX + crate::store::CROPS_PER_RUN * crate::store::CROP_MAX * 4 / 3 + (64 << 10);
 /// What a run may say of one of its other pages (`pages.json`): its words (40,000 characters,
 /// escaped), its checks and its step, with room to spare.
 const PAGE_SAID_MAX: usize = 320 << 10;
@@ -3295,6 +3295,8 @@ impl Runtime {
         let state_pages = pages.iter().filter(|p| crate::settings::state_entry(p).is_some() || crate::flows::flow_entry(p).is_some()).count() as u64;
         // A crop loads its page again: about 15 s each.
         let within = Duration::from_secs(90 + 30 * pages.len() as u64 + 25 * state_pages + 15 * crops.len() as u64 + if endpoints.is_empty() { 0 } else { 25 });
+        // A flows' run ends by its screenshot run's flows' time too.
+        let within = opts.within_ms.map_or(within, |ms| within.min(Duration::from_millis(ms)));
         let chromium = std::time::Instant::now();
         // The other browsers the project asked for, in a run of their own alongside Chromium's (a
         // container each in the service's network): the slot is held for the longer, not both.
@@ -3538,7 +3540,7 @@ impl Runtime {
     /// browsers' run is, signed in first as Chromium's is. Under the same page budget and time
     /// as Chromium's flows' run, and read back the same way (`page_shots`).
     async fn flows_in_engine(&self, name: &str, port: u16, opts: &crate::ports::ShotOptions, engine: &str) -> anyhow::Result<crate::ports::Shot> {
-        anyhow::ensure!(crate::flows::FLOW_BROWSERS.contains(&engine), "flows replay in Chromium, Firefox and WebKit only");
+        anyhow::ensure!(crate::flows::FLOW_BROWSERS.contains(&engine), "flows replay in Chromium, Firefox and WebKit (at a desktop's or a phone's size) only");
         self.browsers_image().await?;
         let (asked, cut) = shot_pages(opts);
         let pages: Vec<&String> = asked.into_iter().filter(|p| crate::flows::flow_key(p).is_some_and(|f| f.engine == Some(engine))).collect();
@@ -3565,6 +3567,7 @@ impl Runtime {
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
         // As long as Chromium's flows' run may take for as many checkpoints.
         let within = Duration::from_secs(90 + 55 * pages.len() as u64);
+        let within = opts.within_ms.map_or(within, |ms| within.min(Duration::from_millis(ms)));
         let max = said_max(opts) + pages.len() * (SCREENSHOT_MAX * 4 / 3 + 1) + BODIES_LINE_MAX + 4096;
         let started = std::time::Instant::now();
         let out = match tokio::time::timeout(within, docker_with_input(&argv, login_line(opts)?, max)).await {
@@ -3976,10 +3979,10 @@ fn flows_env(opts: &crate::ports::ShotOptions) -> std::collections::BTreeMap<&st
 }
 
 /// How many pages a screenshot run takes: 10 (`settings::MAX_PAGES`), or a flows' run's every
-/// checkpoint (`flows::MAX_FLOW_PAGES`: a project's flows at their limits, none ever cut).
+/// checkpoint (`flows::RUN_PAGES`: its share of a project's flows, none ever cut).
 /// `shot.js` takes the same.
 pub fn pages_budget(opts: &crate::ports::ShotOptions) -> usize {
-    if opts.pages_only { crate::flows::MAX_FLOW_PAGES } else { crate::settings::MAX_PAGES }
+    if opts.pages_only { crate::flows::RUN_PAGES } else { crate::settings::MAX_PAGES }
 }
 
 /// The pages a screenshot run takes of those `opts` asks for (the ones roll checks), and those

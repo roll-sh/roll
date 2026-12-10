@@ -606,7 +606,7 @@ export function PreviewSheet({
               </ul>
             )}
             {p.visual_review?.flows && (
-              <FlowResults flows={p.visual_review.flows.map((f) => ({ name: f.name, engine: f.engine, state: f.state, step: f.failed?.step, why: f.failed?.why ?? f.stop, retried: f.retried ? `step ${f.retried.step}: ${f.retried.why}` : null, steady_on_main: f.steady_on_main }))} branch={p.visual_review.branch} />
+              <FlowResults flows={p.visual_review.flows.map((f) => ({ name: f.name, engine: f.engine, state: f.state, step: f.failed?.step, why: f.failed?.why ?? f.stop, retried: f.retried ? `step ${f.retried.step}: ${f.retried.why}` : null, steady_on_main: f.steady_on_main, kept_from: f.kept_from }))} branch={p.visual_review.branch} />
             )}
             {p.visual_review?.state === "changed" && p.visual_review.pages.some((pg) => pg.unstable && !pg.by) && (
               <p className="mt-1 text-[11.5px] text-subtle">

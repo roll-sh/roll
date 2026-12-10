@@ -82,6 +82,7 @@ import { Route as OwnerRepoChangesNumberRouteImport } from './routes/$owner/$rep
 import { Route as OwnerRepoChangesetIdRouteImport } from './routes/$owner/$repo/changeset/$id'
 import { Route as OwnerRepoCiIndexRouteImport } from './routes/$owner/$repo/ci/index'
 import { Route as OwnerRepoCiNumberRouteImport } from './routes/$owner/$repo/ci/$number'
+import { Route as OwnerRepoCommitsIndexRouteImport } from './routes/$owner/$repo/commits/index'
 import { Route as OwnerRepoCommitsRevRouteImport } from './routes/$owner/$repo/commits/$rev'
 import { Route as OwnerRepoInfoRefsRouteImport } from './routes/$owner/$repo/info/refs'
 import { Route as OwnerRepoWorkIndexRouteImport } from './routes/$owner/$repo/work/index'
@@ -473,6 +474,11 @@ const OwnerRepoCiNumberRoute = OwnerRepoCiNumberRouteImport.update({
   path: '/ci/$number',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
+const OwnerRepoCommitsIndexRoute = OwnerRepoCommitsIndexRouteImport.update({
+  id: '/commits/',
+  path: '/commits/',
+  getParentRoute: () => OwnerRepoRouteRoute,
+} as any)
 const OwnerRepoCommitsRevRoute = OwnerRepoCommitsRevRouteImport.update({
   id: '/commits/$rev',
   path: '/commits/$rev',
@@ -690,6 +696,7 @@ export interface FileRoutesByFullPath {
   '/app/storage/-/signin': typeof AppStorageChar91Char93SigninRoute
   '/$owner/$repo/changes/': typeof OwnerRepoChangesIndexRoute
   '/$owner/$repo/ci/': typeof OwnerRepoCiIndexRoute
+  '/$owner/$repo/commits/': typeof OwnerRepoCommitsIndexRoute
   '/$owner/$repo/work/': typeof OwnerRepoWorkIndexRoute
   '/agents/s/$id/': typeof AgentsSIdIndexRoute
   '/app/queues/queues/': typeof AppQueuesQueuesIndexRoute
@@ -788,6 +795,7 @@ export interface FileRoutesByTo {
   '/app/storage/-/signin': typeof AppStorageChar91Char93SigninRoute
   '/$owner/$repo/changes': typeof OwnerRepoChangesIndexRoute
   '/$owner/$repo/ci': typeof OwnerRepoCiIndexRoute
+  '/$owner/$repo/commits': typeof OwnerRepoCommitsIndexRoute
   '/$owner/$repo/work': typeof OwnerRepoWorkIndexRoute
   '/agents/s/$id': typeof AgentsSIdIndexRoute
   '/app/queues/queues': typeof AppQueuesQueuesIndexRoute
@@ -888,6 +896,7 @@ export interface FileRoutesById {
   '/app/storage/-/signin': typeof AppStorageChar91Char93SigninRoute
   '/$owner/$repo/changes/': typeof OwnerRepoChangesIndexRoute
   '/$owner/$repo/ci/': typeof OwnerRepoCiIndexRoute
+  '/$owner/$repo/commits/': typeof OwnerRepoCommitsIndexRoute
   '/$owner/$repo/work/': typeof OwnerRepoWorkIndexRoute
   '/agents/s/$id/': typeof AgentsSIdIndexRoute
   '/app/queues/queues/': typeof AppQueuesQueuesIndexRoute
@@ -989,6 +998,7 @@ export interface FileRouteTypes {
     | '/app/storage/-/signin'
     | '/$owner/$repo/changes/'
     | '/$owner/$repo/ci/'
+    | '/$owner/$repo/commits/'
     | '/$owner/$repo/work/'
     | '/agents/s/$id/'
     | '/app/queues/queues/'
@@ -1087,6 +1097,7 @@ export interface FileRouteTypes {
     | '/app/storage/-/signin'
     | '/$owner/$repo/changes'
     | '/$owner/$repo/ci'
+    | '/$owner/$repo/commits'
     | '/$owner/$repo/work'
     | '/agents/s/$id'
     | '/app/queues/queues'
@@ -1186,6 +1197,7 @@ export interface FileRouteTypes {
     | '/app/storage/-/signin'
     | '/$owner/$repo/changes/'
     | '/$owner/$repo/ci/'
+    | '/$owner/$repo/commits/'
     | '/$owner/$repo/work/'
     | '/agents/s/$id/'
     | '/app/queues/queues/'
@@ -1789,6 +1801,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoCiNumberRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
+    '/$owner/$repo/commits/': {
+      id: '/$owner/$repo/commits/'
+      path: '/commits'
+      fullPath: '/$owner/$repo/commits/'
+      preLoaderRoute: typeof OwnerRepoCommitsIndexRouteImport
+      parentRoute: typeof OwnerRepoRouteRoute
+    }
     '/$owner/$repo/commits/$rev': {
       id: '/$owner/$repo/commits/$rev'
       path: '/commits/$rev'
@@ -1975,6 +1994,7 @@ interface OwnerRepoRouteRouteChildren {
   OwnerRepoWorkNumberRoute: typeof OwnerRepoWorkNumberRoute
   OwnerRepoChangesIndexRoute: typeof OwnerRepoChangesIndexRoute
   OwnerRepoCiIndexRoute: typeof OwnerRepoCiIndexRoute
+  OwnerRepoCommitsIndexRoute: typeof OwnerRepoCommitsIndexRoute
   OwnerRepoWorkIndexRoute: typeof OwnerRepoWorkIndexRoute
   OwnerRepoBlobRevSplatRoute: typeof OwnerRepoBlobRevSplatRoute
   OwnerRepoTreeRevSplatRoute: typeof OwnerRepoTreeRevSplatRoute
@@ -1995,6 +2015,7 @@ const OwnerRepoRouteRouteChildren: OwnerRepoRouteRouteChildren = {
   OwnerRepoWorkNumberRoute: OwnerRepoWorkNumberRoute,
   OwnerRepoChangesIndexRoute: OwnerRepoChangesIndexRoute,
   OwnerRepoCiIndexRoute: OwnerRepoCiIndexRoute,
+  OwnerRepoCommitsIndexRoute: OwnerRepoCommitsIndexRoute,
   OwnerRepoWorkIndexRoute: OwnerRepoWorkIndexRoute,
   OwnerRepoBlobRevSplatRoute: OwnerRepoBlobRevSplatRoute,
   OwnerRepoTreeRevSplatRoute: OwnerRepoTreeRevSplatRoute,
