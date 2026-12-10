@@ -1,12 +1,10 @@
-import { Check, ChevronRight, Cloud, Copy, KeyRound, Laptop } from "lucide-react";
+import { Check, ChevronRight, Cloud, Copy, Laptop } from "lucide-react";
 import { motion } from "motion/react";
 import { useReducedMotion } from "@roll/brand";
 import { useEffect, useId, useRef, useState } from "react";
 import { Link } from "@/components/link";
-import { flushSync } from "react-dom";
 import { osName, type EndpointProfile, type InstallCode, type Machine } from "@/lib/agents-api";
 import { NewSandboxGatewayNotice } from "./gateway/machine";
-import { KIND_LABEL } from "@/lib/agents-endpoints";
 import { formatRate, planLimitOf, type PlanLimit } from "@/lib/sandboxes-api";
 import { SandboxCheckout, SandboxSizePicker } from "./sandbox-size";
 import { PlanLimitNote, SandboxesProblem } from "./sandbox";
@@ -15,29 +13,12 @@ import { useAutomationsStore } from "./automations/shared";
 import { useInstallLine } from "@/lib/install-line";
 import { apiFlag } from "./connect";
 import { applyWhenReady, type PendingApply } from "./endpoint-settings";
-import { field } from "./settings-ui";
-import { Segmented, Select } from "./ui";
+import { Segmented } from "./ui";
 import { Collapse } from "./animated-height";
 import { Steps } from "./project-actions";
 import { Dialog } from "./ui/dialog";
 import { useAgents, useAgentsSnapshot } from "./use-agents";
 import { EASE_OUT_SOFT } from "@/lib/agents-motion";
-
-/** Provider keys a sandbox can be given at create (passed to the sandbox only, never shown again). */
-export const PROVIDER_KEYS = [
-  { name: "ANTHROPIC_API_KEY", label: "Anthropic API key", for: "Claude Code" },
-  { name: "OPENAI_API_KEY", label: "OpenAI API key", for: "Codex" },
-] as const;
-
-/** The non-empty keys, trimmed: what goes in `env`. */
-export function sandboxEnv(keys: Record<string, string>): Record<string, string> | undefined {
-  const env = Object.fromEntries(
-    Object.entries(keys)
-      .map(([k, v]) => [k, v.trim()] as const)
-      .filter(([, v]) => v),
-  );
-  return Object.keys(env).length ? env : undefined;
-}
 
 /** The two ways to get a machine. */
 type Way = "sandbox" | "computer";
@@ -363,14 +344,9 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
   const [size, setSize] = useState<string | null>(null);
   // A refusal by the plan of the account that would pay (a spend cap reached): named, with billing.
   const [limit, setLimit] = useState<PlanLimit | null>(null);
-  const [name, setName] = useState("");
-  const [more, setMore] = useState(false);
-  const [keys, setKeys] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const profiles = useProfiles();
-  const [picked, setPicked] = useState<string | null>(null);
-  const [endpointKey, setEndpointKey] = useState("");
   const [pending, setPending] = useState<{ machine: Machine; profile: EndpointProfile; state: PendingApply } | null>(null);
   const cancel = useRef<(() => boolean) | null>(null);
   const mounted = useRef(true);
@@ -379,9 +355,9 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
   const chosen = list?.sizes.find((s) => s.name === size) ?? list?.sizes[0];
   const used = list?.sandboxes.length ?? 0;
   const full = list ? used >= list.max : false;
-  // None, or the profile marked the default for new sandboxes, until one is picked.
-  const profileId = picked ?? profiles?.find((p) => p.sandbox_default)?.id ?? NONE;
-  const profile = profiles?.find((p) => p.id === profileId) ?? null;
+  // The owner's default for new sandboxes, set on it once it's up (owner settings, Endpoints);
+  // everything else is connected from the canvas.
+  const profile = profiles?.find((p) => p.sandbox_default) ?? null;
 
   useEffect(() => {
     mounted.current = true;
@@ -396,10 +372,10 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /** Set the profile on the new sandbox once it says hello (`applyWhenReady`), the key sealed then. */
-  const applyLater = (m: Machine, p: EndpointProfile, key: string | undefined) => {
+  /** Set the default profile on the new sandbox once it says hello (`applyWhenReady`). */
+  const applyLater = (m: Machine, p: EndpointProfile) => {
     setPending({ machine: m, profile: p, state: { state: "waiting" } });
-    cancel.current = applyWhenReady(client, m.id, p, key, (state) => {
+    cancel.current = applyWhenReady(client, m.id, p, undefined, (state) => {
       if (mounted.current) {
         setPending({ machine: m, profile: p, state });
         if (state.state === "done") onCreated?.(state.machine);
@@ -433,19 +409,11 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
         setError(null);
         setLimit(null);
         try {
-          const r = await services.sandboxes.create(owner, { name: name.trim() || undefined, size: chosen.name, env: sandboxEnv(keys) });
-          // The key waits in the wait's closure only, until the sandbox's seal key comes.
-          const key = profile && !profile.key_ref ? endpointKey.trim() || undefined : undefined;
-          // Emptied in a commit of their own before the form gives way: it stays drawn while it
-          // fades out, and it mustn't hold the keys then.
-          flushSync(() => {
-            setKeys({});
-            setEndpointKey("");
-          });
+          const r = await services.sandboxes.create(owner, { size: chosen.name });
           // On the canvas at once; the stream keeps it up to date from here.
           client.enqueue({ type: "machine", cursor: 0, machine: r.machine });
           sandboxes?.reload();
-          if (profile) applyLater(r.machine, profile, key);
+          if (profile) applyLater(r.machine, profile);
           else onCreated?.(r.machine);
         } catch (err) {
           const l = planLimitOf(err);
@@ -469,64 +437,6 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
           )
         }
       />
-      {/* What most people leave alone, folded: a name (one is made), API keys (logins from the canvas work too) and the endpoint (its default already picked, named here). */}
-      <div>
-        <button type="button" aria-expanded={more} onClick={() => setMore((m) => !m)} className="inline-flex max-w-full items-center gap-1 text-[12px] text-muted transition-colors hover:text-fg">
-          <ChevronRight className={`size-3.5 shrink-0 transition-transform duration-200 motion-reduce:transition-none ${more ? "rotate-90" : ""}`} />
-          <span>{profiles && profiles.length > 0 ? "Name, API keys and endpoint" : "Name and API keys"}</span>
-          {profile && !more && <span className="truncate text-subtle">· {profile.name}</span>}
-        </button>
-        <Collapse open={more}>
-          <div className="space-y-2 pt-2.5">
-            <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Name (one is made if left empty)" aria-label="Sandbox name" className={`${field} w-full`} />
-            <div className="space-y-1.5" role="group" aria-label="Provider API keys">
-              {PROVIDER_KEYS.map((k) => (
-                <input
-                  key={k.name}
-                  type="password"
-                  autoComplete="off"
-                  value={keys[k.name] ?? ""}
-                  onChange={(e) => setKeys((all) => ({ ...all, [k.name]: e.target.value }))}
-                  placeholder={`${k.label} (${k.for}, optional)`}
-                  aria-label={k.label}
-                  className={`${field} w-full font-mono text-[12px] placeholder-shown:font-sans placeholder-shown:text-[12.5px]`}
-                />
-              ))}
-              <p className="flex items-start gap-1.5 text-[11.5px] text-subtle">
-                <KeyRound className="mt-0.5 size-3 shrink-0" /> Sent to the sandbox only; roll never shows them again. Or log in from its card once it&apos;s up.
-              </p>
-            </div>
-            {profiles && profiles.length > 0 && (
-              <div className="space-y-1.5" role="group" aria-label="Endpoint">
-                <div className="flex items-center gap-2">
-                  <span className="shrink-0 text-[12px] text-muted">Endpoint</span>
-                  <Select
-                    label="Endpoint"
-                    className="min-w-0 flex-1"
-                    value={profileId}
-                    onChange={setPicked}
-                    options={[{ value: NONE, label: "None" }, ...profiles.map((p) => ({ value: p.id, label: p.name, hint: p.sandbox_default ? "default" : KIND_LABEL[p.kind] }))]}
-                  />
-                </div>
-                {profile && !profile.key_ref && (
-                  <input
-                    type="password"
-                    autoComplete="off"
-                    spellCheck={false}
-                    value={endpointKey}
-                    onChange={(e) => setEndpointKey(e.target.value)}
-                    placeholder={`Key for ${profile.name} (optional)`}
-                    aria-label="Endpoint key"
-                    data-1p-ignore
-                    className={`${field} w-full font-mono text-[12px] placeholder-shown:font-sans placeholder-shown:text-[12.5px]`}
-                  />
-                )}
-                {profile && <p className="text-[11.5px] text-subtle">Set once the sandbox connects{profile.key_ref ? ", its key read from 1Password there" : ", the key sealed to it in your browser"}.</p>}
-              </div>
-            )}
-          </div>
-        </Collapse>
-      </div>
       <NewSandboxGatewayNotice local={list.local} />
       {chosen && (
         <SandboxCheckout size={chosen}>
@@ -557,7 +467,6 @@ function RentLoading() {
   );
 }
 
-const NONE = "__none";
 
 /** The owner's endpoint profiles, for the new-sandbox form (`null` while loading or when they can't be read). */
 function useProfiles(): EndpointProfile[] | null {

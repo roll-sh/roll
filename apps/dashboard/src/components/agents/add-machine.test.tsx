@@ -26,7 +26,7 @@ const booting: Machine = machine({ id: "mch_new", name: "scratch", online: false
 const sandbox = { id: "sbx_1", name: "scratch", machine: "mch_new", size: LARGE, hourly: LARGE.hourly, status: "creating", desired: "running", stopped_reason: null, error: null, created_at: 0, updated_at: 0, last_active_at: 0, project: null, account: null, plan_limit: null } satisfies Sandbox;
 
 describe("AddMachinePaths", () => {
-  it("rents the chosen size with only the keys given, and the machine is on the canvas at once", async () => {
+  it("rents the chosen size, and the machine is on the canvas at once", async () => {
     const create = vi.fn(async () => ({ sandbox, machine: booting }));
     const services = fakeServices({ sandboxes: { create } });
     const st = state();
@@ -38,14 +38,11 @@ describe("AddMachinePaths", () => {
     await userEvent.click(screen.getByRole("radio", { name: /^Large/ }));
     expect(screen.getByRole("radio", { name: /^Large/ })).toBeChecked();
     expect(screen.getByLabelText("Price")).toHaveTextContent("$43.80 a month if it never sleeps · asleep free");
-    // A name and keys are folded away: most people leave them.
-    expect(screen.queryByRole("textbox", { name: "Sandbox name" })).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: /Name and API keys/ }));
-    await userEvent.type(screen.getByRole("textbox", { name: "Sandbox name" }), "scratch");
-    await userEvent.type(screen.getByLabelText("Anthropic API key"), " sk-ant-test ");
+    // Nothing else to fill in: a name is made, logins and endpoints are the canvas's.
+    expect(screen.queryByRole("textbox")).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Rent sandbox" }));
     await waitFor(() => expect(onCreated).toHaveBeenCalledWith(booting));
-    expect(create).toHaveBeenCalledWith("acme", { name: "scratch", size: "large", env: { ANTHROPIC_API_KEY: "sk-ant-test" } });
+    expect(create).toHaveBeenCalledWith("acme", { size: "large" });
     expect(h.client.data.machines.get("mch_new")?.value.sandbox?.status).toBe("creating");
     expect(st.reload).toHaveBeenCalled();
   });
