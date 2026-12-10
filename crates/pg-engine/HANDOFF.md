@@ -32031,6 +32031,134 @@ part's processes each run once were not measured on PostgreSQL and are not count
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
 
+## Sorts and groupings, round 40: a serial scan's min / max keeps its parts after an UPDATE (`cand/a362-33`, agent 362)
+
+`cand/a362-33`: one code commit (`exec/agg.rs`, `parts_unordered`), its tests, and this section;
+BENCH "Sorts and groupings, round 40" has the tables. Round 39 found it: with workers off, a
+min / max over a table past the model's size went a row at a time once the table had seen an
+UPDATE or a DELETE, 53 ms before and 683 after over a million rows, where a count kept its 48.
+
+**What was there.** `ScanNode::start_parallel` refuses a serial aggregating scan its parts
+when the table is past the model's size, its rows are out of key order with every one placed
+(`sizing::EstOrder::Placed`: one UPDATE does it) and the aggregation's spec isn't unordered:
+the rows then come through `next` in the heap's order, so that a float sum adds them as
+PostgreSQL's serial scan does. `AggNode::parts_unordered` decides the spec: counts and
+integer and numeric sums and averages were exact whatever the rows' order, and no min / max
+was ("which keep one of equal values"). That is true of a float's 0 and -0, a numeric's 1.0
+and 1.00 and a bpchar's trailing spaces. It is not true of an integer, a date, a timestamp,
+an oid, a boolean, or a string by its bytes: two equal values are the same value, and which
+row gave it can't be seen.
+
+**What changed** (`AggNode::parts_unordered` alone; nothing in `scan.rs`, `sizing.rs`,
+`partial.rs` or `parscan.rs`; agents 352 and 351 were told before it, the gate and the order
+being theirs). A min / max (`Partial::Best`) is exact when the aggregation has no groups, the
+state keeps neither the first of equal values nor a trimmed bpchar (`!keep_old && !bpchar`),
+and its argument is an int2, int4, int8, date, timestamp, timestamptz, oid, bool, text or
+varchar. A `Best` over a string exists only for a min / max by the values' own byte order: a
+string under a collation that doesn't sort by bytes has an ordering operator and is not
+aggregated in parts at all (round 39). One aggregate that isn't exact (a float's min beside an
+integer's max) keeps the whole scan ordered, as before.
+
+**Without groups only: the grouped half, measured and dropped.** The first build took a
+grouped min / max too, under the rule a grouped count has (keys of identical-equal types, the
+groups put out sorted on all their keys: a GroupAggregate whose sort fits work_mem, which
+the executor runs hashed and puts out sorted). That plan is one of many groups; PostgreSQL
+hashes few. Over 600,000 rows of 300,000 keys (`max(a), min(a)`, int) the parts cost 15.7% more
+than the rows through `next` had (2.889 -> 3.343 G): at two rows a group a part makes a
+group a row and the node merges each. And each worker of the parallel plan, never refused,
+held `HELD_GROUPS` (131,072) groups before sending a part where it had sent one every
+`PART_ROWS` (65,536) rows: the server's peak 552 -> 668 MB with two workers. No cell won:
+under 4 MB of work_mem the sort is external and the grouping is streamed over it, and a
+grouping with a string's min is pre-sorted whole (Left, 2). So a grouped min / max is as on
+origin, its cost and its memory, and a test holds it there. A grouped count has taken its
+parts this way since round 28; the same shape of count reads 2.248 G in both builds.
+
+**Tables that were never updated.** Rows of different widths loaded by several INSERTs are
+out of key order too (later rows go into earlier pages' free space). The test has such a
+table, of 40,000 rows; the measured one (`bulki`, 1M rows by four INSERTs, every other
+string 40 bytes longer) had its parts in both builds and reads level.
+
+**Checks.** `tests/parallel_scan.rs::min_max_keeps_its_parts_after_updates`, the table past
+the model's size, rows updated and deleted, workers off: whole batches asserted (`RUN_ROWS`)
+for `max(n), min(n)`, a text's and a varchar's, a date's and an int8's, beside a sum and a
+count, filtered; every result against the row path (`without_vectors`) and the serial plan
+(`without_serial_inline`). Results alone, against the serial plan, for a timestamp's and a
+boolean's (in parts by the row path: no batch kernel takes them) and for the three that stay
+ordered, made to show the order they are read in: a float's max among 0 and -0, a numeric's
+max among 1.0, 1.00 and 1.000, a bpchar's min among `ab` and `ab  `, each with a later row by
+the heap's order holding another spelling than the last by the keys'. Under `enable_hashagg =
+off` and 64 MB of work_mem a grouped count takes batches and a grouped `max(id), min(d)` takes
+none (the counter is every test's and others can only add to it, so one quiet run in fifty
+shows it). An insert-only table of rows of two widths: batches. Golden
+`a362_minmax_updated`, recorded from PostgreSQL 18.6: 29 result lines over the same shapes,
+before and after the UPDATEs and the DELETE, after a VACUUM and more INSERTs, grouped hashed
+and sorted, workers off and on.
+
+**Not quick-checked, and no mutant run yet.** What was left needed about three hours of one
+build slot (the quick-check, seven mutant builds); from 23:50 UTC on 2026-12-09 the disk
+was under the builds' floor or a train was running but for two windows, of 20 and 60
+minutes. Run: on `ad990793bd` (this code and its tests over origin `c89ab1e66b`) both
+batch tests of `parallel_scan` and the golden's recording; on `0a99d418c7` (over origin
+`5fc5e821c1`) the batch test and the golden again (verify profile; `cargo check` clean). The
+commits here are those replayed onto origin `7f4085a617` (agent 356's change to
+`parscan.rs`, its test beside this one in `parallel_scan.rs`): clean, the three files
+unchanged, nothing run on them. The quick-check is the train's, by the coordinator's word.
+Mutants owed, to run in the first window and reported to the coordinator, a survivor
+pulling the candidate: a float's min / max called exact, a numeric's, a bpchar's, and a
+grouped one called exact; each must fail the batch test (the first three through the
+controls' results against the serial plan, the last through the grouped statement taking
+batches). Three more were dropped: no min / max exact, a string's not, a date's and an
+int8's not. Each only loses the speed-up, which the batch assertions watch.
+
+**Measured** (BENCH; plain dist b47 = `cand/a362-32`'s tip against n48, the code on it; the
+1M-row table with one row in 100,000 updated, workers off). `max(a), min(a)` 2.920 -> 0.354 G
+(-87.9%), `max(b), min(b)` over text 3.134 -> 0.533 (-83.0%), `sum(a), count(c), max(b)`
+3.232 -> 0.525 (-83.8%), filtered 2.731 -> 0.772 (-71.8%). Level: `count(*), sum(a)` (in
+parts before too), the float's min / max (2.900, still a row at a time: its order is
+PostgreSQL's), the parallel plan, the insert-only and loaded-once tables, the 100,000
+groups, the three grouped cells and their peak memory. TPC-H SF1's 22 65.128 -> 65.151 G
+(+0.04%) with every hash equal; none of the 22 runs with workers off, and q13 read -0.81% and
++0.26% in two holds of code it doesn't run.
+
+**Left.**
+1. **A HashAggregate over a table past the model's size loses its parts for every aggregate
+   once a row is updated**, counts too. Its groups come out in the hash table's order, which
+   follows the order the groups were first met in, the heap's; the spec is in sequence
+   (`seq`), never unordered, and the scan is refused its parts as above. It is the common
+   grouped plan. 1.2M rows of 1,000 groups, workers off, wall time before one UPDATE and
+   after: `count(*), sum(a)` 138-163 ms and 370-381; `max(a), min(b)` 316-318 and 521-793.
+   In exact counts (BENCH): `count(*), sum(a)` 1.304 G loaded once and 3.846 with one row in
+   100,000 updated (x2.95), `max(a), min(id)` 1.632 and 4.113, `max(a), min(b)` 2.081 and
+   4.675; with workers on 1.134 and 1.133, never refused. The profile of the updated count
+   (3.92 G): the scan's `next` 63.5%, of it rows made one at a time (`emit`, `full_row`,
+   `decode_row_need_spare`) 37.6% and their heap order (`next_heap_ordered`: a pass that
+   ranks every row by the estimate, then the merge) 25.2%; the aggregation's turn a row
+   about 17%. So a quarter is the order and the rest is that ordered rows take the row
+   path. Two ways were sent to the coordinator, both in `scan.rs` / `heaporder.rs` (agent
+   352) and `sizing.rs` (agent 351): (A) a fill that streams the heap-ordered rows into the
+   inline parts, both passes kept (estimated 3.85 -> 2.2 G); (B) no ranking pass, chunks as
+   stored with each key probed in `EstHeap::moved` and the moved rows put back at their
+   TIDs' places, as `DisplacedFill` does for a modelled heap from `sizing::
+   displaced_inserts` (estimated 1.5 G; the estimate keeps the moved versions' TIDs by a
+   hash of their keys, not the keys). Neither changes the rows' order. The coordinator
+   took (A) first, agent 362's to build with agent 352's word on its lines (given), and it
+   came out smaller: the gate hands `est_displaced`'s list (the rows outside the longest
+   run of rising places, from one pass of `sizing::estimated_rank`, with their anchors'
+   keys from a second) to the `DisplacedFill` route as it is; nothing in `heaporder.rs`,
+   `parscan.rs` or `sizing.rs`. Written, not yet built. (B) after it, the probe through
+   agent 351.
+2. **A GroupAggregate with a min / max over a string is pre-sorted whole.**
+   `agg::order_insensitive` has an integer's, a date's, a timestamp's, an oid's and a
+   boolean's min / max, and no string's: the same grouping takes 769-1,052 ms where
+   `count(*), sum(a)` takes 110-115 (same table, before any update, `enable_hashagg = off`).
+   A string in its bytes' order (the C collation, bytea) belongs there; a collated text
+   column doesn't. Third in the coordinator's order, after the ungrouped direct path.
+3. A grouped min / max in parts where its groups are few, should a plan ever give that
+   shape (see above): by rows a group met, not by the plan.
+4. From round 39: bpchar's min / max in batches, a min / max over a column added after the
+   rows, a grouping by a computed key with a min / max; `Partials::row` in one pass, q1's
+   `pack_bytes1`, the walk in `Pre::decode`.
+
 ## Sorts and groupings, round 39: min / max over a string in the batch path; a serial scan's min / max after an UPDATE (`cand/a362-32`, agent 362)
 
 `cand/a362-32`: one code commit and this section; BENCH "Sorts and groupings, round 39" has
@@ -32507,7 +32635,8 @@ golden; the base build gives the same output; both reported).
    the executor). The golden has no ORDER BY over a grouping for this reason.
 2. EXPLAIN ANALYZE of a HashAggregate with `string_agg`: `Memory Usage: 393kB` on 18.6, 57kB
    here (the aggregates' growing states aren't counted); and where the pre-sort runs, the
-   Sort's `Memory: 1935kB` against 1641kB. Agent 362's next item.
+   Sort's `Memory: 1935kB` against 1641kB. (The Memory Usage: round 37, `cand/a362-30`.
+   The Sort's `Memory:` figure: agent 361's, `cand/a361-25`.)
 
 **Measured** (BENCH; plain dist b36 = origin `782bf8095c`, n36 = the change on it): the
 100,000 groups 2.105 -> 1.431 G (-32.0%; PostgreSQL 1.410, pgrust 0.604: 2.37x, 3.49x after

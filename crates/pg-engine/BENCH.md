@@ -7612,6 +7612,77 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## Sorts and groupings, round 40: a serial scan's min / max keeps its parts after an UPDATE (2026-12-09, agent 362)
+
+HANDOFF "Sorts and groupings, round 40" has what it means. Plain dist builds, G user
+instructions a statement, alternated twice in one hold, lane C at 2.1 foreign cores: **b47**
+`cand/a362-32`'s tip (`bcac36f563`), **n48** the change on it (`parts_unordered` alone; the
+same file as on origin `c89ab1e66b`). Results equal in every cell. `bulku`: the 1M-row table
+with one row in 100,000 updated and four deleted since its load; `bulkg`: 600,000 rows of
+300,000 keys, updated likewise; `bulki`: the 1M rows loaded by four INSERTs, every other
+row's string 40 bytes longer, never updated. Workers off unless said.
+
+| statement | b47 | n48 | |
+|---|---|---|---|
+| `SELECT max(a), min(a) FROM bulku` (int) | 2.9202 | 0.3536 | -87.89% |
+| `SELECT max(b), min(b) FROM bulku` (text) | 3.1336 | 0.5327 | -83.00% |
+| `SELECT sum(a), count(c), max(b) FROM bulku` | 3.2323 | 0.5252 | -83.75% |
+| `max(b), min(a), count(*) FROM bulku WHERE c > 0.5 AND b LIKE 'value 1%'` | 2.7314 | 0.7717 | -71.75% |
+| `SELECT count(*), sum(a) FROM bulku` (in parts before too) | 0.3166 | 0.3166 | -0.02% |
+| `SELECT max(c), min(c) FROM bulku` (float: stays in the heap's order) | 2.9000 | 2.9002 | +0.01% |
+| `max(a), min(a), max(b) FROM bulku`, two workers (not refused before) | 0.5169 | 0.5162 | -0.14% |
+| `max(a), min(a) FROM bulki` | 0.3516 | 0.3516 | +0.00% |
+| `max(b), min(b), count(*) FROM bulki` | 0.5305 | 0.5305 | -0.01% |
+| `max(a), min(a) FROM bulk` (loaded once) | 0.3429 | 0.3429 | +0.00% |
+| `max(b), min(b) FROM bulk`, workers on | 0.5347 | 0.5340 | -0.12% |
+| the 100,000 groups | 1.4127 | 1.4128 | +0.01% |
+| `k, max(a), min(b) FROM bulkg GROUP BY k`, `enable_hashagg = off` (pre-sorted for the string's min) | 4.1989 | 4.1991 | +0.00% |
+| `k, max(a), min(a) FROM bulkg GROUP BY k`, `enable_hashagg = off`, `work_mem = '1GB'` | 2.8876 | 2.8874 | -0.01% |
+| the same, two workers | 3.3845 | 3.3853 | +0.03% |
+| `k, count(*), sum(a) FROM bulkg GROUP BY k`, the same plan | 2.2479 | 2.2473 | -0.03% |
+
+Peak memory of the server in the grouped cells (MB, both runs): the int min / max with workers
+off 535.8, 535.5 -> 538.6, 538.6; with two workers 557.2, 558.2 -> 551.4, 557.7; the counts
+491.6, 507.3 -> 498.0, 507.8.
+
+TPC-H SF1's 22 (a warm-up pass, each query in its own window): 65.128 -> 65.151 G
+(+0.04%), every result hash equal; q13 +0.26%, q02 +0.20%, q10 -0.20%, q11 -0.18%, q18
++0.14%, the rest within 0.05%. (None of the 22 runs with workers off. The hold before it, the
+same base against the wider variant below, read 65.159 -> 65.116, -0.06%, with q13 -0.81%:
+q13 moves that much between holds of code it doesn't run.)
+
+**The variant before it** (n47: a grouped min / max exact too, as a grouped count is). The
+cells above within 0.1% of n48's, and:
+
+| statement | b47 | n47 | | peak MB b47 | n47 |
+|---|---|---|---|---|---|
+| `k, max(a), min(a) FROM bulkg GROUP BY k`, `enable_hashagg = off`, `work_mem = '1GB'`, workers off | 2.8895 | 3.3430 | +15.69% | 539.9, 542.8 | 546.1, 546.5 |
+| the same, two workers | 3.3860 | 3.3009 | -2.51% | 552.5, 551.8 | 670.7, 666.4 |
+| `a % 1000, max(id), min(a) FROM bulku GROUP BY 1`, `enable_hashagg = off` (work_mem 4 MB: the Sort is external, the grouping streamed) | 6.7891 | 6.7887 | -0.01% | 469.2 | 469.9 |
+| the same, hashed | 3.4490 | 3.4487 | -0.01% | 464.4 | 465.2 |
+
+**Left, wall time** (n47, 1.2M rows of 1,000 groups, `work_mem = '1GB'`, workers off, two
+runs; HANDOFF's Left has what they are):
+
+| statement | before one UPDATE | after |
+|---|---|---|
+| `k2, max(a), min(b) GROUP BY k2`, HashAggregate | 316, 318 ms | 793, 521 ms |
+| `k2, count(*), sum(a) GROUP BY k2`, HashAggregate | 138, 163 ms | 381, 370 ms |
+| `k2, max(a), min(b) GROUP BY k2`, `enable_hashagg = off` | 769, 1,052 ms | 1,331, 1,374 ms |
+| `k2, count(*), sum(a) GROUP BY k2`, `enable_hashagg = off` | 110, 115 ms | 108, 101 ms |
+
+**Left 1 in exact counts** (b47 and n48 equal within 0.08%; 1.2M rows of 1,000 groups hashed,
+`work_mem = '1GB'`; "updated": one row in 100,000; peak MB of the server, n48):
+
+| statement | loaded once | updated | | peak MB |
+|---|---|---|---|---|
+| `k2, count(*), sum(a)`, workers off | 1.3037 | 3.8464 | x2.95 | 564.7, 593.8 |
+| `k2, max(a), min(id)`, workers off | 1.6321 | 4.1133 | x2.52 | 565.1, 595.4 |
+| `k2, max(a), min(b)`, workers off | 2.0808 | 4.6755 | x2.25 | 565.1, 594.0 |
+| `k2, count(*), sum(a)`, workers on | 1.1337 | 1.1333 | -0.03% | 566.0, 566.2 |
+| `k2, max(a), min(id)`, workers on | 2.0037 | 2.0030 | -0.04% | 574.4, 571.7 |
+| `k2, max(a), min(b)`, workers on | 2.4729 | 2.4711 | -0.07% | 573.1, 573.1 |
+
 ## Sorts and groupings, round 39: min / max over a string in the batch path (2026-12-09, agent 362)
 
 HANDOFF "Sorts and groupings, round 39" has what it means. Plain dist builds, G user
