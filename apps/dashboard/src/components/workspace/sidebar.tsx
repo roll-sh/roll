@@ -7,6 +7,7 @@ import { hideAgents, showAgents, useAgentsSurface } from "@/lib/agents-surface";
 import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
 import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
 import { loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
+import { NOTHING, useNeedsYou, type Waiting } from "@/lib/home-waiting";
 import { projectInScope, useOrgs } from "@/lib/org-scope";
 import { formatUsd, type BillingSummary } from "@/lib/billing-api";
 import { useContextBilling } from "@/lib/billing-summary";
@@ -222,6 +223,7 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
   const stream = useLocation({ select: (l) => (l.search as { stream?: unknown }).stream });
   const here = resourceAt(pathname, typeof stream === "string" ? stream : undefined);
   const ws = useWorkspace();
+  const needs = useNeedsYou();
   const { scope } = useOrgs();
   const projects = ws.projects.filter((p) => projectInScope(p, scope));
 
@@ -262,6 +264,7 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
           const active = !covered && pathname === base;
           const spend = spendOf(ws, p.resources);
           const staged = ws.staged[p.id] ?? [];
+          const waits = needs.get(p.id) ?? NOTHING;
           return (
             <Link
               key={p.id}
@@ -273,7 +276,7 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
               <span className="min-w-0 flex-1 leading-tight">
                 <span title={p.name} className="block truncate text-[12.5px] font-medium">{p.name}</span>
                 <span className={`flex items-center gap-1 truncate text-[10.5px] ${inside ? "text-muted" : "text-subtle group-hover/proj:text-muted"}`}>
-                  <ProjectRowLine project={p} staged={staged.length} />
+                  <ProjectRowLine project={p} staged={staged.length} waits={waits} />
                 </span>
               </span>
               <span className={`font-mono text-[10.5px] ${inside ? "text-muted" : "text-subtle group-hover/proj:text-muted"}`}>{p.resources.length ? usd(spend.usd) : ""}</span>
@@ -311,12 +314,19 @@ function ProjectRowsSkeleton() {
 }
 
 /**
- * A project row's second line: how many of its agents work, else what's staged, else what it
- * holds. Its own component: the agents' state changes with every event they send, and only this
+ * A project row's second line: its open alerts nobody acknowledged, else how many of its agents
+ * work, else the previews that need someone, else what's staged, else what it holds. Its own component: the agents' state changes with every event they send, and only this
  * line shows it, not the whole list.
  */
-function ProjectRowLine({ project, staged }: { project: WorkspaceProject; staged: number }) {
+function ProjectRowLine({ project, staged, waits }: { project: WorkspaceProject; staged: number; waits: Waiting }) {
   const agents = useAgents();
+  if (waits.alerts.length)
+    return (
+      <>
+        <i className="size-1.5 rounded-full bg-danger" />
+        <span className="text-danger">{waits.alerts.length === 1 ? "1 alert open" : `${waits.alerts.length} alerts open`}</span>
+      </>
+    );
   const repos = new Set(project.resources.filter((r) => r.kind === "repo").map((r) => r.ref));
   const working = agents && repos.size ? threadsOf(agents, repos).filter((t) => t.status !== "idle").length : 0;
   if (working > 0)
@@ -328,6 +338,7 @@ function ProjectRowLine({ project, staged }: { project: WorkspaceProject; staged
         </span>
       </>
     );
+  if (waits.previews) return <span className="text-accent">{waits.previews === 1 ? "1 preview needs you" : `${waits.previews} previews need you`}</span>;
   if (staged) return <span className="text-accent">{staged} staged</span>;
   const n = project.resources.length;
   return <>{n ? `${n} ${n === 1 ? "resource" : "resources"}` : "empty"}</>;

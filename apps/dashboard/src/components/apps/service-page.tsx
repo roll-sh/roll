@@ -23,6 +23,7 @@ import {
 } from "@/lib/apps-api";
 import { ApiError } from "@/lib/roll-api";
 import { workspace, useWorkspace } from "@/lib/workspace-store";
+import { refreshNeedsYou } from "@/lib/home-waiting";
 import { AppShell } from "../app-shell";
 import { btn, Connecting, EmptyPanel, input, LoadError, Offline, primary } from "../ui";
 import { Deployments } from "./deployments";
@@ -262,7 +263,7 @@ function Conditions({ service, env, runner, go }: { service: Service; env: Envir
             {tab === "logs" ? "See the logs" : tab === "metrics" ? "See the metrics" : "See its events"}
           </button>
           {!a.acked && (
-            <button type="button" className={btn} disabled={runner.busy !== null} title="Stops its escalation; it stays open until it clears" onClick={() => void runner.run("ack", () => appsApi.ackAlert(service.project, a.id)).then((r) => r && setAcked((n) => n + 1))}>
+            <button type="button" className={btn} disabled={runner.busy !== null} title="Stops its escalation; it stays open until it clears" onClick={() => void runner.run("ack", () => appsApi.ackAlert(service.project, a.id)).then((r) => r && (setAcked((n) => n + 1), void refreshNeedsYou()))}>
               Acknowledge
             </button>
           )}
