@@ -702,6 +702,8 @@ export interface MachineInfo {
   settings: MachineConfig | null;
   /** The daemon's X25519 public key (base64url): endpoint keys are sealed to it (`agents-seal.ts`). */
   seal_key?: string;
+  /** The CLIProxyAPI release it can host an org's pool with (docs/code/bots.md §6.3); unset: it can't. */
+  pool?: string;
 }
 
 // ── endpoints (docs/code/agents.md, "Endpoints"; agent-proto `endpoint.rs`) ──
@@ -2490,6 +2492,7 @@ const machineInfoD = obj<MachineInfo>({
   providers: array(providerInfoD),
   settings: opt(machineConfigD),
   seal_key: optional(str),
+  pool: optional(str),
 });
 const hourlyPriceD = obj<HourlyPrice>({ price_usd: num });
 export const sandboxPriceD = obj<SandboxPrice>({ running: hourlyPriceD, stopped: hourlyPriceD });

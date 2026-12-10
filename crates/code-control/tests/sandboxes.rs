@@ -698,6 +698,39 @@ async fn waking_times_out_clearly_and_deleted_sandboxes_never_wake() {
     assert_eq!(w.req("POST", &path, Some(message("w3"))).await.0, StatusCode::NOT_FOUND);
 }
 
+/// An org's pool on one of its sandboxes (docs/code/bots.md §6.3): refused while the sandbox's
+/// daemon doesn't say it can run the proxy (an image without it), whatever roll expects of the
+/// image; taken once it does, `pool.setup` going to that sandbox, and shown as a sandbox host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandbox_hosts_the_pool_only_when_its_daemon_can_run_the_proxy() {
+    let w = Arc::new(world(|_| {}).await);
+    let (id, machine, token) = w.running().await;
+    let pool = "/v1/code/agents/acme/bots/pool";
+    let on = json!({ "host": { "kind": "sandbox", "id": id } });
+    let (s, v) = w.req("POST", pool, Some(on.clone())).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some("pool_sandbox")), "not connected yet: {v}");
+    let (d, _) = Daemon::connect(&w.url, &token).await;
+    let (s, v) = w.req("POST", pool, Some(on.clone())).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some("pool_sandbox")), "an image without the proxy: {v}");
+    assert!(v["error"].as_str().unwrap().contains("without the pool's proxy"), "{v}");
+    assert_eq!(w.req("POST", pool, Some(json!({ "host": { "kind": "sandbox", "id": "sbx_nope" } }))).await.1["code"], "not_your_sandbox");
+    drop(d);
+    w.wait_online(&machine, false).await;
+
+    let (mut d, _) = Daemon::connect_with(&w.url, &token, agent_proto::MachineInfo { pool: Some("v8.1.4".into()), ..common::daemon::info() }).await;
+    let made = {
+        let w = w.clone();
+        tokio::spawn(async move { w.req("POST", pool, Some(json!({ "host": { "kind": "sandbox", "id": id } }))).await })
+    };
+    let Some(RelayFrame::Command { id: cmd, command, .. }) = d.recv().await else { panic!("no command came") };
+    assert!(matches!(*command, agent_proto::Command::PoolSetup { .. }), "{command:?}");
+    let status = agent_proto::PoolStatus { running: true, version: "v8.1.4".into(), url: None, local_url: "http://127.0.0.1:8317".into(), accounts: vec![], clients: vec![], error: None };
+    d.send(&DaemonFrame::Reply { id: cmd, result: Reply::PoolStatus(status) }).await;
+    let (s, p) = made.await.unwrap();
+    assert_eq!(s, StatusCode::CREATED, "{p}");
+    assert_eq!((p["state"].as_str(), p["host"]["kind"].as_str(), p["host"]["id"].as_str(), p["proxy_version"].as_str()), (Some("ready"), Some("sandbox"), Some(machine.as_str()), Some("v8.1.4")), "{p}");
+}
+
 // ── docker ──
 
 fn docker_available() -> bool {
@@ -823,6 +856,7 @@ async fn the_sandbox_image_comes_online_with_its_token() {
     };
     let _ = std::process::Command::new("docker").args(["rm", "-fv", &name]).output();
     assert_eq!((online["info"]["home"].as_str(), online["info"]["hostname"].is_string()), (Some("/home/roll"), true), "{online}");
+    assert!(online["info"]["pool"].as_str().is_some_and(|v| v.starts_with('v')), "it carries the pool's proxy: {online}");
     let providers = online["info"]["providers"].as_array().unwrap();
     for p in ["codex", "claude"] {
         let info = providers.iter().find(|x| x["id"] == p).unwrap_or_else(|| panic!("{p}: {online}"));

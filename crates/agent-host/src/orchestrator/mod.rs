@@ -345,6 +345,7 @@ impl Host {
                 providers: Vec::new(),
                 settings: None,
                 seal_key: None,
+                pool: None,
             }),
             probes,
             publishing: AsyncMutex::new(()),

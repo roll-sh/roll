@@ -4,8 +4,11 @@ import { useReducedMotion } from "@roll/brand";
 import { ProviderLogo } from "@/components/agents/provider-logo";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Switch } from "@/components/ui";
+import { agentsApi } from "@/lib/agents-api";
 import { sealTo } from "@/lib/agents-seal";
-import { viewerBots, type BotOptions, type Pool, type PoolAccount, type PoolAccountState, type PoolPatch, type PoolProvider, type PoolSignin } from "@/lib/bots-api";
+import { viewerBots, type BotOptions, type Pool, type PoolAccount, type PoolAccountState, type PoolCreate, type PoolPatch, type PoolProvider, type PoolSignin } from "@/lib/bots-api";
+import { poolOnNewSandbox, poolSandboxes, smallestSize, type PoolSandbox, type RentStep } from "@/lib/pool-host";
+import { formatHourly, sandboxesApi, type NewSandbox, type SandboxOffer } from "@/lib/sandboxes-api";
 import { copyPlain } from "@/lib/clipboard";
 import { ApiError } from "@/lib/code-call";
 import { duration, providerName } from "@/lib/bot-state";
@@ -15,7 +18,8 @@ import { EndpointSelect } from "./credential-picker";
 
 /**
  * An org's pool (docs/code/bots.md §6.3): made by an admin on one of the org's machines (one whose
- * config.toml has `[pool]`: roll never installs the proxy); then its accounts
+ * config.toml has `[pool]`: roll never installs the proxy), one of its sandboxes whose image
+ * carries the pinned proxy, or a sandbox rented for it (`lib/pool-host.ts`); then its accounts
  * (whose, healthy or limited or signed out, how much of each window is used, the order bots try
  * them in, dragged or moved with the keyboard), how it routes and what happens when every account
  * is limited. A member adds their own account by signing in, pastes back the address their
@@ -73,29 +77,134 @@ function Windows({ account: a }: { account: PoolAccount }) {
 /** The provider's logo for a pool account (the agents' logos are keyed by their own ids). */
 const poolLogo = (provider: PoolProvider | string) => ({ id: provider === "antigravity" ? "acp:antigravity" : provider, name: providerName(provider) });
 
-/** What a machine needs to host the pool, said once where it's made and where it fails. */
-function PoolNeeds({ org }: { org: string }) {
+/** What a host needs to run the pool, said once where it's made and where it fails. */
+function PoolNeeds({ org, sandbox = false }: { org: string; sandbox?: boolean }) {
+  if (sandbox)
+    return (
+      <p className="text-[12.5px] leading-relaxed text-muted">
+        A sandbox runs the proxy release its image carries, pinned and checked before every start. roll never downloads or installs it at runtime. Sandboxes share no network yet, so only bots at home on this sandbox reach its pool.
+      </p>
+    );
   return (
     <p className="text-[12.5px] leading-relaxed text-muted">
-      A pool runs on one of {org}&apos;s machines whose <span className="font-mono text-[12px]">config.toml</span> has a <span className="font-mono text-[12px]">[pool]</span> section naming the proxy (<span className="font-mono text-[12px]">proxy = &quot;/path/to/cli-proxy-api&quot;</span>). roll never downloads or installs it: put it on the machine, add the section, and restart <span className="font-mono text-[12px]">roll agent up</span>.
+      A pool runs on one of {org}&apos;s machines whose <span className="font-mono text-[12px]">config.toml</span> has a <span className="font-mono text-[12px]">[pool]</span> section naming the proxy (<span className="font-mono text-[12px]">proxy = &quot;/path/to/cli-proxy-api&quot;</span>), or on a sandbox, whose image carries a pinned release. roll never downloads or installs it: on a machine, put it there, add the section, and restart <span className="font-mono text-[12px]">roll agent up</span>.
     </p>
   );
 }
 
 // ── making one ──
 
+/** The new sandbox's steps, in order, as the person reads them. */
+const RENT_STEPS: { step: Exclude<RentStep["step"], "done">; words: string }[] = [
+  { step: "renting", words: "Rent a sandbox" },
+  { step: "starting", words: "Wait for it to start (about a minute)" },
+  { step: "making", words: "Set the pool up on it" },
+];
+
+function RentProgress({ at, failed }: { at: RentStep["step"]; failed: boolean }) {
+  const reached = at === "done" ? RENT_STEPS.length : RENT_STEPS.findIndex((s) => s.step === at);
+  return (
+    <ol aria-label="Renting a sandbox for the pool" className="space-y-1.5 pt-1">
+      {RENT_STEPS.map((s, i) => {
+        const done = i < reached;
+        const now = i === reached;
+        return (
+          <li key={s.step} className={`flex items-center gap-2 text-[12.5px] ${done ? "text-fg/85" : now ? (failed ? "text-danger" : "text-fg") : "text-subtle"}`} aria-current={now ? "step" : undefined}>
+            <span aria-hidden className="grid size-3.5 place-items-center">
+              {done ? <Check className="size-3.5 text-ok" strokeWidth={1.5} /> : <span className={`size-1.5 rounded-full ${now ? (failed ? "bg-danger" : "bg-accent") : "bg-subtle/60"}`} />}
+            </span>
+            {now && !failed ? <span className="shimmer">{s.words}…</span> : s.words}
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+const NEW_SANDBOX = "new-sandbox";
+const sandboxValue = (machine: string) => `sandbox:${machine}`;
+
 export function CreatePool({ org, options, onMade }: { org: string; options: BotOptions | null; onMade: (p: Pool) => void }) {
-  // Only the org's machines can host it: a sandbox can't yet (no image carries the proxy).
   const machines = (options?.homes ?? []).flatMap((h) => (h.home.kind === "machine" ? [{ id: h.home.id, label: h.label, online: h.online }] : []));
-  const [host, setHost] = useState<string>(() => (machines.find((m) => m.online) ?? machines[0])?.id ?? "");
+  // The org's sandboxes (a sandbox hosts it when its daemon carries the proxy) and whether new
+  // ones can be rented, read once; either missing just leaves its choices out.
+  const [sandboxes, setSandboxes] = useState<PoolSandbox[]>([]);
+  const [offer, setOffer] = useState<SandboxOffer | null>(null);
+  useEffect(() => {
+    let live = true;
+    void agentsApi.machines(org).then((ms) => live && setSandboxes(poolSandboxes(ms)), () => null);
+    void sandboxesApi.list(org).then((l) => live && setOffer((l.enabled && smallestSize(l.sizes)) || null), () => null);
+    return () => {
+      live = false;
+    };
+  }, [org]);
+  const [picked, setPicked] = useState<string | null>(null);
+  const capable = sandboxes.find((s) => s.can);
+  const host = picked ?? (machines.find((m) => m.online) ?? machines[0])?.id ?? (capable ? sandboxValue(capable.id) : offer ? NEW_SANDBOX : "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [rent, setRent] = useState<RentStep["step"] | null>(null);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+  const choices = [
+    ...machines.map((m) => ({ value: m.id, label: m.label, means: m.online ? "Online. The pool is offline whenever this machine is." : "Offline now: the pool is set up when it's back." })),
+    ...sandboxes.map((s) => ({
+      value: sandboxValue(s.id),
+      label: s.label,
+      means: "A sandbox whose image carries the proxy. It wakes for pool turns; only bots at home on it reach the pool.",
+      disabled: !s.can,
+      why: s.why ?? undefined,
+    })),
+    ...(offer
+      ? [
+          {
+            value: NEW_SANDBOX,
+            label: "Rent a new sandbox for it",
+            means: `The smallest size (${offer.name}${formatHourly(offer.hourly) ? `, ${formatHourly(offer.hourly)}` : ""}), paid by ${org}, with nothing else on it. It sleeps when no pool turn runs. Sandboxes share no network yet, so bots on other machines wait for the pool, saying why.`,
+          },
+        ]
+      : []),
+  ];
+  const make = async () => {
+    setBusy(true);
+    setError(null);
+    setRent(host === NEW_SANDBOX ? "renting" : null);
+    try {
+      if (host === NEW_SANDBOX) {
+        const deps = {
+          list: () => sandboxesApi.list(org),
+          create: (req: NewSandbox) => sandboxesApi.create(org, req),
+          machines: () => agentsApi.machines(org),
+          createPool: (body: PoolCreate) => viewerBots.createPool(org, body),
+          sleep: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)),
+          now: () => Date.now(),
+        };
+        const pool = await poolOnNewSandbox(deps, (s) => alive.current && setRent(s.step), () => !alive.current);
+        if (alive.current) onMade(pool);
+        return;
+      }
+      const sandbox = sandboxes.find((s) => sandboxValue(s.id) === host);
+      const body: PoolCreate = sandbox ? { host: { kind: "sandbox", id: sandbox.id } } : { host: { kind: "machine", id: host } };
+      onMade(await viewerBots.createPool(org, body));
+    } catch (e) {
+      if (!alive.current) return;
+      setError(errorText(e));
+      setBusy(false);
+      // A sandbox rented before the failure is listed (and picked once it's up).
+      void agentsApi.machines(org).then((ms) => alive.current && setSandboxes(poolSandboxes(ms)), () => null);
+    }
+  };
   return (
     <div className={`${sheet} overflow-hidden`}>
       <div className="border-b border-line px-5 py-4">
         <p className="text-[14px] font-semibold tracking-[-0.02em]">Make a pool</p>
         <p className="mt-1 max-w-[62ch] text-[12.5px] leading-relaxed text-muted">
-          A pool is a proxy on one of {org}&apos;s machines: members sign their own Claude or ChatGPT accounts in to it, and bots set to the pool run on them, one after another as each fills up. The sign-ins stay on that machine; roll never sees them.
+          A pool is a proxy on one of {org}&apos;s machines or sandboxes: members sign their own Claude or ChatGPT accounts in to it, and bots set to the pool run on them, one after another as each fills up. The sign-ins stay on that host; roll never sees them.
         </p>
       </div>
       <ol className="divide-y divide-line">
@@ -104,19 +213,14 @@ export function CreatePool({ org, options, onMade }: { org: string; options: Bot
             <span className="mr-2 font-mono text-subtle">1</span>Where it runs
           </p>
           <PoolNeeds org={org} />
-          {machines.length ? (
-            <ChoiceList
-              name="pool-host"
-              label="Where the pool runs"
-              value={host}
-              onChange={setHost}
-              options={machines.map((m) => ({ value: m.id, label: m.label, means: m.online ? "Online. The pool is offline whenever this machine is." : "Offline now: the pool is set up when it's back." }))}
-            />
+          {choices.length ? (
+            <ChoiceList name="pool-host" label="Where the pool runs" value={host} onChange={(v) => !busy && setPicked(v)} options={choices} />
           ) : (
             <p className="rounded-lg border border-dashed border-line-2 px-3.5 py-3 text-[12.5px] leading-relaxed text-muted">
               {org} has no machines yet. Run <span className="font-mono text-[12px]">roll agent up</span> on the computer that will host the pool, signed in to {org}, and it shows here.
             </p>
           )}
+          {rent && <RentProgress at={rent} failed={!!error} />}
         </li>
         <li className="px-5 py-4">
           <p className="mb-1 text-[12.5px] font-medium">
@@ -129,22 +233,8 @@ export function CreatePool({ org, options, onMade }: { org: string; options: Bot
         <p className="max-w-[60ch] text-[12px] leading-snug text-subtle">{POOL_TERMS}</p>
         <span className="flex items-center gap-3">
           {error && <span className="text-[12px] text-danger">{error}</span>}
-          <button
-            type="button"
-            disabled={busy || !host}
-            onClick={async () => {
-              setBusy(true);
-              setError(null);
-              try {
-                onMade(await viewerBots.createPool(org, { host: { kind: "machine", id: host } }));
-              } catch (e) {
-                setError(errorText(e));
-                setBusy(false);
-              }
-            }}
-            className={solid}
-          >
-            {busy ? <span className="shimmer">Making…</span> : "Make the pool"}
+          <button type="button" disabled={busy || !host} onClick={() => void make()} className={solid}>
+            {busy ? <span className="shimmer">{rent ? "Renting…" : "Making…"}</span> : host === NEW_SANDBOX ? "Rent and make the pool" : "Make the pool"}
           </button>
         </span>
       </div>
@@ -198,7 +288,7 @@ export function PoolView({ org, label = org, pool: initial, admin, viewer, optio
         {pool.error && (
           <div role="alert" className="basis-full space-y-2 border-t border-line pt-3">
             <p className="text-[12.5px] leading-relaxed text-danger">{pool.error.charAt(0).toUpperCase() + pool.error.slice(1)}{/[.!?]$/.test(pool.error) ? "" : "."}</p>
-            {admin && <PoolNeeds org={label} />}
+            {admin && <PoolNeeds org={label} sandbox={pool.host.kind === "sandbox"} />}
             <button type="button" onClick={checkAgain} disabled={checking} className={ghost}>
               <RotateCw className={`size-3.5 ${checking ? "animate-spin motion-reduce:animate-none" : ""}`} />
               {checking ? "Checking…" : "Try again"}
