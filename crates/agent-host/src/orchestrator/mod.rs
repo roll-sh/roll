@@ -323,7 +323,7 @@ impl Host {
         let providers: BTreeMap<_, _> = providers.into_iter().map(|p| (p.id(), p)).collect();
         let registry = crate::registry::Registry::new(&config);
         let settings = Host::stored_settings(&store);
-        let seal = crate::endpoints::SealKey::load_or_create(&store)?;
+        let seal = crate::endpoints::SealKey::load_or_create(&store, config.seal_p256)?;
         let endpoints = Host::stored_endpoints(&store);
         let probes = probes::Probes::load(&store);
         let (out, _) = broadcast::channel(8192);

@@ -601,7 +601,7 @@ async fn set_imports(State(s): S, Who(c): Who, Path((project, env)): Path<(Strin
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BackupBody {
-    /// An X25519 public key (base64url): only its holder opens the archive.
+    /// A seal key (base64url X25519, or a P-256 point: roll-seal): only its holder opens the archive.
     recipient: String,
 }
 
@@ -1094,6 +1094,11 @@ async fn resolve(State(s): S, Who(c): Who, Path((project, env)): Path<(String, S
         (Some(to), 2) => Some((to, format!("roll-secrets:v2:{project}:{env}:{path}:{consumer}"))),
         _ => return Err(Error::BadRequest("seal_version is 1 or 2".into())),
     };
+    // The key's format is the box's (roll-seal-v1 to X25519, v2 to P-256), checked before anything
+    // is read: a FIPS build refuses an X25519 key here.
+    if let Some((to, _)) = &seal {
+        roll_seal::check_public(to).map_err(|e| Error::BadRequest(format!("seal_to: {e}")))?;
+    }
     let (p, e, cons) = (project.clone(), env.clone(), consumer.clone());
     let (untrusted, dynamic, codes, placeholders, minutes, maker) = (r.untrusted, r.dynamic, r.codes, r.placeholders, r.placeholder_minutes, r.maker);
     if (minutes.is_some() || maker.is_some()) && !placeholders {

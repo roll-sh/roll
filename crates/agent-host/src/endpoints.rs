@@ -1,11 +1,13 @@
 //! Provider endpoints on this machine (docs/code/agents.md, "Endpoints"): base URLs and keys the
 //! owner set from roll, laid over the providers' own config.
 //!
-//! - **The seal key.** The daemon makes an X25519 key pair once and keeps it in `agent.db`; the
-//!   public half rides in `hello` (`MachineInfo::seal_key`). A key set from roll arrives sealed to
-//!   it ([`SealedSecret`], `roll-seal-v1`, the same box `apps/dashboard/src/lib/agents-seal.ts`
-//!   makes), so neither the relay nor anything else between the browser and this daemon can read
-//!   it.
+//! - **The seal key.** The daemon makes a key pair once and keeps it in `agent.db`: X25519, or
+//!   P-256 with `[seal] p256` (a FIPS build of rolld seals only to P-256). The public half rides in
+//!   `hello` (`MachineInfo::seal_key`). A key set from roll arrives sealed to it ([`SealedSecret`],
+//!   `roll-seal-v1` or `roll-seal-v2-p256` by the key, the same box
+//!   `apps/dashboard/src/lib/agents-seal.ts` makes), so neither the relay nor anything else between
+//!   the browser and this daemon can read it. This daemon isn't a FIPS build: v2 runs on aws-lc,
+//!   not its FIPS module.
 //! - **Stored here only.** An opened key is kept in `agent.db` (mode 0600) and handed only to
 //!   the processes of the providers that use the endpoint ([`EndpointUse`]): never to terminals,
 //!   records, logs or `hello`, which says only whether a key is set ([`KeyState`]).
@@ -21,12 +23,7 @@
 //!   is fine; roll's relay never calls it.
 
 use crate::provider::ProviderConfig;
-use aes_gcm::aead::{Aead, Payload};
-use agent_proto::seal::box_cipher;
 use agent_proto::{EndpointKind, EndpointModel, EndpointSpec, KeyState, ProviderId, SealedSecret, endpoint_limits};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use curve25519_dalek::montgomery::MontgomeryPoint;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -57,37 +54,51 @@ impl std::fmt::Debug for Secret {
     }
 }
 
-/// The daemon's X25519 key pair.
-pub struct SealKey {
-    secret: Zeroizing<[u8; 32]>,
-    public: [u8; 32],
-}
+/// The daemon's seal key pair (crates/roll-seal): X25519 (`roll-seal-v1`), or P-256
+/// (`roll-seal-v2-p256`) with `[seal] p256`, which a FIPS build of rolld needs to seal to it.
+pub struct SealKey(roll_seal::SecretKey);
 
 impl SealKey {
+    /// An X25519 key from its secret bytes.
     pub fn from_secret(secret: [u8; 32]) -> SealKey {
-        let public = MontgomeryPoint::mul_base_clamped(secret).to_bytes();
-        SealKey { secret: Zeroizing::new(secret), public }
+        SealKey(roll_seal::SecretKey::from_bytes(roll_seal::Format::X25519, &Zeroizing::new(secret)).expect("any 32 bytes are an X25519 key"))
     }
 
+    /// A fresh X25519 key.
     pub fn generate() -> SealKey {
-        SealKey::from_secret(rand::random())
+        SealKey::generate_in(roll_seal::Format::X25519)
     }
 
-    /// The store's key pair, made and stored on first use.
-    pub fn load_or_create(store: &crate::store::Store) -> anyhow::Result<SealKey> {
-        if let Some(hex) = store.setting::<Zeroizing<String>>(SEAL_SETTING)? {
-            let bytes = Zeroizing::new(hex::decode(hex.as_bytes())?);
-            let secret: [u8; 32] = bytes.as_slice().try_into().map_err(|_| anyhow::anyhow!("the stored seal key isn't 32 bytes"))?;
-            return Ok(SealKey::from_secret(secret));
+    pub fn generate_in(format: roll_seal::Format) -> SealKey {
+        SealKey(roll_seal::SecretKey::generate(format).expect("a fresh key pair"))
+    }
+
+    /// The store's key pair, made and stored on first use, and made again in the other format
+    /// when `[seal] p256` changes (the boxes sealed to the old one were opened when they came).
+    /// Stored as hex, a P-256 key's after `p256:`.
+    pub fn load_or_create(store: &crate::store::Store, p256: bool) -> anyhow::Result<SealKey> {
+        let want = if p256 { roll_seal::Format::P256 } else { roll_seal::Format::X25519 };
+        if let Some(stored) = store.setting::<Zeroizing<String>>(SEAL_SETTING)? {
+            let (format, hex) = match stored.strip_prefix("p256:") {
+                Some(hex) => (roll_seal::Format::P256, hex),
+                None => (roll_seal::Format::X25519, stored.as_str()),
+            };
+            if format == want {
+                let bytes = Zeroizing::new(hex::decode(hex.as_bytes())?);
+                let secret: Zeroizing<[u8; 32]> = Zeroizing::new(bytes.as_slice().try_into().map_err(|_| anyhow::anyhow!("the stored seal key isn't 32 bytes"))?);
+                return Ok(SealKey(roll_seal::SecretKey::from_bytes(format, &secret).map_err(|e| anyhow::anyhow!("the stored seal key: {e}"))?));
+            }
         }
-        let key = SealKey::generate();
-        store.put_setting(SEAL_SETTING, &Zeroizing::new(hex::encode(*key.secret)))?;
+        let key = SealKey::generate_in(want);
+        let hex = Zeroizing::new(hex::encode(key.0.secret_bytes()));
+        let stored = Zeroizing::new(if p256 { format!("p256:{}", hex.as_str()) } else { hex.to_string() });
+        store.put_setting(SEAL_SETTING, &stored)?;
         Ok(key)
     }
 
     /// The public half, as `hello` carries it.
     pub fn public(&self) -> String {
-        B64.encode(self.public)
+        self.0.public()
     }
 
     /// Opens a key sealed to this daemon for `endpoint`, or says why it doesn't open (never with
@@ -102,16 +113,7 @@ impl SealKey {
     pub fn open_with(&self, context: &str, sealed: &SealedSecret) -> Result<Secret, String> {
         sealed.check()?;
         let bad = || "the key wasn't sealed to this machine (reload the page and set it again)".to_string();
-        let epk: [u8; 32] = B64.decode(&sealed.epk).ok().and_then(|b| b.try_into().ok()).ok_or_else(bad)?;
-        let nonce: [u8; 12] = B64.decode(&sealed.nonce).ok().and_then(|b| b.try_into().ok()).ok_or_else(bad)?;
-        let ct = B64.decode(&sealed.ct).map_err(|_| bad())?;
-        let shared = Zeroizing::new(MontgomeryPoint(epk).mul_clamped(*self.secret).to_bytes());
-        // A low-order point gives an all-zero secret anyone could compute.
-        if shared.iter().all(|b| *b == 0) {
-            return Err(bad());
-        }
-        let cipher = box_cipher(&shared, &epk, &self.public);
-        let plain = Zeroizing::new(cipher.decrypt(&nonce.into(), Payload { msg: &ct, aad: context.as_bytes() }).map_err(|_| bad())?);
+        let plain = self.0.open(context, &roll_seal::Sealed::from(sealed)).map_err(|_| bad())?;
         let key = String::from_utf8(plain.to_vec()).map_err(|_| "the key isn't text".to_string())?;
         check_key(&key)?;
         Ok(Secret::new(key))
@@ -455,7 +457,8 @@ mod tests {
         tampered.ct.replace_range(0..1, if tampered.ct.starts_with('A') { "B" } else { "A" });
         assert!(daemon.open("cliproxy", &tampered).is_err());
         // A low-order point (here, zero) is refused.
-        let zero = SealedSecret { epk: B64.encode([0u8; 32]), ..sealed };
+        use base64::Engine as _;
+        let zero = SealedSecret { epk: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 32]), ..sealed };
         assert!(daemon.open("cliproxy", &zero).is_err());
         assert_eq!(format!("{:?}", Secret::new("sk-test-123".into())), "Secret(…)");
     }
@@ -481,15 +484,33 @@ mod tests {
             ct: "w3RVbnNeH9p-sAeRCazhVaXWz4la-gDXQZOD".into(),
         };
         assert_eq!(daemon.open("cliproxy", &sealed).unwrap().expose(), "sk-test-123");
+        // roll-seal-v2-p256 to a daemon with `[seal] p256` whose secret is the bytes 1..32
+        // (agents-seal.test.ts pins it, from a fixed key).
+        let p256 = SealKey(roll_seal::SecretKey::from_bytes(roll_seal::Format::P256, &std::array::from_fn(|i| i as u8 + 1)).unwrap());
+        assert_eq!(p256.public(), "BFFcPW6545a5BNP-yn9U_c0MwemXvzddylFa0KbDtANfRTa-OlDzGPv5pUdZAqIhUCvvDVfgjFOyzApW8X2fk1Q");
+        let sealed = SealedSecret {
+            v: 2,
+            epk: "BB8UAUa_sbJR-E9N2-DUzc_Xev2YSpUg41eUAh-DErue7JlaCLH6dwTfPcwLUKlmUmP7dxH5X5-KRJxQluR8iSs".into(),
+            nonce: "AAECAwQFBgcICQoL".into(),
+            ct: "cyPMJFcg37Ar211yuyg9p-QPb6z0gxYlBAjv".into(),
+        };
+        assert_eq!(p256.open("cliproxy", &sealed).unwrap().expose(), "sk-test-123");
+        assert!(daemon.open("cliproxy", &sealed).is_err(), "an X25519 daemon");
     }
 
     #[test]
     fn keys_live_only_in_agent_db() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(&dir.path().join("agent.db")).unwrap();
-        let a = SealKey::load_or_create(&store).unwrap();
-        let b = SealKey::load_or_create(&store).unwrap();
+        let a = SealKey::load_or_create(&store, false).unwrap();
+        let b = SealKey::load_or_create(&store, false).unwrap();
         assert_eq!(a.public(), b.public(), "made once");
+        // `[seal] p256`: a P-256 key from then on, kept as one.
+        let p = SealKey::load_or_create(&store, true).unwrap();
+        assert_eq!(p.public().len(), 87);
+        assert_eq!(SealKey::load_or_create(&store, true).unwrap().public(), p.public());
+        let sealed = seal(&p.public(), "cliproxy", "sk-test-123").unwrap();
+        assert_eq!((sealed.v, p.open("cliproxy", &sealed).unwrap().expose()), (2, "sk-test-123"));
     }
 
     fn spec(kind: EndpointKind) -> EndpointSpec {

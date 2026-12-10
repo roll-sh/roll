@@ -876,7 +876,7 @@ impl roll_oidc::Fetch for OidcFetch {
 struct Webhook(Hooks);
 
 impl Webhook {
-    /// The URL, and the recipient: a base64url X25519 public key, whose holder alone opens the
+    /// The URL, and the recipient: a base64url seal key (X25519, or a P-256 point: roll-seal), whose holder alone opens the
     /// values.
     fn target(&self, t: &Json) -> Result<(url::Url, String)> {
         let [url, recipient] = target("webhook", t, [("url", true), ("recipient", true)])?;

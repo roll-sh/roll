@@ -433,6 +433,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
   return (
     <AppShell
       bleed
+      crumbOnPhone
       crumb={
         <button onClick={() => setSettings(true)} className="min-h-6 flex min-w-0 items-center gap-2 rounded-md py-0.5 pr-1.5 pl-0.5 transition-colors hover:bg-fg/[0.05]" title="Project settings">
           <ProjectIcon project={project} className="size-5" />

@@ -138,7 +138,9 @@ describe("an org's billing page", () => {
 
     show();
     expect(await screen.findByText(/^Payment taken\. The plan changes here as soon as Stripe tells roll/)).toBeInTheDocument();
-    expect(window.location.search).toBe("");
+    // Taken out by an effect after that render: waited for, not read at once (CI's slower shards
+    // read it in between).
+    await vi.waitFor(() => expect(window.location.search).toBe(""));
     expect(await screen.findByText("You're on Team now.", {}, { timeout: 5000 })).toBeInTheDocument();
   });
 

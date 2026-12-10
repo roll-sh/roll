@@ -736,7 +736,7 @@ export interface EndpointSpec {
   fallback?: boolean;
 }
 
-/** A key sealed to one daemon (`roll-seal-v1`; `agents-seal.ts`). The relay only ever sees this. */
+/** A key sealed to one daemon (`v` 1: `roll-seal-v1`, X25519; 2: `roll-seal-v2-p256`; `agents-seal.ts`). The relay only ever sees this. */
 export interface SealedSecret {
   v: number;
   epk: string;

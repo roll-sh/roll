@@ -1369,9 +1369,11 @@ def _aws_credentials(env: Callable[[str], str]) -> Dict[str, str]:
     return _creds_json(body, "the instance metadata service")
 
 
-# roll-seal-v1 boxes, as crates/roll-secrets/src/crypto.rs makes them: X25519 between a fresh key
-# pair and the recipient's key, HKDF-SHA256 with salt epk ‖ recipient and info "roll-seal-v1" into
-# an AES-256-GCM key, a random 12-byte nonce, and the context as the associated data.
+# Sealed boxes, as crates/roll-seal makes them: ``v`` 1 is roll-seal-v1, X25519 between a fresh key
+# pair and the recipient's 32-byte key; ``v`` 2 is roll-seal-v2-p256, ECDH on P-256 with the
+# recipient's 65-byte uncompressed point (what a FIPS build of rolld seals with). Both then take
+# HKDF-SHA256 with salt epk ‖ recipient and the format's name as info into an AES-256-GCM key, a
+# random 12-byte nonce, and the context as the associated data.
 
 
 def _b64(b: bytes) -> str:
@@ -1382,38 +1384,66 @@ def _unb64(s: str) -> bytes:
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
 
-def generate_key() -> Any:
-    """An X25519 key a sealed resolve is sealed to; keep it in the process."""
+def generate_key(p256: bool = False) -> Any:
+    """A key a sealed resolve is sealed to: X25519, or with ``p256`` a P-256 key (roll-seal-v2-p256,
+    which a FIPS build of rolld needs). Keep it in the process."""
+    if p256:
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        return ec.generate_private_key(ec.SECP256R1())
     from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
     return X25519PrivateKey.generate()
 
 
-def public_key(key: Any) -> str:
-    """The base64url public key of ``key``: what ``resolve_sealed`` sends."""
+def _is_p256(key: Any) -> bool:
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    return isinstance(key, ec.EllipticCurvePrivateKey) and isinstance(key.curve, ec.SECP256R1)
+
+
+def _public_bytes(key: Any) -> bytes:
     from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-    return _b64(key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
+    if _is_p256(key):
+        return key.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+    return key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+
+
+def public_key(key: Any) -> str:
+    """The base64url public key of ``key``: what ``resolve_sealed`` sends (X25519's 32 bytes, or
+    P-256's 65-byte uncompressed point)."""
+    return _b64(_public_bytes(key))
 
 
 def open_sealed(box: Dict[str, Any], key: Any, context: str) -> bytes:
-    """Opens a box sealed to ``key`` for ``context``; raises ValueError when it doesn't open."""
+    """Opens a box sealed to ``key`` for ``context`` (a ``v`` 1 box with an X25519 key, a ``v`` 2 box
+    with a P-256 key); raises ValueError when it doesn't open."""
     from cryptography.hazmat.primitives import hashes
-    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
     try:
         epk, nonce, ct = _unb64(box["epk"]), _unb64(box["nonce"]), _unb64(box["ct"])
         # ``v`` is compared whole: True and 1.0 aren't version 1.
-        if type(box.get("v")) is not int or box["v"] != 1 or len(epk) != 32 or len(nonce) != 12 or len(ct) < 16:
+        v = box.get("v")
+        if type(v) is not int or v not in (1, 2) or len(nonce) != 12 or len(ct) < 16:
             raise ValueError
-        shared = key.exchange(X25519PublicKey.from_public_bytes(epk))
+        if v == 1:
+            if not isinstance(key, X25519PrivateKey) or len(epk) != 32:
+                raise ValueError
+            shared = key.exchange(X25519PublicKey.from_public_bytes(epk))
+            info = b"roll-seal-v1"
+        else:
+            if not _is_p256(key) or len(epk) != 65:
+                raise ValueError
+            shared = key.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), epk))
+            info = b"roll-seal-v2-p256"
         if not any(shared):
             raise ValueError
-        recipient = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-        k = HKDF(algorithm=hashes.SHA256(), length=32, salt=epk + recipient, info=b"roll-seal-v1").derive(shared)
+        k = HKDF(algorithm=hashes.SHA256(), length=32, salt=epk + _public_bytes(key), info=info).derive(shared)
         return AESGCM(k).decrypt(nonce, ct, context.encode())
     except Exception:  # noqa: BLE001 - any failure is the same answer
         raise ValueError("the box doesn't open") from None

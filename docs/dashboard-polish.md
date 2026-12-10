@@ -695,14 +695,65 @@ axe at 390 px in light and in dark, with WCAG 2.2 (`wcag22aa`), is clean on 26 p
 a queue's `amqp://guest:guest@…` under "Not in a project": `maskUri` hid only `postgres://`
 passwords. It hides any scheme's now (`lib/mask-uri.test.ts` fails on main's).
 
+## Credentials, and a new install's first run (#2254)
+
+- **No credential shown where nobody asked:** 29 pages' text and attributes on the e2e rolld have
+  no URL with a password and no roll token outside a Reveal (`/tmp/polish-tour/creds.mjs`, proved
+  on planted values; it scans each text node, since joined text loses a token's word boundary).
+  The one leak was Home's `amqp://` (#2252).
+- **A brand-new install on a phone** (`start-rolld-fresh.sh`: rolld.new on an empty home, API
+  17311): empty Home, a first project, its first Redis, in a few taps. Home's agent ideas assumed a
+  repository ("Review my open pull requests"); without one they offer a project, a repository or
+  what roll can run. A project's canvas has no title, so on a phone its header shows the crumb
+  (`AppShell crumbOnPhone`), which opens its settings.
+- Left: "There's no owner on this roll yet" under Home's prompt names no step (the agents
+  thread's `use-connection.ts`).
+
+## The keyboard again (#2257)
+
+The Tab sweep (focus visible) and focus return over 27 pages, dark and light, on the e2e rolld.
+A member's, a group's and a deployment's role selects (`outline-none`, nothing else) and a page's
+current tab (its focus colour was the one it already had) show focus now. Every popup gives focus
+back on Escape. "New agent" opens the Agents popup with its sheet, so it takes two Escapes (the
+agents thread's call). The harnesses skip a page that moves by itself, see `::after` rings and
+close layered popups. #2257 also fixed a race in #2226's billing test (an effect clears
+`?checkout=done` after the render the test found; a slow CI shard read in between).
+
+## First loads again (#2261)
+
+Compressed JS a first visit fetches (production build, warm-ups off, 8 s, two runs alike;
+`~/.cache/roll-polish/weight.mjs`): Home 366 KiB (424 on 12-05), a project 410, its secrets 509
+(531), a service 413 (467), a search cluster 428 (462), Redis 355. A change's page was the
+heaviest at 567: its preview block imported five small parts from the whole preview sheet (and its
+session replay), `lib/ci` took one line from the access client, and a bot reviewer's live head
+always loaded. They're `workspace/preview-parts.tsx`, `lib/shell-word.ts` and an on-demand
+`LiveBotAvatar`: 475 KiB. `scripts/weight.mjs` checks the change page too (`change`, 1,120 KiB).
+
+## The public pages' first loads (#2263)
+
+Same method as #2261. An org and a person's profile were 302 KiB, a repository 314, a file 260,
+changes 245, commits 170. Every owner and repository page carried Base UI's select (about
+26 KiB) for the Repositories tab's filters: a repository's page imported one chip (`Topic`) from
+`owner/owner-repos.tsx`, and the owner and profile pages imported the filtered list up front.
+`OwnerRepositories` is `owner/repositories-tab.tsx` now, loaded when the tab opens: an owner 249
+KiB, a repository 260. `scripts/weight.mjs` checks a repository's page too (`repo`, 630 KiB).
+
+## A project's page, 410 KiB: near its floor
+
+Listed on 12-10 (`/tmp/polish-tour/weight-list.mjs`). The agents store, the bots team, bot
+avatars and the agents client come with the app shell (the header's agents control and the
+sidebar's Bots section, on every page), and `agents/identity` draws project icons, which the
+sidebar shows everywhere too. The page's own chunks are the page (25 KiB) and the product clients
+its canvas lists resources with (`apps-api`, `previews-api`, `secrets-api`, 5-7 KiB each).
+Nothing to move.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Credentials shown where nobody asked.** Home showed a password (#2252). Scan every page's
-   text and attributes (`title`s too) on the e2e rolld for a URL with a password and for roll's
-   token prefixes (`rlt_`, `rlo_`, `rlm_`, `rlg_`, `whsec_`, `sk_`…) outside a Reveal or a
-   just-made token.
+1. **Tablet widths.** Every drive was 390 or 1440 px. At 768 and 1024 px (where `md` and `lg`
+   switch: the sidebar shows, panels go side by side) check every page whole for cut, overlapping
+   and small controls (`/tmp/polish-tour/data-all.mjs` with the viewport changed).
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.

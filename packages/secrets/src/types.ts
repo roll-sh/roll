@@ -725,7 +725,7 @@ export type KubernetesClusterChange = { namespaces?: string[]; cluster_wide?: bo
 /** `personal`: the caller can own personal values (a signed-in person, or a client they signed in as themselves). */
 export type WhoAmI = { principal: string; project?: string | null; scopes?: unknown; personal?: boolean };
 
-/** A `roll-seal-v1` box (base64url fields): X25519 to the recipient, HKDF-SHA256, AES-256-GCM. */
+/** A sealed box (base64url fields): `v` 1 is `roll-seal-v1` (X25519), 2 is `roll-seal-v2-p256` (ECDH P-256); then HKDF-SHA256 and AES-256-GCM. */
 export type Sealed = { v: number; epk: string; nonce: string; ct: string };
 /** A resolve sealed to the caller's key: `sealed` opens to the JSON of `Values.values`, with `context` as the associated data. */
 export type SealedValues = { sealed: Sealed; context: string; problems: Problem[]; leases: string[]; lease_ends?: Record<string, number>; dynamic: string[]; linked: string[]; followed?: Followed[] };

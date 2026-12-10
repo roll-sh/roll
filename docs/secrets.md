@@ -54,8 +54,8 @@ import { createClient, generateKeyPair, loginWithIdentity } from "@roll/secrets"
 
 const secrets = createClient({ api: process.env.ROLL_API_URL!, token: process.env.ROLL_TOKEN! });
 const { values } = await secrets.values("staging");
-const keys = generateKeyPair();
-const { values: env } = await secrets.resolveSealed("staging", { consumer: "app:web", secretKey: keys.secretKey });
+const keys = generateKeyPair(); // generateKeyPair({ p256: true }) for a FIPS build of rolld ("Sealed boxes")
+const { values: env } = await secrets.resolveSealed("staging", { consumer: "app:web", secretKey: keys.secretKey, p256: keys.p256 });
 const stop = secrets.watch("staging", { onChange: (v) => reconfigure(v.values) });
 
 // A process that reads values per request keeps them a while: within the TTL from memory,
@@ -105,6 +105,13 @@ behave alike in these places:
   `sealed_context`. Something between the two that holds a box sealed to the same key for staging,
   for another folder or for another consumer can't pass it off as what was asked. A box's `v` is
   compared whole: `4294967297` isn't version 1.
+- **A P-256 key when asked.** Each makes the key a sealed resolve is sealed to as X25519
+  (`roll-seal-v1`), or as P-256 (`roll-seal-v2-p256`, which a FIPS build of rolld needs) through
+  its `p256` option, and opens both boxes, each only with a key of its own curve ("Sealed boxes").
+  A P-256 key from saved bytes: TypeScript takes the scalar with `{ p256: true }`, Go
+  `ecdh.P256().NewPrivateKey`, Python `ec.derive_private_key`, Ruby `Seal.private_key(raw, p256:
+  true)`; Java's and .NET's `SealKey.fromP256`/`FromP256` take the public key beside the scalar,
+  since the JDK can't derive one from the other, and check that the two agree.
 - **A watch waits after a read that fails.** The digest still differs from what the watch holds,
   so asking at once would loop as fast as the round trip allows (a token that lost `reveal`, or a
   429, from every running app). It waits 1 s, doubling with each failure in a row, with jitter,
@@ -1386,9 +1393,10 @@ roll secrets unseal                                   # each holder: their share
   - **A FIPS build** (`--features fips`) of `rolld` and `roll`. All their cryptography goes through
     aws-lc-rs's FIPS 140-3 validated module (AES-256-GCM, HKDF-SHA256, SHA-2, HMAC, ECDSA P-256),
     and TLS goes through rustls on that module. What the module can't do is refused, never done
-    another way. X25519 sealed resolves, for example, use a P-256 ECDH box in a FIPS build, and
-    the clients learn that from the answer. (Step 1 built: TLS, roll secrets' own keys and the
-    startup check; see "A FIPS build" below for what's left and the open questions.)
+    another way. X25519 sealed resolves, for example, use a P-256 ECDH box in a FIPS build
+    (`roll-seal-v2-p256`, "Sealed boxes"), and the six clients make P-256 keys when asked. (Built:
+    step 1, TLS, roll secrets' own keys and the startup check; then the sealed box. See "A FIPS
+    build" below for what's left and the open questions.)
   - **Why this order:** customers ask first for their own cloud's KMS (Infisical, Doppler and 1Password
     each offer AWS, GCP and Azure), then for HSM custody when an audit asks for it. A FIPS build is
     a packaging choice that changes no format for anyone who doesn't use it.
@@ -1414,6 +1422,15 @@ rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) a
   on the module: RSA key generation at 2048, 3072 and 4096 bits, PKCS#1 v1.5 and PSS over SHA-256,
   SHA-384 and SHA-512, OAEP with SHA-256, and ECDSA P-256 with SHA-256 are all approved there, and
   none of these key types is refused. (An AES key's Ed25519 signatures are the open question below.)
+- **Sealed boxes** ("Sealed boxes"): only `roll-seal-v2-p256`, ECDH P-256, HKDF-SHA256 and
+  AES-256-GCM on the module (crates/roll-seal's `fips`, which rolld's and roll's `fips` turn on;
+  Cargo unifies it, so agent-proto's sealing in rolld's relay is FIPS too). An X25519 key is
+  refused wherever one is given, saying to use a P-256 key: a resolve's `seal_to`, a backup's or a
+  schedule's recipient, a sync's, a CI runner's claim, a daemon's or pool host's seal key when the
+  relay seals to it; so is a `roll-seal-v1` box, and `roll secrets keygen` makes a P-256 key. What
+  was sealed to an X25519 key before (a secret request still open from an ordinary build) doesn't
+  open in a FIPS build: ask again. agent-host isn't a FIPS build target: it opens both and, with
+  `[seal] p256`, holds a P-256 key a FIPS relay can seal to.
 - **The startup check.** rolld (and roll) installs the FIPS provider before anything else and
   refuses to start unless aws-lc's module is in FIPS mode (its power-on self-tests passed) and the
   process's TLS provider is FIPS end to end. `GET /v1/secrets/health` then answers `"fips": true`
@@ -1428,7 +1445,8 @@ rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) a
 
 **Not covered yet.** Everything else's cryptography. Of the crates rolld and roll link, `sha2` is
 used directly by 40, `hmac` by 22, `ring` by 14, `aes-gcm` by 10, `rsa` by 9, `jsonwebtoken` and
-`hkdf` by 5, `p256` and `pbkdf2` by 3, `blake2` and `ed25519-dalek` by 2, `crypto_box` by 1. The
+`hkdf` by 5, `p256` and `pbkdf2` by 3, `blake2` and `ed25519-dalek` by 2, `crypto_box` by 1 (these
+counts are from before the sealed box moved; its X25519 is compiled out of a FIPS build). The
 AWS SDK also makes its own TLS config (aws-lc-rs, the FIPS module in a FIPS build but its own cipher
 suites). Moving these is the next steps' work, except where an open question below decides it.
 
@@ -1441,9 +1459,8 @@ suites). Moving these is the next steps' work, except where an open question bel
   FIPS build hash new passwords with PBKDF2 and still verify argon2, or refuse argon2 hashes?
 - **Ed25519** (roll-access, roll-secrets): FIPS 186-5 approves it. Does a FIPS build keep it, or move
   to ECDSA P-256?
-- **The X25519 sealed box** (`roll-seal-v1`: roll-secrets, roll-cli, agent-proto, agent-host, and
-  the six runtime clients): the decision above says a P-256 ECDH box in a FIPS build. Do all six
-  clients get it in the same step?
+- ~~**The X25519 sealed box**~~ (decided, under the user's word to choose what's best: all six
+  clients got `roll-seal-v2-p256` in the same step as the server; built, "Sealed boxes").
 
 ## Model
 
@@ -5403,10 +5420,12 @@ anything is issued (no role made, no lease kept for a deploy that's refused). It
   preview's environment as `app:<service>` gets its overrides and the unprotected rest, never
   production's values. Its digest leaves the protected base out the same way.
 - **Over HTTP** (another node or process): `POST …/environments/{env}/resolve`
-  `{"path": "/", "consumer": "app:<service>", "seal_to": "<X25519 public key>", "seal_version": 2}`.
-  With `seal_to` the answer is one `roll-seal-v1` box (the same box as docs/code/agents.md,
-  "Endpoints"), so the values are never in the clear outside the process that holds the private
-  key. Its associated data, also the answer's `context`:
+  `{"path": "/", "consumer": "app:<service>", "seal_to": "<seal key>", "seal_version": 2}`.
+  With `seal_to` the answer is one sealed box ("Sealed boxes", below: `roll-seal-v1` to an X25519
+  key, `roll-seal-v2-p256` to a P-256 key, the same boxes as docs/code/agents.md, "Endpoints"), so
+  the values are never in the clear outside the process that holds the private key. The key is
+  checked before anything is read: neither format's is a 400, and so is an X25519 key in a FIPS
+  build ("A FIPS build"). Its associated data, also the answer's `context`:
   - `seal_version` 2: `roll-secrets:v2:<project>:<env>:<folder>:<consumer>`, the folder in its one
     spelling (`/`, or `/api` for `/api/`), so a box for one folder doesn't open as another. No
     version 1 context starts `roll-secrets:v2:` (projects are `prj_…`).
@@ -5414,7 +5433,46 @@ anything is issued (no role made, no lease kept for a deploy that's refused). It
     names no folder.
 
   `seal_version` without `seal_to` is a 400. Without `seal_to` the answer is plain JSON over the
-  internal API.
+  internal API. (`seal_version` names the context's layout; a box's own `v` names its format.)
+
+### Sealed boxes
+
+Everything roll seals to a key someone else holds is one of two boxes (`crates/roll-seal`, the
+one implementation in Rust; each runtime client and the dashboard have their own, checked against
+the same vectors): sealed resolves, backups (`roll secrets keygen`), signed syncs, secret
+requests' answers, and the agents' keys sealed to a daemon, a CI runner or a pool host. Which one
+is the recipient's key's choice, by its length; a box's `v` says which it is, compared whole (a
+`u8` on the server: `4294967297` isn't anything).
+
+| | `roll-seal-v1` | `roll-seal-v2-p256` |
+| --- | --- | --- |
+| `v` | `1` | `2` |
+| Recipient's key | X25519, 32 bytes (43 base64url characters) | P-256, the 65-byte uncompressed SEC1 point `04 ‖ x ‖ y` (87 characters) |
+| Key agreement | X25519 with a fresh key pair (an all-zero secret is refused) | ECDH on P-256 with a fresh key pair; the secret is the shared point's x-coordinate (32 bytes) |
+| Key | HKDF-SHA256, salt `epk ‖ recipient` (64 bytes), info `roll-seal-v1`, 32 bytes | HKDF-SHA256, salt `epk ‖ recipient` (130 bytes), info `roll-seal-v2-p256`, 32 bytes |
+| Cipher | AES-256-GCM, a random 12-byte nonce, the context as associated data | the same |
+| In a FIPS build of rolld or roll | refused: sealing to, opening and making an X25519 key | the only box, on aws-lc's FIPS 140-3 module |
+
+Both are `{"v", "epk", "nonce", "ct"}` in JSON, each field base64url without padding, `ct` the
+ciphertext with its 16-byte tag; `epk` is the sender's ephemeral public key in the recipient's
+format. The associated data (the context) is whatever the use binds, unchanged by the format: a
+sealed resolve's is project, environment, folder and consumer (above), a backup's its project, an
+endpoint key's its endpoint. A box opens only with a key of its own format: a `v: 2` box never
+opens with an X25519 key of the same 32 secret bytes, nor a `v: 1` box with a P-256 one.
+
+- **Who chooses.** The key does. A client makes a P-256 key when asked, through an option named
+  `p256` in each one (`generateKeyPair({ p256: true })`, `GenerateKey(KeyOptions{P256: true})`,
+  `generate_key(p256=True)`, `SealKey.generate(true)`, `SealKey.Generate(p256: true)`,
+  `generate_key(p256: true)`), and X25519 otherwise, since a server from before v2 refuses a 65-byte
+  key. A FIPS build of rolld makes P-256 keys where it makes them itself (a secret request's key)
+  and `roll secrets keygen` makes one with `--p256` or in a FIPS build of roll. A daemon's seal key
+  is X25519 unless its config.toml says `[seal] p256 = true` (docs/code/agents.md, "Endpoints").
+- **The ordinary build** seals and opens both, v2 through aws-lc-rs as a FIPS build does (the
+  module only in a FIPS build), v1 as before.
+- **Vectors.** `sdk/testdata/seal-v2-p256.json` is a v2 box `@roll/secrets` sealed to the P-256
+  key whose secret is the bytes 1..32: roll-seal, and each of the six clients' suites, open it,
+  and refuse it for another folder, as `v: 1`, and with an X25519 key. Each suite's v1 vectors are
+  unchanged. `agents-seal.test.ts` pins a v2 box from a fixed ephemeral key that agent-host opens.
 
 ### roll search's inference endpoints
 
