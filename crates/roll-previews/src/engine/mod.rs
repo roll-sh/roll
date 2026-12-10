@@ -318,6 +318,8 @@ pub struct Engine {
     log_masks: Mutex<HashMap<String, masks::Masks>>,
     /// Screenshots taken at once on this node ([`screenshot_slots`]).
     shooting: Arc<tokio::sync::Semaphore>,
+    /// Flows' runs on this node at once, every preview's ([`flow_slots`]).
+    flowing: Arc<tokio::sync::Semaphore>,
     /// Services a converge just deployed at a change's new head, woken after the pass (`warm`).
     warm_wanted: Mutex<Vec<(String, String)>>,
     /// When a service's deploy was first found still going (`StillDeploying`): one that never
@@ -429,6 +431,7 @@ impl Engine {
             shots_failed: Mutex::new(std::collections::HashSet::new()),
             counters: Counters::default(),
             shooting: Arc::new(tokio::sync::Semaphore::new(screenshot_slots())),
+            flowing: Arc::new(tokio::sync::Semaphore::new(flow_slots())),
             egress_told: Mutex::new(HashMap::new()),
             git_reporting: Mutex::new(HashMap::new()),
             log_masks: Mutex::new(HashMap::new()),
@@ -1208,6 +1211,15 @@ const DEPLOY_WAIT_MS: i64 = 20 * 60_000;
 fn screenshot_slots() -> usize {
     let set = std::env::var("ROLL_PREVIEWS_SCREENSHOT_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| (1..=8).contains(n));
     set.unwrap_or_else(|| (std::thread::available_parallelism().map_or(1, |n| n.get()) / 8).clamp(1, 4))
+}
+
+/// How many flows' runs a node has at once, every preview's: `ROLL_PREVIEWS_FLOW_SLOTS` (1 to 32),
+/// else one for every 4 cores, 1 to 12 (a run is two containers of 1 CPU: its `<service>@flows`
+/// and its browser). A preview has [`crate::flows::MAX_FLOW_RUNS`] at most of them; the others
+/// wait for a slot, so a node's load is bounded however many flows its previews hold.
+fn flow_slots() -> usize {
+    let set = std::env::var("ROLL_PREVIEWS_FLOW_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| (1..=32).contains(n));
+    set.unwrap_or_else(|| (std::thread::available_parallelism().map_or(1, |n| n.get()) / 4).clamp(1, 12))
 }
 
 /// roll secrets' shortest lease (a dynamic link's least `ttl_minutes`): what a new lease is taken

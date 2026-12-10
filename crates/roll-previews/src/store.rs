@@ -1243,12 +1243,12 @@ fn recording_aad(preview: &str, token: &str) -> String {
 const SEALED_VALUE: &str = "\u{1}";
 
 /// Whether `steps`' checkpoints fit beside the project's other flows' (`others`, their steps as
-/// kept): [`crate::flows::MAX_FLOW_PAGES`] in all, the pages one flows' run takes, else a 409.
+/// kept): [`crate::flows::MAX_FLOW_PAGES`] in all, what the runs side by side take, else a 409.
 fn checkpoints_fit(others: &[String], steps: &[crate::flows::FlowStep]) -> Result<()> {
     let taken: usize = others.iter().map(|s| serde_json::from_str::<Vec<crate::flows::FlowStep>>(s).map_or(0, |s| crate::flows::checkpoints(&s))).sum();
     let max = crate::flows::MAX_FLOW_PAGES;
     if taken + crate::flows::checkpoints(steps) > max {
-        return Err(Error::Conflict(format!("the project's flows would have {} checkpoints, past the {max} a flows' run takes: take one out of another flow first", taken + crate::flows::checkpoints(steps))));
+        return Err(Error::Conflict(format!("the project's flows would have {} checkpoints, past the {max} a project's flows hold: take one out of another flow first", taken + crate::flows::checkpoints(steps))));
     }
     Ok(())
 }
@@ -3287,19 +3287,23 @@ impl Store {
 
     /// The other pages' screenshots, by path: how each changed and compares with the baseline's.
     pub fn page_checks(&self, id: &str) -> Result<Vec<crate::PageCheck>> {
-        type Raw = (String, i64, Option<String>, Option<i64>, Option<i64>, Option<String>, Option<String>, Option<String>, Option<String>);
-        let rows: Vec<Raw> = self.db.read(|c| {
-            c.query("SELECT path, errors, prev_head, change_bp, base_bp, report, against, base_sig, base_none FROM page_shots WHERE preview_id = ? ORDER BY path", [id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
-            })
+        type Raw = (String, i64, Option<String>, Option<i64>, Option<i64>, Option<String>, Option<String>, Option<String>, Option<String>, String);
+        let (rows, shot): (Vec<Raw>, Option<String>) = self.db.read(|c| {
+            let rows = c.query("SELECT path, errors, prev_head, change_bp, base_bp, report, against, base_sig, base_none, head FROM page_shots WHERE preview_id = ? ORDER BY path", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
+            })?;
+            Ok::<_, Error>((rows, c.query_row("SELECT head FROM screenshots WHERE preview_id = ?", [id], |r| r.get(0)).optional()?))
         })?;
         Ok(rows
             .into_iter()
-            .map(|(path, errors, since, change, base, report, against, sig, base_none)| {
+            .map(|(path, errors, since, change, base, report, against, sig, base_none, head)| {
                 let report: crate::PageReport = report.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default();
-                (path, errors, since, change, base, report, against.and_then(|a| serde_json::from_str(&a).ok()), sig, base_none)
+                // A flow's checkpoint an earlier head's run took, kept at this one (not replayed).
+                let kept_from = (crate::flows::flow_key(&path).is_some() && shot.as_deref().is_some_and(|s| s != head)).then_some(head);
+                (path, errors, since, change, base, report, against.and_then(|a| serde_json::from_str(&a).ok()), sig, base_none, kept_from)
             })
-            .map(|(path, errors, since, change, base, report, against, sig, base_none)| crate::PageCheck {
+            .map(|(path, errors, since, change, base, report, against, sig, base_none, kept_from)| crate::PageCheck {
+                kept_from,
                 path,
                 errors: errors as u32,
                 since: since.filter(|_| change.is_some()),

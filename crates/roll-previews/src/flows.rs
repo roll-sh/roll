@@ -8,24 +8,75 @@ use serde::{Deserialize, Serialize};
 
 /// The most flows a project keeps, steps in one, and checkpoints in one (docs/previews.md,
 /// "Bounds": picked from a flows' run measured at 1.75 s a checkpoint).
-pub const MAX_FLOWS: usize = 20;
+pub const MAX_FLOWS: usize = 100;
 pub const MAX_FLOW_STEPS: usize = 30;
 pub const MAX_CHECKPOINTS: usize = 5;
-/// The checkpoints a project's flows hold in all (a make or an edit past it is a 409), and so the
-/// pages one flows' run takes, a hard budget: every checkpoint, none ever cut (a screenshot run's
-/// other pages are 10, `settings::MAX_PAGES`). One run is one service's flows in one engine.
-pub const MAX_FLOW_PAGES: usize = 40;
+/// The pages one flows' run takes, a hard budget: every checkpoint of its share of the flows
+/// ([`shares`]), none ever cut (a screenshot run's other pages are 10, `settings::MAX_PAGES`).
+/// One run is one share of one service's flows in one engine.
+pub const RUN_PAGES: usize = 40;
+/// The most flows' runs a preview has side by side, each on copies of its own: every share of a
+/// project at its [`MAX_FLOW_PAGES`] at once (each closed share holds at least
+/// `RUN_PAGES - MAX_CHECKPOINTS + 1` checkpoints, so 200 fill 6 at most).
+pub const MAX_FLOW_RUNS: usize = 6;
+/// How many tags a preview's flows' runs take ([`run_index`]): every share in every engine.
+pub const RUN_TAGS: usize = MAX_FLOW_RUNS * (1 + FLOW_BROWSERS.len());
+/// The most a screenshot run's flows take in all, every run's: a run it leaves no time to fails
+/// its flows at their checkpoints, saying so (docs/previews.md, "Bounds"; about twice what a
+/// project at its limits takes in every engine, side by side).
+pub const FLOWS_STAGE: std::time::Duration = std::time::Duration::from_secs(600);
+/// The least time left that a flows' run starts in (its copies and cold start take about 16 s).
+pub const RUN_LEAST: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Which of a preview's flows' runs a service's `share`th share takes in `engine` (`None`:
+/// Chromium): 0 on, a tag (`crate::flows_run`) and copies of its own each, so they go side by side.
+pub fn run_index(share: usize, engine: Option<&str>) -> usize {
+    let e = engine.and_then(|e| FLOW_BROWSERS.iter().position(|b| *b == e)).map_or(0, |i| i + 1);
+    share * (1 + FLOW_BROWSERS.len()) + e
+}
+
+/// The checkpoints a project's flows hold in all (a make or an edit past it is a 409): five runs'
+/// worth, taken side by side in about the time one run takes (docs/previews.md, "Bounds").
+pub const MAX_FLOW_PAGES: usize = 200;
 /// The engines a project's flows may replay in besides Chromium (`github.flow_browsers`), each
-/// checkpoint a page of its own there (`flow:<name>.<n>@<engine>`).
-pub const FLOW_BROWSERS: [&str; 2] = ["firefox", "webkit"];
+/// checkpoint a page of its own there (`flow:<name>.<n>@<engine>`): `webkit-phone` is WebKit at a
+/// phone's size, where a step on what only a desktop's width shows fails.
+pub const FLOW_BROWSERS: [&str; 3] = ["firefox", "webkit", "webkit-phone"];
 
 /// How a run in `engine` is said: "" in Chromium, " in Firefox", " in WebKit".
 pub fn in_engine(engine: Option<&str>) -> &'static str {
     match engine {
         Some("firefox") => " in Firefox",
         Some("webkit") => " in WebKit",
+        Some("webkit-phone") => " in WebKit at a phone's size",
         _ => "",
     }
+}
+
+/// Which flows' run of its service each of `flows` (a screenshot run's, in the order they run)
+/// takes: 0 on, a share filled in order up to [`RUN_PAGES`] checkpoints before the next starts.
+/// A flow's share and the flows before it there depend only on the flows before it, so a flow
+/// added, edited or taken out after it never moves it (its checkpoints' digests stay).
+pub fn shares(flows: &[FlowRun]) -> Vec<usize> {
+    let mut at: std::collections::HashMap<Option<&str>, (usize, usize)> = Default::default();
+    flows
+        .iter()
+        .map(|f| {
+            let (share, pages) = at.entry(f.service.as_deref()).or_insert((0, 0));
+            if *pages > 0 && *pages + f.checkpoints > RUN_PAGES {
+                (*share, *pages) = (*share + 1, 0);
+            }
+            *pages += f.checkpoints;
+            *share
+        })
+        .collect()
+}
+
+/// The flows replayed before `flows[i]` in its run (its service's and share's, in order): what
+/// the data it starts on holds, and so its checkpoints' digest.
+pub fn before_in_run(flows: &[FlowRun], i: usize) -> Vec<FlowRun> {
+    let shares = shares(flows);
+    flows[..i].iter().zip(&shares).filter(|(g, s)| g.service == flows[i].service && **s == shares[i]).map(|(g, _)| g.clone()).collect()
 }
 
 /// How many checkpoints `steps` takes (a replay takes [`MAX_CHECKPOINTS`] at most).
@@ -228,6 +279,10 @@ pub struct FlowResult {
     /// [`STEADY_RUNS`]), none of them flaky. Said (the change may have made it slower), never held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steady_on_main: Option<u32>,
+    /// Not replayed at this head (docs/previews.md, "The flows a change touches"): nothing its run
+    /// starts from changed since, so it keeps the result its checkpoints got at this head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_from: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -584,7 +639,9 @@ pub fn results(pages: &[crate::PageCheck]) -> Vec<FlowResult> {
             let stopped = checkpoints.iter().find(|(_, p)| p.step.is_some());
             // Every checkpoint of a flow tried twice says so: the second try's pictures.
             let retried = checkpoints.iter().find_map(|(_, p)| p.retried.clone());
-            let result = |state, failed, page, stop, retried| FlowResult { name: name.to_string(), engine: engine.map(str::to_string), state, failed, page, stop, retried, steady_on_main: None };
+            // Not replayed at this head: its checkpoints are an earlier head's.
+            let kept_from = checkpoints.iter().find_map(|(_, p)| p.kept_from.clone());
+            let result = |state, failed, page, stop, retried| FlowResult { name: name.to_string(), engine: engine.map(str::to_string), state, failed, page, stop, retried, steady_on_main: None, kept_from: kept_from.clone() };
             match (failing, stopped) {
                 (Some((p, failure)), _) => {
                     let on_main = p.against.as_ref().and_then(|a| a.flow_main.as_ref()).is_some_and(|main| main.as_ref() == Some(&failure));
@@ -630,6 +687,31 @@ mod tests {
             steps[2] = bad.clone();
             assert!(super::check_edit(&recorded, &steps).is_err(), "{bad:?}");
         }
+    }
+
+    /// A service's flows are shared out in order, each run up to its page budget, so a flow's run
+    /// and the flows before it there (its digest) never move for a flow added after it; another
+    /// service's flows never share a run with them.
+    #[test]
+    fn flows_share_out_in_order_and_a_later_flow_never_moves_an_earlier_one() {
+        use super::{FlowRun, FlowStep::Shot, MAX_CHECKPOINTS, MAX_FLOW_PAGES, MAX_FLOW_RUNS, RUN_PAGES};
+        let flow = |n: usize, shots: usize, svc: Option<&str>| FlowRun { service: svc.map(str::to_string), ..FlowRun::of(&format!("f{n}"), "/", &vec![Shot; shots]) };
+        // A project at its limits, its flows of 4 checkpoints and one of 5 among them.
+        let mut flows: Vec<FlowRun> = (0..MAX_FLOW_PAGES / 4 - 1).map(|n| flow(n, if n == 7 { MAX_CHECKPOINTS } else { 4 }, None)).collect();
+        let shares = super::shares(&flows);
+        let runs = shares.iter().max().unwrap() + 1;
+        assert!(runs <= MAX_FLOW_RUNS, "{runs} runs");
+        for s in 0..runs {
+            let pages: usize = flows.iter().zip(&shares).filter(|(_, x)| **x == s).map(|(f, _)| f.checkpoints).sum();
+            assert!(pages <= RUN_PAGES, "share {s}: {pages}");
+        }
+        assert!(shares.windows(2).all(|w| w[0] <= w[1]), "in order: {shares:?}");
+        let before = super::before_in_run(&flows, 12);
+        flows.push(flow(999, 1, None));
+        flows.insert(20, flow(998, 1, Some("api")));
+        assert_eq!(super::shares(&flows)[..12], shares[..12]);
+        assert_eq!(super::before_in_run(&flows, 12), before);
+        assert!(super::before_in_run(&flows, 21).iter().all(|f| f.service.is_none()), "another service's flow is never before it");
     }
 
     /// Whoever reads the project's previews lists its flows without the values given to their

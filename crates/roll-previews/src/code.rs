@@ -329,6 +329,7 @@ impl CodeSource {
                             why: f.failed.as_ref().map(|x| x.why.clone()).or_else(|| f.stop.clone()),
                             retried: f.retried.as_ref().map(crate::flows::FlowFailure::said),
                             steady_on_main: f.steady_on_main,
+                            kept_from: f.kept_from.clone(),
                         })
                         .collect(),
                 }),

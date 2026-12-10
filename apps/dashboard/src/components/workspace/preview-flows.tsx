@@ -7,8 +7,9 @@ import { errorText, since } from "./previews-common";
 const field = "rounded-lg border border-line-2 bg-canvas px-2.5 outline-none transition-colors focus:border-accent/60";
 const btn = "h-7 rounded-md border border-line-2 px-2.5 text-[12px] text-muted transition-colors hover:text-fg disabled:opacity-50";
 const NAME = /^[a-z0-9-]{1,40}$/;
-/** A project's flows take 40 checkpoints in all, 5 a flow (the pages one flows' run takes). */
-const MAX_CHECKPOINTS = 40;
+/** A project's flows take 200 checkpoints in all, 5 a flow (roll's `flows::MAX_FLOW_PAGES`: five
+ * runs of 40, taken side by side). */
+const MAX_CHECKPOINTS = 200;
 const FLOW_CHECKPOINTS = 5;
 /** The checkpoints `steps` takes, as roll counts them. */
 const checkpoints = (steps: FlowStep[]) => Math.min(steps.filter((s) => s === "shot").length, FLOW_CHECKPOINTS);
@@ -120,7 +121,7 @@ export function Flows({ projectId }: { projectId: string }) {
   // once under the list then, not under every row.
   const ran = flows?.filter((f) => f.last_run) ?? [];
   const ownData = ran.length > 1 && ran.every((f) => f.last_run?.own_data && f.last_run.own_data === ran[0].last_run?.own_data) ? (ran[0].last_run?.own_data ?? null) : null;
-  // The project's checkpoints, out of the 40 one flows' run takes.
+  // The project's checkpoints, out of the 200 its flows hold.
   const used = flows?.reduce((n, f) => n + checkpoints(f.steps), 0) ?? 0;
   return (
     <div className="block">
@@ -178,7 +179,7 @@ export function Flows({ projectId }: { projectId: string }) {
       )}
       {error && <span role="alert" className="mt-1 block text-[11px] text-danger">{error}</span>}
       <span className="mt-1 block text-[11px] text-subtle">
-        Steps a team member took, from their session&apos;s replay, replayed on every push on a copy of the preview&apos;s data, so what they write never stays; each checkpoint is screenshotted and reviewed against main like a page. Up to 20, with 40 checkpoints in all.
+        Steps a team member took, from their session&apos;s replay, replayed on every push on a copy of the preview&apos;s data, so what they write never stays; each checkpoint is screenshotted and reviewed against main like a page. Up to 100, with 200 checkpoints in all.
       </span>
     </div>
   );
@@ -232,7 +233,7 @@ function FlowEditor({ projectId, flow, others, onSaved, onDeleted }: { projectId
 }
 
 /** One flow's steps, editable within its recording's: values given, checkpoints (within the
- * project's 40, beside the `others`' checkpoints), checks added anywhere, steps taken out. The step
+ * project's 200, beside the `others`' checkpoints), checks added anywhere, steps taken out. The step
  * its last run failed at says so. */
 function FlowSteps({ projectId, flow, others, onSaved, onDeleted }: { projectId: string; flow: PreviewFlow; others: number; onSaved: (f: PreviewFlow) => void; onDeleted: () => void }) {
   const [name, setName] = useState(flow.name);
@@ -388,17 +389,20 @@ export interface FlowResultLine {
   retried?: string | null;
   /** Flaky here where main never was: how many of main's runs of its steps there are, none flaky. */
   steady_on_main?: number | null;
+  /** Not replayed at this head (nothing its run starts from changed since): the head whose result it keeps. */
+  kept_from?: string | null;
 }
 
 /**
  * Each flow's result at a change's head (docs/previews.md, "Flows"): passed; failed at a step,
  * where main's same steps don't (red: its checkpoint waits for a review); broken on main (it fails
  * the same way there: not the change's, and it holds nothing); stopped by roll before a value to
- * give; or flaky (it failed on timing and passed when replayed once more: it holds nothing).
- * Nothing when every flow passed.
+ * give; or flaky (it failed on timing and passed when replayed once more: it holds nothing). A flow
+ * not replayed at this head (nothing its run starts from changed) says whose result it keeps.
+ * Nothing when every flow passed at this head.
  */
 export function FlowResults({ flows, branch }: { flows: FlowResultLine[]; branch: string }) {
-  if (flows.every((f) => f.state === "passed")) return null;
+  if (flows.every((f) => f.state === "passed" && !f.kept_from)) return null;
   return (
     <ul aria-label="Flows" className="mt-1 space-y-0.5 text-[11.5px]">
       {flows.map((f) => (
@@ -415,6 +419,7 @@ export function FlowResults({ flows, branch }: { flows: FlowResultLine[]; branch
                 : f.state === "stopped"
                   ? `stopped: ${f.why}`
                   : "passed"}
+          {f.kept_from && <span className="text-subtle"> at {f.kept_from.slice(0, 7)}, not replayed since: nothing its run starts from changed</span>}
         </li>
       ))}
     </ul>
