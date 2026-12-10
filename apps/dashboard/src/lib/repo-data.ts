@@ -90,10 +90,10 @@ export async function changeset(repo: Repo, id: string) {
   return loadChangeset({ data: { repo: repo.full_name, id } });
 }
 
-export async function changes(repo: Repo) {
-  if (inBrowser(repo)) return read.readChanges(viewerCode(), repo.full_name);
+export async function changes(repo: Repo, tab: read.ChangeTab) {
+  if (inBrowser(repo)) return read.readChanges(viewerCode(), repo.full_name, tab);
   const { loadChanges } = await import("./repo-server");
-  return loadChanges({ data: repo.full_name });
+  return loadChanges({ data: { repo: repo.full_name, tab } });
 }
 
 export async function change(repo: Repo, number: string) {
