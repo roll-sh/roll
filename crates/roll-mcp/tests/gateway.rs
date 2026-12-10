@@ -2125,7 +2125,8 @@ async fn a_stdio_servers_service_changes_only_through_the_gateway() {
     let (id, service) = (up["id"].as_str().unwrap().to_string(), up["stdio"]["service"].as_str().unwrap().to_string());
     d.deployed(&service, 1).await;
     assert_eq!(d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await.0, StatusCode::OK);
-    let echo = || d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/tools/echo/call"), Some(json!({ "arguments": { "text": "hello" } })));
+    let call = format!("/v1/mcp/upstreams/{id}/tools/echo/call");
+    let echo = || d.person("usr_ada", Method::POST, &call, Some(json!({ "arguments": { "text": "hello" } })));
     assert_eq!(echo().await.0, StatusCode::OK);
 
     // Past the gateway, roll apps changes nothing there and reveals nothing, even for the operator.

@@ -70,7 +70,7 @@ pub struct Live {
 /// deployment's id once apps answered. It also holds the gateway's deployment that was live when
 /// this one was made, which answers until the new one takes over. Anything else live there was
 /// deployed past the gateway.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug)]
 struct Deployed {
     key: String,
     id: Option<String>,
@@ -79,7 +79,9 @@ struct Deployed {
 
 impl Deployed {
     fn of(up: &Upstream) -> Option<Deployed> {
-        up.stdio.as_ref().and_then(|s| serde_json::from_value(s.get("deployed")?.clone()).ok())
+        let d = up.stdio.as_ref()?.get("deployed")?;
+        let text = |k: &str| d.get(k).and_then(Value::as_str).map(str::to_string);
+        Some(Deployed { key: text("key")?, id: text("id"), replacing: text("replacing") })
     }
 
     fn ours(&self, live: &Live) -> bool {
@@ -96,7 +98,7 @@ impl Deployed {
 
     /// `stdio` (what's kept on the upstream) with this deployment in it.
     fn kept_in(self, mut stdio: Value) -> Value {
-        stdio["deployed"] = json!(self);
+        stdio["deployed"] = json!({ "key": self.key, "id": self.id, "replacing": self.replacing });
         stdio
     }
 }
@@ -359,19 +361,21 @@ impl Gateway {
         Ok(())
     }
 
-    /// A deploy of its tree under `deployed`'s key, kept on the upstream (`stdio`, `url`) before
-    /// it starts: the upstream with the deployment's id.
-    async fn stdio_deploy(&self, up: &Upstream, url: &str, stdio: Value, service: &str, server: &Server, mut deployed: Deployed) -> Result<Upstream, Error> {
+    /// A deploy of its tree under `deployed`'s key, kept on the upstream (at `url`) before it
+    /// starts, beside `before` (what it runs until the deploy is made): the upstream with `after`
+    /// and the deployment's id.
+    #[allow(clippy::too_many_arguments)]
+    async fn stdio_deploy(&self, up: &Upstream, url: &str, before: Value, after: Value, service: &str, server: &Server, mut deployed: Deployed) -> Result<Upstream, Error> {
         let bundle = server.bundle().map_err(|e| Error::Internal(format!("its tree couldn't be packed: {e}")))?;
         let keep = |stdio: Value| {
             let (a, id, url) = (self.access.clone(), up.id.clone(), url.to_string());
             super::blocking(move || a.set_upstream_stdio(&id, &url, &stdio))
         };
-        keep(deployed.clone().kept_in(stdio.clone())).await?;
+        keep(deployed.clone().kept_in(before)).await?;
         let message = format!("roll%20MCP%20gateway%3A%20{}", up.name);
         let made = self.apps_call(&up.id, "POST", &format!("/v1/apps/services/{service}/environments/{ENV}/deploys"), "application/gzip", bundle, &[("x-roll-message", &message), ("idempotency-key", &deployed.key)]).await?;
         deployed.id = made["id"].as_str().map(str::to_string);
-        keep(deployed.kept_in(stdio)).await
+        keep(deployed.kept_in(after)).await
     }
 
     /// Whether what's live in its service is a deployment the gateway made ([`Deployed`]): the
@@ -436,7 +440,7 @@ impl Gateway {
             "source": { "kind": "upload" },
             "run": { "type": "web", "port": apps_build::mcp_stdio::PORT, "public": false, "min_instances": 0, "max_instances": 1 },
         });
-        let svc = self.apps_call(&up.id, "POST", "/v1/apps/services", "application/json", new.to_string().into_bytes(), None).await?;
+        let svc = self.apps_call(&up.id, "POST", "/v1/apps/services", "application/json", new.to_string().into_bytes(), &[]).await?;
         let service = svc["id"].as_str().ok_or_else(|| Error::Internal("roll apps answered no service id".into()))?.to_string();
         let url = format!("{STDIO_SCHEME}{service}/{ENV}");
         let (a, id, u, view) = (self.access.clone(), up.id.clone(), url.clone(), server.view(&service));
@@ -456,7 +460,8 @@ impl Gateway {
         let credential = server.env.as_deref().zip(credential);
         self.stdio_close(&up.id, &service, server).await?;
         self.stdio_variables(&up.id, &service, bridge, credential).await?;
-        self.stdio_deploy(&kept, &url, server.view(&service), &service, server, Deployed::next(None, None)).await
+        let view = server.view(&service);
+        self.stdio_deploy(&kept, &url, view.clone(), view, &service, server, Deployed::next(None, None)).await
     }
 
     /// What a stdio upstream runs, changed: deployed again with a new bridge bearer (its
@@ -478,10 +483,8 @@ impl Gateway {
         // The one live now answers until the new one takes over, when it's the gateway's. Until
         // the deploy is made, the upstream keeps what it runs, with the new deploy's key.
         let live = self.apps()?.live(service.clone(), ENV.to_string()).await.ok().flatten();
-        let deployed = Deployed::next(Some(up), live);
-        let (a, id, url, pending) = (self.access.clone(), up.id.clone(), up.url.clone(), deployed.clone().kept_in(up.stdio.clone().unwrap_or_else(|| server.view(&service))));
-        super::blocking(move || a.set_upstream_stdio(&id, &url, &pending)).await?;
-        let up = self.stdio_deploy(up, &up.url, server.view(&service), &service, &server, deployed).await?;
+        let before = up.stdio.clone().unwrap_or_else(|| server.view(&service));
+        let up = self.stdio_deploy(up, &up.url, before, server.view(&service), &service, &server, Deployed::next(Some(up), live)).await?;
         self.forget(&up.id);
         Ok(up)
     }
