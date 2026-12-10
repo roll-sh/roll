@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { type FlowAssertion, type FlowEngine, type FlowStep, type PreviewFlow, inEngine, previewsApi } from "@/lib/previews-api";
 import { confirmAction } from "../confirm-dialog";
 import { enterSubmits } from "../ui";
+import { FIND_FROM, found } from "@/lib/find";
 import { errorText, since } from "./previews-common";
 
 const field = "rounded-lg border border-line-2 bg-canvas px-2.5 outline-none transition-colors focus:border-accent/60";
@@ -102,8 +103,6 @@ export function MakeFlow({ projectId, from }: { projectId: string; from: { previ
  * and last run; opened, its steps can be edited within what its recording gave (a typed value
  * given, a checkpoint after a step, a step taken out), and it can be renamed or deleted.
  */
-/** Past this many flows the list has a search. */
-const FIND_FROM = 8;
 
 /** Whether a flow's last run failed, in Chromium or another browser. */
 const failing = (f: PreviewFlow) => !!(f.last_run?.failed || f.last_run?.engines?.some((x) => x.failed));
@@ -114,10 +113,9 @@ const failing = (f: PreviewFlow) => !!(f.last_run?.failed || f.last_run?.engines
  * has it. A project holds up to 100 flows.
  */
 export function shownFlows(flows: PreviewFlow[], find: string): PreviewFlow[] {
-  const q = find.trim().toLowerCase();
   const rank = (f: PreviewFlow) => (failing(f) ? 0 : f.last_run?.retried ? 1 : 2);
   return flows
-    .filter((f) => !q || [f.name, f.page, f.from.service ?? ""].some((t) => t.toLowerCase().includes(q)))
+    .filter((f) => found(find, f.name, f.page, f.from.service))
     .map((f, i) => ({ f, i }))
     .sort((a, b) => rank(a.f) - rank(b.f) || a.i - b.i)
     .map(({ f }) => f);
