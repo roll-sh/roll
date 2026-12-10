@@ -1097,8 +1097,8 @@ ENTRYPOINT ["/usr/local/bin/roll-start.sh"]
   file:
 
   ```
-  local   all          roll                        trust          # roll's own psql (docker exec), as today
-  local   postgres     roll_pooler                 trust          # PgBouncer's auth_query session only
+  local   all          roll                        peer map=roll  # roll's own psql (docker exec)
+  local   postgres     roll_pooler                 peer map=roll  # PgBouncer's auth_query session only (OS user postgres)
   local   all          all                         scram-sha-256  # PgBouncer's logins for clients: their keys
   host    all          all          127.0.0.1/32   scram-sha-256
   host    all          all          ::1/128        scram-sha-256
@@ -1123,7 +1123,26 @@ ENTRYPOINT ["/usr/local/bin/roll-start.sh"]
   URL: `-pooler` gets `0A000 this endpoint's compute has no pooler`.
 
 The pg-engine coordinator reviews this part: the base, the build, the start script and the HBA
-file.
+file. Their conditions (2026-12-10), checked in the code PR:
+
+- **The build:** the PgBouncer version and its tarball's sha256 are pinned in the build, which runs
+  in a builder stage; the final image carries only the binary and its runtime libraries.
+- **`auth_query`** goes through a `SECURITY DEFINER` function owned by a dedicated role that isn't a
+  superuser, and the role PgBouncer logs in as holds only `EXECUTE` on it. It never reads
+  `pg_shadow` directly. (Reading verifiers needs `pg_authid`, so the owner gets column-level
+  `SELECT` on exactly the columns the lookup reads: `rolname`, `rolpassword`, `rolcanlogin`,
+  `rolsuper`, `rolreplication`, `rolvaliduntil`. The code PR confirms this works and is the whole
+  grant.)
+- **`pg_hba.conf`:**
+  - no `trust` line anywhere (`peer` for the local socket's roll and pooler roles, mapped in
+    `pg_ident.conf`);
+  - `scram-sha-256` for everything else;
+  - host lines only for what the proxy and the pooler need.
+  - The image's build fails on a `trust` line, with a test of that.
+- **Settings:** `default_pool_size`, `max_db_connections` and `max_prepared_statements` are
+  per-compute settings, not constants.
+- **Suspend:** clients see a clean `57P01` or `08006`, so drivers reconnect, never a hang.
+- **e2e:** a step asserts wake-to-first-query p95 through the pooler.
 
 ### Configuration
 
@@ -1145,8 +1164,7 @@ auth_dbname = postgres
 auth_query = SELECT usename, passwd FROM roll_pooler.lookup($1)
 admin_users = roll_admin
 pool_mode = transaction
-server_reset_query = DISCARD ALL
-server_reset_query_always = 1
+server_reset_query = DISCARD ALL     ; when a server connection is closed or changes pools, never per transaction
 track_extra_parameters = IntervalStyle, search_path
 max_prepared_statements = 100
 default_pool_size = 5             ; set per size at start
@@ -1164,7 +1182,7 @@ log_disconnections = 0
 `pgbouncer_hba.conf` keeps the admin console off the network:
 
 ```
-local  pgbouncer  roll_admin             trust
+local  pgbouncer  roll_admin             peer
 host   pgbouncer  all         0.0.0.0/0  reject
 host   pgbouncer  all         ::/0       reject
 host   all        all         0.0.0.0/0  scram-sha-256
@@ -1214,28 +1232,31 @@ set `search_path` and `app.tenant_id`, took `pg_advisory_lock`, made a temporary
 | `DISCARD ALL` plus `track_extra_parameters = search_path` | none | **kept** on Postgres 18; lost on 17 (checked) and 16, which don't report it | 761 |
 | A reset that keeps statements (no `DEALLOCATE ALL` or `DISCARD PLANS`) | its SQL `PREPARE` | as above | 853 |
 
-**Decided (reversible): `DISCARD ALL` on every release, with `search_path` tracked.** This keeps
-what phase 2 promised, and what the coordinator accepted:
+**Decided (2026-12-10, the pg-engine coordinator): PgBouncer's defaults, no reset per
+transaction.** A full reset costs 65% of throughput (761 against 2,168) to stop a leak that only
+crosses clients of the same role. PgBouncer pools per role and database, and the same role means
+the same privileges, so it isn't an isolation boundary. This is what Neon and Supabase do:
 
-- No client ever sees another's session state.
-- Row-level security policies that read a session-level `app.*` setting fail closed.
-- A session advisory lock is never inherited.
-
-It costs 60% on trivial statements, and less on real transactions, where the reset is a smaller
-share. A per-endpoint `pool_reset: none` for apps that know they keep no session state (Neon's and
-Supabase's default) can come later. The trigger is pooled throughput limited by the reset on a
-real app's metrics.
+- Transaction mode with PgBouncer's defaults, and `server_reset_query = DISCARD ALL` only when a
+  server connection is closed or moves between pools (`server_reset_query_always` stays 0).
+- **The `-pooler` URL doesn't support session state:** `SET` without `LOCAL`, temporary tables kept
+  past a transaction, session advisory locks, `LISTEN`/`NOTIFY`, `WITH HOLD` cursors. An app that
+  needs them uses `DATABASE_URL`. The guide's table says so for each.
+- Row-level security that reads a session-level `app.*` setting must set it with `SET LOCAL` (or
+  `set_config(…, true)`) in each transaction on the pooled URL.
+- A cheap per-transaction guard (reset only when a transaction left state behind) can come later,
+  only if measured.
 
 Compared with phase 2's table (section 5) and "Built (phase 2)":
 
 - **Protocol-level prepared statements** are supported, by PgBouncer's `max_prepared_statements`.
-  After `DISCARD ALL` they are parsed again on the next server. Phase 2 did the same.
+  PgBouncer prepares them again on whichever server a client's transaction gets, as phase 2 did.
 - **Reported settings** carry over, as in phase 2. On Postgres 18 `search_path` does too.
-- **What phase 2 refused, PgBouncer resets.** These now work inside a transaction and are reset
-  after it: `LISTEN` (phase 2 closed the client with `0A000`), and the state that phase 2's check
-  refused with `0A000`: session `SET`, temporary tables, `WITH HOLD` cursors, SQL `PREPARE` and
-  session advisory locks. No check runs and nothing is refused. The guide's table says "reset
-  after each transaction" for each, and "use `DATABASE_URL`" for `LISTEN` and migrations.
+- **What phase 2 refused is unsupported, not refused.** `LISTEN` (phase 2 closed the client with
+  `0A000`) and the session state phase 2's check refused (session `SET`, temporary tables kept past
+  a transaction, `WITH HOLD` cursors, session advisory locks) aren't checked: they work only within
+  one transaction, and state left past it may reach another client of the same role. The guide's
+  table says "use `DATABASE_URL`" for each, and for migrations.
 - **Startup options** outside the reported set are refused at login, as in phase 2. PgBouncer
   refuses an unknown startup parameter, and `options` isn't in `ignore_startup_parameters`.
   pg-proxy has already taken `endpoint=…` out of `options`.
@@ -1275,7 +1296,7 @@ Compared with phase 2's table (section 5) and "Built (phase 2)":
   - Every name in it is `pg_catalog`'s, and the function's `search_path` is fixed, so the
     database's owner can't redirect it.
   - `roll_pooler` is `LOGIN` with no password and holds only `EXECUTE` on the function. The
-    socket's `trust` line is its only way in. `ALTER ROLE roll_pooler SET event_triggers = off`
+    socket's `peer` line (OS user `postgres`, mapped) is its only way in. `ALTER ROLE roll_pooler SET event_triggers = off`
     keeps a login event trigger (17 and later) from running in its session, the same rule as
     `roles::NO_TRIGGERS`.
   - It is made by `roles` with roll's other roles, on new clusters and at the first start of an
