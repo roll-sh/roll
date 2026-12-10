@@ -578,6 +578,10 @@ pub struct ShotOptions {
     /// screenshot run's flows' time ([`crate::flows::FLOWS_STAGE`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub within_ms: Option<u64>,
+    /// A roll apps service's view to run in instead of its environment's live instance (a flows
+    /// run on copies of the data: roll apps' `PUT …/views/{name}`), shut in on its holder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
 }
 
 /// A screenshot run's sign-in (`github.login`) with its `$NAME`s in place: it may hold a

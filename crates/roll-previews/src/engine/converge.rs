@@ -1376,7 +1376,7 @@ impl Engine {
             let svc = f.service.as_deref().unwrap_or(&first.name);
             flows_data.iter().find(|(s, ..)| s == svc).map(|(_, c, why)| (*c, why.clone())).unwrap_or((false, None))
         };
-        let opts = crate::ports::ShotOptions { pages: first_paths, hide: hide.clone(), openapi, endpoints, states, flows: Vec::new(), browsers, crops, stories, modes, login, changed, stories_first, story_runs, pages_only: false, engine: None, within_ms: None };
+        let opts = crate::ports::ShotOptions { pages: first_paths, hide: hide.clone(), openapi, endpoints, states, flows: Vec::new(), browsers, crops, stories, modes, login, changed, stories_first, story_runs, pages_only: false, engine: None, within_ms: None, view: None };
         // The page's words are its code's: what it was given is masked before they're kept (and
         // reach the pull request's comment); a run whose masks can't be read fails as a run.
         let taken = match flows_shot {

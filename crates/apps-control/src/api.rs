@@ -132,6 +132,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/deploys/{{dep}}/source"), get(deploy_source))
         .route(&format!("{env}/deploys/{{dep}}/output"), get(deploy_output))
         .route(&format!("{env}/deploys/{{dep}}/rollback"), post(rollback))
+        .route(&format!("{env}/views/{{name}}"), get(get_view).put(put_view).delete(delete_view))
         .route(&format!("{env}/deploys/{{dep}}/rollout"), post(rollout_action))
         .route(&format!("{env}/rollback"), post(rollback_previous))
         .route(&format!("{env}/data-rollback"), get(data_rollback))
@@ -214,6 +215,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/plan", post(plan))
         .route("/v1/apps/quote", post(quote))
         .route("/v1/apps/ssh", get(ssh_info))
+        .route("/v1/apps/health", get(health))
         .route("/v1/apps/import", post(import))
         // A mail's one-click unsubscribe link: public (rolld's gate lets it through), its signed
         // token the only credential.
@@ -1883,6 +1885,39 @@ async fn rollback(State(apps): S, Path((id, env, dep)): Path<(String, String, St
     }
     let d = apps.rollback(&id, &env, &dep, actor(&ext), keep, over, Some(asker(&ext))).await?;
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
+}
+
+/// Views are roll previews' plumbing for its flows runs (in process, as the operator): no grant,
+/// token or person makes one.
+fn only_operator(apps: &Apps, ext: &Extensions) -> Result<(), Error> {
+    let operator = roll_auth::Grant::on(ext).is_none() && ext.get::<roll_auth::SignedIn>().is_none() && (roll_auth::Operator::on(ext) || apps.cfg.open);
+    if !operator {
+        return Err(Error::Forbidden("views are roll previews' (the operator's), for its flows runs".into()));
+    }
+    Ok(())
+}
+
+async fn put_view(State(apps): S, Path((id, env, name)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
+    only_operator(&apps, &ext)?;
+    let (v, made) = apps.put_view(&id, &env, &name, body(&b)?, actor(&ext)).await?;
+    Ok((if made { StatusCode::CREATED } else { StatusCode::OK }, Json(v)).into_response())
+}
+
+async fn get_view(State(apps): S, Path((id, env, name)): Path<(String, String, String)>, ext: Extensions) -> R {
+    only_operator(&apps, &ext)?;
+    ok(apps.get_view(&id, &env, &name).await?)
+}
+
+async fn delete_view(State(apps): S, Path((id, env, name)): Path<(String, String, String)>, ext: Extensions) -> R {
+    only_operator(&apps, &ext)?;
+    apps.delete_view(&id, &env, &name).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `GET /v1/apps/health`: what this roll apps can do, for a client that checks before it asks
+/// (roll previews' `views`).
+async fn health() -> R {
+    ok(json!({ "ok": true, "views": true }))
 }
 
 #[derive(Deserialize)]

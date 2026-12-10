@@ -12,6 +12,9 @@ use std::sync::Arc;
 
 /// The internal route a screenshot of a roll apps instance comes in on, from another node.
 pub const SHOT: &str = "/internal/previews/apps-shot";
+/// [`SHOT`] in a view of the environment (`ShotOptions::view`): a route of its own, so a holder
+/// that predates views refuses it (404) rather than shoot the environment's live instance.
+pub const SHOT_VIEW: &str = "/internal/previews/apps-shot-view";
 /// The internal route an agent's run on a roll apps instance's page comes in on.
 pub const TRY: &str = "/internal/previews/apps-try";
 
@@ -66,6 +69,7 @@ struct Holder {
 pub fn internal_router(local: Arc<dyn Shoot>, report: Arc<dyn Report>, cluster: Arc<Cluster>) -> axum::Router {
     axum::Router::new()
         .route(SHOT, axum::routing::post(shot))
+        .route(SHOT_VIEW, axum::routing::post(shot))
         .route(TRY, axum::routing::post(tried))
         .route(REPORT, axum::routing::post(reported))
         .route_layer(axum::middleware::from_fn_with_state(cluster, roll_cluster::require_signed))
@@ -122,7 +126,8 @@ pub async fn shoot(cluster: Option<&Arc<Cluster>>, local: &dyn Shoot, service: &
     if let Some(c) = cluster
         && let Some(holder) = elsewhere(c, service).await
     {
-        return on(c, &holder, SHOT, serde_json::json!({ "service": service, "env": env, "opts": opts })).await;
+        let route = if opts.view.is_some() { SHOT_VIEW } else { SHOT };
+        return on(c, &holder, route, serde_json::json!({ "service": service, "env": env, "opts": opts })).await;
     }
     local.shoot(service, env, opts).await
 }

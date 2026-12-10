@@ -645,6 +645,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/previews/mail/me", "a person's own previews mail settings are their session's (rolld's gate sees it), never a token's"),
     ("/v1/previews/{id}/visit", "a browser session in a team-access preview is a signed-in person's (rolld's gate sees their session), never a token's"),
     ("/v1/apps/services/{id}/environments/{env}/visit", "a browser session in a sign-in-gated environment is a signed-in person's (rolld's gate sees their session), never a token's"),
+    ("/v1/apps/services/{id}/environments/{env}/views/{name}", "a view runs a preview's code on copies of its data, shut in: roll previews' plumbing for its flows runs (in process, as the operator), never a token's or a person's"),
     ("/v1/apps/services/{id}/github", "roll's GitHub App installations span tenants: connecting a service to one (its tokens fetch any repository the installation sees) is the operator's, as connecting a repo is roll code's admin token's"),
 ];
 
@@ -2512,6 +2513,8 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/quote", "apps", R, Tgt::AnyGrant),
     // The SSH listener's address and host key: public, for anyone's known_hosts.
     row("GET", "/v1/apps/ssh", "apps", R, Tgt::AnyGrant),
+    // What this roll apps can do (`views`): nothing in it is a secret.
+    row("GET", "/v1/apps/health", "apps", R, Tgt::AnyGrant),
     row("POST", "/v1/apps/import", "apps", R, Tgt::AnyGrant).lends(Lend::Each(apps_repo)),
     row("GET", "/v1/apps/projects/{project}/services", "apps", R, one(&["project"], "project")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/variables/values", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),

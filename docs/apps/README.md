@@ -3781,6 +3781,33 @@ kept; `x-roll-image: hit`), keyed by the environment, its live deployment, the p
 so a deploy never answers an old file's image; it carries the source's own `Cache-Control`, or a
 minute. At most two transforms run at once on a node. `images.rs`'s tests.
 
+## Views
+
+roll previews replays a preview's flows (scripted browser runs) on copies of its data, up to six
+side by side, so a flow's writes never land in the preview's own. For a service on roll apps it
+asks for a view of each copy (`PUT …/environments/{pv-…}/views/{name}`, docs/apps/http-api.md
+"Views"; operator only): a deployment of the environment run again, its image and settings as
+they were, with the environment's variables that point at the data given the copy's values.
+Nothing is built.
+
+- **Shut in.** A view runs on the environment's closed network with no host listed, whatever the
+  environment's own `egress`: roll's databases (the copies) through its links' relays, nothing
+  outside roll. It keeps the environment's `untrusted` and never gets `ROLL_PREVIEW_KEY`, so it
+  can't call the preview's other services into writing their data. A runtime that can't close a
+  network (Fargate) refuses one.
+- **Never live.** It's a no-traffic deployment of its own: reached at its own URL and by roll
+  previews' browser on the service's holder (`Apps::reachable_view`, the screenshot run's `view`),
+  never by the environment's hosts. `Store::switch_active` never sees it; no one is told to put it
+  live.
+- **Kept by its record.** `env_views` names each, made in one write with its deployment and its
+  sealed values (`deploy_overrides`), so nothing runs it before it's known as a view. The same
+  name and body answers the view that's there; another body is a 409, and an environment has at
+  most 8. It goes, values and all, on `DELETE`, with its environment, its service or a transfer,
+  and with the prune a day after anyone last asked for it (a crashed caller's). Instances an
+  earlier process left are removed on takeover (labelled `sh.roll.apps=<service>`, named
+  `roll-apps-…`, of no live deployment). Its instances are the environment's: metered with it,
+  asleep a minute after the last request. `api.rs::a_view_runs_its_deployment_on_its_own_values_shut_in`.
+
 ## A project's preview domain
 
 A project can have a domain of its own for its previews (Vercel's preview deployment suffix), so
@@ -8112,11 +8139,10 @@ scanning"), then objectives ("SLOs"), then Prometheus scraping ("The app's Prome
    - **Status:** #2174 is phase 2, in review. An adversarial simulation of the relay (`crates/pg-proxy/src/relay_sim.rs`: the real relay against a Postgres model, a seeded RNG, a fake clock, measured allocations) is in it, and each review round adds scenarios. Round 8 holds slow readers back with a per-connection answer cap outside the shared budget, measures the 32 KiB-a-minute floor over the whole message, and gives each role at most half of the admissions share; the pg-engine coordinator agreed each.
    - Then phase 3 puts `DATABASE_POOLED_URL` beside `DATABASE_URL` on the link. Data copies and migrations keep the direct one.
    - AGENTS.md's Postgres bullet names apps' thread as pg-proxy pooling's owner.
-3. *With roll previews' owner.* **Previews' data through `data: "branch"`** (Render's and Heroku's preview databases).
-   - `crates/rolld/src/previews/services.rs:235-250` still writes each branch's credentials into `pv-` environments as apps variables, beside apps' own `data: "branch"`. That's two ways to branch data and two cleanup paths.
-   - Previews' flows on a copy (#2068, #2110) skip any preview whose service runs on roll apps (`roll-previews/src/engine/flows.rs:402`). On the main hosting path a flow's writes stay in the preview, and its next run starts from different data.
-   - Have previews set `data: "branch"` and let apps own the branch's lifecycle. A flow's copy is then one more branch apps makes and drops.
-   - One path also gives the `no-inherit` rule, and the `pv-` trust rule that restores follow (#2176), one place to guard.
+3. *With roll previews' owner.* **Previews' flows on copies of a roll apps service's data** (decided 2026-12-10 with roll previews' owner).
+   - Previews keeps its branches: `crates/rolld/src/previews/services.rs` still writes each branch's credentials into `pv-` environments, and makes a flow's copies itself. Moving previews onto apps' `data: "branch"` was dropped: previews' copies, cleanup and trust rules (#2176) stay in one product.
+   - Apps adds named views ("Views"): a `pv-` environment's deployment run again on the copy's variables, shut in, at its own URL and in previews' screenshot runs (`ShotOptions.view`). **Built** (the apps half).
+   - Then previews switches `flows_onto_copies` for services on roll apps (`roll-previews/src/engine/flows.rs` skips them today): `PUT …/views/flows-<n>`, poll `GET` until `ready`, shoot with `view`, `DELETE` after. Its `view_build` rollback path stays until then.
 4. **A preview's first-deploy command** (Heroku review apps' `scripts.postdeploy`, Render's `initialDeployHook`, Railway's seed command).
    - A preview's new database (#2176) starts empty. The only way to fill it is a hand restore of production's backup, which needs reveal on production and puts production's rows in a preview.
    - Add `run.preview_seed` (roll.toml `[app.run] preview_seed`). It's a command run once in a `pv-` environment after its first deploy goes live: a job, as `run.teardown` is at the end (README "A preview's teardown command"), with the preview's own variables and its template previews' links. It runs again only when the environment is made again.

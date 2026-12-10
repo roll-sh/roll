@@ -1189,6 +1189,18 @@ export interface BuildStep {
   failed?: true;
 }
 
+/** A preview environment's view (docs/apps/http-api.md, "Views"): roll previews' flows runs on
+ * copies of its data. Operator only, so the dashboard never calls it; the type is the contract. */
+export interface View {
+  name: string;
+  /** The deployment it runs again (never its own). */
+  deployment: string;
+  status: "starting" | "ready" | "failed";
+  url: string | null;
+  /** With `failed`: why. */
+  error?: string;
+}
+
 export interface Deployment {
   id: string;
   service: string;
