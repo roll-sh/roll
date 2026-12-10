@@ -1157,7 +1157,8 @@ clients on 2 servers, `COPY`, a cancel), `pooled_prepared_statements_follow_the_
 clients' `s0`, a statement across transactions, 20 statements on a server keeping 5),
 `pooled_url_logins` (the lookup's grants, every refusal the same one, a decoy, `VALID UNTIL`, a
 rotation, each endpoint's port its own), `pooled_url_lets_the_compute_sleep` (clean errors at
-suspend, wake to the first pooled answer's p95 under 5 s), `the_compute_image_pools_on_every_major`
+suspend, wake to the first pooled answer's p95 under 5 s: measured 2.25 s p50 and 2.68 s p95 over ten
+wakes, at a host load of about 45, the lookup's first-login SQL included), `the_compute_image_pools_on_every_major`
 (16 and 17; 18 is the others'), `a_compute_without_a_pooler_has_no_pooled_url` (`0A000`), and the
 ignored `pooled_throughput`. The build's `trust` check and `SHOW CLIENTS` parsing are unit tests in
 pg-control, the `Path` split in pg-proxy.

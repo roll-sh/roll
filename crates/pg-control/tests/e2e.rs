@@ -2218,7 +2218,7 @@ async fn pooled_url_shares_backends() {
     assert_eq!(count(&su, "SELECT count(*) FROM hits").await, 300);
     let most = most.load(std::sync::atomic::Ordering::Relaxed);
     assert!((1..=2).contains(&most), "{most} servers for 100 pooled clients");
-    assert_eq!(h.control.connections(&ep), 0, "pooled clients aren't the compute's connections");
+    assert_eq!(h.control.connections(&ep), 1, "pooled clients aren't the compute's connections: only su is");
     drop(clients);
 
     // COPY both ways in a transaction, and a cancel that reaches the query.
@@ -2309,7 +2309,7 @@ async fn pooled_url_logins() {
 
     // The lookup as the pg-engine coordinator set it: its owner holds only the six columns of
     // pg_authid it reads, and only the pooler's login may call it. It always answers one row with
-    // a verifier, the same each time for a name.
+    // a verifier, the same each time for a name. (An owner may always call its own function.)
     let grants = "SELECT concat_ws(' ', \
         (SELECT string_agg(attname, ',' ORDER BY attname) FROM pg_attribute WHERE attrelid = 'pg_authid'::regclass AND attnum > 0 \
            AND has_column_privilege('roll_pooler_owner', 'pg_authid'::regclass, attnum, 'SELECT')), \
@@ -2317,13 +2317,13 @@ async fn pooled_url_logins() {
         (SELECT rolcanlogin OR rolsuper FROM pg_roles WHERE rolname = 'roll_pooler_owner'), \
         (SELECT prosecdef AND proconfig = ARRAY['search_path=pg_catalog, pg_temp'] AND proowner = 'roll_pooler_owner'::regrole FROM pg_proc WHERE oid = 'roll_pooler.lookup(text)'::regprocedure), \
         has_function_privilege('roll_pooler', 'roll_pooler.lookup(text)', 'EXECUTE'), \
-        (SELECT count(*) FROM pg_roles r WHERE has_function_privilege(r.oid, 'roll_pooler.lookup(text)', 'EXECUTE') AND NOT r.rolsuper))";
-    assert_eq!(internal_value(&h, &ep, "postgres", grants).await, "rolcanlogin,rolname,rolpassword,rolreplication,rolsuper,rolvaliduntil false false true true 1");
+        (SELECT string_agg(rolname, ',' ORDER BY rolname) FROM pg_roles r WHERE has_function_privilege(r.oid, 'roll_pooler.lookup(text)', 'EXECUTE') AND NOT r.rolsuper))";
+    assert_eq!(internal_value(&h, &ep, "postgres", grants).await, "rolcanlogin,rolname,rolpassword,rolreplication,rolsuper,rolvaliduntil f f t t roll_pooler,roll_pooler_owner");
     let rows = "SELECT concat_ws(' ', count(*), count(l.passwd), \
         (SELECT passwd FROM roll_pooler.lookup('ghost_role')) = (SELECT passwd FROM roll_pooler.lookup('ghost_role')), \
         (SELECT passwd FROM roll_pooler.lookup('ghost_role')) <> (SELECT passwd FROM roll_pooler.lookup('other_ghost'))) \
         FROM unnest(ARRAY['ghost_role', 'roll', 'roll_pooler', 'nologin_r', 'expired_r', 'repl_r', 'super_r']) n, LATERAL roll_pooler.lookup(n) l";
-    assert_eq!(internal_value(&h, &ep, "postgres", rows).await, "7 7 true true");
+    assert_eq!(internal_value(&h, &ep, "postgres", rows).await, "7 7 t t");
 
     // Every refusal is the same one: a wrong password; no such role; the superuser; the pooler's
     // own roles; a role that may not log in, whose VALID UNTIL passed, that may replicate, or

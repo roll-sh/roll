@@ -1013,7 +1013,7 @@ pg_archivecleanup "$PGDATA/pg_wal" "$REDO"
             .context("no backup_label in base backup")?;
         let timeline = after(&label, "START TIMELINE:").context("no timeline in backup_label")?;
         // The backup is consistent no later than the WAL position right after it finished.
-        let end = docker(&["exec", "-e", &pgoptions(pg_version), &name, "psql", "-U", "roll", "-d", "main", "-Atc", "select pg_current_wal_lsn()"])
+        let end = docker(&["exec", "-e", &pw, "-e", &pgoptions(pg_version), &name, "psql", "-h", "127.0.0.1", "-U", "roll", "-d", "main", "-Atc", "select pg_current_wal_lsn()"])
             .await
             .unwrap_or_default();
         let start: Lsn = start.parse()?;
