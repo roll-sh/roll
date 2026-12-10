@@ -102,10 +102,32 @@ export function MakeFlow({ projectId, from }: { projectId: string; from: { previ
  * and last run; opened, its steps can be edited within what its recording gave (a typed value
  * given, a checkpoint after a step, a step taken out), and it can be renamed or deleted.
  */
+/** Past this many flows the list has a search. */
+const FIND_FROM = 8;
+
+/** Whether a flow's last run failed, in Chromium or another browser. */
+const failing = (f: PreviewFlow) => !!(f.last_run?.failed || f.last_run?.engines?.some((x) => x.failed));
+
+/**
+ * The flows as the list shows them: failing ones first, then those that passed only on a second
+ * try, then the rest, each in the API's order; with `find`, only those whose name, page or service
+ * has it. A project holds up to 100 flows.
+ */
+export function shownFlows(flows: PreviewFlow[], find: string): PreviewFlow[] {
+  const q = find.trim().toLowerCase();
+  const rank = (f: PreviewFlow) => (failing(f) ? 0 : f.last_run?.retried ? 1 : 2);
+  return flows
+    .filter((f) => !q || [f.name, f.page, f.from.service ?? ""].some((t) => t.toLowerCase().includes(q)))
+    .map((f, i) => ({ f, i }))
+    .sort((a, b) => rank(a.f) - rank(b.f) || a.i - b.i)
+    .map(({ f }) => f);
+}
+
 export function Flows({ projectId }: { projectId: string }) {
   const [flows, setFlows] = useState<PreviewFlow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
+  const [find, setFind] = useState("");
   useEffect(() => {
     let live = true;
     previewsApi.flows(projectId).then(
@@ -123,6 +145,8 @@ export function Flows({ projectId }: { projectId: string }) {
   const ownData = ran.length > 1 && ran.every((f) => f.last_run?.own_data && f.last_run.own_data === ran[0].last_run?.own_data) ? (ran[0].last_run?.own_data ?? null) : null;
   // The project's checkpoints, out of the 200 its flows hold.
   const used = flows?.reduce((n, f) => n + checkpoints(f.steps), 0) ?? 0;
+  const shown = flows ? shownFlows(flows, find) : [];
+  const broken = flows?.filter(failing).length ?? 0;
   return (
     <div className="block">
       <span className="mb-1 flex items-baseline gap-2 text-[12px] font-medium">
@@ -132,10 +156,23 @@ export function Flows({ projectId }: { projectId: string }) {
             {used} of {MAX_CHECKPOINTS} checkpoints
           </span>
         ) : null}
+        {broken > 0 && <span className="font-normal text-[11px] text-danger">{broken} failing</span>}
       </span>
-      {flows?.length ? (
+      {flows && flows.length > FIND_FROM && (
+        <input
+          value={find}
+          onChange={(e) => setFind(e.target.value)}
+          placeholder={`Find one of ${flows.length} flows`}
+          aria-label="Find a flow"
+          spellCheck={false}
+          className={`${field} mb-1.5 h-7 w-full font-mono text-[12px]`}
+        />
+      )}
+      {flows?.length && !shown.length ? (
+        <span className="block text-[11.5px] text-subtle">No flow has &ldquo;{find.trim()}&rdquo; in its name or page.</span>
+      ) : flows?.length ? (
         <ul className="divide-y divide-line rounded-md border border-line-2">
-          {flows.map((f) => (
+          {shown.map((f) => (
             <li key={f.id} className="px-2.5 py-1.5 text-[12px]">
               <button type="button" aria-expanded={open === f.id} onClick={() => setOpen(open === f.id ? null : f.id)} className="flex w-full flex-wrap items-baseline gap-x-2 gap-y-0.5 text-left">
                 <span className="font-mono font-medium">{f.name}</span>
