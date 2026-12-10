@@ -26,7 +26,7 @@ import { setAgentsView } from "@/lib/agents-surface";
 import { formatHourly, sandboxProjectFor } from "@/lib/sandboxes-api";
 import { workspaceState } from "@/lib/workspace-store";
 import { btn, input, primary } from "../ui";
-import { PriceNote, SizeOption } from "./add-machine";
+import { SandboxSizePicker } from "./sandbox-size";
 import { SandboxesProblem } from "./sandbox";
 import { MachineIcon } from "./identity";
 import { RenameMachineDialog } from "./machine-actions";
@@ -323,17 +323,11 @@ function PlaceRepo({ repo, name }: { repo: RepoRef; name: string }) {
         }}
       >
         {back}
-        <fieldset className="min-w-0 space-y-1.5">
-          <legend className="sr-only">Size</legend>
-          {list.sizes.map((s) => (
-            <SizeOption key={s.name} size={s} checked={s.name === chosen?.name} onChange={() => setSize(s.name)} />
-          ))}
-        </fieldset>
-        {chosen && <PriceNote price={chosen.hourly} tier={chosen.tier} />}
+        <SandboxSizePicker sizes={list.sizes} value={chosen?.name ?? null} onChange={setSize} />
         <input value={sbName} onChange={(e) => setSbName(e.target.value)} placeholder="Name (optional)" aria-label="Sandbox name" className={`${input} w-full`} />
         <div className="flex items-center gap-2">
           <button type="submit" className={primary} disabled={full || !chosen}>
-            Rent for {formatHourly(chosen?.hourly)} and clone
+            Rent and clone
           </button>
           {!list.unlimited && (
             <span className="text-[11.5px] text-subtle">

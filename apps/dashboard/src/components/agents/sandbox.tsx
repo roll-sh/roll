@@ -210,7 +210,7 @@ export function SandboxPanel({ machine, controls = false }: { machine: Machine; 
                 ? "Deleting…"
                 : status === "running"
                   ? size
-                    ? `${size.tier === "vm" ? "VM · " : ""}${size.cpu} vCPU · ${size.memory_gb} GB`
+                    ? `${size.tier === "vm" ? "Dedicated · " : ""}${size.cpu} vCPU · ${size.memory_gb} GB`
                     : info.size
                   : sandboxLabel(info)}
         </span>

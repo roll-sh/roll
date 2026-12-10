@@ -166,7 +166,7 @@ describe("the new-sandbox dialog's endpoint", () => {
     expect(key).toHaveAttribute("type", "password");
     expect(key).toHaveAttribute("autocomplete", "off");
     await userEvent.type(key, KEY);
-    await userEvent.click(within(rentBox).getByRole("button", { name: /^Rent for/ }));
+    await userEvent.click(within(rentBox).getByRole("button", { name: "Rent sandbox" }));
     await waitFor(() => expect(create).toHaveBeenCalled());
     // The sandbox env never carries the endpoint's key.
     expect(JSON.stringify(create.mock.calls)).not.toContain(KEY);

@@ -93,9 +93,9 @@ describe("putting a project's repo on a machine or a new sandbox", () => {
     act(() => openProjectDialog({ kind: "place", repo: ROLL.repo!, name: ROLL.name }));
     const dialog = await screen.findByRole("dialog", { name: "Run roll on…" });
     await userEvent.click(within(dialog).getByRole("button", { name: /Rent a new sandbox/ }));
-    expect(within(dialog).getByRole("radio", { name: /standard/ })).toBeChecked();
+    expect(within(dialog).getByRole("group", { name: "Size" })).toHaveTextContent("Standard sandbox");
     expect(within(dialog).getByRole("textbox", { name: "Sandbox name" })).toHaveValue("roll-sandbox");
-    await userEvent.click(within(dialog).getByRole("button", { name: "Rent for $0.03/h and clone" }));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Rent and clone" }));
     expect(create).toHaveBeenCalledWith("acme", { name: "roll-sandbox", size: "standard", project: "prj_roll" });
     const steps = within(dialog).getByRole("list", { name: "Progress" });
     await waitFor(() => expect(within(steps).getAllByRole("listitem")[1]).toHaveAttribute("aria-current", "step"));
