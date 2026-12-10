@@ -810,14 +810,30 @@ Fifteen pages and five popups with reduced motion on (`/tmp/polish-tour/motion.m
 the only running animations are `scroll-fade-x` (a scroll-driven fade, no duration) and the New
 project sheet's 150 ms colour fades on its fields (colour, not movement). Nothing to change.
 
+## Home says what needs you (#2286)
+
+Linear's Inbox gathers what waits on a person. On roll it was spread out: open alerts sat in a
+project's settings and unanswered preview notes sat in its Previews. Home's pill row now holds
+them, next to what's failing (`lib/home-waiting.ts`):
+
+- **Alerts nobody acknowledged** (danger). One alert gives its words and links to its service in
+  its environment, where Conditions show it with Acknowledge. Several go to the project's
+  notifications.
+- **Previews that need someone** (accent), by the Previews tab's own rule. The pill opens the tab
+  on Needs you (`?show=you`).
+
+It makes two quiet GETs per project, and only for projects with a service. Home weighs 885 of its
+920 KiB. Access approvals and bots stay where they already show on every page: the header and the
+sidebar. Driven on the e2e rolld with a real log alert firing.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Home says what needs you.** Linear's Inbox gathers what waits on a person; here it's spread
-   out: open alerts in a project's settings, access approvals in the header, unanswered preview
-   notes, bots waiting. Home gets one line each (a count and where to go), only when there is one,
-   from calls it can afford.
+1. **What needs you, from every page.** Home's pills are seen only on Home. Linear's sidebar
+   gives the Inbox a count, and Vercel marks a project whose deployment failed. The sidebar's
+   project rows get a mark for an open alert or a preview that needs someone. It uses the same
+   calls as Home, refreshed while the tab is visible and never more than once a minute.
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
