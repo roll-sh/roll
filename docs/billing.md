@@ -120,7 +120,9 @@ listed by `GET /v1/billing/plans`, not the operator's to pick as a `plan`):
 Products with a per-account limit of their own ask billing, never decide who is roll's
 themselves: `Billing::unlimited(account)` is true for roll's own (and the operator's namespace,
 which isn't billed). roll code's sandboxes lift their per-owner limit with it
-([below](#roll-codes-sandboxes-on-machines)).
+([below](#roll-codes-sandboxes-on-machines)). With billing off (no Stripe), nothing is charged, and
+roll code asks the same directory billing would (rolld's `Orgs`), so roll's own still has no limit.
+The operator's marks need billing on.
 
 ### Machine prices
 

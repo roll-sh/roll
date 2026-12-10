@@ -117,10 +117,13 @@ fn size_json(code: &Code, size: &Size) -> Value {
 async fn list(State(code): S, caller: Caller, Path(owner): Path<String>) -> Result<Json<Value>> {
     let o = manageable(&code, &caller, &owner)?;
     let rows = store::live(code.db.sql(), &o.id)?;
+    let max = code.sandbox_max(&o.id);
     Ok(Json(json!({
         "sandboxes": rows.iter().map(sandbox_json).collect::<Vec<_>>(),
         "sizes": code.sandboxes.sizes().iter().map(|s| size_json(&code, s)).collect::<Vec<_>>(),
-        "max": code.sandbox_max(&o.id),
+        "max": max,
+        // roll's own (roll billing's `internal`): no limit to show, past what an owner may have of machines.
+        "unlimited": max >= crate::agents::store::MAX_MACHINES as u32,
         "enabled": code.sandboxes.backend.is_some(),
         "local": code.sandboxes.local(),
     })))

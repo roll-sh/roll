@@ -33,7 +33,7 @@ const sb = (over: Partial<Sandbox> = {}): Sandbox => ({
 
 function state(s: Sandbox, hours = 12.5): SandboxesState {
   return {
-    list: { sandboxes: [s], sizes: [SIZE], max: 5, enabled: true, local: true },
+    list: { sandboxes: [s], sizes: [SIZE], max: 5, unlimited: false, enabled: true, local: true },
     error: null,
     byMachine: new Map([[s.machine, s]]),
     usage: new Map([[s.id, { sandbox: s.id, name: s.name, size: "standard", ...NO_CHARGES, running_ms: hours * 3_600_000, running_hours: hours, price_usd: hours * 0.03 }]]),
@@ -151,7 +151,7 @@ describe("the new-sandbox dialog's endpoint", () => {
   function rent(seed: EndpointProfile[] = [PROFILE]) {
     const create = vi.fn(async () => ({ sandbox: sb({ machine: "mch_new", name: "scratch", status: "creating" }), machine: booting }));
     const services = fakeServices({ sandboxes: { create }, endpoints: { seed } });
-    const h = agentsHarness({ machines: [machine()], ctx: { services, sandboxes: { ...state(sb()), list: { sandboxes: [], sizes: [SIZE], max: 5, enabled: true, local: true } } } });
+    const h = agentsHarness({ machines: [machine()], ctx: { services, sandboxes: { ...state(sb()), list: { sandboxes: [], sizes: [SIZE], max: 5, unlimited: false, enabled: true, local: true } } } });
     const onCreated = vi.fn();
     const view = renderAgents(<AddMachineDialog onClose={vi.fn()} onCreated={onCreated} />, h);
     return { h, onCreated, create, view };
