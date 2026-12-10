@@ -920,8 +920,9 @@ pub struct Run {
     pub teardown: Option<String>,
     /// Runs once in a preview (`pv-`) environment after its first deploy goes live (Heroku
     /// review apps' `scripts.postdeploy`, Render's `initialDeployHook`): its data seeded, as a
-    /// job. Always the repo's own command, read from the default branch's head, never the
-    /// change's; a failure is said, never failing the deploy ([`crate::Apps::preview_seed`]).
+    /// job, in the preview's image. The command is the repo's, read from the default branch's
+    /// head, never the change's; what it runs is the preview's build. A service with a `volume`
+    /// skips it; a failure is said, never failing the deploy ([`crate::preview_seed`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_seed: Option<String>,
     /// Another service of the project (by name) this one goes live after (Heroku's release

@@ -1682,8 +1682,9 @@ impl Apps {
             let (this, sid, e) = (self.clone(), svc.id.clone(), env.name.clone());
             tokio::spawn(async move { this.template_app_user(&sid, &e).await });
         }
-        // A preview's seed, now that its first deployment serves ([`crate::preview_seed`]).
-        if seed.is_some() {
+        // A preview's seed, now that a deployment serves: due after its first, or after a data
+        // reset ([`crate::preview_seed`]); the run claims it only while it's due.
+        if crate::preview_seed::seeds(&env) {
             let (this, sid, e) = (self.clone(), svc.id.clone(), env.name.clone());
             tokio::spawn(async move { this.preview_seed(&sid, &e).await });
         }

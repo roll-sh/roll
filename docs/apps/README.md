@@ -861,20 +861,49 @@ whole. The environment's log
   the delete goes on either way. Never for a lasting environment. `api.rs`'s pre-deploy test.
 - **A preview's first-deploy command** (`run.preview_seed`, roll.toml `[app.run] preview_seed`;
   Heroku review apps' `scripts.postdeploy`, Render's `initialDeployHook`, Railway's seed
-  command): once in a preview (`pv-`, ephemeral) environment after its first deploy goes live,
-  as a job (its row in the environment's jobs, its log `job:<id>`) with the preview's own
-  variables and links: a new preview's empty database filled without production's rows. Never
-  in production, a lasting environment or a person's own ephemeral one, and never twice for one
-  environment as made: the switch that puts its first deployment live writes the record (`due`)
-  in the same transaction, only the service's owner moves it on, a restart or a takeover runs a
-  `due` one and calls one that a lost node had started interrupted (it doesn't run again). A new
-  environment of the same name is a new record. The command is always the repo's own: the
-  service's settings with `roll.toml` at the default branch's head on top, never the change's
-  (the landing rules' "read from the default branch's head"), so a fork's preview runs it too
-  and can't choose it. Where it is shows on the environment (`preview_seed`: `running`,
-  `succeeded`, `failed` with why); a failure is said in the environment's log and as
-  `job.failed`, and the deployment stays live. The importer carries app.json's
-  `scripts.postdeploy` into it. `api.rs::a_previews_seed_runs_once_after_its_first_deploy`.
+  command): the app's own command, once in a preview (`pv-`, ephemeral) environment after its
+  first deploy goes live, as a job (its row in the environment's jobs, its log `job:<id>`) in
+  the app's image with the preview's own variables and links: its template previews (MySQL,
+  MongoDB, RabbitMQ, "Templates in previews"), whose passwords nothing outside apps holds,
+  filled without production's rows. It waits until those template previews take connections
+  (a deployment live past its health check, none on the way; 5 minutes at most, then it fails
+  saying which).
+  - **Two seeds, one job each.** roll previews' project-level `seed`
+    ([docs/previews.md, "Seeds"](../previews.md#seeds)) fills roll's branched data (Postgres
+    branches) before anything serves it; `run.preview_seed` is the app's own first-deploy
+    command. In order: previews' `seed` on the fresh branches, then the deploy, then
+    `preview_seed`. On a previews reset: the data branched again, then apps' data reset (below),
+    then previews' `seed`, then the redeploy, then `preview_seed` again.
+  - **A data reset** (`POST …/environments/{env}/data/reset`, roll previews' reset; `pv-` only):
+    each template preview of the environment's is emptied, deleted (its instances, then its
+    volume, as any environment's delete) and made again as at its making (an empty volume, new
+    sealed passwords, deployed), and the seed is set `due` again, for the next deploy that goes
+    live (the one that carries the new passwords). Safe twice; with no template previews nothing
+    is emptied. A seed that failed (or was interrupted) runs again this way: a reset, then a
+    deploy. A seed still under way is a 409.
+  - Never in production, a lasting environment or a person's own ephemeral one, and never twice
+    for one environment as made, short of a reset: the switch that puts its first deployment
+    live writes the record (`due`) in the same transaction, and only the service's owner moves
+    it on, each move a compare-and-set from what it read, with ownership checked again before
+    the job starts and before its end is written. A restart or a takeover runs a `due` one and
+    calls one a lost node had started interrupted; the old node never writes over that. A new
+    environment of the same name is a new record.
+  - The command is always the repo's: the service's settings with `roll.toml` at the default
+    branch's head on top, never the change's (the landing rules' "read from the default
+    branch's head"). What it runs is the preview's build: a fork's preview runs the repo's
+    command in the fork's image (its `db/seeds.rb`), against its own empty template previews
+    only, as its web process runs with the same variables and egress. So an author can't try a
+    new seed command in their own preview (Heroku and Render read the change's file); that's
+    the price of a fork never choosing it.
+  - A service whose data is its own volume (`run.volume`) doesn't run it: a job doesn't mount
+    the volume, so the seed would fill the job's own filesystem and vanish. It's `skipped`, and
+    the environment says why ("a job doesn't mount the volume: a seed fills linked databases
+    only").
+  - Where it is shows on the environment (`preview_seed`: `due`, `running`, `succeeded`,
+    `failed` or `skipped` with why); a failure is said in the environment's log and as
+    `job.failed`, and the deployment stays live. The importer carries app.json's
+    `scripts.postdeploy` into it. `api.rs::a_previews_seed_runs_once_after_its_first_deploy`,
+    `api.rs::a_previews_data_reset_empties_its_template_previews`.
 - **Deploy another revision once** (Render's, Railway's and Vercel's manual deploys; Deploy's
   options, `roll deploy --revision`): `revision` is a commit, or a branch or tag by name. A
   repo service takes a full or short sha or a branch; a Git URL service a full commit, or a

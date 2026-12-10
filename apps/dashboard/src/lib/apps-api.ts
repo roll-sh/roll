@@ -1060,7 +1060,7 @@ export interface Environment extends EnvironmentSummary {
   /** How each check stands on its owner. */
   check_states?: UptimeCheckState[];
   /** A preview's first-deploy command: where it is (absent: not a preview, or nothing to run). */
-  preview_seed?: { status: "due" | "starting" | "running" | "succeeded" | "failed"; job?: string; error?: string };
+  preview_seed?: { status: "due" | "starting" | "running" | "succeeded" | "failed" | "skipped"; job?: string; error?: string };
   heartbeats?: Heartbeat[];
   heartbeat_states?: HeartbeatState[];
   /** When it's paused by the clock (weekly windows). */

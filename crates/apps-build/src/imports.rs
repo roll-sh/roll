@@ -520,6 +520,7 @@ pub fn heroku_to_toml(app_json: &str, procfile: Option<&str>) -> Result<(String,
     let base = v["name"].as_str().map(name_of).filter(|n| !n.is_empty());
     let single = procs.len() == 1;
     let postdeploy = v["scripts"]["postdeploy"].as_str().or(v["scripts"]["postdeploy"]["command"].as_str()).map(str::trim).filter(|c| !c.is_empty());
+    let mut seeded = false;
     // Its buildpacks (`[{"url": "heroku/nodejs"}]`): named in a note. Heroku builds every app with
     // buildpacks, so they aren't a choice to carry over: roll's detection builds faster and smaller,
     // and its error offers `builder = "buildpacks"` when it can't.
@@ -539,6 +540,7 @@ pub fn heroku_to_toml(app_json: &str, procfile: Option<&str>) -> Result<(String,
         // deploy: a preview's seed, on the web service (or the only one).
         if (kind == "web" || single) && let Some(c) = postdeploy {
             run_of(t).insert("preview_seed".into(), Value::String(c.into()));
+            seeded = true;
         }
         // The release phase runs once before any process type moves: the others go live after
         // web's release.
@@ -569,6 +571,9 @@ pub fn heroku_to_toml(app_json: &str, procfile: Option<&str>) -> Result<(String,
             };
             vars_of(t).insert(k.clone(), val);
         }
+    }
+    if postdeploy.is_some() && !seeded {
+        out.notes.push("scripts.postdeploy isn't carried over: no web process (or single one) to run it as a preview's seed (run.preview_seed)".into());
     }
     if let Some(names) = buildpacks {
         let named = if names.is_empty() { String::new() } else { format!(" ({})", names.join(", ")) };

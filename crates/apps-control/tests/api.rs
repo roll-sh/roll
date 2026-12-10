@@ -2519,6 +2519,61 @@ async fn a_previews_seed_runs_once_after_its_first_deploy() {
     assert!(e["preview_seed"]["error"].as_str().unwrap().contains("exit 3"), "{e}");
     let log = call(&w.api, "GET", &format!("{pv4}/logs"), None).await.1.to_string();
     assert!(log.contains("preview seed failed"), "{log}");
+    // A service whose data is its own volume skips it, saying why: a job doesn't mount it.
+    let (vol, _) = image_service(&w, "files", json!({"port": 80, "preview_seed": "exit 0", "volume": {"mount": "/data", "size_gb": 1}})).await;
+    let vid = vol["id"].as_str().unwrap().to_string();
+    let pvv = format!("/v1/apps/services/{vid}/environments/pv-3");
+    assert_eq!(call(&w.api, "PUT", &pvv, Some(json!({"ephemeral": true}))).await.0, StatusCode::OK);
+    let (_, d) = call(&w.api, "POST", &format!("{pvv}/deploys"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &vid, "pv-3", d["id"].as_str().unwrap()).await["status"], "active");
+    let e = get_until(&w.api, &pvv, |e| e["preview_seed"]["status"] == "skipped").await;
+    assert!(e["preview_seed"]["error"].as_str().unwrap().contains("doesn't mount the volume"), "{e}");
+}
+
+/// A preview's data reset (roll previews' reset, `POST …/data/reset`): each template preview it
+/// links emptied (a fresh volume, new passwords) and its seed due again, run by the next deploy
+/// once the database is back up; safe twice, a 200 with nothing to empty, a preview's only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_previews_data_reset_empties_its_template_previews() {
+    let w = world_full(|cfg| cfg.template_previews = 4, true, |_| {}).await;
+    let (_, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" }))).await;
+    let id = db["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let (app, _) = image_service(&w, "blog", json!({"port": 80, "preview_seed": "exit 0"})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    call(&w.api, "PUT", &format!("/v1/apps/services/{app_id}/links/service/{id}"), Some(json!({}))).await;
+    let pv = format!("/v1/apps/services/{app_id}/environments/pv-1");
+    assert_eq!(call(&w.api, "PUT", &pv, Some(json!({"ephemeral": true}))).await.0, StatusCode::OK);
+    let deploy = || async {
+        let (_, d) = call(&w.api, "POST", &format!("{pv}/deploys"), Some(json!({}))).await;
+        assert_eq!(settled(&w, &app_id, "pv-1", d["id"].as_str().unwrap()).await["status"], "active");
+        get_until(&w.api, &pv, |e| e["preview_seed"]["status"] == "succeeded").await;
+    };
+    deploy().await;
+    let password = || async { call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/pv-1/variables/values"), None).await.1["MYSQL_PASSWORD"].clone() };
+    let before = password().await;
+    assert!(before.is_string(), "{before}");
+    let volume = apps_control::volume_name(&id, "pv-1");
+    w.fake.put_volume(&volume, b"the seed's rows");
+    let reset = format!("{pv}/data/reset");
+    let (st, r) = call(&w.api, "POST", &reset, None).await;
+    assert_eq!((st, &r["emptied"], &r["seed"]), (StatusCode::OK, &json!(["db"]), &json!("due")), "{r}");
+    assert!(w.fake.volume(&volume).is_none_or(|v| v != b"the seed's rows"), "emptied");
+    let after = password().await;
+    assert!(after.is_string() && after != before, "new passwords: {after}");
+    // Safe twice.
+    let (st, r) = call(&w.api, "POST", &reset, None).await;
+    assert_eq!((st, &r["seed"]), (StatusCode::OK, &json!("due")), "{r}");
+    // The next deploy runs the seed again.
+    deploy().await;
+    assert_eq!(w.fake.commands_made.lock().iter().filter(|(c, ..)| c == "exit 0").count(), 2);
+    // Nothing to empty: a 200 all the same; a lasting environment's data isn't a preview's.
+    let (lone, _) = image_service(&w, "lone", json!({"port": 80})).await;
+    let lone = format!("/v1/apps/services/{}/environments", lone["id"].as_str().unwrap());
+    assert_eq!(call(&w.api, "PUT", &format!("{lone}/pv-2"), Some(json!({"ephemeral": true}))).await.0, StatusCode::OK);
+    let (st, r) = call(&w.api, "POST", &format!("{lone}/pv-2/data/reset"), None).await;
+    assert_eq!((st, &r["emptied"]), (StatusCode::OK, &json!([])), "{r}");
+    assert_eq!(call(&w.api, "POST", &format!("{lone}/production/data/reset"), None).await.0, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
