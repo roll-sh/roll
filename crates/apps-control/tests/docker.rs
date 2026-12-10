@@ -978,7 +978,7 @@ async fn a_volume_restores_from_its_tar_and_a_broken_one_changes_nothing() {
     sh("true");
     held(&[]);
     let refused = rt.remove_volume(&vol).await;
-    let _ = std::process::Command::new("docker").args(["rm", "-f", &hold]).output();
+    let _ = std::process::Command::new("docker").args(["rm", "-fv", &hold]).output();
     assert!(refused.is_err(), "another's container still mounts it: it stays, and says so");
     assert!(rt.remove_volume(&vol).await.unwrap());
 }

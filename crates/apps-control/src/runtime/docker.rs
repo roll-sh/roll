@@ -1372,7 +1372,7 @@ impl Runtime for Docker {
         let (holds, ours) = (format!("volume={name}"), format!("label={LABEL}"));
         if let Ok(out) = docker(&["ps", "-aq", "--filter", &holds, "--filter", &ours]).await {
             for id in out.split_whitespace() {
-                let _ = docker(&["rm", "-f", id]).await;
+                let _ = docker(&["rm", "-fv", id]).await;
             }
         }
         let removed = docker(&["volume", "rm", "-f", name]).await;
