@@ -254,7 +254,7 @@ export function Streams() {
               {stream.id} · cluster {stream.cluster_id} · {stream.region}
             </span>
             <button
-              className="inline-flex items-center gap-1.5 hover:text-danger"
+              className="inline-flex min-h-6 items-center gap-1.5 hover:text-danger"
               onClick={async () => {
                 if ((await confirmAction(`Delete ${stream.name} with all of its topics and data? This can't be undone.`))) {
                   run("delete-stream", async () => {
