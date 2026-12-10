@@ -80,8 +80,12 @@
   were superseded), but 31692c858's deploy was already past its preflight. Now a rollback undoes only what its deploy
   put on the service (`$STATE.ours`), a deploy waits while the stack is `*_IN_PROGRESS`, and a
   deploy builds its revision from the family's newest one that differs from the tasks' in more
-  than the image (the stack's), replacing the tasks instead of swapping, so the next deploy moves
-  the fleet onto the stack's revision (#2312).
+  than the image (the stack's), replacing the tasks instead of swapping (#2312). With #2312 on
+  main and deploys back on (09:57 UTC), three merges in a row deployed on their own: 2e53c74a7
+  (11:24), bed4cd24f (11:36) and 7ebd270d6 (12:55) swapped, and c372a240e between them (docs
+  only, the same build) found it live. No swap found a newer revision of
+  another shape, so the tasks run the stack's own revision, or the update was rolled back (its
+  revision no longer ACTIVE): which one is for `deploy.sh status` with AWS credentials to say.
 - **Swaps failed on a node still starting** (2026-12-10, bd29e8400 and 6b39ac01d, issue #2266):
   after b1d81992d's swap let scaling go (01:35 UTC), the service scaled out, and its new task was
   still PROVISIONING (no instance yet) when the next deploys began their swaps (01:44, 01:46).
