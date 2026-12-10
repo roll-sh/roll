@@ -85,6 +85,8 @@ export interface SandboxList {
   sizes: SandboxOffer[];
   /** Sandboxes one owner may have. */
   max: number;
+  /** roll's own account: no limit worth showing (`max` is only what an owner may have of machines). */
+  unlimited: boolean;
   /** `false`: sandboxes are off on this server (creating one is a 503). */
   enabled: boolean;
   /** They run in this server's own Docker, so they reach its network (a gateway there). */
@@ -175,6 +177,7 @@ export const sandboxListD = obj<SandboxList>({
   sandboxes: array(sandboxD),
   sizes: array(offerD),
   max: int,
+  unlimited: withDefault(bool, () => false),
   enabled: withDefault(bool, () => false),
   local: withDefault(bool, () => false),
 });
@@ -218,7 +221,7 @@ export function formatHourly(price: SandboxPrice | null | undefined): string {
 
 /** What a size's tier means, in a few words. */
 export function tierNote(tier: SandboxTier): string {
-  return tier === "vm" ? "VM: its own kernel, Docker runs natively" : "container on a shared kernel";
+  return tier === "vm" ? "dedicated: a machine of its own, Docker runs inside" : "on a shared machine";
 }
 
 /** What it's charged asleep (stopped or idle), for keeping its disk: `$0.0012/h`, or `null` when nothing. */
@@ -233,12 +236,12 @@ export const planLimitTransient = (l: PlanLimit) => l.code === "limit_reached" |
 const LIMITS: Record<string, string> = {
   awake: "The plan's limit on sandboxes awake at once is reached",
   machines: "The plan's limit on sandboxes is reached",
-  vm_memory_gb: "The plan's limit on VM memory awake at once is reached",
+  vm_memory_gb: "The plan's limit on dedicated sandboxes' memory awake at once is reached",
   creates_per_minute: "The plan's limit on sandboxes made a minute is reached",
   creates_per_day: "The plan's limit on sandboxes made a day is reached",
-  tiers: "The plan doesn't include VM sandboxes",
+  tiers: "The plan doesn't include dedicated sandboxes",
   max_shared: "This size is larger than the plan allows",
-  max_vm: "This VM size is larger than the plan allows",
+  max_vm: "This dedicated size is larger than the plan allows",
   max_disk_gb: "This size's disk is larger than the plan allows",
   spend_cap: "This month's spend cap is reached",
 };

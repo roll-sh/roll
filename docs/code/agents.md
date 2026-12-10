@@ -834,6 +834,32 @@ server (`docs/orchestration-v2/orchestrator-mcp-server.md` there), ported in
   installs the `roll` CLI from the GitHub releases of roll-sh/roll into `~/.local/bin`, checking
   its SHA-256. Releases are built by `.github/workflows/release-cli.yml` on a `cli-v*` tag (Linux
   and macOS, x86_64 and aarch64).
+- **Connect your computer** (the Add a machine dialog) is one command to paste:
+  `curl -fsSL https://roll.sh/install.sh | sh -s -- rli_… [--api …]` (Windows:
+  `$env:ROLL_AGENT_CODE="rli_…"; irm https://roll.sh/install.ps1 | iex`, which runs the same in WSL,
+  since the daemon runs on Linux and macOS, and adds a per-user logon task that keeps that WSL
+  distribution running). Opening the dialog makes the code at once (`POST …/install-codes`): a
+  device login made already approved by the owner, for a machine id chosen then, good once for 15
+  minutes and stored as sha256 only. Only this short-lived code ever sits in shell history or `ps`,
+  never the `rlm_` token. install.sh installs roll, then `roll agent login` exchanges the code (in
+  its environment, `ROLL_AGENT_CODE`, never an argument) with one `POST login/poll` for that
+  machine and its token (kept in `agent.json` as any login), then `roll agent service install`
+  starts the agent in the background. The dialog watches the stream for the code's machine: once
+  it's online it says "<name> is connected" and opens it. A new login on a computer removes the
+  machine of its previous one from roll. The manual steps and the device code stay folded under
+  it.
+- `roll agent service install|uninstall|status` (`crates/roll-cli/src/agent/service.rs`) runs
+  `roll agent up` as a service of the user, no root: a launchd LaunchAgent
+  (`~/Library/LaunchAgents/sh.roll.agent.plist`, RunAtLoad, restarted when it fails, logs in
+  `~/Library/Logs/roll/agent.log`) or a systemd user unit (`~/.config/systemd/user/roll-agent.service`,
+  `Restart=on-failure`, enabled, with `loginctl enable-linger` asked for so it starts at boot, and a
+  note when that isn't allowed). The unit runs the binary's absolute path with only `PATH`, roll's
+  own path overrides and `ROLL_AGENT_SERVICE=1` in its environment: the token stays in
+  `agent.json`. Under it, a machine removed from roll (or replaced by another `up`) stops `up`
+  cleanly, so the service doesn't restart it again and again; at a terminal, `up` refuses while the
+  service is installed (two would take the link from each other). Installing again rewrites the
+  unit and restarts it; `roll agent logout` removes it first. Windows has no daemon: `roll agent
+  service` there says to use WSL.
 - `ROLL_AGENT_FAKE=1 roll agent up` is for tests only: the daemon offers the scripted providers
   of `agent_host::provider::fake` instead of the real ones (`pnpm test:agents`).
 - Machine tokens are stored as sha256 only, looked up on every connect (never cached), and only

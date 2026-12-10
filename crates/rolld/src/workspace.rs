@@ -140,6 +140,8 @@ impl code_control::OrgReach for OrgReach {
 pub struct SandboxNamespaces {
     pub workspace: Arc<roll_workspace::Workspace>,
     pub accounts: Arc<roll_accounts::Accounts>,
+    /// Who is roll's own: billing's own answer, so roll code never decides it a second way.
+    pub orgs: Arc<crate::billing::Orgs>,
 }
 
 impl code_control::agents::sandbox::Namespaces for SandboxNamespaces {
@@ -157,6 +159,10 @@ impl code_control::agents::sandbox::Namespaces for SandboxNamespaces {
             Err(roll_workspace::Error::NotFound(_)) => Ok(None),
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    fn roll_own(&self, account: &str) -> Result<bool, String> {
+        Ok(roll_billing::Directory::internal(&*self.orgs, account)?.is_some())
     }
 }
 

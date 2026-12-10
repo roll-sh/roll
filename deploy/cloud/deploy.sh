@@ -775,6 +775,37 @@ unhealthy_hosts() {
 }
 
 # Registers task definition $1 again with every container on image $2; prints the new ARN.
+# Task definition $1 as it would be registered, without its image: what a deploy doesn't change.
+# Nothing for a revision that's no longer ACTIVE (one a stack rollback took back).
+def_shape() {
+  aws ecs describe-task-definition --task-definition "$1" --output json | jq -S '
+    .taskDefinition
+    | select(.status == "ACTIVE")
+    | .containerDefinitions |= map(del(.image))
+    | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities,
+          .registeredAt, .registeredBy, .deregisteredAt)'
+}
+
+# What the next revision is made from, for a service running $1: the newest revision of its family
+# after $1 that differs from it in more than the image (the stack registered it: a stack update),
+# else $1. Newer ones that only changed the image (deploys that failed after registering) don't
+# count. At most the 20 newest are read.
+base_def() {
+  local family newest n mine theirs
+  family=$(basename "${1%:*}")
+  newest=$(aws ecs describe-task-definition --task-definition "$family" --query 'taskDefinition.revision' --output text 2>/dev/null) || { echo "$1"; return; }
+  [[ "$newest" =~ ^[0-9]+$ ]] || { echo "$1"; return; }
+  mine=$(def_shape "$1") && [ -n "$mine" ] || { echo "$1"; return; }
+  for (( n = newest; n > ${1##*:} && n > newest - 20; n-- )); do
+    theirs=$(def_shape "$family:$n" 2>/dev/null) && [ -n "$theirs" ] || continue
+    if [ "$theirs" != "$mine" ]; then
+      echo "${1%:*}:$n"
+      return
+    fi
+  done
+  echo "$1"
+}
+
 register_with_image() {
   aws ecs describe-task-definition --task-definition "$1" --include TAGS --output json |
     jq --arg image "$2" '
@@ -823,10 +854,18 @@ cmd_deploy() {
   [ "$(jq -r '.desiredCount' <<<"$s")" -gt 0 ] || die "$SERVICE runs no nodes: bootstrap the stack first (deploy/cloud/README.md)"
   [ "$(jq '.deployments | length' <<<"$s")" = 1 ] || die "$SERVICE has a deployment in progress"
   [ "$(service "$CANARY" | jq -r '.desiredCount')" = 0 ] || die "$CANARY is running: another deploy, or one that didn't clean up (deploy.sh rollback)"
+  # The revision the next one is made from: the family's newest when that's newer than the tasks'
+  # and differs from it in more than the image (a stack update's that never reached the tasks), else
+  # the tasks' own. A swap never registers a revision, so without this the stack's changes (its
+  # environment, secrets, roles) wait for a stack update's own roll, which a rollback can undo.
+  local base stale=""
+  base=$(base_def "$(jq -r '.taskDefinition' <<<"$s")")
+  [ "$base" = "$(jq -r '.taskDefinition' <<<"$s")" ] ||
+    stale="the tasks run $(jq -r '.taskDefinition | split("/")[-1]' <<<"$s"), but the newer ${base##*/} differs (a stack update that didn't reach them): tasks made from it replace them"
   # The secrets filled in after creation that the nodes read: an OAuth client's only once its
   # sign-in is on (its client id parameter set).
   local secret used
-  used=$(aws ecs describe-task-definition --task-definition "$(jq -r '.taskDefinition' <<<"$s")" --output json |
+  used=$(aws ecs describe-task-definition --task-definition "$base" --output json |
     jq -r '[.taskDefinition.containerDefinitions[].secrets[]?.valueFrom] | join(",")')
   for secret in ${SUPPLIED//,/ }; do
     [[ ",$used," == *",$secret,"* ]] || continue
@@ -848,6 +887,7 @@ cmd_deploy() {
     # served, and takes the rest away.
     mkdir -p "$(dirname "$STATE")"
     printf '%s\n' "$prev" >"$STATE"
+  rm -f "$STATE.ours"
     jq -nc --arg i "$(td_build "$prev")" --arg s "$live" '{image: $i, serve: $s}' >"$STATE.release"
     die "fleet/release.json starts $(jq -r '.next // "a build"' <<<"$rec") beside $live: another deploy, or one that didn't clean up (deploy.sh rollback puts $live back)"
   fi
@@ -893,6 +933,13 @@ cmd_deploy() {
       [ "$(jq -r '.runningCount' <<<"$s")" -ge "$(jq -r '.desiredCount' <<<"$s")" ] ||
         current="$SERVICE is starting nodes: $(jq -r '"\(.runningCount) of \(.desiredCount) running"' <<<"$s")"
     fi
+    # A stack update rolls the service itself: never beside one (31692c858's swap and rollback
+    # ran into one on 2026-12-10). Pause deploys for an update all the same (README, "Stack updates").
+    if [ -z "$current" ]; then
+      local stack_status
+      stack_status=$(aws cloudformation describe-stacks --stack-name "$STACK" --query 'Stacks[0].StackStatus' --output text)
+      [[ "$stack_status" != *_IN_PROGRESS ]] || current="the stack is $stack_status"
+    fi
     [ -n "$current" ] || break
     if (( waited >= ALARM_WAIT )); then
       # Nothing was deployed: say why it isn't clear (the issue a failure opens carries it).
@@ -913,6 +960,7 @@ cmd_deploy() {
   # served (the record, when their supervisors read one).
   mkdir -p "$(dirname "$STATE")"
   printf '%s\n' "$prev" >"$STATE"
+  rm -f "$STATE.ours"
   if swaps_on "$prev"; then
     # What the tasks' image serves, whatever the record said (another image's, after a rollback
     # to an older revision).
@@ -927,7 +975,9 @@ cmd_deploy() {
   trap 'exit 130' INT TERM
 
   local why rc=0
-  if why=$(swap_blocker "$prev" "$tag"); then
+  if [ -n "$stale" ]; then
+    log "replacing tasks: $stale"
+  elif why=$(swap_blocker "$prev" "$tag"); then
     log "replacing tasks: $why"
   else
     deploy_swap "$prev" "$want" || rc=$?
@@ -948,8 +998,10 @@ cmd_deploy() {
   fi
 
   local next
-  next=$(register_with_image "$prev" "$image")
-  log "registered $next ($image), replacing $prev"
+  next=$(register_with_image "$base" "$image")
+  # What this deploy puts on the service, so that its rollback moves only that back.
+  printf '%s\n' "$next" >>"$STATE.ours"
+  log "registered $next ($image, from $base), replacing $prev"
   if swaps_on "$prev"; then
     protect_images "$next" "$prev" || log "couldn't tag the images the fleet needs live-"
   fi
@@ -1065,7 +1117,15 @@ cmd_rollback() {
   fi
   log "rollback: $CANARY → 0"
   aws ecs update-service --cluster "$CLUSTER" --service "$CANARY" --desired-count 0 >/dev/null || log "rollback: couldn't scale $CANARY to 0"
-  if [ "$(task_def_of "$SERVICE")" != "$prev" ]; then
+  local cur
+  cur=$(task_def_of "$SERVICE")
+  if [ "$cur" != "$prev" ] && [ "$prev" = "$(cat "$STATE" 2>/dev/null)" ] && ! grep -qxF "$cur" "$STATE.ours" 2>/dev/null; then
+    # The last deploy's rollback undoes only what it did: it never put $cur on the service (a swap
+    # puts none), so someone else did, a stack update most likely. Putting $prev back over a stack
+    # update brought back what the update took away: on 2026-12-10 its execution role could no
+    # longer read the agent37 secret $prev still named, and no node of $prev could start.
+    log "rollback: $SERVICE runs $cur, which this deploy didn't put there (a stack update meanwhile?): leaving it"
+  elif [ "$cur" != "$prev" ]; then
     log "rollback: $SERVICE → $prev"
     aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" --task-definition "$prev" >/dev/null
     wait_rolled_out "$SERVICE" "$prev" $(( NODE_TIMEOUT * 4 ))

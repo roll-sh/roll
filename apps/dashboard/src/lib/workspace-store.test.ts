@@ -6,6 +6,8 @@ function fakeRolld() {
   const redis: { id: string; name: string }[] = [];
   // A read of the projects can be held, to overlap a write.
   let gate: Promise<void> | null = null;
+  // What Redis's list answers: the databases, or a refusal (a member who isn't an admin) or a failure.
+  let redisAnswer: 200 | 403 | 500 = 200;
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   const fetch = vi.fn(async (input: string, init?: RequestInit) => {
     const { pathname: path } = new URL(input);
@@ -29,7 +31,7 @@ function fakeRolld() {
       redis.push(db);
       return json(db, 201);
     }
-    if (path === "/v1/redis/databases") return json(redis.map(redisDb));
+    if (path === "/v1/redis/databases") return redisAnswer === 200 ? json(redis.map(redisDb)) : json({ error: "no", code: redisAnswer === 403 ? "operator_only" : undefined }, redisAnswer);
     if (path === "/v1/storage/buckets" && method === "POST") return json({ error: "a bucket named shop-files exists" }, 409);
     if (path === "/v1/storage/buckets") return json([]);
     if (path.endsWith("/usage")) return json({ cost: { total_usd: 0 } });
@@ -43,7 +45,7 @@ function fakeRolld() {
       release();
     };
   };
-  return { fetch, placed, redis, hold };
+  return { fetch, placed, redis, hold, answer: (s: 200 | 403 | 500) => (redisAnswer = s) };
 }
 
 const redisDb = (d: { id: string; name: string }) => ({
@@ -110,5 +112,30 @@ describe("keeping up", () => {
     release();
     await read;
     expect(workspaceState().projects[0].resources.map((r) => r.x)).toEqual([300]);
+  });
+});
+
+describe("a list that doesn't answer", () => {
+  it("is admins-only when refused and keeps what it read when it fails: a card is never called deleted for it", async () => {
+    const rolld = fakeRolld();
+    vi.stubGlobal("fetch", rolld.fetch);
+    rolld.redis.push({ id: "rdb_1", name: "sessions" });
+    rolld.placed.push({ kind: "redis", ref: "rdb_1", x: 10, y: 10 });
+    const { keepUp, loadWorkspace, workspaceState } = await import("./workspace-store");
+    const { missing } = await import("./workspace-resources");
+    const card = () => {
+      const s = workspaceState();
+      return s.inventory.get("redis:rdb_1") ?? missing({ kind: "redis", ref: "rdb_1" }, s.refused, s.unread);
+    };
+    await loadWorkspace();
+    expect(card().name).toBe("sessions");
+    // A blip: what was read stays.
+    rolld.answer(500);
+    await keepUp();
+    expect([card().name, card().state]).toEqual(["sessions", "idle"]);
+    // Refused: not the person's to see, never "missing".
+    rolld.answer(403);
+    await keepUp();
+    expect([card().stateLabel, card().state]).toEqual(["Admins only", "idle"]);
   });
 });

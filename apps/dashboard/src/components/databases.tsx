@@ -17,7 +17,7 @@ import {
   type Usage,
 } from "@/lib/roll-api";
 import { AppShell } from "./app-shell";
-import { ago, btn, Confirm, Connecting, input, Offline, pressable, primary, StaleNote, useCopy } from "./ui";
+import { ago, btn, Confirm, Connecting, input, Offline, pressable, primary, StaleNote, useCopy, AdminsOnly, adminsOnly } from "./ui";
 import { formatTime, fromLocalInput, toLocalInput } from "./redis/shared";
 import { useMarkActions } from "./mark-state";
 import { confirmAction } from "@/components/confirm-dialog";
@@ -42,7 +42,7 @@ function StateDot({ state }: { state: Endpoint["state"] | undefined }) {
 export function Databases() {
   const { play, setState } = useMarkActions();
   const [health, setHealth] = useState<Health | null>(null);
-  const [offline, setOffline] = useState(false);
+  const [offline, setOffline] = useState<boolean | "admins">(false);
   const [projects, setProjects] = useState<Project[] | null>(null);
   // The project in the address (`?project=`), so a link to it (roll MCP's `roll_find` gives one)
   // opens it, and picking one keeps the address in step without a history entry each time.
@@ -68,8 +68,8 @@ export function Databases() {
       setHealth(h);
       setProjects(ps);
       setOffline(false);
-    } catch {
-      setOffline(true);
+    } catch (e) {
+      setOffline(adminsOnly(e) ? "admins" : true);
     }
   }, []);
 
@@ -110,7 +110,7 @@ export function Databases() {
     <AppShell
       crumb="Databases"
       actions={
-        <button onClick={() => setCreating((c) => !c)} disabled={offline} className={primary}>
+        <button onClick={() => setCreating((c) => !c)} disabled={!!offline} className={primary}>
           <Plus className="size-3.5" /> New database
         </button>
       }
@@ -153,7 +153,7 @@ export function Databases() {
 
       {offline && projects !== null && <StaleNote onRetry={() => void refresh()} />}
       {offline && projects === null ? (
-        <Offline />
+        offline === "admins" ? <AdminsOnly what="Postgres" /> : <Offline />
       ) : projects === null ? (
         <Connecting shape="list" />
       ) : projects.length === 0 ? (
@@ -625,7 +625,7 @@ function BranchSettings({
           <button
             disabled={busy !== null}
             onClick={async () => {
-              if (await confirmAction(`Delete branch ${branch.name}? Its data goes with it.`)) void run("delete-branch", () => api.deleteBranch(project.id, branch.id));
+              if (await confirmAction(`Delete branch ${branch.name}? Its data goes with it.`, { word: branch.name })) void run("delete-branch", () => api.deleteBranch(project.id, branch.id));
             }}
             className="inline-flex min-h-6 items-center gap-1.5 text-[12px] text-subtle hover:text-danger"
           >

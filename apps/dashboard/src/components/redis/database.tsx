@@ -38,8 +38,7 @@ import {
   SecretField,
   Stats,
   useCopy,
-  StaleNote,
-} from "../ui";
+  StaleNote, AdminsOnly, adminsOnly } from "../ui";
 import { DataBrowser } from "./data";
 import {
   formatTime,
@@ -62,7 +61,7 @@ type Tab = (typeof TABS)[number];
 function useDatabase(id: string) {
   const [info, setInfo] = useState<RedisInfo | null>(null);
   const [all, setAll] = useState<RedisDb[] | null>(null);
-  const [offline, setOffline] = useState(false);
+  const [offline, setOffline] = useState<boolean | "admins">(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -70,8 +69,8 @@ function useDatabase(id: string) {
       setInfo(i);
       setAll(d);
       setOffline(false);
-    } catch {
-      setOffline(true);
+    } catch (e) {
+      setOffline(adminsOnly(e) ? "admins" : true);
     }
   }, []);
 
@@ -121,7 +120,7 @@ export function RedisDatabase({ id }: { id: string }) {
   if (offline && !db) {
     return (
       <AppShell crumb={crumb}>
-        <Offline />
+        {offline === "admins" ? <AdminsOnly what="Redis" /> : <Offline />}
       </AppShell>
     );
   }

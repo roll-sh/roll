@@ -57,7 +57,7 @@ const MAP_FILL: Record<ResourceState, string> = { online: "fill-ok", idle: "fill
 function MiniMap({ project, ws }: { project: WorkspaceProject; ws: WorkspaceState }) {
   const staged = ws.staged[project.id] ?? [];
   const cards = [
-    ...project.resources.map((r) => ({ key: resourceKey(r), x: r.x, y: r.y, kind: r.kind, view: ws.inventory.get(resourceKey(r)) ?? missing(r, ws.refused) })),
+    ...project.resources.map((r) => ({ key: resourceKey(r), x: r.x, y: r.y, kind: r.kind, view: ws.inventory.get(resourceKey(r)) ?? missing(r, ws.refused, ws.unread) })),
     ...staged.map((s) => ({ key: s.id, x: s.x, y: s.y, kind: s.kind, view: null })),
   ];
   const box = mapBox(cards);

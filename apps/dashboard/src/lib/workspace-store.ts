@@ -42,6 +42,8 @@ export interface WorkspaceState {
   kinds: Set<ResourceKind>;
   /** The kinds whose list this person was refused: their placed cards aren't missing. */
   refused?: Set<ResourceKind>;
+  /** The kinds whose list failed otherwise: their cards aren't missing, only not read. */
+  unread?: Set<ResourceKind>;
   /** USD this month per `kind:ref`; absent while loading, null when the product couldn't say. */
   spend: Map<string, number | null>;
   staged: Record<string, Staged[]>;
@@ -71,7 +73,7 @@ function saveStaged(staged: Record<string, Staged[]>) {
   }
 }
 
-let state: WorkspaceState = { status: "loading", projects: [], inventory: new Map(), kinds: new Set(), refused: new Set(), spend: new Map(), staged: savedStaged() };
+let state: WorkspaceState = { status: "loading", projects: [], inventory: new Map(), kinds: new Set(), refused: new Set(), unread: new Set(), spend: new Map(), staged: savedStaged() };
 const listeners = new Set<() => void>();
 let loading: Promise<void> | null = null;
 /** Writes to the workspace in flight, and how many have started or ended: a background read that
@@ -146,7 +148,7 @@ export function loadWorkspace(): Promise<void> {
       const [projects, inv] = await Promise.all([workspaceApi.projects(), loadInventory()]);
       const ids = new Set(projects.map((p) => p.id));
       const staged = Object.fromEntries(Object.entries(state.staged).filter(([id]) => ids.has(id)));
-      set({ status: "ready", error: undefined, projects, inventory: inv.views, kinds: inv.kinds, refused: inv.refused ?? new Set(), staged });
+      set({ status: "ready", error: undefined, projects, inventory: inv.views, kinds: inv.kinds, refused: inv.refused ?? new Set(), unread: inv.unread ?? new Set(), staged });
       void loadSpend();
     } catch (e) {
       set({ status: "error", error: errorText(e) });
@@ -178,8 +180,9 @@ export async function keepUp(): Promise<void> {
   const seq = writes;
   lastRead = Date.now();
   try {
-    const [projects, inv] = await Promise.all([workspaceApi.projects(), loadInventory()]);
+    const [projects, read] = await Promise.all([workspaceApi.projects(), loadInventory()]);
     if (pending || writes !== seq || state.status !== "ready" || loading) return;
+    const inv = keepUnread(read);
     const ids = new Set(projects.map((p) => p.id));
     const staged = Object.keys(state.staged).every((id) => ids.has(id)) ? state.staged : Object.fromEntries(Object.entries(state.staged).filter(([id]) => ids.has(id)));
     set({
@@ -187,6 +190,7 @@ export async function keepUp(): Promise<void> {
       inventory: sameViews(state.inventory, inv.views) ? state.inventory : inv.views,
       kinds: same([...state.kinds], [...inv.kinds]) ? state.kinds : inv.kinds,
       refused: same([...(state.refused ?? [])], [...(inv.refused ?? [])]) ? state.refused : (inv.refused ?? new Set()),
+      unread: same([...(state.unread ?? [])], [...(inv.unread ?? [])]) ? state.unread : (inv.unread ?? new Set()),
       staged,
     });
     // The month's spend moves slowly and is a read per resource: every few minutes.
@@ -207,9 +211,23 @@ const back = () => {
 };
 let timer: ReturnType<typeof setInterval> | undefined;
 
+/** A kind whose list failed this time keeps what was read of it before (a blip isn't a deletion). */
+function keepUnread(inv: Awaited<ReturnType<typeof loadInventory>>) {
+  if (!inv.unread?.size) return inv;
+  const views = new Map(inv.views);
+  const unread = new Set(inv.unread);
+  for (const [k, v] of state.inventory) {
+    if (!inv.unread.has(v.kind)) continue;
+    views.set(k, v);
+    // Read before: known, only not fresh.
+    unread.delete(v.kind);
+  }
+  return { ...inv, views, unread };
+}
+
 export async function refreshInventory() {
-  const inv = await loadInventory();
-  set({ inventory: inv.views, kinds: inv.kinds, refused: inv.refused ?? new Set() });
+  const inv = keepUnread(await loadInventory());
+  set({ inventory: inv.views, kinds: inv.kinds, refused: inv.refused ?? new Set(), unread: inv.unread ?? new Set() });
 }
 
 export const workspace = {

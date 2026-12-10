@@ -17,7 +17,7 @@ import {
   type NosqlInfo,
 } from "@/lib/nosql-api";
 import { AppShell } from "../app-shell";
-import { btn, Connecting, EmptyPanel, ErrorNote, input, Offline, panel, primary, StaleNote, Stats } from "../ui";
+import { btn, Connecting, EmptyPanel, ErrorNote, input, Offline, panel, primary, StaleNote, Stats, AdminsOnly, adminsOnly } from "../ui";
 import {
   DialectBadge,
   Expiry,
@@ -37,7 +37,7 @@ import { usePollLoop } from "@/lib/use-poll-loop";
 function useNosqlList() {
   const [info, setInfo] = useState<NosqlInfo | null>(null);
   const [dbs, setDbs] = useState<NosqlDb[] | null>(null);
-  const [offline, setOffline] = useState(false);
+  const [offline, setOffline] = useState<boolean | "admins">(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -45,8 +45,8 @@ function useNosqlList() {
       setInfo(i);
       setDbs(d);
       setOffline(false);
-    } catch {
-      setOffline(true);
+    } catch (e) {
+      setOffline(adminsOnly(e) ? "admins" : true);
     }
   }, []);
 
@@ -65,7 +65,7 @@ export function NosqlDatabases() {
     <AppShell
       crumb="NoSQL"
       actions={
-        <button onClick={() => setCreating((c) => !c)} disabled={offline || !info} className={primary}>
+        <button onClick={() => setCreating((c) => !c)} disabled={!!offline || !info} className={primary}>
           <Plus className="size-3.5" /> New database
         </button>
       }
@@ -103,7 +103,7 @@ export function NosqlDatabases() {
 
       {offline && dbs !== null && <StaleNote onRetry={() => void refresh()} />}
       {offline && dbs === null ? (
-        <Offline />
+        offline === "admins" ? <AdminsOnly what="NoSQL" /> : <Offline />
       ) : dbs === null || info === null ? (
         <Connecting shape="list" />
       ) : dbs.length === 0 ? (
