@@ -87,6 +87,23 @@ class SealedBoxesTest < Minitest::Test
     assert_equal '{"DATABASE_URL":"postgres://app:hunter2@db/main"}', RollSecrets.open_sealed(FROM_RUST_V2, VECTOR_KEY, v2)
     assert_raises(ArgumentError) { RollSecrets.open_sealed(FROM_RUST_V2, VECTOR_KEY, RollSecrets.seal_context("prj_fzuo337olof3", "sdk-vector", "", "app:web")) }
   end
+
+  # roll-seal-v2-p256: the vector @roll/secrets sealed (sdk/testdata/seal-v2-p256.json) to the P-256
+  # key whose secret is the bytes 1..32.
+  def test_a_p256_box_opens_only_for_its_context_and_key
+    vector = JSON.parse(File.read(File.join(__dir__, "..", "..", "..", "testdata", "seal-v2-p256.json")))
+    key = RollSecrets::Seal.private_key((1..32).to_a.pack("C*"), p256: true)
+    assert_equal vector["public_key"], RollSecrets.public_key(key)
+    context = RollSecrets.seal_context("prj_fzuo337olof3", "sdk-vector", "/api", "app:web")
+    assert_equal vector["values"], JSON.parse(RollSecrets.open_sealed(vector["sealed"], key, context))
+    assert_raises(ArgumentError) { RollSecrets.open_sealed(vector["sealed"], key, RollSecrets.seal_context("prj_fzuo337olof3", "sdk-vector", "", "app:web")) }
+    # +v+ is the curve: the box called v1, or an X25519 key, opens nothing.
+    assert_raises(ArgumentError) { RollSecrets.open_sealed(vector["sealed"].merge("v" => 1), key, context) }
+    assert_raises(ArgumentError) { RollSecrets.open_sealed(vector["sealed"], VECTOR_KEY, context) }
+    mine = RollSecrets.generate_key(p256: true)
+    assert_equal 87, RollSecrets.public_key(mine).length
+    assert_raises(ArgumentError) { RollSecrets.open_sealed(vector["sealed"], mine, context) }
+  end
 end
 
 # Sets ENV for one test and puts it back.

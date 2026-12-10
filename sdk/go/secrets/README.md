@@ -21,7 +21,7 @@ v, err := c.Values(ctx, "production", "")          // v.Values["DATABASE_URL"]
 env, err := c.Export(ctx, "production", "", "dotenv", secrets.Unresolved())
 
 // What a running service gets, sealed to a key only this process holds.
-key, _ := secrets.GenerateKey()
+key, _ := secrets.GenerateKey() // secrets.KeyOptions{P256: true} for a FIPS build of rolld
 v, err = c.ResolveSealed(ctx, "production", "", "app:web", key)
 
 // Reload when the environment changes; each dynamic credential's lease is renewed at two thirds
@@ -80,6 +80,11 @@ c, err = secrets.Login(ctx, api, "idn_…", oidc, secrets.LoginHTTP(h), secrets.
 
 A body cut short is an `*Error` with the code `io` (a read is tried again), one over 16 MiB
 `too_large`.
+
+A sealed resolve's key is X25519 (`roll-seal-v1`) unless `GenerateKey(secrets.KeyOptions{P256: true})`
+makes a P-256 one (`roll-seal-v2-p256`), which a FIPS build of rolld needs (it refuses X25519);
+`Open` opens either box, each only with a key of its curve (docs/secrets.md, "Sealed boxes"). A
+saved P-256 key comes back with `ecdh.P256().NewPrivateKey`.
 
 Tests: `go test -race ./...` here (CI's `sdk-go` job), or without Go installed:
 `docker run --rm -v "$PWD":/src -w /src golang:1.24-bookworm go test -race ./...`.
