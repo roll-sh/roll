@@ -1184,22 +1184,24 @@ impl Control {
         if self.config.pooler.is_none() {
             return Ok(None);
         }
-        // An image with no pooler isn't woken just to say so.
+        // An image with no pooler isn't woken just to say so. A running compute's own port says.
         let ep = self.endpoint_or_404(endpoint_id)?;
-        let image = self.config.image(self.project_or_404(&ep.project_id)?.pg_version);
-        let cached = self.image_pools.lock().unwrap().get(&image).copied();
-        let pools = match cached {
-            Some(p) => Some(p),
-            None => {
-                let p = self.driver.image_pools(&image).await;
-                if let Some(p) = p.filter(|_| image.contains("@sha256:")) {
-                    self.image_pools.lock().unwrap().insert(image.clone(), p);
+        if ep.state != EndpointState::Running {
+            let image = self.config.image(self.project_or_404(&ep.project_id)?.pg_version);
+            let cached = self.image_pools.lock().unwrap().get(&image).copied();
+            let pools = match cached {
+                Some(p) => Some(p),
+                None => {
+                    let p = self.driver.image_pools(&image).await;
+                    if let Some(p) = p.filter(|_| image.contains("@sha256:")) {
+                        self.image_pools.lock().unwrap().insert(image.clone(), p);
+                    }
+                    p
                 }
-                p
+            };
+            if pools == Some(false) {
+                return Ok(None);
             }
-        };
-        if pools == Some(false) {
-            return Ok(None);
         }
         self.ensure_running(endpoint_id).await?;
         let ep = self.endpoint_or_404(endpoint_id)?;

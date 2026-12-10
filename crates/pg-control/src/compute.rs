@@ -704,10 +704,17 @@ impl DockerDriver {
     }
 
     /// `sql` on the compute's pooler's admin console: its socket inside the container, as the
-    /// container's own user (`peer`), the way `wait_ready` reaches Postgres. No credential.
+    /// pooler's own user (`peer`). No credential. Bounded: the reconciler waits on it.
     async fn pooler_admin(&self, endpoint_id: &str, sql: &str) -> anyhow::Result<String> {
         let port = POOLER_PORT.to_string();
-        docker(&["exec", &container_name(endpoint_id), "psql", "-h", "/tmp", "-p", &port, "-U", "postgres", "-d", "pgbouncer", "-qAX", "-F", "\t", "-c", sql]).await
+        let run = docker(&["exec", "-u", self.pooler_user(), &container_name(endpoint_id), "psql", "-h", "/tmp", "-p", &port, "-U", "postgres", "-d", "pgbouncer", "-qAX", "-F", "\t", "-c", sql]);
+        tokio::time::timeout(std::time::Duration::from_secs(10), run).await.context("the pooler's admin console didn't answer within 10 s")?
+    }
+
+    /// Who the pooler runs as: the container's user, or the image's `postgres` when that's root
+    /// (PgBouncer refuses root; roll-start.sh drops to it), whom the console's `peer` line admits.
+    fn pooler_user(&self) -> &str {
+        if self.user.split(':').next() == Some("0") { "postgres" } else { &self.user }
     }
 
     /// A running compute's pooler at a new size ([`crate::Config::pool_settings`]): written to
@@ -715,7 +722,7 @@ impl DockerDriver {
     /// image). Its clients and servers stay.
     pub async fn set_pool_size(&self, endpoint_id: &str, p: crate::config::PoolSettings) -> anyhow::Result<()> {
         let (size, max) = (p.pool_size.to_string(), p.max_db_connections.to_string());
-        docker(&["exec", &container_name(endpoint_id), "roll-pool-size.sh", &size, &max]).await.map(drop)
+        docker(&["exec", "-u", self.pooler_user(), &container_name(endpoint_id), "roll-pool-size.sh", &size, &max]).await.map(drop)
     }
 
     /// Whether a running compute's pooler has work in hand: a server serving a client (a query or
