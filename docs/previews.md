@@ -3682,10 +3682,10 @@ service's: "Notes on every preview", below).
     holds, and its link (below), and the people they're of for the filter. Filters: a person
     (`by`), a page (`path`, exactly), why (`error`, `request`, `rage`, `sample`), a preview or a
     branch, time (`since`, `until`), and what its person did (below); `q` searches the page, the
-    errors' words and the requests' paths (any case). What the list says and searches is kept
-    sealed beside the recording (`log`, `recording::LogSummary`, bound to its row: the errors'
-    words, the counts, the requests' paths, 50 at most, and what its person did), so neither a
-    search nor a filter opens a recording. A page reads at most 500 of the sessions of the
+    errors' words, the requests' paths and the console lines (any case). What the list says and
+    searches is kept sealed beside the recording (`log`, `recording::LogSummary`, bound to its row:
+    the errors' words, the counts, the requests' paths, 50 at most, the console lines' words, and
+    what its person did), so neither a search nor a filter opens a recording. A page reads at most 500 of the sessions of the
     previews it lists (`SESSIONS_SCANNED`, 100 a read, newest first: the previews the caller reads,
     and only `preview`'s or `branch`'s where it names one, in the query itself, `preview_id IN …`)
     and opens a summary only to search or filter it or to list its session: a search or filter
@@ -3695,9 +3695,20 @@ service's: "Notes on every preview", below).
     another preview's session, a grant on one preview could count another's matching sessions by
     its paging, and a quiet preview asked for by `preview` said "No kept session matches" behind
     500 of a busy one's.
+    - **Searching what the console said** (LogRocket's and PostHog's console search): the summary
+      holds a kept session's console lines' words as the recording keeps them, so only ever masked
+      (it's made from the kept recording, after the preview's values are masked in each line and
+      the line is cut to a note's: `recording::session_log`), and a session kept without its masks
+      has none to search. Each line once, the newest kept first (the ones nearest what went wrong),
+      at most 50 (`LOG_CONSOLE`) and 8 KiB (`recording::SUMMARY_CONSOLE_BYTES`; a line is 200
+      characters at most, so about 40 of ordinary length). The summary is sealed in the session's
+      row and its bytes are in the row's `stored`, so they count toward the project's 64 MiB as the
+      recording does. A search still reads only the summaries of the 500 a page scans: no search
+      opens a recording, and a page costs what it did. A session kept before 2026-12-10 has no
+      console lines in its summary, and a search finds it by its page, errors and requests only.
     - **Filtered by what people did** (PostHog's event and sequence filters, LogRocket's
-      "clicked on" and "visited URL"): `did` is one step, and `then` a second that happened after
-      it. A step is `click:<selector>` (clicked the element a flow's selector names, exactly as
+      "clicked on" and "visited URL"): `did` is one step, and `then` one that happened after it;
+      `then` given again is a funnel (below). A step is `click:<selector>` (clicked the element a flow's selector names, exactly as
       the recorder named it), `visit:<path>` (its page was that path, exactly, at some moment),
       `error` (an uncaught error) or `status:<n>` (a request answered `n` or more); `did=visit:/
       checkout&then=error` is "visited /checkout, then errored". Each session's summary holds
@@ -3706,12 +3717,43 @@ service's: "Notes on every preview", below).
       32 selectors, 16 pages and 16 statuses, and past that the half its person did first and the
       half they did last, so a long session's last clicks are filtered on as its first are), made
       from the cleaned, masked recording as it's kept, so "A then B" is the first A at or before
-      the last B. Errors and statuses narrow the
-      rows before any summary is opened: the session's row says how many errors it had and its
-      highest status in the clear (`errors`, `top_status`: numbers, nothing of the page's words).
-      A step roll can't read is a 400 (a selector outside the recorder's grammar, a path not from
-      `/`, a status outside 100–599), as is `then` without `did`. A session kept before summaries
-      had steps still lists, and matches no step.
+      the last B. The first step, when it's an error or a status, narrows the rows before any
+      summary is opened: the session's row says how many errors it had and its highest status in
+      the clear (`errors`, `top_status`: numbers, nothing of the page's words). A later step
+      doesn't, so a funnel's counts are of the same rows at every step. A step roll can't read is
+      a 400 (a selector outside the recorder's grammar, a path not from `/`, a status outside
+      100–599), as is `then` without `did`. A session kept before summaries had steps still lists,
+      and matches no step.
+    - **Funnels** (PostHog's funnels): `did` and up to four `then`s, in order
+      (`?did=visit:/checkout&then=click:%23pay&then=error`), five steps at most
+      (`recording::FUNNEL_STEPS`; 400 past it). Each step is placed at a time the summary proves:
+      the first step at its first time, and each one after at its first time when that's at or
+      after the step before, else at its last time when that is (`recording::reached`). For two
+      steps that's "the first A at or before the last B" exactly. Past two it never counts a
+      session that didn't do its steps in order, but it can miss one: the summary keeps a thing's
+      first and last time, not every time, so one done in between is never seen (B at 0, 3 and
+      10, A at 1, C at 5: A, B, C happened, but B's only times after A the summary knows are 10,
+      after C). Five is PostHog's usual funnel,
+      and keeps the address short and a session's check a few dozen comparisons: past it, the
+      first-and-last summary would miss more than it found. The answer's `funnel` says how many
+      of the sessions the page read (passing every other filter and the search) reached each step,
+      `{read, reached: [n1, …]}`; the list's sessions are those that reached the last. A page
+      that's full ends just before the next match, so each session is counted on one page and a
+      list's pages add up ("Show older sessions" adds them: "of 16 sessions read"). The previews
+      page shows a "Then" picker after each whole step, up to five, and the funnel above the list,
+      each step's count and share.
+    - **Saved filters** (PostHog's saved filters): a project's named filters of its sessions,
+      kept by roll (`GET`, `POST …/projects/{project}/session-filters`, `DELETE …/{filter}`). A
+      saved filter holds only the list's own fields as its address gives them (`by`, `path`,
+      `why`, `preview`, `branch`, `q`, `did`, `then`), checked as the address is, and never a
+      session's data; never its time either (a moment isn't worth keeping: the project's days
+      bound it). Made and deleted by whoever manages the project's previews' rules (roll-access's
+      row: admin on the project, as `PUT …/settings`), listed to whoever reads its previews (read
+      on the project, as its flows are), except one naming a preview the caller doesn't read. A
+      name once a project (409), 1 to 60 characters, at most 50 a project
+      (`store::SAVED_FILTERS`), gone with the project's settings. On the previews page, "Saved
+      filters" applies one in a pick, "Save filter" names the one shown, and × deletes the one
+      applied; someone who can't is told by the server.
     - **A link to a session at a moment** (LogRocket's and PostHog's share-at-timestamp): each
       session has a `link`, roll's dashboard's previews page naming it and its preview
       (`/app/projects/{project}/previews?session=pvs_…&of=pv_…`, whole on rolld's `web_url`); a
@@ -3738,13 +3780,16 @@ service's: "Notes on every preview", below).
   `sessions_hold_their_caps_and_their_days`, `only_note_readers_list_or_watch_sessions`,
   `a_kept_session_carries_its_console_and_waterfall_cleaned_and_capped`,
   `a_projects_sessions_filter_by_what_people_did_without_opening_recordings`,
+  `saved_session_filters_hold_only_a_filter_and_list_what_the_caller_reads`,
   `a_sessions_link_opens_at_its_moment_for_note_readers_only`,
   `a_projects_sessions_list_only_what_the_caller_reads_and_filters`,
   `a_projects_sessions_search_reads_a_bounded_part_a_page`,
   `a_grant_on_one_preview_never_pages_through_anothers_sessions`
   (`visit::tests`, `store::tests`, `rolld/tests/auth.rs`),
   `a_value_past_a_lines_cut_leaves_no_part_of_itself`,
-  `a_long_sessions_last_clicks_are_still_filtered_on` (`recording::tests`),
+  `a_long_sessions_last_clicks_are_still_filtered_on`, `a_funnel_counts_only_steps_done_in_order`,
+  `a_sessions_summary_holds_its_masked_console_lines_within_its_bytes` (`recording::tests`),
+  `saved_session_filters_are_their_projects` (`store::tests`),
   `a_console_or_error_line_never_carries_what_was_typed` (`tests/shot.rs`: the real
   `recorder.js` in Playwright's image), `preview-sessions.test.tsx`,
   `preview-replay.test.tsx`.
@@ -4612,7 +4657,10 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why, carries}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions), and the columns the rule is carried to (`carries`: the foreign keys that reference a key); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
 | `POST /v1/previews/projects/{project}/subset-estimate` | `{resource, rules?}` (`resource`: `postgres:<ref>`, as `subset` names it; `rules`: a draft, shaped as `subset`'s entries, checked as saving them is; without it, the saved rules, else the default) | `{tables: [{table, rows, own, kept, whole, rule}], total, max_rows, of_cap, seconds, deadline_s, over_cap, over_deadline, estimated: true, warnings: string[]}`: what a subset of it would keep, from the parent's statistics alone ("A subset's size before it runs"), the most kept first. `own` is `null` for a `where` the planner couldn't estimate (counted whole, said in `warnings`). 400 for rules the subset would refuse (a table the parent doesn't have, a child with no key to its table) or a saved relation it would (said as the subset says it); 404 for a resource not on the project's canvas; 409 while the parent sleeps (not woken) or isn't read within 20 s. Admin on the project, as saving the rules is (a draft's `where` is SQL the parent's planner reads); a scoped token needs read on the resource too |
 | `GET /v1/previews/projects/{project}/notes?state=&limit=&after=` | | `{notes: ProjectNote[], next}`: the open notes across the project's previews, newest first: `state` `open` (the default) or `unanswered` (nobody but its author has said anything under it); `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectNote = {id, path, selector, note, by, at, replies: [{id, note, by, at, outside?}], crop, crop_as?, crop_own?, work?: {number, url}, outside?, unanswered, preview, title, change, branch, repo, number, github_pr}`: a note as `GET …/{id}/notes` lists it (without `requests` and `recording`; `at` in milliseconds), with its preview's id and title and what it previews (`change`: `null` on a preview of no change, which keeps its notes itself; `branch`: the preview's branch). `outside` on a guest's note, and on every note and reply of a fork's preview. Only the previews the caller reads: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each note its `preview`'s). A preview being deleted has none |
-| `GET /v1/previews/projects/{project}/sessions?by=&path=&why=&preview=&branch=&since=&until=&q=&did=&then=&limit=&after=` | | `{sessions: ProjectSession[], next, people, on, days}`: the kept sessions across the project's previews ("A project's sessions in one list"), newest first; `by` a handle, `path` a page exactly, `why` `error`, `request`, `rage` or `sample` (400 for anything else), `preview` an id, `branch` the previews of a branch, `since`/`until` when it was kept (ms), `q` words in the page, its errors or its requests' paths (any case, 200 characters at most); `did` what its person did (`click:<selector>`, `visit:<path>`, `error`, `status:<n>`: "Filtered by what people did"), `then` another step after it (400 for a step roll can't read, or `then` without `did`); `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectSession = {id, by, service, path, why, ms, size, at, link, outside?, preview, title, change, branch, number, github_pr, error?, errors, requests, console}`: a session as `GET …/{id}/sessions` lists it, with its preview, its first error's words, how many errors, requests and console lines its timeline holds, and its `link` at its first error. `people`: the handles the readable previews' sessions are of (100 at most); `on`, `days`: the project's rule. Only the previews the caller reads, each asked as its notes are: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each session its `preview`'s). `outside` (and `X-Roll-Outside`) on a fork's preview's. `Cache-Control: private, no-store`. MCP: `previews_project_sessions` |
+| `GET /v1/previews/projects/{project}/sessions?by=&path=&why=&preview=&branch=&since=&until=&q=&did=&then=&limit=&after=` | | `{sessions: ProjectSession[], next, people, funnel, on, days}`: the kept sessions across the project's previews ("A project's sessions in one list"), newest first; `by` a handle, `path` a page exactly, `why` `error`, `request`, `rage` or `sample` (400 for anything else), `preview` an id, `branch` the previews of a branch, `since`/`until` when it was kept (ms), `q` words in the page, its errors, its requests' paths or its console lines as kept (masked; any case, 200 characters at most); `did` what its person did (`click:<selector>`, `visit:<path>`, `error`, `status:<n>`: "Filtered by what people did"), `then` another step after it, given up to 4 times for a funnel, each after the one before ("Funnels"; 400 for a step roll can't read, `then` without `did`, or more than 5 steps); `by` 100, `path` 300, `preview` 64 and `branch` 255 characters at most; `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectSession = {id, by, service, path, why, ms, size, at, link, outside?, preview, title, change, branch, number, github_pr, error?, errors, requests, console}`: a session as `GET …/{id}/sessions` lists it, with its preview, its first error's words, how many errors, requests and console lines its timeline holds, and its `link` at its first error. `people`: the handles the readable previews' sessions are of (100 at most); `funnel`: with `did`, `{read, reached: [n…]}`, how many of the sessions the page read reached each step (each session counted on one page), else `null`; `on`, `days`: the project's rule. Only the previews the caller reads, each asked as its notes are: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each session its `preview`'s). `outside` (and `X-Roll-Outside`) on a fork's preview's. `Cache-Control: private, no-store`. MCP: `previews_project_sessions` |
+| `GET /v1/previews/projects/{project}/session-filters` | | `{filters: [{id, name, filter, by, at}]}`: the project's saved filters of its sessions ("Saved filters"), in the order they were made; `filter` the list's own fields (`by`, `path`, `why`, `preview`, `branch`, `q`, `did`, `then`: a list), `by` who made it. Read on the project, as its flows; one whose `preview` the caller doesn't read isn't listed. No MCP tool (the dashboard's; `previews_project_sessions` takes the fields) |
+| `POST /v1/previews/projects/{project}/session-filters` | `{name, filter}` | 201 `{filter}`: one saved; `filter` checked as the list's address is (400 as there, for an unknown field, or for none), `name` one line of 1 to 60 characters; 409 for a name the project has or past 50. Admin on the project, as its rules |
+| `DELETE /v1/previews/projects/{project}/session-filters/{filter}` | | 204; 404 when the project has no such one. Admin on the project |
 | `GET /v1/previews/projects/{project}/usage` | | `{previews, sleeping_usd_month, active_usd_hour, month_to_date_usd, bytes, spent_usd_month, max_usd_month}` |
 | `GET /v1/previews/projects/{project}/bypass` | | `{enabled, created_at, made_by, header}` (never the secret); `made_by`: its maker's handle, `"operator"` for the operator's and for one made before makers were kept, null with none |
 | `POST /v1/previews/projects/{project}/bypass` | | 201 `{enabled, created_at, made_by, header, secret}`: a new secret, shown only here; the old one stops working. It's the caller's (the person signed in, or behind the token): it opens previews only while they still may |
@@ -6102,6 +6150,9 @@ Since then: hundreds of flows. A project's flows hold 200 checkpoints, shared ou
 that go side by side, each engine's beside Chromium's, within a 10-minute stage; a change's push
 replays only the runs whose inputs changed (a service of another repo keeps its result); and flows
 replay in WebKit at a phone's size, where a step on what only a desktop shows fails, saying so.
+And sessions: a search reaches what their console said (its masked words, in the sealed summary
+beside each recording), the list filters by a funnel of up to five steps and says how many of the
+sessions it read reached each, and a project keeps named filters of it.
 
 1. **Flows picked by what a change's code reaches** (Meticulous replays the sessions that cover
    the code a change touched): a change's push replays every flow on a service it rebuilt
@@ -6126,11 +6177,7 @@ replay in WebKit at a phone's size, where a step on what only a desktop shows fa
    font.
 7. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
    without a note.
-8. **Searching sessions' console lines** (LogRocket, PostHog): `q` reaches the page, the errors'
-   words and the requests' paths, not what the console said.
-9. **Funnels of more than two steps, and saved filters** (PostHog): `did` and `then` are two steps,
-   and a filter lives only in its address.
-10. **Requests to other hosts and their timing phases in the waterfall** (LogRocket, a browser's
+8. **Requests to other hosts and their timing phases in the waterfall** (LogRocket, a browser's
    network tab): roll sees only what its proxy answered, as one span each, with no DNS, connect or
    first-byte split.
 
