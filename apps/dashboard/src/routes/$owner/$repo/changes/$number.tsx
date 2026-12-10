@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { Database, ExternalLink, GitMergeConflict, MemoryStick } from "lucide-react";
 import { ChangeChecks } from "@/components/code/ci-runs";
+import { Markdown } from "@/components/code/markdown";
 import { DiffViewer } from "@/components/code/diff";
 import { PreviewEnvironmentView } from "@/components/code/preview-environment";
 import { ReviewStatusView, ReviewTimeline } from "@/components/code/review";
@@ -107,7 +108,7 @@ function ChangeView() {
         <div className="min-w-0 space-y-8">
           {c.body.trim() && (
             <section className="rounded-xl border border-line bg-panel px-6 py-5">
-              <p className="text-[14px] leading-relaxed whitespace-pre-wrap text-muted">{c.body}</p>
+              <Markdown source={c.body} className="text-[14px]" />
             </section>
           )}
           <RepoConversation repo={repoRecord} kind="change" id={c.id} />
