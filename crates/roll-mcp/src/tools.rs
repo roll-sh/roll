@@ -3207,7 +3207,7 @@ mod tests {
         // tool would otherwise send agents after a name that answers "unknown tool".
         // roll code's are another crate's: the ones roll-mcp names are in prompts::FRONTED (rolld's
         // tests hold each to one roll code fronts).
-        let names: Vec<String> = all().iter().map(|t| t.name.to_string()).chain([crate::search::FIND, crate::search::RUN_READ, crate::search::RUN].map(String::from)).chain(crate::prompts::FRONTED.iter().map(|n| n.to_string())).collect();
+        let names: Vec<String> = all().iter().map(|t| t.name.to_string()).chain(std::iter::once(crate::search::FIND).chain(crate::search::RUNS).map(String::from)).chain(crate::prompts::FRONTED.iter().map(|n| n.to_string())).collect();
         let products = ["access", "workspace", "postgres", "redis", "storage", "streams", "tasks", "queues", "nosql", "search", "secrets", "apps", "previews", "roll", "code", "agents"];
         // Words that look like a tool and aren't one: audit event names (Elasticsearch's, and the
         // one roll's control-plane entries go under).

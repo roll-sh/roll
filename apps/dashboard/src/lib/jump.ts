@@ -15,6 +15,8 @@ interface JumpRow {
   label: string;
   /** What it is, on the right: "Project", "Redis · shop", "Action". */
   hint: string;
+  /** Other words it's found by, not shown ("tokens" finds MCP and access). */
+  also?: string;
 }
 /** A place: Enter opens `href`. */
 export interface Place extends JumpRow {
@@ -58,23 +60,33 @@ const ACTIONS: { action: JumpAction; label: string }[] = [
 ];
 
 /** A project's own pages, after its canvas and secrets (project-tabs.tsx; settings is a sheet on the canvas). */
-const PROJECT_PAGES: { label: string; path: string }[] = [
-  { label: "Previews", path: "/previews" },
+const PROJECT_PAGES: { label: string; path: string; also?: string }[] = [
+  { label: "Previews", path: "/previews", also: "flows rules notes sessions" },
   { label: "Logs", path: "/logs" },
   { label: "Metrics", path: "/metrics" },
-  { label: "Members", path: "/members" },
+  { label: "Members", path: "/members", also: "people invite roles" },
   { label: "Settings", path: "?settings=general" },
+  { label: "Notifications", path: "?settings=services", also: "alerts webhooks spend limits drains" },
 ];
 
-const PAGES: { label: string; href: string; kind?: ResourceKind }[] = [
+/** The dashboard's own pages ⌘K opens; `conventions.test.ts` checks every app route is one, or
+ *  says why not. A page with `kind` is listed only where that product runs. */
+export const PAGES: { label: string; href: string; kind?: ResourceKind; also?: string }[] = [
   { label: "Home", href: "/app" },
   { label: "Repositories", href: "/app/code", kind: "repo" },
-  { label: "MCP and access", href: "/app/access" },
-  { label: "New token", href: "/app/access/new" },
+  { label: "MCP and access", href: "/app/access", also: "tokens keys oauth connections" },
+  { label: "New token", href: "/app/access/new", also: "api key" },
   { label: "Approvals", href: "/app/access/approvals" },
   { label: "Audit log", href: "/app/access/audit" },
   { label: "Agents", href: "/app/agents" },
-  { label: "Account", href: "/app/account" },
+  { label: "Account", href: "/app/account", also: "profile passkeys sessions two-factor 2fa security email" },
+  { label: "Billing", href: "/app/settings/billing", also: "plan spend cap invoices payment subscription" },
+  { label: "Invites", href: "/app/invites", also: "invitations join" },
+  { label: "New organisation", href: "/app/orgs/new", also: "org team create" },
+  { label: "People", href: "/app/people", also: "users accounts invite admins" },
+  { label: "Chat identities", href: "/app/chat-link", also: "slack discord chat" },
+  { label: "Connect a machine", href: "/app/agents/connect", also: "computer agent up" },
+  { label: "Shared threads", href: "/app/agents/shares", also: "agents shares" },
   { label: "Services", href: "/app/apps", kind: "service" },
   { label: "Databases", href: "/app/databases", kind: "postgres" },
   { label: "Redis", href: "/app/redis", kind: "redis" },
@@ -82,7 +94,18 @@ const PAGES: { label: string; href: string; kind?: ResourceKind }[] = [
   { label: "Search", href: "/app/search", kind: "search" },
   { label: "Streams", href: "/app/streams", kind: "stream" },
   { label: "Storage", href: "/app/storage", kind: "bucket" },
+  { label: "Storage IAM", href: "/app/storage/-/iam", kind: "bucket", also: "users policies roles" },
+  { label: "Storage accounts", href: "/app/storage/-/accounts", kind: "bucket" },
+  { label: "Storage API", href: "/app/storage/-/api", kind: "bucket", also: "keys endpoint s3" },
   { label: "Queues", href: "/app/queues", kind: "queue" },
+  { label: "Queue list", href: "/app/queues/queues", kind: "queue" },
+  { label: "Queues exchanges", href: "/app/queues/exchanges", kind: "queue" },
+  { label: "Queues connections", href: "/app/queues/connections", kind: "queue" },
+  { label: "Queues vhosts", href: "/app/queues/vhosts", kind: "queue" },
+  { label: "Queues users", href: "/app/queues/users", kind: "queue" },
+  { label: "Queues policies", href: "/app/queues/policies", kind: "queue" },
+  { label: "Queues usage", href: "/app/queues/usage", kind: "queue" },
+  { label: "Migrate to roll queues", href: "/app/queues/migrate", kind: "queue", also: "rabbitmq import" },
   { label: "Tasks", href: "/app/tasks", kind: "tasks" },
 ];
 
@@ -99,7 +122,7 @@ export function jumpTargets(
   envs: Readonly<Record<string, readonly KnownEnv[]>> = {},
 ): Jump[] {
   const out: Jump[] = ACTIONS.map((a) => ({ id: `action:${a.action}`, label: a.label, hint: "Action", action: a.action }));
-  out.push(...PAGES.filter((p) => !p.kind || kinds.has(p.kind)).map((p) => ({ id: `page:${p.href}`, label: p.label, hint: "Page", href: p.href })));
+  out.push(...PAGES.filter((p) => !p.kind || kinds.has(p.kind)).map((p) => ({ id: `page:${p.href}`, label: p.label, hint: "Page", href: p.href, also: p.also })));
   const home = new Map<string, string>();
   const views: Jump[] = [];
   for (const p of projects) {
@@ -108,7 +131,7 @@ export function jumpTargets(
     for (const e of envs[p.id] ?? [])
       views.push({ id: `env:${p.id}:${e.slug}`, label: `${p.name} ${e.name}`, hint: "Project · Secrets", href: `/app/projects/${p.id}/secrets?env=${encodeURIComponent(e.slug)}` });
     for (const v of PROJECT_PAGES)
-      views.push({ id: `project${v.path}:${p.id}`, label: `${p.name} ${v.label.toLowerCase()}`, hint: `Project · ${v.label}`, href: `/app/projects/${p.id}${v.path}` });
+      views.push({ id: `project${v.path}:${p.id}`, label: `${p.name} ${v.label.toLowerCase()}`, hint: `Project · ${v.label}`, href: `/app/projects/${p.id}${v.path}`, also: v.also });
     for (const r of p.resources) home.set(`${r.kind}:${r.ref}`, p.name);
   }
   for (const [key, v] of inventory) {
@@ -138,7 +161,7 @@ export function findJumps(targets: Jump[], query: string, max = 6): Jump[] {
   const q = tokens.join(" ");
   const scored: { j: Jump; score: number; at: number }[] = [];
   targets.forEach((j, at) => {
-    const hay = "bot" in j ? `${j.label} ${j.bot.display_name} ${j.hint}` : `${j.label} ${j.hint}`;
+    const hay = "bot" in j ? `${j.label} ${j.bot.display_name} ${j.hint}` : `${j.label} ${j.hint} ${j.also ?? ""}`;
     if (!tokens.every((t) => wordStart(hay, t) !== -1)) return;
     const label = j.label.toLowerCase();
     const score = label.startsWith(q) ? 0 : tokens.every((t) => wordStart(j.label, t) !== -1) ? 1 : 2;

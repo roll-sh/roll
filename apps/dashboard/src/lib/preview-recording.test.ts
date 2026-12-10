@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { expect, it } from "vitest";
-import { type RecordedNode, type Recording, Stage, policy, shell } from "./preview-recording";
+import { type RecordedNode, type Recording, Stage, fontsNotShown, policy, shell } from "./preview-recording";
 
 const ORIGIN = "https://web-pr7-shop.preview.roll.site";
 const FONT = "data:font/woff2;base64,d09GMgABAAAAAA";
@@ -257,6 +257,57 @@ it("plays the pictures roll served in their place, once they're here", () => {
   expect([...doc.querySelectorAll("style")].some((s) => s.textContent?.includes(`url("${bg}")`))).toBe(true);
   expect(doc.documentElement.outerHTML).not.toContain("text/html");
   expect(policy(ORIGIN)).toBe(`default-src 'none'; script-src 'none'; img-src ${ORIGIN} data:; style-src 'unsafe-inline'; font-src data:; base-uri ${ORIGIN}; form-action 'none'`);
+});
+
+/** A font from the preview's own hosts is a URL in the recording that roll lists, keeps and serves:
+ * the player plays it as a `data:` font in its `@font-face`, so the frame still loads no font. One
+ * it isn't served, one another host's the cleaner left out (`none`) and those the recorder said it
+ * left out are counted as fonts the replay can't show (its text in a fallback font); one played
+ * as `data:` isn't, nor a served font that isn't a font. */
+it("plays the fonts roll served in their faces, and counts those it can't show", () => {
+  const doc = new DOMParser().parseFromString(shell(ORIGIN), "text/html");
+  const api = "https://api-pr7-shop.preview.roll.site";
+  const served = "data:font/woff2;base64,d09GMgABAAAAAA";
+  const sheet = [
+    `@font-face { font-family: Own; src: url("${ORIGIN}/own.woff2") format("woff2"); }`,
+    `@font-face { font-family: Api; src: url("${api}/api.woff2") format("woff2"); }`,
+    `@font-face { font-family: Far; src: none  format("woff2"); }`,
+    `@font-face { font-family: Inline; src: url("${FONT}") format("woff2"); }`,
+  ].join("\n");
+  const recording: Recording = {
+    v: 1,
+    path: "/",
+    at: 0,
+    fonts: [`${ORIGIN}/own.woff2`, `${api}/api.woff2`],
+    events: [
+      {
+        k: "snap",
+        t: 0,
+        w: 1280,
+        h: 800,
+        x: 0,
+        y: 0,
+        nodes: [
+          { i: 1, p: 0, n: "html" },
+          { i: 2, p: 1, n: "head" },
+          { i: 3, p: 2, n: "style", a: { "data-roll-dropped": "2 fonts" } },
+          { i: 4, p: 3, x: sheet },
+          { i: 5, p: 1, n: "body" },
+        ],
+      },
+    ],
+  };
+  const stage = new Stage(doc, recording, ORIGIN);
+  const got = new Map([[`${ORIGIN}/own.woff2`, served], [`${api}/api.woff2`, "data:image/png;base64,iVBORw0KGgo="]]);
+  stage.show(got);
+  stage.seek(0);
+  const css = [...doc.querySelectorAll("style")].map((s) => s.textContent).join("\n");
+  expect(css).toContain(`url("${served}")`);
+  expect(css).not.toContain(`${ORIGIN}/own.woff2`);
+  // Api's isn't a font (left as its URL, which the policy loads nothing from), Far's was left
+  // out, and the recorder said it left out two: four the replay can't show.
+  expect(fontsNotShown(recording, got)).toBe(4);
+  expect(fontsNotShown(recording, new Map([...got, [`${api}/api.woff2`, served]]))).toBe(3);
 });
 
 /** The player's own document in a frame (a browsing context, as the sheet's is): a frame in it has

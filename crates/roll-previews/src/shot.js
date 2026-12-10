@@ -209,8 +209,8 @@ const SEO = `JSON.stringify({
 // pictured (its sign-in and cookies are the pages'), but none of its checks or its phone width
 // are taken, which the screenshot run beside it takes.
 const PAGES_ONLY = process.env.PAGES_ONLY === "1";
-// The most other pages a run takes: 10, or a flows' run's every checkpoint (a project's flows
-// hold 40 in all: roll's `runtime::pages_budget`, which reads as many back).
+// The most other pages a run takes: 10, or a flows' run's every checkpoint (its share of a
+// project's flows, 40 at most: roll's `runtime::pages_budget`, which reads as many back).
 const MAX_PAGES = PAGES_ONLY ? 40 : 10;
 // How long one of them may take: past it (a page whose script never yields, a renderer that
 // stopped answering) it's said as broken and the run goes on to the next.

@@ -4,7 +4,7 @@
  * among a change's checks, and MCP client configs for agents. No React, so they're unit-tested.
  */
 
-import { shellWord } from "./access-api";
+import { shellWord } from "./shell-word";
 import { WEBHOOK_EVENTS, type Check, type OwnerTokenInfo, type Status, type Webhook, type WebhookEvent, type WebhookInput } from "./code-api";
 
 // ── webhooks ──

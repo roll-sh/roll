@@ -213,7 +213,7 @@ export function Databases() {
                 {project.id} · postgres {project.pg_version} · {project.region}
               </span>
               <button
-                className="inline-flex items-center gap-1.5 hover:text-danger"
+                className="inline-flex min-h-6 items-center gap-1.5 hover:text-danger"
                 onClick={async () => {
                   if ((await confirmAction(`Delete ${project.name} and all of its branches? This can't be undone.`))) {
                     run("delete-project", async () => {
