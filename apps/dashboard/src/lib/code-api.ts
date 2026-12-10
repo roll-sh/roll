@@ -2044,7 +2044,10 @@ export function createCodeApi(
     land: (repo: string, body: (WriteChangeset | { changeset: string }) & { ref?: string; bypass?: boolean }) =>
       land(`${rp(repo)}/land`, body),
 
-    changes: (repo: string, state?: ChangeState) => call<Change[]>("GET", `${rp(repo)}/changes${qs({ state })}`),
+    /** Newest first, 200 at most. `state`: one or several, comma-separated; `before`: numbered
+     *  below it (the next page); `q`: the title holds it, any case. */
+    changes: (repo: string, state?: ChangeState | string, page: { before?: number; q?: string } = {}) =>
+      call<Change[]>("GET", `${rp(repo)}/changes${qs({ state, before: page.before, q: page.q || undefined })}`),
     createChange: (repo: string, body: ChangeInput) => call<Change>("POST", `${rp(repo)}/changes`, body),
     /** By per-repo number, or by `chg_…` id (landed events and work items carry ids). */
     change: (repo: string, ref: string | number) =>
