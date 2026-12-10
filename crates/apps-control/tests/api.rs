@@ -37,6 +37,8 @@ struct FakeCode {
     links: Mutex<BTreeMap<String, String>>,
     /// Its other repos: whether each is public, and its files.
     others: Mutex<BTreeMap<String, OtherRepo>>,
+    /// Changes' commits (not on `main`): the files each has over `main`'s.
+    changes: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
 }
 
 /// Whether a repo is public, and its files.
@@ -71,8 +73,9 @@ impl Sources for FakeCode {
         }
         Ok(Revision { sha: rev.to_string(), message: format!("at {rev}") })
     }
-    async fn read_file(&self, _repo: &str, _revision: &str, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
-        Ok(self.files.lock().get(path).map(|v| v.as_bytes().to_vec()))
+    async fn read_file(&self, _repo: &str, revision: &str, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let changed = self.changes.lock().get(revision).and_then(|f| f.get(path).cloned());
+        Ok(changed.or_else(|| self.files.lock().get(path).cloned()).map(String::into_bytes))
     }
     async fn gitlink(&self, repo: &str, _revision: &str, path: &str) -> anyhow::Result<Option<String>> {
         Ok(self.links.lock().get(path).filter(|_| repo == "acme/site").cloned())
@@ -83,7 +86,7 @@ impl Sources for FakeCode {
     async fn public(&self, repo: &str) -> anyhow::Result<bool> {
         Ok(self.others.lock().get(repo).is_some_and(|(p, _)| *p))
     }
-    async fn materialize(&self, repo: &str, _revision: &str, dir: &Path) -> anyhow::Result<()> {
+    async fn materialize(&self, repo: &str, revision: &str, dir: &Path) -> anyhow::Result<()> {
         if repo != "acme/site" {
             let files = self.others.lock().get(repo).map(|(_, f)| f.clone()).ok_or_else(|| anyhow::anyhow!("no repo {repo}"))?;
             for (k, v) in files {
@@ -95,7 +98,9 @@ impl Sources for FakeCode {
         for p in self.links.lock().keys() {
             std::fs::create_dir_all(dir.join(p))?;
         }
-        for (k, v) in self.files.lock().iter() {
+        let mut files = self.files.lock().clone();
+        files.extend(self.changes.lock().get(revision).cloned().unwrap_or_default());
+        for (k, v) in files.iter() {
             let p = dir.join(k);
             std::fs::create_dir_all(p.parent().unwrap())?;
             match v.strip_prefix("symlink:") {
@@ -2470,6 +2475,50 @@ async fn a_preview_environment_deploys_a_revision_and_tears_down() {
     assert_eq!(call(&w.api, "GET", &base, None).await.0, StatusCode::NOT_FOUND);
     let (_, all) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments"), None).await;
     assert_eq!(all.as_array().unwrap().len(), 1, "production stays");
+}
+
+/// A preview's first-deploy command (Heroku review apps' `postdeploy`): once in a pv- environment
+/// after its first deploy goes live, as a job, never on its later deploys or in production; the
+/// default branch's command, never the change's; a failure said on the preview while its
+/// deployment stays live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_previews_seed_runs_once_after_its_first_deploy() {
+    let w = world().await;
+    let seed = |cmd: &str| format!("[app.run]\npreview_seed = \"{cmd}\"\n");
+    w.code.push("a1a1a1a1a1a1", "seed previews", &[("roll.toml", &seed("exit 0"))]);
+    // The change being previewed says otherwise: never what runs.
+    w.code.changes.lock().insert("b2b2b2b2b2b2".into(), [("roll.toml".to_string(), seed("exit 7"))].into());
+    let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    assert_eq!(settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await["status"], "active");
+    let ran = |c: &str| w.fake.commands_made.lock().iter().filter(|(x, _, _)| x == c).count();
+    let pv = format!("/v1/apps/services/{id}/environments/pv-3");
+    assert_eq!(call(&w.api, "PUT", &pv, Some(json!({"ephemeral": true}))).await.0, StatusCode::OK);
+    let (wr, idr) = (&w, &id);
+    let deploy = |path: String| async move {
+        let (st, d) = call(&wr.api, "POST", &format!("{path}/deploys"), Some(json!({"revision": "b2b2b2b2b2b2"}))).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+        let env = path.rsplit('/').next().unwrap().to_string();
+        settled(wr, idr, &env, d["id"].as_str().unwrap()).await
+    };
+    assert_eq!(deploy(pv.clone()).await["status"], "active");
+    let e = get_until(&w.api, &pv, |e| e["preview_seed"]["status"] == "succeeded").await;
+    let job = e["preview_seed"]["job"].as_str().unwrap();
+    assert_eq!(call(&w.api, "GET", &format!("{pv}/jobs/{job}"), None).await.1["command"], "exit 0");
+    // Its second deploy doesn't run it again.
+    assert_eq!(deploy(pv.clone()).await["status"], "active");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!((ran("exit 0"), ran("exit 7")), (1, 0), "once, the default branch's, never production's: {:?}", w.fake.commands_made.lock());
+    assert!(call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await.1.get("preview_seed").is_none());
+    // A seed that fails is said on the preview and in its log; its deployment stays live.
+    w.code.push("c3c3c3c3c3c3", "a failing seed", &[("roll.toml", &seed("exit 3"))]);
+    let pv4 = format!("/v1/apps/services/{id}/environments/pv-4");
+    assert_eq!(call(&w.api, "PUT", &pv4, Some(json!({"ephemeral": true}))).await.0, StatusCode::OK);
+    assert_eq!(deploy(pv4.clone()).await["status"], "active");
+    let e = get_until(&w.api, &pv4, |e| e["preview_seed"]["status"] == "failed").await;
+    assert!(e["preview_seed"]["error"].as_str().unwrap().contains("exit 3"), "{e}");
+    let log = call(&w.api, "GET", &format!("{pv4}/logs"), None).await.1.to_string();
+    assert!(log.contains("preview seed failed"), "{log}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

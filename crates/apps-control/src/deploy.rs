@@ -1624,6 +1624,8 @@ impl Apps {
             None => live.set_share(100),
         }
         let (sid, e, from, to, vh, snap) = (svc.id.clone(), env.name.clone(), env.active.clone(), d.id.clone(), vars_hash.clone(), snapshot.clone());
+        // A preview's first deployment: its seed's record goes with the switch.
+        let seed = (crate::preview_seed::seeds(env) && env.active.is_none()).then(|| crate::preview_seed::seed_key(&svc.id, &env.name, env.created_at));
         let switched: anyhow::Result<()> = async {
             // Epochs only grow on a backend that outlives the process; the in-memory one starts
             // again at 1, and a fence kept in the store would then refuse every later switch.
@@ -1635,7 +1637,7 @@ impl Apps {
             };
             let ready = (!made.is_empty()).then_some(took.as_millis() as i64);
             let ok = self
-                .db(move |s| s.switch_active(&Switch { service: &sid, env: &e, from: from.as_deref(), to: &to, ready_ms: ready, epoch, vars_hash: Some(&vh), snapshot: Some(&snap) }))
+                .db(move |s| s.switch_active(&Switch { service: &sid, env: &e, from: from.as_deref(), to: &to, ready_ms: ready, epoch, vars_hash: Some(&vh), snapshot: Some(&snap), seed: seed.as_deref() }))
                 .await?;
             anyhow::ensure!(ok, "another deploy switched this environment meanwhile");
             // Its tree's edge settings are the environment's gate's now.
@@ -1679,6 +1681,11 @@ impl Apps {
         if matches!(svc.template.as_deref(), Some("mongodb" | "rabbitmq")) {
             let (this, sid, e) = (self.clone(), svc.id.clone(), env.name.clone());
             tokio::spawn(async move { this.template_app_user(&sid, &e).await });
+        }
+        // A preview's seed, now that its first deployment serves ([`crate::preview_seed`]).
+        if seed.is_some() {
+            let (this, sid, e) = (self.clone(), svc.id.clone(), env.name.clone());
+            tokio::spawn(async move { this.preview_seed(&sid, &e).await });
         }
         Ok(())
     }
@@ -2881,6 +2888,8 @@ impl Apps {
                 }
             }
         }
+        // A preview's seed a restart or the last owner left: due ones run, started ones end.
+        self.settle_preview_seeds(service).await;
         // Its environments that follow the project's secrets: watched here now.
         self.watch_secrets_of(service).await;
     }

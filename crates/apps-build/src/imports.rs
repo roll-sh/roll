@@ -519,6 +519,7 @@ pub fn heroku_to_toml(app_json: &str, procfile: Option<&str>) -> Result<(String,
     }
     let base = v["name"].as_str().map(name_of).filter(|n| !n.is_empty());
     let single = procs.len() == 1;
+    let postdeploy = v["scripts"]["postdeploy"].as_str().or(v["scripts"]["postdeploy"]["command"].as_str()).map(str::trim).filter(|c| !c.is_empty());
     // Its buildpacks (`[{"url": "heroku/nodejs"}]`): named in a note. Heroku builds every app with
     // buildpacks, so they aren't a choice to carry over: roll's detection builds faster and smaller,
     // and its error offers `builder = "buildpacks"` when it can't.
@@ -533,6 +534,11 @@ pub fn heroku_to_toml(app_json: &str, procfile: Option<&str>) -> Result<(String,
         }
         if kind == "web" && let Some(r) = &release {
             run_of(t).insert("pre_deploy".into(), Value::String(r.clone()));
+        }
+        // A review app's `postdeploy` (a string, or `{"command": …}`) runs once after its first
+        // deploy: a preview's seed, on the web service (or the only one).
+        if (kind == "web" || single) && let Some(c) = postdeploy {
+            run_of(t).insert("preview_seed".into(), Value::String(c.into()));
         }
         // The release phase runs once before any process type moves: the others go live after
         // web's release.
@@ -563,9 +569,6 @@ pub fn heroku_to_toml(app_json: &str, procfile: Option<&str>) -> Result<(String,
             };
             vars_of(t).insert(k.clone(), val);
         }
-    }
-    if v["scripts"]["postdeploy"].is_string() {
-        out.notes.push("scripts.postdeploy isn't carried over: a pre-deploy command (run.pre_deploy) runs before each deploy goes live".into());
     }
     if let Some(names) = buildpacks {
         let named = if names.is_empty() { String::new() } else { format!(" ({})", names.join(", ")) };
@@ -895,12 +898,14 @@ mod tests {
         assert!(notes.iter().any(|n| n.contains("shop-app: its mount data (10 GB at /data)") && n.contains("Fly's volume don't move")), "{notes:?}");
         let (t, _) = railway_to_toml(r#"{"deploy": {"startCommand": "npm start", "healthcheckPath": "/up", "numReplicas": 2, "preDeployCommand": ["npm run migrate"]}}"#).unwrap();
         assert!(t.contains("pre_deploy = \"npm run migrate\"") && t.contains("min_instances = 2") && t.contains("health_path = \"/up\""), "{t}");
-        let (t, notes) = heroku_to_toml(r#"{"name": "blog", "env": {"SECRET_KEY_BASE": {"generator": "secret"}, "SMTP_HOST": {"description": "your mail server", "required": true}, "RACK_ENV": "production"}, "addons": ["heroku-postgresql:essential-0", "papertrail"]}"#, Some("web: bundle exec puma\nworker: bundle exec sidekiq\nrelease: rails db:migrate\n")).unwrap();
+        let (t, notes) = heroku_to_toml(r#"{"name": "blog", "env": {"SECRET_KEY_BASE": {"generator": "secret"}, "SMTP_HOST": {"description": "your mail server", "required": true}, "RACK_ENV": "production"}, "addons": ["heroku-postgresql:essential-0", "papertrail"], "scripts": {"postdeploy": "rails db:seed"}}"#, Some("web: bundle exec puma\nworker: bundle exec sidekiq\nrelease: rails db:migrate\n")).unwrap();
         let f = crate::project::parse_project(&t).unwrap();
         assert_eq!((f.apps["blog-web"].links.clone(), f.apps["blog-worker"].start.as_deref()), (vec!["db".to_string()], Some("bundle exec sidekiq")), "{t}");
         assert!(t.contains("pre_deploy = \"rails db:migrate\"") && t.contains("ask = ") && notes.iter().any(|n| n.contains("papertrail")), "{t} {notes:?}");
         // The release phase runs once, before any process type moves: the worker after web's.
         assert_eq!(f.apps["blog-worker"].run.as_ref().and_then(|r| r.get("release_after")).and_then(|v| v.as_str()), Some("blog-web"), "{t}");
+        // A review app's postdeploy is the web service's preview seed.
+        assert!(t.matches("preview_seed = \"rails db:seed\"").count() == 1 && f.apps["blog-web"].run.as_ref().is_some_and(|r| r.contains_key("preview_seed")), "{t}");
         // A Procfile alone: a service per process, named by it, the release phase the web one's.
         let (t, notes) = procfile_to_toml("# a comment\nweb: gunicorn app:app\nworker: celery -A app worker\nclock: python clock.py\nrelease: python manage.py migrate\n").unwrap();
         let f = crate::project::parse_project(&t).unwrap();

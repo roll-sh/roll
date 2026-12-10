@@ -918,6 +918,12 @@ pub struct Run {
     /// removed. Two minutes at most; a failure is said, never holding the delete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub teardown: Option<String>,
+    /// Runs once in a preview (`pv-`) environment after its first deploy goes live (Heroku
+    /// review apps' `scripts.postdeploy`, Render's `initialDeployHook`): its data seeded, as a
+    /// job. Always the repo's own command, read from the default branch's head, never the
+    /// change's; a failure is said, never failing the deploy ([`crate::Apps::preview_seed`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_seed: Option<String>,
     /// Another service of the project (by name) this one goes live after (Heroku's release
     /// phase across process types): a deploy made for the same push as one of the leader's
     /// waits at `ready` until the leader's has passed its pre-deploy and gone live.
@@ -1791,6 +1797,7 @@ impl Default for Run {
             start: None,
             pre_deploy: None,
             teardown: None,
+            preview_seed: None,
             release_after: None,
             release_wait_s: None,
             schedule: None,
@@ -2226,6 +2233,9 @@ impl Run {
         if self.teardown.as_ref().is_some_and(|c| c.trim().is_empty() || c.len() > 2000 || c.contains('\0')) {
             return bad("teardown is a command of at most 2000 characters");
         }
+        if self.preview_seed.as_ref().is_some_and(|c| c.trim().is_empty() || c.len() > 2000 || c.contains('\0')) {
+            return bad("preview_seed is a command of at most 2000 characters");
+        }
         if let Some(n) = &self.release_after
             && check_name("release_after", n).is_err()
         {
@@ -2583,6 +2593,10 @@ pub struct Environment {
     pub checks: Vec<Check>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub check_states: Vec<CheckState>,
+    /// A preview's first-deploy command (`run.preview_seed`): where it is, and why it failed
+    /// when it did. None: not a preview, or nothing to run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_seed: Option<crate::preview_seed::PreviewSeed>,
     /// Its heartbeats ([]: none; their tokens never), and how each stands.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub heartbeats: Vec<Heartbeat>,
