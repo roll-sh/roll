@@ -924,25 +924,29 @@ state and filtered here, so past 200 an older open one wasn't in Open while the 
 Each tab asks for its own states now (Open: open, queued and in conflict). Open's count is the
 repo's own, and a tab that fills a page says it shows the newest 200.
 
+## Pull requests page and search (#2329)
+
+roll code's changes list takes several states (`open,queued,conflict`), `before=<number>`, a
+title search `q` (any case; `%` and `_` as themselves) and `limit`, and code MCP's `list_changes`
+passes them on. The repo's Pull requests page asks once per tab and has Older and a title search.
+Gate: code-control's api, mcp, coverage_map and contract tests and clippy. The full
+`pnpm test:code` in a fresh target hit the 50 GB disk guard. Not driven: the e2e rolld predates it.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Pull requests page and search, in roll code.** #2323 asks per state, but a tab still shows
-   at most its newest 200, with no older page and no title search. Add `before=<number>` and
-   `q` to `GET …/changes` (docs/code/http-api.md, and code MCP's `list_changes` arguments), then
-   Older and a search box. It needs a Rust build: waiting for 70 GB free (67 at 12:20).
-2. **Review requests reach the reviewer.** Nobody is told a pull request waits on their review
+1. **Review requests reach the reviewer.** Nobody is told a pull request waits on their review
    until they open the repo. This needs a by-reviewer route in roll code, then a pill on Home.
-3. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-4. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-5. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
