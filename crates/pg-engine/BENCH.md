@@ -5121,6 +5121,40 @@ TPC-H SF1, the 22 (lane C, b111 / n114 / n114 / b111, hashes equal): 65.168 -> 6
 within ±0.1% but none/point_cold (-4.7%, its b111 passes spread 7.1%). TPC-B, 32 clients (n112):
 310,690 / 306,457 -> 310,050 / 305,281 user instructions a transaction.
 
+## The vendored skiplist through `NodeRef`: lsm-states and TPC-B (2026-12-10, agent 352)
+
+HANDOFF "The vendored skiplist reaches its nodes through `NodeRef`, as upstream's master does" has what
+changed. Plain dist builds (`tools/dist.sh`) on origin `5fc5e821c1`: **b118** = origin, **n118** = this
+candidate's code (`970c809988`; the quick-check line, which isn't built, came after). Lane A, B / N / N / B.
+
+lsm-states (oltp, scale 10, user instructions a statement; states a and b):
+
+| state | cell | b118 | n118 | |
+|---|---|---:|---:|---:|
+| a | point | 32,872 / 32,804 | 32,789 / 33,054 | +0.25% |
+| a | point_simple | 39,643 / 39,069 | 39,282 / 38,994 | -0.55% |
+| a | range100 | 265,286 / 264,591 | 264,921 / 265,074 | +0.02% |
+| a | range1k | 1,664,715 / 1,665,233 | 1,664,751 / 1,664,953 | -0.01% |
+| b | point | 33,032 / 33,338 | 33,000 / 33,376 | +0.01% |
+| b | point_simple | 39,384 / 39,104 | 39,325 / 39,632 | +0.60% |
+| b | range100 | 267,453 / 267,379 | 267,485 / 267,471 | +0.02% |
+| b | range1k | 1,668,491 / 1,668,394 | 1,668,368 / 1,669,016 | +0.01% |
+
+TPC-B (`pgbench -M prepared`, scale 32, 32 clients, `-c enable_seqscan=off`, 160,000 warmed + 480,000
+counted; user instructions a transaction counted exactly per thread, `commit_grouped`'s share from an LBR
+call graph of the same run, inclusive). Foreign load 5.3-5.8 cores:
+
+| run | a transaction | `commit_grouped` |
+|---|---:|---:|
+| b118 | 311,438 | 25,413 (8.16%) |
+| n118 | 303,767 | 26,519 (8.73%) |
+| n118 | 309,917 | 25,103 (8.10%) |
+| b118 | 315,530 | 26,000 (8.24%) |
+
+No regression. Both n118 runs lie below origin's (a transaction -2.1% on the means, each arm's two runs
+1.3-2.0% apart), and `commit_grouped`'s ranges overlap. This candidate is a soundness change: it changes
+how base.rs reaches nodes, not what the commit path does, so no win is claimed for it.
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds

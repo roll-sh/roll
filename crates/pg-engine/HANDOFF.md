@@ -28733,6 +28733,54 @@ decides HOT by the datums' bytes; routed to agent 351).
 **Checks** (on the code commit): the golden and the isolation spec against 18.6, the lib tests,
 quick-check with `QC_CHECKED=1`, crash-binary. Agents 356 and 362 told the scan.rs lines first.
 
+## The vendored skiplist reaches its nodes through `NodeRef`, as upstream's master does (agent 352)
+
+cand/a352-23 left one kind of UB that miri under tree borrows reports in the vendored crossbeam-skiplist:
+a node freed through a pointer made from a `&Node` (`Node::decrement`'s and `decrement_with_pin`'s
+deferred `Self::finalize(self)`, 0.1.3's own lines, 7 tests). Upstream's master fixed it in
+`b8c88aa57de3` ("skiplist: Fix stacked borrows violations"): nodes are reached through `NodeRef` (a
+`NonNull` wrapper) and towers through `TowerRef` throughout. cand/a352-26.
+
+**What changed** (`vendor/crossbeam-skiplist`, `tools/quick-check.sh`).
+
+- `src/base.rs`: `b8c88aa57de3`'s diff applied to the vendored base.rs, 50 of its 54 hunks as they are,
+  the other 4 merged by hand:
+  - the drop is now upstream's `81ff7fe69e8c` (#1344) line for line, in `NodeRef`s, where cand/a352-23
+    had ported it onto 0.1.3's raw pointers;
+  - `RefRange::next`'s and `next_back`'s bounds read the key through `as_ref()`;
+  - `RefEntry::key` and `value` keep 0.1.3's signatures (`&K`, `&V`);
+  - `mark_removed` and #1217's release lines call `NodeRef`'s `mark_tower` and `decrement`.
+- `ROLL.md` lists the three upstream commits, the four hand-merged hunks, and miri's results.
+- `tools/quick-check.sh` counts a change under `vendor/crossbeam-skiplist/` as an engine change, and
+  runs the store's tests and the lib's for it. Before, such a change (cand/a352-21, cand/a352-23,
+  this one) passed the agent-side quick-check with "none in crates/pg-engine: nothing to check": no
+  tests, no checked build. The train runs every stage on the whole tree, so those candidates did get
+  the checked build and the tests there; only the agent-side quick-check skipped them.
+  `vendor/kafka-protocol` isn't the engine's and stays out.
+
+No crossbeam-epoch change: the workspace keeps epoch 0.9.21 from crates.io.
+
+**Miri** (nightly 2026-12-08, every test alone, from a copy, epoch 0.9.21; 2026-12-09):
+
+| copy | tree borrows: tests with UB |
+|---|---:|
+| 0.1.3 unmodified | 59 |
+| origin (cand/a352-21 and cand/a352-23) | 7 |
+| this candidate | 0 |
+
+Stacked borrows still stops every test inside crossbeam-epoch (`internal.rs:567`, `&*local_ptr` in
+`Local::element_of`) before the list runs. That's fixed in upstream's `02fb08a6c608`, which no
+released epoch has yet. Logs: `~/.cache/a352/miri5/` (agent 352's machine).
+
+**Measured** (BENCH "The vendored skiplist through `NodeRef`"): no regression, and no win claimed.
+lsm-states' oltp cells are within ±0.6% of origin. A TPC-B transaction at 32 clients took 303.8k /
+309.9k user instructions against origin's 311.4k / 315.5k, and `commit_grouped` 25.1k-26.5k against
+25.4k-26.0k.
+
+**Checks** (on the code commit): the crate's own tests (base, map, set, roll: 79), the lib tests,
+quick-check with `QC_CHECKED=1` (with this candidate's quick-check line, so the store's tests and the
+checked build ran), crash-binary.
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
