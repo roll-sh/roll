@@ -55,6 +55,7 @@ export function Board({
   onSelect,
   onMove,
   onAddAt,
+  locked = false,
   render,
   children,
 }: {
@@ -80,6 +81,8 @@ export function Board({
   onMove: (card: Card, x: number, y: number) => void;
   /** Something new was asked for at a spot: `at` on the canvas, `screen` within the board. */
   onAddAt?: (at: Point, screen: Point) => void;
+  /** Cards are opened, never dragged (a role that can't arrange the canvas). */
+  locked?: boolean;
   /** A card's body. */
   render: (card: Card, selected: boolean) => ReactNode;
   /** Drawn with the cards, at canvas positions (the previews overlay). */
@@ -359,6 +362,7 @@ export function Board({
           {cards.map((c) => (
             <Node
               key={c.key}
+              fixed={locked}
               card={c}
               selected={selected === c.key}
               onSelect={() => onSelect(c.key)}
@@ -420,8 +424,11 @@ function Node({
   onFocus,
   scale,
   flow = false,
+  fixed = false,
   children,
 }: {
+  /** Opened with a press, never dragged. */
+  fixed?: boolean;
   card: Card;
   selected: boolean;
   onSelect: () => void;
@@ -438,7 +445,7 @@ function Node({
   const el = useRef<HTMLDivElement>(null);
   const ghost = card.type === "ghost";
   // In the phone's list a card is tapped, never dragged (the finger scrolls the list); a sketch is only ever clicked.
-  const still = flow || ghost;
+  const still = flow || ghost || fixed;
 
   const down = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (still) return;
@@ -491,7 +498,7 @@ function Node({
       role={ghost ? "button" : "group"}
       aria-label={name}
       aria-current={selected || undefined}
-      className={`group rise rounded-xl outline-none select-none focus-visible:ring-2 focus-visible:ring-accent/60 ${flow ? "relative w-full cursor-pointer" : ghost ? "absolute cursor-pointer" : "absolute cursor-grab touch-none data-[dragging]:z-10 data-[dragging]:cursor-grabbing"}`}
+      className={`group rise rounded-xl outline-none select-none focus-visible:ring-2 focus-visible:ring-accent/60 ${flow ? "relative w-full cursor-pointer" : ghost || fixed ? "absolute cursor-pointer" : "absolute cursor-grab touch-none data-[dragging]:z-10 data-[dragging]:cursor-grabbing"}`}
       style={flow ? { minHeight: CARD_H } : { left: card.x, top: card.y, width: CARD_W, height: CARD_H }}
     >
       {children}

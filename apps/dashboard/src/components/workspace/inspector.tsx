@@ -225,7 +225,7 @@ export function ResourceSheet({
   /** Opens one of them. */
   onOpen?: (v: ResourceView) => void;
   onClose: () => void;
-  onRemove: () => void;
+  onRemove?: () => void;
 }) {
   const month = monthOf(new Date());
   // What the figures already say isn't said again under them.

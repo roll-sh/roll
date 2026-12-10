@@ -355,6 +355,9 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     only();
     setNewService({ ...at, preset: repo ? { repo: plus.view.ref } : { links: [plus.key] } });
   };
+  // Who arranges the canvas (places, moves, removes; adds): the project's admins and owners, and
+  // the operator. A viewer or developer reads it (roll-auth's roles), so nothing here offers a write.
+  const arranges = manages(project.role);
   const addMcp = manages(project.role)
     ? () => {
         const at = next();
@@ -528,12 +531,14 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             setAdding(null);
             setConnecting(null);
           }}
+          locked={!arranges}
           onMove={(c, x, y) => {
+            if (!arranges) return;
             if (c.type === "secrets") placeSecrets({ x, y, pinned: true });
             else if (c.type === "staged") workspace.updateStaged(project.id, c.key, { x, y });
             else if (c.type === "placed") workspace.place(project.id, c.view.kind, c.view.ref, x, y).catch(fail);
           }}
-          onAddAt={(at, screen) => {
+          onAddAt={!arranges ? undefined : (at, screen) => {
             closeSheets();
             setConnecting(null);
             setAdding({ at, screen });
@@ -630,7 +635,12 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
               <Pop open={canvas && !!adding?.screen} at={adding?.screen} onClose={close}>
                 {list}
               </Pop>
-              {canvas && (
+              {canvas && !arranges && (
+                <p className="pointer-events-none absolute right-6 bottom-4 z-10 max-w-[calc(100%-3rem)] rounded-full border border-line-2 bg-panel/90 px-3 py-1.5 text-[12px] text-muted">
+                  View only: your role here is {project.role}. Its admins arrange the canvas.
+                </p>
+              )}
+              {canvas && arranges && (
                 <Dock
                   left={(agentsOpen && !narrow ? 272 : 0) + (narrow ? 12 : 176)}
                   right={narrow ? 12 : Math.max(176, covered)}
@@ -730,10 +740,14 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
               links={joined}
               onOpen={(v) => setSelected(resourceKey(v))}
               onClose={() => setSelected(null)}
-              onRemove={() => {
-                setSelected(null);
-                workspace.unplace(project.id, current.view.kind, current.view.ref).catch(fail);
-              }}
+              onRemove={
+                arranges
+                  ? () => {
+                      setSelected(null);
+                      workspace.unplace(project.id, current.view.kind, current.view.ref).catch(fail);
+                    }
+                  : undefined
+              }
             />
           ) : current?.type === "staged" ? (
             <StagedSheet

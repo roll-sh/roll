@@ -12,7 +12,7 @@ export const moreClass = "grid size-6 place-items-center rounded-md text-muted h
  * (project-page.tsx's `ON_DEMAND`): Base UI's menu isn't in the canvas's first load, and a sheet
  * only shows after a card is picked.
  */
-export function ResourceMenu({ view, onRemove }: { view: ResourceView; onRemove: () => void }) {
+export function ResourceMenu({ view, onRemove }: { view: ResourceView; onRemove?: () => void }) {
   const ws = useWorkspace();
   const session = useSession();
   const shortcuts = useShortcuts();
@@ -34,12 +34,14 @@ export function ResourceMenu({ view, onRemove }: { view: ResourceView; onRemove:
             </span>
           </MenuItem>
         )}
-        <MenuItem onClick={onRemove}>
-          <span className="leading-tight">
-            Remove from project
-            <span className="block text-[11px] text-subtle">The {KIND_LABEL[view.kind].toLowerCase()} itself stays</span>
-          </span>
-        </MenuItem>
+        {onRemove && (
+          <MenuItem onClick={onRemove}>
+            <span className="leading-tight">
+              Remove from project
+              <span className="block text-[11px] text-subtle">The {KIND_LABEL[view.kind].toLowerCase()} itself stays</span>
+            </span>
+          </MenuItem>
+        )}
       </MenuPopup>
     </Menu>
   );
