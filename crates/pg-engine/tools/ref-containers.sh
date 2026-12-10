@@ -43,9 +43,14 @@ if [ ! -f "$D/pgr/src-repo/src/bin/pg_dump/t/002_pg_dump.pl" ]; then
 fi
 U=$(id -u):$(id -g)
 have() { docker inspect -f '{{.Name}}' "$1" >/dev/null 2>&1; }
-# A helper made for another directory mounts the wrong one: make it again.
+# A helper made for another directory mounts the wrong one: make it again. So is one made without
+# an init process: its PID 1 is `sleep`, which reaps nothing, and every `docker exec ... timeout ...
+# psql` left a zombie in it (10,603 in one such container after five days).
 for c in "$P-psql" "$P-dclient"; do
   if have "$c" && ! docker inspect -f '{{range .Mounts}}{{.Source}} {{end}}' "$c" | grep -q "$D/pgr "; then
+    docker rm -f -v "$c" >/dev/null
+  fi
+  if have "$c" && [ "$(docker inspect -f '{{.HostConfig.Init}}' "$c")" != true ]; then
     docker rm -f -v "$c" >/dev/null
   fi
 done
@@ -59,9 +64,9 @@ have "$P-rref" || docker run -d --name "$P-rref" -e POSTGRES_PASSWORD=pw \
 have "$P-iref" || docker run -d --name "$P-iref" --network host -e POSTGRES_PASSWORD=pw \
   -e POSTGRES_INITDB_ARGS="--locale=C --encoding=UTF8" "$IMG" \
   -c port="$IREF" -c listen_addresses=127.0.0.1 -c max_prepared_transactions=5 >/dev/null
-have "$P-psql" || docker run -d --name "$P-psql" --network host --user "$U" -v "$D/pgr:$D/pgr" \
+have "$P-psql" || docker run -d --init --name "$P-psql" --network host --user "$U" -v "$D/pgr:$D/pgr" \
   --entrypoint sleep "$IMG" infinity >/dev/null
-have "$P-dclient" || docker run -d --name "$P-dclient" --network host --user "$U" \
+have "$P-dclient" || docker run -d --init --name "$P-dclient" --network host --user "$U" \
   -v "$D/pgdump:$D/pgdump" -v "$D/pgr:$D/pgr" --entrypoint sleep "$IMG" infinity >/dev/null
 # The idle timer stops containers quiet for 3 hours.
 docker start $names >/dev/null
