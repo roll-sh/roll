@@ -9,6 +9,7 @@ import { ago as since } from "@/lib/time";
 export { Connecting } from "./loading";
 import { copyPlain } from "@/lib/clipboard";
 import { useUnreachableSince } from "@/lib/reach";
+import { useLeaveGuard } from "@/lib/drafts";
 
 /** Shared building blocks of the dashboard pages (Postgres, Redis). */
 
@@ -285,6 +286,8 @@ export function Stats({
  * Reset and Save on the right. `invalid`: there are changes, but one of them can't be saved yet.
  */
 export function SaveBar({ dirty, busy, onReset, invalid = false, label = "Save" }: { dirty: boolean; busy: boolean; onReset: () => void; invalid?: boolean; label?: string }) {
+  // Unsaved changes ask before the tab closes.
+  useLeaveGuard(dirty);
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
       <span className="text-[12px] text-subtle">{dirty ? "Unsaved changes" : "Up to date"}</span>

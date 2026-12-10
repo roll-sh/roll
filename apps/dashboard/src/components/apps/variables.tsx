@@ -10,6 +10,7 @@ import type { RefCatalog } from "@/lib/var-refs";
 import { RefInput } from "./ref-input";
 import { message, SureButton, type Runner } from "./shared";
 import { LINKABLE } from "@/lib/linkable";
+import { useDraft, useLeaveGuard } from "@/lib/drafts";
 
 const SOURCE_LABEL: Record<VariableSource, string> = { service: "service", secret: "secret", link: "link", roll: "roll", reference: "reference" };
 const SOURCE_TONE: Record<VariableSource, string> = {
@@ -70,10 +71,12 @@ export function VariablesTab({
   }, [wanted, project, service, env.name]); // eslint-disable-line react-hooks/exhaustive-deps
   const [values, setValues] = useState<Record<string, string> | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [edits, setEdits] = useState<Record<string, string>>({});
-  const [removed, setRemoved] = useState<Set<string>>(new Set());
+  // What's staged and not saved outlives a tab or environment switch (lib/drafts.ts).
+  const draft = `variables:${service}:${env.name}`;
+  const [edits, setEdits] = useDraft<Record<string, string>>(`${draft}:edits`, () => ({}));
+  const [removed, setRemoved] = useDraft<Set<string>>(`${draft}:removed`, () => new Set());
   // Existing variables to seal at Save: for good, so staged until then.
-  const [sealing, setSealing] = useState<Set<string>>(new Set());
+  const [sealing, setSealing] = useDraft<Set<string>>(`${draft}:sealing`, () => new Set());
   // A variable being kept as a file (or put back): its name and the path typed.
   const [filing, setFiling] = useState<{ name: string; path: string } | null>(null);
   const keepAsFile = async (name: string, path: string | null) => {
@@ -88,9 +91,9 @@ export function VariablesTab({
     const v = await runner.run("runtime", () => appsApi.setVariables(service, env.name, { runtime_only: { [name]: on } }));
     if (v) setVars(v);
   };
-  const [added, setAdded] = useState<Edit[]>([]);
-  const [pasting, setPasting] = useState(false);
-  const [pasted, setPasted] = useState("");
+  const [added, setAdded] = useDraft<Edit[]>(`${draft}:added`, () => []);
+  const [pasting, setPasting] = useDraft(`${draft}:pasting`, () => false);
+  const [pasted, setPasted] = useDraft(`${draft}:pasted`, () => "");
   const parsed = useMemo(() => parseEnv(pasted), [pasted]);
   // Railway's raw editor: the environment's own variables as one `.env` text, saved as the
   // difference (a line gone is unset). Sealed ones aren't in it and stay.
@@ -207,6 +210,7 @@ export function VariablesTab({
   const badNew = added.filter((a) => a.name && !VARIABLE_NAME.test(a.name)).length > 0;
   const toSeal = [...[...sealing].filter((n) => !removed.has(n)), ...added.filter((a) => a.name && a.seal).map((a) => a.name)];
   const dirty = Object.keys(edits).length > 0 || removed.size > 0 || added.some((a) => a.name) || sealing.size > 0;
+  useLeaveGuard(dirty || pasted.trim() !== "");
   const discard = () => {
     setEdits({});
     setRemoved(new Set());
