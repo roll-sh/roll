@@ -612,7 +612,7 @@ mod tests {
             { "k": "input", "t": 1100, "sel": "[aria-label=\"secret\"]", "pw": 1 },
             { "k": "click", "t": 2000, "x": 1, "y": 1, "sel": "#after-the-password" },
         ] });
-        let json = crate::recording::clean(rec.to_string().as_bytes(), None, false).unwrap();
+        let json = crate::recording::clean(rec.to_string().as_bytes(), None, &[], false).unwrap();
         let d = super::derive(&json).unwrap();
         assert_eq!(d.steps, vec![super::FlowStep::Click("#user".into()), super::FlowStep::Shot]);
         assert!(d.said.iter().any(|s| s.contains("a password field")), "{:?}", d.said);
