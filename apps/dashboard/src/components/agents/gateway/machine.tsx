@@ -140,12 +140,13 @@ export function GatewayEndpointItem({ machine, endpoint: e, providerName }: { ma
 
 /**
  * The new-sandbox dialog: new sandboxes join the gateway as they first connect (`new_sandboxes`).
- * Sandboxes roll hosts elsewhere (`backend` isn't `docker`) can't reach it, and never join.
+ * Sandboxes roll hosts elsewhere (not `local`: not in this server's own Docker) can't reach it,
+ * and never join.
  */
-export function NewSandboxGatewayNotice({ backend }: { backend: string }) {
+export function NewSandboxGatewayNotice({ local }: { local: boolean }) {
   const g = useGatewayPlan();
   if (!g.plan?.new_sandboxes) return null;
-  if (backend !== "docker")
+  if (!local)
     return <p className="text-[11.5px] text-subtle">Sandboxes roll hosts can&apos;t reach your gateway on {g.host?.name ?? "your computer"}: this one uses its own keys or login.</p>;
   return (
     <GatewayNotice host={g.host?.name ?? "your gateway's computer"} who={{ kind: "sandboxes" }} fallback={!!g.plan.fallback}>

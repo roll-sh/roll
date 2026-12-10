@@ -14,8 +14,9 @@ import {
   type RedisSettings,
 } from "@/lib/redis-api";
 import { AppShell } from "../app-shell";
-import { btn, Connecting, EmptyPanel, ErrorNote, input, Meter, Offline, panel, primary, Stats } from "../ui";
+import { btn, Connecting, EmptyPanel, ErrorNote, input, Meter, Offline, panel, primary, StaleNote, Stats } from "../ui";
 import { POLL_MS, RedisStateDot, SettingsFields, stateLabel, useAction } from "./shared";
+import { usePollLoop } from "@/lib/use-poll-loop";
 
 /** Poll the control plane: Redis info and every database. */
 function useRedisList() {
@@ -34,19 +35,7 @@ function useRedisList() {
     }
   }, []);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
+  usePollLoop(refresh, POLL_MS);
 
   return { info, dbs, offline, refresh };
 }
@@ -91,12 +80,13 @@ export function RedisDatabases() {
             const db = await run("create", () => redisApi.create(name, settings));
             if (db) {
               setCreating(false);
-              navigate({ href: `/app/redis/${db.id}` });
+              navigate({ href: `/dashboard/redis/${db.id}` });
             }
           }}
         />
       )}
 
+      {offline && dbs !== null && <StaleNote onRetry={() => void refresh()} />}
       {offline && dbs === null ? (
         <Offline />
       ) : dbs === null || info === null ? (
@@ -172,7 +162,7 @@ function DatabaseList({
           return (
             <li key={d.id} className="rise group relative border-b border-line last:border-0">
               <Link
-                href={`/app/redis/${d.id}`}
+                href={`/dashboard/redis/${d.id}`}
                 className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 px-5 py-3.5 transition hover:bg-panel-2/60 md:grid-cols-[auto_minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,0.8fr)_auto]"
               >
                 <RedisStateDot state={st.state} />

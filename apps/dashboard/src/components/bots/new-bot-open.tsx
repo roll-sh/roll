@@ -1,7 +1,7 @@
 import { Suspense, useEffect, useState, useSyncExternalStore } from "react";
 import { onDemand, useWarm } from "../on-demand";
 
-// Whether "New bot" is open, from anywhere (the sidebar's +, ⌘K, a link to /app/bots/new), and for
+// Whether "New bot" is open, from anywhere (the sidebar's +, ⌘K, a link to /dashboard/bots/new), and for
 // which owner. Kept apart from the dialog, whose code loads when it first opens or once the page
 // is idle (components/on-demand.ts).
 let open: { owner?: string } | null = null;

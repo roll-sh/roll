@@ -35,7 +35,8 @@ import { MissingProject } from "./missing-project";
 import { DeployChanges, stagedChanges } from "./deploy-changes";
 import { PreviewsOverlay } from "./previews-overlay";
 import { rememberEnvs } from "@/lib/known-envs";
-import { useFollowScope } from "@/lib/org-scope";
+import { useFollowScope, useOrgs } from "@/lib/org-scope";
+import { LivesIn, PinButton } from "./shortcuts";
 
 // Opened from a click, never on the first paint: each brings a product's admin (roll MCP's upstream
 // review and the access client, apps' project panels and domains), loaded when asked for.
@@ -106,7 +107,7 @@ function useSecretsSummary(project: string) {
 }
 
 /**
- * `/app/projects/$id`: the project's resources on a canvas, or (`children`, the route's
+ * `/dashboard/projects/$id`: the project's resources on a canvas, or (`children`, the route's
  * outlet) another of its views under the same header.
  */
 
@@ -114,7 +115,7 @@ export function ProjectPage({ id, tab = "canvas", children }: { id: string; tab?
   const ws = useWorkspace();
   const project = ws.projects.find((p) => p.id === id);
   if (!project && ws.status === "loading") return <ProjectLoading />;
-  if (!project) return <MissingProject crumb="Project" to={(id) => `/app/projects/${id}`} />;
+  if (!project) return <MissingProject crumb="Project" to={(id) => `/dashboard/projects/${id}`} />;
   return (
     <Project key={project.id} ws={ws} project={project} tab={tab}>
       {children}
@@ -126,6 +127,9 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
   const navigate = useNavigate();
   // An org's project is that org's context: the sidebar follows it there, and back on one of yours.
   useFollowScope(project.owner || null);
+  // Where it really lives, named beside it; a person may pin it to their own view.
+  const orgs = useOrgs();
+  const owningOrg = project.owner?.startsWith("org_") ? orgs.orgs.find((o) => o.id === project.owner) : undefined;
   // The tab says which project, and which of its pages ("Previews · shop").
   useTitle(tab === "canvas" ? project.name : `${{ previews: "Previews", logs: "Logs", metrics: "Metrics", members: "Members" }[tab]} · ${project.name}`);
   const [selected, setSelected] = useState<string | null>(null);
@@ -437,6 +441,12 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
       crumbOnPhone
       crumb={
         <button onClick={() => setSettings(true)} className="min-h-6 flex min-w-0 items-center gap-2 rounded-md py-0.5 pr-1.5 pl-0.5 transition-colors hover:bg-fg/[0.05]" title="Project settings">
+          {owningOrg && (
+            <span className="flex shrink-0 items-center gap-1.5 text-muted">
+              <LivesIn org={owningOrg} />
+              <span aria-hidden className="text-line-3">/</span>
+            </span>
+          )}
           <ProjectIcon project={project} className="size-5" />
           <span title={project.name} className="truncate">{project.name}</span>
           {project.description && <span title={project.description} className="truncate font-normal text-subtle max-lg:hidden">{project.description}</span>}
@@ -480,6 +490,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             <span className="max-md:hidden">Agents</span>
             <AgentsWorking repos={repos} />
           </button>
+          {owningOrg && <PinButton kind="project" refId={project.id} compact />}
           <button onClick={() => setSettings(true)} aria-label="Project settings" title="Project settings" className="grid size-7 place-items-center rounded-md text-muted hover:bg-fg/[0.05] hover:text-fg">
             <Settings className="size-4" />
           </button>

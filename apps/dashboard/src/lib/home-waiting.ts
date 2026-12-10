@@ -41,10 +41,10 @@ export function pills(p: WorkspaceProject, w: Waiting): Attention[] {
       tone: "danger",
       text: open.length === 1 ? `${open[0].about} · ${p.name}` : `${plural(open.length, "open alert", "open alerts")} in ${p.name}`,
       // One environment's: its service's page there, whose conditions say each with Acknowledge; else the project's notifications.
-      href: places.size === 1 ? `/app/apps/${encodeURIComponent(open[0].service)}?env=${encodeURIComponent(open[0].environment)}` : `/app/projects/${p.id}?settings=services`,
+      href: places.size === 1 ? `/dashboard/apps/${encodeURIComponent(open[0].service)}?env=${encodeURIComponent(open[0].environment)}` : `/dashboard/projects/${p.id}?settings=services`,
     });
   }
-  if (w.previews) out.push({ key: `previews:${p.id}`, tone: "accent", text: `${plural(w.previews, "preview needs", "previews need")} you in ${p.name}`, href: `/app/projects/${p.id}/previews?show=you` });
+  if (w.previews) out.push({ key: `previews:${p.id}`, tone: "accent", text: `${plural(w.previews, "preview needs", "previews need")} you in ${p.name}`, href: `/dashboard/projects/${p.id}/previews?show=you` });
   return out;
 }
 
@@ -118,7 +118,7 @@ function tell(projects: WorkspaceProject[]) {
     const n = new Notification(a.about, { body: project ? `Open in ${project.name}` : undefined, tag: a.id });
     n.onclick = () => {
       window.focus();
-      window.location.assign(`/app/apps/${encodeURIComponent(a.service)}?env=${encodeURIComponent(a.environment)}`);
+      window.location.assign(`/dashboard/apps/${encodeURIComponent(a.service)}?env=${encodeURIComponent(a.environment)}`);
     };
   }
 }

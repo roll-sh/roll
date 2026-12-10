@@ -160,7 +160,7 @@ before the org is written; if the workspace write fails, the code owner is remov
 
 1. An admin invites a **handle** or an **email** with a role: `POST /v1/orgs/{org}/invites
    {handle | email, role}`. The role must be covered by the inviter's. The answer has a link
-   `<web>/app/invites?org_invite=rlv_…` once (checksummed: leak scanning knows it); it's
+   `<web>/dashboard/invites?org_invite=rlv_…` once (checksummed: leak scanning knows it); it's
    stored hashed, mailed to the person's address when they have an account, and expires in 7 days.
 2. The invitee lists theirs (`GET /v1/org-invites`) and accepts or declines one by its id or its
    token, with their **session** only (never a token): `POST /v1/org-invites/{invite}/accept`.
@@ -264,6 +264,9 @@ Billing is docs/billing.md (`crates/roll-billing`). What it keys on:
   (`Namespace::Person`, `Namespace::Org`, `Namespace::Operator`), and `Org::kind` says `org`.
 - A repo's account is its roll code owner's: kind `org` maps to the org that has that
   `code_owner`, kind `user` to the person whose `code_owner` it is.
+- roll's own accounts are free (docs/billing.md, "roll's own accounts"): the org holding roll's
+  own names, an org the operator made (`created_by` the operator, its token, or an admin now), and
+  an admin's own namespace; rolld's billing directory reads them here on every ask.
 - roll code's per-owner billing (`/v1/code/owners/{owner}/billing`) stays as it is; roll-billing
   will move it onto the account (docs/billing.md, "Products that plug in next").
 
@@ -378,15 +381,24 @@ roll code keeps an owner's old names in `owner_redirects(name_lower, owner_id)`.
   permissions, Rename (the page 308s from the old name) and, for owners, Delete (typed, refused
   while it holds anything). `lib/orgs-seam.ts` decides the tabs; `GET /v1/code`'s `caller.orgs`
   says what a person reaches of each org's owner, so repo pages show their actions too.
-- **Making one**: `/app/orgs/new`, from the account menu and the app's context switcher; the name
+- **Making one**: `/dashboard/orgs/new`, from the account menu and the app's context switcher; the name
   is checked as it's typed (`GET /v1/code/names/{name}`).
-- **Accepting**: an invite's link is `/app/invites?org_invite=…`; the page also lists the person's
+- **Accepting**: an invite's link is `/dashboard/invites?org_invite=…`; the page also lists the person's
   pending org invites to accept or decline by id.
 - **The context switcher** atop the app's sidebar (`lib/org-scope.ts`): you or one of your orgs,
   scoping the sidebar's and Home's projects and Code's repositories; remembered per browser.
-- **Owner pickers**: New project and New repository offer you and the orgs you own or administer;
-  a repo's settings (Transfer) and a project's settings (Move to an organisation) move one in, and
-  an org's project's settings move it out to the owner or admin who takes it ("Move to me"). The
+- **Owner pickers**: New project always asks whose it is: you, an org you own or administer, or
+  a new organisation made with it (named and checked in the dialog, made before the project, so
+  the project, its new repositories and its bill are the org's from the start), starting from the
+  context it was opened in; it then opens in its owner's context. New repository offers you and
+  the orgs you own or administer. A repo's settings (Transfer) and a project's settings (Move to
+  an organisation) move one in, and an org's project's settings move it out to the owner or admin
+  who takes it ("Move to me"); either move offers to take the project's roll repositories under the
+  namespace it leaves along (each a repo transfer, placed on the canvas by its new name). The
   pickers and role menus are the dashboard's own select (`components/agents/ui/select.tsx`).
-- **Billing**: the org's settings link its billing page, `/app/orgs/<org>/billing` (docs/billing.md,
+- **Shortcuts**: in their own context a person sees what they pinned from their orgs (an org's
+  project from its top bar, a resource from its sheet's menu), each with the org's name and mark;
+  the org's roles still decide everything about them, and leaving the org drops them
+  (docs/workspace.md, "Shortcuts").
+- **Billing**: the org's settings link its billing page, `/dashboard/orgs/<org>/billing` (docs/billing.md,
   "The dashboard").

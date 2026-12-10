@@ -145,7 +145,7 @@ export function ProjectMetrics({ project }: { project: WorkspaceProject }) {
               {rows.map((r) => (
                 <tr key={r.id} className="border-b border-line last:border-0">
                   <td className="px-4 py-2">
-                    <Link href={`/app/apps/${encodeURIComponent(r.id)}?env=${encodeURIComponent(envName)}&tab=metrics`} className="font-medium hover:text-accent">
+                    <Link href={`/dashboard/apps/${encodeURIComponent(r.id)}?env=${encodeURIComponent(envName)}&tab=metrics`} className="font-medium hover:text-accent">
                       {r.name}
                     </Link>
                     {r.failed && <span className="ml-2 text-[11.5px] text-danger">{r.failed}</span>}

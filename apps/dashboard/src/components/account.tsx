@@ -34,7 +34,7 @@ function Section({ title, lead, children, id }: { title: string; lead?: string; 
   );
 }
 
-/** `/app/account`: who you are, how you sign in, your second factor and sessions; for admins, people and how the company signs in (adding people is `/app/people`). */
+/** `/dashboard/account`: who you are, how you sign in, your second factor and sessions; for admins, people and how the company signs in (adding people is `/dashboard/people`). */
 export function AccountPage() {
   const session = useSession();
   const [user, setUser] = useState<User | null>(null);
@@ -75,7 +75,7 @@ export function AccountPage() {
               Sign in to change your name and email, how you sign in, two-factor and passkeys. An admin token
               acts as the operator, which has no account of its own.
             </p>
-            <Link href="/signin?return_to=%2Fapp%2Faccount" className={`inline-flex items-center ${primary}`}>
+            <Link href="/signin?return_to=%2Fdashboard%2Faccount" className={`inline-flex items-center ${primary}`}>
               Sign in
             </Link>
           </EmptyPanel>
@@ -287,7 +287,7 @@ function Methods({ user }: { user: User }) {
                   </button>
                 ) : (
                   <button
-                    onClick={() => accountsApi.oauthStart(p, { intent: "link", return_to: "/app/account" }).then(({ url }) => window.location.assign(url), (e) => setError(errorText(e)))}
+                    onClick={() => accountsApi.oauthStart(p, { intent: "link", return_to: "/dashboard/account" }).then(({ url }) => window.location.assign(url), (e) => setError(errorText(e)))}
                     className={btn}
                   >
                     Link
@@ -896,7 +896,7 @@ function Sessions() {
           </button>
           <span className="text-[11.5px] text-subtle">
             Tokens and app connections keep working: check them on{" "}
-            <Link href="/app/access" className="text-accent hover:underline">
+            <Link href="/dashboard/access" className="text-accent hover:underline">
               MCP &amp; access
             </Link>
             .
@@ -1036,7 +1036,7 @@ function PersonLog({ user }: { user: User }) {
           </div>
         ))}
         {events && events.length > 20 && (
-          <Link href={`/app/access/audit?product=accounts&resource=${encodeURIComponent(user.id)}`} className="text-accent hover:underline">
+          <Link href={`/dashboard/access/audit?product=accounts&resource=${encodeURIComponent(user.id)}`} className="text-accent hover:underline">
             Everything in the audit log
           </Link>
         )}
@@ -1153,12 +1153,12 @@ function Users({ me }: { me: string }) {
     <Section id="people" title="People" lead="Everyone with an account. Turning someone off signs them out everywhere at once.">
       <p className="-mt-1 mb-2 text-[12px] text-muted">
         Add people, and choose whose addresses can sign in, on{" "}
-        <Link href="/app/people" className="text-accent hover:underline">
+        <Link href="/dashboard/people" className="text-accent hover:underline">
           the People page
         </Link>
         .{" "}
         Everyone&apos;s sign-ins and account changes are in the{" "}
-        <Link href="/app/access/audit?product=accounts" className="text-accent hover:underline">
+        <Link href="/dashboard/access/audit?product=accounts" className="text-accent hover:underline">
           sign-in report
         </Link>{" "}
         (the audit log, as CSV for a spreadsheet).{" "}

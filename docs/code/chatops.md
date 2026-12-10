@@ -124,7 +124,7 @@ hands a press to the hook the host set (`Code::on_product_press`).
 - **Linking** is the person's own. A member roll doesn't know yet is answered, alone (Slack: an
   ephemeral message; Discord: the interaction's ephemeral answer), with a link that works once, for
   fifteen minutes (`chat_link_codes`, only its hash kept; a new one replaces the last). It opens
-  `{web}/app/chat-link?code=…`, which names the workspace and the chat user it would tie to
+  `{web}/dashboard/chat-link?code=…`, which names the workspace and the chat user it would tie to
   the signed-in account before they confirm (`GET /v1/code/chat/link-codes/{code}`, then `POST
   /v1/code/chat/links`): a link someone else sent ties nothing unseen. A session only, never a
   token (a leaked one would tie an attacker's chat user to the account for good; a session's own

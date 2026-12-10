@@ -4,17 +4,16 @@
  *
  * A sandbox is also a machine: it shows up in the agents state and stream with `Machine.sandbox`
  * set, and its status changes arrive there as `machine` events. This client lists, creates,
- * starts, stops and deletes sandboxes and reads what they were charged. A sandbox costs what its
- * provider charges roll plus roll's markup (docs/code/agents.md, "Metering"), and every price
- * comes with that breakdown. The env given at create (provider keys) is sent once and never comes
- * back. On roll's machines a sandbox is billed to its namespace's account and held to that
+ * starts, stops and deletes sandboxes and reads what they were charged. A price is one number:
+ * never where a sandbox runs, what it costs roll or a markup. The env given at create (provider
+ * keys) is sent once and never comes back. On roll's machines a sandbox is billed to its namespace's account and held to that
  * account's plan: a refusal by the plan is a `PlanLimit`, named with a link to the account's billing.
  */
 
 import { ApiError } from "./code-call";
 import { billingPage } from "./billing-api";
 import { getToken, requestSignIn, withSession } from "./code-token";
-import { array, decode, int, literal, nullable, num, obj, str, withDefault, type Decoder } from "./decode";
+import { array, bool, decode, int, literal, nullable, num, obj, str, withDefault, type Decoder } from "./decode";
 import { machineD, sandboxPriceD, sandboxTierD, type Machine, type Millis, type SandboxPrice, type SandboxStatus, type SandboxTier, type StopReason } from "./agents-api";
 import { ROLL_API } from "./roll-api";
 import type { WorkspaceProject } from "./workspace-api";
@@ -43,7 +42,6 @@ export interface Sandbox {
   name: string;
   /** The machine (`mch_…`) it runs as, on the canvas. */
   machine: string;
-  backend: string;
   size: SandboxSize;
   /** What an hour of it is charged, as of the server's last look (`null` until then). */
   hourly: SandboxPrice | null;
@@ -52,7 +50,7 @@ export interface Sandbox {
   desired: SandboxDesired;
   /** Why a `stopped` one is stopped: asleep (`idle`) or its owner's stop. */
   stopped_reason: StopReason | null;
-  /** The backend's last complaint (a capacity error being retried, why it failed). */
+  /** What went wrong last, in roll's words (a capacity error being retried, why it failed). */
   error: string | null;
   created_at: Millis;
   updated_at: Millis;
@@ -85,12 +83,12 @@ export interface SandboxList {
   sandboxes: Sandbox[];
   /** The first is the default. */
   sizes: SandboxOffer[];
-  /** roll's markup on what the provider charges, in percent. */
-  markup_percent: number;
   /** Sandboxes one owner may have. */
   max: number;
-  /** `null`: sandboxes are off on this server (creating one is a 503). */
-  backend: string | null;
+  /** `false`: sandboxes are off on this server (creating one is a 503). */
+  enabled: boolean;
+  /** They run in this server's own Docker, so they reach its network (a gateway there). */
+  local: boolean;
 }
 
 export interface NewSandbox {
@@ -124,13 +122,9 @@ export interface CreatedSandbox {
 export interface SandboxCharges {
   running_ms: number;
   running_hours: number;
-  /** Stopped or asleep: charged only what the provider charges to keep its disk. */
+  /** Stopped or asleep: charged only for keeping its disk. */
   stopped_ms: number;
   stopped_hours: number;
-  /** What the provider charged roll; `null` when part of the month was charged at roll's old prices. */
-  cost_usd: number | null;
-  /** roll's markup: the price less the cost. */
-  markup_usd: number | null;
   price_usd: number;
 }
 
@@ -145,7 +139,6 @@ export interface SandboxUsage {
   owner: string;
   /** `YYYY-MM` (UTC). */
   month: string;
-  markup_percent: number;
   sandboxes: SandboxUsageRow[];
   totals: SandboxCharges;
 }
@@ -164,7 +157,6 @@ export const sandboxD = obj<Sandbox>({
   id: str,
   name: str,
   machine: str,
-  backend: str,
   size: sizeD,
   hourly: withDefault(nullable(sandboxPriceD), () => null),
   status: literal("creating", "starting", "running", "stopped", "failed", "deleting"),
@@ -182,9 +174,9 @@ export const sandboxD = obj<Sandbox>({
 export const sandboxListD = obj<SandboxList>({
   sandboxes: array(sandboxD),
   sizes: array(offerD),
-  markup_percent: int,
   max: int,
-  backend: withDefault(nullable(str), () => null),
+  enabled: withDefault(bool, () => false),
+  local: withDefault(bool, () => false),
 });
 
 const createdD = obj<CreatedSandbox>({ sandbox: sandboxD, machine: machineD });
@@ -194,15 +186,12 @@ const charges = {
   running_hours: num,
   stopped_ms: int,
   stopped_hours: num,
-  cost_usd: nullable(num),
-  markup_usd: nullable(num),
   price_usd: num,
 };
 
 export const sandboxUsageD = obj<SandboxUsage>({
   owner: str,
   month: str,
-  markup_percent: int,
   sandboxes: array(obj<SandboxUsageRow>({ sandbox: str, name: withDefault(nullable(str), () => null), size: str, ...charges })),
   totals: obj<SandboxCharges>(charges),
 });
@@ -212,8 +201,7 @@ const cents = (usd: number) => Math.round(usd * 10_000) / 100;
 
 /**
  * An hourly rate as shown: cents to the hundredth below a dollar (`0.84¢`, `22.54¢`), which tells
- * the sizes apart and keeps a breakdown's parts adding up; dollars from a dollar (`$1.20`); `free`
- * at nothing.
+ * the sizes apart; dollars from a dollar (`$1.20`); `free` at nothing.
  */
 export function formatRate(usd: number): string {
   if (usd <= 0) return "free";
@@ -228,40 +216,14 @@ export function formatHourly(price: SandboxPrice | null | undefined): string {
   return price.running.price_usd > 0 ? `${formatRate(price.running.price_usd)}/h` : "free";
 }
 
-/** Who charges roll for a backend's sandboxes, possessive, as a breakdown names them: `agent37's`. */
-export function providerOf(backend: string | null | undefined): string {
-  if (backend === "machines") return "roll's own machines'";
-  if (backend === "fargate") return "AWS's";
-  if (backend === "docker") return "this server's";
-  return backend ? `${backend}'s` : "the provider's";
-}
-
 /** What a size's tier means, in a few words. */
 export function tierNote(tier: SandboxTier): string {
   return tier === "vm" ? "VM: its own kernel, Docker runs natively" : "container on a shared kernel";
 }
 
-/**
- * What a running hour is made of: the provider's cost and roll's markup, in the cents the price
- * shows, so they add up to it (`0.7¢` + `0.14¢` = `0.84¢`). `null` for a free one, and for one
- * with no markup (the price is the list price: nothing to break down).
- */
-export function breakdown(price: SandboxPrice | null | undefined): { cost: string; markup: string } | null {
-  if (!price || price.running.price_usd <= 0 || price.markup_percent === 0) return null;
-  const { cost_usd, price_usd } = price.running;
-  if (price_usd >= 1) return { cost: formatRate(cost_usd), markup: formatRate(price_usd - cost_usd) };
-  const markup = Math.round((cents(price_usd) - cents(cost_usd)) * 100) / 100;
-  return { cost: formatRate(cost_usd), markup: markup > 0 ? `${markup}¢` : "0¢" };
-}
-
-/**
- * A running hour's breakdown in one line, for a tooltip: "agent37's 0.7¢ + roll's 20% (0.14¢)";
- * with no markup, whose price it is: "roll's own machines' list price".
- */
-export function formatBreakdown(price: SandboxPrice | null | undefined, backend: string | null | undefined): string {
-  if (price && price.markup_percent === 0 && price.running.price_usd > 0) return `${providerOf(backend)} list price`;
-  const b = breakdown(price);
-  return b && price ? `${providerOf(backend)} ${b.cost} + roll's ${price.markup_percent}% (${b.markup})` : "";
+/** What it's charged asleep (stopped or idle), for keeping its disk: `0.12¢/h`, or `null` when nothing. */
+export function formatAsleep(price: SandboxPrice | null | undefined): string | null {
+  return price && price.stopped.price_usd > 0 ? `${formatRate(price.stopped.price_usd)}/h` : null;
 }
 
 /** A 429: roll tries again by itself. A 403 or 402 holds until the plan (or the cap) changes. */

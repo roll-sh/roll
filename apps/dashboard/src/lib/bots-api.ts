@@ -874,7 +874,7 @@ export interface ScheduledAskInput {
   enabled?: boolean;
 }
 
-/** A bot as `/app/bots` and its page read it. */
+/** A bot as `/dashboard/bots` and its page read it. */
 export type BotRow = Bot;
 
 // ── paths ──

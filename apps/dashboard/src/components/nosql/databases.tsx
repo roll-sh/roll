@@ -17,7 +17,7 @@ import {
   type NosqlInfo,
 } from "@/lib/nosql-api";
 import { AppShell } from "../app-shell";
-import { btn, Connecting, EmptyPanel, ErrorNote, input, Offline, panel, primary, Stats } from "../ui";
+import { btn, Connecting, EmptyPanel, ErrorNote, input, Offline, panel, primary, StaleNote, Stats } from "../ui";
 import {
   DialectBadge,
   Expiry,
@@ -31,6 +31,7 @@ import {
   useAction,
   type NosqlSettings,
 } from "./shared";
+import { usePollLoop } from "@/lib/use-poll-loop";
 
 /** Poll the control plane: nosql info and every database (neither wakes a database). */
 function useNosqlList() {
@@ -49,19 +50,7 @@ function useNosqlList() {
     }
   }, []);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
+  usePollLoop(refresh, POLL_MS);
 
   return { info, dbs, offline, refresh };
 }
@@ -106,12 +95,13 @@ export function NosqlDatabases() {
             const d = await run("create", () => nosqlApi.create(req));
             if (d) {
               setCreating(false);
-              navigate({ href: `/app/nosql/${d.id}` });
+              navigate({ href: `/dashboard/nosql/${d.id}` });
             }
           }}
         />
       )}
 
+      {offline && dbs !== null && <StaleNote onRetry={() => void refresh()} />}
       {offline && dbs === null ? (
         <Offline />
       ) : dbs === null || info === null ? (
@@ -184,7 +174,7 @@ function DatabaseList({
           return (
             <li key={d.id} className="rise group relative border-b border-line last:border-0">
               <Link
-                href={`/app/nosql/${d.id}`}
+                href={`/dashboard/nosql/${d.id}`}
                 className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 px-5 py-3.5 transition hover:bg-panel-2/60 md:grid-cols-[auto_minmax(0,1.6fr)_minmax(0,1fr)_auto]"
               >
                 <NosqlStateDot state={d.state} />

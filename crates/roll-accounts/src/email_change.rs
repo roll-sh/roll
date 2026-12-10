@@ -107,7 +107,7 @@ impl Accounts {
             to: old.email.clone(),
             subject: "Your roll account moved to another address".into(),
             text: format!(
-                "The roll account {} now uses {} instead of this address. Sign-in codes and roll's mail go there from now on.\n\nIf this wasn't you, tell your admin at once: they can disable the account and end its sessions at {}/app/account.\n",
+                "The roll account {} now uses {} instead of this address. Sign-in codes and roll's mail go there from now on.\n\nIf this wasn't you, tell your admin at once: they can disable the account and end its sessions at {}/dashboard/account.\n",
                 old.handle, email, self.config.web_url
             ),
         };

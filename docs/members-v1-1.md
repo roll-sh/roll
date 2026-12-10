@@ -575,7 +575,7 @@ The elevation routes are a person's, like `/v1/workspace/invites`. They go in pe
   with the role, the environment, the duration (only what the policy allows) and the reason, plus
   what approving would let them do ("reveal and change production's secrets for 1 hour").
 - **Approving.** It's a notification in the header, as approvals are now. The approvals list
-  (`/app/access/approvals`) shows elevations to people who may decide them: who, what, for
+  (`/dashboard/access/approvals`) shows elevations to people who may decide them: who, what, for
   how long, why, and how many approvals are still needed. Approvers also get a mail (best effort;
   at most 20 people per request), with a link and never a button that decides from the mail.
 - **While active**, the person's header shows "admin on acme (production) until 14:00", with

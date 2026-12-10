@@ -7,7 +7,7 @@ type Middleware = { options: { server: (args: Record<string, unknown>) => Promis
 async function answer(handlerType: "router" | "serverFn") {
   const chain = (await startInstance.getOptions()).requestMiddleware as unknown as Middleware[];
   // Same-origin, as the browser says it: a server function's CSRF check passes.
-  const request = new Request("https://app.roll.example/app", { headers: { "sec-fetch-site": "same-origin" } });
+  const request = new Request("https://app.roll.example/dashboard", { headers: { "sec-fetch-site": "same-origin" } });
   let context: Record<string, unknown> = {};
   const step =
     (i: number, ctx: Record<string, unknown>) =>
@@ -17,7 +17,7 @@ async function answer(handlerType: "router" | "serverFn") {
         context = next;
         return { response: new Response("<!doctype html>", { headers: { "content-type": "text/html" } }) };
       }
-      return chain[i].options.server({ request, handlerType, context: next, next: step(i + 1, next), pathname: "/app" });
+      return chain[i].options.server({ request, handlerType, context: next, next: step(i + 1, next), pathname: "/dashboard" });
     };
   const { response } = await step(0, {})();
   return { headers: response.headers, nonce: context.nonce as string | undefined };

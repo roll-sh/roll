@@ -136,7 +136,7 @@ impl Engine {
     pub fn session_link(&self, project: &str, preview: &str, session: &str, at: Option<u64>) -> String {
         let web = self.cfg.web_url.as_deref().unwrap_or("").trim_end_matches('/');
         let at = at.map(|t| format!("&at={t}")).unwrap_or_default();
-        format!("{web}/app/projects/{}/previews?session={}&of={}{at}", crate::visit::encode(project), crate::visit::encode(session), crate::visit::encode(preview))
+        format!("{web}/dashboard/projects/{}/previews?session={}&of={}{at}", crate::visit::encode(project), crate::visit::encode(session), crate::visit::encode(preview))
     }
 
     /// `GET …/projects/{project}/sessions`: the project's kept sessions on `rows` (the previews the

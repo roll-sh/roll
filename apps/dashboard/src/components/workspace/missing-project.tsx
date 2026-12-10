@@ -66,7 +66,7 @@ export function NoSuchProject({ ws, to }: { ws: WorkspaceState; to: (id: string)
         </ul>
       )}
       <div className="mt-5 flex justify-center gap-2">
-        <Link href="/app" className={btn}>
+        <Link href="/dashboard" className={btn}>
           {ws.projects.length > PICK ? `All ${ws.projects.length} projects` : "All projects"}
         </Link>
         <button onClick={openNewProject} className={some.length ? btn : primary}>

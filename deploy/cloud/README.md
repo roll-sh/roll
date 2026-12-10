@@ -48,10 +48,14 @@
   role its `dashboard/*` rights, deploys skip the upload and say so. A page whose entry or
   stylesheet still doesn't arrive asks once more, then reloads once a minute, then says so
   (apps/dashboard/src/lib/boot-guard.ts).
-- **Agent sandboxes run on agent37** since 2026-11-30 18:50 UTC: a stack update of the
-  template then live plus `Agent37Template=roll-agent-sandbox` (agent37's template, revision 1,
-  from `deploy/agent/Dockerfile`'s runtime stage with an amd64 `roll`), its key in
-  `roll-cloud/agent37-api-key`. Every node logs `roll code: sandboxes on` with `backend: agent37`.
+- **Agent sandboxes move to roll's machines.** roll no longer has an agent37 backend: a node
+  still set to it starts with sandboxes off and says so. The stack update sets
+  `MachinesImage=<registry/repo>@sha256:<digest>` (`deploy/agent/Dockerfile`, pushed where
+  machines pulls it) after `roll-cloud/machines-api-key` holds the tenant key (`mk_…`);
+  `MachinesUrl` stays `https://machines.roll.sh`, and `Agent37Template` and
+  `roll-cloud/agent37-api-key` go with the template. Every node then logs `roll code: sandboxes
+  on` with `backend: machines`. A sandbox made on agent37 shows as failed and deletes without
+  calling agent37: its instance there is deleted on agent37 itself.
 - **The stack update is done** (2026-12-06, 11:07-11:12 UTC, UPDATE_COMPLETE, from main's
   template with `ImageTag` the running 3ef54d3fa and `SystemDbConnections=7`). Deploys were paused
   for it and back on at 11:14. It changed, with nothing stateful replaced or removed:
@@ -220,9 +224,10 @@ Every later `aws cloudformation deploy` of the stack takes the same `--s3-bucket
 - Parameters are listed at the top of the template: instance types, Spot mix, node counts, alarm
   thresholds, Elastic IPs, and isolated work's `PreviewPort`, `ChecksOnSpot` and `SandboxImage`
   (the agent sandbox image, `deploy/agent/Dockerfile` built for arm64 and pushed where Fargate can
-  pull it; empty runs no sandboxes), or `Agent37Template` for sandboxes as agent37 instances
-  instead: the workspace template made from the same Dockerfile built for amd64, once
-  `roll-cloud/agent37-api-key` holds the API key (docs/code/agents.md, "Sandboxes"). The
+  pull it, for a stack without roll's machines; empty runs no Fargate sandboxes), or
+  `MachinesImage` for sandboxes on roll's machines instead: the same Dockerfile's image pinned by
+  digest, once `roll-cloud/machines-api-key` holds a tenant API key (`MachinesUrl` is the service,
+  `https://machines.roll.sh` by default; docs/code/agents.md, "Sandboxes"). The
   defaults are the testing size in docs/cloud/README.md, "Cost".
 - roll code's GitHub App (docs/code/github-app.md) is off until `GitHubAppId` is set, with
   `GitHubAppSlug`: first put the App's private key (the PEM) in `roll-cloud/github-app-private-key`

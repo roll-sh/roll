@@ -745,7 +745,7 @@ PATCH  /v1/storage/buckets/{name}  { …, file_size_limit?: number | string | nu
 - `GET /v1/storage/buckets/{name}/thumbnail?key=&width=200` is a small rendition for the
   dashboard's previews (WebP when the browser takes it; `s3:GetObject` for signed-in users). It's
   made and cached like any rendition, metered as a request, and not counted as a transformation.
-- The dashboard's **Storage → API** page (`/app/storage/-/api`) shows the endpoint, the CDN
+- The dashboard's **Storage → API** page (`/dashboard/storage/-/api`) shows the endpoint, the CDN
   endpoint when there is one, a quickstart for `@roll/storage` and storage-js, and the keys
   (masked, copyable, rotatable). It also sets the JWT secret and OIDC issuers and applies rule
   presets to buckets. Each bucket's settings have an **Upload limits** panel, its **Connect** tab

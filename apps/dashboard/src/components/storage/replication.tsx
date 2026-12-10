@@ -6,7 +6,7 @@ import { iconBtn } from "../tasks/ui";
 import { btn, ErrorNote, input, Panel, primary } from "../ui";
 import { Check, Field, InlineConfirm, useAction } from "./shared";
 
-const href = (name: string) => `/app/storage/${encodeURIComponent(name)}`;
+const href = (name: string) => `/dashboard/storage/${encodeURIComponent(name)}`;
 
 /** Replication rules to other roll buckets, with how each is doing. */
 export function ReplicationPanel({

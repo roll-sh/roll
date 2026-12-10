@@ -12,7 +12,10 @@
 import { call } from "./roll-api";
 
 export const PLAN_IDS = ["free", "pro", "team", "scale", "enterprise"] as const;
-/** The default plans; an operator's own roll may name others (`ROLL_BILLING_PLANS`). */
+/**
+ * The default plans; an operator's own roll may name others (`ROLL_BILLING_PLANS`). A summary may
+ * also say `internal`: roll's own accounts' plan, never listed or sold ({@link InternalWhy}).
+ */
 export type PlanId = (typeof PLAN_IDS)[number] | (string & {});
 
 /** The paid plans a person buys through Stripe Checkout. */
@@ -88,6 +91,12 @@ export interface PlansAndPrices {
   };
 }
 
+/**
+ * Why an account is roll's own (plan `internal`: free, never charged, no cap, no plan limits):
+ * roll's own org, an admin's own namespace, an org the operator made, or the operator's mark.
+ */
+export type InternalWhy = "roll" | "admin" | "operator" | "marked";
+
 /** Where an account stands this month: what an org's members read. */
 export interface BillingSummary {
   /** `org_…`, or `usr_…` for a person's own. */
@@ -117,6 +126,10 @@ export interface BillingSummary {
   big_vms: boolean;
   /** The operator set its price, included usage or quotas. */
   custom: boolean;
+  /** roll's own, and why: plan `internal`, its usage shown and none of it charged. */
+  internal: InternalWhy | null;
+  /** The operator's mark: on, off (billed like a customer's), `null`: who the account is decides. */
+  internal_mark: boolean | null;
 }
 
 export interface StatementLine {
@@ -158,6 +171,7 @@ export interface BillingAccount {
   subscribed: boolean;
   past_due_since: number | null;
   suspended: boolean;
+  internal: InternalWhy | null;
 }
 
 /** The operator's terms for an account: fields given change, `null` goes back to the plan's. */
@@ -168,6 +182,8 @@ export interface AccountTerms {
   quotas?: Quotas | null;
   cap_usd?: Usd | number | null;
   big_vms?: boolean;
+  /** roll's own: on, off, or `null` back to who the account is. */
+  internal?: boolean | null;
 }
 
 /** Whose billing: an org (name or `org_…`), or the signed-in person's own (`"me"`). */
@@ -176,7 +192,7 @@ export type BillingOwner = { org: string } | "me";
 const base = (o: BillingOwner) => (o === "me" ? "/v1/billing/me" : `/v1/orgs/${encodeURIComponent(o.org)}/billing`);
 
 /** The page Checkout and the portal come back to. */
-export const billingPage = (o: BillingOwner) => (o === "me" ? "/app/settings/billing" : `/app/orgs/${encodeURIComponent(o.org)}/billing`);
+export const billingPage = (o: BillingOwner) => (o === "me" ? "/dashboard/settings/billing" : `/dashboard/orgs/${encodeURIComponent(o.org)}/billing`);
 
 export const billingApi = {
   /** Plans, their quotas and machines' list prices. */

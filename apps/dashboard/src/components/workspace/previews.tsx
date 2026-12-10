@@ -31,7 +31,7 @@ export function resourceNames(project: WorkspaceProject, inventory: Map<string, 
 }
 
 /**
- * `/app/projects/$id/previews`: the project's previews (a copy of the project per change),
+ * `/dashboard/projects/$id/previews`: the project's previews (a copy of the project per change),
  * what they cost, the rules that make them, and a preview of any branch.
  */
 export function ProjectPreviews({

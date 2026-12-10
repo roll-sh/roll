@@ -11,7 +11,7 @@ import { NOTHING, useNeedsYou, type Waiting } from "@/lib/home-waiting";
 import { projectInScope, useOrgs } from "@/lib/org-scope";
 import { formatUsd, type BillingSummary } from "@/lib/billing-api";
 import { useContextBilling } from "@/lib/billing-summary";
-import { monthName, monthView, ratio, usdOf } from "@/lib/billing-view";
+import { isInternal, monthName, monthView, planLabel, ratio, usdOf } from "@/lib/billing-view";
 import { OrgSwitcher } from "./org-switcher";
 import { Skeleton } from "../loading";
 import { MarkLogo } from "../mark-state";
@@ -21,6 +21,7 @@ import { liveThreads, SidebarAgents, threadsOf, useAgents } from "./agents";
 import { openNewProject } from "./new-project-open";
 import { ProjectIcon } from "./project-icon";
 import { SidebarBots } from "../bots/sidebar-bots";
+import { SidebarShortcuts } from "./shortcuts";
 
 const row =
   "flex items-center gap-2.5 rounded-lg border px-2 py-1.5 transition-colors duration-150 motion-reduce:transition-none";
@@ -47,7 +48,7 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
   return (
     <div className="flex h-full flex-col px-2.5 pt-3 pb-2.5">
       <div className="relative flex items-center gap-1.5 pb-2.5 pl-1.5">
-        <Link href="/app" aria-label="roll home" className="inline-flex items-center min-h-6 shrink-0 py-0.5">
+        <Link href="/dashboard" aria-label="roll home" className="inline-flex items-center min-h-6 shrink-0 py-0.5">
           <MarkLogo size={17} />
         </Link>
         <span aria-hidden className="text-[13px] text-line-3 select-none">
@@ -65,12 +66,13 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
         <kbd className="ml-auto font-mono text-[10px]">⌘K</kbd>
       </button>
 
-      <SideLink href="/app" icon={<House className="size-3.5" />} active={!agentsOpen && pathname === "/app"}>
+      <SideLink href="/dashboard" icon={<House className="size-3.5" />} active={!agentsOpen && pathname === "/dashboard"}>
         Home
       </SideLink>
       <AgentsLink open={agentsOpen} />
 
       <Projects pathname={pathname} covered={agentsOpen} />
+      <SidebarShortcuts pathname={agentsOpen ? "" : pathname} />
       <SidebarBots />
       <SidebarAgents />
 
@@ -78,7 +80,7 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
         <BilledMonth summary={billing.summary} href={billing.href} />
       ) : (
         <Link
-          href="/app#usage"
+          href="/dashboard#usage"
           // Two lines: the month's spend and where it's heading, then how far through the month (the rest is on Home).
           title={`Day ${month.elapsed} of ${month.days} · on track for ≈ ${usd(projectMonth(total.usd, month))} by ${month.end}`}
           className={MONTH_CARD}
@@ -119,26 +121,34 @@ function BilledMonth({ summary, href }: { summary: BillingSummary; href: string 
   // A failed payment is said on every page, not only on billing's (it falls back in days).
   const failed = summary.past_due_since != null;
   const alarm = failed || summary.capped;
+  // roll's own: usage at list price, never charged; no included usage to fill.
+  const internal = isInternal(summary);
   return (
     <Link
       href={href}
-      title={`${formatUsd(summary.usage_usd)} of ${formatUsd(summary.included_usd)} included on ${summary.plan_name} · ≈ ${formatUsd(usdOf(v.projected))} by the month's end${failed ? " · the last payment failed" : ""}${summary.capped ? " · at the spend cap" : ""}`}
+      title={
+        internal
+          ? `${formatUsd(summary.usage_usd)} used on ${planLabel(summary)}, never charged · ≈ ${formatUsd(usdOf(v.projected))} by the month's end`
+          : `${formatUsd(summary.usage_usd)} of ${formatUsd(summary.included_usd)} included on ${summary.plan_name} · ≈ ${formatUsd(usdOf(v.projected))} by the month's end${failed ? " · the last payment failed" : ""}${summary.capped ? " · at the spend cap" : ""}`
+      }
       className={MONTH_CARD}
     >
       <div className="flex h-[18px] items-center justify-between gap-2 text-[11px] text-muted">
         <span className="truncate">
-          {label} · {summary.plan_name}
+          {label} · {planLabel(summary)}
         </span>
         <b className="shrink-0 font-mono text-[12.5px] font-semibold tracking-[-0.03em] text-fg tabular-nums">{formatUsd(summary.usage_usd)}</b>
       </div>
       <div className="relative mt-2 h-1 overflow-hidden rounded-full bg-fg/[0.06]">
         <i
           className={`absolute inset-y-0 left-0 rounded-full ${summary.capped ? "bg-danger" : "bg-fg"}`}
-          style={{ width: `${Math.min(1, ratio(v.usage, v.included || 1n)) * 100}%` }}
+          style={{ width: `${internal ? 0 : Math.min(1, ratio(v.usage, v.included || 1n)) * 100}%` }}
         />
       </div>
       <div className={`mt-1.5 truncate text-[10.5px] ${alarm ? "text-danger" : "text-subtle"}`}>
-        {failed
+        {internal
+          ? "Never charged: $0.00 due"
+          : failed
           ? "Payment failed: pay in billing"
           : summary.capped
             ? "At the spend cap: machines asleep"
@@ -209,13 +219,13 @@ function AgentsLink({ open }: { open: boolean }) {
 
 /** The resource a page in the dashboard shows, from its address: a product's page for one of them. */
 export function resourceAt(pathname: string, stream?: string): { kind: ResourceKind; ref: string } | null {
-  const m = pathname.match(/^\/app\/(redis|nosql|search|storage|apps)\/([^/]+)\/?$/);
+  const m = pathname.match(/^\/dashboard\/(redis|nosql|search|storage|apps)\/([^/]+)\/?$/);
   if (m) {
     const kind = ({ redis: "redis", nosql: "nosql", search: "search", storage: "bucket", apps: "service" } as const)[m[1] as "redis" | "nosql" | "search" | "storage" | "apps"];
     const ref = decodeURIComponent(m[2]);
     return ["visit", "alerts"].includes(ref) && kind === "service" ? null : { kind, ref };
   }
-  return pathname === "/app/streams" && stream ? { kind: "stream", ref: stream } : null;
+  return pathname === "/dashboard/streams" && stream ? { kind: "stream", ref: stream } : null;
 }
 
 /** `covered`: the agents are open over the page, so no project's row is the current one. */
@@ -258,7 +268,7 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
         ) : null}
         {ws.status === "loading" && <ProjectRowsSkeleton />}
         {projects.map((p) => {
-          const base = `/app/projects/${p.id}`;
+          const base = `/dashboard/projects/${p.id}`;
           // Its own pages, or the page of a resource it holds (a Redis database, a bucket, a service).
           const inside = pathname === base || pathname.startsWith(`${base}/`) || (!!here && p.resources.some((r) => r.kind === here.kind && r.ref === here.ref));
           const active = !covered && pathname === base;

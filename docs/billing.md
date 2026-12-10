@@ -41,7 +41,8 @@ The same id is **the account roll's machines bill usage to**: every machine roll
 billing has them all.
 
 An account's row is made on first use (`Billing::ensure_account`, a usage item, a cap, Checkout) on
-`free`. One without a row is on `free`.
+`free`. One without a row is on `free`. roll's own accounts are on `internal` whatever their row
+says ([below](#rolls-own-accounts)).
 
 ### Plans
 
@@ -52,6 +53,7 @@ An account's row is made on first use (`Billing::ensure_account`, a usage item, 
 | team | $100 | $100 | $200 | Checkout |
 | scale | $500 | $500 | $1,000 | Checkout |
 | enterprise | per contract | per contract | none unless set | the operator |
+| internal | $0 | none: nothing is charged | none | never: roll's own accounts are on it by themselves |
 
 Included usage is spent at list price on any product. It doesn't roll over, and nothing is refunded
 for what's left.
@@ -85,6 +87,40 @@ scale's 16/64 are pushed as 16/32.
 
 16 vCPU / 64 GB is machines' largest VM on any plan, enterprise too: a third of a 48-thread host's
 threads, so it can be placed beside others and moved.
+
+### roll's own accounts
+
+roll's own use is free: never charged and never limited by a plan. This is roll using roll, not a
+customer's discount (there are none). An account is roll's own when it's:
+
+| `internal` | the account |
+| --- | --- |
+| `roll` | roll's own org: the one holding roll's own names (`names::ROLL_OWN`: `roll`, with `rollsh` and `roll-sh` leading to it) |
+| `admin` | an admin's own namespace (`usr_…` of an account with the admin flag that still signs in) |
+| `operator` | an org the operator made: its token, or an admin's session (whoever made it an admin now) |
+| `marked` | any other account the operator marked (`PATCH /v1/billing/accounts/{account}` `{"internal": true}`) |
+
+The operator's mark wins either way: `true` makes any account roll's own, `false` bills even an
+admin's like a customer's (to try billing as one), and `null` goes back to who the account is.
+rolld answers who an account is from the workspace and the people's accounts, asked on every read
+(`Directory::internal`), never cached, so an admin who stops being one is billed from then.
+
+Such an account is on the **`internal` plan**, assigned by billing itself (never bought, never
+listed by `GET /v1/billing/plans`, not the operator's to pick as a `plan`):
+
+- **never charged**: no subscription, no overage, its settled months `none` with nothing sent to
+  Stripe; Checkout and a cap answer 409, and the portal only opens for a customer it had before;
+- **never capped**: no spend cap, never suspended, `check_spend` always passes, never past due;
+- **no plan limits**: machines get no quota but its own largest disk (unset is unlimited; machines'
+  largest VM, 16 vCPU / 64 GB, and largest disk, 256 GB, still hold), big VMs from the start; the
+  operator's own quotas for the account still apply if it set some;
+- **usage is still recorded**: every line item at list price, shown on the summary and statements,
+  with $0 due.
+
+Products with a per-account limit of their own ask billing, never decide who is roll's
+themselves: `Billing::unlimited(account)` is true for roll's own (and the operator's namespace,
+which isn't billed). roll code's sandboxes lift their per-owner limit with it
+([below](#roll-codes-sandboxes-on-machines)).
 
 ### Machine prices
 
@@ -131,7 +167,8 @@ Usage reported after its month is settled goes on the open month, marked "(late)
 
 The cap bounds overage per month. It defaults to **2× the plan's price**, and an org's owners and
 admins set it to any amount (or back to the default with `null`). Free has none: it stops at its
-included usage. Enterprise has none unless the operator sets one.
+included usage. Enterprise has none unless the operator sets one. roll's own has none and is never
+held at one.
 
 When usage reaches included + cap:
 
@@ -187,7 +224,9 @@ Before anything that costs:
 
 - `Billing::ensure_account(account)` before making the first resource for an account, so its quotas
   are set first (machines treats unset quotas as unlimited);
-- `Billing::check_spend(account)` → `Err(SpendCap)`, answered as 402 `spend_cap_reached`.
+- `Billing::check_spend(account)` → `Err(SpendCap)`, answered as 402 `spend_cap_reached`;
+- `Billing::unlimited(account)` before a limit of the product's own per account: roll's own
+  account is held to none ([roll's own accounts](#rolls-own-accounts)).
 
 rolld keeps the `Arc<Billing>` (`crates/rolld/src/billing.rs`, `Started::billing`) for products to
 take; roll code's sandboxes take it ([below](#roll-codes-sandboxes-on-machines)).
@@ -224,11 +263,14 @@ machines"), wired end to end:
 - **Limits are the plan's**, enforced by machines from the quotas billing pushed: its 429
   (`limit_reached`, `rate_limited`), 403 (`size_not_allowed`, `account_suspended`) and 402 are kept
   on the sandbox as its `plan_limit`, which the canvas names with a link to the account's billing
-  page (`/app/settings/billing` or `/app/orgs/<org>/billing`). A 429 is tried again after its
+  page (`/dashboard/settings/billing` or `/dashboard/orgs/<org>/billing`). A 429 is tried again after its
   `Retry-After`; the others hold until the plan changes.
 - **No money in the machines backend**: sizes are `standard`, `large`, `xlarge`, `vm` and
   `vm-large` with no price of their own; what the canvas shows an hour of one is
   `Prices::hour` here, and what's charged is this feed's.
+- **Sandboxes per owner** (`ROLL_SANDBOX_MAX_PER_OWNER`) don't hold roll's own account
+  (`Billing::unlimited` for the owner's account): it may have as many as an owner may have
+  machines, and the list's `max` says so.
 
 Tests: `crates/code-control/tests/sandboxes.rs` (a fake workspace, real billing on SQLite, a mock
 machines service).
@@ -259,7 +301,7 @@ roll's, never a tenant's.
 - **Customers**: one per account, made on first Checkout or portal, with
   `metadata.roll_account` (idempotency key `roll-customer-<account>`).
 - **Checkout** (`mode=subscription`) for pro, team or scale, with `ROLL_STRIPE_PRICE_<PLAN>`. Its
-  return pages are `<web>/app/orgs/<org>/billing` (an org) or `<web>/app/settings/billing` (a
+  return pages are `<web>/dashboard/orgs/<org>/billing` (an org) or `<web>/dashboard/settings/billing` (a
   person's own). An account with a subscription changes plan in the portal.
 - **The billing portal**: payment methods, invoices, plan changes and cancelling.
 - **The webhook** (`POST /v1/billing/stripe/webhook`): `Stripe-Signature` checked (HMAC-SHA256 of
@@ -313,7 +355,7 @@ Errors are `{"error", "code"?}`. A period is `YYYY-MM`, `current` or `last`.
 | `GET /v1/billing/me/statements/{period}`, `PUT …/cap`, `POST …/checkout`, `POST …/portal` | a signed-in person | as the org's, for their own |
 | `GET /v1/billing/accounts` | the operator | every account |
 | `GET /v1/billing/accounts/{account}` | the operator | a summary |
-| `PATCH /v1/billing/accounts/{account}` | the operator | `plan` (any, enterprise too), `price_usd`, `included_usd`, `quotas`, `cap_usd`, `big_vms`; `null` back to the plan's |
+| `PATCH /v1/billing/accounts/{account}` | the operator | `plan` (any but `internal`, enterprise too), `price_usd`, `included_usd`, `quotas`, `cap_usd`, `big_vms`; `null` back to the plan's; `internal`: `true`, `false` or `null` (who the account is) |
 | `GET /v1/billing/accounts/{account}/statements/{period}` | the operator | |
 
 Who may call what is roll-access's (docs/permissions.md): the org routes are product `workspace`,
@@ -330,9 +372,15 @@ is a session's alone; `/v1/billing/accounts` is the operator's.
   "price_usd": "20.000000000", "included_usd": "20.000000000", "period": "2026-12",
   "usage_usd": "23.100000000", "included_applied_usd": "20.000000000", "overage_usd": "3.100000000",
   "cap_usd": "40.000000000", "cap_default": true, "capped": false, "subscribed": true,
-  "past_due_since": null, "on_free_limits": false, "big_vms": false, "custom": false
+  "past_due_since": null, "on_free_limits": false, "big_vms": false, "custom": false,
+  "internal": null, "internal_mark": null
 }
 ```
+
+`internal` is why the account is roll's own (`roll`, `admin`, `operator`, `marked`) or `null`;
+then `plan` is `internal` (`"Internal"`), price, overage and due are 0, `cap_usd` is `null` and
+`capped` false. `internal_mark` is the operator's mark (`true`, `false`, or `null`). The operator's
+list (`GET /v1/billing/accounts`) has `internal` too.
 
 **Statement**: `account, period, plan, state` (`open` | `settled`), `lines` (`product, resource,
 description, quantity, unit, amount_usd`), `usage_usd, price_usd, included_usd,
@@ -340,13 +388,14 @@ included_applied_usd, overage_usd, cap_usd, capped, overage_due_usd, total_due_u
 (`{state: "pending" | "sent" | "manual", stripe_item}` or `null`).
 
 The CLI is `roll billing` (`show`, `statement [PERIOD]`, `cap USD|default`, `plan PLAN`, `portal`,
-`plans`; `--org ORG`, else the person's own). The dashboard's client is
+`plans`; `--org ORG`, else the person's own; the operator's `accounts` and `terms ACCOUNT`, with
+`--internal on|off|auto` for roll's own). The dashboard's client is
 `apps/dashboard/src/lib/billing-api.ts`. MCP has `workspace_get_org_billing` and
 `workspace_get_org_statement`; the cap, Checkout and the portal are a person's calls.
 
 ### The dashboard
 
-`/app/orgs/<org>/billing` (an org's) and `/app/settings/billing` (the signed-in person's own),
+`/dashboard/orgs/<org>/billing` (an org's) and `/dashboard/settings/billing` (the signed-in person's own),
 `components/billing/`; the org's settings and the owner page link there.
 
 - **Plan**: the plan, its price, included usage and main limits; a compare-plans table from
@@ -363,12 +412,15 @@ The CLI is `roll billing` (`show`, `statement [PERIOD]`, `cap USD|default`, `pla
   `billing_off`: "billing isn't set up on this server").
 - Members read the plan and this month; owners and admins (and a person for their own) also see
   spend by resource and the statements, and change the plan and the cap. The API decides either way.
+- **roll's own** (`internal`): the plan is "Internal · free" with why, this month is the usage at
+  list price with $0 due, and there's no upgrade, payment, cap or plan table; spend and statements
+  show as for anyone.
 - Home's month and the sidebar's month meter read the selected context's summary
   (`lib/billing-summary.ts`), and fall back to the workspace's estimate where billing is off.
 
 ## Flows
 
-- **Upgrade**: an owner picks pro on `/app/orgs/acme/billing` → Checkout → Stripe sends
+- **Upgrade**: an owner picks pro on `/dashboard/orgs/acme/billing` → Checkout → Stripe sends
   `customer.subscription.created` → the plan is pro, its quotas pushed to machines.
 - **A month**: machines report usage → billing prices it per account → the summary shows usage
   against included and the cap → an hour after the month ends it's settled and its overage invoiced
@@ -382,7 +434,7 @@ The CLI is `roll billing` (`show`, `statement [PERIOD]`, `cap USD|default`, `pla
 
 | table | |
 | --- | --- |
-| `billing_accounts` | id, plan, the operator's price / included / quotas, cap, big VMs, Stripe customer and subscription, past due since, fell back, suspended, what was last pushed |
+| `billing_accounts` | id, plan, the operator's price / included / quotas, cap, big VMs, Stripe customer and subscription, past due since, fell back, suspended, what was last pushed, the operator's `internal` mark |
 | `billing_usage` | line items by key: account, period, product, resource, description, quantity, unit, amount |
 | `billing_floors` | minimums by key (a big VM's run): quantity so far, the minimum, the rate |
 | `billing_cursors` | each feed's cursor |
@@ -398,10 +450,15 @@ machines and Stripe happen after it returns.
 list prices to the nano-dollar, included usage then overage, a big VM's 10 minutes per start counted
 by run, the spend cap suspending and resuming, quotas pushed on change and at boot, Checkout and the
 portal, the webhook refused unsigned and applied once, past due falling to free's limits after 7
-days, overage invoiced once and equal to the statement. The gate's auth matrix is
-`crates/rolld/tests/auth.rs` (`an_orgs_billing_is_read_by_its_members_and_run_by_its_admins`). The
+days, overage invoiced once and equal to the statement, and roll's own accounts free and held to
+nothing (roll's org, an admin, the operator's mark on and off). The gate's auth matrix is
+`crates/rolld/tests/auth.rs` (`an_orgs_billing_is_read_by_its_members_and_run_by_its_admins`,
+which also has rolld's answer of who is roll's own: an admin made one, and the operator's org
+`roll`). The
 pages are `apps/dashboard/src/components/billing/billing-page.test.tsx`: a plan bought through
-Checkout, the cap editor for owners and admins only, and a statement's totals as the API gives them.
+Checkout, the cap editor for owners and admins only, a statement's totals as the API gives them,
+and roll's own shown free with nothing to buy, pay or cap. roll code's sandbox limit for roll's own
+is `crates/code-control/tests/sandboxes.rs::rolls_own_account_is_held_to_no_sandbox_limit`.
 
 ## Local development
 

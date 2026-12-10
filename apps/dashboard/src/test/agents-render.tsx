@@ -90,12 +90,12 @@ export function fakeServices(
   const profiles = memoryEndpoints(seed);
   return {
     sandboxes: {
-      list: vi.fn(async () => ({ sandboxes: [], sizes: [SIZE], markup_percent: 20, max: 5, backend: "docker" })),
+      list: vi.fn(async () => ({ sandboxes: [], sizes: [SIZE], max: 5, enabled: true, local: true })),
       create: vi.fn(),
       start: vi.fn(),
       stop: vi.fn(),
       remove: vi.fn(async () => null),
-      usage: vi.fn(async () => ({ owner: "acme", month: "2026-11", markup_percent: 20, sandboxes: [], totals: NO_CHARGES })),
+      usage: vi.fn(async () => ({ owner: "acme", month: "2026-11", sandboxes: [], totals: NO_CHARGES })),
       ...sandboxes,
     },
     repos: vi.fn(async () => []),
@@ -124,9 +124,9 @@ export function fakeServices(
   };
 }
 
-/** 2.5¢ an hour from the provider, 3¢ with roll's 20%; nothing asleep. */
-export const PRICE: SandboxPrice = { markup_percent: 20, running: { cost_usd: 0.025, price_usd: 0.03 }, stopped: { cost_usd: 0, price_usd: 0 } };
+/** 3¢ an hour running; nothing asleep. */
+export const PRICE: SandboxPrice = { running: { price_usd: 0.03 }, stopped: { price_usd: 0 } };
 export const SIZE: SandboxOffer = { name: "standard", cpu: 2, memory_gb: 4, disk_gb: 20, tier: "shared", hourly: PRICE };
-export const NO_CHARGES: SandboxCharges = { running_ms: 0, running_hours: 0, stopped_ms: 0, stopped_hours: 0, cost_usd: 0, markup_usd: 0, price_usd: 0 };
+export const NO_CHARGES: SandboxCharges = { running_ms: 0, running_hours: 0, stopped_ms: 0, stopped_hours: 0, price_usd: 0 };
 
 export { M1 };

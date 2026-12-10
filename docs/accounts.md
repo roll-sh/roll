@@ -226,7 +226,7 @@ signed in: a signed-in person refused by one route stays where they are (a backg
 tasks tenants for one, answers "none for you" quietly). It acts as one caller at a time: a
 person's own sign-in (on `/signin`, or before it leaves for GitHub, Google or SSO) forgets an
 operator token the browser kept, and a sign-in with the admin token goes on to `return_to`, a path
-on the dashboard's own origin (anything a browser would read as another host goes to `/app`).
+on the dashboard's own origin (anything a browser would read as another host goes to `/dashboard`).
 
 Every user gets a roll code owner of kind `user` named after their handle, created when the
 account is (or on the next sign-in if roll code was off on that node). The handle is the invite's
@@ -276,7 +276,7 @@ parallel (to any node) can't get past a limit.
 
 ### Invite
 
-1. The operator or an admin adds a person by their email ("Add person" on `/app/people`,
+1. The operator or an admin adds a person by their email ("Add person" on `/dashboard/people`,
    which opens to the operator's token as to an admin's session; `roll accounts invite <email>`;
    `POST /v1/accounts/invites`). roll mails a link `<web>/signin?invite=<token>` and returns the
    token once. The CLI prints where to sign in, never the token: `--link` prints the link (it holds
@@ -316,7 +316,7 @@ The code that confirms it's you (sudo mode) is a mail with a code alone: nothing
 ### Who can sign in
 
 While roll is tested inside one company, only its addresses have accounts that work
-(`src/domains.rs`; "Who can sign in" on `/app/people`; `PUT /v1/accounts/domain-policy
+(`src/domains.rs`; "Who can sign in" on `/dashboard/people`; `PUT /v1/accounts/domain-policy
 {domains, open}`, sudo mode).
 
 - **`domains`**: the only email domains that sign in (`["roll.sh"]`; none listed: any address).
@@ -360,7 +360,7 @@ While roll is tested inside one company, only its addresses have accounts that w
      (received directly over TLS, so its signature isn't checked; `iss`, `aud`, `exp` and the
      nonce are), with `email_verified` true.
 3. It then redirects (303), with the session cookie set, to `<web><return_to>` (default
-   `/app`), or to `<web>/signin?step=second_factor&return_to=<return_to, encoded>` when
+   `/dashboard`), or to `<web>/signin?step=second_factor&return_to=<return_to, encoded>` when
    the user owes a second factor. A failed sign-in goes to `<web>/signin?error=<code>`; a failed
    link goes to `<web><return_to>` with `error=<code>` added to its query:
 
@@ -381,7 +381,7 @@ While roll is tested inside one company, only its addresses have accounts that w
 A sign-in with an identity no account has never joins an existing account by email: linking
 needs the person signed in (`intent: "link"`).
 
-`return_to` must be a path starting with `/` (not `//`); anything else becomes `/app`.
+`return_to` must be a path starting with `/` (not `//`); anything else becomes `/dashboard`.
 
 ### Visitors
 
@@ -1058,7 +1058,7 @@ type MfaRequired = { status: "mfa_required"; methods: ("totp" | "recovery")[]; c
 | `DELETE /v1/accounts/me/passkeys/{id}` | | 204; 404 if it isn't yours |
 
 Linking: `POST /v1/accounts/oauth/{provider}/start {intent: "link"}` with the session, then the
-same callback; on success it redirects to `return_to` (default `/app/account`).
+same callback; on success it redirects to `return_to` (default `/dashboard/account`).
 
 ### Admin (operator token or an admin's session)
 
@@ -1097,7 +1097,7 @@ A non-admin session on these is 403 `{code: "admin_only"}`; no credentials at al
 
 ## Audit
 
-People's accounts are in roll's audit log (`/app/access/audit`, `GET /v1/access/audit?product=accounts`,
+People's accounts are in roll's audit log (`/dashboard/access/audit`, `GET /v1/access/audit?product=accounts`,
 and the SIEM sinks), as Okta's System Log and GitHub's audit log keep them:
 
 - every write to an accounts route, once answered: its method and route (`PATCH
@@ -1115,7 +1115,7 @@ Never a body: no code, token, secret or password is in an event. Starting a sign
 recorded (its end is).
 
 The sign-in report, as Okta's and Google Workspace's: an admin's account page links the People
-section to the audit log narrowed to accounts (`/app/access/audit?product=accounts`),
+section to the audit log narrowed to accounts (`/dashboard/access/audit?product=accounts`),
 which downloads as CSV for a spreadsheet or JSON lines for a log tool. An admin's session reads
 it as the operator does (an admin carries `Operator`); its downloads send the session like every
 other call (`withSession`: `lib/session-fetch.test.ts` fails on a fetch to rolld without it).

@@ -31,7 +31,7 @@ impl Accounts {
                 to,
                 subject: format!("roll security: {what}"),
                 text: format!(
-                    "{said}, by {who}.\n\nIf you didn't expect it, check what else changed in roll's audit log ({web}/app/access/audit?product=accounts) and the People section of your account page ({web}/app/account).\n\nEvery roll admin gets this mail, except whoever made the change.\n"
+                    "{said}, by {who}.\n\nIf you didn't expect it, check what else changed in roll's audit log ({web}/dashboard/access/audit?product=accounts) and the People section of your account page ({web}/dashboard/account).\n\nEvery roll admin gets this mail, except whoever made the change.\n"
                 ),
             })
             .collect())

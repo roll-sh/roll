@@ -20,7 +20,7 @@ it("asks once more for the page's entry when it doesn't arrive, then reloads onc
   script.type = "module";
   script.src = "/assets/index-N1.js";
   document.body.append(script);
-  bootGuard(RELOAD_KEY, 60_000, 1500, "/app/client-errors", reload);
+  bootGuard(RELOAD_KEY, 60_000, 1500, "/dashboard/client-errors", reload);
 
   // A 404 from a node of the older build: asked again after a moment, not at once.
   script.dispatchEvent(new Event("error"));

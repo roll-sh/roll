@@ -36,7 +36,7 @@ vi.mock("@tanstack/react-router", async (original) => ({
     return opts?.select ? opts.select(s) : s;
   },
   useLocation: <T,>(opts?: { select?: (l: { pathname: string; search: object; hash: string }) => T }) => {
-    const l = { pathname: "/app", search: {}, hash: "" };
+    const l = { pathname: "/dashboard", search: {}, hash: "" };
     return opts?.select ? opts.select(l) : l;
   },
 }));

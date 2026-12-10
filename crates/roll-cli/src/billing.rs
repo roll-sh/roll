@@ -40,8 +40,9 @@ enum Cmd {
     /// Every billing account (the operator's).
     Accounts,
     /// Set an account's terms (the operator's): the plan (enterprise too), its price, included
-    /// usage, cap and big VMs. `default` puts one back to the plan's.
+    /// usage, cap and big VMs, and whether it's roll's own. `default` puts one back to the plan's.
     ///   roll billing terms org_… --plan enterprise --price 5000 --included 5000 --cap default
+    ///   roll billing terms org_… --internal on
     Terms {
         account: String,
         #[arg(long)]
@@ -55,6 +56,10 @@ enum Cmd {
         /// Allow VMs of 64 GB and up before a paid invoice.
         #[arg(long)]
         big_vms: Option<bool>,
+        /// roll's own, free and held to no plan: `on`, `off` (billed like a customer's, an
+        /// admin's too), or `auto` (roll's org, admins and orgs the operator made are).
+        #[arg(long, value_parser = ["on", "off", "auto"])]
+        internal: Option<String>,
     },
 }
 
@@ -78,6 +83,11 @@ fn print_summary(v: &Value) {
         (_, Some(true)) => "  past due: on free's limits until it's paid".into(),
         _ => "  past due: pay in the portal within 7 days".into(),
     };
+    if v["internal"].is_string() {
+        println!("{}  {} · free (roll's own: {}): never charged, no plan limits", s(&v["account"]), s(&v["plan_name"]), s(&v["internal"]));
+        println!("{}: {} used, $0.00 due", s(&v["period"]), usd(&v["usage_usd"]));
+        return;
+    }
     println!("{}  {} ({}/month){past_due}", s(&v["account"]), s(&v["plan_name"]), usd(&v["price_usd"]));
     let cap = match &v["cap_usd"] {
         _ if v["plan"] == "free" => "stops at its included usage".to_string(),
@@ -107,8 +117,8 @@ pub async fn billing(api: &Api, as_json: bool, b: Billing) -> anyhow::Result<()>
     };
     let web = std::env::var("ROLL_WEB_URL").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| api.base.clone());
     let page = match &b.org {
-        Some(org) => format!("{}/app/orgs/{org}/billing", web.trim_end_matches('/')),
-        None => format!("{}/app/settings/billing", web.trim_end_matches('/')),
+        Some(org) => format!("{}/dashboard/orgs/{org}/billing", web.trim_end_matches('/')),
+        None => format!("{}/dashboard/settings/billing", web.trim_end_matches('/')),
     };
     // Your own account is your signed-in session's: a token is pointed at the page.
     let mine = |e: anyhow::Error| if b.org.is_none() { e.context(format!("your own account's billing is read signed in ({page}); for an org's, pass --org")) } else { e };
@@ -138,7 +148,7 @@ pub async fn billing(api: &Api, as_json: bool, b: Billing) -> anyhow::Result<()>
             let v = api.get("/v1/billing/accounts").await?;
             if !as_json {
                 for a in v.as_array().into_iter().flatten() {
-                    let flags = [("subscribed", a["subscribed"].as_bool() == Some(true)), ("past due", !a["past_due_since"].is_null()), ("suspended", a["suspended"].as_bool() == Some(true))];
+                    let flags = [("subscribed", a["subscribed"].as_bool() == Some(true)), ("past due", !a["past_due_since"].is_null()), ("suspended", a["suspended"].as_bool() == Some(true)), ("roll's own", a["internal"].is_string())];
                     let flags: Vec<&str> = flags.iter().filter(|(_, on)| *on).map(|(f, _)| *f).collect();
                     println!("{:<32} {:<6} {:<12} {}", s(&a["account"]), s(&a["kind"]), s(&a["plan"]), flags.join(", "));
                 }
@@ -146,7 +156,7 @@ pub async fn billing(api: &Api, as_json: bool, b: Billing) -> anyhow::Result<()>
             }
             (v, |_| {})
         }
-        Cmd::Terms { account, plan, price, included, cap, big_vms } => {
+        Cmd::Terms { account, plan, price, included, cap, big_vms, internal } => {
             let mut body = serde_json::Map::new();
             if let Some(p) = plan {
                 body.insert("plan".into(), json!(p));
@@ -158,6 +168,9 @@ pub async fn billing(api: &Api, as_json: bool, b: Billing) -> anyhow::Result<()>
             }
             if let Some(b) = big_vms {
                 body.insert("big_vms".into(), json!(b));
+            }
+            if let Some(i) = internal {
+                body.insert("internal".into(), match i.as_str() { "on" => json!(true), "off" => json!(false), _ => Value::Null });
             }
             (api.call(Method::PATCH, &format!("/v1/billing/accounts/{account}"), Some(Value::Object(body))).await?, print_summary)
         }

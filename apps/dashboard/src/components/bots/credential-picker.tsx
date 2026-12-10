@@ -61,7 +61,7 @@ export function EndpointSelect({ value, onChange, options, label = "Key or endpo
     return (
       <p className="rounded-lg border border-dashed border-line px-3 py-2 text-[12.5px] text-muted">
         No endpoints yet. Add one in{" "}
-        <Link href="/app/agents" className="text-accent hover:underline">
+        <Link href="/dashboard/agents" className="text-accent hover:underline">
           Agents → Endpoints
         </Link>
         .

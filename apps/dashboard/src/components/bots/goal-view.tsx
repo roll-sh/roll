@@ -42,7 +42,7 @@ function Said({ text }: { text: string }) {
 }
 
 /**
- * A lead's goal, the team view (`/app/bots/{owner}/{lead}/goals/{work}`, docs/code/bots.md §5.7,
+ * A lead's goal, the team view (`/dashboard/bots/{owner}/{lead}/goals/{work}`, docs/code/bots.md §5.7,
  * §10.2.8): the plan, sticky open while it waits for approval and folded to a line once approved;
  * the team summed up ("2 working · 1 needs you") with what it has spent; and the tree: one lane
  * per bot, each part in a column past what it follows, the blockers drawn as edges. Each part says

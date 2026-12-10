@@ -20,7 +20,7 @@ const LEAVE_MS = 260;
  * `AppShell` from 1400 px, a public page from 1200), floating over the page below that, the whole screen on a phone. It slides in from the window's edge
  * (260 ms on the drawer curve) and back out the same way, inert as it goes; Escape and its × close
  * it, focus goes into it as it opens and back where it came from as it closes. On the panel's own
- * expanded pages (`/app/bots/…`) it stays out of the way: the page is the panel there.
+ * expanded pages (`/dashboard/bots/…`) it stays out of the way: the page is the panel there.
  */
 export function TeammateHost() {
   // Nothing (not even the viewer's read) until a frame has mounted, so the page under it hydrates first.
