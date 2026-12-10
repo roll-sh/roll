@@ -92,13 +92,14 @@ impl Host {
     }
 
     /// Where a stream to `target` goes on this machine: the pool's front, starting the proxy if
-    /// it isn't running.
+    /// it isn't running; the hosted gateway's loopback listener while it serves.
     pub(crate) async fn tunnel_port(&self, target: TunnelTarget) -> Result<u16, String> {
         match target {
             TunnelTarget::Pool => self.pool_front().await.map_err(|e| match e {
                 Fail::Internal(e) => format!("{e:#}"),
                 Fail::Invalid(m) | Fail::NotFound(m) | Fail::Conflict(m) | Fail::Provider(m) => m,
             }),
+            TunnelTarget::Gateway => self.gateway_port(),
         }
     }
 }

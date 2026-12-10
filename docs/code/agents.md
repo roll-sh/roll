@@ -216,10 +216,11 @@ relay ↔ daemon   ping / pong                            every 20 s; 60 s silen
 relay ↔ daemon   binary: a forwarded stream's frame     docs/code/bots.md §6.3, below
 ```
 
-**Forwarded ports.** Binary frames carry streams between two machines of one owner, today only to
-the org's pool (docs/code/bots.md §6.3, "the relay-forwarded port"; `agent_proto::tunnel`): a kind
-byte, a stream id (u32, big-endian, each side's own), then `open` (JSON `{"target": "pool"}`, at
-most 1 KiB; no port or address can be named), `opened`, `data` (1 byte to 16 KiB), `window`
+**Forwarded ports.** Binary frames carry streams between two machines of one owner, to one of two
+targets: the org's pool (docs/code/bots.md §6.3, "the relay-forwarded port") and the owner's model
+gateway (docs/code/gateway.md, "Reachability"), org or person (`agent_proto::tunnel`): a kind
+byte, a stream id (u32, big-endian, each side's own), then `open` (JSON `{"target": "pool"}` or
+`{"target": "gateway"}`, at most 1 KiB; no port or address can be named), `opened`, `data` (1 byte to 16 KiB), `window`
 (credit back, u32), `end` (half-close) or `close` (a reason, at most 256 bytes). Each direction of
 a stream has 256 KiB of credit: a side never has more unacknowledged data out, and the relay closes
 a stream that goes past it. The relay forwards frames without reading what they carry, decides
@@ -1474,8 +1475,16 @@ Otherwise it says it serves the org's bots only and links to the pool's settings
   by the gateway's computer, so no key is asked for; `GatewayNotice` is in the popover).
 - **Disconnect** from the button on a hovered line, asked once more: `endpoint.remove`, or the
   gateway's leave. Machine settings work as before.
+- **Model access first.** A machine card whose providers need a login offers roll's gateway
+  before a sign-in (docs/code/gateway.md, "One click"): "Set up model access" when the owner has
+  none (a sandbox rented for it, every machine joined, then a sign-in or an API key on it), "Use
+  roll gateway on <machine>" when it has one, or "Joining…" for a new sandbox `new_sandboxes`
+  joins. "Sign in on this machine only" leads to the provider's own login. The gateway's card
+  lists the host's accounts and has "Add account". Machine settings › Endpoints leads the same
+  way, with every other endpoint behind "Custom endpoint".
 - **+ Add** in the canvas toolbar adds a machine (a sandbox, or your computer: the add-machine
-  dialog on that tab), the gateway (its setup, or its settings once there is one), an endpoint
+  dialog on that tab), model access in one click (first under Model access, while there's no
+  gateway), the gateway (its setup, or its settings once there is one), an endpoint
   profile (the owner's settings with a new profile open), or "CLIProxyAPI on a sandbox": for an org
   with no pool, a sandbox rented for it and the pool made there (`lib/pool-host.ts`), then its
   sign-ins open; with one, its settings. A person's own owner is told that a pool is an org's, with a

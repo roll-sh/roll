@@ -879,6 +879,7 @@ export class DemoOwner implements AgentsTransport {
     // No machine uses it yet: the canvas offers it (a key asked for on connecting).
     { id: "openrouter", name: "OpenRouter", kind: "openai", base_url: "https://openrouter.ai/api/v1", providers: ["codex"], updated_at: Date.now() - 172_800_000 },
   ]);
+  private noEndpoints = memoryEndpoints([]);
   /** The demo owner's Slack, Discord and GitHub, the same. */
   private integrations = demoIntegrations();
   /** The demo owner's Linear workspace (connected). */
@@ -1188,8 +1189,9 @@ export class DemoOwner implements AgentsTransport {
           owner.machines.set(mid, { id: mid, name, online: false, info: null, sandbox: null, appearance: {}, created_at: now(), last_seen: null });
           owner.sandboxMachine(s, {});
           const keys = new Set(Object.keys(req.env ?? {}));
-          // It boots for a few seconds, then connects like any machine.
-          owner.after(4500, () =>
+          // It boots for a few seconds, then connects like any machine (and, with the gateway's
+          // `new_sandboxes` on, joins it as the relay does on its hello).
+          owner.after(4500, () => {
             owner.setSandbox(
               sid,
               { status: "running" },
@@ -1206,8 +1208,9 @@ export class DemoOwner implements AgentsTransport {
                   ...owner.catalog(mid, "/home/roll", [claude(keys.has("ANTHROPIC_API_KEY") ? "ready" : "missing"), codex(keys.has("OPENAI_API_KEY") ? "ready" : "missing")]),
                 },
               },
-            ),
-          );
+            );
+            void owner.gateway.joinNew(mid).catch(() => {});
+          });
           return { sandbox: s, machine: owner.machines.get(mid)! };
         },
         async start(_o, sid) {
@@ -1333,7 +1336,8 @@ export class DemoOwner implements AgentsTransport {
       integrations: owner.integrations,
       linear: owner.linear,
       lookup: owner.lookup,
-      endpoints: owner.endpoints,
+      // A first-run owner (`?demo=empty`) has no profiles yet: its first sandbox needs model access.
+      endpoints: owner.empty ? owner.noEndpoints : owner.endpoints,
       gateway: owner.gateway.api(),
       // The org's pool on a sandbox, for its bots and its machines: build-box and ai-sandbox are on it.
       pool: {

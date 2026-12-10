@@ -101,15 +101,16 @@ describe("setting up the gateway", () => {
     expect(done).toHaveBeenCalled();
   });
 
-  it("won't run on a sandbox or a computer that can't take sealed keys", () => {
+  it("runs on a sandbox too, never on a computer that can't take sealed keys", () => {
     const old = machine({ id: "mch_old", name: "old-box", info: { ...HOST.info!, seal_key: undefined } });
-    const sbx = machine({ id: "mch_sbx", name: "sbx", sandbox: { local: true, size: "s", tier: "shared", status: "running" } });
+    const sbx = machine({ id: "mch_sbx", name: "sbx", info: HOST.info, sandbox: { size: "s", tier: "shared", status: "running" } });
     const h = agentsHarness({ machines: [old, sbx], ctx: { services: fakeServices({ gateway: memoryGateway().api }) } });
     renderAgents(<GatewaySetup machines={[old, sbx]} onClose={() => {}} onDone={() => {}} />, h);
     expect(screen.getByRole("radio", { name: "old-box" })).toBeDisabled();
     expect(screen.getByText("Update roll on it first.")).toBeInTheDocument();
-    expect(screen.queryByRole("radio", { name: "sbx" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled();
+    // The sandbox is the one that can: picked, and Continue goes on.
+    expect(screen.getByRole("radio", { name: "sbx" })).toBeChecked();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled();
   });
 });
 
@@ -162,13 +163,17 @@ describe("the notice, wherever a machine uses the gateway", () => {
     await waitFor(() => expect(gw.api.leave).toHaveBeenCalledWith("acme", "mch_mbp"));
   });
 
-  it("never offers a hosted sandbox as a member: it's listed as unreachable and can't be added", async () => {
+  it("adds a hosted sandbox through roll: no address to pick, the relay forwards a port", async () => {
     const hosted: Machine = { ...LAPTOP, id: "mch_box", name: "build-box", sandbox: { size: "small", status: "running" } as Machine["sandbox"] };
     const gw = memoryGateway(PLAN);
     const h = agentsHarness({ machines: [HOST, hosted], ctx: { services: fakeServices({ gateway: gw.api }) } });
     renderAgents(<MembersList plan={{ ...PLAN, members: [] }} host={HOST} port={8790} machines={[HOST, hosted]} seen={[]} onChange={async () => {}} />, h);
     macClick(screen.getByRole("combobox", { name: "A machine to add" }));
-    expect(await screen.findByRole("option", { name: /build-box/ })).toHaveAttribute("aria-disabled", "true");
+    macClick(await screen.findByRole("option", { name: /build-box/ }));
+    expect(screen.queryByRole("combobox", { name: "Reached at" })).toBeNull();
+    expect(screen.getByText(/Through roll: a port on it carries its requests to ai-server/)).toBeInTheDocument();
+    macClick(screen.getByRole("button", { name: /Use the gateway/ }));
+    await waitFor(() => expect(gw.api.join).toHaveBeenCalledWith("acme", { machine: "mch_box" }));
   });
 });
 

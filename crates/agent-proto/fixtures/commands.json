@@ -711,6 +711,12 @@
     "target": "pool"
   },
   {
+    "type": "forward.listen",
+    "forward": "roll-gateway",
+    "target": "gateway",
+    "endpoint": "roll-gateway"
+  },
+  {
     "type": "forward.close",
     "forward": "roll-pool"
   },

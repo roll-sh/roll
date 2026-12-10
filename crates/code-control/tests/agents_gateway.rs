@@ -8,7 +8,8 @@
 mod common;
 
 use agent_proto::{
-    Capabilities, Command, DaemonFrame, GatewayClient, IssuedClient, KeyChange, MachineId, MachineInfo, ProviderId, ProviderInfo, RelayFrame, Reply, SealedSecret,
+    Capabilities, Command, DaemonFrame, ForwardInfo, GatewayClient, IssuedClient, KeyChange, MachineId, MachineInfo, ProviderId, ProviderInfo, RelayFrame, Reply, SealedSecret,
+    TunnelTarget,
 };
 use axum::http::StatusCode;
 use common::daemon::{Daemon, dial, info};
@@ -248,7 +249,9 @@ async fn joining_passes_the_sealed_box_through_and_leaving_revokes_it() {
 }
 
 /// With `new_sandboxes`, a sandbox's first `hello` joins it on its own (the relay sends as `roll`);
-/// a machine that isn't a sandbox is left alone.
+/// a machine that isn't a sandbox is left alone. A sandbox roll hosts has no route to the owner's
+/// network, so it joins through the relay: a forwarded port to the gateway first, then its
+/// endpoint at that port.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_sandbox_joins_the_gateway_on_its_hello() {
     let w = world().await;
@@ -258,7 +261,7 @@ async fn a_new_sandbox_joins_the_gateway_on_its_hello() {
     let info = json!({ "local": true, "size": "small", "status": "running" });
     let n = w.a.code.db.sql().execute("UPDATE agent_machines SET sandbox = ? WHERE id = ?", code_sql::params![info.to_string(), sandbox]).unwrap();
     assert_eq!(n, 1);
-    // A sandbox roll hosts (on roll's machines) has no route to the gateway.
+    // A sandbox roll hosts (on roll's machines) has no route to the owner's network.
     let (hosted, hosted_token) = w.machine("build-box").await;
     let info = json!({ "size": "small", "status": "running" });
     w.a.code.db.sql().execute("UPDATE agent_machines SET sandbox = ? WHERE id = ?", code_sql::params![info.to_string(), hosted]).unwrap();
@@ -267,9 +270,8 @@ async fn a_new_sandbox_joins_the_gateway_on_its_hello() {
     assert_eq!(w.req("PUT", "/v1/code/agents/acme/gateway", Some(p), &w.owner).await.0, StatusCode::OK);
     let mut h = connect(&w.url, &host_token, hello(1)).await;
 
-    // Not a sandbox, or a hosted one: nothing.
+    // Not a sandbox: nothing.
     let _l = connect(&w.url, &laptop_token, hello(2)).await;
-    let _hosted = connect(&w.url, &hosted_token, hello(4)).await;
     // A sandbox: joined.
     let mut s = connect(&w.url, &sandbox_token, hello(3)).await;
     let (id, c) = command(&mut h).await;
@@ -293,10 +295,33 @@ async fn a_new_sandbox_joins_the_gateway_on_its_hello() {
     drop(s);
     let _s = connect(&w.url, &sandbox_token, hello(3)).await;
     assert!(tokio::time::timeout(std::time::Duration::from_millis(300), h.recv()).await.is_err(), "joined once");
-    // Joining the hosted sandbox by hand is refused with why.
-    let (s, v) = w.req("POST", "/v1/code/agents/acme/gateway/members", Some(json!({ "machine": hosted })), &w.owner).await;
-    assert_eq!(s, StatusCode::CONFLICT, "{v}");
-    assert!(v.to_string().contains("can't reach your computers"), "{v}");
+
+    // A hosted sandbox: its forwarded port to the gateway, the host's box, its endpoint there.
+    let mut hb = connect(&w.url, &hosted_token, hello(4)).await;
+    let (id, c) = command(&mut hb).await;
+    assert_eq!(c, Command::ForwardListen { forward: "roll-gateway".into(), target: TunnelTarget::Gateway, endpoint: Some("roll-gateway".into()) });
+    let port = 41875;
+    hb.send(&DaemonFrame::Reply { id, result: Reply::Forward(ForwardInfo { forward: "roll-gateway".into(), target: TunnelTarget::Gateway, port, endpoint: Some("roll-gateway".into()) }) }).await;
+    let (id, c) = command(&mut h).await;
+    assert!(matches!(&c, Command::GatewayClientIssue { machine: Some(m), .. } if m.0 == hosted), "{c:?}");
+    let issued = IssuedClient { client: GatewayClient { id: "gwc_00000000000000bb".into(), name: "build-box".into(), machine: Some(MachineId(hosted.clone())), created_at: 1 }, sealed: sealed_box("HOSTED") };
+    h.send(&DaemonFrame::Reply { id, result: Reply::GatewayClient(issued.clone()) }).await;
+    let (id, c) = command(&mut hb).await;
+    let Command::EndpointSet { endpoint, key } = c else { panic!("not endpoint.set: {c:?}") };
+    assert_eq!((endpoint.base_url.as_str(), key), (format!("http://127.0.0.1:{port}").as_str(), KeyChange::Set { sealed: issued.sealed }));
+    hb.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let (_, p) = w.req("GET", "/v1/code/agents/acme/gateway", None, &w.owner).await;
+        if let Some(m) = p["members"].as_array().unwrap().iter().find(|m| m["machine"] == hosted.as_str())
+            && m["client"] == "gwc_00000000000000bb"
+        {
+            assert_eq!(m["relay"], true, "{p}");
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{p}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 /// `gateway.*` commands through `…/commands`: the relay checks their shape before they reach the

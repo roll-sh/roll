@@ -157,7 +157,20 @@ punch out the edge ports. `refreshColors()` reruns on a theme change (the canvas
   provider checkboxes (the disabled ones with their reason), the key field when one is needed, and
   Connect as the primary button.
 - **+ Add:** the first control in the canvas toolbar. A menu with two groups, Machines and Model
-  access, each row a 22px tile, a name and a line on what it takes.
+  access, each row a 22px tile, a name and a line on what it takes. While the owner has no gateway,
+  Model access starts with "Model access (one click)" (a `Sparkles` tile).
+- **The card's offer** (`provider-setup.tsx`, docs/code/gateway.md "One click"): in a machine
+  card's "nothing can run yet" state, one primary button ("Set up model access" or "Use <host>")
+  in the panel with the accent hairline, the notice's one line under it in `text-subtle`, and
+  "Sign in on this machine only" as a quiet underline link. A new sandbox being joined shows only
+  "Joining roll gateway on <host>…" shimmering. Never two primaries.
+- **The one-click dialog** (`model-access.tsx`): the shared `Dialog`, its steps as rows (an accent
+  dot pulsing on the one running, `Check` in `ok` when done, `X` in `danger`, a muted dot for a
+  skipped machine with why), then the sign-in panel (`bg-panel`, hairline, top highlight): the
+  host's accounts, then its subscriptions as small buttons, or an API key field. A device code is
+  mono with wide tracking.
+- **The gateway card's accounts:** one line under who uses it ("2 accounts", or the API keys) and a
+  small "Add account" button that opens the same sign-in in a `Dialog`.
 
 ## The canvas at scale
 

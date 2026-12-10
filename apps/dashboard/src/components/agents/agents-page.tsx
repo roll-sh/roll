@@ -1394,7 +1394,7 @@ function CanvasViewBody({
             links={links}
             onConnect={access.ctx.editable ? (m, card) => access.ctx.connect(m, card) : undefined}
             onDisconnect={access.ctx.editable ? access.onDisconnect : undefined}
-            tools={onAdd && !readOnly && <AddMenu onMachine={onAdd} onGateway={access.addGateway} hasGateway={access.cards.some((c) => c.kind === "gateway")} onPool={access.addPool} hasPool={access.hasPool} />}
+            tools={onAdd && !readOnly && <AddMenu onMachine={onAdd} onGateway={access.addGateway} hasGateway={access.cards.some((c) => c.kind === "gateway")} onPool={access.addPool} hasPool={access.hasPool} onModelAccess={access.addModelAccess} />}
             overlay={empty && <EmptyView name={view.id === ALL ? null : view.name} waitingOnly={filter.status?.length === 1 && filter.status[0] === "waiting"} onAll={() => (view.id === ALL ? views.setFilter({}) : views.select(ALL))} />}
           />
           </CanvasFoldsProvider>
