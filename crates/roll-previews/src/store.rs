@@ -6498,7 +6498,7 @@ mod tests {
         assert_eq!(store.keep_replay_asset(&a.id, &s1, "p0", "image/png", b"hero").unwrap(), AssetKept::New);
         assert_eq!(store.keep_replay_asset(&a.id, &s2, "p0", "image/png", b"hero").unwrap(), AssetKept::Shared, "counted once");
         assert_eq!(store.keep_replay_asset(&a.id, &s2, "f0", "font/woff2", b"font").unwrap(), AssetKept::Over, "60 MiB and 20 more is past 64");
-        assert_eq!(store.replay_asset(&a.id, &s2, "p0").unwrap().map(|(k, b)| (k, b)), Some(("image/png".to_string(), b"hero".to_vec())));
+        assert_eq!(store.replay_asset(&a.id, &s2, "p0").unwrap(), Some(("image/png".to_string(), b"hero".to_vec())));
         assert_eq!(store.replay_asset(&a.id, &s2, "f0").unwrap(), None);
         // A third: the oldest goes, and the picture it showed stays for the one that shows it still.
         let s3 = keep();
