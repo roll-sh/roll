@@ -955,6 +955,9 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     /** A pull request's conversation or an issue's comments; null where this roll has none. */
     comments: (s: { kind: "change" | "work"; id: string }) => list<Comment>(`${subjectBase(s)}/comments`),
     comment: (s: { kind: "change" | "work"; id: string }, body: string, key: string) => send<Comment>("POST", `${subjectBase(s)}/comments`, { body, key }),
+    /** A person's own comment, changed (its mentions aren't read again) or deleted (its author, or the repo's admins). */
+    editComment: (s: { kind: "change" | "work"; id: string }, comment: string, body: string) => send<Comment>("PATCH", `${subjectBase(s)}/comments/${e(comment)}`, { body }),
+    deleteComment: (s: { kind: "change" | "work"; id: string }, comment: string) => send<null>("DELETE", `${subjectBase(s)}/comments/${e(comment)}`),
     /** Every bot session on a subject, whole (turns, requests, the tracking comment's id). */
     sessions: (s: { kind: "change" | "work"; id: string }) => list<Session>(`${subjectBase(s)}/bot-sessions`),
     session: (owner: string, handle: string, id: string) => get<SessionView>(`${botBase(owner, handle)}/sessions/${e(id)}`),

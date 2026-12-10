@@ -136,3 +136,91 @@ export function OpenClose({ open, onSet }: { open: boolean; onSet: (open: boolea
     </span>
   );
 }
+
+/** Labels as a person types them: commas or spaces between, each at most 50 characters, 20 at most (the server's bounds). */
+export function parseLabels(text: string): string[] {
+  return [...new Set(text.split(/[,\s]+/).map((l) => l.trim()).filter(Boolean))].slice(0, 20).map((l) => l.slice(0, 50));
+}
+
+/** Labels, set where they're shown (GitHub's side rail): chips, and for its writers an Edit that takes them as text. */
+export function LabelsField({ labels, canEdit, onSave }: { labels: string[]; canEdit: boolean; onSave: (labels: string[]) => Promise<unknown> }) {
+  const [editing, setEditing] = useState(false);
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (!editing)
+    return (
+      <span className="flex flex-wrap items-center gap-1.5">
+        {labels.length ? (
+          labels.map((l) => (
+            <span key={l} className="rounded-full border border-line px-2 py-px text-[12px] text-muted">
+              {l}
+            </span>
+          ))
+        ) : (
+          <span className="text-subtle">None</span>
+        )}
+        {canEdit && (
+          <button type="button" aria-label="Edit the labels" title="Edit the labels" className={editBtn} onClick={() => (setText(labels.join(", ")), setError(null), setEditing(true))}>
+            <Pencil className="size-3.5" strokeWidth={1.5} />
+          </button>
+        )}
+      </span>
+    );
+  return (
+    <form
+      className="space-y-2"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void attempt(() => onSave(parseLabels(text)), setBusy, setError).then((ok) => ok && setEditing(false));
+      }}
+    >
+      <input
+        autoFocus
+        value={text}
+        aria-label="Labels"
+        placeholder="bug, auth"
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => e.key === "Escape" && setEditing(false)}
+        className="h-8 w-full rounded-md border border-line-2 bg-panel px-2 text-[12.5px] text-fg outline-none focus:border-accent/60"
+      />
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="submit" disabled={busy} className={primary}>
+          {busy ? "Saving…" : "Save"}
+        </button>
+        <button type="button" onClick={() => setEditing(false)} className={btn}>
+          Cancel
+        </button>
+        {error && <span className="text-[12px] text-danger">{error}</span>}
+      </div>
+    </form>
+  );
+}
+
+const PRIORITY_CLASS = ["text-danger", "text-fg", "text-muted", "text-subtle"];
+
+/** An issue's priority (P0 first), a picker for its writers. */
+export function PriorityField({ priority, canEdit, onSave }: { priority: number; canEdit: boolean; onSave: (priority: number) => Promise<unknown> }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const shown = <span className={`font-mono text-[12.5px] ${PRIORITY_CLASS[priority] ?? "text-muted"}`}>P{priority}</span>;
+  if (!canEdit) return shown;
+  return (
+    <span className="flex flex-wrap items-center gap-2">
+      <select
+        aria-label="Priority"
+        value={priority}
+        disabled={busy}
+        onChange={(e) => void attempt(() => onSave(Number(e.target.value)), setBusy, setError)}
+        className={`h-7 rounded-md border border-line-2 bg-panel px-1.5 font-mono text-[12.5px] outline-none focus:border-accent/60 ${PRIORITY_CLASS[priority] ?? "text-muted"}`}
+      >
+        {[0, 1, 2, 3].map((p) => (
+          <option key={p} value={p}>
+            P{p}
+          </option>
+        ))}
+      </select>
+      {error && <span className="text-[12px] text-danger">{error}</span>}
+    </span>
+  );
+}

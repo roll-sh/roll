@@ -42,7 +42,7 @@ import {
   useRepoEvents,
 } from "./shared";
 import { RepoConversation } from "@/components/bots/comments";
-import { EditableBody, EditableTitle } from "./edit-in-place";
+import { EditableBody, EditableTitle, LabelsField } from "./edit-in-place";
 
 type Filter = "active" | ChangeState | "all";
 
@@ -423,6 +423,11 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                   {c.title} <span className="font-normal text-subtle">#{c.number}</span>
                 </h1>
               </EditableTitle>
+              {((c.labels?.length ?? 0) > 0 || (writer && c.state !== "landed")) && (
+                <div className="mt-2 text-[12.5px]">
+                  <LabelsField labels={c.labels ?? []} canEdit={writer && c.state !== "landed"} onSave={(labels) => codeApi.updateChange(c.id, { labels }).then(() => load())} />
+                </div>
+              )}
               <p className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[12.5px] text-muted">
                 <ChangeStateBadge state={c.state} />
                 {c.queue && (c.state === "queued" || c.queue.state === "ejected") && <QueuePill queue={c.queue} />}

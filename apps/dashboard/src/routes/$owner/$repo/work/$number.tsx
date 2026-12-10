@@ -5,7 +5,7 @@ import { ConversationView } from "@/components/bots/comments";
 import { DelegateField } from "@/components/bots/delegate-field";
 import { GoalStrip, useGoal } from "@/components/bots/goal-strip";
 import { useConversation } from "@/components/bots/use-conversation";
-import { EditableBody, EditableTitle, OpenClose } from "@/components/code/edit-in-place";
+import { EditableBody, EditableTitle, LabelsField, OpenClose, PriorityField } from "@/components/code/edit-in-place";
 import { codeApi } from "@/lib/code-api";
 import { goalHref } from "@/lib/bot-goal";
 import { SourceBadge } from "@/components/code/shared";
@@ -128,20 +128,10 @@ function IssuePage() {
             />
           )}
           <Side title="Labels">
-            {w.labels.length ? (
-              <span className="flex flex-wrap gap-1.5">
-                {w.labels.map((l) => (
-                  <span key={l} className="rounded-full border border-line px-2 py-px text-[12px] text-muted">
-                    {l}
-                  </span>
-                ))}
-              </span>
-            ) : (
-              <span className="text-subtle">None</span>
-            )}
+            <LabelsField labels={w.labels} canEdit={writer} onSave={(labels) => update({ labels })} />
           </Side>
           <Side title="Priority">
-            <span className={`font-mono text-[12.5px] ${w.priority === 0 ? "text-danger" : w.priority === 1 ? "text-fg" : "text-muted"}`}>P{w.priority}</span>
+            <PriorityField priority={w.priority} canEdit={writer} onSave={(priority) => update({ priority })} />
           </Side>
           <Side title="Pull requests">
             {w.linked?.length ? (

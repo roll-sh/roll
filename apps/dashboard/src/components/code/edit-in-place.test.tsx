@@ -22,3 +22,10 @@ it("edits a title in place and keeps the text when the save fails", async () => 
   expect(save).toHaveBeenLastCalledWith("Fix the login page");
   expect(await screen.findByRole("heading")).toBeTruthy();
 });
+
+/** Labels as typed: commas or spaces, no repeats, the server's bounds. */
+it("reads labels as a person types them", async () => {
+  const { parseLabels } = await import("./edit-in-place");
+  expect(parseLabels(" bug, auth  bug,,ui ")).toEqual(["bug", "auth", "ui"]);
+  expect(parseLabels(Array.from({ length: 25 }, (_, i) => `l${i}`).join(","))).toHaveLength(20);
+});
