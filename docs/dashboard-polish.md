@@ -719,14 +719,41 @@ agents thread's call). The harnesses skip a page that moves by itself, see `::af
 close layered popups. #2257 also fixed a race in #2226's billing test (an effect clears
 `?checkout=done` after the render the test found; a slow CI shard read in between).
 
+## First loads again (#2261)
+
+Compressed JS a first visit fetches (production build, warm-ups off, 8 s, two runs alike;
+`~/.cache/roll-polish/weight.mjs`): Home 366 KiB (424 on 12-05), a project 410, its secrets 509
+(531), a service 413 (467), a search cluster 428 (462), Redis 355. A change's page was the
+heaviest at 567: its preview block imported five small parts from the whole preview sheet (and its
+session replay), `lib/ci` took one line from the access client, and a bot reviewer's live head
+always loaded. They're `workspace/preview-parts.tsx`, `lib/shell-word.ts` and an on-demand
+`LiveBotAvatar`: 475 KiB. `scripts/weight.mjs` checks the change page too (`change`, 1,120 KiB).
+
+## The public pages' first loads (#2263)
+
+Same method as #2261. An org and a person's profile were 302 KiB, a repository 314, a file 260,
+changes 245, commits 170. Every owner and repository page carried Base UI's select (about
+26 KiB) for the Repositories tab's filters: a repository's page imported one chip (`Topic`) from
+`owner/owner-repos.tsx`, and the owner and profile pages imported the filtered list up front.
+`OwnerRepositories` is `owner/repositories-tab.tsx` now, loaded when the tab opens: an owner 249
+KiB, a repository 260. `scripts/weight.mjs` checks a repository's page too (`repo`, 630 KiB).
+
+## A project's page, 410 KiB: near its floor
+
+Listed on 12-10 (`/tmp/polish-tour/weight-list.mjs`). The agents store, the bots team, bot
+avatars and the agents client come with the app shell (the header's agents control and the
+sidebar's Bots section, on every page), and `agents/identity` draws project icons, which the
+sidebar shows everywhere too. The page's own chunks are the page (25 KiB) and the product clients
+its canvas lists resources with (`apps-api`, `previews-api`, `secrets-api`, 5-7 KiB each).
+Nothing to move.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **First loads again, on the pages people open most.** The CI budget guards the entry and Home
-   only. A project, a service, a change, a project's secrets and Redis were last measured around
-   12-05 (the table above), and some 60 PRs landed since: measure each again and take back what
-   grew.
+1. **Tablet widths.** Every drive was 390 or 1440 px. At 768 and 1024 px (where `md` and `lg`
+   switch: the sidebar shows, panels go side by side) check every page whole for cut, overlapping
+   and small controls (`/tmp/polish-tour/data-all.mjs` with the viewport changed).
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
