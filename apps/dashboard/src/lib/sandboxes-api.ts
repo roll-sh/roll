@@ -85,6 +85,8 @@ export interface SandboxList {
   sizes: SandboxOffer[];
   /** Sandboxes one owner may have. */
   max: number;
+  /** roll's own account: no limit worth showing (`max` is only what an owner may have of machines). */
+  unlimited: boolean;
   /** `false`: sandboxes are off on this server (creating one is a 503). */
   enabled: boolean;
   /** They run in this server's own Docker, so they reach its network (a gateway there). */
@@ -175,6 +177,7 @@ export const sandboxListD = obj<SandboxList>({
   sandboxes: array(sandboxD),
   sizes: array(offerD),
   max: int,
+  unlimited: withDefault(bool, () => false),
   enabled: withDefault(bool, () => false),
   local: withDefault(bool, () => false),
 });

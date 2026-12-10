@@ -41,6 +41,12 @@ pub trait Namespaces: Send + Sync {
     fn owner(&self, owner_id: &str) -> Result<String, String>;
     /// Workspace project `project`'s (its `owner`); `None` when there's no such project.
     fn project(&self, project: &str) -> Result<Option<String>, String>;
+    /// Whether billing account `account` (`org_…`, `usr_…`) is roll's own now (roll's org, an
+    /// admin's, an org the operator made; docs/billing.md, "roll's own accounts"), asked when roll
+    /// billing is off, which otherwise decides it with the operator's marks on top. Never cached.
+    fn roll_own(&self, _account: &str) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 /// The billing account a namespace's machines go in.
@@ -171,8 +177,16 @@ impl Code {
     /// server's limit; a question it can't answer keeps it too.
     pub(crate) fn sandbox_max(&self, owner_id: &str) -> u32 {
         let max = self.config.sandboxes.max_per_owner;
-        let Some(b) = self.sandboxes.billing.get() else { return max };
-        let unlimited = self.sandbox_account(owner_id, None).map_err(|e| e.to_string()).and_then(|a| b.unlimited(&a).map_err(|e| e.to_string()));
+        let unlimited = self.sandbox_account(owner_id, None).and_then(|a| match self.sandboxes.billing.get() {
+            Some(b) => b.unlimited(&a).map_err(|e| e.to_string()),
+            // Without roll billing (no Stripe) nothing is charged, and roll's own still has no limit.
+            // Without namespaces (no workspace) every owner reads as roll's account: the server's limit holds.
+            None => match self.sandboxes.namespaces.get() {
+                Some(_) if a == ROLL_ACCOUNT => Ok(true),
+                Some(ns) => ns.roll_own(&a),
+                None => Ok(false),
+            },
+        });
         match unlimited {
             Ok(true) => max.max(crate::agents::store::MAX_MACHINES as u32),
             Ok(false) => max,
