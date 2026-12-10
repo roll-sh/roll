@@ -13,7 +13,7 @@
  * dashed line until it is.
  */
 
-import { ArrowLeftRight, Cable, Cloud, Laptop, Link2, Network, Plus, Settings2, UsersRound, type LucideIcon } from "lucide-react";
+import { ArrowLeftRight, Cable, Cloud, Laptop, Link2, Network, Plus, Settings2, Sparkles, UsersRound, type LucideIcon } from "lucide-react";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { GATEWAY_PORT, reachable, type EndpointProfile, type GatewayPlan, type Machine, type MachineId, type ProviderId } from "@/lib/agents-api";
@@ -31,11 +31,13 @@ import {
   type Pending,
   type PoolSummary,
 } from "@/lib/agents-access";
-import { defaultUrl, listNames, reachProblem } from "@/lib/agents-gateway";
+import { joinProviders, joinUrl, listNames, reachLine } from "@/lib/agents-gateway";
+import { hostAccounts } from "@/lib/model-access";
 import type { CanvasLink } from "./agents-canvas";
 import { endpointsLocked, setEndpointOn, specOf } from "./endpoint-settings";
 import { GatewayNotice } from "./gateway/notice";
 import { GatewaySetup } from "./gateway/wizard";
+import { GatewaySignIn, ModelAccessSetup } from "./model-access";
 import { PoolNotice } from "./pool-notice";
 import { PoolOnSandbox, poolSettingsHref } from "./pool-sandbox";
 import { Card, HoverActions, Tool } from "./nodes";
@@ -44,6 +46,7 @@ import { field } from "./settings-ui";
 import { showInboxToast } from "./threads-sidebar";
 import { cn, Menu, MenuGroup, MenuGroupLabel, MenuItem, MenuPopup, MenuSeparator, MenuTrigger, Popover, PopoverPopup } from "./ui";
 import { useKept } from "./ui/kept";
+import { Dialog } from "./ui/dialog";
 import type { MenuItem as MenuEntry } from "./menu";
 import { useAgents } from "./use-agents";
 
@@ -61,6 +64,14 @@ export interface AccessCtx {
   connect: (machine: MachineId, card: string) => void;
   /** Machines can be connected from here (not a share, not read only). */
   editable: boolean;
+  /** The owner's gateway plan (`null`: none, or not loaded yet). */
+  plan: GatewayPlan | null;
+  /** Whether the plan has been read (so a card doesn't offer setup before it knows). */
+  planKnown: boolean;
+  /** "Set up model access" in one click (`host`: on that machine instead of a new sandbox). */
+  setUpAccess: (host?: MachineId) => void;
+  /** Join a machine to the owner's gateway (every provider it can send, the others left where they are). */
+  joinGateway: (machine: MachineId) => Promise<void>;
 }
 
 const AccessContext = createContext<AccessCtx | null>(null);
@@ -74,6 +85,7 @@ function useSources(machines: readonly Machine[]) {
   const { services, owner } = useAgents();
   const [profiles, setProfiles] = useState<EndpointProfile[] | null>(null);
   const [plan, setPlan] = useState<GatewayPlan | null>(null);
+  const [planKnown, setPlanKnown] = useState(false);
   const [pool, setPool] = useState<PoolSummary | null>(null);
   const live = useRef(0);
   const load = useCallback(async () => {
@@ -87,6 +99,7 @@ function useSources(machines: readonly Machine[]) {
     if (n !== live.current) return;
     setProfiles(ps);
     setPlan(gp);
+    setPlanKnown(true);
     setPool(pl);
   }, [services, owner]);
   // Again whenever a machine's endpoints change (a profile applied, a gateway joined anywhere), and
@@ -96,7 +109,7 @@ function useSources(machines: readonly Machine[]) {
     void load();
   }, [load, sig]);
   useEffect(() => onAccessChange(() => void load()), [load]);
-  return { profiles, plan, pool, reload: load };
+  return { profiles, plan, planKnown, pool, reload: load };
 }
 
 export interface AccessState {
@@ -112,6 +125,8 @@ export interface AccessState {
   /** "+ Add" (CLIProxyAPI on a sandbox): the pool made on a new sandbox, or its settings once there's one. */
   addPool: () => void;
   hasPool: boolean;
+  /** "+ Add" (Model access, one click): the gateway on a new sandbox, every machine on it. */
+  addModelAccess: () => void;
 }
 
 /**
@@ -120,7 +135,7 @@ export interface AccessState {
  */
 export function useAccess(machines: readonly Machine[], reveal?: (key: string) => void): AccessState {
   const { client, services, owner, readOnly } = useAgents();
-  const { profiles, plan, pool, reload } = useSources(machines);
+  const { profiles, plan, planKnown, pool, reload } = useSources(machines);
   const [pending, setPending] = useState<ReadonlyMap<string, Pending>>(new Map());
   const editable = !readOnly && !!services;
   const reported = useMemo(() => deriveAccess({ machines, profiles, plan, pool }), [machines, profiles, plan, pool]);
@@ -176,7 +191,7 @@ export function useAccess(machines: readonly Machine[], reveal?: (key: string) =
       if (card.kind === "gateway") {
         if (!services?.gateway || !plan) throw new Error("Set up the gateway first.");
         const host = byId.get(plan.host);
-        const url = defaultUrl(plan, host?.info?.settings?.gateway?.settings.port ?? GATEWAY_PORT, machine.id);
+        const url = joinUrl(machine, plan, host, host?.info?.settings?.gateway?.settings.port ?? GATEWAY_PORT);
         await services.gateway.join(owner, { machine: machine.id, ...(url ? { url } : {}), ...(all ? {} : { providers }) });
         await reload();
       } else if (card.kind === "pool") {
@@ -236,9 +251,24 @@ export function useAccess(machines: readonly Machine[], reveal?: (key: string) =
     [access.links, cards, byId, editable],
   );
 
+  const [oneClick, setOneClick] = useState<{ host?: MachineId } | null>(null);
+  const oneClickKept = useKept(oneClick);
+  const setUpAccess = useCallback((host?: MachineId) => setOneClick(host ? { host } : {}), []);
+  const joinGateway = useCallback(
+    async (machine: MachineId) => {
+      const m = byId.get(machine);
+      const card = cards.get(GATEWAY_CARD);
+      if (!m || !card) throw new Error("Set up the gateway first.");
+      const providers = joinProviders(m, new Set()) ?? (m.info?.providers ?? []).map((p) => p.id);
+      await send(card, m, providers, undefined, !joinProviders(m, new Set()));
+    },
+    // `send` reads the same state.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [byId, cards, plan, services, owner],
+  );
   const ctx = useMemo<AccessCtx>(
-    () => ({ cards, links: access.links, linksOf: (m) => access.links.filter((l) => l.machine === m), connect, editable }),
-    [cards, access.links, connect, editable],
+    () => ({ cards, links: access.links, linksOf: (m) => access.links.filter((l) => l.machine === m), connect, editable, plan, planKnown, setUpAccess, joinGateway }),
+    [cards, access.links, connect, editable, plan, planKnown, setUpAccess, joinGateway],
   );
 
   const kept = useKept(target);
@@ -276,9 +306,14 @@ export function useAccess(machines: readonly Machine[], reveal?: (key: string) =
       </Popover>
       {wizard.value && <GatewaySetup key={wizard.key} open={wizard.open} onExited={wizard.onExited} machines={[...machines].sort((a, b) => a.name.localeCompare(b.name))} onClose={() => (setSetup(false), void reload())} onDone={() => void reload()} />}
       {renting.value && <PoolOnSandbox key={renting.key} open={renting.open} onExited={renting.onExited} onClose={() => (setRent(false), void reload())} />}
+      {oneClickKept.value && (
+        <ModelAccessSetup key={oneClickKept.key} open={oneClickKept.open} onExited={oneClickKept.onExited} host={oneClickKept.value.host} onClose={() => (setOneClick(null), void reload())} />
+      )}
     </>
   );
-  return { ctx, cards: access.cards, links, onDisconnect, layer, addGateway, addPool, hasPool: !!pool };
+  // With a gateway already, "one click" is joining the machines that aren't on it: its settings.
+  const addModelAccess = useCallback(() => (plan ? openSettings("owner", "Gateway") : setUpAccess()), [plan, setUpAccess]);
+  return { ctx, cards: access.cards, links, onDisconnect, layer, addGateway, addPool, hasPool: !!pool, addModelAccess };
 }
 
 const KIND_ICON: Record<AccessCard["kind"], LucideIcon> = { cliproxy: ArrowLeftRight, endpoint: Link2, gateway: Network, pool: UsersRound };
@@ -339,6 +374,7 @@ export function AccessNode({ cardKey }: { cardKey: string }) {
             {users.length ? `Used by ${listNames(users.map((u) => name(u.machine)))}` : a.editable ? "No machine uses it: drag a machine's dot here." : "No machine uses it."}
           </p>
         )}
+        {c.kind === "gateway" && c.host && <GatewayAccountsLine host={c.host} editable={a.editable} />}
         {c.kind === "gateway" && host && users.some((u) => u.machine !== c.host) && (
           <GatewayNotice
             variant="inline"
@@ -367,6 +403,44 @@ export function AccessNode({ cardKey }: { cardKey: string }) {
         </HoverActions>
       )}
     </Card>
+  );
+}
+
+/**
+ * The gateway card's accounts: each subscription signed in on its host (or its API keys), and
+ * "Add account", which opens the sign-in on the host (an API key where it reports no sign-ins).
+ */
+function GatewayAccountsLine({ host: hostId, editable }: { host: MachineId; editable: boolean }) {
+  const { client } = useAgents();
+  const host = client.data.machines.get(hostId)?.value;
+  const [adding, setAdding] = useState(false);
+  const kept = useKept(adding);
+  if (!host) return null;
+  const accounts = hostAccounts(host);
+  const keys = (host.info?.settings?.gateway?.keys ?? []).filter((k) => k.key !== "none").length;
+  const words = accounts.length
+    ? accounts.map((x) => `${x.label ?? x.email ?? x.provider}${x.state === "ready" ? "" : ` (${x.state.replace("_", " ")})`}`).join(", ")
+    : keys
+      ? `${keys} API ${keys === 1 ? "key" : "keys"}`
+      : "No account yet";
+  return (
+    <>
+      <p data-line className="flex min-w-0 items-center gap-1.5 text-[11.5px]">
+        <span className={cn("min-w-0 flex-1 truncate", accounts.length || keys ? "text-muted" : "text-subtle")} title={words}>
+          {words}
+        </span>
+        {editable && (
+          <button data-nodrag type="button" onClick={() => setAdding(true)} className="shrink-0 text-accent hover:underline">
+            Add account
+          </button>
+        )}
+      </p>
+      {kept.value && (
+        <Dialog open={kept.open} onExited={kept.onExited} onClose={() => setAdding(false)} title={`Accounts on ${host.name}`} lead="Your machines' agents use them through the gateway." className="sm:w-[min(480px,100%)]">
+          <GatewaySignIn host={host} />
+        </Dialog>
+      )}
+    </>
   );
 }
 
@@ -460,7 +534,7 @@ export function ConnectPopover({
       ? "Set up the gateway first."
       : !reachable(machine)
         ? `${machine.name} isn't reachable now.`
-        : reachProblem(machine, plan)
+        : null
     : pool
       ? machine.id === card.host
         ? `${machine.name} hosts the pool: its own bots reach it there.`
@@ -556,6 +630,7 @@ export function ConnectPopover({
             <span className="block text-[11.5px] leading-snug text-subtle">Sealed in your browser to {machine.name}: roll only carries it encrypted, and never shows it again.</span>
           </label>
         )}
+        {gateway && plan && reachLine(machine, plan, host) && <p className="text-[11.5px] leading-snug text-subtle">{reachLine(machine, plan, host)}</p>}
         {gateway && host && <GatewayNotice host={host.name} self={machine.id === host.id} who={{ kind: "this" }} fallback={!!plan?.fallback} />}
         {pool && machine.id !== card.host && <PoolNotice host={poolHost?.name ?? null} who="this" sandbox={!!card.sandbox} />}
         {blocked && <p className="text-[12px] text-subtle">{blocked}</p>}
@@ -597,12 +672,15 @@ export function AddMenu({
   hasGateway,
   onPool,
   hasPool,
+  onModelAccess,
 }: {
   onMachine: (way: "sandbox" | "computer") => void;
   onGateway: () => void;
   hasGateway: boolean;
   onPool: () => void;
   hasPool: boolean;
+  /** "Model access (one click)": the gateway on a new sandbox, every machine on it. Unset: not offered. */
+  onModelAccess?: () => void;
 }) {
   return (
     <Menu>
@@ -618,6 +696,7 @@ export function AddMenu({
         <MenuSeparator />
         <MenuGroup>
           <MenuGroupLabel>Model access</MenuGroupLabel>
+          {onModelAccess && !hasGateway && <AddRow icon={<Sparkles />} title="Model access (one click)" line="Your own gateway on a small sandbox, every machine on it" onClick={onModelAccess} />}
           <AddRow icon={<UsersRound />} title={hasPool ? "Pool settings" : "CLIProxyAPI on a sandbox"} line="Your org's subscriptions, shared by its machines" onClick={onPool} />
           <AddRow icon={<Network />} title={hasGateway ? "Gateway settings" : "Gateway on a machine"} line="Your API keys, with failover and usage" onClick={onGateway} />
           <AddRow icon={<Link2 />} title="Endpoint" line="Any URL and key: OpenRouter, a proxy…" onClick={addEndpoint} />

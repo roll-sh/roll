@@ -400,13 +400,19 @@ export function urlFor(address: string, port: number): string {
   return `http://${isIPv6(a) ? `[${a}]` : a}:${port}`;
 }
 
-/**
- * Why a machine can't reach the gateway by any URL it has, or `null`. A hosted sandbox has no route
- * to the owner's computers (docs/code/gateway.md, "Hosted sandboxes"); anything else needs an
- * address in the plan.
- */
-/** A sandbox roll hosts elsewhere (not `local`: not in the roll server's own Docker): no route to the gateway. */
+/** A sandbox roll hosts elsewhere (not `local`: not in the roll server's own Docker): no route to the owner's network. */
 export const hostedSandbox = (machine: Pick<Machine, "sandbox">): boolean => !!machine.sandbox && !machine.sandbox.local;
+
+/**
+ * Whether `machine` reaches the gateway through a port roll's relay forwards rather than a URL
+ * (docs/code/gateway.md, "Reachability"), as the relay decides it: a hosted sandbox (no route to the
+ * owner's network), any machine of a gateway on a sandbox (nothing reaches a sandbox's network), or
+ * a plan with no URLs. The host itself uses loopback.
+ */
+export function throughRoll(machine: Pick<Machine, "id" | "sandbox">, plan: Pick<GatewayPlan, "host" | "urls">, host: Pick<Machine, "sandbox"> | undefined): boolean {
+  if (machine.id === plan.host) return false;
+  return hostedSandbox(machine) || !!host?.sandbox || !(plan.urls ?? []).length;
+}
 
 /**
  * The providers of `machine` that another of its endpoints serves now. A provider uses one endpoint,
@@ -434,11 +440,17 @@ export function joinProviders(machine: Machine, moved: ReadonlySet<ProviderId>):
   return (machine.info?.providers ?? []).map((p) => p.id).filter((p) => !kept.has(p));
 }
 
-export function reachProblem(machine: Machine, plan: Pick<GatewayPlan, "host" | "urls">): string | null {
+/** How `machine` reaches the gateway, in words: the host's own loopback, roll's relay, or the plan's URLs. */
+export function reachLine(machine: Pick<Machine, "id" | "sandbox">, plan: Pick<GatewayPlan, "host" | "urls">, host: Pick<Machine, "sandbox" | "name"> | undefined): string | null {
   if (machine.id === plan.host) return null;
-  if (hostedSandbox(machine)) return "A hosted sandbox can't reach your computers: give it its own keys or login.";
-  if (!(plan.urls ?? []).length) return "Add an address it can reach the gateway at (Tailscale, LAN or Docker) first.";
+  if (throughRoll(machine, plan, host)) return `Through roll: a port on it carries its requests to ${host?.name ?? "the gateway"}, for it alone.`;
   return null;
+}
+
+/** The URL a join names: none through roll (the relay forwards a port), else the one picked or the plan's first. */
+export function joinUrl(machine: Pick<Machine, "id" | "sandbox">, plan: Pick<GatewayPlan, "host" | "urls">, host: Pick<Machine, "sandbox"> | undefined, port: number, picked?: string): string | undefined {
+  if (throughRoll(machine, plan, host)) return undefined;
+  return picked ?? defaultUrl(plan, port, machine.id);
 }
 
 // ── the notice (the user's explicit requirement: one wording, everywhere) ──

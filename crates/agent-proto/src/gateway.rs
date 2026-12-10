@@ -743,8 +743,13 @@ pub struct GatewayUrl {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayMember {
     pub machine: MachineId,
-    /// The URL its providers use (one of the plan's).
+    /// The URL its providers use: one of the plan's, or (with `relay`) its forwarded port's.
     pub url: String,
+    /// It reaches the gateway through a port roll's relay forwards to the host's loopback listener
+    /// (docs/code/gateway.md, "Reachability"): a sandbox roll hosts, or any machine of a gateway
+    /// that runs on a sandbox.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relay: bool,
     /// The providers that use it (empty: every provider that can).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<ProviderId>,
@@ -810,7 +815,8 @@ impl GatewayPlan {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayJoin {
     pub machine: MachineId,
-    /// Unset: the plan's first URL.
+    /// Unset: the plan's first URL, or through roll's relay when the machine can't reach any
+    /// (a sandbox roll hosts, a gateway on a sandbox, a plan with no URLs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

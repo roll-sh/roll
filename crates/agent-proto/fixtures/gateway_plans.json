@@ -26,6 +26,17 @@
         ],
         "joined_at": 1762000000000,
         "error": "the machine isn't connected"
+      },
+      {
+        "machine": "mch_00000000000000cc",
+        "url": "http://127.0.0.1:41875",
+        "relay": true,
+        "providers": [
+          "claude",
+          "codex"
+        ],
+        "client": "gwc_0a1b2c3d4e5f6071",
+        "joined_at": 1762000000000
       }
     ],
     "new_sandboxes": true,
