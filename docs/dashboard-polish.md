@@ -803,13 +803,21 @@ project ("Secrets · shop" now, as its other tabs), Home said "Dashboard" beside
 GitHub's does). Every app and repo route sets a title in its `head`, so no rule is needed. iPhone
 safe areas need nothing either: without `viewport-fit=cover` iOS keeps the page inside them.
 
+## Reduced motion, everywhere: honoured
+
+Fifteen pages and five popups with reduced motion on (`/tmp/polish-tour/motion.mjs`,
+`motion-pop.mjs`): no `requestAnimationFrame` loop anywhere (the canvases draw a still frame), and
+the only running animations are `scroll-fade-x` (a scroll-driven fade, no duration) and the New
+project sheet's 150 ms colour fades on its fields (colour, not movement). Nothing to change.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Reduced motion, everywhere.** AGENTS.md: every animation honours it. With reduced motion
-   on, list each page's running animations (`document.getAnimations()`) and canvas loops, every
-   page and popup.
+1. **Home says what needs you.** Linear's Inbox gathers what waits on a person; here it's spread
+   out: open alerts in a project's settings, access approvals in the header, unanswered preview
+   notes, bots waiting. Home gets one line each (a count and where to go), only when there is one,
+   from calls it can afford.
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
