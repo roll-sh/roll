@@ -48,23 +48,31 @@ impl Sealer {
     }
 
     pub fn seal(&self, owner_id: &str, plaintext: &str) -> String {
+        self.seal_bytes(owner_id, plaintext.as_bytes())
+    }
+
+    pub fn open(&self, owner_id: &str, sealed: &str) -> Result<String, SecretError> {
+        String::from_utf8(self.open_bytes(owner_id, sealed)?).map_err(|_| SecretError::Open)
+    }
+
+    /// Bytes sealed as text is: `v1:` + base64(nonce ‖ ciphertext).
+    pub fn seal_bytes(&self, owner_id: &str, plain: &[u8]) -> String {
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).expect("system randomness");
-        let ct = self.ciphers.sealing().encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext.as_bytes(), aad: owner_id.as_bytes() }).expect("encrypt");
+        let ct = self.ciphers.sealing().encrypt(Nonce::from_slice(&nonce), Payload { msg: plain, aad: owner_id.as_bytes() }).expect("encrypt");
         let mut out = nonce.to_vec();
         out.extend(ct);
         format!("v1:{}", base64::engine::general_purpose::STANDARD.encode(out))
     }
 
-    pub fn open(&self, owner_id: &str, sealed: &str) -> Result<String, SecretError> {
+    pub fn open_bytes(&self, owner_id: &str, sealed: &str) -> Result<Vec<u8>, SecretError> {
         let raw = sealed.strip_prefix("v1:").ok_or(SecretError::Open)?;
         let raw = base64::engine::general_purpose::STANDARD.decode(raw).map_err(|_| SecretError::Open)?;
         if raw.len() < 12 + 16 {
             return Err(SecretError::Open);
         }
         let (nonce, ct) = raw.split_at(12);
-        let pt = self.ciphers.open(|c| c.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: owner_id.as_bytes() }).ok()).ok_or(SecretError::Open)?;
-        String::from_utf8(pt).map_err(|_| SecretError::Open)
+        self.ciphers.open(|c| c.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: owner_id.as_bytes() }).ok()).ok_or(SecretError::Open)
     }
 }
 

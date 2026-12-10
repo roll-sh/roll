@@ -37,7 +37,7 @@ fn prefix(project: &str) -> String {
 #[derive(Debug, Serialize, PartialEq)]
 pub struct BackupSchedule {
     pub bucket: String,
-    /// The X25519 public key every backup is sealed to (its secret key opens them).
+    /// The seal key (X25519 or P-256) every backup is sealed to (its secret key opens them).
     pub recipient: String,
     pub every_hours: u32,
     pub keep: u32,

@@ -249,6 +249,7 @@ These come back as a tool result with `isError`, not an HTTP error.
 | <tool> answers stored data (rows, values, objects, logs), and this connection is metadata only (?metadata=1): … | Connect without `?metadata=1` ([Metadata only](../mcp.md#metadata-only)). |
 | <tool> isn't on this connection (it picks its tools with tools= or drops some with exclude_tools=): connect with it listed | Connect with that product in `--toolsets`, or without toolsets ([Toolsets](../mcp.md#toolsets)). |
 | <tool> changes things: run it with roll_run | Search mode: the agent called `roll_run_read` for a tool that changes things. It calls `roll_run` instead. |
+| <tool> deletes, deploys, reveals a secret or changes access or settings: run it with roll_run_destructive | Search mode: the agent called `roll_run_read` or `roll_run` for a destructive, deploy, reveal or admin tool. It calls `roll_run_destructive` instead, which your client can ask you about by name. |
 | unknown tool "<name>" | The tool doesn't exist or this connection can't see it. In search mode, `roll_find_tools` finds it. |
 | an upstream MCP server asks the person to open a page before this tool can go on: open it, then call the tool again | Open the page the client shows. |
 | at most <n> subscriptions open at once per token on this node: close one first | Close an event subscription. |

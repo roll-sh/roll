@@ -1,7 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { lazy, Suspense } from "react";
 import { OrgOverview } from "@/components/owner/owner-overview";
-import { OwnerRepositories } from "@/components/owner/owner-repos";
 import { OwnerSearch, OwnerTabs } from "@/components/owner/owner-tabs";
 import { PersonProfile } from "@/components/owner/profile";
 import { Portrait } from "@/components/repo/avatar";
@@ -48,6 +47,7 @@ export const Route = createFileRoute("/$owner/")({
   pendingComponent: OwnerSkeleton,
 });
 
+const OwnerRepositories = lazy(() => import("@/components/owner/repositories-tab").then((m) => ({ default: m.OwnerRepositories })));
 const OwnerProjects = lazy(() => import("@/components/owner/owner-member").then((m) => ({ default: m.OwnerProjects })));
 const OwnerPeople = lazy(() => import("@/components/owner/owner-member").then((m) => ({ default: m.OwnerPeople })));
 const OwnerPackagesTab = lazy(() => import("@/components/owner/owner-packages").then((m) => ({ default: m.OwnerPackagesTab })));
@@ -89,7 +89,9 @@ function OwnerPage() {
       ) : (
         <main className={`${PAGE} py-8`}>
           {tab === "repositories" ? (
-            <OwnerRepositories owner={o.name} repos={o.repos} filter={readFilter(search)} now={now} />
+            <Suspense fallback={loading}>
+              <OwnerRepositories owner={o.name} repos={o.repos} filter={readFilter(search)} now={now} />
+            </Suspense>
           ) : tab === "bots" && bots ? (
             <Suspense fallback={loading}>
               <OwnerBotsTab owner={o.name} bots={bots} manager={canManageOwner(info, o, org)} />

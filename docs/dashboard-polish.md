@@ -661,13 +661,108 @@ The screenshots' "Other browsers" had the same bug. Both are `<Field group>`, a 
 a `<label>`. Real Firefox and WebKit runs weren't seen: main's preview was asleep, and waking it
 takes a push and three runs in Docker. #2210's tests cover the results.
 
+## The access pages on a phone (#2245)
+
+Caps per person (#2230) set from a phone through the policy's review sheet, then a token made in
+the builder.
+
+- **With a rate cap set, the builder couldn't make a token**: it sent no rate, and the API refused
+  ("set rate_per_minute to 60 or less") under a field that still said "No limit". It reads the
+  policy now: it sends the cap when none is typed, says it, refuses more before Create, and offers
+  only the lifetimes the policy allows (`expiriesUnder`). Only the operator can read the policy,
+  so a person's builder still meets the refusal (in #2245 for the access thread).
+- Seven small links and buttons on the access pages are 24 px.
+
+## roll code's pages on a phone (#2247)
+
+Twelve pages of `acme/web` at 390 px, whole page: the repo, a folder, files, changes and a change,
+commits, the queue, CI, work items, settings and search. A change's "Open on a phone" (a QR code)
+hides on a phone, where its link is the way there, as in the preview sheet (#2202). Its preview
+links, search's results and case toggle, the repo's latest changes, a folder's ".." and CI's docs
+link are 24 px. The rest read top to bottom as they were.
+
+## The account page on a phone (#2249)
+
+Ada's account, billing and invites at 390 px, whole page. The account page had no title on a
+phone (its "Account" was the header's crumb, which a phone doesn't show); it has an `<h1>` now.
+Deleting the account comes last, after an admin's sections too. "Add a passkey" no longer clips
+beside its note, and the email's Change is 24 px.
+
+## Light mode on a phone, and a password on Home (#2252)
+
+axe at 390 px in light and in dark, with WCAG 2.2 (`wcag22aa`), is clean on 26 pages
+(`/tmp/polish-tour/a11y-phone.mjs`). Home's agents prompt and Open agents are 24 px. Home showed
+a queue's `amqp://guest:guest@…` under "Not in a project": `maskUri` hid only `postgres://`
+passwords. It hides any scheme's now (`lib/mask-uri.test.ts` fails on main's).
+
+## Credentials, and a new install's first run (#2254)
+
+- **No credential shown where nobody asked:** 29 pages' text and attributes on the e2e rolld have
+  no URL with a password and no roll token outside a Reveal (`/tmp/polish-tour/creds.mjs`, proved
+  on planted values; it scans each text node, since joined text loses a token's word boundary).
+  The one leak was Home's `amqp://` (#2252).
+- **A brand-new install on a phone** (`start-rolld-fresh.sh`: rolld.new on an empty home, API
+  17311): empty Home, a first project, its first Redis, in a few taps. Home's agent ideas assumed a
+  repository ("Review my open pull requests"); without one they offer a project, a repository or
+  what roll can run. A project's canvas has no title, so on a phone its header shows the crumb
+  (`AppShell crumbOnPhone`), which opens its settings.
+- Left: "There's no owner on this roll yet" under Home's prompt names no step (the agents
+  thread's `use-connection.ts`).
+
+## The keyboard again (#2257)
+
+The Tab sweep (focus visible) and focus return over 27 pages, dark and light, on the e2e rolld.
+A member's, a group's and a deployment's role selects (`outline-none`, nothing else) and a page's
+current tab (its focus colour was the one it already had) show focus now. Every popup gives focus
+back on Escape. "New agent" opens the Agents popup with its sheet, so it takes two Escapes (the
+agents thread's call). The harnesses skip a page that moves by itself, see `::after` rings and
+close layered popups. #2257 also fixed a race in #2226's billing test (an effect clears
+`?checkout=done` after the render the test found; a slow CI shard read in between).
+
+## First loads again (#2261)
+
+Compressed JS a first visit fetches (production build, warm-ups off, 8 s, two runs alike;
+`~/.cache/roll-polish/weight.mjs`): Home 366 KiB (424 on 12-05), a project 410, its secrets 509
+(531), a service 413 (467), a search cluster 428 (462), Redis 355. A change's page was the
+heaviest at 567: its preview block imported five small parts from the whole preview sheet (and its
+session replay), `lib/ci` took one line from the access client, and a bot reviewer's live head
+always loaded. They're `workspace/preview-parts.tsx`, `lib/shell-word.ts` and an on-demand
+`LiveBotAvatar`: 475 KiB. `scripts/weight.mjs` checks the change page too (`change`, 1,120 KiB).
+
+## The public pages' first loads (#2263)
+
+Same method as #2261. An org and a person's profile were 302 KiB, a repository 314, a file 260,
+changes 245, commits 170. Every owner and repository page carried Base UI's select (about
+26 KiB) for the Repositories tab's filters: a repository's page imported one chip (`Topic`) from
+`owner/owner-repos.tsx`, and the owner and profile pages imported the filtered list up front.
+`OwnerRepositories` is `owner/repositories-tab.tsx` now, loaded when the tab opens: an owner 249
+KiB, a repository 260. `scripts/weight.mjs` checks a repository's page too (`repo`, 630 KiB).
+
+## A project's page, 410 KiB: near its floor
+
+Listed on 12-10 (`/tmp/polish-tour/weight-list.mjs`). The agents store, the bots team, bot
+avatars and the agents client come with the app shell (the header's agents control and the
+sidebar's Bots section, on every page), and `agents/identity` draws project icons, which the
+sidebar shows everywhere too. The page's own chunks are the page (25 KiB) and the product clients
+its canvas lists resources with (`apps-api`, `previews-api`, `secrets-api`, 5-7 KiB each).
+Nothing to move.
+
+## Tablet widths (#2267)
+
+Eighteen pages, whole, at 768 and 1024 px. A project's Agents column starts open when it has a
+repo, and closed only below 768: beside the sidebar at 768 it left the page about 230 px (a
+previews row ran off, the members' table lost a column). It starts closed below 1024 now.
+An owner's pinned names, latest landings and "Search and filter", a repo's latest-change link and
+"Delete database" / "Delete stream" were small at desktop widths (fixed only for phones, or never);
+they're 24 px at every width. The canvas at 768 is a board scaled to fit: its sizes are its zoom's.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The access pages on a phone.** The overview and its policy (with #2230's caps per person),
-   tokens, a token's page, MCP servers and connected apps, every tab with the whole-page check
-   (`/tmp/polish-tour/data-all.mjs`), and a cap set and saved.
+1. **Links to things that are gone.** A deleted Redis, a project, a service, a search cluster, a
+   change #999, a repo or owner that doesn't exist, a token: each page's not-found, with a way back
+   (Vercel's and Linear's), on a desktop and a phone.
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.

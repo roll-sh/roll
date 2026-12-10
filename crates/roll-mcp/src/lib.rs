@@ -295,7 +295,7 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
         }
     }
     // Search mode's own tools (`?tools=search`): listed in place of every product's, `roll_find` too.
-    let mut meta: Vec<Value> = ctx.search_tools(&[]).into_iter().filter(|t| t["name"].as_str().is_some_and(|n| [search::FIND, search::RUN_READ, search::RUN].contains(&n))).collect();
+    let mut meta: Vec<Value> = ctx.search_tools(&[]).into_iter().filter(|t| t["name"].as_str().is_some_and(|n| n == search::FIND || search::is_run(n))).collect();
     meta.push(find::definition());
     let search = json!({
         "tools": meta.len(),
@@ -773,7 +773,7 @@ impl Wants {
         match m["method"].as_str() {
             Some("tools/list" | "tools/resolve" | "subscriptions/listen" | "prompts/list" | "resources/list" | "resources/templates/list") => Wants::All,
             Some("tools/call") => match m["params"]["name"].as_str() {
-                Some(n) if [search::FIND, search::RUN, search::RUN_READ].contains(&n) => Wants::All,
+                Some(n) if n == search::FIND || search::is_run(n) => Wants::All,
                 n => named(n),
             },
             Some("prompts/get") => named(m["params"]["name"].as_str()),
@@ -1212,7 +1212,7 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                 // Search mode's run tools are the tool they name from here on: every check below,
                 // the gate and the audit log see that tool.
                 let mut unwrapped = None;
-                if ctx.search && args.is_object() && (name == search::RUN || name == search::RUN_READ) {
+                if ctx.search && args.is_object() && search::is_run(&name) {
                     // A tool of roll's own the rules hide goes on to the gate, as a call by name does.
                     match search::unwrap(&ctx.usable_tools(), |n| tools::by_name(n).map(tools::Tool::definition_ref), &name, &args) {
                         Ok((n, a)) => (name, args) = (n, a),
@@ -1417,7 +1417,7 @@ fn envelope_call(msg: &Value) -> (String, Value) {
     let p = &msg["params"];
     let name = p["name"].as_str().unwrap_or_default();
     let (name, args) = match p["arguments"]["tool"].as_str() {
-        Some(t) if name == search::RUN || name == search::RUN_READ => (t, &p["arguments"]["arguments"]),
+        Some(t) if search::is_run(name) => (t, &p["arguments"]["arguments"]),
         _ => (name, &p["arguments"]),
     };
     (name.to_string(), roll_access::redact::value(args, tool_product(name)))
@@ -1834,7 +1834,7 @@ Read the resource roll://access/me for what this connection may do, in words, an
         } else {
             String::new()
         },
-        if ctx.search { format!(" This connection lists tools by search: call {} with what you want to do to get the matching tools and their input schemas, then run one with {} (a read-only tool) or {} (any other), passing {{\"tool\": its name, \"arguments\": {{…}}}}. Wherever this says to call a tool, run it that way. The tools this token used lately are listed too: call those directly.", search::FIND, search::RUN_READ, search::RUN) } else { String::new() }
+        if ctx.search { format!(" This connection lists tools by search: call {} with what you want to do to get the matching tools and their input schemas, then run one with the run tool its run_with names: {} (a read-only tool), {} (one that changes things) or {} (one that deletes, deploys, reveals or administers), passing {{\"tool\": its name, \"arguments\": {{…}}}}. Wherever this says to call a tool, run it that way. The tools this token used lately are listed too: call those directly.", search::FIND, search::RUN_READ, search::RUN, search::RUN_DESTRUCTIVE) } else { String::new() }
     )))
 }
 
@@ -2024,7 +2024,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
     // Before lockdown takes outside text out: what reaches the model is what marks the grant.
     mark_flow(ctx, name, &result, outside, from).await;
     if ctx.lockdown && lockdown::withhold(&mut result["structuredContent"]) + lockdown::withhold_fields(&mut result["structuredContent"], outside) > 0 {
-        let mut text = text::fit(text::render(&result["structuredContent"]), narrowing.as_deref());
+        let mut text = text::answer(name, result["structuredContent"].clone(), narrowing.as_deref()).0;
         if tools::answers_data(name) {
             text = text::fence(name, &text);
         }
@@ -2679,8 +2679,11 @@ async fn outcome(tool: &str, narrowing: Option<&[&str]>, resp: Response) -> Valu
     let (text, structured) = match json {
         // Compact: a model reads JSON without its indentation, which is about a third of a
         // pretty-printed answer's tokens (and leaves more under the cut); a list of objects as a
-        // table, which names its columns once.
-        Some(v) => (fenced(text::fit(text::render(&v), narrowing)), if v.is_object() { v } else { json!({ "items": v }) }),
+        // table, which names its columns once (an SQL answer's text and structure within a row budget).
+        Some(v) => {
+            let (text, structured) = text::answer(tool, v, narrowing);
+            (fenced(text), structured)
+        }
         None if bytes.is_empty() => ("done".to_string(), json!({ "ok": true })),
         None => match std::str::from_utf8(&bytes) {
             Ok(s) => {

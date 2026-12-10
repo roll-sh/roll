@@ -3276,7 +3276,7 @@ fn keep_checkout_session(e: &Env, preview: &str) -> String {
 /// [`keep_checkout_session`] on `service`'s page.
 fn keep_checkout_session_on(e: &Env, preview: &str, service: &str) -> String {
     let row = e.engine.store.row(preview).unwrap();
-    let json = roll_previews::recording::clean(&checkout_recording(), None, false).unwrap();
+    let json = roll_previews::recording::clean(&checkout_recording(), None, &[], false).unwrap();
     let k = roll_previews::store::NewSession { preview, project: &row.project_id, user: "usr_ada", handle: "ada", service, path: "/checkout", why: &["error"], ms: 5000, log: &Default::default() };
     e.engine.store.keep_session(&k, &json).unwrap().expect("kept")
 }

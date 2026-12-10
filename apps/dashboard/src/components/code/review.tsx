@@ -1,5 +1,5 @@
 import { CircleCheck, CircleDashed, CircleX, Eye, MessageSquare, Pencil, Trash2, UserPlus } from "lucide-react";
-import { forwardRef, useCallback, useEffect, useState } from "react";
+import { forwardRef, Suspense, useCallback, useEffect, useState } from "react";
 import { Picker, type PickerOption } from "../agents/ui/picker";
 import { BotChip } from "../bots/bot-chip";
 import {
@@ -30,7 +30,7 @@ import {
   type Tone,
 } from "@/lib/review";
 import { BotAvatar } from "@/components/bots/bot-avatar";
-import { LiveBotAvatar } from "@/components/bots/live-avatar";
+import { onDemand } from "../on-demand";
 import { stripAiHeader } from "@/lib/ai-review";
 import { viewerBots } from "@/lib/bots-api";
 import { hostName } from "@/lib/hosts";
@@ -42,6 +42,10 @@ import { Markdown } from "./markdown";
 import { Ago, ReviewerAvatar, ReviewerName, SuggestionView } from "./thread";
 
 const toneCls: Record<Tone, string> = { ok: "text-ok", danger: "text-danger", accent: "text-accent", muted: "text-muted" };
+
+// A bot's live head (its team's state and its avatar: some 20 KiB), loaded only when a bot is
+// among the reviewers waited on: most changes have none.
+const LiveBotAvatar = onDemand(() => import("@/components/bots/live-avatar").then((m) => m.LiveBotAvatar));
 
 // ── data ──
 
@@ -206,7 +210,9 @@ export function ReviewStatusView({
             ).map((r) =>
               r.bot && repo ? (
                 <li key={r.name} className="flex items-center gap-2 text-[12px]">
-                  <LiveBotAvatar owner={repo.split("/")[0]} handle={r.bot.handle} size={16} />
+                  <Suspense fallback={<span className="size-4 shrink-0" />}>
+                    <LiveBotAvatar owner={repo.split("/")[0]} handle={r.bot.handle} size={16} />
+                  </Suspense>
                   <span className="font-medium">@{r.bot.handle}</span>
                   <BotChip />
                   {r.required && <span className="text-[10px] text-subtle">required</span>}

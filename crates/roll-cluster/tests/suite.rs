@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use roll_cluster::{Cluster, Error, Ownership, Route, placement};
+use roll_cluster::{Cluster, ClusterConfig, Error, Ownership, Route, placement};
 use std::collections::HashMap;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
@@ -25,6 +25,7 @@ on_every_backend!(
     a_dead_nodes_keys_move_to_their_preferred_live_node,
     a_node_cut_off_from_the_backend_fences_itself_first_and_recovers,
     draining_hands_everything_over,
+    a_held_node_takes_nothing_until_it_serves,
     a_pinned_node_id_waits_for_its_previous_incarnation,
 );
 
@@ -219,6 +220,37 @@ fn draining_hands_everything_over(kind: Kind) {
     assert_eq!((s.handoffs, s.handoff_failures), (a_keys.len() as u64, 0), "{s:?}");
     assert_eq!(nodes["b"].stats().takeovers + nodes["c"].stats().takeovers, 0);
     assert!(eventually(Duration::from_secs(5), || nodes["b"].nodes().iter().all(|n| n.id != "a")));
+}
+
+/// A node that joins held (a process started beside the one it takes over from, not answering
+/// yet) is placed nothing and takes nothing, whichever node asks; once it serves, the keys it's
+/// preferred for move to it.
+fn a_held_node_takes_nothing_until_it_serves(kind: Kind) {
+    let Some(env) = Env::new(kind, "held") else { return };
+    let (a, b) = (env.join("a"), env.join("b"));
+    converge(&[a.clone(), b.clone()]);
+    let c = env.join_with(ClusterConfig { held: true, ..env.config("c") });
+    let keys = keys_for(&["a", "b", "c"], "c", "held_", 6);
+    // Once every node has heard of c, and past a few rebalancing rounds, nothing is c's.
+    std::thread::sleep(a.config().node_ttl.max(a.config().rebalance_every * 3));
+    for k in &keys {
+        let want = placement::rendezvous(k, ["a", "b"]).unwrap();
+        for n in [&a, &b, &c] {
+            match n.route(k).unwrap() {
+                Route::Local(_) => assert_eq!(n.node_id(), want, "{k}"),
+                Route::Forward(o) => assert_eq!(o.id, want, "{k}"),
+                r => panic!("{k}: {r:?}"),
+            }
+        }
+        assert!(c.acquire(k).unwrap().is_none() && !c.owns(k), "{k}");
+    }
+    assert!(a.nodes().iter().chain(b.nodes().iter()).all(|n| n.id != "c"));
+    assert!(c.is_held() && c.owned().is_empty());
+
+    c.serve().unwrap();
+    assert!(!c.is_held());
+    assert!(eventually(Duration::from_secs(20), || keys.iter().all(|k| c.owns(k))), "c never took the keys it's preferred for");
+    assert!(eventually(Duration::from_secs(5), || [&a, &b].iter().all(|n| n.nodes().iter().any(|n| n.id == "c"))));
 }
 
 /// A pinned node id can't run twice: a second process waits for the first to look dead (and

@@ -1831,9 +1831,10 @@ impl Runtime {
     }
 
     /// `method` `path` (with `body`) to the service through its proxy, as roll reads a page: its
-    /// status, the headers worth seeing, and its body up to [`crate::ports::FETCH_MAX`].
-    async fn ask(self: &Arc<Self>, preview: &str, service: &str, method: axum::http::Method, path: &str, content_type: Option<&str>, body: Vec<u8>) -> anyhow::Result<crate::ports::Fetched> {
-        Ok(read_answer(self.asked(preview, service, crate::ports::Ask { method: method.as_str(), path, content_type, body, session: None }).await?).await)
+    /// status, the headers worth seeing, and its body up to `most` bytes.
+    #[allow(clippy::too_many_arguments)]
+    async fn ask(self: &Arc<Self>, preview: &str, service: &str, method: axum::http::Method, path: &str, content_type: Option<&str>, body: Vec<u8>, most: usize) -> anyhow::Result<crate::ports::Fetched> {
+        Ok(read_answer(self.asked(preview, service, crate::ports::Ask { method: method.as_str(), path, content_type, body, session: None }).await?, most).await)
     }
 
     /// [`Self::ask`]'s request sent, with its session (a replay's sign-in's, only ever to a
@@ -3012,14 +3013,14 @@ impl Apps for Runtime {
         Ok(true)
     }
 
-    async fn fetch(&self, preview: &str, service: &str, _url: &str, _access: Option<&str>, path: &str, head: bool) -> anyhow::Result<Option<crate::ports::Fetched>> {
+    async fn fetch(&self, preview: &str, service: &str, _url: &str, _access: Option<&str>, path: &str, head: bool, most: usize) -> anyhow::Result<Option<crate::ports::Fetched>> {
         let me = self.me.upgrade().ok_or_else(|| anyhow::anyhow!("the preview runtime is stopping"))?;
-        Ok(Some(me.ask(preview, service, if head { axum::http::Method::HEAD } else { axum::http::Method::GET }, path, None, Vec::new()).await?))
+        Ok(Some(me.ask(preview, service, if head { axum::http::Method::HEAD } else { axum::http::Method::GET }, path, None, Vec::new(), most).await?))
     }
 
     async fn send(&self, preview: &str, service: &str, ask: crate::ports::Ask<'_>) -> anyhow::Result<Option<crate::ports::Fetched>> {
         let me = self.me.upgrade().ok_or_else(|| anyhow::anyhow!("the preview runtime is stopping"))?;
-        Ok(Some(read_answer(me.asked(preview, service, ask).await?).await))
+        Ok(Some(read_answer(me.asked(preview, service, ask).await?, crate::ports::FETCH_MAX).await))
     }
 
     async fn sign_in(&self, preview: &str, service: &str, method: &str, path: &str, body: Vec<u8>) -> anyhow::Result<Option<crate::ports::SignInAnswer>> {
@@ -3031,7 +3032,7 @@ impl Apps for Runtime {
         let text = |v: &HeaderValue| v.to_str().ok().filter(|s| s.len() <= SIGN_IN_HEADER_MAX).map(str::to_string);
         let set_cookies = resp.headers().get_all(header::SET_COOKIE).iter().filter_map(text).take(SIGN_IN_COOKIES).collect();
         let authorization = resp.headers().get(header::AUTHORIZATION).and_then(text);
-        let read = read_answer(resp).await;
+        let read = read_answer(resp, crate::ports::FETCH_MAX).await;
         Ok(Some(crate::ports::SignInAnswer { status: read.status, set_cookies, authorization, body: if read.truncated { Vec::new() } else { read.body } }))
     }
 
@@ -4359,8 +4360,8 @@ fn replay_run(service: &str) -> bool {
 }
 
 /// A service's answer as roll reads a page: its status, the headers worth seeing, and its body
-/// up to [`crate::ports::FETCH_MAX`].
-async fn read_answer(resp: Response) -> crate::ports::Fetched {
+/// up to `most` bytes.
+async fn read_answer(resp: Response, most: usize) -> crate::ports::Fetched {
     let status = resp.status().as_u16();
     const SHOWN: [&str; 4] = ["content-type", "location", "cache-control", "content-length"];
     let headers = SHOWN.iter().filter_map(|h| resp.headers().get(*h).and_then(|v| v.to_str().ok()).map(|v| (h.to_string(), v.chars().take(500).collect()))).collect();
@@ -4369,7 +4370,7 @@ async fn read_answer(resp: Response) -> crate::ports::Fetched {
     let mut stream = resp.into_body().into_data_stream();
     while let Some(chunk) = stream.next().await {
         let Ok(chunk) = chunk else { break };
-        let room = crate::ports::FETCH_MAX - body.len();
+        let room = most - body.len();
         if chunk.len() > room {
             body.extend_from_slice(&chunk[..room]);
             truncated = true;
@@ -5121,10 +5122,10 @@ mod tests {
             }
         });
         // Link access (the default): a visitor without the token gets a 401; roll reads the page.
-        let page = rt.fetch(&row.id, "web", "", None, "/cart", false).await.unwrap().unwrap();
+        let page = rt.fetch(&row.id, "web", "", None, "/cart", false, crate::ports::FETCH_MAX).await.unwrap().unwrap();
         assert_eq!((page.status, String::from_utf8_lossy(&page.body).to_string(), page.truncated), (200, "<h1>Cart</h1>".to_string(), false));
         assert!(page.headers.iter().any(|(k, v)| k == "content-type" && v == "text/html") && !page.headers.iter().any(|(k, _)| k == "set-cookie"), "{:?}", page.headers);
-        let big = rt.fetch(&row.id, "web", "", None, "/big", false).await.unwrap().unwrap();
+        let big = rt.fetch(&row.id, "web", "", None, "/big", false, crate::ports::FETCH_MAX).await.unwrap().unwrap();
         assert_eq!((big.body.len(), big.truncated), (crate::ports::FETCH_MAX, true));
     }
 

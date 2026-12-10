@@ -414,7 +414,7 @@ impl Engine {
         let url = self.store.services(id)?.into_iter().find(|s| s.name == svc).map(|s| s.url).unwrap_or_default();
         // A private preview's link token: roll apps' gate takes it as a visitor's cookie.
         let access = self.store.access(id)?.filter(|a| a.required()).map(|a| a.token);
-        let f = match self.apps.fetch(id, &svc, &url, access.as_deref(), path, head).await {
+        let f = match self.apps.fetch(id, &svc, &url, access.as_deref(), path, head, crate::ports::FETCH_MAX).await {
             Ok(Some(f)) => f,
             Ok(None) => return Err(Error::Conflict(format!("{svc} can't be read through roll here"))),
             Err(e) => return Err(Error::Conflict(self.mask_text(id, &format!("{e:#}")).await?)),

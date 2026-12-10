@@ -66,6 +66,29 @@ class SealedBoxes(unittest.TestCase):
         with self.assertRaises(ValueError):
             roll_secrets.open_sealed(BOX, roll_secrets.generate_key(), CONTEXT)
 
+    def test_a_p256_box_opens_only_for_its_context_and_key(self):
+        # roll-seal-v2-p256: the vector @roll/secrets sealed (sdk/testdata/seal-v2-p256.json) to the
+        # P-256 key whose secret is the bytes 1..32.
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        with open(os.path.join(os.path.dirname(__file__), "..", "..", "..", "testdata", "seal-v2-p256.json")) as f:
+            vector = json.load(f)
+        key = ec.derive_private_key(int.from_bytes(bytes(range(1, 33)), "big"), ec.SECP256R1())
+        self.assertEqual(roll_secrets.public_key(key), vector["public_key"])
+        context = roll_secrets._seal_context("prj_fzuo337olof3", "sdk-vector", "/api", "app:web")
+        self.assertEqual(json.loads(roll_secrets.open_sealed(vector["sealed"], key, context)), vector["values"])
+        with self.assertRaises(ValueError):
+            roll_secrets.open_sealed(vector["sealed"], key, roll_secrets._seal_context("prj_fzuo337olof3", "sdk-vector", "", "app:web"))
+        # ``v`` is the curve: the box called v1, or an X25519 key, opens nothing.
+        with self.assertRaises(ValueError):
+            roll_secrets.open_sealed({**vector["sealed"], "v": 1}, key, context)
+        with self.assertRaises(ValueError):
+            roll_secrets.open_sealed(vector["sealed"], KEY, context)
+        mine = roll_secrets.generate_key(p256=True)
+        self.assertEqual(len(roll_secrets.public_key(mine)), 87)
+        with self.assertRaises(ValueError):
+            roll_secrets.open_sealed(vector["sealed"], mine, context)
+
 
 class Totp(unittest.TestCase):
     def test_codes_match_rfc_6238(self):
