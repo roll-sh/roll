@@ -608,6 +608,7 @@ async fn every_control_plane_route_needs_the_operator_token() {
         ("/v1/code/names", "public name lookups"),
         ("/v1/accounts", "people's accounts: sign-in, sessions and invites are a person's, never a token's"),
         ("/v1/workspace/invites", "a person's own project invites: their session, never a token"),
+        ("/v1/workspace/shortcuts", "a person's own shortcuts to what's in their orgs: their session, never a token"),
         ("/v1/org-invites", "a person's own org invites: their session, never a token"),
         ("/v1/billing/me", "a person's own billing account (their personal org): their session, never a token"),
         ("/v1/billing/plans", "roll's plans and list prices: public"),

@@ -483,6 +483,7 @@ fn settle_for_group(c: &Conn<'_>, now: i64, org: &str, user: &str, actor: &Actor
         Settled::Skipped => record(c, now, "org.join_skipped", org, actor, Some(user), json!({ "group": group, "why": format!("an org has at most {MEMBERS_MAX} members, and a person is in at most {ORGS_MAX} orgs") })),
         Settled::Left(old) => {
             record(c, now, "org.remove", org, actor, Some(user), json!({ "role": old, "group": group, "why": "no longer in a linked group" }))?;
+            crate::shortcuts::forget_org(c, user, org)?;
             lost(c, now, org, actor, user)
         }
         Settled::Changed(old, new) => {
@@ -1013,6 +1014,7 @@ impl Workspace {
             c.execute("DELETE FROM org_members WHERE org_id = ? AND user_id = ?", [id.as_str(), user])?;
             // Their pending invites stay, and stop working: an accept asks the inviter's rights now.
             record(c, now, if leaving { "org.leave" } else { "org.remove" }, &id, actor, Some(user), json!({ "role": old }))?;
+            crate::shortcuts::forget_org(c, user, &id)?;
             lost(c, now, &id, actor, user)
         })?;
         self.run_events();
@@ -1445,6 +1447,7 @@ impl Workspace {
             record(c, now, "project.transfer", project, &actor, None, json!({ "from": org, "to": user }))?;
             for m in &members {
                 record(c, now, "org.lost", &org, &actor, Some(m), json!({ "projects": [project] }))?;
+                crate::shortcuts::forget_project(c, m, project)?;
             }
             let mut p = load(c, project)?;
             p.role = crate::groups::effective_role(c, project, &user)?;

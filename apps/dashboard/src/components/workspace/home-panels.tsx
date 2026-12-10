@@ -13,6 +13,7 @@ import { Skeleton } from "../loading";
 import { KIND_ICON, KindTile } from "./kind";
 import { openNewProject } from "./new-project-open";
 import { ProjectIcon } from "./project-icon";
+import { LivesIn } from "./shortcuts";
 
 /** A panel on Home: the sheet's frame, a title row, then whatever it holds. */
 export function Panel({ id, title, aside, children, className = "" }: { id?: string; title: string; aside?: ReactNode; children: ReactNode; className?: string }) {
@@ -85,7 +86,7 @@ function MiniMap({ project, ws }: { project: WorkspaceProject; ws: WorkspaceStat
 }
 
 /** A project on Home: who it is, its canvas small, how its resources are doing and this month's spend. */
-export function ProjectCard({ project: p, ws }: { project: WorkspaceProject; ws: WorkspaceState }) {
+export function ProjectCard({ project: p, ws, lives }: { project: WorkspaceProject; ws: WorkspaceState; lives?: { name: string; display_name?: string } }) {
   const month = monthOf(new Date());
   const s = spendOf(ws, p.resources);
   const views = viewsOf(p, ws.inventory);
@@ -102,9 +103,14 @@ export function ProjectCard({ project: p, ws }: { project: WorkspaceProject; ws:
         <ProjectIcon project={p} className="size-8" />
         <div className="min-w-0 flex-1 leading-tight">
           <div title={p.name} className="truncate text-[13px] font-semibold tracking-[-0.015em]">{p.name}</div>
-          <div title={p.description || undefined} className={`truncate text-subtle ${p.description ? "text-[11px]" : "font-mono text-[10.5px]"}`}>
-            {p.description || `${p.resources.length} ${p.resources.length === 1 ? "resource" : "resources"}`}
-          </div>
+          {lives ? (
+            // A shortcut: where it really lives comes first.
+            <LivesIn org={lives} className="max-w-full text-[11px] text-subtle" />
+          ) : (
+            <div title={p.description || undefined} className={`truncate text-subtle ${p.description ? "text-[11px]" : "font-mono text-[10.5px]"}`}>
+              {p.description || `${p.resources.length} ${p.resources.length === 1 ? "resource" : "resources"}`}
+            </div>
+          )}
         </div>
         <ArrowUpRight className="size-3.5 text-subtle transition-colors group-hover:text-fg" />
       </div>

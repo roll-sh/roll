@@ -384,9 +384,18 @@ roll code keeps an owner's old names in `owner_redirects(name_lower, owner_id)`.
   pending org invites to accept or decline by id.
 - **The context switcher** atop the app's sidebar (`lib/org-scope.ts`): you or one of your orgs,
   scoping the sidebar's and Home's projects and Code's repositories; remembered per browser.
-- **Owner pickers**: New project and New repository offer you and the orgs you own or administer;
-  a repo's settings (Transfer) and a project's settings (Move to an organisation) move one in, and
-  an org's project's settings move it out to the owner or admin who takes it ("Move to me"). The
+- **Owner pickers**: New project always asks whose it is: you, an org you own or administer, or
+  a new organisation made with it (named and checked in the dialog, made before the project, so
+  the project, its new repositories and its bill are the org's from the start), starting from the
+  context it was opened in; it then opens in its owner's context. New repository offers you and
+  the orgs you own or administer. A repo's settings (Transfer) and a project's settings (Move to
+  an organisation) move one in, and an org's project's settings move it out to the owner or admin
+  who takes it ("Move to me"); either move offers to take the project's roll repositories under the
+  namespace it leaves along (each a repo transfer, placed on the canvas by its new name). The
   pickers and role menus are the dashboard's own select (`components/agents/ui/select.tsx`).
+- **Shortcuts**: in their own context a person sees what they pinned from their orgs (an org's
+  project from its top bar, a resource from its sheet's menu), each with the org's name and mark;
+  the org's roles still decide everything about them, and leaving the org drops them
+  (docs/workspace.md, "Shortcuts").
 - **Billing**: the org's settings link its billing page, `/dashboard/orgs/<org>/billing` (docs/billing.md,
   "The dashboard").

@@ -21,6 +21,7 @@ import { liveThreads, SidebarAgents, threadsOf, useAgents } from "./agents";
 import { openNewProject } from "./new-project-open";
 import { ProjectIcon } from "./project-icon";
 import { SidebarBots } from "../bots/sidebar-bots";
+import { SidebarShortcuts } from "./shortcuts";
 
 const row =
   "flex items-center gap-2.5 rounded-lg border px-2 py-1.5 transition-colors duration-150 motion-reduce:transition-none";
@@ -71,6 +72,7 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
       <AgentsLink open={agentsOpen} />
 
       <Projects pathname={pathname} covered={agentsOpen} />
+      <SidebarShortcuts pathname={agentsOpen ? "" : pathname} />
       <SidebarBots />
       <SidebarAgents />
 

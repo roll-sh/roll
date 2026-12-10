@@ -1049,6 +1049,58 @@ async fn a_project_moves_out_of_an_org_to_the_admin_who_takes_it() {
     assert_eq!((s, back["owner"].as_str().map(|o| o.starts_with("org_"))), (StatusCode::OK, Some(true)), "{back}");
 }
 
+/// A person's shortcuts to what lives in their orgs (docs/workspace.md, "Shortcuts"): only to
+/// something in an org they reach, read back with the org it lives in, only while they still reach
+/// it, never with a token, and dropped when they leave the org.
+#[tokio::test]
+async fn shortcuts_reach_only_whats_in_your_orgs_and_go_when_you_leave() {
+    let api = Api::new();
+    let (ann, bob) = (Some("usr_ann"), Some("usr_bob"));
+    api.call_as(ann, Method::POST, "/v1/orgs", Some(json!({ "name": "acme", "display_name": "Acme" }))).await;
+    let (_, inv) = api.call_as(ann, Method::POST, "/v1/orgs/acme/invites", Some(json!({ "handle": "bob", "role": "member" }))).await;
+    api.call_as(bob, Method::POST, &format!("/v1/org-invites/{}/accept", inv["id"].as_str().unwrap()), None).await;
+    let (_, web) = api.call_as(ann, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "web", "org": "acme" }))).await;
+    let web = web["id"].as_str().unwrap().to_string();
+    let (s, _) = api.call_as(ann, Method::PUT, &format!("/v1/workspace/projects/{web}/resources/repo/acme%2Fsite"), Some(json!({ "x": 0, "y": 0 }))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, own) = api.call_as(bob, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "notes" }))).await;
+
+    let (s, _) = api.call_as(bob, Method::PUT, &format!("/v1/workspace/shortcuts/project/{}", own["id"].as_str().unwrap()), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "their own project is in their view already");
+    let (s, _) = api.call_as(bob, Method::PUT, "/v1/workspace/shortcuts/project/prj_nothing", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, pinned) = api.call_as(bob, Method::PUT, &format!("/v1/workspace/shortcuts/project/{web}"), None).await;
+    assert_eq!((s, pinned["org"]["name"].as_str(), pinned["project"].as_str()), (StatusCode::OK, Some("acme"), Some(&*web)), "{pinned}");
+    let (s, _) = api.call_as(bob, Method::PUT, "/v1/workspace/shortcuts/repo/acme%2Fsite", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, list) = api.call_as(bob, Method::GET, "/v1/workspace/shortcuts", None).await;
+    let got: Vec<(&str, &str, &str)> = list.as_array().unwrap().iter().map(|x| (x["kind"].as_str().unwrap(), x["ref"].as_str().unwrap(), x["org"]["display_name"].as_str().unwrap())).collect();
+    assert_eq!(got.len(), 2, "{list}");
+    assert!(got.contains(&("project", &*web, "Acme")) && got.contains(&("repo", "acme/site", "Acme")), "{list}");
+
+    // A token never reads or keeps them: they're the person's own.
+    let mut req = Request::builder().method(Method::GET).uri("/v1/workspace/shortcuts").body(Body::empty()).unwrap();
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_bob".into(), handle: "bob".into(), admin: false, code_owner: None, session: "ses_test".into() });
+    req.extensions_mut().insert(roll_auth::Grant { id: "tok_1".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Default::default()), user: Some("usr_bob".into()), ask_otherwise: false, consented: false });
+    assert_eq!(api.router.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+    // Checked on every read: a base role of none takes the org's projects away from a member.
+    api.call_as(ann, Method::PATCH, "/v1/orgs/acme", Some(json!({ "base_project_role": "none" }))).await;
+    let (_, list) = api.call_as(bob, Method::GET, "/v1/workspace/shortcuts", None).await;
+    assert_eq!(list, json!([]), "nothing bob doesn't reach");
+    api.call_as(ann, Method::PATCH, "/v1/orgs/acme", Some(json!({ "base_project_role": "viewer" }))).await;
+    let (_, list) = api.call_as(bob, Method::GET, "/v1/workspace/shortcuts", None).await;
+    assert_eq!(list.as_array().unwrap().len(), 2, "back as they reach it again");
+
+    // Leaving drops them for good: joining again doesn't bring them back.
+    let (s, _) = api.call_as(bob, Method::DELETE, "/v1/orgs/acme/members/me", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, inv) = api.call_as(ann, Method::POST, "/v1/orgs/acme/invites", Some(json!({ "handle": "bob", "role": "member" }))).await;
+    api.call_as(bob, Method::POST, &format!("/v1/org-invites/{}/accept", inv["id"].as_str().unwrap()), None).await;
+    let (_, list) = api.call_as(bob, Method::GET, "/v1/workspace/shortcuts", None).await;
+    assert_eq!(list, json!([]));
+}
+
 /// Two nodes changing roles in one project while a follower on each reads after its cursor: rows
 /// commit in `seq` order, so no follower ever passes one that commits later.
 #[test]
