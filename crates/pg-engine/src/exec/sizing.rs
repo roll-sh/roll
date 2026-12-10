@@ -324,6 +324,10 @@ struct EstHeap {
     /// first one's key, the page, its line pointer). A row's place is the last run at or
     /// before its key, its offset counted from there in storage order.
     runs: Vec<(Vec<u8>, u32, u16)>,
+    /// Where the last run's next row goes: a row that goes in anywhere else begins a run of its
+    /// own (another version took the line pointers between, as an update's new version on the
+    /// page being filled does). None: not known (a restart), and the next row begins one.
+    run_next: Option<Tid>,
     /// The TIDs of versions put out of key order (an update's new version), by a hash of
     /// their rows' keys (`key_hash`), at most `moved_max`.
     moved: HashedMap<Tid>,
@@ -461,6 +465,7 @@ impl EstHeap {
             fill_key: None,
             tail: None,
             runs: Vec::new(),
+            run_next: None,
             moved: HashedMap::default(),
             dirty: false,
             log: estkeep::Log::default(),
@@ -581,9 +586,17 @@ impl EstHeap {
         if self.order == EstOrder::Unplaced {
             return false;
         }
-        // (A key past every other's at the end of the file: its page's run, counted on.)
+        // (A key past every other's at the end of the file: the run's next row, counted on,
+        // when it went in at the run's next line pointer.)
         if appended {
-            if self.runs.last().is_none_or(|r| r.1 != tid.0) {
+            let on = self.runs.last().is_some_and(|r| r.1 == tid.0) && self.run_next == Some(tid);
+            self.run_next = Some((tid.0, tid.1 + 1));
+            if !on {
+                // (As many as `moved` keeps at most: past them the rows come as stored.)
+                if self.runs.len() >= moved_max() {
+                    self.unplace();
+                    return false;
+                }
                 self.runs.push((key.map_or_else(Vec::new, <[u8]>::to_vec), tid.0, tid.1));
                 return key.is_none();
             }
@@ -608,6 +621,7 @@ impl EstHeap {
     fn unplace(&mut self) {
         self.order = EstOrder::Unplaced;
         self.runs = Vec::new();
+        self.run_next = None;
         self.moved = HashedMap::default();
         self.log = estkeep::Log { reset: true, ..Default::default() };
     }

@@ -1446,6 +1446,49 @@ SELECT ctid, id, pg_relation_size('rm') / 8192 FROM rm WHERE id IN (1, 3000) ORD
     }
 }
 
+/// Rows inserted after an update's new versions went on the page being filled come after
+/// them, as PostgreSQL 18.6 puts them (its answers below): a table keyed by row ids and one
+/// with a primary key, modelled and past the model, each row its own ctid and the scan in
+/// heap order. (Past the model the inserted rows were counted on from the page's first rows,
+/// over the new versions: two rows with one ctid, and the scan interleaving them.)
+#[test]
+fn rows_inserted_after_new_versions_on_the_fill_page() {
+    let steps: [(&str, &[&str]); 2] = [
+        (
+            "SELECT string_agg(ctid::text || '=' || id, ' ' ORDER BY id) FROM {t} WHERE id IN (5, 3000, 3001, 3010)",
+            &["[Text(\"(13,63)=5 (13,62)=3000 (13,66)=3001 (13,75)=3010\")]"],
+        ),
+        (
+            "SELECT string_agg(id::text, ',') FROM (SELECT id FROM {t} OFFSET 2996) s",
+            &["[Text(\"3000,5,6,7,3001,3002,3003,3004,3005,3006,3007,3008,3009,3010\")]"],
+        ),
+    ];
+    for big in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let go = || {
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            for (t, key) in [("ri", ""), ("rp", " PRIMARY KEY")] {
+                run(&mut s, &format!("CREATE TABLE {t} (id int{key}, v int) WITH (autovacuum_enabled = off)"));
+                for step in [
+                    "INSERT INTO {t} SELECT g, g FROM generate_series(1, 3000) g",
+                    "UPDATE {t} SET v = v + 1 WHERE id IN (5, 6, 7)",
+                    "INSERT INTO {t} SELECT g, g FROM generate_series(3001, 3010) g",
+                ] {
+                    run(&mut s, &step.replace("{t}", t));
+                    let dup = format!("SELECT ctid, count(*) FROM {t} GROUP BY ctid HAVING count(*) > 1");
+                    assert_eq!(rows(&mut s, &dup), Vec::<String>::new(), "{step}: one ctid, two rows; too big to model: {big}");
+                }
+                for (q, want) in steps {
+                    let q = q.replace("{t}", t);
+                    assert_eq!(rows(&mut s, &q), want, "{q}, too big to model: {big}");
+                }
+            }
+        };
+        if big { with_max_versions(1000, go) } else { go() }
+    }
+}
+
 /// A multi-insert COPY into unique indexes empty as it starts (`dml::FreshUnique`: its keys
 /// checked against those it entered) still waits for another transaction writing one of its
 /// keys, then fails when that one commits (a transaction has ended since the COPY began: the
