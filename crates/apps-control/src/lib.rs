@@ -586,6 +586,7 @@ pub struct Apps {
     pushers: push::Pushers,
     /// Who may still open a project's environments ([`Apps::set_visitors`]).
     pub(crate) visitors: std::sync::OnceLock<Arc<dyn integrations::Visitors>>,
+    pub(crate) cut_offs: std::sync::OnceLock<Arc<dyn integrations::CutOffs>>,
     /// The tokens that name a service by its id ([`Apps::set_service_grants`]).
     pub(crate) service_grants: std::sync::OnceLock<Arc<dyn integrations::ServiceGrants>>,
     /// Where visitors a provider vouches for start signing in (`access.sso`); none: not here.
@@ -1121,6 +1122,7 @@ impl Apps {
             explain_failed: Mutex::new(HashMap::new()),
             pushers: push::Pushers::default(),
             visitors: std::sync::OnceLock::new(),
+            cut_offs: std::sync::OnceLock::new(),
             service_grants: std::sync::OnceLock::new(),
             visitor_sign_in: std::sync::OnceLock::new(),
             oidc: std::sync::OnceLock::new(),
@@ -6812,6 +6814,12 @@ impl Apps {
     /// owner, and what's revoked as one lands. Set once.
     pub fn set_service_grants(&self, g: Arc<dyn integrations::ServiceGrants>) {
         let _ = self.service_grants.set(g);
+    }
+
+    /// When people were cut off (roll-access's record). Set once; unset, only this node's own
+    /// cut-offs end what's open here.
+    pub fn set_cut_offs(&self, c: Arc<dyn integrations::CutOffs>) {
+        let _ = self.cut_offs.set(c);
     }
 
     /// Who may still open a project's environments (roll-accounts). Set once.

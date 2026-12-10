@@ -6072,8 +6072,9 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
 - **A person cut off** (docs/permissions.md, "Cutting a person off") loses every SSH key on
   their account, and what they opened before it ends: their SSH connections, commands and shells
   (`…/exec`, `…/shell`, the dashboard's terminal) and tunnels, at once on the node that cut them
-  off and within 30 seconds on every other (the cut-off is a row in apps' store that each node
-  reads while something of a person's is open on it).
+  off and within 30 seconds on every other (the cut-off's time is roll-access's, written in the
+  cut-off's own write whichever node took it, one without roll apps too, and each node reads it
+  while something of a person's is open on it; `api.rs` sets that record from outside apps).
 - **The host key** is one Ed25519 key made once in apps' store, sealed with `ROLL_SECRET_KEY`
   (one write wins, so every node serves the same key). `GET /v1/apps/ssh` (read, for anyone
   with a grant: nothing in it is a secret) answers the listener's host, port, key, fingerprint and `known_hosts` line; the

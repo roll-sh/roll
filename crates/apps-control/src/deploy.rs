@@ -3459,7 +3459,6 @@ impl Apps {
                 let _ = self.db(move |s| s.prune_deploy_keys(day_ago)).await;
                 let week_ago = code_sql::now_ms() - 7 * 24 * 3_600_000;
                 let _ = self.db(move |s| s.prune_events(week_ago)).await;
-                self.prune_cut_offs().await;
             }
         }
     }

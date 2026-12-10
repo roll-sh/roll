@@ -3065,7 +3065,9 @@ password), as Okta's `DELETE /users/{id}/sessions?oauthTokens=true` does: `POST
 token's, and no MCP tool: wiping someone's credentials is a person's call). In one roll-access write
 it revokes every live token, `roll login`, OAuth connection and machine client the person owns, and
 what was exchanged from them (each one's secrets gone, `why` on each), and closes every pending
-approval of theirs (each card saying an admin cut its person off). Workload tokens aren't touched:
+approval of theirs (each card saying an admin cut its person off), and records when
+(`person_cut_offs`, kept a day: `Store::cut_offs_since`), so products' other nodes end what the
+person opened before it whichever node took the call, one without that product included. Workload tokens aren't touched:
 they end on their own within minutes. Then, outside the write, the hooks rolld registers
 (`Access::on_person_revoked`) end the rest: their sessions on every device (roll accounts' sign out
 everywhere; `sessions: false` keeps them), their own sign-ins to the MCP gateway's upstreams
@@ -3078,8 +3080,12 @@ user still signed in elsewhere presses no card as them (docs/code/chatops.md, "O
 cards"). Their SSH keys are removed (roll apps' SSH listener signs in with them; their
 security log names the admin), and what they hold open in roll apps ends: shells, commands
 (`ssh`, `scp`, `rsync`), tunnels, dashboard terminals and SSH connections, at once on the node that
-cut them off and within 30 seconds on every other (docs/apps/README.md, "Plain SSH, scp and
-rsync"). Each revoked grant gets an audit row naming who and why.
+cut them off (when it runs roll apps) and within 30 seconds on every other, by roll-access's record
+(docs/apps/README.md, "Plain SSH, scp and rsync"). A node ends what was opened up to 30 seconds
+before the request that opened it came in (a margin for a forward to the service's owner and for
+clocks between nodes), so a terminal opened within 30 seconds after a cut-off that kept the
+person signed in (`sessions: false`) ends too: open it again. Each revoked grant gets an audit
+row naming who and why.
 
 It answers `{user, ended: {tokens, connections, machine_clients, approvals, sessions?,
 upstream_sign_ins?, code_tokens?, machine_links?, chat_links?, ssh_keys?, apps_sessions?}, revoked: Grant[]}`

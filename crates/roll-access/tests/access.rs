@@ -4466,6 +4466,10 @@ async fn revoking_a_person_ends_every_token_connection_and_session() {
     assert_eq!(s, StatusCode::OK, "{r}");
     assert_eq!(r["ended"], json!({ "tokens": 1, "connections": 1, "machine_clients": 1, "approvals": 0, "sessions": 1 }), "{r}");
     assert!(r["revoked"].as_array().unwrap().iter().all(|g| g["revoked_why"] == "laptop stolen"), "{r}");
+    // When, in the same write, for every product's nodes (roll apps' on a node without apps
+    // here: its pass ends what she opened before it).
+    let cut: Vec<String> = d.access.store.cut_offs_since(0).unwrap().into_iter().map(|(u, _)| u).collect();
+    assert_eq!(cut, ["usr_alice"]);
     // Each on its next request.
     assert_eq!(d.call(&token, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(d.call(&machine, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::UNAUTHORIZED);

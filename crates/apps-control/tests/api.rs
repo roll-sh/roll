@@ -13468,8 +13468,15 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     tokio::time::sleep(Duration::from_millis(5)).await;
     let (h, _) = connect(ada.clone(), slug.clone()).await;
     assert_eq!(run(&h, "echo back again", None).await.2, Some(0));
-    let at = code_sql::now_ms();
-    w.apps.db(move |s| s.cut_off("usr_ada", at)).await.unwrap();
+    // roll-access's record, as a node without roll apps wrote it.
+    struct Recorded(Vec<(String, i64)>);
+    #[async_trait::async_trait]
+    impl apps_control::integrations::CutOffs for Recorded {
+        async fn since(&self, since: i64) -> anyhow::Result<Vec<(String, i64)>> {
+            Ok(self.0.iter().filter(|(_, at)| *at >= since).cloned().collect())
+        }
+    }
+    w.apps.set_cut_offs(Arc::new(Recorded(vec![("usr_ada".into(), code_sql::now_ms())])));
     w.apps.cut_offs_pass().await;
     for _ in 0..100 {
         if closed(&h) {

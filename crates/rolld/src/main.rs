@@ -851,6 +851,16 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // …and what they hold open in roll apps ends: shells, commands, tunnels and SSH connections,
     // here at once and on every other node within `cut_off::PASS_S`.
     if let Some(a) = &apps {
+        // Every node's pass reads when from roll-access, whichever node took the cut-off.
+        struct CutOffs(std::sync::Arc<roll_access::Access>);
+        #[async_trait::async_trait]
+        impl apps_control::integrations::CutOffs for CutOffs {
+            async fn since(&self, since: i64) -> anyhow::Result<Vec<(String, i64)>> {
+                let a = self.0.clone();
+                tokio::task::spawn_blocking(move || a.store.cut_offs_since(since)).await?.map_err(|e| anyhow::anyhow!("{e}"))
+            }
+        }
+        a.apps.set_cut_offs(std::sync::Arc::new(CutOffs(access.clone())));
         let apps = a.apps.clone();
         access.on_person_revoked("apps_sessions", move |user, _by| {
             let apps = apps.clone();

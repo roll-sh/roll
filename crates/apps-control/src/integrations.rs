@@ -176,6 +176,15 @@ pub enum Ci {
     Failed(String),
 }
 
+/// When people were cut off, as roll-access records it in the cut-off's own write
+/// (`person_cut_offs`, `POST /v1/access/people/{user}/revoke` on any node, one with roll apps or
+/// not): what [`crate::Apps::cut_offs_pass`] ends on this node.
+#[async_trait]
+pub trait CutOffs: Send + Sync {
+    /// The people cut off at `since` (unix ms) or later, and when.
+    async fn since(&self, since: i64) -> anyhow::Result<Vec<(String, i64)>>;
+}
+
 /// Project secrets per environment: roll secrets (feature/roll-secrets, docs/secrets.md).
 #[async_trait]
 pub trait SecretSource: Send + Sync {
