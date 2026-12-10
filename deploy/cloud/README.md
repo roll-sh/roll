@@ -68,6 +68,15 @@
   until set. The fleet rolled onto `roll-cloud:480` with no canary, 3/3 healthy, every alarm OK.
   With the new alarm the preflight turns zone rebalancing back on (#1815), and deploys no longer
   wait out instances without a node or settle the canary first.
+- **A build that hung after its push** (2026-12-10, ea4ccfec4, issue #2340). Its "Build and push"
+  step pushed the fetch image at 18:04 UTC, then logged nothing until the step's 75-minute limit
+  (19:17): the next call, making the build's release for swaps (`ensure_release`: export the
+  image through BuildKit, upload rolld and the dashboard to S3), stopped answering. No call there
+  had a limit of its own, and its output is kept quiet, so the log can't say which one; the next
+  builds (bc7424ca5: 2 minutes for the step) made theirs in seconds as usual, and the two runs
+  between were superseded. Now each of those calls, and the dashboard assets' export, has its own
+  limit (`bounded`: 2 to 10 minutes, then it's stopped and named in the log): a stuck release
+  costs minutes, and the push goes on, since the deploy makes a missing release itself (#PR_NUMBER).
 - **A deploy and a stack update at once** (2026-12-10, 31692c858, issue #2309). The stack update
   for #2302 (agent37 removed) ran while 31692c858 swapped: it took the agent37 secret out of the
   task execution role and began rolling `rolld` onto its new revision (08:38 UTC). The swap's watch
