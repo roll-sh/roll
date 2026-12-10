@@ -3570,14 +3570,37 @@ impl AggNode {
 
     /// Whether the parts of a parallel scan's rows may hold any of its rows, coming in any
     /// order (`Spec::unordered`): every aggregate exact whatever the rows' order (counts,
-    /// integer and numeric sums and averages: no float, no min / max, which keep one of
-    /// equal values), the groups' keys of types whose equal values are identical (no
+    /// integer and numeric sums and averages, and with no groups a min / max over a type
+    /// whose equal values are identical: an integer, a date, a string in its bytes' order;
+    /// no float, no min / max that keeps one of equal values that differ, a numeric's, a
+    /// float's, a bpchar's), the groups' keys of types whose equal values are identical (no
     /// numeric, float or bpchar: the group would show its first row's), and the groups put
     /// out sorted on all their keys (a GroupAggregate's) or one group.
     fn parts_unordered(&self, aggs: &[(Option<super::kernel::K>, bool, super::partial::Partial)], ctx: &ExecCtx) -> bool {
         use super::partial::Partial as P;
         use crate::types::DataType as T;
-        if !aggs.iter().all(|(_, _, p)| matches!(p, P::Count(_) | P::SumInt(_) | P::AvgInt(..) | P::SumNum(_))) {
+        // (A min / max too, where no two equal values differ: which of them a part or
+        // another kept can't be seen. A serial scan of a table past the model's size whose
+        // rows an UPDATE put out of key order is refused its parts unless they may come in
+        // any order (`ScanNode::start_parallel`): its min / max went a row at a time through
+        // `next`, 683 ms where a count took 48 over the same million rows.)
+        // (Without groups only. A grouping sorted in memory is one of many groups: over
+        // 600,000 rows of 300,000 keys the parts cost 15.7% more than the rows through
+        // `next` (2.889 -> 3.343 G), and each worker of a parallel plan held `HELD_GROUPS`
+        // groups where it had sent a part every `PART_ROWS` rows, 552 -> 668 MB with two.)
+        let exact = |i: usize, p: &P| match p {
+            P::Count(_) | P::SumInt(_) | P::AvgInt(..) | P::SumNum(_) => true,
+            P::Best(b) => {
+                self.groups.is_empty()
+                    && !b.keep_old
+                    && !b.bpchar
+                    && self.aggs.get(i).and_then(|a| a.arg_types.first()).is_some_and(|t| {
+                        matches!(t, T::Int2 | T::Int4 | T::Int8 | T::Date | T::Timestamp(_) | T::Timestamptz(_) | T::Oid | T::Bool | T::Text | T::Varchar(_))
+                    })
+            }
+            _ => false,
+        };
+        if !aggs.iter().enumerate().all(|(i, (_, _, p))| exact(i, p)) {
             return false;
         }
         if self.groups.is_empty() {
