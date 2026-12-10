@@ -278,9 +278,10 @@ async fn claim(State(code): S, Path((job, attempt)): Path<(String, String)>, hea
     let body: agent_proto::ci::Claim = small_body(req).await?;
     // Checked whole before the claim: a key nothing can be sealed to never gets the attempt's
     // values read for it (an audited read), and never costs the job an attempt.
-    if body.seal_key.len() > 64 || agent_proto::seal::check_public(&body.seal_key).is_err() {
-        return Err(Error::Invalid("seal_key is the claiming process's public key (base64url, 32 bytes)".into()));
+    if body.seal_key.len() > 128 {
+        return Err(Error::Invalid("seal_key is the claiming process's public key (base64url: X25519's 32 bytes, or P-256's 65)".into()));
     }
+    agent_proto::seal::check_public(&body.seal_key).map_err(|e| Error::Invalid(format!("seal_key is the claiming process's public key (base64url: X25519's 32 bytes, or P-256's 65): {e}")))?;
     // The run waits on this node (on a cluster, the repo's owner): without it, nobody will read
     // what the runner sends, so the job is given up.
     let Some(waiter) = code.ci_runners.waiter(&j.id) else {

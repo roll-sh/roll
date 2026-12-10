@@ -35,6 +35,8 @@ enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct State {
     serving: bool,
+    /// Held by a supervisor: the listeners take nothing yet, though the node could serve.
+    held: bool,
     phase: Phase,
     /// Listeners still accepting ([`Listening`] guards alive).
     listening: usize,
@@ -71,12 +73,19 @@ impl std::fmt::Debug for Drain {
 impl Drain {
     /// Not serving yet, not draining.
     pub fn new() -> Self {
-        Self(Arc::new(watch::channel(State { serving: false, phase: Phase::Running, listening: 0 }).0))
+        Self(Arc::new(watch::channel(State { serving: false, held: false, phase: Phase::Running, listening: 0 }).0))
     }
 
     /// The listeners are up (or, `false`, down).
     pub fn set_serving(&self, serving: bool) {
         self.0.send_modify(|s| s.serving = serving);
+    }
+
+    /// Held (`true`): the listeners take no connection, even once serving, until released
+    /// (`false`). A supervisor starts the next build held, beside the one serving, and releases
+    /// it when the node switches to it.
+    pub fn set_held(&self, held: bool) {
+        self.0.send_modify(|s| s.held = held);
     }
 
     fn reach(&self, phase: Phase) {
@@ -144,6 +153,18 @@ impl Drain {
     pub fn healthy(&self) -> bool {
         let s = *self.0.borrow();
         s.serving && s.phase == Phase::Running
+    }
+
+    /// Resolves once the listeners are up ([`Drain::set_serving`]).
+    pub async fn serving(&self) {
+        let mut rx = self.0.subscribe();
+        let _ = rx.wait_for(|s| s.serving).await;
+    }
+
+    /// Resolves once the listeners are up and not held ([`Drain::set_held`]).
+    pub async fn accepting(&self) {
+        let mut rx = self.0.subscribe();
+        let _ = rx.wait_for(|s| s.serving && !s.held).await;
     }
 
     /// Resolves once draining has started.

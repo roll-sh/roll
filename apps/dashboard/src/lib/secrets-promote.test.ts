@@ -3,7 +3,7 @@ import type { CompareRow, PromoteRow } from "@roll/secrets/types";
 import { defaultTicks } from "./secrets-promote";
 
 const row = (key: string, status: CompareRow["status"]): CompareRow => ({ key, status, from: 1, to: status === "only_from" ? null : 1 });
-const planned = (key: string, what: string, per_environment?: string): PromoteRow => ({ key, path: "/", type: "shared", what: [what], from_fp: null, to_fp: null, per_environment });
+const planned = (key: string, what: string, per_environment?: string): PromoteRow => ({ key, path: "/", type: "shared", what: [what], from_fp: null, to_fp: null, per_environment, source_stamp: "fake-stamp" });
 
 describe("defaultTicks", () => {
   const rows = [row("NEW_FLAG", "only_from"), row("LOG_LEVEL", "different"), row("DATABASE_URL", "different"), row("SESSION_SECRET", "different"), row("PORT", "same"), row("ONLY_THERE", "only_to")];

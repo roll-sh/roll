@@ -165,7 +165,7 @@ export function Deployments({
     <div className="grid gap-4 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
       <section className={`${panel} overflow-hidden`}>
         <div className="flex items-center gap-2 border-b border-line px-4 py-2">
-          <select value={status} onChange={(e) => setStatus(e.target.value as DeployStatus | "")} aria-label="State" className="h-7 rounded-md border border-line bg-panel px-1.5 text-[12px] outline-none">
+          <select value={status} onChange={(e) => setStatus(e.target.value as DeployStatus | "")} aria-label="State" className="h-7 rounded-md border border-line bg-panel px-1.5 text-[12px] outline-none focus-visible:border-line-2">
             <option value="">every state</option>
             <option value="failed">failed</option>
             <option value="active">live</option>

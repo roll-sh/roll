@@ -36,7 +36,7 @@ Written w = await c.SetAsync("production", "/billing", "PLAN", "pro", comment: "
 DeleteResult d = await c.DeleteAsync("production", "/billing", "PLAN");          // d.Deleted false: it wasn't there
 
 // What a running service gets, sealed to a key only this process holds.
-using var key = SealKey.Generate();
+using var key = SealKey.Generate(); // Generate(p256: true): P-256, for a FIPS build of rolld
 v = await c.ResolveSealedAsync("production", "", "app:web", key);
 
 // Reload when the environment changes (a long poll: within a second or two); each dynamic
@@ -122,6 +122,11 @@ builder.Configuration.AddRollSecrets("production", s =>
 
 `s.Consumer` resolves as a consumer instead, `s.Client` takes `RollSecretsOptions` (default: the
 environment), and `s.Optional` keeps a failed first load from stopping the app.
+
+A sealed resolve's key is X25519 (`roll-seal-v1`) unless `SealKey.Generate(p256: true)` makes a
+P-256 one (`roll-seal-v2-p256`, .NET's own ECDH), which a FIPS build of rolld needs (it refuses
+X25519); `Open` opens either box, each only with a key of its curve (docs/secrets.md, "Sealed
+boxes"). A saved P-256 key comes back with `SealKey.FromP256(scalar, publicKey)`, as Java's does.
 
 Tests: `dotnet test` here (CI's `dotnet` job), or without .NET installed, `./dotnet-in-docker.sh test`
 (the `mcr.microsoft.com/dotnet/sdk:8.0` image, NuGet's cache in `~/.cache/roll-secrets-nuget`;

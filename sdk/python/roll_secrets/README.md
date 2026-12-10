@@ -21,7 +21,7 @@ v = c.values("production")                       # v.values["DATABASE_URL"]
 # As text: dotenv, shell, json, yaml, docker or kubernetes; resolve=False leaves references as written.
 env = c.export("production", "dotenv", resolve=False)
 
-key = roll_secrets.generate_key()               # sealed to a key only this process holds
+key = roll_secrets.generate_key()               # sealed to a key only this process holds (p256=True for a FIPS build of rolld)
 v = c.resolve_sealed("production", "app:web", key)
 
 c.watch("production", lambda v: reload(v.values))   # until `stop` (a threading.Event) is set
@@ -70,5 +70,10 @@ follow redirects as before, `Authorization` only to the same origin.
 A client keeps one connection to roll per thread (`http.client`), reopened after an error or once
 the server closed it, through the proxy the environment names (`HTTPS_PROXY`, `NO_PROXY`): a
 watch's long polls and repeated reads pay one TLS handshake, not one each.
+
+A sealed resolve's key is X25519 (`roll-seal-v1`) unless `generate_key(p256=True)` makes a P-256
+one (`roll-seal-v2-p256`), which a FIPS build of rolld needs (it refuses X25519); `open_sealed`
+opens either box, each only with a key of its curve (docs/secrets.md, "Sealed boxes"). A saved
+P-256 key comes back with `cryptography`'s `ec.derive_private_key`.
 
 Tests: `PYTHONPATH=src python -m unittest discover -s tests` (CI's `sdk` job).

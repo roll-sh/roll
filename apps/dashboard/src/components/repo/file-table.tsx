@@ -28,7 +28,7 @@ export function FileTable({ repo, rev, tree, now, header, flat = false }: { repo
           {tree.path && (
             <tr className={row}>
               <td colSpan={3} className={cell}>
-                <Link href={treeHref(repo, rev, parent)} className="block font-mono text-subtle hover:text-fg">
+                <Link href={treeHref(repo, rev, parent)} className="block font-mono leading-6 text-subtle hover:text-fg">
                   ..
                 </Link>
               </td>

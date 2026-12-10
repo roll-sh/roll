@@ -1394,13 +1394,23 @@ impl Secrets {
     }
 
 
-    /// Delete a registration no key links to (its certificates stay valid until they end).
+    /// Delete a registration no key links to (its certificates stay valid until they end). Not
+    /// while a revocation of one of them is held for an admin (a leak's): only `…/revoke` on the
+    /// registration sends it, so deleting it first would leave a leaked, publicly trusted
+    /// certificate valid at the CA. A pending one the CA didn't take yet is still retried after.
     pub fn delete_public_cert(&self, project: &str, id: &str, caller: &Caller) -> Result<()> {
         caller.need(Action::Admin, &Scope::project(project))?;
         self.project(project)?;
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             let name: String = c.query_row("SELECT name FROM public_certs WHERE id = ? AND project_id = ?", [id, project], |r| r.get(0)).optional()?.ok_or_else(|| Error::NotFound(format!("no public certificate {id}")))?;
+            let held: Vec<String> = c.query("SELECT serial FROM public_cert_revocations WHERE cert_id = ? AND held IS NOT NULL AND revoked_at IS NULL AND not_after > ? ORDER BY serial", params![id, now], |r| r.get(0))?;
+            if !held.is_empty() {
+                return Err(Error::Conflict(
+                    "in_use",
+                    format!("{name}'s revocation of certificate {} is held for an admin (a leak): send it first (POST …/public-certs/{id}/revoke with its serial, current or previous), then delete", held.join(", ")),
+                ));
+            }
             crate::rotators::in_use(c, project, KIND, id, &name)?;
             c.execute("DELETE FROM public_certs WHERE id = ?", [id])?;
             audit::record(c, self.keys()?, project, caller, "public_cert.delete", None, None, &[], &format!("deleted public certificate {name}"), now)

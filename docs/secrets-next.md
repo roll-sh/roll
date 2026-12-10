@@ -4,6 +4,19 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-10 00:25 CET.** The seventy-seventh review (outside link providers, CA and ACME issuing, the CLI's other commands) is done, and every finding from it is fixed on main. FIPS's four open questions are decided (the user's word of 12-09: choose what's best, and report). Since #2211:
+- #2219, data loss (the 77th's bug 1): `roll secrets edit` leaves out keys it couldn't read (sensitive, or writable but not revealable), names them in the file's header, and sends only what changed, never a whole-folder replace; a replacing import keeps keys the caller can't reveal (`kept`), which protects older CLIs. `backup --out` won't overwrite without `--force` or a yes; `edit`'s temporary file on Windows gets the user's own access list.
+- #2224 (the 77th's bug 2 and the rest): deleting a public certificate with a held leak revocation is refused (409 `in_use`, send it first); `promote`'s rows carry a `source_stamp` and the apply answers 409 `stale` if the source moved; Kubernetes clusters, GitHub Apps, Snowflake, Atlas and directories replace their credential (checked first, the replacer becomes the maker); private TLS CAs refuse public suffixes, as SSH CAs do; rolld keeps one Kubernetes client per cluster CA.
+- FIPS, decided: MD5 and SHA-1 only for protocol uses that protect nothing (S3's ETags and `Content-MD5`, git ids, Redis scripts, Painless); new passwords hashed with PBKDF2-HMAC-SHA256 in a FIPS build, argon2 still verified and rehashed at sign-in; Ed25519 kept (FIPS 186-5); a P-256 sealed box in the server and all six clients in one step.
+
+In flight: FIPS step 2a (the decisions recorded, passwords, the MD5/SHA-1 boundary, the remaining primitives onto the module) and step 2b (the P-256 sealed box everywhere, agents' endpoint keys too).
+
+Ranked next:
+1. Land FIPS steps 2a and 2b.
+2. The seventy-eighth review (cold, read only): what landed since #2194 read together (#2194, #2196, #2219, #2224 and both FIPS steps), plus anything those steps left.
+3. Rewriting other products' sealed data after a deployment-key rotation: roll apps' reseal sweep is on its list; the rest (TOTP and SSO seeds, reviewer keys) after FIPS 2a, which touches the same accounts code.
+4. A CA skipping an older key that fails to open (the 76th's suggestion beside bug 2).
+
 **State, 2026-12-09 13:40 CET.** The seventy-sixth review (this week's landings read together; identities, the issuer, placeholders and TOTP) is done, and every finding from it is fixed on main (#2194, #2196). Since #2182:
 - #2194, security (the 76th's bug 2, high, and the follow-ups):
   - a renewed CA's older key (`ca_previous`) is re-encrypted by a data-key rotation and carried in backups while its certificate lasts; the sealed-column guard now checks columns, not files;

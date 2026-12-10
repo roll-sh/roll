@@ -137,12 +137,12 @@ function ideas(inventory: Map<string, ResourceView>): string[] {
   const views = [...inventory.values()];
   const failed = views.find((v) => v.state === "failed");
   const repo = views.find((v) => v.kind === "repo");
-  return [
-    ...(failed ? [`Find out why ${failed.name} is failing and fix it`] : []),
-    repo ? `Review the open pull requests in ${repo.name}` : "Review my open pull requests",
-    "Fix the failing checks",
-    "Write tests for what changed today",
-  ].slice(0, 3);
+  // Without a repository there are no pull requests, checks or changes to ask about (a new
+  // install offered them): what an agent can do there is make things.
+  const work = repo
+    ? [`Review the open pull requests in ${repo.name}`, "Fix the failing checks", "Write tests for what changed today"]
+    : ["Set up a project for my app: a service, a database and a cache", "Start a repository for a new app", "Explain what roll can run and what it costs"];
+  return [...(failed ? [`Find out why ${failed.name} is failing and fix it`] : []), ...work].slice(0, 3);
 }
 
 /** Secrets that need fixing now (open critical and serious findings: leaked, expired, missing, exposed…), in the context's projects: nothing when none. */
