@@ -2318,7 +2318,8 @@ async fn pooled_url_logins() {
         (SELECT prosecdef AND proconfig = ARRAY['search_path=pg_catalog, pg_temp'] AND proowner = 'roll_pooler_owner'::regrole FROM pg_proc WHERE oid = 'roll_pooler.lookup(text)'::regprocedure), \
         has_function_privilege('roll_pooler', 'roll_pooler.lookup(text)', 'EXECUTE'), \
         (SELECT string_agg(rolname, ',' ORDER BY rolname) FROM pg_roles r WHERE has_function_privilege(r.oid, 'roll_pooler.lookup(text)', 'EXECUTE') AND NOT r.rolsuper))";
-    assert_eq!(internal_value(&h, &ep, "postgres", grants).await, "rolcanlogin,rolname,rolpassword,rolreplication,rolsuper,rolvaliduntil f f t t roll_pooler,roll_pooler_owner");
+    let granted = "rolcanlogin,rolname,rolpassword,rolreplication,rolsuper,rolvaliduntil f f t t roll_pooler,roll_pooler_owner";
+    assert_eq!(internal_value(&h, &ep, "postgres", grants).await, granted);
     let rows = "SELECT concat_ws(' ', count(*), count(l.passwd), \
         (SELECT passwd FROM roll_pooler.lookup('ghost_role')) = (SELECT passwd FROM roll_pooler.lookup('ghost_role')), \
         (SELECT passwd FROM roll_pooler.lookup('ghost_role')) <> (SELECT passwd FROM roll_pooler.lookup('other_ghost'))) \
@@ -2388,6 +2389,18 @@ async fn pooled_url_logins() {
     assert_eq!(at_a.query_one("SELECT p FROM whose", &[]).await.unwrap().get::<_, String>(0), "a");
     refused(connect_at(port_a, &rb, &pb).await);
     assert_eq!(cb.query_one("SELECT p FROM whose", &[]).await.unwrap().get::<_, String>(0), "b");
+
+    // Drift (an operator's grants) is taken back at the compute's next first pooled login.
+    let drift = format!("GRANT EXECUTE ON FUNCTION roll_pooler.lookup(text) TO PUBLIC; GRANT SELECT (rolname, rolpassword) ON pg_authid TO \"{ra}\"; GRANT pg_monitor TO roll_pooler");
+    h.control.query_internal_in(&ep, "postgres", &drift).await.unwrap();
+    assert_ne!(internal_value(&h, &ep, "postgres", grants).await, granted);
+    h.control.suspend(&ep).await.unwrap();
+    let c = h.pooled(&ra, &pa2, &ep).await.unwrap();
+    assert_eq!(count(&c, "SELECT 1::bigint").await, 1);
+    assert_eq!(internal_value(&h, &ep, "postgres", grants).await, granted);
+    let others = "SELECT count(*) FROM pg_attribute a, aclexplode(a.attacl) x WHERE a.attrelid = 'pg_authid'::regclass AND x.grantee <> 'roll_pooler_owner'::regrole";
+    assert_eq!(internal_value(&h, &ep, "postgres", others).await, "0");
+    assert_eq!(internal_value(&h, &ep, "postgres", "SELECT count(*) FROM pg_auth_members WHERE member = 'roll_pooler'::regrole").await, "0");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2398,22 +2411,43 @@ async fn pooled_url_lets_the_compute_sleep() {
     let ep = db.ep.id.clone();
     let idle = h.pooled(&role, &pw, &ep).await.unwrap();
     seed(&idle, 10).await;
-    let busy = Arc::new(h.pooled(&role, &pw, &ep).await.unwrap());
+    let busy = h.pooled(&role, &pw, &ep).await.unwrap();
     h.control.update_endpoint(&ep, None, None, Some(1)).await.unwrap();
+    // The data directory's own HBA file trusts nothing either: initdb's asks for SCRAM.
+    let hba = || pg_control::compute::host_pgdata(&h.control.branch_path(&h.control.branch_in(&db.project.id, &db.branch.id).unwrap()), 18).join("pg_hba.conf");
+    let check = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/postgres/check-hba.sh");
+    assert!(std::process::Command::new("sh").arg(check).arg(hba()).status().unwrap().success(), "a new cluster's HBA file");
 
-    // Connected pooled clients don't keep the compute awake, even one in a query: it suspends,
-    // and each gets a clean error (Postgres' 57P01 in a query, a closed connection idle), never
-    // a hang.
-    let query = {
-        let busy = busy.clone();
-        tokio::spawn(async move { busy.batch_execute("SELECT pg_sleep(60)").await })
-    };
+    // A pooled query that runs past the suspend timeout, sending nothing while it waits, keeps the
+    // compute up: the pooler has a server serving it.
+    let started = Instant::now();
+    let (query, ()) = tokio::join!(busy.batch_execute("SELECT pg_sleep(4)"), async {
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        reconciler::scale(&h.control, &mut HashMap::new()).await.unwrap();
+        assert_eq!(h.control.endpoint_or_404(&ep).unwrap().state, EndpointState::Running, "suspended under a running pooled query");
+    });
+    query.unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(4));
+
+    // Connected pooled clients with nothing running don't keep it awake: it suspends, and each
+    // gets a clean error (a closed connection), never a hang.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     reconciler::scale(&h.control, &mut HashMap::new()).await.unwrap();
     assert_eq!(h.control.endpoint_or_404(&ep).unwrap().state, EndpointState::Suspended);
-    let err = tokio::time::timeout(Duration::from_secs(10), query).await.expect("no hang").unwrap().unwrap_err();
-    assert!(code(&err) == "57P01" || err.is_closed(), "{err:?}");
-    let err = tokio::time::timeout(Duration::from_secs(10), idle.query_one("SELECT 1", &[])).await.expect("no hang").unwrap_err();
+    for c in [&idle, &busy] {
+        let err = tokio::time::timeout(Duration::from_secs(10), c.query_one("SELECT 1", &[])).await.expect("no hang").unwrap_err();
+        assert!(code(&err) == "57P01" || err.is_closed(), "{err:?}");
+    }
+    // A client in a query when the compute stops (by hand here) gets Postgres' 57P01.
+    h.control.update_endpoint(&ep, None, None, Some(0)).await.unwrap();
+    let c = Arc::new(h.pooled(&role, &pw, &ep).await.unwrap());
+    let running = {
+        let c = c.clone();
+        tokio::spawn(async move { c.batch_execute("SELECT pg_sleep(60)").await })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    h.control.suspend(&ep).await.unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(10), running).await.expect("no hang").unwrap().unwrap_err();
     assert!(code(&err) == "57P01" || err.is_closed(), "{err:?}");
 
     // A new connection wakes it. From a suspended compute to a pooled client's first answer, as
@@ -2426,6 +2460,8 @@ async fn pooled_url_lets_the_compute_sleep() {
         assert_eq!(count(&c, "SELECT count(*) FROM t").await, 10);
         took.push(started.elapsed());
     }
+    // Started again, the data directory's HBA file is the image's.
+    assert_eq!(std::fs::read_to_string(hba()).unwrap(), include_str!("../../../deploy/postgres/pg_hba.conf"));
     took.sort();
     let p95 = took[(took.len() * 95).div_ceil(100) - 1];
     eprintln!("wake to the first pooled answer: p50 {:?}, p95 {p95:?}", took[took.len() / 2]);
@@ -2457,8 +2493,11 @@ async fn a_compute_without_a_pooler_has_no_pooled_url() {
     let Some(h) = Harness::start_pooled(2, 100, None).await else { return };
     let db = h.project(None).await;
     let (role, pw) = app_role(&h, &db).await;
+    // Asked while it sleeps, it isn't woken just to say so.
+    h.control.suspend(&db.ep.id).await.unwrap();
     let err = refused(h.pooled(&role, &pw, &db.ep.id).await);
     assert_eq!(code(&err), "0A000", "{err:?}");
+    assert_eq!(h.control.endpoint_or_404(&db.ep.id).unwrap().state, EndpointState::Suspended);
     assert!(h.connect_as(&role, &pw, &db.ep.id).await.is_ok(), "its direct URL works");
 }
 

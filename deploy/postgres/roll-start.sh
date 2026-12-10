@@ -22,15 +22,26 @@ if ! getent passwd "$(id -u)" >/dev/null 2>&1; then
   export LD_PRELOAD=/usr/lib/libnss_wrapper.so.0 NSS_WRAPPER_PASSWD="$nss/passwd" NSS_WRAPPER_GROUP="$nss/group"
 fi
 
+# The data directory's own HBA file is the image's too, so a start without `-c hba_file` (another
+# entrypoint, a manual `postgres -D`) trusts nothing either. A new cluster's initdb writes none:
+# its file asks for SCRAM, and the next start replaces it.
+if [ -n "${PGDATA:-}" ] && [ -f "$PGDATA/PG_VERSION" ]; then
+  cp /etc/roll/pg_hba.conf "$PGDATA/pg_hba.conf"
+  cp /etc/roll/pg_ident.conf "$PGDATA/pg_ident.conf"
+fi
+export POSTGRES_INITDB_ARGS="--auth-local=scram-sha-256 --auth-host=scram-sha-256 ${POSTGRES_INITDB_ARGS:-}"
+
 if [ "${ROLL_POOLER:-0}" = 1 ]; then
-  # The per-compute settings, from the compute's size (pg-control's `Config::pooler_settings`).
+  # The per-compute settings, from the compute's size (pg-control's `Config::pool_settings`).
   for v in ROLL_POOL_SIZE ROLL_POOL_MAX_DB ROLL_POOL_MAX_PREPARED; do
     eval "n=\${$v:-}"
     case "$n" in
       '' | *[!0-9]*) echo "roll-start.sh: $v must be a whole number" >&2; exit 64 ;;
     esac
   done
-  conf=$(mktemp -d)/pgbouncer.ini
+  # One place, so a resize (roll-pool-size.sh) changes what a restart below reads too.
+  mkdir -p -m 700 /tmp/roll-pooler
+  conf=/tmp/roll-pooler/pgbouncer.ini
   sed -e "s/^default_pool_size = .*/default_pool_size = $ROLL_POOL_SIZE/" \
       -e "s/^max_db_connections = .*/max_db_connections = $ROLL_POOL_MAX_DB/" \
       -e "s/^max_prepared_statements = .*/max_prepared_statements = $ROLL_POOL_MAX_PREPARED/" \
@@ -41,9 +52,9 @@ if [ "${ROLL_POOLER:-0}" = 1 ]; then
     chown -R postgres "$(dirname "$conf")"
     run="gosu postgres $run"
   fi
-  # Restarted after a crash; an exit of 0 (the admin console's SHUTDOWN, at suspend) is final.
-  # The loop always exits 0: Postgres, its parent once this script is exec'd, reads another
-  # status as a crashed backend.
+  # Restarted after a crash; an exit of 0 (the admin console's SHUTDOWN, by hand) is final. The
+  # loop always exits 0: Postgres, its parent once this script is exec'd, reads another status as
+  # a crashed backend.
   (
     until $run; do sleep 1; done
     exit 0

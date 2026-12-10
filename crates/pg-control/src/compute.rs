@@ -695,6 +695,14 @@ impl DockerDriver {
         Ok(Ports { direct, pooled })
     }
 
+    /// Whether `image` runs a pooler ([`POOLER_LABEL`]), as far as this host knows: `None` when it
+    /// isn't here yet (a compute's start pulls it).
+    pub async fn image_pools(&self, image: &str) -> Option<bool> {
+        let format = format!("{{{{index .Config.Labels \"{POOLER_LABEL}\"}}}}");
+        let label = docker(&["image", "inspect", "-f", &format, image]).await.ok()?;
+        Some(!label.is_empty() && label != "<no value>")
+    }
+
     /// `sql` on the compute's pooler's admin console: its socket inside the container, as the
     /// container's own user (`peer`), the way `wait_ready` reaches Postgres. No credential.
     async fn pooler_admin(&self, endpoint_id: &str, sql: &str) -> anyhow::Result<String> {
@@ -702,11 +710,25 @@ impl DockerDriver {
         docker(&["exec", &container_name(endpoint_id), "psql", "-h", "/tmp", "-p", &port, "-U", "postgres", "-d", "pgbouncer", "-qAX", "-F", "\t", "-c", sql]).await
     }
 
-    /// A running compute's pooler at a new size ([`crate::Config::pool_settings`]): its clients
-    /// and servers stay.
+    /// A running compute's pooler at a new size ([`crate::Config::pool_settings`]): written to
+    /// its config, which a restart of it reads too, then reloaded (`roll-pool-size.sh` in the
+    /// image). Its clients and servers stay.
     pub async fn set_pool_size(&self, endpoint_id: &str, p: crate::config::PoolSettings) -> anyhow::Result<()> {
-        self.pooler_admin(endpoint_id, &format!("SET default_pool_size = {}", p.pool_size)).await?;
-        self.pooler_admin(endpoint_id, &format!("SET max_db_connections = {}", p.max_db_connections)).await.map(drop)
+        let (size, max) = (p.pool_size.to_string(), p.max_db_connections.to_string());
+        docker(&["exec", &container_name(endpoint_id), "roll-pool-size.sh", &size, &max]).await.map(drop)
+    }
+
+    /// Whether a running compute's pooler has work in hand: a server serving a client (a query or
+    /// a transaction in progress), or a client waiting for one (`SHOW POOLS`). Idle clients don't
+    /// count. A pooler that doesn't answer has none.
+    pub async fn pooler_busy(&self, endpoint_id: &str) -> bool {
+        match self.pooler_admin(endpoint_id, "SHOW POOLS").await {
+            Ok(out) => pools_busy(&out),
+            Err(e) => {
+                debug!(endpoint = endpoint_id, error = %e, "the pooler didn't answer SHOW POOLS");
+                false
+            }
+        }
     }
 
     /// The clients of a running compute's pooler.
@@ -900,7 +922,8 @@ impl DockerDriver {
     }
 
     /// Empty a stopped cluster's data directory of every row, offline: a throwaway server with no
-    /// network on `dir` truncates every user table and unlogged table, empties materialized views,
+    /// network (no TCP, its socket in the container's own `/tmp`, an HBA file of its own that lets
+    /// only `roll` in there, never the data directory's) on `dir` truncates every user table and unlogged table, empties materialized views,
     /// unlinks large objects and drops user mappings (foreign tables can't reach anywhere), in
     /// every database but `template0`; then checkpoints, stops, and removes the WAL from before
     /// the checkpoint. Nothing that serves the branch, and no history, ever sees the rows.
@@ -937,7 +960,8 @@ impl DockerDriver {
             PERFORM lo_unlink(oid) FROM pg_largeobject_metadata; \
             FOREACH s IN ARRAY restore LOOP EXECUTE s; END LOOP; END $$";
         const SCRIPT: &str = r#"set -eu
-pg_ctl -D "$PGDATA" -l /tmp/log -o "-c listen_addresses= -c unix_socket_directories=/tmp -c archive_mode=off -c max_wal_senders=0 -c wal_level=minimal" -w start || { cat /tmp/log; exit 1; }
+printf 'local all roll trust\n' > /tmp/hba
+pg_ctl -D "$PGDATA" -l /tmp/log -o "-c listen_addresses= -c unix_socket_directories=/tmp -c hba_file=/tmp/hba -c archive_mode=off -c max_wal_senders=0 -c wal_level=minimal" -w start || { cat /tmp/log; exit 1; }
 P="psql -h /tmp -U roll -qAtX -v ON_ERROR_STOP=1"
 $P -d postgres -c "SELECT datname FROM pg_database WHERE datname <> 'template0' AND NOT datallowconn" > /tmp/closed
 while IFS= read -r db; do $P -d postgres -c "ALTER DATABASE \"$db\" ALLOW_CONNECTIONS true"; done < /tmp/closed
@@ -976,10 +1000,11 @@ pg_archivecleanup "$PGDATA/pg_wal" "$REDO"
         objects: &Objects,
         key: &str,
     ) -> anyhow::Result<BackupInfo> {
-        let pw = format!("PGPASSWORD={password}");
         let name = container_name(endpoint_id);
+        // The password goes to the container from docker's own environment, not its command line.
         let mut child = Command::new("docker")
-            .args(["exec", "-e", &pw, &name])
+            .env("PGPASSWORD", password)
+            .args(["exec", "-e", "PGPASSWORD", &name])
             .args(["pg_basebackup", "-h", "127.0.0.1", "-U", "roll", "-D", "-", "-Ft", "-X", "none", "-c", "fast", "--no-manifest"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1013,8 +1038,14 @@ pg_archivecleanup "$PGDATA/pg_wal" "$REDO"
             .context("no backup_label in base backup")?;
         let timeline = after(&label, "START TIMELINE:").context("no timeline in backup_label")?;
         // The backup is consistent no later than the WAL position right after it finished.
-        let end = docker(&["exec", "-e", &pw, "-e", &pgoptions(pg_version), &name, "psql", "-h", "127.0.0.1", "-U", "roll", "-d", "main", "-Atc", "select pg_current_wal_lsn()"])
+        let end = Command::new("docker")
+            .env("PGPASSWORD", password)
+            .args(["exec", "-e", "PGPASSWORD", "-e", &pgoptions(pg_version), &name, "psql", "-h", "127.0.0.1", "-U", "roll", "-d", "main", "-Atc", "select pg_current_wal_lsn()"])
+            .output()
             .await
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default();
         let start: Lsn = start.parse()?;
         let end: Lsn = end.parse().unwrap_or(start);
@@ -1116,6 +1147,20 @@ chmod 700 "$PGDATA""#;
         }
         downloaded
     }
+}
+
+/// Whether `SHOW POOLS` (as `psql -A -F '\t'` prints it) has a server serving a client, or a
+/// client waiting, in a pool of a database clients use (not the admin console's).
+fn pools_busy(out: &str) -> bool {
+    let mut lines = out.lines();
+    let Some(header) = lines.next() else { return false };
+    let column = |name: &str| header.split('\t').position(|c| c == name);
+    let (Some(db), Some(active), Some(waiting)) = (column("database"), column("sv_active"), column("cl_waiting")) else { return false };
+    lines.any(|l| {
+        let f: Vec<&str> = l.split('\t').collect();
+        let n = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        f.get(db).is_some_and(|d| *d != "pgbouncer") && (n(active) > 0 || n(waiting) > 0)
+    })
 }
 
 /// `SHOW CLIENTS` as `psql -A -F '\t'` prints it (a header, then a row each), by its columns'
@@ -1222,18 +1267,44 @@ mod pooler {
         assert_eq!(got.iter().map(|c| (c.id, c.user.as_str(), c.connected)).collect::<Vec<_>>(), [(7, "br_a", 1_796_884_763), (9, "postgres", 1_796_884_764)]);
     }
 
-    /// The image's build runs this check (deploy/postgres/Dockerfile): it fails on a `trust` line.
     #[test]
-    fn the_images_hba_files_trust_nothing() {
+    fn show_pools_is_busy_with_a_server_serving_or_a_client_waiting() {
+        let head = "database\tuser\tcl_active\tcl_waiting\tsv_active\tsv_idle";
+        let pools = |rows: &[&str]| super::pools_busy(&[head].iter().chain(rows).copied().collect::<Vec<_>>().join("\n"));
+        assert!(!pools(&["pgbouncer\tpostgres\t1\t0\t0\t0", "main\tbr_a\t5\t0\t0\t2"]), "idle clients and the console");
+        assert!(pools(&["main\tbr_a\t5\t0\t1\t1"]), "a query");
+        assert!(pools(&["main\tbr_a\t5\t3\t0\t0"]), "a client waiting");
+    }
+
+    /// The image's build runs this check (deploy/postgres/Dockerfile): only `peer`,
+    /// `scram-sha-256` and `reject`, and nothing from another file, however it's spelled.
+    #[test]
+    fn the_images_hba_files_allow_only_their_methods() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/postgres");
         let check = |files: &[&str]| std::process::Command::new("sh").arg(format!("{dir}/check-hba.sh")).args(files).output().unwrap().status.success();
         assert!(check(&[&format!("{dir}/pg_hba.conf"), &format!("{dir}/pgbouncer_hba.conf")]));
-        let bad = std::env::temp_dir().join(format!("roll-hba-{}", std::process::id()));
-        std::fs::write(&bad, "# trust in a comment is fine\nlocal all all scram-sha-256\nhost  all all 127.0.0.1/32 trust\n").unwrap();
-        assert!(!check(&[bad.to_str().unwrap()]), "a trust line fails the build");
-        std::fs::write(&bad, "# local all all trust\nlocal all all peer\n").unwrap();
-        assert!(check(&[bad.to_str().unwrap()]));
-        std::fs::remove_file(&bad).unwrap();
+        let file = std::env::temp_dir().join(format!("roll-hba-{}", std::process::id()));
+        let passes = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            check(&[file.to_str().unwrap()])
+        };
+        assert!(passes("# local all all trust\nlocal postgres x peer map=roll # trust\nhost all all all scram-sha-256\nhost all x all reject\n"));
+        for bad in [
+            "host all all 127.0.0.1/32 trust\n",
+            "local all all \"trust\"\n",
+            "local all all trust#glued\n",
+            "local all all \\\n  trust\n",
+            "local all all md5\n",
+            "local all all password\n",
+            "include other.conf\n",
+            "include_if_exists other.conf\n",
+            "include_dir conf.d\n",
+            "local all @admins scram-sha-256\n",
+            "local all all peer \\\n",
+        ] {
+            assert!(!passes(bad), "{bad:?} fails the build");
+        }
+        std::fs::remove_file(&file).unwrap();
     }
 }
 

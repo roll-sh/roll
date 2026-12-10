@@ -498,61 +498,89 @@ WHERE NOT (o.rolsuper OR o.rolcreaterole OR o.rolcreatedb OR o.rolreplication OR
 /// every login, and checks the client's SCRAM proof against what it returns. Made as roll's own
 /// SQL ([`crate::SqlAs::Internal`], after [`no_triggers!`]) in that database, whose owner is the
 /// superuser (a branch's role owns `main`, never `postgres`), when a compute's pooler is first
-/// used; cheap when it's current. The pg-engine coordinator's rules (2026-12-10):
+/// used. The pg-engine coordinator's rules (2026-12-10, and on #2317):
 /// - the function is `SECURITY DEFINER` with `search_path = pg_catalog, pg_temp`, and every name
 ///   in it is the catalog's (operators too), so no owner of anything can redirect it;
 /// - its owner, `roll_pooler_owner`, is `NOLOGIN`, not a superuser, a member of nothing and with
-///   no members, and holds only `SELECT` on the six columns of `pg_authid` it reads;
-/// - `EXECUTE` is revoked from `PUBLIC` and granted only to `roll_pooler`, the pooler's login,
-///   which has no password (`pg_hba.conf`'s `peer` line on the socket is its only way in) and,
-///   from 17, `event_triggers = off`;
+///   no members, and holds only `SELECT` on the six columns of `pg_authid` it reads; no other role
+///   holds a grant on `pg_authid`;
+/// - `EXECUTE` is the owner's and `roll_pooler`'s alone, and the schema's `USAGE` only
+///   `roll_pooler`'s; `roll_pooler`, the pooler's login, has no password, no attribute beyond
+///   `LOGIN` and no memberships (`pg_hba.conf`'s `peer` line on the socket is its only way in, and
+///   it rejects both roles everywhere else), and from 17 `event_triggers = off`;
 /// - it returns exactly one row, always with a verifier: the role's own only when it can log in,
-///   isn't a superuser or a replication role, has a SCRAM verifier and hasn't passed `VALID
-///   UNTIL`; for every other name (no such role, `roll`, `roll_pooler`, a decoy) one no proof
-///   matches, the same each time for a name, keyed by a secret no tenant reads, so the pooler runs
-///   the whole exchange and every refusal is the same one. The secret is `roll_pooler_owner`'s own
-///   `rolpassword`: random, in `pg_authid`, and never a login (the role is `NOLOGIN`).
+///   isn't a superuser, a member of one or a replication role, has a SCRAM verifier and hasn't
+///   passed `VALID UNTIL`; for every other name (no such role, `roll`, `roll_pooler`, a decoy) one
+///   no proof matches, the same each time for a name, keyed by `roll_pooler_owner`'s own random
+///   `rolpassword` (never a login: the role is `NOLOGIN`), so the pooler runs the whole exchange
+///   and every refusal is the same one. Who may read `pg_authid` (a superuser, `pg_read_all_data`'s
+///   members: roll's read-only and writer query roles, which no tenant logs in as on the fleet) can
+///   tell that key, and so "no such role" from "refused", as they could read every verifier.
+///   Its iterations are 4,096, Postgres' default: a role a tenant gave another `scram_iterations`
+///   can be told from a missing one by the count the exchange offers.
+///
+/// When every rule holds already it writes nothing. Otherwise the schema is made again from
+/// nothing (its function and their grants with it), the roles' attributes, memberships and grants
+/// on `pg_authid` are put back, and the rules are checked once more: one still broken fails.
 pub const POOLER_SQL: &str = concat!(
     no_triggers!(),
     r#"DO $roll_pl$
 DECLARE
   r record;
+  ok boolean;
   body text := $roll_body$
   SELECT who, COALESCE(
     (SELECT a.rolpassword FROM pg_catalog.pg_authid a
       WHERE a.rolname OPERATOR(pg_catalog.=) who AND a.rolcanlogin AND NOT a.rolsuper AND NOT a.rolreplication
         AND a.rolpassword OPERATOR(pg_catalog.~~) 'SCRAM-SHA-256$%'
-        AND (a.rolvaliduntil IS NULL OR a.rolvaliduntil OPERATOR(pg_catalog.>) pg_catalog.now())),
+        AND (a.rolvaliduntil IS NULL OR a.rolvaliduntil OPERATOR(pg_catalog.>) pg_catalog.now())
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles m, pg_catalog.pg_roles s
+                        WHERE m.rolname OPERATOR(pg_catalog.=) who AND s.rolsuper AND s.oid OPERATOR(pg_catalog.<>) m.oid
+                          AND pg_catalog.pg_has_role(m.oid, s.oid, 'MEMBER'))),
     (SELECT 'SCRAM-SHA-256$4096:'
         OPERATOR(pg_catalog.||) pg_catalog.encode(pg_catalog.substr(pg_catalog.sha256(pg_catalog.convert_to(k.rolpassword OPERATOR(pg_catalog.||) ':salt:' OPERATOR(pg_catalog.||) who, 'UTF8')), 1, 16), 'base64')
         OPERATOR(pg_catalog.||) '$' OPERATOR(pg_catalog.||) pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(k.rolpassword OPERATOR(pg_catalog.||) ':stored:' OPERATOR(pg_catalog.||) who, 'UTF8')), 'base64')
         OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(k.rolpassword OPERATOR(pg_catalog.||) ':server:' OPERATOR(pg_catalog.||) who, 'UTF8')), 'base64')
       FROM pg_catalog.pg_authid k WHERE k.rolname OPERATOR(pg_catalog.=) 'roll_pooler_owner'))
 $roll_body$;
+  -- Every rule, as one predicate ($1: the body).
+  rules text := $roll_rules$
+  SELECT
+    EXISTS (SELECT 1 FROM pg_proc p JOIN pg_roles o ON o.oid = p.proowner
+            WHERE p.oid = to_regprocedure('roll_pooler.lookup(text)') AND p.prosrc = $1 AND p.prosecdef
+              AND p.proconfig = ARRAY['search_path=pg_catalog, pg_temp'] AND o.rolname = 'roll_pooler_owner'
+              AND (SELECT array_agg(x.grantee::regrole::text ORDER BY x.grantee::regrole::text) FROM aclexplode(p.proacl) x)
+                  = ARRAY['roll_pooler', 'roll_pooler_owner'])
+    AND EXISTS (SELECT 1 FROM pg_authid o WHERE o.rolname = 'roll_pooler_owner' AND o.rolpassword IS NOT NULL
+                  AND NOT (o.rolcanlogin OR o.rolsuper OR o.rolcreaterole OR o.rolcreatedb OR o.rolreplication OR o.rolbypassrls))
+    AND EXISTS (SELECT 1 FROM pg_authid l WHERE l.rolname = 'roll_pooler' AND l.rolcanlogin AND l.rolpassword IS NULL
+                  AND NOT (l.rolsuper OR l.rolcreaterole OR l.rolcreatedb OR l.rolreplication OR l.rolbypassrls))
+    AND NOT EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles o ON o.oid = m.roleid OR o.oid = m.member
+                    WHERE o.rolname IN ('roll_pooler', 'roll_pooler_owner'))
+    AND EXISTS (SELECT 1 FROM pg_namespace n JOIN pg_roles o ON o.oid = n.nspowner WHERE n.nspname = 'roll_pooler' AND o.rolsuper
+                  AND (SELECT array_agg(x.grantee::regrole::text || ':' || x.privilege_type) FROM aclexplode(n.nspacl) x WHERE x.grantee <> n.nspowner)
+                      = ARRAY['roll_pooler:USAGE'])
+    AND (SELECT array_agg(a.attname::text ORDER BY a.attname) FROM pg_attribute a, aclexplode(a.attacl) x
+         WHERE a.attrelid = 'pg_catalog.pg_authid'::regclass AND x.grantee = 'roll_pooler_owner'::regrole AND x.privilege_type = 'SELECT')
+        = ARRAY['rolcanlogin', 'rolname', 'rolpassword', 'rolreplication', 'rolsuper', 'rolvaliduntil']
+    AND NOT EXISTS (SELECT 1 FROM pg_attribute a, aclexplode(a.attacl) x
+                    WHERE a.attrelid = 'pg_catalog.pg_authid'::regclass AND (x.grantee <> 'roll_pooler_owner'::regrole OR x.privilege_type <> 'SELECT'))
+    AND NOT EXISTS (SELECT 1 FROM pg_class c, aclexplode(c.relacl) x WHERE c.oid = 'pg_catalog.pg_authid'::regclass AND x.grantee <> c.relowner)
+$roll_rules$;
 BEGIN
   IF current_database() <> 'postgres' THEN
     RAISE EXCEPTION 'the pooler''s lookup is made in the postgres database, not %', current_database();
   END IF;
-  -- Current already: nothing to write (this runs at each compute's first pooled login).
-  IF EXISTS (SELECT 1 FROM pg_proc p JOIN pg_roles o ON o.oid = p.proowner
-             WHERE p.oid = to_regprocedure('roll_pooler.lookup(text)') AND p.prosrc = body AND p.prosecdef
-               AND p.proconfig = ARRAY['search_path=pg_catalog, pg_temp'] AND o.rolname = 'roll_pooler_owner'
-               AND NOT o.rolcanlogin AND NOT o.rolsuper)
-     AND (SELECT rolpassword IS NOT NULL FROM pg_authid WHERE rolname = 'roll_pooler_owner')
-     AND NOT EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles o ON o.oid = m.roleid OR o.oid = m.member WHERE o.rolname = 'roll_pooler_owner') THEN
-    RETURN;
-  END IF;
-  IF EXISTS (SELECT 1 FROM pg_namespace n JOIN pg_roles o ON o.oid = n.nspowner WHERE n.nspname = 'roll_pooler' AND NOT o.rolsuper) THEN
-    RAISE EXCEPTION 'schema roll_pooler is owned by a role that isn''t a superuser';
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_pooler_owner') AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_pooler') THEN
+    EXECUTE rules INTO ok USING body;
+    IF ok THEN
+      RETURN;
+    END IF;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_pooler_owner') THEN
     CREATE ROLE roll_pooler_owner NOLOGIN;
   END IF;
   ALTER ROLE roll_pooler_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
-  FOR r IN SELECT m.roleid::regrole AS role, m.member::regrole AS member FROM pg_auth_members m JOIN pg_roles o ON o.oid = m.roleid OR o.oid = m.member
-           WHERE o.rolname = 'roll_pooler_owner' LOOP
-    EXECUTE format('REVOKE %s FROM %s', r.role, r.member);
-  END LOOP;
   IF (SELECT rolpassword IS NULL FROM pg_authid WHERE rolname = 'roll_pooler_owner') THEN
     EXECUTE format('ALTER ROLE roll_pooler_owner PASSWORD %L', encode(sha256(convert_to(gen_random_uuid()::text || gen_random_uuid()::text, 'UTF8')), 'hex'));
   END IF;
@@ -564,15 +592,36 @@ BEGIN
   IF current_setting('server_version_num')::int >= 170000 THEN
     ALTER ROLE roll_pooler SET event_triggers = off;
   END IF;
-  CREATE SCHEMA IF NOT EXISTS roll_pooler;
+  -- Memberships either way, whoever granted them.
+  FOR r IN SELECT m.roleid::regrole AS role, m.member::regrole AS member, m.grantor::regrole AS grantor
+           FROM pg_auth_members m JOIN pg_roles o ON o.oid = m.roleid OR o.oid = m.member
+           WHERE o.rolname IN ('roll_pooler', 'roll_pooler_owner') LOOP
+    EXECUTE format('REVOKE %s FROM %s GRANTED BY %s CASCADE', r.role, r.member, r.grantor);
+  END LOOP;
+  -- Grants on pg_authid: none but the owner's six columns.
+  FOR r IN SELECT DISTINCT CASE x.grantee WHEN 0 THEN 'PUBLIC' ELSE x.grantee::regrole::text END AS grantee
+           FROM pg_attribute a, aclexplode(a.attacl) x WHERE a.attrelid = 'pg_catalog.pg_authid'::regclass
+           UNION SELECT CASE x.grantee WHEN 0 THEN 'PUBLIC' ELSE x.grantee::regrole::text END
+           FROM pg_class c, aclexplode(c.relacl) x WHERE c.oid = 'pg_catalog.pg_authid'::regclass AND x.grantee <> c.relowner LOOP
+    EXECUTE format('REVOKE ALL ON pg_catalog.pg_authid FROM %s CASCADE', r.grantee);
+  END LOOP;
+  GRANT SELECT (rolname, rolpassword, rolcanlogin, rolsuper, rolreplication, rolvaliduntil) ON pg_catalog.pg_authid TO roll_pooler_owner;
+  -- The schema and its function from nothing: their grants are only these.
+  IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'roll_pooler') THEN
+    DROP SCHEMA roll_pooler CASCADE;
+  END IF;
+  CREATE SCHEMA roll_pooler;
   REVOKE ALL ON SCHEMA roll_pooler FROM PUBLIC;
   GRANT USAGE ON SCHEMA roll_pooler TO roll_pooler;
-  EXECUTE format('CREATE OR REPLACE FUNCTION roll_pooler.lookup(who text) RETURNS TABLE (usename text, passwd text) '
+  EXECUTE format('CREATE FUNCTION roll_pooler.lookup(who text) RETURNS TABLE (usename text, passwd text) '
                  'LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS %L', body);
   ALTER FUNCTION roll_pooler.lookup(text) OWNER TO roll_pooler_owner;
   REVOKE ALL ON FUNCTION roll_pooler.lookup(text) FROM PUBLIC;
   GRANT EXECUTE ON FUNCTION roll_pooler.lookup(text) TO roll_pooler;
-  GRANT SELECT (rolname, rolpassword, rolcanlogin, rolsuper, rolreplication, rolvaliduntil) ON pg_catalog.pg_authid TO roll_pooler_owner;
+  EXECUTE rules INTO ok USING body;
+  IF NOT ok THEN
+    RAISE EXCEPTION 'the pooler''s login lookup can''t be made as it must be (a grant or membership roll couldn''t take back): its logins stay refused';
+  END IF;
 END
 $roll_pl$;"#
 );

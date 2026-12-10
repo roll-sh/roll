@@ -100,6 +100,12 @@ pub async fn scale(control: &Arc<Control>, low: &mut HashMap<String, u32>) -> an
     for ep in &running {
         let idle_for = now() - ep.last_active;
         if ep.suspend_timeout_s > 0 && control.connections(&ep.id) == 0 && idle_for >= ep.suspend_timeout_s {
+            // Pooled clients aren't connections, but one whose query or transaction is running
+            // (a long report, a CREATE INDEX: no bytes move while it waits) keeps the compute up.
+            if ep.pooled_port.is_some() && control.driver.pooler_busy(&ep.id).await {
+                control.store.touch_endpoint(&ep.id)?;
+                continue;
+            }
             info!(endpoint = %ep.id, idle_for, "suspending idle compute");
             control.suspend(&ep.id).await?;
         }

@@ -277,10 +277,13 @@ impl<R: Router> Proxy<R> {
         login: Login<'_>,
     ) -> anyhow::Result<()> {
         let (client_r, mut client_w) = tokio::io::split(client);
-        let (mut backend_r, mut backend_w) = backend.into_split();
-        // A pooled client's traffic moves the endpoint's last activity (`Router::touch`).
+        let (backend_r, mut backend_w) = backend.into_split();
+        // A pooled client's traffic, either way (a long result streaming back too), moves the
+        // endpoint's last activity (`Router::touch`).
         let moved = AtomicBool::new(false);
-        let mut client_r = Watched { inner: client_r, moved: (login.path == Path::Pooled).then_some(&moved) };
+        let watching = (login.path == Path::Pooled).then_some(&moved);
+        let mut client_r = Watched { inner: client_r, moved: watching };
+        let mut backend_r = Watched { inner: backend_r, moved: watching };
 
         let client_to_backend = async {
             let _ = copy(&mut client_r, &mut backend_w).await;

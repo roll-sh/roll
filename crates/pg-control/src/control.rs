@@ -69,6 +69,8 @@ pub struct Control {
     pooler_ready: Mutex<HashSet<String>>,
     /// When each endpoint's pooled traffic last moved its last activity ([`Control::touch`]).
     touched: Mutex<HashMap<String, std::time::Instant>>,
+    /// Whether an image runs a pooler, for images pinned by digest (which can't move).
+    image_pools: Mutex<HashMap<String, bool>>,
 }
 
 /// A compute image's answers as learned from `image_id`: `None` when the decoy can't match them.
@@ -135,6 +137,7 @@ impl Control {
         let control = Arc::new(Self {
             pooler_ready: Mutex::default(),
             touched: Mutex::default(),
+            image_pools: Mutex::default(),
             config,
             store,
             driver,
@@ -291,24 +294,39 @@ impl Control {
              AND backend_start < pg_catalog.to_timestamp({before}::float8 / 1000){since}",
             branch.id.replace('\'', "''")
         );
-        let mut ended = 0;
+        // Every endpoint's direct sessions are ended, then its pooler's clients, whatever fails on
+        // another: the first failure is returned after.
+        let (mut ended, mut failed) = (0, None);
         for ep in self.store.endpoints(&branch.project_id)?.into_iter().filter(|e| e.branch_id == branch.id) {
             if ep.state != EndpointState::Running {
                 continue;
             }
+            match self.query(&ep.id, &sql, SqlAs::Internal).await {
+                Ok(r) => ended += r.last().and_then(|r| r.rows.first()).and_then(|r| r.first().cloned().flatten()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0),
+                Err(e) => drop(failed.get_or_insert(e)),
+            }
             if ep.pooled_port.is_some() {
                 let (from, to) = (after.map(|a| a.div_euclid(1000)), before.div_euclid(1000));
-                for c in self.driver.pooler_clients(&ep.id).await? {
-                    if c.user == branch.id && c.connected <= to && from.is_none_or(|f| c.connected >= f) {
-                        self.driver.kill_pooler_client(&ep.id, c.id).await?;
-                        ended += 1;
+                let pooled = async {
+                    let mut n = 0;
+                    for c in self.driver.pooler_clients(&ep.id).await? {
+                        if c.user == branch.id && c.connected <= to && from.is_none_or(|f| c.connected >= f) {
+                            self.driver.kill_pooler_client(&ep.id, c.id).await?;
+                            n += 1;
+                        }
                     }
+                    Ok::<_, anyhow::Error>(n)
+                };
+                match pooled.await {
+                    Ok(n) => ended += n,
+                    Err(e) => drop(failed.get_or_insert(ControlError::Internal(e))),
                 }
             }
-            let r = self.query(&ep.id, &sql, SqlAs::Internal).await?;
-            ended += r.last().and_then(|r| r.rows.first()).and_then(|r| r.first().cloned().flatten()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         }
-        Ok(ended)
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(ended),
+        }
     }
 
     pub(crate) fn project_or_404(&self, id: &str) -> Result<Project> {
@@ -480,14 +498,18 @@ impl Control {
                 return Ok(()); // would squeeze the working set; stay at this size
             }
             self.driver.set_size(&ep.id, cu, self.config.mem_mb(cu)).await?;
-            if current.pooled_port.is_some()
-                && let Some(settings) = self.config.pool_settings(cu)
-            {
-                self.driver.set_pool_size(&ep.id, settings).await?;
-            }
             self.store.open_segment(&ep.id, &ep.project_id, cu)?;
         }
         self.store.set_endpoint_cu(&ep.id, cu)?;
+        // The compute runs and is metered at its new size already; its pooler follows, and one that
+        // missed it stays at the old size until the next resize or start.
+        if current.state == EndpointState::Running
+            && current.pooled_port.is_some()
+            && let Some(settings) = self.config.pool_settings(cu)
+            && let Err(e) = self.driver.set_pool_size(&ep.id, settings).await
+        {
+            warn!(endpoint = %ep.id, error = %e, "the compute's pooler kept its old size");
+        }
         Ok(())
     }
 
@@ -1162,8 +1184,28 @@ impl Control {
         if self.config.pooler.is_none() {
             return Ok(None);
         }
+        // An image with no pooler isn't woken just to say so.
+        let ep = self.endpoint_or_404(endpoint_id)?;
+        let image = self.config.image(self.project_or_404(&ep.project_id)?.pg_version);
+        let cached = self.image_pools.lock().unwrap().get(&image).copied();
+        let pools = match cached {
+            Some(p) => Some(p),
+            None => {
+                let p = self.driver.image_pools(&image).await;
+                if let Some(p) = p.filter(|_| image.contains("@sha256:")) {
+                    self.image_pools.lock().unwrap().insert(image.clone(), p);
+                }
+                p
+            }
+        };
+        if pools == Some(false) {
+            return Ok(None);
+        }
         self.ensure_running(endpoint_id).await?;
         let ep = self.endpoint_or_404(endpoint_id)?;
+        if ep.state != EndpointState::Running {
+            return Err(ControlError::Conflict(format!("endpoint {endpoint_id} was suspended meanwhile; connect again")));
+        }
         let Some(port) = ep.pooled_port else { return Ok(None) };
         self.ensure_pooler_login(&ep).await?;
         Ok(Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port))))

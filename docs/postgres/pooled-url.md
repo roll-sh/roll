@@ -758,9 +758,11 @@ ENTRYPOINT ["/usr/local/bin/roll-start.sh"]
   host    all          all          all            scram-sha-256
   ```
 
-  Nothing a tenant controls can use the socket as `roll_pooler`. A tenant has no shell in the
-  compute, untrusted languages need a superuser, and `dblink` and `postgres_fdw` require a
-  password from a role that isn't a superuser.
+  On the fleet, nothing a tenant controls can use the socket as `roll_pooler`: a tenant has no
+  shell in the compute, untrusted languages need a superuser, and `dblink` and `postgres_fdw`
+  require a password from a role that isn't a superuser. Self-hosted, a tenant who holds the
+  project's superuser can (`COPY … TO PROGRAM` runs as the container's OS user), but only in
+  their own compute, where they're the superuser already.
 - **File descriptors.** `max_client_conn` 10,000 needs a descriptor each and one a server, so
   `DockerDriver::run` gives the compute `--ulimit nofile=16384:16384`. PgBouncer logs the limit it
   found at start.
@@ -842,8 +844,9 @@ host   all        all         ::/0       scram-sha-256
 ```
 
 **Pool sizes by compute size.** The pool is sized for Postgres's memory, not for connections
-(measurement 3). These limits apply to the endpoint: one pool per role and database, and all of
-them together.
+(measurement 3). `default_pool_size` is each pool's (a role and a database); `max_db_connections`
+is each database's, all its pools together. Only `main` is pooled (plus the auth query's own
+two-server pool, "Built (phase 2b)"), so that's the compute's.
 
 | CU | Memory | `default_pool_size` | `max_db_connections` | Cached statements' worst case, at 362 KiB each |
 |---|---|---|---|---|
@@ -853,8 +856,8 @@ them together.
 | 2 and up | 2 GiB and up | 20 × CU, at most 100 | 2 × the pool, at most 100 | |
 
 - The rule is `default_pool_size = max(5, round(20 × CU))`, at most 100, and `max_db_connections`
-  twice that, at most 100. That is phase 2's 100 of 200, and the other 100 stay for direct
-  connections and roll. The worst case column uses the Hibernate-style statement. ORM-style ones
+  twice that, at most 100. That is phase 2's 100 of 200 (102 with the auth query's two), and the
+  rest stay for direct connections and roll. The worst case column uses the Hibernate-style statement. ORM-style ones
   cost a fifth of that (measured: 5 servers × 200 of them took 68 MiB in all). The autoscaler
   already grows a compute whose memory passes 80% of its size (`control.rs`, before `set_size`),
   and a bigger compute gets a bigger pool.
@@ -912,8 +915,8 @@ Compared with phase 2's table (section 5) and "Built (phase 2)":
 - **Startup options** outside the reported set are refused at login, as in phase 2. PgBouncer
   refuses an unknown startup parameter, and `options` isn't in `ignore_startup_parameters`.
   pg-proxy has already taken `endpoint=…` out of `options`.
-- **Replication connections** are refused. The lookup returns no verifier for a role with
-  `REPLICATION`.
+- **Replication connections** are refused: the proxy answers `replication=` on `-pooler` with
+  `0A000`, and the lookup returns a verifier no proof matches for a role with `REPLICATION`.
 
 ### Auth
 
@@ -943,8 +946,9 @@ Compared with phase 2's table (section 5) and "Built (phase 2)":
     (`roll_pooler.mock_key`, made once a cluster). So PgBouncer runs the whole exchange and answers
     as for a wrong password. Without this, PgBouncer answers an unknown role at once with
     `no such user`.
-  - It must return no row rather than a row of nulls: a SQL function `RETURNS record` gives a row
-    of nulls, which PgBouncer answers with `bouncer config error`.
+  - It returns exactly one row, never one of nulls and never none: a SQL function `RETURNS record`
+    that finds nothing gives a row of nulls, which PgBouncer answers with `bouncer config error`,
+    and no row is PgBouncer's `no such user`.
   - Every name in it is `pg_catalog`'s, and the function's `search_path` is fixed, so the
     database's owner can't redirect it.
   - `roll_pooler` is `LOGIN` with no password and holds only `EXECUTE` on the function. The
@@ -1111,35 +1115,83 @@ The code: `deploy/postgres` (the image: `Dockerfile`, `roll-start.sh`, the HBA a
 set_pool_size, pooler_clients, kill_pooler_client}` and the endpoint's `pooled_port`. Where it
 differs from the design above, for the pg-engine coordinator's review:
 
-- **The build** compiles PgBouncer `--without-openssl --without-cares` (nothing in the compute
-  speaks TLS to it, and DNS isn't used: Postgres is the socket), so the one library copied into
-  the final image is libevent. The tarball's sha256 is checked before it's unpacked.
+- **The build** compiles PgBouncer `--without-openssl --without-cares`, so the one library copied
+  into the final image is libevent. Without OpenSSL because the proxy reaches the pooler in
+  plaintext on the compute's private network, as it reaches Postgres on 5432 (TLS ends at the
+  edge), and Postgres is the pooler's local socket; without c-ares because no name is resolved.
+  The tarball's sha256 is checked before it's unpacked. libevent is Alpine's package, signed by
+  Alpine but not pinned to a version (the base image is: every major's `IMAGES` entry is pinned
+  by its index digest, and the build's `BASE` is that entry).
+- **The data directory's HBA file** is the image's too: `roll-start.sh` copies
+  `/etc/roll/pg_hba.conf` (and `pg_ident.conf`) over it before every start, and a new cluster's
+  initdb gets `--auth-local=scram-sha-256 --auth-host=scram-sha-256`, so it writes no `trust`
+  line either (initdb's default is `local all all trust`). A start without `-c hba_file` (another
+  entrypoint, a manual `postgres -D`) trusts nothing. The one exception is `empty_offline`'s
+  throwaway server (a branch's rows emptied offline): no network, its socket in the container's
+  own `/tmp`, and an HBA file of its own there that lets only `roll` in, never the data
+  directory's.
+- **`check-hba.sh` is an allowlist** (the coordinator's condition on #2317): a record's method is
+  `peer`, `scram-sha-256` or `reject`; `include`, `include_if_exists`, `include_dir` and `@file`
+  fail; quotes, comments glued to a word and `\` continuations are read as Postgres reads them.
 - **The compute's OS user.** pg-control runs computes as the host user that owns their data
   (`--user uid:gid`), which has no name in the image, and `peer` needs one. `roll-start.sh` names
   it `postgres` through the image's own nss_wrapper (by its `.so.0`, which the image's entrypoint
   leaves alone after initdb), for Postgres and PgBouncer both.
 - **`pg_hba.conf` has one `peer` line, the pooler's** (`local postgres roll_pooler peer
-  map=roll`). The design's `local all roll peer` is gone: roll's own `psql` in the container signs
-  in with the project's password, as its sessions through the front do, so a server login as
-  `roll` over the socket needs `roll`'s keys whatever the lookup answers. The `127.0.0.1` and
+  map=roll`), then `reject` lines for `roll_pooler` and `roll_pooler_owner` everywhere else
+  (local and host, replication too), so whatever their attributes drift to, neither logs in
+  another way. The design's `local all roll peer` is gone: roll's own `psql` in the container
+  signs in with the project's password, as its sessions through the front do, so a server login
+  as `roll` over the socket needs `roll`'s keys whatever the lookup answers. The `127.0.0.1` and
   `::1` lines were covered by `host all all all`, and went.
+- **Only `main` is pooled**, not `*`: PgBouncer's `max_db_connections` limits each database, so
+  a wildcard would let pools on `postgres` and `template1` add up past `max_connections`. The auth
+  query has a database of its own (`roll_auth`, Postgres' `postgres`, two servers), which
+  `pgbouncer_hba.conf` rejects for clients, so their pools never starve the pooler's logins.
 - **The admin console's user is `postgres`**, the container's OS user, with PgBouncer's own `peer`
   (`admin_users = postgres`): no ident map and no role of its own. It refuses every host line.
 - **The lookup's key** for the verifier no proof matches is `roll_pooler_owner`'s own
   `rolpassword` (random, set once), not a `mock_key` table: the function runs as its owner, and a
   table would need a second grant beside the six columns of `pg_authid`. It's never a login: the
-  role is `NOLOGIN`, and the lookup refuses it like any role that can't log in.
+  role is `NOLOGIN`, and the lookup refuses it like any role that can't log in. Whoever reads
+  `pg_authid` can read it: a superuser, and `pg_read_all_data`'s members (roll's read-only and
+  writer query roles, `roll_ro_…` and `roll_wr_…`, which no tenant logs in as on the fleet). With
+  it they can tell "no such role" from "refused", as they could already read every verifier; no
+  login follows, since a proof needs the `ClientKey` behind a `StoredKey`.
+- **The fake verifier's iterations are 4,096**, Postgres' default. A tenant's own role made under
+  another `scram_iterations` offers another count in the exchange, so it can be told from a
+  missing role by that.
+- **The lookup also refuses a member of a superuser** (one that could `SET ROLE` to it), through
+  `pg_roles`, so its owner's grant stays the six columns.
 - **The lookup is made at a compute's first pooled login**, not at every start: direct
   connections never wait for it. A replica checks it's there, and if it isn't, it's made on the
-  primary and waited for through replication.
+  primary and waited for through replication. When every rule holds it writes nothing; the check
+  covers the function (body, `SECURITY DEFINER`, its path, its owner, `EXECUTE` the owner's and
+  `roll_pooler`'s only), both roles (attributes, `roll_pooler`'s empty password, no memberships
+  either way), the schema (a superuser's, `USAGE` only `roll_pooler`'s) and `pg_authid` (no grant
+  but the owner's six columns). Any drift (a restore, an operator's grant) makes the schema and
+  function again from nothing, puts the roles and grants back, and checks again; one it can't take
+  back fails the login.
 - **`ROLL_PG_POOLER`** also starts PgBouncer: a compute runs one only when it's on
   (`ROLL_POOLER=1`) and its image has one (`sh.roll.pooler`). Off, roll's image runs Postgres
   alone.
+- **A running pooled query keeps the compute awake.** Pooled clients aren't connections, and
+  their bytes either way (a result streaming back too) move the endpoint's last activity. Before
+  it suspends a compute with a pooler, the reconciler asks it (`SHOW POOLS`): a server serving a
+  client (a query, or a transaction in progress) or a client waiting keeps it up. Idle clients
+  don't, and an idle transaction ends after `idle_transaction_timeout`.
 - **Suspend sends no `SHUTDOWN`**: stopping the container alone gives a client in a query
   Postgres' `57P01` (fast shutdown; PgBouncer passes it on) and an idle one a closed connection
-  (`08006`), measured; a `SHUTDOWN` first gave both the closed connection. A pooled client in a
-  long query with no traffic is ended by a suspend like an idle one: pooled clients don't keep the
-  compute awake.
+  (`08006`), measured; a `SHUTDOWN` first gave both the closed connection.
+- **Resize** writes the new pool size into the pooler's config and reloads it
+  (`roll-pool-size.sh` in the image), so a crash-restart of PgBouncer comes back at it. It runs
+  after the compute's size, its metering and the stored size have moved; if it fails the pooler
+  keeps the old size (a warning) until the next resize or start.
+- **`end_app_sessions`** ends each endpoint's direct sessions first, then its pooler's clients,
+  and goes on to every endpoint whatever fails on one, returning the first failure after.
+- **A `-pooler` login to a compute whose image has no pooler** is answered `0A000` without
+  waking it (the image's label, cached for images pinned by digest). A compute suspended between
+  the wake and the read is a `57P03`, to connect again.
 - **A replication connection on `-pooler` is refused by the proxy** (`0A000`, pointing at the
   direct URL): it would take a server for good, and one the role may not open (no `REPLICATION`)
   fails the pool's next logins for a second or two (PgBouncer's fast fail after a failed server
@@ -1156,12 +1208,13 @@ The tests (`crates/pg-control/tests/e2e.rs`, `pnpm test:pg`): `pooled_url_shares
 clients on 2 servers, `COPY`, a cancel), `pooled_prepared_statements_follow_the_client` (two
 clients' `s0`, a statement across transactions, 20 statements on a server keeping 5),
 `pooled_url_logins` (the lookup's grants, every refusal the same one, a decoy, `VALID UNTIL`, a
-rotation, each endpoint's port its own), `pooled_url_lets_the_compute_sleep` (clean errors at
-suspend, wake to the first pooled answer's p95 under 5 s: measured 2.25 s p50 and 2.68 s p95 over ten
+rotation, each endpoint's port its own, drift taken back), `pooled_url_lets_the_compute_sleep` (a
+new cluster's HBA file and the one after a start, a long pooled query keeping the compute up,
+clean errors at suspend, wake to the first pooled answer's p95 under 5 s: measured 2.25 s p50 and 2.68 s p95 over ten
 wakes, at a host load of about 45, the lookup's first-login SQL included), `the_compute_image_pools_on_every_major`
 (16 and 17; 18 is the others'), `a_compute_without_a_pooler_has_no_pooled_url` (`0A000`), and the
-ignored `pooled_throughput`. The build's `trust` check and `SHOW CLIENTS` parsing are unit tests in
-pg-control, the `Path` split in pg-proxy.
+ignored `pooled_throughput`. The build's HBA allowlist and `SHOW CLIENTS`/`SHOW POOLS` parsing are
+unit tests in pg-control, the `Path` split in pg-proxy.
 
 ### What phase 3 then needs
 
@@ -1170,7 +1223,10 @@ Phase 3 ("Phases", 3) is unchanged in what it hands out, plus:
 - the images published and pinned in `IMAGES` (and the fleet's pull path);
 - each compute takes the new image at its next start (`ensure_running` reads `Config::image` each
   time): a suspended one when it wakes, a running one when it's restarted;
-- the guide's session-state table from this section's table, not section 5's.
+- the guide's session-state table from this section's table, not section 5's;
+- computes running when the flag goes on: one started while it was off has no pooler until its
+  next start, and one with `suspend_timeout_s = 0` never gets one. Turning the flag on restarts
+  them (or the guide says when the pooled URL starts working).
 
 ## Decided (2026-12-08)
 
