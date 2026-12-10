@@ -196,21 +196,21 @@ export const sandboxUsageD = obj<SandboxUsage>({
   totals: obj<SandboxCharges>(charges),
 });
 
-/** Dollars as hundredths of a cent, the precision an hourly rate is shown at. */
-const cents = (usd: number) => Math.round(usd * 10_000) / 100;
-
 /**
- * An hourly rate as shown: cents to the hundredth below a dollar (`0.84¢`, `22.54¢`), which tells
- * the sizes apart; dollars from a dollar (`$1.20`); `free` at nothing.
+ * An hourly rate as shown, always in dollars: two places from a dollar (`$1.20`), and below one as
+ * many as tell the sizes apart, at least two significant digits (`$0.0084`, `$0.2254`, `$0.00036`),
+ * trailing zeros dropped down to cents (`$0.03`); `free` at nothing.
  */
 export function formatRate(usd: number): string {
   if (usd <= 0) return "free";
   if (usd >= 1) return `$${usd.toFixed(2)}`;
-  const c = cents(usd);
-  return c > 0 ? `${c}¢` : "<0.01¢";
+  const places = Math.min(8, Math.max(4, 1 - Math.floor(Math.log10(usd))));
+  const digits = usd.toFixed(places).replace(/0+$/, "");
+  const [whole, frac = ""] = digits.split(".");
+  return `$${whole}.${frac.padEnd(2, "0")}`;
 }
 
-/** What a sandbox is charged per running hour, as shown: `0.84¢/h`, or `free`. */
+/** What a sandbox is charged per running hour, as shown: `$0.0084/h`, or `free`. */
 export function formatHourly(price: SandboxPrice | null | undefined): string {
   if (!price) return "";
   return price.running.price_usd > 0 ? `${formatRate(price.running.price_usd)}/h` : "free";
@@ -221,7 +221,7 @@ export function tierNote(tier: SandboxTier): string {
   return tier === "vm" ? "VM: its own kernel, Docker runs natively" : "container on a shared kernel";
 }
 
-/** What it's charged asleep (stopped or idle), for keeping its disk: `0.12¢/h`, or `null` when nothing. */
+/** What it's charged asleep (stopped or idle), for keeping its disk: `$0.0012/h`, or `null` when nothing. */
 export function formatAsleep(price: SandboxPrice | null | undefined): string | null {
   return price && price.stopped.price_usd > 0 ? `${formatRate(price.stopped.price_usd)}/h` : null;
 }
