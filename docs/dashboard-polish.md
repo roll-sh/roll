@@ -729,12 +729,21 @@ session replay), `lib/ci` took one line from the access client, and a bot review
 always loaded. They're `workspace/preview-parts.tsx`, `lib/shell-word.ts` and an on-demand
 `LiveBotAvatar`: 475 KiB. `scripts/weight.mjs` checks the change page too (`change`, 1,120 KiB).
 
+## The public pages' first loads (#2263)
+
+Same method as #2261. An org and a person's profile were 302 KiB, a repository 314, a file 260,
+changes 245, commits 170. Every owner and repository page carried Base UI's select (about
+26 KiB) for the Repositories tab's filters: a repository's page imported one chip (`Topic`) from
+`owner/owner-repos.tsx`, and the owner and profile pages imported the filtered list up front.
+`OwnerRepositories` is `owner/repositories-tab.tsx` now, loaded when the tab opens: an owner 249
+KiB, a repository 260. `scripts/weight.mjs` checks a repository's page too (`repo`, 630 KiB).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The public pages' first loads.** A repo, a file (the highlighter), an owner and a person's
-   profile: what someone outside a team sees first, never measured. Same method as #2261.
+1. **A project's page, 410 KiB.** The dashboard's working surface, not looked into: list what
+   its first load fetches and move what only a panel or a sheet needs to load with it.
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
