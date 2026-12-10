@@ -1,11 +1,11 @@
 import { HorizonMark } from "@roll/brand";
-import { Boxes, Check, Copy, Database, ExternalLink, Eye, Inbox, ListChecks, Moon, Package, Pin, RefreshCw, RotateCcw, Search, Smartphone, SquareTerminal, Sun, Trash2, Waves, X, Zap, type LucideIcon } from "lucide-react";
+import { Check, Copy, ExternalLink, Eye, Moon, Pin, RefreshCw, RotateCcw, Search, Smartphone, SquareTerminal, Sun, Trash2, X } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { appsApi, followShell as followAppsShell } from "@/lib/apps-api";
 import { codeApi, type PreviewRead } from "@/lib/code-api";
 import { Confirm } from "@/components/ui";
 import { TerminalScreen } from "@/components/terminal-screen";
-import { type RestorePoint, endpointSlower, type EndpointTime, a11yWords, checkSummary, seoWords, duration, followLogs, followShell, downloadFiles, openUrl, pageGroup, pageLabel, previewsApi, noteCropUrl, qrUrl, screenshotUrl, resourceId, thanMain, type CaughtMail, type PageCheck, type Preview, type TextDiff, type PreviewActivity, type PreviewVisitor, type PreviewKind, type PreviewShare, type PreviewWebhook, type RequestLine, type ServiceMetrics, type ErrorGroup, type TraceSummary, type TraceSpan, type RouteTime, type Repeated, UNTAKEN_STORIES } from "@/lib/previews-api";
+import { type RestorePoint, a11yWords, checkSummary, seoWords, duration, followLogs, followShell, downloadFiles, openUrl, pageGroup, pageLabel, previewsApi, noteCropUrl, screenshotUrl, resourceId, thanMain, type CaughtMail, type PageCheck, type Preview, type PreviewActivity, type PreviewVisitor, type PreviewKind, type PreviewShare, type PreviewWebhook, type RequestLine, type ServiceMetrics, type ErrorGroup, type TraceSummary, type TraceSpan, type RouteTime, type Repeated, UNTAKEN_STORIES } from "@/lib/previews-api";
 import { workFromError } from "@/lib/preview-work";
 import { verdict, type VerdictTarget } from "@/lib/preview-verdict";
 import { isProblem, logFilter, logLevel } from "@/lib/preview-logs";
@@ -14,6 +14,7 @@ import { Head, Label, Rows, Stat, Tabs } from "./inspector";
 import { FeedbackForm, type PreviewFeedback } from "./preview-feedback";
 import { replyBody, replyOf } from "@/lib/preview-replies";
 import { FlowResults } from "./preview-flows";
+import { ApiBreaking, Endpoints, PhoneCode, PREVIEW_KIND_ICON, TextAgainst } from "./preview-parts";
 import { MentionText, MentionTextarea } from "./preview-mentions";
 import { NoteReplay } from "./preview-replay";
 import { Sessions } from "./preview-sessions";
@@ -60,17 +61,6 @@ function RefuseButton({ disabled, busy, onRefuse }: { disabled: boolean; busy: b
 
 /** "1 story", "3 stories". */
 const storiesUntaken = (n: number) => (n === 1 ? "1 story" : `${n} stories`);
-
-export const PREVIEW_KIND_ICON: Record<PreviewKind, LucideIcon> = {
-  postgres: Database,
-  redis: Zap,
-  nosql: Boxes,
-  stream: Waves,
-  bucket: Package,
-  queue: Inbox,
-  tasks: ListChecks,
-  search: Search,
-};
 
 const KIND_NAME: Record<PreviewKind, string> = {
   postgres: "Postgres",
@@ -1390,61 +1380,6 @@ function PageChecks({ page, branch }: { page: PageCheck; branch: string }) {
 
 /** The first page's words against the default branch's (Chromatic's DOM snapshots, in words):
  * lines it lost and gained, as text. */
-export function TextAgainst({ diff, branch, what = "words" }: { diff: TextDiff; branch: string; what?: "words" | "api" }) {
-  if (diff.added_n + diff.removed_n === 0) return null;
-  const more = diff.added_n + diff.removed_n - diff.added.length - diff.removed.length;
-  const label = what === "api" ? `Its API against ${branch}` : `Its words against ${branch}`;
-  return (
-    <div className="mt-1.5 text-[11.5px]" aria-label={label}>
-      <p className={what === "api" && diff.removed_n > 0 ? "text-danger" : "text-muted"}>
-        {what === "api" ? `${label}: ${diff.added_n} added, ${diff.removed_n} removed${diff.removed_n > 0 ? " (breaking for its callers)" : ""}` : `${label}: ${diff.added_n} new, ${diff.removed_n} gone`}
-      </p>
-      <ul className="mt-0.5 space-y-0.5 font-mono text-[11px] [overflow-wrap:anywhere]">
-        {diff.removed.map((l, i) => (
-          <li key={`-${i}`} className="text-subtle line-through decoration-white/20">
-            − {l}
-          </li>
-        ))}
-        {diff.added.map((l, i) => (
-          <li key={`+${i}`} className="text-fg">
-            + {l}
-          </li>
-        ))}
-      </ul>
-      {more > 0 && <p className="mt-0.5 text-subtle">and {more} more lines</p>}
-    </div>
-  );
-}
-
-/** The project's endpoints timed on the preview's data (`github.endpoints`: the median of 10
- * GETs) against main's, the clearly slower ones in red, and what each JSON answer lost (a field
- * gone, a type widened) under it. */
-export function Endpoints({ items, branch }: { items: EndpointTime[]; branch: string }) {
-  if (!items.length) return null;
-  return (
-    <div className="mt-1.5 text-[11.5px]" aria-label={`Its endpoints against ${branch}`}>
-      <p className="text-muted">Its endpoints against {branch}</p>
-      <ul className="mt-0.5 space-y-0.5 font-mono text-[11px] tabular-nums">
-        {items.map((e) => (
-          <li key={e.path} className={endpointSlower(e) ? "text-danger" : "text-fg"}>
-            GET {e.path} {e.ms} ms{e.main_ms != null ? ` (${branch} ${e.main_ms} ms)` : ""}
-            {e.status === 0 ? ", no answer" : e.status >= 400 ? `, ${e.status}` : ""}
-            {!!e.shape_changes?.length && (
-              <ul className="ml-3 text-danger" aria-label={`What its answer lost against ${branch}`}>
-                {e.shape_changes.map((c) => (
-                  <li key={c.path} className="break-words">
-                    {c.path} {c.now == null ? "gone" : `${c.main} → ${c.now}`}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
 /** With the project's regressions rule, a change's regressions against main wait for someone other
  * than its author to accept them at this head (as its visual review does). */
 function RegressionsAccept({ p }: { p: Preview }) {
@@ -1604,20 +1539,6 @@ function Promote({ preview: p }: { preview: Preview }) {
 
 /** What a change breaks inside the API operations main's and its own both have (a parameter
  * that becomes required, a response field that goes): the change's own document's words. */
-export function ApiBreaking({ items }: { items: string[] }) {
-  if (!items.length) return null;
-  return (
-    <div className="mt-1.5 text-[11.5px]" aria-label="What it breaks in the operations it keeps">
-      <p className="text-danger">It breaks callers of the operations it keeps:</p>
-      <ul className="mt-0.5 space-y-0.5 font-mono text-[11px] text-fg [overflow-wrap:anywhere]">
-        {items.map((b, i) => (
-          <li key={i}>{b}</li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
 /** A note's reviewer's own requests through roll in the two minutes before it (Jam's backend
  * logs): newest first, each with its status and time, and one whose trace the preview keeps
  * opens its spans under it. A guest's, and a fork's preview's, say whose words their paths are. */
@@ -1934,34 +1855,6 @@ function CopyConnection({ previewId, kind, parent, name }: { previewId: string; 
 
 /** A service's link, with the preview's access, as a QR code to scan (Vercel's toolbar): fetched
  * when asked, released when closed. */
-export function PhoneCode({ id, service }: { id: string; service: string }) {
-  const [src, setSrc] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    let url: string | null = null;
-    let live = true;
-    qrUrl(id, service).then(
-      (u) => {
-        url = u;
-        if (live) setSrc(u);
-        else URL.revokeObjectURL(u);
-      },
-      (e) => live && setError(errorText(e)),
-    );
-    return () => {
-      live = false;
-      if (url) URL.revokeObjectURL(url);
-    };
-  }, [id, service]);
-  if (error) return <p className="mt-1 text-[11px] text-danger">{error}</p>;
-  return (
-    <div className="mt-1.5 flex items-center gap-2.5">
-      {src ? <img src={src} alt={`A QR code that opens ${service} on a phone`} className="size-28 rounded-md bg-white p-1" /> : <div className="size-28 rounded-md bg-fg/[0.04]" />}
-      <p className="text-[11px] text-subtle">Scan it with a phone's camera: it opens with the preview's access, so share it only with people who may see it.</p>
-    </div>
-  );
-}
-
 /** Lines a followed log keeps. */
 const LOG_KEEP = 2000;
 
