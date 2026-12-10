@@ -1983,6 +1983,16 @@ Ranked; the top item is in progress. Updated as work lands (the watchdog reads t
 
 Working order (2026-12-07; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
 on the watchdog's machine, are folded in):
+- **writes that wait on remote I/O hold their slots** (#2239's reviews; next PR): a `semantic_text`
+  bulk waits on its cluster's inference endpoint (up to 120 s, `roll.inference.max_timeout`)
+  holding a write slot and a running slot, and so does a search's query embedding. A cluster
+  never takes the last write slot (#2239), but two tenants whose writes wait (slow endpoints of
+  their own) hold every write slot together, where before it took `cores` such tenants (the
+  same two on the fleet's 2-vCPU nodes, more from 4 cores up); every other tenant's writes then
+  wait up to 120 s each. No per-cluster
+  cap closes it: give the running and write slots back around the wait (a `ClusterConfig` hook
+  the node implements, as `item_charge` is) and take them again after, with a test of two slow
+  tenants and a third's write;
 - **what the size ceiling's scale runs found** (gap 5; [benchmarks, "The scale runs"](../benchmarks/search.md#the-scale-runs-2026-12-07)):
   - BP on the largest merges of a small node: BP's forward index is now built in two passes
     over the postings, 4 bytes a posting instead of 10 in the reservation (#2169), so with a
@@ -1996,18 +2006,16 @@ on the watchdog's machine, are folded in):
     the index back on every iteration;
   - a cluster on the fleet ran one write at a time, so one tenant alone indexed 47,000 docs/s
     with half the node idle. Decided: writes are work-conserving. A cluster's write pool runs
-    all but one of the node's write slots (`cores / 2` in all, granted round-robin by cluster),
-    merges and buffer conversions run at nice 10, and a shard whose merges fall behind takes one
-    writer at a time (Elasticsearch's indexing throttle). Measured: a tenant alone indexes
-    73,000-92,000 docs/s (55,000-66,000 before), its own top-10 takes 11-15 ms at p50 (6-7
-    before), its neighbours' 6-12 ms (5-6), and four tenants writing stay within 0.6% of one
-    another with probe p99 no worse ([benchmarks, "Writes on idle CPU"](../benchmarks/search.md#writes-on-idle-cpu-2026-12-09)).
-    A request's CPU is metered; the merges, conversions and refreshes it causes aren't (below).
-    Left:
-    - a write holds its slots while it waits on remote I/O (a `semantic_text` bulk on its
-      cluster's inference endpoint, up to 120 s; a search's query embedding too): give the
-      running and write slots back around the wait (a `ClusterConfig` hook the node implements,
-      as `item_charge` is) and take them again after;
+    all but one of the node's write slots (`cores / 2` in all, two at least, granted round-robin
+    by cluster), merges and buffer conversions run at nice 10, and a shard whose merges fall
+    behind takes one writer at a time (Elasticsearch's indexing throttle). Measured on 8
+    threads: a tenant alone indexes 73,000-92,000 docs/s (55,000-66,000 before), its own top-10
+    takes 11-15 ms at p50 (6-7 before), its neighbours' 7-10 ms at p50 and 22-44 at p99 (5-5.5
+    and 16-18), and four tenants writing stay within 0.6% of one another with probe latency no
+    worse ([benchmarks, "Writes on idle CPU"](../benchmarks/search.md#writes-on-idle-cpu-2026-12-09)).
+    On the fleet's 2-vCPU nodes the share is 2 and a cluster's 1, as before: a tenant alone
+    there still writes one at a time. A request's CPU is metered; the merges, conversions and
+    refreshes it causes aren't (below). Left (besides the item above):
     - report the indexing throttle in `_stats` (`indexing.is_throttled`,
       `throttle_time_in_millis`; both stay false and 0), and measure it on a flood whose merges
       starve (the benchmark's runs never reached it);

@@ -898,10 +898,13 @@ use any running slot.
 
 **What it does.**
 
-- The node's writes may hold `cores / 2` of its `2 × cores` running slots, granted round-robin
-  by cluster. A cluster's `write` pool runs all but one of them (`ClusterConfig::write_processors`,
-  3 here), so one tenant's writes that wait (on its own inference endpoint, up to 120 s) never
-  hold the last one, and another tenant's write still finds it.
+- The node's writes may hold `cores / 2` of its `2 × cores` running slots (two at least where
+  half the slots allow it), granted round-robin by cluster. A cluster's `write` pool runs all but
+  one of them (`ClusterConfig::write_processors`, 3 here), so one tenant's writes that wait (on
+  its own inference endpoint, up to 120 s) never hold the last one, and another tenant's write
+  still finds it. On the fleet's 2-vCPU nodes that is a share of 2 and a cluster's 1, as on
+  `main`: the gain starts at 6 cores. Two tenants whose writes wait can still hold every write
+  slot together (README, `## Next`).
 - Every pool reports the sizes Elasticsearch gives the cluster's one processor (`write`: size 1,
   queue 10,000; `active` at most that), so `_cat/thread_pool` and `_nodes` show nothing of the
   host.
@@ -927,49 +930,56 @@ server: other sessions' unpinned builds. A phase with more than about 0.7 foreig
 **bold** and left out of the conclusions. The 10 s after the flood are the second idle phase. A
 sixth run (after, pair 5) was stopped by the 60 GB disk guard.
 
-| run | flood: t1 docs/s | threads busy | foreign | t1's top-10 p50 / p99 ms | t1's segments (end) | t1's p50 after | others' p50 / p99 ms | all: each (spread) | all: total | all: p50 / p99 ms | all: foreign | load |
+Probe columns are pooled: t1's 90 probes in the flood (its p50 and the slowest, which is also
+its p99 at 90 samples), the three others' 270, and all four tenants' 720 in the all-tenants
+phase.
+
+| run | flood: t1 docs/s | threads busy | foreign | t1's top-10 p50 / max ms | t1's segments (end) | t1's p50 after | others' p50 / p99 / max ms | all: each (spread) | all: total | all: p50 / p99 / max ms | all: foreign | load |
 | --- | ---: | ---: | ---: | --- | --- | ---: | --- | --- | ---: | --- | ---: | --- |
-| before 1 | 65,043 | 4.13 | 0.15 | 5.9 / 17.6 | 16-43 (33) | 5.6 | 4.7-5.6 / 14.9-22.2 | 27,645-27,921 (1.0%) | 110,911 | 9.5-11.1 / 41.8-315.2 | 0.04 | 12-15 |
-| after 1 | 92,097 | 7.46 | 0.00 | 11.5 / 37.3 | 59-91 (59) | 8.7 | 6.8-7.5 / 20.3-28.5 | 34,719-34,829 (0.3%) | 139,096 | 8.6-10.1 / 28.2-52.4 | 0.00 | 6-15 |
-| before 2 | 53,583 | 4.69 | **1.07** | 6.0 / 21.8 | 15-39 (39) | 5.5 | 5.8-8.3 / 26.2-44.4 | 29,853-30,625 (2.6%) | 120,569 | 10.0-11.0 / 35.6-386.9 | 0.04 | 16-24 |
-| after 2 | 82,323 | 6.73 | 0.51 | 10.7 / 61.0 | 31-107 (107) | 13.6 | 6.3-8.7 / 32.0-45.0 | 26,446-26,611 (0.6%) | 106,114 | 10.4-11.4 / 33.1-87.8 | 0.47 | 24-29 |
-| before 3 | 54,932 | 4.31 | **1.12** | 5.7 / 19.0 | 13-26 (15) | 4.6 | 5.2-6.0 / 15.2-29.8 | 23,763-24,756 (4.1%) | 96,487 | 10.4-12.1 / 46.9-280.4 | 0.34 | 24-28 |
-| after 3 | 73,220 | 7.46 | 0.24 | 14.7 / 409.6 | 43-83 (64) | 9.3 | 9.6-11.6 / 37.4-54.4 | 29,436-29,547 (0.4%) | 117,965 | 10.1-11.8 / 34.7-291.7 | 0.11 | 24-32 |
-| before 4 | 41,156 | 3.56 | **2.95** | 5.8 / 329.4 | 11-22 (18) | 4.1 | 6.9-7.8 / 27.8-52.0 | 16,477-16,917 (2.6%) | 66,513 | 13.4-14.9 / 59.9-356.1 | **2.01** | 28-42 |
-| after 4 | 75,843 | 7.73 | 0.03 | 11.3 / 39.6 | 38-64 (64) | 7.9 | 9.1-12.5 / 28.1-46.8 | 27,711-27,822 (0.4%) | 111,066 | 9.9-11.2 / 33.3-291.5 | 0.30 | 26-33 |
-| before 5 | 39,346 | 4.29 | **2.82** | 9.1 / 247.4 | 17-37 (30) | 4.4 | 5.3-8.8 / 30.6-47.4 | 24,036-24,916 (3.6%) | 97,629 | 10.6-12.4 / 48.4-423.7 | 0.05 | 22-45 |
+| before 1 | 65,043 | 4.13 | 0.15 | 5.9 / 17.6 | 16-43 (33) | 5.6 | 5.1 / 17.9 / 22.2 | 27,645-27,921 (1.0%) | 110,911 | 10.6 / 50.8 / 495.8 | 0.04 | 12-15 |
+| after 1 | 92,097 | 7.46 | 0.00 | 11.5 / 37.3 | 59-91 (59) | 8.7 | 7.1 / 22.4 / 28.5 | 34,719-34,829 (0.3%) | 139,096 | 9.4 / 42.7 / 561.2 | 0.00 | 6-15 |
+| before 2 | 53,583 | 4.69 | **1.07** | 6.0 / 21.8 | 15-39 (39) | 5.5 | 7.2 / 31.2 / 44.4 | 29,853-30,625 (2.6%) | 120,569 | 10.5 / 48.9 / 404.8 | 0.04 | 16-24 |
+| after 2 | 82,323 | 6.73 | 0.51 | 10.7 / 61.0 | 31-107 (107) | 13.6 | 7.8 / 36.9 / 45.0 | 26,446-26,611 (0.6%) | 106,114 | 10.7 / 44.7 / 411.5 | 0.47 | 24-29 |
+| before 3 | 54,932 | 4.31 | **1.12** | 5.7 / 19.0 | 13-26 (15) | 4.6 | 5.3 / 17.1 / 29.8 | 23,763-24,756 (4.1%) | 96,487 | 11.1 / 52.5 / 487.9 | 0.34 | 24-28 |
+| after 3 | 73,220 | 7.46 | 0.24 | 14.7 / 409.6 | 43-83 (64) | 9.3 | 10.3 / 43.7 / 54.4 | 29,436-29,547 (0.4%) | 117,965 | 10.7 / 69.8 / 537.8 | 0.11 | 24-32 |
+| before 4 | 41,156 | 3.56 | **2.95** | 5.8 / 329.4 | 11-22 (18) | 4.1 | 7.0 / 31.6 / 52.0 | 16,477-16,917 (2.6%) | 66,513 | 13.9 / 80.4 / 387.7 | **2.01** | 28-42 |
+| after 4 | 75,843 | 7.73 | 0.03 | 11.3 / 39.6 | 38-64 (64) | 7.9 | 10.1 / 40.4 / 46.8 | 27,711-27,822 (0.4%) | 111,066 | 10.5 / 35.2 / 291.6 | 0.30 | 26-33 |
+| before 5 | 39,346 | 4.29 | **2.82** | 9.1 / 247.4 | 17-37 (30) | 4.4 | 7.2 / 34.4 / 47.4 | 24,036-24,916 (3.6%) | 97,629 | 11.5 / 54.3 / 625.9 | 0.05 | 22-45 |
 
 Only one before flood here was quiet. The first version's runs (below) add two more of the same
 old behaviour, from `-E thread_pool.write.size=1` (one write at a time; that binary had no
 throttle or nice either), 2026-12-09:
 
-| run | flood: t1 docs/s | threads busy | foreign | t1's top-10 p50 / p99 ms | t1's segments (end) | t1's p50 after | others' p50 / p99 ms |
+| run | flood: t1 docs/s | threads busy | foreign | t1's top-10 p50 / max ms | t1's segments (end) | t1's p50 after | others' p50 / p99 / max ms |
 | --- | ---: | ---: | ---: | --- | --- | ---: | --- |
-| one write, a | 54,825 | 4.29 | 0.37 | 5.7 / 19.7 | 13-29 (29) | 3.8 | 5.2-5.9 / 15.0-17.7 |
-| one write, b | 66,124 | 4.14 | 0.20 | 7.0 / 15.6 | 17-64 (24) | 5.3 | 4.6-5.2 / 12.2-17.6 |
-| first version, a | 78,265 | 7.23 | 0.57 | 12.0 / 39.8 | 32-61 (49) | 7.4 | 9.3-11.1 / 35.3-53.7 |
-| first version, b | 96,292 | 6.40 | 0.46 | 26.8 / 223.8 | 63-529 (529) | 45.8 | 7.5-14.0 / 28.6-48.6 |
-| first version, c | 96,303 | 6.57 | 0.68 | 35.4 / 168.2 | 78-456 (386) | 38.6 | 8.9-14.7 / 32.1-67.3 |
+| one write, a | 54,825 | 4.29 | 0.37 | 5.7 / 19.7 | 13-29 (29) | 3.8 | 5.5 / 17.1 / 17.7 |
+| one write, b | 66,124 | 4.14 | 0.20 | 7.0 / 15.6 | 17-64 (24) | 5.3 | 4.9 / 16.1 / 17.6 |
+| first version, a | 78,265 | 7.23 | 0.57 | 12.0 / 39.8 | 32-61 (49) | 7.4 | 9.9 / 35.3 / 53.7 |
+| first version, b | 96,292 | 6.40 | 0.46 | 26.8 / 223.8 | 63-529 (529) | 45.8 | 10.3 / 38.3 / 48.6 |
+| first version, c | 96,303 | 6.57 | 0.68 | 35.4 / 168.2 | 78-456 (386) | 38.6 | 12.0 / 58.6 / 67.3 |
 
 - **One tenant alone: 54,825-66,124 docs/s before, 73,220-92,097 now** (the quiet floods; the
   first version's 4 slots: 78,265-96,303). The node's threads went from 4.1-4.3 busy to 6.7-7.7.
   Part of the first version's extra rate was merging less: in its two fast runs one or two shards
   merged while three waited for merge memory, and t1's segments grew by about 10 a second to
-  456-529. Here two to four shards merged and none waited for long.
-- **The flooding tenant's own searches** take 10.7-14.7 ms at p50 and 37-61 ms at p99 (one search
-  in 90 took 410 ms, 406 of it in the server: it met its shard's refresh or a merge's install),
-  against 5.7-7.0 and 15.6-21.8 before, and 12.0-35.4 and 40-224 in the first version. Its
-  segments stayed at 31-107 (11-64 before, up to 529 in the first version), and its searches
-  are back to 7.9-13.6 ms at p50 10 s after the flood (3.8-5.6 before, up to 45.8 in the first
-  version).
-- **A neighbour's searches while another floods** take 6.3-11.6 ms at p50 and 20-54 ms at p99,
-  against 4.6-5.9 and 12-22 before, and 7.5-14.7 and 29-67 in the first version. They never wait
-  for a slot; what's left is sharing the CPU the flooder now uses.
+  456-529. Here two to four shards merged and none waited for long. This is on 8 threads: on the
+  fleet's 2-vCPU nodes the writes' share is 2 and a tenant alone still writes one at a time, as
+  before (the share and a cluster's part of it are the same there as on `main`).
+- **The flooding tenant's own searches** take 10.7-14.7 ms at p50, against 5.7-7.0 before and
+  12.0-35.4 in the first version; its slowest of 90 was 37-61 ms (one run's was 410 ms, 406 of
+  it in the server: a search that met its shard's refresh or a merge's install), against 16-22
+  before and 40-224 in the first version. Its segments stayed at 31-107 (11-64 before, up to 529
+  in the first version), and its searches are back to 7.9-13.6 ms at p50 10 s after the flood
+  (3.8-5.6 before, up to 45.8 in the first version).
+- **A neighbour's searches while another floods** take 7.1-10.3 ms at p50 (1.4-2 times the
+  4.9-5.5 ms before) and 22-44 ms at p99 (16-18 before; 35-59 in the first version), none over
+  55 ms. They never wait for a slot; what's left is sharing the CPU the flooder now uses.
 - **Four tenants stay fair:** each within 0.3-0.6% of the others, against 1.0-4.1% in the quiet
   before runs (1, 2, 3 and 5). Totals were 106,114-139,096 docs/s, against 96,487-120,569; the
   host's own spread between runs is about that size, so a difference smaller than it isn't ruled
-  out. Probe p99 is no worse: each run's worst tenant 52, 88, 292 and 292 ms, against 315, 387,
-  280 and 424 ms before. p50: 8.6-11.8 ms, against 9.5-12.4.
+  out. Probe latency is no worse: pooled p99 35-70 ms against 49-54 (three runs lower, one
+  higher), p50 9.4-10.7 against 10.5-11.5, and the slowest probe of each run set by one search
+  meeting a refresh or a merge's install either way.
 - **The throttle didn't engage here.** One more flood of this branch with `search_index::shard`
   at debug logged no "now throttling indexing": with merges going, t1's shard never had more
   than `max_merge_count` (9) in flight. It's there for the starved case of the first version's
@@ -978,10 +988,12 @@ throttle or nice either), 2026-12-09:
 - **Nothing lost.** Every run's `_count` matched its acknowledged documents, with no errors.
 - **The host.** The 1-minute load was 6-45. The before floods of runs 2-5 had 1.1-3 foreign
   cores and are left out; so is run 4's all-tenants phase.
-- **H1** (review 1): `fairness.rs`'s `a_tenants_writes_waiting_on_its_endpoint_leave_a_write_slot`.
-  A tenant's bulks into a `semantic_text` index wait on its own embeddings endpoint and hold 3
-  of the 4 write slots; another tenant's write is served while they wait. With the first
-  version's 4 slots, that write waited for the endpoint (3 s in review 1's probe).
+- **H1** (reviews 1 and 2): `fairness.rs`'s `a_tenants_writes_waiting_on_its_endpoint_leave_a_write_slot`.
+  A tenant's bulks into a `semantic_text` index wait on its own embeddings endpoint and hold all
+  but one of the write slots; another tenant's write is served while they wait, on 4 running
+  slots (a 2-vCPU node: 1 of 2) and on 16 (3 of 4). With the first version's 4 slots for one
+  cluster, that write waited for the endpoint (3 s in review 1's probe); with a share of one on
+  4 running slots (review 2), it would wait on every 2-vCPU node.
 
 **Why a quarter of the slots, not half.** A version before the first gave writes `cores` slots
 (8 here), and a lone tenant used all 8. On the same harness, with 8 writes a tenant alone indexed
