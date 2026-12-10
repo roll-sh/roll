@@ -1,6 +1,6 @@
 //! `roll billing …` against roll billing's router in process (docs/billing.md), with a fake
 //! Stripe and no machines: the operator puts acme on pro, the org's cap is set, its statement
-//! read, and a paid plan's Checkout URL handed back.
+//! read, a paid plan's Checkout URL handed back, and the org marked roll's own and back.
 
 use async_trait::async_trait;
 use roll_billing::stripe::{Checkout, InvoiceItem, Stripe, StripeError};
@@ -80,4 +80,8 @@ fn an_orgs_plan_cap_and_statement_from_the_cli() {
     let plan = s.roll(&["billing", "--org", "acme", "plan", "team"]);
     assert_eq!(plan.trim(), "pay for it at: https://checkout.stripe.test/price_team");
     assert!(s.roll(&["billing", "accounts"]).contains("org_acme"));
+    // The operator marks it roll's own: free, never charged; `auto` puts it back.
+    let own = s.roll(&["billing", "terms", "org_acme", "--internal", "on"]);
+    assert!(own.contains("Internal · free (roll's own: marked)") && own.contains("$0.00 due"), "{own}");
+    assert!(s.roll(&["billing", "terms", "org_acme", "--internal", "auto"]).contains("Pro ($20.00/month)"));
 }

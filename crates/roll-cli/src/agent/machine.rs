@@ -1,7 +1,8 @@
-//! The machine's side of `roll agent` (login, `up`, status, logout): the daemon is agent-host's,
-//! which runs on Linux and macOS (PTYs, process groups), so this module does too.
+//! The machine's side of `roll agent` (login, `up`, status, logout, service): the daemon is
+//! agent-host's, which runs on Linux and macOS (PTYs, process groups), so this module does too.
 
-use super::Agent;
+use super::service;
+use super::{Agent, Service};
 use agent_host::provider::Provider;
 use agent_host::relay::{self, LinkConfig, LinkEvent};
 use anyhow::{Context, bail};
@@ -69,10 +70,14 @@ async fn post(http: &reqwest::Client, url: &str, body: Value) -> anyhow::Result<
 pub async fn run(api: &str, json_out: bool, cmd: Agent) -> anyhow::Result<()> {
     match cmd {
         Agent::Login { machine_token: Some(token), .. } => login_with_token(api, json_out, &token).await,
-        Agent::Login { name, machine_token: None } => login(api, json_out, name).await,
+        Agent::Login { name, code: Some(code), .. } => login_with_code(api, json_out, &code, name).await,
+        Agent::Login { name, .. } => login(api, json_out, name).await,
         Agent::Up => up(api).await,
         Agent::Status => status(json_out).await,
         Agent::Logout => logout(json_out).await,
+        Agent::Service(Service::Install) => service::install(json_out, saved_path()?.exists()),
+        Agent::Service(Service::Uninstall) => service::uninstall(json_out),
+        Agent::Service(Service::Status) => service::status(json_out),
         Agent::Automation(a) => crate::automation::run(api, json_out, a).await,
     }
 }
@@ -191,20 +196,59 @@ async fn login(api: &str, json_out: bool, name: Option<String>) -> anyhow::Resul
             agent_proto::LoginPoll::Pending | agent_proto::LoginPoll::Expired => bail!("the code expired before it was confirmed: run `roll agent login` again"),
             agent_proto::LoginPoll::Denied => bail!("the login was denied"),
             agent_proto::LoginPoll::Approved { token, machine, owner } => {
-                return saved_login(json_out, Saved { api: api.clone(), machine: machine.0, owner, name: name.clone(), token });
+                return saved_login(json_out, Saved { api: api.clone(), machine: machine.0, owner, name: name.clone(), token }).await;
             }
         }
     }
 }
 
-fn saved_login(json_out: bool, saved: Saved) -> anyhow::Result<()> {
+/// Keep a new login. One this computer had before is removed from roll (a daemon runs one login:
+/// the old machine would only linger offline), and a background service restarts with the new one.
+async fn saved_login(json_out: bool, saved: Saved) -> anyhow::Result<()> {
+    let old = load().ok().filter(|o| o.token != saved.token);
     let path = save(&saved)?;
+    let replaced = match old {
+        Some(o) => revoke_token(&o).await.ok().map(|()| o),
+        None => None,
+    };
+    // `install` again rewrites the unit and restarts it, so it takes the new token.
+    let restarted = service::installed() && {
+        let out = std::process::Command::new(std::env::current_exe()?).args(["agent", "service", "install"]).stdin(std::process::Stdio::null()).output();
+        out.is_ok_and(|o| o.status.success())
+    };
     if json_out {
-        println!("{}", json!({ "status": "approved", "machine": saved.machine, "owner": saved.owner, "name": saved.name, "config": path }));
+        println!(
+            "{}",
+            json!({ "status": "approved", "machine": saved.machine, "owner": saved.owner, "name": saved.name, "config": path, "replaced": replaced.as_ref().map(|o| &o.machine), "service_restarted": restarted })
+        );
     } else {
-        println!("Connected {} to {} as {}. Run `roll agent up` to start it.", saved.name, saved.owner, saved.machine);
+        let next = if restarted { "The background service restarted with it." } else { "Run `roll agent up` to start it, or `roll agent service install` to keep it running in the background." };
+        println!("Connected {} to {} as {}. {next}", saved.name, saved.owner, saved.machine);
+        if let Some(o) = replaced {
+            println!("Removed {} ({}), this computer's previous login, from {}.", o.name, o.machine, o.owner);
+        }
     }
     Ok(())
+}
+
+/// `login --code rli_…`: exchange a one-use install code from the dashboard for this machine's
+/// token (`POST login/poll`, as a device login's approved poll), then save it.
+async fn login_with_code(api: &str, json_out: bool, code: &str, name: Option<String>) -> anyhow::Result<()> {
+    let api = api.trim_end_matches('/').to_string();
+    let code = code.trim();
+    if !code.starts_with("rli_") {
+        bail!("that isn't an install code (they start with rli_): copy the command under Connect your computer in the dashboard");
+    }
+    let http = crate::http().build().expect("an HTTP client");
+    let name = name.unwrap_or_else(hostname);
+    let polled = post(&http, &format!("{api}/v1/code/agents/login/poll"), json!({ "device_code": code, "name": name })).await?;
+    match serde_json::from_value(polled).context("exchanging the code: not a roll agents API")? {
+        agent_proto::LoginPoll::Approved { token, machine, owner } => saved_login(json_out, Saved { api, machine: machine.0, owner, name, token }).await,
+        agent_proto::LoginPoll::Denied => bail!("roll refused the code (the owner may have as many machines as it can: remove one first)"),
+        agent_proto::LoginPoll::Pending | agent_proto::LoginPoll::Expired => {
+            bail!("this code was already used or has expired (they're good once, for 15 minutes): copy a fresh command under Connect your computer in the dashboard")
+        }
+    }
 }
 
 /// `login --machine-token rlm_…`: ask roll which machine the token is, then save it.
@@ -229,7 +273,7 @@ async fn login_with_token(api: &str, json_out: bool, token: &str) -> anyhow::Res
         bail!("checking the token: {}", v["error"].as_str().map(str::to_string).unwrap_or_else(|| status.to_string()));
     }
     let who: agent_proto::MachineLogin = res.json().await.context("checking the token: not a roll agents API")?;
-    saved_login(json_out, Saved { api, machine: who.machine.id.0, owner: who.owner, name: who.machine.name, token: token.to_string() })
+    saved_login(json_out, Saved { api, machine: who.machine.id.0, owner: who.owner, name: who.machine.name, token: token.to_string() }).await
 }
 
 /// The providers the daemon's config describes: Codex, Claude Code, OpenCode, Pi, then the ACP
@@ -270,6 +314,23 @@ fn fake_providers() -> Option<Vec<Arc<dyn Provider>>> {
 }
 
 async fn up(api: &str) -> anyhow::Result<()> {
+    // Under the service (`service.rs`), a stop that a restart can't mend ends cleanly, so the
+    // service doesn't start it again and again.
+    let under_service = std::env::var_os(service::ENV_SERVICE).is_some();
+    if under_service {
+        // Not for what the daemon starts (a terminal's own `roll agent up` isn't the service).
+        // SAFETY: `up` reads this first thing, before it starts any task, resolver lookup or child
+        // that could read the environment from another thread (as `env_login` does).
+        unsafe { std::env::remove_var(service::ENV_SERVICE) };
+    }
+    if under_service && !saved_path()?.exists() {
+        eprintln!("roll agent: this machine isn't connected to roll (no login file): stopping; `roll agent login` connects it again");
+        return Ok(());
+    }
+    // At a terminal while the service runs it: two would take the link from each other.
+    if !under_service && service::installed() && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        bail!("roll agent already runs in the background on this machine (`roll agent service status`): to run it here instead, `roll agent service uninstall` first");
+    }
     let saved = match env_login(api)? {
         Some(s) => s,
         // Not logged in yet, at a terminal: log in first (the code to confirm), then go on. A
@@ -321,6 +382,10 @@ async fn up(api: &str) -> anyhow::Result<()> {
             eprintln!("roll agent: stopped");
             Ok(())
         }
+        Err(e @ (relay::LinkError::Revoked | relay::LinkError::Replaced)) if under_service => {
+            eprintln!("roll agent: {e}; stopping");
+            Ok(())
+        }
         Err(e) => bail!("{e}"),
     }
 }
@@ -360,25 +425,36 @@ async fn status(json_out: bool) -> anyhow::Result<()> {
     }
 }
 
-async fn logout(json_out: bool) -> anyhow::Result<()> {
-    let saved = load()?;
+/// Revoke a login's machine with its own token (`DELETE /v1/code/agents/connect`). A 401 means
+/// roll had already forgotten it: done too.
+async fn revoke_token(saved: &Saved) -> anyhow::Result<()> {
     let res = crate::http().build().expect("an HTTP client")
         .delete(format!("{}/v1/code/agents/connect", saved.api))
         .bearer_auth(&saved.token)
         .send()
         .await
         .with_context(|| format!("can't reach {}", saved.api))?;
-    // 401: roll had already forgotten the token; forgetting it here too is all that's left.
     if !res.status().is_success() && res.status() != reqwest::StatusCode::UNAUTHORIZED {
         let status = res.status();
         let v: Value = res.json().await.unwrap_or(Value::Null);
         bail!("removing the machine: {}", v["error"].as_str().map(str::to_string).unwrap_or_else(|| status.to_string()));
     }
+    Ok(())
+}
+
+async fn logout(json_out: bool) -> anyhow::Result<()> {
+    let saved = load()?;
+    // The service first, so its daemon stops before its machine goes.
+    let service = service::installed() && service::remove()?;
+    revoke_token(&saved).await?;
     std::fs::remove_file(saved_path()?)?;
     if json_out {
-        println!("{}", json!({ "status": "logged_out", "machine": saved.machine }));
+        println!("{}", json!({ "status": "logged_out", "machine": saved.machine, "service_removed": service }));
     } else {
         println!("Removed {} ({}) from {}.", saved.name, saved.machine, saved.owner);
+        if service {
+            println!("Stopped and removed the background service.");
+        }
     }
     Ok(())
 }

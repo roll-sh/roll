@@ -1475,6 +1475,8 @@ fn machines_config_from_the_environment() {
 struct Spaces {
     owners: Mutex<BTreeMap<String, String>>,
     projects: Mutex<BTreeMap<String, String>>,
+    /// Accounts the directory calls roll's own (asked when roll billing is off).
+    roll_own: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl code_control::agents::sandbox::Namespaces for Spaces {
@@ -1483,6 +1485,9 @@ impl code_control::agents::sandbox::Namespaces for Spaces {
     }
     fn project(&self, project: &str) -> Result<Option<String>, String> {
         Ok(self.projects.lock().get(project).cloned())
+    }
+    fn roll_own(&self, account: &str) -> Result<bool, String> {
+        Ok(self.roll_own.lock().contains(account))
     }
 }
 
@@ -1511,6 +1516,11 @@ impl roll_billing::Directory for NoOrgs {
     fn org_id(&self, _: &str) -> Result<Option<String>, String> {
         Ok(None)
     }
+
+    /// roll's own org, as rolld's directory says it (the org holding roll's own names).
+    fn internal(&self, account: &str) -> Result<Option<roll_billing::Internal>, String> {
+        Ok((account == "org_roll").then_some(roll_billing::Internal::Roll))
+    }
 }
 
 /// roll with sandboxes on the mock machines service and roll billing (its quotas go to the same
@@ -1524,7 +1534,11 @@ struct Billed {
 }
 
 async fn billed(namespace: &str) -> Billed {
-    let (w, url, fleet) = machines_world(|_| {}).await;
+    billed_with(namespace, |_| {}).await
+}
+
+async fn billed_with(namespace: &str, f: impl FnOnce(&mut SandboxConfig)) -> Billed {
+    let (w, url, fleet) = machines_world(f).await;
     let dir = tempfile::tempdir().unwrap();
     let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("billing.db")), "billing").unwrap();
     let api = roll_billing::machines::Http::new(roll_billing::machines::MachinesConfig { url, api_key: MK.into(), timeout: Duration::from_secs(5) }).unwrap();
@@ -1579,6 +1593,54 @@ async fn a_reached_spend_cap_refuses_a_sandbox_with_402() {
     assert_eq!((v["code"].as_str(), v["plan_limit"]["limit"].as_str(), v["plan_limit"]["account"].as_str()), (Some("spend_cap_reached"), Some("spend_cap"), Some("org_acme")), "{v}");
     assert!(v["error"].as_str().unwrap().contains("spend cap"), "{v}");
     assert!(b.fleet.lock().creates.is_empty());
+}
+
+/// roll's own account (billing's `internal` plan) has no per-owner limit on sandboxes past what an
+/// owner may have of machines, and no spend cap; a customer's account keeps the server's limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rolls_own_account_is_held_to_no_sandbox_limit() {
+    let b = billed_with("org_roll", |c| c.max_per_owner = 1).await;
+    let spent = roll_billing::Usage {
+        key: "machines:test:roll".into(),
+        account: "org_roll".into(),
+        product: "machines".into(),
+        resource: "m_before".into(),
+        description: "a month of machines".into(),
+        quantity: 1.0,
+        unit: "month".into(),
+        amount_nanos: 1_000_000_000_000,
+        at_ms: b.billing.now(),
+        floor: None,
+    };
+    b.billing.record(&[spent]).await.unwrap();
+    b.w.create(json!({ "name": "one" })).await;
+    b.w.create(json!({ "name": "two" })).await;
+    let (_, v) = b.w.req("GET", "/v1/code/agents/acme/sandboxes", None).await;
+    assert_eq!((v["max"].as_u64(), v["sandboxes"].as_array().map(Vec::len)), (Some(code_control::agents::store::MAX_MACHINES as u64), Some(2)), "{v}");
+    // The owner is a customer's now: the server's limit holds again.
+    let acme = b.w.a.code.owner_or_404("acme").unwrap().id;
+    b.spaces.owners.lock().insert(acme, "org_acme".into());
+    let (status, v) = b.w.req("POST", "/v1/code/agents/acme/sandboxes", Some(json!({ "name": "three" }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+}
+
+/// Without roll billing (no Stripe) roll's own account still has no sandbox limit: the directory
+/// says who it is (an admin's own, roll's org), asked on every read; a customer's keeps the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rolls_own_account_has_no_sandbox_limit_without_billing() {
+    let (w, _, _) = machines_world(|c| c.max_per_owner = 1).await;
+    let spaces = Arc::new(Spaces::default());
+    spaces.owners.lock().insert(w.a.code.owner_or_404("acme").unwrap().id, "usr_admin".into());
+    spaces.roll_own.lock().insert("usr_admin".into());
+    w.a.code.set_sandbox_billing(spaces.clone(), None);
+    w.create(json!({ "name": "one" })).await;
+    w.create(json!({ "name": "two" })).await;
+    let (_, v) = w.req("GET", "/v1/code/agents/acme/sandboxes", None).await;
+    assert_eq!((v["max"].as_u64(), v["unlimited"].as_bool()), (Some(code_control::agents::store::MAX_MACHINES as u64), Some(true)), "{v}");
+    // No longer an admin: the server's limit holds at once.
+    spaces.roll_own.lock().clear();
+    let (status, v) = w.req("POST", "/v1/code/agents/acme/sandboxes", Some(json!({ "name": "three" }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
 }
 
 /// Machines' 429 `limit_reached` keeps the sandbox creating with the plan limit named (which,

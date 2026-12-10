@@ -90,7 +90,7 @@ export function fakeServices(
   const profiles = memoryEndpoints(seed);
   return {
     sandboxes: {
-      list: vi.fn(async () => ({ sandboxes: [], sizes: [SIZE], max: 5, enabled: true, local: true })),
+      list: vi.fn(async () => ({ sandboxes: [], sizes: [SIZE], max: 5, unlimited: false, enabled: true, local: true })),
       create: vi.fn(),
       start: vi.fn(),
       stop: vi.fn(),
@@ -106,6 +106,7 @@ export function fakeServices(
       rename: vi.fn(async (_o: string, id: MachineId, name: string) => ({ ...machineFixture(), id, name })),
       style: vi.fn(async (_o: string, id: MachineId) => ({ ...machineFixture(), id })),
       remove: vi.fn(async () => {}),
+      installCode: vi.fn(async () => ({ code: "rli_0123456789abcdef0123456789abcdef", machine: "mch_new", expires_at: Date.now() + 900_000 })),
       ...machines,
     },
     canvas: { load: vi.fn(kept.load), save: vi.fn(kept.save), ...canvas },
@@ -124,7 +125,7 @@ export function fakeServices(
   };
 }
 
-/** 3¢ an hour running; nothing asleep. */
+/** $0.03 an hour running; nothing asleep. */
 export const PRICE: SandboxPrice = { running: { price_usd: 0.03 }, stopped: { price_usd: 0 } };
 export const SIZE: SandboxOffer = { name: "standard", cpu: 2, memory_gb: 4, disk_gb: 20, tier: "shared", hourly: PRICE };
 export const NO_CHARGES: SandboxCharges = { running_ms: 0, running_hours: 0, stopped_ms: 0, stopped_hours: 0, price_usd: 0 };

@@ -68,6 +68,20 @@
   until set. The fleet rolled onto `roll-cloud:480` with no canary, 3/3 healthy, every alarm OK.
   With the new alarm the preflight turns zone rebalancing back on (#1815), and deploys no longer
   wait out instances without a node or settle the canary first.
+- **A deploy and a stack update at once** (2026-12-10, 31692c858, issue #2309). The stack update
+  for #2302 (agent37 removed) ran while 31692c858 swapped: it took the agent37 secret out of the
+  task execution role and began rolling `rolld` onto its new revision (08:38 UTC). The swap's watch
+  saw a node stop and rolled back, and the rollback put the old revision, `roll-cloud:574`, back
+  over the stack's (08:42). That revision still names `roll-cloud/agent37-api-key`, which the role
+  could no longer read (`AccessDeniedException` on GetSecretValue), so none of its new tasks could
+  start, until ECS's circuit breaker went back to the three that already ran (08:51). Those keep
+  serving 9e699967a, but no node of their revision can be replaced. Deploys had been paused for
+  the update (`deploy.yml` disabled, b268b831d's waiting run cancelled at 08:36; the five before it
+  were superseded), but 31692c858's deploy was already past its preflight. Now a rollback undoes only what its deploy
+  put on the service (`$STATE.ours`), a deploy waits while the stack is `*_IN_PROGRESS`, and a
+  deploy builds its revision from the family's newest one that differs from the tasks' in more
+  than the image (the stack's), replacing the tasks instead of swapping, so the next deploy moves
+  the fleet onto the stack's revision (#2312).
 - **Swaps failed on a node still starting** (2026-12-10, bd29e8400 and 6b39ac01d, issue #2266):
   after b1d81992d's swap let scaling go (01:35 UTC), the service scaled out, and its new task was
   still PROVISIONING (no instance yet) when the next deploys began their swaps (01:44, 01:46).
@@ -477,7 +491,8 @@ once.
 ### Stack updates
 
 The pipeline registers task definition revisions outside CloudFormation. When you update the
-stack, pass the tag that is running, or CloudFormation deploys the tag it last knew:
+stack, pause deploys first (`gh workflow disable deploy.yml`, and let a deploy already running
+finish; turn them back on after), and pass the tag that is running, or CloudFormation deploys the tag it last knew:
 
 ```sh
 aws cloudformation deploy --region us-east-1 --stack-name roll-cloud \
@@ -489,7 +504,10 @@ aws cloudformation deploy --region us-east-1 --stack-name roll-cloud \
 Parameters you don't name keep their values. A change to the task definition (environment,
 sizes) rolls the fleet one node at a time, like a deploy, but without a canary. The isolated-work
 templates take their `fetch` image from `ImageTag` too, so a stack update moves them to the
-running tag's `fetch-<tag>`; deploys don't touch them.
+running tag's `fetch-<tag>`; deploys don't touch them. A deploy waits while the stack is
+updating, its rollback never puts back a revision over one it didn't set (the stack's), and the
+next deploy builds from the stack's newest revision when the tasks still run an older one, so a
+stack update's change reaches the nodes even if a deploy got in its way.
 
 ## Scaling
 

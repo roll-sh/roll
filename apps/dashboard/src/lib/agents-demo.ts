@@ -1148,7 +1148,7 @@ export class DemoOwner implements AgentsTransport {
       sandboxes: {
         async list() {
           owner.start();
-          return { sandboxes: [...owner.sandboxes.values()].filter((s) => s.desired !== "deleted"), sizes: DEMO_SIZES, max: 5, enabled: true, local: false };
+          return { sandboxes: [...owner.sandboxes.values()].filter((s) => s.desired !== "deleted"), sizes: DEMO_SIZES, max: 5, unlimited: false, enabled: true, local: false };
         },
         async create(_o, req = {}) {
           owner.start();
@@ -1276,6 +1276,27 @@ export class DemoOwner implements AgentsTransport {
         async remove(_o, mid) {
           if (!owner.machines.delete(mid)) throw new ApiError("no such machine", 404, null);
           owner.emit({ type: "machine_removed", cursor: ++owner.cursor, machine: mid });
+        },
+        async installCode() {
+          owner.start();
+          const mid = id("mch_");
+          // As if someone ran the command: the computer connects a few seconds later.
+          owner.after(6000, () => {
+            const name = "ada-mbp";
+            const m: Machine = {
+              id: mid,
+              name,
+              online: true,
+              sandbox: null,
+              appearance: {},
+              created_at: now(),
+              last_seen: now(),
+              info: { hostname: `${name}.local`, os: "macos", arch: "aarch64", version: "0.1.0", home: "/Users/ada", seal_key: DEMO_SEAL_KEY, ...owner.catalog(mid, "/Users/ada", [claude("ready"), codex("ready")]) },
+            };
+            owner.machines.set(mid, m);
+            owner.emit({ type: "machine", cursor: ++owner.cursor, machine: m });
+          });
+          return { code: `rli_${"demo".padEnd(32, "0")}`, machine: mid, expires_at: now() + 900_000 };
         },
       },
       canvas: owner.canvas,

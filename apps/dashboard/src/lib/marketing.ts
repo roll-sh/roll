@@ -566,7 +566,7 @@ export const PRODUCTS: Product[] = [
       { icon: Laptop, title: "Your machines", body: "roll agent up turns a laptop or a build box into a machine roll can run agents on. Provider logins never leave it." },
       { icon: Waypoints, title: "Threads on a canvas", body: "Delegations, handoffs and forks as cards and edges; approvals wait on one click." },
       { icon: Flag, title: "Checkpoints", body: "Work is checkpointed in a private git index, so a rollback never touches your own index or working files unasked." },
-      { icon: Box, title: "Sandboxes", body: "Hosted sandboxes from 3¢ per running hour, for 2 vCPU and 4 GB." },
+      { icon: Box, title: "Sandboxes", body: "Hosted sandboxes from $0.03 per running hour, for 2 vCPU and 4 GB." },
     ],
     scenes: [
       {

@@ -166,7 +166,7 @@ pub static PAGES: &[Page] = &[
 ];
 
 /// The dashboard's own top-level routes (apps/dashboard/src/routes), which no owner can be named.
-const APP_ROUTES: &[&str] = &["app", "agents", "brand", "oauth", "products", "request", "share", "signin"];
+const APP_ROUTES: &[&str] = &["dashboard", "agents", "brand", "oauth", "products", "request", "share", "signin"];
 
 /// Whether a path's first segment can be an owner: no file (`icon.svg`) or internal path (`_serverfn`).
 fn owner_seg(s: &[String]) -> bool {

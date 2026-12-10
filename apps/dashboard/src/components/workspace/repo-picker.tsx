@@ -526,7 +526,7 @@ const field = "h-8 w-full rounded-lg border border-line-2 bg-canvas px-2.5 font-
 const NEW_ORG = "+new";
 
 /** The owner's control, under the caller's own label: nothing until the owners are known. */
-export function OwnerField({ at }: { at: RepoOwner }) {
+export function OwnerField({ at, newOrg = true }: { at: RepoOwner; newOrg?: boolean }) {
   const site = useSiteHost();
   if (at.owners === null) return <Skeleton className="h-8 w-full rounded-lg" />;
   return (
@@ -548,7 +548,7 @@ export function OwnerField({ at }: { at: RepoOwner }) {
               {o.kind === "org" ? " · organisation" : ""}
             </option>
           ))}
-          <option value={NEW_ORG}>New organisation…</option>
+          {newOrg && <option value={NEW_ORG}>New organisation…</option>}
         </select>
       )}
       {at.fresh && (

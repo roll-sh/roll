@@ -6,23 +6,74 @@
 //! On a node of its own the data is `billing.db` under `--home`; with the system database it's
 //! that database's `billing` schema, shared by every node. Its background work (polling usage,
 //! pushing quotas, settling months) runs on the cluster's singleton `billing` only.
+//!
+//! roll's own accounts are billed nothing and held to no plan (docs/billing.md, "roll's own
+//! accounts"): billing asks [`Orgs`] who they are on every read.
 
+use roll_billing::Internal;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub struct Started {
     /// What other products ask before paid usage (`check_spend`): roll code's sandboxes on
     /// roll's machines.
     pub billing: Option<Arc<roll_billing::Billing>>,
     pub router: axum::Router,
+    /// Who billing's accounts are; it learns the people once accounts are open
+    /// ([`Orgs::set_accounts`]).
+    pub orgs: Arc<Orgs>,
 }
 
-/// Orgs by id or name, from the workspace.
-struct Orgs(Arc<roll_workspace::Workspace>);
+/// Orgs by id or name, from the workspace, and who is roll's own, from the workspace and the
+/// people's accounts, as they are now.
+pub struct Orgs {
+    workspace: Arc<roll_workspace::Workspace>,
+    accounts: OnceLock<Arc<roll_accounts::Accounts>>,
+}
+
+impl Orgs {
+    /// Accounts open after billing: until then nobody is an admin to billing.
+    pub fn set_accounts(&self, accounts: Arc<roll_accounts::Accounts>) {
+        let _ = self.accounts.set(accounts);
+    }
+
+    /// Whether `user` (`usr_…`) is an admin now, and still signs in.
+    fn admin(&self, user: &str) -> Result<bool, String> {
+        let Some(a) = self.accounts.get() else { return Ok(false) };
+        match a.user(user) {
+            Ok(u) => Ok(u.admin && !u.disabled),
+            Err(roll_accounts::Error::NotFound(_)) => Ok(false),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
 
 impl roll_billing::Directory for Orgs {
     fn org_id(&self, org: &str) -> Result<Option<String>, String> {
-        self.0.org_id(org).map_err(|e| e.to_string())
+        self.workspace.org_id(org).map_err(|e| e.to_string())
+    }
+
+    /// roll's own: the org holding roll's own names (`names::ROLL_OWN`; the others lead to it), an
+    /// org the operator made (its token, or an admin's session: whoever made it an admin now), and
+    /// an admin's own namespace.
+    fn internal(&self, account: &str) -> Result<Option<Internal>, String> {
+        if account.starts_with("usr_") {
+            return Ok(self.admin(account)?.then_some(Internal::Admin));
+        }
+        if !account.starts_with("org_") {
+            return Ok(None);
+        }
+        let org = match self.workspace.org(roll_workspace::Scope::All, account) {
+            Ok(o) => o,
+            Err(roll_workspace::Error::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        if code_control::names::ROLL_OWN.contains(&org.name.as_str()) {
+            return Ok(Some(Internal::Roll));
+        }
+        let by = org.created_by.as_str();
+        let operator = by == "operator" || by.starts_with("token:") || (by.starts_with("usr_") && self.admin(by)?);
+        Ok(operator.then_some(Internal::Operator))
     }
 }
 
@@ -39,8 +90,9 @@ impl roll_billing::Leader for Leader {
 
 pub fn start(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Workspace>, cluster: Arc<roll_cluster::Cluster>) -> anyhow::Result<Started> {
     let env = |k: &str| std::env::var(k).ok();
+    let orgs = Arc::new(Orgs { workspace, accounts: OnceLock::new() });
     let Some(stripe) = roll_billing::stripe::StripeConfig::from_lookup(env).map_err(anyhow::Error::msg)? else {
-        return Ok(Started { billing: None, router: roll_billing::api::off_router() });
+        return Ok(Started { billing: None, router: roll_billing::api::off_router(), orgs });
     };
     let target = match args.code.cluster.system_database.as_deref().filter(|u| !u.is_empty()) {
         Some(url) => code_sql::Target::Postgres { url: url.to_string(), schema: "billing".into() },
@@ -64,8 +116,8 @@ pub fn start(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Wor
         let text = std::fs::read_to_string(path.trim()).map_err(|e| anyhow::anyhow!("ROLL_BILLING_PLANS: {e}"))?;
         cfg.plans = roll_billing::plans::Plans::from_json(&text).map_err(anyhow::Error::msg)?;
     }
-    let billing = tokio::task::block_in_place(|| roll_billing::Billing::open(db, cfg, Arc::new(Orgs(workspace)), Arc::new(Leader(cluster))))?;
+    let billing = tokio::task::block_in_place(|| roll_billing::Billing::open(db, cfg, orgs.clone(), Arc::new(Leader(cluster))))?;
     billing.spawn(std::time::Duration::from_secs(30));
     tracing::info!(machines = %env("ROLL_MACHINES_API_KEY").is_some_and(|k| !k.trim().is_empty()), "billing on (Stripe)");
-    Ok(Started { router: roll_billing::api::router(billing.clone()), billing: Some(billing) })
+    Ok(Started { router: roll_billing::api::router(billing.clone()), billing: Some(billing), orgs })
 }

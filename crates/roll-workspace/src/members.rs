@@ -1132,6 +1132,7 @@ impl Workspace {
                 let data = json!({ "user": user, "handle": user, "role": role, "environments": envs_of(envs.clone()), "reason": "offboarded" });
                 events::emit(c, project, now, Event::MemberRemoved, user, &actor.id, data)?;
             }
+            crate::shortcuts::forget_user(c, user)?;
             // Their orgs too (docs/orgs.md), each an `org.remove` and what they lost.
             let orgs: Vec<(String, String)> = c.query("SELECT org_id, role FROM org_members WHERE user_id = ?", [user], |r| Ok((r.get(0)?, r.get(1)?)))?;
             for (org, role) in &orgs {

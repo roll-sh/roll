@@ -59,8 +59,8 @@ describe("sandboxes api", () => {
     const list = await api.list("acme");
     expect([list.enabled, list.max, list.sizes[0].hourly.running.price_usd]).toEqual([true, 5, 0.008416]);
     // Cents to the hundredth below a dollar: one price running, one asleep.
-    expect([formatHourly(list.sizes[0].hourly), formatAsleep(list.sizes[0].hourly)]).toEqual(["0.84¢/h", "0.12¢/h"]);
-    expect([formatRate(0), formatRate(0.000986), formatRate(0.225374), formatRate(1.2)]).toEqual(["free", "0.1¢", "22.54¢", "$1.20"]);
+    expect([formatHourly(list.sizes[0].hourly), formatAsleep(list.sizes[0].hourly)]).toEqual(["$0.0084/h", "$0.0012/h"]);
+    expect([formatRate(0), formatRate(0.000986), formatRate(0.225374), formatRate(1.2)]).toEqual(["free", "$0.00099", "$0.2254", "$1.20"]);
     const made = await api.create("acme", { name: "box", env: { ANTHROPIC_API_KEY: "sk-ant" } });
     expect([made.sandbox.status, made.machine.sandbox?.status]).toEqual(["creating", "creating"]);
     expect(asked[1].body).toEqual({ name: "box", env: { ANTHROPIC_API_KEY: "sk-ant" } });

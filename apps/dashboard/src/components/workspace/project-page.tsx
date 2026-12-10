@@ -35,7 +35,8 @@ import { MissingProject } from "./missing-project";
 import { DeployChanges, stagedChanges } from "./deploy-changes";
 import { PreviewsOverlay } from "./previews-overlay";
 import { rememberEnvs } from "@/lib/known-envs";
-import { useFollowScope } from "@/lib/org-scope";
+import { useFollowScope, useOrgs } from "@/lib/org-scope";
+import { LivesIn, PinButton } from "./shortcuts";
 
 // Opened from a click, never on the first paint: each brings a product's admin (roll MCP's upstream
 // review and the access client, apps' project panels and domains), loaded when asked for.
@@ -126,6 +127,9 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
   const navigate = useNavigate();
   // An org's project is that org's context: the sidebar follows it there, and back on one of yours.
   useFollowScope(project.owner || null);
+  // Where it really lives, named beside it; a person may pin it to their own view.
+  const orgs = useOrgs();
+  const owningOrg = project.owner?.startsWith("org_") ? orgs.orgs.find((o) => o.id === project.owner) : undefined;
   // The tab says which project, and which of its pages ("Previews · shop").
   useTitle(tab === "canvas" ? project.name : `${{ previews: "Previews", logs: "Logs", metrics: "Metrics", members: "Members" }[tab]} · ${project.name}`);
   const [selected, setSelected] = useState<string | null>(null);
@@ -198,11 +202,11 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     return [
       ...placed.map((r, i): Card => {
         const key = resourceKey(r);
-        return { type: "placed", key, x: at[i].x, y: at[i].y, view: ws.inventory.get(key) ?? missing(r, ws.refused), addedAt: r.added_at };
+        return { type: "placed", key, x: at[i].x, y: at[i].y, view: ws.inventory.get(key) ?? missing(r, ws.refused, ws.unread), addedAt: r.added_at };
       }),
       ...staged.map((s): Card => ({ type: "staged", key: s.id, x: s.x, y: s.y, staged: s })),
     ];
-  }, [project.resources, staged, ws.inventory, ws.refused, ws.status]);
+  }, [project.resources, staged, ws.inventory, ws.refused, ws.unread, ws.status]);
 
   // The project's secrets, a card among them: once it holds one, once anything else is here, or
   // once it was put here. An empty project's canvas stays the list of what it could run.
@@ -437,6 +441,12 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
       crumbOnPhone
       crumb={
         <button onClick={() => setSettings(true)} className="min-h-6 flex min-w-0 items-center gap-2 rounded-md py-0.5 pr-1.5 pl-0.5 transition-colors hover:bg-fg/[0.05]" title="Project settings">
+          {owningOrg && (
+            <span className="flex shrink-0 items-center gap-1.5 text-muted">
+              <LivesIn org={owningOrg} />
+              <span aria-hidden className="text-line-3">/</span>
+            </span>
+          )}
           <ProjectIcon project={project} className="size-5" />
           <span title={project.name} className="truncate">{project.name}</span>
           {project.description && <span title={project.description} className="truncate font-normal text-subtle max-lg:hidden">{project.description}</span>}
@@ -480,6 +490,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             <span className="max-md:hidden">Agents</span>
             <AgentsWorking repos={repos} />
           </button>
+          {owningOrg && <PinButton kind="project" refId={project.id} compact />}
           <button onClick={() => setSettings(true)} aria-label="Project settings" title="Project settings" className="grid size-7 place-items-center rounded-md text-muted hover:bg-fg/[0.05] hover:text-fg">
             <Settings className="size-4" />
           </button>

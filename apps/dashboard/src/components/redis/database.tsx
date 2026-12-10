@@ -38,7 +38,7 @@ import {
   SecretField,
   Stats,
   useCopy,
-} from "../ui";
+  StaleNote, AdminsOnly, adminsOnly } from "../ui";
 import { DataBrowser } from "./data";
 import {
   formatTime,
@@ -53,6 +53,7 @@ import {
   useAction,
   type Run,
 } from "./shared";
+import { usePollLoop } from "@/lib/use-poll-loop";
 
 const TABS = ["overview", "data", "replicas", "branches", "restore", "usage", "settings"] as const;
 type Tab = (typeof TABS)[number];
@@ -60,7 +61,7 @@ type Tab = (typeof TABS)[number];
 function useDatabase(id: string) {
   const [info, setInfo] = useState<RedisInfo | null>(null);
   const [all, setAll] = useState<RedisDb[] | null>(null);
-  const [offline, setOffline] = useState(false);
+  const [offline, setOffline] = useState<boolean | "admins">(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -68,24 +69,12 @@ function useDatabase(id: string) {
       setInfo(i);
       setAll(d);
       setOffline(false);
-    } catch {
-      setOffline(true);
+    } catch (e) {
+      setOffline(adminsOnly(e) ? "admins" : true);
     }
   }, []);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
+  usePollLoop(refresh, POLL_MS);
 
   const db = all?.find((d) => d.id === id || d.name === id) ?? null;
   return { info, all, db, offline, refresh };
@@ -131,7 +120,7 @@ export function RedisDatabase({ id }: { id: string }) {
   if (offline && !db) {
     return (
       <AppShell crumb={crumb}>
-        <Offline />
+        {offline === "admins" ? <AdminsOnly what="Redis" /> : <Offline />}
       </AppShell>
     );
   }
@@ -177,6 +166,7 @@ export function RedisDatabase({ id }: { id: string }) {
         )
       }
     >
+      {offline && <StaleNote onRetry={() => void refresh()} />}
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
           <h1 className="flex items-center gap-3 text-2xl font-semibold tracking-[-0.04em]">

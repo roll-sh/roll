@@ -117,11 +117,13 @@ fn size_json(code: &Code, size: &Size) -> Value {
 async fn list(State(code): S, caller: Caller, Path(owner): Path<String>) -> Result<Json<Value>> {
     let o = manageable(&code, &caller, &owner)?;
     let rows = store::live(code.db.sql(), &o.id)?;
-    let cfg = &code.config.sandboxes;
+    let max = code.sandbox_max(&o.id);
     Ok(Json(json!({
         "sandboxes": rows.iter().map(sandbox_json).collect::<Vec<_>>(),
         "sizes": code.sandboxes.sizes().iter().map(|s| size_json(&code, s)).collect::<Vec<_>>(),
-        "max": cfg.max_per_owner,
+        "max": max,
+        // roll's own (roll billing's `internal`): no limit to show, past what an owner may have of machines.
+        "unlimited": max >= crate::agents::store::MAX_MACHINES as u32,
         "enabled": code.sandboxes.backend.is_some(),
         "local": code.sandboxes.local(),
     })))
@@ -161,6 +163,8 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, Pat
             return Err(Error::PlanLimited(Box::new(limit)));
         }
     }
+    // roll's own account isn't held to the server's per-owner limit (roll billing says so).
+    let max = code.sandbox_max(&o.id);
     let (id, machine_id, token) = (crate::new_id("sbx"), crate::new_id("mch"), new_machine_token());
     // `secrets: {project, environment}`: an environment of a project with one of the owner's
     // repos on its canvas (docs/secrets.md), under the env given explicitly. Managing the owner
@@ -211,14 +215,14 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, Pat
         rates: code.sandboxes.rates(&size),
         token_hash: &hash_token(&token),
         sealed: &sealed,
-        max: cfg.max_per_owner,
+        max,
         secrets_by: secrets_by.as_deref(),
         secrets_from: secrets_from.as_ref(),
         project: project.as_deref(),
     };
     let (s, m) = match store::create(code.db.sql(), &new)? {
         Created::Ok(s, m) => (s, m),
-        Created::TooMany => return Err(Error::Unprocessable(format!("{owner} has {} sandboxes; delete one first", cfg.max_per_owner))),
+        Created::TooMany => return Err(Error::Unprocessable(format!("{owner} has {max} sandboxes; delete one first"))),
         Created::TooManyMachines => return Err(Error::Unprocessable(format!("{owner} has {} machines; remove one first", crate::agents::store::MAX_MACHINES))),
     };
     code.publish_machine(&m);

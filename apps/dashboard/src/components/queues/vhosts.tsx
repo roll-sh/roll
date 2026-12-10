@@ -40,7 +40,7 @@ export function Vhosts() {
   };
 
   const remove = async (v: VHost) => {
-    if (!(await confirmAction(`Delete vhost ${v.name}? Its queues, exchanges and messages are deleted too.`))) return;
+    if (!(await confirmAction(`Delete vhost ${v.name}? Its queues, exchanges and messages are deleted too.`, { word: v.name }))) return;
     const snapshot = vhosts;
     poll.mutate((vs) => vs.filter((x) => x.name !== v.name));
     run(`delete-${v.name}`, async () => {

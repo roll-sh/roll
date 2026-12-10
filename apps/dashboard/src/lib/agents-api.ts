@@ -1796,6 +1796,17 @@ export interface PendingLogin {
   expires_at: Millis;
 }
 
+/**
+ * "Connect your computer" (`POST …/install-codes`): a one-use code for the command it shows, good
+ * until `expires_at`, which the machine exchanges once for its token; `machine` is the machine it
+ * becomes, so the dialog can watch for it.
+ */
+export interface InstallCode {
+  code: string;
+  machine: MachineId;
+  expires_at: Millis;
+}
+
 /** The machine a machine token opens (`GET /v1/code/agents/connect` without an upgrade). */
 export interface MachineLogin {
   machine: Machine;
@@ -2777,6 +2788,8 @@ export const pendingLoginD = obj<PendingLogin>({
 
 export const machineLoginD = obj<MachineLogin>({ machine: machineD, owner: str });
 
+export const installCodeD = obj<InstallCode>({ code: str, machine: str, expires_at: int });
+
 export const shareD = obj<Share>({
   id: str,
   owner: str,
@@ -2967,6 +2980,8 @@ export function createAgentsApi(
       const r = (await call("POST", `${ag(owner)}/machines`, name ? { name } : {})) as { machine: unknown; token: string };
       return { machine: decode(machineD, r.machine), token: str(r.token, "token", { strict: false }) } satisfies MintedMachine;
     },
+    /** A one-use install code for "Connect your computer" (the owner's; 403 for agent tokens). */
+    installCode: async (owner: string) => decode(installCodeD, await call("POST", `${ag(owner)}/install-codes`)),
     renameMachine: async (owner: string, machine: MachineId, name: string) =>
       decode(machineD, await call("PATCH", `${ag(owner)}/machines/${enc(machine)}`, { name })),
     /** A machine's colour and kind (`null` clears one: it goes back to the one made from its id and OS). */

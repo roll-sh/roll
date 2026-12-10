@@ -868,31 +868,81 @@ incident vanished. Older pages are kept apart now and merged under the refreshed
 nothing lost between them, as a service's deployments are. A component test pages back, adds
 events, and counts every row once.
 
+## Postgres does what its API does (#2300)
+
+A branch's panel restores it to a moment in its history, in place, keeping what it held as a
+branch of its own, or resets it from its parent (Neon's Restore and Reset from parent). Both ask
+for the branch's name, and deleting a database asks for its name, as Redis does. The SQL box says
+when it shows 200 of more rows, says that only the last statement's rows show, and shows a cell's
+whole value on hover. Driven on the e2e rolld: after a restore to a moment between two writes, the
+count read 1. Left: branching from a moment, and replicas.
+
+## Bucket uploads survive a tab change (#2303)
+
+The upload queue lived in the object browser, so Usage or Settings dropped every file that hadn't
+started. It's a store of its own now (`lib/upload-queue.ts`): three at a time whatever page is
+open, cancel and retry per file, and a leave warning while any is going. Driven on the e2e rolld:
+eight 8 MB files, Usage 150 ms in, all eight uploaded.
+
+## The data pages say when they're stale (#2308)
+
+Postgres, Redis, NoSQL and Streams each polled every 2.5 s with a loop of their own, in a hidden
+tab too, and a failed refresh only greyed New. One loop now (`lib/use-poll-loop.ts`) waits while
+the tab is hidden and refreshes when it's back: 5 polls in 6 s visible, none in 8 s hidden, one on
+return. A refresh the product refuses while the page shows older data says so ("Couldn't
+refresh: showing what roll said at 09:41 · Try again"). The review said these pages were silent
+when rolld is away, but the shell's line already says that on every page, so the note stays out of
+its way.
+
+## A member isn't told a live database was deleted (#2313)
+
+A signed-in person who isn't roll's admin gets 403 `operator_only` from the data products, and
+the workspace read it as an empty list. A shared project's cards said "Deleted outside this
+project", Home counted them failing, and the products' pages said "Can't reach roll". Every list's
+403 now reads "Admins only" on its cards, and that kind isn't offered to make. Any other failure
+keeps what was read before (the store re-reads every minute since #2296, so one 500 had flipped
+cards to deleted). Each page says "Only roll's admins use Postgres for now". Driven with a
+member's refusals played in the browser: 6 cards "Admins only", none deleted, and the quick bar
+offered Service and Secret only.
+
+## Deletes that can't be undone ask for the name (#2318)
+
+`confirmAction` takes a `word` the person types before its button works. A stream's, a vhost's,
+a queue's with messages and a Postgres branch's delete use it, as every other product's delete
+already asked.
+
+## Unsaved edits ask before they go (#2320)
+
+A service's staged variables (edits, new rows, a paste) outlive a tab or environment switch
+(`lib/drafts.ts`, memory only). While they or any Save bar's changes are unsaved, closing the tab
+asks first.
+
+## Pull requests by tab from the server (#2323)
+
+The repo's Pull requests page and the dashboard's Changes tab asked for the newest 200 of every
+state and filtered here, so past 200 an older open one wasn't in Open while the badge counted it.
+Each tab asks for its own states now (Open: open, queued and in conflict). Open's count is the
+repo's own, and a tab that fills a page says it shows the newest 200.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Postgres does what its API does.** The API has restore, reset from parent, branch at a moment
-   and replicas (`crates/pg-control/src/api.rs`); the page has none of them. Delete is one
-   confirm, where Redis asks for the typed name. The SQL box shows 200 rows under a full count
-   and says nothing about the rest. Neon puts all of these on the branch.
-2. **Bucket uploads survive a tab change.** The queue lives in the object browser, so Usage or
-   Settings drops every file that hasn't started, silently. There is no cancel, retry or leave
-   warning, though `uploadObject` takes an `AbortSignal`. Use a tray that outlives the tab, as
-   the S3 and R2 consoles have.
-3. **The data products' lists say when they're stale.** Postgres, Redis, NoSQL and Streams keep
-   showing their last numbers forever after a failed refresh (a greyed New is the only sign) and
-   poll every 2.5 s in a hidden tab. Use one poll hook, `queues/hooks.ts`'s, and a quiet "as of"
-   line.
-4. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+1. **Pull requests page and search, in roll code.** #2323 asks per state, but a tab still shows
+   at most its newest 200, with no older page and no title search. Add `before=<number>` and
+   `q` to `GET …/changes` (docs/code/http-api.md, and code MCP's `list_changes` arguments), then
+   Older and a search box. It needs a Rust build: waiting for 70 GB free (67 at 12:20).
+2. **Review requests reach the reviewer.** Nobody is told a pull request waits on their review
+   until they open the repo. This needs a by-reviewer route in roll code, then a pill on Home.
+3. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-5. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+4. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-6. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+5. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),

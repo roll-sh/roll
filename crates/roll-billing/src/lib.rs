@@ -130,9 +130,39 @@ pub struct FeedPage {
     pub more: bool,
 }
 
-/// An org by its id or name: its id (`org_…`), or `None`.
+/// An org by its id or name, and who is roll's own: what billing asks the workspace and accounts.
 pub trait Directory: Send + Sync {
+    /// An org by its id or name: its id (`org_…`), or `None`.
     fn org_id(&self, org: &str) -> Result<Option<String>, String>;
+    /// Whether `account` is roll's own, as it is now (docs/billing.md, "roll's own accounts"): why
+    /// ([`Internal`]), or `None` for a customer's. Asked every time, never cached.
+    fn internal(&self, _account: &str) -> Result<Option<Internal>, String> {
+        Ok(None)
+    }
+}
+
+/// Why an account is roll's own: on the `internal` plan, never charged and held to no plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Internal {
+    /// roll's own org (the one holding roll's own names: `roll`, `rollsh`, `roll-sh`).
+    Roll,
+    /// An admin's own namespace.
+    Admin,
+    /// An org the operator made (its token, or an admin's session).
+    Operator,
+    /// The operator marked it (`PATCH /v1/billing/accounts/{account}` `{"internal": true}`).
+    Marked,
+}
+
+impl Internal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Internal::Roll => "roll",
+            Internal::Admin => "admin",
+            Internal::Operator => "operator",
+            Internal::Marked => "marked",
+        }
+    }
 }
 
 /// Whether this node runs billing's background work (the cluster's singleton `billing`).
@@ -255,7 +285,7 @@ pub struct Billing {
     now: Mutex<Option<i64>>,
 }
 
-/// An account's terms now: its plan with the operator's overrides.
+/// An account's terms now: its plan with the operator's overrides, or roll's own plan.
 #[derive(Clone, Debug)]
 pub struct Terms {
     pub plan: Plan,
@@ -263,6 +293,8 @@ pub struct Terms {
     pub included: Nanos,
     /// Overage allowed past the included usage; `None` is no cap.
     pub cap: Option<Nanos>,
+    /// roll's own account, and why: never charged, never capped, no plan limits.
+    pub internal: Option<Internal>,
 }
 
 /// Where an account stands in a period.
@@ -282,6 +314,7 @@ impl Billing {
         leader: Arc<dyn Leader>,
     ) -> Result<Arc<Billing>> {
         db.ensure_schema(store::SCHEMA)?;
+        db.add_column("billing_accounts", "internal", "INTEGER")?;
         let machines = cfg.machines.clone();
         let prices = cfg.prices;
         let b = Arc::new(Billing {
@@ -332,7 +365,47 @@ impl Billing {
         }
     }
 
+    /// Whether account `a` is roll's own now: the operator's mark (`internal`: on or off) when it
+    /// set one, else the directory's answer (roll's org, an admin, an org the operator made). A
+    /// directory that can't answer counts it as a customer's, said in the log.
+    pub fn internal(&self, a: &store::AccountRow) -> Option<Internal> {
+        match a.internal {
+            Some(true) => Some(Internal::Marked),
+            Some(false) => None,
+            None if kind_of(&a.id) == "other" => None,
+            None => self.dir.internal(&a.id).unwrap_or_else(|e| {
+                tracing::warn!(account = %a.id, error = %e, "billing: asking whether an account is roll's own");
+                None
+            }),
+        }
+    }
+
+    /// Account `account`'s terms now (its row, or `free`'s without one).
+    pub fn terms_of(&self, account: &str) -> Result<Terms> {
+        Ok(self.terms(&self.account_or_free(account)?))
+    }
+
+    /// Whether `account` is held to no plan: roll's own (the `internal` plan), or roll's own
+    /// namespace (`roll`), which isn't billed. Products with a per-account limit of their own (roll
+    /// code's sandboxes an owner may have) lift it when this says so, rather than deciding who
+    /// is roll's themselves.
+    pub fn unlimited(&self, account: &str) -> Result<bool> {
+        if kind_of(account) == "other" {
+            return Ok(true);
+        }
+        Ok(self.terms_of(account)?.internal.is_some())
+    }
+
     pub fn terms(&self, a: &store::AccountRow) -> Terms {
+        if let Some(why) = self.internal(a) {
+            return Terms {
+                plan: self.cfg.plans.internal().clone(),
+                price: 0,
+                included: 0,
+                cap: None,
+                internal: Some(why),
+            };
+        }
         let plan = self
             .cfg
             .plans
@@ -351,6 +424,7 @@ impl Billing {
             price,
             included,
             cap,
+            internal: None,
         }
     }
 
@@ -361,14 +435,21 @@ impl Billing {
 
     /// The machines quotas an account is held to now: its plan's (or the operator's), free's once
     /// it has been past due for the grace, and its largest VM under 64 GB until it has earned big
-    /// VMs.
-    pub fn quotas(&self, a: &store::AccountRow, now: i64) -> Quotas {
+    /// VMs. roll's own are the operator's, else its plan's: never free's, big VMs from the start.
+    pub fn quotas(&self, a: &store::AccountRow, t: &Terms, now: i64) -> Quotas {
+        if t.internal.is_some() {
+            return a
+                .quotas
+                .as_deref()
+                .and_then(|j| serde_json::from_str(j).ok())
+                .unwrap_or_else(|| t.plan.quotas.clone());
+        }
         let mut q = match (&a.quotas, self.past_due_over(a, now)) {
             (_, true) => self.cfg.plans.free().quotas.clone(),
             (Some(json), false) => {
-                serde_json::from_str(json).unwrap_or_else(|_| self.terms(a).plan.quotas)
+                serde_json::from_str(json).unwrap_or_else(|_| t.plan.quotas.clone())
             }
-            (None, false) => self.terms(a).plan.quotas,
+            (None, false) => t.plan.quotas.clone(),
         };
         if !a.big_vms {
             q = q.without_big_vms();
@@ -376,14 +457,25 @@ impl Billing {
         q
     }
 
+    /// Where account `a` stands in `period` on terms `t` ([`Billing::terms`], read before: it may
+    /// ask the directory, which is no part of billing's database). roll's own is never over
+    /// anything: its usage is shown, and none of it is charged.
     fn standing_in(
         &self,
         c: &code_sql::Conn<'_>,
         a: &store::AccountRow,
+        t: &Terms,
         period: &str,
     ) -> Result<Standing> {
         let usage = store::usage_total(c, &a.id, period)?;
-        let t = self.terms(a);
+        if t.internal.is_some() {
+            return Ok(Standing {
+                usage,
+                included_applied: 0,
+                overage: 0,
+                capped: false,
+            });
+        }
         let included_applied = usage.min(t.included);
         // Never more than the cap: what runs between reaching it and the suspension is roll's.
         let overage = t.cap.map_or(usage - included_applied, |cap| {
@@ -416,8 +508,9 @@ impl Billing {
             return Ok(());
         }
         let a = self.account_or_free(account)?;
+        let t = self.terms(&a);
         let period = period_of(self.now());
-        let s = self.db.read(|c| self.standing_in(c, &a, &period))?;
+        let s = self.db.read(|c| self.standing_in(c, &a, &t, &period))?;
         if s.capped {
             Err(Error::SpendCap(account.to_string()))
         } else {
@@ -501,7 +594,8 @@ impl Billing {
         let Some(a) = self.db.read(|c| store::account(c, id))? else {
             return Ok(());
         };
-        let q = self.quotas(&a, now);
+        let t = self.terms(&a);
+        let q = self.quotas(&a, &t, now);
         let json = serde_json::to_string(&q).unwrap_or_default();
         if force || a.pushed.as_deref() != Some(json.as_str()) {
             m.set_quotas(id, &q)
@@ -515,7 +609,10 @@ impl Billing {
             })?;
         }
         let period = period_of(now);
-        let capped = self.db.read(|c| self.standing_in(c, &a, &period))?.capped;
+        let capped = self
+            .db
+            .read(|c| self.standing_in(c, &a, &t, &period))?
+            .capped;
         if capped != a.suspended {
             if capped {
                 m.suspend(id, "spend_cap")
@@ -539,7 +636,7 @@ impl Billing {
                 )
             })?;
         }
-        if self.past_due_over(&a, now) && !a.fell_back {
+        if t.internal.is_none() && self.past_due_over(&a, now) && !a.fell_back {
             // Free's limits are pushed above; what's awake past them sleeps (nothing is deleted),
             // and wakes again within them.
             if !capped {
@@ -610,13 +707,14 @@ impl Billing {
         let ripe = period_of(now - self.cfg.settle_after_ms);
         let due = self.db.read(|c| store::unsettled(c, &ripe))?;
         for (account, period) in due {
+            // The terms are read first: whether it's roll's own is the directory's, not this write's.
+            let t = self.terms_of(&account)?;
             self.db.write(|c| {
                 if store::settled(c, &account, &period)?.is_some() {
                     return Ok(());
                 }
                 let a = store::account(c, &account)?.unwrap_or_else(|| store::AccountRow { id: account.clone(), plan: "free".into(), ..Default::default() });
-                let t = self.terms(&a);
-                let s = self.standing_in(c, &a, &period)?;
+                let s = self.standing_in(c, &a, &t, &period)?;
                 let cents = due_cents(&t, s.overage);
                 let state = match (cents, &a.stripe_customer) {
                     (0, _) => "none",
@@ -666,32 +764,26 @@ impl Billing {
             )));
         }
         let a = self.account_or_free(account)?;
+        let t = self.terms(&a);
         let (lines, settled, live) = self.db.read(|c| {
             Ok::<_, Error>((
                 store::lines(c, account, period)?,
                 store::settled(c, account, period)?,
-                self.standing_in(c, &a, period)?,
+                self.standing_in(c, &a, &t, period)?,
             ))
         })?;
-        let t = self.terms(&a);
         let (plan, price, included, cap) = match &settled {
             Some(s) => (s.plan.clone(), s.price_nanos, s.included_nanos, s.cap_nanos),
             None => (t.plan.id.clone(), t.price, t.included, t.cap),
         };
         let usage: Nanos = lines.iter().map(|l| l.amount_nanos).sum();
-        let applied = usage.min(included);
+        let applied = settled
+            .as_ref()
+            .map_or(live.included_applied, |_| usage.min(included));
         let overage = settled.as_ref().map_or(live.overage, |s| s.overage_nanos);
         let cents = match &settled {
             Some(s) => s.due_cents,
-            None => due_cents(
-                &Terms {
-                    plan: self.cfg.plans.get(&plan).unwrap_or(&t.plan).clone(),
-                    price,
-                    included,
-                    cap,
-                },
-                overage,
-            ),
+            None => due_cents(&t, overage),
         };
         let due = cents * money::NANOS_PER_CENT;
         Ok(json!({
@@ -722,8 +814,8 @@ impl Billing {
         let now = self.now();
         let period = period_of(now);
         let a = self.account_or_free(account)?;
-        let s = self.db.read(|c| self.standing_in(c, &a, &period))?;
         let t = self.terms(&a);
+        let s = self.db.read(|c| self.standing_in(c, &a, &t, &period))?;
         Ok(json!({
             "account": account,
             "kind": kind_of(account),
@@ -740,21 +832,27 @@ impl Billing {
             "capped": s.capped,
             "subscribed": a.stripe_subscription.is_some(),
             "past_due_since": a.past_due_since,
-            "on_free_limits": self.past_due_over(&a, now),
-            "big_vms": a.big_vms,
+            "on_free_limits": t.internal.is_none() && self.past_due_over(&a, now),
+            "big_vms": a.big_vms || t.internal.is_some(),
             "custom": a.price_nanos.is_some() || a.included_nanos.is_some() || a.quotas.is_some(),
+            "internal": t.internal.map(Internal::as_str),
+            "internal_mark": a.internal,
         }))
     }
 
     /// Every account (the operator's).
     pub fn list(&self) -> Result<Value> {
         let all = self.db.read(store::accounts)?;
-        Ok(Value::Array(all.iter().map(|a| json!({ "account": a.id, "kind": kind_of(&a.id), "plan": a.plan, "subscribed": a.stripe_subscription.is_some(), "past_due_since": a.past_due_since, "suspended": a.suspended })).collect()))
+        Ok(Value::Array(all.iter().map(|a| {
+            let internal = self.internal(a);
+            json!({ "account": a.id, "kind": kind_of(&a.id), "plan": if internal.is_some() { "internal" } else { a.plan.as_str() }, "subscribed": a.stripe_subscription.is_some(), "past_due_since": a.past_due_since, "suspended": a.suspended, "internal": internal.map(Internal::as_str) })
+        }).collect()))
     }
 
     /// The monthly overage cap past the included usage: an amount, or `None` for the plan's
     /// default (twice its price). `free` has none: it stops at its included usage.
     pub async fn set_cap(&self, account: &str, cap: Option<Nanos>) -> Result<Value> {
+        self.not_internal(account, "has no spend cap")?;
         let now = self.now();
         let plans = &self.cfg.plans;
         self.db.write(|c| {
@@ -794,6 +892,7 @@ impl Billing {
                 "quotas",
                 "cap_usd",
                 "big_vms",
+                "internal",
             ]
             .contains(&k.as_str())
             {
@@ -811,6 +910,11 @@ impl Billing {
         };
         let plan = match o.get("plan") {
             None => None,
+            Some(Value::String(p)) if self.cfg.plans.get(p).is_some_and(|p| p.internal) => {
+                return Err(Error::BadRequest(format!(
+                    "{p} is roll's own and follows who the account is: mark it with \"internal\": true"
+                )));
+            }
             Some(Value::String(p)) if self.cfg.plans.get(p).is_some() => Some(p.clone()),
             Some(v) => {
                 return Err(Error::BadRequest(format!(
@@ -819,6 +923,7 @@ impl Billing {
                         .plans
                         .0
                         .iter()
+                        .filter(|p| !p.internal)
                         .map(|p| p.id.as_str())
                         .collect::<Vec<_>>()
                         .join(", ")
@@ -847,6 +952,18 @@ impl Billing {
             None => None,
             Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err(Error::BadRequest("big_vms is true or false".into())),
+        };
+        // roll's own, by the operator's say: on, off (billed like a customer's, an admin's too),
+        // or `null` back to who the account is.
+        let internal = match o.get("internal") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(Value::Bool(b)) => Some(Some(*b)),
+            Some(_) => {
+                return Err(Error::BadRequest(
+                    "internal is true, false or null (who the account is)".into(),
+                ));
+            }
         };
         let now = self.now();
         self.db.write(|c| {
@@ -881,14 +998,33 @@ impl Billing {
                     code_sql::params![b as i64, account],
                 )?;
             }
+            if let Some(i) = internal {
+                c.execute(
+                    "UPDATE billing_accounts SET internal = ? WHERE id = ?",
+                    code_sql::params![i.map(i64::from), account],
+                )?;
+            }
             c.execute(
                 "UPDATE billing_accounts SET updated_at = ? WHERE id = ?",
                 code_sql::params![now, account],
             )?;
             Ok::<_, Error>(())
         })?;
+        if let Some(i) = internal {
+            tracing::info!(account, internal = ?i, "billing: the operator set whether an account is roll's own");
+        }
         self.sync_account(account, false).await;
         self.summary(account)
+    }
+
+    /// roll's own account is never charged: nothing to buy, no cap to set.
+    fn not_internal(&self, account: &str, what: &str) -> Result<()> {
+        match self.terms_of(account)?.internal {
+            Some(_) => Err(Error::Conflict(format!(
+                "{account} is roll's own (internal): it's free and never charged, so it {what}"
+            ))),
+            None => Ok(()),
+        }
     }
 
     fn customer(&self, account: &str) -> Result<Option<store::AccountRow>> {
@@ -930,6 +1066,7 @@ impl Billing {
 
     /// A Stripe Checkout session for a paid plan's subscription: its URL.
     pub async fn checkout(&self, account: &str, plan: &str, page: &str) -> Result<Value> {
+        self.not_internal(account, "has no plan to buy")?;
         let p = self
             .cfg
             .plans
@@ -974,6 +1111,14 @@ impl Billing {
 
     /// A Stripe billing portal session (payment methods, invoices, plan changes): its URL.
     pub async fn portal(&self, account: &str, page: &str) -> Result<Value> {
+        // roll's own opens the portal only for a customer it had before (to cancel what it paid).
+        if self
+            .customer(account)?
+            .and_then(|a| a.stripe_customer)
+            .is_none()
+        {
+            self.not_internal(account, "has nothing to pay")?;
+        }
         let customer = self.customer_for(account).await?;
         let url = self
             .cfg
@@ -1065,9 +1210,10 @@ impl Billing {
     }
 }
 
-/// The overage charged, in whole cents: none on a plan that stops at its included usage.
+/// The overage charged, in whole cents: none on a plan that stops at its included usage, nor on
+/// roll's own.
 fn due_cents(t: &Terms, overage: Nanos) -> i64 {
-    if t.plan.cap == CapDefault::Included {
+    if t.plan.cap == CapDefault::Included || t.internal.is_some() {
         0
     } else {
         to_cents(overage)
