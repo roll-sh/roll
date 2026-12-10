@@ -380,6 +380,9 @@ pub struct Lookup {
     fetched: AtomicU64,
     index: u32,
     table: u32,
+    /// The inner scan is index-only: its entries past the model are no heap fetches while
+    /// the table's visibility map since a VACUUM has every page (`flush`).
+    index_only: bool,
     /// Keep looked-up keys' rows (the table is small: modelled).
     cache: bool,
     /// A unique index's every key column equated: its one visible entry read without a
@@ -589,6 +592,7 @@ impl Lookup {
             fetched: AtomicU64::new(0),
             index: ix.oid,
             table: s.table.oid,
+            index_only: matches!(s.access, Access::Index { only: true, .. }),
             cache: modelled,
             unique: (ix.unique || ix.primary) && b.eq.len() == ix.columns.len(),
         }))
@@ -1993,10 +1997,13 @@ impl Lookup {
         }
         if fetched > 0 {
             super::pgstat::count_returned(ctx, self.index, fetched);
-            super::pgstat::count_fetched(ctx, self.index, fetched);
+            // (An index-only scan of a table past the model: none, as the serial scan's
+            // `ios_heap_fetch` counts them, while its map since a VACUUM is all-visible.)
+            if !(self.index_only && super::sizing::estimated_all_visible(self.table, &ctx.sess.db)) {
+                super::pgstat::count_fetched(ctx, self.index, fetched);
+            }
             super::pgstat::count_blocks(ctx, self.index, fetched);
         }
-        let _ = self.table;
     }
 }
 

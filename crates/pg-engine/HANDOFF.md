@@ -10660,7 +10660,8 @@ updates past the model changed, kept across a clean restart" has the runs.
   - So did the scan's tail (`19320,19390,…` against `16800,17150,…`).
   - Without a restart roll matched 18.6 exactly.
 - **EXPLAIN's `Heap Fetches` after VACUUM, and `idx_tup_fetch`, still differ** (1,999 against 0).
-  That's the next item, not this one.
+  That's the next item, not this one. (Since then: 0 after a VACUUM until the table is written,
+  "Tables past the model: an index-only scan after a VACUUM fetches nothing".)
 
 **What changed (1): the record kept across a clean close** (`estpages::encode` / `decode`,
 `kept::persist` / `kept::open`).
@@ -10728,12 +10729,87 @@ Verification:
 - a second UPDATE's versions are placed in key order;
 - the page record's 16,384 pages are short of a big table's pages;
 - SSI's page and index predicate locks past the model;
-- `Heap Fetches` / `idx_tup_fetch` after VACUUM, which is next.
+- `Heap Fetches` / `idx_tup_fetch` after VACUUM, which is next. (Since then: done until the
+  table is written, the next section.)
 
 **Lines replaced** (for the push guard):
 - in `exec/sizing.rs`, `same`'s fallback and its comment (2026-10-20, 2026-11-04);
 - in `exec/sizing/estpages.rs`, its "In memory only" doc line (agent 331's, 2026-11-26);
 - HANDOFF's stale lines, which get notes appended.
+
+## Tables past the model: an index-only scan after a VACUUM fetches nothing (agent 351)
+
+`cand/a351-42c`: one code commit and this section, on origin's `7f4085a617`. BENCH "An
+index-only scan past the model after a VACUUM" has the runs. (cand/a351-42, on `c89ab1e66b`,
+failed the new test in a train with cand/a352-25: its `ios_location` decides an entry-made row's
+fetch itself, so the scan never asked `ios_heap_fetch`, and the second scan's 1,999 entries
+counted as fetches. 352 sent the lines below. cand/a351-42b then failed
+`parallel_scan::parallel_lookups_match_serial`: its anti join's inner index-only scan of big2_k,
+run as the workers' index lookups (`Lookup`), counted every entry found as a fetch past the model,
+1,999 more than the serial scan once a VACUUM set the flag.)
+
+**The difference.** PostgreSQL 18.6 reads the visibility map. A lazy VACUUM sets every page
+all-visible, so an index-only scan then shows `Heap Fetches: 0` and `idx_tup_fetch` doesn't move.
+`heap_insert`, `heap_update` and `heap_delete` clear the bit of the page they write. Past the model
+(≈400,000 versions) roll knows no page's rows: `row_locations` is None for an estimated table, so
+every entry counted as a fetch, after a VACUUM too. The probe (`~/.cache/a351/probes/hfprobe.sh`,
+20,000 rows, limit 5,000, `id < 2000`) showed 1,999 against 18.6's 0.
+
+**What changed** (`exec/sizing.rs`, `exec/scan.rs`):
+- `EstHeap::vm`: every page is all-visible as the map past the model has it.
+  - VACUUM's estimated branch sets it, as its `relallvisible` already counts every page.
+  - Any write clears it: `add_in` and `placed` (inserts and updates), and `deleted` /
+    `deleted_rows` through `vm_deleted`. Which page was written isn't known there, so the whole
+    flag goes.
+- The index-only fetch decisions (`ios_heap_fetch`, the `if self.ios` count, and
+  `ios_location`, cand/a352-25's for rows made from entries) take an entry as no fetch when
+  `estimated_all_visible` says so; otherwise every entry is a fetch, as before. A modelled
+  heap's unplaced row stays a fetch, and each entry still costs one lookup. The workers' index
+  lookups standing for an index-only scan (`Lookup::flush`, `index_only`) and a parallel scan's
+  count of the rows its workers read (`count_read`) ask the same, once a flush or a batch.
+  (`parallel_lookups_match_serial` compares the lookups' counts; the new test's forced parallel
+  `count(*)` checks `count_read`'s.)
+- `Models::vm_maybe`, a bit per group of oids set for good by `note_vm`, lets a table no VACUUM
+  has set skip the lock in deletes and index-only scans.
+- In memory only: after a restart every entry is a fetch again, as before.
+- A first design kept the map page by page from the rows' places. It can't work: `rowid_tid` is
+  None for rows whose TIDs are stored, so it was dropped for the one flag.
+
+**Cost.** The flag is one byte store in `add_in` and in `placed` (objdump of both builds: one
+`movb` each, the rest padding and one register move). TPC-B-like at 32 clients reads level over 12
+runs: b39 264,718 against 265,031 for the builds with the flag, each arm spreading about 5k. The
+first eight runs (n76, which wrapped `add_in`) read +2.3k; the wrapper was inlined anyway (n76's and
+n77's `add_in` are both 0x541 bytes), and n77's pair reads -3.6k
+(-1.1k against b39's one run without an extra compaction). The LBR profiles put the
+difference in `rowid_tid` and `est_entries`, which this doesn't change, at the spread of functions
+nothing touched.
+
+**Test** (PostgreSQL 18.6): `big_tables::index_only_scan_after_vacuum_fetches_nothing`: a
+20,000-row table past a 5,000-version model; after VACUUM, EXPLAIN ANALYZE shows `Heap Fetches: 0`
+and `idx_tup_fetch` doesn't move over a second scan, nor over a forced parallel index-only
+`count(*)`; after an UPDATE it isn't 0. Mutants fail it: VACUUM not setting the flag, a write not
+clearing it, `count_read` not asking it; and one in `Lookup::flush` fails
+`parallel_scan::parallel_lookups_match_serial`.
+
+**Left:**
+- after a write, every entry is a fetch: 1,998 where 18.6 fetches 131, only the entries on the
+  pages written. That needs the page of each entry, which past the model is known only for rows
+  placed since the last restart;
+- the flag isn't kept across a restart: a kept record could hold it (with item (B), the pages
+  record kept with every commit);
+- `idx_tup_fetch` counts the UPDATE's and DELETE's own index lookups (+1 each: 2,000 against
+  1,998 after the probe's writes); 18.6 counts only the index-only scans' fetches (131). Origin
+  does the same (3,999), so this change doesn't cause it; not traced.
+
+**Lines replaced** (for the push guard):
+- in `exec/scan.rs`, the two fetch tests: three lines of agent 352's (cand/a352-14,
+  `1c1a8c072c`, 2026-12-05) and seven from 2026-10-31 (`7c1f72b305`); and `ios_location`'s
+  match and a doc line, five lines of agent 352's (cand/a352-25, `680a409bc3`, 2026-12-09),
+  with 352's OK; and `count_read`'s fetch test and its comment, two lines from `ce34c0a85e`
+  (2026-12-05, the aggregate-only parallel index-only scan);
+- in `exec/lookup.rs`, `flush`'s fetch count and the `let _ = self.table;` under it, two lines from
+  `8738418113` (2026-10-27);
+- HANDOFF: two lines of mine from cand/a351-41b (`c89ab1e66b`), which get notes appended.
 
 ## The flush thread: fewer compactions by letting L0's merge go further, probed and dropped (agent 351)
 
