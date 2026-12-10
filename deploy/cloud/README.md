@@ -64,6 +64,15 @@
   until set. The fleet rolled onto `roll-cloud:480` with no canary, 3/3 healthy, every alarm OK.
   With the new alarm the preflight turns zone rebalancing back on (#1815), and deploys no longer
   wait out instances without a node or settle the canary first.
+- **Swaps failed on a node still starting** (2026-12-10, bd29e8400 and 6b39ac01d, issue #2266):
+  after b1d81992d's swap let scaling go (01:35 UTC), the service scaled out, and its new task was
+  still PROVISIONING (no instance yet) when the next deploys began their swaps (01:44, 01:46).
+  Listing the fleet's nodes passed that task's missing instance as `null` to
+  DescribeContainerInstances ("instanceId length should be one of [32,36]"), so the swap found "no
+  running nodes" and so did its rollback; every alarm stayed OK and the fleet kept serving
+  b1d81992d. Now the node list leaves out a task without an instance, and a deploy waits before
+  it starts until the service runs as many nodes as it wants (a scale-out finishing first, within
+  `ALARM_WAIT`), since a swap holds scaling and counts the nodes until its watch ends (#PR_NUMBER).
 - **Later:** roll apps on the fleet needs stack resources of its own (docs/apps/README.md, "On the
   fleet").
 - **Builds took 29 minutes whatever changed** (2026-12-09, 4b5ed8475): roll's other crates 7
