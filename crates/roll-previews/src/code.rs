@@ -330,7 +330,14 @@ impl CodeSource {
                             retried: f.retried.as_ref().map(crate::flows::FlowFailure::said),
                             steady_on_main: f.steady_on_main,
                             kept_from: f.kept_from.clone(),
+                            sign_in: f.sign_in.clone(),
+                            quarantined: f.quarantined.map(|q| [q.flaky, q.runs]),
                         })
+                        .collect(),
+                    engines_missed: v
+                        .engines_missed
+                        .iter()
+                        .map(|m| code_control::model::PreviewEngineMissed { engine: m.engine.clone(), why: serde_json::to_value(m.why).ok().and_then(|w| w.as_str().map(str::to_string)).unwrap_or_default() })
                         .collect(),
                 }),
                 page_a11y: p.page_a11y.as_ref().map(|a| code_control::model::PreviewPageA11y {

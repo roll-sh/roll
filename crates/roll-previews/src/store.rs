@@ -1708,17 +1708,20 @@ impl Store {
                 _ => {}
             }
         }
-        if let Some(login) = &mut s.github.login {
-            let aad = aad(crate::settings::GITHUB_LOGIN_SCOPE, "steps");
+        // The app's sign-in for the first service (`github.login`), and each service's for its
+        // flows (`github.logins`), each bound to its own name.
+        let logins = s.github.login.iter_mut().map(|l| (crate::settings::GITHUB_LOGIN_SCOPE.to_string(), l)).chain(s.github.logins.iter_mut().map(|(svc, l)| (crate::settings::logins_scope(svc), l)));
+        for (scope, login) in logins {
+            let aad = aad(&scope, "steps");
             match (open, login.steps.sealed(), self.sealer.get()) {
                 (true, Some(sealed), Some(sealer)) => {
                     let opened = sealer.open(&aad, sealed).and_then(|json| crate::settings::LoginSteps::from_json(&json));
-                    login.steps = opened.ok_or_else(|| Error::Internal(format!("{project}'s github.login doesn't open with this ROLL_SECRET_KEY")))?;
+                    login.steps = opened.ok_or_else(|| Error::Internal(format!("{project}'s {scope} doesn't open with this ROLL_SECRET_KEY")))?;
                 }
-                (true, Some(_), None) => return Err(Error::Internal(format!("{project}'s github.login is sealed with ROLL_SECRET_KEY, which this node doesn't have"))),
+                (true, Some(_), None) => return Err(Error::Internal(format!("{project}'s {scope} is sealed with ROLL_SECRET_KEY, which this node doesn't have"))),
                 (false, None, Some(sealer)) if !login.steps.literals().is_empty() => login.steps = crate::settings::LoginSteps::at_rest(sealer.seal(&aad, &login.steps.json())),
                 (false, None, None) if !login.steps.literals().is_empty() => {
-                    return Err(Error::BadRequest("github.login: steps: a typed value is kept sealed with ROLL_SECRET_KEY, which this node doesn't have: set it, or name the value as a variable of the preview's ($NAME)".into()));
+                    return Err(Error::BadRequest(format!("{scope}: steps: a typed value is kept sealed with ROLL_SECRET_KEY, which this node doesn't have: set it, or name the value as a variable of the preview's ($NAME)")));
                 }
                 _ => {}
             }
@@ -3316,6 +3319,7 @@ impl Store {
                 step: report.step,
                 step_at: report.step_at,
                 retried: report.retried,
+                signin: report.signin,
                 step_ms: report.step_ms,
                 play: report.play,
                 play_error: report.play_error,
@@ -3471,18 +3475,30 @@ impl Store {
         // A flow that failed where main's same steps didn't: its checkpoint is under review for
         // that, whatever its picture (a failure on main too is main's, and holds nothing).
         let mut flows = crate::flows::results(pages);
-        // A flake here where main's runs of the same steps never were: said (never held).
-        if flows.iter().any(|f| f.state == crate::flows::FlowState::Flaky) {
+        if !flows.is_empty() {
+            use crate::flows::FlowState;
             let kept = self.flows(&r.project_id)?;
-            // Main's history is its Chromium runs': another engine's flake is only said flaky.
-            for f in flows.iter_mut().filter(|f| f.state == crate::flows::FlowState::Flaky && f.engine.is_none()) {
-                let main = kept.iter().find(|k| k.name == f.name).and_then(|k| k.last_run.as_ref()).map(|l| l.recent.as_slice()).unwrap_or_default();
-                if main.len() >= crate::flows::STEADY_RUNS && !main.contains(&crate::flows::FlowState::Flaky) {
+            let first = self.services(&r.id)?.into_iter().next().map(|s| s.name);
+            for f in flows.iter_mut() {
+                let flow = kept.iter().find(|k| k.name == f.name);
+                // Main's runs of its current steps in its engine, each engine's its own.
+                let main = flow.and_then(|k| k.last_run.as_ref().filter(|l| l.version == 0 || l.version == k.version)).map(|l| l.main_recent(f.engine.as_deref())).unwrap_or_default();
+                // A flake here where main's runs of the same steps never were: said (never held).
+                if f.state == FlowState::Flaky && main.len() >= crate::flows::STEADY_RUNS && !main.contains(&FlowState::Flaky) {
                     f.steady_on_main = Some(main.len() as u32);
                 }
+                // Flaky on main often enough lately: it runs and reports, and holds nothing.
+                f.quarantined = crate::flows::quarantine(main);
+                if f.state == FlowState::NeedsSignIn {
+                    f.sign_in = flow.and_then(|k| k.from.service.clone()).or_else(|| first.clone());
+                }
             }
+            // A flow in quarantine in an engine never holds the change there: none of its
+            // checkpoints are under review, whatever their pictures.
+            let quarantined: Vec<(&str, Option<&str>)> = flows.iter().filter(|f| f.quarantined.is_some()).map(|f| (f.name.as_str(), f.engine.as_deref())).collect();
+            reviews.retain(|p| !crate::flows::flow_key(&p.path).is_some_and(|k| quarantined.contains(&(k.name, k.engine))));
         }
-        for f in flows.iter().filter(|f| f.state == crate::flows::FlowState::Failed) {
+        for f in flows.iter().filter(|f| f.state == crate::flows::FlowState::Failed && f.quarantined.is_none()) {
             let Some(path) = &f.page else { continue };
             match reviews.iter_mut().find(|p| p.path == *path) {
                 Some(p) => p.failed = f.failed.clone(),
@@ -3518,7 +3534,12 @@ impl Store {
             None => (last.and_then(|p| p.by.clone()), last.and_then(|p| p.at)),
         };
         let reason = refused.map(|r| r.reason);
-        Ok(Some(crate::VisualReview { state, branch: base.branch.clone(), percent, by, at, required: rule == crate::settings::VisualReviewRule::Required, head: shot.unwrap_or_default(), pages: reviews, untaken, reason, flows }))
+        // The other engines that didn't replay the flows at this head, and why: said, never held.
+        let engines_missed = match self.runtime_fact::<crate::FlowsMissed>(&r.id, crate::FLOWS_MISSED)? {
+            Some(m) if shot.as_deref() == Some(m.head.as_str()) => m.missed,
+            _ => Vec::new(),
+        };
+        Ok(Some(crate::VisualReview { state, branch: base.branch.clone(), percent, by, at, required: rule == crate::settings::VisualReviewRule::Required, head: shot.unwrap_or_default(), pages: reviews, untaken, reason, flows, engines_missed }))
     }
 
     /// Another page's screenshot (`previous`: the one before it).
@@ -4246,7 +4267,8 @@ impl Store {
             if steps.is_some() {
                 let last: Option<String> = c.query_row("SELECT last_run FROM flows WHERE project_id = ? AND id = ?", [project, id], |r| r.get(0)).optional()?.flatten();
                 if let Some(mut run) = last.and_then(|l| serde_json::from_str::<crate::flows::LastRun>(&l).ok()) {
-                    (run.recent, run.recent_changes) = (Vec::new(), Vec::new());
+                    (run.recent, run.recent_changes, run.engine_recent) = (Vec::new(), Vec::new(), Vec::new());
+                    run.version = at + 1;
                     c.execute("UPDATE flows SET last_run = ? WHERE project_id = ? AND id = ?", params![json_of(&run)?, project, id])?;
                 }
             }
@@ -4276,21 +4298,44 @@ impl Store {
         })?)
     }
 
-    /// A flow's latest run, by its name (one deleted meanwhile records nothing), its outcome added
-    /// to the last [`crate::flows::RECENT_RUNS`] its runs before kept on main's previews (`main`:
-    /// `recent`) or on the others (`recent_changes`), since its steps last changed: how often
-    /// it's flaky.
+    /// A flow's latest run, by its name (one deleted meanwhile records nothing), its outcome in
+    /// each engine added to the last [`crate::flows::RECENT_RUNS`] its runs there before kept on
+    /// main's previews (`main`: `recent`) or on the others (`recent_changes`), of the flow's
+    /// version: how often it's flaky, engine by engine. A run of another version's steps (`run.version`,
+    /// one that ended after an edit) counts toward none of them.
     pub fn set_flow_run(&self, project: &str, name: &str, run: &crate::flows::LastRun, main: bool) -> Result<()> {
+        use crate::flows::{EngineRecent, FlowState, RECENT_RUNS};
         self.db.write(|c| {
-            let before: Option<String> = c.query_row("SELECT last_run FROM flows WHERE project_id = ? AND name = ?", params![project, name], |r| r.get(0)).optional()?.flatten();
+            let Some((before, version)) = c.query_row("SELECT last_run, version FROM flows WHERE project_id = ? AND name = ?", params![project, name], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))).optional()? else {
+                return Ok(());
+            };
             let mut run = run.clone();
-            let before = before.and_then(|b| serde_json::from_str::<crate::flows::LastRun>(&b).ok());
-            (run.recent, run.recent_changes) = before.map(|b| (b.recent, b.recent_changes)).unwrap_or_default();
-            let outcome = run.outcome();
-            let recent = if main { &mut run.recent } else { &mut run.recent_changes };
-            recent.push(outcome);
-            let over = recent.len().saturating_sub(crate::flows::RECENT_RUNS);
-            recent.drain(..over);
+            let ours = run.version == 0 || run.version == version;
+            // Kept before versions were (0), or of this version: the history goes on.
+            let before = before.and_then(|b| serde_json::from_str::<crate::flows::LastRun>(&b).ok()).filter(|b| b.version == 0 || b.version == version);
+            (run.recent, run.recent_changes, run.engine_recent) = before.map(|b| (b.recent, b.recent_changes, b.engine_recent)).unwrap_or_default();
+            run.version = version;
+            let push = |recent: &mut Vec<FlowState>, outcome: FlowState| {
+                recent.push(outcome);
+                let over = recent.len().saturating_sub(RECENT_RUNS);
+                recent.drain(..over);
+            };
+            if ours {
+                let outcome = run.outcome();
+                push(if main { &mut run.recent } else { &mut run.recent_changes }, outcome);
+                for e in run.engines.iter().map(|e| e.engine.clone()).collect::<Vec<_>>() {
+                    let outcome = run.outcome_in(Some(&e));
+                    let at = match run.engine_recent.iter().position(|x| x.engine == e) {
+                        Some(i) => i,
+                        None => {
+                            run.engine_recent.push(EngineRecent { engine: e.clone(), ..Default::default() });
+                            run.engine_recent.len() - 1
+                        }
+                    };
+                    let h = &mut run.engine_recent[at];
+                    push(if main { &mut h.recent } else { &mut h.recent_changes }, outcome);
+                }
+            }
             let json = json_of(&run)?;
             Ok::<_, Error>(c.execute("UPDATE flows SET last_run = ? WHERE project_id = ? AND name = ?", params![json, project, name]).map(drop)?)
         })
