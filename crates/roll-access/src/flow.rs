@@ -38,20 +38,75 @@ impl FlowGuard {
 
 /// What a read marks its grant with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mark {
+pub enum Mark<'a> {
     /// Text from outside roll: an outside record (a stranger's issue, a fork's change, a site's
     /// form), or anything an upstream MCP server answered.
     Untrusted,
-    /// Data that isn't public: a product's data, a revealed value, a private upstream's read.
-    Private,
+    /// Data that isn't public: a product's data, a revealed value, a private upstream's answer.
+    /// It names where the data came from ([`ROLL`], or an upstream's id): see [`Sources`].
+    Private(&'a str),
 }
 
-impl Mark {
+impl Mark<'_> {
     pub fn as_str(self) -> &'static str {
         match self {
             Mark::Untrusted => "untrusted",
-            Mark::Private => "private",
+            Mark::Private(_) => "private",
         }
+    }
+}
+
+/// The source of private data read from roll's own products (anything that isn't an upstream).
+pub const ROLL: &str = "roll";
+
+/// The most sources a private mark names. Past them every upstream call counts as data going out
+/// ([`Sources::over`]): a token that read from that many places isn't one whose data a read of one
+/// upstream can be shown to stay with, and the column stays small.
+pub const MAX_SOURCES: usize = 16;
+
+/// Where a grant's private data came from in the window: each source ([`ROLL`], or an upstream
+/// MCP server's id) and when it last set the mark. A call to an upstream's `read`-pinned tool sends
+/// the upstream its arguments, so it counts as data going out unless every live source is that
+/// upstream itself (what it reads there came from there). The grant's `private_from` column, JSON.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sources {
+    #[serde(default)]
+    pub from: Vec<(String, i64)>,
+    /// When a source past [`MAX_SOURCES`] set the mark last: until its window ends, no upstream
+    /// is the only source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over: Option<i64>,
+}
+
+impl Sources {
+    /// `source` set the mark at `now`. Sources whose window ended are dropped first.
+    pub fn add(&mut self, source: &str, now: i64) {
+        self.from.retain(|(_, at)| now - at < WINDOW_MS);
+        if self.over.is_some_and(|at| now - at >= WINDOW_MS) {
+            self.over = None;
+        }
+        match self.from.iter().position(|(s, _)| s == source) {
+            Some(i) => self.from[i].1 = now,
+            None if self.from.len() < MAX_SOURCES => self.from.push((source.to_string(), now)),
+            None => self.over = Some(now),
+        }
+    }
+
+    /// Whether every source within the window is `upstream`: at least one is, none is past the
+    /// cap, and none is another. A grant whose sources weren't kept (a mark from before them) has
+    /// none, so it's never true for one.
+    pub fn only(&self, upstream: &str, now: i64) -> bool {
+        let mut live = self.from.iter().filter(|(_, at)| now - at < WINDOW_MS).peekable();
+        live.peek().is_some() && self.over.is_none_or(|at| now - at >= WINDOW_MS) && live.all(|(s, _)| s == upstream)
+    }
+
+    /// The column's value, and one read back (anything unreadable is no sources: never "only").
+    pub fn to_column(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    pub fn from_column(s: Option<&str>) -> Sources {
+        s.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default()
     }
 }
 
@@ -60,6 +115,8 @@ impl Mark {
 pub struct Taint {
     pub untrusted: Option<(i64, String)>,
     pub private: Option<(i64, String)>,
+    /// Where the private data came from.
+    pub from: Sources,
 }
 
 impl Taint {
@@ -81,3 +138,36 @@ pub fn why(untrusted: &str, private: &str, call: &str) -> String {
 pub const REFUSED: &str = "flow_guard";
 /// The audit row's decision of a call the guard asked about.
 pub const ASKED: &str = "ask (flow guard)";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sources_name_one_upstream_only_until_another_or_the_cap() {
+        let now = 10 * WINDOW_MS;
+        let mut s = Sources::default();
+        assert!(!s.only("mcpu_1", now), "no sources");
+        s.add("mcpu_1", now - WINDOW_MS);
+        assert!(!s.only("mcpu_1", now), "its window ended");
+        s.add("mcpu_1", now);
+        assert!(s.only("mcpu_1", now) && !s.only("mcpu_2", now));
+        s.add(ROLL, now);
+        assert!(!s.only("mcpu_1", now), "roll's data too");
+
+        let mut s = Sources::default();
+        for i in 0..=MAX_SOURCES {
+            s.add(&format!("mcpu_{i}"), now);
+        }
+        assert_eq!((s.from.len(), s.over), (MAX_SOURCES, Some(now)));
+        let mut one = s.clone();
+        one.from.truncate(1);
+        assert!(!one.only("mcpu_0", now), "past the cap, no upstream is the only source");
+        assert_eq!(Sources::from_column(Some(&s.to_column())), s);
+        assert_eq!(Sources::from_column(Some("not json")), Sources::default());
+        // Once their window ends, one upstream can be the only source again.
+        s.add("mcpu_0", now + WINDOW_MS);
+        assert_eq!((s.from.len(), s.over), (1, None));
+        assert!(s.only("mcpu_0", now + WINDOW_MS));
+    }
+}

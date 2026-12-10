@@ -2513,17 +2513,32 @@ impl Access {
 
     /// A grant read something the flow guard weighs (crate::flow): its mark, written at once the
     /// first time and then at most once a minute per node ([`store::Store::touch_due`]), so the
-    /// next call sees it and a busy agent costs a write a minute. A mark's hour may end that much
-    /// early. A failed write is logged: the call it follows has answered already.
-    pub async fn mark(self: &Arc<Self>, grant_id: &str, mark: flow::Mark, what: &str) {
-        if !self.store.touch_due(&format!("flow:{}:{grant_id}", mark.as_str())) {
+    /// next call sees it and a busy agent costs a write a minute. A private mark is throttled per
+    /// source, so a source the grant hasn't read from in the last minute is always written. A
+    /// mark's hour may end that much early. A failed write is logged: the call it follows has
+    /// answered already.
+    pub async fn mark(self: &Arc<Self>, grant_id: &str, mark: flow::Mark<'_>, what: &str) {
+        let key = match mark {
+            flow::Mark::Untrusted => format!("flow:untrusted:{grant_id}"),
+            flow::Mark::Private(source) => format!("flow:private:{grant_id}:{source}"),
+        };
+        if !self.store.touch_due(&key) {
             return;
         }
-        let (a, g, w) = (self.clone(), grant_id.to_string(), what.to_string());
-        match tokio::task::spawn_blocking(move || a.store.mark(&g, mark, &w)).await {
+        let (a, g, w, m) = (self.clone(), grant_id.to_string(), what.to_string(), mark.as_str());
+        let source = match mark {
+            flow::Mark::Private(s) => Some(s.to_string()),
+            flow::Mark::Untrusted => None,
+        };
+        let r = tokio::task::spawn_blocking(move || {
+            let mark = source.as_deref().map_or(flow::Mark::Untrusted, flow::Mark::Private);
+            a.store.mark(&g, mark, &w)
+        })
+        .await;
+        match r {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!(error = %e, grant = %grant_id, "writing a flow mark"),
-            Err(e) => tracing::warn!(error = %e, grant = %grant_id, "writing a flow mark"),
+            Ok(Err(e)) => tracing::warn!(error = %e, grant = %grant_id, mark = m, "writing a flow mark"),
+            Err(e) => tracing::warn!(error = %e, grant = %grant_id, mark = m, "writing a flow mark"),
         }
     }
 

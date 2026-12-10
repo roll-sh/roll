@@ -1896,10 +1896,12 @@ async fn a_person_signed_in_through_their_organisation_calls_an_upstream_without
 }
 
 /// The flow guard (docs/mcp.md, "Flow guard"): a token that read an upstream's answer (text from
-/// outside roll) and private data (a read of an upstream roll signs in to) asks a person before an
-/// agent's call that sends data out (an upstream tool that isn't pinned `read`). Outside text
-/// alone doesn't; a person's yes lets that destination through for the hour; the policy refuses
-/// such calls instead, or turns the guard off.
+/// outside roll) and private data (any answer of an upstream roll signs in to, whatever its tool
+/// was pinned as) asks a person before an agent's call that sends data out: an upstream tool that
+/// isn't pinned `read`, or one that is when the private data came from anywhere but that upstream
+/// (its arguments go there), or from more places than the mark keeps. Outside text alone doesn't; a
+/// person's yes lets that destination through for the hour; the policy refuses such calls instead,
+/// or turns the guard off.
 #[tokio::test]
 async fn the_flow_guard_asks_before_a_marked_token_sends_data_out() {
     let fake: Fake = Default::default();
@@ -1940,12 +1942,64 @@ async fn the_flow_guard_asks_before_a_marked_token_sends_data_out() {
     assert_eq!(call("public__create_issue", None).await["isError"], false, "the destination passes for the hour");
     assert_eq!(call("tracker__create_issue", None).await["structuredContent"]["status"], "approval_pending");
 
+    // A read-only tool sends its upstream its arguments. Fresh tokens, so each starts unmarked.
+    let rules = json!([{ "product": "mcp", "resources": "*", "actions": { "read": "allow", "write": "allow" } }]);
+    let (dd, rules) = (&d, &rules);
+    let fresh = move || async move {
+        let (s, made) = dd.http(OPERATOR, Method::POST, "/v1/access/tokens", Some(json!({ "name": "agent", "rules": rules }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{made}");
+        (made["token"].as_str().unwrap().to_string(), made["id"].as_str().unwrap().to_string())
+    };
+    let asks = move |token: String, tool: &'static str| async move {
+        let out = dd.rpc(&token, "/v1/mcp", "tools/call", json!({ "name": tool, "arguments": { "q": "the rows" } })).await;
+        match out["structuredContent"]["status"].as_str() {
+            Some("approval_pending") => true,
+            _ if out["isError"] == false => false,
+            _ => panic!("{tool}: {out}"),
+        }
+    };
+    // Private data from the tracker alone: its own reads stay with it; another upstream's asks.
+    let (t, _) = fresh().await;
+    assert!(!asks(t.clone(), "tracker__search").await);
+    assert!(!asks(t.clone(), "tracker__search").await, "the tracker's data back to the tracker");
+    assert!(asks(t.clone(), "public__search").await, "the tracker's data to another upstream's read");
+    // roll's own data (as `postgres_query` marks it) to an upstream's read asks, whichever.
+    let (t, id) = fresh().await;
+    assert!(!asks(t.clone(), "public__search").await, "outside text alone");
+    d.access.mark(&id, roll_access::flow::Mark::Private(roll_access::flow::ROLL), "postgres_query").await;
+    assert!(asks(t.clone(), "public__search").await && asks(t.clone(), "tracker__search").await);
+    // A tool pinned as a write (its server left out `readOnlyHint`) answers private data too.
+    let (t, _) = fresh().await;
+    assert!(!asks(t.clone(), "tracker__create_issue").await);
+    assert!(asks(t.clone(), "public__search").await, "the write's answer marked the token private");
+    // Past the sources a mark keeps, every upstream call asks, the last one's own reads too.
+    let mut names = vec!["tracker".to_string()];
+    for i in 1..=roll_access::flow::MAX_SOURCES {
+        let name = format!("tracker{i}");
+        let (s, made) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": name, "url": format!("{base}/mcp"), "credential": { "value": UPSTREAM_KEY } }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{made}");
+        assert_eq!(d.http(OPERATOR, Method::POST, &format!("/v1/mcp/upstreams/{name}/review"), None).await.0, StatusCode::OK);
+        names.push(name);
+    }
+    // Read with the guard off: an asked call answers nothing, so it marks nothing.
+    let policy = |guard: &str| d.http(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "flow_guard": guard })));
+    assert_eq!(policy("off").await.0, StatusCode::OK);
+    let (t, id) = fresh().await;
+    for name in &names {
+        let tool: &'static str = format!("{name}__search").leak();
+        assert!(!asks(t.clone(), tool).await);
+    }
+    assert_eq!(policy("ask").await.0, StatusCode::OK);
+    let from = d.access.store.get(&id).unwrap().taint.from;
+    assert_eq!((from.from.len(), from.over.is_some()), (roll_access::flow::MAX_SOURCES, true), "{from:?}");
+    let last: &'static str = format!("{}__search", names.last().unwrap()).leak();
+    assert!(asks(t.clone(), last).await && asks(t.clone(), "tracker__search").await);
+
     // A guardrail's refusal wins over the guard's ask, whatever the token read.
     let (s, _) = d.http(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": [{ "product": "mcp", "actions": ["write"] }] }))).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(call("tracker__create_issue", None).await["structuredContent"]["code"], "policy_never");
     // The policy refuses such calls, or turns the guard off.
-    let policy = |guard: &str| d.http(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "flow_guard": guard })));
     assert_eq!(policy("refuse").await.0, StatusCode::OK);
     let refused = call("tracker__create_issue", None).await;
     assert_eq!((refused["isError"].as_bool(), refused["structuredContent"]["code"].as_str()), (Some(true), Some("flow_guard")), "{refused}");
