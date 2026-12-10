@@ -185,6 +185,34 @@ it("a control sized by a small padding is at least 24 px", () => {
   expect(found, "Give it a 24 px minimum: `min-h-6` (and `min-w-6` for an icon). A link is inline, so it needs `inline-flex items-center` too; a button centres its content itself.").toEqual([]);
 });
 
+// A label around labels names every control inside it after the whole field: previews' Firefox
+// and WebKit boxes were both "Flows in other browsers" to a screen reader (#2210). Several
+// controls are a group (a settings `Field`'s `group`: a div named by its heading).
+it("a label holds one control; several are a group, not a label around labels", () => {
+  const found: string[] = [];
+  for (const f of files) {
+    const s = ast(f);
+    const isLabel = (c: ts.Node) => (ts.isJsxElement(c) && c.openingElement.tagName.getText(s) === "label") || (ts.isJsxSelfClosingElement(c) && c.tagName.getText(s) === "label");
+    const holdsLabel = (n: ts.JsxElement) => {
+      let yes = false;
+      const visit = (c: ts.Node) => {
+        if (yes) return;
+        if (isLabel(c)) yes = true;
+        else ts.forEachChild(c, visit);
+      };
+      n.children.forEach(visit);
+      return yes;
+    };
+    walk(s, (n) => {
+      if (!ts.isJsxElement(n)) return;
+      const tag = n.openingElement.tagName.getText(s);
+      const group = n.openingElement.attributes.properties.some((a) => ts.isJsxAttribute(a) && a.name.getText(s) === "group");
+      if ((tag === "label" || (tag === "Field" && !group)) && holdsLabel(n)) found.push(`${f.rel}:${line(s, n)}`);
+    });
+  }
+  expect(found, "Make it a group: `<Field group …>` (a div with role=group named by its heading), or a `<fieldset>` with a `<legend>`, so each control keeps its own label's name.").toEqual([]);
+});
+
 it("hovers and selections use the foreground colour, which shows in light mode too", () => {
   const found = files.flatMap((f) => (f.src.match(/\bbg-white\/\[[^\]]+\]/g) ?? []).map((m) => `${f.rel}: ${m}`));
   expect(found, "`bg-white/[…]` is white on white in light mode: use `bg-fg/[…]` (the same alpha reads the same in dark).").toEqual([]);

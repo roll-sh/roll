@@ -204,7 +204,9 @@ function PromoteReview(p: { from: string; to: string; fromName: string; toName: 
     setBusy(true);
     setError(null);
     try {
-      const r = await api.promote(p.to, p.from, { path: p.path, keys: p.rows.map((x) => x.key), message: message || undefined });
+      // Exactly what was reviewed: a source key that moved since is a 409 to review again.
+      const expect = Object.fromEntries(p.rows.map((x) => [x.key, x.source_stamp]));
+      const r = await api.promote(p.to, p.from, { path: p.path, keys: p.rows.map((x) => x.key), message: message || undefined, expect });
       const text = r.request
         ? `Opened change request ${r.request.id} in ${p.toName} with ${r.request.items.length} ${r.request.items.length === 1 ? "key" : "keys"} (it needs ${r.request.approvals_needed} approval${r.request.approvals_needed === 1 ? "" : "s"})`
         : r.change

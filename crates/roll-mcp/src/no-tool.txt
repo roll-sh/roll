@@ -142,6 +142,7 @@ PATCH /v1/secrets/projects/{project}                                           a
 POST /v1/secrets/projects/{project}/adopt                                      a person's call: adopting what the operator account made binds it to the adopter, who answers for what it does from then on
 POST /v1/secrets/projects/{project}/atlas-projects                             an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/atlas-projects/{id}                      an outside integration's setup: an admin's, with its credentials
+PATCH /v1/secrets/projects/{project}/atlas-projects/{id}                       an outside integration's setup: an admin's, with its credentials (a credential, a person's call)
 * /v1/secrets/projects/{project}/audit/sinks                                   an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/audit/sinks/{id}                         an outside integration's setup: an admin's, with its credentials
 PATCH /v1/secrets/projects/{project}/audit/sinks/{id}                          an outside integration's setup: an admin's (pausing what the audit log's receiver gets)
@@ -170,6 +171,7 @@ POST /v1/secrets/projects/{project}/cloud-accounts                             a
 DELETE /v1/secrets/projects/{project}/cloud-accounts/{id}                      an outside integration's setup: an admin's, with its credentials
 POST /v1/secrets/projects/{project}/directories                                an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/directories/{id}                         an outside integration's setup: an admin's, with its credentials
+PATCH /v1/secrets/projects/{project}/directories/{id}                          an outside integration's setup: an admin's, with its credentials (a credential, a person's call)
 POST /v1/secrets/projects/{project}/environments/{env}/decoys                  a person's call (decoys are planted by a person, #392)
 GET /v1/secrets/projects/{project}/environments/{env}/deletion                 the dashboard's (the delete dialog: what goes and breaks; the delete's own 409 names the same)
 GET /v1/secrets/projects/{project}/environments/{env}/digest                   roll run --watch's change signal
@@ -195,6 +197,7 @@ POST /v1/secrets/projects/{project}/gateways                                   a
 DELETE /v1/secrets/projects/{project}/gateways/{id}                            an outside integration's setup: an admin's, with its credentials
 POST /v1/secrets/projects/{project}/github-apps                                an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/github-apps/{id}                         an outside integration's setup: an admin's, with its credentials
+PATCH /v1/secrets/projects/{project}/github-apps/{id}                          an outside integration's setup: an admin's, with its credentials (a credential, a person's call)
 POST /v1/secrets/projects/{project}/health/dismiss                             a person's call (saying a finding, a leak alert too, isn't to fix: an agent never hides one; secrets_health lists them, dismissed or not)
 POST /v1/secrets/projects/{project}/health/reopen                              a person's call (taking back a dismissal of a finding)
 * /v1/secrets/projects/{project}/identities                                    an outside integration's setup: an admin's, with its credentials
@@ -207,7 +210,7 @@ POST /v1/secrets/projects/{project}/identities/{id}/machines/prune             t
 * /v1/secrets/projects/{project}/kms                                           an outside integration's setup: an admin's, with its credentials
 POST /v1/secrets/projects/{project}/kms/rotate-data-key                      a person's call (a new data key for the project: everything it sealed is re-encrypted and the older key destroyed)
 POST /v1/secrets/projects/{project}/kubernetes                                 an outside integration's setup: an admin's, with its credentials
-PATCH /v1/secrets/projects/{project}/kubernetes/{id}                           an outside integration's setup: an admin's (what its links may reach)
+PATCH /v1/secrets/projects/{project}/kubernetes/{id}                           an outside integration's setup: an admin's (what its links may reach, or its admin token: a credential, a person's call)
 DELETE /v1/secrets/projects/{project}/kubernetes/{id}                          an outside integration's setup: an admin's, with its credentials
 POST /v1/secrets/projects/{project}/outside-databases                          an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/outside-databases/{id}                   an outside integration's setup: an admin's, with its credentials
@@ -230,6 +233,7 @@ POST /v1/secrets/projects/{project}/scan                                       a
 POST /v1/secrets/projects/{project}/shares                                     answers or sets a credential
 POST /v1/secrets/projects/{project}/snowflake-accounts                         an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/snowflake-accounts/{id}                  an outside integration's setup: an admin's, with its credentials
+PATCH /v1/secrets/projects/{project}/snowflake-accounts/{id}                   an outside integration's setup: an admin's, with its credentials (a credential, a person's call)
 POST /v1/secrets/projects/{project}/ssh-cas                                    an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/ssh-cas/{id}                             an outside integration's setup: an admin's, with its credentials
 POST /v1/secrets/projects/{project}/ssh-cas/{id}/sign-host                     an outside integration's setup: an admin's, with its credentials

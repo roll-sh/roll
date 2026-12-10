@@ -140,7 +140,7 @@ pub struct Knew {
 #[derive(Debug, Serialize)]
 pub struct BackupReach {
     pub bucket: String,
-    /// The X25519 public key each backup is sealed to: whoever holds its secret key opens them.
+    /// The seal key (X25519 or P-256) each backup is sealed to: whoever holds its secret key opens them.
     pub recipient: String,
     pub created_by: String,
     /// Whether its backups carry registrations' keys too.

@@ -795,6 +795,8 @@ export interface Hsts {
 }
 
 export interface EnvironmentPut {
+  /** A pv- environment's code from outside the repo (roll previews', the operator's only): never sent by the dashboard. */
+  untrusted?: boolean | null;
   /** Attack mode by itself: once a minute's requests reach per_minute, a challenge for every visitor without a pass for minutes; null: never by itself. */
   attack_mode?: { per_minute: number; minutes?: number } | null;
   /** Attack mode on by hand until then (unix ms, within 24 hours); null ends it. */
@@ -2367,6 +2369,7 @@ export const appsApi = {
   removeHook: (id: string, e: string) => call<void>("DELETE", `${env(id, e)}/hook`),
   backUp: (id: string, e: string) => call<Backup>("POST", `${env(id, e)}/volume/backups`),
   /** `from`: a backup of another environment of the service (seeding staging from production). */
+  /** `b`: a backup's id, or `latest` (a preview's database seeded from its base's newest). */
   restore: (id: string, e: string, b: string, from?: string) => call<Backup>("POST", `${env(id, e)}/volume/backups/${encodeURIComponent(b)}/restore`, from ? { from } : undefined),
   cancel: (id: string, e: string, d: string) => call<Deployment>("POST", `${dep(id, e, d)}/cancel`),
   /** What a person says to a manual rollout waiting for them. */

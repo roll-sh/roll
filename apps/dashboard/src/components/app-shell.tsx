@@ -43,6 +43,7 @@ export function AppShell({
   bleed = false,
   wide = false,
   full = false,
+  crumbOnPhone = false,
   children,
 }: {
   crumb: ReactNode;
@@ -50,6 +51,8 @@ export function AppShell({
   bleed?: boolean;
   wide?: boolean;
   full?: boolean;
+  /** On a phone the crumb, not the logo: for a page with no title of its own (a project's canvas). */
+  crumbOnPhone?: boolean;
   children: ReactNode;
 }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -134,10 +137,10 @@ export function AppShell({
               >
                 <Menu className="size-4" />
               </button>
-              <span className="md:hidden">
+              <span className={crumbOnPhone ? "md:hidden max-sm:hidden" : "md:hidden"}>
                 <MarkLogo size={15} />
               </span>
-              <span className="flex min-w-0 items-center gap-1.5 text-[13px] font-medium max-sm:hidden">{crumb}</span>
+              <span className={`flex min-w-0 items-center gap-1.5 text-[13px] font-medium ${crumbOnPhone ? "" : "max-sm:hidden"}`}>{crumb}</span>
               <span className="scroll-fade-x ml-auto flex min-w-0 shrink items-center gap-2 overflow-x-auto [scrollbar-width:none]">
                 {/* A page's buttons (Review, Land, Deploy) scroll sideways on a phone rather than widen the page. */}
                 {actions}
