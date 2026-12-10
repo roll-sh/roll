@@ -38,6 +38,7 @@ import {
   SecretField,
   Stats,
   useCopy,
+  StaleNote,
 } from "../ui";
 import { DataBrowser } from "./data";
 import {
@@ -53,6 +54,7 @@ import {
   useAction,
   type Run,
 } from "./shared";
+import { usePollLoop } from "@/lib/use-poll-loop";
 
 const TABS = ["overview", "data", "replicas", "branches", "restore", "usage", "settings"] as const;
 type Tab = (typeof TABS)[number];
@@ -73,19 +75,7 @@ function useDatabase(id: string) {
     }
   }, []);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
+  usePollLoop(refresh, POLL_MS);
 
   const db = all?.find((d) => d.id === id || d.name === id) ?? null;
   return { info, all, db, offline, refresh };
@@ -177,6 +167,7 @@ export function RedisDatabase({ id }: { id: string }) {
         )
       }
     >
+      {offline && <StaleNote onRetry={() => void refresh()} />}
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
           <h1 className="flex items-center gap-3 text-2xl font-semibold tracking-[-0.04em]">

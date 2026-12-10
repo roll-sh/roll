@@ -17,7 +17,7 @@ import {
   type NosqlInfo,
 } from "@/lib/nosql-api";
 import { AppShell } from "../app-shell";
-import { btn, Connecting, EmptyPanel, ErrorNote, input, Offline, panel, primary, Stats } from "../ui";
+import { btn, Connecting, EmptyPanel, ErrorNote, input, Offline, panel, primary, StaleNote, Stats } from "../ui";
 import {
   DialectBadge,
   Expiry,
@@ -31,6 +31,7 @@ import {
   useAction,
   type NosqlSettings,
 } from "./shared";
+import { usePollLoop } from "@/lib/use-poll-loop";
 
 /** Poll the control plane: nosql info and every database (neither wakes a database). */
 function useNosqlList() {
@@ -49,19 +50,7 @@ function useNosqlList() {
     }
   }, []);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
+  usePollLoop(refresh, POLL_MS);
 
   return { info, dbs, offline, refresh };
 }
@@ -112,6 +101,7 @@ export function NosqlDatabases() {
         />
       )}
 
+      {offline && dbs !== null && <StaleNote onRetry={() => void refresh()} />}
       {offline && dbs === null ? (
         <Offline />
       ) : dbs === null || info === null ? (

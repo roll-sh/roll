@@ -17,10 +17,11 @@ import {
   type Usage,
 } from "@/lib/roll-api";
 import { AppShell } from "./app-shell";
-import { ago, btn, Confirm, Connecting, input, Offline, pressable, primary, useCopy } from "./ui";
+import { ago, btn, Confirm, Connecting, input, Offline, pressable, primary, StaleNote, useCopy } from "./ui";
 import { formatTime, fromLocalInput, toLocalInput } from "./redis/shared";
 import { useMarkActions } from "./mark-state";
 import { confirmAction } from "@/components/confirm-dialog";
+import { usePollLoop } from "@/lib/use-poll-loop";
 
 const POLL_MS = 2500;
 
@@ -72,19 +73,7 @@ export function Databases() {
     }
   }, []);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
+  usePollLoop(refresh, POLL_MS);
 
   const pid = project?.id;
   useEffect(() => {
@@ -162,6 +151,7 @@ export function Databases() {
         />
       )}
 
+      {offline && projects !== null && <StaleNote onRetry={() => void refresh()} />}
       {offline && projects === null ? (
         <Offline />
       ) : projects === null ? (
