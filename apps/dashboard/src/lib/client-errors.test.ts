@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { rateLimiter, receiveReport, reportFor } from "./client-errors";
 
-const URL_ = "https://roll.sh/app/client-errors";
+const URL_ = "https://roll.sh/dashboard/client-errors";
 const post = (body: string, headers: Record<string, string> = {}) =>
   new Request(URL_, { method: "POST", body, headers: { origin: "https://roll.sh", "cf-connecting-ip": "203.0.113.7", ...headers } });
 
@@ -12,11 +12,11 @@ it("a broken page's report is logged as one bounded line; nothing else reaches t
 
   // What the error page sends: its query (a token in a URL) never reaches the log.
   const error = new TypeError("Failed to fetch dynamically imported module: https://roll.sh/assets/code-x.js?token=rlt_secret");
-  const report = reportFor("route", error, "/app/code", true);
+  const report = reportFor("route", error, "/dashboard/code", true);
   expect(await receiveReport(post(JSON.stringify(report)), log, allow).then((r) => r.status)).toBe(204);
   expect(lines).toHaveLength(1);
   expect(lines[0]).not.toContain("rlt_secret");
-  expect(JSON.parse(lines[0])).toMatchObject({ event: "dashboard_client_error", kind: "route", path: "/app/code", stale: true, name: "TypeError" });
+  expect(JSON.parse(lines[0])).toMatchObject({ event: "dashboard_client_error", kind: "route", path: "/dashboard/code", stale: true, name: "TypeError" });
 
   // Another site, a body past 4 KiB, something that isn't a report, and a flood: refused, unlogged.
   expect((await receiveReport(post(JSON.stringify(report), { origin: "https://evil.example" }), log, allow)).status).toBe(403);

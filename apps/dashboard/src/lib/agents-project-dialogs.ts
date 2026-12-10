@@ -1,16 +1,20 @@
 /**
  * Which project dialog is open (docs/code/agents.md, "Projects"): adding a project to a machine,
- * or a new sandbox for a project. Page state, opened from wherever a project or machine shows
- * (its card, the folded rows, the sidebar, ⌘K, the empty states) and shown by one host.
+ * putting a repo on a machine or a new sandbox, or renaming a machine. Page state, opened from
+ * wherever a project or machine shows (its card, the folded rows, the sidebar, ⌘K, the empty
+ * states, a workspace project's Agents) and shown by one host.
  */
 
 import { useSyncExternalStore } from "react";
+import type { RepoRef } from "./agents-api";
 
 export type ProjectDialog =
   /** Add a project (folder, clone, new repo), on a machine or one picked in the dialog. */
   | { kind: "add"; machine: string | null }
-  /** Rent a sandbox with the project cloned and ready, then start an agent there. */
-  | { kind: "sandbox"; project: string };
+  /** Clone a roll repo onto a machine the owner has (waking it) or a sandbox rented for it, then start an agent there. */
+  | { kind: "place"; repo: RepoRef; name: string }
+  /** A machine's new name. */
+  | { kind: "rename"; machine: string };
 
 let current: ProjectDialog | null = null;
 const subs = new Set<() => void>();

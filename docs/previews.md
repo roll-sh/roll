@@ -2019,7 +2019,7 @@ thirty-fourth review found them in the clear.
     project open its previews, as roll apps' sign-in-gated environments do (`visit.rs`, the same
     design and names; docs/apps/README.md, "Signing in to an environment"):
     - *Sent to sign in.* A page load with no session of the preview's own goes to
-      `/app/previews/visit?preview=<id>&to=<the page>` on roll's dashboard; anything else
+      `/dashboard/previews/visit?preview=<id>&to=<the page>` on roll's dashboard; anything else
       is a 401. The preview's host never sees roll's session cookie (another site), so the
       dashboard asks `POST /v1/previews/{id}/visit {to}` as the person for a one-use ticket (a
       minute) to the page they wanted: only for a URL at one of the preview's own service
@@ -2079,7 +2079,7 @@ thirty-fourth review found them in the clear.
       don't show here.
     - *Services on roll apps.* They get `access: {signed_in: true, bypass_sha256, bypass_issuers}`
       on their `pv-` environment (the issuers with each subject resolved, a fork's none), so roll apps' own sign-in flow and its own check decide (its
-      `AccountsVisitors` and `/app/apps/visit`: admins only today), not previews'. roll
+      `AccountsVisitors` and `/dashboard/apps/visit`: admins only today), not previews'. roll
       apps refuses `signed_in` on a node without roll's dashboard address (`web_url`), which
       fails the deploy. Share links open them as previews' own (see Share links). roll
       apps adds the feedback button for a visitor with its access cookie (`via_link` in
@@ -2887,13 +2887,13 @@ service's: "Notes on every preview", below).
   `script-src 'self'` policy allows it.
 - The script (no dependencies, in a shadow root) shows a small button; it picks an element,
   takes a note, and opens a small window of roll's (480 × 640, Vercel's comments posting in
-  place): `/app/previews/note?preview={id}&fb_draft=rdr_…`, the note's form alone. The
+  place): `/dashboard/previews/note?preview={id}&fb_draft=rdr_…`, the note's form alone. The
   address carries the note's token and nothing of the note ("A note is kept until roll has it",
   below). Posted, it closes, and the page reads its list of notes again when it has the focus
   back. The Reply and Resolve of a note it lists open the same window with that note's thread
   alone (`fb_reply`/`fb_resolve`; Vercel's threads answer in place), which closes once the note
   is resolved. On a phone's width it opens the preview's sheet in roll's dashboard in a tab instead
-  (`/app/projects/{project}/previews?preview={id}&fb_…`). Either opens with `noopener`, so
+  (`/dashboard/projects/{project}/previews?preview={id}&fb_…`). Either opens with `noopener`, so
   the page gets no handle on roll's window, and the preview's origin never holds a roll
   credential: the person, signed in to roll there (a sign-in comes back to the form), reads the
   note and posts it (nothing is posted from the link alone).
@@ -3714,7 +3714,7 @@ service's: "Notes on every preview", below).
       had steps still lists, and matches no step.
     - **A link to a session at a moment** (LogRocket's and PostHog's share-at-timestamp): each
       session has a `link`, roll's dashboard's previews page naming it and its preview
-      (`/app/projects/{project}/previews?session=pvs_…&of=pv_…`, whole on rolld's `web_url`); a
+      (`/dashboard/projects/{project}/previews?session=pvs_…&of=pv_…`, whole on rolld's `web_url`); a
       project's list's is at its first error's moment (`&at=`, on the recording's clock, ms), a
       preview's own at its end. The player's "Copy link" copies it at the moment shown. The link
       names the session and nothing it holds: the page opens the player through
@@ -4405,7 +4405,7 @@ service's: "Notes on every preview", below).
   mail is on, so a forwarded mail can't turn it off again once they've turned it back on (the
   next mail carries a new link); while it's off, a second click answers as the first. A GET
   shows a page with a button and never acts (mail scanners open links); the POST acts. Both
-  link to the person's settings (`/app/account`, on roll's own URL). Its route is public at
+  link to the person's settings (`/dashboard/account`, on roll's own URL). Its route is public at
   rolld's gate; `/v1/previews/mail/me` is a person's session's only (roll-access's
   `OPERATOR_ONLY`: no token sets someone's mail). `a_persons_own_mail_setting_and_one_click_unsubscribe`.
 - Notes as Slack threads (Vercel's comments in Slack), both ways, through roll code's chat ops

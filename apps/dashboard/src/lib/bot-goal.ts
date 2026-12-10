@@ -6,8 +6,8 @@
 
 import type { DisplayState, Goal, GoalChild, Plan } from "./bots-api";
 
-/** The team view of a lead's goal: `/app/bots/{owner}/{lead}/goals/{work}`. */
-export const goalHref = (owner: string, lead: string, work: string) => `/app/bots/${encodeURIComponent(owner)}/${encodeURIComponent(lead)}/goals/${encodeURIComponent(work)}`;
+/** The team view of a lead's goal: `/dashboard/bots/{owner}/{lead}/goals/{work}`. */
+export const goalHref = (owner: string, lead: string, work: string) => `/dashboard/bots/${encodeURIComponent(owner)}/${encodeURIComponent(lead)}/goals/${encodeURIComponent(work)}`;
 
 const money = (n: number) => (n === 0 ? "$0" : `$${n.toFixed(n >= 100 || Number.isInteger(n) ? 0 : 2)}`);
 

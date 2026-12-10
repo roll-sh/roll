@@ -179,7 +179,7 @@ function Header({ bot: b, ctx, viewer, props: p, onChanged, onFresh }: { bot: Bo
     if (k === "resume") return void run(() => viewerBots.resume(b.owner, b.handle));
     if (k === "unstop") return void run(() => viewerBots.estop(b.owner, b.handle, false));
     if (k === "model") return p.onPane("profile", "model");
-    void navigate({ href: "/app/agents" });
+    void navigate({ href: "/dashboard/agents" });
   };
   const stopped = b.estop || !!ctx?.settings.estop || b.state === "stopped";
   const page = p.form === "page";
@@ -239,7 +239,7 @@ function Header({ bot: b, ctx, viewer, props: p, onChanged, onFresh }: { bot: Bo
                     void run(async () => {
                       await viewerBots.remove(b.owner, b.handle);
                       gone(b);
-                      if (page) void navigate({ href: "/app" });
+                      if (page) void navigate({ href: "/dashboard" });
                     });
                   }}
                 >

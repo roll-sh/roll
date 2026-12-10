@@ -15,8 +15,8 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
 - Contract: [http-api.md](http-api.md), with `apps/dashboard/src/lib/apps-api.ts`. Change both
   together.
 - CLI: `roll up`, `roll deploy`, `roll logs`, `roll domains`, `roll apps …` (`crates/roll-cli/src/apps.rs`).
-- Dashboard: services on the project canvas (`/app/projects/$id`) and a service page at
-  `/app/apps/$id` (deployments, logs, metrics, variables, jobs, shell, domains, usage,
+- Dashboard: services on the project canvas (`/dashboard/projects/$id`) and a service page at
+  `/dashboard/apps/$id` (deployments, logs, metrics, variables, jobs, shell, domains, usage,
   settings).
 
 ```
@@ -388,7 +388,7 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   with TypeScript and ESLint as devDependencies: `node_modules` 45 MB → 4.4 MB, the image 381 →
   332 MB (the rest is `node:22-slim`). A Next.js app whose `next.config` sets
   `output: "standalone"` ships only `.next/standalone`, `.next/static` and `public`, started with
-  `node server.js` (a real Next 15 app: `/app` is 53 MB, its page and `public/` answer).
+  `node server.js` (a real Next 15 app: `/dashboard` is 53 MB, its page and `public/` answer).
 - **A build is skipped when its inputs were built before** (Railway's skipped builds): every
   build has a key (its context's every file, its Dockerfile, target, builder and build
   variables; `deploy::build_key`), and a deploy whose key a kept image of the same project has
@@ -2614,7 +2614,7 @@ for its kind; it's looked at again each minute, and goes once the silence is ove
 open. Deleting a target clears escalations to it.
 
 Slack, Discord, Teams, Google Chat and email messages of an open alert carry an "Acknowledge"
-link to the dashboard (`https://<dashboard>/app/apps/alerts?project=…&alert=…`), and a
+link to the dashboard (`https://<dashboard>/dashboard/apps/alerts?project=…&alert=…`), and a
 webhook's body its `alert` and `ack_url`: the page asks the person to sign in and acknowledges as
 them, so a link holds no token and a forwarded one acknowledges nothing by itself. An open alert
 is kept however long it's open (its ack link keeps working), unless its environment or service is
@@ -2759,7 +2759,7 @@ functions makes the same `<site>-fn` service the site's functions run in; its im
 (pinned by digest, its binary only) and a server of edge functions on 127.0.0.1, which the Node
 server hands `/.roll/edge/<name>` to. The build fetches their imports (`deno cache`: URLs,
 `npm:`, Netlify's types), so they start without the network. They run with network, the
-environment and reads of their own files (`--allow-net --allow-env --allow-read=/app,/roll`).
+environment and reads of their own files (`--allow-net --allow-env --allow-read=/dashboard,/roll`).
 
 A request on an edge function's path goes to the functions service's environment of the same name
 as `/.roll/edge/<name>`, past its access gate (the site's let the visitor in), with the visitor's
@@ -3146,7 +3146,7 @@ export writes them back without values. Import, export, the dashboard's "From a 
 (`project.rs::a_file_links_buckets_streams_and_other_apps`).
 
 **A "deploy to roll" link** (Heroku's button and `app.json`, Render's `generateValue`,
-Railway's templates): `/app/deploy?repo=owner/name` reads that repo's root `roll.toml`
+Railway's templates): `/dashboard/deploy?repo=owner/name` reads that repo's root `roll.toml`
 from roll code (`POST /v1/apps/import {repo, revision?}`, its default branch's head), makes a
 new project of yours and applies the file with New service's import: its databases, services and
 links, a `generate = "secret"` variable made in the browser once, an `ask` one asked on the page
@@ -3178,8 +3178,8 @@ the gallery too (`mysql.toml`, a template service: "MySQL"), which is what Ghost
 run on (that section has WordPress's file), and so are MongoDB (`mongodb.toml`: "MongoDB"), which
 Payload runs on, and RabbitMQ (`rabbitmq.toml`: "RabbitMQ"). Their variables point
 at what roll gives them (`${{ DATABASE_URL }}`, `${{ ROLL_PUBLIC_URL }}`). They're offered on an
-empty project's canvas and in New service's "A template or a file", and listed at `/app/deploy`.
-`/app/deploy?template=umami` makes a new project from one, and `&project=<id>` applies it to
+empty project's canvas and in New service's "A template or a file", and listed at `/dashboard/deploy`.
+`/dashboard/deploy?template=umami` makes a new project from one, and `&project=<id>` applies it to
 a project you have. The page shows the file before anything is made, and applies it with the same
 import as a repo's (`ImportPane`), so the generated secrets and asked values work the same way.
 `a_compose_file_is_read_as_a_project_without_making_anything` reads each template through `/v1/apps/import` and checks its run
@@ -5554,7 +5554,7 @@ Authentication, Cloud Run's IAM invoker and Netlify's team access do, instead of
 shares (`visit.rs`):
 
 - **Sent to sign in.** A page load with no session of the environment's own goes to
-  `/app/apps/visit` on roll's dashboard, before anything wakes; anything else is a 401. The
+  `/dashboard/apps/visit` on roll's dashboard, before anything wakes; anything else is a 401. The
   app's host never sees roll's session cookie (another site), so the dashboard asks
   `POST …/visit` as the person for a one-use ticket (a minute) to the page they wanted. It's
   only for a URL at one of the environment's names (its hostname, an active custom domain), and
@@ -6954,7 +6954,7 @@ older Rails apps run on it. Make one:
 - `roll apps create db -p shop --template mysql`
 - in roll.toml, `[apps.db]` with `template = "mysql"` (`roll up --all`, the dashboard's import)
 - in the dashboard, "MySQL" in the template gallery (an empty project's canvas, New service's "A
-  template or a file", `/app/deploy?template=mysql`)
+  template or a file", `/dashboard/deploy?template=mysql`)
 
 `POST …/services {template: "mysql"}` is what all three send (`apps_control::template`). The
 service gets:
@@ -6980,7 +6980,7 @@ service gets:
 **The link.** `roll apps link service db -s web` (or `links = ["db"]` in roll.toml, or the
 canvas) gives `web` these variables:
 
-- `DATABASE_URL=mysql://app:<password>@db.production.internal:3306/app` (each part
+- `DATABASE_URL=mysql://app:<password>@db.production.internal:3306/dashboard` (each part
   percent-encoded)
 - `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD` and `MYSQL_DATABASE`
 
@@ -7086,7 +7086,7 @@ Render's private services). Payload, Strapi on Mongo and older Node stacks run o
   Railway project's MongoDB service import as one ("A project in one file", "From another
   platform"), linked from the services that read it. The data doesn't move: use `mongodump` and
   `mongorestore`.
-- in the dashboard, "MongoDB" in the template gallery (`/app/deploy?template=mongodb`, and among
+- in the dashboard, "MongoDB" in the template gallery (`/dashboard/deploy?template=mongodb`, and among
   the databases in the Add list)
 
 `POST …/services {template: "mongodb"}` is what all three send. The service gets:
@@ -7118,9 +7118,9 @@ Render's private services). Payload, Strapi on Mongo and older Node stacks run o
 
 **The link.** `roll apps link service db -s web` (or `links = ["db"]`) gives `web`:
 
-- `MONGODB_URL=mongodb://app:<password>@db.production.internal:27017/app` (each part
+- `MONGODB_URL=mongodb://app:<password>@db.production.internal:27017/dashboard` (each part
   percent-encoded; the user is authenticated against `app`, where it lives). A service made
-  before the app user links `root:<password>@…/app?authSource=admin` until its next deploy.
+  before the app user links `root:<password>@…/dashboard?authSource=admin` until its next deploy.
 - `MONGODB_HOST`, `MONGODB_PORT`, `MONGODB_USER`, `MONGODB_PASSWORD` and `MONGODB_DATABASE`
 
 It reads `db`'s variables in the same environment at each deploy, from its roll secrets folder
@@ -7172,7 +7172,7 @@ template, Render's private services). Celery, MassTransit and Spring AMQP run on
 - in roll.toml, `[apps.mq]` with `template = "rabbitmq"`. A Compose file's `rabbitmq` container
   and a Railway project's RabbitMQ service import as one ("A project in one file", "From another
   platform"), linked from the services that read it.
-- in the dashboard, "RabbitMQ" in the template gallery (`/app/deploy?template=rabbitmq`, and
+- in the dashboard, "RabbitMQ" in the template gallery (`/dashboard/deploy?template=rabbitmq`, and
   among the databases in the Add list)
 
 `POST …/services {template: "rabbitmq"}` is what all three send. The service gets:

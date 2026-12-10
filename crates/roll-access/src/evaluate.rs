@@ -1542,7 +1542,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 if let Some(ix) = &index {
                     q.append_pair("index", ix);
                 }
-                format!("{}/app/access/tokens/{}?{}", access.web_url(), ctx.grant.id, q.finish())
+                format!("{}/dashboard/access/tokens/{}?{}", access.web_url(), ctx.grant.id, q.finish())
             });
             // What the token itself may ask for (an access request), when it was made to ask people
             // and it's not about tokens and approvals.
@@ -2356,7 +2356,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     if decided.state == "approved" {
         decided_again(ctx, &GateRequest { method: &ctx.method, path: path_and_query, headers, body: serde_json::from_slice::<Value>(body).ok().as_ref(), agent }).await?;
     }
-    let url = format!("{}/app/access/approvals?id={}", access.config.web_url.trim_end_matches('/'), decided.id);
+    let url = format!("{}/dashboard/access/approvals?id={}", access.config.web_url.trim_end_matches('/'), decided.id);
     match decided.state.as_str() {
         "approved" => {
             let (a, id, g, h) = (access.clone(), decided.id.clone(), ctx.grant.id.clone(), decided.request_hash.clone());

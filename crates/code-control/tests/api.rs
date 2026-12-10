@@ -571,6 +571,9 @@ async fn people_follow_owners_and_the_lists_are_public() {
     for _ in 0..2 {
         assert_eq!(a.req("PUT", &follow("bob"), None, ada).await.0, StatusCode::NO_CONTENT, "following twice is following");
     }
+    // A follow's time is in milliseconds and two in the same one tie (then by owner id, which is
+    // random): the next follow is a millisecond later, as a person's are, so "newest first" is one order.
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     assert_eq!(a.req("PUT", &follow("acme"), None, ada).await.0, StatusCode::NO_CONTENT, "a person follows an org");
     assert_eq!(a.req("PUT", &follow("ada"), None, bob).await.0, StatusCode::NO_CONTENT);
     for (who, token, want) in [

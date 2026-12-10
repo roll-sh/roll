@@ -10,7 +10,7 @@ roll code is source control built for agents.
 - Every change can get a serverless preview with its own branch of Postgres and Redis.
 - Repositories live at `roll.sh/<owner>/<repo>`: everyone reads public ones there, and signed-in
   people see their private ones and act on them (land, review, settings) in the same pages.
-  `/app/code` lists your repositories.
+  `/dashboard/code` lists your repositories.
 
 | doc                                  | what                                                               |
 | ------------------------------------ | ------------------------------------------------------------------ |

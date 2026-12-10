@@ -12,7 +12,7 @@ import { AccessShell, relative, usePoll } from "./shell";
 import { useResourceNames } from "./use-names";
 
 /**
- * `/app/access/approvals`: requests waiting on you (an `ask` action), live, with exactly what
+ * `/dashboard/access/approvals`: requests waiting on you (an `ask` action), live, with exactly what
  * would run, and what you decided lately. `?id=` (the link in a pending answer) brings one to the
  * top.
  */

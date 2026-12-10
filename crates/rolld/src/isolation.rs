@@ -4,7 +4,7 @@
 //! `ROLL_CODE_RUNNER=docker` (the default) runs checks and previews as containers on this host,
 //! as roll always has. `ROLL_CODE_RUNNER=fargate` (the fleet) runs each as its own Fargate task
 //! with the `ROLL_CODE_FARGATE_*` settings, and then sandboxes may not use Docker either: they're
-//! Fargate tasks too (`ROLL_SANDBOX_BACKEND=fargate`) or agent37's.
+//! Fargate tasks too (`ROLL_SANDBOX_BACKEND=fargate`) or roll's machines (`machines`).
 
 use code_control::agents::sandbox::{BackendConfig, ExternalBackend, SandboxConfig};
 use code_preview::sandbox::FargateSandboxes;
@@ -22,7 +22,7 @@ pub async fn setup(home: &Path, sandboxes: &mut SandboxConfig, keys: Option<&rol
         return Ok(Arc::new(code_preview::docker::Docker));
     };
     if matches!(sandboxes.backend, Some(BackendConfig::Docker(_))) {
-        anyhow::bail!("with ROLL_CODE_RUNNER=fargate no customer code runs through a Docker socket: set ROLL_SANDBOX_BACKEND to fargate, agent37 or none");
+        anyhow::bail!("with ROLL_CODE_RUNNER=fargate no customer code runs through a Docker socket: set ROLL_SANDBOX_BACKEND to fargate, machines or none");
     }
     let (cluster, subnets) = (cfg.cluster.clone(), cfg.subnets.len());
     let fargate = Fargate::new(cfg).await?;

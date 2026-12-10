@@ -1259,7 +1259,7 @@ async fn a_slack_mention_of_a_bot_starts_a_turn() {
     }
     let report = reported().remove(0);
     let text = report["text"].as_str().unwrap();
-    assert!(text.starts_with("*@bot*: ") && text.ends_with("/app/bots/acme/bot"), "{text}");
+    assert!(text.starts_with("*@bot*: ") && text.ends_with("/dashboard/bots/acme/bot"), "{text}");
 
     // A reply in the thread is a message in the chat of whoever wrote it; the same reply
     // delivered twice (its mention and its message) is one.
@@ -1467,7 +1467,7 @@ async fn rollie_streams_a_bots_answer_and_stops_it() {
     soon("the stream's end", || !w.mock.calls_to("chat.stopStream").is_empty() && statuses().last().map(String::as_str) == Some("active")).await;
     let stop = w.mock.calls_to("chat.stopStream");
     assert_eq!(stop[0]["session_status"], "active", "{stop:?}");
-    assert!(streamed().contains("/app/bots/acme/bot"), "{}", streamed());
+    assert!(streamed().contains("/dashboard/bots/acme/bot"), "{}", streamed());
     assert_eq!(streamed().matches("then redirects.").count(), 1, "the summary the bot already wrote isn't said twice: {}", streamed());
     assert_eq!(turns(), ["done"]);
 

@@ -62,10 +62,10 @@ search mode).
 ## Connect
 
 Use the API's address: `https://api.roll.sh/v1/mcp` on roll cloud, or `http://127.0.0.1:7070/v1/mcp`
-for a local daemon. The dashboard's **MCP & access** page (`/app/access`) shows each client's
+for a local daemon. The dashboard's **MCP & access** page (`/dashboard/access`) shows each client's
 config with your address filled in.
 
-Home's **Connect an agent** (`/app`, the top bar) is the one-step way: it makes a scoped token
+Home's **Connect an agent** (`/dashboard`, the top bar) is the one-step way: it makes a scoped token
 with the preset and lifetime you pick and copies a setup prompt to paste into a coding agent
 (Claude Code, Codex, Cursor, anything with a terminal). The agent then installs the CLI, keeps
 `ROLL_API_URL` and `ROLL_TOKEN` in `~/.config/roll/agent.env` (0600) for its roll commands, adds this
@@ -172,7 +172,13 @@ a call by its name does, and answers the gate's refusal: what it needs and where
 for word what the direct call gets (decided 2026-12-05, gap review 8: "no tool on this connection"
 told the agent nothing it could act on, and the refusal tells it nothing a direct call wouldn't).
 A name roll has no tool by, or an upstream's tool the rules hide (its name is the operator's), is
-still "no tool on this connection". Search mode only changes what
+still "no tool on this connection". What an answer tells the agent to call next is a tool the
+connection lists, since a client sends no call of a tool it wasn't listed: an approval's retry is
+the run tool the call came through, with the same `tool` and `arguments` plus `approval`
+(`structuredContent.retry`, see [Approvals](#approvals)), and a refusal's way to ask for access
+names `access_request_access` while search mode lists it, else says to find it with
+`roll_find_tools` (decided 2026-12-07, gap review 10: "call postgres_delete_project again" named a
+tool the client would refuse to send). Search mode only changes what
 `tools/list` answers. Toolsets and read-only narrow what it searches. Prompts stay the same, and
 the instructions say to run named tools through the three run tools, by what each does. `GET
 /v1/mcp/toolsets` reports search mode's cost (`search`), and the connect panel has a checkbox for it.
@@ -245,10 +251,10 @@ the dashboard's address, `web_url`) to give a person, as Linear's and GitHub's r
 A match's `url` pasted back into `roll_find` is the same read (a test holds every kind to it). A list that refused or failed is in `skipped`. A link is
 read at once with the tool that shows its page, as the agent would call it, approvals included:
 a project, a service, a repo (its changes) or one change (`code_get_change` on `owner/repo#N`),
-a Postgres project (`/app/databases?project=`), a stream (`/app/streams?stream=`; both
+a Postgres project (`/dashboard/databases?project=`), a stream (`/dashboard/streams?stream=`; both
 pages keep their selection in the address), a Redis, NoSQL or search
-database, a bucket, a token (`/app/access/tokens/<id>`, or its
-audit's `?grant=`), an approval (`/app/access/approvals?id=`, read without waiting), a queue
+database, a bucket, a token (`/dashboard/access/tokens/<id>`, or its
+audit's `?grant=`), an approval (`/dashboard/access/approvals?id=`, read without waiting), a queue
 or a virtual host's queues. Any origin works (roll cloud, a local dashboard): only the path and the
 query are read.
 
@@ -777,7 +783,7 @@ signs in.
 
 ### With a scoped token
 
-Create a token with the builder (`/app/access/new`) or `roll token create`, then send it as a
+Create a token with the builder (`/dashboard/access/new`) or `roll token create`, then send it as a
 bearer token. This works for any client that can set a header (and for CI, scripts and agents that
 call the API directly).
 
@@ -840,7 +846,7 @@ name one by its id or its name. A rule names a whole upstream, or some of its to
 | `POST /v1/mcp/upstreams/{id}/prompts/{prompt}/complete` | the same as the prompt's `get` | `{argument: {name, value}, context?: {arguments}}` → `{upstream, prompt, outside: true, values: [{upstream_text, outside}], has_more}`: what the upstream suggests for one argument (`completion/complete`); none from an upstream that offers no completions |
 | `POST /v1/mcp/upstreams/{id}/resources/{resource}/read` | mcp read on the upstream or on that resource by name; a signed-in person as for a call | `{uri}` → `{upstream, resource, uri, outside: true, contents: [{mime, upstream_text \| upstream_blob, outside}]}`: the pinned resource at its own URI, or a template's at a URI it stands for; any other URI is a 400 `uri` |
 | `PUT /v1/mcp/upstreams/{id}/prompts/{prompt}/curation`, `PUT /v1/mcp/upstreams/{id}/resources/{resource}/curation` | mcp admin; a project admin, for its upstream | `{alias?, hidden?}` → `{name, kind, listed_as, hash, curation}`: how one pinned prompt or resource is offered, as a tool's [curation](#curating) (a field left out stays, `null` clears it). 404 unless it's pinned, 409 when another of its kind is listed under that alias |
-| `POST /v1/mcp/upstreams/{id}/connect` | a person, in their session | `{return_to?}` → `{authorize_url, expires_in}`: where their browser goes to authorize roll at the upstream. `return_to` is a path on the dashboard (`/app/access` without one). 403 for a token (the gate's `operator_only`: these routes have no catalogue row), 403 `no_person` for the operator's token, 404 unless the upstream is `oauth`, 409 `issuer_changed` or `no_client`, 502 `upstream_unreachable` |
+| `POST /v1/mcp/upstreams/{id}/connect` | a person, in their session | `{return_to?}` → `{authorize_url, expires_in}`: where their browser goes to authorize roll at the upstream. `return_to` is a path on the dashboard (`/dashboard/access` without one). 403 for a token (the gate's `operator_only`: these routes have no catalogue row), 403 `no_person` for the operator's token, 404 unless the upstream is `oauth`, 409 `issuer_changed` or `no_client`, 502 `upstream_unreachable` |
 | `GET /v1/mcp/upstreams/{id}/connect/callback` | the same person's browser | `?code=&state=` (and `iss`) → 303 to the dashboard page, with `?mcp_connect=connected` (or `denied`, `failed`, `expired`, `mismatch`) and `mcp_upstream=<name>` |
 | `GET /v1/mcp/upstreams/{id}/connect/client` | public | roll's Client ID Metadata Document for this upstream's authorization server |
 | `DELETE /v1/mcp/upstreams/{id}/connection` | a person, in their session | end their own connection → 204 |
@@ -2261,7 +2267,7 @@ client ID and secret.
 
 ### In the dashboard
 
-"MCP servers" on `/app/access` (`apps/dashboard/src/components/access/mcp-servers.tsx`,
+"MCP servers" on `/dashboard/access` (`apps/dashboard/src/components/access/mcp-servers.tsx`,
 through `lib/mcp-gateway-api.ts`) is all of the above for a person at a screen:
 
 - **Everyone signed in** sees the upstreams they reach, each with its origin, how many tools
@@ -2383,7 +2389,7 @@ its id or its name, and every command takes `--json`.
   zero-width and bidirectional marks, and Unicode's tag block. `--json` writes the same characters
   as JSON's own `\uXXXX`, which parses to the same value.
 - **Signing in stays the browser's.** A token can't start a person's sign-in (403
-  `session_only`), so `connect` starts nothing: it prints `<web>/app/access` (`ROLL_WEB_URL`,
+  `session_only`), so `connect` starts nothing: it prints `<web>/dashboard/access` (`ROLL_WEB_URL`,
   else the API's origin) and says to choose Connect there. On a `shared` upstream it says nobody
   signs in to it.
 - An `oauth` upstream is reviewed as a person (their own token, after they connected): the
@@ -2491,7 +2497,7 @@ under `<api>/v1/mcp/registry` (`crates/roll-mcp/src/gateway/registry.rs`), so an
 clients can be held to them: GitHub Copilot's "MCP registry URL" with "Registry only" (VS Code,
 Visual Studio, JetBrains, Eclipse, Xcode and Copilot CLI), and VS Code's `McpGalleryServiceUrl`
 policy. Give a client the base URL; it adds `/v0.1/servers` itself. "MCP servers" on
-`/app/access` shows it with a copy button, for clients that sign in with a roll token (see below for Copilot and VS Code).
+`/dashboard/access` shows it with a copy button, for clients that sign in with a roll token (see below for Copilot and VS Code).
 
 | route | what |
 | --- | --- |
@@ -2509,7 +2515,7 @@ policy. Give a client the base URL; it adds `/v0.1/servers` itself. "MCP servers
     "title": "github",
     "description": "github through roll's MCP gateway: 12 tools, 1 prompt",
     "version": "1.0.1764841530",
-    "websiteUrl": "https://roll.sh/app/access?mcp=mcpu_…",
+    "websiteUrl": "https://roll.sh/dashboard/access?mcp=mcpu_…",
     "remotes": [{ "type": "streamable-http", "url": "https://api.roll.sh/v1/mcp?upstream=github" }]
   },
   "_meta": {
@@ -2701,11 +2707,16 @@ approve it in the dashboard (or `roll mcp approve`). Approved, the call runs and
 Still waiting, the result is not an error:
 
 ```json
-{ "status": "approval_pending", "approval": "apr_…", "url": "https://roll.sh/app/access/approvals?id=apr_…" }
+{ "status": "approval_pending", "approval": "apr_…", "url": "https://roll.sh/dashboard/access/approvals?id=apr_…" }
 ```
 
 The agent tells the user, then calls the same tool again with the same arguments (`"approval":
-"apr_…"` too, though the same call finds its approval without it). That waits again and runs the
+"apr_…"` too, though the same call finds its approval without it). `structuredContent.retry` is
+that call, `{tool, arguments}` with `approval` in the arguments; in search mode it's the run tool
+the call came through, `{tool: "roll_run_destructive", arguments: {tool: "postgres_delete_project",
+arguments: {…, approval}}}`, and the text says to call that run tool (the tool itself isn't
+listed there). A tool of an upstream's with an `approval` argument of its own has no `retry`: the
+same call finds roll's approval. That waits again and runs the
 call once it's approved. Only a tool whose call can wait for a person takes the `approval`
 argument: one of its actions is `ask` in the token's rules, or the token asks for anything else
 and its rules don't allow all of them everywhere, or the policy's `agents_ask` covers one (it holds

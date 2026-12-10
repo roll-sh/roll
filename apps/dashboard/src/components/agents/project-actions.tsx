@@ -4,17 +4,19 @@
  * and ⌘K's "Project: …". `useProjectActions` is the one list; `ProjectDialogs` shows the dialogs
  * they open (one host for the page).
  *
- * "New sandbox for this project" rents a sandbox of a size, waits for its daemon to say hello,
- * clones the project's roll code repo onto it (`project.add` with `clone`), and offers to start
- * an agent there, each step shown as it happens. T3 has the clone half as "Add to another
- * machine" (`AddProjectToMachineDialog.tsx`); roll can bring the machine too. The sandbox is made
- * for the workspace project that holds the repo, so it bills that project's namespace and moves
- * with the project.
+ * "Run on another machine or a sandbox" (`PlaceRepo`, also a workspace project's Agents when no
+ * machine has its repo yet) clones a roll code repo (`project.add` with `clone`) onto one of the
+ * owner's machines, waking a sandbox that's asleep, or onto a sandbox rented for it (it waits for
+ * the sandbox's daemon to say hello first), and offers to start an agent there, each step shown
+ * as it happens. T3 has the clone half as "Add to another machine"
+ * (`AddProjectToMachineDialog.tsx`); roll can bring the machine too. A rented sandbox is made for
+ * the workspace project that holds the repo, so it bills that project's namespace and moves with
+ * the project.
  */
 
-import { ArrowDownToLine, ArrowUpRight, Archive, Check, Cloud, Focus, KeyRound, Pin, PinOff, Plus, Settings2, Trash2 } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { commandId, expectOk, reachable, type Machine, type Project, type PullOutcome, type Reply } from "@/lib/agents-api";
+import { ArrowDownToLine, ArrowUpRight, Archive, Check, ChevronLeft, ChevronRight, Cloud, Focus, KeyRound, Pin, PinOff, Plus, Settings2, Trash2 } from "lucide-react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { commandId, expectOk, machineState, osName, reachable, type Machine, type Project, type PullOutcome, type RepoRef, type Reply } from "@/lib/agents-api";
 import type { AgentsData } from "@/lib/agents-store";
 import { shelfOf } from "@/lib/agents-inbox";
 import { closeProjectDialog, openProjectDialog, useProjectDialog } from "@/lib/agents-project-dialogs";
@@ -24,8 +26,10 @@ import { setAgentsView } from "@/lib/agents-surface";
 import { formatHourly, sandboxProjectFor } from "@/lib/sandboxes-api";
 import { workspaceState } from "@/lib/workspace-store";
 import { btn, input, primary } from "../ui";
-import { PriceNote, SizeOption } from "./add-machine";
+import { SandboxCheckout, SandboxSizePicker } from "./sandbox-size";
 import { SandboxesProblem } from "./sandbox";
+import { MachineIcon } from "./identity";
+import { RenameMachineDialog } from "./machine-actions";
 import { useCanvasProjects, type CanvasProjects } from "./machine-projects";
 import { AddProjectDialog, reopenAfterGithub } from "./project-new";
 import type { MenuItem } from "./menu";
@@ -60,7 +64,7 @@ export function pullSentence(name: string, outcome: PullOutcome): string {
 }
 
 /**
- * A project's actions, in this order: new agent here, new sandbox for it, focus on it only, pin
+ * A project's actions, in this order: new agent here, on another machine or a sandbox, focus on it only, pin
  * it onto the view (on the canvas), pull, open it in roll code, settings, its settled and archived
  * conversations; `remove` adds "Remove from roll" last.
  */
@@ -89,7 +93,7 @@ export function projectActions(env: ProjectActionsEnv, project: Project, opts: {
       icon: <KeyRound />,
       onSelect: () => openMachineSettings(machine.id, "Providers"),
     },
-    !!services && !readOnly && !!project.repo && { label: "New sandbox for this project", icon: <Cloud />, onSelect: () => openProjectDialog({ kind: "sandbox", project: project.id }) },
+    !!services && !readOnly && !!project.repo && { label: "Run on another machine or a sandbox…", icon: <Cloud />, onSelect: () => openProjectDialog({ kind: "place", repo: project.repo!, name: project.name }) },
     !!focusProject && { label: "Focus on this project only", icon: <Focus />, onSelect: () => focusProject(project.id) },
     !!canvas.keep && { label: kept ? "Unpin from the canvas" : "Pin to the canvas", icon: kept ? <PinOff /> : <Pin />, onSelect: () => canvas.keep?.(project.id, !kept) },
     !readOnly && !!project.git?.remote && { label: "Pull", icon: <ArrowDownToLine />, disabled: !online, onSelect: () => void pull() },
@@ -108,7 +112,7 @@ export function useProjectActions(project: Project, opts: { remove?: () => void 
   return projectActions({ ...ctx, canvas }, project, opts);
 }
 
-/** The page's project dialogs (add a project, a new sandbox for one); mount once. */
+/** The page's project dialogs (add a project, put a repo on a machine, rename a machine); mount once. */
 export function ProjectDialogs() {
   const { client } = useAgents();
   // Back from connecting GitHub: the add-project dialog that went there, open again.
@@ -118,37 +122,63 @@ export function ProjectDialogs() {
   const shown = kept.value;
   if (!shown) return null;
   if (shown.kind === "add") return <AddProjectDialog key={kept.key} open={kept.open} onExited={kept.onExited} machine={shown.machine} onClose={closeProjectDialog} />;
-  const project = client.data.projects.get(shown.project)?.value;
-  if (!project) return null;
+  if (shown.kind === "rename") {
+    const machine = client.data.machines.get(shown.machine)?.value;
+    return machine ? <RenameMachineDialog key={kept.key} machine={machine} open={kept.open} onExited={kept.onExited} /> : null;
+  }
+  const { repo, name } = shown;
   return (
-    <Dialog key={kept.key} open={kept.open} onExited={kept.onExited} onClose={closeProjectDialog} title={`New sandbox for ${project.name}`} lead={`A machine roll hosts for you, with ${project.repo ? `${project.repo.owner}/${project.repo.repo}` : project.name} cloned and ready for an agent.`}>
-      <SandboxForProject project={project} />
+    <Dialog key={kept.key} open={kept.open} onExited={kept.onExited} onClose={closeProjectDialog} title={`Run ${name} on…`} lead={`${repo.owner}/${repo.repo} is cloned onto the machine you pick, ready for an agent: one you have, or a sandbox roll runs for you.`}>
+      <PlaceRepo repo={repo} name={name} />
     </Dialog>
   );
 }
 
 type Phase =
-  | { at: "form" }
+  | { at: "choose" }
+  | { at: "rent" }
   | { at: "renting" }
   | { at: "starting"; machine: Machine; since: number }
   | { at: "cloning"; machine: Machine; since: number }
-  | { at: "ready"; machine: Machine; project: string }
-  | { at: "failed"; error: string; step: 0 | 1 | 2; machine?: Machine };
+  /** `there`: it had the project already (nothing ran). */
+  | { at: "ready"; machine: Machine; project: string; there?: boolean }
+  | { at: "failed"; error: string; step: number; machine?: Machine };
 
 /** How long a new sandbox has to say hello before the clone is given up on. */
 export const CONNECT_WAIT_MS = 3 * 60_000;
 
-function SandboxForProject({ project }: { project: Project }) {
+/** The project with this repo on a machine, if it has one. */
+function projectWith(data: AgentsData, machine: string, repo: RepoRef): string | undefined {
+  for (const r of data.projects.values()) if (r.machine === machine && r.value.repo?.owner === repo.owner && r.value.repo.repo === repo.repo) return r.value.id;
+  return undefined;
+}
+
+/** Whether a machine is connected now, following the stream. */
+function useOnline(machine: string | undefined): boolean {
+  const { client } = useAgents();
+  return useSyncExternalStore(
+    client.subscribe,
+    () => !!machine && !!client.data.machines.get(machine)?.value.online,
+    () => false,
+  );
+}
+
+function PlaceRepo({ repo, name }: { repo: RepoRef; name: string }) {
   const { client, owner, services, sandboxes, startNew } = useAgents();
   const list = sandboxes?.list ?? null;
+  const machines = [...client.data.machines.values()].map((r) => r.value).filter((m) => reachable(m)).sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
   const [size, setSize] = useState<string | null>(null);
-  const [name, setName] = useState(`${project.name}-sandbox`);
-  const [phase, setPhase] = useState<Phase>({ at: "form" });
+  const [sbName, setSbName] = useState(`${name}-sandbox`);
+  // Nothing to pick from: straight to renting one.
+  const [phase, setPhase] = useState<Phase>(() => ({ at: machines.length ? "choose" : "rent" }));
+  // Which kind of run it is: a rented sandbox has a step more.
+  const [rented, setRented] = useState(false);
   // The clone's idempotency key: a retry after a timeout gets the daemon's receipt.
   const [cloneId] = useState(commandId);
   const chosen = list?.sizes.find((s) => s.name === size) ?? list?.sizes[0];
   const full = list ? list.sandboxes.length >= list.max : false;
-  const repo = project.repo!;
+  const target = "machine" in phase ? phase.machine : undefined;
+  const online = useOnline(target?.id);
 
   // Waits for the daemon's hello, then clones; closing the dialog stops waiting (the sandbox stays).
   const alive = useRef(true);
@@ -162,24 +192,33 @@ function SandboxForProject({ project }: { project: Project }) {
     };
   }, []);
   const show = (p: Phase) => alive.current && setPhase(p);
+  // On a machine that isn't up, the command wakes it and the relay holds it until it is.
+  // A failure is the wake's (it never came up) or the clone's.
+  const clone = async (m: Machine, step?: number) => {
+    show({ at: "cloning", machine: m, since: Date.now() });
+    try {
+      const reply = await client.send(m.id, { type: "project.add", path: "", clone: { owner: repo.owner, repo: repo.repo } }, cloneId);
+      const created = expectOk<{ type: "created"; id: string }>(reply, "created");
+      show({ at: "ready", machine: m, project: created.id });
+    } catch (e) {
+      const up = m.online || !!client.data.machines.get(m.id)?.value.online;
+      show({ at: "failed", error: e instanceof Error ? e.message : String(e), step: step ?? (up && !m.online ? 1 : 0), machine: m });
+    }
+  };
+  const pick = (m: Machine) => {
+    const there = projectWith(client.data, m.id, repo);
+    setRented(false);
+    if (there) return setPhase({ at: "ready", machine: m, project: there, there: true });
+    void clone(m);
+  };
   const waitThenClone = (machine: string) => {
     let started = false;
-    const clone = async (m: Machine) => {
-      show({ at: "cloning", machine: m, since: Date.now() });
-      try {
-        const reply = await client.send(m.id, { type: "project.add", path: "", clone: { owner: repo.owner, repo: repo.repo } }, cloneId);
-        const created = expectOk<{ type: "created"; id: string }>(reply, "created");
-        show({ at: "ready", machine: m, project: created.id });
-      } catch (e) {
-        show({ at: "failed", error: e instanceof Error ? e.message : String(e), step: 2, machine: m });
-      }
-    };
     const check = () => {
       const m = client.data.machines.get(machine)?.value;
       if (started || !m?.online || !m.info) return;
       started = true;
       stop();
-      void clone(m);
+      void clone(m, 2);
     };
     const timer = setTimeout(() => {
       if (started) return;
@@ -196,30 +235,84 @@ function SandboxForProject({ project }: { project: Project }) {
     check();
   };
 
-  // The form gives way to the steps, sliding; the dialog eases to fit each change.
-  const page = (key: "form" | "progress", node: ReactNode) => (
-    <SlidePages page={key} direction={key === "form" ? -1 : 1}>
+  // Each page gives way to the next, sliding; the dialog eases to fit each change.
+  const page = (key: "choose" | "rent" | "progress", node: ReactNode) => (
+    <SlidePages page={key} direction={key === "choose" ? -1 : 1}>
       {node}
     </SlidePages>
   );
-  if (phase.at === "form") {
+  if (phase.at === "choose") {
+    const from = list?.enabled && list.sizes.length ? formatHourly(list.sizes[0].hourly) : null;
+    return page(
+      "choose",
+      <div className="space-y-3">
+        <ul className="space-y-1" aria-label="Your machines">
+          {machines.map((m) => {
+            const has = !!projectWith(client.data, m.id, repo);
+            const st = machineState(m);
+            return (
+              <li key={m.id}>
+                <button type="button" onClick={() => pick(m)} className={choice}>
+                  <MachineIcon machine={m} tile className="size-7" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[13px] font-[560] text-fg">{m.name}</span>
+                    <span className="block truncate text-[11.5px] text-subtle">{has ? "Has it already: start an agent there" : st === "online" ? (m.sandbox ? "Sandbox" : (m.info ? osName(m.info.os) : "Online")) : `Sandbox, ${st}: cloning wakes it`}</span>
+                  </span>
+                  <ChevronRight className="size-3.5 shrink-0 text-subtle" />
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+        {services && (
+          <button type="button" onClick={() => setPhase({ at: "rent" })} className={choice} disabled={!list?.enabled}>
+            <span className="grid size-7 shrink-0 place-items-center rounded-lg border border-dashed border-line-2 text-muted">
+              <Cloud className="size-3.5" />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-[13px] font-[560] text-fg">Rent a new sandbox</span>
+              <span className="block truncate text-[11.5px] text-subtle">{list && !list.enabled ? "Sandboxes aren't on for this roll server" : from ? `From ${from}, asleep while its agents are idle` : "A machine roll runs for you"}</span>
+            </span>
+            <ChevronRight className="size-3.5 shrink-0 text-subtle" />
+          </button>
+        )}
+      </div>,
+    );
+  }
+  if (phase.at === "rent") {
+    const back = machines.length > 0 && (
+      <button type="button" onClick={() => setPhase({ at: "choose" })} className="-ml-1 inline-flex items-center gap-1 rounded-md px-1 py-0.5 text-[12px] text-subtle transition-colors hover:text-fg">
+        <ChevronLeft className="size-3.5" /> Your machines
+      </button>
+    );
     if (!services || !list)
-      return page("form", sandboxes?.error ? (
-        <SandboxesProblem error={sandboxes.error} onRetry={sandboxes.reload} />
-      ) : (
-        <p className="text-[12.5px] text-subtle">{list === null && services ? <span className="shimmer">Loading sizes…</span> : "Only the owner can rent sandboxes."}</p>
-      ));
-    if (!list.backend) return page("form", <p className="text-[12.5px] text-muted">Sandboxes aren&apos;t on for this roll server.</p>);
-    return page("form",
+      return page(
+        "rent",
+        <div className="space-y-2">
+          {back}
+          {sandboxes?.error ? <SandboxesProblem error={sandboxes.error} onRetry={sandboxes.reload} /> : <p className="text-[12.5px] text-subtle">{list === null && services ? <span className="shimmer">Loading sizes…</span> : "Only the owner can rent sandboxes."}</p>}
+        </div>,
+      );
+    if (!list.enabled)
+      return page(
+        "rent",
+        <div className="space-y-2">
+          {back}
+          <p className="text-[12.5px] text-muted">Sandboxes aren&apos;t on for this roll server.</p>
+        </div>,
+      );
+    return page(
+      "rent",
       <form
         className="flex flex-col gap-3"
         onSubmit={async (e) => {
           e.preventDefault();
           if (!chosen) return;
+          setRented(true);
           setPhase({ at: "renting" });
           try {
             const home = sandboxProjectFor(workspaceState().projects, owner, repo);
-            const r = await services.sandboxes.create(owner, { name: name.trim() || undefined, size: chosen.name, ...(home && { project: home }) });
+            const r = await services.sandboxes.create(owner, { name: sbName.trim() || undefined, size: chosen.name, ...(home && { project: home }) });
             client.enqueue({ type: "machine", cursor: 0, machine: r.machine });
             sandboxes?.reload();
             setPhase({ at: "starting", machine: r.machine, since: Date.now() });
@@ -229,49 +322,58 @@ function SandboxForProject({ project }: { project: Project }) {
           }
         }}
       >
-        <fieldset className="min-w-0 space-y-1.5">
-          <legend className="sr-only">Size</legend>
-          {list.sizes.map((s) => (
-            <SizeOption key={s.name} size={s} checked={s.name === chosen?.name} onChange={() => setSize(s.name)} />
-          ))}
-        </fieldset>
-        {chosen && <PriceNote price={chosen.hourly} backend={list.backend} />}
-        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Name (optional)" aria-label="Sandbox name" className={`${input} w-full`} />
-        <div className="flex items-center gap-2">
-          <button type="submit" className={primary} disabled={full || !chosen}>
-            Rent for {formatHourly(chosen?.hourly)} and clone
-          </button>
-          <span className="text-[11.5px] text-subtle">
-            {list.sandboxes.length} of {list.max} in use
-          </span>
-        </div>
+        {back}
+        <SandboxSizePicker
+          sizes={list.sizes}
+          value={chosen?.name ?? null}
+          onChange={setSize}
+          aside={
+            !list.unlimited && (
+              <span className="text-[11.5px] text-subtle">
+                {list.sandboxes.length} of {list.max} in use
+              </span>
+            )
+          }
+        />
+        <input value={sbName} onChange={(e) => setSbName(e.target.value)} placeholder="Name (optional)" aria-label="Sandbox name" className={`${input} w-full`} />
+        {chosen && (
+          <SandboxCheckout size={chosen}>
+            <button type="submit" className={`${primary} shrink-0`} disabled={full}>
+              Rent and clone
+            </button>
+          </SandboxCheckout>
+        )}
         {full && <p className="text-[12px] text-muted">You have as many sandboxes as you can. Delete one to rent another.</p>}
       </form>,
     );
   }
 
-  // Which step it's on (3: all done); a failure stops on its own step.
-  const step = phase.at === "renting" ? 0 : phase.at === "starting" ? 1 : phase.at === "cloning" ? 2 : phase.at === "ready" ? 3 : phase.step;
+  // The steps: renting one is rent, start, clone; an existing machine is wake (if it isn't up), clone.
+  const machineName = target?.name ?? (sbName.trim() || "the sandbox");
+  const labels = rented
+    ? [`Rent a ${chosen?.name ?? "new"} sandbox`, `Start ${machineName}`, `Clone ${repo.owner}/${repo.repo}`]
+    : target && !target.online
+      ? [`Wake ${machineName}`, `Clone ${repo.owner}/${repo.repo}`]
+      : [`Clone ${repo.owner}/${repo.repo}`];
+  // Which step it's on (labels.length: all done); a failure stops on its own step.
+  const cloneStep = labels.length - 1;
+  const step =
+    phase.at === "renting" ? 0 : phase.at === "starting" ? 1 : phase.at === "cloning" ? (!rented && labels.length === 2 && !online ? 0 : cloneStep) : phase.at === "ready" ? labels.length : Math.min(phase.step, cloneStep);
   const stateOf = (i: number): StepState => (i < step ? "done" : i > step ? "next" : phase.at === "failed" ? "failed" : "now");
-  const machineName = "machine" in phase && phase.machine ? phase.machine.name : name.trim() || "the sandbox";
+  const since = phase.at === "starting" || phase.at === "cloning" ? phase.since : undefined;
   const ready = phase.at === "ready" ? phase : null;
   const loggedIn = ready?.machine && client.data.machines.get(ready.machine.id)?.value.info?.providers.some((p) => p.installed && p.auth === "ready");
-  return page("progress",
+  return page(
+    "progress",
     <div className="space-y-4">
-      <Steps
-        steps={[
-          { label: `Rent a ${chosen?.name ?? "new"} sandbox`, state: stateOf(0) },
-          { label: `Start ${machineName}`, state: stateOf(1), since: phase.at === "starting" ? phase.since : undefined },
-          { label: `Clone ${repo.owner}/${repo.repo}`, state: stateOf(2), since: phase.at === "cloning" ? phase.since : undefined },
-        ]}
-      />
+      {!ready?.there && <Steps steps={labels.map((label, i) => ({ label, state: stateOf(i), since: i === step ? since : undefined }))} />}
       {phase.at === "failed" && (
         <p role="alert" className="fade-in text-[12.5px] text-danger">
           {phase.error}
         </p>
       )}
       {/* It never connected: wait on, or delete it (it was a dead end). */}
-      {phase.at === "failed" && phase.step === 1 && phase.machine && (
+      {phase.at === "failed" && rented && phase.step === 1 && phase.machine && (
         <NotConnected
           machine={phase.machine}
           onWait={() => {
@@ -280,10 +382,22 @@ function SandboxForProject({ project }: { project: Project }) {
           }}
         />
       )}
+      {phase.at === "failed" && !rented && phase.machine && (
+        <div className="flex items-center gap-2">
+          <button type="button" className={primary} autoFocus onClick={() => pick(phase.machine!)}>
+            Try again
+          </button>
+          {machines.length > 1 && (
+            <button type="button" className={btn} onClick={() => setPhase({ at: "choose" })}>
+              Pick another
+            </button>
+          )}
+        </div>
+      )}
       {ready && (
         <div className="fade-in space-y-3">
           <p className="text-[12.5px] text-muted">
-            {project.name} is ready on {ready.machine.name}.{!loggedIn && " Log in to a provider on its card to start working there."}
+            {name} is {ready.there ? "already" : "ready"} on {ready.machine.name}.{!loggedIn && " Log in to a provider on its card to start working there."}
           </p>
           <div className="flex items-center gap-2">
             {startNew && (
@@ -315,6 +429,9 @@ function SandboxForProject({ project }: { project: Project }) {
     </div>,
   );
 }
+
+const choice =
+  "flex w-full items-center gap-3 rounded-xl border border-line bg-panel px-3 py-2.5 text-left transition-colors duration-150 hover:border-line-2 hover:bg-fg/[0.04] disabled:pointer-events-none disabled:opacity-50";
 
 /** A rented sandbox that didn't connect: keep waiting, or delete it. */
 function NotConnected({ machine, onWait }: { machine: Machine; onWait: () => void }) {

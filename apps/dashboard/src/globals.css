@@ -108,7 +108,7 @@
 }
 
 /*
- * The agents surface (popup, /app/agents, the desktop Agents window): roll's design system
+ * The agents surface (popup, /dashboard/agents, the desktop Agents window): roll's design system
  * for it, docs/code/agents-design.md. Linear's "inverted L": the chrome (header, threads sidebar)
  * sits flush on the darkest base, the canvas is an inset rounded panel one step up, cards and the
  * conversation sheet one step up again, popovers above those. Hairlines at low alpha with a faint
@@ -477,6 +477,37 @@ body {
 .rise {
   /* `backwards`, not `both`: held at its end, a finished rise kept every card a composited layer (200 cards: 200 layers to commit every frame). */
   animation: rise 0.35s ease-out backwards;
+}
+
+/* A sheet's parts arriving after it (a dialog's `entrance="spring"`): each child rises a beat after
+   the one before, from `--stagger-start`. Filled backwards only, like `.rise`. */
+.stagger-in > * {
+  animation: rise 0.4s var(--ease-out-soft) backwards;
+}
+.stagger-in > :nth-child(1) {
+  animation-delay: calc(var(--stagger-start, 40ms));
+}
+.stagger-in > :nth-child(2) {
+  animation-delay: calc(var(--stagger-start, 40ms) + 50ms);
+}
+.stagger-in > :nth-child(n + 3) {
+  animation-delay: calc(var(--stagger-start, 40ms) + 100ms);
+}
+
+/* A tab's panel coming in from the side its tab is on (Add a machine's two ways). */
+@keyframes way-in {
+  from {
+    opacity: 0;
+    transform: translateX(var(--way-from, 0));
+  }
+}
+.way-in-left {
+  --way-from: -14px;
+  animation: way-in 0.26s var(--ease-out-soft) backwards;
+}
+.way-in-right {
+  --way-from: 14px;
+  animation: way-in 0.26s var(--ease-out-soft) backwards;
 }
 
 /* Loading (components/loading.tsx). A skeleton breathes slowly; its wrapper fades in only after
@@ -921,6 +952,9 @@ body {
   .shimmer,
   .caret::after,
   .rise,
+  .stagger-in > *,
+  .way-in-left,
+  .way-in-right,
   .drawer-in,
   .landing-pulse {
     animation: none;

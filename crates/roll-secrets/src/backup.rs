@@ -437,7 +437,7 @@ impl Secrets {
         // admin's, as before.
         let decides = archive.environments.iter().any(|e| e.protected || !e.folder_policies.is_empty()) || archive.settings.as_ref().is_some_and(|s| !s.breakglass.is_empty());
         if decides {
-            self.decides_for_others(caller, &Scope::project(project), &format!("/app/projects/{project}/secrets"), "restoring a backup that sets who must approve or who may push past the leak hook")?;
+            self.decides_for_others(caller, &Scope::project(project), &format!("/dashboard/projects/{project}/secrets"), "restoring a backup that sets who must approve or who may push past the leak hook")?;
         }
         let dek = self.project(project)?;
         let marker = format!("{}@{}", archive.project.chars().take(64).collect::<String>(), archive.at);

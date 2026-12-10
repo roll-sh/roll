@@ -1337,7 +1337,7 @@ fn sign_in(apps: &Arc<Apps>, service: &str, env: &str, req: &Request) -> Respons
     let q = |v: &str| percent_encoding::utf8_percent_encode(v, percent_encoding::NON_ALPHANUMERIC).to_string();
     // The browser this began in: its ticket opens only there.
     let (state, binding) = crate::visit::new_state();
-    let url = format!("{web}/app/apps/visit?service={}&env={}&to={}&state={binding}", q(service), q(env), q(&back));
+    let url = format!("{web}/dashboard/apps/visit?service={}&env={}&to={}&state={binding}", q(service), q(env), q(&back));
     let page_load = matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD)
         && req.headers().get(header::ACCEPT).and_then(|a| a.to_str().ok()).is_some_and(|a| a.contains("text/html"));
     let mut r = if page_load && let Ok(l) = HeaderValue::from_str(&url) {
@@ -1995,7 +1995,7 @@ async fn denied(apps: &Arc<Apps>, service: &str, env: &str) -> Response {
             return None;
         }
         let q = |v: &str| percent_encoding::utf8_percent_encode(v, percent_encoding::NON_ALPHANUMERIC).to_string();
-        Some(format!("{web}/app/projects/{}/previews?preview=pv_{}&go={}", q(&svc.project), q(preview), q(&svc.name)))
+        Some(format!("{web}/dashboard/projects/{}/previews?preview=pv_{}&go={}", q(&svc.project), q(preview), q(&svc.name)))
     };
     match link.await {
         Some(url) => page(StatusCode::UNAUTHORIZED, "This preview is private", &format!("<a href=\"{url}\">Open it through roll</a>: sign in, and you're sent on with its link.")),

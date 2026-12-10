@@ -134,8 +134,8 @@ pub(crate) async fn join_machine(code: &Code, owner_id: &str, member: &MachineRo
     let p = plan(db, owner_id)?.ok_or_else(no_plan)?;
     // A gateway's URLs are the owner's network (Tailscale, a LAN, Docker's bridge): a sandbox roll
     // hosts elsewhere can't reach them (docs/code/gateway.md, "Sandboxes").
-    if let Some(s) = member.sandbox.as_ref().filter(|s| s.backend != "docker") {
-        return Err(Error::Conflict(format!("{} is a sandbox hosted by roll ({}): it can't reach your computers, so it can't use the gateway; give it its own keys or login", member.name, s.backend)));
+    if member.sandbox.as_ref().is_some_and(|s| !s.local) {
+        return Err(Error::Conflict(format!("{} is a sandbox hosted by roll: it can't reach your computers, so it can't use the gateway; give it its own keys or login", member.name)));
     }
     let host = match store::machine(db, &p.host.0)? {
         Some(h) if h.owner_id == owner_id && !h.revoked => h,

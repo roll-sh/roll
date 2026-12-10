@@ -492,7 +492,7 @@ pub(crate) fn message(name: &str, project: &str, e: &FeedEvent, web: Option<&str
     if !how.is_empty() {
         lines.push(how.join(" · "));
     }
-    let link = format!("/app/projects/{project}/secrets?view=events");
+    let link = format!("/dashboard/projects/{project}/secrets?view=events");
     lines.push(match web {
         Some(w) => format!("{}{link}", w.trim_end_matches('/')),
         None => link,
@@ -518,7 +518,7 @@ mod tests {
     fn a_message_names_keys_folders_and_the_actor_and_links_the_tab() {
         let e = FeedEvent { seq: 7, at: 0, kind: "secret.changed".into(), environment: Some("production".into()), key: None, data: json!({ "actor": "usr_ada", "via": "write", "folders": { "/api": ["DB_URL"], "/db": ["PASS"] } }) };
         let m = message("shop", "prj_1", &e, Some("https://roll.example/"));
-        assert_eq!(m.text, "roll secrets: secret.changed in shop/production\n/api: DB_URL\n/db: PASS\nby usr_ada · via write\nhttps://roll.example/app/projects/prj_1/secrets?view=events");
+        assert_eq!(m.text, "roll secrets: secret.changed in shop/production\n/api: DB_URL\n/db: PASS\nby usr_ada · via write\nhttps://roll.example/dashboard/projects/prj_1/secrets?view=events");
     }
 
     #[test]

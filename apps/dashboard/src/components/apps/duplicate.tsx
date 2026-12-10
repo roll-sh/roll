@@ -83,7 +83,7 @@ export function DuplicatePanel({ service, runner }: { service: Service; runner: 
               )}
               .
             </span>
-            <button type="button" className={btn} onClick={() => void navigate({ to: "/app/apps/$id", params: { id: made.id }, search: made.sealed.length ? { tab: "variables" } : {} })}>
+            <button type="button" className={btn} onClick={() => void navigate({ to: "/dashboard/apps/$id", params: { id: made.id }, search: made.sealed.length ? { tab: "variables" } : {} })}>
               Open it
             </button>
           </div>

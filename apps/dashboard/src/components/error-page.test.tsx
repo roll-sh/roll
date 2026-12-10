@@ -6,7 +6,7 @@ import { MarkStateProvider } from "./mark-state";
 vi.mock("@tanstack/react-router", async (original) => ({
   ...(await original<typeof import("@tanstack/react-router")>()),
   useLocation: <T,>(opts?: { select?: (l: { pathname: string }) => T }) => {
-    const l = { pathname: "/app/code" };
+    const l = { pathname: "/dashboard/code" };
     return opts?.select ? opts.select(l) : l;
   },
 }));

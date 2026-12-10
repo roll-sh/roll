@@ -58,6 +58,7 @@ export function DialogSheet({
   viewportClassName,
   initialFocus,
   finalFocus,
+  entrance = "pop",
   children,
 }: {
   open: boolean;
@@ -80,6 +81,9 @@ export function DialogSheet({
   initialFocus?: () => HTMLElement | null;
   /** What takes focus when it has closed; the default is Base UI's (what was focused when it opened). */
   finalFocus?: () => HTMLElement | null;
+  /** How it arrives: `pop` (scale 0.98 and a fade, 200 ms), or `spring` for a dialog that's a
+   *  moment of its own (Add a machine): from 0.9, lower and blurred, on an out-expo curve over 420 ms. */
+  entrance?: DialogEntrance;
   children: ReactNode;
 }) {
   const origin = useRef<{ x: number; y: number } | null>(null);
@@ -126,10 +130,7 @@ export function DialogSheet({
               })
             }
             // In on the drawer curve over 200 ms, out on an ease-in over 170 ms (`POP_IN`/`POP_OUT`).
-            className={cn(
-              "outline-none transition-[scale,opacity] duration-200 ease-(--ease-drawer) data-ending-style:scale-98 data-ending-style:opacity-0 data-ending-style:duration-[170ms] data-ending-style:ease-in motion-safe:data-starting-style:scale-98 motion-safe:data-starting-style:opacity-0 motion-reduce:transition-none [-webkit-app-region:no-drag]",
-              className,
-            )}
+            className={cn(ENTRANCE[entrance], "outline-none motion-reduce:transition-none [-webkit-app-region:no-drag]", className)}
             // The caller's choice first; else what had focus as it opened.
             finalFocus={() => finalFocus?.() ?? (opener.current?.isConnected ? opener.current : true)}
             style={style}
@@ -142,6 +143,16 @@ export function DialogSheet({
   );
 }
 
+/** How a dialog arrives (`DialogSheet`'s `entrance`). */
+export type DialogEntrance = "pop" | "spring";
+
+const ENTRANCE: Record<DialogEntrance, string> = {
+  pop: "transition-[scale,opacity] duration-200 ease-(--ease-drawer) data-ending-style:scale-98 data-ending-style:opacity-0 data-ending-style:duration-[170ms] data-ending-style:ease-in motion-safe:data-starting-style:scale-98 motion-safe:data-starting-style:opacity-0",
+  // Opacity and blur settle early; scale and the rise take the long tail. Out quick, on ease-in.
+  spring:
+    "[transition:scale_420ms_cubic-bezier(0.16,1,0.3,1),translate_420ms_cubic-bezier(0.16,1,0.3,1),opacity_200ms_ease-out,filter_280ms_ease-out] data-ending-style:[transition:scale_170ms_ease-in,translate_170ms_ease-in,opacity_170ms_ease-in,filter_170ms_ease-in] data-ending-style:scale-[0.97] data-ending-style:opacity-0 data-ending-style:blur-[2px] motion-safe:data-starting-style:scale-[0.9] motion-safe:data-starting-style:translate-y-3 motion-safe:data-starting-style:opacity-0 motion-safe:data-starting-style:blur-[8px]",
+};
+
 export function Dialog({
   open,
   onClose,
@@ -152,6 +163,7 @@ export function Dialog({
   footer,
   className,
   busy = false,
+  entrance = "pop",
 }: {
   open: boolean;
   onClose: () => void;
@@ -165,6 +177,8 @@ export function Dialog({
   className?: string;
   /** Working on something that mustn't be left half done: Escape, a press outside and × wait. */
   busy?: boolean;
+  /** How it arrives; with `spring` its header rises a beat after the sheet too. */
+  entrance?: DialogEntrance;
 }) {
   return (
     <DialogSheet
@@ -172,9 +186,10 @@ export function Dialog({
       onClose={onClose}
       onExited={onExited}
       busy={busy}
+      entrance={entrance}
       className={cn("row-start-2 flex max-h-[calc(100dvh-1.5rem)] w-[min(520px,100%)] min-w-0 flex-col rounded-2xl border border-line-2 bg-sheet text-fg shadow-sheet inset-shadow-highlight", className)}
     >
-      <DialogLayout title={title} lead={lead} footer={footer} busy={busy}>
+      <DialogLayout title={title} lead={lead} footer={footer} busy={busy} rise={entrance === "spring"}>
         {children}
       </DialogLayout>
     </DialogSheet>
@@ -187,7 +202,7 @@ export function Dialog({
  * instead of jumping, and a title or lead that changes crossfades. Steps inside the body slide with
  * `SlidePages` (the body is positioned for it).
  */
-function DialogLayout({ title, lead, footer, busy, children }: { title: ReactNode; lead?: ReactNode; footer?: ReactNode; busy: boolean; children: ReactNode }) {
+function DialogLayout({ title, lead, footer, busy, rise, children }: { title: ReactNode; lead?: ReactNode; footer?: ReactNode; busy: boolean; rise: boolean; children: ReactNode }) {
   const header = useRef<HTMLDivElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const foot = useRef<HTMLDivElement>(null);
@@ -198,7 +213,7 @@ function DialogLayout({ title, lead, footer, busy, children }: { title: ReactNod
   if (lead) hadLead.current = true;
   return (
     <>
-      <div ref={header} className="flex items-start gap-2 px-5 pt-5 pb-3">
+      <div ref={header} className={cn("flex items-start gap-2 px-5 pt-5 pb-3", rise && "stagger-in")}>
         <div className="min-w-0 flex-1">
           <Primitive.Title className="relative text-[17px] font-[590] tracking-[-0.025em]">
             <Crossfade>{title}</Crossfade>

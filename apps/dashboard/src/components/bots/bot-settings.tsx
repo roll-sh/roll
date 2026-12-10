@@ -520,7 +520,7 @@ function RunsOnForm({ bot: b, ctx, onSave }: { bot: BotRow; ctx: OwnerContext; o
           const changed = next.credential !== b.credential || next.endpoint_id !== b.endpoint_id || next.teammates !== b.teammates;
           if (changed && !(next.credential === "endpoint" && !next.endpoint_id)) void s.run(() => onSave(next))();
         }}
-        ctx={{ ...ctx, home: b.home.label, settingsHref: `/app/bots/settings?owner=${encodeURIComponent(b.owner)}` }}
+        ctx={{ ...ctx, home: b.home.label, settingsHref: `/dashboard/bots/settings?owner=${encodeURIComponent(b.owner)}` }}
       />
       <Said {...s} />
     </div>
@@ -664,7 +664,7 @@ function RemoveButton({ bot: b }: { bot: BotRow; viewer: string | null }) {
           try {
             await viewerBots.remove(b.owner, b.handle);
             gone(b);
-            if (isExpandedPage(window.location.pathname)) void navigate({ href: "/app" });
+            if (isExpandedPage(window.location.pathname)) void navigate({ href: "/dashboard" });
           } catch (e) {
             setError(errorText(e));
             setBusy(false);

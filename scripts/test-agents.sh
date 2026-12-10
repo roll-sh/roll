@@ -137,6 +137,18 @@ if [[ $e2e == 1 ]]; then
     fi
     grep -q "provenance" "$work/err"
     [[ ! -e $work/bin/roll ]]
+    # With an install code it connects this computer once roll is installed (`roll agent login`
+    # with the code in its environment): a code roll doesn't take (nothing answers here) stops it
+    # with what to do, roll installed; an option it doesn't know installs nothing.
+    if ROLL_RELEASES="file://$work/rel" ROLL_VERSION=9.9.9 ROLL_INSTALL_DIR="$work/bin" ROLL_AGENT_CONFIG="$work/agent.json" \
+      sh apps/dashboard/public/install.sh rli_0000 --api http://127.0.0.1:9 2>"$work/err"; then
+      echo "agents: install.sh connected with a code nothing accepted" >&2
+      exit 1
+    fi
+    grep -q "copy a fresh command" "$work/err"
+    [[ -x $work/bin/roll && ! -e $work/agent.json ]]
+    if sh apps/dashboard/public/install.sh --frobnicate 2>"$work/err"; then exit 1; fi
+    grep -q "unknown option --frobnicate" "$work/err"
     echo "agents: install.sh checks out"
   fi
 fi

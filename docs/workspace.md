@@ -73,7 +73,7 @@ on its own. The New project dialog and the canvas's **Add → Repository** share
 (`components/workspace/repo-picker.tsx`) and one way of making the pick real
 (`lib/project-repos.ts`): a repository roll code already has is placed as it is; one roll's GitHub
 App can see is connected first (roll code imports and mirrors it); a new one is made empty. A
-project takes as many as it has. `/app/code` only shows every repository as a card with its
+project takes as many as it has. `/dashboard/code` only shows every repository as a card with its
 project (and puts a loose one in a project); a repository's own pages lead back to the project in
 their crumb. A repository's first page (`components/code/repo-overview.tsx`) is what's in it: the
 files at the default branch's head and the README, with what it is and its latest landings beside
@@ -84,6 +84,30 @@ A repository's Settings tab is a menu of sections with one section's sheets besi
 (`components/code/repo-settings.tsx`; the open one is in the hash, `#settings/landing`). A change's
 page is its diff and reviews, with one rail for what decides whether it lands (blockers, checks,
 review, preview). Their panels are `Sheet` and `Part` in `components/code/shared.tsx`.
+
+### Shortcuts
+
+A person's own view (personal, in the dashboard's context switcher) can hold shortcuts to what
+lives in their orgs: a project, or a resource on one of an org's projects
+(`crates/roll-workspace/src/shortcuts.rs`). A shortcut is only where to look:
+
+- **It never decides anything.** Ownership, billing and permissions stay the org's: everything done
+  to the project or resource itself is decided as it would be without the shortcut, on every
+  request.
+- **Read back only while it's reached.** `GET /v1/workspace/shortcuts` answers a shortcut only
+  while the person reaches the project it is or is on (their own membership, a group's or the
+  org's role, now), and only while that project is in an org; a base role of `none` hides them
+  until it's raised again. Each comes with the org it lives in now.
+- **Leaving drops them.** Leaving an org, being removed from it, or a linked group taking them out
+  deletes their shortcuts to what's in it, in the same write; joining again doesn't bring them
+  back. A project moved out of an org takes its other members' shortcuts to it, and a deleted
+  account takes all of its own.
+- **The person's own.** Only a signed-in person's session reads or changes them, never a token
+  (403), as with their invites. At most 100 a person (409 `limit`).
+
+The dashboard pins an org's project from its top bar and a resource from its sheet's More menu
+(`components/workspace/shortcuts.tsx`, `lib/shortcuts.ts`), and lists them in the personal
+sidebar and on Home under "From your organisations", each with the org's name and mark.
 
 ## Tables
 
@@ -106,6 +130,7 @@ group_members(group_id, user_id, added_by, added_at, PRIMARY KEY (group_id, user
 group_roles(project_id, group_id, role, environments, added_by, added_at, PRIMARY KEY (group_id, project_id))
 deleted_group_roles(...the same columns..., PRIMARY KEY (project_id, group_id))
 group_fanout(event_id, user_id, PRIMARY KEY (event_id, user_id))  -- who a group event may have cut off
+shortcuts(user_id, kind, ref, added_at, PRIMARY KEY (user_id, kind, ref))  -- kind: project or a resource kind
 ```
 
 Projects from before owners become the operator's: a one-time migration moves the old tables
@@ -153,7 +178,7 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
 | --- | --- | --- |
 | `GET /v1/workspace/projects` | | `Project[]`, oldest first |
 | `POST /v1/workspace/projects` | `{name, description?, icon?, org?}` | 201 `Project`; with `org` (a name or `org_…`) it's the org's, made by one of its admins (docs/orgs.md) |
-| `POST /v1/workspace/projects/{id}/transfer` | `{org}` | `Project`: moved into the org, by an admin of both (docs/orgs.md, "Transfer") |
+| `POST /v1/workspace/projects/{id}/transfer` | `{org}` or `{"to": "me"}` | `Project`: moved into the org, by an admin of both, or out of its org to the admin asking (docs/orgs.md, "Transfer") |
 | `GET /v1/workspace/projects/{id}` | | `Project` |
 | `PATCH /v1/workspace/projects/{id}` | `{name?, description?, icon?}` | `Project` |
 | `DELETE /v1/workspace/projects/{id}?confirm=` | | 204 |
@@ -172,6 +197,9 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
 | `GET /v1/workspace/invites` | | the signed-in person's pending `Invite[]` |
 | `POST /v1/workspace/invites/{token}/accept` | | `Member` |
 | `POST /v1/workspace/invites/{token}/decline` | | 204 |
+| `GET /v1/workspace/shortcuts` | | the signed-in person's `Shortcut[]` they still reach, newest first ([Shortcuts](#shortcuts)) |
+| `PUT /v1/workspace/shortcuts/{kind}/{ref}` | | `Shortcut`; `kind` is `project` (`ref` its id) or a resource kind; 404 unless it's in an org they reach |
+| `DELETE /v1/workspace/shortcuts/{kind}/{ref}` | | 204 |
 | `/v1/orgs…`, `/v1/org-invites…` | | orgs, their members, invites and base permissions: docs/orgs.md |
 | `GET /v1/workspace/projects/{id}/groups` | | `GroupRole[]` |
 | `PUT /v1/workspace/projects/{id}/groups/{group}` | `{role, environments?}` | `GroupRole` |
@@ -224,7 +252,7 @@ docs/members.md is the design; these are its v1 routes.
   every environment that isn't protected, D3); `inactive` is a person who can't sign in now.
 - `Invite`: `{id, project, project_name, email, role, environments, state, created_by,
   created_at, expires_at}`. `POST …/invites` answers it with `url` once
-  (`<web>/app/invites?token=rlv_…`, checksummed so leak scanning knows it), mails it to the address when it has an account, and
+  (`<web>/dashboard/invites?token=rlv_…`, checksummed so leak scanning knows it), mails it to the address when it has an account, and
   stores only the token's hash. The link works for 7 days, once, for that address only; a new
   invite to the same address replaces the old one. The answer is the same whether or not the
   address has an account (D5: one without waits until roll's operator or an admin makes it).
@@ -353,6 +381,7 @@ type Icon = { color?: Color } & (
 );
 type Color = "slate" | "violet" | "purple" | "pink" | "rose" | "teal" | "cyan" | "green";
 type Resource = { kind: Kind; ref: string; x: number; y: number; added_at: number };
+type Shortcut = { kind: "project" | Kind; ref: string; project: string; org: { id: string; name: string; display_name: string }; added_at: number };
 ```
 
 A project's resources are ordered by `added_at`.

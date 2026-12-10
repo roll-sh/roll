@@ -1,5 +1,5 @@
 /**
- * A simulated owner for `/app/agents?demo`: two machines, projects, threads in every state,
+ * A simulated owner for `/dashboard/agents?demo`: two machines, projects, threads in every state,
  * subagents, approvals that arrive and wait, and text that streams, all behind the same
  * `AgentsTransport` the relay uses, so the canvas can't tell the difference. For development,
  * screenshots and the marketing page; never talks to the network.
@@ -262,21 +262,21 @@ const antigravity: ProviderInfo = {
 /**
  * roll's machines' list price for an hour of a size, per 730-hour month: shared $0.44 a vCPU and
  * $0.85 a GB of memory, a VM $1.24 and $2.20, $0.09 a GB of disk either way (asleep, the disk
- * alone). Their margin is in it: no markup.
+ * alone).
  */
 function machinesPrice(tier: SandboxTier, cpu: number, memory_gb: number, disk_gb: number): SandboxPrice {
   const hour = (monthly: number) => {
     const usd = Math.round((monthly / 730) * 1e6) / 1e6;
-    return { cost_usd: usd, price_usd: usd };
+    return { price_usd: usd };
   };
   const [vcpu, memory] = tier === "vm" ? [1.24, 2.2] : [0.44, 0.85];
-  return { markup_percent: 0, running: hour(cpu * vcpu + memory_gb * memory + disk_gb * 0.09), stopped: hour(disk_gb * 0.09) };
+  return { running: hour(cpu * vcpu + memory_gb * memory + disk_gb * 0.09), stopped: hour(disk_gb * 0.09) };
 }
 
 const size = (name: string, cpu: number, memory_gb: number, disk_gb: number, tier: SandboxTier = "shared"): SandboxOffer => ({ name, cpu, memory_gb, disk_gb, tier, hourly: machinesPrice(tier, cpu, memory_gb, disk_gb) });
 const DEMO_SIZES: SandboxOffer[] = [size("standard", 2, 4, 8), size("large", 4, 8, 16), size("xlarge", 4, 16, 32), size("vm", 2, 4, 8, "vm"), size("vm-large", 4, 8, 16, "vm")];
 /** A self-hosted sandbox whose server states no cost. */
-const FREE: SandboxPrice = { markup_percent: 20, running: { cost_usd: 0, price_usd: 0 }, stopped: { cost_usd: 0, price_usd: 0 } };
+const FREE: SandboxPrice = { running: { price_usd: 0 }, stopped: { price_usd: 0 } };
 
 /** How long a demo sandbox with nothing running stays up before it sleeps (scaled by `speed`). */
 const DEMO_IDLE_MS = 20_000;
@@ -555,7 +555,7 @@ function orchestratorScript(goal: string, providers: readonly string[]): Step[] 
       model: "claude-opus-5-5",
       steps: [
         { think: "Find where this belongs before touching anything." },
-        { tool: { name: "Grep", kind: "search", title: "settings", output: "src/app/settings/page.tsx\nsrc/components/settings-form.tsx\n", ms: 900 } },
+        { tool: { name: "Grep", kind: "search", title: "settings", output: "src/dashboard/settings/page.tsx\nsrc/components/settings-form.tsx\n", ms: 900 } },
         { tool: { name: "Read", kind: "read", title: "src/components/settings-form.tsx", ms: 800 } },
         { tool: { name: "Edit", kind: "edit", title: "src/components/settings-form.tsx", files: [fc("src/components/settings-form.tsx", "modify", "@@ -12,3 +12,9 @@\n   return (\n     <form>\n+      <ThemeSwitch />\n")], ms: 1100 } },
         { tool: { name: "Bash", kind: "command", title: "pnpm build", output: "▲ Next.js 16.4.1\n✓ Compiled successfully in 9.8s\n", exit: 0, ms: 1800 } },
@@ -600,7 +600,7 @@ function orchestratorScript(goal: string, providers: readonly string[]): Step[] 
   ];
   return [
     { think: `The goal: "${g}". Look at how the project is laid out before splitting it up.` },
-    { tool: { name: "Bash", kind: "command", title: "git ls-files | head -40", output: "README.md\nsrc/app/settings/page.tsx\nsrc/components/settings-form.tsx\nsrc/components/settings-form.test.tsx\ndocs/settings.md\n", exit: 0, ms: 900 } },
+    { tool: { name: "Bash", kind: "command", title: "git ls-files | head -40", output: "README.md\nsrc/dashboard/settings/page.tsx\nsrc/components/settings-form.tsx\nsrc/components/settings-form.test.tsx\ndocs/settings.md\n", exit: 0, ms: 900 } },
     { tool: { name: "Read", kind: "read", title: "README.md", ms: 700 } },
     { plan: `1. Build it (Claude Code, own worktree)\n2. Tests for it (${other[0] === "codex" ? "Codex" : "Claude Code"}, own worktree)\n3. Docs and changelog (Claude Code, own worktree)\n4. Check each result, then sum up` },
     { say: "The plan: three agents in parallel, each in its own worktree so they never collide. I'll check each result as it comes in." },
@@ -1119,7 +1119,7 @@ export class DemoOwner implements AgentsTransport {
   private sandboxMachine(s: Sandbox, patch: Partial<Machine>) {
     const m = this.machines.get(s.machine);
     if (!m) return;
-    const sandbox: SandboxInfo = { backend: s.backend, size: s.size.name, tier: s.size.tier, status: s.status, ...(s.hourly && { hourly: s.hourly }) };
+    const sandbox: SandboxInfo = { ...(m.sandbox?.local && { local: true }), size: s.size.name, tier: s.size.tier, status: s.status, ...(s.hourly && { hourly: s.hourly }) };
     if (s.status === "stopped") sandbox.stopped_reason = s.desired === "stopped" ? "owner" : "idle";
     const next: Machine = { ...m, ...patch, sandbox };
     this.machines.set(m.id, next);
@@ -1148,7 +1148,7 @@ export class DemoOwner implements AgentsTransport {
       sandboxes: {
         async list() {
           owner.start();
-          return { sandboxes: [...owner.sandboxes.values()].filter((s) => s.desired !== "deleted"), sizes: DEMO_SIZES, markup_percent: 0, max: 5, backend: "machines" };
+          return { sandboxes: [...owner.sandboxes.values()].filter((s) => s.desired !== "deleted"), sizes: DEMO_SIZES, max: 5, unlimited: false, enabled: true, local: false };
         },
         async create(_o, req = {}) {
           owner.start();
@@ -1157,7 +1157,7 @@ export class DemoOwner implements AgentsTransport {
           const sid = id("sbx_");
           const mid = id("mch_");
           const name = req.name?.trim() || `sandbox-${owner.sandboxes.size + 1}`;
-          const s: Sandbox = { id: sid, name, machine: mid, backend: "machines", size, hourly, status: "creating", desired: "running", stopped_reason: null, error: null, created_at: now(), updated_at: now(), last_active_at: now(), project: null, account: "usr_demo", plan_limit: null };
+          const s: Sandbox = { id: sid, name, machine: mid, size, hourly, status: "creating", desired: "running", stopped_reason: null, error: null, created_at: now(), updated_at: now(), last_active_at: now(), project: null, account: "usr_demo", plan_limit: null };
           owner.sandboxes.set(sid, s);
           owner.machines.set(mid, { id: mid, name, online: false, info: null, sandbox: null, appearance: {}, created_at: now(), last_seen: null });
           owner.sandboxMachine(s, {});
@@ -1206,7 +1206,7 @@ export class DemoOwner implements AgentsTransport {
         async usage(_o, month) {
           const rows: SandboxUsageRow[] = [...owner.sandboxes.values()].map((s) => {
             const hours = s.status === "running" ? Math.max(0.01, (now() - s.created_at) / 3_600_000) : 0;
-            const rate = s.hourly?.running ?? { cost_usd: 0, price_usd: 0 };
+            const rate = s.hourly?.running ?? { price_usd: 0 };
             return {
               sandbox: s.id,
               name: s.name,
@@ -1215,8 +1215,6 @@ export class DemoOwner implements AgentsTransport {
               running_hours: hours,
               stopped_ms: 0,
               stopped_hours: 0,
-              cost_usd: hours * rate.cost_usd,
-              markup_usd: hours * (rate.price_usd - rate.cost_usd),
               price_usd: hours * rate.price_usd,
             };
           });
@@ -1224,15 +1222,12 @@ export class DemoOwner implements AgentsTransport {
           return {
             owner: "demo",
             month: month ?? new Date().toISOString().slice(0, 7),
-            markup_percent: 20,
             sandboxes: rows,
             totals: {
               running_ms: sum((r) => r.running_ms),
               running_hours: sum((r) => r.running_hours),
               stopped_ms: 0,
               stopped_hours: 0,
-              cost_usd: sum((r) => r.cost_usd ?? 0),
-              markup_usd: sum((r) => r.markup_usd ?? 0),
               price_usd: sum((r) => r.price_usd),
             },
           };
@@ -1282,6 +1277,27 @@ export class DemoOwner implements AgentsTransport {
           if (!owner.machines.delete(mid)) throw new ApiError("no such machine", 404, null);
           owner.emit({ type: "machine_removed", cursor: ++owner.cursor, machine: mid });
         },
+        async installCode() {
+          owner.start();
+          const mid = id("mch_");
+          // As if someone ran the command: the computer connects a few seconds later.
+          owner.after(6000, () => {
+            const name = "ada-mbp";
+            const m: Machine = {
+              id: mid,
+              name,
+              online: true,
+              sandbox: null,
+              appearance: {},
+              created_at: now(),
+              last_seen: now(),
+              info: { hostname: `${name}.local`, os: "macos", arch: "aarch64", version: "0.1.0", home: "/Users/ada", seal_key: DEMO_SEAL_KEY, ...owner.catalog(mid, "/Users/ada", [claude("ready"), codex("ready")]) },
+            };
+            owner.machines.set(mid, m);
+            owner.emit({ type: "machine", cursor: ++owner.cursor, machine: m });
+          });
+          return { code: `rli_${"demo".padEnd(32, "0")}`, machine: mid, expires_at: now() + 900_000 };
+        },
       },
       canvas: owner.canvas,
       settings: owner.settings,
@@ -1324,7 +1340,7 @@ export class DemoOwner implements AgentsTransport {
       name: "build-box",
       online: true,
       info: { hostname: "build-box", os: "linux", arch: "x86_64", version: "0.1.0", home: "/home/roll", seal_key: DEMO_SEAL_KEY, ...this.catalog(BOX, "/home/roll", [codex(), claude("missing"), muse]) },
-      sandbox: { backend: "machines", size: "standard", tier: "shared", status: "running", hourly: DEMO_SIZES[0].hourly },
+      sandbox: { size: "standard", tier: "shared", status: "running", hourly: DEMO_SIZES[0].hourly },
       appearance: {},
       created_at: t0,
       last_seen: now(),
@@ -1333,7 +1349,6 @@ export class DemoOwner implements AgentsTransport {
       id: "sbx_demo_box",
       name: "build-box",
       machine: BOX,
-      backend: "machines",
       size: DEMO_SIZES[0],
       hourly: DEMO_SIZES[0].hourly,
       status: "running",
@@ -1364,7 +1379,7 @@ export class DemoOwner implements AgentsTransport {
       name: "ai-sandbox",
       online: true,
       info: { hostname: "ai-sandbox", os: "linux", arch: "x86_64", version: "0.1.0", home: "/home/roll", seal_key: DEMO_SEAL_KEY, ...this.catalog(DOCK, "/home/roll", [claude("missing"), codex("missing")]) },
-      sandbox: { backend: "docker", size: "standard", tier: "shared", status: "running", hourly: FREE },
+      sandbox: { local: true, size: "standard", tier: "shared", status: "running", hourly: FREE },
       appearance: {},
       created_at: t0,
       last_seen: now(),
@@ -1373,7 +1388,6 @@ export class DemoOwner implements AgentsTransport {
       id: "sbx_demo_dock",
       name: "ai-sandbox",
       machine: DOCK,
-      backend: "docker",
       size: DEMO_SIZES[0],
       hourly: FREE,
       status: "running",
