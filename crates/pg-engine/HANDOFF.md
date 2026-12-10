@@ -10811,6 +10811,41 @@ clearing it, `count_read` not asking it; and one in `Lookup::flush` fails
   `8738418113` (2026-10-27);
 - HANDOFF: two lines of mine from cand/a351-41b (`c89ab1e66b`), which get notes appended.
 
+## Tables past the model: rows inserted after new versions on the page being filled (agent 351)
+
+`cand/a351-44`: one code commit and this section, on origin's `668449dcb8`. Found narrowing agent 362's
+float-sum difference (below).
+
+**The bug: two rows with one ctid.** Past the model (≈400,000 versions) a run's rows are placed
+by counting: `placed` began a run only when an appended row went onto a new page, and
+`rowid_tid` (`rank` for a key-ordered table) numbered a row as the run's first line pointer plus
+the rows between them. When an UPDATE's new versions went onto the page being filled after the
+run's first rows, a later INSERT's rows on that page were still counted on from the run, over the
+line pointers the new versions took. 362's repro (420,000 rows; an UPDATE, a DELETE, an INSERT of
+1,000 and two UPDATEs after it) had 56 ctids held by two rows each, on origin too: `(2675,27)` both
+row 420002 and row 12012's new version. A scan in heap order interleaved the inserted rows with
+the new versions, where 18.6 has them after.
+
+**The fix** (`exec/sizing.rs`): `EstHeap::run_next` is where the last run's next row goes.
+An appended row that goes in anywhere else begins a run of its own. It is in memory only: after a
+restart the first appended row begins a run, which places it the same. Runs are capped as `moved`
+is (`moved_max`): past it the rows come as stored.
+
+**Tests** (PostgreSQL 18.6):
+- `big_tables::rows_inserted_after_new_versions_on_the_fill_page`: 3,000 rows, an UPDATE of three,
+  an INSERT of ten; a table keyed by row ids and one with a primary key, modelled and past the
+  model. After each step no two rows share a ctid (`GROUP BY ctid HAVING count(*) > 1`); then
+  18.6's ctids (`(13,63)=5 (13,66)=3001`, roll gave `(13,63)` to both) and scan order. A mutant
+  that drops `run_next` fails it.
+- Golden `a351_fill_ctids` (modelled): two rounds of UPDATE and INSERT on the page being filled,
+  the duplicate check after each, the ctids and the scan's order.
+
+**362's sum needs a second fix as well**: past the model the pages record didn't know a DELETE's
+dead tuple, so an update on that page went to the end where 18.6 prunes and stays (cand/a351-45).
+
+**Lines replaced** (for the push guard): in `exec/sizing.rs`, `placed`'s appended branch, three
+lines from `3028e9f42f` (2026-11-15).
+
 ## The flush thread: fewer compactions by letting L0's merge go further, probed and dropped (agent 351)
 
 `cand/a351-39`: this section and BENCH's, no code. The probe build (`b3c7031eed`, branch
