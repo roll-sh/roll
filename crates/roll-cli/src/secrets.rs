@@ -738,16 +738,16 @@ pub enum Secrets {
     #[command(subcommand)]
     Databases(DatabasesCmd),
     /// LDAP and Active Directory servers whose accounts roll rotates or makes per lease: list,
-    /// add (the bind password on stdin), remove.
+    /// add (the bind password on stdin), replace the bind password, remove.
     #[command(subcommand)]
     Directories(DirectoriesCmd),
     /// Snowflake accounts whose service user's key roll rotates, or that make a user per lease:
-    /// list, add (the admin user's private key from a file), remove.
+    /// list, add (the admin user's private key from a file), replace that key, remove.
     #[command(subcommand)]
     Snowflake(SnowflakeCmd),
     /// MongoDB Atlas projects whose two database users roll rotates in turn, or that make a user
     /// per lease, through Atlas's Admin API: list, add (the service account's secret on stdin),
-    /// remove.
+    /// replace that secret, remove.
     #[command(subcommand)]
     Atlas(AtlasCmd),
     /// Gateways into private networks (docs/secrets.md, "Gateways"): list with their status, add
@@ -760,13 +760,14 @@ pub enum Secrets {
     #[command(subcommand)]
     Saas(Box<SaasCmd>),
     /// Kubernetes clusters that issue short-lived service account tokens per lease (link kind
-    /// `kubernetes`): list, add (the admin token on stdin), set where links may reach, remove. Not
+    /// `kubernetes`): list, add (the admin token on stdin), set where links may reach, replace the
+    /// admin token, remove. Not
     /// `kubernetes`, which pulls
     /// an environment into a cluster.
     #[command(subcommand, name = "kubernetes-clusters")]
     KubernetesClusters(KubernetesClustersCmd),
     /// The project's GitHub Apps, for an installation token per lease (narrowed by the link's
-    /// options.repositories and options.permissions): list, add, remove.
+    /// options.repositories and options.permissions): list, add, replace its private key, remove.
     #[command(subcommand, name = "github-apps")]
     GithubApps(GithubAppsCmd),
     /// Rotators: endpoints of your own that mint and revoke a value roll can't make itself
@@ -1537,6 +1538,9 @@ pub enum GithubAppsCmd {
         #[arg(long = "permission", required = true)]
         permissions: Vec<String>,
     },
+    /// Replace the App's private key, read from stdin (never an argument): roll gets a token with
+    /// it first, and the App is yours from then on. Tokens already out keep working until they end.
+    Replace { id: String },
     Rm { id: String },
 }
 
@@ -1569,6 +1573,9 @@ pub enum KubernetesClustersCmd {
         #[arg(long)]
         cluster_wide: Option<bool>,
     },
+    /// Replace the admin token, read from stdin (never an argument): the API server takes it
+    /// first, and the cluster is yours from then on.
+    Replace { id: String },
     Rm { id: String },
 }
 
@@ -1772,6 +1779,15 @@ pub enum SnowflakeCmd {
         #[arg(long = "role", num_args = 1)]
         roles: Vec<String>,
     },
+    /// Replace the admin user's private key: roll signs in with it first, and the account is
+    /// yours from then on. Set its public key as the admin user's RSA_PUBLIC_KEY_2 before, and
+    /// unset the old one after.
+    Replace {
+        id: String,
+        /// The new private key: a PEM file (PKCS#8 unencrypted, or PKCS#1), or - for stdin.
+        #[arg(long)]
+        key: String,
+    },
     Rm { id: String },
 }
 
@@ -1797,6 +1813,10 @@ pub enum AtlasCmd {
         #[arg(long = "role", num_args = 1)]
         roles: Vec<String>,
     },
+    /// Replace the service account's secret with a new one of the same account, read from stdin
+    /// (never an argument): roll takes a token with it first, and the registration is yours from
+    /// then on. Revoke the old secret at Atlas after.
+    Replace { id: String },
     Rm { id: String },
 }
 
@@ -1871,6 +1891,9 @@ pub enum DirectoriesCmd {
         #[arg(long)]
         ca: Option<std::path::PathBuf>,
     },
+    /// Replace the bind account's password, read from stdin (never an argument): roll binds with
+    /// it first, and the directory is yours from then on. Change it in the directory before.
+    Replace { id: String },
     Rm { id: String },
 }
 
@@ -3880,7 +3903,9 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 }
             }
             let picked: Vec<&str> = take.iter().filter_map(|r| r["key"].as_str()).collect();
-            let v = c.call(Method::POST, &url, Some(json!({ "path": c.at.path, "keys": picked }))).await.map_err(approval_hint)?;
+            // What was listed, as it was: a source key that moved since is a 409 to look again.
+            let expect: serde_json::Map<String, Value> = take.iter().filter_map(|r| Some((r["key"].as_str()?.to_string(), r["source_stamp"].clone()))).collect();
+            let v = c.call(Method::POST, &url, Some(json!({ "path": c.at.path, "keys": picked, "expect": expect }))).await.map_err(approval_hint)?;
             if json_out {
                 return print(&v);
             }
@@ -4063,6 +4088,14 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 }
                 println!("Added {} ({}): link LDAP_BIND_DN and LDAP_PASSWORD to it, managed (its accounts) or dynamic (a user per lease).", s(&v["name"]), s(&v["id"]));
             }
+            DirectoriesCmd::Replace { id } => {
+                let password = read_secret("The bind account's new password", false)?;
+                let v = c.call(Method::PATCH, &format!("{}/directories/{}", c.base(), enc(&id)), Some(json!({ "bind_password": password.trim_end_matches(['\r', '\n']) }))).await?;
+                if json_out {
+                    return print(&v);
+                }
+                println!("Replaced {}'s bind password ({})", s(&v["name"]), s(&v["id"]));
+            }
             DirectoriesCmd::Rm { id } => {
                 c.call(Method::DELETE, &format!("{}/directories/{}", c.base(), enc(&id)), None).await?;
                 println!("Removed {id}");
@@ -4090,6 +4123,14 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     return print(&v);
                 }
                 println!("Added {} ({}): link MONGODB_USERNAME and MONGODB_PASSWORD to it (and MONGODB_CONNECTION_STRING with a cluster), managed (its two users) or dynamic (a user per lease).", s(&v["name"]), s(&v["id"]));
+            }
+            AtlasCmd::Replace { id } => {
+                let secret = read_secret("The service account's new client secret", false)?;
+                let v = c.call(Method::PATCH, &format!("{}/atlas-projects/{}", c.base(), enc(&id)), Some(json!({ "client_secret": secret.trim() }))).await?;
+                if json_out {
+                    return print(&v);
+                }
+                println!("Replaced {}'s client secret ({}): revoke the old one at Atlas now", s(&v["name"]), s(&v["id"]));
             }
             AtlasCmd::Rm { id } => {
                 c.call(Method::DELETE, &format!("{}/atlas-projects/{}", c.base(), enc(&id)), None).await?;
@@ -4123,6 +4164,18 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 let secret = if v["auth"] == "password" { "SNOWFLAKE_PASSWORD" } else { "SNOWFLAKE_PRIVATE_KEY" };
                 println!("Added {} ({}): link SNOWFLAKE_USER, SNOWFLAKE_ACCOUNT and {secret} to it, managed (its user) or dynamic (a user per lease).", s(&v["name"]), s(&v["id"]));
             }
+            SnowflakeCmd::Replace { id, key } => {
+                // The private key: a file or stdin, never an argument.
+                let pem = match key.as_str() {
+                    "-" => read_secret("The admin user's new private key (PEM)", true)?,
+                    _ => zeroize::Zeroizing::new(std::fs::read_to_string(&key).with_context(|| format!("reading {key}"))?),
+                };
+                let v = c.call(Method::PATCH, &format!("{}/snowflake-accounts/{}", c.base(), enc(&id)), Some(json!({ "admin_private_key": pem.as_str() }))).await?;
+                if json_out {
+                    return print(&v);
+                }
+                println!("Replaced {}'s admin key ({}, {}): unset the old public key on {} now", s(&v["name"]), s(&v["id"]), s(&v["admin_key_fp"]), s(&v["admin_user"]));
+            }
             SnowflakeCmd::Rm { id } => {
                 c.call(Method::DELETE, &format!("{}/snowflake-accounts/{}", c.base(), enc(&id)), None).await?;
                 println!("Removed {id}");
@@ -4150,6 +4203,14 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     return print(&v);
                 }
                 println!("Added {} ({}): link GITHUB_TOKEN to it, dynamic, for a token per lease.", s(&v["name"]), s(&v["id"]));
+            }
+            GithubAppsCmd::Replace { id } => {
+                let key = read_secret("The App's new private key (PEM)", true)?;
+                let v = c.call(Method::PATCH, &format!("{}/github-apps/{}", c.base(), enc(&id)), Some(json!({ "private_key": key.trim() }))).await?;
+                if json_out {
+                    return print(&v);
+                }
+                println!("Replaced {}'s private key ({}): delete the old one in the App's settings now", s(&v["name"]), s(&v["id"]));
             }
             GithubAppsCmd::Rm { id } => {
                 c.call(Method::DELETE, &format!("{}/github-apps/{}", c.base(), enc(&id)), None).await?;
@@ -4189,6 +4250,14 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     return print(&v);
                 }
                 println!("{}: {}", s(&v["name"]), kube_reach(&v));
+            }
+            KubernetesClustersCmd::Replace { id } => {
+                let token = read_secret("The new service account token roll manages the cluster with", false)?;
+                let v = c.call(Method::PATCH, &format!("{}/kubernetes/{}", c.base(), enc(&id)), Some(json!({ "token": token.trim() }))).await?;
+                if json_out {
+                    return print(&v);
+                }
+                println!("Replaced {}'s admin token ({})", s(&v["name"]), s(&v["id"]));
             }
             KubernetesClustersCmd::Rm { id } => {
                 c.call(Method::DELETE, &format!("{}/kubernetes/{}", c.base(), enc(&id)), None).await?;
