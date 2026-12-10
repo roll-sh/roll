@@ -1632,7 +1632,9 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
     `max_disk_gb`; `account_suspended`) and a 402 fail it until the plan changes. The canvas names
     the limit and links to the account's billing page (`/dashboard/settings/billing`, or
     `/dashboard/orgs/<org>/billing`).
-- **Limits** (config): sandboxes per owner (`ROLL_SANDBOX_MAX_PER_OWNER`, 5), sizes
+- **Limits** (config): sandboxes per owner (`ROLL_SANDBOX_MAX_PER_OWNER`, 5; none past an
+  owner's machines for an account roll billing holds to no plan, roll's own: docs/billing.md,
+  "roll's own accounts"), sizes
   (`ROLL_SANDBOX_SIZES`, `name=cpu:memory_gb:disk_gb[:cost][@shared|@vm]`), the URL sandboxes connect to
   (`ROLL_SANDBOX_API_URL`, default the API URL).
 

@@ -11,7 +11,7 @@ import { NOTHING, useNeedsYou, type Waiting } from "@/lib/home-waiting";
 import { projectInScope, useOrgs } from "@/lib/org-scope";
 import { formatUsd, type BillingSummary } from "@/lib/billing-api";
 import { useContextBilling } from "@/lib/billing-summary";
-import { monthName, monthView, ratio, usdOf } from "@/lib/billing-view";
+import { isInternal, monthName, monthView, planLabel, ratio, usdOf } from "@/lib/billing-view";
 import { OrgSwitcher } from "./org-switcher";
 import { Skeleton } from "../loading";
 import { MarkLogo } from "../mark-state";
@@ -119,26 +119,34 @@ function BilledMonth({ summary, href }: { summary: BillingSummary; href: string 
   // A failed payment is said on every page, not only on billing's (it falls back in days).
   const failed = summary.past_due_since != null;
   const alarm = failed || summary.capped;
+  // roll's own: usage at list price, never charged; no included usage to fill.
+  const internal = isInternal(summary);
   return (
     <Link
       href={href}
-      title={`${formatUsd(summary.usage_usd)} of ${formatUsd(summary.included_usd)} included on ${summary.plan_name} · ≈ ${formatUsd(usdOf(v.projected))} by the month's end${failed ? " · the last payment failed" : ""}${summary.capped ? " · at the spend cap" : ""}`}
+      title={
+        internal
+          ? `${formatUsd(summary.usage_usd)} used on ${planLabel(summary)}, never charged · ≈ ${formatUsd(usdOf(v.projected))} by the month's end`
+          : `${formatUsd(summary.usage_usd)} of ${formatUsd(summary.included_usd)} included on ${summary.plan_name} · ≈ ${formatUsd(usdOf(v.projected))} by the month's end${failed ? " · the last payment failed" : ""}${summary.capped ? " · at the spend cap" : ""}`
+      }
       className={MONTH_CARD}
     >
       <div className="flex h-[18px] items-center justify-between gap-2 text-[11px] text-muted">
         <span className="truncate">
-          {label} · {summary.plan_name}
+          {label} · {planLabel(summary)}
         </span>
         <b className="shrink-0 font-mono text-[12.5px] font-semibold tracking-[-0.03em] text-fg tabular-nums">{formatUsd(summary.usage_usd)}</b>
       </div>
       <div className="relative mt-2 h-1 overflow-hidden rounded-full bg-fg/[0.06]">
         <i
           className={`absolute inset-y-0 left-0 rounded-full ${summary.capped ? "bg-danger" : "bg-fg"}`}
-          style={{ width: `${Math.min(1, ratio(v.usage, v.included || 1n)) * 100}%` }}
+          style={{ width: `${internal ? 0 : Math.min(1, ratio(v.usage, v.included || 1n)) * 100}%` }}
         />
       </div>
       <div className={`mt-1.5 truncate text-[10.5px] ${alarm ? "text-danger" : "text-subtle"}`}>
-        {failed
+        {internal
+          ? "Never charged: $0.00 due"
+          : failed
           ? "Payment failed: pay in billing"
           : summary.capped
             ? "At the spend cap: machines asleep"
