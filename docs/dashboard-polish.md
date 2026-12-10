@@ -709,13 +709,24 @@ passwords. It hides any scheme's now (`lib/mask-uri.test.ts` fails on main's).
 - Left: "There's no owner on this roll yet" under Home's prompt names no step (the agents
   thread's `use-connection.ts`).
 
+## The keyboard again (#2257)
+
+The Tab sweep (focus visible) and focus return over 27 pages, dark and light, on the e2e rolld.
+A member's, a group's and a deployment's role selects (`outline-none`, nothing else) and a page's
+current tab (its focus colour was the one it already had) show focus now. Every popup gives focus
+back on Escape. "New agent" opens the Agents popup with its sheet, so it takes two Escapes (the
+agents thread's call). The harnesses skip a page that moves by itself, see `::after` rings and
+close layered popups. #2257 also fixed a race in #2226's billing test (an effect clears
+`?checkout=done` after the render the test found; a slow CI shard read in between).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The keyboard again.** The Tab sweep and focus return (`review-1206/focus-real.mjs`,
-   `focus-return.mjs`) last ran on 12-06; many controls changed since (#2197–#2254). Every page,
-   every popup, on the e2e rolld.
+1. **First loads again, on the pages people open most.** The CI budget guards the entry and Home
+   only. A project, a service, a change, a project's secrets and Redis were last measured around
+   12-05 (the table above), and some 60 PRs landed since: measure each again and take back what
+   grew.
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
