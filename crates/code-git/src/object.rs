@@ -51,7 +51,7 @@ impl ObjectId {
         h.update(data.len().to_string().as_bytes());
         h.update([0]);
         h.update(data);
-        ObjectId(h.finalize().into())
+        ObjectId(h.finalize())
     }
 }
 

@@ -796,7 +796,7 @@ impl Writer {
 
     /// The trailing checksum.
     pub fn finish(self) -> [u8; 20] {
-        self.hasher.finalize().into()
+        self.hasher.finalize()
     }
 }
 

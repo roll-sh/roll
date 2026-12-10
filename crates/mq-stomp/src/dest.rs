@@ -149,7 +149,7 @@ pub fn subscription_queue_name(routing_key: &str, durable_id: Option<&str>, x_qu
             let mut term = vec![131, 104, 2];
             put_erlang_string(&mut term, routing_key.as_bytes());
             put_erlang_string(&mut term, id.as_bytes());
-            roll_crypto::legacy::md5(roll_crypto::legacy::Use::Stomp, &term).into()
+            roll_crypto::legacy::md5(roll_crypto::legacy::Use::Stomp, &term)
         }
         None => random16(),
     };

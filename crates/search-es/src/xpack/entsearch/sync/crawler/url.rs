@@ -78,7 +78,7 @@ impl Link {
     }
 
     pub fn digest(&self) -> [u8; 20] {
-        roll_crypto::legacy::sha1(roll_crypto::legacy::Use::Search, self.0.as_str().as_bytes()).into()
+        roll_crypto::legacy::sha1(roll_crypto::legacy::Use::Search, self.0.as_str().as_bytes())
     }
 
     /// The 64 bits of [`Link::digest`] the visited set keeps.

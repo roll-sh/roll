@@ -20,7 +20,7 @@ impl Oid {
         h.update(data.len().to_string().as_bytes());
         h.update([0]);
         h.update(data);
-        Oid(h.finalize().into())
+        Oid(h.finalize())
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Oid> {

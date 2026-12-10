@@ -525,14 +525,12 @@ pub fn public_key_in(format: SealFormat, secret: &[u8; 32]) -> String {
     roll_seal::SecretKey::from_bytes(format, secret).expect("a usable secret key").public()
 }
 
-/// The primitives the deployment key, data keys and values use: AES-256-GCM (a nonce the module
-/// makes, then the ciphertext and tag), HKDF-SHA256, HMAC-SHA256 and randomness. RustCrypto in an
-/// ordinary build; aws-lc's FIPS 140-3 module in a FIPS build, where AES-GCM's nonce is made
+/// The primitives the deployment key, data keys and values use, on `roll_crypto`: AES-256-GCM (a
+/// nonce the module makes, then the ciphertext and tag), HKDF-SHA256, HMAC-SHA256 and randomness.
+/// RustCrypto in an ordinary build; aws-lc's FIPS 140-3 module in a FIPS build, where AES-GCM's nonce is made
 /// inside the module (FIPS 140-3 IG C.H). The same algorithms and layout: either build opens what
 /// the other sealed.
 mod prim {
-    //! roll secrets' own keys on `roll_crypto`: RustCrypto in an ordinary build, aws-lc's FIPS
-    //! module in a FIPS build, the same layout either way.
     use zeroize::Zeroizing;
 
     #[derive(Clone)]

@@ -700,7 +700,7 @@ fn xor_digest(d: &mut [u8; 20], data: &[u8]) {
 /// `mixDigest`: SHA1(digest xor SHA1(data)) (order-dependent).
 fn mix_digest(d: &mut [u8; 20], data: &[u8]) {
     xor_digest(d, data);
-    *d = roll_crypto::legacy::sha1(roll_crypto::legacy::Use::Redis, &d[..]).into();
+    *d = roll_crypto::legacy::sha1(roll_crypto::legacy::Use::Redis, &d[..]);
 }
 
 /// `computeDatasetDigest`: per database (empty ones skipped) its index, then every key and value,
