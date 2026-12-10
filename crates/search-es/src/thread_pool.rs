@@ -81,11 +81,10 @@ pub struct Pool {
     pub size: usize,
     /// `None`: unbounded (`-1`).
     pub queue_size: Option<usize>,
-    /// Requests the pool runs at once: its size, or more on a shared node's write pool
-    /// ([`ClusterConfig::write_processors`]), which reports its size all the same (the host's
-    /// cores stay hidden, as [`ClusterConfig::host_metrics`] wants) and counts at most that many
-    /// threads active.
-    gate: usize,
+    /// One permit a request the pool runs at once: its size, or more on a shared node's write
+    /// pool ([`ClusterConfig::write_processors`]), which reports its size all the same (the
+    /// host's cores stay hidden, as [`ClusterConfig::host_metrics`] wants) and counts at most
+    /// that many threads active.
     slots: tokio::sync::Semaphore,
     active: AtomicUsize,
     queued: AtomicUsize,
@@ -123,7 +122,6 @@ impl Pool {
             executor: format!("{node}/{}", name.as_str()),
             size,
             queue_size,
-            gate,
             slots: tokio::sync::Semaphore::new(gate),
             active: AtomicUsize::new(0),
             queued: AtomicUsize::new(0),
@@ -461,9 +459,10 @@ mod tests {
         let mut c = config(&[]);
         c.write_processors = Some(16);
         let pools = ThreadPools::new(&c);
-        assert_eq!((pools.write.size, pools.write.gate, pools.write.queue_size, pools.search.gate), (1, 16, Some(10_000), 2));
+        let runs = |p: &Pool| p.slots.available_permits();
+        assert_eq!((pools.write.size, runs(&pools.write), pools.write.queue_size, runs(&pools.search)), (1, 16, Some(10_000), 2));
         c.node_settings.push(("thread_pool.write.size".into(), "1".into()));
-        assert_eq!(ThreadPools::new(&c).write.gate, 1);
+        assert_eq!(runs(&ThreadPools::new(&c).write), 1);
     }
 
     #[tokio::test]
