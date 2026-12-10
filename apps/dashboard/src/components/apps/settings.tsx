@@ -18,6 +18,7 @@ import { HeartbeatsPanel } from "./heartbeats";
 import { PrivateNetworkPanel } from "./private-network";
 import { SplitPanel } from "./split";
 import { Silences } from "./silences";
+import { useDraft, useLeaveGuard } from "@/lib/drafts";
 
 
 /** The queues a worker can follow in a roll Redis, as `run.scale` names them. */
@@ -571,8 +572,11 @@ export function SettingsTab({
   onDeleted: () => void;
   onEnvDeleted: () => void;
 }) {
-  const [form, setForm] = useState<Form>(() => formOf(service));
-  const base = useRef<Form>(form);
+  // Unsaved settings outlive a tab switch (lib/drafts.ts), with what rolld had when they were
+  // made, so a remount rebases them as an open page does.
+  const [form, setForm] = useDraft<Form>(`service-settings:${service.id}:form`, () => formOf(service));
+  const [baseDraft, setBaseDraft] = useDraft<Form>(`service-settings:${service.id}:base`, () => formOf(service));
+  const base = useRef<Form>(baseDraft);
   const [deleting, setDeleting] = useState(false);
   const [moveTo, setMoveTo] = useState("");
   // A save (or someone else's, or a panel's beside it) brings what wasn't edited to what rolld
@@ -582,9 +586,11 @@ export function SettingsTab({
     const next = formOf(service);
     setForm((f) => rebase(f, base.current, next));
     base.current = next;
+    setBaseDraft(next);
   }, [saved]); // eslint-disable-line react-hooks/exhaustive-deps
   const patch = useMemo(() => patchOf(service, form), [service, form]);
   const dirty = Object.keys(patch).length > 0;
+  useLeaveGuard(dirty);
   // A push rule needs all of it before it's saved.
   const pushIncomplete = !!form.pushStream && (!form.pushTopic.trim() || !form.pushGroup.trim() || !form.pushPath.trim().startsWith("/"));
   const set = <K extends keyof Form>(k: K, v: Form[K]) => setForm((f) => ({ ...f, [k]: NUMERIC.includes(k) && typeof v === "string" ? v.replace(/[^\d.]/g, "") : v }));
