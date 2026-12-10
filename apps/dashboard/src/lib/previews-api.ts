@@ -824,9 +824,10 @@ export type PreviewSource = { branch: string; change?: never } | { change: strin
 const one = (id: string) => `/v1/previews/${encodeURIComponent(id)}`;
 const project = (id: string) => `/v1/previews/projects/${encodeURIComponent(id)}`;
 
-function query(params: Record<string, string | number | undefined>) {
+function query(params: Record<string, string | number | string[] | undefined>) {
   const q = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== "") q.set(k, String(v));
+  // A list is the parameter once an item, in order (`then=a&then=b`).
+  for (const [k, v] of Object.entries(params)) for (const one of Array.isArray(v) ? v : [v]) if (one !== undefined && one !== "") q.append(k, String(one));
   const s = q.toString();
   return s ? `?${s}` : "";
 }
@@ -987,11 +988,11 @@ export function sessionLink(link: string, at: number | null, origin: string): st
 
 /** What a project's list of kept sessions is filtered by: a person (their handle), a page (its
  * path, exactly), why it was kept, a preview or branch, kept after `since` and up to `until` (ms),
- * words in its page, errors or requests' paths (`q`), and what its person did (`did`, and `then`
- * after it: `stepParam`). */
+ * words in its page, errors, requests' paths or console lines (`q`), and what its person did (`did`,
+ * and each of `then` after the one before, a funnel of `FUNNEL_STEPS` at most: `stepParam`). */
 export type SessionFilter = {
   did?: string;
-  then?: string;
+  then?: string[];
   by?: string;
   path?: string;
   why?: "error" | "request" | "rage" | "sample";
@@ -1001,6 +1002,25 @@ export type SessionFilter = {
   until?: number;
   q?: string;
 };
+
+/** The most steps a funnel of what people did has: `did` and four `then`s (the API's
+ * `recording::FUNNEL_STEPS`). */
+export const FUNNEL_STEPS = 5;
+
+/** A funnel over the sessions a page of the list read: `read` passed every other filter, and
+ * `reached[n]` of them did the first `n + 1` steps in order. Pages add up: each session is counted on
+ * one. */
+export type SessionFunnel = { read: number; reached: number[] };
+
+/** A page of a project's kept sessions: `next` is the `after` of the page that follows (`null`: the
+ * last); `people` who they're of; `funnel` with steps to filter by. */
+export type ProjectSessionsPage = { sessions: ProjectSession[]; next: string | null; people: string[]; funnel: SessionFunnel | null; on: boolean; days: number };
+
+/** The fields a saved filter of a project's sessions holds: the list's own, never its time. */
+export type SavedFilterFields = Pick<SessionFilter, "by" | "path" | "why" | "preview" | "branch" | "q" | "did" | "then">;
+
+/** A project's saved filter of its sessions (`GET …/session-filters`): made by `by`, at `at`. */
+export type SavedSessionFilter = { id: string; name: string; filter: SavedFilterFields; by: string; at: number };
 
 /** One step of a flow (docs/previews.md, "Flows: recorded sessions as regression tests"): a
  * click, typing (`null`: the value was never kept, so the flow stops before it until one is
@@ -1164,8 +1184,12 @@ export const previewsApi = {
     call<{ notes: ProjectNote[]; next: string | null }>("GET", `${project(id)}/notes${query(page)}`),
   /** A project's kept sessions across its previews (those the caller reads), newest first, a page
    * at a time, as `filter` asks; `people`: who they're of, for the filter. */
-  projectSessions: (id: string, filter: SessionFilter & { after?: string; limit?: number } = {}) =>
-    call<{ sessions: ProjectSession[]; next: string | null; people: string[]; on: boolean; days: number }>("GET", `${project(id)}/sessions${query(filter)}`),
+  projectSessions: (id: string, filter: SessionFilter & { after?: string; limit?: number } = {}) => call<ProjectSessionsPage>("GET", `${project(id)}/sessions${query(filter)}`),
+  /** A project's saved filters of its sessions, for whoever reads its previews. */
+  sessionFilters: (id: string) => call<{ filters: SavedSessionFilter[] }>("GET", `${project(id)}/session-filters`),
+  /** A filter of the project's sessions saved by name (its admins: as its previews' rules). */
+  saveSessionFilter: (id: string, name: string, filter: SavedFilterFields) => call<{ filter: SavedSessionFilter }>("POST", `${project(id)}/session-filters`, { name, filter }),
+  deleteSessionFilter: (id: string, filter: string) => call<void>("DELETE", `${project(id)}/session-filters/${encodeURIComponent(filter)}`),
   get: (id: string) => call<Preview>("GET", one(id)),
   /** A preview of a branch (no change) or of a change; the existing one if there is one. Made in the
    * project `X-Roll-Project` names, which roll-access decides a member's create by. */

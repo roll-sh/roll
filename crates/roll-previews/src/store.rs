@@ -507,6 +507,19 @@ CREATE TABLE IF NOT EXISTS sessions (
     PRIMARY KEY (preview_id, id)
 );
 CREATE INDEX IF NOT EXISTS sessions_project ON sessions (project_id, at);
+-- A project's saved filters of its kept sessions (docs/previews.md, Saved filters): a name, once
+-- a project, and the filter's own fields (`filter`, JSON as the list's address gives them: never a
+-- session's data). `made_by`: who made it. Gone with the project's settings.
+CREATE TABLE IF NOT EXISTS session_filters (
+    project_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    filter TEXT NOT NULL,
+    made_by TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, id),
+    UNIQUE (project_id, name)
+);
 -- A replay's pictures and fonts (docs/previews.md, Its pictures and fonts, from roll): what the
 -- preview's service answered for the ones a kept recording lists, read when it was kept, once a
 -- preview whatever how many recordings show it. `digest`: HMAC-SHA-256 of its bytes under the
@@ -1183,9 +1196,11 @@ pub struct NewSession<'a> {
 
 /// What a project's list of kept sessions asks for ([`Store::project_sessions`]): each filter
 /// unset when empty (`why`: `error`, `request`, `rage` or `sample`), kept after `since` and up to
-/// `until` (ms), past `after` (a page's last `(at, id)`). `did` and `then` (what its person did,
-/// and after it) are read from each session's sealed summary by the engine; here only their
-/// errors and statuses narrow the rows, by the plain `errors` and `top_status`.
+/// `until` (ms), past `after` (a page's last `(at, id)`). `steps` (what its person did, in order:
+/// `did`, then each `then`, a funnel) are read from each session's sealed summary by the engine;
+/// here only the first step narrows the rows when it's an error or a status, by the plain
+/// `errors` and `top_status`: every row read may have reached it, so a funnel counts each step of
+/// the same rows.
 #[derive(Clone, Debug, Default)]
 pub struct SessionFilter {
     pub by: String,
@@ -1194,19 +1209,35 @@ pub struct SessionFilter {
     pub since: i64,
     pub until: Option<i64>,
     pub after: Option<(i64, String)>,
-    pub did: Option<crate::recording::Step>,
-    pub then: Option<crate::recording::Step>,
+    pub steps: Vec<crate::recording::Step>,
 }
 
 impl SessionFilter {
-    /// What the steps ask of the plain columns: some error, and a status of at least so much.
+    /// What the first step asks of the plain columns: some error, and a status of at least so much.
     fn narrows(&self) -> (bool, u16) {
-        let steps = || self.did.iter().chain(self.then.iter());
-        let error = steps().any(|s| *s == crate::recording::Step::Error);
-        let status = steps().filter_map(|s| if let crate::recording::Step::Status(n) = s { Some(*n) } else { None }).max().unwrap_or(0);
-        (error, status)
+        match self.steps.first() {
+            Some(crate::recording::Step::Error) => (true, 0),
+            Some(crate::recording::Step::Status(n)) => (false, *n),
+            _ => (false, 0),
+        }
     }
 }
+
+/// A project's saved filter of its kept sessions (docs/previews.md, "Saved filters"): a name and
+/// the filter's own fields as the list's address gives them (`filter`, checked as the address is),
+/// never anything of a session.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct SavedFilter {
+    pub id: String,
+    pub name: String,
+    pub filter: serde_json::Value,
+    /// Who made it (their handle).
+    pub by: String,
+    pub at: i64,
+}
+
+/// The most saved filters a project keeps.
+pub const SAVED_FILTERS: i64 = 50;
 
 /// A row of a project's kept sessions: its preview, the session, and its sealed timeline summary.
 pub struct ProjectSessionRow {
@@ -2070,6 +2101,7 @@ impl Store {
             c.execute("DELETE FROM hooks WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM flows WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM flow_log WHERE project_id = ?", [project])?;
+            c.execute("DELETE FROM session_filters WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM project_domains WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM git_skips WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM budget_alerts WHERE project_id = ?", [project])?;
@@ -5155,6 +5187,44 @@ impl Store {
         Ok(self.db.read(|c| c.query("SELECT DISTINCT preview_id, handle FROM sessions WHERE project_id = ? AND at > ?", params![project, since], |r| Ok((r.get(0)?, r.get(1)?))))?)
     }
 
+    /// A saved filter of `project`'s sessions (`filter`: its fields, checked by the caller), made by
+    /// `by`: a name once a project, at most [`SAVED_FILTERS`] of them (409 past either).
+    pub fn save_session_filter(&self, project: &str, name: &str, filter: &serde_json::Value, by: &str) -> Result<SavedFilter> {
+        let saved = SavedFilter { id: format!("pvsf_{}", new_token()), name: name.to_string(), filter: filter.clone(), by: by.to_string(), at: self.now_ms()? };
+        let json = json_of(filter)?;
+        self.db.write(|c| {
+            let n: i64 = c.query_row("SELECT COUNT(*) FROM session_filters WHERE project_id = ?", [project], |r| r.get(0))?;
+            if n >= SAVED_FILTERS {
+                return Err(Error::Conflict(format!("the project has {SAVED_FILTERS} saved filters: delete one first")));
+            }
+            if c.query_row("SELECT 1 FROM session_filters WHERE project_id = ? AND name = ?", [project, name], |_| Ok(())).optional()?.is_some() {
+                return Err(Error::Conflict(format!("the project has a filter named {name:?}")));
+            }
+            c.execute("INSERT INTO session_filters (project_id, id, name, filter, made_by, at) VALUES (?, ?, ?, ?, ?, ?)", params![project, saved.id, saved.name, json, saved.by, saved.at])?;
+            Ok(())
+        })?;
+        Ok(saved)
+    }
+
+    /// `project`'s saved filters of its sessions, in the order they were made.
+    pub fn session_filters(&self, project: &str) -> Result<Vec<SavedFilter>> {
+        Ok(self.db.read(|c| {
+            c.query("SELECT id, name, filter, made_by, at FROM session_filters WHERE project_id = ? ORDER BY at, id", [project], |r| {
+                let filter: String = r.get(2)?;
+                Ok(SavedFilter { id: r.get(0)?, name: r.get(1)?, filter: serde_json::from_str(&filter).unwrap_or_default(), by: r.get(3)?, at: r.get(4)? })
+            })
+        })?)
+    }
+
+    /// A saved filter of `project`'s gone (404 when it has none of that id).
+    pub fn delete_session_filter(&self, project: &str, id: &str) -> Result<()> {
+        let n = self.db.write(|c| Ok::<_, Error>(c.execute("DELETE FROM session_filters WHERE project_id = ? AND id = ?", [project, id])?))?;
+        if n == 0 {
+            return Err(Error::NotFound("no such saved filter".into()));
+        }
+        Ok(())
+    }
+
     /// A row's timeline summary, opened: empty for one kept before sessions had one, or one that
     /// doesn't open with this key.
     pub fn session_log(&self, row: &ProjectSessionRow) -> crate::recording::LogSummary {
@@ -6463,6 +6533,31 @@ mod tests {
         assert!(store.sessions(&a.id, since).unwrap().is_empty(), "off keeps nothing");
         let late = NewSession { preview: &a.id, project: "prj_1", user: "usr_ada", handle: "ada", service: "web", path: "/", why: &["error"], ms: 1, log: &Default::default() };
         assert_eq!(store.keep_session(&late, r#"{"v":1}"#).unwrap(), None, "an upload read while it was on keeps nothing once it's off");
+    }
+
+    /// A project's saved filters of its sessions: listed in the order they were made, each name
+    /// once, at most `SAVED_FILTERS` of them; deleted only through their own project, and gone
+    /// with its settings.
+    #[test]
+    fn saved_session_filters_are_their_projects() {
+        let (_dir, store) = store();
+        let f = |q: &str| serde_json::json!({ "did": "visit:/checkout", "then": ["error"], "q": q });
+        let first = store.save_session_filter("prj_1", "Checkout errors", &f("pay"), "ada").unwrap();
+        let second = store.save_session_filter("prj_1", "Slow carts", &f("cart"), "bob").unwrap();
+        store.save_session_filter("prj_2", "Checkout errors", &f("other"), "eve").unwrap();
+        assert!(matches!(store.save_session_filter("prj_1", "Checkout errors", &f("again"), "ada"), Err(Error::Conflict(_))), "a name once a project");
+        let listed = store.session_filters("prj_1").unwrap();
+        assert_eq!(listed, [first.clone(), second.clone()]);
+        assert_eq!(listed[0].filter, f("pay"));
+        assert!(matches!(store.delete_session_filter("prj_2", &first.id), Err(Error::NotFound(_))), "another project's is none of its");
+        store.delete_session_filter("prj_1", &first.id).unwrap();
+        assert_eq!(store.session_filters("prj_1").unwrap(), [second]);
+        for n in 1..SAVED_FILTERS {
+            store.save_session_filter("prj_1", &format!("f{n}"), &f(""), "ada").unwrap();
+        }
+        assert!(matches!(store.save_session_filter("prj_1", "one more", &f(""), "ada"), Err(Error::Conflict(_))), "at most {SAVED_FILTERS}");
+        store.delete_settings("prj_1").unwrap();
+        assert!(store.session_filters("prj_1").unwrap().is_empty() && store.session_filters("prj_2").unwrap().len() == 1);
     }
 
     /// A kept session's pictures and fonts count toward its project's `PROJECT_SESSION_BYTES`

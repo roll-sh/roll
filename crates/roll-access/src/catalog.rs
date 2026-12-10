@@ -2589,6 +2589,13 @@ static ROWS: &[Row] = &[
     // grant that names some previews answers theirs and no others. The handler narrows by the same
     // decision before it pages them; this filters what it answers too.
     row("GET", "/v1/previews/projects/{project}/sessions", "previews", R, Tgt::List { items: Some("sessions"), id_field: "preview", kind: None }),
+    // A project's saved filters of its sessions (docs/previews.md, "Saved filters"): only a
+    // filter's own fields, read with the project's previews (one naming a preview the caller
+    // doesn't read isn't listed); made and deleted by whoever manages its previews' rules, as the
+    // rules are.
+    row("GET", "/v1/previews/projects/{project}/session-filters", "previews", R, one(&["project"], "project")),
+    row("POST", "/v1/previews/projects/{project}/session-filters", "previews", ADMIN, one(&["project"], "project")),
+    row("DELETE", "/v1/previews/projects/{project}/session-filters/{filter}", "previews", ADMIN, one(&["project"], "project")),
     // A project's CI bypass secret for private previews: made (and shown once) is reveal.
     row("POST", "/v1/previews/projects/{project}/bypass", "previews", REVEAL, one(&["project"], "project")),
     row("GET", "/v1/previews/projects/{project}/bypass", "previews", ADMIN, one(&["project"], "project")),
@@ -3036,7 +3043,10 @@ mod tests {
     fn flow_routes_are_the_project_admins() {
         let action = |m: &str, route: &str, path: &str| find(m, route, path).map(|f| f.row.action(m, &f.params.unwrap_or_default(), None));
         assert_eq!(action("GET", "/v1/previews/projects/{project}/flows", "/v1/previews/projects/prj_a/flows"), Some(Action::Read), "read with the project's previews");
+        assert_eq!(action("GET", "/v1/previews/projects/{project}/session-filters", "/v1/previews/projects/prj_a/session-filters"), Some(Action::Read), "saved filters too");
         for (m, route, path) in [
+            ("POST", "/v1/previews/projects/{project}/session-filters", "/v1/previews/projects/prj_a/session-filters"),
+            ("DELETE", "/v1/previews/projects/{project}/session-filters/{filter}", "/v1/previews/projects/prj_a/session-filters/pvsf_1"),
             ("POST", "/v1/previews/projects/{project}/flows", "/v1/previews/projects/prj_a/flows"),
             ("GET", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),
             ("PUT", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),

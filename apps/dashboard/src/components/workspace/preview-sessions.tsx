@@ -1,6 +1,19 @@
 import { X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { duration, type Preview, type PreviewSession, type ProjectSession, previewsApi, type SessionFilter, stepParam } from "@/lib/previews-api";
+import {
+  duration,
+  FUNNEL_STEPS,
+  type Preview,
+  type PreviewSession,
+  type ProjectSessionsPage,
+  type ProjectSession,
+  previewsApi,
+  type SavedFilterFields,
+  type SavedSessionFilter,
+  type SessionFilter,
+  type SessionFunnel,
+  stepParam,
+} from "@/lib/previews-api";
 import { Connecting } from "../ui";
 import { Label } from "./inspector";
 import { FeedbackForm } from "./preview-feedback";
@@ -139,6 +152,163 @@ export function stepOf(d: StepDraft): string | undefined {
   }
 }
 
+/** A step as the API says it (`click:#pay`), back as the filter writes it. */
+export function draftOf(step: string): StepDraft {
+  if (step === "error") return { kind: "error", value: "" };
+  const at = step.indexOf(":");
+  const kind = step.slice(0, at);
+  return kind === "click" || kind === "visit" || kind === "status" ? { kind, value: step.slice(at + 1) } : { kind: "", value: "" };
+}
+
+/** A whole step as a person reads it: "Clicked #pay", "Hit an error". */
+function stepWords(d: StepDraft): string {
+  const kind = STEP_KINDS.find((k) => k.value === d.kind);
+  return kind ? (kind.placeholder ? `${kind.label} ${d.value.trim()}` : kind.label) : "";
+}
+
+/** The steps a funnel's pickers say, in order: `did`, then each whole `then` up to the first that
+ * isn't (what follows one that isn't whole yet waits for it). */
+export function stepsOf(drafts: StepDraft[]): { did?: string; then: string[] } {
+  const whole: string[] = [];
+  for (const d of drafts) {
+    const s = stepOf(d);
+    if (!s) break;
+    whole.push(s);
+  }
+  return { did: whole[0], then: whole.slice(1) };
+}
+
+/** A page's funnel added to the pages' before it (each session is counted on one page). */
+function addFunnel(a: SessionFunnel | null, b: SessionFunnel | null): SessionFunnel | null {
+  if (!a || !b || a.reached.length !== b.reached.length) return b ?? a;
+  return { read: a.read + b.read, reached: a.reached.map((n, i) => n + (b.reached[i] ?? 0)) };
+}
+
+/** How many of the sessions read reached each step, in order (PostHog's funnel). */
+function Funnel({ funnel, steps, more }: { funnel: SessionFunnel; steps: StepDraft[]; more: boolean }) {
+  return (
+    <section aria-label="Funnel" className="mt-3 rounded-xl border border-line-2 bg-panel px-3 py-2.5 inset-shadow-highlight">
+      <p className="text-[11.5px] text-subtle">
+        Of {funnel.read} {funnel.read === 1 ? "session" : "sessions"} read{more ? " so far" : ""}
+      </p>
+      <ol className="mt-1.5 space-y-1">
+        {funnel.reached.map((n, i) => {
+          const share = funnel.read ? n / funnel.read : 0;
+          return (
+            <li key={i} className="flex items-center gap-2 text-[12px]">
+              <span className="w-4 shrink-0 text-right font-mono text-[10.5px] text-subtle">{i + 1}</span>
+              <span className="min-w-0 flex-1 truncate text-soft">{stepWords(steps[i] ?? { kind: "", value: "" })}</span>
+              <span className="relative h-1 w-24 shrink-0 overflow-hidden rounded-full bg-fg/[0.06]" aria-hidden="true">
+                <span className="absolute inset-y-0 left-0 rounded-full bg-fg/40" style={{ width: `${Math.round(share * 100)}%` }} />
+              </span>
+              <span className="w-20 shrink-0 text-right font-mono text-[11px] text-muted tabular-nums">
+                {n} · {Math.round(share * 100)}%
+              </span>
+            </li>
+          );
+        })}
+      </ol>
+    </section>
+  );
+}
+
+/** The project's saved filters of its sessions: pick one to apply it, save the one shown under a
+ * name, delete the one applied. Saving and deleting are the project's admins' (as its previews'
+ * rules are); the server says so to anyone else. */
+function SavedFilters({ projectId, current, onApply }: { projectId: string; current: SavedFilterFields | null; onApply: (f: SavedSessionFilter) => void }) {
+  const [filters, setFilters] = useState<SavedSessionFilter[]>([]);
+  const [applied, setApplied] = useState("");
+  const [naming, setNaming] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    previewsApi.sessionFilters(projectId).then(
+      (d) => live && setFilters(d.filters),
+      () => {},
+    );
+    return () => {
+      live = false;
+    };
+  }, [projectId]);
+  const save = async (name: string) => {
+    if (!current) return;
+    try {
+      const { filter } = await previewsApi.saveSessionFilter(projectId, name, current);
+      setFilters((f) => [...f, filter]);
+      setApplied(filter.id);
+      setNaming(null);
+      setError(null);
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+  const remove = async (id: string) => {
+    try {
+      await previewsApi.deleteSessionFilter(projectId, id);
+      setFilters((f) => f.filter((x) => x.id !== id));
+      setApplied("");
+      setError(null);
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+  return (
+    <span className="flex flex-wrap items-center gap-1">
+      {filters.length > 0 && (
+        <select
+          aria-label="Saved filters"
+          value={applied}
+          onChange={(e) => {
+            const f = filters.find((x) => x.id === e.target.value);
+            setApplied(e.target.value);
+            if (f) onApply(f);
+          }}
+          className={`${select} max-w-44`}
+        >
+          <option value="">Saved filters</option>
+          {filters.map((f) => (
+            <option key={f.id} value={f.id}>
+              {f.name}
+            </option>
+          ))}
+        </select>
+      )}
+      {applied && (
+        <button type="button" onClick={() => void remove(applied)} aria-label="Delete this saved filter" className="grid size-7 place-items-center rounded-md text-subtle transition-colors hover:bg-fg/[0.05] hover:text-fg">
+          <X className="size-3.5" strokeWidth={1.5} />
+        </button>
+      )}
+      {current && naming === null && !applied && (
+        <button type="button" onClick={() => setNaming("")} className="h-7 rounded-md border border-line-2 px-2 text-[12px] text-soft transition-colors hover:bg-fg/[0.05] hover:text-fg">
+          Save filter
+        </button>
+      )}
+      {current && naming !== null && (
+        <form
+          className="flex items-center gap-1"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (naming.trim()) void save(naming.trim());
+          }}
+        >
+          <input autoFocus value={naming} onChange={(e) => setNaming(e.target.value)} maxLength={60} placeholder="Name it" aria-label="Saved filter's name" className={`${select} w-36 px-2`} />
+          <button type="submit" disabled={!naming.trim()} className="h-7 rounded-md border border-line-2 bg-raised px-2 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50">
+            Save
+          </button>
+          <button type="button" onClick={() => (setNaming(null), setError(null))} aria-label="Don't save it" className="grid size-7 place-items-center rounded-md text-subtle hover:text-fg">
+            <X className="size-3.5" strokeWidth={1.5} />
+          </button>
+        </form>
+      )}
+      {error && (
+        <span role="alert" className="text-[11.5px] text-danger">
+          {error}
+        </span>
+      )}
+    </span>
+  );
+}
+
 /** One step of the "did" filter: its kind, and what it names (none for an error). */
 function StepPicker({ label, empty, draft, onChange }: { label: string; empty: string; draft: StepDraft; onChange: (d: StepDraft) => void }) {
   const kind = STEP_KINDS.find((k) => k.value === draft.kind);
@@ -233,10 +403,9 @@ export function ProjectSessions({
   const [where, setWhere] = useState("");
   const [path, setPath] = useState("");
   const [when, setWhen] = useState(0);
-  const [didDraft, setDidDraft] = useState<StepDraft>({ kind: "", value: "" });
-  const [thenDraft, setThenDraft] = useState<StepDraft>({ kind: "", value: "" });
-  const [steps, setSteps] = useState<{ did?: string; then?: string }>({});
-  const [data, setData] = useState<{ sessions: ProjectSession[]; next: string | null; people: string[]; on: boolean; days: number } | null>(null);
+  const [drafts, setDrafts] = useState<StepDraft[]>([{ kind: "", value: "" }]);
+  const [steps, setSteps] = useState<{ did?: string; then: string[] }>({ then: [] });
+  const [data, setData] = useState<ProjectSessionsPage | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [more, setMore] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
@@ -248,15 +417,14 @@ export function ProjectSessions({
     const t = setTimeout(() => setQ(words.trim()), 300);
     return () => clearTimeout(t);
   }, [words]);
-  // And filters by what was done (`then` only after a `did`).
+  // And filters by what was done, in order (each `then` only after the steps before it).
   useEffect(() => {
     const t = setTimeout(() => {
-      const did = stepOf(didDraft);
-      const then = did ? stepOf(thenDraft) : undefined;
-      setSteps((s) => (s.did === did && s.then === then ? s : { did, then }));
+      const next = stepsOf(drafts);
+      setSteps((s) => (s.did === next.did && s.then.join("\n") === next.then.join("\n") ? s : next));
     }, 300);
     return () => clearTimeout(t);
-  }, [didDraft, thenDraft]);
+  }, [drafts]);
 
   const filter = useMemo((): SessionFilter => {
     const back = WHEN[when]?.ms;
@@ -269,9 +437,27 @@ export function ProjectSessions({
       branch: where.startsWith("br:") ? where.slice(3) : undefined,
       since: back ? Date.now() - back : undefined,
       did: steps.did,
-      then: steps.then,
+      then: steps.then.length ? steps.then : undefined,
     };
   }, [q, by, why, path, where, when, steps]);
+  // What a saved filter would hold of it (never its time), or nothing when nothing filters.
+  const saving = useMemo((): SavedFilterFields | null => {
+    const { since: _, ...fields } = filter;
+    return Object.values(fields).some((v) => v !== undefined) ? fields : null;
+  }, [filter]);
+  const apply = (f: SavedSessionFilter) => {
+    const v = f.filter;
+    setWords(v.q ?? "");
+    setQ(v.q ?? "");
+    setBy(v.by ?? "");
+    setWhy(v.why ?? "");
+    setPath(v.path ?? "");
+    setWhere(v.preview ? `pv:${v.preview}` : v.branch ? `br:${v.branch}` : "");
+    setWhen(0);
+    const next = [v.did, ...(v.then ?? [])].filter((s): s is string => !!s).map(draftOf);
+    setDrafts(next.length ? next : [{ kind: "", value: "" }]);
+    setSteps({ did: v.did, then: v.then ?? [] });
+  };
 
   useEffect(() => {
     const mine = ++turn.current;
@@ -292,7 +478,7 @@ export function ProjectSessions({
     try {
       const page = await previewsApi.projectSessions(projectId, { ...filter, limit: PAGE, after: data.next });
       if (mine !== turn.current) return;
-      setData((d) => (d ? { ...page, sessions: [...d.sessions, ...page.sessions] } : page));
+      setData((d) => (d ? { ...page, sessions: [...d.sessions, ...page.sessions], funnel: addFunnel(d.funnel, page.funnel) } : page));
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -301,7 +487,7 @@ export function ProjectSessions({
   };
 
   const branches = [...new Set(previews.map((p) => p.branch).filter((b): b is string => !!b))];
-  const filtered = !!(q || by || why || path || where || when || steps.did);
+  const filtered = !!(saving || when);
   return (
     <section aria-label="Sessions" className="rise">
       {linked && <LinkedSession key={`${linked.of}:${linked.session}:${linked.at ?? ""}`} linked={linked} previews={previews} onClose={() => onCloseLinked?.()} />}
@@ -311,8 +497,8 @@ export function ProjectSessions({
           value={words}
           onChange={(e) => setWords(e.target.value)}
           maxLength={200}
-          placeholder="Search errors, pages, requests"
-          aria-label="Search the sessions' errors, pages and requests"
+          placeholder="Search errors, pages, requests, console"
+          aria-label="Search the sessions' errors, pages, requests and console lines"
           className={`${select} w-56 px-2`}
         />
         <select aria-label="Person" value={by} onChange={(e) => setBy(e.target.value)} className={select}>
@@ -350,8 +536,26 @@ export function ProjectSessions({
             </option>
           ))}
         </select>
-        <StepPicker label="What they did" empty="Did anything" draft={didDraft} onChange={setDidDraft} />
-        {stepOf(didDraft) && <StepPicker label="Then" empty="then anything" draft={thenDraft} onChange={setThenDraft} />}
+        {drafts.map((d, i) =>
+          // A step's picker once every step before it is whole, up to a funnel's most.
+          i < FUNNEL_STEPS && drafts.slice(0, i).every((x) => stepOf(x)) ? (
+            <StepPicker
+              key={i}
+              label={i === 0 ? "What they did" : i === 1 ? "Then" : `Then, step ${i + 1}`}
+              empty={i === 0 ? "Did anything" : "then anything"}
+              draft={d}
+              onChange={(next) =>
+                setDrafts((all) => {
+                  const out = [...all.slice(0, i), next, ...all.slice(i + 1)];
+                  // A whole last step offers the next one, up to the most.
+                  if (stepOf(next) && i === out.length - 1 && out.length < FUNNEL_STEPS) out.push({ kind: "", value: "" });
+                  return out;
+                })
+              }
+            />
+          ) : null,
+        )}
+        <SavedFilters projectId={projectId} current={saving} onApply={apply} />
         {path && (
           <button
             type="button"
@@ -373,6 +577,7 @@ export function ProjectSessions({
           <Connecting shape="lines" rows={2} label="Loading…" />
         </div>
       )}
+      {data?.funnel && steps.did && <Funnel funnel={data.funnel} steps={drafts} more={!!data.next} />}
       {data && !error && data.sessions.length === 0 && (
         <p className="mt-4 text-[12.5px] text-subtle">
           {filtered
