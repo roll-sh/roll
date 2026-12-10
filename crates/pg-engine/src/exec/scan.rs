@@ -6445,8 +6445,12 @@ impl ScanNode {
             StatTarget::Seq(t) => super::pgstat::count_returned(ctx, t, n),
             StatTarget::Index(ix) => {
                 super::pgstat::count_returned(ctx, ix, n);
-                // (A modelled heap's index-only scan: its heap fetches alone, at its end.)
-                if self.ios_vis.is_none() {
+                // (A modelled heap's index-only scan: its heap fetches alone, at its end. One of
+                // a table past the model: none while its visibility map since a VACUUM has
+                // every page all-visible, as the serial scan's `ios_heap_fetch`.)
+                let all_visible = matches!(self.plan.access, Access::Index { only: true, .. })
+                    && super::sizing::estimated_all_visible(self.plan.table.oid, &ctx.sess.db);
+                if self.ios_vis.is_none() && !all_visible {
                     super::pgstat::count_fetched(ctx, ix, n);
                 }
                 super::pgstat::count_blocks(ctx, ix, n);
@@ -7511,24 +7515,31 @@ impl ScanNode {
         {
             return false;
         }
-        super::sizing::row_locations(&self.plan.table, &[key.to_vec()], ctx)
-            .and_then(|l| l.into_iter().next().flatten())
-            .is_none_or(|(_, all_visible)| !all_visible)
+        match super::sizing::row_locations(&self.plan.table, &[key.to_vec()], ctx) {
+            Some(l) => l.into_iter().next().flatten().is_none_or(|(_, all_visible)| !all_visible),
+            // (Past the model: its visibility map since a VACUUM, where known.)
+            None => !super::sizing::estimated_all_visible(self.plan.table.oid, &ctx.sess.db),
+        }
     }
 
     /// An index-only scan's row made from its entry (`ios_cols`, no stored row to give its TID):
     /// its TID in the model's heap and whether reaching it is a heap fetch (`ios_heap_fetch`), in
     /// one lookup, the TID then given to `note_fetch` as a stored row's would be. Every page
-    /// all-visible: no lookup, no fetch. A row the model doesn't place: a fetch, as before.
+    /// all-visible: no lookup, no fetch. A row the model doesn't place: a fetch, as before; a
+    /// table past the model: its map since a VACUUM (`estimated_all_visible`).
     fn ios_location(&self, key: &[u8], ctx: &ExecCtx) -> (Option<crate::catalog::heapsim::Tid>, Option<bool>) {
         if let Some(Some(f)) = &self.fetcher
             && f.all_visible()
         {
             return (None, Some(false));
         }
-        match super::sizing::row_locations(&self.plan.table, &[key.to_vec()], ctx).and_then(|l| l.into_iter().next().flatten()) {
-            Some((tid, all_visible)) => (Some(tid), Some(!all_visible)),
-            None => (None, Some(true)),
+        match super::sizing::row_locations(&self.plan.table, &[key.to_vec()], ctx) {
+            Some(l) => match l.into_iter().next().flatten() {
+                Some((tid, all_visible)) => (Some(tid), Some(!all_visible)),
+                None => (None, Some(true)),
+            },
+            // (Past the model: its visibility map since a VACUUM, where known.)
+            None => (None, Some(!super::sizing::estimated_all_visible(self.plan.table.oid, &ctx.sess.db))),
         }
     }
 
@@ -7956,13 +7967,11 @@ impl ScanNode {
             let fetches = match counted {
                 Some(n) => n,
                 None => {
-                    let fetch = super::sizing::row_locations(
-                        &self.plan.table,
-                        &[key.to_vec()],
-                        ctx,
-                    )
-                    .and_then(|l| l.into_iter().next().flatten())
-                    .is_none_or(|(_, all_visible)| !all_visible);
+                    let fetch = match super::sizing::row_locations(&self.plan.table, &[key.to_vec()], ctx) {
+                        Some(l) => l.into_iter().next().flatten().is_none_or(|(_, all_visible)| !all_visible),
+                        // (Past the model: its visibility map since a VACUUM, where known.)
+                        None => !super::sizing::estimated_all_visible(self.plan.table.oid, &ctx.sess.db),
+                    };
                     u64::from(fetch)
                 }
             };

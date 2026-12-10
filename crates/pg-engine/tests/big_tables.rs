@@ -81,6 +81,57 @@ fn same_inline(s: &mut Session, q: &str) {
     assert_eq!(serial, inline, "{q}");
 }
 
+/// Past the model, an index-only scan after VACUUM reads its entries without heap fetches,
+/// as PostgreSQL 18.6's visibility map has every page all-visible then (`Heap Fetches: 0`,
+/// idx_tup_fetch unchanged; 20,000 rows, the model's limit 5,000). A write since makes its
+/// entries heap fetches again (18.6: those on the pages written; here every one, the pages
+/// not being known).
+#[test]
+fn index_only_scan_after_vacuum_fetches_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    with_max_versions(5000, || {
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(
+            &mut s,
+            "CREATE TABLE hk (id int PRIMARY KEY, v int, pad text) WITH (autovacuum_enabled = off);
+             INSERT INTO hk SELECT i, i, repeat('x', 80) FROM generate_series(1, 20000) i;
+             VACUUM hk;
+             SET enable_seqscan = off;
+             SET enable_bitmapscan = off",
+        );
+        let fetches = |s: &mut Session| -> (String, String) {
+            let plan = rows(s, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*) FROM hk WHERE id < 2000");
+            let line = plan.iter().find(|l| l.contains("Heap Fetches")).cloned().unwrap_or_default();
+            rows(s, "SELECT pg_stat_force_next_flush()");
+            let f = rows(s, "SELECT idx_tup_fetch FROM pg_stat_user_tables WHERE relname = 'hk'");
+            (line, f.concat())
+        };
+        let (line, before) = fetches(&mut s);
+        assert!(line.contains("Heap Fetches: 0"), "{line}");
+        let (_, again) = fetches(&mut s);
+        assert_eq!(again, before, "idx_tup_fetch after VACUUM");
+        // A parallel index-only scan's workers' rows count none either (`count_read`).
+        run(
+            &mut s,
+            "SET max_parallel_workers_per_gather = 2; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0;
+             SET min_parallel_index_scan_size = 0; SET min_parallel_table_scan_size = 0",
+        );
+        let plan = rows(&mut s, "EXPLAIN (COSTS OFF) SELECT count(*) FROM hk");
+        assert!(plan.iter().any(|l| l.contains("Parallel Index Only Scan")), "{plan:?}");
+        let started = pg_engine::exec::parscan::started();
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM hk"), ["[Int8(20000)]"]);
+        assert!(pg_engine::exec::parscan::started() > started, "a parallel scan");
+        rows(&mut s, "SELECT pg_stat_force_next_flush()");
+        let parallel = rows(&mut s, "SELECT idx_tup_fetch FROM pg_stat_user_tables WHERE relname = 'hk'").concat();
+        assert_eq!(parallel, before, "idx_tup_fetch after a parallel index-only scan");
+        run(&mut s, "RESET max_parallel_workers_per_gather; RESET parallel_setup_cost; RESET parallel_tuple_cost; RESET min_parallel_index_scan_size; RESET min_parallel_table_scan_size");
+        run(&mut s, "UPDATE hk SET v = v + 1 WHERE id = 10");
+        let (line, _) = fetches(&mut s);
+        assert!(!line.contains("Heap Fetches: 0"), "after a write: {line}");
+    });
+}
+
 #[test]
 fn index_only_scans_from_entries() {
     let dir = tempfile::tempdir().unwrap();

@@ -118,6 +118,10 @@ pub struct Models {
     /// A bit per group of table oids, set (for good) once one of them, too big to model, may
     /// keep a row's lock (`estlocks`): writes past the model look no further for the others.
     locks_maybe: [std::sync::atomic::AtomicU64; 16],
+    /// A bit per group of table oids, set (for good) once a VACUUM of one of them, too big to
+    /// model, made its visibility map known (`EstHeap::vm`): deletes and index-only scans of
+    /// the others look no further.
+    vm_maybe: [std::sync::atomic::AtomicU64; 16],
     /// The pages updates past the model changed, for all tables (`estpages`). Taken under a
     /// shard's lock, never the other way round.
     pages: parking_lot::Mutex<estpages::Record>,
@@ -136,6 +140,7 @@ impl Default for Models {
             untracked_maybe: Default::default(),
             est_dirty: Default::default(),
             locks_maybe: Default::default(),
+            vm_maybe: Default::default(),
             pages: Default::default(),
         }
     }
@@ -169,6 +174,18 @@ impl Models {
     fn maybe_locks(&self, table: u32) -> bool {
         let (w, b) = Self::untracked_bit(table);
         self.locks_maybe[w].load(std::sync::atomic::Ordering::Acquire) & b != 0
+    }
+
+    /// Table `table`, too big to model, may have a visibility map known (`EstHeap::vm`).
+    fn maybe_vm(&self, table: u32) -> bool {
+        let (w, b) = Self::untracked_bit(table);
+        self.vm_maybe[w].load(std::sync::atomic::Ordering::Acquire) & b != 0
+    }
+
+    /// A VACUUM made table `table`'s map past the model known.
+    fn note_vm(&self, table: u32) {
+        let (w, b) = Self::untracked_bit(table);
+        self.vm_maybe[w].fetch_or(b, std::sync::atomic::Ordering::Release);
     }
 
     /// Table `table` keeps a row lock past the model (`estlocks`).
@@ -321,6 +338,11 @@ struct EstHeap {
     limit: u32,
     /// Rows whose latest version has a lock's xmax (`estlocks`), by their keys' hashes.
     locks: estlocks::Locks,
+    /// Every page is all-visible as the visibility map past the model has it: a lazy VACUUM
+    /// left them so (its relallvisible), and nothing wrote since (heap_insert, heap_update and
+    /// heap_delete clear a page's bit; which page isn't known here, so any write clears this).
+    /// False: an index-only scan's every entry is a heap fetch, as before. In memory only.
+    vm: bool,
 }
 
 /// A map keyed by hashes already mixed (`key_hash`): used as they are.
@@ -445,6 +467,7 @@ impl EstHeap {
             sent: None,
             limit: 0,
             locks: Default::default(),
+            vm: false,
         }
     }
 
@@ -460,6 +483,8 @@ impl EstHeap {
     /// the file as far as the bulk insert has extended it so far (RelationAddBlocks), the
     /// pages past the first fresh.
     fn add_in(&mut self, len: usize, fillfactor: usize, mut bulk: Option<BulkOf>, put: Put) -> Option<Tid> {
+        // (heap_insert and heap_update clear the page's all-visible bit: `vm`.)
+        self.vm = false;
         let need = heapsim::maxalign(len) + heapsim::ITEM_ID;
         if self.reusable >= need {
             self.reusable -= need;
@@ -548,6 +573,7 @@ impl EstHeap {
     /// True: a run began with a key not given (`key` None), for the caller to give it.
     fn placed(&mut self, key: Option<&[u8]>, tid: Option<Tid>, appended: bool) -> bool {
         self.writes += 1;
+        self.vm = false;
         let Some(tid) = tid else {
             self.unplace();
             return false;
@@ -622,6 +648,24 @@ impl EstHeap {
         let (first, page, off) = &self.runs[i];
         let o = i64::from(*off).checked_add(rowid(key)?.checked_sub(rowid(first)?)?)?;
         (1..=relsize::MAX_HEAP_TUPLES as i64).contains(&o).then_some((*page, o as u16))
+    }
+}
+
+/// Whether every page of table `t`, too big to model, is all-visible as its visibility map
+/// past the model has it (`EstHeap::vm`): an index-only scan's entries are then no heap
+/// fetches. False: not known, every entry a fetch, as before.
+pub fn estimated_all_visible(t: u32, db: &Database) -> bool {
+    db.relfiles.maybe_vm(t) && db.relfiles.of(t).read().estimated.get(&t).is_some_and(|e| e.vm)
+}
+
+/// A delete of table `t`, too big to model, clears a page's all-visible bit (heap_delete),
+/// where a VACUUM left them all set.
+fn vm_deleted(t: u32, db: &Database) {
+    if !db.relfiles.maybe_vm(t) {
+        return;
+    }
+    if let Some(e) = db.relfiles.of(t).write().estimated.get_mut(&t) {
+        e.vm = false;
     }
 }
 
@@ -3730,6 +3774,7 @@ pub fn deleted(t: &Table, indexes: &[BoundIndex], key: &[u8], old: &[Value], ctx
         if t.toast != 0 && toast_gone(t, old, None, ctx) {
             lock_toast(t, ctx)?;
         }
+        vm_deleted(t.oid, &ctx.sess.db);
         return estlocks::replaced(t, key, None, ctx);
     }
     let db = &ctx.sess.db;
@@ -3794,6 +3839,7 @@ pub fn deleted_rows(
                 }
             }
         }
+        vm_deleted(t.oid, &ctx.sess.db);
         for key in keys {
             estlocks::replaced(t, key, None, ctx)?;
         }
@@ -6354,6 +6400,11 @@ pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
         // (The dead versions it removes from the pages updates changed.)
         let horizon = ctx.sess.db.xids().horizon();
         ctx.sess.db.relfiles.pages.lock().vacuumed(t.oid, horizon);
+        // (Every page it counts all-visible, as its relallvisible: the map known again.)
+        if let Some(e) = ctx.sess.db.relfiles.of(t.oid).write().estimated.get_mut(&t.oid) {
+            ctx.sess.db.relfiles.note_vm(t.oid);
+            e.vm = true;
+        }
         return Ok(None);
     }
     let db = &ctx.sess.db;
