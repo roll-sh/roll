@@ -1,8 +1,12 @@
-import { expect, it } from "vitest";
+// @vitest-environment jsdom
+import { expect, it, vi } from "vitest";
 import type { OpenAlert } from "./apps-api";
-import { pills, waitingOf } from "./home-waiting";
+import { askNeedsYou, pills, refreshNeedsYou, waitingOf } from "./home-waiting";
+import { callQuiet } from "./roll-api";
 import type { Preview } from "./previews-api";
 import type { WorkspaceProject } from "./workspace-api";
+
+vi.mock("./roll-api", async (actual) => ({ ...(await actual<typeof import("./roll-api")>()), callQuiet: vi.fn() }));
 
 const shop = { id: "prj_shop", name: "shop", description: "", icon: null, created_at: 1, resources: [] } as WorkspaceProject;
 const alert = (over: Partial<OpenAlert>) => ({ id: "alr_1", seq: 1, kind: "alert.errors", service: "svc_api", environment: "production", about: "api: errors at 12%", opened_at: 1, acked: null, escalated_at: null, ...over }) as OpenAlert;
@@ -20,4 +24,36 @@ it("says a project's unacknowledged alerts and the previews that need someone, e
   // An unanswered note, a changed page or a fork waiting for approval; a resolved note is nobody's.
   const previews = [preview({ notes: { open: 1, unanswered: 1 } }), preview({ state: "awaiting_approval" }), preview({ notes: { open: 2, unanswered: 0 } })];
   expect(pills(shop, waitingOf([], previews))).toEqual([{ key: "previews:prj_shop", tone: "accent", text: "2 previews need you in shop", href: "/app/projects/prj_shop/previews?show=you" }]);
+});
+
+/** A new alert while roll is in the background reaches the person, as a new approval does; the
+ * ones already open when the page loaded, and any while they're looking, don't. */
+it("notifies the browser of a new alert while roll is in the background", async () => {
+  const shown: { title: string; tag?: string }[] = [];
+  vi.stubGlobal(
+    "Notification",
+    Object.assign(
+      class {
+        onclick: (() => void) | null = null;
+        constructor(title: string, o?: NotificationOptions) {
+          shown.push({ title, tag: o?.tag });
+        }
+      },
+      { permission: "granted" },
+    ),
+  );
+  let alerts = [alert({})];
+  vi.mocked(callQuiet).mockImplementation(async (path: string) => (path.includes("/alerts") ? alerts : []) as never);
+  const hidden = (yes: boolean) => Object.defineProperty(document, "visibilityState", { value: yes ? "hidden" : "visible", configurable: true });
+  hidden(true);
+  await askNeedsYou([{ ...shop, resources: [{ kind: "service", ref: "svc_api", x: 0, y: 0, added_at: 1 }] }]);
+  expect(shown).toEqual([]);
+  alerts = [alert({}), alert({ id: "alr_2", about: "api: p95 at 2.1 s" })];
+  await refreshNeedsYou();
+  expect(shown).toEqual([{ title: "api: p95 at 2.1 s", tag: "alr_2" }]);
+  hidden(false);
+  alerts = [...alerts, alert({ id: "alr_3" })];
+  await refreshNeedsYou();
+  expect(shown).toHaveLength(1);
+  vi.unstubAllGlobals();
 });

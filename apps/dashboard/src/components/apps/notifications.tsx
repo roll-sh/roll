@@ -156,7 +156,12 @@ export function NotificationsPanel({ project, projectName, runner, ownOnly = fal
     }
   };
 
-  const mine = <YourNotifications project={project} reload={targets} runner={runner} />;
+  const mine = (
+    <>
+      <YourNotifications project={project} reload={targets} runner={runner} />
+      <NotifyBrowser />
+    </>
+  );
   if (own)
     return (
       <Panel title={`Notifications for ${projectName}`} aside={<span className="text-[12px] text-muted">yours</span>}>
@@ -650,6 +655,23 @@ function HistoryRow({ alert: a }: { alert: OpenAlert }) {
         {!a.acked && " · no one acknowledged it"}
       </p>
     </li>
+  );
+}
+
+/** Ask the browser for notifications, so a new alert reaches you while roll is open in the background (lib/home-waiting.ts). */
+function NotifyBrowser() {
+  const [perm, setPerm] = useState<NotificationPermission | "unsupported">("unsupported");
+  useEffect(() => setPerm(typeof Notification === "undefined" ? "unsupported" : Notification.permission), []);
+  if (perm !== "default") return null;
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-5 py-3 text-[12.5px] text-muted">
+      <p className="flex min-w-0 items-start gap-2">
+        <BellRing className="mt-0.5 size-3.5 shrink-0" />A notification in this browser too when an alert opens, while roll is open in the background.
+      </p>
+      <button type="button" onClick={() => void Notification.requestPermission().then(setPerm)} className={btn}>
+        Notify me
+      </button>
+    </div>
   );
 }
 
