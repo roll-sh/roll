@@ -3611,6 +3611,18 @@ impl Apps {
         }
     }
 
+    /// Whether an environment deploys its repo's default branch (unset, or named so). Any error
+    /// reads as no.
+    async fn follows_default(self: &Arc<Self>, svc: &ServiceRow, env: &str) -> bool {
+        let (Source::Repo { repo, .. }, Some(sources)) = (&svc.source, self.deps.sources.clone()) else { return false };
+        let (sid, e) = (svc.id.clone(), env.to_string());
+        let Ok(row) = self.db(move |s| s.environment(&sid, &e)).await else { return false };
+        match row.branch {
+            None => true,
+            Some(b) => sources.default_branch(repo).await.is_ok_and(|d| d == b),
+        }
+    }
+
     /// A Git URL push to an environment that waits for CI: it waits (its checks are read until
     /// they pass, fail or an hour goes by; GitHub's may not exist yet when the push arrives, so
     /// none is waited on for a minute too).
@@ -3640,7 +3652,15 @@ impl Apps {
             let git = matches!(svc.source, Source::Git { .. });
             let log = self.logs.sink(format!("env:{}/{}", w.service, w.env), Stream::System);
             let sha = &w.sha[..w.sha.len().min(12)];
-            let done = match self.ci_of(&svc, &w.sha).await {
+            let ci = match self.ci_of(&svc, &w.sha).await {
+                // Only the default branch's heads are checked after a landing: a covering head is
+                // the default branch's, never another branch's tree to deploy.
+                Ok(crate::integrations::Ci::PassedAt(head)) if !self.follows_default(&svc, &w.env).await => {
+                    Ok(crate::integrations::Ci::Held(format!("it has no checks of its own, and the head that covers it ({}) is the default branch's", &head[..head.len().min(12)])))
+                }
+                ci => ci,
+            };
+            let done = match ci {
                 // GitHub's checks may not have started when the push came: a minute for them to.
                 Ok(crate::integrations::Ci::None) if git && now - since < 60_000 => false,
                 Ok(crate::integrations::Ci::Pending) if now - since > 3_600_000 => {

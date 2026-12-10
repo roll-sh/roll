@@ -198,7 +198,7 @@ impl Apps {
 
     async fn template_preview(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, t: &ServiceRow) -> Result<()> {
         let (tid, e) = (t.id.clone(), env.name.clone());
-        let existing = self.db(move |s| Ok(s.environment(&tid, &e).ok())).await?;
+        let existing = self.db(move |s| s.environment_if(&tid, &e)).await?;
         let (row, fresh) = match existing {
             Some(r) if !r.ephemeral => return Ok(()),
             Some(r) => (r, false),

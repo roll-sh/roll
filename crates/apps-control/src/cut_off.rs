@@ -31,17 +31,10 @@ struct Open {
 }
 
 /// What's open of people's on this node.
+#[derive(Default)]
 pub(crate) struct Held {
     next: AtomicU64,
     open: Mutex<HashMap<u64, Open>>,
-    /// When this node started (unix ms): no cut-off before it has anything here to end.
-    born: i64,
-}
-
-impl Default for Held {
-    fn default() -> Held {
-        Held { next: AtomicU64::new(0), open: Mutex::default(), born: code_sql::now_ms() }
-    }
 }
 
 /// One open thing of `person`'s, registered while it's held: `end` is cancelled when they're cut
@@ -110,9 +103,9 @@ impl Apps {
     /// Every node: the cut-offs any node recorded, and what they end here. Nothing to read while
     /// nothing of anyone's is open.
     pub async fn cut_offs_pass(self: &Arc<Self>) {
-        // From the oldest thing open here or this node's start, whichever is later (roll-access
-        // keeps a day of them; nothing open here is older than the node).
-        let Some(since) = self.held.open.lock().values().map(|o| o.opened).min().map(|o| o.max(self.held.born)) else { return };
+        // From the oldest thing open here, its 30 s margin included (roll-access keeps a day of
+        // them).
+        let Some(since) = self.held.open.lock().values().map(|o| o.opened).min() else { return };
         let Some(cut_offs) = self.cut_offs.get().cloned() else { return };
         match cut_offs.since(since).await {
             Ok(rows) => {

@@ -2457,6 +2457,11 @@ impl Apps {
             self.drop_peer(id, &e.name).await;
         }
         self.drop_sandboxes(id, None).await;
+        // Every container of it, this process's or an earlier one's, before its volumes: a
+        // container left mounting one keeps it.
+        for name in self.deps.runtime.list(Some(id)).await {
+            self.deps.runtime.remove(&name).await;
+        }
         // Each environment's volume goes with it (a last backup first, kept a week).
         for e in &envs {
             let had = row.for_env(e).map(|s| s.run.volume.is_some()).unwrap_or(row.run.volume.is_some());
@@ -2470,9 +2475,6 @@ impl Apps {
             if let Err(err) = self.deps.runtime.remove_volume(&volume_name(id, &e.name)).await {
                 tracing::warn!(service = %id, env = %e.name, error = %format!("{err:#}"), "apps: a deleted service's volume stays (an environment made again of its name removes it first, or is refused)");
             }
-        }
-        for name in self.deps.runtime.list(Some(id)).await {
-            self.deps.runtime.remove(&name).await;
         }
         self.deps.runtime.forget_service(id).await;
         // Links to it from the project's other services go (their next deploy drops the URLs).

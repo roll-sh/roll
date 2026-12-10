@@ -2646,8 +2646,10 @@ checks roll couldn't run, and whose retry a newer landing replaced), has no verd
 decided by the heads checked after it that contain it (among the newest 200 post-merge records).
 Once one of them passes, that head's commit deploys, never the landing's own tree, which ran no
 checks (nothing the service watches changed in between, or the wait would have moved to that
-push); while they fail it's held, and the log says why if the hour ends on it
-(`service.rs::a_landed_heads_post_merge_verdict_is_what_a_deploy_waits_on`). With no runner on the
+push), once its own outside statuses pass too; while they fail it's held, and the log says why if
+the hour ends on it (`service.rs::a_landed_heads_post_merge_verdict_is_what_a_deploy_waits_on`).
+Only the default branch's heads are checked after a landing, so an environment that follows
+another branch never takes one: its landing is held, as one with no checks that finished. With no runner on the
 server, no declared checks and no statuses, it deploys at once. One that's pending waits (a
 newer push takes its place, as it would supersede the deploy; `Environment.waiting_for_ci` names
 it), is settled by the landing follower every couple of seconds, and is dropped after an hour. A

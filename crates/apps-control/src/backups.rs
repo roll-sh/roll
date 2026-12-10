@@ -239,9 +239,12 @@ impl Apps {
                     // Still the environment it was asked for (not deleted, nor made again, while
                     // it wrote): else what it wrote goes.
                     let (sid, e) = (service.clone(), env.clone());
-                    let same = this.db(move |s| Ok(s.environment(&sid, &e).ok().map(|r| r.created_at))).await.ok().flatten() == Some(made);
+                    // A read that fails keeps what was written: only a row that's gone or made
+                    // again says so.
+                    let same = this.db(move |s| Ok(s.environment_if(&sid, &e)?.map(|r| r.created_at))).await.map(|at| at == Some(made));
                     let written = match (written, same) {
-                        (Ok(()), false) => {
+                        (Ok(()), Err(e)) => Err(e),
+                        (Ok(()), Ok(false)) => {
                             if let Err(err) = this.deps.runtime.remove_volume(&volume).await {
                                 tracing::warn!(service = %service, env = %env, error = %format!("{err:#}"), "apps: a restore's volume stays after its environment went");
                             }
