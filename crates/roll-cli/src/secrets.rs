@@ -798,6 +798,10 @@ pub enum Secrets {
         /// Where the secret key goes (created 0600; never overwritten).
         #[arg(long, default_value = "roll-secrets-backup.key")]
         out: std::path::PathBuf,
+        /// A P-256 key (`roll-seal-v2-p256`), which a FIPS build of rolld needs; X25519 otherwise.
+        /// A FIPS build of roll always makes one.
+        #[arg(long)]
+        p256: bool,
     },
     /// Back the project up, sealed to a public key (`keygen`): every environment, folder, value,
     /// link, import, policy and required key, the registrations links name (CAs' keys among
@@ -807,7 +811,7 @@ pub enum Secrets {
     Backup {
         #[command(subcommand)]
         cmd: Option<BackupCmd>,
-        /// The recipient's public key (base64url X25519). It may start with `-`.
+        /// The recipient's public key (base64url: X25519, or P-256 from `keygen --p256`). It may start with `-`.
         #[arg(long, allow_hyphen_values = true)]
         to: Option<String>,
         /// The file to write (only you can open it). An existing one is replaced only with
@@ -823,7 +827,7 @@ pub enum Secrets {
     BackupSchedule {
         #[arg(long, requires = "to", conflicts_with = "off")]
         bucket: Option<String>,
-        /// The recipient's public key (base64url X25519).
+        /// The recipient's public key (base64url: X25519, or P-256 from `keygen --p256`).
         #[arg(long, requires = "bucket")]
         to: Option<String>,
         /// Hours between backups (default 24).
@@ -3063,8 +3067,8 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
         return verify_audit_file(&project(api, Some(&given)).await?, file, jwks, *allow_unsigned_tail, json_out);
     }
     // A key pair is this machine's, not a project's.
-    if let Secrets::Keygen { out } = &cmd {
-        let (secret, public) = crate::seal::keypair();
+    if let Secrets::Keygen { out, p256 } = &cmd {
+        let (secret, public) = crate::seal::keypair(*p256)?;
         write_private(out, &secret)?;
         println!("{public}");
         eprintln!("The secret key is in {} (0600): keep it apart from the backups. The public key above goes to backup --to.", out.display());

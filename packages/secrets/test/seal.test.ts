@@ -49,3 +49,26 @@ test("a box the server sealed opens here, only for its context", async () => {
   const mine = generateKeyPair();
   assert.equal(new TextDecoder().decode(openSealed(sealTo(mine.publicKey, "ctx", "x"), mine.secretKey, "ctx")), "x");
 });
+
+// roll-seal-v2-p256: the vector every client opens (sdk/testdata/seal-v2-p256.json), sealed by this
+// client to the P-256 key whose secret is bytes 1..32.
+test("a P-256 box (roll-seal-v2-p256) opens here, only for its context and key", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const vector = JSON.parse(await readFile(new URL("../../../../sdk/testdata/seal-v2-p256.json", import.meta.url), "utf8")) as { public_key: string; context: string; values: Record<string, string>; sealed: SealedValues["sealed"] };
+  assert.equal(publicKey(secretKey, { p256: true }), vector.public_key);
+  const client = createClient({ api: "http://127.0.0.1", token: "t", project: "prj_fzuo337olof3" });
+  const r: SealedValues = { ...fromRustV2, context: vector.context, sealed: vector.sealed };
+  assert.deepEqual(await client.open(r, secretKey, { environment: "sdk-vector", path: "/api", consumer: "app:web" }), vector.values);
+  await assert.rejects(client.open(r, secretKey, { environment: "sdk-vector", consumer: "app:web" }), { code: "sealed_context" });
+  // `v` is the curve: the same box called v1 doesn't open, nor with an X25519 key of the same bytes.
+  assert.throws(() => openSealed({ ...vector.sealed, v: 1 }, secretKey, vector.context), /doesn't open/);
+  assert.throws(() => openSealed(fromRust.sealed, secretKey, vector.context), /doesn't open/);
+
+  const mine = generateKeyPair({ p256: true });
+  assert.equal(mine.p256, true);
+  assert.equal(mine.publicKey.length, 87);
+  const box = sealTo(mine.publicKey, "ctx", "x");
+  assert.equal(box.v, 2);
+  assert.equal(new TextDecoder().decode(openSealed(box, mine.secretKey, "ctx")), "x");
+  assert.throws(() => openSealed(box, generateKeyPair({ p256: true }).secretKey, "ctx"), /doesn't open/);
+});

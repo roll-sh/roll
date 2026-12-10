@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -151,6 +152,57 @@ func TestABoxSealedByRollOpensOnlyForItsContext(t *testing.T) {
 	}
 	other, _ := GenerateKey()
 	if _, err := Open(vectorBox, other, vectorContext); err == nil {
+		t.Fatal("opened with another key")
+	}
+}
+
+// roll-seal-v2-p256: the vector @roll/secrets sealed (sdk/testdata/seal-v2-p256.json) to the P-256
+// key whose secret is the bytes 1..32.
+func TestAP256BoxOpensOnlyForItsContextAndKey(t *testing.T) {
+	raw, err := os.ReadFile("../../testdata/seal-v2-p256.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		PublicKey string            `json:"public_key"`
+		Context   string            `json:"context"`
+		Values    map[string]string `json:"values"`
+		Sealed    Sealed            `json:"sealed"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	secret := make([]byte, 32)
+	for i := range secret {
+		secret[i] = byte(i + 1)
+	}
+	k, err := ecdh.P256().NewPrivateKey(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if PublicKey(k) != v.PublicKey {
+		t.Fatal(PublicKey(k))
+	}
+	plain, err := Open(v.Sealed, k, sealContext("prj_fzuo337olof3", "sdk-vector", "/api", "app:web"))
+	var got map[string]string
+	if err != nil || json.Unmarshal(plain, &got) != nil || got["DATABASE_URL"] != v.Values["DATABASE_URL"] {
+		t.Fatalf("%q %v", plain, err)
+	}
+	if _, err := Open(v.Sealed, k, sealContext("prj_fzuo337olof3", "sdk-vector", "", "app:web")); err == nil {
+		t.Fatal("opened as another folder")
+	}
+	// V is the curve: the box called V 1, or an X25519 key, opens nothing.
+	if _, err := Open(Sealed{V: 1, EPK: v.Sealed.EPK, Nonce: v.Sealed.Nonce, CT: v.Sealed.CT}, k, v.Context); err == nil {
+		t.Fatal("opened as v1")
+	}
+	if _, err := Open(v.Sealed, vectorPrivateKey(t), v.Context); err == nil {
+		t.Fatal("opened with an X25519 key")
+	}
+	mine, err := GenerateKey(KeyOptions{P256: true})
+	if err != nil || mine.Curve() != ecdh.P256() || len(PublicKey(mine)) != 87 {
+		t.Fatalf("%v %v", mine, err)
+	}
+	if _, err := Open(v.Sealed, mine, v.Context); err == nil {
 		t.Fatal("opened with another key")
 	}
 }

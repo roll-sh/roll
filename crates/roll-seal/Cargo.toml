@@ -1,0 +1,28 @@
+[package]
+name = "roll-seal"
+description = "roll's sealed boxes, the one implementation: `roll-seal-v1` (X25519) and `roll-seal-v2-p256` (P-256 ECDH on aws-lc), for roll secrets' sealed resolves, backups, syncs and requests, and the agents' keys sealed to a daemon. A FIPS build (`fips`) seals and opens only v2, on aws-lc's FIPS 140-3 module"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# P-256, HKDF-SHA256 and AES-256-GCM on aws-lc's FIPS 140-3 module, and no X25519 at all
+# (docs/secrets.md, "A FIPS build"). rolld's and roll's `fips` turn it on; Cargo unifies it, so
+# agent-proto's sealing in those builds is FIPS too.
+fips = ["aws-lc-rs/fips"]
+
+[dependencies]
+aws-lc-rs = { workspace = true, features = ["aws-lc-sys"] }
+base64.workspace = true
+serde.workspace = true
+zeroize.workspace = true
+# `roll-seal-v1` (X25519), compiled out of a FIPS build.
+aes-gcm.workspace = true
+curve25519-dalek.workspace = true
+getrandom.workspace = true
+hkdf.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

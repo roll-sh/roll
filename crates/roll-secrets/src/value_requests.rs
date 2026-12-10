@@ -169,7 +169,8 @@ pub struct ValuePeek {
     pub note: String,
     pub keys: Vec<String>,
     pub expires_at: i64,
-    /// base64url X25519 public key: seal each value to it (`roll-seal-v1`).
+    /// The request's seal key (base64url): seal each value to it, `roll-seal-v1` to an X25519 key,
+    /// `roll-seal-v2-p256` to a P-256 one (what a FIPS build makes).
     pub public_key: String,
     /// Who asked, as roll knows them now (never what the note says): a person's handle (a token's
     /// person's), or `the operator`.

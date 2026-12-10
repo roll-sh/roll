@@ -18,7 +18,7 @@ v = c.values("production", dynamic: false)        # no dynamic credential issued
 v = c.values("production", resolve: false)        # references as written
 text = c.export("production", "dotenv")           # also shell, json, yaml, docker, kubernetes
 
-key = RollSecrets.generate_key                     # sealed to a key only this process holds
+key = RollSecrets.generate_key                     # sealed to a key only this process holds (p256: true for a FIPS build of rolld)
 v = c.resolve_sealed("production", "app:web", key)
 
 stop = RollSecrets::Stop.new                       # stop.set ends the watch
@@ -100,6 +100,11 @@ Stripe.api_key = Rails.configuration.x.secrets.fetch("STRIPE_SECRET_KEY")
 `resolve` with a consumer (`app:web`) is what a running service gets: dynamic credentials' leases
 are the consumer's, and the read is the consumer's in the audit log. Use `values` for a one-off
 read. A server with several processes (Puma's workers) reads once at boot, before forking.
+
+A sealed resolve's key is X25519 (`roll-seal-v1`) unless `generate_key(p256: true)` makes a P-256
+one (`roll-seal-v2-p256`), which a FIPS build of rolld needs (it refuses X25519); `open_sealed`
+opens either box, each only with a key of its curve (docs/secrets.md, "Sealed boxes"). A saved
+P-256 key comes back with `RollSecrets::Seal.private_key(scalar, p256: true)`.
 
 Tests: `rake` here (or `ruby -Ilib -Itest -e 'Dir["test/*_test.rb"].each { |f| require_relative f }'`;
 CI's `sdk` job), or without Ruby installed:

@@ -1308,7 +1308,7 @@ the owner's own, set on the owner's own machines, and a sandbox is one owner's m
   An endpoint's variables are laid over the provider's config (`config.toml`, then the machine's
   settings) for its next process, and reach nothing else: not terminals, records, `hello` or
   shares. A running session keeps what it started with.
-- **Sealing** (`roll-seal-v1`): the daemon makes an X25519 key pair once (`agent.db`'s `settings`,
+- **Sealing** (`roll-seal-v1`; crates/roll-seal): the daemon makes an X25519 key pair once (`agent.db`'s `settings`,
   `seal_key`) and says the public half in `hello` (`MachineInfo.seal_key`). The browser seals the
   key in audited pure JS (`@noble/*`; a page over plain http, such as a dashboard reached over a
   tailnet by name, has no `crypto.subtle`, and older Safari has no X25519 there): a fresh X25519 pair, HKDF-SHA256 over the shared secret (salt `epk ‖
@@ -1319,6 +1319,13 @@ the owner's own, set on the owner's own machines, and a sandbox is one owner's m
   never stored on the relay. The daemon opens the box (an all-zero shared secret is refused), keeps
   the key in `agent.db`, which it keeps at mode 0600, and replies; its receipt holds only the reply.
   Debug output of a sealed box or a key never shows it.
+  **P-256** (`roll-seal-v2-p256`, docs/secrets.md "Sealed boxes"): with `[seal] p256 = true` in
+  config.toml the daemon's key is P-256 instead (made then, and kept; turning it off makes an X25519
+  key again), and `seal_key` is its 65-byte uncompressed point (87 characters). The browser, the
+  relay and `roll` seal to it with ECDH P-256 and info `roll-seal-v2-p256`, as `v: 2`. A FIPS
+  build of rolld seals only to such a key (its relay refuses an X25519 one, saying so), though the
+  browser's boxes reach either: the relay only checks their shape. The daemon isn't a FIPS build:
+  its P-256 is aws-lc, not the module.
 - **1Password** (T3's secret providers): instead of a sealed key, an endpoint may name a reference
   (`key_ref`, `op://vault/item/field`). The daemon reads it with the `op` CLI on the machine
   (30 s, its value only in memory) at start, when the endpoint is set and on each check. A reference
