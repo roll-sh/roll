@@ -839,23 +839,52 @@ visible, when the tab comes back, and right after an acknowledge from any of the
 that make one. Driven on the e2e rolld: a log alert showed on `/dashboard/databases`, and Acknowledge on
 the service page turned the row to its preview without a reload.
 
+## A new alert reaches you in the background (#2293)
+
+The header's approvals already notified the browser when one arrived while roll was in another
+tab. Alerts now do too. While the browser may notify, the store keeps asking in the background,
+and a new alert nobody acknowledged becomes a notification: its words, the project, and a click
+that opens its service in its environment. The first answer only learns what's there, and nothing
+is shown while the tab is visible.
+
+"Notify me" asks for the permission in its own row of the project's notifications, for everyone.
+"Your notifications" is a signed-in person's email, so the operator never saw a line placed
+there.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A new alert reaches you in the background.** The header's approvals notify the browser
-   when one arrives while the tab is hidden (once allowed). An alert that opens while the
-   dashboard sits in another tab says nothing until someone looks. The store already asks once a
-   minute; a new alert nobody acknowledged gets the same notification, which opens its service.
-2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+1. **The workspace keeps up.** The projects, their resources and the month's spend are read once
+   per page load (`lib/workspace-store.ts`). What a teammate, the CLI or an agent makes never
+   shows on Home, the sidebar, the canvas or ⌘K until a reload. Home's failing pills stay as they
+   were beside "needs you" pills that refresh every minute. Linear syncs live, and Vercel
+   revalidates on focus. Read again when the tab comes back and once a minute while it's visible,
+   keeping a card being dragged where it is.
+2. **The audit log keeps what you paged to.** Access's audit log appends "Older" pages, then its
+   15-second poll replaces the list with the newest 100 (`access/audit.tsx`). Keep older pages
+   apart and merge them under the refreshed first page, as a service's deployments do.
+3. **Postgres does what its API does.** The API has restore, reset from parent, branch at a moment
+   and replicas (`crates/pg-control/src/api.rs`); the page has none of them. Delete is one
+   confirm, where Redis asks for the typed name. The SQL box shows 200 rows under a full count
+   and says nothing about the rest. Neon puts all of these on the branch.
+4. **Bucket uploads survive a tab change.** The queue lives in the object browser, so Usage or
+   Settings drops every file that hasn't started, silently. There is no cancel, retry or leave
+   warning, though `uploadObject` takes an `AbortSignal`. Use a tray that outlives the tab, as
+   the S3 and R2 consoles have.
+5. **The data products' lists say when they're stale.** Postgres, Redis, NoSQL and Streams keep
+   showing their last numbers forever after a failed refresh (a greyed New is the only sign) and
+   poll every 2.5 s in a hidden tab. Use one poll hook, `queues/hooks.ts`'s, and a quiet "as of"
+   line.
+6. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+7. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+8. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
