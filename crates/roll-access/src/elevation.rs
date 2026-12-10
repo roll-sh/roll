@@ -103,7 +103,7 @@ impl Access {
         if let Some(e) = env {
             q.append_pair("env", e);
         }
-        let url = format!("{}/app/projects/{project}/members?{}", self.web_url(), q.finish());
+        let url = format!("{}/dashboard/projects/{project}/members?{}", self.web_url(), q.finish());
         Some(json!({ "project": project, "role": role, "action": action, "environments": env.map(|e| vec![e]), "url": url }))
     }
 
@@ -338,7 +338,7 @@ impl Access {
         let subject = format!("{} asks for {} on {name}{at}", a.grant_name, a.action);
         let through = a.args["via"].as_str().map(|v| format!(" It was asked through their token \"{}\", not from their session.", v.chars().filter(|c| !c.is_control()).take(80).collect::<String>())).unwrap_or_default();
         let text = format!(
-            "{} asks for {} on {name}{at} for {}.{through} See why, and approve or deny it, at {}/app/access/approvals?id={}. It waits 24 hours.\n\nOnly their sessions and roll login use an elevation; their other tokens don't.\n",
+            "{} asks for {} on {name}{at} for {}.{through} See why, and approve or deny it, at {}/dashboard/access/approvals?id={}. It waits 24 hours.\n\nOnly their sessions and roll login use an elevation; their other tokens don't.\n",
             a.grant_name,
             a.action,
             a.args["for"].as_str().unwrap_or("a while"),
@@ -414,7 +414,7 @@ impl Access {
             "reason": a.args["reason"],
             "summary": a.summary,
             // A token's ask waits for its person: where they confirm it, signed in.
-            "confirm_url": (state == "unconfirmed").then(|| format!("{}/app/projects/{}/members?confirm={}", self.web_url(), a.resource.as_deref().unwrap_or_default(), a.id)),
+            "confirm_url": (state == "unconfirmed").then(|| format!("{}/dashboard/projects/{}/members?confirm={}", self.web_url(), a.resource.as_deref().unwrap_or_default(), a.id)),
             "via": a.args["via"],
             "state": state,
             "gates": gates,

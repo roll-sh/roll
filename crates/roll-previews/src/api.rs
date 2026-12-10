@@ -2269,7 +2269,7 @@ fn unsubscribe_html(status: StatusCode, heading: &str, lead: &str, form: Option<
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta name=\"robots\" content=\"noindex\"><title>roll</title>\
          <style>body{{margin:0;font:14px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;background:#000;color:#ededed}}main{{max-width:420px;margin:12vh auto;padding:0 16px}}h1{{font-size:20px;font-weight:600;letter-spacing:-0.04em;margin:0 0 8px}}p{{color:#a1a1a1;margin:0 0 20px}}button{{font:inherit;background:#ededed;color:#000;border:0;border-radius:8px;padding:9px 16px;cursor:pointer}}a{{color:#4c8dff}}form{{margin:0 0 20px}}\
          @media (prefers-color-scheme:light){{body{{background:#fff;color:#0a0a0a}}p{{color:#525252}}button{{background:#0a0a0a;color:#fff}}a{{color:#2065df}}}}</style></head>\
-         <body><main><h1>{}</h1><p>{}</p>{form}<p><a href=\"/app/account\">Your previews mail settings</a></p></main></body></html>",
+         <body><main><h1>{}</h1><p>{}</p>{form}<p><a href=\"/dashboard/account\">Your previews mail settings</a></p></main></body></html>",
         esc(heading),
         esc(lead)
     );

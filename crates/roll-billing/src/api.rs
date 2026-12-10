@@ -144,7 +144,8 @@ async fn plans(State(b): S) -> R {
     let p = b.prices();
     let rates = |r: crate::machines::TierRates| json!({ "vcpu_usd": crate::money::usd(r.vcpu), "memory_gb_usd": crate::money::usd(r.memory_gb), "disk_gb_usd": crate::money::usd(r.disk_gb) });
     Ok(Json(json!({
-        "plans": b.plans().0.iter().map(|p| json!({
+        // roll's own plan isn't one to buy or pick: it's never listed.
+        "plans": b.plans().0.iter().filter(|p| !p.internal).map(|p| json!({
             "id": p.id, "name": p.name, "price_usd": crate::money::usd(p.price_nanos), "included_usd": crate::money::usd(p.included_nanos),
             "cap": p.cap, "checkout": p.checkout, "quotas": p.quotas,
         })).collect::<Vec<_>>(),

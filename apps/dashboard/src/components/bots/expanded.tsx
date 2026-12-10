@@ -5,7 +5,7 @@ import { shrinkTeammate, type PanelView } from "@/lib/bots-panel";
 import { ghost } from "./app-ui";
 
 /**
- * The crumb of the teammate panel's expanded pages (`/app/bots/…`): "Bots" (the sidebar's section;
+ * The crumb of the teammate panel's expanded pages (`/dashboard/bots/…`): "Bots" (the sidebar's section;
  * no page of its own) and what's shown.
  */
 export function BotsCrumb({ parts }: { parts: ReactNode[] }) {

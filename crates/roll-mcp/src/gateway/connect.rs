@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Where the browser lands after a sign-in when the start named nowhere.
-const LANDING: &str = "/app/access";
+const LANDING: &str = "/dashboard/access";
 /// A token is refreshed this long before it lapses.
 const REFRESH_AHEAD_MS: i64 = 60_000;
 /// How long a refresh another request is making is waited for.

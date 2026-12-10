@@ -35,7 +35,7 @@ Phases overlap; agents work on independent crates in parallel. "Done" means:
 - [x] `nosql-control`: store, API, metering, pricing, live CQL import from Cassandra/ScyllaDB (row-for-row incl. writetime/TTL)
 - [x] `roll nosql` CLI with the built-in cqlsh (golden-identical to both references' cqlsh)
 - [x] rolld wiring (`--nosql-*`, single mode, `--nosql-only`)
-- [x] Dashboard pages (`/app/nosql`: list, overview, branches + diff, schema, data, console, imports, usage, activity)
+- [x] Dashboard pages (`/dashboard/nosql`: list, overview, branches + diff, schema, data, console, imports, usage, activity)
 - [x] Branches, reset, expiry, restore, schema diff, read-only branches
 - [x] Settings applied without reload, client registry, recent warnings, read-only enforced in the engine, tracing end to end
 

@@ -22,7 +22,7 @@ function Page({ name }: { name: string }) {
   return (
     <PanelLinks.Provider value={true}>
       <h1>{name}</h1>
-      <Link href="/app/bots/acme/rev">Rev</Link>
+      <Link href="/dashboard/bots/acme/rev">Rev</Link>
       <Link href="/b">Elsewhere</Link>
     </PanelLinks.Provider>
   );
@@ -38,7 +38,7 @@ function app(at: string) {
     ),
   });
   const page = (path: string, name: string) => createRoute({ getParentRoute: () => root, path, component: () => <Page name={name} /> });
-  const router = createRouter({ routeTree: root.addChildren([page("/a", "Home"), page("/b", "A repo"), page("/app/bots/acme/rev", "Rev, expanded")]), history: createMemoryHistory({ initialEntries: [at] }) });
+  const router = createRouter({ routeTree: root.addChildren([page("/a", "Home"), page("/b", "A repo"), page("/dashboard/bots/acme/rev", "Rev, expanded")]), history: createMemoryHistory({ initialEntries: [at] }) });
   render(<RouterProvider router={router} />);
   return router;
 }
@@ -64,21 +64,21 @@ describe("the teammate panel", () => {
   });
 
   it("reads the addresses links from pull requests, Slack and mail use as the panel expanded", () => {
-    expect(panelViewOf("/app/bots/acme/rev")).toEqual({ kind: "bot", owner: "acme", handle: "rev" });
+    expect(panelViewOf("/dashboard/bots/acme/rev")).toEqual({ kind: "bot", owner: "acme", handle: "rev" });
     // A work session is a page of its own; the chat is the bot.
-    expect(panelViewOf("/app/bots/acme/rev/sessions/bss_1")).toBeNull();
-    expect(panelViewOf("/app/bots/inbox")).toEqual({ kind: "inbox" });
+    expect(panelViewOf("/dashboard/bots/acme/rev/sessions/bss_1")).toBeNull();
+    expect(panelViewOf("/dashboard/bots/inbox")).toEqual({ kind: "inbox" });
     // A lead's goal, new bot and settings need the window; someone else's bot's profile stays a page.
-    expect(panelViewOf("/app/bots/new")).toBeNull();
-    expect(panelViewOf("/app/bots/settings")).toBeNull();
-    expect(panelViewOf("/app/bots/acme/lead/goals/12")).toBeNull();
+    expect(panelViewOf("/dashboard/bots/new")).toBeNull();
+    expect(panelViewOf("/dashboard/bots/settings")).toBeNull();
+    expect(panelViewOf("/dashboard/bots/acme/lead/goals/12")).toBeNull();
     expect(panelViewOf("/acme/@rev", () => false)).toBeNull();
     expect(panelViewOf("/acme/@rev", () => true)).toEqual({ kind: "bot", owner: "acme", handle: "rev" });
   });
 
   it("opens a deep link to a bot as the panel expanded, and docks again on the way back", async () => {
     resetTeammatePanel({ open: true, view: { kind: "bot", owner: "acme", handle: "rev" } });
-    const router = app("/app/bots/acme/rev");
+    const router = app("/dashboard/bots/acme/rev");
     expect(await screen.findByRole("heading", { name: "Rev, expanded" })).toBeInTheDocument();
     expect(screen.queryByRole("complementary", { name: "Teammate" })).not.toBeInTheDocument();
 

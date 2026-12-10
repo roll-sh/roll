@@ -41,7 +41,7 @@ const deadlineWord = (r: InboxItem["request"]) => {
 const SAID_MS = 1400;
 
 /**
- * Needs you (the top of the sidebar's Bots and the teammate panel; expanded, `/app/bots/inbox`;
+ * Needs you (the top of the sidebar's Bots and the teammate panel; expanded, `/dashboard/bots/inbox`;
  * docs/code/bots.md §10.2): every question, plan and approval bots
  * have waiting on the viewer, across every owner, oldest first. Each is answered where it is: one
  * press on a choice (or its number key), or a line in their own words. An answered card says what

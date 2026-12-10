@@ -57,7 +57,7 @@ beforeEach(() => {
   resetAgentsSurface();
   resetPalette();
   localStorage.clear();
-  window.history.replaceState(null, "", "/app");
+  window.history.replaceState(null, "", "/dashboard");
 });
 afterEach(() => {
   setActiveClient(null);

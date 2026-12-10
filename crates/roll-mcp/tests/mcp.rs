@@ -456,7 +456,7 @@ async fn a_connections_url_picks_its_tools() {
         let hidden = rpc(at(""), "tools/call", json!({ "name": "roll_run_destructive", "arguments": { "tool": "postgres_delete_project", "arguments": { "project": "pa" } } })).await;
         let named = rpc(at(""), "tools/call", json!({ "name": "postgres_delete_project", "arguments": { "project": "pa" } })).await;
         assert_eq!((&hidden["content"][0]["text"], &hidden["structuredContent"]["needs"]["action"]), (&named["content"][0]["text"], &json!("delete")), "{hidden}");
-        assert!(hidden["content"][0]["text"].as_str().unwrap().contains("/app/access/tokens/"), "{hidden}");
+        assert!(hidden["content"][0]["text"].as_str().unwrap().contains("/dashboard/access/tokens/"), "{hidden}");
         // The operator's run of a write: roll_run_read refuses it, and a read-only connection lists no roll_run.
         let (_, _, op) = d.http(OPERATOR, Method::POST, &at(""), Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "roll_run_read", "arguments": { "tool": "postgres_delete_project", "arguments": { "project": "pa" } } } }))).await;
         assert!(op["result"]["content"][0]["text"].as_str().unwrap().ends_with("run it with roll_run_destructive"), "{op}");
@@ -1202,10 +1202,10 @@ async fn a_resource_is_found_by_name_or_link() {
     // A fronted set's list counts too (roll code's repos).
     let repo = d.tool(OPERATOR, "roll_find", json!({ "query": "acme/api" })).await;
     assert_eq!(repo["structuredContent"]["matches"][0]["read"], json!({ "tool": "code_list_changes", "arguments": { "repo": "acme/api" } }), "{repo}");
-    let link = d.tool(OPERATOR, "roll_find", json!({ "query": format!("https://roll.example/app/projects/{project}?tab=canvas") })).await;
+    let link = d.tool(OPERATOR, "roll_find", json!({ "query": format!("https://roll.example/dashboard/projects/{project}?tab=canvas") })).await;
     assert_eq!((link["isError"].as_bool(), link["structuredContent"]["name"].as_str()), (Some(false), Some("billing")), "{link}");
-    let unknown = d.tool(OPERATOR, "roll_find", json!({ "query": "https://roll.example/app/access" })).await;
-    assert!(unknown["isError"] == true && unknown["content"][0]["text"].as_str().unwrap().contains("/app/apps/<id>"), "{unknown}");
+    let unknown = d.tool(OPERATOR, "roll_find", json!({ "query": "https://roll.example/dashboard/access" })).await;
+    assert!(unknown["isError"] == true && unknown["content"][0]["text"].as_str().unwrap().contains("/dashboard/apps/<id>"), "{unknown}");
     // A token's lookups go through the gate as its own calls: what the policy has agents ask
     // about is skipped, never put to a person, and the rest is found.
     let token = d.token(json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }, { "product": "postgres", "resources": "*", "actions": { "read": "allow" } }])).await;

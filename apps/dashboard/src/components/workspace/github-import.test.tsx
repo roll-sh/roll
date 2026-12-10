@@ -18,7 +18,7 @@ vi.mock("@/lib/github-trip", async (orig) => ({ ...(await orig<typeof import("@/
  * to GitHub coming back to the same list; and a failed trip leaves a way out.
  */
 
-const RETURN = "/app/projects/p1?add=repo";
+const RETURN = "/dashboard/projects/p1?add=repo";
 const choice = (over: Partial<GithubRepoChoice> = {}): GithubRepoChoice => ({
   owner: "acme",
   name: "app",
@@ -35,7 +35,7 @@ const choice = (over: Partial<GithubRepoChoice> = {}): GithubRepoChoice => ({
 beforeEach(() => {
   resetApi();
   leaveFor.mockReset();
-  window.history.replaceState(null, "", "/app/projects/p1");
+  window.history.replaceState(null, "", "/dashboard/projects/p1");
   api.repos.mockResolvedValue([]);
   api.github.mockResolvedValue({ configured: true, app_slug: "roll-sh", install_url: "https://github.com/apps/roll-sh/installations/new", user_auth: true });
 });

@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS billing_accounts (
     fell_back INTEGER NOT NULL DEFAULT 0,
     suspended INTEGER NOT NULL DEFAULT 0,
     pushed TEXT,
+    internal INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -93,10 +94,13 @@ pub struct AccountRow {
     pub fell_back: bool,
     pub suspended: bool,
     pub pushed: Option<String>,
+    /// The operator's mark: roll's own (on), a customer's whoever it is (off), or `None`: who
+    /// the account is decides (`Billing::internal`).
+    pub internal: Option<bool>,
     pub created_at: i64,
 }
 
-const ACCOUNT_COLS: &str = "id, plan, price_nanos, included_nanos, quotas, cap_nanos, big_vms, stripe_customer, stripe_subscription, past_due_since, fell_back, suspended, pushed, created_at";
+const ACCOUNT_COLS: &str = "id, plan, price_nanos, included_nanos, quotas, cap_nanos, big_vms, stripe_customer, stripe_subscription, past_due_since, fell_back, suspended, pushed, created_at, internal";
 
 fn account_row(r: &code_sql::Row<'_>) -> code_sql::Result<AccountRow> {
     Ok(AccountRow {
@@ -114,6 +118,7 @@ fn account_row(r: &code_sql::Row<'_>) -> code_sql::Result<AccountRow> {
         suspended: r.get::<_, i64>(11)? != 0,
         pushed: r.get(12)?,
         created_at: r.get(13)?,
+        internal: r.get::<_, Option<i64>>(14)?.map(|i| i != 0),
     })
 }
 

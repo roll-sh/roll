@@ -25,7 +25,7 @@ export function StorageAccounts() {
     <AppShell
       crumb={
         <>
-          <Link href="/app/storage" className="text-muted hover:text-fg">
+          <Link href="/dashboard/storage" className="text-muted hover:text-fg">
             Storage
           </Link>{" "}
           <span className="text-subtle">/</span> accounts

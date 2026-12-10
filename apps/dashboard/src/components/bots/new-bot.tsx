@@ -33,8 +33,8 @@ export function NewBotDialog() {
   const pathname = useLocation({ select: (l) => l.pathname });
   const close = () => {
     setNewBotOpen(null);
-    // A link to /app/bots/new opened it over Home: closing leaves Home's own address.
-    if (/^\/app\/bots\/new\/?$/.test(pathname)) void navigate({ href: "/app", replace: true });
+    // A link to /dashboard/bots/new opened it over Home: closing leaves Home's own address.
+    if (/^\/dashboard\/bots\/new\/?$/.test(pathname)) void navigate({ href: "/dashboard", replace: true });
   };
   return (
     <DialogSheet
@@ -278,12 +278,12 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
   );
 }
 
-/** The owner a page is about, when the viewer can make a bot there: `/rollhq/clsx`, `/app/bots/rollhq/…`, `?owner=rollhq`. */
+/** The owner a page is about, when the viewer can make a bot there: `/rollhq/clsx`, `/dashboard/bots/rollhq/…`, `?owner=rollhq`. */
 export function pageOwner(href: string, places: readonly Place[]): string | null {
   const [path, query = ""] = href.split("?");
   const named = new URLSearchParams(query).get("owner");
   const parts = path.split("/").filter(Boolean);
-  const candidates = [named, parts[0] === "app" ? (parts[1] === "bots" ? parts[2] : null) : parts[0]?.replace(/^@/, "")].filter((x): x is string => !!x);
+  const candidates = [named, parts[0] === "dashboard" ? (parts[1] === "bots" ? parts[2] : null) : parts[0]?.replace(/^@/, "")].filter((x): x is string => !!x);
   for (const c of candidates) {
     const p = places.find((x) => x.owner.toLowerCase() === decodeURIComponent(c).toLowerCase());
     if (p?.org) return p.owner;

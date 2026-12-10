@@ -112,9 +112,9 @@ it("opens a linked session at its moment, and copies a link to the moment shown"
   });
   const writeText = vi.fn().mockResolvedValue(undefined);
   Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-  render(<SessionReplay previewId="pv_1" session="pvs_1" at={2500} link="/app/projects/prj_1/previews?session=pvs_1&of=pv_1&at=900" />);
+  render(<SessionReplay previewId="pv_1" session="pvs_1" at={2500} link="/dashboard/projects/prj_1/previews?session=pvs_1&of=pv_1&at=900" />);
   const scrubber = await screen.findByLabelText("Where in the replay");
   await waitFor(() => expect(scrubber).toHaveValue("500"));
   await userEvent.click(screen.getByRole("button", { name: "Copy link" }));
-  await waitFor(() => expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/app/projects/prj_1/previews?session=pvs_1&of=pv_1&at=2500`));
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/dashboard/projects/prj_1/previews?session=pvs_1&of=pv_1&at=2500`));
 });

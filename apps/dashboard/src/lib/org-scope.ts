@@ -1,6 +1,6 @@
 /**
  * The app's context (docs/orgs.md): the person's own namespace or one of their orgs. The switcher
- * atop the sidebar picks it, and `/app`'s lists (projects in the sidebar and on Home, repositories
+ * atop the sidebar picks it, and `/dashboard`'s lists (projects in the sidebar and on Home, repositories
  * on Code) show what's in it. One store for the orgs the person is in, read once and again after
  * anything changes them (making an org, accepting an invite, leaving).
  *

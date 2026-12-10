@@ -17,6 +17,7 @@ import {
   type Machine,
   type MachineId,
   type MachineStyle,
+  type InstallCode,
   type NewRepoProject,
   type Reply,
   type SavedCanvas,
@@ -76,6 +77,8 @@ export interface AgentsServices {
     /** Its colour and kind, kept by the relay with its name (`null` clears one). */
     style(owner: string, machine: MachineId, style: MachineStyle): Promise<Machine>;
     remove(owner: string, machine: MachineId): Promise<void>;
+    /** "Connect your computer": a one-use code for its command, and the machine it becomes. */
+    installCode(owner: string): Promise<InstallCode>;
   };
   /** The owner's roll code repos, most recently updated first. */
   repos(owner: string): Promise<RepoChoice[]>;
@@ -269,7 +272,7 @@ export function httpServices(
     },
     takeWork: api.takeWork,
     releaseWork: api.releaseWork,
-    machines: { rename: api.renameMachine, style: api.styleMachine, remove: api.removeMachine },
+    machines: { rename: api.renameMachine, style: api.styleMachine, remove: api.removeMachine, installCode: api.installCode },
     canvas: httpCanvas(api),
     settings: httpSettings(api),
     automations: api.automations,

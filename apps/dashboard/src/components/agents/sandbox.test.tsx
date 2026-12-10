@@ -6,7 +6,7 @@ import type { Sandbox } from "@/lib/sandboxes-api";
 import { AddMachineDialog } from "./add-machine";
 import { MachineNode } from "./nodes";
 import { resetSignIns } from "./sign-in";
-import type { SandboxesState } from "./sandbox";
+import { SandboxPanel, type SandboxesState } from "./sandbox";
 import { machine, machineConfig, provider, SEAL_KEY, T0 } from "@/test/agents";
 import { agentsHarness, fakeServices, NO_CHARGES, PRICE, renderAgents, SIZE } from "@/test/agents-render";
 
@@ -16,7 +16,6 @@ const sb = (over: Partial<Sandbox> = {}): Sandbox => ({
   id: "sbx_1",
   name: "box",
   machine: "mch_1",
-  backend: "docker",
   size: SIZE,
   hourly: PRICE,
   status: "running",
@@ -34,10 +33,10 @@ const sb = (over: Partial<Sandbox> = {}): Sandbox => ({
 
 function state(s: Sandbox, hours = 12.5): SandboxesState {
   return {
-    list: { sandboxes: [s], sizes: [SIZE], markup_percent: 20, max: 5, backend: "docker" },
+    list: { sandboxes: [s], sizes: [SIZE], max: 5, unlimited: false, enabled: true, local: true },
     error: null,
     byMachine: new Map([[s.machine, s]]),
-    usage: new Map([[s.id, { sandbox: s.id, name: s.name, size: "standard", ...NO_CHARGES, running_ms: hours * 3_600_000, running_hours: hours, cost_usd: hours * 0.025, markup_usd: hours * 0.005, price_usd: hours * 0.03 }]]),
+    usage: new Map([[s.id, { sandbox: s.id, name: s.name, size: "standard", ...NO_CHARGES, running_ms: hours * 3_600_000, running_hours: hours, price_usd: hours * 0.03 }]]),
     reload: vi.fn(),
   };
 }
@@ -46,12 +45,12 @@ const sandboxMachine = (status: Sandbox["status"], over: Partial<Machine> = {}) 
   machine({
     name: "box",
     info: { hostname: "box", os: "linux", arch: "x86_64", version: "0.1.0", home: "/home/roll", providers: [provider(), provider({ id: "codex", name: "Codex" })], settings: null },
-    sandbox: { backend: "docker", size: "standard", tier: "shared", status },
+    sandbox: { local: true, size: "standard", tier: "shared", status },
     ...over,
   });
 
 describe("a sandbox machine on the canvas", () => {
-  it("stops and starts, and deletes only after asking", async () => {
+  it("stops, starts and deletes from its card's ⋯ (deleting only after asking), and its settings have the same, labelled", async () => {
     const s = sb();
     const stop = vi.fn(async () => sb({ status: "stopped", desired: "stopped" }));
     const remove = vi.fn(async () => null);
@@ -59,23 +58,37 @@ describe("a sandbox machine on the canvas", () => {
     const st = state(s);
     const h = agentsHarness({ ctx: { services, sandboxes: st } });
     const { rerender } = renderAgents(<MachineNode machine={sandboxMachine("running")} />, h);
-    await userEvent.click(screen.getByRole("button", { name: "Stop" }));
+    const menu = async () => {
+      await userEvent.click(screen.getByRole("button", { name: "More for this machine" }));
+      return screen.findByRole("menu");
+    };
+    expect(within(await menu()).getAllByRole("menuitem").map((i) => i.textContent)).toEqual(["Add a project", "Stop", "Rename…", "Settings", "Delete sandbox"]);
+    await userEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Stop" }));
     expect(stop).toHaveBeenCalledWith("acme", "sbx_1");
     await waitFor(() => expect(st.reload).toHaveBeenCalled());
 
     // Stopped: start it again.
     const start = vi.fn(async () => sb());
     h.ctx.services = fakeServices({ sandboxes: { start, remove } });
-    h.ctx.sandboxes = state(sb({ status: "stopped", desired: "stopped" }));
-    rerender(<MachineNode machine={sandboxMachine("stopped", { online: false, last_seen: Date.now() - 3 * 3_600_000 })} />);
-    await userEvent.click(screen.getByRole("button", { name: "Start" }));
+    h.ctx.sandboxes = state(sb({ status: "stopped", desired: "stopped", stopped_reason: "owner" }));
+    const stopped = sandboxMachine("stopped", { online: false, last_seen: Date.now() - 3 * 3_600_000, sandbox: { local: true, size: "standard", tier: "shared", status: "stopped", stopped_reason: "owner" } });
+    rerender(<MachineNode machine={stopped} />);
+    await userEvent.click(within(await menu()).getByRole("menuitem", { name: "Start" }));
     expect(start).toHaveBeenCalledWith("acme", "sbx_1");
 
-    await userEvent.click(screen.getByRole("button", { name: "Delete sandbox" }));
+    await userEvent.click(within(await menu()).getByRole("menuitem", { name: "Delete sandbox" }));
     expect(remove).not.toHaveBeenCalled();
-    await userEvent.click(screen.getByRole("button", { name: "Keep the sandbox" }));
+    await userEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Delete it and its disk?" }));
+    expect(remove).toHaveBeenCalledWith("acme", "sbx_1");
+
+    // Its settings: the same, as labelled buttons.
+    remove.mockClear();
+    rerender(<SandboxPanel machine={sandboxMachine("stopped", { online: false })} controls />);
     await userEvent.click(screen.getByRole("button", { name: "Delete sandbox" }));
-    await userEvent.click(screen.getByRole("button", { name: "Delete it and its files" }));
+    await userEvent.click(screen.getByRole("button", { name: "Keep it" }));
+    expect(remove).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Delete sandbox" }));
+    await userEvent.click(screen.getByRole("button", { name: "Delete it and its disk" }));
     expect(remove).toHaveBeenCalledWith("acme", "sbx_1");
   });
 
@@ -84,7 +97,7 @@ describe("a sandbox machine on the canvas", () => {
       online: false,
       last_seen: Date.now() - 3_600_000,
       info: { hostname: "box", os: "linux", arch: "x86_64", version: "0.1.0", home: "/home/roll", providers: [provider({ auth: "missing" })], settings: null },
-      sandbox: { backend: "docker", size: "standard", tier: "shared", status: "stopped", stopped_reason: "owner" },
+      sandbox: { local: true, size: "standard", tier: "shared", status: "stopped", stopped_reason: "owner" },
     });
     const h = agentsHarness({ machines: [m], reply: () => ({ type: "created", id: "trm_9" }), ctx: { services: fakeServices(), sandboxes: state(sb({ status: "stopped", desired: "stopped" })) } });
     renderAgents(<MachineNode machine={m} />, h);
@@ -127,18 +140,18 @@ describe("a sandbox machine on the canvas", () => {
 describe("the new-sandbox dialog's endpoint", () => {
   const KEY = "sk-sandbox-never-shown-71";
   const PROFILE: EndpointProfile = { id: "cliproxy", name: "CLIProxyAPI", kind: "cliproxy", base_url: "http://proxy.local:8317", providers: ["claude", "codex", "acp:gemini"], sandbox_default: true, updated_at: T0 };
-  const booting = machine({ id: "mch_new", name: "scratch", online: false, info: null, sandbox: { backend: "docker", size: "standard", tier: "shared", status: "creating" } });
+  const booting = machine({ id: "mch_new", name: "scratch", online: false, info: null, sandbox: { local: true, size: "standard", tier: "shared", status: "creating" } });
   const up = machine({
     ...booting,
     online: true,
-    sandbox: { backend: "docker", size: "standard", tier: "shared", status: "running" },
+    sandbox: { local: true, size: "standard", tier: "shared", status: "running" },
     info: { ...machine().info!, hostname: "scratch", seal_key: SEAL_KEY, providers: [provider(), provider({ id: "codex", name: "Codex" })], settings: machineConfig() },
   });
 
   function rent(seed: EndpointProfile[] = [PROFILE]) {
     const create = vi.fn(async () => ({ sandbox: sb({ machine: "mch_new", name: "scratch", status: "creating" }), machine: booting }));
     const services = fakeServices({ sandboxes: { create }, endpoints: { seed } });
-    const h = agentsHarness({ machines: [machine()], ctx: { services, sandboxes: { ...state(sb()), list: { sandboxes: [], sizes: [SIZE], markup_percent: 20, max: 5, backend: "docker" } } } });
+    const h = agentsHarness({ machines: [machine()], ctx: { services, sandboxes: { ...state(sb()), list: { sandboxes: [], sizes: [SIZE], max: 5, unlimited: false, enabled: true, local: true } } } });
     const onCreated = vi.fn();
     const view = renderAgents(<AddMachineDialog onClose={vi.fn()} onCreated={onCreated} />, h);
     return { h, onCreated, create, view };
@@ -153,13 +166,14 @@ describe("the new-sandbox dialog's endpoint", () => {
     expect(key).toHaveAttribute("type", "password");
     expect(key).toHaveAttribute("autocomplete", "off");
     await userEvent.type(key, KEY);
-    await userEvent.click(within(rentBox).getByRole("button", { name: /^Rent for/ }));
+    await userEvent.click(within(rentBox).getByRole("button", { name: "Rent sandbox" }));
     await waitFor(() => expect(create).toHaveBeenCalled());
     // The sandbox env never carries the endpoint's key.
     expect(JSON.stringify(create.mock.calls)).not.toContain(KEY);
 
     // Waiting for its daemon: progress, nothing sent, the dialog stays.
-    expect(await screen.findByText("Setting up CLIProxyAPI…")).toHaveClass("shimmer");
+    expect(await screen.findByText("Setting up CLIProxyAPI…")).toBeInTheDocument();
+    expect(screen.getByText("Wait for scratch to connect")).toHaveClass("shimmer");
     expect(sets(h)).toEqual([]);
     expect(onCreated).not.toHaveBeenCalled();
     expect(document.body.innerHTML).not.toContain(KEY);
@@ -184,7 +198,7 @@ describe("the new-sandbox dialog's endpoint", () => {
     renderAgents(<MachineNode machine={sandboxMachine("creating")} />, agentsHarness({ ctx: { services: fakeServices(), sandboxes: state(s) } }));
     const panel = screen.getByRole("group", { name: "Sandbox" });
     expect(panel).toHaveTextContent("The plan's limit on sandboxes awake at once is reached. roll tries again in 30 s.");
-    expect(within(panel).getByRole("link", { name: "See the plan" })).toHaveAttribute("href", "/app/settings/billing");
+    expect(within(panel).getByRole("link", { name: "See the plan" })).toHaveAttribute("href", "/dashboard/settings/billing");
     expect(panel).not.toHaveTextContent("Booting");
   });
 });

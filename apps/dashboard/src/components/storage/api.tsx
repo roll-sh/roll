@@ -55,7 +55,7 @@ export function StorageDevApi() {
     <AppShell
       crumb={
         <>
-          <Link href="/app/storage" className="text-muted hover:text-fg">
+          <Link href="/dashboard/storage" className="text-muted hover:text-fg">
             Storage
           </Link>{" "}
           <span className="text-subtle">/</span> API
@@ -588,7 +588,7 @@ function RulesPanel({ view }: { view: StorageApiView }) {
         ) : buckets.length === 0 ? (
           <p className="text-[13px] text-muted">
             No buckets yet.{" "}
-            <Link href="/app/storage" className="text-accent hover:underline">
+            <Link href="/dashboard/storage" className="text-accent hover:underline">
               Create one
             </Link>{" "}
             to give it rules.
@@ -657,7 +657,7 @@ function RulesPanel({ view }: { view: StorageApiView }) {
             {applied && (
               <p className="rise text-[13px] text-ok">
                 Applied to <span className="font-mono">{applied}</span>.{" "}
-                <Link href={`/app/storage/${encodeURIComponent(applied)}#settings`} className="text-accent hover:underline">
+                <Link href={`/dashboard/storage/${encodeURIComponent(applied)}#settings`} className="text-accent hover:underline">
                   View its policy
                 </Link>
               </p>

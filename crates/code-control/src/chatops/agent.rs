@@ -221,7 +221,7 @@ async fn pick(code: &Arc<Code>, install: &Install, from: &bots::From<'_>, text: 
     }
     match v.as_array().and_then(|l| l.iter().find_map(|b| b["handle"].as_str())) {
         Some(h) => Ok((owner.name, h.to_string())),
-        None => Err(Asked::Tell(format!("{} has no bots you can talk to yet. Make one in roll: {}/app/bots", owner.name, code.config.web_url.trim_end_matches('/')))),
+        None => Err(Asked::Tell(format!("{} has no bots you can talk to yet. Make one in roll: {}/dashboard/bots", owner.name, code.config.web_url.trim_end_matches('/')))),
     }
 }
 
@@ -973,7 +973,7 @@ mod tests {
     #[test]
     fn model_output_mentions_nobody_and_hides_no_link() {
         assert_eq!(md("hi <@U1> <!channel> & [docs](https://evil.example)"), "hi &lt;@U1&gt; &lt;!channel&gt; &amp; [docs]\\(https://evil.example)");
-        assert_eq!(Piece::Link { label: "Open".into(), url: "https://roll.sh/app".into() }.chunk(), Chunk::MarkdownText { text: "\n\n[Open](https://roll.sh/app)".into() });
+        assert_eq!(Piece::Link { label: "Open".into(), url: "https://roll.sh/dashboard".into() }.chunk(), Chunk::MarkdownText { text: "\n\n[Open](https://roll.sh/dashboard)".into() });
         assert_eq!(parse_value("rb:brq_1:accept"), Some(("brq_1", "accept")));
         assert_eq!(parse_value("r:card:d0"), None);
         assert_eq!(pieces_of(&"x".repeat(PIECE_MAX + 1)).len(), 2);

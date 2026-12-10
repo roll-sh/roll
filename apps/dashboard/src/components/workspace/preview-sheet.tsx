@@ -2541,7 +2541,7 @@ function Shell({ preview: p }: { preview: Preview }) {
  * terminal lines for files in and for a port on this machine (`roll preview cp`/`forward`; a roll
  * apps service's are roll apps' own). */
 function FilesAndPorts({ preview: p, service, apps, env }: { preview: Preview; service: string; apps: string | null; env: string }) {
-  const [path, setPath] = useState("/app/");
+  const [path, setPath] = useState("/dashboard/");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const download = async () => {

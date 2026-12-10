@@ -557,18 +557,14 @@
         "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
       },
       "sandbox": {
-        "backend": "agent37",
         "size": "2cpu-4gb",
         "tier": "shared",
         "status": "running",
         "hourly": {
-          "markup_percent": 20,
           "running": {
-            "cost_usd": 0.007014,
             "price_usd": 0.008416
           },
           "stopped": {
-            "cost_usd": 0.000986,
             "price_usd": 0.001184
           }
         }
