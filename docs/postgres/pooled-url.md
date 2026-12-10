@@ -908,6 +908,27 @@ re-`Parse` counted three times; a busy backend taken for an idle client). Unit t
   0.25 CU test compute runs out of memory before it refuses them. **Test 6** tells two projects'
   backends apart by a row each project's role wrote (`pg_control_system()` isn't the app role's).
 
+### Before the flag goes on
+
+On 2026-12-10 the pooled URL's design moved into each compute: PgBouncer 1.21+ in the Postgres
+compute image, transaction mode with `max_prepared_statements`, `auth_query` with SCRAM passthrough,
+and pg-proxy routing `-pooler` to the compute's port (phase 2b; the pg-engine coordinator agreed).
+Nearly every finding of phase 2's nine review rounds came from pooling in rolld's shared process,
+where every byte and wait has to be policed across tenants; in the compute, a tenant's clients can
+only exhaust their own compute. This relay stays behind `ROLL_PG_POOLER` (off) until phase 2b
+replaces it. Should it be turned on for tenants before then, fix these first (each has an ignored
+test that fails today):
+
+- **D:** the endpoint's statement-texts lock is a `std::sync::Mutex` held while texts up to 16 MiB
+  are hashed and copied (12–27 ms each, measured), so many large drops in a row stall Tokio workers
+  every tenant on the node shares. Share only texts up to 32 KiB, or move the work off the lock.
+- **C:** the copy room reserved before taking a backend covers a pipeline's first statement only;
+  the second waits holding the backend, on the client's idle clock (`25P03`).
+- **E:** a pipelining client that reads slowly is cut with `08P01` when its backend is released
+  while its next message is half in.
+- **B:** small partial messages at the floor (a quarter of the message a minute) from another role,
+  about 3,200 connections, still fill the reads' share.
+
 ## Decided (2026-12-08)
 
 The watchdog thread asked for these to be settled rather than wait, since each can be undone

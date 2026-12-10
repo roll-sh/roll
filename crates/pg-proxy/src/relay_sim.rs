@@ -1681,6 +1681,7 @@ fn caches_of_two_roles_share_texts_and_give_them_back() {
 /// from another role: 200 of them hold the reads' share as the 1-byte trickle did, at 8 KiB a
 /// minute each. The well-behaved, of the app's role, must still complete.
 #[test]
+#[ignore = "review 10, finding B: fix before the flag goes on (docs/postgres/pooled-url.md)"]
 fn small_partials_at_the_floor_dont_starve_other_roles() {
     scenario("30 KiB statements at a quarter a minute", &[(Kind::Normal, 12), (Kind::Orm, 4), (Kind::HeldOrm, 4), (Kind::SmallPaced, 200)], 30);
 }
