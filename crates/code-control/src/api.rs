@@ -827,19 +827,43 @@ struct StateQuery {
     label: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ChangesQuery {
+    /// One state or several, comma-separated (`open,queued,conflict`: what's in flight).
+    state: Option<String>,
+    /// Only changes numbered below this: the next page after one ending at it.
+    before: Option<i64>,
+    /// Only changes whose title holds these words (any case).
+    q: Option<String>,
+    /// 1–200 (default 200).
+    limit: Option<usize>,
+}
+
 async fn list_changes(
     State(code): S,
     caller: Caller,
     Path((owner, repo)): Path<(String, String)>,
-    Q(q): Q<StateQuery>,
+    Q(q): Q<ChangesQuery>,
 ) -> Result<Json<Vec<Change>>> {
     let r = code.readable(&caller, &owner, &repo)?;
-    let state = match q.state.as_deref().filter(|s| !s.is_empty()) {
-        Some(s) => Some(ChangeState::parse(s).ok_or_else(|| Error::Invalid(format!("unknown state {s}")))?),
-        None => None,
-    };
+    let states = q
+        .state
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| ChangeState::parse(s).ok_or_else(|| Error::Invalid(format!("unknown state {s}"))))
+        .collect::<Result<Vec<_>>>()?;
+    if q.q.as_deref().is_some_and(|t| t.len() > 200) {
+        return Err(Error::Invalid("q is at most 200 bytes".into()));
+    }
+    let limit = q.limit.unwrap_or(200);
+    if !(1..=200).contains(&limit) {
+        return Err(Error::Invalid("limit is 1–200".into()));
+    }
     code.settings(&r).await;
-    let list = code.db.changes(&r.id, state, 200)?;
+    let list = code.db.change_page(&r.id, &states, q.before, q.q.as_deref(), limit)?;
     for c in &list {
         code.prepare_review(&r, c).await;
     }

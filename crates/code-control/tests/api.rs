@@ -380,6 +380,19 @@ async fn changes_and_work() {
 
     let open = a.ok("GET", &format!("{p}/changes?state=landed"), None).await;
     assert_eq!(open.as_array().unwrap().len(), 1);
+    // Several states at once, a page at a time, and a title search (`%` is only a character).
+    let numbers = |v: serde_json::Value| v.as_array().unwrap().iter().map(|c| c["number"].as_i64().unwrap()).collect::<Vec<_>>();
+    let done = numbers(a.ok("GET", &format!("{p}/changes?state=landed,closed"), None).await);
+    assert_eq!(done.len(), 2);
+    assert!(done[0] > done[1], "newest first: {done:?}");
+    assert_eq!(numbers(a.ok("GET", &format!("{p}/changes?state=landed,closed&limit=1"), None).await), done[..1]);
+    assert_eq!(numbers(a.ok("GET", &format!("{p}/changes?state=landed,closed&before={}", done[0]), None).await), done[1..]);
+    assert_eq!(numbers(a.ok("GET", &format!("{p}/changes?q=OLD"), None).await), vec![ch["number"].as_i64().unwrap()]);
+    assert!(a.ok("GET", &format!("{p}/changes?q=%25"), None).await.as_array().unwrap().is_empty());
+    for bad in ["state=open,nope", "limit=0", "limit=201"] {
+        let (s, _) = a.req("GET", &format!("{p}/changes?{bad}"), None, None).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+    }
     let list = a.ok("GET", &format!("{p}/work?label=auth"), None).await;
     assert_eq!(list.as_array().unwrap().len(), 1);
     let w = a.ok("PATCH", &format!("/v1/code/work/{}", w0["id"].as_str().unwrap()), Some(json!({ "state": "open", "labels": ["ops"] }))).await;
