@@ -719,14 +719,22 @@ agents thread's call). The harnesses skip a page that moves by itself, see `::af
 close layered popups. #2257 also fixed a race in #2226's billing test (an effect clears
 `?checkout=done` after the render the test found; a slow CI shard read in between).
 
+## First loads again (#2261)
+
+Compressed JS a first visit fetches (production build, warm-ups off, 8 s, two runs alike;
+`~/.cache/roll-polish/weight.mjs`): Home 366 KiB (424 on 12-05), a project 410, its secrets 509
+(531), a service 413 (467), a search cluster 428 (462), Redis 355. A change's page was the
+heaviest at 567: its preview block imported five small parts from the whole preview sheet (and its
+session replay), `lib/ci` took one line from the access client, and a bot reviewer's live head
+always loaded. They're `workspace/preview-parts.tsx`, `lib/shell-word.ts` and an on-demand
+`LiveBotAvatar`: 475 KiB. `scripts/weight.mjs` checks the change page too (`change`, 1,120 KiB).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **First loads again, on the pages people open most.** The CI budget guards the entry and Home
-   only. A project, a service, a change, a project's secrets and Redis were last measured around
-   12-05 (the table above), and some 60 PRs landed since: measure each again and take back what
-   grew.
+1. **The public pages' first loads.** A repo, a file (the highlighter), an owner and a person's
+   profile: what someone outside a team sees first, never measured. Same method as #2261.
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
