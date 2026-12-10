@@ -24,8 +24,12 @@ export function Audit({ grant, product, resource }: { grant?: string; product?: 
   // What names resolve against: the tokens and connections, and the people (an admin's: others see none).
   const [tokens, setTokens] = useState<Named[]>([]);
   const [people, setPeople] = useState<Named[]>([]);
-  const [events, setEvents] = useState<AuditEvent[] | null>(null);
+  // The newest page, refreshed every 15 s, and the older pages asked for, kept apart: a refresh
+  // never takes away what was paged back to (as a service's deployments keep theirs).
+  const [newest, setNewest] = useState<AuditEvent[] | null>(null);
+  const [older, setOlder] = useState<AuditEvent[]>([]);
   const [more, setMore] = useState(false);
+  const [olderMore, setOlderMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // A token's name is looked up on the server as it's typed (the list pages; it's never read whole).
@@ -52,26 +56,52 @@ export function Audit({ grant, product, resource }: { grant?: string; product?: 
   const { since, before: until } = auditDays(from, to);
   const query = useMemo<AuditFilter>(() => ({ ...filter, grant: token.id, user: person.id, since, before: until }), [filter, token.id, person.id, since, until]);
 
-  const load = useCallback(
-    async (before?: number) => {
-      // A name that matches nothing narrows to nothing, rather than showing every row.
-      if (problem) {
-        setEvents([]);
-        setMore(false);
-        return;
-      }
-      try {
-        const page = await accessApi.audit({ ...query, before: before ?? query.before, limit: PAGE });
-        setEvents((old) => (before && old ? [...old, ...page] : page));
-        setMore(page.length === PAGE);
-        setError(null);
-      } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
-      }
-    },
-    [query, problem],
-  );
+  const load = useCallback(async () => {
+    // A name that matches nothing narrows to nothing, rather than showing every row.
+    if (problem) {
+      setNewest([]);
+      setMore(false);
+      return;
+    }
+    try {
+      const page = await accessApi.audit({ ...query, limit: PAGE });
+      setNewest(page);
+      setMore(page.length === PAGE);
+      setError(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }, [query, problem]);
+  // Once older pages are open, an event new ones push out of the newest page stays (kept with
+  // them), so the list has no gap between the two.
   useEffect(() => {
+    if (!newest || !older.length) return;
+    setOlder((o) => {
+      const have = new Set(o.map((e) => e.id));
+      const fell = newest.filter((e) => !have.has(e.id));
+      return fell.length ? [...o, ...fell] : o;
+    });
+  }, [newest, older.length]);
+  const events = useMemo(() => {
+    if (!newest) return null;
+    const fresh = new Set(newest.map((e) => e.id));
+    return [...newest, ...older.filter((e) => !fresh.has(e.id))].sort((a, b) => b.at - a.at);
+  }, [newest, older]);
+  const loadOlder = async () => {
+    const before = events?.[events.length - 1]?.at;
+    if (before === undefined) return;
+    try {
+      const page = await accessApi.audit({ ...query, before, limit: PAGE });
+      setOlder((o) => [...o, ...page]);
+      setOlderMore(page.length === PAGE);
+      setError(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+  useEffect(() => {
+    // Another filter: its own pages.
+    setOlder([]);
     void load();
     const t = setInterval(() => document.visibilityState === "visible" && void load(), 15_000);
     return () => clearInterval(t);
@@ -191,9 +221,9 @@ export function Audit({ grant, product, resource }: { grant?: string; product?: 
                 />
               ))}
             </ul>
-            {more && (
+            {(older.length ? olderMore : more) && (
               <div className="border-t border-line p-3">
-                <button onClick={() => load(events[events.length - 1]?.at)} className={btn}>
+                <button onClick={() => void loadOlder()} className={btn}>
                   Older
                 </button>
               </div>
