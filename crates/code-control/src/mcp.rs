@@ -749,7 +749,7 @@ fn every_tool() -> Vec<Value> {
             "create_change",
             "Create a change",
             "Open a change (like a pull request) from file edits on a base revision.",
-            json!({ "repo": repo, "title": s("Title"), "body": s("Description (markdown)"), "base": s("Revision the edits are based on"), "message": s("Commit message (default: the title)"), "files": files_schema(), "work_item": s("Work item this change does: wi_…, owner/repo#N or its number"), "draft": boolean("Open as a draft") }),
+            json!({ "repo": repo, "title": s("Title"), "body": s("Description (markdown)"), "base": s("Revision the edits are based on"), "message": s("Commit message (default: the title)"), "files": files_schema(), "work_item": json!({ "type": ["string", "integer"], "description": "Work item this change does: wi_…, owner/repo#N or its number" }), "draft": boolean("Open as a draft") }),
             &["repo", "title", "base", "files"],
             false,
         ),
@@ -1448,7 +1448,7 @@ fn every_tool() -> Vec<Value> {
             "A repo's CI runs and decisions, newest first, 50 a page (next_before pages on): filter by change, check, status (queued, running, success, failure, skipped, cancelled) or stage (change, queue, main, probe).",
             json!({
                 "repo": repo.clone(),
-                "change": s("Only this change's: its number or chg_…"),
+                "change": json!({ "type": ["string", "integer"], "description": "Only this change's: its number or chg_…" }),
                 "check": s("Only this check's"),
                 "status": s("queued, running, success, failure, skipped or cancelled"),
                 "stage": s("change, queue, main (the default branch after a landing) or probe"),
@@ -1796,8 +1796,15 @@ fn lockdown_asked(uri: &axum::http::Uri, headers: &HeaderMap) -> std::result::Re
 /// server (`/v1/mcp`) fronts roll code's tools with this, through rolld's gate.
 pub async fn call(api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, name: &str, args: &Value) -> Value {
     let c = Call { api, headers, extensions };
-    let outcome = match run(&c, name, args).await {
-        Ok(o) | Err(o) => o,
+    // A value of the wrong type says so, rather than "is required" (roll_auth::mcp, as roll's own
+    // /v1/mcp does).
+    let product = if name.contains("agent") { "agents" } else { "code" };
+    let mistyped = tools().iter().find(|t| t["name"] == name).and_then(|t| roll_auth::mcp::check_types(&t["inputSchema"], args, product));
+    let outcome = match mistyped {
+        Some(e) => Outcome { ok: false, data: json!({ "error": e, "code": "invalid_arguments" }), text: Some(e) },
+        None => match run(&c, name, args).await {
+            Ok(o) | Err(o) => o,
+        },
     };
     // At most what a client takes in one answer (roll_auth::lockdown::cut, as roll's /v1/mcp does:
     // Claude Code moves a longer one to a file); the structured content stays whole.

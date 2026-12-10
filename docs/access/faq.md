@@ -250,6 +250,8 @@ These come back as a tool result with `isError`, not an HTTP error.
 | <tool> isn't on this connection (it picks its tools with tools= or drops some with exclude_tools=): connect with it listed | Connect with that product in `--toolsets`, or without toolsets ([Toolsets](../mcp.md#toolsets)). |
 | <tool> changes things: run it with roll_run | Search mode: the agent called `roll_run_read` for a tool that changes things. It calls `roll_run` instead. |
 | unknown tool "<name>" | The tool doesn't exist or this connection can't see it. In search mode, `roll_find_tools` finds it. |
+| <argument> must be a string (got a number: 1) | The agent sent a value of the wrong type; it calls again with the type the tool's schema says. |
+| not found: … Find it by name with roll_find (query: "<id>") | The id doesn't exist or this token can't see it: `roll_find` finds a resource by name, part of its id or a pasted dashboard link. |
 | an upstream MCP server asks the person to open a page before this tool can go on: open it, then call the tool again | Open the page the client shows. |
 | at most <n> subscriptions open at once per token on this node: close one first | Close an event subscription. |
 

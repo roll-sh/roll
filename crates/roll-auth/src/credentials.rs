@@ -17,6 +17,18 @@
 
 use serde_json::Value;
 
+/// A field name that holds a secret: a password, secret, token, key, credential or value. A
+/// `routing_key` is AMQP's (roll queues', where `product` is `queues`) and kept; anywhere else it's
+/// a credential (PagerDuty's integration key on an apps notification).
+pub fn secret_name(name: &str, product: &str) -> bool {
+    let n = name.to_ascii_lowercase().replace(['-', '_'], "");
+    ["password", "passwd", "secret", "token", "apikey", "accesskey", "privatekey", "credential", "authorization", "cookie", "value", "values", "contentb64", "seal", "dsn", "connectionstring", "uri"]
+        .iter()
+        .any(|s| n.contains(s))
+        || n == "key"
+        || n.ends_with("key") && !(matches!(n.as_str(), "partitionkey" | "sortkey" | "objectkey" | "primarykey") || (n == "routingkey" && product == "queues"))
+}
+
 /// The secrets roll makes that scanners look for: grants' (`rlt_`, `rlo_`, `rlf_`), machine
 /// clients' (`rlc_`), and other products' made the same way: apps' deploy hooks (`rlk_`), SSO
 /// connections' SCIM tokens (`rlp_`, roll-accounts), previews' deploy hooks (`rlb_`, a rebuild)
