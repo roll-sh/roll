@@ -245,7 +245,7 @@ server.
    - **Billing.** Merges aren't metered: their CPU and memory are roll's cost (about a third of
      indexing CPU when merges keep up: 105 µs a document against 68 on one thread,
      docs/benchmarks/search.md, "Merge threads"). Neither are the background buffer conversions
-     and refreshes: together with merges, 43-57% of a node's CPU while one tenant floods it
+     and refreshes: together with merges, 43-61% of a node's CPU while one tenant floods it
      (docs/benchmarks/search.md, "Writes on idle CPU"). The fairness rule bounds how much of a
      node any one person's indexing drives. Whether to bill them is a pricing decision still open.
    - **Durability** is unchanged: a merge installs its segment under the shard's writer lock, and
