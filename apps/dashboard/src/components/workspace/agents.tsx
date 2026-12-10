@@ -1,6 +1,7 @@
 import { Plus, X } from "lucide-react";
 import type { AgentsData } from "@/lib/agents-store";
 import type { Thread } from "@/lib/agents-api";
+import { openProjectDialog } from "@/lib/agents-project-dialogs";
 import { showAgents } from "@/lib/agents-surface";
 import { useAgentsSnapshot, useHold } from "../agents/use-agents";
 import { useAgentsConnection, useDemoParam } from "../agents/use-connection";
@@ -115,6 +116,13 @@ export function SidebarAgents() {
   );
 }
 
+/** No machine has these repos yet: the agents, with the dialog that clones the first onto a machine or a sandbox. */
+function placeRepo(repos: ReadonlySet<string>) {
+  const [owner, repo] = [...repos][0].split("/");
+  showAgents({ kind: "canvas" });
+  openProjectDialog({ kind: "place", repo: { owner, repo }, name: repo });
+}
+
 /**
  * A project's agents, in a panel on the left of its canvas: the threads in its repositories.
  * Slides in and out (the canvas's sheets move the same way).
@@ -135,8 +143,9 @@ export function ProjectAgents({ open, repos, onClose }: { open: boolean; repos: 
         <span className="text-[12.5px] font-semibold tracking-[-0.015em]">Agents</span>
         <span className="font-mono text-[10.5px] text-subtle">{threads.length}</span>
         <button
-          onClick={() => showAgents({ kind: "new", project: target })}
+          onClick={() => (target || !data ? showAgents({ kind: "new", project: target }) : placeRepo(repos))}
           disabled={!repos.size}
+          title={!target && data ? "Clone it onto a machine or a sandbox, then start an agent there" : undefined}
           className="ml-auto flex h-6 items-center gap-1 rounded-md border border-line-2 bg-raised px-1.5 text-[11px] text-muted inset-shadow-highlight transition-colors hover:text-fg disabled:opacity-40"
         >
           <Plus className="size-3.5" /> New
@@ -153,7 +162,9 @@ export function ProjectAgents({ open, repos, onClose }: { open: boolean; repos: 
         ) : threads.length ? (
           threads.map((t) => <AgentRow key={t.id} thread={t} />)
         ) : (
-          <p className="px-2 py-2 text-[11.5px] leading-relaxed text-subtle">No agents in {[...repos].join(", ")} today. Start one with New.</p>
+          <p className="px-2 py-2 text-[11.5px] leading-relaxed text-subtle">
+            {target ? `No agents in ${[...repos].join(", ")} today. Start one with New.` : `${[...repos].join(", ")} isn't on any of your machines yet. New clones it onto one, or onto a sandbox, then starts an agent there.`}
+          </p>
         )}
       </div>
     </aside>

@@ -169,7 +169,7 @@ impl CodeSource {
     /// to be tried again.
     fn project_event(&self, repos: &[String], project: &str, kind: &'static str, data: serde_json::Value) -> anyhow::Result<()> {
         let web = self.code.config.web_url.trim_end_matches('/');
-        let dashboard = (!web.is_empty()).then(|| format!("{web}/app/projects/{project}/previews"));
+        let dashboard = (!web.is_empty()).then(|| format!("{web}/dashboard/projects/{project}/previews"));
         for full in repos {
             let repo = match self.repo(full) {
                 Ok(r) => r,
@@ -245,7 +245,7 @@ impl CodeSource {
                 // doesn't make a new event for every webhook and the pull request.
                 sleeping_usd_month: (p.cost.sleeping_usd_month * 100.0).round() / 100.0,
                 active_usd_hour: (p.cost.active_usd_hour * 1000.0).round() / 1000.0,
-                dashboard_url: (!web.is_empty()).then(|| format!("{web}/app/projects/{}/previews?preview={}", p.project, p.id)),
+                dashboard_url: (!web.is_empty()).then(|| format!("{web}/dashboard/projects/{}/previews?preview={}", p.project, p.id)),
                 github: PreviewGithub { comment: s.github.comment, status: s.github.status, deployment: s.github.deployment },
                 head: Some(p.head.clone()),
                 schema_changes: p.schema_changes.clone(),

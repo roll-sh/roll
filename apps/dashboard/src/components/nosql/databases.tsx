@@ -106,7 +106,7 @@ export function NosqlDatabases() {
             const d = await run("create", () => nosqlApi.create(req));
             if (d) {
               setCreating(false);
-              navigate({ href: `/app/nosql/${d.id}` });
+              navigate({ href: `/dashboard/nosql/${d.id}` });
             }
           }}
         />
@@ -184,7 +184,7 @@ function DatabaseList({
           return (
             <li key={d.id} className="rise group relative border-b border-line last:border-0">
               <Link
-                href={`/app/nosql/${d.id}`}
+                href={`/dashboard/nosql/${d.id}`}
                 className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 px-5 py-3.5 transition hover:bg-panel-2/60 md:grid-cols-[auto_minmax(0,1.6fr)_minmax(0,1fr)_auto]"
               >
                 <NosqlStateDot state={d.state} />

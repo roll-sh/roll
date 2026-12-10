@@ -13,17 +13,9 @@ const MAX_DEPTH: usize = 8;
 /// Array items and object fields kept at most.
 const MAX_ITEMS: usize = 100;
 
-/// A field name that holds a secret: a password, secret, token, key, credential or value. A
-/// `routing_key` is AMQP's (roll queues', where `product` is `queues`) and kept; anywhere else it's
-/// a credential (PagerDuty's integration key on an apps notification).
-pub fn secret_name(name: &str, product: &str) -> bool {
-    let n = name.to_ascii_lowercase().replace(['-', '_'], "");
-    ["password", "passwd", "secret", "token", "apikey", "accesskey", "privatekey", "credential", "authorization", "cookie", "value", "values", "contentb64", "seal", "dsn", "connectionstring", "uri"]
-        .iter()
-        .any(|s| n.contains(s))
-        || n == "key"
-        || n.ends_with("key") && !(matches!(n.as_str(), "partitionkey" | "sortkey" | "objectkey" | "primarykey") || (n == "routingkey" && product == "queues"))
-}
+/// A field name that holds a secret: one rule for the audit log and both MCP servers' argument
+/// errors ([`roll_auth::credentials::secret_name`]).
+pub use roll_auth::credentials::secret_name;
 
 /// `v`, a call to `product`, with secrets replaced and long strings cut.
 pub fn value(v: &Value, product: &str) -> Value {

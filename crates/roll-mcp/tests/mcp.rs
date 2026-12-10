@@ -460,7 +460,7 @@ async fn a_connections_url_picks_its_tools() {
         let hidden = rpc(at(""), "tools/call", json!({ "name": "roll_run_destructive", "arguments": { "tool": "postgres_delete_project", "arguments": { "project": "pa" } } })).await;
         let named = rpc(at(""), "tools/call", json!({ "name": "postgres_delete_project", "arguments": { "project": "pa" } })).await;
         assert_eq!((&hidden["content"][0]["text"], &hidden["structuredContent"]["needs"]["action"]), (&named["content"][0]["text"], &json!("delete")), "{hidden}");
-        assert!(hidden["content"][0]["text"].as_str().unwrap().contains("/app/access/tokens/"), "{hidden}");
+        assert!(hidden["content"][0]["text"].as_str().unwrap().contains("/dashboard/access/tokens/"), "{hidden}");
         // The operator's run of a write: roll_run_read refuses it, and a read-only connection lists no roll_run.
         let (_, _, op) = d.http(OPERATOR, Method::POST, &at(""), Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "roll_run_read", "arguments": { "tool": "postgres_delete_project", "arguments": { "project": "pa" } } } }))).await;
         assert!(op["result"]["content"][0]["text"].as_str().unwrap().ends_with("run it with roll_run_destructive"), "{op}");
@@ -1208,10 +1208,10 @@ async fn a_resource_is_found_by_name_or_link() {
     // A fronted set's list counts too (roll code's repos).
     let repo = d.tool(OPERATOR, "roll_find", json!({ "query": "acme/api" })).await;
     assert_eq!(repo["structuredContent"]["matches"][0]["read"], json!({ "tool": "code_list_changes", "arguments": { "repo": "acme/api" } }), "{repo}");
-    let link = d.tool(OPERATOR, "roll_find", json!({ "query": format!("https://roll.example/app/projects/{project}?tab=canvas") })).await;
+    let link = d.tool(OPERATOR, "roll_find", json!({ "query": format!("https://roll.example/dashboard/projects/{project}?tab=canvas") })).await;
     assert_eq!((link["isError"].as_bool(), link["structuredContent"]["name"].as_str()), (Some(false), Some("billing")), "{link}");
-    let unknown = d.tool(OPERATOR, "roll_find", json!({ "query": "https://roll.example/app/access" })).await;
-    assert!(unknown["isError"] == true && unknown["content"][0]["text"].as_str().unwrap().contains("/app/apps/<id>"), "{unknown}");
+    let unknown = d.tool(OPERATOR, "roll_find", json!({ "query": "https://roll.example/dashboard/access" })).await;
+    assert!(unknown["isError"] == true && unknown["content"][0]["text"].as_str().unwrap().contains("/dashboard/apps/<id>"), "{unknown}");
     // A token's lookups go through the gate as its own calls: what the policy has agents ask
     // about is skipped, never put to a person, and the rest is found.
     let token = d.token(json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }, { "product": "postgres", "resources": "*", "actions": { "read": "allow" } }])).await;
@@ -1872,4 +1872,24 @@ async fn search_mode_lists_what_an_agent_needs() {
     assert_eq!((&first["name"], &first["run_with"]), (&json!("access_who_can"), &json!("roll_run_destructive")), "{found}");
     let (_, _, ran) = rpc("roll_run_destructive", json!({ "tool": "access_who_can", "arguments": { "product": "postgres", "action": "read" } })).await;
     assert_eq!(ran["result"]["isError"], false, "{ran}");
+}
+
+/// Argument errors say what was wrong: a value of the wrong type says so (quoted only when it's
+/// short and not named like a secret), a missing one is required, and a tool's 404 for an id
+/// points at `roll_find`. All are tool errors the model reads.
+#[tokio::test]
+async fn tool_argument_errors() {
+    let d = Daemon::with_products(vec!["postgres".into(), "workspace".into()]);
+    let text = |r: &Value| r["content"][0]["text"].as_str().unwrap_or_default().to_string();
+    let typed = d.tool(OPERATOR, "workspace_create_project", json!({ "name": 1 })).await;
+    assert_eq!((typed["isError"].as_bool(), typed["structuredContent"]["code"].as_str()), (Some(true), Some("invalid_arguments")), "{typed}");
+    assert!(text(&typed).contains("name must be a string (got a number: 1)"), "{typed}");
+    let missing = d.tool(OPERATOR, "workspace_create_project", json!({})).await;
+    assert!(text(&missing).contains("name is required"), "{missing}");
+    let secret = d.tool(OPERATOR, "access_simulate", json!({ "token": 9_876_543_210u64, "rules": [] })).await;
+    assert!(text(&secret).contains("token must be a string (got a number)") && !text(&secret).contains("9876543210"), "{secret}");
+
+    let gone = d.tool(OPERATOR, "workspace_get_project", json!({ "id": "prj_nope" })).await;
+    assert_eq!((gone["isError"].as_bool(), gone["structuredContent"]["http_status"].as_u64()), (Some(true), Some(404)), "{gone}");
+    assert!(text(&gone).contains("Find it by name with roll_find (query: \"prj_nope\")"), "{gone}");
 }

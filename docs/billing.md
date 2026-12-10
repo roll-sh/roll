@@ -224,7 +224,7 @@ machines"), wired end to end:
 - **Limits are the plan's**, enforced by machines from the quotas billing pushed: its 429
   (`limit_reached`, `rate_limited`), 403 (`size_not_allowed`, `account_suspended`) and 402 are kept
   on the sandbox as its `plan_limit`, which the canvas names with a link to the account's billing
-  page (`/app/settings/billing` or `/app/orgs/<org>/billing`). A 429 is tried again after its
+  page (`/dashboard/settings/billing` or `/dashboard/orgs/<org>/billing`). A 429 is tried again after its
   `Retry-After`; the others hold until the plan changes.
 - **No money in the machines backend**: sizes are `standard`, `large`, `xlarge`, `vm` and
   `vm-large` with no price of their own; what the canvas shows an hour of one is
@@ -259,7 +259,7 @@ roll's, never a tenant's.
 - **Customers**: one per account, made on first Checkout or portal, with
   `metadata.roll_account` (idempotency key `roll-customer-<account>`).
 - **Checkout** (`mode=subscription`) for pro, team or scale, with `ROLL_STRIPE_PRICE_<PLAN>`. Its
-  return pages are `<web>/app/orgs/<org>/billing` (an org) or `<web>/app/settings/billing` (a
+  return pages are `<web>/dashboard/orgs/<org>/billing` (an org) or `<web>/dashboard/settings/billing` (a
   person's own). An account with a subscription changes plan in the portal.
 - **The billing portal**: payment methods, invoices, plan changes and cancelling.
 - **The webhook** (`POST /v1/billing/stripe/webhook`): `Stripe-Signature` checked (HMAC-SHA256 of
@@ -346,7 +346,7 @@ The CLI is `roll billing` (`show`, `statement [PERIOD]`, `cap USD|default`, `pla
 
 ### The dashboard
 
-`/app/orgs/<org>/billing` (an org's) and `/app/settings/billing` (the signed-in person's own),
+`/dashboard/orgs/<org>/billing` (an org's) and `/dashboard/settings/billing` (the signed-in person's own),
 `components/billing/`; the org's settings and the owner page link there.
 
 - **Plan**: the plan, its price, included usage and main limits; a compare-plans table from
@@ -368,7 +368,7 @@ The CLI is `roll billing` (`show`, `statement [PERIOD]`, `cap USD|default`, `pla
 
 ## Flows
 
-- **Upgrade**: an owner picks pro on `/app/orgs/acme/billing` → Checkout → Stripe sends
+- **Upgrade**: an owner picks pro on `/dashboard/orgs/acme/billing` → Checkout → Stripe sends
   `customer.subscription.created` → the plan is pro, its quotas pushed to machines.
 - **A month**: machines report usage → billing prices it per account → the summary shows usage
   against included and the cap → an hour after the month ends it's settled and its overage invoiced

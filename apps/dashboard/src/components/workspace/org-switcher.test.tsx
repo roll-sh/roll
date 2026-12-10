@@ -34,7 +34,7 @@ const rollhq: Org = {
   members: 3,
 };
 
-const projects = () => screen.getAllByRole("link").map((a) => a.getAttribute("href")).filter((h) => h?.startsWith("/app/projects/"));
+const projects = () => screen.getAllByRole("link").map((a) => a.getAttribute("href")).filter((h) => h?.startsWith("/dashboard/projects/"));
 
 describe("the app's context switcher", () => {
   beforeEach(() => {
@@ -45,17 +45,17 @@ describe("the app's context switcher", () => {
   it("scopes the projects to the person's own or to an org's, and remembers the choice", async () => {
     render(<Sidebar onSearch={() => {}} />);
     // Personal: what isn't in an org (theirs, and others' they were invited to).
-    expect(projects()).toEqual(["/app/projects/blog", "/app/projects/shared"]);
+    expect(projects()).toEqual(["/dashboard/projects/blog", "/dashboard/projects/shared"]);
 
     fireEvent.click(screen.getByRole("button", { name: /Context: ada/ }));
     const menu = screen.getByRole("menu", { name: "Switch context" });
     fireEvent.click(await within(menu).findByRole("menuitemradio", { name: /roll HQ/ }));
 
-    expect(projects()).toEqual(["/app/projects/platform"]);
+    expect(projects()).toEqual(["/dashboard/projects/platform"]);
     expect(screen.getByRole("button", { name: /Context: roll HQ/ })).toBeInTheDocument();
     expect(localStorage.getItem("roll.app.scope")).toBe("org_1");
 
     fireEvent.click(within(menu).getByRole("menuitemradio", { name: /ada/ }));
-    expect(projects()).toEqual(["/app/projects/blog", "/app/projects/shared"]);
+    expect(projects()).toEqual(["/dashboard/projects/blog", "/dashboard/projects/shared"]);
   });
 });

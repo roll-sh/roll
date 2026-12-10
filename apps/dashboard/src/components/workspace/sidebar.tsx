@@ -7,6 +7,7 @@ import { hideAgents, showAgents, useAgentsSurface } from "@/lib/agents-surface";
 import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
 import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
 import { loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
+import { NOTHING, useNeedsYou, type Waiting } from "@/lib/home-waiting";
 import { projectInScope, useOrgs } from "@/lib/org-scope";
 import { formatUsd, type BillingSummary } from "@/lib/billing-api";
 import { useContextBilling } from "@/lib/billing-summary";
@@ -46,7 +47,7 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
   return (
     <div className="flex h-full flex-col px-2.5 pt-3 pb-2.5">
       <div className="relative flex items-center gap-1.5 pb-2.5 pl-1.5">
-        <Link href="/app" aria-label="roll home" className="inline-flex items-center min-h-6 shrink-0 py-0.5">
+        <Link href="/dashboard" aria-label="roll home" className="inline-flex items-center min-h-6 shrink-0 py-0.5">
           <MarkLogo size={17} />
         </Link>
         <span aria-hidden className="text-[13px] text-line-3 select-none">
@@ -64,7 +65,7 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
         <kbd className="ml-auto font-mono text-[10px]">⌘K</kbd>
       </button>
 
-      <SideLink href="/app" icon={<House className="size-3.5" />} active={!agentsOpen && pathname === "/app"}>
+      <SideLink href="/dashboard" icon={<House className="size-3.5" />} active={!agentsOpen && pathname === "/dashboard"}>
         Home
       </SideLink>
       <AgentsLink open={agentsOpen} />
@@ -77,7 +78,7 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
         <BilledMonth summary={billing.summary} href={billing.href} />
       ) : (
         <Link
-          href="/app#usage"
+          href="/dashboard#usage"
           // Two lines: the month's spend and where it's heading, then how far through the month (the rest is on Home).
           title={`Day ${month.elapsed} of ${month.days} · on track for ≈ ${usd(projectMonth(total.usd, month))} by ${month.end}`}
           className={MONTH_CARD}
@@ -208,13 +209,13 @@ function AgentsLink({ open }: { open: boolean }) {
 
 /** The resource a page in the dashboard shows, from its address: a product's page for one of them. */
 export function resourceAt(pathname: string, stream?: string): { kind: ResourceKind; ref: string } | null {
-  const m = pathname.match(/^\/app\/(redis|nosql|search|storage|apps)\/([^/]+)\/?$/);
+  const m = pathname.match(/^\/dashboard\/(redis|nosql|search|storage|apps)\/([^/]+)\/?$/);
   if (m) {
     const kind = ({ redis: "redis", nosql: "nosql", search: "search", storage: "bucket", apps: "service" } as const)[m[1] as "redis" | "nosql" | "search" | "storage" | "apps"];
     const ref = decodeURIComponent(m[2]);
     return ["visit", "alerts"].includes(ref) && kind === "service" ? null : { kind, ref };
   }
-  return pathname === "/app/streams" && stream ? { kind: "stream", ref: stream } : null;
+  return pathname === "/dashboard/streams" && stream ? { kind: "stream", ref: stream } : null;
 }
 
 /** `covered`: the agents are open over the page, so no project's row is the current one. */
@@ -222,6 +223,7 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
   const stream = useLocation({ select: (l) => (l.search as { stream?: unknown }).stream });
   const here = resourceAt(pathname, typeof stream === "string" ? stream : undefined);
   const ws = useWorkspace();
+  const needs = useNeedsYou();
   const { scope } = useOrgs();
   const projects = ws.projects.filter((p) => projectInScope(p, scope));
 
@@ -256,12 +258,13 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
         ) : null}
         {ws.status === "loading" && <ProjectRowsSkeleton />}
         {projects.map((p) => {
-          const base = `/app/projects/${p.id}`;
+          const base = `/dashboard/projects/${p.id}`;
           // Its own pages, or the page of a resource it holds (a Redis database, a bucket, a service).
           const inside = pathname === base || pathname.startsWith(`${base}/`) || (!!here && p.resources.some((r) => r.kind === here.kind && r.ref === here.ref));
           const active = !covered && pathname === base;
           const spend = spendOf(ws, p.resources);
           const staged = ws.staged[p.id] ?? [];
+          const waits = needs.get(p.id) ?? NOTHING;
           return (
             <Link
               key={p.id}
@@ -273,7 +276,7 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
               <span className="min-w-0 flex-1 leading-tight">
                 <span title={p.name} className="block truncate text-[12.5px] font-medium">{p.name}</span>
                 <span className={`flex items-center gap-1 truncate text-[10.5px] ${inside ? "text-muted" : "text-subtle group-hover/proj:text-muted"}`}>
-                  <ProjectRowLine project={p} staged={staged.length} />
+                  <ProjectRowLine project={p} staged={staged.length} waits={waits} />
                 </span>
               </span>
               <span className={`font-mono text-[10.5px] ${inside ? "text-muted" : "text-subtle group-hover/proj:text-muted"}`}>{p.resources.length ? usd(spend.usd) : ""}</span>
@@ -311,12 +314,19 @@ function ProjectRowsSkeleton() {
 }
 
 /**
- * A project row's second line: how many of its agents work, else what's staged, else what it
- * holds. Its own component: the agents' state changes with every event they send, and only this
+ * A project row's second line: its open alerts nobody acknowledged, else how many of its agents
+ * work, else the previews that need someone, else what's staged, else what it holds. Its own component: the agents' state changes with every event they send, and only this
  * line shows it, not the whole list.
  */
-function ProjectRowLine({ project, staged }: { project: WorkspaceProject; staged: number }) {
+function ProjectRowLine({ project, staged, waits }: { project: WorkspaceProject; staged: number; waits: Waiting }) {
   const agents = useAgents();
+  if (waits.alerts.length)
+    return (
+      <>
+        <i className="size-1.5 rounded-full bg-danger" />
+        <span className="text-danger">{waits.alerts.length === 1 ? "1 alert open" : `${waits.alerts.length} alerts open`}</span>
+      </>
+    );
   const repos = new Set(project.resources.filter((r) => r.kind === "repo").map((r) => r.ref));
   const working = agents && repos.size ? threadsOf(agents, repos).filter((t) => t.status !== "idle").length : 0;
   if (working > 0)
@@ -328,6 +338,7 @@ function ProjectRowLine({ project, staged }: { project: WorkspaceProject; staged
         </span>
       </>
     );
+  if (waits.previews) return <span className="text-accent">{waits.previews === 1 ? "1 preview needs you" : `${waits.previews} previews need you`}</span>;
   if (staged) return <span className="text-accent">{staged} staged</span>;
   const n = project.resources.length;
   return <>{n ? `${n} ${n === 1 ? "resource" : "resources"}` : "empty"}</>;

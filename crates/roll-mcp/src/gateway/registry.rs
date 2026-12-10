@@ -109,7 +109,7 @@ fn entry(up: &Upstream, reviewed: i64, [tools, prompts, resources]: [usize; 3], 
             "title": up.name,
             "description": description,
             "version": version,
-            "websiteUrl": format!("{web}/app/access?mcp={}", up.id),
+            "websiteUrl": format!("{web}/dashboard/access?mcp={}", up.id),
             "remotes": [{ "type": "streamable-http", "url": format!("{api}/v1/mcp?upstream={}", up.name) }],
         },
         "_meta": {

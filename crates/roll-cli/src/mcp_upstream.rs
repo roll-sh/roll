@@ -893,7 +893,7 @@ fn connection(u: &Value) -> String {
 /// Where the dashboard is (`ROLL_WEB_URL`, else the API's own origin).
 fn dashboard(api: &Api) -> String {
     let web = std::env::var("ROLL_WEB_URL").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| api.base.clone());
-    format!("{}/app/access", web.trim_end_matches('/'))
+    format!("{}/dashboard/access", web.trim_end_matches('/'))
 }
 
 /// Ask before pinning, unless `--yes`. Without a terminal there's nobody to ask.

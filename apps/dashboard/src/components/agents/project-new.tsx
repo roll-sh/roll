@@ -18,7 +18,7 @@
 
 import { BookMarked, Check, ChevronLeft, ChevronRight, Folder, FolderOpen, Link2, Lock, Plus, Search } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { commandId, expectOk, NO_SETTINGS, reachable, type FsEntry, type Machine, type Project } from "@/lib/agents-api";
+import { commandId, expectOk, machineState, NO_SETTINGS, reachable, type FsEntry, type Machine, type Project } from "@/lib/agents-api";
 import { setAgentsView } from "@/lib/agents-surface";
 import type { RepoChoice } from "@/lib/agents-services";
 import { ApiError, type GithubRepoChoice, type GithubRepoList } from "@/lib/code-api";
@@ -28,6 +28,7 @@ import { btn, input, primary } from "../ui";
 import { MachineIcon, ProjectIcon } from "./identity";
 import { Steps } from "./project-actions";
 import { shortPath } from "./shared";
+import { ADD_MACHINE_EVENT } from "./settings-ui";
 import { Select, Switch } from "./ui";
 import { SlidePages } from "./slide-pages";
 import { Dialog } from "./ui/dialog";
@@ -51,21 +52,29 @@ function projectAt(projects: Iterable<{ machine: string; value: Project }>, mach
   return undefined;
 }
 
-/** The dialog: `machine` preselects one (else the only one online, else a pick). */
+/**
+ * The dialog: `machine` preselects one (else the first, else a pick). Every machine a command
+ * reaches is listed, a sandbox that's asleep or still starting too: what's added there wakes it
+ * and waits for it (the relay holds the command). One that's offline isn't, and the dialog says
+ * so rather than adding to another.
+ */
 export function AddProjectDialog({ open, onExited, machine, onClose }: { open: boolean; onExited?: () => void; machine: string | null; onClose: () => void }) {
   const { client } = useAgents();
   const machines = useMemo(
     () =>
       [...client.data.machines.values()]
         .map((r) => r.value)
-        .filter((m) => m.online)
-        .sort((a, b) => a.name.localeCompare(b.name)),
+        .filter((m) => reachable(m))
+        .sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name)),
     [client.data.machines],
   );
   const [picked, setPicked] = useState<string | null>(null);
-  const m = machines.find((x) => x.id === (picked ?? machine)) ?? machines[0];
+  const wanted = picked ?? machine;
+  const m = wanted ? machines.find((x) => x.id === wanted) : machines[0];
+  const offline = wanted && !m ? client.data.machines.get(wanted)?.value : undefined;
   const [added, setAdded] = useState<string | null>(null);
   const project = added ? client.data.projects.get(added)?.value : undefined;
+  const state = m ? machineState(m) : null;
   return (
     <Dialog
       open={open}
@@ -79,7 +88,7 @@ export function AddProjectDialog({ open, onExited, machine, onClose }: { open: b
       {project && m ? (
         <Added project={project} machine={m} onClose={onClose} onAnother={() => setAdded(null)} />
       ) : !m ? (
-        <p className="text-[12.5px] text-muted">No machine is online. Start one with <code className="font-mono">roll agent up</code>, or wake a sandbox, then add a project to it.</p>
+        <NoMachine offline={offline} others={machines.length} onPick={() => setPicked(machines[0]?.id ?? null)} onClose={onClose} />
       ) : (
         <div className="space-y-3">
           {machines.length > 1 && (
@@ -90,15 +99,56 @@ export function AddProjectDialog({ open, onExited, machine, onClose }: { open: b
                 className="min-w-0 flex-1"
                 value={m.id}
                 onChange={setPicked}
-                options={machines.map((x) => ({ value: x.id, label: x.name, hint: x.sandbox ? "sandbox" : x.info?.os }))}
+                options={machines.map((x) => ({ value: x.id, label: x.name, hint: x.online ? (x.sandbox ? "sandbox" : x.info?.os) : `sandbox · ${machineState(x)}` }))}
               />
             </div>
+          )}
+          {state !== "online" && (
+            <p className="rounded-lg border border-line bg-bg px-3 py-2 text-[12px] text-muted">
+              {m.name} is {state}. {state === "asleep" || state === "stopped" ? "Adding a project wakes it" : "What you add goes to it once it's up"}: that can take a minute.
+            </p>
           )}
           <AddProjectForm key={m.id} machine={m} onAdded={setAdded} />
         </div>
       )}
       </SlidePages>
     </Dialog>
+  );
+}
+
+/** No machine to add to: the one asked for is offline (another can be picked), or there's none. */
+function NoMachine({ offline, others, onPick, onClose }: { offline: Machine | undefined; others: number; onPick: () => void; onClose: () => void }) {
+  return (
+    <div className="space-y-3">
+      <p className="text-[12.5px] text-muted">
+        {offline ? (
+          <>
+            {offline.name} is offline. Run <code className="font-mono text-fg">roll agent up</code> on it, then add the project.
+          </>
+        ) : (
+          "Projects live on a machine: your own computer with roll agent up, or a sandbox roll runs for you."
+        )}
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        {offline && others > 0 ? (
+          <button type="button" className={primary} autoFocus onClick={onPick}>
+            Add it to another machine
+          </button>
+        ) : (
+          <button
+            type="button"
+            className={primary}
+            autoFocus
+            onClick={() => {
+              onClose();
+              window.dispatchEvent(new Event(ADD_MACHINE_EVENT));
+            }}
+          >
+            <Plus className="size-3.5" /> Add a machine
+          </button>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -368,7 +418,7 @@ export function DirBrowser({ machine, onAdded, onExisting }: Step) {
 }
 
 /** Where a GitHub authorization comes back to, and the machine whose dialog it reopens. */
-const RETURN_TO = "/app/agents";
+const RETURN_TO = "/dashboard/agents";
 const REOPEN_KEY = "roll:agents:add-project";
 
 const GITHUB_ERRORS: Record<string, string> = {

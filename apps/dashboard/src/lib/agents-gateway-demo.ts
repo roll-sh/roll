@@ -144,7 +144,7 @@ export class DemoGateway {
       const c: GatewayClient = { id: `gwc_demo${(i + 1).toString(16).padStart(11, "0")}`, name: this.h.machines().get(m)?.name ?? m, machine: m, created_at: t - 26 * HOUR + i * 60_000 };
       this.clients.push(c);
       // A local Docker sandbox reaches the host's bridge; the others its tailnet name.
-      const url = m === host ? loopbackUrl(GATEWAY_PORT) : this.plan.urls![this.h.machines().get(m)?.sandbox?.backend === "docker" ? 1 : 0].url;
+      const url = m === host ? loopbackUrl(GATEWAY_PORT) : this.plan.urls![this.h.machines().get(m)?.sandbox?.local ? 1 : 0].url;
       this.plan.members!.push({ machine: m, url, ...(providers ? { providers } : {}), client: c.id, joined_at: c.created_at });
     }
     for (const u of this.settings.upstreams ?? []) this.health.set(u.id, { upstream: u.id, circuit: "closed", failures: 0, requests_hour: 0, last_ok_at: t - 20_000 });

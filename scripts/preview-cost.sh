@@ -1124,11 +1124,11 @@ FB_LINK=$(api GET "/v1/previews/$PV" | jq_ "[x for x in d['services'] if x['name
 FB_SAID=$(docker run --rm --name roll-previews-fbtest --network host -e LINK="$FB_LINK" -v "$ROOT/scripts/preview-cost/feedback-check.js:/w/check.js:ro" roll-previews-shot:1.64.1 sh -c 'NODE_PATH=$(npm root -g) node /w/check.js' 2>&1 | tail -1)
 # With a draft kept (the daemon has its key), the window's address carries the draft's token and
 # nothing of the note: read from roll as that window reads it.
-case "$FB_SAID" in "/app/previews/note · draft · rdr_"*)
-  FB_SAID="/app/previews/note · $(api GET "/v1/previews/$PV/drafts/${FB_SAID##* · }" | jq_ "'%s · %s · %s' % (d['path'], d['selector'], d['note'])")" ;;
+case "$FB_SAID" in "/dashboard/previews/note · draft · rdr_"*)
+  FB_SAID="/dashboard/previews/note · $(api GET "/v1/previews/$PV/drafts/${FB_SAID##* · }" | jq_ "'%s · %s · %s' % (d['path'], d['selector'], d['note'])")" ;;
 esac
 # At a desktop's width it's roll's small note window (the note's form alone).
-case "$FB_SAID" in "/app/previews/note · / · "*"a"*" · a live note") ;; *) echo "the page's feedback button should open roll's note window with the page, the element and the note: $FB_SAID"; exit 1;; esac
+case "$FB_SAID" in "/dashboard/previews/note · / · "*"a"*" · a live note") ;; *) echo "the page's feedback button should open roll's note window with the page, the element and the note: $FB_SAID"; exit 1;; esac
 # Its secret values in what its pages served (the session fetched /env.txt, which this service
 # writes its environment to): named with where, never the value.
 SERVED=$(api GET "/v1/previews/$PV" | jq_ "' '.join(sorted(set('%s@%s' % (x['key'], x['path']) for x in d.get('served_secrets') or [])))")

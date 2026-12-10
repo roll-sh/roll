@@ -48,6 +48,13 @@ export interface Branch {
   storage_bytes: number | null;
 }
 
+/** `GET …/branches/{branch}/history`: the window a restore can reach, in unix seconds. */
+export interface BranchHistory {
+  start: number | null;
+  end: number | null;
+  retention_s: number;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -228,6 +235,13 @@ export const api = {
   deleteProject: (id: string) => call<null>("DELETE", `/v1/projects/${id}`),
   createBranch: (project: string, name: string, parent?: string) =>
     call<{ took_ms: number }>("POST", `/v1/projects/${project}/branches`, { name, parent }),
+  /** What a branch can be restored to: unix seconds, `start` to `end` (none before its first WAL is kept). */
+  history: (project: string, branch: string) => call<BranchHistory>("GET", `/v1/projects/${project}/branches/${branch}/history`),
+  /** Back to a moment, in place (same endpoint and connection string); what it held is kept as `backup_branch`. */
+  restore: (project: string, branch: string, at: number) =>
+    call<{ backup_branch: Branch; took_ms: number }>("POST", `/v1/projects/${project}/branches/${branch}/restore`, { at }),
+  /** Back to its parent's current state, in place. */
+  reset: (project: string, branch: string) => call<{ branch: Branch; took_ms: number }>("POST", `/v1/projects/${project}/branches/${branch}/reset`, {}),
   deleteBranch: (project: string, branch: string) => call<null>("DELETE", `/v1/projects/${project}/branches/${branch}`),
   /** Give a branch its own role (idempotent): its `app_connection_uri`. */
   appRole: (project: string, branch: string) =>

@@ -11,7 +11,7 @@ under an organisation.
 
 - **Homepage URL**: your roll web app, for example `https://roll.sh`.
 - **Setup URL**: `https://<rolld>/v1/code/github/setup`. After installing, people land back where
-  they started in the dashboard (the picker they left), or on `/app/code` for an install that
+  they started in the dashboard (the picker they left), or on `/dashboard/code` for an install that
   started on GitHub. Tick *Redirect on update*, so "Add repositories on GitHub" comes back too.
 - **Webhook URL**: `https://<rolld>/v1/code/github/webhook`. rolld has to be reachable from
   GitHub; for local development, use a tunnel such as `cloudflared` or `ngrok`.

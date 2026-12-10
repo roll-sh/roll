@@ -2042,6 +2042,18 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
     {
         content.push(link);
     }
+    // A missing id: roll_find finds it by name (not for a lookup of its own, nor an upstream's tool,
+    // whose 404 is about the upstream).
+    if !quiet && !matches!(from, AnswerFrom::Upstream(_)) && result["isError"] == true && result["structuredContent"]["http_status"] == 404 && ctx.pick.keeps(find::NAME)
+        && let Some(line) = find_hint(tools::all().iter().find(|t| t.name == name), tool_product(name), &args)
+    {
+        if let Some(text) = result["content"][0]["text"].as_str() {
+            result["content"][0]["text"] = json!(format!("{text}\n{line}"));
+        }
+        if let Some(e) = result["structuredContent"]["error"].as_str() {
+            result["structuredContent"]["error"] = json!(format!("{e}\n{line}"));
+        }
+    }
     if !quiet {
         result = finish_result(ctx, name, result).await;
     }
@@ -2406,6 +2418,21 @@ fn unknown_tool(ctx: &Ctx, name: &str) -> Value {
     let listed = ctx.usable_tools();
     let near = tools::nearest(name, listed.iter().filter_map(|t| t["name"].as_str())).map(|n| format!(": did you mean {n:?}?")).unwrap_or_default();
     tool_error(format!("unknown tool {name:?}{near}"), json!({ "code": "unknown_tool" }))
+}
+
+/// The line a 404 gets when its tool took an id (a path parameter, or an argument named `*_id`):
+/// `roll_find` with that id as the query, unless it's named like a secret. `None` when it took none.
+fn find_hint(roll: Option<&tools::Tool>, product: &str, args: &Value) -> Option<String> {
+    let path = roll.into_iter().flat_map(|t| t.params.iter()).filter(|p| p.at == tools::At::Path && !matches!(p.ty, tools::Ty::Choice(_))).map(|p| p.name);
+    let given = args.as_object().into_iter().flat_map(|o| o.keys()).map(String::as_str).filter(|k| k.ends_with("_id"));
+    let id = path.chain(given).find_map(|k| match &args[k] {
+        Value::String(s) if !s.trim().is_empty() => Some((k, s.trim().to_string())),
+        Value::Number(n) => Some((k, n.to_string())),
+        _ => None,
+    });
+    let (k, v) = id?;
+    let query = if roll_auth::credentials::secret_name(k, product) || v.len() > 200 { String::new() } else { format!(" (query: {})", json!(v)) };
+    Some(visible(&format!("Find it by name with roll_find{query}: it takes a name, part of an id or a pasted dashboard link.")))
 }
 
 fn tool_error(text: String, data: Value) -> Value {

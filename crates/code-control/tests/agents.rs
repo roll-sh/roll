@@ -177,7 +177,7 @@ async fn device_login_hands_out_a_machine_token_once() {
     assert_eq!(s, StatusCode::OK, "{login}");
     let user_code = login["user_code"].as_str().unwrap().to_string();
     let device = json!({ "device_code": login["device_code"] });
-    assert_eq!(login["verification_uri"], format!("https://roll.sh/app/agents/connect?code={user_code}"));
+    assert_eq!(login["verification_uri"], format!("https://roll.sh/dashboard/agents/connect?code={user_code}"));
     assert_eq!((login["interval"].as_u64(), login["expires_in"].as_u64()), (Some(5), Some(900)));
 
     let (_, p) = w.a.req("POST", "/v1/code/agents/login/poll", Some(device.clone()), None).await;

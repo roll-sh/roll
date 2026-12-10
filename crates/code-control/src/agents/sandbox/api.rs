@@ -35,19 +35,19 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/agents/{owner}/sandboxes/{id}/stop", post(stop))
 }
 
-/// A sandbox as the API shows it. Its env never leaves the server.
+/// A sandbox as the API shows it. Its env never leaves the server, nor does where it runs (the
+/// backend) or what it costs roll: only its price.
 pub fn sandbox_json(s: &SandboxRow) -> Value {
     json!({
         "id": s.id,
         "name": s.name,
         "machine": s.machine_id,
-        "backend": s.backend,
         "size": s.size,
         "hourly": s.rates.map(|r| r.info()),
         "status": store::status_str(s.status),
         "desired": s.desired,
         "stopped_reason": s.stopped_reason(),
-        "error": s.error,
+        "error": shown_error(s),
         "created_at": s.created_at,
         "updated_at": s.updated_at,
         "last_active_at": s.last_active_at,
@@ -60,8 +60,19 @@ pub fn sandbox_json(s: &SandboxRow) -> Value {
     })
 }
 
+/// A sandbox's error as its owner reads it. The reconciler records only roll's own words (and a
+/// plan limit's, which are roll's machines'), but a row from before it did, made on a backend
+/// that isn't roll's, may name it: that one says what happened, not where.
+fn shown_error(s: &SandboxRow) -> Option<String> {
+    let e = s.error.as_deref()?;
+    if s.plan_limit.is_none() && !["", "machines"].contains(&s.backend.as_str()) && e.to_ascii_lowercase().contains(&s.backend.to_ascii_lowercase()) {
+        return Some(if s.status == agent_proto::SandboxStatus::Failed { super::FAILED.into() } else { super::TRANSIENT.into() });
+    }
+    Some(e.to_string())
+}
+
 /// The owner's env for a sandbox: `{NAME: "value"}`, names like `ANTHROPIC_API_KEY`. roll's own
-/// variables (`ROLL_*`) and the backend's (`AGENT37_*`) are refused, as are ones that would change
+/// variables (`ROLL_*`) are refused, as are ones that would change
 /// who or where the sandbox's user is.
 fn parse_env(v: Option<&Value>) -> Result<BTreeMap<String, String>> {
     let obj = match v {
@@ -79,7 +90,7 @@ fn parse_env(v: Option<&Value>) -> Result<BTreeMap<String, String>> {
         if !well_formed {
             return Err(Error::Invalid(format!("env name {k:?}: uppercase letters, digits and _, starting with a letter")));
         }
-        if ["ROLL_", "AGENT37_", "OPENCLAW_"].iter().any(|p| k.starts_with(p)) || ["HOME", "USER", "PATH", "SHELL", "IS_SANDBOX"].contains(&k.as_str()) {
+        if k.starts_with("ROLL_") || ["HOME", "USER", "PATH", "SHELL", "IS_SANDBOX"].contains(&k.as_str()) {
             return Err(Error::Invalid(format!("env name {k} is reserved")));
         }
         let Some(v) = v.as_str() else { return Err(Error::Invalid(format!("env {k} must be a string"))) };
@@ -110,9 +121,9 @@ async fn list(State(code): S, caller: Caller, Path(owner): Path<String>) -> Resu
     Ok(Json(json!({
         "sandboxes": rows.iter().map(sandbox_json).collect::<Vec<_>>(),
         "sizes": code.sandboxes.sizes().iter().map(|s| size_json(&code, s)).collect::<Vec<_>>(),
-        "markup_percent": code.sandboxes.markup().0,
         "max": cfg.max_per_owner,
-        "backend": code.sandboxes.backend_name(),
+        "enabled": code.sandboxes.backend.is_some(),
+        "local": code.sandboxes.local(),
     })))
 }
 
@@ -273,8 +284,7 @@ struct MonthQuery {
     month: Option<String>,
 }
 
-/// `GET …/sandboxes/usage?month=YYYY-MM`: each sandbox's time, what its provider charged roll and
-/// what it's charged.
+/// `GET …/sandboxes/usage?month=YYYY-MM`: each sandbox's time and what it's charged.
 async fn usage(State(code): S, caller: Caller, Path(owner): Path<String>, Q(q): Q<MonthQuery>) -> Result<Json<Value>> {
     let o = manageable(&code, &caller, &owner)?;
     let month = match q.month.as_deref() {
@@ -285,24 +295,21 @@ async fn usage(State(code): S, caller: Caller, Path(owner): Path<String>, Q(q): 
     let rows = store::usage(code.db.sql(), &o.id, &month)?;
     let hours = |ms: i64| (ms as f64 / 36_000.0).round() / 100.0;
     // Amounts are summed in nano-dollars and rounded once, so the totals are the rows' sums.
-    let amounts = |running: i64, stopped: i64, cost: Option<i64>, price: i64| {
+    let amounts = |running: i64, stopped: i64, price: i64| {
         json!({
             "running_ms": running,
             "running_hours": hours(running),
             "stopped_ms": stopped,
             "stopped_hours": hours(stopped),
-            "cost_usd": cost.map(usd),
-            "markup_usd": cost.map(|c| usd(price - c)),
             "price_usd": usd(price),
         })
     };
-    let (mut running, mut stopped, mut cost, mut price) = (0i64, 0i64, Some(0i64), 0i64);
+    let (mut running, mut stopped, mut price) = (0i64, 0i64, 0i64);
     let sandboxes: Vec<Value> = rows
         .iter()
         .map(|u| {
             (running, stopped, price) = (running + u.running_ms, stopped + u.stopped_ms, price + u.price_nanos);
-            cost = cost.zip(u.cost_nanos).map(|(a, b)| a + b);
-            let mut v = amounts(u.running_ms, u.stopped_ms, u.cost_nanos, u.price_nanos);
+            let mut v = amounts(u.running_ms, u.stopped_ms, u.price_nanos);
             v["sandbox"] = json!(u.sandbox_id);
             v["name"] = json!(u.name);
             v["size"] = json!(u.size);
@@ -312,9 +319,8 @@ async fn usage(State(code): S, caller: Caller, Path(owner): Path<String>, Q(q): 
     Ok(Json(json!({
         "owner": o.name,
         "month": month,
-        "markup_percent": code.sandboxes.markup().0,
         "sandboxes": sandboxes,
-        "totals": amounts(running, stopped, cost, price),
+        "totals": amounts(running, stopped, price),
     })))
 }
 
@@ -332,7 +338,6 @@ mod tests {
             json!({ "lower": "x" }),
             json!({ "1X": "x" }),
             json!({ "ROLL_AGENT_TOKEN": "x" }),
-            json!({ "AGENT37_INSTANCE_ID": "x" }),
             json!({ "PATH": "/x" }),
             json!({ "A": 1 }),
             json!({ "A": "two\nlines" }),

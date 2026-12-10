@@ -25,7 +25,7 @@ On AWS search runs on the roll cloud fleet with every other product (docs/cloud/
 
 ```sh
 cargo run -p rolld                      # REST on 127.0.0.1:59200, roll API on 127.0.0.1:7070
-pnpm dev                                # dashboard: /app/search
+pnpm dev                                # dashboard: /dashboard/search
 ```
 
 | flag (env)                                         | default           | |
@@ -1205,7 +1205,7 @@ the copied code while the panel stays open (never stored in the browser). Remove
 or the data stream and its template. The Overview's figures refetch as soon as a load or remove
 finishes.
 
-The dashboard (`/app/search/<cluster>`) lists indices; selecting one opens its documents
+The dashboard (`/dashboard/search/<cluster>`) lists indices; selecting one opens its documents
 (paged `_search` with a query string, as rows or as a table: the most common fields by default,
 a column picker over the page's paths and the mapping's leaf fields, kept per index in the
 browser, and click-to-sort on sortable columns, `.keyword` sub-fields for text; a time-based

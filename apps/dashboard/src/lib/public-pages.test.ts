@@ -114,7 +114,7 @@ describe("home", () => {
     expect(isRedirect(r)).toBe(true);
     const { statusCode, href } = (r as { options: { statusCode: number; href: string } }).options;
     expect(statusCode).toBe(307);
-    expect(href).toBe("/app");
+    expect(href).toBe("/dashboard");
   });
 });
 

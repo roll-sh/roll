@@ -247,7 +247,7 @@ pub(super) fn report(code: &Code, turn: &str) -> Option<Report> {
     };
     let changed = report["changed"]["branch"].as_str().map(|b| (b.to_string(), report["changed"]["commits"].as_u64().unwrap_or(0), report["changed"]["pushed"].as_bool() == Some(true)));
     let left = report["left"].as_array().into_iter().flatten().filter_map(Value::as_str).take(10).map(str::to_string).collect();
-    let url = format!("{}/app/bots/{owner}/{handle}", code.config.web_url.trim_end_matches('/'));
+    let url = format!("{}/dashboard/bots/{owner}/{handle}", code.config.web_url.trim_end_matches('/'));
     Some(Report { handle, summary, changed, left, url })
 }
 

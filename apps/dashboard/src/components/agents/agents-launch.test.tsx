@@ -39,7 +39,7 @@ function surface() {
 
 beforeEach(() => {
   resetAgentsSurface();
-  window.history.replaceState(null, "", "/app");
+  window.history.replaceState(null, "", "/dashboard");
 });
 afterEach(() => {
   setActiveClient(null);

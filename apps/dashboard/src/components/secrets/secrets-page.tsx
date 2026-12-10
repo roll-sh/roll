@@ -1,4 +1,5 @@
 import { useLocation, useNavigate } from "@tanstack/react-router";
+import { useTitle } from "@/lib/use-title";
 import { ArrowLeftRight, ChevronDown, ChevronRight, FileKey, HeartPulse, Keyboard, KeyRound, Lock, Plug, Radio, RefreshCw, ScrollText, Settings2, ShieldCheck, type LucideIcon } from "lucide-react";
 import { createContext, Suspense, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
@@ -63,9 +64,9 @@ export function useSecrets(): Ctx {
   return c;
 }
 
-export const secretsHref = (project: string, search: Search = {}) => `/app/projects/${project}/secrets${stringifySearch(search)}`;
+export const secretsHref = (project: string, search: Search = {}) => `/dashboard/projects/${project}/secrets${stringifySearch(search)}`;
 
-/** `/app/projects/$id/secrets`: the project's secrets and environment variables (docs/secrets.md). */
+/** `/dashboard/projects/$id/secrets`: the project's secrets and environment variables (docs/secrets.md). */
 // The tabs past the overview and an environment: most of the page's code.
 const HealthView = onDemand(() => import("./health").then((m) => m.HealthView));
 const CompareView = onDemand(() => import("./compare").then((m) => m.CompareView));
@@ -81,6 +82,8 @@ const VIEWS = [HealthView, CompareView, EnvironmentsView, AccessView, SyncsView,
 export function SecretsPage({ id, search }: { id: string; search: Search }) {
   const ws = useWorkspace();
   const project = ws.projects.find((p) => p.id === id);
+  // Its tab names the project, as a project's other tabs do ("Members · shop").
+  useTitle(project ? `Secrets · ${project.name}` : null);
   if (!project) return <MissingProject crumb="Secrets" to={(p) => secretsHref(p)} />;
   return <Surface key={project.id} project={project} search={search} />;
 }
@@ -210,7 +213,7 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
         bleed
         crumb={
           <>
-            <Link href={`/app/projects/${project.id}`} className="min-h-6 flex min-w-0 items-center gap-2 rounded-md py-0.5 pr-1.5 pl-0.5 transition-colors hover:bg-fg/[0.05]" title="The project's canvas">
+            <Link href={`/dashboard/projects/${project.id}`} className="min-h-6 flex min-w-0 items-center gap-2 rounded-md py-0.5 pr-1.5 pl-0.5 transition-colors hover:bg-fg/[0.05]" title="The project's canvas">
               <ProjectIcon project={project} className="size-5" />
               <span title={project.name} className="truncate">{project.name}</span>
             </Link>

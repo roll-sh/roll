@@ -3,8 +3,8 @@
 /// Names roll.sh keeps for itself: owners share the top level of `roll.sh/<owner>` with the
 /// app's own routes. Mirrors `apps/dashboard/src/lib/reserved-names.ts`; change both together.
 pub const RESERVED: &[&str] = &[
-    // Routes and files in apps/dashboard/src/routes and public/, and the app's own paths (`dashboard`,
-    // where the app lived before `/app`, stays taken).
+    // Routes and files in apps/dashboard/src/routes and public/, and the app's own paths (`app`,
+    // where the app lived before `/dashboard`, stays taken).
     "app", "dashboard", "icon.svg", "favicon.ico", "_next", "_serverfn", "install.sh", "install.ps1",
     // roll packages: a package's page (`/packages/<owner>/<name>`) and the registry (`/v2/…`).
     "packages", "v2",

@@ -151,7 +151,7 @@ export function ConnectAgentBody({ popup, loaded, onLoaded }: { popup: RefObject
               </button>
             </div>
             <Link
-              href={`/app/access/tokens/${encodeURIComponent(made.grant.id)}`}
+              href={`/dashboard/access/tokens/${encodeURIComponent(made.grant.id)}`}
               className="group mt-3 flex items-center gap-2 rounded-lg border border-line px-2.5 py-2 text-[11.5px] text-muted transition-colors duration-150 hover:border-line-2"
             >
               <KeyRound className="size-3.5 shrink-0 text-subtle" />

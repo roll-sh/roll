@@ -128,7 +128,7 @@ impl Secrets {
     pub(crate) fn queue_alert(&self, c: &code_sql::Conn<'_>, project: &str, env: &str, text: &str, alert: serde_json::Value, at: i64, now: i64) -> Result<bool> {
         let target: Option<String> = c.query_row("SELECT id FROM environments WHERE project_id = ? AND slug = ? AND forgotten_at IS NULL AND notify_url IS NOT NULL", [project, env], |r| r.get(0)).optional()?;
         let Some(env_id) = target else { return Ok(false) };
-        let link = self.web_url.as_ref().map(|w| format!("{}/app/projects/{project}/secrets?env={env}&tab=activity", w.trim_end_matches('/')));
+        let link = self.web_url.as_ref().map(|w| format!("{}/dashboard/projects/{project}/secrets?env={env}&tab=activity", w.trim_end_matches('/')));
         let mut text = format!("roll secrets: {text}.");
         if let Some(l) = &link {
             text.push_str(&format!(" {l}"));

@@ -5,7 +5,7 @@ import { flushSync } from "react-dom";
 import type { EndpointProfile, Machine } from "@/lib/agents-api";
 import { NewSandboxGatewayNotice } from "./gateway/machine";
 import { KIND_LABEL } from "@/lib/agents-endpoints";
-import { breakdown, formatHourly, formatRate, planLimitOf, providerOf, tierNote, type PlanLimit, type SandboxOffer } from "@/lib/sandboxes-api";
+import { formatAsleep, formatHourly, formatRate, planLimitOf, tierNote, type PlanLimit, type SandboxOffer } from "@/lib/sandboxes-api";
 import type { SandboxPrice } from "@/lib/agents-api";
 import { PlanLimitNote, SandboxesProblem } from "./sandbox";
 import { Connecting, CopyButton, primary, useCopy } from "../ui";
@@ -15,6 +15,7 @@ import { apiFlag } from "./connect";
 import { applyWhenReady, type PendingApply } from "./endpoint-settings";
 import { field } from "./settings-ui";
 import { Select } from "./ui";
+import { Steps } from "./project-actions";
 import { SlidePages } from "./slide-pages";
 import { Dialog } from "./ui/dialog";
 import { useAgents } from "./use-agents";
@@ -45,8 +46,8 @@ export function sandboxEnv(keys: Record<string, string>): Record<string, string>
 export function AddMachinePaths({ onCreated, dialog = false }: { onCreated?: (m: Machine) => void; dialog?: boolean }) {
   return (
     <div className="grid items-start gap-3 text-left sm:grid-cols-2">
-      <ConnectComputer />
       <RentSandbox onCreated={onCreated} dialog={dialog} />
+      <ConnectComputer />
     </div>
   );
 }
@@ -100,7 +101,7 @@ function ConnectComputer() {
       <p className="text-[12px] text-subtle">
         <code className="font-mono">roll agent login</code> prints a code and opens a page to approve it. The machine shows up here when it&apos;s up.
       </p>
-      <Link href="/app/agents/connect" className="mt-auto inline-flex items-center gap-0.5 text-[12.5px] text-accent hover:underline">
+      <Link href="/dashboard/agents/connect" className="mt-auto inline-flex items-center gap-0.5 text-[12.5px] text-accent hover:underline">
         A code, or a machine token <ChevronRight className="size-3.5" />
       </Link>
     </Path>
@@ -115,7 +116,7 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
   // A refusal by the plan of the account that would pay (a spend cap reached): named, with billing.
   const [limit, setLimit] = useState<PlanLimit | null>(null);
   const [name, setName] = useState("");
-  const [showKeys, setShowKeys] = useState(false);
+  const [more, setMore] = useState(false);
   const [keys, setKeys] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -165,7 +166,7 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
     });
   };
 
-  const lead = "A machine roll hosts for you, with Claude Code and Codex installed. It runs while its agents work, sleeps when they're idle and wakes when one needs it. Log the providers in from the canvas, or give it API keys.";
+  const lead = "Ready in about a minute, with Claude Code and Codex installed. It sleeps while its agents are idle and wakes when one needs it.";
   if (pending)
     return (
       <Path icon={<Cloud className="size-4 text-muted" />} title="Rent a sandbox" lead={`${pending.machine.name} is on the canvas, starting up.`} page="applying">
@@ -178,7 +179,7 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
         <div className="text-[12.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading sizes…" /></div>
       </Path>
     );
-  if (!list || !list.backend)
+  if (!list || !list.enabled)
     return (
       <Path icon={<Cloud className="size-4 text-muted" />} title="Rent a sandbox" lead={lead} page="off">
         {!list ? (
@@ -223,34 +224,38 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
           }
         }}
       >
-        <fieldset className="min-w-0 space-y-1.5">
+        <fieldset className="min-w-0 space-y-1">
           <legend className="sr-only">Size</legend>
           {list.sizes.map((s) => (
             <SizeOption key={s.name} size={s} checked={s.name === chosen?.name} onChange={() => setSize(s.name)} />
           ))}
         </fieldset>
-        {chosen && <PriceNote price={chosen.hourly} backend={list.backend} />}
-        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Name (optional)" aria-label="Sandbox name" className={`${field} w-full`} />
-        {showKeys ? (
-          <div className="space-y-1.5" role="group" aria-label="Provider API keys">
-            {PROVIDER_KEYS.map((k) => (
-              <input
-                key={k.name}
-                type="password"
-                autoComplete="off"
-                value={keys[k.name] ?? ""}
-                onChange={(e) => setKeys((all) => ({ ...all, [k.name]: e.target.value }))}
-                placeholder={`${k.label} (${k.for})`}
-                aria-label={k.label}
-                className={`${field} w-full font-mono text-[12px] placeholder-shown:font-sans placeholder-shown:text-[12.5px]`}
-              />
-            ))}
-            <p className="text-[11.5px] text-subtle">Sent to the sandbox only; roll never shows them again.</p>
+        {chosen && <PriceNote price={chosen.hourly} tier={chosen.tier} />}
+        {/* What most people leave alone, folded: a name (one is made), and API keys (logins from the canvas work too). */}
+        <button type="button" aria-expanded={more} onClick={() => setMore((m) => !m)} className="inline-flex items-center gap-1 self-start text-[12px] text-muted transition-colors hover:text-fg">
+          <ChevronRight className={`size-3.5 transition-transform duration-200 motion-reduce:transition-none ${more ? "rotate-90" : ""}`} /> Name and API keys
+        </button>
+        {more && (
+          <div className="fade-in space-y-1.5">
+            <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Name (one is made if left empty)" aria-label="Sandbox name" className={`${field} w-full`} />
+            <div className="space-y-1.5" role="group" aria-label="Provider API keys">
+              {PROVIDER_KEYS.map((k) => (
+                <input
+                  key={k.name}
+                  type="password"
+                  autoComplete="off"
+                  value={keys[k.name] ?? ""}
+                  onChange={(e) => setKeys((all) => ({ ...all, [k.name]: e.target.value }))}
+                  placeholder={`${k.label} (${k.for}, optional)`}
+                  aria-label={k.label}
+                  className={`${field} w-full font-mono text-[12px] placeholder-shown:font-sans placeholder-shown:text-[12.5px]`}
+                />
+              ))}
+              <p className="flex items-start gap-1.5 text-[11.5px] text-subtle">
+                <KeyRound className="mt-0.5 size-3 shrink-0" /> Sent to the sandbox only; roll never shows them again. Or log in from its card once it&apos;s up.
+              </p>
+            </div>
           </div>
-        ) : (
-          <button type="button" onClick={() => setShowKeys(true)} className="inline-flex items-center gap-1.5 self-start text-[12px] text-muted hover:text-fg">
-            <KeyRound className="size-3.5" /> Add provider API keys (optional)
-          </button>
         )}
         {profiles && profiles.length > 0 && (
           <div className="space-y-1.5" role="group" aria-label="Endpoint">
@@ -280,7 +285,7 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
             {profile && <p className="text-[11.5px] text-subtle">Set once the sandbox connects{profile.key_ref ? ", its key read from 1Password there" : ", the key sealed to it in your browser"}.</p>}
           </div>
         )}
-        <NewSandboxGatewayNotice backend={list.backend} />
+        <NewSandboxGatewayNotice local={list.local} />
         <div className="flex items-center gap-2">
           <button type="submit" className={primary} disabled={busy || full || !chosen}>
             {busy ? <span className="shimmer">Renting…</span> : `Rent for ${formatHourly(chosen?.hourly)}`}
@@ -316,26 +321,28 @@ function useProfiles(): EndpointProfile[] | null {
   return profiles;
 }
 
-/** A new sandbox waiting to take its endpoint: "Setting up CLIProxyAPI…", then how it went. */
+/** A new sandbox waiting to take its endpoint: its steps (rented, connecting, "Setting up CLIProxyAPI…"), then how it went. */
 function Applying({ pending: { machine, profile, state }, onDone }: { pending: { machine: Machine; profile: EndpointProfile; state: PendingApply }; onDone: () => void }) {
   const stuck = state.state === "failed" || state.state === "timeout";
+  const waiting = state.state === "waiting";
   return (
     <>
-      <div className="space-y-2 rounded-lg border border-line bg-panel-2 px-3 py-2.5 text-[12.5px]" role="status" aria-label="Setting up the endpoint">
-        {stuck ? (
-          <p className="text-danger">{state.state === "failed" ? state.error : `${machine.name} didn't connect within 3 minutes.`}</p>
-        ) : (
-          <p className="flex items-center gap-2">
-            <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-accent motion-reduce:animate-none" aria-hidden />
-            <span className="shimmer">Setting up {profile.name}…</span>
-          </p>
-        )}
+      <div className="space-y-2.5 rounded-lg border border-line bg-panel-2 px-3 py-2.5" role="status" aria-label="Setting up the endpoint">
+        <Steps
+          steps={[
+            { label: `Rent ${machine.name}`, state: "done" },
+            { label: state.state === "timeout" ? `${machine.name} didn't connect within 3 minutes` : `Wait for ${machine.name} to connect`, state: waiting ? "now" : state.state === "timeout" ? "failed" : "done" },
+            { label: `Setting up ${profile.name}…`, state: waiting ? "next" : state.state === "failed" ? "failed" : stuck ? "next" : "now" },
+          ]}
+        />
         <p className="text-[11.5px] text-subtle">
-          {stuck
-            ? `Apply ${profile.name} from ${machine.name}'s settings once it's up.`
-            : state.state === "waiting"
-              ? `Waiting for ${machine.name} to connect (up to 3 minutes), then the endpoint is set on it.`
-              : `Sealing the key to ${machine.name} and setting ${profile.name}.`}
+          {state.state === "failed"
+            ? state.error
+            : stuck
+              ? `Apply ${profile.name} from ${machine.name}'s settings once it's up.`
+              : waiting
+                ? `It's on the canvas already. Up to 3 minutes; then ${profile.name} is set on it, its key sealed to it here.`
+                : `Sealing the key to ${machine.name} and setting ${profile.name}.`}
         </p>
       </div>
       {stuck && (
@@ -348,64 +355,55 @@ function Applying({ pending: { machine, profile, state }, onDone }: { pending: {
 }
 
 /**
- * What the chosen size's hour is made of, under the sizes: the provider's cost and roll's markup
- * (or just the price, where there's no markup: roll's own machines), and what it costs asleep. The
- * number on the button is the one people check this against.
+ * What the chosen size is charged, under the sizes: an hour running, and an hour asleep (only its
+ * disk). One price each, never what it's made of. The number on the button is the one people
+ * check this against.
  */
-export function PriceNote({ price, backend }: { price: SandboxPrice; backend: string | null }) {
-  const parts = breakdown(price);
+export function PriceNote({ price, tier }: { price: SandboxPrice; tier?: SandboxOffer["tier"] }) {
   const mono = "font-mono text-muted";
-  const asleep =
-    price.stopped.price_usd > 0 ? (
-      <>
-        Asleep, <span className={mono}>{formatRate(price.stopped.price_usd)}</span> an hour for its disk.
-      </>
-    ) : (
-      "Asleep, nothing."
+  const asleep = formatAsleep(price);
+  // A VM says what that buys, under its price.
+  const vm = tier === "vm" && <span className="mt-0.5 block">{tierNote(tier)}.</span>;
+  if (price.running.price_usd <= 0)
+    return (
+      <p className="text-[11.5px] text-subtle">
+        Free: this server doesn&apos;t charge for its sandboxes.{vm}
+      </p>
     );
   return (
-    <p className="text-[11.5px] text-subtle" aria-label="Price breakdown">
-      {price.running.price_usd <= 0 ? (
-        "Free: this server doesn't charge for its sandboxes."
-      ) : parts ? (
+    <p className="text-[11.5px] leading-relaxed text-subtle" aria-label="Price">
+      <span className={mono}>{formatRate(price.running.price_usd)}</span> an hour while it runs. It sleeps when its agents are idle:{" "}
+      {asleep ? (
         <>
-          <span className={mono}>{formatRate(price.running.price_usd)}</span> an hour: {providerOf(backend)} <span className={mono}>{parts.cost}</span> plus roll&apos;s{" "}
-          {price.markup_percent}% (<span className={mono}>{parts.markup}</span>). {asleep}
+          then <span className={mono}>{formatRate(price.stopped.price_usd)}</span> an hour for its disk.
         </>
       ) : (
-        <>
-          <span className={mono}>{formatRate(price.running.price_usd)}</span> an hour, {providerOf(backend)} list price. {asleep}
-        </>
+        "then nothing."
       )}
+      {vm}
     </p>
   );
 }
 
+/** One size, on one line: its name (VM marked), what it has, and its price running. */
 export function SizeOption({ size, checked, onChange }: { size: SandboxOffer; checked: boolean; onChange: () => void }) {
   return (
     <label
-      className={`flex min-w-0 cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-2 text-[12.5px] transition-colors duration-150 has-focus-visible:outline-2 has-focus-visible:outline-accent/70 ${checked ? "border-accent/45 bg-accent/[0.06]" : "border-line hover:border-line-2 hover:bg-fg/[0.03]"}`}
+      title={size.tier === "vm" ? tierNote(size.tier) : undefined}
+      className={`flex min-w-0 cursor-pointer items-center gap-2.5 rounded-lg border px-2.5 py-2 text-[12.5px] transition-colors duration-150 has-focus-visible:outline-2 has-focus-visible:outline-accent/70 ${checked ? "border-accent/45 bg-accent/[0.06]" : "border-line hover:border-line-2 hover:bg-fg/[0.03]"}`}
     >
       <input type="radio" name="sandbox-size" checked={checked} onChange={onChange} className="sr-only" />
       <span aria-hidden className={`grid size-3.5 shrink-0 place-items-center rounded-full border transition-colors duration-150 ${checked ? "border-accent bg-accent" : "border-line-3"}`}>
         <span className={`size-1.5 rounded-full bg-white transition-transform duration-150 ${checked ? "scale-100" : "scale-0"}`} />
       </span>
-      {/* The name, and the whole spec under it: one line cut the disk off ("20 GB di…"). */}
-      <span className="min-w-0 flex-1">
-        <span className="block font-[510]">{size.name}</span>
-        <span className="block font-mono text-[11px] text-subtle">
+      <span className="min-w-0 flex-1 leading-tight">
+        <span className="block truncate font-[510]">{size.name}</span>
+        <span className="block truncate font-mono text-[11px] text-subtle">
           {size.cpu} vCPU · {size.memory_gb} GB · {size.disk_gb} GB disk
         </span>
-        {size.tier === "vm" && <span className="block text-[11px] text-subtle">{tierNote(size.tier)}</span>}
       </span>
-      <span className="shrink-0 text-right">
-        <span className="block font-mono text-[11.5px]">{formatHourly(size.hourly)}</span>
-        {size.hourly.running.price_usd > 0 && size.hourly.markup_percent > 0 && (
-          <span className="block font-mono text-[10.5px] text-subtle">
-            {formatRate(size.hourly.running.cost_usd)} + {size.hourly.markup_percent}%
-          </span>
-        )}
-      </span>
+      {size.tier === "vm" && <span className="shrink-0 rounded border border-line-2 px-1 font-mono text-[10px] text-muted">VM</span>}
+      <span className="shrink-0 font-mono text-[11.5px]">{formatHourly(size.hourly)}</span>
     </label>
   );
 }

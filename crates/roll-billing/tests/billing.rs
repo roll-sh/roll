@@ -1003,7 +1003,7 @@ async fn checkout_and_portal() {
     );
     assert_eq!(
         w.stripe.calls.lock().unwrap().last().map(String::as_str),
-        Some("portal cus_1 https://roll.test/app/orgs/acme/billing"),
+        Some("portal cus_1 https://roll.test/dashboard/orgs/acme/billing"),
         "the customer is made once"
     );
     let (s, _) = w

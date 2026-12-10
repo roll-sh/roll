@@ -42,7 +42,7 @@ import { useAgentsConnection, useDemoParam } from "./use-connection";
 export function AgentsControl({ pill = true }: { pill?: boolean } = {}) {
   const demo = useDemoParam();
   const conn = useAgentsConnection({ demo });
-  // The page's own surface (`/app/agents`) may show another owner: follow it.
+  // The page's own surface (`/dashboard/agents`) may show another owner: follow it.
   const active = useSyncExternalStore(activeClient.subscribe, activeClient.get, () => null);
   const client = active ?? conn.client;
 

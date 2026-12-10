@@ -9,6 +9,7 @@ import {
   formatUsd,
   maskUri,
   type Branch,
+  type BranchHistory,
   type Endpoint,
   type Health,
   type Project,
@@ -16,7 +17,8 @@ import {
   type Usage,
 } from "@/lib/roll-api";
 import { AppShell } from "./app-shell";
-import { ago, btn, Connecting, input, Offline, pressable, primary, useCopy } from "./ui";
+import { ago, btn, Confirm, Connecting, input, Offline, pressable, primary, useCopy } from "./ui";
+import { formatTime, fromLocalInput, toLocalInput } from "./redis/shared";
 import { useMarkActions } from "./mark-state";
 import { confirmAction } from "@/components/confirm-dialog";
 
@@ -48,7 +50,7 @@ export function Databases() {
   const [projectId, setProjectIdState] = useState<string | null>(linked ?? null);
   const setProjectId = (id: string | null) => {
     setProjectIdState(id);
-    void navigate({ href: id ? `/app/databases?project=${encodeURIComponent(id)}` : "/app/databases", replace: true, resetScroll: false });
+    void navigate({ href: id ? `/dashboard/databases?project=${encodeURIComponent(id)}` : "/dashboard/databases", replace: true, resetScroll: false });
   };
   const [branchId, setBranchId] = useState<string | null>(null);
   const [usage, setUsage] = useState<Usage | null>(null);
@@ -98,6 +100,7 @@ export function Databases() {
   }, [pid]);
 
   /** Run a control-plane action with the logo reflecting progress. */
+  const [deleting, setDeleting] = useState(false);
   const run = async (key: string, fn: () => Promise<unknown>) => {
     setBusy(key);
     setError(null);
@@ -212,20 +215,29 @@ export function Databases() {
               <span className="font-mono">
                 {project.id} · postgres {project.pg_version} · {project.region}
               </span>
-              <button
-                className="inline-flex min-h-6 items-center gap-1.5 hover:text-danger"
-                onClick={async () => {
-                  if ((await confirmAction(`Delete ${project.name} and all of its branches? This can't be undone.`))) {
-                    run("delete-project", async () => {
-                      await api.deleteProject(project.id);
-                      setProjectId(null);
-                    });
-                  }
-                }}
-              >
+              <button className="inline-flex min-h-6 items-center gap-1.5 hover:text-danger" onClick={() => setDeleting(true)}>
                 <Trash2 className="size-3.5" /> Delete database
               </button>
             </div>
+            {deleting && (
+              <div className="mt-3">
+                <Confirm
+                  word={project.name}
+                  action="Delete database"
+                  busy={busy === "delete-project"}
+                  onCancel={() => setDeleting(false)}
+                  onConfirm={() =>
+                    void run("delete-project", async () => {
+                      await api.deleteProject(project.id);
+                      setDeleting(false);
+                      setProjectId(null);
+                    })
+                  }
+                >
+                  Delete <span className="text-fg">{project.name}</span> and all {project.branches.length === 1 ? "of its data" : `${project.branches.length} of its branches`}? This can&apos;t be undone.
+                </Confirm>
+              </div>
+            )}
           </>
         )
       )}
@@ -616,12 +628,14 @@ function BranchSettings({
         </div>
       )}
 
+      <BranchRewind project={project} branch={branch} busy={busy} run={run} />
+
       {branch.parent_id && (
         <div className="mt-auto border-t border-line px-5 py-3">
           <button
             disabled={busy !== null}
             onClick={async () => {
-              if ((await confirmAction(`Delete branch ${branch.name}?`))) run("delete-branch", () => api.deleteBranch(project.id, branch.id));
+              if (await confirmAction(`Delete branch ${branch.name}? Its data goes with it.`)) void run("delete-branch", () => api.deleteBranch(project.id, branch.id));
             }}
             className="inline-flex min-h-6 items-center gap-1.5 text-[12px] text-subtle hover:text-danger"
           >
@@ -630,6 +644,108 @@ function BranchSettings({
         </div>
       )}
     </section>
+  );
+}
+
+/** Rows a result shows: past this, it says how many there are. */
+const SHOWN_ROWS = 200;
+
+/**
+ * A branch back to a moment, or to its parent as it is now (Neon's Restore and Reset from parent),
+ * both in place: the same endpoint and connection string. A restore keeps what the branch held as a
+ * branch of its own; both ask for the branch's name.
+ */
+function BranchRewind({ project, branch, busy, run }: { project: Project; branch: Branch; busy: string | null; run: (key: string, fn: () => Promise<unknown>) => Promise<void> }) {
+  const [history, setHistory] = useState<BranchHistory | null>(null);
+  const [at, setAt] = useState<number | null>(null);
+  const [confirming, setConfirming] = useState<"restore" | "reset" | null>(null);
+  const [kept, setKept] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    api.history(project.id, branch.id).then(
+      (h) => {
+        if (!live) return;
+        setHistory(h);
+        if (h.start != null && h.end != null) setAt(Math.max(h.start, h.end - 900));
+      },
+      () => live && setHistory(null),
+    );
+    return () => {
+      live = false;
+    };
+  }, [project.id, branch.id]);
+  const parent = project.branches.find((b) => b.id === branch.parent_id);
+  const reach = history?.start != null && history.end != null ? { start: history.start, end: history.end } : null;
+  if (!reach && !parent) return null;
+  const valid = reach && at != null && at >= reach.start && at <= reach.end;
+  return (
+    <div className="space-y-3 border-t border-line px-5 py-4">
+      <p className="text-[12px] text-subtle">Restore</p>
+      {reach ? (
+        <div className="space-y-2">
+          <input
+            type="datetime-local"
+            step={1}
+            aria-label="Restore to"
+            value={at != null ? toLocalInput(at) : ""}
+            min={toLocalInput(reach.start)}
+            max={toLocalInput(reach.end)}
+            onChange={(e) => setAt(fromLocalInput(e.target.value))}
+            className={`${input} w-full font-mono text-[12px]`}
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] text-subtle">
+              {formatTime(reach.start)} → {formatTime(reach.end)}
+            </span>
+            <button disabled={!valid || busy !== null} onClick={() => setConfirming("restore")} className={btn}>
+              Review restore
+            </button>
+          </div>
+        </div>
+      ) : (
+        <p className="text-[11px] text-subtle">Nothing to restore to yet: its history starts with its first writes.</p>
+      )}
+      {parent && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] text-subtle">
+            Or back to <span className="font-mono">{parent.name}</span> as it is now.
+          </span>
+          <button disabled={busy !== null} onClick={() => setConfirming("reset")} className={btn}>
+            Reset from parent
+          </button>
+        </div>
+      )}
+      {confirming && (
+        <Confirm
+          word={branch.name}
+          action={confirming === "restore" ? "Restore" : "Reset"}
+          busy={busy === "restore" || busy === "reset"}
+          onCancel={() => setConfirming(null)}
+          onConfirm={() =>
+            void run(confirming, async () => {
+              if (confirming === "restore" && at != null) setKept((await api.restore(project.id, branch.id, at)).backup_branch.name);
+              else await api.reset(project.id, branch.id);
+              setConfirming(null);
+            })
+          }
+        >
+          {confirming === "restore" ? (
+            <>
+              Restore <span className="font-mono text-fg">{branch.name}</span> to <span className="font-mono text-fg">{at != null ? formatTime(at) : ""}</span>? Every write after it is replaced; what the branch holds now is kept as a branch of its own. Connections are dropped and reconnect.
+            </>
+          ) : (
+            <>
+              Reset <span className="font-mono text-fg">{branch.name}</span> to <span className="font-mono text-fg">{parent?.name}</span> as it is now? Everything written on it since it branched is gone. Connections are dropped and reconnect.
+            </>
+          )}
+        </Confirm>
+      )}
+      {kept && (
+        <p className="rise text-[11px] text-muted">
+          Restored. What it held is the branch <span className="font-mono text-fg">{kept}</span>.
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -734,10 +850,10 @@ function SqlConsole({ branch }: { branch: Branch }) {
                     </tr>
                   </thead>
                   <tbody>
-                    {last.rows.slice(0, 200).map((r, i) => (
+                    {last.rows.slice(0, SHOWN_ROWS).map((r, i) => (
                       <tr key={i} className="border-b border-line last:border-0">
                         {r.map((v, j) => (
-                          <td key={j} className="max-w-xs truncate px-5 py-1.5">
+                          <td key={j} title={v ?? undefined} className="max-w-xs truncate px-5 py-1.5">
                             {v ?? <span className="text-subtle">null</span>}
                           </td>
                         ))}
@@ -747,6 +863,12 @@ function SqlConsole({ branch }: { branch: Branch }) {
                 </table>
               </div>
             ) : null}
+            {last && last.rows.length > SHOWN_ROWS && (
+              <p className="border-t border-line px-5 py-2 text-[11px] text-muted">
+                Showing the first {SHOWN_ROWS} of {last.rows.length.toLocaleString()} rows: add a <span className="font-mono">limit</span> or a <span className="font-mono">where</span> to see others.
+              </p>
+            )}
+            {out.results.filter((r) => r.columns.length > 0).length > 1 && <p className="border-t border-line px-5 py-2 text-[11px] text-subtle">The last statement's rows; the others' counts below.</p>}
             <p className="px-5 py-2 text-[11px] text-subtle">
               {out.results.map((r) => `${r.affected} row${r.affected === 1 ? "" : "s"}`).join(" · ") || "ok"} ·{" "}
               {out.took_ms} ms
