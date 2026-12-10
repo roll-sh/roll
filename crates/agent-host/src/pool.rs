@@ -14,6 +14,8 @@
 //! - **Sign-ins** stay in the proxy's directory (`<home>/pool/auths`, 0700). Nothing here reads
 //!   them.
 
+pub mod front;
+
 use agent_proto::{PoolAccountSettings, PoolAccountState, PoolHealth, PoolSettings, PoolStrategy, PoolWindow, pool_limits};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};

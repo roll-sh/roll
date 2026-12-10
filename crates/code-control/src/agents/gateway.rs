@@ -7,7 +7,10 @@
 //!   `hello`), and passes the box on unchanged in the member's `endpoint.set` (id `roll-gateway`,
 //!   kind `gateway`), which the member's daemon opens as an ordinary endpoint key. Only ciphertext
 //!   crosses the relay, in memory, while forwarding; the plan records the client's id or why
-//!   joining failed.
+//!   joining failed. A member that can't reach the host's network (a sandbox roll hosts, or any
+//!   machine when the gateway runs on a sandbox) first gets a forwarded port (`forward.listen`,
+//!   target `gateway`; `tunnel.rs` splices its streams to the host's loopback listener) and its
+//!   endpoint is set at that port (`GatewayMember.relay`).
 //! - **Leave** (`DELETE …/gateway/members/{machine}`): `endpoint.remove` on the member (best effort:
 //!   it may be gone) and the client revoked on the host (that has to work, or the member stays
 //!   with the error, for the owner to try again).
@@ -23,7 +26,8 @@ use super::store::{self, MachineRow};
 use crate::api::Body;
 use crate::{Caller, Code, Error, Result};
 use agent_proto::{
-    Command, EndpointKind, EndpointSpec, ErrorCode, GatewayJoin, GatewayMember, GatewayPlan, KeyChange, MachineId, ProviderId, Reply, gateway_limits,
+    Command, EndpointKind, EndpointSpec, ErrorCode, GatewayJoin, GatewayMember, GatewayPlan, KeyChange, MachineId, ProviderId, Reply, TunnelTarget, gateway_limits,
+    tunnel_limits,
 };
 use axum::extract::{Path, State};
 use axum::Json;
@@ -116,6 +120,7 @@ pub(super) async fn delete_plan(State(code): State<Arc<Code>>, caller: Caller, P
         c.execute("DELETE FROM agent_gateway_plans WHERE owner_id = ?", [&o.id])?;
         Ok(())
     })?;
+    code.agents.tunnels.close_owner(&code, &o.id, TunnelTarget::Gateway, None, "the gateway was removed");
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -132,21 +137,26 @@ pub(super) async fn join(State(code): State<Arc<Code>>, caller: Caller, Path(own
 pub(crate) async fn join_machine(code: &Code, owner_id: &str, member: &MachineRow, url: Option<String>, providers: Vec<ProviderId>, by: &str) -> Result<GatewayPlan> {
     let db = code.db.sql();
     let p = plan(db, owner_id)?.ok_or_else(no_plan)?;
-    // A gateway's URLs are the owner's network (Tailscale, a LAN, Docker's bridge): a sandbox roll
-    // hosts elsewhere can't reach them (docs/code/gateway.md, "Sandboxes").
-    if member.sandbox.as_ref().is_some_and(|s| !s.local) {
-        return Err(Error::Conflict(format!("{} is a sandbox hosted by roll: it can't reach your computers, so it can't use the gateway; give it its own keys or login", member.name)));
-    }
     let host = match store::machine(db, &p.host.0)? {
         Some(h) if h.owner_id == owner_id && !h.revoked => h,
         _ => return Err(Error::Conflict("the gateway's host is gone: set the gateway up on another machine".into())),
     };
-    let url = match url.map(|u| u.trim().trim_end_matches('/').to_string()) {
-        None => p.urls.first().map(|u| u.url.clone()).ok_or_else(|| Error::Invalid("the gateway has no URL for machines to reach it by: add one".into()))?,
-        Some(u) if p.urls.iter().any(|known| known.url == u) => u,
-        // The host reaches itself on loopback.
-        Some(u) if member.id == host.id && is_loopback_url(&u) => u,
-        Some(u) => return Err(Error::Invalid(format!("{u} isn't one of the gateway's URLs"))),
+    let url = url.map(|u| u.trim().trim_end_matches('/').to_string());
+    // A gateway's URLs are the owner's network (Tailscale, a LAN, Docker's bridge). A sandbox roll
+    // hosts can't reach them, and nothing reaches a sandbox's own network: those go through a
+    // port roll's relay forwards to the host's loopback listener ("Reachability").
+    let relay = member.id != host.id && (must_relay(member, &host) || (url.is_none() && p.urls.is_empty()));
+    let url = if relay {
+        String::new()
+    } else {
+        match url {
+            None if member.id == host.id => p.urls.first().map_or_else(|| loopback_url(&host), |u| u.url.clone()),
+            None => p.urls.first().map(|u| u.url.clone()).ok_or_else(|| Error::Invalid("the gateway has no URL for machines to reach it by: add one".into()))?,
+            Some(u) if p.urls.iter().any(|known| known.url == u) => u,
+            // The host reaches itself on loopback.
+            Some(u) if member.id == host.id && is_loopback_url(&u) => u,
+            Some(u) => return Err(Error::Invalid(format!("{u} isn't one of the gateway's URLs"))),
+        }
     };
     let Some(seal_key) = member.info.as_ref().and_then(|i| i.seal_key.clone()) else {
         return Err(Error::Conflict(format!("{} hasn't connected with a roll that seals keys yet: update roll there and start it", member.name)));
@@ -160,6 +170,22 @@ pub(crate) async fn join_machine(code: &Code, owner_id: &str, member: &MachineRo
         return Err(Error::Conflict(format!("{} has no providers to use the gateway yet", member.name)));
     }
     let suffix = super::api::random_hex(6);
+    let earlier = p.member(&MachineId(member.id.clone())).cloned();
+    // 1. Through the relay: the member's forwarded port first, its endpoint at that port.
+    let url = if relay {
+        let forward = Command::ForwardListen { forward: tunnel_limits::GATEWAY_FORWARD.into(), target: TunnelTarget::Gateway, endpoint: Some(gateway_limits::ENDPOINT_ID.into()) };
+        match code.machine_command(member, format!("gw-fwd-{}-{suffix}", member.id), by.to_string(), forward, None).await {
+            Reply::Forward(f) => f.url(),
+            Reply::Error(e) if e.code == ErrorCode::Invalid => {
+                let why = Reply::Error(agent_proto::ReplyError { code: ErrorCode::Conflict, message: format!("it can't reach the gateway through roll yet ({}): update roll there", e.message) });
+                return Err(record_failure(code, owner_id, &member.id, "", &providers, &member.name, why));
+            }
+            other => return Err(record_failure(code, owner_id, &member.id, "", &providers, &member.name, other)),
+        }
+    } else {
+        url
+    };
+    // 2. Its client key, sealed by the host straight to it.
     let issued = code
         .machine_command(
             &host,
@@ -171,8 +197,27 @@ pub(crate) async fn join_machine(code: &Code, owner_id: &str, member: &MachineRo
         .await;
     let issued = match issued {
         Reply::GatewayClient(i) => i,
-        other => return Err(record_failure(code, owner_id, &member.id, &url, &providers, "the gateway's host", other)),
+        other => {
+            if relay && earlier.is_none() {
+                close_forward(code, member, by, &suffix).await;
+            }
+            return Err(record_failure(code, owner_id, &member.id, &url, &providers, "the gateway's host", other));
+        }
     };
+    // Its streams are let through from now: the endpoint checks the gateway's models as it's set.
+    if relay {
+        let pending = GatewayMember {
+            machine: MachineId(member.id.clone()),
+            url: url.clone(),
+            relay,
+            providers: providers.clone(),
+            client: Some(issued.client.id.clone()),
+            joined_at: now(),
+            error: None,
+        };
+        update_member(code, owner_id, pending)?;
+    }
+    // 3. The endpoint.
     let spec = EndpointSpec {
         id: gateway_limits::ENDPOINT_ID.into(),
         name: format!("roll gateway on {}", host.name),
@@ -191,10 +236,51 @@ pub(crate) async fn join_machine(code: &Code, owner_id: &str, member: &MachineRo
         // Nobody holds the key: take it back.
         let revoke = Command::GatewayClientRevoke { client: issued.client.id.clone() };
         let _ = code.machine_command(&host, format!("gw-unissue-{}-{suffix}", member.id), by.to_string(), revoke, None).await;
+        if relay {
+            // The client just revoked is nobody's: back to what it had before.
+            restore_member(code, owner_id, &member.id, earlier.clone())?;
+            if earlier.is_none() {
+                close_forward(code, member, by, &suffix).await;
+            }
+        }
         return Err(record_failure(code, owner_id, &member.id, &url, &providers, &member.name, set));
     }
-    let entry = GatewayMember { machine: MachineId(member.id.clone()), url, providers, client: Some(issued.client.id), joined_at: now(), error: None };
+    let entry = GatewayMember { machine: MachineId(member.id.clone()), url, relay, providers, client: Some(issued.client.id), joined_at: now(), error: None };
     update_member(code, owner_id, entry)
+}
+
+/// Whether `member` reaches `host`'s gateway only through roll's relay: it's a sandbox roll hosts
+/// (no route to the owner's network), or the gateway runs on a sandbox (nothing reaches a
+/// sandbox's network: sandboxes share none).
+fn must_relay(member: &MachineRow, host: &MachineRow) -> bool {
+    member.sandbox.as_ref().is_some_and(|s| !s.local) || host.sandbox.is_some()
+}
+
+/// The host's own loopback URL, at its gateway's port.
+fn loopback_url(host: &MachineRow) -> String {
+    let port = host.info.as_ref().and_then(|i| i.settings.as_ref()).and_then(|s| s.gateway.as_ref()).map_or(8790, |g| g.settings.port);
+    format!("http://{}:{port}", std::net::Ipv4Addr::LOCALHOST)
+}
+
+/// Stops the member's forwarded port (best effort: a machine that's away keeps listening, and its
+/// streams are refused at the relay once it isn't a member).
+async fn close_forward(code: &Code, member: &MachineRow, by: &str, suffix: &str) {
+    let close = Command::ForwardClose { forward: tunnel_limits::GATEWAY_FORWARD.into() };
+    match code.machine_command(member, format!("gw-unfwd-{}-{suffix}", member.id), by.to_string(), close, None).await {
+        Reply::Ok => {}
+        other => tracing::info!(machine = %member.id, reply = ?other, "a machine leaving the gateway didn't close its forwarded port"),
+    }
+}
+
+/// Puts the plan's member for `machine` back as it was (`None`: none).
+fn restore_member(code: &Code, owner_id: &str, machine: &str, earlier: Option<GatewayMember>) -> Result<()> {
+    code.db.sql().write(|c| -> Result<()> {
+        let Some(mut p) = plan_on(c, owner_id)? else { return Ok(()) };
+        p.members.retain(|m| m.machine.0 != machine);
+        p.members.extend(earlier.clone());
+        p.updated_at = now();
+        save_on(c, owner_id, &p)
+    })
 }
 
 /// Keeps `entry` as the plan's member for its machine (replacing an earlier one).
@@ -225,6 +311,7 @@ fn record_failure(code: &Code, owner_id: &str, machine: &str, url: &str, provide
     let entry = GatewayMember {
         machine: MachineId(machine.to_string()),
         url: earlier.as_ref().map_or_else(|| url.to_string(), |e| e.url.clone()),
+        relay: earlier.as_ref().is_some_and(|e| e.relay),
         providers: earlier.as_ref().map_or_else(|| providers.to_vec(), |e| e.providers.clone()),
         client: earlier.as_ref().and_then(|e| e.client.clone()),
         joined_at: earlier.as_ref().map_or(0, |e| e.joined_at),
@@ -258,6 +345,9 @@ pub(super) async fn leave(State(code): State<Arc<Code>>, caller: Caller, Path((o
             Reply::Error(e) if e.code == ErrorCode::NotFound => {}
             other => tracing::info!(machine = %machine, reply = ?other, "a machine leaving the gateway didn't remove its endpoint"),
         }
+        if entry.relay {
+            close_forward(&code, &m, &by, &suffix).await;
+        }
     }
     // The host revokes its key: that has to happen (a key that still works is a key someone has).
     if let Some(client) = &entry.client
@@ -276,6 +366,8 @@ pub(super) async fn leave(State(code): State<Arc<Code>>, caller: Caller, Path((o
         save_on(c, &o.id, &p)?;
         Ok(p)
     })?;
+    // Its streams through the relay end (a new one is refused: it's no member now).
+    code.agents.tunnels.close_owner(&code, &o.id, TunnelTarget::Gateway, Some(&machine), "the machine left the gateway");
     Ok(Json(saved))
 }
 

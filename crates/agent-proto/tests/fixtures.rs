@@ -568,7 +568,12 @@ fn commands() -> Vec<Command> {
         Command::PoolSigninCancel { state: "st-1".into() },
         Command::PoolAccountSet { account: "claude-ana.json".into(), settings: PoolAccountSettings { enabled: true, priority: 10, weight: 2, cap_percent: 50 } },
         Command::PoolAccountRemove { account: "claude-ana.json".into() },
-        Command::PoolClient { client: "mch_home".into(), seal_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into() },
+        Command::PoolClient { client: "mch_home".into(), seal_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(), endpoint: None },
+        Command::PoolClient { client: "machine:mch_box".into(), seal_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(), endpoint: Some("roll-pool".into()) },
+        Command::ForwardListen { forward: "roll-pool".into(), target: TunnelTarget::Pool, endpoint: Some("roll-pool".into()) },
+        Command::ForwardListen { forward: "roll-pool".into(), target: TunnelTarget::Pool, endpoint: None },
+        Command::ForwardListen { forward: "roll-gateway".into(), target: TunnelTarget::Gateway, endpoint: Some("roll-gateway".into()) },
+        Command::ForwardClose { forward: "roll-pool".into() },
         Command::PoolClientRevoke { client: "mch_home".into() },
         Command::PoolCooldownReset {},
         Command::PoolRemove {},
@@ -648,6 +653,8 @@ fn covered_command(c: &Command) {
         | Command::PoolClientRevoke { .. }
         | Command::PoolCooldownReset {}
         | Command::PoolRemove {}
+        | Command::ForwardListen { .. }
+        | Command::ForwardClose { .. }
         | Command::RegistryInstall { .. }
         | Command::RegistryRemove { .. }
         | Command::RegistryList {}
@@ -834,6 +841,7 @@ fn replies() -> Vec<Reply> {
             error: None,
         }),
         Reply::Registry(RegistryList { agents: vec![], fetched_at: 0, error: Some("couldn't fetch the ACP registry: timed out".into()) }),
+        Reply::Forward(ForwardInfo { forward: "roll-pool".into(), target: TunnelTarget::Pool, port: 41873, endpoint: Some("roll-pool".into()) }),
         Reply::Error(ReplyError { code: ErrorCode::MachineOffline, message: "the machine isn't connected".into() }),
     ]
 }
@@ -862,6 +870,7 @@ fn covered_reply(r: &Reply) {
         | Reply::PoolSignin(_)
         | Reply::PoolSigninStatus(_)
         | Reply::PoolClient(_)
+        | Reply::Forward(_)
         | Reply::Registry(_)
         | Reply::Error(_) => {}
     }
@@ -1101,6 +1110,7 @@ fn info() -> MachineInfo {
             }]),
         })),
         seal_key: Some("hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo".into()),
+        pool: Some("v8.1.4".into()),
     }
 }
 
@@ -1202,14 +1212,32 @@ fn gateway_plans() -> Vec<GatewayPlan> {
             GatewayUrl { label: "Docker sandboxes".into(), url: "http://172.30.0.1:8790".into() },
         ],
         members: vec![
-            GatewayMember { machine: mch(), url: "http://ai-server.tail1234.ts.net:8790".into(), providers: vec![], client: Some("gwc_5f1d2c3b4a596877".into()), joined_at: T, error: None },
+            GatewayMember {
+                machine: mch(),
+                url: "http://ai-server.tail1234.ts.net:8790".into(),
+                relay: false,
+                providers: vec![],
+                client: Some("gwc_5f1d2c3b4a596877".into()),
+                joined_at: T,
+                error: None,
+            },
             GatewayMember {
                 machine: MachineId::from_suffix("00000000000000bb"),
                 url: "http://172.30.0.1:8790".into(),
+                relay: false,
                 providers: vec![ProviderId::claude()],
                 client: None,
                 joined_at: T,
                 error: Some("the machine isn't connected".into()),
+            },
+            GatewayMember {
+                machine: MachineId::from_suffix("00000000000000cc"),
+                url: "http://127.0.0.1:41875".into(),
+                relay: true,
+                providers: vec![ProviderId::claude(), ProviderId::codex()],
+                client: Some("gwc_0a1b2c3d4e5f6071".into()),
+                joined_at: T,
+                error: None,
             },
         ],
         new_sandboxes: true,
@@ -1484,8 +1512,8 @@ fn every_variant_of_every_tagged_enum_is_sampled() {
     let tags = |v: serde_json::Value, key: &str| -> std::collections::BTreeSet<String> {
         v.as_array().unwrap().iter().map(|x| x[key].as_str().unwrap().to_string()).collect()
     };
-    assert_eq!(tags(serde_json::to_value(commands()).unwrap(), "type").len(), 71, "commands");
-    assert_eq!(tags(serde_json::to_value(replies()).unwrap(), "type").len(), 24, "replies");
+    assert_eq!(tags(serde_json::to_value(commands()).unwrap(), "type").len(), 73, "commands");
+    assert_eq!(tags(serde_json::to_value(replies()).unwrap(), "type").len(), 25, "replies");
     assert_eq!(tags(serde_json::to_value(entities()).unwrap(), "kind").len(), 8, "entities");
     let bodies: std::collections::BTreeSet<String> = entities()
         .iter()

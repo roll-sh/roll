@@ -544,6 +544,85 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
   return out;
 }
 
+/**
+ * Where a machine's connections leave it (its port on the right edge): lower than the header's
+ * middle, where its edge to its projects leaves (`ANCHOR`), so the two never start as one line.
+ */
+export const PORT_Y = (h: number) => Math.max(h / 2, 52);
+
+/**
+ * A connection's curve (world px, a cubic Bézier's four points): out of the machine's port on its
+ * right side, into the access card's left side at its header's middle.
+ */
+export function linkCurve(a: Point, sa: Size, b: Point, sb: Size): [Point, Point, Point, Point] {
+  const p0 = { x: a.x + sa.w, y: a.y + PORT_Y(sa.h) };
+  const p3 = { x: b.x, y: b.y + ANCHOR(sb.h) };
+  const d = Math.max(48, Math.abs(p3.x - p0.x) / 2);
+  return [p0, { x: p0.x + d, y: p0.y }, { x: p3.x - d, y: p3.y }, p3];
+}
+
+/** The point `t` (0–1) along a cubic Bézier. */
+export function bezierAt([p0, p1, p2, p3]: readonly Point[], t: number): Point {
+  const u = 1 - t;
+  const a = u * u * u;
+  const b = 3 * u * u * t;
+  const c = 3 * u * t * t;
+  const d = t * t * t;
+  return { x: a * p0.x + b * p1.x + c * p2.x + d * p3.x, y: a * p0.y + b * p1.y + c * p2.y + d * p3.y };
+}
+
+/** How far `p` is from a Bézier (sampled), and the nearest point on it. */
+export function nearCurve(c: readonly Point[], p: Point, steps = 32): { d: number; at: Point; t: number } {
+  let best = { d: Infinity, at: c[0], t: 0 };
+  let prev = c[0];
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const q = bezierAt(c, t);
+    // The nearest point on the segment prev → q.
+    const dx = q.x - prev.x;
+    const dy = q.y - prev.y;
+    const len = dx * dx + dy * dy || 1;
+    const f = Math.max(0, Math.min(1, ((p.x - prev.x) * dx + (p.y - prev.y) * dy) / len));
+    const at = { x: prev.x + dx * f, y: prev.y + dy * f };
+    const d = Math.hypot(p.x - at.x, p.y - at.y);
+    if (d < best.d) best = { d, at, t: (i - 1 + f) / steps };
+    prev = q;
+  }
+  return best;
+}
+
+/** The gap before the access column: room for the lines' labels, clear of every card. */
+export const ACCESS_GAP = 168;
+/** Between two access cards in their column. */
+const ACCESS_STACK = 24;
+
+/**
+ * The access cards (`lib/agents-access.ts`) in a column of their own right of everything laid out
+ * (so they never overlap a thread or a project), each as near as the column lets it to the middle
+ * of the machines that connect to it (`near`: their keys), the rest after them in their order.
+ * Adds to `positions`.
+ */
+export function placeAccess(positions: Map<string, Point>, size: (key: string) => Size, cards: readonly string[], near: (card: string) => readonly string[]): void {
+  if (!cards.length) return;
+  const r = bounds(positions, size);
+  const x = r ? r.x + r.w + ACCESS_GAP : 0;
+  const top = r?.y ?? 0;
+  const wish = (card: string) => {
+    const ys = near(card).flatMap((k) => {
+      const p = positions.get(k);
+      return p ? [p.y + PORT_Y(size(k).h)] : [];
+    });
+    return ys.length ? ys.reduce((a, b) => a + b, 0) / ys.length - ANCHOR(size(card).h) : Infinity;
+  };
+  const order = cards.map((k, i) => ({ k, i, y: wish(k) })).sort((a, b) => a.y - b.y || a.i - b.i);
+  let y = top;
+  for (const { k, y: want } of order) {
+    const at = Math.max(y, Number.isFinite(want) ? want : y);
+    positions.set(k, { x, y: at });
+    y = at + size(k).h + ACCESS_STACK;
+  }
+}
+
 /** The screen a layout is planned and fitted for (px): the canvas above the prompt bar. */
 export interface Room {
   w: number;

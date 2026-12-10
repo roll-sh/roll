@@ -5,7 +5,8 @@ import { ConversationView } from "@/components/bots/comments";
 import { DelegateField } from "@/components/bots/delegate-field";
 import { GoalStrip, useGoal } from "@/components/bots/goal-strip";
 import { useConversation } from "@/components/bots/use-conversation";
-import { Markdown } from "@/components/code/markdown";
+import { EditableBody, EditableTitle, LabelsField, OpenClose, PriorityField } from "@/components/code/edit-in-place";
+import { codeApi } from "@/lib/code-api";
 import { goalHref } from "@/lib/bot-goal";
 import { SourceBadge } from "@/components/code/shared";
 import { Link } from "@/components/link";
@@ -62,12 +63,20 @@ function IssuePage() {
   // A lead's goal: its strip above the comments, and the lead's comment links to the team view.
   const goal = useGoal(w.id, signedIn && conv.state.status === "ready");
   const { label, icon: Icon } = STATE[w.state];
+  // Its writers change it where it's shown (GitHub's, Linear's), then the page reads it again.
+  const update = async (patch: Parameters<typeof codeApi.updateWork>[1]) => {
+    await codeApi.updateWork(w.id, patch);
+    await router.invalidate();
+  };
+  const open = w.state !== "done" && w.state !== "closed";
   return (
     <div className="space-y-8">
       <header>
-        <h1 className="text-[24px] leading-tight font-semibold tracking-[-0.04em] text-balance">
-          {w.title} <span className="font-normal text-subtle">#{w.number}</span>
-        </h1>
+        <EditableTitle value={w.title} canEdit={writer} onSave={(title) => update({ title })}>
+          <h1 className="text-[24px] leading-tight font-semibold tracking-[-0.04em] text-balance">
+            {w.title} <span className="font-normal text-subtle">#{w.number}</span>
+          </h1>
+        </EditableTitle>
         <div className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[13px] text-muted">
           <span className="inline-flex h-6 items-center gap-1.5 rounded-full border border-line-2 px-2.5 text-[12px] text-fg/85">
             <Icon className="size-3.5" />
@@ -78,13 +87,18 @@ function IssuePage() {
             {w.updated_at - w.created_at > 60 && <> · updated {ago(w.updated_at, now)}</>}
           </span>
           {w.source !== "native" && <SourceBadge source={w.source} url={w.github_url} />}
+          {writer && (
+            <span className="ml-auto">
+              <OpenClose open={open} onSet={(o) => update({ state: o ? "open" : "closed" })} />
+            </span>
+          )}
         </div>
       </header>
 
       <div className="grid gap-10 lg:grid-cols-[minmax(0,1fr)_17rem]">
         <div className="min-w-0 space-y-8">
           <section className="rounded-xl border border-line bg-panel px-6 py-5">
-            {w.body.trim() ? <Markdown source={w.body} className="text-[14px]" /> : <p className="text-[13px] text-subtle">No description.</p>}
+            <EditableBody value={w.body} canEdit={writer} onSave={(body) => update({ body })} className="text-[14px]" />
           </section>
           {goal && <GoalStrip goal={goal} viewer={handle} />}
           <ConversationView
@@ -114,20 +128,10 @@ function IssuePage() {
             />
           )}
           <Side title="Labels">
-            {w.labels.length ? (
-              <span className="flex flex-wrap gap-1.5">
-                {w.labels.map((l) => (
-                  <span key={l} className="rounded-full border border-line px-2 py-px text-[12px] text-muted">
-                    {l}
-                  </span>
-                ))}
-              </span>
-            ) : (
-              <span className="text-subtle">None</span>
-            )}
+            <LabelsField labels={w.labels} canEdit={writer} onSave={(labels) => update({ labels })} />
           </Side>
           <Side title="Priority">
-            <span className={`font-mono text-[12.5px] ${w.priority === 0 ? "text-danger" : w.priority === 1 ? "text-fg" : "text-muted"}`}>P{w.priority}</span>
+            <PriorityField priority={w.priority} canEdit={writer} onSave={(priority) => update({ priority })} />
           </Side>
           <Side title="Pull requests">
             {w.linked?.length ? (

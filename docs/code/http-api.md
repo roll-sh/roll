@@ -351,7 +351,7 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           base_change?: {branch, percent, phone_percent: number | null, head?: string | null, load_ms?: number, a11y_added?: number, errors_added?: number, text?: TextDiff, links_added?: number, seo_added?: number, api?: TextDiff /* its API operations against the branch's */, api_breaking?: string[] /* what it breaks inside the operations both keep */, endpoints?: {path, ms, status, main_ms: number | null, slower, shape_changes?: {path, main, now: string | null}[]}[] /* github.endpoints' times against the branch's */} /* how much the page differs from the project's preview of the default branch */,
                           pages?: [{path, errors, percent: number | null, base_percent: number | null}] /* the project's other pages (github.pages): errors while each loaded, its change since the push before, against the default branch */,
                           speed_budget?: {load_ms, bytes} /* the project's github.budget (0: no limit), for roll/speed */,
-                          visual_review?: {state: 'unchanged' | 'changed' | 'accepted' | 'refused' /* refused: by is who, reason why; roll/visual fails */, branch, percent, by: string | null, required, head?, pages?: {path /* '': the first page; 'stories:untaken': the stories below */, percent, by: string | null, failed? /* a flow's checkpoint under review because its flow failed there where main's same steps didn't: "step 4: click #pay: nothing matched" */}[] /* each page that differs, accepted per page */, untaken? /* stories the change touched its preview's run didn't take: under review until accepted as not taken */, flows?: {name, engine? /* 'firefox' | 'webkit' | 'webkit-phone': its replay in that engine (github.flow_browsers; webkit-phone is WebKit at a phone's size), a result of its own; none: Chromium's */, state: 'passed' | 'failed' | 'broken_on_main' | 'stopped' | 'flaky', step?, why?, retried? /* its first try failed on timing and it was replayed once more: "step 3: its 20 s were up" */, steady_on_main? /* flaky here where main never was: how many of main's runs of its steps there are (5 or more), none flaky; said, never held */, kept_from? /* not replayed at this head (nothing its run starts from changed since it passed there): the head whose result it keeps */}[] /* each of the project's flows replayed at its head (docs/previews.md, "A failed flow is its own result"); broken_on_main and flaky (passed on its second try) hold nothing */} /* the roll/visual status (the project's visual_review; required: a visual blocker too) */,
+                          visual_review?: {state: 'unchanged' | 'changed' | 'accepted' | 'refused' /* refused: by is who, reason why; roll/visual fails */, branch, percent, by: string | null, required, head?, pages?: {path /* '': the first page; 'stories:untaken': the stories below */, percent, by: string | null, failed? /* a flow's checkpoint under review because its flow failed there where main's same steps didn't: "step 4: click #pay: nothing matched" */}[] /* each page that differs, accepted per page */, untaken? /* stories the change touched its preview's run didn't take: under review until accepted as not taken */, flows?: {name, engine? /* 'firefox' | 'webkit' | 'webkit-phone': its replay in that engine (github.flow_browsers; webkit-phone is WebKit at a phone's size), a result of its own; none: Chromium's */, state: 'passed' | 'failed' | 'broken_on_main' | 'needs_sign_in' /* stops at a sign-in the same way on main, its service's flows signed out (github.logins): holds nothing */ | 'stopped' | 'flaky', step?, why?, sign_in? /* needs_sign_in: the service */, quarantined? /* [flaky, runs]: in quarantine in its engine, flaky on main lately; it runs and reports, never held */, retried? /* its first try failed on timing and it was replayed once more: "step 3: its 20 s were up" */, steady_on_main? /* flaky here where main never was: how many of main's runs of its steps there are (5 or more), none flaky; said, never held */, kept_from? /* not replayed at this head (nothing its run starts from changed since it passed there): the head whose result it keeps */}[] /* each of the project's flows replayed at its head (docs/previews.md, "A failed flow is its own result"); broken_on_main and flaky (passed on its second try) hold nothing */, engines_missed?: {engine, why: 'copies' | 'broke' | 'out_of_time' | 'nothing_back' | 'own_data'}[] /* the other engines the flows didn't replay in at its head ("Best effort"): said on the comment, never a blocker */} /* the roll/visual status (the project's visual_review; required: a visual blocker too) */,
                           notes?: {path, note, by, crop_url?}[] /* the preview page's open notes, newest first, at most 10; untrusted text; crop_url: a public preview's signed picture of the note's element */, issues?: string[] /* the Linear issues the change names: `ENG-123` in its title, or at the start of its branch's last part (`ada/eng-123-fix`); at most 3 */} /* roll previews (docs/previews.md) */}
 Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, title, body, author,
            state: "open" | "queued" | "landed" | "conflict" | "closed",
@@ -401,7 +401,7 @@ EntryState = "waiting" | "testing" | "bisecting" | "landing" | "ejected" | "land
 A change in the queue has state "queued". Ejected for a conflict: state "conflict" (with `conflict`);
 for failing checks or a blocker: back to "open", with `queue.state` "ejected" and `queue.error`.
 
-GET  /v1/code/repos/{owner}/{repo}/changes?state= → Change[]
+GET  /v1/code/repos/{owner}/{repo}/changes?state=&before=&q=&limit= → Change[]    newest first; state: one or several, comma-separated (`open,queued,conflict`: what's in flight); before: numbered below it (the next page after one ending there); q: the title holds it, any case (at most 200 bytes); limit 1–200 (200); 400 for another state or limit
 POST /v1/code/repos/{owner}/{repo}/changes {title, body?, changeset | (base + message + files), work_item?, author?, draft?} → Change
 GET  /v1/code/repos/{owner}/{repo}/changes/{number} → Change
 GET  /v1/code/changes/{id} → Change (404 when missing)
@@ -740,6 +740,7 @@ POST  /v1/code/threads/{id}/resolve · /unresolve → Thread           writers, 
 POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
+GET   /v1/code/review-requests → [{repo: "owner/name", change, number, title, required, requested_at}]    what waits on the caller's review (GitHub's review-requested:@me): open changes asking the person (an agent token: its agent) about their current head, newest request first, 100 at most, only in repos the caller reads; nobody else waits on anything ([])
 GET   /v1/code/changes/{id}/review-requests → [{reviewer: Reviewer, head, current: bool /* for the change's head */, required,
       requested_at, done_at: number | null}]
 POST  /v1/code/changes/{id}/review-requests {reviewer: "@name" | "agent:name" | "app:name" | "roll", required?} → 201 (the list)
@@ -1355,8 +1356,12 @@ Answered anywhere (here, the agents canvas, the session screen, a chat card), it
 
 An org can pool its members' provider subscriptions for its bots (docs/code/bots.md §6.3). The
 pool is a proxy (CLIProxyAPI) on one of the org's machines, whose `config.toml` names it (`[pool]
-proxy = …`); roll sets it up and manages it only through the daemon's fixed `pool.*` commands.
-Sign-ins live only inside that proxy on that machine: never in roll's database, the relay or a
+proxy = …`), or on one of its sandboxes, whose image carries a pinned release (the sandbox's
+daemon says so in `hello`: `MachineInfo.pool`); roll sets it up and manages it only through the
+daemon's fixed `pool.*` commands. A sandbox's pool listens on loopback only (sandboxes share no
+network): the org's other machines reach it through a port the relay forwards (bots.md §6.3, "the
+relay-forwarded port"), which roll opens on a bot's home for a pool turn and on a machine an admin
+puts on the pool (`…/pool/machines`, once `pool_for` is `bots_and_members`). Sign-ins live only inside that proxy on that host: never in roll's database, the relay or a
 reply. A member adds their own account: the dashboard (or `roll code bot pool add`) opens the
 provider's sign-in, and the address the provider sends them to is sealed in their browser to the
 host's `seal_key` (`roll-pool-signin:<signin id>` as the context) and passed on unopened. Nothing
@@ -1379,20 +1384,26 @@ PoolAccount = {id /* pac_… */, member: string | null /* null: the org's own */
                health: {state: PoolAccountState, windows: {id, used_percent, resets_at: number | null}[],
                         recovery_stage: string | null, checked_at: number | null},
                requests_today: null, created_at}
-Pool        = {state: "creating" | "ready" | "unreachable" | "removing", host: {kind: "machine", id, label}, proxy_version,
-               pool_for: "bots", join_policy: "own_choice" | "org_accounts", strategy: "round_robin" | "fill_first" | "weighted",
+Pool        = {state: "creating" | "ready" | "unreachable" | "removing", host: {kind: "machine" | "sandbox", id /* its machine */, label}, proxy_version,
+               pool_for: "bots" | "bots_and_members" /* also the machines an admin puts on it */, join_policy: "own_choice" | "org_accounts", strategy: "round_robin" | "fill_first" | "weighted",
                when_limited: "hold" | "fallback", fallback_endpoint: string | null, max_live: number | null, monthly_usd: number | null,
                live, live_limit, seal_key /* the host's: seal a sign-in's address to it */, error: string | null,
-               accounts: PoolAccount[] /* an admin sees all; a member their own */, created_by, created_at, updated_at}
+               accounts: PoolAccount[] /* an admin sees all; a member their own */,
+               machines: PoolMachine[] /* an admin's only; [] to others */, created_by, created_at, updated_at}
+PoolMachine = {machine /* mch_… */, name, providers: string[] /* the ones the endpoint serves */, joined_at,
+               error: string | null /* the last join or leave that failed, and why */}
 PoolSignin  = {id /* psi_… */, provider, url /* the provider's sign-in page */, state: "wait" | "ok" | "error", error: string | null,
                account: PoolAccount | null /* once ok */, expires_at /* 5 minutes after it started */}
 
 GET    /v1/code/agents/{owner}/bots/pool → Pool                              member (403 a bot); 404 `no_pool`. Reads the host's status when it's online
-POST   /v1/code/agents/{owner}/bots/pool {host: {kind: "machine", id}} → 201 Pool
-       admin; an org (400 `not_an_org`); one of its machines (400 `not_your_machine`; `{kind: "sandbox"}`: 400 `pool_sandbox`,
-       not built); 409 `pool_exists`. Set up on the host now when it's online, else at the next read or pool turn.
-PATCH  /v1/code/agents/{owner}/bots/pool Partial<{join_policy, strategy, when_limited, fallback_endpoint, max_live, monthly_usd}> → Pool
-       admin; 400 `pool_for` (`bots_and_members`: not built), 400 `no_endpoint` (not one of the org's endpoints, or
+                                                                              (an asleep sandbox host is woken only while the pool isn't ready)
+POST   /v1/code/agents/{owner}/bots/pool {host: {kind: "machine" | "sandbox", id}} → 201 Pool
+       admin; an org (400 `not_an_org`); one of its machines (400 `not_your_machine`) or sandboxes, by `sbx_…` or its
+       machine's id (400 `not_your_sandbox`); a sandbox only once its daemon said it can run the proxy (400 `pool_sandbox`:
+       it hasn't connected yet, or its image has none); 409 `pool_exists`. Set up on the host now when it's online (a
+       sandbox is woken), else at the next read or pool turn.
+PATCH  /v1/code/agents/{owner}/bots/pool Partial<{pool_for, join_policy, strategy, when_limited, fallback_endpoint, max_live, monthly_usd}> → Pool
+       admin; 400 `pool_for` (not one of the two), 409 `machines_on_pool` (back to `bots` while machines are on it), 400 `no_endpoint` (not one of the org's endpoints, or
        `fallback` without one). A new strategy goes to the host first. Held turns look again.
 DELETE /v1/code/agents/{owner}/bots/pool → 204                               admin: the host stops the proxy and deletes every sign-in, then the rows go
        A `Notice` (`notice` on the stream, kept for `…/automations/notices`) goes to the org's and to
@@ -1410,6 +1421,15 @@ PATCH  /v1/code/agents/{owner}/bots/pool/accounts/{id} Partial<{enabled, label, 
        its member sets `label` and `cap_percent`, an admin `priority` and `weight` (403 the other's fields), either `enabled`;
        404 anyone else. Goes to the host first. Turned on: held turns look again.
 DELETE /v1/code/agents/{owner}/bots/pool/accounts/{id} → 204                 its member or an admin (404 others): the host deletes its sign-in
+POST   /v1/code/agents/{owner}/bots/pool/machines {machine, providers?: string[]} → Pool
+       admin; puts one of the org's machines on the pool: a forwarded port on it (`forward.listen`), its own client key
+       (`machine:<id>`) sealed by the host straight to it as the endpoint's key (`pool.client` with `endpoint`), and the
+       endpoint `roll-pool` (kind `cliproxy`, `http://127.0.0.1:<port>`, `providers` or its Claude Code and Codex). 409
+       `pool_for` (the pool serves bots only), 404 (no pool; not the org's machine: a member's own machines are another
+       owner's), 400 `pool_host`, 409 (it seals no keys yet; neither provider), 503 `pool_unreachable`. Again: the same
+       port, a new key. A step that fails undoes the ones before it and is kept in `error`.
+DELETE /v1/code/agents/{owner}/bots/pool/machines/{machine} → Pool          admin: the key revoked on the host (that must
+       work), the endpoint and port removed from the machine (if it's online), its streams closed. 404 not on the pool.
 ```
 
 A host that's away is 503 `pool_unreachable`; a host that lost its pool (its `[pool]` taken out, its
@@ -1773,7 +1793,11 @@ POST /v1/code/agents/{owner}/gateway/members GatewayJoin {machine, url?, provide
        {id: "roll-gateway", name: "roll gateway on <host>", kind: gateway, base_url: url, providers,
        fallback: the plan's} and the host's sealed box as `key` unchanged, and records the member's
        client id. `url` is one of the plan's (the first when unset); the host may join itself on a
-       loopback URL. `providers` unset: every provider the member reports. 400 a URL that isn't the
+       loopback URL. A hosted sandbox, any machine of a gateway on a sandbox, and a join with no `url`
+       to a plan with none join through roll instead: `forward.listen {forward: "roll-gateway",
+       target: "gateway", endpoint: "roll-gateway"}` to the member first, its port as `base_url`, and
+       the member recorded with `relay: true` (GatewayMember; a `url` sent is then ignored); leaving
+       closes that forward. `providers` unset: every provider the member reports. 400 a URL that isn't the
        plan's; 404 no plan, or not one of the owner's live machines; 409 a member that never said a
        seal key or has no providers, or a host that's gone. A failure of either daemon is recorded on
        the member (`error`) and answered with its status (400 invalid, 409 not found or conflict, 503

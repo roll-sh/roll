@@ -462,7 +462,8 @@
               }
             ]
           },
-          "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
+          "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+          "pool": "v8.1.4"
         },
         "sandbox": {
           "size": "2cpu-4gb",
@@ -944,7 +945,8 @@
               }
             ]
           },
-          "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
+          "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+          "pool": "v8.1.4"
         },
         "sandbox": {
           "size": "standard",
@@ -1427,7 +1429,8 @@
               }
             ]
           },
-          "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
+          "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+          "pool": "v8.1.4"
         },
         "sandbox": {
           "size": "standard",
@@ -1910,7 +1913,8 @@
               }
             ]
           },
-          "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
+          "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+          "pool": "v8.1.4"
         },
         "sandbox": {
           "local": true,
@@ -2393,7 +2397,8 @@
               }
             ]
           },
-          "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
+          "seal_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+          "pool": "v8.1.4"
         },
         "sandbox": {
           "size": "vm",

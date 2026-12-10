@@ -13,7 +13,7 @@
  * export (otlp-export.tsx): the Prometheus scrape target and the push over OTLP.
  */
 
-import { BellRing, ChevronRight, Send, Terminal } from "lucide-react";
+import { ChevronRight, Terminal } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { searchApi, type SearchCluster } from "@/lib/search-api";
 import {
@@ -35,6 +35,7 @@ import {
 } from "@/lib/search-performance";
 import { chartOf, formatAlertValue, ruleText, type AlertChart, type AlertRule } from "@/lib/search-alerts";
 import { usePageVisible } from "../apps/live";
+import { HealthAlerts, RuleState } from "./health-alerts";
 import { OtlpExport } from "./otlp-export";
 import { Segmented } from "../redis/shared";
 import { btn, Connecting, CopyButton, panel, useCopy } from "../ui";
@@ -63,18 +64,6 @@ function when(at: number, long: boolean) {
 
 /** A rule's state, as a dot and a word (firing in the danger colour; a stopped rule says why on
  * hover; its rule on hover). */
-function RuleState({ rule }: { rule: AlertRule }) {
-  const firing = rule.state === "firing";
-  const stopped = rule.state === "maker_lost";
-  return (
-    <span title={`${rule.name ? `${rule.name}: ` : ""}${ruleText(rule)}${stopped && rule.reason ? ` (stopped: ${rule.reason})` : ""}`} className={`inline-flex items-center gap-1 text-[11px] ${firing || stopped ? "text-danger" : "text-subtle"}`}>
-      <i className={`inline-block size-1.5 rounded-full ${firing ? "bg-danger" : stopped ? "border border-danger" : "bg-line-2"}`} aria-hidden />
-      {stopped ? "stopped" : firing ? "firing" : "ok"}
-      <span className="sr-only">: {ruleText(rule)}</span>
-    </span>
-  );
-}
-
 function Chart({ title, at, lines, format, headline, long, rules = [] }: { title: string; at: number[]; lines: Line[]; format: (v: number) => string; headline: string[]; long: boolean; rules?: AlertRule[] }) {
   const [hover, setHover] = useState<number | null>(null);
   const n = at.length;
@@ -242,65 +231,12 @@ export function PerformanceTab({ cluster, onOpenConsole }: { cluster: SearchClus
         </>
       )}
 
-      {rules && <HealthAlerts clusterId={cluster.id} rules={rules} />}
+      {rules && <HealthAlerts clusterId={cluster.id} rules={rules} onChanged={() => void searchApi.alerts(cluster.id).then((a) => setRules(a.rules), () => {})} />}
 
       <OtlpExport cluster={cluster} />
 
       <SlowLog log={slow} error={slowErr} onOpenConsole={onOpenConsole} />
     </div>
-  );
-}
-
-/** Every rule of the cluster with its state and last value, and a test send per rule. */
-function HealthAlerts({ clusterId, rules }: { clusterId: string; rules: AlertRule[] }) {
-  const [sent, setSent] = useState<Record<string, string>>({});
-  const test = async (r: AlertRule) => {
-    setSent((x) => ({ ...x, [r.id]: "Sending…" }));
-    try {
-      const q = await searchApi.testAlert(clusterId, r.id);
-      setSent((x) => ({ ...x, [r.id]: `Queued ${q.queued.length} test ${q.queued.length === 1 ? "delivery" : "deliveries"}` }));
-    } catch (e) {
-      setSent((x) => ({ ...x, [r.id]: message(e) }));
-    }
-  };
-  return (
-    <section className={`${panel} overflow-hidden`} aria-label="Health alerts">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5">
-        <p className="inline-flex items-center gap-1.5 text-[12px] text-muted">
-          <BellRing size={14} strokeWidth={1.5} aria-hidden />
-          Health alerts, checked every minute by roll, also while the cluster sleeps
-        </p>
-        <code className="font-mono text-[11px] text-subtle">roll search alerts create</code>
-      </div>
-      {rules.length === 0 ? (
-        <p className="px-4 py-4 text-[13px] text-subtle">No rules yet. A rule sends a signed webhook or a chat message when it fires and when it recovers.</p>
-      ) : (
-        <ul className="divide-y divide-line">
-          {rules.map((r) => (
-            <li key={r.id} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2.5 text-[13px]">
-              <RuleState rule={r} />
-              <span className="min-w-48 flex-1">
-                <span>{ruleText(r)}</span>
-                {r.name && <span className="ml-2 text-subtle">{r.name}</span>}
-              </span>
-              <span className="font-mono text-[12px] text-muted tabular-nums" title="The last evaluation's value">
-                {formatAlertValue(r.metric, r.value)}
-              </span>
-              <span className="hidden text-[12px] text-subtle sm:inline">{r.targets.map((t) => (t.type === "webhook" ? t.url : `${t.type} ${t.channel}`)).join(", ")}</span>
-              <button type="button" className={btn} onClick={() => void test(r)} disabled={sent[r.id] === "Sending…"}>
-                <Send size={14} strokeWidth={1.5} aria-hidden />
-                Send test
-              </button>
-              {sent[r.id] && (
-                <span className="w-full text-[12px] text-subtle" role="status">
-                  {sent[r.id]}
-                </span>
-              )}
-            </li>
-          ))}
-        </ul>
-      )}
-    </section>
   );
 }
 

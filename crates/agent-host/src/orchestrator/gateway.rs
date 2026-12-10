@@ -30,6 +30,19 @@ impl Host {
         self.hosted().ok_or_else(|| Fail::NotFound("there's no gateway on this machine: set it up first".into()))
     }
 
+    /// Where a relay-forwarded stream to the gateway goes (docs/code/gateway.md, "Reachability"):
+    /// its IPv4 loopback listener, only while that one is bound. Never another address.
+    pub(crate) fn gateway_port(&self) -> Result<u16, String> {
+        let Some(hosted) = self.hosted() else { return Err("there's no gateway on this machine".into()) };
+        let port = hosted.stored.settings.port;
+        let loopback = format!("{}:{port}", std::net::Ipv4Addr::LOCALHOST);
+        match hosted.gateway.run_state() {
+            GatewayRun::Running { addresses, .. } | GatewayRun::Failed { addresses, .. } if addresses.contains(&loopback) => Ok(port),
+            GatewayRun::Failed { error, .. } => Err(format!("the gateway isn't serving on its machine: {error}")),
+            _ => Err("the gateway is turned off on its machine".into()),
+        }
+    }
+
     /// What `hello` says about the hosted gateway.
     pub(crate) fn gateway_info(&self) -> Option<Box<GatewayInfo>> {
         self.hosted().map(|h| Box::new(h.info()))

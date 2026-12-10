@@ -2,7 +2,7 @@
 //! entity batches (persisted, then acked and published), deltas (published only), replies to
 //! commands, and pings both ways. 60 s without a frame from the daemon drops the link. After
 //! `hello`, a frame that doesn't parse is skipped (what can be read of it is kept), never the end
-//! of the link.
+//! of the link. Binary frames are forwarded streams' (`tunnel.rs`), and end with the link.
 
 use super::store::{self, MachineRow};
 use super::{Closer, Kick};
@@ -37,14 +37,21 @@ struct Bad {
     text: Option<Utf8Bytes>,
 }
 
+/// What came from the daemon.
+enum Got {
+    Frame(DaemonFrame),
+    /// A forwarded stream's frame (`tunnel.rs`).
+    Stream(axum::body::Bytes),
+}
+
 /// Receive the next daemon frame. A transport ping or pong counts as a `pong` (the daemon is
 /// alive). `None`: the socket ended.
-async fn recv(socket: &mut WebSocket) -> Option<Result<DaemonFrame, Bad>> {
+async fn recv(socket: &mut WebSocket) -> Option<Result<Got, Bad>> {
     match socket.recv().await? {
-        Ok(Message::Text(t)) => Some(serde_json::from_str(t.as_str()).map_err(|e| Bad { why: format!("bad frame: {e}"), text: Some(t) })),
-        Ok(Message::Binary(_)) => Some(Err(Bad { why: "binary frames aren't part of the protocol".into(), text: None })),
+        Ok(Message::Text(t)) => Some(serde_json::from_str(t.as_str()).map(Got::Frame).map_err(|e| Bad { why: format!("bad frame: {e}"), text: Some(t) })),
+        Ok(Message::Binary(b)) => Some(Ok(Got::Stream(b))),
         Ok(Message::Close(_)) | Err(_) => None,
-        Ok(Message::Ping(_) | Message::Pong(_)) => Some(Ok(DaemonFrame::Pong)),
+        Ok(Message::Ping(_) | Message::Pong(_)) => Some(Ok(Got::Frame(DaemonFrame::Pong))),
     }
 }
 
@@ -69,8 +76,8 @@ fn salvage(bad: Bad) -> Option<DaemonFrame> {
 
 pub(crate) async fn serve(code: Arc<Code>, machine: MachineRow, mut socket: WebSocket) {
     let info = match tokio::time::timeout(HELLO_WAIT, recv(&mut socket)).await {
-        Ok(Some(Ok(DaemonFrame::Hello { protocol, info }))) if protocol == PROTOCOL => info,
-        Ok(Some(Ok(DaemonFrame::Hello { protocol, .. }))) => {
+        Ok(Some(Ok(Got::Frame(DaemonFrame::Hello { protocol, info })))) if protocol == PROTOCOL => info,
+        Ok(Some(Ok(Got::Frame(DaemonFrame::Hello { protocol, .. })))) => {
             return close(socket, CLOSE_PROTOCOL, &format!("protocol {protocol} isn't supported; this relay speaks {PROTOCOL}: update roll")).await;
         }
         Ok(Some(Ok(_))) => return close(socket, CLOSE_PROTOCOL, "the first frame must be hello").await,
@@ -117,11 +124,13 @@ pub(crate) async fn serve(code: Arc<Code>, machine: MachineRow, mut socket: WebS
     let (hellos, heard_hello) = tokio::sync::watch::channel(Some(info));
     let ended = if socket.send(text(&welcome)).await.is_ok() {
         super::endpoint_refs::follow(code.clone(), machine.clone(), heard_hello);
-        run(&code, &machine, &mut socket, attached.rx, &attached.close, &hellos).await
+        run(&code, &machine, &mut socket, attached.rx, attached.streams, attached.conn, &attached.close, &hellos).await
     } else {
         End::Gone
     };
     drop(hellos);
+    // Its streams end with it; the other ends are told.
+    code.agents.tunnels.dropped(&code, &machine.id, Some(attached.conn), "the machine's link to roll dropped");
     match ended {
         End::Revoked => close(socket, CLOSE_REVOKED, "the machine was revoked").await,
         End::Replaced => close(socket, CLOSE_REPLACED, "replaced by a newer connection").await,
@@ -150,11 +159,15 @@ enum End {
     Failed,
 }
 
+// One link's whole state, passed in once.
+#[allow(clippy::too_many_arguments)]
 async fn run(
     code: &Arc<Code>,
     machine: &MachineRow,
     socket: &mut WebSocket,
     mut rx: tokio::sync::mpsc::Receiver<RelayFrame>,
+    mut streams: tokio::sync::mpsc::Receiver<axum::body::Bytes>,
+    conn: u64,
     close: &Closer,
     hellos: &tokio::sync::watch::Sender<Option<agent_proto::MachineInfo>>,
 ) -> End {
@@ -175,7 +188,11 @@ async fn run(
                             None => continue,
                         }
                     }
-                    Some(Ok(f)) => f,
+                    Some(Ok(Got::Frame(f))) => f,
+                    Some(Ok(Got::Stream(b))) => {
+                        super::tunnel::from_daemon(code, machine, conn, &b);
+                        continue;
+                    }
                 };
                 match frame {
                     DaemonFrame::Entities { items } => {
@@ -246,6 +263,11 @@ async fn run(
                 // The channel only closes once the registry dropped this link.
                 let Some(f) = out else { return kicked(close.reason()) };
                 if socket.send(text(&f)).await.is_err() {
+                    return End::Gone;
+                }
+            }
+            Some(b) = streams.recv() => {
+                if socket.send(Message::Binary(b)).await.is_err() {
                     return End::Gone;
                 }
             }

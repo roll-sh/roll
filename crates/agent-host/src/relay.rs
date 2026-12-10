@@ -207,6 +207,8 @@ fn frame(f: &DaemonFrame) -> Message {
 #[allow(clippy::large_enum_variant)]
 enum In {
     Frame(RelayFrame),
+    /// A binary frame: a forwarded stream's (`tunnel.rs`).
+    Stream(tungstenite::Bytes),
     /// A text frame this daemon doesn't understand: skipped, the link stays up. `command` is its
     /// id when it looks like a command, which gets an `invalid` reply.
     Unreadable { command: Option<String> },
@@ -240,6 +242,7 @@ async fn recv(ws: &mut Ws) -> Result<In, End> {
         None => Err(retry("the relay closed the connection".into())),
         Some(Err(e)) => Err(retry(format!("the connection broke: {e}"))),
         Some(Ok(Message::Text(t))) => Ok(parse(t.as_str())),
+        Some(Ok(Message::Binary(b))) => Ok(In::Stream(b)),
         Some(Ok(Message::Close(c))) => {
             let (code, reason) = c.map(|c| (u16::from(c.code), c.reason.to_string())).unwrap_or((1005, String::new()));
             Err(match code {
@@ -284,6 +287,8 @@ async fn session(daemon: &Arc<dyn Daemon>, mut ws: Ws, events: &mpsc::UnboundedS
         }
     };
     let mut out = Out { replay: Some(resume_from), sent: resume_from };
+    // Forwarded streams ride this link and end with it.
+    let (tunnels, mut streams_out) = crate::tunnel::Session::start(daemon.clone());
     let mut acked = resume_from;
     let (reply_tx, mut replies) = mpsc::unbounded_channel::<(String, Reply, u64)>();
     // Replies waiting for the records their command wrote: (the seq to have sent, id, reply).
@@ -339,6 +344,7 @@ async fn session(daemon: &Arc<dyn Daemon>, mut ws: Ws, events: &mpsc::UnboundedS
                         stop => stop,
                     },
                     Ok(In::Nothing | In::Unreadable { command: None }) => {}
+                    Ok(In::Stream(b)) => tunnels.incoming(&b),
                     Ok(In::Unreadable { command: Some(id) }) => {
                         let result = Reply::Error(agent_proto::ReplyError {
                             code: agent_proto::ErrorCode::Invalid,
@@ -373,6 +379,11 @@ async fn session(daemon: &Arc<dyn Daemon>, mut ws: Ws, events: &mpsc::UnboundedS
                         tracing::warn!("{message}");
                         let _ = events.send(LinkEvent::Notice { message });
                     }
+                }
+            }
+            Some(b) = streams_out.recv() => {
+                if let Err(e) = ws.send(Message::binary(b)).await {
+                    return retry(format!("sending a stream's frame: {e}"), true);
                 }
             }
             Some((id, result, upto)) = replies.recv() => {

@@ -398,6 +398,13 @@
     "error": "couldn't fetch the ACP registry: timed out"
   },
   {
+    "type": "forward",
+    "forward": "roll-pool",
+    "target": "pool",
+    "port": 41873,
+    "endpoint": "roll-pool"
+  },
+  {
     "type": "error",
     "code": "machine_offline",
     "message": "the machine isn't connected"

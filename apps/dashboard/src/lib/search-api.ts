@@ -641,6 +641,11 @@ export const searchApi = {
   alerts: (id: string) => call<{ rules: AlertRule[] }>("GET", `${cl(id)}/alerts`),
   /** Queues a test delivery to each of the rule's targets. */
   testAlert: (id: string, rule: string) => call<{ queued: string[] }>("POST", `${cl(id)}/alerts/${encodeURIComponent(rule)}/test`, {}),
+  /** A rule (at most 20 a cluster): 400 for a private address or a bad window, 409 past 20. */
+  createAlert: (id: string, body: { name?: string; metric: AlertRule["metric"]; op: AlertRule["op"]; threshold: number; window?: string; targets: ({ type: "webhook"; url: string; secret: string } | { type: "slack" | "discord"; install: string; channel: string })[] }) =>
+    call<AlertRule>("POST", `${cl(id)}/alerts`, body),
+  /** Drops what the rule still owed. */
+  deleteAlert: (id: string, rule: string) => call<null>("DELETE", `${cl(id)}/alerts/${encodeURIComponent(rule)}`),
   alertDeliveries: (id: string, rule: string) => call<{ deliveries: AlertDelivery[] }>("GET", `${cl(id)}/alerts/${encodeURIComponent(rule)}/deliveries`),
   /** The cluster's OTLP export targets with each stream's state (docs/search/guides/metrics-prometheus-datadog.md, "Push over OTLP"). */
   export: (id: string) => call<SearchExports>("GET", `${cl(id)}/export`),

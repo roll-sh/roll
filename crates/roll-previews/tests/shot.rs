@@ -28,6 +28,10 @@ document.getElementById("stock").onclick = async () => {
 if (location.search === "?poll") fetch("/poll");
 </script></body></html>"#;
 
+/// What the shop's `/admin` answers signed out: 401, and its sign-in form.
+const ADMIN_SIGN_IN: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Sign in</title></head><body>
+<form><input id="email"><input id="password" type="password"><button>Sign in</button></form></body></html>"#;
+
 /// Whether the browser image is here to run (Docker answering, the image pulled).
 fn browser_or_skip() -> bool {
     let here = std::process::Command::new("docker").args(["image", "inspect", "-f", "ok", roll_previews::runtime::SCREENSHOT_IMAGE]).output().is_ok_and(|o| o.status.success());
@@ -97,6 +101,7 @@ fn shop() -> (axum::Router, Arc<AtomicUsize>) {
                 "nothing new"
             }),
         )
+        .route("/admin", axum::routing::get(|| async { (axum::http::StatusCode::UNAUTHORIZED, axum::response::Html(ADMIN_SIGN_IN)) }))
         .route(
             "/order",
             axum::routing::post(move || {
@@ -423,4 +428,28 @@ setTimeout(async () => {
     assert!(css.contains("url(\"http://127.0.0.1:") && css.contains("/own.ttf\")"), "the page's own font by its whole URL: {css}");
     assert!(css.contains("url(\"http://localhost:") && css.contains("/far.ttf\")"), "another host's past the budget by its URL: {css}");
     assert!(!css.contains("data:font") && !css.contains("unused.ttf"), "{css}");
+}
+
+/// A flow that fails at a page asking to sign in (here the shop's `/admin`, 401 and a password
+/// field, signed out) says so, in Chromium and in another engine alike, so roll can say it needs a
+/// sign-in rather than call it broken; one that fails on a page that asks nothing doesn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flow_that_fails_at_a_sign_in_says_so() {
+    if !browser_or_skip() || !browsers_or_skip() {
+        return;
+    }
+    let runs = vec![roll_previews::flows::FlowRun::of("admin", "/admin", &[Click("#users".into()), Shot]), roll_previews::flows::FlowRun::of("missing", "/", &[Click("#gone".into()), Shot])];
+    let signin = |pages: &[serde_json::Value], page: &str| pages.iter().find(|p| p["path"] == page).unwrap_or_else(|| panic!("{page}: {pages:?}"))["signin"] == true;
+    let (app, _) = shop();
+    let pages: Vec<String> = runs.iter().flat_map(|f| f.pages()).collect();
+    let out = shot(app, &[("PAGES_ONLY", "1".to_string()), ("PAGES", serde_json::to_string(&pages).unwrap()), ("FLOWS", flows_env(&runs))]).await;
+    let said: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(out.path().join("s.png.pages.json")).unwrap()).unwrap();
+    assert_eq!(failed(&said, "flow:admin.1"), (Some(1), Some("click #users: nothing matched".to_string())));
+    assert!(signin(&said, "flow:admin.1") && !signin(&said, "flow:missing.1"), "{said:?}");
+    let (app, _) = shop();
+    let pages: Vec<String> = runs.iter().flat_map(|f| f.pages_in(Some("firefox"))).collect();
+    let env = [("BROWSERS", json!(["firefox"]).to_string()), ("PAGES", serde_json::to_string(&pages).unwrap()), ("FLOWS", flows_env(&runs)), ("OUT", "/o/f".to_string())];
+    let out = run_in(app, roll_previews::runtime::BROWSERS_IMAGE, r#"node -e "$ROLL_BROWSERS_JS""#, ("ROLL_BROWSERS_JS", include_str!("../src/browsers.js")), &env).await;
+    let said: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(out.path().join("f.pages.json")).unwrap()).unwrap();
+    assert!(signin(&said, "flow:admin.1@firefox") && !signin(&said, "flow:missing.1@firefox"), "{said:?}");
 }

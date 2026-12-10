@@ -3682,10 +3682,10 @@ service's: "Notes on every preview", below).
     holds, and its link (below), and the people they're of for the filter. Filters: a person
     (`by`), a page (`path`, exactly), why (`error`, `request`, `rage`, `sample`), a preview or a
     branch, time (`since`, `until`), and what its person did (below); `q` searches the page, the
-    errors' words and the requests' paths (any case). What the list says and searches is kept
-    sealed beside the recording (`log`, `recording::LogSummary`, bound to its row: the errors'
-    words, the counts, the requests' paths, 50 at most, and what its person did), so neither a
-    search nor a filter opens a recording. A page reads at most 500 of the sessions of the
+    errors' words, the requests' paths and the console lines (any case). What the list says and
+    searches is kept sealed beside the recording (`log`, `recording::LogSummary`, bound to its row:
+    the errors' words, the counts, the requests' paths, 50 at most, the console lines' words, and
+    what its person did), so neither a search nor a filter opens a recording. A page reads at most 500 of the sessions of the
     previews it lists (`SESSIONS_SCANNED`, 100 a read, newest first: the previews the caller reads,
     and only `preview`'s or `branch`'s where it names one, in the query itself, `preview_id IN …`)
     and opens a summary only to search or filter it or to list its session: a search or filter
@@ -3695,9 +3695,20 @@ service's: "Notes on every preview", below).
     another preview's session, a grant on one preview could count another's matching sessions by
     its paging, and a quiet preview asked for by `preview` said "No kept session matches" behind
     500 of a busy one's.
+    - **Searching what the console said** (LogRocket's and PostHog's console search): the summary
+      holds a kept session's console lines' words as the recording keeps them, so only ever masked
+      (it's made from the kept recording, after the preview's values are masked in each line and
+      the line is cut to a note's: `recording::session_log`), and a session kept without its masks
+      has none to search. Each line once, the newest kept first (the ones nearest what went wrong),
+      at most 50 (`LOG_CONSOLE`) and 8 KiB (`recording::SUMMARY_CONSOLE_BYTES`; a line is 200
+      characters at most, so about 40 of ordinary length). The summary is sealed in the session's
+      row and its bytes are in the row's `stored`, so they count toward the project's 64 MiB as the
+      recording does. A search still reads only the summaries of the 500 a page scans: no search
+      opens a recording, and a page costs what it did. A session kept before 2026-12-10 has no
+      console lines in its summary, and a search finds it by its page, errors and requests only.
     - **Filtered by what people did** (PostHog's event and sequence filters, LogRocket's
-      "clicked on" and "visited URL"): `did` is one step, and `then` a second that happened after
-      it. A step is `click:<selector>` (clicked the element a flow's selector names, exactly as
+      "clicked on" and "visited URL"): `did` is one step, and `then` one that happened after it;
+      `then` given again is a funnel (below). A step is `click:<selector>` (clicked the element a flow's selector names, exactly as
       the recorder named it), `visit:<path>` (its page was that path, exactly, at some moment),
       `error` (an uncaught error) or `status:<n>` (a request answered `n` or more); `did=visit:/
       checkout&then=error` is "visited /checkout, then errored". Each session's summary holds
@@ -3706,12 +3717,43 @@ service's: "Notes on every preview", below).
       32 selectors, 16 pages and 16 statuses, and past that the half its person did first and the
       half they did last, so a long session's last clicks are filtered on as its first are), made
       from the cleaned, masked recording as it's kept, so "A then B" is the first A at or before
-      the last B. Errors and statuses narrow the
-      rows before any summary is opened: the session's row says how many errors it had and its
-      highest status in the clear (`errors`, `top_status`: numbers, nothing of the page's words).
-      A step roll can't read is a 400 (a selector outside the recorder's grammar, a path not from
-      `/`, a status outside 100–599), as is `then` without `did`. A session kept before summaries
-      had steps still lists, and matches no step.
+      the last B. The first step, when it's an error or a status, narrows the rows before any
+      summary is opened: the session's row says how many errors it had and its highest status in
+      the clear (`errors`, `top_status`: numbers, nothing of the page's words). A later step
+      doesn't, so a funnel's counts are of the same rows at every step. A step roll can't read is
+      a 400 (a selector outside the recorder's grammar, a path not from `/`, a status outside
+      100–599), as is `then` without `did`. A session kept before summaries had steps still lists,
+      and matches no step.
+    - **Funnels** (PostHog's funnels): `did` and up to four `then`s, in order
+      (`?did=visit:/checkout&then=click:%23pay&then=error`), five steps at most
+      (`recording::FUNNEL_STEPS`; 400 past it). Each step is placed at a time the summary proves:
+      the first step at its first time, and each one after at its first time when that's at or
+      after the step before, else at its last time when that is (`recording::reached`). For two
+      steps that's "the first A at or before the last B" exactly. Past two it never counts a
+      session that didn't do its steps in order, but it can miss one: the summary keeps a thing's
+      first and last time, not every time, so one done in between is never seen (B at 0, 3 and
+      10, A at 1, C at 5: A, B, C happened, but B's only times after A the summary knows are 10,
+      after C). Five is PostHog's usual funnel,
+      and keeps the address short and a session's check a few dozen comparisons: past it, the
+      first-and-last summary would miss more than it found. The answer's `funnel` says how many
+      of the sessions the page read (passing every other filter and the search) reached each step,
+      `{read, reached: [n1, …]}`; the list's sessions are those that reached the last. A page
+      that's full ends just before the next match, so each session is counted on one page and a
+      list's pages add up ("Show older sessions" adds them: "of 16 sessions read"). The previews
+      page shows a "Then" picker after each whole step, up to five, and the funnel above the list,
+      each step's count and share.
+    - **Saved filters** (PostHog's saved filters): a project's named filters of its sessions,
+      kept by roll (`GET`, `POST …/projects/{project}/session-filters`, `DELETE …/{filter}`). A
+      saved filter holds only the list's own fields as its address gives them (`by`, `path`,
+      `why`, `preview`, `branch`, `q`, `did`, `then`), checked as the address is, and never a
+      session's data; never its time either (a moment isn't worth keeping: the project's days
+      bound it). Made and deleted by whoever manages the project's previews' rules (roll-access's
+      row: admin on the project, as `PUT …/settings`), listed to whoever reads its previews (read
+      on the project, as its flows are), except one naming a preview the caller doesn't read. A
+      name once a project (409), 1 to 60 characters, at most 50 a project
+      (`store::SAVED_FILTERS`), gone with the project's settings. On the previews page, "Saved
+      filters" applies one in a pick, "Save filter" names the one shown, and × deletes the one
+      applied; someone who can't is told by the server.
     - **A link to a session at a moment** (LogRocket's and PostHog's share-at-timestamp): each
       session has a `link`, roll's dashboard's previews page naming it and its preview
       (`/dashboard/projects/{project}/previews?session=pvs_…&of=pv_…`, whole on rolld's `web_url`); a
@@ -3738,13 +3780,16 @@ service's: "Notes on every preview", below).
   `sessions_hold_their_caps_and_their_days`, `only_note_readers_list_or_watch_sessions`,
   `a_kept_session_carries_its_console_and_waterfall_cleaned_and_capped`,
   `a_projects_sessions_filter_by_what_people_did_without_opening_recordings`,
+  `saved_session_filters_hold_only_a_filter_and_list_what_the_caller_reads`,
   `a_sessions_link_opens_at_its_moment_for_note_readers_only`,
   `a_projects_sessions_list_only_what_the_caller_reads_and_filters`,
   `a_projects_sessions_search_reads_a_bounded_part_a_page`,
   `a_grant_on_one_preview_never_pages_through_anothers_sessions`
   (`visit::tests`, `store::tests`, `rolld/tests/auth.rs`),
   `a_value_past_a_lines_cut_leaves_no_part_of_itself`,
-  `a_long_sessions_last_clicks_are_still_filtered_on` (`recording::tests`),
+  `a_long_sessions_last_clicks_are_still_filtered_on`, `a_funnel_counts_only_steps_done_in_order`,
+  `a_sessions_summary_holds_its_masked_console_lines_within_its_bytes` (`recording::tests`),
+  `saved_session_filters_are_their_projects` (`store::tests`),
   `a_console_or_error_line_never_carries_what_was_typed` (`tests/shot.rs`: the real
   `recorder.js` in Playwright's image), `preview-sessions.test.tsx`,
   `preview-replay.test.tsx`.
@@ -3831,8 +3876,8 @@ service's: "Notes on every preview", below).
     (`api`) replays on that one, in a flows' run of its own on fresh copies (`api@flows`), shut in
     as the first's is ("What the run on the copy reaches": its own network, no other service's
     address): runs of each service's flows side by side ("Hundreds of flows, side by side"). Its
-    flows run signed out: `github.login` signs in on the first service's page, and the activity says
-    so. Until 2026-12-09 only the first service's recordings made flows, because the run on copies
+    flows sign in with that service's own sign-in ("Signed in on every service" below), or run
+    signed out where the project gives it none. Until 2026-12-09 only the first service's recordings made flows, because the run on copies
     was the first service's; nothing in it was, and `<service>@flows` resolves any service's. Each checkpoint is a page of
     its own, `flow:<name>.<n>`, taken on one replay of the flow: the run loads the flow's page,
     replays its steps to its first checkpoint and takes the picture and its checks as it does a
@@ -3972,7 +4017,8 @@ service's: "Notes on every preview", below).
     in `roll/visual`, the comment and the landing's blocker; "checkout flow in WebKit failed at
     step 3" in the sheet), while its Chromium result passes. A timing failure is tried once more
     in the engine it failed in, as Chromium's is. The flow's last run keeps each engine's outcome
-    (`last_run.engines[]`: `{engine, failed?, retried?}`); its `recent` history is Chromium's.
+    (`last_run.engines[]`: `{engine, failed?, retried?}`), and each engine its own history
+    (`engine_recent`, "A flow that flakes on main, set aside per engine").
     - **How.** `browsers.js` in the other browsers' image (Playwright's Firefox and WebKit, the
       one `github.browsers` builds), in the service's network and locked down as that run is,
       signed in first as Chromium's run is. It replays as `shot.js` does: each element waited for
@@ -3995,6 +4041,17 @@ service's: "Notes on every preview", below).
       Chromium's results standing, said in the activity ("its flows on web couldn't be replayed
       in Firefox: …"); that engine's checkpoints from an earlier push are dropped rather than
       compared as this one's. Its containers' time until it broke is charged as Chromium's is.
+      The change says so too (Percy's "browser not captured"): `visual_review.engines_missed[]`
+      (`{engine, why}`, why `copies`: copies of the data couldn't be made for its run; `broke`: its
+      run broke; `out_of_time`: the flows' 10 minutes ran out first; `nothing_back`: it brought
+      back none of its checkpoints; `own_data`: the flows ran on the preview's own data), kept for
+      the head the screenshot run took (`flows_missed`), in the sheet and the change's preview
+      panel ("Flows not replayed in WebKit at this push: the flows' 10 minutes ran out first.
+      Nothing waits on it.") and the pull request comment ("**Flows not replayed at this push** in
+      WebKit: …. Nothing waits on it: Chromium's results stand."). It holds nothing: before
+      2026-12-10 another engine's run the flows' time stopped failed its checkpoints, holding the
+      change for a run roll didn't finish; now it's said, as one that broke is. Until 2026-12-10
+      only the activity said any of it.
     - Turning an engine on replays main's flows there at once, at the head main serves, so the
       changes' next pushes have main's to be compared with. Main keeps how each engine went at its
       head and flows (`flows_engines`): one that came back with its checkpoints (or can't run
@@ -4037,9 +4094,10 @@ service's: "Notes on every preview", below).
     Chromium only, as before. The whole flows' stage of a screenshot run has 10 minutes
     (`flows::FLOWS_STAGE`, about twice what a project at its limits takes in every engine): a
     run it leaves under 30 s to doesn't start, and one still going is stopped then (its browser's
-    budget is what's left); either fails its flows at their checkpoints, `its run got no time: the
-    preview's flows have 10 min a screenshot run`, and holds as any checkpoint not taken does,
-    said in the activity. A timing failure's second try is in the same run's tag, on fresh copies
+    budget is what's left); in Chromium either fails its flows at their checkpoints, `its run got
+    no time: the preview's flows have 10 min a screenshot run`, and holds as any checkpoint not
+    taken does, said in the activity; in another engine it's that engine not run at this push,
+    said on the change and held by nothing ("Best effort"). A timing failure's second try is in the same run's tag, on fresh copies
     again, within the same 10 minutes.
   - **The flows a change touches.** A change's push replays a flows' run (one share of a
     service's flows, in one engine) only when something it starts from changed since it last
@@ -4114,7 +4172,8 @@ service's: "Notes on every preview", below).
     that checkpoint says only `step`, and the flow is `stopped`.
     - **Each flow's result** on a change's preview is in its visual review
       (`visual_review.flows[]`: `{name, state, failed?: {step, why}, page?, stop?, retried?:
-      {step, why}, steady_on_main?}`): `passed`, `failed`, `broken_on_main`, `stopped` or `flaky` (below); and on
+      {step, why}, steady_on_main?, sign_in?, quarantined?}`): `passed`, `failed`, `broken_on_main`,
+      `needs_sign_in` ("Signed in on every service"), `stopped` or `flaky` (below); and on
       the flow's last run (`last_run.failed`).
       Main's result for the same steps is the checkpoint's `against.flow_main` (`null`: it
       passed there), read from main's run at the change's merge base, else from main's latest
@@ -4198,7 +4257,7 @@ service's: "Notes on every preview", below).
         its last 20 on every other preview (`recent_changes`): a change's code is its own, so its
         flakes say nothing of main's and main's say nothing of it. An edit of its steps starts
         both again: how often the old steps were flaky says nothing of the new ones (a run of the
-        old steps that ends after the edit still counts toward the new). The flows list says
+        old steps that ends after the edit records nothing). The flows list says
         "flaky in 3 of its last 20 runs on main" and "… on changes": a flow that's often flaky
         wants a wait, or an assertion where it's slow. (Until 2026-12-07 one list held every
         preview's runs, whatever the steps.)
@@ -4212,12 +4271,76 @@ service's: "Notes on every preview", below).
         than not, and that holds. Said, a person can look; held, every chance flake on a steady
         flow would wait for someone to accept it, which is what the retry is there to spare.
 
+  - **Signed in on every service** (Meticulous's and Cypress's per-app sessions;
+    `github.logins`). `github.login` signs the first service's pages in; an admin or API service
+    recorded signed in would replay signed out, fail at its first step on main too, and read as
+    `broken_on_main`: holding nothing and saying nothing. So a project gives each other service a
+    sign-in for its flows, by the service's name (`{"admin": {"page": "/login", "steps": […]}}`,
+    10 services at most), the same shape as `github.login`: a page of that service's and its
+    steps, a `type` step's text `$NAME` (a variable of the preview's own environment, resolved at
+    the run, never kept) or a value of its own, which is sealed whole with the deployment key
+    (bound to the project and `github.logins.<service>`), answered `***` by `GET …/settings` to
+    every reader (a write that sends `***` back keeps it), and masked wherever the preview's words
+    are kept, as `github.login`'s. Every flows' run on that service (`<service>@flows…`, each
+    engine's and each share's) signs in with it first, on its own copies; the first service's runs
+    take `github.login` where `github.logins` names it not. A fork's preview is never given one,
+    even at an approved head (its code would get what's typed): its flows run signed out, said in
+    the activity. The activity says how each service's flows signed in ("its flows on admin signed
+    in through /login first", or "ran signed out: the project gives admin no sign-in for its flows
+    (github.logins.admin)" once the project signs in anywhere). The sign-in is part of what a run
+    starts from ("The flows a change touches"), so giving or changing one replays that service's
+    flows.
+    - **Saying it needs one.** The browser says when a flow's replay failed on a page that asked
+      to sign in: a password field shown (a box, in roll's world), or the preview's origin
+      answering 401 or 403 to the flow's document or a fetch since its replay began (`signin` on
+      the checkpoint's report; `shot.js` and `browsers.js` alike). roll keeps it only from a run
+      that wasn't signed in. A change's flow that fails at the same step the same way as main's,
+      and stopped at a sign-in, is `needs_sign_in` (`visual_review.flows[].sign_in`: the service),
+      not `broken_on_main`: it holds nothing either, and the sheet, the change's preview panel and
+      the comment say what's missing ("users flow stops at a sign-in on main too (step 1: …):
+      admin has no sign-in for its flows, so they run signed out; give it one in the previews
+      settings"). The flow's last run says so too (`last_run.needs_sign_in`). A change's own
+      failure at a sign-in, where main's passes, is the change's: `failed`, held as any is.
+    - **On the dashboard**, beside the flows in the previews settings ("Flows' sign-ins": a JSON
+      object of each service's `{page, steps}`, as a page state's, shown as roll answers it).
+    `a_flow_on_another_service_signs_in_with_its_own_and_says_when_it_needs_one`
+    (`tests/engine.rs`), `a_flow_that_fails_at_a_sign_in_says_so` (`tests/shot.rs`: Chromium's and
+    Firefox's runs), `preview-settings.test.tsx`.
+  - **A flow that flakes on main, set aside per engine** (Cypress Cloud's flaky-test management,
+    Buildkite's quarantine). A flow that needs its second try on main often enough fails both
+    tries now and then, and then holds changes it has nothing to do with; one flaky only in WebKit
+    is no reason to set Chromium's aside.
+    - **History per engine and per version.** Each engine's runs are kept apart: `recent` and
+      `recent_changes` are Chromium's, and `engine_recent[]` (`{engine, recent, recent_changes}`)
+      each other engine's, the same 20 runs each (`RECENT_RUNS`), oldest first, on main's previews
+      apart from the others'. They're of one version of the flow's steps (`last_run.version`): an
+      edit starts every engine's again, and a run of the old steps that ends after the edit
+      records nothing (until 2026-12-10 it counted toward the new steps).
+    - **Quarantine.** A flow is in quarantine in an engine while main's runs there since its last
+      clean streak, within those 20, hold 3 or more that passed only on their second try
+      (`QUARANTINE_FLAKES`: one run in seven needing a retry, about what fails both tries often
+      enough to hold someone). A clean streak is 5 runs on main in a row that passed on their
+      first try (`QUARANTINE_CLEAN`, the `STEADY_RUNS` that make a change's flake worth saying):
+      it comes out after one, and a flake after it starts the count again, so one chance flake
+      never puts it straight back. Both read main's runs only: a change's flakes are its own code's.
+    - **What it does.** It still runs, in every engine, and reports: its checkpoints are taken,
+      compared with main's and shown, its result says how it went
+      (`visual_review.flows[].quarantined`: `{flaky, runs}`). But it never holds the change in
+      that engine: none of its checkpoints there are under review, whatever their pictures or
+      failures, so `roll/visual` and roll code's landing don't wait on it. The sheet, the change's
+      preview panel and the comment say it's in quarantine and why ("in quarantine in Firefox:
+      flaky in 3 of main's last 8 runs, so it holds nothing until main runs it cleanly 5 times in a
+      row"). Its other engines are as they were.
+    `a_flow_flaky_on_main_is_quarantined_in_that_engine_until_a_clean_streak`,
+    `a_flows_history_keeps_main_apart_from_changes_and_restarts_after_an_edit` (`tests/engine.rs`),
+    `preview-flows.test.tsx`.
   - **Whose recordings.** Only a team visitor's: a session (only ever kept for a team visitor), or
     a note's recording that a team visitor's page sent (never a share link's guest's). Never from
     a fork's preview, whose page is a stranger's code, and so are its selectors. Any of the
     preview's services' (the flow replays on that service). A flow never runs on a fork's preview
     until a writer approved the head it serves (`trusted`, or the approved head running, as sessions
-    are kept), and runs signed in when `github.login` signs the run in (the first service's flows).
+    are kept), and runs signed in where its service has a sign-in (`github.logins`, the first
+    service's `github.login`), never on a fork's preview.
   - **Kept per project** (`flows`): each flow's name (as a state's, `a-z 0-9 -`), page, steps,
     the steps its recording gave (what an edit is checked against), where it came from (the
     preview, and the session or note), who made it and when, who last changed it, and a version
@@ -4612,14 +4735,17 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why, carries}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions), and the columns the rule is carried to (`carries`: the foreign keys that reference a key); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
 | `POST /v1/previews/projects/{project}/subset-estimate` | `{resource, rules?}` (`resource`: `postgres:<ref>`, as `subset` names it; `rules`: a draft, shaped as `subset`'s entries, checked as saving them is; without it, the saved rules, else the default) | `{tables: [{table, rows, own, kept, whole, rule}], total, max_rows, of_cap, seconds, deadline_s, over_cap, over_deadline, estimated: true, warnings: string[]}`: what a subset of it would keep, from the parent's statistics alone ("A subset's size before it runs"), the most kept first. `own` is `null` for a `where` the planner couldn't estimate (counted whole, said in `warnings`). 400 for rules the subset would refuse (a table the parent doesn't have, a child with no key to its table) or a saved relation it would (said as the subset says it); 404 for a resource not on the project's canvas; 409 while the parent sleeps (not woken) or isn't read within 20 s. Admin on the project, as saving the rules is (a draft's `where` is SQL the parent's planner reads); a scoped token needs read on the resource too |
 | `GET /v1/previews/projects/{project}/notes?state=&limit=&after=` | | `{notes: ProjectNote[], next}`: the open notes across the project's previews, newest first: `state` `open` (the default) or `unanswered` (nobody but its author has said anything under it); `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectNote = {id, path, selector, note, by, at, replies: [{id, note, by, at, outside?}], crop, crop_as?, crop_own?, work?: {number, url}, outside?, unanswered, preview, title, change, branch, repo, number, github_pr}`: a note as `GET …/{id}/notes` lists it (without `requests` and `recording`; `at` in milliseconds), with its preview's id and title and what it previews (`change`: `null` on a preview of no change, which keeps its notes itself; `branch`: the preview's branch). `outside` on a guest's note, and on every note and reply of a fork's preview. Only the previews the caller reads: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each note its `preview`'s). A preview being deleted has none |
-| `GET /v1/previews/projects/{project}/sessions?by=&path=&why=&preview=&branch=&since=&until=&q=&did=&then=&limit=&after=` | | `{sessions: ProjectSession[], next, people, on, days}`: the kept sessions across the project's previews ("A project's sessions in one list"), newest first; `by` a handle, `path` a page exactly, `why` `error`, `request`, `rage` or `sample` (400 for anything else), `preview` an id, `branch` the previews of a branch, `since`/`until` when it was kept (ms), `q` words in the page, its errors or its requests' paths (any case, 200 characters at most); `did` what its person did (`click:<selector>`, `visit:<path>`, `error`, `status:<n>`: "Filtered by what people did"), `then` another step after it (400 for a step roll can't read, or `then` without `did`); `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectSession = {id, by, service, path, why, ms, size, at, link, outside?, preview, title, change, branch, number, github_pr, error?, errors, requests, console}`: a session as `GET …/{id}/sessions` lists it, with its preview, its first error's words, how many errors, requests and console lines its timeline holds, and its `link` at its first error. `people`: the handles the readable previews' sessions are of (100 at most); `on`, `days`: the project's rule. Only the previews the caller reads, each asked as its notes are: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each session its `preview`'s). `outside` (and `X-Roll-Outside`) on a fork's preview's. `Cache-Control: private, no-store`. MCP: `previews_project_sessions` |
+| `GET /v1/previews/projects/{project}/sessions?by=&path=&why=&preview=&branch=&since=&until=&q=&did=&then=&limit=&after=` | | `{sessions: ProjectSession[], next, people, funnel, on, days}`: the kept sessions across the project's previews ("A project's sessions in one list"), newest first; `by` a handle, `path` a page exactly, `why` `error`, `request`, `rage` or `sample` (400 for anything else), `preview` an id, `branch` the previews of a branch, `since`/`until` when it was kept (ms), `q` words in the page, its errors, its requests' paths or its console lines as kept (masked; any case, 200 characters at most); `did` what its person did (`click:<selector>`, `visit:<path>`, `error`, `status:<n>`: "Filtered by what people did"), `then` another step after it, given up to 4 times for a funnel, each after the one before ("Funnels"; 400 for a step roll can't read, `then` without `did`, or more than 5 steps); `by` 100, `path` 300, `preview` 64 and `branch` 255 characters at most; `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectSession = {id, by, service, path, why, ms, size, at, link, outside?, preview, title, change, branch, number, github_pr, error?, errors, requests, console}`: a session as `GET …/{id}/sessions` lists it, with its preview, its first error's words, how many errors, requests and console lines its timeline holds, and its `link` at its first error. `people`: the handles the readable previews' sessions are of (100 at most); `funnel`: with `did`, `{read, reached: [n…]}`, how many of the sessions the page read reached each step (each session counted on one page), else `null`; `on`, `days`: the project's rule. Only the previews the caller reads, each asked as its notes are: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each session its `preview`'s). `outside` (and `X-Roll-Outside`) on a fork's preview's. `Cache-Control: private, no-store`. MCP: `previews_project_sessions` |
+| `GET /v1/previews/projects/{project}/session-filters` | | `{filters: [{id, name, filter, by, at}]}`: the project's saved filters of its sessions ("Saved filters"), in the order they were made; `filter` the list's own fields (`by`, `path`, `why`, `preview`, `branch`, `q`, `did`, `then`: a list), `by` who made it. Read on the project, as its flows; one whose `preview` the caller doesn't read isn't listed. No MCP tool (the dashboard's; `previews_project_sessions` takes the fields) |
+| `POST /v1/previews/projects/{project}/session-filters` | `{name, filter}` | 201 `{filter}`: one saved; `filter` checked as the list's address is (400 as there, for an unknown field, or for none), `name` one line of 1 to 60 characters; 409 for a name the project has or past 50. Admin on the project, as its rules |
+| `DELETE /v1/previews/projects/{project}/session-filters/{filter}` | | 204; 404 when the project has no such one. Admin on the project |
 | `GET /v1/previews/projects/{project}/usage` | | `{previews, sleeping_usd_month, active_usd_hour, month_to_date_usd, bytes, spent_usd_month, max_usd_month}` |
 | `GET /v1/previews/projects/{project}/bypass` | | `{enabled, created_at, made_by, header}` (never the secret); `made_by`: its maker's handle, `"operator"` for the operator's and for one made before makers were kept, null with none |
 | `POST /v1/previews/projects/{project}/bypass` | | 201 `{enabled, created_at, made_by, header, secret}`: a new secret, shown only here; the old one stops working. It's the caller's (the person signed in, or behind the token): it opens previews only while they still may |
 | `GET /v1/previews/projects/{project}/hooks` | | `{hooks: [{id, name, branches, created_at, fired_at, made_by}]}` (never their secrets) |
 | `POST /v1/previews/projects/{project}/hooks` | `{name, branches?}` (1–64 characters; globs, `["*"]` by default; at most 20 hooks a project) | 201 `{hook, path}`: `path` is `/v1/previews/hooks/rlb_…`, shown only here (kept as its SHA-256). It's the caller's, as the bypass secret is |
 | `DELETE /v1/previews/projects/{project}/hooks/{hook}` | | 204 |
-| `GET /v1/previews/projects/{project}/flows` | | `{flows: [{id, name, page, steps, recorded, from: {preview, repo?, service?, session?, note?}, by, at, changed_by, changed_at, version, to_give, last_run?: {preview, head, at, failed?: {step, why}, checkpoints: [{page, step?}], on_copy, own_data?, retried?: {step, why}, recent?: ("passed" | "failed" | "stopped" | "flaky")[], recent_changes?: ("passed" | "failed" | "stopped" | "flaky")[], engines?: [{engine: "firefox" | "webkit" | "webkit-phone", failed?: {step, why}, retried?: {step, why}}]}}], log: [{flow, name, what, by, at, version}]}` ("Flows: recorded sessions as regression tests"): the project's flows by name, and the latest 50 makes, changes and deletes (`what`: `made`, `changed` or `deleted`). A typed step's given value is only said to be (`{"type": [selector, {"set": true}]}`). `from.repo` and `from.service`: where it runs, any of the preview's services (none on a flow made before they were kept: every preview's first service). `to_give`: its typed steps still without a value. `last_run.failed`: the step it failed at (1 on, checkpoints counted) and why, none when it passed or roll stopped it before a value to give. `last_run.on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the preview's own data instead, where what it wrote stays (neither on a run from before flows ran on copies). `last_run.retried`: its first try failed so on timing and it was replayed once more (without `failed`, it passed then: flaky); `recent`: its last 20 runs' outcomes on main's previews since its steps last changed, oldest first, and `recent_changes` the same on the others ("A flow that fails only on timing is replayed once more", "How often"). `last_run.engines`: how it went in each other engine it replayed in (`github.flow_browsers`, "In Firefox and WebKit too"); the fields beside it are Chromium's. Read as the project's previews are. MCP: `previews_list_flows` |
+| `GET /v1/previews/projects/{project}/flows` | | `{flows: [{id, name, page, steps, recorded, from: {preview, repo?, service?, session?, note?}, by, at, changed_by, changed_at, version, to_give, last_run?: {preview, head, at, failed?: {step, why}, checkpoints: [{page, step?}], on_copy, own_data?, retried?: {step, why}, recent?: ("passed" | "failed" | "stopped" | "flaky")[], recent_changes?: ("passed" | "failed" | "stopped" | "flaky")[], engines?: [{engine: "firefox" | "webkit" | "webkit-phone", failed?: {step, why}, retried?: {step, why}}], engine_recent?: [{engine, recent?, recent_changes?}], version?, needs_sign_in?}}], log: [{flow, name, what, by, at, version}]}` ("Flows: recorded sessions as regression tests"): the project's flows by name, and the latest 50 makes, changes and deletes (`what`: `made`, `changed` or `deleted`). A typed step's given value is only said to be (`{"type": [selector, {"set": true}]}`). `from.repo` and `from.service`: where it runs, any of the preview's services (none on a flow made before they were kept: every preview's first service). `to_give`: its typed steps still without a value. `last_run.failed`: the step it failed at (1 on, checkpoints counted) and why, none when it passed or roll stopped it before a value to give. `last_run.on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the preview's own data instead, where what it wrote stays (neither on a run from before flows ran on copies). `last_run.retried`: its first try failed so on timing and it was replayed once more (without `failed`, it passed then: flaky); `recent`: its last 20 runs' outcomes on main's previews since its steps last changed, oldest first, and `recent_changes` the same on the others ("A flow that fails only on timing is replayed once more", "How often"). `last_run.engines`: how it went in each other engine it replayed in (`github.flow_browsers`, "In Firefox and WebKit too"); the fields beside it are Chromium's, and `engine_recent` each other engine's history, all of the flow's `version` ("A flow that flakes on main, set aside per engine"). `last_run.needs_sign_in`: it failed at a page that asked to sign in, on a run that wasn't signed in ("Signed in on every service"). Read as the project's previews are. MCP: `previews_list_flows` |
 | `GET /v1/previews/projects/{project}/flows/{flow}` | | `{flow}`: one flow as the list has it, with its typed steps' values, for its editor. 404 for a flow the project hasn't. The project's admins only (roll-access `admin`), as editing it is. No MCP tool: a person's, in the dashboard |
 | `POST /v1/previews/projects/{project}/flows` | `{name, preview, session}` or `{name, preview, note}` (a kept session's `pvs_…` id, or a note with a session replay, on one of the project's previews) | 201 `{flow, said}`: the flow derived from that recording on the server (`said`: what it left out, in words: clicks it couldn't name, a password field it stopped at, steps past 30). 400 for a recording of a fork's preview, a guest's, or a service the preview no longer has, and a name outside `a-z 0-9 -`; 404 for a session or note that isn't the preview's or has no replay; 409 for a name the project has, a 101st flow, or a checkpoint past the project's 200. The project's admins only (roll-access `admin`). No MCP tool: a person's step from a replay they watched |
 | `PUT /v1/previews/projects/{project}/flows/{flow}` | `{name?, steps?, version?}` | `{flow}`: renamed, or its steps replaced whole, within what its recording gave (steps taken out, typed values given, waits, checkpoints and assertions (`{"text"}`, `{"present"}`, `{"absent"}`, `{"path"}`, bounded as "What a flow holds" says) added; a click, typing or key on an element the recording didn't name, or an assertion after the last checkpoint, is a 400; more than 5 checkpoints is a 400); its `version` raised. 409 when `version` isn't the flow's, or its checkpoints would take the project's past 40. The project's admins only. No MCP tool: a person's edit in the flow's editor |
@@ -4675,7 +4801,7 @@ type Preview = {
   phone_screenshot?: boolean;
   base_change?: { branch: string; percent: number; phone_percent: number | null; head?: string | null; load_ms?: number | null; lcp_ms?: number | null; a11y_added?: number | null; errors_added?: number | null; text?: TextDiff | null; links_added?: number | null; seo_added?: number | null; api?: TextDiff | null; api_breaking?: string[]; api_unread?: boolean; endpoints?: EndpointTime[] /* {path, ms, status, main_ms, shape_changes?: {path, main, now: string | null}[]} */ } | null;
   pages?: PageCheck[];
-  visual_review?: { state: "unchanged" | "changed" | "accepted" | "refused"; reason?: string /* refused: why */; branch: string; percent: number; by: string | null; at: number | null; required: boolean; head: string; pages: { path: string; percent: number; by: string | null; at: number | null; unstable?: boolean; failed?: { step: number; why: string } /* a flow failed at this checkpoint where main's same steps didn't */ }[]; untaken?: number /* stories the change touched its run didn't take: one more page, `stories:untaken` */; flows?: { name: string; engine?: "firefox" | "webkit" | "webkit-phone" /* its replay in that engine (github.flow_browsers; webkit-phone: WebKit at a phone's size), a result of its own; none: Chromium's */; state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky"; failed?: { step: number; why: string }; page?: string; stop?: string; retried?: { step: number; why: string } /* its first try failed so on timing: replayed once more */; steady_on_main?: number /* flaky here where main's last runs of these steps (5 or more) never were: how many; said, never held */; kept_from?: string /* not replayed at this head (nothing its run starts from changed since it passed whole there): the head whose result and checkpoints it keeps */ }[] } | null;
+  visual_review?: { state: "unchanged" | "changed" | "accepted" | "refused"; reason?: string /* refused: why */; branch: string; percent: number; by: string | null; at: number | null; required: boolean; head: string; pages: { path: string; percent: number; by: string | null; at: number | null; unstable?: boolean; failed?: { step: number; why: string } /* a flow failed at this checkpoint where main's same steps didn't */ }[]; untaken?: number /* stories the change touched its run didn't take: one more page, `stories:untaken` */; flows?: { name: string; engine?: "firefox" | "webkit" | "webkit-phone" /* its replay in that engine (github.flow_browsers; webkit-phone: WebKit at a phone's size), a result of its own; none: Chromium's */; state: "passed" | "failed" | "broken_on_main" | "needs_sign_in" /* fails at a sign-in the same way on main, on a service its flows run signed out on: holds nothing */ | "stopped" | "flaky"; failed?: { step: number; why: string }; page?: string; stop?: string; retried?: { step: number; why: string } /* its first try failed so on timing: replayed once more */; steady_on_main?: number /* flaky here where main's last runs of these steps (5 or more) never were: how many; said, never held */; kept_from?: string /* not replayed at this head (nothing its run starts from changed since it passed whole there): the head whose result and checkpoints it keeps */; sign_in?: string /* needs_sign_in: the service with no sign-in for its flows (github.logins) */; quarantined?: { flaky: number; runs: number } /* in quarantine in its engine (3 or more of main's runs since its last 5 clean ones needed a second try): it runs and reports, never held */ }[]; engines_missed?: { engine: "firefox" | "webkit" | "webkit-phone"; why: "copies" | "broke" | "out_of_time" | "nothing_back" | "own_data" }[] /* the other engines the flows didn't replay in at this head, and why: said, never held */ } | null;
   page_speed?: { now: PageSpeed; before: PageSpeed | null } | null;
   page_health?: { errors: number; first_error: string | null; failed: number; first_failed: string | null } | null;
   page_a11y?: { issues: A11yIssue[]; lang: boolean; title: boolean; seo?: PageSeo | null } | null;
@@ -4720,7 +4846,7 @@ type Settings = {
   max_usd_month: number;              // 0: no cap; once the month's cost reaches it, new previews wait
   secrets: { base: string; allow_production: boolean };      // "development", false
   env: Record<string, string>;        // overrides every service gets
-  github: { comment: boolean; status: boolean; deployment: boolean; screenshot: boolean; baseline: boolean; pages: string[]; hide: string[]; budget: { load_ms: number; bytes: number }; openapi?: string; endpoints?: string[]; states?: {name, page, steps}[]; login?: {page, steps} /* a type step's text may be "$NAME" and any other typed text is sealed at rest and answered as "***" which a write may send back to keep it */; modes?: {name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string}[]; storybook?: string /* "web" or "web:/storybook/" */; story_runs?: number /* 1 to 4 containers side by side, 40 stories each (1) */; browsers?: ("firefox" | "webkit" | "webkit-phone")[]; flow_browsers?: ("firefox" | "webkit" | "webkit-phone")[] /* the flows replayed in these too (webkit-phone: WebKit at a phone's size), each in flows' runs of their own on fresh copies, beside Chromium's: `flow:<name>.<n>@<engine>` pages */ };   // all true but screenshot; pages, hide: []; budget 0s (none); openapi: the first service's OpenAPI JSON path, compared with main's; endpoints: up to 5 GET paths timed against main's
+  github: { comment: boolean; status: boolean; deployment: boolean; screenshot: boolean; baseline: boolean; pages: string[]; hide: string[]; budget: { load_ms: number; bytes: number }; openapi?: string; endpoints?: string[]; states?: {name, page, steps}[]; login?: {page, steps} /* a type step's text may be "$NAME" and any other typed text is sealed at rest and answered as "***" which a write may send back to keep it */; modes?: {name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string}[]; storybook?: string /* "web" or "web:/storybook/" */; story_runs?: number /* 1 to 4 containers side by side, 40 stories each (1) */; browsers?: ("firefox" | "webkit" | "webkit-phone")[]; flow_browsers?: ("firefox" | "webkit" | "webkit-phone")[] /* the flows replayed in these too (webkit-phone: WebKit at a phone's size), each in flows' runs of their own on fresh copies, beside Chromium's: `flow:<name>.<n>@<engine>` pages */; logins?: { [service: string]: {page, steps} } /* each service's sign-in for its flows (10 at most), as login: a type step's text may be "$NAME", any other typed text is sealed at rest and answered as "***", which a write may send back to keep it; replaced whole by a patch; never on a fork's preview */ };   // all true but screenshot; pages, hide: []; budget 0s (none); openapi: the first service's OpenAPI JSON path, compared with main's; endpoints: up to 5 GET paths timed against main's
   access: "link" | "team" | "public"; // "link": a preview's URLs need its link; "team": a person signed in to roll who may open the project
   visual_review: "off" | "check" | "required";   // the roll/visual review; required also blocks landing in roll ("off")
   feedback: boolean;                  // a feedback button on its pages for people who came in through roll (true)
@@ -6102,6 +6228,14 @@ Since then: hundreds of flows. A project's flows hold 200 checkpoints, shared ou
 that go side by side, each engine's beside Chromium's, within a 10-minute stage; a change's push
 replays only the runs whose inputs changed (a service of another repo keeps its result); and flows
 replay in WebKit at a phone's size, where a step on what only a desktop shows fails, saying so.
+Then flows signed in on every service (`github.logins`, sealed and masked as `github.login`; a
+flow that stops at a sign-in as main's does needs one, and says so, instead of reading as broken
+on main), a flow that flakes on main set aside per engine (each engine's history its own, of one
+version of its steps; quarantined after 3 flaky runs since its last 5 clean ones, reporting and
+holding nothing), and the change saying which engine didn't replay its flows at a push and why.
+And sessions: a search reaches what their console said (its masked words, in the sealed summary
+beside each recording), the list filters by a funnel of up to five steps and says how many of the
+sessions it read reached each, and a project keeps named filters of it.
 
 1. **Flows picked by what a change's code reaches** (Meticulous replays the sessions that cover
    the code a change touched): a change's push replays every flow on a service it rebuilt
@@ -6110,27 +6244,16 @@ replay in WebKit at a phone's size, where a step on what only a desktop shows fa
    repo's paths through the build's source maps) kept per flow and per head; a flow whose covered
    paths a push didn't touch would then keep its result too. Until then a project's 200
    checkpoints run side by side, about 90 s a push.
-2. **Sign-in for flows on other services** (Meticulous, Cypress): `github.login` signs in only on
-   the first service. A flow recorded on a signed-in admin or API service fails on main too, so
-   it shows as `broken_on_main`, holds nothing, and says nothing.
-3. **A flow that flakes on main set aside, per engine** (Cypress Cloud's and Buildkite's flaky-test
-   management): `recent` counts only Chromium's runs.
-4. **Saying on the change when an engine didn't run this push** (Percy's "browser not captured"):
-   in the sheet and the pull request comment, not only the activity.
-5. **Flows exported as Playwright tests, and made from them** (Meticulous, Chromatic's interaction
+2. **Flows exported as Playwright tests, and made from them** (Meticulous, Chromatic's interaction
    tests).
-6. **A replay's photos past 1 MiB, and other sites' fonts past the recorder's budget** (LogRocket and
+3. **A replay's photos past 1 MiB, and other sites' fonts past the recorder's budget** (LogRocket and
    PostHog keep those too): a picture past 1 MiB is kept only shrunk to the size it was shown at,
    which needs a sandbox that decodes it outside rolld (roll keeps pictures and fonts from the
    preview's own hosts since 2026-12-10), and another site's font past 96 KiB plays in a fallback
    font.
-7. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
+4. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
    without a note.
-8. **Searching sessions' console lines** (LogRocket, PostHog): `q` reaches the page, the errors'
-   words and the requests' paths, not what the console said.
-9. **Funnels of more than two steps, and saved filters** (PostHog): `did` and `then` are two steps,
-   and a filter lives only in its address.
-10. **Requests to other hosts and their timing phases in the waterfall** (LogRocket, a browser's
+5. **Requests to other hosts and their timing phases in the waterfall** (LogRocket, a browser's
    network tab): roll sees only what its proxy answered, as one span each, with no DNS, connect or
    first-byte split.
 

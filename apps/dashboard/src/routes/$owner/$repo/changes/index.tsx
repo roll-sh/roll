@@ -19,10 +19,15 @@ const FILTERS = [
 /** Changes (≈ pull requests): what agents and people have proposed, and what landed. */
 export const Route = createFileRoute("/$owner/$repo/changes/")({
   // Each tab asks the server for its own states (an older open one was missing past the newest 200).
-  loaderDeps: ({ search }) => ({ tab: (FILTERS.find((f) => f.key === (search as { state?: string }).state) ?? FILTERS[0]).key }),
-  loader: async ({ context: { repo }, deps: { tab } }) => {
+  // A page is `before` the last one's number; `q` searches titles (GitHub's pages and search box).
+  loaderDeps: ({ search }) => {
+    const s = search as { state?: string; before?: string | number; q?: string };
+    const before = Number(s.before);
+    return { tab: (FILTERS.find((f) => f.key === s.state) ?? FILTERS[0]).key, before: Number.isInteger(before) && before > 0 ? before : undefined, q: typeof s.q === "string" && s.q.trim() ? s.q.trim().slice(0, 200) : undefined };
+  },
+  loader: async ({ context: { repo }, deps: { tab, before, q } }) => {
     const data = await import("@/lib/repo-data");
-    return data.changes(repo, tab);
+    return data.changes(repo, tab, { before, q });
   },
   head: ({ match }) => repoHead(match, "Pull requests"),
   component: Changes,
@@ -31,7 +36,15 @@ export const Route = createFileRoute("/$owner/$repo/changes/")({
 
 function Changes() {
   const { full_name: repo, default_branch: main, stats } = Route.useRouteContext().repo;
-  const { tab } = Route.useLoaderDeps();
+  const { tab, before, q } = Route.useLoaderDeps();
+  // The same tab and search, another page.
+  const at = (page: { before?: number }) => {
+    const p = new URLSearchParams();
+    if (tab !== "open") p.set("state", tab);
+    if (q) p.set("q", q);
+    if (page.before) p.set("before", String(page.before));
+    return `?${p}`;
+  };
   const { changes, capped, now } = Route.useLoaderData();
   const filter = FILTERS.find((f) => f.key === tab) ?? FILTERS[0];
   const shown = sortChanges(changes.filter(filter.match));
@@ -41,11 +54,11 @@ function Changes() {
         {FILTERS.map((f) => {
           const on = f.key === filter.key;
           // Open's count is the repo's own; another tab's is what it shows, once it's open.
-          const n = f.key === "open" ? stats.open_changes : on ? `${shown.length}${capped ? "+" : ""}` : null;
+          const n = f.key === "open" && !q ? stats.open_changes : on && !before ? `${shown.length}${capped ? "+" : ""}` : null;
           return (
             <Link
               key={f.key}
-              href={f.key === "open" ? "?" : `?state=${f.key}`}
+              href={`?${new URLSearchParams({ ...(f.key === "open" ? {} : { state: f.key }), ...(q ? { q } : {}) })}`}
               className={`rounded-lg px-2.5 py-1 transition ${on ? "bg-panel-2 text-fg" : "text-muted hover:text-fg"}`}
             >
               {f.label} {n !== null && <span className="font-mono text-[11px] text-subtle tabular-nums">{n}</span>}
@@ -56,11 +69,22 @@ function Changes() {
           Push any branch but <span className="font-mono">{main}</span> to open a pull request: <span className="font-mono">roll push</span> or <span className="font-mono">git push</span>.
         </p>
       </nav>
-      {capped && (
-        <p className="text-[12px] text-subtle">
-          The newest {CHANGES_PAGE} {filter.key === "all" ? "" : `${filter.label.toLowerCase()} `}pull requests. Open one by its number: <span className="font-mono">/changes/&lt;number&gt;</span>.
-        </p>
-      )}
+      <form method="get" className="flex items-center gap-2" role="search">
+        {tab !== "open" && <input type="hidden" name="state" value={tab} />}
+        <input
+          name="q"
+          defaultValue={q ?? ""}
+          key={q ?? ""}
+          placeholder="Search titles"
+          aria-label="Search pull request titles"
+          className="h-8 w-[min(320px,100%)] rounded-lg border border-line-2 bg-panel px-2.5 text-[13px] text-fg placeholder:text-subtle outline-none focus:border-accent/60"
+        />
+        {(q || before) && (
+          <Link href={q ? (tab === "open" ? "?" : `?state=${tab}`) : at({})} className="text-[12px] text-muted hover:text-fg">
+            {q ? "Clear search" : "Newest"}
+          </Link>
+        )}
+      </form>
       {shown.length === 0 ? (
         <p className="rounded-xl border border-line bg-panel px-5 py-12 text-center text-[13px] text-subtle">
           {filter.key === "open" ? "Nothing in flight — every pull request has landed or closed." : `No ${filter.label.toLowerCase()} pull requests.`}
@@ -101,6 +125,14 @@ function Changes() {
             </li>
           ))}
         </ul>
+      )}
+      {capped && shown.length > 0 && (
+        <div className="flex items-center justify-between text-[12px] text-subtle">
+          <span>Newest first, {CHANGES_PAGE} a page.</span>
+          <Link href={at({ before: shown.reduce((m, c) => Math.min(m, c.number), Infinity) })} className="rounded-lg border border-line-2 px-2.5 py-1 text-[12.5px] text-fg hover:bg-fg/[0.04]">
+            Older
+          </Link>
+        </div>
       )}
     </div>
   );

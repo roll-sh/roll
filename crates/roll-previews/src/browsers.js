@@ -219,7 +219,7 @@ const stories = async (names) => {
 // shot.js replays them in Chromium, each checkpoint ($PAGES: `flow:<name>.<n>@<engine>`) taken on
 // the way, in the one engine $BROWSERS names, on a copy of the data of its own. Written as shot.js
 // writes its pages: what each said to $OUT.pages.json ({path, errors, step?, step_at?, timing?,
-// sent_elsewhere?}), its picture to $OUT.<n>.png. Elements are found and assertions checked through
+// signin?, sent_elsewhere?}), its picture to $OUT.<n>.png. Elements are found and assertions checked through
 // Playwright's locators, which run in its utility world (the page's DOM, none of its JavaScript),
 // as shot.js's run in roll's own world; a click is dispatched to the element as shot.js's
 // `el.click()` is, and typing sets the field's value as shot.js does. `webkit-phone` is WebKit at a
@@ -274,6 +274,9 @@ const flowsIn = async (name) => {
     // navigation starts another) and during which step (shot.js's `unanswered`, as Playwright
     // sees it); what was written to another origin (`elsewhere`); what went wrong (`errors`).
     let doc = 0, stepNo = 0, errors = 0;
+    // The flow's own origin answered 401 or 403 to its document or a fetch since its replay
+    // began: it asked to sign in (shot.js's `authAsked`).
+    let authAsked = false;
     const unanswered = new Map();
     const elsewhere = new Set();
     let page = null;
@@ -282,7 +285,12 @@ const flowsIn = async (name) => {
       page.on("dialog", (d) => d.dismiss().catch(() => null));
       page.on("pageerror", () => errors++);
       page.on("console", (m) => m.type() === "error" && errors++);
-      page.on("response", (r) => r.status() >= 400 && errors++);
+      page.on("response", (r) => {
+        if (r.status() >= 400) errors++;
+        try {
+          if ((r.status() === 401 || r.status() === 403) && new URL(r.url()).origin === origin && ["document", "xhr", "fetch"].includes(r.request().resourceType())) authAsked = true;
+        } catch {}
+      });
       page.on("request", (q) => {
         // A service worker's request has no frame (Playwright throws for it): never the page's.
         let main = false;
@@ -434,7 +442,10 @@ const flowsIn = async (name) => {
       const flow = flows[m[1]] && typeof flows[m[1]] === "object" ? flows[m[1]] : null;
       const k = Number(m[2]);
       const goesOn = !!flow && live?.name === m[1] && (!!live.failed || live.shots === k - 1);
-      if (flow && !goesOn) live = { name: m[1], i: 0, shots: 0, until: Date.now() + 20000, failed: null };
+      if (flow && !goesOn) {
+        live = { name: m[1], i: 0, shots: 0, until: Date.now() + 20000, failed: null };
+        authAsked = false;
+      }
       const at = flow && typeof flow.page === "string" && /^\/(?!\/)[^\s#"'`\\]{0,199}$/.test(flow.page) ? flow.page : "/";
       const before = errors;
       elsewhere.clear();
@@ -467,6 +478,8 @@ const flowsIn = async (name) => {
       if (step) report.step = step;
       if (step && stepAt) report.step_at = stepAt;
       if (step && stepAt && live?.failed?.timing) report.timing = true;
+      // It failed where the page asked to sign in: a password field shown, or a 401 or 403.
+      if (step && stepAt && (authAsked || (onOrigin() && (await shown("input[type=password]").catch(() => false))))) report.signin = true;
       if (elsewhere.size) report.sent_elsewhere = [...elsewhere];
       return { report, png };
     };

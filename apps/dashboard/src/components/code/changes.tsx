@@ -42,6 +42,7 @@ import {
   useRepoEvents,
 } from "./shared";
 import { RepoConversation } from "@/components/bots/comments";
+import { EditableBody, EditableTitle, LabelsField } from "./edit-in-place";
 
 type Filter = "active" | ChangeState | "all";
 
@@ -62,9 +63,9 @@ export function ChangesTab({ repo, tick }: { repo: Repo; tick: number }) {
   // left an older open one out of "active".
   useEffect(() => {
     let alive = true;
-    const states: (ChangeState | undefined)[] = filter === "all" ? [undefined] : filter === "active" ? ["open", "queued", "conflict"] : [filter];
-    Promise.all(states.map((s) => codeApi.changes(repo.full_name, s))).then(
-      (lists) => alive && (setChanges(lists.flat()), setError(null)),
+    const state = filter === "all" ? undefined : filter === "active" ? "open,queued,conflict" : filter;
+    codeApi.changes(repo.full_name, state).then(
+      (list) => alive && (setChanges(list), setError(null)),
       (e) => alive && setError(e instanceof Error ? e.message : String(e)),
     );
     return () => {
@@ -417,9 +418,16 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
             }
           >
             <header className="min-w-0">
-              <h1 className="text-[22px] leading-tight font-semibold tracking-[-0.035em]">
-                {c.title} <span className="font-normal text-subtle">#{c.number}</span>
-              </h1>
+              <EditableTitle value={c.title} canEdit={writer && c.state !== "landed"} onSave={(title) => codeApi.updateChange(c.id, { title }).then(() => load())}>
+                <h1 className="text-[22px] leading-tight font-semibold tracking-[-0.035em]">
+                  {c.title} <span className="font-normal text-subtle">#{c.number}</span>
+                </h1>
+              </EditableTitle>
+              {((c.labels?.length ?? 0) > 0 || (writer && c.state !== "landed")) && (
+                <div className="mt-2 text-[12.5px]">
+                  <LabelsField labels={c.labels ?? []} canEdit={writer && c.state !== "landed"} onSave={(labels) => codeApi.updateChange(c.id, { labels }).then(() => load())} />
+                </div>
+              )}
               <p className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[12.5px] text-muted">
                 <ChangeStateBadge state={c.state} />
                 {c.queue && (c.state === "queued" || c.queue.state === "ejected") && <QueuePill queue={c.queue} />}
@@ -461,9 +469,9 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
             {/* The diff and the talk about it take the room; everything that decides whether it lands is one rail. */}
             <div className="mt-6 grid items-start gap-5 lg:grid-cols-[minmax(0,1fr)_20rem] 2xl:grid-cols-[minmax(0,1fr)_23rem]">
               <div className="min-w-0 space-y-5">
-                {c.body.trim() && (
+                {(c.body.trim() || writer) && (
                   <section className={`${sheet} px-5 py-4`}>
-                    <p className="text-[13.5px] leading-relaxed whitespace-pre-wrap">{c.body}</p>
+                    <EditableBody value={c.body} canEdit={writer && c.state !== "landed"} onSave={(body) => codeApi.updateChange(c.id, { body }).then(() => load())} className="text-[13.5px]" />
                   </section>
                 )}
                 <RepoConversation repo={r} kind="change" id={c.id} />

@@ -613,6 +613,8 @@ async fn pool_routes_follow_the_auth_matrix() {
         ("POST", format!("{pool}/signins/psi_nope/finish")),
         ("PATCH", format!("{pool}/accounts/pac_nope")),
         ("DELETE", format!("{pool}/accounts/pac_nope")),
+        ("POST", format!("{pool}/machines")),
+        ("DELETE", format!("{pool}/machines/mch_nope")),
     ];
     // acme has no pool: its own callers reach the routes and find none.
     for (who, token, want) in [
@@ -688,6 +690,7 @@ async fn bad_tokens_are_401_on_every_route() {
         ("POST", "/v1/code/repos".into()),
         ("GET", "/v1/code/names/acme/pub".into()),
         ("GET", "/v1/code/search?q=c".into()),
+        ("GET", "/v1/code/review-requests".into()),
         ("GET", "/v1/code/github/installations".into()),
         ("PUT", "/v1/code/owners/acme/follow".into()),
         ("DELETE", "/v1/code/owners/acme/follow".into()),

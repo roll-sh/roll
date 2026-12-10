@@ -22,7 +22,8 @@ import { cn } from "../ui";
 import { useAgents } from "../use-agents";
 import { GatewayNotice } from "./notice";
 import { hostOfEndpoint, iconBtn, message, RunState, smallBtn, textBtn, useGatewayPlan } from "./shared";
-import { GatewaySetup, hostProblem } from "./wizard";
+import { hostProblem } from "@/lib/model-access";
+import { GatewaySetup } from "./wizard";
 
 export const GATEWAY_MACHINE_SETTING: Setting = {
   id: "machine.gateway",
@@ -55,7 +56,7 @@ export function GatewayMachineCard({ machine }: { machine: Machine }) {
   if (g.unavailable || g.plan === undefined) return null;
   // Another computer runs it: this machine's part is its endpoint (Endpoints, below).
   if (!hosts && g.plan) return null;
-  if (!hosts && (machine.sandbox || hostProblem(machine))) return null;
+  if (!hosts && hostProblem(machine)) return null;
   const members = (g.plan?.members ?? []).filter((m) => m.machine !== machine.id);
   const ups = info?.settings.upstreams ?? [];
   return (
