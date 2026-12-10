@@ -4301,16 +4301,19 @@ impl Store {
     /// A flow's latest run, by its name (one deleted meanwhile records nothing), its outcome in
     /// each engine added to the last [`crate::flows::RECENT_RUNS`] its runs there before kept on
     /// main's previews (`main`: `recent`) or on the others (`recent_changes`), of the flow's
-    /// version: how often it's flaky, engine by engine. A run of another version's steps (`run.version`,
-    /// one that ended after an edit) counts toward none of them.
+    /// version: how often it's flaky, engine by engine. A run of another version's steps
+    /// (`run.version`: one that ended after an edit) records nothing: its outcome says nothing of
+    /// the steps the flow has now.
     pub fn set_flow_run(&self, project: &str, name: &str, run: &crate::flows::LastRun, main: bool) -> Result<()> {
         use crate::flows::{EngineRecent, FlowState, RECENT_RUNS};
         self.db.write(|c| {
             let Some((before, version)) = c.query_row("SELECT last_run, version FROM flows WHERE project_id = ? AND name = ?", params![project, name], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))).optional()? else {
                 return Ok(());
             };
+            if run.version != 0 && run.version != version {
+                return Ok(());
+            }
             let mut run = run.clone();
-            let ours = run.version == 0 || run.version == version;
             // Kept before versions were (0), or of this version: the history goes on.
             let before = before.and_then(|b| serde_json::from_str::<crate::flows::LastRun>(&b).ok()).filter(|b| b.version == 0 || b.version == version);
             (run.recent, run.recent_changes, run.engine_recent) = before.map(|b| (b.recent, b.recent_changes, b.engine_recent)).unwrap_or_default();
@@ -4320,21 +4323,19 @@ impl Store {
                 let over = recent.len().saturating_sub(RECENT_RUNS);
                 recent.drain(..over);
             };
-            if ours {
-                let outcome = run.outcome();
-                push(if main { &mut run.recent } else { &mut run.recent_changes }, outcome);
-                for e in run.engines.iter().map(|e| e.engine.clone()).collect::<Vec<_>>() {
-                    let outcome = run.outcome_in(Some(&e));
-                    let at = match run.engine_recent.iter().position(|x| x.engine == e) {
-                        Some(i) => i,
-                        None => {
-                            run.engine_recent.push(EngineRecent { engine: e.clone(), ..Default::default() });
-                            run.engine_recent.len() - 1
-                        }
-                    };
-                    let h = &mut run.engine_recent[at];
-                    push(if main { &mut h.recent } else { &mut h.recent_changes }, outcome);
-                }
+            let outcome = run.outcome();
+            push(if main { &mut run.recent } else { &mut run.recent_changes }, outcome);
+            for e in run.engines.iter().map(|e| e.engine.clone()).collect::<Vec<_>>() {
+                let outcome = run.outcome_in(Some(&e));
+                let at = match run.engine_recent.iter().position(|x| x.engine == e) {
+                    Some(i) => i,
+                    None => {
+                        run.engine_recent.push(EngineRecent { engine: e.clone(), ..Default::default() });
+                        run.engine_recent.len() - 1
+                    }
+                };
+                let h = &mut run.engine_recent[at];
+                push(if main { &mut h.recent } else { &mut h.recent_changes }, outcome);
             }
             let json = json_of(&run)?;
             Ok::<_, Error>(c.execute("UPDATE flows SET last_run = ? WHERE project_id = ? AND name = ?", params![json, project, name]).map(drop)?)

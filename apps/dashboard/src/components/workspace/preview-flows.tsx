@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { type FlowAssertion, type FlowEngine, type FlowStep, type PreviewFlow, inEngine, previewsApi } from "@/lib/previews-api";
+import { type EngineMissed, type FlowAssertion, type FlowEngine, type FlowStep, type PreviewFlow, inEngine, MISSED_WHY, previewsApi } from "@/lib/previews-api";
 import { confirmAction } from "../confirm-dialog";
 import { enterSubmits } from "../ui";
 import { errorText, since } from "./previews-common";
@@ -382,9 +382,13 @@ export interface FlowResultLine {
   name: string;
   /** The engine it replayed in, when not Chromium: a result of its own. */
   engine?: FlowEngine | null;
-  state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky";
+  state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky" | "needs_sign_in";
   step?: number | null;
   why?: string | null;
+  /** needs_sign_in: the service its flows run on signed out. */
+  sign_in?: string | null;
+  /** In quarantine in its engine: flaky in `flaky` of main's last `runs` runs there. */
+  quarantined?: { flaky: number; runs: number } | null;
   /** How its first try failed on timing, when it was replayed once more ("step 3: its 20 s were up"). */
   retried?: string | null;
   /** Flaky here where main never was: how many of main's runs of its steps there are, none flaky. */
@@ -401,10 +405,15 @@ export interface FlowResultLine {
  * not replayed at this head (nothing its run starts from changed) says whose result it keeps.
  * Nothing when every flow passed at this head.
  */
-export function FlowResults({ flows, branch }: { flows: FlowResultLine[]; branch: string }) {
-  if (flows.every((f) => f.state === "passed" && !f.kept_from)) return null;
+export function FlowResults({ flows, branch, missed = [] }: { flows: FlowResultLine[]; branch: string; missed?: EngineMissed[] }) {
+  if (flows.every((f) => f.state === "passed" && !f.kept_from && !f.quarantined) && missed.length === 0) return null;
   return (
     <ul aria-label="Flows" className="mt-1 space-y-0.5 text-[11.5px]">
+      {missed.map((m) => (
+        <li key={`missed:${m.engine}`} className="break-words text-muted">
+          Flows not replayed{inEngine(m.engine)} at this push: {MISSED_WHY[m.why] ?? "its run didn't come back"}. Nothing waits on it.
+        </li>
+      ))}
       {flows.map((f) => (
         <li key={`${f.name}@${f.engine ?? ""}`} className={`break-words ${f.state === "failed" ? "text-danger" : f.state === "passed" ? "text-subtle" : "text-muted"}`}>
           <span className="font-mono">{f.name}</span> flow{inEngine(f.engine)}{" "}
@@ -414,12 +423,20 @@ export function FlowResults({ flows, branch }: { flows: FlowResultLine[]; branch
               : `failed at step ${f.step}: ${f.why}${f.retried ? ` (its first try failed at ${f.retried})` : ""}`
             : f.state === "flaky"
               ? `passed on its second try, so it's flaky and holds nothing (its first try failed on timing at ${f.retried})${f.steady_on_main ? `; ${branch}'s last ${plural(f.steady_on_main, "run")} of these steps never needed a second, so this change may have made it slower` : ""}`
-              : f.state === "broken_on_main"
+              : f.state === "needs_sign_in"
+                ? `stops at a sign-in on ${branch} too (step ${f.step}: ${f.why}): ${f.sign_in ?? "its service"} has no sign-in for its flows, so they run signed out; give it one in the previews settings. It holds nothing`
+                : f.state === "broken_on_main"
                 ? `is broken on ${branch}: it fails the same way there (step ${f.step}: ${f.why}), so it isn't this change's and holds nothing`
                 : f.state === "stopped"
                   ? `stopped: ${f.why}`
                   : "passed"}
           {f.kept_from && <span className="text-subtle"> at {f.kept_from.slice(0, 7)}, not replayed since: nothing its run starts from changed</span>}
+          {f.quarantined && (
+            <span className="text-subtle">
+              {" "}
+              (in quarantine{inEngine(f.engine)}: flaky in {f.quarantined.flaky} of {branch}'s last {plural(f.quarantined.runs, "run")}, so it holds nothing until {branch} runs it cleanly 5 times in a row)
+            </span>
+          )}
         </li>
       ))}
     </ul>

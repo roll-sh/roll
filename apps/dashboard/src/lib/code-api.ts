@@ -979,7 +979,9 @@ export interface PreviewEnvironment {
     /** Each page that differs (`path` `""`: the first page) and who accepted it at this head; `failed`: a flow's checkpoint waiting because its flow failed there where main's didn't ("step 4: click #pay: nothing matched"). */
     pages?: { path: string; percent: number; by: string | null; unstable?: boolean; failed?: string }[];
     /** Each of the project's flows replayed at its head; `step` and `why` where it failed (or `why` where roll stopped it); `retried`: how its first try failed on timing, when it was replayed once more ("step 3: its 20 s were up"); `steady_on_main`: flaky here where main never was, how many of main's runs of its steps there are (none flaky; said, never held); `kept_from`: not replayed at this head (nothing its run starts from changed), the head whose result it keeps. */
-    flows?: { name: string; engine?: "firefox" | "webkit" | "webkit-phone"; state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky"; step?: number; why?: string; retried?: string; steady_on_main?: number; kept_from?: string }[];
+    flows?: { name: string; engine?: "firefox" | "webkit" | "webkit-phone"; state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky" | "needs_sign_in"; step?: number; why?: string; retried?: string; steady_on_main?: number; kept_from?: string; /** needs_sign_in: the service its flows run on signed out. */ sign_in?: string; /** In quarantine in its engine: [flaky, runs] of main's last runs; holds nothing. */ quarantined?: [number, number] }[];
+    /** The other engines the flows didn't replay in at its head, and why (`copies`, `broke`, `out_of_time`, `nothing_back`, `own_data`): said, never held. */
+    engines_missed?: { engine: "firefox" | "webkit" | "webkit-phone"; why: string }[];
   };
   /** The notes left with the preview page's Feedback button that nobody resolved (newest first, a few): untrusted text; `crop_url` a public preview's signed picture of the note's element. */
   notes?: { path: string; note: string; by: string; crop_url?: string }[];

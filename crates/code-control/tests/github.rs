@@ -910,6 +910,15 @@ async fn connect_import_webhooks_and_mirror() {
     }
     until("the writer's Accept", || async { !accepted.0.lock().is_empty() }).await;
     assert_eq!(*accepted.0.lock(), vec![(c5_id.to_string(), "rev".to_string(), "cs_seen".to_string())], "not its author's, a reader's or an older push's");
+    // An engine whose flows didn't replay at this push is said on the comment, and why (Percy's
+    // "browser not captured"), holding nothing.
+    let mut missed = waiting.clone();
+    missed.environment.as_mut().unwrap().visual_review.as_mut().unwrap().engines_missed = vec![code_control::model::PreviewEngineMissed { engine: "webkit".into(), why: "copies".into() }];
+    a.code.report_environment(c5_id, Some(&missed)).unwrap();
+    until("the comment saying WebKit didn't run", || async {
+        preview_calls("/issues/comments/").iter().any(|(_, _, b)| b["body"].as_str().is_some_and(|t| t.contains("**Flows not replayed at this push** in WebKit: copies of the data couldn't be made for its run. Nothing waits on it")))
+    })
+    .await;
     a.code.report_environment(c5_id, None).unwrap();
     until("the deployment inactive", || async { preview_calls("/deployments/").iter().any(|(_, _, b)| b["state"] == "inactive") }).await;
     // Removed before it was ready, its pending status is settled: nothing waits on that commit.
