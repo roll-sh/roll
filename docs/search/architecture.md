@@ -121,23 +121,27 @@ server.
    the whole node (docs/benchmarks/search.md, "Searches ahead of bulk").
 
    **Thread pools on a shared node.** A cluster on the fleet reports one processor
-   (`allocated_processors` 1, synthetic node stats), and its `search`, `get` and `analyze` pools
-   are sized for it as Elasticsearch sizes them. Its `write` pool is sized for the writes' share
-   of the node's slots instead (`ClusterConfig::write_processors`, `cores / 2`), so writes are
-   work-conserving: a cluster alone indexes on the node's idle CPU, and when several write, the
-   writes' `FairScheduler` hands the share out round-robin by cluster, so each gets an even part.
-   The share is `cores / 2`, not `cores`, because a write keeps more than one hardware thread
-   busy (its own, its preparation fanned out on the shared pool, the refreshes and merges it
-   causes): measured, four tenants with one write each already kept 7.7 of 8 threads busy, and
-   letting writes take `cores` slots only queued more of them on the CPU in front of searches
-   (the probe's p50 went from about 11 to 17-27 ms, for no more documents). CPU is metered per request, so a tenant pays for what it
-   uses. `_cat/thread_pool` and `_nodes` report the write pool's real size, which can exceed the
-   one processor the node reports (Elasticsearch caps `thread_pool.write.size` at processors +
-   1; roll's pools gate requests rather than own threads). `thread_pool.write.size` still
-   overrides it. Several bulks on one shard run at once (the shard's writes share its state
-   lock and each takes a buffer of its own; seq_nos come from the shard, operations on one `_id`
-   are serialized by its version-map stripe, and a bulk's items to one shard apply in order), so
-   the gain shows on one-shard indices too (docs/benchmarks/search.md, "Writes on idle CPU").
+   (`allocated_processors` 1, synthetic node stats), and every pool reports the sizes
+   Elasticsearch gives one processor (`write`: 1, queue 10,000), so `_cat/thread_pool` and
+   `_nodes` show nothing of the host. Its `write` pool runs more than that: all but one of the
+   writes' share of the node's slots (`ClusterConfig::write_processors`, `cores / 2 - 1`, at
+   least one), so writes are work-conserving. A cluster alone indexes on the node's idle CPU;
+   when several write, the writes' `FairScheduler` hands the share out round-robin by cluster,
+   so each gets an even part; and the last slot is never one cluster's, so one tenant's writes
+   that wait (on its own inference endpoint, up to 120 s) can't hold another tenant's write. The
+   share is `cores / 2`, not `cores`, because a write keeps more than one hardware thread busy
+   (its own, its preparation fanned out on the shared pool, the refreshes and merges it causes):
+   measured, four tenants with one write each already kept 7.7 of 8 threads busy, and letting
+   writes take `cores` slots only queued more of them on the CPU in front of searches (the
+   probe's p50 went from about 11 to 17-27 ms, for no more documents). A request's CPU is
+   metered, its writes' included; the merges, buffer conversions and refreshes they cause aren't
+   (about half of a flood's CPU; "Billing" below). `thread_pool.write.size` still sets both what
+   the pool runs and what it reports. Several bulks on one shard run at once (the shard's writes
+   share its state lock and each takes a buffer of its own; seq_nos come from the shard,
+   operations on one `_id` are serialized by its version-map stripe, and a bulk's items to one
+   shard apply in order), so the gain shows on one-shard indices too; a shard whose merges fall
+   behind drops back to one writer (6, "Priority and throttle") (docs/benchmarks/search.md,
+   "Writes on idle CPU").
 5. **Flush** writes refreshed segments to the local cache and object storage, writes the shard
    manifest (the commit point: segments, live-docs generations, max seq_no, mapping version) and
    trims the WAL. It runs when the WAL holds `index.translog.flush_threshold_size` (512 MiB) for
@@ -159,6 +163,15 @@ server.
      `cores + max(1, cores / 8)` merge threads: Elasticsearch 9.1's merge pool of `cores` plus its
      `force_merge` pool. Workers start only when merges queue up and the budget would run one,
      so a shard indexed slowly merges on one thread.
+   - **Priority and throttle.** Merge threads and the background buffer conversions
+     (`search-flush`) run at nice 10 (`search_index::cpu::background_priority`, once at thread
+     start; their fan-out inherits it), so request threads win the CPU when both want it; a
+     thread that can't lower itself logs it and runs on. Forced merges run on their request's
+     thread and keep its priority. A shard written faster than it merges is throttled as
+     Elasticsearch's `InternalEngine` does (`EngineMergeScheduler`, `IndexThrottle`): with more
+     merges in flight (queued or running) than `max_merge_count` (the shard's merge threads +
+     5), its index and delete ops run one at a time until fewer than that are left; replay
+     isn't throttled.
    - **Fairness.** The pool is split evenly, rounding up, at each level of payer → tenant →
      cluster → shard among those with a merge running. The payer is the person a cluster counts
      toward (its owner, else who made it in a project; per-person caps and usage count the
@@ -231,8 +244,10 @@ server.
      requests, and reserves its memory and borrows its fan-out like any merge.
    - **Billing.** Merges aren't metered: their CPU and memory are roll's cost (about a third of
      indexing CPU when merges keep up: 105 µs a document against 68 on one thread,
-     docs/benchmarks/search.md, "Merge threads"). The fairness rule bounds how much of a node any
-     one person's indexing drives. Whether to bill them is a pricing decision still open.
+     docs/benchmarks/search.md, "Merge threads"). Neither are the background buffer conversions
+     and refreshes: together with merges, 43-57% of a node's CPU while one tenant floods it
+     (docs/benchmarks/search.md, "Writes on idle CPU"). The fairness rule bounds how much of a
+     node any one person's indexing drives. Whether to bill them is a pricing decision still open.
    - **Durability** is unchanged: a merge installs its segment under the shard's writer lock, and
      only a flush's commit (segments, live docs and the checkpoint captured in one critical
      section) makes it durable in the manifest.

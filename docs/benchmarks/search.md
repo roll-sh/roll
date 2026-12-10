@@ -862,7 +862,9 @@ A top-10 `match` is probed twice a second on every tenant throughout. The server
 - **Writes are shared fairly.** Four tenants flooding at once got 24,100–24,500 docs/s each,
   within 2% of one another: 97,500 in all, the node's full rate with one shard ("#1677's final
   version" above). The server used 7.5 of its 8 threads.
-- **A quiet tenant isn't slowed by a noisy one.** While `t1` flooded, the other three tenants'
+- **A quiet tenant isn't slowed by a noisy one** (true of this run, where a flooding tenant
+  wrote one bulk at a time; since "Writes on idle CPU" it uses the idle CPU, which its
+  neighbours' searches then share). While `t1` flooded, the other three tenants'
   top-10 answered at a p50 of 5.8–8.7 ms and a p99 of 33–43 ms, against 3.9–7.4 ms and 7–33 ms
   with nothing writing. When every tenant indexed, its own searches took 11–12 ms at p50. Two
   of them had a p99 of 270–281 ms, and the server's own time was the same (`took` 262–275 ms),
