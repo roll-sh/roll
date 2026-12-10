@@ -1,81 +1,111 @@
-import { Check, ChevronRight, Cloud, Copy, KeyRound, Laptop } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { Check, ChevronRight, Cloud, Copy, Laptop } from "lucide-react";
+import { motion } from "motion/react";
+import { useReducedMotion } from "@roll/brand";
+import { useEffect, useId, useRef, useState } from "react";
 import { Link } from "@/components/link";
-import { flushSync } from "react-dom";
 import { osName, type EndpointProfile, type InstallCode, type Machine } from "@/lib/agents-api";
 import { NewSandboxGatewayNotice } from "./gateway/machine";
-import { KIND_LABEL } from "@/lib/agents-endpoints";
-import { planLimitOf, type PlanLimit } from "@/lib/sandboxes-api";
-import { SandboxSizePicker } from "./sandbox-size";
+import { formatRate, planLimitOf, type PlanLimit } from "@/lib/sandboxes-api";
+import { SandboxCheckout, SandboxSizePicker } from "./sandbox-size";
 import { PlanLimitNote, SandboxesProblem } from "./sandbox";
-import { Connecting, CopyButton, primary, useCopy } from "../ui";
+import { CopyButton, primary, useCopy } from "../ui";
 import { useAutomationsStore } from "./automations/shared";
 import { useInstallLine } from "@/lib/install-line";
 import { apiFlag } from "./connect";
 import { applyWhenReady, type PendingApply } from "./endpoint-settings";
-import { field } from "./settings-ui";
-import { Segmented, Select } from "./ui";
+import { Segmented } from "./ui";
 import { Collapse } from "./animated-height";
 import { Steps } from "./project-actions";
-import { SlidePages } from "./slide-pages";
 import { Dialog } from "./ui/dialog";
 import { useAgents, useAgentsSnapshot } from "./use-agents";
+import { EASE_OUT_SOFT } from "@/lib/agents-motion";
 
-/** Provider keys a sandbox can be given at create (passed to the sandbox only, never shown again). */
-export const PROVIDER_KEYS = [
-  { name: "ANTHROPIC_API_KEY", label: "Anthropic API key", for: "Claude Code" },
-  { name: "OPENAI_API_KEY", label: "OpenAI API key", for: "Codex" },
-] as const;
-
-/** The non-empty keys, trimmed: what goes in `env`. */
-export function sandboxEnv(keys: Record<string, string>): Record<string, string> | undefined {
-  const env = Object.fromEntries(
-    Object.entries(keys)
-      .map(([k, v]) => [k, v.trim()] as const)
-      .filter(([, v]) => v),
-  );
-  return Object.keys(env).length ? env : undefined;
-}
+/** The two ways to get a machine. */
+type Way = "sandbox" | "computer";
 
 /**
- * The two ways to get a machine on the canvas, side by side: connect your own computer, or rent a
- * sandbox roll hosts. `onCreated` gets a new sandbox's machine (it's on the canvas at once,
- * pulsing while it boots); with an endpoint profile picked, once the profile is set on it.
+ * The two ways to get a machine on the canvas, as two tabs over one panel: rent a sandbox roll
+ * hosts (first, when this server rents them), or connect your own computer. A panel is mounted the
+ * first time it's shown and kept (a sandbox waiting for its endpoint, a computer's install code),
+ * so going back finds it as it was. `onCreated` gets a new sandbox's machine (it's on the canvas at
+ * once, pulsing while it boots); with an endpoint profile picked, once the profile is set on it.
  * `dialog`: closing it is the user's (an endpoint still waiting for the sandbox is given up, with a
  * notice); elsewhere the wait goes on after the paths go away (the canvas replaces them).
  */
 export function AddMachinePaths({ onCreated, dialog = false }: { onCreated?: (m: Machine) => void; dialog?: boolean }) {
+  const { sandboxes } = useAgents();
+  const list = sandboxes?.list ?? null;
+  const [picked, setPicked] = useState<Way | null>(null);
+  // Until one's picked: the sandbox, unless this server says it doesn't rent them.
+  const way: Way = picked ?? ((list && !list.enabled) || (!list && sandboxes?.error) ? "computer" : "sandbox");
+  const [seen, setSeen] = useState<ReadonlySet<Way>>(() => new Set([way]));
+  const shown = seen.has(way) ? seen : new Set([...seen, way]);
+  if (shown !== seen) setSeen(shown);
+  const cheapest = list?.enabled ? Math.min(...list.sizes.map((z) => z.hourly.running.price_usd)) : null;
+  const id = useId();
+  const tabs: { way: Way; icon: React.ReactNode; title: string; sub: string }[] = [
+    {
+      way: "sandbox",
+      icon: <Cloud />,
+      title: "Rent a sandbox",
+      sub: list && !list.enabled ? "Not on this server" : cheapest === null || !Number.isFinite(cheapest) ? "Hosted by roll" : cheapest > 0 ? `Hosted by roll · from ${formatRate(cheapest)}/h` : "Hosted by roll · free",
+    },
+    { way: "computer", icon: <Laptop />, title: "Your computer", sub: "One command · free" },
+  ];
   return (
-    <div className="grid items-start gap-3 text-left sm:grid-cols-2">
-      <RentSandbox onCreated={onCreated} dialog={dialog} />
-      <ConnectComputer onCreated={onCreated} />
+    <div className="stagger-in flex flex-col gap-3 text-left [--stagger-start:110ms]">
+      <div role="tablist" aria-label="How to add it" className="grid grid-cols-2 gap-2">
+        {tabs.map((t) => (
+          <WayTab key={t.way} id={`${id}-${t.way}`} selected={way === t.way} onSelect={() => setPicked(t.way)} {...t} />
+        ))}
+      </div>
+      <div className="relative">
+        {tabs.map((t) =>
+          shown.has(t.way) ? (
+            <section
+              key={t.way}
+              role="tabpanel"
+              id={`${id}-${t.way}-panel`}
+              aria-label={t.title}
+              hidden={way !== t.way}
+              className={`flex flex-col gap-3 ${picked ? (t.way === "sandbox" ? "way-in-left" : "way-in-right") : ""}`}
+            >
+              {t.way === "sandbox" ? <RentSandbox onCreated={onCreated} dialog={dialog} /> : <ConnectComputer onCreated={onCreated} />}
+            </section>
+          ) : null,
+        )}
+      </div>
     </div>
   );
 }
 
-/** One way to add a machine. `page` names what it shows: a change crossfades in place (loading, the form, setting up). */
-function Path({ icon, title, lead, page, children }: { icon: React.ReactNode; title: string; lead: string; page?: string; children: React.ReactNode }) {
+/** One way, as a tab: its icon, name and a line on what it takes; the picked one's fill slides to it. */
+function WayTab({ id, way, icon, title, sub, selected, onSelect }: { id: string; way: Way; icon: React.ReactNode; title: string; sub: string; selected: boolean; onSelect: () => void }) {
+  const reduced = useReducedMotion();
   return (
-    <section className="flex min-w-0 flex-col gap-3 rounded-xl border border-line-2 bg-panel p-4 shadow-card inset-shadow-highlight" aria-label={title}>
-      <div className="flex items-center gap-2.5">
-        <span className="grid size-7 shrink-0 place-items-center rounded-lg border border-line bg-panel-2 text-muted inset-shadow-highlight [&>svg]:size-3.5">{icon}</span>
-        <h2 className="text-[14px] font-[590] tracking-[-0.02em]">{title}</h2>
-      </div>
-      <p className="relative text-[12.5px] leading-relaxed text-muted">
-        <SlidePages as="span" page={lead} direction={0} className="block">
-          {lead}
-        </SlidePages>
-      </p>
-      {page === undefined ? (
-        children
-      ) : (
-        <div className="relative">
-          <SlidePages page={page} direction={0} className="flex flex-col gap-3">
-            {children}
-          </SlidePages>
-        </div>
-      )}
-    </section>
+    <button
+      type="button"
+      role="tab"
+      id={id}
+      aria-selected={selected}
+      aria-controls={`${id}-panel`}
+      data-way={way}
+      onClick={onSelect}
+      className={`group relative flex min-w-0 items-center gap-2.5 rounded-xl border px-3 py-2.5 text-left outline-none transition-[border-color,color,scale] duration-150 focus-visible:ring-2 focus-visible:ring-accent/60 active:scale-[0.985] motion-reduce:transition-none ${
+        selected ? "border-fg/20 text-fg" : "border-line text-muted hover:border-line-2 hover:text-fg"
+      }`}
+    >
+      {selected && <motion.span layoutId="add-machine-way" aria-hidden className="absolute inset-0 rounded-[11px] bg-fg/[0.06] inset-shadow-highlight" transition={reduced ? { duration: 0 } : { duration: 0.28, ease: EASE_OUT_SOFT }} />}
+      <span
+        className={`relative grid size-8 shrink-0 place-items-center rounded-lg border transition-colors duration-150 [&>svg]:size-4 [&>svg]:stroke-[1.5] ${selected ? "border-line-2 bg-panel-2 text-fg" : "border-line bg-transparent text-subtle group-hover:text-muted"}`}
+      >
+        {icon}
+      </span>
+      <span className="relative min-w-0 leading-tight">
+        <span className="block truncate text-[13px] font-[560] tracking-[-0.01em]">{title}</span>
+        <span className="mt-0.5 block truncate text-[11.5px] text-subtle">{sub}</span>
+      </span>
+    </button>
   );
 }
 
@@ -151,47 +181,41 @@ function ConnectComputer({ onCreated }: { onCreated?: (m: Machine) => void }) {
   const origin = useOrigin();
   const api = apiFlag().replace(/^ --api /, "");
   const machine = useWatched(code?.machine);
-  const icon = <Laptop className="size-4 text-muted" />;
-  const title = "Connect your computer";
 
-  if (machine?.online)
-    return (
-      <Path icon={icon} title={title} lead="Agents run on it with the logins already there (claude, codex). It connects out to roll: no ports, no tunnel." page="connected">
-        <Connected machine={machine} onOpen={() => onCreated?.(machine)} />
-      </Path>
-    );
+  if (machine?.online) return <Connected machine={machine} onOpen={() => onCreated?.(machine)} />;
 
   const command = code && connectCommand(os, origin, code.code, api);
   return (
-    <Path icon={icon} title={title} lead="Run this in a terminal on your computer. It installs roll, connects, and keeps the agent running in the background, from every login." page={code ? "ready" : error ? "error" : "loading"}>
-      {code && command ? (
-        <>
-          <Segmented
-            label="Your computer's system"
-            value={os}
-            onChange={setOs}
-            className="self-start"
-            options={[
-              { value: "unix", label: "macOS and Linux" },
-              { value: "windows", label: "Windows" },
-            ]}
-          />
-          <Command text={command} />
-          {os === "windows" && <p className="-mt-1 text-[11.5px] leading-relaxed text-subtle">In PowerShell. roll&apos;s agent runs on Linux, so this sets it up in WSL (with systemd on, as Ubuntu has it).</p>}
-          <Waiting machine={machine} />
-        </>
-      ) : error ? (
-        <div className="fade-in space-y-2" role="alert">
+    <>
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-[12.5px] text-muted">Run this in a terminal on your computer.</p>
+        <Segmented
+          label="Your computer's system"
+          value={os}
+          onChange={setOs}
+          className="shrink-0"
+          options={[
+            { value: "unix", label: "macOS · Linux" },
+            { value: "windows", label: "Windows" },
+          ]}
+        />
+      </div>
+      {error ? (
+        <div className="fade-in space-y-2 rounded-xl border border-line-2 px-3.5 py-3" role="alert">
           <p className="text-[12.5px] text-muted">Couldn&apos;t make a code for the command: {error}</p>
           <button type="button" onClick={retry} className="text-[12.5px] text-accent hover:underline">
             Try again
           </button>
         </div>
       ) : (
-        <div className="text-[12.5px] text-subtle">
-          <Connecting shape="lines" rows={2} label="Making your command…" />
-        </div>
+        <Command text={command} />
       )}
+      <p className="-mt-1 text-[11.5px] leading-relaxed text-subtle">
+        {os === "windows"
+          ? "In PowerShell. roll's agent runs on Linux, so this sets it up in WSL (with systemd on, as Ubuntu has it), signs it in and keeps it running."
+          : "It installs roll, signs this computer in, and keeps its agent running in the background, after a restart too."}
+      </p>
+      {code && <Waiting machine={machine} expiresAt={code.expires_at} />}
       <div>
         <button type="button" aria-expanded={manual || !!error} onClick={() => setManual((m) => !m)} className="inline-flex items-center gap-1 text-[12px] text-muted transition-colors hover:text-fg">
           <ChevronRight className={`size-3.5 transition-transform duration-200 motion-reduce:transition-none ${manual || error ? "rotate-90" : ""}`} /> Step by step instead
@@ -200,42 +224,69 @@ function ConnectComputer({ onCreated }: { onCreated?: (m: Machine) => void }) {
           <ManualSteps />
         </Collapse>
       </div>
-    </Path>
+    </>
   );
 }
 
-/** The command, whole (it wraps), and its copy button. */
-function Command({ text }: { text: string }) {
+/** The command on one line, as a terminal shows it (it scrolls sideways), and its copy button; a placeholder of its size while the code is made. */
+function Command({ text }: { text: string | null }) {
   const { copied, copy } = useCopy();
   const done = copied === "command";
   return (
-    <div className="flex items-start gap-2 rounded-lg border border-line-2 bg-fg/[0.03] py-2 pr-1.5 pl-3 inset-shadow-highlight">
-      <code className="min-w-0 flex-1 py-0.5 font-mono text-[11.5px] leading-relaxed break-all select-all" aria-label="Command">
-        {text}
-      </code>
+    <div className="flex items-center gap-1 rounded-xl border border-line-2 bg-bg/70 py-1 pr-1 pl-3.5 inset-shadow-highlight">
+      <span aria-hidden className="shrink-0 font-mono text-[12px] text-subtle select-none">
+        $
+      </span>
+      {text ? (
+        <code className="scroll-fade-x min-w-0 flex-1 overflow-x-auto py-2 pl-1 font-mono text-[12px] whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" aria-label="Command">
+          {text}
+        </code>
+      ) : (
+        <span className="min-w-0 flex-1 py-2 pl-1" aria-label="Making your command">
+          <span className="skeleton block h-3.5 w-4/5 rounded" />
+        </span>
+      )}
       <button
         type="button"
-        onClick={() => copy("command", text)}
-        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line-2 bg-panel-2 px-2 py-1 text-[12px] font-[510] transition-[transform,background-color] duration-150 hover:bg-fg/[0.06] active:scale-[0.97]"
+        disabled={!text}
+        onClick={() => text && copy("command", text)}
+        className={`${primary} shrink-0 gap-1.5 px-3 py-1.5 text-[12.5px] transition-[transform,background-color,opacity] active:scale-[0.96] disabled:opacity-50`}
       >
-        {done ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5 text-muted" />}
+        {done ? <Check className="size-3.5" strokeWidth={2.25} /> : <Copy className="size-3.5" />}
         {done ? "Copied" : "Copy"}
       </button>
     </div>
   );
 }
 
-/** What the dialog waits for: the computer to sign in, then its agent to come online. */
-function Waiting({ machine }: { machine: Machine | undefined }) {
+/** What it waits for: the computer to sign in, then its agent to come online; and how long the code works. */
+function Waiting({ machine, expiresAt }: { machine: Machine | undefined; expiresAt: number }) {
+  const left = useCountdown(expiresAt);
   return (
-    <div className="space-y-0.5">
-      <p className="flex items-center gap-2 text-[12.5px] text-muted" role="status">
-        <span aria-hidden className="size-1.5 shrink-0 animate-pulse rounded-full bg-accent motion-reduce:animate-none" />
+    <div className="flex items-center gap-2.5 rounded-xl border border-line bg-fg/[0.02] px-3.5 py-2.5">
+      <span aria-hidden className="relative grid size-2 shrink-0 place-items-center">
+        <span className="absolute size-2 animate-ping rounded-full bg-accent/50 motion-reduce:animate-none" />
+        <span className="size-1.5 rounded-full bg-accent" />
+      </span>
+      <p className="min-w-0 flex-1 truncate text-[12.5px] text-muted" role="status">
         <span className="shimmer">{machine ? `${machine.name} signed in: starting its agent…` : "Waiting for your computer…"}</span>
       </p>
-      <p className="pl-3.5 text-[11.5px] text-subtle">The code in it works once, for 15 minutes.</p>
+      <span className="shrink-0 font-mono text-[11px] text-subtle tabular-nums" title="The code in the command works once, for 15 minutes; a new one is made then.">
+        expires in {left}
+      </span>
     </div>
   );
+}
+
+/** `m:ss` until `at`, ticking each second. */
+function useCountdown(at: number): string {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const s = Math.max(0, Math.round((at - now) / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
 /** The computer is on: which one, and a way to it. */
@@ -243,7 +294,7 @@ function Connected({ machine, onOpen }: { machine: Machine; onOpen: () => void }
   const os = machine.info?.os ? osName(machine.info.os) : null;
   return (
     <>
-      <div className="flex items-center gap-3 rounded-lg border border-line bg-panel-2 px-3 py-3 inset-shadow-highlight" role="status">
+      <div className="rise flex items-center gap-3 rounded-xl border border-line-2 bg-panel-2 px-3.5 py-3 inset-shadow-highlight" role="status">
         <span aria-hidden className="grid size-8 shrink-0 place-items-center rounded-full border border-ok/50 bg-ok/12 text-ok">
           <Check className="size-4" strokeWidth={2.25} />
         </span>
@@ -293,14 +344,9 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
   const [size, setSize] = useState<string | null>(null);
   // A refusal by the plan of the account that would pay (a spend cap reached): named, with billing.
   const [limit, setLimit] = useState<PlanLimit | null>(null);
-  const [name, setName] = useState("");
-  const [more, setMore] = useState(false);
-  const [keys, setKeys] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const profiles = useProfiles();
-  const [picked, setPicked] = useState<string | null>(null);
-  const [endpointKey, setEndpointKey] = useState("");
   const [pending, setPending] = useState<{ machine: Machine; profile: EndpointProfile; state: PendingApply } | null>(null);
   const cancel = useRef<(() => boolean) | null>(null);
   const mounted = useRef(true);
@@ -309,9 +355,9 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
   const chosen = list?.sizes.find((s) => s.name === size) ?? list?.sizes[0];
   const used = list?.sandboxes.length ?? 0;
   const full = list ? used >= list.max : false;
-  // None, or the profile marked the default for new sandboxes, until one is picked.
-  const profileId = picked ?? profiles?.find((p) => p.sandbox_default)?.id ?? NONE;
-  const profile = profiles?.find((p) => p.id === profileId) ?? null;
+  // The owner's default for new sandboxes, set on it once it's up (owner settings, Endpoints);
+  // everything else is connected from the canvas.
+  const profile = profiles?.find((p) => p.sandbox_default) ?? null;
 
   useEffect(() => {
     mounted.current = true;
@@ -326,10 +372,10 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /** Set the profile on the new sandbox once it says hello (`applyWhenReady`), the key sealed then. */
-  const applyLater = (m: Machine, p: EndpointProfile, key: string | undefined) => {
+  /** Set the default profile on the new sandbox once it says hello (`applyWhenReady`). */
+  const applyLater = (m: Machine, p: EndpointProfile) => {
     setPending({ machine: m, profile: p, state: { state: "waiting" } });
-    cancel.current = applyWhenReady(client, m.id, p, key, (state) => {
+    cancel.current = applyWhenReady(client, m.id, p, undefined, (state) => {
       if (mounted.current) {
         setPending({ machine: m, profile: p, state });
         if (state.state === "done") onCreated?.(state.machine);
@@ -344,139 +390,83 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
     });
   };
 
-  const lead = "Ready in about a minute, with Claude Code and Codex installed. It sleeps while its agents are idle and wakes when one needs it.";
-  if (pending)
-    return (
-      <Path icon={<Cloud className="size-4 text-muted" />} title="Rent a sandbox" lead={`${pending.machine.name} is on the canvas, starting up.`} page="applying">
-        <Applying pending={pending} onDone={() => onCreated?.(pending.machine)} />
-      </Path>
-    );
-  if (!services || (!list && !sandboxes?.error))
-    return (
-      <Path icon={<Cloud className="size-4 text-muted" />} title="Rent a sandbox" lead={lead} page="loading">
-        <div className="text-[12.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading sizes…" /></div>
-      </Path>
-    );
+  if (pending) return <Applying pending={pending} onDone={() => onCreated?.(pending.machine)} />;
+  if (!services || (!list && !sandboxes?.error)) return <RentLoading />;
   if (!list || !list.enabled)
-    return (
-      <Path icon={<Cloud className="size-4 text-muted" />} title="Rent a sandbox" lead={lead} page="off">
-        {!list ? (
-          <SandboxesProblem error={sandboxes?.error ?? { message: "Only the owner can rent sandboxes.", forbidden: true }} onRetry={() => sandboxes?.reload()} />
-        ) : (
-          <p className="rounded-lg border border-line bg-bg px-3 py-2 text-[12.5px] text-muted">Sandboxes aren&apos;t on for this roll server.</p>
-        )}
-      </Path>
+    return !list ? (
+      <SandboxesProblem error={sandboxes?.error ?? { message: "Only the owner can rent sandboxes.", forbidden: true }} onRetry={() => sandboxes?.reload()} />
+    ) : (
+      <p className="rounded-xl border border-line px-3.5 py-3 text-[12.5px] text-muted">Sandboxes aren&apos;t on for this roll server.</p>
     );
 
   return (
-    <Path icon={<Cloud className="size-4 text-muted" />} title="Rent a sandbox" lead={lead} page="form">
-      <form
-        className="flex flex-col gap-3"
-        onSubmit={async (e) => {
-          e.preventDefault();
-          if (!chosen) return;
-          setBusy(true);
-          setError(null);
-          setLimit(null);
-          try {
-            const r = await services.sandboxes.create(owner, { name: name.trim() || undefined, size: chosen.name, env: sandboxEnv(keys) });
-            // The key waits in the wait's closure only, until the sandbox's seal key comes.
-            const key = profile && !profile.key_ref ? endpointKey.trim() || undefined : undefined;
-            // Emptied in a commit of their own before the form gives way: it stays drawn while it
-            // fades out, and it mustn't hold the keys then.
-            flushSync(() => {
-              setKeys({});
-              setEndpointKey("");
-            });
-            // On the canvas at once; the stream keeps it up to date from here.
-            client.enqueue({ type: "machine", cursor: 0, machine: r.machine });
-            sandboxes?.reload();
-            if (profile) applyLater(r.machine, profile, key);
-            else onCreated?.(r.machine);
-          } catch (err) {
-            const l = planLimitOf(err);
-            if (l) setLimit(l);
-            else setError(err instanceof Error ? err.message : String(err));
-          } finally {
-            setBusy(false);
-          }
-        }}
-      >
-        <SandboxSizePicker sizes={list.sizes} value={chosen?.name ?? null} onChange={setSize} />
-        {/* What most people leave alone, folded: a name (one is made), and API keys (logins from the canvas work too). */}
-        <button type="button" aria-expanded={more} onClick={() => setMore((m) => !m)} className="inline-flex items-center gap-1 self-start text-[12px] text-muted transition-colors hover:text-fg">
-          <ChevronRight className={`size-3.5 transition-transform duration-200 motion-reduce:transition-none ${more ? "rotate-90" : ""}`} /> Name and API keys
-        </button>
-        {more && (
-          <div className="fade-in space-y-1.5">
-            <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Name (one is made if left empty)" aria-label="Sandbox name" className={`${field} w-full`} />
-            <div className="space-y-1.5" role="group" aria-label="Provider API keys">
-              {PROVIDER_KEYS.map((k) => (
-                <input
-                  key={k.name}
-                  type="password"
-                  autoComplete="off"
-                  value={keys[k.name] ?? ""}
-                  onChange={(e) => setKeys((all) => ({ ...all, [k.name]: e.target.value }))}
-                  placeholder={`${k.label} (${k.for}, optional)`}
-                  aria-label={k.label}
-                  className={`${field} w-full font-mono text-[12px] placeholder-shown:font-sans placeholder-shown:text-[12.5px]`}
-                />
-              ))}
-              <p className="flex items-start gap-1.5 text-[11.5px] text-subtle">
-                <KeyRound className="mt-0.5 size-3 shrink-0" /> Sent to the sandbox only; roll never shows them again. Or log in from its card once it&apos;s up.
-              </p>
-            </div>
-          </div>
-        )}
-        {profiles && profiles.length > 0 && (
-          <div className="space-y-1.5" role="group" aria-label="Endpoint">
-            <div className="flex items-center gap-2">
-              <span className="shrink-0 text-[12px] text-muted">Endpoint</span>
-              <Select
-                label="Endpoint"
-                className="min-w-0 flex-1"
-                value={profileId}
-                onChange={setPicked}
-                options={[{ value: NONE, label: "None" }, ...profiles.map((p) => ({ value: p.id, label: p.name, hint: p.sandbox_default ? "default" : KIND_LABEL[p.kind] }))]}
-              />
-            </div>
-            {profile && !profile.key_ref && (
-              <input
-                type="password"
-                autoComplete="off"
-                spellCheck={false}
-                value={endpointKey}
-                onChange={(e) => setEndpointKey(e.target.value)}
-                placeholder={`Key for ${profile.name} (optional)`}
-                aria-label="Endpoint key"
-                data-1p-ignore
-                className={`${field} w-full font-mono text-[12px] placeholder-shown:font-sans placeholder-shown:text-[12.5px]`}
-              />
-            )}
-            {profile && <p className="text-[11.5px] text-subtle">Set once the sandbox connects{profile.key_ref ? ", its key read from 1Password there" : ", the key sealed to it in your browser"}.</p>}
-          </div>
-        )}
-        <NewSandboxGatewayNotice local={list.local} />
-        <div className="flex items-center gap-2">
-          <button type="submit" className={primary} disabled={busy || full || !chosen}>
-            {busy ? <span className="shimmer">Renting…</span> : "Rent sandbox"}
-          </button>
-          {!list.unlimited && (
+    <form
+      className="flex flex-col gap-3"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        if (!chosen) return;
+        setBusy(true);
+        setError(null);
+        setLimit(null);
+        try {
+          const r = await services.sandboxes.create(owner, { size: chosen.name });
+          // On the canvas at once; the stream keeps it up to date from here.
+          client.enqueue({ type: "machine", cursor: 0, machine: r.machine });
+          sandboxes?.reload();
+          if (profile) applyLater(r.machine, profile);
+          else onCreated?.(r.machine);
+        } catch (err) {
+          const l = planLimitOf(err);
+          if (l) setLimit(l);
+          else setError(err instanceof Error ? err.message : String(err));
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      <p className="text-[12.5px] leading-relaxed text-muted">Ready in about a minute, with Claude Code and Codex installed. It sleeps while its agents are idle and wakes when one needs it.</p>
+      <SandboxSizePicker
+        sizes={list.sizes}
+        value={chosen?.name ?? null}
+        onChange={setSize}
+        aside={
+          !list.unlimited && (
             <span className="text-[11.5px] text-subtle">
               {used} of {list.max} in use
             </span>
-          )}
-        </div>
-        {full && <p className="text-[12px] text-muted">You have as many sandboxes as you can. Delete one to rent another.</p>}
-        {error && <p className="text-[12px] text-danger">{error}</p>}
-        {limit && <PlanLimitNote limit={limit} className="text-[12px]" />}
-      </form>
-    </Path>
+          )
+        }
+      />
+      <NewSandboxGatewayNotice local={list.local} />
+      {chosen && (
+        <SandboxCheckout size={chosen}>
+          <button type="submit" className={`${primary} shrink-0`} disabled={busy || full || !chosen}>
+            {busy ? <span className="shimmer">Renting…</span> : "Rent sandbox"}
+          </button>
+        </SandboxCheckout>
+      )}
+      {full && <p className="text-[12px] text-muted">You have as many sandboxes as you can. Delete one to rent another.</p>}
+      {error && <p className="text-[12px] text-danger">{error}</p>}
+      {limit && <PlanLimitNote limit={limit} className="text-[12px]" />}
+    </form>
   );
 }
 
-const NONE = "__none";
+/** The form's shape while the sizes load: three cards and the price bar, so nothing jumps when they come. */
+function RentLoading() {
+  return (
+    <div className="flex flex-col gap-3" aria-busy aria-label="Loading sizes">
+      <span className="skeleton block h-3.5 w-3/4 rounded" />
+      <div className="grid grid-cols-3 gap-2 pt-6">
+        {[0, 1, 2].map((i) => (
+          <span key={i} className="skeleton block h-[74px] rounded-xl" />
+        ))}
+      </div>
+      <span className="skeleton block h-[58px] rounded-xl" />
+    </div>
+  );
+}
+
 
 /** The owner's endpoint profiles, for the new-sandbox form (`null` while loading or when they can't be read). */
 function useProfiles(): EndpointProfile[] | null {
@@ -501,7 +491,8 @@ function Applying({ pending: { machine, profile, state }, onDone }: { pending: {
   const waiting = state.state === "waiting";
   return (
     <>
-      <div className="space-y-2.5 rounded-lg border border-line bg-panel-2 px-3 py-2.5" role="status" aria-label="Setting up the endpoint">
+      <p className="text-[12.5px] text-muted">{machine.name} is on the canvas, starting up.</p>
+      <div className="space-y-2.5 rounded-xl border border-line bg-panel-2 px-3.5 py-3" role="status" aria-label="Setting up the endpoint">
         <Steps
           steps={[
             { label: `Rent ${machine.name}`, state: "done" },
@@ -530,11 +521,12 @@ function Applying({ pending: { machine, profile, state }, onDone }: { pending: {
 
 /**
  * "Add machine" on the canvas: both paths in the shared dialog over it (focus kept inside and given
- * back; Escape or a press outside closes it, and it shrinks back out before it unmounts).
+ * back; Escape or a press outside closes it, and it shrinks back out before it unmounts). It springs
+ * in from what opened it, and its parts rise after it one by one (`entrance="spring"`).
  */
 export function AddMachineDialog({ open = true, onExited, onClose, onCreated }: { open?: boolean; onExited?: () => void; onClose: () => void; onCreated: (m: Machine) => void }) {
   return (
-    <Dialog open={open} onClose={onClose} onExited={onExited} className="sm:w-[min(760px,100%)]" title="Add a machine" lead="Run agents on your own computer, or on a sandbox roll hosts for you.">
+    <Dialog open={open} onClose={onClose} onExited={onExited} entrance="spring" className="sm:w-[min(580px,100%)]" title="Add a machine" lead="Where its agents run: a sandbox roll hosts for you, or your own computer.">
       <AddMachinePaths onCreated={onCreated} dialog />
     </Dialog>
   );
