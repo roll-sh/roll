@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { counterpart, formatMonthly, sizeChoices } from "./sandbox-sizes";
+import { counterpart, formatMonthly, sizeChoices, sizeRows } from "./sandbox-sizes";
 import type { SandboxOffer } from "./sandboxes-api";
 
 const price = (h: number) => ({ running: { price_usd: h }, stopped: { price_usd: 0.000986 } });
@@ -20,6 +20,19 @@ describe("sandbox sizes", () => {
     // No dedicated X-large: the nearest is Large's.
     expect(counterpart(SIZES, SIZES[2], true)?.name).toBe("vm-large");
     expect(counterpart(SIZES.slice(0, 3), SIZES[0], true)).toBeNull();
+  });
+
+  it("lays the sizes out as one card a power, each with its dedicated twin when there is one", () => {
+    expect(sizeRows(SIZES).map((r) => [r.label, r.plain?.name ?? null, r.dedicated?.name ?? null])).toEqual([
+      ["Standard", "standard", "vm"],
+      ["Large", "large", "vm-large"],
+      ["X-large", "xlarge", null],
+    ]);
+    // Only dedicated sizes: each its own card.
+    expect(sizeRows(SIZES.slice(3)).map((r) => [r.label, r.plain, r.dedicated?.name])).toEqual([
+      ["Standard", null, "vm"],
+      ["Large", null, "vm-large"],
+    ]);
   });
 
   it("says a month running at an hour's price, to the cent", () => {

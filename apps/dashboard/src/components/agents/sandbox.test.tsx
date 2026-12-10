@@ -160,7 +160,10 @@ describe("the new-sandbox dialog's endpoint", () => {
 
   it("picks the sandbox default, then applies it with the sealed key once the machine's seal key arrives", async () => {
     const { h, onCreated, create } = rent();
-    const rentBox = screen.getByRole("region", { name: "Rent a sandbox" });
+    const rentBox = screen.getByRole("tabpanel", { name: "Rent a sandbox" });
+    // The default endpoint is picked, named on the fold that holds it.
+    expect(await within(rentBox).findByRole("button", { name: /Name, API keys and endpoint\s*· CLIProxyAPI/ })).toBeInTheDocument();
+    await userEvent.click(within(rentBox).getByRole("button", { name: /Name, API keys and endpoint/ }));
     expect(await within(rentBox).findByRole("combobox", { name: "Endpoint" })).toHaveTextContent("CLIProxyAPI");
     const key = within(rentBox).getByLabelText("Endpoint key");
     expect(key).toHaveAttribute("type", "password");
