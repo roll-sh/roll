@@ -28,6 +28,7 @@ import {
 } from "./agents-api";
 import type { GithubMe, GithubRepoChoice, GithubRepoList, Repo, RepoImport } from "./code-api";
 import type { RepoPick } from "./project-repos";
+import type { WorkspaceIcon } from "./workspace-api";
 import { ApiError } from "./code-call";
 import { codeShell } from "./code-shell";
 import { checkEndpoint, ENDPOINT_LIMITS } from "./agents-endpoints";
@@ -43,6 +44,15 @@ import { sandboxesApi, type SandboxesApi } from "./sandboxes-api";
 
 /** A repo to clone onto a machine (only what the picker shows). */
 export type RepoChoice = Pick<Repo, "owner" | "name" | "full_name" | "description" | "visibility" | "updated_at">;
+
+/** One of the person's roll projects (the workspace's, with its own page) that holds repos of the owner's, as the add-project dialog lists it. */
+export interface ProjectChoice {
+  id: string;
+  name: string;
+  icon: WorkspaceIcon | null;
+  /** The owner's repos placed in it (`owner/name`), in the order they were added. */
+  repos: string[];
+}
 
 /**
  * A person's own GitHub, for picking a repo to work on (docs/code/http-api.md, "GitHub"): the
@@ -85,6 +95,8 @@ export interface AgentsServices {
   };
   /** The owner's roll code repos, most recently updated first. */
   repos(owner: string): Promise<RepoChoice[]>;
+  /** The roll projects holding the owner's repos; unset where there are none to read. */
+  projects?(owner: string): Promise<ProjectChoice[]>;
   /** The person's GitHub repos; unset where there's no GitHub (the demo). */
   github?: GithubServices;
   /**
@@ -272,6 +284,14 @@ export function httpServices(
         // The list is everything the caller can see; only the owner's own repos can be cloned.
         .filter((r) => r.owner === owner)
         .sort((a, b) => b.updated_at - a.updated_at),
+    projects: async (owner) => {
+      const ws = await import("./workspace-store");
+      if (ws.workspaceState().status !== "ready") await ws.loadWorkspace();
+      return ws
+        .workspaceState()
+        .projects.map((p) => ({ id: p.id, name: p.name, icon: p.icon, repos: p.resources.filter((r) => r.kind === "repo" && r.ref.startsWith(`${owner}/`)).map((r) => r.ref) }))
+        .filter((p) => p.repos.length > 0);
+    },
     createProject: api.createProject,
     github: {
       me: async (owner) => (await code()).githubMe(owner),

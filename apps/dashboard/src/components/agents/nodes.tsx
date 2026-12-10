@@ -33,6 +33,9 @@ import { useLongPress } from "./thread-list";
 import type { MenuItem as MenuEntry } from "./menu";
 import { Tip } from "./ui/tooltip";
 import { connectEntries, MachinePort, useCanvasAccess, ViaChips } from "./access";
+import { Link } from "@/components/link";
+import { rollProjectOf, useRollProjects } from "./roll-projects";
+import { ProjectIcon as RollProjectIcon } from "../workspace/project-icon";
 
 /**
  * The frame every canvas card shares: flat panel, hairline border, the whole card a drag handle.
@@ -338,6 +341,8 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
   // Online is not enough: an agent needs a provider installed and logged in there.
   const runnable = canRunAgents(machine);
   const stats = projectStats(client.data, project.id);
+  // The roll project its repo is in: named on the card, a link to its page.
+  const home = rollProjectOf(useRollProjects(), project.repo);
   // The same actions everywhere a project shows (its settled and archived conversations among them).
   const actions = useProjectActions(project, { remove: () => void run("remove", () => client.run(machine!.id, { type: "project.remove", project: project.id })) });
   // A click goes into the project's space (its threads by status), as F does from the keyboard;
@@ -396,6 +401,18 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
           </a>
         )}
       </div>
+      {home && (
+        <Link
+          data-nodrag
+          href={`/dashboard/projects/${home.id}`}
+          title={`Open ${home.name}'s page`}
+          className="mx-3 -mt-1 mb-2.5 flex w-fit max-w-[calc(100%-1.5rem)] items-center gap-1.5 rounded-md text-[11.5px] text-muted transition-colors hover:text-fg"
+        >
+          <RollProjectIcon project={home} className="size-3.5" />
+          <span className="truncate">In {home.name}</span>
+          <ArrowUpRight className="size-3 shrink-0" />
+        </Link>
+      )}
       {stats.threads > 0 && <StatsRows stats={stats} providers={providersFor(client.data, machine?.id)} />}
       {project.settings.auto_pull && project.pull && <PullLine pull={project.pull} className="mx-3 mb-3 -mt-1" />}
       {!stats.threads && startNew && online && (
