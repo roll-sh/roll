@@ -48,7 +48,7 @@ export function Databases() {
   const [projectId, setProjectIdState] = useState<string | null>(linked ?? null);
   const setProjectId = (id: string | null) => {
     setProjectIdState(id);
-    void navigate({ href: id ? `/app/databases?project=${encodeURIComponent(id)}` : "/app/databases", replace: true, resetScroll: false });
+    void navigate({ href: id ? `/dashboard/databases?project=${encodeURIComponent(id)}` : "/dashboard/databases", replace: true, resetScroll: false });
   };
   const [branchId, setBranchId] = useState<string | null>(null);
   const [usage, setUsage] = useState<Usage | null>(null);

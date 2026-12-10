@@ -184,7 +184,7 @@ describe("the new-sandbox dialog's endpoint", () => {
     renderAgents(<MachineNode machine={sandboxMachine("creating")} />, agentsHarness({ ctx: { services: fakeServices(), sandboxes: state(s) } }));
     const panel = screen.getByRole("group", { name: "Sandbox" });
     expect(panel).toHaveTextContent("The plan's limit on sandboxes awake at once is reached. roll tries again in 30 s.");
-    expect(within(panel).getByRole("link", { name: "See the plan" })).toHaveAttribute("href", "/app/settings/billing");
+    expect(within(panel).getByRole("link", { name: "See the plan" })).toHaveAttribute("href", "/dashboard/settings/billing");
     expect(panel).not.toHaveTextContent("Booting");
   });
 });

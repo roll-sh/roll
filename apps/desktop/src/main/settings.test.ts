@@ -17,7 +17,7 @@ describe("settings", () => {
     const file = join(dir, "settings.json");
     const s = loadSettings(file, {});
     expect(s.url).toBe(DEFAULT_URL);
-    expect(DEFAULT_URL).toBe("https://roll.sh/app");
+    expect(DEFAULT_URL).toBe("https://roll.sh/dashboard");
     expect(s.origin).toBe("https://roll.sh");
     expect(s.apiUrl).toBe("https://api.roll.sh");
     expect(s.daemon).toBe(true);
@@ -29,7 +29,7 @@ describe("settings", () => {
 
   it("reads a self-hosted server and derives the API from its origin", () => {
     const file = join(dir, "settings.json");
-    writeFileSync(file, JSON.stringify({ url: "https://code.example.com/app/agents", closeToTray: false }));
+    writeFileSync(file, JSON.stringify({ url: "https://code.example.com/dashboard/agents", closeToTray: false }));
     const s = loadSettings(file, {});
     expect(s.origin).toBe("https://code.example.com");
     expect(s.apiUrl).toBe("https://code.example.com");
@@ -38,10 +38,10 @@ describe("settings", () => {
 
   it("lets ROLL_DESKTOP_URL and ROLL_DESKTOP_API override the file for development", () => {
     const s = resolveSettings(parseSettings({ api: "https://api.example.com/" }), {
-      ROLL_DESKTOP_URL: "http://ai-server.example:3000/app/agents",
+      ROLL_DESKTOP_URL: "http://ai-server.example:3000/dashboard/agents",
       ROLL_DESKTOP_API: "http://ai-server.example:7070/",
     });
-    expect(s.url).toBe("http://ai-server.example:3000/app/agents");
+    expect(s.url).toBe("http://ai-server.example:3000/dashboard/agents");
     expect(s.origin).toBe("http://ai-server.example:3000");
     expect(s.apiUrl).toBe("http://ai-server.example:7070");
   });

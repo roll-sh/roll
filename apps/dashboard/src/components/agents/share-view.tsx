@@ -304,7 +304,7 @@ function ShareHeader({ share, stats }: { share: Share; stats: ReturnType<typeof 
           {share.trimmed ? " · long outputs shortened" : ""}
         </p>
       </div>
-      <Link href="/app/agents" aria-label="Open roll agents" className="flex shrink-0 items-center gap-1.5 text-[12px] text-subtle hover:text-fg">
+      <Link href="/dashboard/agents" aria-label="Open roll agents" className="flex shrink-0 items-center gap-1.5 text-[12px] text-subtle hover:text-fg">
         <HorizonMark size={13} interactive={false} label="" /> <span className="max-sm:hidden">keep the code rolling</span>
       </Link>
     </header>

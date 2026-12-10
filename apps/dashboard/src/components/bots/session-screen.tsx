@@ -76,7 +76,7 @@ const asPublic = (b: BotRow): PublicBot => ({
 });
 
 /**
- * A session full screen (`/app/bots/{owner}/{handle}/sessions/{id}`, docs/code/bots.md §10.2.6):
+ * A session full screen (`/dashboard/bots/{owner}/{handle}/sessions/{id}`, docs/code/bots.md §10.2.6):
  * what it's on, its state, how long and what it cost; the plan, sticky beside the work as it ticks
  * off; every turn with its work log folded the way T3 Code folds one (a run of reads is a sentence;
  * a command opens to its raw output) and its answer; a composer that stays live while it works

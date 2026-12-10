@@ -59,7 +59,7 @@ export function Services() {
             A service is added on a project&apos;s canvas, from a repository or an image, beside the databases it uses.
           </p>
           {firstProject ? (
-            <Link href={`/app/projects/${encodeURIComponent(firstProject.id)}?add=service`} className={primary}>
+            <Link href={`/dashboard/projects/${encodeURIComponent(firstProject.id)}?add=service`} className={primary}>
               <Plus className="size-3.5" /> Add a service to {firstProject.name}
             </Link>
           ) : (
@@ -78,7 +78,7 @@ export function Services() {
             {rows.map(({ view, project, spend }) => (
               <li key={view.ref} className="border-b border-line last:border-0">
                 <Link
-                  href={view.href ?? `/app/projects/${encodeURIComponent(project.id)}`}
+                  href={view.href ?? `/dashboard/projects/${encodeURIComponent(project.id)}`}
                   className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-4 px-5 py-3.5 transition hover:bg-panel-2/60 md:grid-cols-[auto_minmax(0,1.4fr)_minmax(0,0.8fr)_minmax(0,0.6fr)_auto]"
                 >
                   <i aria-hidden className={`size-2 rounded-full ${DOT[view.state]}`} />

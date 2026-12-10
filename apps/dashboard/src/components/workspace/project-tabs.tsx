@@ -20,7 +20,7 @@ const VIEWS: { view: ProjectView; label: string }[] = [
  */
 export function ProjectTabs({ project, current }: { project: string; current: ProjectView }) {
   const navigate = useNavigate();
-  const base = `/app/projects/${encodeURIComponent(project)}`;
+  const base = `/dashboard/projects/${encodeURIComponent(project)}`;
   const href = (view: ProjectView) => (view === "canvas" ? base : `${base}/${view}`);
   return (
     <>

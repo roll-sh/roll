@@ -29,22 +29,22 @@ const WEBP_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../src/assets
 
 /** Each shot: the page, the scheme, and what to do before the picture. */
 const SHOTS = {
-  canvas: { path: `/app/projects/${SHOP}` },
+  canvas: { path: `/dashboard/projects/${SHOP}` },
   // en-GB: the tail's times fit their column without an AM/PM.
-  streams: { path: `/app/streams`, wait: 6000, locale: "en-GB" },
+  streams: { path: `/dashboard/streams`, wait: 6000, locale: "en-GB" },
   service: {
-    path: "/app/apps/svc_web",
+    path: "/dashboard/apps/svc_web",
     before: async (page) => {
       await page.getByText("Build steps", { exact: true }).click();
       await page.waitForTimeout(500);
     },
   },
-  secrets: { path: `/app/projects/${SHOP}/secrets` },
-  search: { path: "/app/search/sc_catalog#discover?view=search-log&tf=%40timestamp&range=24h&col=query&col=results&col=latency_ms&col=country&col=device", wait: 3000, scene: { loaded: true } },
+  secrets: { path: `/dashboard/projects/${SHOP}/secrets` },
+  search: { path: "/dashboard/search/sc_catalog#discover?view=search-log&tf=%40timestamp&range=24h&col=query&col=results&col=latency_ms&col=country&col=device", wait: 3000, scene: { loaded: true } },
   // The repo's pages load on the server when opened directly, out of the fixtures' reach: open
   // the code page and follow the link, so they load in the browser.
   code: {
-    path: "/app/code",
+    path: "/dashboard/code",
     before: async (page) => {
       await page.getByText("The storefront, its API and the fulfilment worker.").click();
       await page.waitForURL("**/acme/shop");
@@ -55,7 +55,7 @@ const SHOTS = {
   // The agents surface's own demo owner (lib/agents-demo.ts, "for screenshots and the marketing
   // page"): simulated in memory, no API involved.
   agents: {
-    path: "/app/agents?demo",
+    path: "/dashboard/agents?demo",
     wait: 3000,
     before: async (page) => {
       // Fit twice: everything on the canvas in view.
@@ -68,7 +68,7 @@ const SHOTS = {
     },
   },
   postgres: {
-    path: "/app/databases",
+    path: "/dashboard/databases",
     before: async (page) => {
       await page.locator("textarea").first().fill(ORDERS_SQL);
       await page.getByRole("button", { name: /^Run/ }).click();
@@ -136,7 +136,7 @@ try {
   const [first, ...rest] = process.argv.slice(2);
   if (first === "probe") {
     const unmatched = new Set();
-    const { ctx, page } = await open(browser, { path: rest[0] ?? "/app", scheme: rest[1] }, unmatched);
+    const { ctx, page } = await open(browser, { path: rest[0] ?? "/dashboard", scheme: rest[1] }, unmatched);
     await page.screenshot({ path: join(PNG_DIR, "probe.png") });
     await ctx.close();
     for (const u of unmatched) console.log(u);

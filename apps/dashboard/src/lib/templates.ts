@@ -1,6 +1,6 @@
 /**
  * Starter templates (Railway's, Render's and Vercel's galleries): project files built on public
- * images, applied by the same import as a "deploy to roll" link (`/app/deploy?template=…`),
+ * images, applied by the same import as a "deploy to roll" link (`/dashboard/deploy?template=…`),
  * so a `generate = "secret"` is made once in the browser and an `ask` is asked on the page.
  * apps-build's `every_starter_template_parses` reads these files as `roll up --all` would.
  */

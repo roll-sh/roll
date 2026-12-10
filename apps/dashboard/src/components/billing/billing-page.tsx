@@ -34,8 +34,8 @@ type Loaded =
   | { status: "ready"; plans: PlansAndPrices; summary: BillingSummary; org: Org | null; manages: boolean };
 
 /**
- * An account's billing (docs/billing.md): an org's at `/app/orgs/<org>/billing`, the signed-in
- * person's own at `/app/settings/billing`. Everyone who reaches it reads the plan and this month;
+ * An account's billing (docs/billing.md): an org's at `/dashboard/orgs/<org>/billing`, the signed-in
+ * person's own at `/dashboard/settings/billing`. Everyone who reaches it reads the plan and this month;
  * owners and admins (and a person for their own) also see where the money went, the statements,
  * and change the plan and the cap. The API decides either way.
  */

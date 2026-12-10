@@ -330,12 +330,12 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
               ))}
             </div>
           ) : project && b.key ? (
-            <Link href={`/app/projects/${project.id}/secrets?${b.environments?.length ? `env=${encodeURIComponent(b.environments[0])}&` : ""}key=${encodeURIComponent(b.key)}`} className="mt-1 inline-block text-[12px] text-accent hover:underline">
+            <Link href={`/dashboard/projects/${project.id}/secrets?${b.environments?.length ? `env=${encodeURIComponent(b.environments[0])}&` : ""}key=${encodeURIComponent(b.key)}`} className="mt-1 inline-block text-[12px] text-accent hover:underline">
               {b.kind === "secret_leak" ? `Rotate ${b.key} in roll secrets` : `Add ${b.key} in roll secrets`}
             </Link>
           ) : project && b.validity?.result === "live" && b.validity.rotator ? (
             // A live credential roll can rotate: where its rotation is set up (no new rotation here).
-            <Link href={`/app/projects/${project.id}/secrets?view=syncs`} className="mt-1 inline-block text-[12px] text-accent hover:underline">
+            <Link href={`/dashboard/projects/${project.id}/secrets?view=syncs`} className="mt-1 inline-block text-[12px] text-accent hover:underline">
               {b.validity.rotator === "aws-iam" ? "Rotate it: let roll secrets manage this IAM user's keys" : "Rotate it: use a GitHub App's short-lived tokens instead"}
             </Link>
           ) : null;
@@ -809,7 +809,7 @@ function PreviewPart({ change, busy, run }: { change: Change; busy: string | nul
               {p.postgres && (
                 <li className="flex items-center gap-2">
                   <Database className="size-3.5 text-subtle" />
-                  <Link href="/app/databases" className="font-mono hover:text-fg">
+                  <Link href="/dashboard/databases" className="font-mono hover:text-fg">
                     {p.postgres.branch_id}
                   </Link>
                   <span className="text-subtle">Postgres branch</span>
@@ -818,7 +818,7 @@ function PreviewPart({ change, busy, run }: { change: Change; busy: string | nul
               {p.redis && (
                 <li className="flex items-center gap-2">
                   <MemoryStick className="size-3.5 text-subtle" />
-                  <Link href={`/app/redis/${p.redis.db_id}`} className="font-mono hover:text-fg">
+                  <Link href={`/dashboard/redis/${p.redis.db_id}`} className="font-mono hover:text-fg">
                     {p.redis.db_id}
                   </Link>
                   <span className="text-subtle">Redis branch</span>

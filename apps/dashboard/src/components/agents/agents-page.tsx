@@ -98,7 +98,7 @@ export function usePhone(): boolean {
 }
 
 /**
- * `/app/agents`: the agents surface filling the window. The desktop app's Agents window
+ * `/dashboard/agents`: the agents surface filling the window. The desktop app's Agents window
  * shows this page; in a browser the header's popup is the usual way in.
  */
 export function AgentsPage({
@@ -888,7 +888,7 @@ function HeaderMark() {
 function WindowHome() {
   const { state } = useMarkState();
   return (
-    <Link href="/app" className="flex items-center" aria-label="roll" title="Open roll" data-nodrag>
+    <Link href="/dashboard" className="flex items-center" aria-label="roll" title="Open roll" data-nodrag>
       <HorizonMark state={state} size={22} label="roll" />
     </Link>
   );

@@ -253,7 +253,7 @@ async fn members_are_invited_changed_and_removed() {
     let (s, inv) = api.call_as(Some("usr_ada"), Method::POST, &at("/invites"), Some(json!({ "email": "Bob@Example.com", "role": "developer" }))).await;
     assert_eq!((s, inv["email"].as_str(), inv["role"].as_str()), (StatusCode::CREATED, Some("bob@example.com"), Some("developer")), "{inv}");
     let url = inv["url"].as_str().unwrap();
-    assert!(url.starts_with("https://roll.example/app/invites?token=rlv_") && roll_auth::credentials::checksum_ok(url.split("token=").nth(1).unwrap()), "{url}");
+    assert!(url.starts_with("https://roll.example/dashboard/invites?token=rlv_") && roll_auth::credentials::checksum_ok(url.split("token=").nth(1).unwrap()), "{url}");
     let token = url.split("token=").nth(1).unwrap().to_string();
     let (_, list) = api.call_as(Some("usr_ada"), Method::GET, &at("/invites"), None).await;
     assert_eq!(list.as_array().unwrap().len(), 1);

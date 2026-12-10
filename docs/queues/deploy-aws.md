@@ -78,7 +78,7 @@ One fleet serves every tenant (vhost). What sleeps is the tenant, not the node:
 Queues add nothing fixed to the fleet: no instances, volumes or proxies of their own. Per use:
 S3 storage ($0.023/GB-month for the retained logs), S3 PUTs (group-committed per node: at most one
 in flight per node while it confirms, none while idle; see [storage.md](storage.md)), and the
-fleet's share of CPU. The dashboard's Usage page (`/app/queues/usage`) and
+fleet's share of CPU. The dashboard's Usage page (`/dashboard/queues/usage`) and
 `roll queues usage` compare usage with Amazon MQ and CloudAMQP for the same workload.
 
 ## Self-hosting

@@ -1425,7 +1425,7 @@ fn fixtures() {
         vec![DeviceLogin {
             device_code: "dc_0123456789abcdef0123456789abcdef".into(),
             user_code: "WXYZ-2345".into(),
-            verification_uri: "https://roll.sh/app/agents/connect?code=WXYZ-2345".into(),
+            verification_uri: "https://roll.sh/dashboard/agents/connect?code=WXYZ-2345".into(),
             interval: 2,
             expires_in: 600,
         }],

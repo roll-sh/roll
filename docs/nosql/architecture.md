@@ -49,7 +49,7 @@ A shared multi-tenant fleet won't beat dedicated Scylla cores on p99, and we don
                                    S3 (or a local directory)
 
   nosql-control: databases, branches, restore, credentials, settings, metering, /v1/nosql API
-  rolld: wires listeners + control API     roll-cli: `roll nosql …`     dashboard: /app/nosql
+  rolld: wires listeners + control API     roll-cli: `roll nosql …`     dashboard: /dashboard/nosql
 ```
 
 Crates:
@@ -401,7 +401,7 @@ Cassandra's JMX `nodetool` is not supported. The CLI has equivalents.
   prices and the managed alternatives (ScyllaDB Cloud, Amazon Keyspaces, DynamoDB, Astra).
 - It serves `/v1/nosql` (see [contracts.md](contracts.md)).
 
-`rolld` merges the router and runs the listeners. `roll nosql …` and `/app/nosql` use the
+`rolld` merges the router and runs the listeners. `roll nosql …` and `/dashboard/nosql` use the
 API.
 
 ## Performance

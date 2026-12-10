@@ -1,5 +1,5 @@
 /**
- * A simulated owner for `/app/agents?demo`: two machines, projects, threads in every state,
+ * A simulated owner for `/dashboard/agents?demo`: two machines, projects, threads in every state,
  * subagents, approvals that arrive and wait, and text that streams, all behind the same
  * `AgentsTransport` the relay uses, so the canvas can't tell the difference. For development,
  * screenshots and the marketing page; never talks to the network.
@@ -555,7 +555,7 @@ function orchestratorScript(goal: string, providers: readonly string[]): Step[] 
       model: "claude-opus-5-5",
       steps: [
         { think: "Find where this belongs before touching anything." },
-        { tool: { name: "Grep", kind: "search", title: "settings", output: "src/app/settings/page.tsx\nsrc/components/settings-form.tsx\n", ms: 900 } },
+        { tool: { name: "Grep", kind: "search", title: "settings", output: "src/dashboard/settings/page.tsx\nsrc/components/settings-form.tsx\n", ms: 900 } },
         { tool: { name: "Read", kind: "read", title: "src/components/settings-form.tsx", ms: 800 } },
         { tool: { name: "Edit", kind: "edit", title: "src/components/settings-form.tsx", files: [fc("src/components/settings-form.tsx", "modify", "@@ -12,3 +12,9 @@\n   return (\n     <form>\n+      <ThemeSwitch />\n")], ms: 1100 } },
         { tool: { name: "Bash", kind: "command", title: "pnpm build", output: "▲ Next.js 16.4.1\n✓ Compiled successfully in 9.8s\n", exit: 0, ms: 1800 } },
@@ -600,7 +600,7 @@ function orchestratorScript(goal: string, providers: readonly string[]): Step[] 
   ];
   return [
     { think: `The goal: "${g}". Look at how the project is laid out before splitting it up.` },
-    { tool: { name: "Bash", kind: "command", title: "git ls-files | head -40", output: "README.md\nsrc/app/settings/page.tsx\nsrc/components/settings-form.tsx\nsrc/components/settings-form.test.tsx\ndocs/settings.md\n", exit: 0, ms: 900 } },
+    { tool: { name: "Bash", kind: "command", title: "git ls-files | head -40", output: "README.md\nsrc/dashboard/settings/page.tsx\nsrc/components/settings-form.tsx\nsrc/components/settings-form.test.tsx\ndocs/settings.md\n", exit: 0, ms: 900 } },
     { tool: { name: "Read", kind: "read", title: "README.md", ms: 700 } },
     { plan: `1. Build it (Claude Code, own worktree)\n2. Tests for it (${other[0] === "codex" ? "Codex" : "Claude Code"}, own worktree)\n3. Docs and changelog (Claude Code, own worktree)\n4. Check each result, then sum up` },
     { say: "The plan: three agents in parallel, each in its own worktree so they never collide. I'll check each result as it comes in." },

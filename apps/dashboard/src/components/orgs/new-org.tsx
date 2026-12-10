@@ -11,7 +11,7 @@ import { useSiteHost } from "@/lib/site";
 const field = "h-9 w-full rounded-lg border border-line-2 bg-canvas px-3 text-[13px] outline-none transition-colors placeholder:text-subtle focus:border-accent/60";
 
 /**
- * "New organisation" (`/app/orgs/new`): a name in the one namespace of handles and owners, checked
+ * "New organisation" (`/dashboard/orgs/new`): a name in the one namespace of handles and owners, checked
  * as it's typed against reserved names and every handle and owner, and a display name. Whoever
  * makes it is its owner; it becomes the app's context and its settings open next, to invite people.
  */

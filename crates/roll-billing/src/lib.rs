@@ -923,8 +923,8 @@ impl Billing {
     /// Where the dashboard shows an account's billing.
     pub fn page(&self, account: &str, org_name: Option<&str>) -> String {
         match (kind_of(account), org_name) {
-            ("org", Some(n)) => format!("{}/app/orgs/{n}/billing", self.cfg.web_url),
-            _ => format!("{}/app/settings/billing", self.cfg.web_url),
+            ("org", Some(n)) => format!("{}/dashboard/orgs/{n}/billing", self.cfg.web_url),
+            _ => format!("{}/dashboard/settings/billing", self.cfg.web_url),
         }
     }
 

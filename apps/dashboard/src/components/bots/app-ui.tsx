@@ -8,7 +8,7 @@ import type { Avatar, DisplayState } from "@/lib/bots-api";
 import { BotAvatar } from "./bot-avatar";
 
 /**
- * The bots app's shared parts (`/app/bots…`, docs/code/bots.md §10.2): a page's sheets and their
+ * The bots app's shared parts (`/dashboard/bots…`, docs/code/bots.md §10.2): a page's sheets and their
  * sections, the choice list every setting uses (each choice says in a sentence what it means,
  * §10.3), tabs that live in the address, and the loader every page reads through, which tells a
  * roll without bots (`absent`) from a failure.

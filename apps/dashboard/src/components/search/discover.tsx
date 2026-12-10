@@ -383,7 +383,7 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
           <Download className="size-3.5" strokeWidth={1.5} /> Export
         </button>
         {exportingElsewhere && (
-          <Link href={`/app/search/${encodeURIComponent(exportingElsewhere.id)}#discover`} className="inline-flex items-center min-h-6 rounded-md border border-line px-2 py-0.5 text-[11px] text-muted transition hover:text-fg" title="Its progress and Cancel are on that cluster's Discover">
+          <Link href={`/dashboard/search/${encodeURIComponent(exportingElsewhere.id)}#discover`} className="inline-flex items-center min-h-6 rounded-md border border-line px-2 py-0.5 text-[11px] text-muted transition hover:text-fg" title="Its progress and Cancel are on that cluster's Discover">
             Export running on {exportingElsewhere.name}
           </Link>
         )}

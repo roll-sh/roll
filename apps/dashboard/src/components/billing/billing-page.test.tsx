@@ -134,7 +134,7 @@ describe("an org's billing page", () => {
   it("says where the plan stands when Checkout comes back", async () => {
     orgs.get.mockResolvedValue(org("admin"));
     billing.summary.mockResolvedValueOnce(summary("free")).mockResolvedValue(summary("team"));
-    window.history.replaceState(null, "", "/app/orgs/rollhq/billing?checkout=done");
+    window.history.replaceState(null, "", "/dashboard/orgs/rollhq/billing?checkout=done");
 
     show();
     expect(await screen.findByText(/^Payment taken\. The plan changes here as soon as Stripe tells roll/)).toBeInTheDocument();

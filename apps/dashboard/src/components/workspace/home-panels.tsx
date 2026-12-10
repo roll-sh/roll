@@ -95,7 +95,7 @@ export function ProjectCard({ project: p, ws }: { project: WorkspaceProject; ws:
   const staged = (ws.staged[p.id] ?? []).length;
   return (
     <Link
-      href={`/app/projects/${p.id}`}
+      href={`/dashboard/projects/${p.id}`}
       className="group flex flex-col gap-3 rounded-xl border border-line-2 bg-sheet p-3 shadow-card inset-shadow-highlight transition-[border-color,box-shadow] duration-150 hover:border-line-3 hover:shadow-card-hover"
     >
       <div className="flex items-center gap-2.5">

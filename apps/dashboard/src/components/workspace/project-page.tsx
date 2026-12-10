@@ -106,7 +106,7 @@ function useSecretsSummary(project: string) {
 }
 
 /**
- * `/app/projects/$id`: the project's resources on a canvas, or (`children`, the route's
+ * `/dashboard/projects/$id`: the project's resources on a canvas, or (`children`, the route's
  * outlet) another of its views under the same header.
  */
 
@@ -114,7 +114,7 @@ export function ProjectPage({ id, tab = "canvas", children }: { id: string; tab?
   const ws = useWorkspace();
   const project = ws.projects.find((p) => p.id === id);
   if (!project && ws.status === "loading") return <ProjectLoading />;
-  if (!project) return <MissingProject crumb="Project" to={(id) => `/app/projects/${id}`} />;
+  if (!project) return <MissingProject crumb="Project" to={(id) => `/dashboard/projects/${id}`} />;
   return (
     <Project key={project.id} ws={ws} project={project} tab={tab}>
       {children}
