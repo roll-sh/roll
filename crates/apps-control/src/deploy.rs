@@ -1625,7 +1625,7 @@ impl Apps {
         }
         let (sid, e, from, to, vh, snap) = (svc.id.clone(), env.name.clone(), env.active.clone(), d.id.clone(), vars_hash.clone(), snapshot.clone());
         // A preview's first deployment: its seed's record goes with the switch.
-        let seed = (crate::preview_seed::seeds(env) && env.active.is_none()).then(|| crate::preview_seed::seed_key(&svc.id, &env.name, env.created_at));
+        let seed = (crate::preview_seed::seeds(&env) && env.active.is_none()).then(|| crate::preview_seed::seed_key(&svc.id, &env.name, env.created_at));
         let switched: anyhow::Result<()> = async {
             // Epochs only grow on a backend that outlives the process; the in-memory one starts
             // again at 1, and a fence kept in the store would then refuse every later switch.
