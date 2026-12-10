@@ -120,12 +120,10 @@ export function VariablesTab({
       setError(message(e));
     }
   }, [service, env.name]);
+  // What's staged stays (lib/drafts.ts, keyed by service and environment): this tab remounts on
+  // every tab or environment switch, and a reload here wiped the edits #2320 meant to keep.
   useEffect(() => {
     setValues(null);
-    setEdits({});
-    setRemoved(new Set());
-    setSealing(new Set());
-    setAdded([]);
     void load();
   }, [load]);
 
