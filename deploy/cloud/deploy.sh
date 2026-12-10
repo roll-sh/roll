@@ -29,8 +29,8 @@
 #                             services' recent events and the stopped nodes' reasons
 #
 # Settings: ROLL_CLOUD_STACK (roll-cloud), AWS_REGION (us-east-1), BAKE_SECONDS (600),
-# ALARM_WAIT (3600: how long a deploy waits for alarms in ALARM, or instances without a node,
-# to clear), SETTLE_SECONDS (1200: how long the canary may take to settle before its bake on a
+# ALARM_WAIT (3600: how long a deploy waits for alarms in ALARM, instances without a node, or
+# nodes still starting, to clear), SETTLE_SECONDS (1200: how long the canary may take to settle before its bake on a
 # stack from before #1337; SETTLE_FLOOR, 480, the least), ROLL_DEPLOY_STATE (where the previous
 # revision is kept for `rollback`), CARGO_BUILD_JOBS. Swaps: SWAP (auto; never replaces tasks
 # every time), WATCH_SECONDS (300: the alarms watched after a swap), STAGE_TIMEOUT (600: for every
@@ -388,13 +388,17 @@ swap_blocker() {
   return 1
 }
 
-# The fleet's nodes now, one `<instance id> <task ARN>` line each: the node service's running tasks.
+# The fleet's nodes now, one `<instance id> <task ARN>` line each: the node service's running tasks
+# that have an instance. One still being placed (PROVISIONING: a scale-out waiting for the capacity
+# provider's instance) has none yet, and its `null` failed DescribeContainerInstances ("instanceId
+# length should be one of [32,36]"), the swap and its rollback with it (bd29e8400, 2026-12-10).
 fleet_nodes() {
   local tasks json
   tasks=$(aws ecs list-tasks --cluster "$CLUSTER" --service-name "$SERVICE" --desired-status RUNNING --query 'taskArns' --output text)
   [ -n "$tasks" ] && [ "$tasks" != None ] || return 0
   # shellcheck disable=SC2086 # one ARN per word
-  json=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks $tasks --query 'tasks[].[containerInstanceArn, taskArn]' --output json)
+  json=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks $tasks --query 'tasks[?containerInstanceArn].[containerInstanceArn, taskArn]' --output json)
+  [ "$(jq length <<<"$json")" -gt 0 ] || return 0
   # shellcheck disable=SC2046
   aws ecs describe-container-instances --cluster "$CLUSTER" --container-instances $(jq -r '.[][0]' <<<"$json") \
     --query 'containerInstances[].[containerInstanceArn, ec2InstanceId]' --output json |
@@ -881,6 +885,13 @@ cmd_deploy() {
         unhealthy=$(unhealthy_hosts)
         [ "$unhealthy" = 0 ] || current="$unhealthy instance(s) without a node behind the load balancer in the last 5 minutes (their health checks count as resets)"
       fi
+    fi
+    # A scale-out (or a replaced node) still starting: a swap holds scaling and counts the nodes
+    # from its start to its watch's end, so let it finish first.
+    if [ -z "$current" ]; then
+      s=$(service "$SERVICE")
+      [ "$(jq -r '.runningCount' <<<"$s")" -ge "$(jq -r '.desiredCount' <<<"$s")" ] ||
+        current="$SERVICE is starting nodes: $(jq -r '"\(.runningCount) of \(.desiredCount) running"' <<<"$s")"
     fi
     [ -n "$current" ] || break
     if (( waited >= ALARM_WAIT )); then

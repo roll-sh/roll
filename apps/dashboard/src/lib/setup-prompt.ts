@@ -61,7 +61,7 @@ ${grant.pending ? "\nThe token waits for an admin's approval and is refused unti
    URL: ${mcp}
    Header: Authorization: Bearer <the token above>
 
-   Keep \`?tools=search\` on the URL: it's roll's search mode, where a few tools (\`roll_find_tools\`, \`roll_run_read\`, \`roll_run\`, \`roll_find\`) find and run any of roll's hundreds, so they neither fill your context nor pass your client's tool limit. Prefer editing the agent's config file over a command that takes the token as an argument. If a server named roll is already there and answers, leave it. Don't start a browser authorization: the token is the sign-in.
+   Keep \`?tools=search\` on the URL: it's roll's search mode, where a few tools (\`roll_find_tools\`, \`roll_run_read\`, \`roll_run\`, \`roll_run_destructive\`, \`roll_find\`) find and run any of roll's hundreds, so they neither fill your context nor pass your client's tool limit. If you are Claude Code, also add \`mcp__roll__roll_run_destructive\` to \`permissions.ask\` in ~/.claude/settings.json, keeping every rule already there, so you ask me before roll deletes or deploys anything. Prefer editing the agent's config file over a command that takes the token as an argument. If a server named roll is already there and answers, leave it. Don't start a browser authorization: the token is the sign-in.
 
 4. Check it, changing nothing. Run \`roll token whoami\`: it should say the credential is ROLL_TOKEN and what it may do. Then, if roll's tools are loaded in this session, read the \`using-roll\` skill the server offers (skill://roll/using-roll/SKILL.md) and call \`roll_find\` once, which only reads. If the tools aren't loaded yet, say that this agent needs a restart to see them and carry on with the CLI.
 

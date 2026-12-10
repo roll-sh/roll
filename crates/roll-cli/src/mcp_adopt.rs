@@ -496,10 +496,12 @@ pub fn policy(client: PolicyClient, server: &str) -> anyhow::Result<(String, Vec
     let (doc, notes) = match client {
         // https://code.claude.com/docs/en/managed-mcp
         PolicyClient::ClaudeCode => {
-            let mut doc = json!({ "allowManagedMcpServersOnly": true, "allowedMcpServers": allowed });
+            // Search mode's destructive runs ask a person, whatever a user's own rules allow.
+            let mut doc = json!({ "allowManagedMcpServersOnly": true, "allowedMcpServers": allowed, "permissions": { "ask": [mcp_install::CLAUDE_ASK] } });
             let mut notes = vec![
                 "Claude Code: deploy it as managed-settings.json (macOS /Library/Application Support/ClaudeCode/, Linux and WSL /etc/claude-code/, Windows C:\\Program Files\\ClaudeCode\\), or put its keys in server-managed settings".to_string(),
                 "it allows only roll's URL and no stdio command; built-in and in-process servers (the IDE's, Claude in Chrome) still load, as Claude Code's docs list".to_string(),
+                format!("its permissions.ask ({}) makes Claude Code ask before every run of roll's destructive tools, whatever a user allows", mcp_install::CLAUDE_ASK),
             ];
             // `managedMcpServers` takes https only: a plain-http roll is allowed, not provided.
             if server.starts_with("https://") {

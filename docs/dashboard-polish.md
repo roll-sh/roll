@@ -747,13 +747,22 @@ sidebar shows everywhere too. The page's own chunks are the page (25 KiB) and th
 its canvas lists resources with (`apps-api`, `previews-api`, `secrets-api`, 5-7 KiB each).
 Nothing to move.
 
+## Tablet widths (#2267)
+
+Eighteen pages, whole, at 768 and 1024 px. A project's Agents column starts open when it has a
+repo, and closed only below 768: beside the sidebar at 768 it left the page about 230 px (a
+previews row ran off, the members' table lost a column). It starts closed below 1024 now.
+An owner's pinned names, latest landings and "Search and filter", a repo's latest-change link and
+"Delete database" / "Delete stream" were small at desktop widths (fixed only for phones, or never);
+they're 24 px at every width. The canvas at 768 is a board scaled to fit: its sizes are its zoom's.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Tablet widths.** Every drive was 390 or 1440 px. At 768 and 1024 px (where `md` and `lg`
-   switch: the sidebar shows, panels go side by side) check every page whole for cut, overlapping
-   and small controls (`/tmp/polish-tour/data-all.mjs` with the viewport changed).
+1. **Links to things that are gone.** A deleted Redis, a project, a service, a search cluster, a
+   change #999, a repo or owner that doesn't exist, a token: each page's not-found, with a way back
+   (Vercel's and Linear's), on a desktop and a phone.
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
