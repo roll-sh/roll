@@ -625,7 +625,7 @@ function BranchSettings({
           <button
             disabled={busy !== null}
             onClick={async () => {
-              if (await confirmAction(`Delete branch ${branch.name}? Its data goes with it.`)) void run("delete-branch", () => api.deleteBranch(project.id, branch.id));
+              if (await confirmAction(`Delete branch ${branch.name}? Its data goes with it.`, { word: branch.name })) void run("delete-branch", () => api.deleteBranch(project.id, branch.id));
             }}
             className="inline-flex min-h-6 items-center gap-1.5 text-[12px] text-subtle hover:text-danger"
           >
