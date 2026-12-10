@@ -1,0 +1,141 @@
+> CREATE TABLE a362_mu2 (id int, n int, big int8, d date, ts timestamp, ok bool, t text, v varchar(12), f float8, x numeric, c bpchar)
+-- CREATE TABLE
+
+> INSERT INTO a362_mu2
+>   SELECT i, i % 1000, i::int8 * 1000003, date '2024-01-01' + i % 400, timestamp '2024-01-01' + (i % 5000) * interval '1 minute',
+>          i % 3 = 0, 'k' || (i * 7919 % 9973), 'v' || (i % 50),
+>          CASE WHEN i % 500 = 0 THEN float8 '-0' WHEN i % 499 = 0 THEN float8 '0' ELSE i / 7.0 END,
+>          CASE i % 4 WHEN 0 THEN 1.0 WHEN 1 THEN 1.00 ELSE (i % 90)::numeric END,
+>          CASE i % 3 WHEN 0 THEN 'ab' WHEN 1 THEN 'ab  ' ELSE 'zz' END
+>   FROM generate_series(1, 30000) i
+-- INSERT 0 30000
+
+> ANALYZE a362_mu2
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SELECT max(n), min(n), max(big), min(big), max(d), min(d), max(ts), min(ts) FROM a362_mu2
+max:int4 | min:int4 | max:int8 | min:int8 | max:date | min:date | max:timestamp | min:timestamp
+999 | 0 | 30000090000 | 1000003 | 2025-02-03 | 2024-01-01 | 2024-01-04 11:19:00 | 2024-01-01 00:00:00
+-- SELECT 1
+
+> UPDATE a362_mu2 SET n = n + 5000, t = 'zzz' || id WHERE id % 3001 = 0
+-- UPDATE 9
+
+> UPDATE a362_mu2 SET f = CASE WHEN id % 2 = 0 THEN float8 '-0' ELSE float8 '0' END, x = 1.000 WHERE id % 2003 = 0 AND id < 28000
+-- UPDATE 13
+
+> UPDATE a362_mu2 SET n = n WHERE id = 1
+-- UPDATE 1
+
+> DELETE FROM a362_mu2 WHERE id % 997 = 0
+-- DELETE 30
+
+> SELECT max(n), min(n) FROM a362_mu2
+max:int4 | min:int4
+5009 | 0
+-- SELECT 1
+
+> SELECT max(t), min(t), max(v), min(v) FROM a362_mu2
+max:text | min:text | max:text | min:text
+zzz9003 | k0 | v9 | v0
+-- SELECT 1
+
+> SELECT max(d), min(d), max(ts), min(ts), max(big), min(big), bool_and(ok), max(ok::int) FROM a362_mu2
+max:date | min:date | max:timestamp | min:timestamp | max:int8 | min:int8 | bool_and:bool | max:int4
+2025-02-03 | 2024-01-01 | 2024-01-04 11:19:00 | 2024-01-01 00:00:00 | 30000090000 | 1000003 | f | 1
+-- SELECT 1
+
+> SELECT sum(n), count(t), max(t), min(n) FROM a362_mu2
+sum:int8 | count:int8 | max:text | min:int4
+15001395 | 29970 | zzz9003 | 0
+-- SELECT 1
+
+> SELECT max(n), min(t), count(*) FROM a362_mu2 WHERE n < 100
+max:int4 | min:text | count:int8
+99 | k1002 | 2991
+-- SELECT 1
+
+> SELECT ok, max(n), min(t), max(d), min(ts) FROM a362_mu2 GROUP BY ok ORDER BY ok
+ok:bool | max:int4 | min:text | max:date | min:timestamp
+f | 5008 | k0 | 2025-02-03 | 2024-01-01 00:00:00
+t | 5009 | k0 | 2025-02-03 | 2024-01-01 00:00:00
+-- SELECT 2
+
+> SELECT v, max(n), min(t) FROM a362_mu2 GROUP BY v ORDER BY v LIMIT 8
+v:varchar | max:int4 | min:text
+v0 | 950 | k1004
+v1 | 5001 | k1012
+v10 | 960 | k100
+v11 | 961 | k1011
+v12 | 962 | k1024
+v13 | 963 | k1
+v14 | 964 | k1008
+v15 | 965 | k1021
+-- SELECT 8
+
+> SET enable_hashagg = off
+-- SET
+
+> SELECT n, max(id), min(d), count(*) FROM a362_mu2 GROUP BY n ORDER BY n DESC LIMIT 6
+n:int4 | max:int4 | min:date | count:int8
+5009 | 27009 | 2024-07-28 | 1
+5008 | 24008 | 2024-01-09 | 1
+5007 | 21007 | 2024-07-26 | 1
+5006 | 18006 | 2024-01-07 | 1
+5005 | 15005 | 2024-07-24 | 1
+5004 | 12004 | 2024-01-05 | 1
+-- SELECT 6
+
+> RESET enable_hashagg
+-- RESET
+
+> SELECT max(f), min(f) FROM a362_mu2 WHERE f BETWEEN -1 AND 1
+max:float8 | min:float8
+1 | 0
+-- SELECT 1
+
+> SELECT min(x), max(x) FROM a362_mu2 WHERE x <= 1
+min:numeric | max:numeric
+0 | 1.00
+-- SELECT 1
+
+> SELECT max(c), min(c), octet_length(max(c)), octet_length(min(c)) FROM a362_mu2
+max:bpchar | min:bpchar | octet_length:int4 | octet_length:int4
+zz | ab | 2 | 2
+-- SELECT 1
+
+> SELECT max(n), min(f), min(x) FROM a362_mu2 WHERE f BETWEEN -1 AND 1 AND x <= 1
+max:int4 | min:float8 | min:numeric
+996 | 0 | 1.00
+-- SELECT 1
+
+> VACUUM a362_mu2
+-- VACUUM
+
+> INSERT INTO a362_mu2 SELECT i, i % 7, i, date '2025-06-01', timestamp '2025-06-01', true, 'new' || i, 'w', 0, 1.0000, 'ab ' FROM generate_series(30001, 30400) i
+-- INSERT 0 400
+
+> SELECT max(n), min(n), max(t), min(t), max(d), max(ts), min(v) FROM a362_mu2
+max:int4 | min:int4 | max:text | min:text | max:date | max:timestamp | min:text
+5009 | 0 | zzz9003 | k0 | 2025-06-01 | 2025-06-01 00:00:00 | v0
+-- SELECT 1
+
+> SELECT min(x), max(c), octet_length(max(c)), min(f) FROM a362_mu2 WHERE x <= 1 AND f BETWEEN -1 AND 1
+min:numeric | max:bpchar | octet_length:int4 | min:float8
+1.0000 | zz | 2 | 0
+-- SELECT 1
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> SELECT max(n), min(t), max(v), min(d) FROM a362_mu2
+max:int4 | min:text | max:text | min:date
+5009 | k0 | w | 2024-01-01
+-- SELECT 1
+
+> DROP TABLE a362_mu2
+-- DROP TABLE
+
