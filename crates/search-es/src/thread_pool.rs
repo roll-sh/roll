@@ -17,10 +17,25 @@
 //! takes one per shard and phase), so a single request never queues behind itself.
 //!
 //! Cost when a slot is free: one uncontended semaphore acquire and a few relaxed atomics.
+//!
+//! **Waits on remote services hold no slot.** A request that waits on something outside the
+//! node (an inference endpoint the tenant chose, up to `roll.inference.max_timeout`; a JWT
+//! realm's keys; a remote cluster `_reindex` reads from) gives its pool slot back for the wait,
+//! and the node's slots too ([`NodeSlots`]: a shared node's running slot and write share), then
+//! takes them again in the same order and queues as when it was admitted: its pool's FIFO, then
+//! the node's round-robin by cluster ([`remote`]). So tenants whose endpoints are slow hold no
+//! slot another tenant's request could run in (Elasticsearch's bulk inference filter likewise
+//! runs before the write reaches the `write` pool). CPU work always runs inside the slots.
+//! Nothing a request holds across such a wait (a lock, a turn) may be what another request
+//! waits for while it holds slots: that request would hold the slots the first needs back. So
+//! a wait on another request's remote wait (a realm's key fetch) is inside the wait too.
 
 use crate::cluster::{ClusterConfig, Dialect};
 use crate::error::EsError;
 use crate::routes::Api;
+use parking_lot::Mutex;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -160,21 +175,33 @@ impl Pool {
                     self.rejected.fetch_add(1, Ordering::Relaxed);
                     return Err(Rejected { pool: self.clone(), stats: self.stats_with_queue(queued) });
                 }
-                // Leaves the queue however the wait ends (the request may be dropped).
-                struct Dequeue<'a>(&'a AtomicUsize);
-                impl Drop for Dequeue<'_> {
-                    fn drop(&mut self) {
-                        self.0.fetch_sub(1, Ordering::SeqCst);
-                    }
-                }
                 let _dequeue = Dequeue(&self.queued);
                 self.slots.acquire().await.expect("pool semaphores are never closed")
             }
         };
+        Ok(self.admitted(permit, Instant::now()))
+    }
+
+    /// A slot again for a request that gave its own back for a remote wait ([`remote`]): it
+    /// waits in the queue (counted there) while all are busy, and is never refused, since the
+    /// request was admitted already.
+    async fn readmit(self: &Arc<Self>, started: Instant) -> Admission {
+        let permit = match self.slots.try_acquire() {
+            Ok(p) => p,
+            Err(_) => {
+                self.queued.fetch_add(1, Ordering::SeqCst);
+                let _dequeue = Dequeue(&self.queued);
+                self.slots.acquire().await.expect("pool semaphores are never closed")
+            }
+        };
+        self.admitted(permit, started)
+    }
+
+    fn admitted(self: &Arc<Self>, permit: tokio::sync::SemaphorePermit<'_>, started: Instant) -> Admission {
         permit.forget();
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.largest.fetch_max(active, Ordering::Relaxed);
-        Ok(Admission { pool: self.clone(), started: Instant::now() })
+        Admission { pool: self.clone(), started, completes: true }
     }
 
     fn stats_with_queue(&self, queue: usize) -> PoolStats {
@@ -213,18 +240,212 @@ impl Pool {
     }
 }
 
+/// Leaves a pool's queue however the wait ends (the request may be dropped).
+struct Dequeue<'a>(&'a AtomicUsize);
+
+impl Drop for Dequeue<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// A slot of a pool, given back when dropped.
 pub struct Admission {
     pool: Arc<Pool>,
     started: Instant,
+    /// Counted as a completed task when dropped (not when given back for a remote wait).
+    completes: bool,
 }
 
 impl Drop for Admission {
     fn drop(&mut self) {
         self.pool.active.fetch_sub(1, Ordering::SeqCst);
-        self.pool.record(self.started.elapsed().as_nanos() as u64);
+        if self.completes {
+            self.pool.record(self.started.elapsed().as_nanos() as u64);
+        }
         self.pool.slots.add_permits(1);
     }
+}
+
+/// The node's slots a request holds besides its pool's (search-server's running slot and a
+/// write's share of the writes' slots), which it gives back while it waits on a remote service
+/// ([`remote`]) and takes again after.
+pub trait NodeSlots: Send + Sync {
+    /// Gives back what it holds (nothing when it holds nothing).
+    fn give_back(&self);
+    /// Takes back what it gave, in the node's turn order. Dropped while it waits, it keeps what
+    /// it took so far and leaves the queues.
+    fn take_back(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+/// A pool slot, as [`remote`] moves it.
+enum PoolSlot {
+    /// An ungated API, or the slot not taken yet.
+    None,
+    Held(Admission),
+    /// Given back for a remote wait: the pool to take one again from, and when the task began.
+    Out(Arc<Pool>, Instant),
+}
+
+/// What a request holds while it runs on its cluster, for [`remote`] to give back.
+pub(crate) struct Held {
+    pool: Mutex<PoolSlot>,
+    node: Option<Arc<dyn NodeSlots>>,
+    /// The request whose handler made this one (an internal call through
+    /// [`crate::rest::handle`]): its slots go back with this one's.
+    outer: Option<Arc<Held>>,
+    /// Remote waits under way (several at once in one request: a bulk's endpoints, called
+    /// together): the slots are out while it's above 0.
+    waits: Mutex<usize>,
+}
+
+tokio::task_local! {
+    /// The slots of the request being handled ([`crate::rest::handle_admitted`]).
+    static HELD: Arc<Held>;
+}
+
+impl Held {
+    fn waiting(&self) -> bool {
+        *self.waits.lock() > 0
+    }
+
+    fn give_back(&self) {
+        let mut slot = self.pool.lock();
+        if let PoolSlot::Held(_) = &*slot
+            && let PoolSlot::Held(mut a) = std::mem::replace(&mut *slot, PoolSlot::None)
+        {
+            a.completes = false;
+            *slot = PoolSlot::Out(a.pool.clone(), a.started);
+        }
+        drop(slot);
+        if let Some(n) = &self.node {
+            n.give_back();
+        }
+    }
+
+    fn enter(&self) {
+        let first = {
+            let mut w = self.waits.lock();
+            *w += 1;
+            *w == 1
+        };
+        if first {
+            self.give_back();
+        }
+        if let Some(o) = &self.outer {
+            o.enter();
+        }
+    }
+
+    /// Leaves a wait (a dropped one too: it takes nothing back, see [`remote`]); whether it was
+    /// the last.
+    fn leave(&self) -> bool {
+        let mut w = self.waits.lock();
+        *w -= 1;
+        *w == 0
+    }
+
+    /// Takes back, outermost first, what the last wait gave: as at admission, the pool's slot
+    /// before the node's. A wait that starts meanwhile finds nothing held.
+    fn exit(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let last = self.leave();
+            if let Some(o) = &self.outer {
+                o.exit().await;
+            }
+            if last {
+                self.take_back().await;
+            }
+        })
+    }
+
+    async fn take_back(&self) {
+        let out = match &*self.pool.lock() {
+            PoolSlot::Out(pool, started) => Some((pool.clone(), *started)),
+            _ => None,
+        };
+        if let Some((pool, started)) = out {
+            let mut a = pool.readmit(started).await;
+            let mut slot = self.pool.lock();
+            // Another wait began meanwhile (it gave back what was held, so this goes too), or
+            // one that began and ended took the slot already: given back uncounted.
+            if self.waiting() || !matches!(*slot, PoolSlot::Out(..)) {
+                a.completes = false;
+                drop(slot);
+                drop(a);
+                if self.waiting() {
+                    return;
+                }
+            } else {
+                *slot = PoolSlot::Held(a);
+            }
+        }
+        if let Some(n) = &self.node {
+            n.take_back().await;
+            if self.waiting() {
+                n.give_back();
+            }
+        }
+    }
+}
+
+/// Runs `fut` holding the slots of a request: its pool's (put in with [`hold`]), the node's
+/// (`node`), and through `outer`'s, the slots of the request that called it.
+pub(crate) async fn holding<F: Future>(node: Option<Arc<dyn NodeSlots>>, fut: F) -> F::Output {
+    let outer = HELD.try_with(Arc::clone).ok();
+    let held = Arc::new(Held { pool: Mutex::new(PoolSlot::None), node, outer, waits: Mutex::new(0) });
+    HELD.scope(held, fut).await
+}
+
+/// The request's pool slot, kept where [`remote`] can give it back; it ends (a completed task)
+/// when the guard drops.
+pub(crate) fn hold(a: Option<Admission>) -> Holding {
+    match (a, HELD.try_with(Arc::clone)) {
+        (Some(a), Ok(held)) => {
+            *held.pool.lock() = PoolSlot::Held(a);
+            Holding(Ok(held))
+        }
+        (a, _) => Holding(Err(a)),
+    }
+}
+
+/// A request's pool slot ([`hold`]).
+pub(crate) struct Holding(Result<Arc<Held>, Option<Admission>>);
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        if let Ok(held) = &self.0 {
+            drop(std::mem::replace(&mut *held.pool.lock(), PoolSlot::None));
+        }
+    }
+}
+
+/// Waits for `wait` (an answer from outside the node) holding none of the request's slots,
+/// and takes them back before it returns, so the CPU work after it runs inside them. Outside a
+/// request (background work, a pool worker's thread) it just waits.
+///
+/// Dropped while it waits (its request was), it takes nothing back: nothing drops a wait alone
+/// and goes on with the request.
+pub async fn remote<F: Future>(wait: F) -> F::Output {
+    let Ok(held) = HELD.try_with(Arc::clone) else { return wait.await };
+    struct Waiting<'a>(Option<&'a Held>);
+    impl Drop for Waiting<'_> {
+        fn drop(&mut self) {
+            if let Some(h) = self.0 {
+                let mut h = Some(h);
+                while let Some(x) = h {
+                    x.leave();
+                    h = x.outer.as_deref();
+                }
+            }
+        }
+    }
+    held.enter();
+    let mut waiting = Waiting(Some(&held));
+    let out = wait.await;
+    waiting.0 = None;
+    held.exit().await;
+    out
 }
 
 /// A request a full pool refused.

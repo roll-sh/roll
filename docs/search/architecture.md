@@ -115,8 +115,8 @@ server.
    Searches stay ahead of bulk work on a busy node the way Elasticsearch's separate `search` and
    `write` pools keep them apart: `_bulk` runs off the reactor's workers (as searches do), and
    writes hold at most a quarter of the node's running slots (`NodeConfig::max_running`,
-   `2 × cores` in all, so `cores / 2` writes at once; two at least where half the slots allow
-   it, so a 2-vCPU node keeps 2 of its 4). A write takes one of the writes' slots
+   `2 × cores` in all, so `cores / 2` writes at once), half on 2–3 cores (two at least where
+   half the slots allow it, so a 2-vCPU node keeps 2 of its 4). A write takes one of the writes' slots
    before its running slot; searches and everything else may use any free slot. So a node indexing as fast as its clients send
    neither stalls a search's request nor makes it wait for writes' turns, and writes can't take
    the whole node (docs/benchmarks/search.md, "Searches ahead of bulk").
@@ -129,8 +129,8 @@ server.
    least one), so writes are work-conserving. A cluster alone indexes on the node's idle CPU
    (from 6 cores up: on the fleet's 2-vCPU nodes the share is 2 and a cluster runs 1, as before);
    when several write, the writes' `FairScheduler` hands the share out round-robin by cluster,
-   so each gets an even part; and the last slot is never one cluster's, so one tenant's writes
-   that wait (on its own inference endpoint, up to 120 s) can't hold another tenant's write. The
+   so each gets an even part; and from 2 vCPU the last slot is never one cluster's (on 1 vCPU
+   the share is one slot, as before). The
    share is `cores / 2`, not `cores`, because a write keeps more than one hardware thread busy
    (its own, its preparation fanned out on the shared pool, the refreshes and merges it causes):
    measured, four tenants with one write each already kept 7.7 of 8 threads busy, and letting
@@ -144,6 +144,26 @@ server.
    shard apply in order), so the gain shows on one-shard indices too; a shard whose merges fall
    behind drops back to one writer (6, "Priority and throttle") (docs/benchmarks/search.md,
    "Writes on idle CPU").
+
+   **Waits on remote services hold no slot.** A request that waits on something outside the
+   node gives back its pool slot, its running slot and a write's slot of the share for the
+   wait, and takes them again after, in the order and through the queues it was admitted by:
+   its pool's FIFO, then the share's and the running slots' round-robin by cluster
+   (`search_es::thread_pool::remote`; the node's side is `NodeSlots`, implemented by its
+   request lease). The waits are every call to an inference endpoint (a `semantic_text`
+   write's embeddings, up to `roll.inference.max_timeout`, 120 s; an `inference` or
+   `text_embedding` ingest processor; a search's query embedding; `_inference` itself, the
+   rate limiter's wait included), a JWT realm's key fetch (and the wait for another request's
+   fetch of the same keys), and a `_reindex` from a remote cluster's pages. So tenants whose
+   endpoints are slow hold no slot at all, however many there are: before, two of them held
+   every write slot of any node (each cluster may take all but one). CPU work stays inside the
+   slots: the embeddings are applied, mapped and indexed after the slots are back, and a
+   bulk's items to one shard still apply in order. Elasticsearch's bulk inference filter
+   likewise calls the endpoints before the write reaches its `write` pool. The rule that keeps
+   it free of deadlock: nothing held across such a wait (a lock, a turn) is what another
+   request waits for while it holds slots, so a wait for another request's remote wait is
+   inside the wait too. A cluster's `max_in_flight` still bounds how many of its requests wait
+   at once.
 5. **Flush** writes refreshed segments to the local cache and object storage, writes the shard
    manifest (the commit point: segments, live-docs generations, max seq_no, mapping version) and
    trims the WAL. It runs when the WAL holds `index.translog.flush_threshold_size` (512 MiB) for

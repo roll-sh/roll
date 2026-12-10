@@ -572,8 +572,9 @@ pub struct Lease {
     node: Arc<Node>,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
     /// The node-wide running slot, and a write's slot of the writes' share; given back as soon
-    /// as the cluster has answered (waiting for durability needs no CPU).
-    fair: Mutex<Option<(FairPermit, Option<FairPermit>)>>,
+    /// as the cluster has answered (waiting for durability needs no CPU), and while the request
+    /// waits on a remote service ([`Slots`]).
+    slots: Option<Arc<Slots>>,
     /// The request's thread pool slot (or refusal), taken before the running slot so a request
     /// queued for its pool doesn't hold one; handed to search-es with the request.
     admitted: Mutex<Option<search_es::rest::Admitted>>,
@@ -600,6 +601,91 @@ pub struct Lease {
     /// A browser key's request: its running slot ([`crate::browser`]), given back when the
     /// lease ends.
     browser: Option<BrowserCharge>,
+}
+
+/// A request's node-wide slots: its running slot and, for a write, its slot of the writes'
+/// share. search-es gives them back while the request waits on something outside the node (an
+/// inference endpoint, up to `roll.inference.max_timeout`) and takes them again after, through
+/// the same round-robin queues (`search_es::thread_pool::remote`), so tenants whose endpoints
+/// are slow hold no slot another tenant's write needs. They end for good when the cluster has
+/// answered ([`Slots::end`]).
+struct Slots {
+    node: Arc<Node>,
+    cluster: Arc<str>,
+    /// A write: it takes a slot of the writes' share before its running slot.
+    writes: bool,
+    held: Mutex<HeldSlots>,
+}
+
+#[derive(Default)]
+struct HeldSlots {
+    running: Option<FairPermit>,
+    share: Option<FairPermit>,
+    /// The cluster answered: nothing is taken again.
+    ended: bool,
+}
+
+impl Slots {
+    /// Takes them as a request is admitted, or again after a remote wait: the writes' share
+    /// first, holding no running slot while it waits for one, then the running slot. Each is
+    /// kept as soon as it's granted, so a request dropped meanwhile gives back what it took; one
+    /// granted twice (two waits of the request ended in turn) or after the end goes back.
+    async fn take(&self) {
+        let Some(fair) = &self.node.fair else { return };
+        let (no_share, no_running) = {
+            let h = self.held.lock();
+            (h.share.is_none(), h.running.is_none())
+        };
+        if self.writes
+            && no_share
+            && let Some(w) = &self.node.fair_write
+        {
+            let p = w.acquire(&self.cluster).await;
+            let spare = Self::keep(&mut self.held.lock(), |h| &mut h.share, p);
+            drop(spare);
+        }
+        if no_running {
+            let p = fair.acquire(&self.cluster).await;
+            let spare = Self::keep(&mut self.held.lock(), |h| &mut h.running, p);
+            drop(spare);
+        }
+    }
+
+    /// Keeps `p` in its place unless the slots ended or one is there already: then it comes back,
+    /// to be dropped outside the lock.
+    fn keep(h: &mut HeldSlots, at: fn(&mut HeldSlots) -> &mut Option<FairPermit>, p: FairPermit) -> Option<FairPermit> {
+        if h.ended || at(h).is_some() {
+            return Some(p);
+        }
+        *at(h) = Some(p);
+        None
+    }
+
+    /// Gives both back for good: the cluster has answered.
+    fn end(&self) {
+        let mut h = self.held.lock();
+        h.ended = true;
+        let given = (h.running.take(), h.share.take());
+        drop(h);
+        drop(given);
+    }
+}
+
+impl search_es::thread_pool::NodeSlots for Slots {
+    fn give_back(&self) {
+        let mut h = self.held.lock();
+        let given = (h.running.take(), h.share.take());
+        drop(h);
+        drop(given);
+    }
+
+    fn take_back(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            if !self.held.lock().ended {
+                self.take().await;
+            }
+        })
+    }
 }
 
 /// A browser key's request, admitted with one token and a running slot.
@@ -754,7 +840,7 @@ impl Lease {
     /// now: a stream waits on its upstream, it doesn't compute. Its latency is recorded when it
     /// ends.
     fn hold(mut self, mut resp: EsResponse, head: &EsRequest, kind: crate::metrics::Kind, since: Instant) -> EsResponse {
-        drop(self.fair.lock().take());
+        self.end_slots();
         let Some(body) = resp.stream.take().and_then(|s| s.take()) else { return resp };
         if let Err(used) = self.loaded.bytes.grow(&mut self.bytes, search_es::xpack::inference::stream::MAX_EVENT_BYTES) {
             drop(body);
@@ -828,7 +914,7 @@ impl Lease {
         loaded.requests.fetch_add(1, Ordering::Relaxed);
         let admitted = self.admitted.lock().take();
         let Some(data) = &loaded.data else {
-            return search_es::rest::handle_shared_admitted(&loaded.cluster, req, admitted).await;
+            return search_es::rest::handle_shared_admitted(&loaded.cluster, req, admitted, self.node_slots()).await;
         };
         if let Err(e) = data.ready(&loaded.cluster).await {
             // A shard whose WAL didn't replay must not be read or written yet.
@@ -843,12 +929,12 @@ impl Lease {
             // response needs (no copy on the search path).
             let err_req = reads_async_results(&req.uri)
                 .then(|| EsRequest { verified: None, own_address: false, method: req.method.clone(), uri: req.uri.clone(), headers: req.headers.clone(), body: bytes::Bytes::new() });
-            let resp = search_es::rest::handle_shared_admitted(&loaded.cluster, req, admitted).await;
+            let resp = search_es::rest::handle_shared_admitted(&loaded.cluster, req, admitted, self.node_slots()).await;
             // A read that kept an async result longer (`keep_alive`) or opened a SQL cursor:
             // Elasticsearch answers once the new expiration is stored, so the read is
             // acknowledged like a write, and fails like one when that can't be made durable.
             if loaded.cluster.xpack.results.has_changes() {
-                drop(self.fair.lock().take());
+                self.end_slots();
                 let result = match loaded.cluster.sync_async_results().await {
                     Ok(()) => data.after_request(&loaded.cluster).await.map_err(|e| e.to_es(&loaded.name)),
                     Err(e) => Err(e),
@@ -870,8 +956,8 @@ impl Lease {
             return resp;
         }
         let err_req = EsRequest { verified: None, own_address: false, method: req.method.clone(), uri: req.uri.clone(), headers: req.headers.clone(), body: bytes::Bytes::new() };
-        let resp = search_es::rest::handle_shared_admitted(&loaded.cluster, req, admitted).await;
-        drop(self.fair.lock().take());
+        let resp = search_es::rest::handle_shared_admitted(&loaded.cluster, req, admitted, self.node_slots()).await;
+        self.end_slots();
         // Async results the request stored go to `.async-search`, acknowledged with it.
         self.sync_async_results().await;
         // Deployment assignments it started or stopped go to the cluster state (durable once
@@ -899,6 +985,18 @@ impl Lease {
                 tracing::warn!(cluster = &*loaded.name, error = ?e, "write not acknowledged");
                 search_es::rest::error_response(&e.to_es(&loaded.name), &err_req, loaded.spec().dialect)
             }
+        }
+    }
+
+    /// The node's slots, for search-es to give back around remote waits.
+    fn node_slots(&self) -> Option<Arc<dyn search_es::thread_pool::NodeSlots>> {
+        self.slots.clone().map(|s| s as Arc<dyn search_es::thread_pool::NodeSlots>)
+    }
+
+    /// Gives the node's slots back for good (the cluster has answered).
+    fn end_slots(&self) {
+        if let Some(s) = &self.slots {
+            s.end();
         }
     }
 
@@ -947,14 +1045,11 @@ impl Lease {
             *self.admitted.lock() = Some(admitted);
         }
         let writes = pool.is_some_and(|p| p.name == search_es::thread_pool::PoolName::Write);
-        if let Some(f) = &self.node.fair {
-            // A write waits for the writes' share first, holding no running slot meanwhile.
-            let share = match &self.node.fair_write {
-                Some(w) if writes => Some(w.acquire(&loaded.name).await),
-                _ => None,
-            };
-            let p = f.acquire(&loaded.name).await;
-            *self.fair.lock() = Some((p, share));
+        if self.node.fair.is_some() {
+            let slots = Arc::new(Slots { node: self.node.clone(), cluster: loaded.name.clone(), writes, held: Mutex::new(HeldSlots::default()) });
+            // Kept before it waits: a request dropped meanwhile gives back what it took.
+            self.slots = Some(slots.clone());
+            slots.take().await;
         }
         self.permit = Some(permit);
         Ok(())
@@ -2848,7 +2943,7 @@ impl Node {
             loaded,
             node: self.clone(),
             permit: None,
-            fair: Mutex::new(None),
+            slots: None,
             admitted: Mutex::new(None),
             bytes: Reservation::none(),
             dialect,
