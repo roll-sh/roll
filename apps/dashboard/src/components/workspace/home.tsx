@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { showAgents } from "@/lib/agents-surface";
 import { attention, nextSteps } from "@/lib/home-overview";
+import { NOTHING, pills, useNeedsYou } from "@/lib/home-waiting";
 import type { DeletedProject, ProjectFindings } from "@roll/secrets/types";
 import { allFindings, deletedProjects, recoverEnvironment, recoverProject } from "@/lib/secrets-home";
 import { toFix } from "@/lib/secrets-health";
@@ -38,7 +39,10 @@ export function Home() {
   const personal = orgs.scope === "personal";
   const ready = ws.status !== "loading";
   const known = ws.status === "ready";
-  const wants = known ? attention(projects, inventory) : [];
+  const needs = useNeedsYou();
+  const waitingOn = known ? projects.flatMap((p) => pills(p, needs.get(p.id) ?? NOTHING)) : [];
+  // What's failing or wants you first (alerts too), then what waits: a stable sort keeps each project's order.
+  const wants = known ? [...attention(projects, inventory), ...waitingOn].sort((a, b) => (a.tone === "danger" ? 0 : 1) - (b.tone === "danger" ? 0 : 1)) : [];
   const threads = agents ? threadsOf(agents) : [];
   const waiting = threads.filter((t) => t.status === "waiting").length;
   const steps = nextSteps(projects, inventory, agents ? agents.machines.size > 0 || agents.threads.size > 0 : null);

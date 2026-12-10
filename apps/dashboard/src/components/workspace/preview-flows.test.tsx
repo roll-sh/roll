@@ -144,3 +144,18 @@ it("shows each flow's service and refuses a checkpoint past the project's 200", 
   expect(screen.getByText(/take 200 checkpoints in all, and its other flows have 197/)).toBeVisible();
   expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
 });
+
+/** A project holds up to 100 flows: the failing ones come first (the count in the header), and
+ *  past eight a search finds one by its name or page. */
+it("lists failing flows first, and finds a flow among many", async () => {
+  const ran = { preview: "pv_1", head: "cs_abcdef1", at: Date.now(), checkpoints: [] };
+  const many: PreviewFlow[] = Array.from({ length: 10 }, (_, i) => ({ ...flow, id: `pvf_${i}`, name: `flow-${i}`, page: `/page-${i}`, last_run: { ...ran } }));
+  many[7] = { ...many[7], name: "checkout", page: "/cart", last_run: { ...ran, failed: { step: 2, why: "its 20 s were up" } } };
+  vi.mocked(previewsApi.flows).mockResolvedValue({ flows: many, log: [] });
+  render(<Flows projectId="prj_1" />);
+  const rows = await screen.findAllByRole("button", { name: /flow-|checkout/ });
+  expect(rows[0]).toHaveTextContent("checkout");
+  expect(screen.getByText("1 failing")).toBeInTheDocument();
+  await userEvent.type(screen.getByRole("textbox", { name: "Find a flow" }), "page-3");
+  expect(screen.getAllByRole("button", { name: /flow-|checkout/ }).map((b) => b.textContent)).toEqual([expect.stringContaining("flow-3")]);
+});

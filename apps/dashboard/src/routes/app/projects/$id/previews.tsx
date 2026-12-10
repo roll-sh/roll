@@ -2,6 +2,7 @@ import { createFileRoute, useLocation, useNavigate } from "@tanstack/react-route
 import { resolveFrom, reviewPageFrom, useFeedback } from "@/components/workspace/preview-feedback";
 import { ProjectPreviews } from "@/components/workspace/previews";
 import { pageHead } from "@/lib/head";
+import { SHOW_LABEL, type PreviewShow } from "@/lib/preview-filter";
 import { prefetch, prefetchOnce } from "@/lib/roll-api";
 import { useWorkspace } from "@/lib/workspace-store";
 
@@ -9,7 +10,7 @@ import { useWorkspace } from "@/lib/workspace-store";
  * the browser on to that service with its link (how a private preview's 401 page lets a signed-in
  * person in), `&fb_draft=` is a note from the preview page's feedback button to post (its draft
  * on roll; `&fb_note=…` where the preview keeps none), `&fb_page=` the page its Review asks to
- * accept, `?view=notes` opens on the project's open notes, and `?session=pvs_…&of=pv_…&at=` a kept
+ * accept, `?view=notes` opens on the project's open notes, `?show=you` on the previews that need someone, and `?session=pvs_…&of=pv_…&at=` a kept
  * session's player at a moment (its link: only those who read the preview's notes see it). */
 export const Route = createFileRoute("/app/projects/$id/previews")({
   head: () => pageHead({ title: "Previews" }),
@@ -22,7 +23,7 @@ export const Route = createFileRoute("/app/projects/$id/previews")({
 
 function Page() {
   const { id } = Route.useParams();
-  const { preview, go, view, session, of, at } = Route.useSearch() as { preview?: string; go?: string; view?: string; session?: string; of?: string; at?: string | number };
+  const { preview, go, view, show, session, of, at } = Route.useSearch() as { preview?: string; go?: string; view?: string; show?: string; session?: string; of?: string; at?: string | number };
   const query = useLocation({ select: (l) => l.searchStr });
   const navigate = useNavigate();
   const ws = useWorkspace();
@@ -40,6 +41,7 @@ function Page() {
       open={preview || undefined}
       go={go || undefined}
       notes={view === "notes"}
+      show={show && Object.hasOwn(SHOW_LABEL, show) ? (show as PreviewShow) : undefined}
       feedback={feedback}
       resolve={resolveFrom(query)}
       reviewPage={reviewPageFrom(query)}
