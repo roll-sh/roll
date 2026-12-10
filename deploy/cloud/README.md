@@ -72,7 +72,7 @@
   running nodes" and so did its rollback; every alarm stayed OK and the fleet kept serving
   b1d81992d. Now the node list leaves out a task without an instance, and a deploy waits before
   it starts until the service runs as many nodes as it wants (a scale-out finishing first, within
-  `ALARM_WAIT`), since a swap holds scaling and counts the nodes until its watch ends (#PR_NUMBER).
+  `ALARM_WAIT`), since a swap holds scaling and counts the nodes until its watch ends (#2268).
 - **Later:** roll apps on the fleet needs stack resources of its own (docs/apps/README.md, "On the
   fleet").
 - **Builds took 29 minutes whatever changed** (2026-12-09, 4b5ed8475): roll's other crates 7
