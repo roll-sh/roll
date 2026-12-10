@@ -271,7 +271,7 @@ pub fn quarantine(recent: &[FlowState]) -> Option<Quarantine> {
     }
     let since = &recent[from..];
     let flaky = since.iter().filter(|s| **s == FlowState::Flaky).count();
-    (flaky >= QUARANTINE_FLAKES).then(|| Quarantine { flaky: flaky as u32, runs: since.len() as u32 })
+    (flaky >= QUARANTINE_FLAKES).then_some(Quarantine { flaky: flaky as u32, runs: since.len() as u32 })
 }
 
 /// Where a flow's replay failed: its `step`th step (1 on, of its steps as listed, checkpoints
