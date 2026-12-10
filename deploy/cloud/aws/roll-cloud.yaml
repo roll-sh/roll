@@ -539,6 +539,16 @@ Resources:
   # The deploy build's compiler cache (deploy.sh build: sccache objects under sccache/), so a build
   # compiles only the crates a commit changed. Nothing in it is needed: an object it lacks is
   # compiled again. Never customer data, so S3's own encryption, not the stack's key.
+  # The agent sandbox image (deploy/agent/Dockerfile), public so roll's machines pull it
+  # anonymously; .github/workflows/agent-image.yml pushes it, and MachinesImage pins a digest.
+  AgentImageRepo:
+    Type: AWS::ECR::PublicRepository
+    Properties:
+      RepositoryName: roll-agent
+      RepositoryCatalogData:
+        AboutText: roll code's agent sandbox (deploy/agent/Dockerfile in roll-sh/roll).
+        OperatingSystems: [Linux]
+        Architectures: [x86-64]
   BuildCacheBucket:
     Type: AWS::S3::Bucket
     Properties:
@@ -2205,6 +2215,14 @@ Resources:
                 Effect: Allow
                 Action: s3:ListBucket
                 Resource: !GetAtt BuildCacheBucket.Arn
+              - Sid: AgentImage
+                Effect: Allow
+                Action: [ecr-public:BatchCheckLayerAvailability, ecr-public:InitiateLayerUpload, ecr-public:UploadLayerPart, ecr-public:CompleteLayerUpload, ecr-public:PutImage, ecr-public:DescribeImages, ecr-public:DescribeRepositories]
+                Resource: !GetAtt AgentImageRepo.Arn
+              - Sid: AgentImageLogin
+                Effect: Allow
+                Action: [ecr-public:GetAuthorizationToken, sts:GetServiceBearerToken]
+                Resource: "*"
               - Sid: Watch
                 Effect: Allow
                 Action: [cloudwatch:DescribeAlarms, cloudwatch:GetMetricData]
@@ -2238,6 +2256,9 @@ Outputs:
     Value: !Ref DataBucket
   BuildCacheBucket:
     Value: !Ref BuildCacheBucket
+  AgentImageRepo:
+    Description: The public repository the agent sandbox image is pushed to (agent-image.yml prints the image to put in MachinesImage).
+    Value: !Ref AgentImageRepo
   ClusterTable:
     Value: !Ref ClusterTable
   RepositoryUri:
