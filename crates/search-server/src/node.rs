@@ -135,7 +135,8 @@ pub struct NodeConfig {
     /// refreshes and merges it causes), so that many fill the node's CPU. Searches and every other
     /// request may use any free slot: searches never wait behind writes, and writes can't take
     /// the whole node (Elasticsearch's separate `write` and `search` pools). One cluster may hold
-    /// every write slot when no other cluster writes ([`ClusterConfig::write_processors`]).
+    /// all but one of the write slots when no other cluster writes
+    /// ([`ClusterConfig::write_processors`]).
     pub max_running: usize,
     /// Lease time to live, with [`Node::set_leases`].
     pub lease_ttl: Duration,
@@ -491,7 +492,7 @@ pub struct Node {
     /// a quarter of its slots. A write takes one of these before its running slot, so writes
     /// never hold more than a quarter of the node's slots and a search always finds the rest
     /// ([`NodeConfig::max_running`]). Granted round-robin by cluster, so one cluster alone may
-    /// hold all of them and several writing share them evenly.
+    /// hold all but one of them and several writing share them evenly.
     fair_write: Option<Arc<FairScheduler>>,
     leases: OnceLock<Arc<dyn Leases>>,
     /// Spec updates that arrived while their cluster was loading ([`Node::update_spec`]).
@@ -1696,11 +1697,14 @@ impl Node {
         cfg.item_charge = Some(Arc::new(Charger { node: Arc::downgrade(self), name: spec.name.clone() }));
         cfg.test_features = self.cfg.test_features;
         cfg.host_metrics = self.cfg.host_metrics;
-        // Writes are work-conserving: a cluster's write pool spans the writes' share of the
-        // node's slots, which `fair_write` grants round-robin across clusters, so a cluster
-        // alone indexes on the node's idle CPU and several share it evenly (docs/search/
-        // architecture.md, "Write path"). Every other pool stays sized for one processor.
-        cfg.write_processors = self.fair_write.as_ref().map(|w| w.capacity());
+        // Writes are work-conserving: a cluster's write pool runs all but one of the writes'
+        // share of the node's slots, which `fair_write` grants round-robin across clusters, so a
+        // cluster alone indexes on the node's idle CPU and several share it evenly. The last slot
+        // is never one cluster's: a write holds its slot while it waits (on the cluster's own
+        // inference endpoint, for one), and another tenant's write must still find one
+        // (docs/search/architecture.md, "Thread pools on a shared node"). Every pool reports the
+        // sizes of one processor.
+        cfg.write_processors = self.fair_write.as_ref().map(|w| w.capacity().saturating_sub(1).max(1));
         cfg.sealer = self.cfg.sealer.clone();
         cfg.unsealed_secrets = self.cfg.unsealed_secrets;
         cfg.links = self.cfg.links.clone();

@@ -1,7 +1,7 @@
 //! A noisy tenant can't starve a quiet one: requests run in node-wide slots granted
 //! round-robin across clusters, and each tenant's own budgets (in flight, rate, bytes) turn its
 //! excess away with 429. Writes hold at most a quarter of the slots, so searches never queue
-//! behind the node's bulk work, and one tenant alone may hold all of those.
+//! behind the node's bulk work, and one tenant alone may hold all of those but one.
 
 // Spawned tasks hold the node's request futures, which hold reqwest's HTTP/2 client state (h2,
 // on in builds with crates that enable it); their `Send` proof nests past the default 128.
@@ -132,11 +132,11 @@ async fn searches_never_wait_behind_the_nodes_writes() {
     assert!(worst < alone, "a search waited {worst:?} behind the writes (one heavy request alone: {alone:?})");
 }
 
-/// Writes are work-conserving: a tenant alone runs as many bulks at once as the writes' share
-/// of the node's slots, which its `write` pool reports, not one at a time
-/// (docs/benchmarks/search.md, "Writes on idle CPU").
+/// Writes are work-conserving: a tenant alone runs as many bulks at once as all but one of the
+/// writes' share of the node's slots, not one at a time, while its `write` pool reports the size
+/// of one processor (the host stays hidden) (docs/benchmarks/search.md, "Writes on idle CPU").
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_tenant_alone_writes_on_the_whole_write_share() {
+async fn a_tenant_alone_writes_on_all_but_one_write_slot() {
     let t = start(NodeConfig { max_running: 16, ..NodeConfig::default() }, ListenOptions::default()).await;
     let auth = basic("c1", "pw1");
     let json = ("Content-Type", "application/x-ndjson");
@@ -145,8 +145,8 @@ async fn a_tenant_alone_writes_on_the_whole_write_share() {
     assert_eq!(r.status, 200, "{}", r.text());
     let writes = t.node.write_scheduler().unwrap().clone();
     assert_eq!(writes.capacity(), 4);
-    let r = send(t.addr, "GET", "/_cat/thread_pool/write?h=size", &[("Authorization", &auth)], b"").await;
-    assert_eq!(r.text().trim(), "4");
+    let r = send(t.addr, "GET", "/_cat/thread_pool/write?h=size,queue_size", &[("Authorization", &auth)], b"").await;
+    assert_eq!(r.text().split_whitespace().collect::<Vec<_>>(), ["1", "10000"]);
 
     let stop = Arc::new(AtomicBool::new(false));
     let mut flood = Vec::new();
@@ -161,7 +161,7 @@ async fn a_tenant_alone_writes_on_the_whole_write_share() {
     }
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut most = 0;
-    while most < writes.capacity() && Instant::now() < deadline {
+    while most < writes.capacity() - 1 && Instant::now() < deadline {
         most = most.max(writes.running());
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
@@ -169,7 +169,127 @@ async fn a_tenant_alone_writes_on_the_whole_write_share() {
     for f in flood {
         f.await.unwrap();
     }
-    assert_eq!(most, writes.capacity(), "a lone tenant's bulks ran at most {most} at once");
+    assert_eq!(most, writes.capacity() - 1, "a lone tenant's bulks ran at most {most} at once");
+}
+
+/// A write holds its slot while it waits: here on its own cluster's inference endpoint. One
+/// tenant's slow `semantic_text` bulks never hold the node's last write slot, so another tenant's
+/// write is served meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tenants_writes_waiting_on_its_endpoint_leave_a_write_slot() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // An embeddings endpoint: the validation call is answered at once, every later one only once
+    // `release` is set (one unit vector, base64 floats, as OpenAI answers).
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let m = format!("http://{}", listener.local_addr().unwrap());
+    let (release, released) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let mut calls = 0u64;
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            calls += 1;
+            let mut released = released.clone();
+            let hold = calls > 1;
+            tokio::spawn(async move {
+                let mut buf = [0u8; 65536];
+                let _ = sock.read(&mut buf).await;
+                if hold {
+                    let _ = released.wait_for(|r| *r).await;
+                }
+                // [1.0, 0.0, 0.0] as little-endian f32s.
+                let body = r#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":"AACAPwAAAAAAAAAA"}],"model":"m"}"#;
+                let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            });
+        }
+    });
+    let cfg = NodeConfig {
+        max_running: 16,
+        unsealed_secrets: true,
+        node_settings: vec![("roll.inference.allow_private_hosts".into(), "true".into())],
+        ..NodeConfig::default()
+    };
+    let t = start(cfg, ListenOptions::default()).await;
+    let (a1, a2) = (basic("c1", "pw1"), basic("c2", "pw2"));
+    let json = ("Content-Type", "application/json");
+    let put = format!(r#"{{"service":"openai","service_settings":{{"api_key":"sk","model_id":"emb","url":"{m}/v1/embeddings"}}}}"#);
+    let r = send(t.addr, "PUT", "/_inference/text_embedding/emb", &[("Authorization", &a1), json], put.as_bytes()).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = send(t.addr, "PUT", "/docs", &[("Authorization", &a1), json], br#"{"mappings":{"properties":{"body":{"type":"semantic_text","inference_id":"emb"}}}}"#).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = send(t.addr, "PUT", "/other/_doc/0", &[("Authorization", &a2), json], b"{}").await;
+    assert_eq!(r.status, 201, "{}", r.text());
+
+    // As many slow bulks as the node has write slots: c1 holds all it may, the rest queue.
+    let writes = t.node.write_scheduler().unwrap().clone();
+    let mut slow = Vec::new();
+    for _ in 0..writes.capacity() {
+        let (a1, addr) = (a1.clone(), t.addr);
+        slow.push(tokio::spawn(async move {
+            send(addr, "POST", "/docs/_bulk", &[("Authorization", &a1), ("Content-Type", "application/x-ndjson")], b"{\"index\":{}}\n{\"body\":\"waits on its endpoint\"}\n").await
+        }));
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while writes.running() < writes.capacity() - 1 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(writes.running(), writes.capacity() - 1, "c1's bulks hold all but one write slot");
+    let r = tokio::time::timeout(Duration::from_secs(10), send(t.addr, "PUT", "/other/_doc/1", &[("Authorization", &a2), json], b"{}")).await;
+    let r = r.expect("c2's write waited behind c1's, which wait on c1's endpoint");
+    assert_eq!(r.status, 201, "{}", r.text());
+    release.send(true).unwrap();
+    for s in slow {
+        assert_eq!(s.await.unwrap().status, 200);
+    }
+}
+
+/// One tenant's bulks run at once on one shard: every one `create`s the same ids, and each id is
+/// created exactly once, every other attempt is a 409, every seq_no is unique, and `_count`
+/// matches (the shard's per-id lock, not the write pool, keeps them apart).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_creates_on_one_shard_create_each_id_once() {
+    let t = start(NodeConfig { max_running: 16, ..NodeConfig::default() }, ListenOptions::default()).await;
+    let auth = basic("c1", "pw1");
+    let r = send(t.addr, "PUT", "/n", &[("Authorization", &auth), ("Content-Type", "application/json")], br#"{"settings":{"number_of_shards":1}}"#).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let ids = 500;
+    let mut body = String::new();
+    for i in 0..ids {
+        body.push_str(&format!("{{\"create\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{i}}}\n"));
+    }
+    let body = Arc::new(body.into_bytes());
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let (auth, body, addr) = (auth.clone(), body.clone(), t.addr);
+        tasks.push(tokio::spawn(async move {
+            let r = send(addr, "POST", "/n/_bulk", &[("Authorization", &auth), ("Content-Type", "application/x-ndjson")], &body).await;
+            assert_eq!(r.status, 200, "{}", r.text());
+            serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()
+        }));
+    }
+    let mut created = std::collections::HashMap::<String, usize>::new();
+    let mut seqs = std::collections::HashSet::new();
+    let mut conflicts = 0;
+    for t in tasks {
+        let v = t.await.unwrap();
+        for it in v["items"].as_array().unwrap() {
+            let c = &it["create"];
+            match c["status"].as_u64().unwrap() {
+                201 => {
+                    *created.entry(c["_id"].as_str().unwrap().to_string()).or_default() += 1;
+                    assert!(seqs.insert(c["_seq_no"].as_i64().unwrap()), "seq_no {} given twice", c["_seq_no"]);
+                }
+                409 => conflicts += 1,
+                s => panic!("unexpected status {s}: {c}"),
+            }
+        }
+    }
+    assert_eq!(created.len(), ids);
+    assert!(created.values().all(|&n| n == 1), "an id was created twice");
+    assert_eq!(conflicts, ids * 7);
+    let r = send(t.addr, "POST", "/n/_refresh", &[("Authorization", &auth)], b"").await;
+    assert_eq!(r.status, 200);
+    let r = send(t.addr, "GET", "/n/_count", &[("Authorization", &auth)], b"").await;
+    assert!(r.text().contains(&format!("\"count\":{ids}")), "{}", r.text());
 }
 
 #[tokio::test]

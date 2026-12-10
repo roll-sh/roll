@@ -111,6 +111,34 @@ impl<F: Future> Future for Charged<F> {
     }
 }
 
+/// The nice value of threads that only do background work: merges and buffer conversions.
+pub const BACKGROUND_NICE: i32 = 10;
+
+/// Lowers the calling thread's CPU priority to [`BACKGROUND_NICE`] for good, so request threads
+/// win the CPU from it when both want it (merges and buffer conversions are about half of a
+/// flood's CPU and nobody waits on them). Threads it starts inherit it. Call once at the start
+/// of a thread that only does such work, never on a request's thread: an unprivileged thread
+/// can raise its own nice but never lower it again. A thread already at that nice or more is
+/// left alone; a failure is logged and the thread runs on as it was.
+pub fn background_priority() {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: gettid, getpriority and setpriority take no pointers; errno is the calling
+        // thread's.
+        unsafe {
+            let tid = libc::gettid() as libc::id_t;
+            *libc::__errno_location() = 0;
+            let now = libc::getpriority(libc::PRIO_PROCESS, tid);
+            if *libc::__errno_location() == 0 && now >= BACKGROUND_NICE {
+                return;
+            }
+            if libc::setpriority(libc::PRIO_PROCESS, tid, BACKGROUND_NICE) != 0 {
+                tracing::warn!(error = %std::io::Error::last_os_error(), "couldn't lower a background thread's CPU priority");
+            }
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -147,5 +175,23 @@ mod tests {
             std::thread::spawn(move || charge(handed, || spin(Duration::from_millis(5)))).join().unwrap();
         });
         assert!(sink.load(Ordering::Relaxed) >= 5_000_000);
+    }
+
+    /// A background thread runs at nice 10 or lower priority, and the threads it starts too; the
+    /// caller's thread keeps its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn background_threads_run_at_lower_priority() {
+        let nice = || unsafe { libc::getpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t) };
+        let mine = nice();
+        let (bg, child) = std::thread::spawn(move || {
+            background_priority();
+            (nice(), std::thread::spawn(nice).join().unwrap())
+        })
+        .join()
+        .unwrap();
+        assert!(bg >= BACKGROUND_NICE && bg >= mine, "background nice {bg}");
+        assert_eq!(child, bg, "a thread it starts inherits it");
+        assert_eq!(nice(), mine, "the caller's thread kept its priority");
     }
 }

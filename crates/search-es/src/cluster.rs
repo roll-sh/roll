@@ -106,10 +106,12 @@ pub struct ClusterConfig {
     /// shared nodes, where they would reveal other tenants' activity and the host's layout: the
     /// node then reports fixed synthetic figures.
     pub host_metrics: bool,
-    /// The processors the `write` pool is sized for, when the node bounds writes rather than
-    /// the cluster: on a shared node, the writes' share of its running slots, granted fairly
-    /// across clusters, so a cluster alone may index on the node's idle CPU. `None`: the
-    /// allocated processors, as for every other pool. `thread_pool.write.size` still overrides it.
+    /// Writes the `write` pool runs at once, when the node bounds writes rather than the
+    /// cluster: on a shared node, all but one of the writes' share of its running slots
+    /// (granted fairly across clusters), so a cluster alone may index on the node's idle CPU.
+    /// The pool still reports Elasticsearch's size for the allocated processors, so the host's
+    /// cores stay hidden. `None`: its size, as every other pool. `thread_pool.write.size` still
+    /// overrides both.
     pub write_processors: Option<usize>,
     /// Seals the secrets the cluster stores ([`crate::seal`]); `None`: stored as given.
     pub sealer: Option<std::sync::Arc<crate::seal::Sealer>>,

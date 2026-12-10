@@ -1719,10 +1719,7 @@ Checked against Elasticsearch 9.5.5 (captures in
   `es_rejected_execution_exception` and the executor's description as reason, shaped per API
   (searches: every shard failed; `_msearch` and `_bulk`: 200 with each item refused;
   single-document APIs: the rejection). `thread_pool.<name>.size` / `.queue_size` node
-  settings resize them. On a shared node (the fleet) `p` is the cluster's one processor for every
-  pool but `write`, which is sized for the node's writes' share (`cores / 2`, granted round-robin
-  by cluster), so its size can exceed `allocated_processors`, which Elasticsearch never reports
-  (architecture.md, "Thread pools on a shared node"). `_cat/thread_pool`, `_nodes/stats` and `_info/thread_pool` report live
+  settings resize them. `_cat/thread_pool`, `_nodes/stats` and `_info/thread_pool` report live
   `threads`, `active`, `queue`, `rejected`, `largest` and `completed`, and list Elasticsearch
   9.5.5's 43 pools with its sizes (checked at 1, 2, 16 and 36 processors; `esql_worker`'s queue
   depends on the heap there and is approximated).

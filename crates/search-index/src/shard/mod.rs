@@ -99,6 +99,10 @@ const BP_MIN_MERGE_DOCS: u32 = 1 << 16;
 /// merge CPU while indexing (http_logs, 8 clients): every mid-size merge reordered docs that the
 /// next level reorders again.
 const BP_MIN_NATURAL_MERGE_DOCS: u32 = 1 << 18;
+
+/// Merges in flight beyond a shard's merge threads before indexing is throttled: Elasticsearch's
+/// `index.merge.scheduler.max_merge_count` default (`max_thread_count + 5`).
+const MAX_MERGE_COUNT_EXTRA: usize = 5;
 /// Segment attribute marking segments that contain nested blocks.
 pub const NESTED_ATTR: &str = "roll.nested";
 
@@ -793,6 +797,10 @@ struct Inner {
     refresh_lock: Mutex<()>,
     /// A memory-driven buffer conversion is running in the background ([`Shard::after_write`]).
     converting: AtomicBool,
+    /// Elasticsearch's `InternalEngine.IndexThrottle`: while `throttled` (merges can't keep up,
+    /// [`Shard::update_throttle`]), index and delete ops take `throttle` one at a time.
+    throttle: Mutex<()>,
+    throttled: AtomicBool,
     published: RwLock<Searcher>,
     dirty: AtomicBool,
     ram: AtomicUsize,
@@ -1019,6 +1027,8 @@ impl Shard {
             forced: Mutex::new(Forced::default()),
             weak: Mutex::new(Weak::new()),
             converting: AtomicBool::new(false),
+            throttle: Mutex::new(()),
+            throttled: AtomicBool::new(false),
         });
         *inner.weak.lock() = Arc::downgrade(&inner);
         let handle = Some(Arc::new(Handle(Arc::downgrade(&inner))));
@@ -1353,6 +1363,7 @@ impl Shard {
     /// Indexes (creates or replaces) a document.
     pub fn index(&self, op: IndexOp) -> Result<OpResult> {
         self.check_open()?;
+        let _throttle = self.throttle(&op.origin);
         let id = op.doc.id.clone();
         if id.is_empty() {
             return Err(Error::illegal("if _id is specified it must not be empty"));
@@ -1461,6 +1472,7 @@ impl Shard {
     /// Deletes a document by id.
     pub fn delete(&self, op: DeleteOp) -> Result<OpResult> {
         self.check_open()?;
+        let _throttle = self.throttle(&op.origin);
         let id = op.id.clone();
         let (si, hash) = stripe_of(&id);
         let r = {
@@ -1677,6 +1689,42 @@ impl Shard {
         self.inner.ram.load(Ordering::Relaxed) + self.inner.vm_live_bytes.load(Ordering::Relaxed)
     }
 
+    /// The throttle an index or delete op takes: one op at a time while merges can't keep up,
+    /// none otherwise. Recovery isn't throttled (`InternalEngine.index`'s `doThrottle`).
+    fn throttle(&self, origin: &Origin) -> Option<parking_lot::MutexGuard<'_, ()>> {
+        if matches!(origin, Origin::Replay { .. }) || !self.inner.throttled.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(self.inner.throttle.lock())
+    }
+
+    /// Whether indexing is throttled now (Elasticsearch's `is_throttled`).
+    pub fn is_throttled(&self) -> bool {
+        self.inner.throttled.load(Ordering::Acquire)
+    }
+
+    /// Elasticsearch's `InternalEngine.EngineMergeScheduler` (`beforeMerge`/`afterMerge`): with
+    /// more merges in flight (queued or running) than `index.merge.scheduler.max_merge_count`
+    /// (`max_thread_count + 5`), indexing drops to one op at a time ([`Shard::throttle`]) until
+    /// fewer than that are left, so a shard written faster than it merges stops piling up
+    /// segments. Called under the merges lock wherever their count changes. Inline merges
+    /// (`merge_threads == 0`) run on the writers themselves and need none.
+    fn update_throttle(&self, m: &MergeState) {
+        let threads = self.inner.cfg.merge_threads;
+        if threads == 0 {
+            return;
+        }
+        let max = threads + MAX_MERGE_COUNT_EXTRA;
+        let in_flight = m.queue.len() + m.active;
+        if in_flight > max {
+            if !self.inner.throttled.swap(true, Ordering::AcqRel) {
+                tracing::debug!(in_flight, max, "now throttling indexing");
+            }
+        } else if in_flight < max && self.inner.throttled.swap(false, Ordering::AcqRel) {
+            tracing::debug!(in_flight, max, "stop throttling indexing");
+        }
+    }
+
     fn after_write(&self) -> Result<()> {
         if self.indexing_bytes() > self.inner.cfg.max_buffer_bytes {
             // Convert the largest buffer; if another conversion is running, writers continue
@@ -1691,6 +1739,7 @@ impl Shard {
                 if !self.inner.converting.swap(true, Ordering::AcqRel) {
                     let weak = self.inner.weak.lock().clone();
                     let spawned = std::thread::Builder::new().name("search-flush".into()).spawn(move || {
+                        crate::cpu::background_priority();
                         if let Some(inner) = weak.upgrade() {
                             let shard = Shard { inner, _handle: None };
                             let _ = shard.convert(false, false);
@@ -2219,6 +2268,7 @@ impl Shard {
         let jobs: Vec<Job> = groups.into_iter().map(|g| self.plan(g, false)).collect();
         let mut m = self.inner.merges.lock();
         m.queue.extend(jobs);
+        self.update_throttle(&m);
         self.start_workers(&mut m)?;
         Ok(n)
     }
@@ -2296,6 +2346,7 @@ impl Shard {
                 if m.running == 0 {
                     // No worker to run what's queued: give it up (a later pick claims it again).
                     m.queue.drain(..).for_each(|j| unclaim(&j.group));
+                    self.update_throttle(m);
                     self.inner.merge_done.notify_all();
                     return Err(Error::Io(e));
                 }
@@ -2349,6 +2400,7 @@ impl Shard {
         self.inner.merges_stopped.store(true, Ordering::Release);
         m.queue.drain(..).for_each(|j| unclaim(&j.group));
         m.waiting = false;
+        self.update_throttle(&m);
         if let Some(s) = &self.inner.cfg.merge_share {
             s.forget();
         }
@@ -3012,6 +3064,7 @@ fn claim(segs: &[Arc<SegEntry>]) -> bool {
 /// pool otherwise ([`RunningMerge`] hands the own role over when the own merge ends first). A
 /// worker refused a pool thread ends, leaving the job to the worker whose merge is running.
 fn merge_worker(weak: Weak<Inner>) {
+    crate::cpu::background_priority();
     loop {
         let Some(inner) = weak.upgrade() else { return };
         let shard = Shard { inner, _handle: None };
@@ -3099,6 +3152,7 @@ impl Drop for RunningMerge {
         {
             let mut m = inner.merges.lock();
             m.active -= 1;
+            self.shard.update_throttle(&m);
             m.reserved -= self.plan.bytes;
             if let Some(s) = inner.cfg.merge_share.as_ref() {
                 s.release(self.plan.bytes);
@@ -3173,6 +3227,7 @@ impl Shard {
         let jobs: Vec<Job> = groups.into_iter().map(|g| self.plan(g, false)).collect();
         let mut m = self.inner.merges.lock();
         m.queue.extend(jobs);
+        self.update_throttle(&m);
         self.start_workers(&mut m)
     }
 }
@@ -3437,6 +3492,34 @@ mod tests {
 
     fn body_schema() -> Schema {
         Schema::new().with_field(crate::FieldSchema::new(10, "body").indexed(search_codec::IndexOptions::DocsAndFreqs, false)).unwrap()
+    }
+
+    /// Elasticsearch's indexing throttle: with more merges in flight than `max_merge_count`, an
+    /// index op waits for the one before it; once fewer are left, writers run at once again.
+    #[test]
+    fn indexing_is_throttled_while_merges_fall_behind() {
+        let s = &Shard::open(ShardConfig { merge_threads: 1, ..Default::default() }, body_schema(), Vec::new()).unwrap();
+        let max = 1 + MAX_MERGE_COUNT_EXTRA;
+        let in_flight = |n: usize| s.update_throttle(&MergeState { active: n, ..Default::default() });
+        in_flight(max);
+        assert!(!s.is_throttled());
+        in_flight(max + 1);
+        assert!(s.is_throttled());
+        in_flight(max);
+        assert!(s.is_throttled(), "throttled until fewer than max_merge_count are in flight");
+        // One op at a time: while another holds the throttle, an index op waits for it.
+        let held = s.inner.throttle.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|sc| {
+            sc.spawn(move || tx.send(s.index(crate::IndexOp::new(doc(1)))).unwrap());
+            assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "an index op ran beside another while throttled");
+            drop(held);
+            rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        });
+        in_flight(max - 1);
+        assert!(!s.is_throttled());
+        let _held = s.inner.throttle.lock();
+        s.index(crate::IndexOp::new(doc(2))).unwrap();
     }
 
     /// A merge that fails once its output is written leaves no `.seg.tmp`, shows in the stats,
