@@ -3390,6 +3390,23 @@ impl Apps {
                 let this = self.clone();
                 tokio::spawn(async move { this.cut_offs_pass().await });
             }
+            // A rotated deployment key: what only the previous one opens, sealed again with the
+            // current one, a few pages a minute on whichever nodes run (`reseal.rs`).
+            if n.is_multiple_of(60) && self.store.sealer_rotating() {
+                let this = self.clone();
+                tokio::spawn(async move {
+                    for _ in 0..8 {
+                        match this.db(|s| s.reseal_page()).await {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "apps: resealing under the current deployment key");
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
             if n.is_multiple_of(60) {
                 self.sweep_uploads().await;
                 for l in self.lives().into_iter().filter(|l| self.owns(&l.service)) {

@@ -1094,6 +1094,31 @@ impl Sealer {
         base64::engine::general_purpose::STANDARD.encode(out)
     }
 
+    /// The current key's id: what it is, never the key (a hash under its own label).
+    pub fn key_id(&self) -> String {
+        let id = Sha256::digest([b"roll-apps-key-id:".as_slice(), &self.0.sealing().1].concat());
+        id[..6].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Whether anything but the current key opens (a rotation's previous or next key, or the
+    /// node's former key file): what [`Store::reseal_page`] moves onto the current one.
+    pub fn rotating(&self) -> bool {
+        let mut n = 0;
+        self.0.any(|_| {
+            n += 1;
+            false
+        });
+        n > 1 || self.1.is_some()
+    }
+
+    /// Whether `sealed` opens with the current key alone.
+    fn opens_current(&self, aad: &str, sealed: &str) -> bool {
+        let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(sealed) else { return false };
+        let Some(rest) = raw.strip_prefix(b"rav1").filter(|r| r.len() >= 28) else { return false };
+        let (nonce, ct) = rest.split_at(12);
+        self.0.sealing().0.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: aad.as_bytes() }).is_ok()
+    }
+
     fn open(&self, aad: &str, sealed: &str) -> Result<String> {
         let bad = || Error::Internal(format!("variable {aad} doesn't open with this key"));
         let raw = base64::engine::general_purpose::STANDARD.decode(sealed).map_err(|_| bad())?;
@@ -1107,6 +1132,10 @@ impl Sealer {
         String::from_utf8(pt).map_err(|_| bad())
     }
 }
+
+#[path = "reseal.rs"]
+mod reseal;
+pub use reseal::Resealed;
 
 /// Where a followed copy is (`copy_follows.state`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -8125,6 +8154,11 @@ impl Store {
     /// `key` set to `new` only while it's still `old`, in one statement: whether it was.
     pub fn swap_state(&self, key: &str, old: &str, new: &str) -> Result<bool> {
         Ok(self.write(|c| c.execute("UPDATE state SET value = ? WHERE key = ? AND value = ?", [new, key, old]))? == 1)
+    }
+
+    /// Whether a rotated key's values may be left to reseal ([`Sealer::rotating`]).
+    pub fn sealer_rotating(&self) -> bool {
+        self.sealer.rotating()
     }
 
     /// A value sealed for a state row (`aad` names what it's for), and opened again.

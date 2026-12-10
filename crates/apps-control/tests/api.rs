@@ -4292,6 +4292,42 @@ async fn a_password_lets_visitors_in() {
     assert_eq!(send("GET", "/docs", Some(session), None, "203.0.113.5").await.0, StatusCode::UNAUTHORIZED);
 }
 
+/// A rotated deployment key (docs/secrets.md, "Key rotation"): the reseal moves what roll apps
+/// keeps sealed and never writes again (a deployment's variables as it went live, a registry
+/// login) onto the current key, so the previous one can go; health says when.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotated_key_reseals_what_apps_keeps_so_the_previous_key_can_go() {
+    use roll_keyring::DeploymentKeys;
+    let w = world().await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    assert_eq!(call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"set": {"API_KEY": "sk-1"}}))).await.0, StatusCode::OK);
+    let (_, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+    let dep = d["id"].as_str().unwrap_or_else(|| panic!("{d}")).to_string();
+    assert_eq!(settled(&w, &id, "production", &dep).await["status"], "active");
+    let sid = id.clone();
+    w.apps.db(move |s| s.set_registry(&sid, "ghcr.io", "me", "registry-pw", None)).await.unwrap();
+    let (_, h) = call(&w.api, "GET", "/v1/apps/health", None).await;
+    assert_eq!(h["resealed"], "all", "one key: nothing to reseal: {h}");
+    let (old, new) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+    let open = |keys: DeploymentKeys| {
+        let db = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
+        Store::new(db, Sealer::with_keys(&keys).unwrap()).unwrap()
+    };
+    let rotated = open(DeploymentKeys::new(zeroize::Zeroizing::new(new.into()), Some(zeroize::Zeroizing::new(old.into())), None).unwrap());
+    assert!(!rotated.resealed().unwrap().all, "not yet");
+    while rotated.reseal_page().unwrap() {}
+    let r = rotated.resealed().unwrap();
+    assert!(r.all && r.resealed >= 3 && r.unopened == 0, "{r:?}");
+    // The previous key gone: all of it still opens.
+    let after = open(DeploymentKeys::from(new));
+    assert_eq!(after.variables(&id, "production").unwrap()["API_KEY"], "sk-1");
+    assert_eq!(after.snapshot(&dep).unwrap().expect("its snapshot").vars["API_KEY"], "sk-1", "a rollback to it still restores its variables");
+    assert_eq!(after.registry_login(&id).unwrap().unwrap().1, "registry-pw");
+    assert!(after.resealed().unwrap().all);
+}
+
 /// A deploy freeze (GitLab's freeze periods): a person's deploy is refused with its reason, or
 /// goes through with `override` (audited); a hook's deploy builds to `ready` beside the live one,
 /// as a hold's, and putting it live needs the override too; rolling back to what was live is

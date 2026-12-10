@@ -494,7 +494,7 @@ fn apps_area(method: &str, path: &str) -> Area {
             "variables" | "domains" | "forms" | "volume" | "config" | "template" => "configure",
             _ => return Area::Unplaced,
         },
-        ["services", "activity"] | ["events"] => "observe",
+        ["services", "activity"] | ["events"] | ["health"] => "observe",
         ["services", "links"] | ["services", "links", "rotate"] | ["services", "restore"] | ["services", "move"] | ["services", "transfer"] | ["transfers", "cancel"] | ["projects", "transfers"] | ["import"] | ["plan"] | ["quote"] => "configure",
         ["projects", "drains" | "notifications" | "chat" | "alerts" | "limits" | "usage" | "status-page" | "preview-domain" | "export" | "signing" | "board" | "traffic" | "activity", ..] => "project",
         _ => return Area::Unplaced,

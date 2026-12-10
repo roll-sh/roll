@@ -1221,8 +1221,12 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   with no deployment key uses a key file under `<home>/apps/key` made 0600 on first start; a node
   given the deployment key since, such as one whose key came from a key service before rolld read
   that for apps, still opens what the file sealed, after the deployment's keys, and seals with the
-  deployment key only, so a value moves to it when it's next written; its start logs that once,
-  and the file stays until you remove it), never
+  deployment key only; its start logs that once, and the file stays until you remove it). While
+  any key but the current one opens, every node's reseal seals each kept value again with the
+  current key, deployments' copies, logins, targets and links included (`reseal.rs`), and `GET
+  /v1/apps/health` (`roll apps health`) says `"resealed": "all"` once a pass finished with
+  every value opened, so the previous key or the key file can go
+  (`api.rs::a_rotated_key_reseals_what_apps_keeps_so_the_previous_key_can_go`). Never
   logged, and never in a `RunTask` or `StartBuild` request (a task's come from its
   own environment file, a build's from its own Secrets Manager secret, each deleted once read; an
   environment file a node died before deleting is swept by any node every ten minutes once it's
