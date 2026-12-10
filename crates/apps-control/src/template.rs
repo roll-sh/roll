@@ -347,7 +347,10 @@ impl Template {
                 "if ok \"$ROLL_ROOT_PASSWORD\"; then p=$ROLL_ROOT_PASSWORD; elif [ -n \"$ROLL_SOURCE_ROOT_PASSWORD\" ] && ok \"$ROLL_SOURCE_ROOT_PASSWORD\"; then p=$ROLL_SOURCE_ROOT_PASSWORD; ",
                 "else echo \"root signs in with neither the environment's MYSQL_ROOT_PASSWORD nor the backup's environment's\" >&2; exit 1; fi; ",
                 "{ printf \"ALTER USER 'root'@'localhost' IDENTIFIED BY '%s'; ALTER USER IF EXISTS 'root'@'%%' IDENTIFIED BY '%s';\\n\" \"$ROLL_ROOT_QUOTED\" \"$ROLL_ROOT_QUOTED\"; ",
-                "if [ -z \"$ROLL_USER\" ]; then :; elif [ \"$ROLL_KEEP_OLD\" = 1 ]; then printf \"ALTER USER '%s'@'%%' IDENTIFIED BY '%s' RETAIN CURRENT PASSWORD;\\n\" \"$ROLL_USER\" \"$ROLL_PASSWORD\"; ",
+                // (A server already holding the new password as the user's own keeps it: `RETAIN`
+                // there would make that the old one and drop the one the rotation still waits on.)
+                "if [ -z \"$ROLL_USER\" ]; then :; elif [ \"$ROLL_KEEP_OLD\" = 1 ]; then MYSQL_PWD=\"$ROLL_PASSWORD_RAW\" mysql -u\"$ROLL_USER\" -e 'SELECT 1' >/dev/null 2>&1 || ",
+                "printf \"ALTER USER '%s'@'%%' IDENTIFIED BY '%s' RETAIN CURRENT PASSWORD;\\n\" \"$ROLL_USER\" \"$ROLL_PASSWORD\"; ",
                 "else printf \"ALTER USER '%s'@'%%' IDENTIFIED BY '%s'; ALTER USER '%s'@'%%' DISCARD OLD PASSWORD;\\n\" \"$ROLL_USER\" \"$ROLL_PASSWORD\" \"$ROLL_USER\"; fi; } ",
                 "| MYSQL_PWD=\"$p\" mysql -uroot",
             ),

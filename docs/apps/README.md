@@ -6939,7 +6939,12 @@ restored instance's master password: the administrator and the link user get the
 passwords, root signing in with this environment's password, else the backup environment's
 (RabbitMQ's `rabbitmqctl` with the Erlang cookie on the volume). The passwords go in the command's
 environment only, as a rotation's do. A rotation whose old password still waits keeps it working
-(MySQL's `RETAIN CURRENT PASSWORD`; the old MongoDB or RabbitMQ user stays until its revoke). It's
+(MySQL's `RETAIN CURRENT PASSWORD`, skipped when the server already takes the new password, so
+the waiting one isn't dropped; the old MongoDB or RabbitMQ user stays until its revoke). Only the
+administrator and the link user are set: any other user on the backup's server (another MySQL
+account, MongoDB's or RabbitMQ's `app_2` of a swap) stays as it was with its password, so a
+template preview seeded from production keeps production's other users; drop them in a shell if
+that matters. It's
 the pass every 10 s on the service's owner that does it, from a record the restore leaves, so a
 restart still does it; one that fails is said once in the environment's log and tried again,
 waiting twice as long each time, 8 times at most (then the log says to restore again or set them
@@ -6949,7 +6954,7 @@ can't be read fails the restore with the volume as it was), and kept sealed in t
 it's done: nothing a shell in this environment does makes roll read the other environment's values
 again. While the converge runs, its own process holds that password as an environment value, which
 an administrator's shell in this environment could read; set the source's password again after
-seeding from it if that matters.
+seeding from it if that matters. A record waits while no instance runs, without counting a try.
 
 A template's preview ("Templates in previews") is never backed up: neither on the schedule, by hand
 (409), before a restore into it, nor when it's deleted. It goes with the preview.
@@ -7298,7 +7303,8 @@ database, never production's:
   services' `pv-<id>` environments (the environment PUT's own field, the operator's only, or
   `access.untrusted`), and `true` on none. It fails closed: a preview never told, a public one
   included, is refused (403), and `access: null` never clears what was said. A fork's code would
-  read the data. It's one rule for every restore into a `pv-` environment, whatever the source,
+  read the data. It's one rule for every restore into a `pv-` environment (and a data copy into
+  one a person kept, 403), whatever the source,
   its own backups included (one taken while it held another environment's data is that data). It
   goes by the `pv-` name, not by `ephemeral`: a preview's environment a person kept
   (`ephemeral: false`) is still refused, and a person's own ephemeral environment that isn't a

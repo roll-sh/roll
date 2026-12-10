@@ -13405,7 +13405,8 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     }
     assert_eq!(refused, 6, "six refused offers, then the connection ended");
     // A security key on her account signs in when it was touched for the signature, and not when
-    // it wasn't.
+    // it wasn't: each untouched one a failed sign-in.
+    let before = *keys.1.lock();
     let pair = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[9; 32]);
     let sk = russh::keys::PublicKey::from(russh::keys::ssh_key::public::SkEd25519::new(pair.public, "ssh:"));
     keys.0.lock().insert(sk.fingerprint(HashAlg::Sha256).to_string(), "usr_ada".into());
@@ -13418,6 +13419,8 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
         }
         let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
     }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(*keys.1.lock(), before + 2, "the two untouched signatures counted as failed sign-ins");
 
     // A key removed from her account mid-connection: the next session is refused and the
     // connection ends.
