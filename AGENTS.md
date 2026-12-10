@@ -567,8 +567,10 @@ The product should feel alive: dots react to the cursor and the marks "think". E
   - The daemon runs the user's own installed provider CLIs with their own logins. Never read, copy
     or relay in the clear a provider credential. The one exception to "no pooling" (at the user's
     request) is an org's own pool (docs/code/bots.md, "The org's pool"): a CLIProxyAPI instance on
-    the org's pool host (a machine it named, with `[pool]` in its config.toml; roll never downloads
-    or builds the proxy). Its sign-ins live only there; its daemon reaches the proxy's management
+    the org's pool host (a machine it named, with `[pool]` in its config.toml, or one of its
+    sandboxes, whose daemon says it can: roll's sandbox image carries a pinned release, checked
+    against its digests when the image is built and before every start; roll never downloads or
+    builds the proxy at runtime). Its sign-ins live only there; its daemon reaches the proxy's management
     API only through the fixed `pool.*` commands (the relay's commands route refuses them) and
     never downloads, uploads or logs a sign-in; its cloaking is off; a member's pasted sign-in and
     the pool's client keys are sealed to the daemon that opens them, like endpoint keys. Absolute,

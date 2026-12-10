@@ -1589,7 +1589,8 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
     a sleep loses it (provider logins, `agent.db`); an EFS access point per sandbox would keep it.
 - **The image** is `deploy/agent/Dockerfile`: the non-root user `roll`, the `roll` CLI built from
   this repository, git, node, ripgrep, and the codex and claude CLIs at pinned versions,
-  `IS_SANDBOX=1`. Its command is `roll agent up`, which, with no login file, takes the machine token
+  `IS_SANDBOX=1`, and a pinned CLIProxyAPI release for hosting an org's pool, named by
+  `ROLL_AGENT_POOL=/etc/roll/pool.toml` (docs/code/bots.md §8.6, "The pool"). Its command is `roll agent up`, which, with no login file, takes the machine token
   from `ROLL_AGENT_TOKEN` (and `ROLL_API_URL`, `ROLL_AGENT_MACHINE`, `ROLL_AGENT_OWNER`,
   `ROLL_AGENT_NAME`) and starts again without those variables, so neither the providers and
   terminals it starts nor its own `/proc/<pid>/environ` (which unsetting a variable doesn't change,
