@@ -1,4 +1,4 @@
-//! Relay-forwarded streams on the daemon's side (docs/code/bots.md §6.3, "the relay-forwarded
+//! Relay-forwarded streams on the daemon's side (docs/code/bots.md §6.3 and gateway.md, "the relay-forwarded
 //! port"; the wire is `agent_proto::tunnel`).
 //!
 //! - **[`Forwards`]** are the local listeners (127.0.0.1 only). A connection one accepts goes to
@@ -317,7 +317,7 @@ impl Inner {
         let sock = match tokio::time::timeout(CONNECT_WAIT, TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))).await {
             Ok(Ok(s)) => s,
             _ => {
-                self.send(TunnelFrame::close(stream, "the pool isn't answering on its machine"));
+                self.send(TunnelFrame::close(stream, &format!("{} isn't answering on its machine", target.label())));
                 return;
             }
         };

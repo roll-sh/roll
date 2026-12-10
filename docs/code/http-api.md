@@ -1793,7 +1793,11 @@ POST /v1/code/agents/{owner}/gateway/members GatewayJoin {machine, url?, provide
        {id: "roll-gateway", name: "roll gateway on <host>", kind: gateway, base_url: url, providers,
        fallback: the plan's} and the host's sealed box as `key` unchanged, and records the member's
        client id. `url` is one of the plan's (the first when unset); the host may join itself on a
-       loopback URL. `providers` unset: every provider the member reports. 400 a URL that isn't the
+       loopback URL. A hosted sandbox, any machine of a gateway on a sandbox, and a join with no `url`
+       to a plan with none join through roll instead: `forward.listen {forward: "roll-gateway",
+       target: "gateway", endpoint: "roll-gateway"}` to the member first, its port as `base_url`, and
+       the member recorded with `relay: true` (GatewayMember; a `url` sent is then ignored); leaving
+       closes that forward. `providers` unset: every provider the member reports. 400 a URL that isn't the
        plan's; 404 no plan, or not one of the owner's live machines; 409 a member that never said a
        seal key or has no providers, or a host that's gone. A failure of either daemon is recorded on
        the member (`error`) and answered with its status (400 invalid, 409 not found or conflict, 503

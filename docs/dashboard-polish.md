@@ -932,12 +932,52 @@ passes them on. The repo's Pull requests page asks once per tab and has Older an
 Gate: code-control's api, mcp, coverage_map and contract tests and clippy. The full
 `pnpm test:code` in a fresh target hit the 50 GB disk guard. Not driven: the e2e rolld predates it.
 
+## Review requests reach the reviewer (#2335)
+
+Nobody was told a pull request waited on their review until they opened the repo. roll code now
+answers `GET /v1/code/review-requests`: the open changes asking the caller (an agent token: its
+agent) about their current head, across the repos they still read (GitHub's
+`review-requested:@me`). Home says them: the first two by name, then how many more. Gates:
+code-control's review, routes, coverage_map and mcp tests, roll-access, rolld's auth test and
+clippy. roll-access's tests need more than 1,024 open files: the gate unit sets 65,536.
+
+## Issues and pull requests can be changed once they're made (#2341)
+
+An issue's and a pull request's title and description are edited where they're shown
+(`components/code/edit-in-place.tsx`; a failed save keeps what was typed and says why), an issue
+closes and reopens from its page, a pull request's description is Markdown on both its views, and a
+New issue that fails to save keeps its form. Driven on the e2e rolld as a writer, and as Ada, whom
+the server refuses: her typed title stayed with "no write access to acme/web".
+
+## Labels, priority and your own comments (#2345, #2346)
+
+An issue's labels and priority and a pull request's labels are set where they're shown
+(`LabelsField`, `PriorityField`), and a person edits their own comment in place and deletes it
+after a confirm. The repo frame hosts `ConfirmHost` now (#2346): repo pages' confirms were the
+browser's own box. Driven on the e2e rolld as a writer and as Ada.
+
+## Search alert rules from the dashboard (#2348)
+
+A search cluster's Health alerts panel made no rule (it pointed at `roll search alerts create`)
+and its test send never said what happened. It has New rule now (metric, comparison, threshold,
+window, a name and a signed webhook, its secret shown once to copy), Delete with a confirm, and
+each rule's last deliveries, read back after a test send. Slack and Discord targets stay the CLI's
+(they name a roll code chat install). Driven on the e2e rolld: a private address refused in the
+server's words, a rule that can't fire made and deleted, nothing sent out.
+
+## Tasks, Queues and Storage say "Admins only" to a member (#2349)
+
+#2313's fix for the other data products: the gate's 403 to a signed-in person who isn't roll's
+admin reads "Only roll's admins use Tasks for now", not "Can't reach roll" or the gate's raw
+sentence over a console that can't work. Storage keeps an IAM policy's deny apart (its own words).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Review requests reach the reviewer.** Nobody is told a pull request waits on their review
-   until they open the repo. This needs a by-reviewer route in roll code, then a pill on Home.
+1. **Issues page and search, in roll code.** `…/work` answers 500 ordered by state and priority,
+   filtered in the browser: past 500, the newest closed issue is missing. What #2323/#2329 did for
+   pull requests.
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.

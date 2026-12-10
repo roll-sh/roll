@@ -4,7 +4,7 @@ import { Link } from "@/components/link";
 import { storageApi, type Bucket, type StorageInfo } from "@/lib/storage-api";
 import { errorMessage, getScope, StorageError, subscribe } from "@/lib/storage-session";
 import { POLL_MS } from "../redis/shared";
-import { btn, primary } from "../ui";
+import { adminsOnlyText, btn, primary } from "../ui";
 
 export { Field, Segmented, useAction, type Run } from "../redis/shared";
 
@@ -18,6 +18,8 @@ export function useStorage() {
   const [buckets, setBuckets] = useState<Bucket[] | null>(null);
   const [offline, setOffline] = useState(false);
   const [denied, setDenied] = useState<string | null>(null);
+  // A signed-in person who isn't roll's admin (the gate's operator_only), not an IAM policy's deny.
+  const [admins, setAdmins] = useState(false);
   const [scope, setScope] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
@@ -31,6 +33,7 @@ export function useStorage() {
     if (i.status === "fulfilled") setInfo(i.value);
     setBuckets(b.status === "fulfilled" ? b.value : []);
     setDenied(failed.length ? errorMessage(failed[0].reason) : null);
+    setAdmins(failed.some((r) => r.reason instanceof StorageError && (r.reason.code === "operator_only" || adminsOnlyText(r.reason.message))));
   }, []);
 
   useEffect(() => {
@@ -55,7 +58,7 @@ export function useStorage() {
     };
   }, [refresh, scope]);
 
-  return { info, buckets, offline, denied, refresh };
+  return { info, buckets, offline, denied, admins, refresh };
 }
 
 /** Tabs kept in the URL hash, like the Redis pages. */

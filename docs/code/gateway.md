@@ -1,7 +1,9 @@
 # roll gateway
 
-roll's model gateway runs on one of the owner's computers. The owner's other machines and sandboxes
-send their coding agents' model requests to it, and it sends them on to the owner's own upstreams.
+roll's model gateway runs on one of the owner's machines: a computer of theirs, or a small sandbox
+rented for it in one click ("One click"). The owner's other machines and sandboxes send their coding
+agents' model requests to it, and it sends them on to the owner's own upstreams. Orgs and people
+alike have one.
 Code: `crates/model-gateway` (the gateway), `agent-host/src/gateway.rs` (the daemon that runs it),
 `code-control/src/agents/gateway.rs` (the owner's plan on the relay), and
 `apps/dashboard/src/components/agents/gateway/` (the UI). Wire: `agent-proto/src/gateway.rs`.
@@ -48,10 +50,11 @@ These are the user's and roll's rules, not settings:
 
 ## Where it runs
 
-The owner picks a computer, under "Set up the gateway on this computer". That computer's
-`roll agent up` runs the gateway in-process as a supervised task, so there is nothing else to
-install. A machine without the daemon can run it alone with `roll gateway serve --config
-gateway.toml` ("Standalone").
+The owner picks a machine, under "Set up the gateway on this computer", or "Set up model access"
+rents a sandbox for it ("One click"). That machine's `roll agent up` runs the gateway in-process as
+a supervised task, so there is nothing else to install. A sandbox can run it like any computer: its
+members reach it through roll's relay ("Reachability"). A machine without the daemon can run it
+alone with `roll gateway serve --config gateway.toml` ("Standalone").
 
 - **Listening.**
   - It always listens on the loopback addresses.
@@ -69,6 +72,37 @@ gateway.toml` ("Standalone").
 
   Settings and upstream keys are in `agent.db`, next to the endpoints' keys.
 
+## One click
+
+A machine whose providers need a login is offered model access before a sign-in: the card's
+"nothing can run yet" state, the canvas's "+ Add" (Model access, first), and the top of machine
+settings › Endpoints. Signing in on that machine alone stays, as a quiet link ("Sign in on this
+machine only"); every other endpoint is behind "Custom endpoint" there.
+
+- **No gateway yet: "Set up model access".** One press runs every step, each said as it happens
+  (`lib/model-access.ts`, `setUpModelAccess`):
+  1. Rent the owner's smallest sandbox size, named `model-access` (the secondary option, "Run it on
+     <machine> instead", skips this and uses that machine).
+  2. Wait for its daemon's `hello` (its seal key), up to five minutes.
+  3. Start the gateway there (`gateway.configure`, enabled on the default port).
+  4. Save the plan with `new_sandboxes` on. The button's line ("roll rents a small sandbox for it,
+     billed to you. Your machines' AI requests go out from it.") and the dialog's notice are THE
+     NOTICE, so pressing it is the acknowledgement (`acknowledged_at`).
+  5. Join every machine of the owner, the host first. One that's offline, has no provider, or keeps
+     its providers on another endpoint is skipped and said why; one whose join fails says so, and
+     the rest go on.
+  6. The sign-in: what the host reports (`GatewayInfo.signins`): a subscription's device code, or a
+     browser sign-in whose pasted address is sealed in the browser to the host
+     (`roll-gateway-signin:<id>`) before it's sent. A host that reports none takes an API key
+     (Anthropic or OpenAI), sealed to the host the same way (`roll-gateway-upstream:<id>`). The
+     field is emptied before anything is sent. Nothing is shown as signed in that the host didn't
+     report.
+- **A gateway already: "Use roll gateway on <machine>".** It joins that one machine.
+- **A new sandbox** joins on its first `hello` while `new_sandboxes` is on, so its card says it's
+  joining instead of asking for a sign-in.
+- **The gateway's card** on the canvas lists the host's accounts (or its API keys) and has
+  "Add account", the same sign-in step.
+
 ## THE NOTICE
 
 When a machine uses the gateway, every AI request from it goes out from the gateway's computer:
@@ -81,6 +115,8 @@ roll says so plainly, with the gateway computer's name, everywhere the gateway i
 - in the Gateway section's list of machines;
 - in a member's machine settings (its endpoint and its providers' rows);
 - in the new-sandbox dialog when new sandboxes join;
+- beside "Set up model access" and in its dialog, and beside "Use roll gateway on <machine>"
+  ("One click");
 - in a provider's status ("via roll gateway on <computer>").
 
 The notice also says what happens when that computer is offline:
@@ -130,8 +166,7 @@ A member machine has an ordinary endpoint (agents.md, "Endpoints"):
   started with.
 - **New sandboxes.** With `new_sandboxes` on, a sandbox joins when its daemon first says hello. The
   relay spawns the join on the node holding the owner's agents lease. A sandbox roll hosts elsewhere
-  (a backend other than `docker`) has no route to the gateway ("Reachability"): the relay never
-  joins it, and a join asked for by hand is refused (409) with why.
+  (a backend other than `docker`) joins through a relay-forwarded port ("Reachability").
 - **Providers on another endpoint.** A provider uses one endpoint on a machine, so joining with it
   takes it from the endpoint it uses (a CLIProxyAPI, say). The setup wizard lists those per machine
   and joins without them unless the owner ticks them (`GatewayJoin.providers`); a machine whose
@@ -141,8 +176,8 @@ A member machine has an ordinary endpoint (agents.md, "Endpoints"):
 
 ## Reachability
 
-Machines connect out to roll, and roll never opens a port or tunnel on them (agents.md). Members
-reach the gateway over a network the owner already has:
+Machines connect out to roll, and roll never opens a port on them to the outside (agents.md).
+Members reach the gateway over a network the owner already has, or through roll:
 
 1. **The same computer**: a loopback URL (`http://` + loopback + `:8790`).
 2. **The owner's network**: a LAN or tailnet address of the gateway's computer. The owner adds it
@@ -153,23 +188,29 @@ reach the gateway over a network the owner already has:
    unless the operator's firewall drops it (agents.md, "Sandboxes"). In that case, allow the
    gateway's port first.
 
-**Hosted sandboxes** (roll's machines) have no route to an owner's computer, and roll doesn't open one. This
-is a known gap. Its design, should it be built, is a **relay tunnel**:
+4. **Through roll: a relay-forwarded port.** Where no network does, the relay carries the bytes,
+   as it does for the org's pool (docs/code/bots.md §6.3, "the relay-forwarded port"; the same
+   frames, windows and limits). It does this for a hosted sandbox (no route to the owner's
+   network), for every machine of a gateway on a sandbox (nothing reaches into a sandbox), and for
+   a join with no URL to a plan that has none. The relay decides it at the join
+   (`GatewayMember.relay`); the owner picks no address.
+   - **The member's end.** `forward.listen {forward: "roll-gateway", target: "gateway", endpoint:
+     "roll-gateway"}` (relay only) has the member's daemon listen on `127.0.0.1`, and the
+     `roll-gateway` endpoint's base URL is that port. The relay records the member, with its
+     client and `relay`, before it sets the endpoint, so the endpoint's first model check can
+     already open a stream.
+   - **The relay** checks each `open {target: "gateway"}` against what's stored now: the owner
+     has a plan; its host is another machine of the same owner that hasn't been revoked; and the
+     opener is a member holding a client key that joined through roll. The gateway's own machine
+     uses loopback. Anything else is a `close` with the reason. It never parses, keeps or logs a
+     payload. An asleep sandbox host is woken and the stream waits for its link. Leaving closes
+     the member's forward and its streams; removing the plan closes every stream to it.
+   - **The host's end** never dials an address it was sent: an `open` goes to the gateway's own
+     loopback listener on its port, only while it's serving there. The gateway checks the
+     member's client key on every request, as it does for any member. It has no management HTTP
+     API to reach.
 
-- The member's daemon would listen on loopback.
-- Each request would travel over the member's relay link, through the relay, and over the gateway
-  daemon's link to the gateway in-process, with the stream coming back the same way.
-- Frames would be bounded and flow-controlled, a member could open only a few streams at once, and
-  the relay would hold no body.
-
-The gap is deliberate for now:
-
-- The tunnel puts every token of every request through roll's relay.
-- It adds a data plane that agents.md avoids.
-- A hosted sandbox's egress is public addresses only: the machines service blocks private ones.
-
-Until then, a hosted sandbox uses an endpoint whose gateway is reachable from the internet (one
-the owner runs behind their own TLS and authentication), or its own keys or login.
+   Every token of such a member's requests goes through roll's relay, in frames it doesn't read.
 
 ## Routing
 

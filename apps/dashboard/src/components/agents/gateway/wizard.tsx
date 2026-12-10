@@ -18,9 +18,10 @@
 
 import { Check, ChevronLeft, Plus, Server, Trash2, X } from "lucide-react";
 import { useMemo, useState } from "react";
-import { GATEWAY_PORT, reachable, type GatewayPlan, type GatewaySettings, type GatewayUrl, type KeyChange, type Machine, type UpstreamCheck, type UpstreamSpec } from "@/lib/agents-api";
-import { checkSettings, checkUrl, gatewayOn, isIPv4, isIPv6, joinProviders, KIND_PRESETS, listenError, onOtherEndpoints, reachProblem, upstreamKeyChange, upstreamUrl, URL_LABELS, urlChoices, urlFor } from "@/lib/agents-gateway";
+import { GATEWAY_PORT, type GatewayPlan, type GatewaySettings, type GatewayUrl, type KeyChange, type Machine, type UpstreamCheck, type UpstreamSpec } from "@/lib/agents-api";
+import { checkSettings, checkUrl, gatewayOn, isIPv4, isIPv6, joinProviders, joinUrl, KIND_PRESETS, listenError, onOtherEndpoints, reachLine, throughRoll, upstreamKeyChange, upstreamUrl, URL_LABELS, urlChoices, urlFor } from "@/lib/agents-gateway";
 import { machineKind } from "@/lib/agents-identity";
+import { hostProblem } from "@/lib/model-access";
 import { MachineIcon } from "../identity";
 import { field, Note } from "../settings-ui";
 import { cn, Select, Switch } from "../ui";
@@ -32,15 +33,6 @@ import { iconBtn, KindTile, Labeled, message, primaryBtn, Problem, smallBtn } fr
 import { UpstreamEditor } from "./upstreams";
 
 const STEPS = ["Computer", "Notice", "Upstreams", "Machines", "Set up"] as const;
-
-/** Why a machine can't run the gateway, or `null`. */
-export function hostProblem(m: Machine): string | null {
-  if (m.sandbox) return "A sandbox can't run it: pick one of your computers.";
-  if (!m.info) return "Not connected yet.";
-  if (!m.info.seal_key || !m.info.settings) return "Update roll on it first.";
-  if (!reachable(m)) return "Offline.";
-  return null;
-}
 
 interface Address extends GatewayUrl {
   /** The IP the gateway listens on for it (the address itself when it's one). */
@@ -71,7 +63,8 @@ export function GatewaySetup({
   // Which way the steps move: Continue slides the next in from the right, Back from the left.
   const [nav, setNav] = useState<{ step: number; dir: -1 | 1 }>({ step, dir: 1 });
   if (nav.step !== step) setNav({ step, dir: step > nav.step ? 1 : -1 });
-  const computers = machines.filter((m) => !m.sandbox);
+  // Any machine can run it, a sandbox too (the others reach a sandbox through roll's relay).
+  const computers = machines;
   // An always-on computer first (a server, a desktop), then any that can host it: a laptop sleeps.
   const [hostId, setHostId] = useState<string | null>(() => {
     const able = computers.filter((m) => !hostProblem(m));
@@ -169,7 +162,7 @@ export function GatewaySetup({
       return bad ? `${bad} of ${r.checks.length} didn't answer: see below` : `${r.checks.length} answered`;
     });
     for (const m of chosen) {
-      const url = members.get(m.id)?.url ?? urlChoices(plan, GATEWAY_PORT, m.id)[0]?.url;
+      const url = joinUrl(m, plan, host, GATEWAY_PORT, members.get(m.id)?.url);
       const providers = joinProviders(m, movedOf(m));
       if (providers?.length === 0) {
         await step(`${m.name} keeps its endpoints`, async () => "every provider there stays on the endpoint it uses");
@@ -331,10 +324,11 @@ export function GatewaySetup({
               <Labeled label="Machines that use it">
                 <ul className="divide-y divide-line overflow-hidden rounded-xl border border-line-2 bg-panel inset-shadow-highlight" aria-label="Machines">
                   {machines.map((m) => {
-                    const choices = urlChoices(plan, GATEWAY_PORT, m.id);
-                    const why = reachProblem(m, plan);
+                    const relayed = throughRoll(m, plan, host);
+                    const choices = relayed ? [] : urlChoices(plan, GATEWAY_PORT, m.id);
+                    const why = reachLine(m, plan, host);
                     const on = isMember(m);
-                    const blocked = !choices.length;
+                    const blocked = !relayed && !choices.length;
                     return (
                       <li key={m.id} className="px-3 py-2 text-[13px]">
                         <div className="flex min-w-0 flex-wrap items-center gap-2.5">

@@ -1,0 +1,215 @@
+/**
+ * Model access in one click (docs/code/gateway.md, "One click"): roll's gateway on a small sandbox
+ * rented for it (or a machine the person picks), every machine of the owner on it, new sandboxes
+ * joining on their own, then a subscription sign-in or an API key on it.
+ *
+ * - **The steps** (`setUpModelAccess`), each said as it happens: rent the smallest sandbox, wait for
+ *   its daemon's hello (its seal key), start the gateway there (`gateway.configure`), save the plan
+ *   (`new_sandboxes` on; pressing the button is reading the notice beside it), then join each
+ *   machine. A machine that can't reach the host's network joins through a port roll's relay
+ *   forwards (the relay decides: `GatewayMember.relay`); a machine whose providers are on another
+ *   endpoint keeps them there.
+ * - **Sign-ins** (`gatewaySigninsOn`): only what the host reports (`GatewayInfo.signins`); a host
+ *   that reports none takes an API key. A pasted callback address carries the provider's one-time
+ *   code, so it's sealed here to the host (`roll-gateway-signin:<id>`) before it goes anywhere.
+ * - **What a machine card offers** (`accessOffer`): set it up, use the owner's gateway, or say the
+ *   sandbox is joining it.
+ */
+
+import { GATEWAY_PORT, reachable, type Command, type GatewayAccount, type GatewayPlan, type GatewaySettings, type GatewaySignin, type GatewaySigninStatus, type Machine, type MachineId, type Reply, type SigninFlow, type SubscriptionProvider } from "./agents-api";
+import type { AgentsClient } from "./agents-client";
+import { joinProviders } from "./agents-gateway";
+import { sealGatewaySignin } from "./agents-seal";
+import { smallestSize } from "./pool-host";
+import type { CreatedSandbox, NewSandbox, SandboxList } from "./sandboxes-api";
+
+// ── what a machine card offers ──
+
+export type AccessOffer =
+  /** No gateway yet: "Set up model access". */
+  | { kind: "setup" }
+  /** The owner has one this machine isn't on: "Use <gateway>". */
+  | { kind: "use"; host: Machine | undefined; name: string }
+  /** A new sandbox the relay is joining (`new_sandboxes`): no sign-in wall meanwhile. */
+  | { kind: "joining"; name: string };
+
+/** The gateway's name as machines see it. */
+export const gatewayName = (host: Pick<Machine, "name"> | undefined) => (host ? `roll gateway on ${host.name}` : "roll gateway");
+
+/** What `machine`'s "nothing can run yet" state offers, given the owner's plan. */
+export function accessOffer(machine: Machine, plan: GatewayPlan | null, machines: readonly Machine[]): AccessOffer {
+  if (!plan) return { kind: "setup" };
+  const host = machines.find((m) => m.id === plan.host);
+  const name = gatewayName(host);
+  const member = plan.members?.find((m) => m.machine === machine.id);
+  if (machine.sandbox && plan.new_sandboxes && !member?.error && !member?.client) return { kind: "joining", name };
+  return { kind: "use", host, name };
+}
+
+// ── the one click ──
+
+export type AccessStep =
+  | { step: "renting"; size: string }
+  | { step: "starting"; name: string }
+  | { step: "configuring"; host: string; id: MachineId }
+  | { step: "saving" }
+  | { step: "joining"; machine: MachineId; name: string }
+  | { step: "joined"; machine: MachineId; name: string; error?: string; skipped?: string }
+  | { step: "done"; host: Machine; plan: GatewayPlan };
+
+export interface AccessDeps {
+  /** The owner's sandbox offer (sizes). */
+  list: () => Promise<SandboxList>;
+  create: (req: NewSandbox) => Promise<CreatedSandbox>;
+  /** The owner's machines as the relay has them now. */
+  machines: () => Promise<Machine[]>;
+  /** `gateway.configure` on the host. */
+  configure: (host: Machine, settings: GatewaySettings) => Promise<void>;
+  getPlan: () => Promise<GatewayPlan | null>;
+  savePlan: (plan: GatewayPlan) => Promise<GatewayPlan>;
+  join: (machine: Machine) => Promise<void>;
+  sleep: (ms: number) => Promise<void>;
+  now: () => number;
+}
+
+/** How long a new sandbox has to say hello, and how often it's looked at meanwhile. */
+export const HELLO_WAIT_MS = 5 * 60_000;
+export const HELLO_EVERY_MS = 2_000;
+
+/** A machine that can take the gateway: connected with a roll that opens sealed keys. */
+const ready = (m: Machine | undefined): m is Machine => !!m?.info?.seal_key && !!m.info.settings;
+
+/** Why a machine can't run the gateway, or `null`. A sandbox can: members reach it through roll. */
+export function hostProblem(m: Machine): string | null {
+  if (m.sandbox && (m.sandbox.status === "failed" || m.sandbox.status === "deleting")) return "This sandbox isn't running.";
+  if (!m.info) return "Not connected yet.";
+  if (!m.info.seal_key || !m.info.settings) return "Update roll on it first.";
+  if (!reachable(m)) return "Offline.";
+  return null;
+}
+
+/** Why `m` won't join now (said, not an error), or `null`. */
+function notJoining(m: Machine): string | null {
+  if (!m.info) return "joins once it connects";
+  if (!m.info.seal_key) return "update roll on it first";
+  if (!reachable(m)) return "offline: join it from its card later";
+  if (!m.info.providers.length) return "no agent installed on it yet";
+  if (joinProviders(m, new Set())?.length === 0) return "keeps the endpoint it uses";
+  return null;
+}
+
+/**
+ * Rent a sandbox (or take `host`), start the gateway there, save the plan with new sandboxes
+ * joining, and join every machine; `onStep` at each step. Throws with what went wrong, in words;
+ * a machine that doesn't join is a step's `error`, not a failure of the whole.
+ */
+export async function setUpModelAccess(deps: AccessDeps, opts: { host?: MachineId }, onStep: (s: AccessStep) => void, cancelled: () => boolean = () => false): Promise<{ host: Machine; plan: GatewayPlan }> {
+  const earlier = await deps.getPlan();
+  if (earlier && opts.host && earlier.host !== opts.host && earlier.members?.length) throw new Error("Your gateway runs elsewhere and machines use it: use that one, or remove its machines first.");
+  let host: Machine | undefined;
+  if (opts.host) {
+    host = (await deps.machines()).find((m) => m.id === opts.host);
+    if (!host) throw new Error("That machine is gone.");
+    const why = hostProblem(host);
+    if (why) throw new Error(`${host.name} can't run it: ${why}`);
+  } else {
+    const list = await deps.list();
+    if (!list.enabled) throw new Error("Sandboxes aren't on for this roll server: pick one of your machines instead.");
+    const size = smallestSize(list.sizes);
+    if (!size) throw new Error("This roll server offers no sandbox sizes: pick one of your machines instead.");
+    onStep({ step: "renting", size: size.name });
+    const { sandbox, machine } = await deps.create({ name: "model-access", size: size.name });
+    onStep({ step: "starting", name: sandbox.name });
+    const until = deps.now() + HELLO_WAIT_MS;
+    for (;;) {
+      if (cancelled()) throw new Error(`Stopped waiting: ${sandbox.name} stays in Sandboxes, and model access can be set up on it once it's up.`);
+      const m = (await deps.machines()).find((x) => x.id === machine.id);
+      if (m?.sandbox?.status === "failed" || m?.sandbox?.status === "deleting") throw new Error(`${sandbox.name} didn't start. Delete it from Sandboxes and try again.`);
+      if (ready(m)) {
+        host = m;
+        break;
+      }
+      if (deps.now() >= until) throw new Error(`${sandbox.name} didn't connect within ${HELLO_WAIT_MS / 60_000} minutes: it stays in Sandboxes, and model access can be set up on it once it's up.`);
+      await deps.sleep(HELLO_EVERY_MS);
+    }
+  }
+  onStep({ step: "configuring", host: host.name, id: host.id });
+  const settings: GatewaySettings = { ...(host.info?.settings?.gateway?.settings ?? { port: GATEWAY_PORT }), enabled: true };
+  await deps.configure(host, settings);
+  onStep({ step: "saving" });
+  const same = earlier?.host === host.id ? earlier : null;
+  let plan = await deps.savePlan({
+    host: host.id,
+    ...(same?.urls?.length ? { urls: same.urls } : {}),
+    new_sandboxes: true,
+    ...(same?.fallback ? { fallback: true } : {}),
+    acknowledged_at: deps.now(),
+    updated_at: 0,
+  });
+  for (const m of (await deps.machines()).sort((a, b) => Number(b.id === host.id) - Number(a.id === host.id) || a.name.localeCompare(b.name))) {
+    if (cancelled()) break;
+    if (plan.members?.some((x) => x.machine === m.id && x.client && !x.error)) continue;
+    const skipped = notJoining(m);
+    if (skipped) {
+      onStep({ step: "joined", machine: m.id, name: m.name, skipped });
+      continue;
+    }
+    onStep({ step: "joining", machine: m.id, name: m.name });
+    try {
+      await deps.join(m);
+      onStep({ step: "joined", machine: m.id, name: m.name });
+    } catch (e) {
+      onStep({ step: "joined", machine: m.id, name: m.name, error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+  plan = (await deps.getPlan()) ?? plan;
+  onStep({ step: "done", host, plan });
+  return { host, plan };
+}
+
+// ── sign-ins on the gateway's host ──
+
+/** The names of the subscriptions a host may report. */
+const SIGNIN_NAMES: Record<SubscriptionProvider, string> = {
+  claude: "Claude",
+  codex: "ChatGPT",
+  copilot: "GitHub Copilot",
+  kimi: "Kimi",
+  "kimi-ai": "Kimi (kimi.ai)",
+  xai: "Grok",
+  meta: "Meta AI",
+};
+
+export const signinName = (provider: SubscriptionProvider) => SIGNIN_NAMES[provider] ?? provider;
+
+/** The subscriptions `host` can sign in to; `null`: a host that takes API keys only. */
+export function hostSignins(host: Machine | undefined): SubscriptionProvider[] | null {
+  const s = host?.info?.settings?.gateway?.signins;
+  return s && s.length ? s : null;
+}
+
+/** The accounts signed in on `host`. */
+export const hostAccounts = (host: Machine | undefined): GatewayAccount[] => host?.info?.settings?.gateway?.accounts ?? [];
+
+/**
+ * The gateway's sign-in commands (`gateway.signin.*`, `gateway.account.remove`) on its host. They
+ * are sent only to a host that reports `signins`; the Command union gains them with agent-proto's.
+ */
+export function gatewaySigninsOn(client: AgentsClient, host: Machine) {
+  const run = <T extends Reply["type"]>(command: Record<string, unknown>, type: T) => client.run<Reply>(host.id, command as unknown as Command, type as Reply["type"]) as Promise<Extract<Reply, { type: T }>>;
+  return {
+    start: async (provider: SubscriptionProvider, flow?: SigninFlow): Promise<GatewaySignin> => run({ type: "gateway.signin.start", provider, ...(flow ? { flow } : {}) }, "gateway_signin"),
+    status: async (id: string): Promise<GatewaySigninStatus> => run({ type: "gateway.signin.status", id }, "gateway_signin_status"),
+    /** The pasted address (or bare code), sealed to the host here: the plain text goes nowhere else. */
+    finish: async (id: string, pasted: string): Promise<GatewaySigninStatus> => {
+      const key = host.info?.seal_key;
+      if (!key) throw new Error(`${host.name} can't open sealed sign-ins: update roll there.`);
+      const sealed = await sealGatewaySignin(key, id, pasted);
+      return run({ type: "gateway.signin.finish", id, sealed }, "gateway_signin_status");
+    },
+    cancel: async (id: string) => void (await run({ type: "gateway.signin.cancel", id }, "ok")),
+    removeAccount: async (account: string) => void (await run({ type: "gateway.account.remove", account }, "ok")),
+  };
+}
+
+export type GatewaySignins = ReturnType<typeof gatewaySigninsOn>;

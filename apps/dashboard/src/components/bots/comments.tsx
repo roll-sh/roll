@@ -1,10 +1,12 @@
 import { useRef, useState } from "react";
-import { Markdown } from "@/components/code/markdown";
+import { Trash2 } from "lucide-react";
+import { EditableBody } from "@/components/code/edit-in-place";
+import { confirmAction } from "@/components/confirm-dialog";
 import { Link } from "@/components/link";
 import { Portrait } from "@/components/repo/avatar";
 import { LoadError } from "@/components/ui";
 import type { SessionView } from "@/lib/bots-api";
-import { botHref } from "@/lib/bots-api";
+import { botHref, viewerBots } from "@/lib/bots-api";
 import type { Repo } from "@/lib/code-api";
 import { ago } from "@/lib/time";
 import { canChange, useViewer } from "@/lib/viewer";
@@ -82,7 +84,7 @@ export function ConversationView({
             </li>
           ) : (
             <li key={c.id} className={c.pending ? "" : "bot-arrive"}>
-              <CommentCard comment={c} sessions={state.sessions} now={now} onDrop={() => drop(c.id)} />
+              <CommentCard comment={c} sessions={state.sessions} now={now} onDrop={() => drop(c.id)} subject={subject} mine={!!viewer.handle && c.author.kind === "person" && c.author.name === viewer.handle} onChanged={refresh} />
             </li>
           ),
         )}
@@ -128,8 +130,26 @@ export function RepoConversation({ repo, kind, id, title }: { repo: Pick<Repo, "
   );
 }
 
-function CommentCard({ comment: c, sessions, now, onDrop }: { comment: Shown; sessions: SessionView[]; now: number; onDrop: () => void }) {
+function CommentCard({
+  comment: c,
+  sessions,
+  now,
+  onDrop,
+  subject,
+  mine,
+  onChanged,
+}: {
+  comment: Shown;
+  sessions: SessionView[];
+  now: number;
+  onDrop: () => void;
+  subject: ConvSubject;
+  /** The viewer wrote it: they edit and delete it where it is (GitHub's). */
+  mine: boolean;
+  onChanged: () => void;
+}) {
   const bot = c.author.kind === "bot" ? c.author : null;
+  const saved = mine && !c.pending && !c.failed;
   const person = c.author.kind === "person" ? c.author.name : "";
   return (
     <article id={c.id.startsWith("tmp_") ? undefined : c.id} className={`rounded-xl border bg-panel transition-opacity duration-200 ${c.failed ? "border-danger/40" : "border-line"} ${c.pending ? "opacity-80" : ""}`}>
@@ -153,8 +173,28 @@ function CommentCard({ comment: c, sessions, now, onDrop }: { comment: Shown; se
         <span className="ml-auto shrink-0 font-mono text-[11.5px] text-subtle">
           {c.pending ? "sending…" : c.failed ? "not sent" : `${ago(c.created_at, now)}${c.edited_at ? " · edited" : ""}`}
         </span>
+        {saved && (
+          <button
+            type="button"
+            aria-label="Delete this comment"
+            title="Delete"
+            onClick={async () => {
+              if (!(await confirmAction("Delete this comment? It can't be brought back."))) return;
+              try {
+                await viewerBots.deleteComment(subject, c.id);
+              } finally {
+                onChanged();
+              }
+            }}
+            className="-my-1 inline-flex size-6 shrink-0 items-center justify-center rounded-md text-subtle transition-colors hover:bg-fg/[0.06] hover:text-danger"
+          >
+            <Trash2 className="size-3.5" strokeWidth={1.5} />
+          </button>
+        )}
       </header>
-      <Markdown source={c.body} className="px-4 pt-1.5 pb-3 text-[13.5px]" />
+      <div className="px-4 pt-1.5 pb-3">
+        <EditableBody value={c.body} canEdit={saved} onSave={(body) => viewerBots.editComment(subject, c.id, body).then(onChanged)} className="text-[13.5px]" />
+      </div>
       {c.failed && (
         <p className="flex items-center gap-3 px-4 pb-3 text-[12.5px] text-danger">
           {c.failed}

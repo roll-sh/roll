@@ -59,6 +59,20 @@ SWAP_TIMEOUT=${SWAP_TIMEOUT:-300}
 log() { printf '%s deploy: %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 die() { log "error: $*"; exit 1; }
 
+# Runs a command (args after $2) for at most $1 seconds, then fails it with status 124 and says so,
+# naming it by $2. For calls to the registry, BuildKit and S3 that can stop answering: one did after
+# ea4ccfec4's fetch image was pushed (2026-12-10, 18:04 UTC) and held the build until the step's
+# 75-minute limit, with nothing in the log. GNU timeout (gtimeout on macOS); without it, unbounded.
+bounded() {
+  local secs=$1 what=$2 t rc=0
+  shift 2
+  t=$(command -v timeout || command -v gtimeout || true)
+  [ -n "$t" ] || { "$@"; return; }
+  "$t" -k 30 "$secs" "$@" || rc=$?
+  (( rc != 124 && rc != 137 )) || log "$what: no answer in ${secs}s, stopped"
+  return "$rc"
+}
+
 # ── the stack's outputs ──
 outputs() {
   [ -n "${CLUSTER:-}" ] && return 0
@@ -113,7 +127,7 @@ upload_assets() {
   local tag=$1 tmp name n=0
   tmp=$(mktemp -d)
   printf 'FROM %s AS image\nFROM scratch\nCOPY --from=image /opt/roll/dashboard/dist/client/assets /assets\nCOPY --from=image /opt/roll/dashboard/builds /builds\n' "$REPO:$tag" |
-    docker buildx build "${BUILDER[@]}" --platform linux/arm64 --output "type=local,dest=$tmp/image" -
+    bounded 600 "$tag's dashboard assets: exporting $REPO:$tag" docker buildx build "${BUILDER[@]}" --platform linux/arm64 --output "type=local,dest=$tmp/image" -
   mkdir -p "$tmp/own"
   if [ -s "$tmp/image/builds/$tag" ]; then
     while IFS= read -r name; do
@@ -185,8 +199,8 @@ tag_of() { local image; image=$(image_of "$1"); echo "${image##*:}"; }
 # Image tag $1's environment (its config's Env, as JSON).
 image_env() {
   local out
-  out=$(docker buildx imagetools inspect "$REPO:$1" --format '{{json .Image}}' 2>/dev/null) ||
-    { ecr_login && out=$(docker buildx imagetools inspect "$REPO:$1" --format '{{json .Image}}'); } || return 1
+  out=$(bounded 120 "inspecting $REPO:$1" docker buildx imagetools inspect "$REPO:$1" --format '{{json .Image}}' 2>/dev/null) ||
+    { ecr_login && out=$(bounded 120 "inspecting $REPO:$1" docker buildx imagetools inspect "$REPO:$1" --format '{{json .Image}}'); } || return 1
   jq -c '(if .config then . else (.["linux/arm64"] // (to_entries[0].value)) end).config.Env // []' <<<"$out"
 }
 
@@ -256,7 +270,7 @@ ensure_release() {
     'COPY --from=image /usr/local/bin/rolld /usr/local/bin/roll-cloud-entrypoint /usr/local/bin/roll-health /usr/local/bin/node /bin/' \
     'COPY --from=image /var/lib/dpkg/status /etc/roll/rds-global-bundle.pem /base/' \
     'COPY --from=image /opt/roll/dashboard /dashboard' |
-    docker buildx build "${BUILDER[@]}" --quiet --platform linux/arm64 --output "type=local,dest=$tmp/image" - >/dev/null || return 1
+    bounded 600 "release of $tag: exporting $REPO:$image" docker buildx build "${BUILDER[@]}" --quiet --platform linux/arm64 --output "type=local,dest=$tmp/image" - >/dev/null || return 1
   [ -s "$tmp/image/bin/rolld" ] && [ -s "$tmp/image/dashboard/server.mjs" ] || return 1
   protocol=$(LC_ALL=C grep -aoE 'roll-swap-protocol-[0-9]+' "$tmp/image/bin/rolld" | head -n1 || true)
   made=$(jq -r 'map(select(startswith("ROLL_COMMITTED_AT=")))[0] // "" | sub("^ROLL_COMMITTED_AT="; "")' <<<"$env")
@@ -270,10 +284,10 @@ ensure_release() {
     --arg rolld "$(sha256 "$tmp/rolld" | cut -d' ' -f1)" --arg dashboard "$(sha256 "$tmp/dashboard.tar.gz" | cut -d' ' -f1)" \
     '{tag: $tag, committed_at: $made, protocol: $protocol, base: $base, files: {rolld: $rolld, "dashboard.tar.gz": $dashboard}}') || return 1
   if [ -n "$protocol" ]; then
-    aws s3 cp --only-show-errors "$tmp/rolld" "s3://$BUCKET/$RELEASES_PREFIX$tag/rolld" || return 1
-    aws s3 cp --only-show-errors "$tmp/dashboard.tar.gz" "s3://$BUCKET/$RELEASES_PREFIX$tag/dashboard.tar.gz" || return 1
+    bounded 600 "release of $tag: uploading rolld" aws s3 cp --only-show-errors "$tmp/rolld" "s3://$BUCKET/$RELEASES_PREFIX$tag/rolld" || return 1
+    bounded 600 "release of $tag: uploading dashboard.tar.gz" aws s3 cp --only-show-errors "$tmp/dashboard.tar.gz" "s3://$BUCKET/$RELEASES_PREFIX$tag/dashboard.tar.gz" || return 1
   fi
-  printf '%s' "$manifest" | aws s3 cp --only-show-errors --content-type application/json - "s3://$BUCKET/$RELEASES_PREFIX$tag/manifest.json" || return 1
+  printf '%s' "$manifest" | bounded 120 "release of $tag: its manifest" aws s3 cp --only-show-errors --content-type application/json - "s3://$BUCKET/$RELEASES_PREFIX$tag/manifest.json" || return 1
   rm -rf "$tmp"
   log "release $tag in s3://$BUCKET/$RELEASES_PREFIX$tag/ (protocol ${protocol:-none})"
   printf '%s\n' "$manifest"

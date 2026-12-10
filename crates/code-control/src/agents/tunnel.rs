@@ -1,16 +1,16 @@
-//! Relay-forwarded streams (docs/code/bots.md §6.3, "the relay-forwarded port"): a stream from a
-//! machine's forwarded port to its org's pool, spliced between two links of one owner (one node
-//! holds both: the owner's `agents:` lease). The relay reads each binary frame's kind and stream
-//! id and rewrites the id; it never parses, keeps or logs a payload (prompts, answers and the
-//! pool's client key go through it).
+//! Relay-forwarded streams (docs/code/bots.md §6.3, "the relay-forwarded port"; docs/code/gateway.md,
+//! "Reachability"): a stream from a machine's forwarded port to its org's pool or its owner's
+//! model gateway, spliced between two links of one owner (one node holds both: the owner's
+//! `agents:` lease). The relay reads each binary frame's kind and stream id and rewrites the id;
+//! it never parses, keeps or logs a payload (prompts, answers and client keys go through it).
 //!
 //! - **Open**: checked against what's stored now ([`allowed`]), the host woken when it's an asleep
 //!   sandbox, then spliced: the host's side gets an id of the relay's.
 //! - **Credit**: each side may have [`tunnel_limits::WINDOW`] bytes on their way per stream; the
 //!   relay counts them and closes a stream that goes past it, so a link's queue never holds more
 //!   than its streams' windows.
-//! - **Ends**: a link that ends closes its streams on the other side; leaving the pool or the pool
-//!   going closes the machine's or the owner's.
+//! - **Ends**: a link that ends closes its streams on the other side; leaving the pool or the
+//!   gateway, or either going, closes the machine's or the owner's streams to it.
 
 use super::store::{self as machines, MachineRow};
 use crate::Code;
@@ -31,7 +31,9 @@ struct Leg {
     peer: Option<End>,
     /// This end opened it (the forwarded port's side).
     opener: bool,
-    /// The pool's machine (kept awake by traffic).
+    /// What it reaches.
+    target: TunnelTarget,
+    /// The pool's or the gateway's machine (kept awake by traffic).
     host: String,
     opened: bool,
     /// This end said `end`.
@@ -92,13 +94,14 @@ impl Tunnels {
         flush(code, out);
     }
 
-    /// Every stream of `owner`'s that `machine` opened (every one of the owner's: `None`) closes,
-    /// both ends told.
-    pub(crate) fn close_owner(&self, code: &Code, owner: &str, machine: Option<&str>, reason: &str) {
+    /// Every stream of `owner`'s to `target` that `machine` opened (every one of the owner's:
+    /// `None`) closes, both ends told.
+    pub(crate) fn close_owner(&self, code: &Code, owner: &str, target: TunnelTarget, machine: Option<&str>, reason: &str) {
         let mut out = Out::new();
         {
             let mut legs = self.legs.lock();
-            let theirs: Vec<End> = legs.iter().filter(|(k, l)| l.owner == owner && l.opener && machine.is_none_or(|m| k.0 == m)).map(|(k, _)| k.clone()).collect();
+            let theirs: Vec<End> =
+                legs.iter().filter(|(k, l)| l.owner == owner && l.opener && l.target == target && machine.is_none_or(|m| k.0 == m)).map(|(k, _)| k.clone()).collect();
             for k in theirs {
                 Self::cut(&mut legs, &k, reason, &mut out, None);
             }
@@ -153,7 +156,8 @@ pub(crate) fn from_daemon(code: &Arc<Code>, machine: &MachineRow, conn: u64, byt
                     let why = if busy { "this machine has as many streams open as it may" } else { "that stream is open already" };
                     return flush(code, vec![(me, TunnelFrame::close(stream, why))]);
                 }
-                legs.insert(end, Leg { owner: machine.owner_id.clone(), conn, peer: None, opener: true, host: String::new(), opened: false, ended: false, unacked: 0 });
+                let target = open.target;
+                legs.insert(end, Leg { owner: machine.owner_id.clone(), conn, peer: None, opener: true, target, host: String::new(), opened: false, ended: false, unacked: 0 });
             }
             let (code, machine) = (code.clone(), machine.clone());
             let target = open.target;
@@ -234,27 +238,55 @@ pub(crate) fn from_daemon(code: &Arc<Code>, machine: &MachineRow, conn: u64, byt
     flush(code, out);
 }
 
-/// Whether `opener` may open a stream to `target` now: the pool's machine if so, else why not.
+/// Whether `opener` may open a stream to `target` now: the target's machine if so, else why not.
 /// Read from what's stored, every time.
 pub(crate) fn allowed(code: &Code, opener: &MachineRow, target: TunnelTarget) -> Result<MachineRow, String> {
-    let TunnelTarget::Pool = target;
+    match target {
+        TunnelTarget::Pool => pool_allowed(code, opener),
+        TunnelTarget::Gateway => gateway_allowed(code, opener),
+    }
+}
+
+fn internal(target: TunnelTarget) -> impl Fn(code_sql::Error) -> String {
+    move |e| {
+        tracing::warn!(error = %e, target = target.label(), "checking a forwarded stream");
+        format!("roll couldn't check this machine's access to {}; try again", target.label())
+    }
+}
+
+/// The owner's gateway: its host, for a machine the plan has as a member holding a client key now.
+fn gateway_allowed(code: &Code, opener: &MachineRow) -> Result<MachineRow, String> {
     let db = code.db.sql();
-    let internal = |e: code_sql::Error| {
-        tracing::warn!(error = %e, "checking a stream to the pool");
-        "roll couldn't check this machine's access to the pool; try again".to_string()
+    let internal = internal(TunnelTarget::Gateway);
+    let p = super::gateway::plan(db, &opener.owner_id).map_err(&internal)?.ok_or_else(|| format!("{} has no gateway", code.owner_name_of(&opener.owner_id)))?;
+    let host = match machines::machine(db, &p.host.0).map_err(&internal)? {
+        Some(h) if h.owner_id == opener.owner_id && !h.revoked => h,
+        _ => return Err("the gateway's machine was removed".into()),
     };
-    let p = crate::bots::pool::pool_of(db, &opener.owner_id).map_err(internal)?.ok_or_else(|| format!("{} has no pool", code.owner_name_of(&opener.owner_id)))?;
+    if host.id == opener.id {
+        return Err("the gateway's own machine reaches it on loopback".into());
+    }
+    if !p.member(&agent_proto::MachineId(opener.id.clone())).is_some_and(|m| m.client.is_some() && m.relay) {
+        return Err(format!("{} doesn't use the gateway through roll: join it to the gateway first", opener.name));
+    }
+    Ok(host)
+}
+
+fn pool_allowed(code: &Code, opener: &MachineRow) -> Result<MachineRow, String> {
+    let db = code.db.sql();
+    let internal = internal(TunnelTarget::Pool);
+    let p = crate::bots::pool::pool_of(db, &opener.owner_id).map_err(&internal)?.ok_or_else(|| format!("{} has no pool", code.owner_name_of(&opener.owner_id)))?;
     if p.state == "removing" {
         return Err("the org's pool is being removed".into());
     }
-    let host = match machines::machine(db, p.host["id"].as_str().unwrap_or_default()).map_err(internal)? {
+    let host = match machines::machine(db, p.host["id"].as_str().unwrap_or_default()).map_err(&internal)? {
         Some(h) if h.owner_id == opener.owner_id && !h.revoked => h,
         _ => return Err("the pool's machine was removed".into()),
     };
     if host.id == opener.id {
         return Err("the pool's own machine reaches it on loopback".into());
     }
-    if !crate::bots::pool::holds_client(code, &p, &opener.id).map_err(internal)? {
+    if !crate::bots::pool::holds_client(code, &p, &opener.id).map_err(&internal)? {
         return Err(format!("{} isn't on the org's pool: an admin connects it on the canvas", opener.name));
     }
     Ok(host)
@@ -279,10 +311,10 @@ async fn splice(code: Arc<Code>, opener: MachineRow, stream: u32, target: Tunnel
             return refuse(&code, &why);
         }
         if !code.agents.online(&host.id) {
-            return refuse(&code, &format!("the pool's machine, {}, is offline", host.name));
+            return refuse(&code, &format!("{}'s machine, {}, is offline", target.label(), host.name));
         }
     }
-    let Some(host_conn) = code.agents.link_conn(&host.id) else { return refuse(&code, &format!("the pool's machine, {}, is offline", host.name)) };
+    let Some(host_conn) = code.agents.link_conn(&host.id) else { return refuse(&code, &format!("{}'s machine, {}, is offline", target.label(), host.name)) };
     let t = &code.agents.tunnels;
     let spliced = {
         let mut legs = t.legs.lock();
@@ -301,14 +333,14 @@ async fn splice(code: Arc<Code>, opener: MachineRow, stream: u32, target: Tunnel
                     l.peer = Some(peer.clone());
                     l.host = host.id.clone();
                 }
-                legs.insert(peer.clone(), Leg { owner: opener.owner_id.clone(), conn: host_conn, peer: Some(end.clone()), opener: false, host: host.id.clone(), opened: false, ended: false, unacked: 0 });
+                legs.insert(peer.clone(), Leg { owner: opener.owner_id.clone(), conn: host_conn, peer: Some(end.clone()), opener: false, target, host: host.id.clone(), opened: false, ended: false, unacked: 0 });
                 Some(Ok(id))
             }
         }
     };
     match spliced {
         None => {}
-        Some(Err(())) => refuse(&code, "the pool's machine has as many streams as it takes"),
+        Some(Err(())) => refuse(&code, &format!("{}'s machine has as many streams as it takes", target.label())),
         Some(Ok(id)) => {
             code.agents.touch(&host.id);
             flush(&code, vec![(host.id.clone(), TunnelFrame::Open { stream: id, open: TunnelOpen { target, from: Some(agent_proto::MachineId(opener.id.clone())) } })]);
