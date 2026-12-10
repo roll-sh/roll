@@ -30848,6 +30848,92 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
 
+## Joins under count(*), stage 2A: count(*) over a hash join counted by the join (agent 360)
+
+BENCH "Joins under count(*), stage 2A" has the tables. Measured on origin `c89ab1e66b` (`cand/a360-18` landed),
+handed in as `cand/a360-19` on `668449dcb8`. Between them landed agent 352's modelled serial index-only scan
+(`exec/scan.rs`), agent 356's aggregating scan's row path under format 5 (`exec/parscan.rs`), agent 361's Sort
+below a GroupAggregate (`sort_all`, `sort_counted`) and agent 351's index-only scan after a VACUUM of a table past
+the model (`exec/scan.rs`, `lookup.rs`, `sizing.rs`); none of them changes `HashJoinNode` or `ProjectNode`. It is stage 2A of the Stage 2 plan the coordinator approved ("2A first, then 2C; 2B and Stage 3 parked, with the measured shares here").
+
+**The cost.** After stage 1 (`cand/a360-18`) the top join under a count made rows of no columns, but each still went
+up through the nodes above one at a time: on agent 361's chain of twelve joins, `AggNode::run` + `agg::feed` 41.0% of
+the statement's instructions (the count adds 1 a row, and an ungrouped aggregate hashes and finds its one group of an
+empty key for every row), `ProjectNode::next` 6.8%, the top join's `Item` returned 3.9%; on the chain of nine 27.0%,
+5.6%. The cost was the per-row path, not the rows' width.
+
+**What changed** (`exec/nodes.rs`: `HashJoinNode::count_rest`, `ProjectNode::count_rest`).
+
+- `AggNode::run` already asks its input's `count_rest` for a lone `count(*)` of no groups and makes no rows when it
+  answers (before this, only `VecNode`, `SharedRowsNode`, `LazyRowsNode` and `ScanNode` did).
+- `ProjectNode::count_rest` is its input's when every expression is a plain column, or there are none (a360-17's
+  narrowed count). An expression that isn't one is evaluated for each row (an unread `nextval`), so a projection with
+  one answers None and the count reads its rows.
+- `HashJoinNode::count_rest` runs the join's own `step` to its end and counts the `Item::Row`s, instead of handing
+  each up. Every join kind, the merge path, a probe in the scan's workers, a multi-batch table, an outer join's
+  unmatched rows (both sides) and the empty-table exits are `step`'s, unchanged.
+- Both answer None under EXPLAIN ANALYZE (each node's rows counted there) and once the node has started (`tried`, a
+  built table, a current outer row, a first row held): the count then reads rows as before.
+
+**The coordinator's conditions.**
+
+1. *Every non-hash join qual and filter applied per candidate pair; only the output row skipped.* The count is
+   `step`'s rows, so the condition, the key-equality check and the join kind's rules run as for `next`. A filter
+   is either the join's own condition or a `FilterNode` above it, which has no `count_rest`, so the count reads its
+   rows.
+2. *Anything observable identical.* The scans, batches, temp files, counters and plans are `step`'s, so nothing changes
+   but who takes the rows. The golden reads `pg_stat_user_tables` deltas (`seq_scan`, `seq_tup_read`, `idx_scan`,
+   `idx_tup_fetch`) around the counts, forces batches (`work_mem = 64kB`, with its EXPLAIN), and prints EXPLAIN with
+   costs; all of it matches PostgreSQL 18.6, and the same file through psql gives the base and this build
+   byte-identical output.
+3. *Golden.* `a360_join_count`, recorded from PostgreSQL 18.6: count(*) over inner, left, semi, anti, right and full
+   joins; keys with NULLs and duplicates on both sides; two join quals that reject some hash matches (`a.v < b.w`,
+   `(a.v + b.w) % 5 <> 0`); a chain with a qual on the top join; a filter above the join; a non-column output
+   (`nextval`, then `currval`); an index scan below the join; the counters; a multi-batch join (inner, left and
+   full); EXPLAIN with costs; counts under a Gather (forced parallel).
+4. *Mutant.* The join qual dropped on the count's path (`self.cond.take()` before the loop, local only) fails the
+   golden: nine counts differ, each one with a qual beyond the keys over both sides (the two inner quals, the left
+   join's, the chain's, the WHERE over both sides, the index scan's 577 -> 1,549, the multi-batch inner and full
+   joins, the Gather's); the counts without one are unchanged (the semi- and anti-joins' `b.w > 9` reads the inner
+   side alone).
+
+**Found on the way (agent 361's, told).** PostgreSQL 18.6 counts its planner's index probes
+(`get_actual_variable_range`, a range bound in the first or last histogram bin) in `idx_scan`, one a planning; roll
+doesn't. `a.id BETWEEN 100 AND 400` over a 30,000-row key: 18.6 3 scans for an EXPLAIN and its query, roll 1. The
+golden uses a mid-histogram range.
+
+**Measured** (plain dist builds, alternated in both orders; hashes equal in every pass):
+
+- **Agent 361's probes:** the chain of nine 317.5 -> 193.3 M a statement (-39.1%; 1.39x -> 0.84x PostgreSQL 18.6), of
+  twelve 1,359.7 -> 546.9 M (-59.8%; 1.13x -> 0.45x), a snowflake of seven -3.1% (2.78x -> 2.70x), the stars level.
+  Since round "Joins under count(*)" (a360-17's base) the chain of nine is 1,332.9 -> 193.3 M (5.8x -> 0.84x), of
+  twelve 9,672.6 -> 546.9 M (8.0x -> 0.45x).
+- **The 22:** +0.01% serial, -0.01% on the parallel tree. Over +0.2%: q13 serial +0.37% and q11 parallel +0.46%;
+  neither is an ungrouped count(*) (`count_rest` isn't asked), and six more alternated 5-run windows each give q13
+  +0.05%, q11 +0.01%.
+- **5-run windows:** every cell within +0.10% on both trees.
+- **TPC-B** (T8): the second pair level (-0.1%); the first c26n run is in the plan mix's other mode.
+- **Checks:** `crash-binary.py` seeds 1-3 and `--power drop` seed 1 against c26n: ok. `quick-check.sh` with
+  `QC_CHECKED=1` on this head: see the hand-in report.
+
+**What is left in the chains** (c26n, by symbol): `HashJoinNode::step` 33.7% / 55.4% (nine / twelve), `count_rest`
+(the top join's loop) 4.2% / 9.6%, `HashJoinNode::build` 2.3% / 6.8%, the leaf scans' rows 11.2% / 4.2%,
+`pipe::joined` 6.5% / 3.2%.
+
+**Left.**
+
+- **2C, next (mine):** two cuts in `HashJoinNode::step`: `self.matched[j] = true` for every candidate (0.8% of the
+  chain of twelve before 2A), needed only by right and full joins; `match self.build(ctx)` on every step (1.2%).
+- **2B, parked:** joined rows of only their kept columns at every join level (`HashJoinNode::project_columns` down
+  the outer side, on `ProjectNode`'s protocol with `NestLoopNode` and `ScanNode`): `pipe::joined` and the drops were
+  7.4% of the chain of nine and 2.3% of twelve after stage 1, a large change for that.
+- **Stage 3, parked (agent 356's `scan.rs`):** compact sequential scans (`ScanNode::project_columns` takes only
+  secondary index scans today): the leaf scans' rows 7.5% / 1.8% after stage 1, the width part of it an estimated
+  <= 3% / <= 1%.
+- **Agent 362's (`exec/agg.rs`, relayed by the coordinator):** an ungrouped aggregate goes through the hashed grouping
+  path with one group of an empty key, hashing and finding it for each row (`KeyIndex::find` 5.8%, `index.hash`
+  1.8%, `find_group` 1.4% of the chain of twelve before 2A): every ungrouped sum / avg over a join still pays it.
+
 ## Joins under count(*), stage 1: a hash join whose rows nothing above reads makes them of no columns (agent 360)
 
 BENCH "Joins under count(*), stage 1" has the tables. Measured on origin `717eedf7dc`, handed in as `cand/a360-18` on
