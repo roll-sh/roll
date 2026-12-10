@@ -932,21 +932,43 @@ passes them on. The repo's Pull requests page asks once per tab and has Older an
 Gate: code-control's api, mcp, coverage_map and contract tests and clippy. The full
 `pnpm test:code` in a fresh target hit the 50 GB disk guard. Not driven: the e2e rolld predates it.
 
+## Review requests reach the reviewer (#2335)
+
+Nobody was told a pull request waited on their review until they opened the repo. roll code now
+answers `GET /v1/code/review-requests`: the open changes asking the caller (an agent token: its
+agent) about their current head, across the repos they still read (GitHub's
+`review-requested:@me`). Home says them: the first two by name, then how many more. Gates:
+code-control's review, routes, coverage_map and mcp tests, roll-access, rolld's auth test and
+clippy. roll-access's tests need more than 1,024 open files: the gate unit sets 65,536.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Review requests reach the reviewer.** Nobody is told a pull request waits on their review
-   until they open the repo. This needs a by-reviewer route in roll code, then a pill on Home.
-2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+1. **An issue or pull request can be changed once it's made.** The issue page has no edit,
+   close or reopen; the board's X closes in one click and nothing reopens; a pull request's title,
+   description and labels can't be edited; nor can a person's own comment; and a New issue that
+   fails to save closes the form and drops what was typed. Every route exists (`PATCH …/work/{id}`,
+   `PATCH …/changes/{id}`, `PATCH`/`DELETE …/comments/{cid}`). GitHub and Linear edit in place.
+2. **A pull request's description is Markdown.** Both views of a pull request (and the readers'
+   issue list) show its body as raw text, while the comments under it render.
+3. **Search alert rules from the dashboard.** The panel is read-only with `roll search alerts
+   create` in its corner; "Send test" never says whether it arrived (`alertDeliveries` has no
+   caller). Add a rule form, Delete, and each rule's deliveries.
+4. **Issues page and search, in roll code.** `…/work` answers 500 ordered by state and priority,
+   filtered in the browser: past 500, the newest closed issue is missing. What #2323/#2329 did for
+   pull requests.
+5. **Tasks, Queues and Storage say "Admins only" to a member,** not "Can't reach roll" or the
+   gate's raw sentence (#2313's fix for the other data products).
+6. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+7. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+8. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
