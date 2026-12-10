@@ -2011,7 +2011,7 @@ on the watchdog's machine, are folded in):
     - report the indexing throttle in `_stats` (`indexing.is_throttled`,
       `throttle_time_in_millis`; both stay false and 0), and measure it on a flood whose merges
       starve (the benchmark's runs never reached it);
-    - what keeps the last 1-1.3 threads idle in the flood (the clients or the one shard);
+    - what keeps the last 0.3-1.3 threads idle in the flood (the clients or the one shard);
   - the runs on S3 (the cold start at 4–10 GiB, the takeover download) wait for S3 credentials
     on the benchmark host (`ROLL_E2E_S3_BUCKET`); a local MinIO doesn't stand in for them;
 - what roll streams into search (#2063, gap 11) leaves: grants narrowed to one topic once roll
