@@ -388,7 +388,7 @@ async function runGroup(browser, g, ctxOpts) {
     if (res.status() !== 409) errors.push(`wrote to roll: ${q.method()} ${new URL(q.url()).pathname} (${res.status()})`);
   });
   try {
-    await page.goto(`${ctxOpts.base}/app/agents${g.owner.url}`, { waitUntil: "domcontentloaded", timeout: 120000 });
+    await page.goto(`${ctxOpts.base}/dashboard/agents${g.owner.url}`, { waitUntil: "domcontentloaded", timeout: 120000 });
     // A view saved as a list or board: show it as the canvas (only in this page).
     await page.waitForSelector('[aria-label="Agents canvas"], [data-layout="canvas"]', { timeout: 120000 });
     const asList = page.locator('[data-layout="canvas"][aria-checked="false"]');

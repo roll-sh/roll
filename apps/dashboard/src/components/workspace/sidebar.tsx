@@ -47,7 +47,7 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
   return (
     <div className="flex h-full flex-col px-2.5 pt-3 pb-2.5">
       <div className="relative flex items-center gap-1.5 pb-2.5 pl-1.5">
-        <Link href="/app" aria-label="roll home" className="inline-flex items-center min-h-6 shrink-0 py-0.5">
+        <Link href="/dashboard" aria-label="roll home" className="inline-flex items-center min-h-6 shrink-0 py-0.5">
           <MarkLogo size={17} />
         </Link>
         <span aria-hidden className="text-[13px] text-line-3 select-none">
@@ -65,7 +65,7 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
         <kbd className="ml-auto font-mono text-[10px]">⌘K</kbd>
       </button>
 
-      <SideLink href="/app" icon={<House className="size-3.5" />} active={!agentsOpen && pathname === "/app"}>
+      <SideLink href="/dashboard" icon={<House className="size-3.5" />} active={!agentsOpen && pathname === "/dashboard"}>
         Home
       </SideLink>
       <AgentsLink open={agentsOpen} />
@@ -78,7 +78,7 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
         <BilledMonth summary={billing.summary} href={billing.href} />
       ) : (
         <Link
-          href="/app#usage"
+          href="/dashboard#usage"
           // Two lines: the month's spend and where it's heading, then how far through the month (the rest is on Home).
           title={`Day ${month.elapsed} of ${month.days} · on track for ≈ ${usd(projectMonth(total.usd, month))} by ${month.end}`}
           className={MONTH_CARD}
@@ -209,13 +209,13 @@ function AgentsLink({ open }: { open: boolean }) {
 
 /** The resource a page in the dashboard shows, from its address: a product's page for one of them. */
 export function resourceAt(pathname: string, stream?: string): { kind: ResourceKind; ref: string } | null {
-  const m = pathname.match(/^\/app\/(redis|nosql|search|storage|apps)\/([^/]+)\/?$/);
+  const m = pathname.match(/^\/dashboard\/(redis|nosql|search|storage|apps)\/([^/]+)\/?$/);
   if (m) {
     const kind = ({ redis: "redis", nosql: "nosql", search: "search", storage: "bucket", apps: "service" } as const)[m[1] as "redis" | "nosql" | "search" | "storage" | "apps"];
     const ref = decodeURIComponent(m[2]);
     return ["visit", "alerts"].includes(ref) && kind === "service" ? null : { kind, ref };
   }
-  return pathname === "/app/streams" && stream ? { kind: "stream", ref: stream } : null;
+  return pathname === "/dashboard/streams" && stream ? { kind: "stream", ref: stream } : null;
 }
 
 /** `covered`: the agents are open over the page, so no project's row is the current one. */
@@ -258,7 +258,7 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
         ) : null}
         {ws.status === "loading" && <ProjectRowsSkeleton />}
         {projects.map((p) => {
-          const base = `/app/projects/${p.id}`;
+          const base = `/dashboard/projects/${p.id}`;
           // Its own pages, or the page of a resource it holds (a Redis database, a bucket, a service).
           const inside = pathname === base || pathname.startsWith(`${base}/`) || (!!here && p.resources.some((r) => r.kind === here.kind && r.ref === here.ref));
           const active = !covered && pathname === base;

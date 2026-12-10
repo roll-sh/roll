@@ -2,7 +2,7 @@
 //! access; docs/apps/README.md, "Signing in to an environment"): with `access.signed_in`, an
 //! environment's names answer people signed in to roll who may open its project, instead of (or
 //! as well as) a shared token. An app's host never sees roll's session cookie, so a visitor with
-//! no session of the environment's own is sent to roll's dashboard (`/app/apps/visit`),
+//! no session of the environment's own is sent to roll's dashboard (`/dashboard/apps/visit`),
 //! which asks the API, as them, for a one-use ticket (`POST …/environments/{env}/visit`, a
 //! minute) to the page they wanted. The ticket goes back to the environment's own host
 //! (`/__roll/visit`), which trades it for a host-only session cookie (`roll_visit_<env>`, 12

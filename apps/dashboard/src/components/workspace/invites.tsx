@@ -104,7 +104,7 @@ export function Invites({ token: linked, orgToken: orgLinked }: { token?: string
         <EmptyPanel>
           <span className="text-[13px] text-muted">
             {token || orgToken ? "Sign in as the person the invite went to: it's here to accept when you're back." : "Sign in as the person the invite went to, then open its link again."}{" "}
-            <Link href={`/signin?return_to=${encodeURIComponent("/app/invites")}`} className="text-accent">
+            <Link href={`/signin?return_to=${encodeURIComponent("/dashboard/invites")}`} className="text-accent">
               Sign in
             </Link>
           </span>
@@ -123,7 +123,7 @@ export function Invites({ token: linked, orgToken: orgLinked }: { token?: string
           ) : (
             <>
               You&apos;re in.{" "}
-              <Link href={`/app/projects/${encodeURIComponent(joined.project)}`} className="text-accent">
+              <Link href={`/dashboard/projects/${encodeURIComponent(joined.project)}`} className="text-accent">
                 Open the project
               </Link>
             </>

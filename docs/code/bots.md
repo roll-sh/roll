@@ -517,7 +517,7 @@ CREATE TABLE owner_bot_settings (
 | Pool caps | `bot_pools.max_live`, `monthly_usd` | 2 live turns per account in good standing; no money cap (subscriptions cost nothing per turn) | org admins | Pool → "Limits" |
 | Members' personal bots in org repos | `personal_bots` | on | org admins | Settings → Bots → "Members' bots" |
 | A bot's change needs a second person | `second_person` | off | owner admins | Settings → Bots → "Approval" |
-| Emergency stop | `estop` | off | owner admins, and any writer can turn it **on** | Settings → Bots (a red switch) and the owner's bots settings (`/app/bots/settings`) |
+| Emergency stop | `estop` | off | owner admins, and any writer can turn it **on** | Settings → Bots (a red switch) and the owner's bots settings (`/dashboard/bots/settings`) |
 
 `join_policy`:
 - `own_choice`: only a member adds their own account, and only they or an admin can take it
@@ -734,7 +734,7 @@ Each flow names existing functions with their file, and new ones as **new**.
 
 ### 5.1 Create a bot
 
-1. A person opens `/app/bots/new` (or `roll code bot create`). It asks for:
+1. A person opens `/dashboard/bots/new` (or `roll code bot create`). It asks for:
    - owner: me, or an org I administer,
    - handle,
    - name,
@@ -2231,7 +2231,7 @@ There's no tool for these routes, and each gets a line in `no-tool.txt` saying w
 The public pages (a bot's profile, the Bots tab, comments on changes and issues) follow the
 dashboard's rules: monochrome, hairlines, flat panels, accent only for busy and active states.
 What floats is `pop`. The agents surface and the dashboard's frame (the sidebar's Bots section,
-the teammate panel and its expanded pages under `/app/bots/…`, the agents popup) follow
+the teammate panel and its expanded pages under `/dashboard/bots/…`, the agents popup) follow
 `docs/code/agents-design.md`.
 
 Everywhere:
@@ -2326,7 +2326,7 @@ percent or two of the size). Small amplitudes, never a mascot.
 
 Bots live beside the work, not on a page of their own: a section of the dashboard's sidebar
 (screen A) and a teammate panel docked at the right of every page (screen B). There's no list of
-bots page; the addresses under `/app/bots/…` are the panel expanded to the window.
+bots page; the addresses under `/dashboard/bots/…` are the panel expanded to the window.
 
 **A. The sidebar's Bots section** (`components/bots/sidebar-bots.tsx`, on every dashboard page,
 below Projects; the phone's drawer has it too)
@@ -2435,7 +2435,7 @@ below Projects; the phone's drawer has it too)
   (a turn held on its budget links to Advanced). Machinery shows only when it's the person's
   problem.
 - The same components as the expanded page, never a second chat or session view.
-- **Needs you** opens it on the requests (the same list as `/app/bots/inbox`); an asking row
+- **Needs you** opens it on the requests (the same list as `/dashboard/bots/inbox`); an asking row
   opens straight to its card. Answering anywhere (the panel, a session, a pull request) takes the
   request out of Needs you and the count at once.
 - **Expand** fills the window at the view's address; **Shrink** comes back to the page it was
@@ -2477,7 +2477,7 @@ below Projects; the phone's drawer has it too)
 - A members-only bot is 404 to others.
 
 **3. New bot** (a dialog, `components/bots/new-bot.tsx`, mounted on demand by `new-bot-open.tsx`;
-from the section's **+**, its empty state, ⌘K's "New bot", and `/app/bots/new`, which opens it
+from the section's **+**, its empty state, ⌘K's "New bot", and `/dashboard/bots/new`, which opens it
 over Home)
 - A `pop` dialog about 440px wide, centred, growing from what opened it (200 ms; Escape closes,
   focus stays inside). One decision at a time:
@@ -2505,7 +2505,7 @@ over Home)
   (from a bot's full view, the new bot's full view), which greets. A bot nothing can run yet is still made: its panel says the one thing to do.
   No second screen, no test chat.
 
-**4. A bot, expanded** (`/app/bots/$owner/$handle`, `?settings=<group>` opening a settings group;
+**4. A bot, expanded** (`/dashboard/bots/$owner/$handle`, `?settings=<group>` opening a settings group;
 a session at `…/sessions/$id`; a lead's goal at `…/goals/$work`)
 - The panel filling the window, a messenger edge to edge: the slim header, the transcript and
   the composer in one column, the profile beside it from 1280px (over it below), **Shrink** in
@@ -2533,7 +2533,7 @@ a session at `…/sessions/$id`; a lead's goal at `…/goals/$work`)
   so the org's fallback key ran it".
 - Non-admins never see which pool account served a turn. roll doesn't know that either.
 
-**7. Needs you** (the panel's requests view, expanded at `/app/bots/inbox`; the count in the
+**7. Needs you** (the panel's requests view, expanded at `/dashboard/bots/inbox`; the count in the
 sidebar's Bots section)
 - A list of `InboxItem`s grouped by owner. Each row has the bot, the question in one line, the
   subject, the deadline (mono) and its options as buttons. The primary option is accent, the
@@ -2550,7 +2550,7 @@ sidebar's Bots section)
   bot's avatar, state glyph, change and checks.
 - The lead's living status comment stays below.
 
-**9. Bots' settings for an owner** (`/app/bots/settings?owner=…`, `components/bots/owner-settings.tsx`)
+**9. Bots' settings for an owner** (`/dashboard/bots/settings?owner=…`, `components/bots/owner-settings.tsx`)
 - Tabs: **Paying**, **Pool** and **You** (orgs), **Seats** (org admins), **Activity** (admins).
 - Paying puts the common case first: **What bots run on** (`default_credential` as radio rows:
   Automatic, the org's pool, each asker's plan, a key or endpoint, with the plan-credits note,
@@ -2650,7 +2650,7 @@ screen drives the mark.
 - Routes:
   - `routes/$owner/@{$handle}.tsx` (TanStack's prefixed parameter; a static prefix outranks the
     bare `$repo`, which is to be confirmed when the route tree is generated),
-  - `routes/app/bots/new.tsx`, `inbox.tsx`, `settings.tsx`, `$owner/$handle/index.tsx`,
+  - `routes/dashboard/bots/new.tsx`, `inbox.tsx`, `settings.tsx`, `$owner/$handle/index.tsx`,
     `$owner/$handle/sessions/$id.tsx`, `$owner/$handle/goals/$work.tsx` (no index: the
     sidebar's section is the list).
 

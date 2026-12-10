@@ -20,7 +20,7 @@ The other guides:
 
 You need a roll to talk to: roll cloud (`https://api.roll.sh`) or a local `rolld`
 (`http://127.0.0.1:7070`). Install the `roll` CLI. In the dashboard, everything below is on the
-**MCP & access** page (`/app/access`), which has three tabs: **Connect & tokens**, **Approvals** and
+**MCP & access** page (`/dashboard/access`), which has three tabs: **Connect & tokens**, **Approvals** and
 **Audit log**.
 
 ## 1. Sign in

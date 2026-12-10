@@ -84,7 +84,7 @@ describe("bots working together in the chat", () => {
     show();
     const asked = await screen.findByRole("group", { name: "@fixer asked" });
     expect(within(asked).getByText("Can you review the retry fix?")).toBeInTheDocument();
-    expect(within(asked).getByRole("link", { name: "@fixer" })).toHaveAttribute("href", "/app/bots/acme/fixer");
+    expect(within(asked).getByRole("link", { name: "@fixer" })).toHaveAttribute("href", "/dashboard/bots/acme/fixer");
     expect(screen.getByText(/answered/)).toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "You said" })).toBeNull();
   });

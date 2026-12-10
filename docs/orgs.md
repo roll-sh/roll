@@ -160,7 +160,7 @@ before the org is written; if the workspace write fails, the code owner is remov
 
 1. An admin invites a **handle** or an **email** with a role: `POST /v1/orgs/{org}/invites
    {handle | email, role}`. The role must be covered by the inviter's. The answer has a link
-   `<web>/app/invites?org_invite=rlv_…` once (checksummed: leak scanning knows it); it's
+   `<web>/dashboard/invites?org_invite=rlv_…` once (checksummed: leak scanning knows it); it's
    stored hashed, mailed to the person's address when they have an account, and expires in 7 days.
 2. The invitee lists theirs (`GET /v1/org-invites`) and accepts or declines one by its id or its
    token, with their **session** only (never a token): `POST /v1/org-invites/{invite}/accept`.
@@ -378,9 +378,9 @@ roll code keeps an owner's old names in `owner_redirects(name_lower, owner_id)`.
   permissions, Rename (the page 308s from the old name) and, for owners, Delete (typed, refused
   while it holds anything). `lib/orgs-seam.ts` decides the tabs; `GET /v1/code`'s `caller.orgs`
   says what a person reaches of each org's owner, so repo pages show their actions too.
-- **Making one**: `/app/orgs/new`, from the account menu and the app's context switcher; the name
+- **Making one**: `/dashboard/orgs/new`, from the account menu and the app's context switcher; the name
   is checked as it's typed (`GET /v1/code/names/{name}`).
-- **Accepting**: an invite's link is `/app/invites?org_invite=…`; the page also lists the person's
+- **Accepting**: an invite's link is `/dashboard/invites?org_invite=…`; the page also lists the person's
   pending org invites to accept or decline by id.
 - **The context switcher** atop the app's sidebar (`lib/org-scope.ts`): you or one of your orgs,
   scoping the sidebar's and Home's projects and Code's repositories; remembered per browser.
@@ -388,5 +388,5 @@ roll code keeps an owner's old names in `owner_redirects(name_lower, owner_id)`.
   a repo's settings (Transfer) and a project's settings (Move to an organisation) move one in, and
   an org's project's settings move it out to the owner or admin who takes it ("Move to me"). The
   pickers and role menus are the dashboard's own select (`components/agents/ui/select.tsx`).
-- **Billing**: the org's settings link its billing page, `/app/orgs/<org>/billing` (docs/billing.md,
+- **Billing**: the org's settings link its billing page, `/dashboard/orgs/<org>/billing` (docs/billing.md,
   "The dashboard").

@@ -18,7 +18,7 @@ export function ProjectCrumb({ kind, refId }: { kind: ResourceKind; refId: strin
   if (!project) return null;
   return (
     <>
-      <Link href={`/app/projects/${encodeURIComponent(project.id)}`} className="text-muted hover:text-fg">
+      <Link href={`/dashboard/projects/${encodeURIComponent(project.id)}`} className="text-muted hover:text-fg">
         {project.name}
       </Link>{" "}
       <span className="text-subtle">/</span>{" "}

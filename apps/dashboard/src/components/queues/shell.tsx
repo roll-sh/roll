@@ -10,15 +10,15 @@ import { ErrorNote } from "./ui";
 import { Connecting, Offline as SharedOffline } from "../ui";
 
 const tabs = [
-  { label: "Overview", href: "/app/queues" },
-  { label: "Vhosts", href: "/app/queues/vhosts" },
-  { label: "Queues", href: "/app/queues/queues" },
-  { label: "Exchanges", href: "/app/queues/exchanges" },
-  { label: "Connections", href: "/app/queues/connections" },
-  { label: "Policies", href: "/app/queues/policies" },
-  { label: "Users", href: "/app/queues/users" },
-  { label: "Usage", href: "/app/queues/usage" },
-  { label: "Migrate", href: "/app/queues/migrate" },
+  { label: "Overview", href: "/dashboard/queues" },
+  { label: "Vhosts", href: "/dashboard/queues/vhosts" },
+  { label: "Queues", href: "/dashboard/queues/queues" },
+  { label: "Exchanges", href: "/dashboard/queues/exchanges" },
+  { label: "Connections", href: "/dashboard/queues/connections" },
+  { label: "Policies", href: "/dashboard/queues/policies" },
+  { label: "Users", href: "/dashboard/queues/users" },
+  { label: "Usage", href: "/dashboard/queues/usage" },
+  { label: "Migrate", href: "/dashboard/queues/migrate" },
 ];
 
 function Tabs() {
@@ -26,7 +26,7 @@ function Tabs() {
   return (
     <nav className="-mx-1 mt-5 flex gap-1 overflow-x-auto scroll-fade-x border-b border-line" aria-label="Queues sections">
       {tabs.map((t) => {
-        const active = t.href === "/app/queues" ? pathname === t.href : pathname.startsWith(t.href);
+        const active = t.href === "/dashboard/queues" ? pathname === t.href : pathname.startsWith(t.href);
         return (
           <Link
             key={t.href}

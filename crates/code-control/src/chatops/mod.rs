@@ -492,7 +492,7 @@ pub(crate) fn redirect_uri(code: &Code, platform: Platform) -> String {
 
 /// The dashboard's agents settings, where the install flow ends.
 pub(crate) fn settings_url(code: &Code, query: &str) -> String {
-    format!("{}/app/agents?settings=integrations&{query}", code.config.web_url.trim_end_matches('/'))
+    format!("{}/dashboard/agents?settings=integrations&{query}", code.config.web_url.trim_end_matches('/'))
 }
 
 // ── marks: side effects done once ──

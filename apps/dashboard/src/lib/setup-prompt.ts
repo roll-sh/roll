@@ -18,7 +18,7 @@ export interface SetupInput {
   api: string;
   /** The scoped token (`rlt_…`), in the clear: it's shown this once. */
   token: string;
-  /** The grant it is (`/app/access/tokens/<id>`). */
+  /** The grant it is (`/dashboard/access/tokens/<id>`). */
   grant: { id: string; name: string; expires_at: number | null; pending?: boolean };
   /** What it may do, in a sentence (its preset's description). */
   allows: string;
@@ -65,7 +65,7 @@ ${grant.pending ? "\nThe token waits for an admin's approval and is refused unti
 
 4. Check it, changing nothing. Run \`roll token whoami\`: it should say the credential is ROLL_TOKEN and what it may do. Then, if roll's tools are loaded in this session, read the \`using-roll\` skill the server offers (skill://roll/using-roll/SKILL.md) and call \`roll_find\` once, which only reads. If the tools aren't loaded yet, say that this agent needs a restart to see them and carry on with the CLI.
 
-What the token may do, as roll put it to me: "${allows}" An action that waits for approval is asked of me in roll: tell me it's waiting, and never look for another way around it. I can revoke the token at ${web}/app/access/tokens/${grant.id}.
+What the token may do, as roll put it to me: "${allows}" An action that waits for approval is asked of me in roll: tell me it's waiting, and never look for another way around it. I can revoke the token at ${web}/dashboard/access/tokens/${grant.id}.
 
 Then carry on with the task I gave you, if any. If I gave none, report in a few lines: the CLI (installed, signed in), the MCP server (added to the config, and whether its tools are loaded in this session, as two separate facts), and what you can now do in roll for me. roll's agents can also run on this computer (\`roll agent login\`, then \`roll agent up\`); that's a separate step with a code I approve, so only do it when I ask.`;
 }

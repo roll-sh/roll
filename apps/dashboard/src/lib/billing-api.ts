@@ -176,7 +176,7 @@ export type BillingOwner = { org: string } | "me";
 const base = (o: BillingOwner) => (o === "me" ? "/v1/billing/me" : `/v1/orgs/${encodeURIComponent(o.org)}/billing`);
 
 /** The page Checkout and the portal come back to. */
-export const billingPage = (o: BillingOwner) => (o === "me" ? "/app/settings/billing" : `/app/orgs/${encodeURIComponent(o.org)}/billing`);
+export const billingPage = (o: BillingOwner) => (o === "me" ? "/dashboard/settings/billing" : `/dashboard/orgs/${encodeURIComponent(o.org)}/billing`);
 
 export const billingApi = {
   /** Plans, their quotas and machines' list prices. */

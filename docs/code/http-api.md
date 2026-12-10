@@ -1655,7 +1655,7 @@ times in these shapes are **milliseconds** (`Millis`), unlike the rest of this A
 ```
 POST /v1/code/agents/login {name?, hostname?, os? /* what the machine says about itself, one line, ≤ 64 */}
        → DeviceLogin {device_code /* rld_… */, user_code /* "BCDF-GHJK" */,
-       verification_uri /* {web}/app/agents/connect?code=… */, interval: 5, expires_in: 900}
+       verification_uri /* {web}/dashboard/agents/connect?code=… */, interval: 5, expires_in: 900}
        No caller needed. 429 (Retry-After) while 20 logins from the client's address (an IPv6 address's
        /64; `X-Forwarded-For` only with trust_forwarded_for, as for event streams) are waiting; when
        10,000 are waiting in all, the oldest pending login of the address with the most goes to make
@@ -2103,7 +2103,7 @@ DELETE /v1/code/agents/{owner}/linear → 204 /* revokes roll's OAuth token, or 
 POST   /v1/code/agents/{owner}/linear/oauth {return_to?} → {url}
        Linear's authorize URL (scopes read,write,issues:create,comments:create,app:assignable,app:mentionable,
        actor=app, PKCE S256, a state good for 15 minutes and once). `return_to`: a dashboard path (default
-       /app). 400 not a path; 422 no OAuth app on the server, or no ROLL_SECRET_KEY.
+       /dashboard). 400 not a path; 422 no OAuth app on the server, or no ROLL_SECRET_KEY.
 GET    /v1/code/linear/oauth/callback?code&state[&error]  (no token: the state is the credential)
        → 303 to {web_url}{return_to}?linear=connected, or ?linear=error&reason=… (a used or expired state,
        Linear refused, the workspace is another owner's). Installs the "Linear agent" automation once.
@@ -2225,7 +2225,7 @@ its platform isn't configured, and 401 on a missing, wrong or stale signature (m
 minutes off).
 
 ```
-GET  /v1/code/chat/slack/oauth?code&state      → 303 to {web}/app/agents?owner=…&settings=integrations&integration=slack&connected=<team>
+GET  /v1/code/chat/slack/oauth?code&state      → 303 to {web}/dashboard/agents?owner=…&settings=integrations&integration=slack&connected=<team>
                                                   (or &error=expired | <why>, e.g. the workspace belongs to another owner)
 GET  /v1/code/chat/discord/oauth?code&state     → the same for Discord (the guild from the token exchange, not the query)
 POST /v1/code/chat/slack/events                 Events API: {challenge} for url_verification; else 200, recorded once per event_id
@@ -2357,7 +2357,7 @@ GET  /v1/code/github/setup?installation_id&setup_action&state   no caller: the A
                                  update with "Redirect on update"). 302 to {web}{return_to} of the trip it ends (POST …/me/install or the
                                  callback's): the one its state names, with this browser's cookie, else this browser's newest (an
                                  installation's own settings page drops the state); single-use. github=installed, or github=requested
-                                 (setup_action=request: an organisation's owners approve it). No trip: {web}/app/code?github=installed.
+                                 (setup_action=request: an organisation's owners approve it). No trip: {web}/dashboard/code?github=installed.
                                  Nothing is kept: the person's own token says what the App reaches.
 
 # A person's own GitHub authorization, per roll owner: the owner's own sign-in or token, or the

@@ -59,7 +59,7 @@ function useOwners() {
 }
 
 /**
- * `/app/agents/connect`: approve a device login (`roll agent login` opens this page with
+ * `/dashboard/agents/connect`: approve a device login (`roll agent login` opens this page with
  * `?code=`), or add a machine: the install steps, a code typed in by hand, or a token minted here.
  */
 export function ConnectAgents({ code }: { code?: string }) {
@@ -236,7 +236,7 @@ function AddMachine() {
           onSubmit={(e) => {
             e.preventDefault();
             const c = typed.trim().toUpperCase();
-            if (c) window.location.assign(`/app/agents/connect?code=${encodeURIComponent(c)}`);
+            if (c) window.location.assign(`/dashboard/agents/connect?code=${encodeURIComponent(c)}`);
           }}
         >
           <input value={typed} onChange={(e) => setTyped(e.target.value)} placeholder="ABCD-EFGH" aria-label="Code" className={`${input} flex-1 font-mono tracking-[0.1em] uppercase`} />

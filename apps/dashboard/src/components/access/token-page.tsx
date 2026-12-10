@@ -9,7 +9,7 @@ import { AccessShell, relative } from "./shell";
 import { usePoll } from "./use-access";
 
 /**
- * `/app/access/tokens/$id`: one token in one place, as GitHub's and Cloudflare's token pages:
+ * `/dashboard/access/tokens/$id`: one token in one place, as GitHub's and Cloudflare's token pages:
  * what it may do in words (resources by name), what it's allowed for a while, the approvals it
  * asked for, and its recent requests; edit, rotate and revoke at the top.
  */
@@ -31,7 +31,7 @@ function ClientChanged({ g, change, approvals }: { g: Grant; change: NonNullable
           {g.client?.name ?? "Its client"} says something other than what it said when you consented, so this connection is held: its tokens don&apos;t work until you approve the change or deny it (which revokes it).
         </p>
         <ClientDiff change={change} />
-        <Link href={`/app/access/approvals${waiting ? `?id=${waiting.id}` : ""}`} className={`${primary} mt-4 inline-flex`}>
+        <Link href={`/dashboard/access/approvals${waiting ? `?id=${waiting.id}` : ""}`} className={`${primary} mt-4 inline-flex`}>
           Review the change
         </Link>
       </div>
@@ -50,7 +50,7 @@ function Token({ id }: { id: string }) {
   return (
     <AccessShell tab="overview">
       <div className="space-y-6">
-        <Link href="/app/access" className="inline-flex min-h-6 items-center text-[12px] text-muted hover:text-fg">
+        <Link href="/dashboard/access" className="inline-flex min-h-6 items-center text-[12px] text-muted hover:text-fg">
           ← Tokens and connections
         </Link>
         {g && error && <ErrorNote error={`Couldn't refresh this token (${error}): what's below may be out of date.`} />}
@@ -221,7 +221,7 @@ function Temporary({
               {t.approval && (
                 <>
                   {" · "}
-                  <Link href={`/app/access/approvals?id=${encodeURIComponent(t.approval)}`} className="hover:text-fg hover:underline">
+                  <Link href={`/dashboard/access/approvals?id=${encodeURIComponent(t.approval)}`} className="hover:text-fg hover:underline">
                     approved here
                   </Link>
                 </>
@@ -326,7 +326,7 @@ function Approvals({ list }: { list: Approval[] }) {
             <span className="min-w-0 flex-1 truncate text-muted">
               <b className={`font-medium ${RISKY.includes(a.action) ? "text-danger" : "text-fg"}`}>{a.action}</b> {productName(a.product)} {a.resource ?? ""}
             </span>
-            <Link href={`/app/access/approvals?id=${encodeURIComponent(a.id)}`} className="shrink-0 text-accent hover:underline">
+            <Link href={`/dashboard/access/approvals?id=${encodeURIComponent(a.id)}`} className="shrink-0 text-accent hover:underline">
               {a.state === "pending" ? "Decide" : relative(a.decided_at ?? a.created_at)}
             </Link>
           </li>
@@ -370,7 +370,7 @@ function Requests({ id, events }: { id: string; events: AuditEvent[] | null }) {
             </li>
           ))}
           <li className="px-5 py-2 text-[12px]">
-            <Link href={`/app/access/audit?grant=${encodeURIComponent(id)}`} className="text-accent hover:underline">
+            <Link href={`/dashboard/access/audit?grant=${encodeURIComponent(id)}`} className="text-accent hover:underline">
               All of its requests
             </Link>
           </li>

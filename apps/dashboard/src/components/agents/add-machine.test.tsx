@@ -96,7 +96,7 @@ describe("AddMachinePaths", () => {
     await userEvent.click(screen.getByRole("button", { name: /^Rent for/ }));
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("This month's spend cap is reached. Raise the cap, or wait for next month.");
-    expect(within(alert).getByRole("link", { name: "Raise the cap" })).toHaveAttribute("href", "/app/orgs/org_acme/billing");
+    expect(within(alert).getByRole("link", { name: "Raise the cap" })).toHaveAttribute("href", "/dashboard/orgs/org_acme/billing");
     expect(h.client.data.machines.size).toBe(0);
   });
 });

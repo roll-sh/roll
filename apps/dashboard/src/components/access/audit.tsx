@@ -11,7 +11,7 @@ const PAGE = 100;
 type Named = { id: string; names: (string | null | undefined)[] };
 
 /**
- * `/app/access/audit`: every request a token made, every MCP tool call and every change a
+ * `/dashboard/access/audit`: every request a token made, every MCP tool call and every change a
  * signed-in person made, newest first, with the decision, the resource, and the arguments as
  * stored (secrets redacted). Tokens and people are picked by name (or id), and a day range.
  */

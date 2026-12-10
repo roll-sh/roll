@@ -1465,7 +1465,7 @@ mod preview_tests {
             resources: vec![PreviewResourceLink { kind: "postgres".into(), parent: "prj_a".into(), r#ref: Some("br_b".into()), data: None }],
             sleeping_usd_month: 0.0123,
             active_usd_hour: 0.0143,
-            dashboard_url: Some("https://roll.sh/app/projects/prj_x/previews".into()),
+            dashboard_url: Some("https://roll.sh/dashboard/projects/prj_x/previews".into()),
             github: PreviewGithub::default(),
             head: None,
             schema_changes: None,
@@ -1634,8 +1634,8 @@ mod preview_tests {
         assert_eq!(visual_status(&review("accepted", Some("ada"))), ("success", "Accepted by ada: differs from main by 8.0%".into()));
         assert_eq!(visual_status(&review("unchanged", None)).0, "success");
         assert_eq!(
-            review_line(&review("changed", None), Some("https://roll.sh/app/projects/prj_x/previews?preview=pv_1")).as_deref(),
-            Some("**Visual review:** its pages differ from `main` by 8.0%. [Review it in roll](https://roll.sh/app/projects/prj_x/previews?preview=pv_1)\n\n")
+            review_line(&review("changed", None), Some("https://roll.sh/dashboard/projects/prj_x/previews?preview=pv_1")).as_deref(),
+            Some("**Visual review:** its pages differ from `main` by 8.0%. [Review it in roll](https://roll.sh/dashboard/projects/prj_x/previews?preview=pv_1)\n\n")
         );
         assert_eq!(review_line(&review("accepted", Some("ada")), None).as_deref(), Some("Visual review: accepted by ada.\n\n"));
         assert_eq!(review_line(&review("unchanged", None), None), None);

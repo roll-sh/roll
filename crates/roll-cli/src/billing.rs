@@ -107,8 +107,8 @@ pub async fn billing(api: &Api, as_json: bool, b: Billing) -> anyhow::Result<()>
     };
     let web = std::env::var("ROLL_WEB_URL").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| api.base.clone());
     let page = match &b.org {
-        Some(org) => format!("{}/app/orgs/{org}/billing", web.trim_end_matches('/')),
-        None => format!("{}/app/settings/billing", web.trim_end_matches('/')),
+        Some(org) => format!("{}/dashboard/orgs/{org}/billing", web.trim_end_matches('/')),
+        None => format!("{}/dashboard/settings/billing", web.trim_end_matches('/')),
     };
     // Your own account is your signed-in session's: a token is pointed at the page.
     let mine = |e: anyhow::Error| if b.org.is_none() { e.context(format!("your own account's billing is read signed in ({page}); for an org's, pass --org")) } else { e };

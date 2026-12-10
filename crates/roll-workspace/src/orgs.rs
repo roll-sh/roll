@@ -1090,7 +1090,7 @@ impl Workspace {
 
     /// An org invite's link (the token in it), mailed to `to` when there's an address.
     fn mail_org_invite(&self, to: Option<&str>, org_name: &str, role: OrgRole, token: &str) -> String {
-        let url = format!("{}/app/invites?org_invite={token}", self.web_url.get().map_or("", String::as_str));
+        let url = format!("{}/dashboard/invites?org_invite={token}", self.web_url.get().map_or("", String::as_str));
         if let (Some(p), Some(to)) = (self.people.get(), to) {
             let text = format!("You're invited to the org {org_name} on roll as a {}. Sign in and accept it within 7 days:\n\n{url}\n", role.as_str());
             p.mail(to, &format!("You're invited to {org_name} on roll"), &text);
