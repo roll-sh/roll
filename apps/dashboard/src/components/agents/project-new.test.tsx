@@ -69,6 +69,21 @@ describe("adding a project (one dialog)", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   });
 
+  it("lists the person's roll projects first, each with its page, and clones the repo picked from one", async () => {
+    const projects = vi.fn(async () => [{ id: "prj_app", name: "Acme app", icon: null, repos: ["acme/web", "acme/roll"] }]);
+    const { h } = dialog({ services: { repos: vi.fn(async () => [...repos, { ...repos[1], name: "docs", full_name: "acme/docs" }]), projects } });
+    const list = within(sheet()).getByRole("list", { name: "Repos" });
+    await within(list).findByRole("button", { name: /^docs/ });
+    const app = within(list).getByRole("button", { name: /Acme app/ });
+    expect(within(list).getByRole("link", { name: "Open Acme app's page" })).toHaveAttribute("href", "/dashboard/projects/prj_app");
+    // A project's repos aren't listed again under the others.
+    expect(within(list).getByText("Other repos on roll")).toBeInTheDocument();
+    expect(within(list).queryAllByRole("button", { name: /^web/ })).toHaveLength(0);
+    await userEvent.click(app);
+    await userEvent.click(within(list).getByRole("button", { name: /^web/ }));
+    await waitFor(() => expect(h.command).toHaveBeenCalledWith("mch_1", expect.any(String), { type: "project.add", path: "", clone: { owner: "acme", repo: "web" } }));
+  });
+
   it("clones one of the owner's repos with its steps shown, retrying with the same command id", async () => {
     let attempts = 0;
     const { h } = dialog({
