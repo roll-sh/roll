@@ -107,9 +107,9 @@ struct Args {
     merge_threads: Option<usize>,
     /// Serve this many clusters, `t1`…`tN`, each with the Basic user and password `t<i>` and a
     /// payer of its own, under rolld's node limits: `2 × cores` requests running node-wide (writes
-    /// on a quarter of them), each cluster's `write` pool running all but one of those, and its
-    /// pools sized as for one processor. 0: one cluster
-    /// (`--cluster`), no authentication, no node-wide cap.
+    /// on a quarter of them, two at least), each cluster's `write` pool running all but one of
+    /// those, and its pools sized as for one processor. 0: one cluster (`--cluster`), no
+    /// authentication, no node-wide cap.
     #[arg(long, default_value_t = 0)]
     tenants: usize,
     /// Append the node's merge budget, running slots and each cluster's metered CPU as a JSON

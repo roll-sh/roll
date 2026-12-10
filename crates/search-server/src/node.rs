@@ -130,7 +130,8 @@ pub struct NodeConfig {
     pub host_metrics: bool,
     /// Requests running at once on the node, granted fairly across clusters (0: twice the
     /// cores; `usize::MAX`: no node-wide cap). Writes hold at most a quarter of them (`cores / 2`
-    /// of `2 × cores`, rounded down, at least one; with one slot, nothing is set apart): a write
+    /// of `2 × cores`, rounded down), but two where half the slots allow it (a 2-vCPU node keeps
+    /// 2 of its 4, as before; with one slot, nothing is set apart): a write
     /// keeps more than one hardware thread busy (its own, its preparation on the shared pool, the
     /// refreshes and merges it causes), so that many fill the node's CPU. Searches and every other
     /// request may use any free slot: searches never wait behind writes, and writes can't take
@@ -489,9 +490,9 @@ pub struct Node {
     transitions: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     fair: Option<Arc<FairScheduler>>,
     /// Writes' share of `fair` (`_bulk`, index, update, delete: Elasticsearch's `write` pool):
-    /// a quarter of its slots. A write takes one of these before its running slot, so writes
-    /// never hold more than a quarter of the node's slots and a search always finds the rest
-    /// ([`NodeConfig::max_running`]). Granted round-robin by cluster, so one cluster alone may
+    /// a quarter of its slots, at least two where half allow it. A write takes one of these
+    /// before its running slot, so writes never hold more than half the node's slots and a
+    /// search always finds the rest ([`NodeConfig::max_running`]). Granted round-robin by cluster, so one cluster alone may
     /// hold all but one of them and several writing share them evenly.
     fair_write: Option<Arc<FairScheduler>>,
     leases: OnceLock<Arc<dyn Leases>>,
@@ -1348,8 +1349,10 @@ impl Node {
             catalog,
             stores,
             fair: (running != usize::MAX).then(|| FairScheduler::new(running)),
-            // One slot can't be split: then writes and searches share it.
-            fair_write: (running != usize::MAX && running >= 2).then(|| FairScheduler::new((running / 4).max(1))),
+            // One slot can't be split: then writes and searches share it. Two at least where half
+            // the slots allow it, so one cluster's writes always leave another a slot (a 2-vCPU
+            // node: 4 running, 2 for writes, as before writes were work-conserving).
+            fair_write: (running != usize::MAX && running >= 2).then(|| FairScheduler::new((running / 4).max(2).min(running / 2))),
             cfg,
             hooks,
             clusters: parking_lot::RwLock::new(HashMap::new()),

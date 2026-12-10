@@ -1,7 +1,8 @@
 //! A noisy tenant can't starve a quiet one: requests run in node-wide slots granted
 //! round-robin across clusters, and each tenant's own budgets (in flight, rate, bytes) turn its
-//! excess away with 429. Writes hold at most a quarter of the slots, so searches never queue
-//! behind the node's bulk work, and one tenant alone may hold all of those but one.
+//! excess away with 429. Writes hold at most a quarter of the slots (two of four on a small
+//! node), so searches never queue behind the node's bulk work, and one tenant alone may hold all
+//! of those but one.
 
 // Spawned tasks hold the node's request futures, which hold reqwest's HTTP/2 client state (h2,
 // on in builds with crates that enable it); their `Send` proof nests past the default 128.

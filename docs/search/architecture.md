@@ -115,7 +115,8 @@ server.
    Searches stay ahead of bulk work on a busy node the way Elasticsearch's separate `search` and
    `write` pools keep them apart: `_bulk` runs off the reactor's workers (as searches do), and
    writes hold at most a quarter of the node's running slots (`NodeConfig::max_running`,
-   `2 × cores` in all, so `cores / 2` writes at once). A write takes one of the writes' slots
+   `2 × cores` in all, so `cores / 2` writes at once; two at least where half the slots allow
+   it, so a 2-vCPU node keeps 2 of its 4). A write takes one of the writes' slots
    before its running slot; searches and everything else may use any free slot. So a node indexing as fast as its clients send
    neither stalls a search's request nor makes it wait for writes' turns, and writes can't take
    the whole node (docs/benchmarks/search.md, "Searches ahead of bulk").
@@ -125,7 +126,8 @@ server.
    Elasticsearch gives one processor (`write`: 1, queue 10,000), so `_cat/thread_pool` and
    `_nodes` show nothing of the host. Its `write` pool runs more than that: all but one of the
    writes' share of the node's slots (`ClusterConfig::write_processors`, `cores / 2 - 1`, at
-   least one), so writes are work-conserving. A cluster alone indexes on the node's idle CPU;
+   least one), so writes are work-conserving. A cluster alone indexes on the node's idle CPU
+   (from 6 cores up: on the fleet's 2-vCPU nodes the share is 2 and a cluster runs 1, as before);
    when several write, the writes' `FairScheduler` hands the share out round-robin by cluster,
    so each gets an even part; and the last slot is never one cluster's, so one tenant's writes
    that wait (on its own inference endpoint, up to 120 s) can't hold another tenant's write. The
