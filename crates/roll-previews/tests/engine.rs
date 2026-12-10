@@ -4073,7 +4073,9 @@ async fn a_project_at_its_flow_limits_gets_every_checkpoint_taken() {
     assert!(runs.iter().all(|(svc, names)| svc.starts_with(&format!("{web}@flows")) && names.len() * MAX_CHECKPOINTS <= RUN_PAGES), "{runs:?}");
     let peak = e.apps.flows_peak.load(Ordering::SeqCst);
     assert!((2..=MAX_FLOW_RUNS).contains(&peak), "side by side, {MAX_FLOW_RUNS} at most: {peak}");
-    assert!(!e.pg.branches.lock().iter().any(|b| b.split('~').nth(1).is_some_and(|n| n.contains("-f"))), "every run's copies are gone: {:?}", e.pg.branches.lock());
+    // A flows' run's copy is `<branch>-f` or `<branch>-f<n>` (a preview's own id may hold "-f").
+    let flows_copy = |b: &str| b.rsplit_once("-f").is_some_and(|(_, n)| n.chars().all(|c| c.is_ascii_digit()));
+    assert!(!e.pg.branches.lock().iter().any(|b| flows_copy(b)), "every run's copies are gone: {:?}", e.pg.branches.lock());
     let mut got = taken(&chg().id);
     got.sort();
     let mut want = every.clone();
