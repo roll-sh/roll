@@ -1749,10 +1749,12 @@ impl Access {
         });
     }
 
-    /// One row of the audit log for a message to stdio upstream `upstream` that roll didn't send,
-    /// because what's live in its service (`deployment`) isn't a deployment roll's gateway made
-    /// (source `gateway`, route `mcp.stdio.replaced`).
-    pub fn stdio_replaced(&self, upstream: &str, service: &str, deployment: &str) {
+    /// One row of the audit log for a stdio upstream's deployment (source `gateway`): `replaced`,
+    /// a message roll didn't send because what's live in its service (`deployment`) isn't a
+    /// deployment roll's gateway made; `redeployed`, the gateway deploying again on its own an
+    /// upstream registered before it kept its deployment (route `mcp.stdio.<what>`).
+    pub fn stdio_event(&self, what: &str, upstream: &str, service: &str, deployment: Option<&str>) {
+        let (decision, status) = if what == "replaced" { ("refused", 502) } else { (what, 202) };
         self.store.audit(&crate::store::AuditEvent {
             id: new_id("aud"),
             at: code_sql::now_ms(),
@@ -1761,13 +1763,13 @@ impl Access {
             source: "gateway".into(),
             tool: None,
             method: "-".into(),
-            route: "mcp.stdio.replaced".into(),
+            route: format!("mcp.stdio.{what}"),
             product: Some("mcp".into()),
             action: None,
             resource: Some(upstream.to_string()),
-            decision: "refused".into(),
+            decision: decision.into(),
             approval: None,
-            status: 502,
+            status,
             args: Some(serde_json::json!({ "service": service, "deployment": deployment })),
             ip: None,
             duration_ms: 0,

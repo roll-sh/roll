@@ -2165,16 +2165,38 @@ async fn a_stdio_servers_service_changes_only_through_the_gateway() {
     assert_eq!(fake.mcp_bearers.lock().len(), sent, "nothing was sent to it");
     let (_, view, _) = d.person("usr_ada", Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
     assert_eq!(view["tools"][0]["state"], "held", "{view}");
-    let mut audited = false;
-    for _ in 0..100 {
-        let log = d.http(OPERATOR, Method::GET, "/v1/access/audit?source=gateway", None).await.1;
-        audited = log.as_array().is_some_and(|l| l.iter().any(|e| e["route"] == "mcp.stdio.replaced" && e["resource"] == id.as_str()));
-        if audited {
+    let audited = async |route: &str| {
+        for _ in 0..100 {
+            let log = d.http(OPERATOR, Method::GET, "/v1/access/audit?source=gateway", None).await.1;
+            if log.as_array().is_some_and(|l| l.iter().any(|e| e["route"] == route && e["resource"] == id.as_str())) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        false
+    };
+    assert!(audited("mcp.stdio.replaced").await, "the refusal is in the audit log");
+
+    // One registered before the gateway kept its deployment: deployed again from what it runs,
+    // never trusting what's live there (here, the one put back past it), and sent nothing until
+    // that's live.
+    let kept = d.access.upstream(&id).unwrap().unwrap();
+    let mut legacy = kept.stdio.clone().unwrap();
+    legacy.as_object_mut().unwrap().remove("deployed");
+    d.access.set_upstream_stdio(&id, &kept.url, &legacy).unwrap();
+    let (s, out, _) = echo().await;
+    assert!(s == StatusCode::BAD_GATEWAY && out["error"].as_str().unwrap_or_default().contains("redeploying"), "{s}: {out}");
+    assert_eq!(fake.mcp_bearers.lock().len(), sent, "nothing was sent to it");
+    let mut works = false;
+    for _ in 0..500 {
+        if echo().await.0 == StatusCode::OK {
+            works = true;
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert!(audited, "the refusal is in the audit log");
+    assert!(works, "it works again once its new deployment is live");
+    assert!(audited("mcp.stdio.redeployed").await, "the redeploy is in the audit log");
 }
 
 /// What a stdio server can't be: the deployment's, a person's own sign-in, unpinned, a URL, or

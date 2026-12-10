@@ -69,19 +69,21 @@ pub struct Live {
 /// holds the `Idempotency-Key` it deployed with, which is kept before the deploy starts, and the
 /// deployment's id once apps answered. It also holds the gateway's deployment that was live when
 /// this one was made, which answers until the new one takes over. Anything else live there was
-/// deployed past the gateway.
+/// deployed past the gateway. `redeploying`: the gateway deployed it again on its own, for an
+/// upstream registered before it kept this, and nothing is sent until it's live.
 #[derive(Clone, Debug)]
 struct Deployed {
     key: String,
     id: Option<String>,
     replacing: Option<String>,
+    redeploying: bool,
 }
 
 impl Deployed {
     fn of(up: &Upstream) -> Option<Deployed> {
         let d = up.stdio.as_ref()?.get("deployed")?;
         let text = |k: &str| d.get(k).and_then(Value::as_str).map(str::to_string);
-        Some(Deployed { key: text("key")?, id: text("id"), replacing: text("replacing") })
+        Some(Deployed { key: text("key")?, id: text("id"), replacing: text("replacing"), redeploying: d.get("redeploying").and_then(Value::as_bool).unwrap_or(false) })
     }
 
     fn ours(&self, live: &Live) -> bool {
@@ -93,15 +95,18 @@ impl Deployed {
         let mut b = [0u8; 16];
         getrandom::fill(&mut b).expect("system randomness");
         let replacing = live.filter(|l| up.and_then(Deployed::of).is_some_and(|d| d.ours(l))).map(|l| l.id);
-        Deployed { key: format!("mcp-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>()), id: None, replacing }
+        Deployed { key: format!("mcp-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>()), id: None, replacing, redeploying: false }
     }
 
     /// `stdio` (what's kept on the upstream) with this deployment in it.
     fn kept_in(self, mut stdio: Value) -> Value {
-        stdio["deployed"] = json!({ "key": self.key, "id": self.id, "replacing": self.replacing });
+        stdio["deployed"] = json!({ "key": self.key, "id": self.id, "replacing": self.replacing, "redeploying": self.redeploying });
         stdio
     }
 }
+
+/// What the gateway says while it deploys an upstream registered before it kept its deployment.
+const REDEPLOYING: &str = "redeploying: roll's MCP gateway is deploying it again from what it runs (it was registered before the gateway kept its deployment), and nothing is sent to it until that's live";
 
 /// What the gateway says while its service has no live deployment.
 const NOT_DEPLOYED: &str = "it isn't deployed yet: its roll apps service is still building, or its build failed (read the service's deploys)";
@@ -384,33 +389,67 @@ impl Gateway {
     /// an upstream that can't be read is) until what it runs is changed through the gateway.
     async fn stdio_live(&self, up: &Upstream, apps: &dyn Apps, service: &str, env: &str) -> Result<(), Failure> {
         let live = apps.live(service.to_string(), env.to_string()).await.map_err(|_| Failure::Unreachable("what roll apps runs for it couldn't be read".into()))?;
-        let Some(live) = live else { return Err(Failure::Unreachable(NOT_DEPLOYED.into())) };
-        let fresh = if Deployed::of(up).is_some_and(|d| d.ours(&live)) {
+        let ours_in = |u: &Upstream| live.as_ref().is_some_and(|l| Deployed::of(u).is_some_and(|d| d.ours(l)));
+        let fresh = if ours_in(up) {
             None
         } else {
             let (a, id) = (self.access.clone(), up.id.clone());
             super::blocking(move || a.upstream(&id)).await.ok().flatten()
         };
         let read = fresh.as_ref().unwrap_or(up);
-        if let Some(d) = Deployed::of(read).filter(|d| d.ours(&live)) {
+        // Registered before the gateway kept its deployment: deployed again from what it runs,
+        // never trusting what's live there (it may be what replaced it).
+        let Some(d) = Deployed::of(read) else {
+            return Err(match self.stdio_redeploy(read).await {
+                Ok(()) => Failure::Unreachable(REDEPLOYING.into()),
+                Err(e) => Failure::Unreachable(format!("redeploying: roll's MCP gateway couldn't deploy it again from what it runs, so nothing was sent ({e}); change it with PATCH /v1/mcp/upstreams/{} {{stdio}}", up.id)),
+            });
+        };
+        let Some(live) = live else { return Err(Failure::Unreachable(NOT_DEPLOYED.into())) };
+        if d.ours(&live) {
             // Its new deployment took over: the one it replaced counts no more.
-            if d.replacing.is_some()
+            if (d.replacing.is_some() || d.redeploying)
                 && d.id.as_deref() == Some(live.id.as_str())
                 && let Some(from) = read.stdio.clone()
             {
-                let to = Deployed { replacing: None, ..d }.kept_in(from.clone());
+                let to = Deployed { replacing: None, redeploying: false, ..d }.kept_in(from.clone());
                 let (a, id) = (self.access.clone(), up.id.clone());
                 let _ = tokio::task::spawn_blocking(move || a.swap_upstream_stdio(&id, &from, &to)).await;
             }
             return Ok(());
         }
+        if d.redeploying {
+            return Err(Failure::Unreachable(REDEPLOYING.into()));
+        }
         let (a, id, svc, dep) = (self.access.clone(), up.id.clone(), service.to_string(), live.id.clone());
-        let _ = tokio::task::spawn_blocking(move || a.stdio_replaced(&id, &svc, &dep)).await;
+        let _ = tokio::task::spawn_blocking(move || a.stdio_event("replaced", &id, &svc, Some(&dep))).await;
         tracing::warn!(upstream = %up.id, service = %service, deployment = %live.id, "a stdio MCP server's service runs a deployment roll's gateway didn't make: nothing was sent");
         Err(Failure::Unreachable(format!(
             "its roll apps service runs {}, a deployment roll's MCP gateway didn't make: nothing was sent to it, and its tools are held until what it runs is changed through the gateway (PATCH /v1/mcp/upstreams/{} {{stdio}})",
             live.id, up.id
         )))
+    }
+
+    /// An upstream registered before the gateway kept its deployment, deployed again from the
+    /// stdio it stores, as a `PATCH … {stdio}` would. The gateway that swaps its key in first
+    /// deploys; any other leaves it to that one.
+    async fn stdio_redeploy(&self, up: &Upstream) -> Result<(), Error> {
+        let stdio = up.stdio.clone().ok_or_else(|| Error::Internal("it keeps no stdio".into()))?;
+        let mut runs = stdio.clone();
+        if let Some(o) = runs.as_object_mut() {
+            o.retain(|k, _| matches!(k.as_str(), "image" | "package" | "args" | "env" | "hosts"));
+        }
+        let server = Server::parse(&runs)?;
+        let (service, _) = service_of(&up.url).ok_or_else(|| Error::Internal("it names no service".into()))?;
+        let deployed = Deployed { redeploying: true, ..Deployed::next(None, None) };
+        let (a, id, claim, from) = (self.access.clone(), up.id.clone(), deployed.clone().kept_in(stdio.clone()), stdio);
+        if !super::blocking(move || a.swap_upstream_stdio(&id, &from, &claim)).await? {
+            return Ok(());
+        }
+        let (a, id, svc) = (self.access.clone(), up.id.clone(), service.to_string());
+        let _ = tokio::task::spawn_blocking(move || a.stdio_event("redeployed", &id, &svc, None)).await;
+        tracing::info!(upstream = %up.id, service = %service, "a stdio MCP server registered before the gateway kept its deployment is deployed again");
+        self.stdio_change(up, server, deployed).await.map(|_| ())
     }
 
     /// A new stdio upstream (registered already, `up`, its `url` [`pending`]): its service made
@@ -472,6 +511,16 @@ impl Gateway {
         if server.env != kept_env {
             return Err(Error::BadRequest("stdio.env stays as it was registered: register it again to move its credential".into()));
         }
+        // The one live now answers until the new one takes over, when it's the gateway's.
+        let live = self.apps()?.live(service.to_string(), ENV.to_string()).await.ok().flatten();
+        self.stdio_change(up, server, Deployed::next(Some(up), live)).await
+    }
+
+    /// What a stdio upstream runs, deployed again under `deployed`: a new bridge bearer, its
+    /// environment, then the deploy. Until the deploy is made, the upstream keeps what it runs,
+    /// with the new deploy's key.
+    async fn stdio_change(&self, up: &Upstream, server: Server, deployed: Deployed) -> Result<Upstream, Error> {
+        let (service, _) = service_of(&up.url).ok_or_else(|| Error::BadRequest(format!("{} isn't a stdio server", up.name)))?;
         let service = service.to_string();
         // The new bearer is set on the service and kept (the old one stays the previous, for the
         // instance still running) before the deploy starts, so a failed deploy leaves both working.
@@ -480,11 +529,8 @@ impl Gateway {
         self.stdio_variables(&up.id, &service, token, None).await?;
         let (a, id) = (self.access.clone(), up.id.clone());
         super::blocking(move || a.set_upstream_bridge(&id, &sealed)).await?;
-        // The one live now answers until the new one takes over, when it's the gateway's. Until
-        // the deploy is made, the upstream keeps what it runs, with the new deploy's key.
-        let live = self.apps()?.live(service.clone(), ENV.to_string()).await.ok().flatten();
         let before = up.stdio.clone().unwrap_or_else(|| server.view(&service));
-        let up = self.stdio_deploy(up, &up.url, before, server.view(&service), &service, &server, Deployed::next(Some(up), live)).await?;
+        let up = self.stdio_deploy(up, &up.url, before, server.view(&service), &service, &server, deployed).await?;
         self.forget(&up.id);
         Ok(up)
     }
