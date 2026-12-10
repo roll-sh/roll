@@ -289,8 +289,7 @@ async fn post_merge_opens_one_broken_main_item_and_closes_it_on_green() {
 /// roll CI's verdict on a landed head, which roll apps' `wait_for_ci` deploys on
 /// (docs/apps/README.md, "Wait for CI"): pending until its post-merge run decides it, then failed
 /// or passed. Asked by the head's git commit, as roll apps asks. A landing whose run a newer one
-/// replaced (it landed while a run was going) is decided by the checked head that contains it:
-/// held while that one fails, passed once a later head passes.
+/// replaced (it landed while a run was going) is decided by the checked head that contains it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_landed_heads_post_merge_verdict_is_what_a_deploy_waits_on() {
     use code_control::ci::Landed;
@@ -323,25 +322,21 @@ async fn a_landed_heads_post_merge_verdict_is_what_a_deploy_waits_on() {
     assert_eq!(verdict(&a).await, Landed::Passed);
 
     // Three landings while a run goes: the second replaces the first in the run's queue, so the
-    // first never gets a run of its own.
+    // first never gets a run of its own, and the head checked after it, which contains it,
+    // decides it. (Had that head failed, the bisect back to the last green head would run it.)
+    let planned = *a.runner.plans.lock();
     a.land(json!({ "delay": { "content": "1500" }, "n": { "content": "3" } })).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    a.land(json!({ "status": { "content": "pass" }, "delay": { "content": "0" }, "n": { "content": "4" } })).await;
+    until("the slow run to start", 10, || (*a.runner.plans.lock() > planned).then_some(())).await;
+    a.land(json!({ "delay": { "content": "0" }, "n": { "content": "4" } })).await;
     let skipped = head(&a);
-    a.land(json!({ "status": { "content": "fail" }, "n": { "content": "5" } })).await;
+    a.land(json!({ "n": { "content": "5" } })).await;
     let deadline = Instant::now() + Duration::from_secs(10);
     while of(&a, skipped.clone()).await == Landed::Pending {
         assert!(Instant::now() < deadline, "the covering head's verdict");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(!a.main_runs().contains(&"4".to_string()), "the replaced landing had no run of its own");
-    assert!(matches!(of(&a, skipped.clone()).await, Landed::Held(why) if why.contains("failed test")));
-    a.land(json!({ "status": { "content": "pass" }, "n": { "content": "6" } })).await;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while of(&a, skipped.clone()).await != Landed::Passed {
-        assert!(Instant::now() < deadline, "a later head's pass decides it");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    assert_eq!(of(&a, skipped.clone()).await, Landed::Passed);
+    assert!(!a.main_runs().contains(&"4".to_string()), "decided with no run of its own: {:?}", a.main_runs());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
