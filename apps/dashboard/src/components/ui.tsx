@@ -231,6 +231,20 @@ export function StaleNote({ onRetry }: { onRetry: () => void }) {
   );
 }
 
+/** A product's answer to a signed-in person who isn't roll's admin (403, `operator_only`). */
+export const adminsOnly = (e: unknown) => (e as { status?: unknown } | null)?.status === 403;
+
+/** In a product page's place for a person its product refuses: what's true, never "can't reach". */
+export function AdminsOnly({ what }: { what: string }) {
+  return (
+    <EmptyPanel>
+      <HorizonMark state="sleep" size={40} />
+      <h2 className="text-[15px] font-medium">Only roll&apos;s admins use {what} for now</h2>
+      <p className="max-w-md text-[13px] text-muted">Your account can use roll code, agents, projects, secrets, previews and search. What a project holds here stays on its canvas: ask an admin for what needs changing.</p>
+    </EmptyPanel>
+  );
+}
+
 /** Stat tiles in a hairline grid. Numbers are Geist Mono. */
 /** A figure that's a word ("scaled to zero", "active"), not a number or an id: set in the UI face. */
 const isWord = (v: ReactNode) => typeof v === "string" && /\p{L}{3}/u.test(v) && !/\d/.test(v);
