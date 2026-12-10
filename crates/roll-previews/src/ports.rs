@@ -1097,6 +1097,16 @@ pub trait Sealer: Send + Sync {
     fn seal(&self, aad: &str, plain: &str) -> String;
     /// `None`: not one this key sealed for `aad`.
     fn open(&self, aad: &str, sealed: &str) -> Option<String>;
+    /// Bytes (a replay's picture or font) sealed as [`Sealer::seal`] seals text: rolld's seals
+    /// them as they are, so they aren't base64 twice over.
+    fn seal_bytes(&self, aad: &str, plain: &[u8]) -> String {
+        use base64::Engine as _;
+        self.seal(aad, &base64::engine::general_purpose::STANDARD.encode(plain))
+    }
+    fn open_bytes(&self, aad: &str, sealed: &str) -> Option<Vec<u8>> {
+        use base64::Engine as _;
+        self.open(aad, sealed).and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+    }
 }
 
 /// What reads an OpenTelemetry export request (OTLP/HTTP: protobuf or JSON, gzip or not) into
@@ -1111,7 +1121,7 @@ pub trait SpanReader: Send + Sync {
 pub type Laptop = hyper::client::conn::http2::SendRequest<axum::body::Body>;
 
 /// A page of a preview's service as roll read it (`GET …/fetch`): its status, the headers worth
-/// seeing, and its body up to [`FETCH_MAX`] bytes.
+/// seeing, and its body up to [`FETCH_MAX`] bytes (or what its reader asked for).
 pub struct Fetched {
     pub status: u16,
     pub headers: Vec<(String, String)>,
@@ -1448,10 +1458,12 @@ pub trait Apps: Send + Sync {
     async fn try_page(&self, _preview: &str, _service: &str, _path: &str, _steps: &[crate::settings::Step], _login: Option<&crate::ports::Login>) -> anyhow::Result<Option<Tried>> {
         Ok(None)
     }
-    /// `path` of the service, read through roll's own way in, `GET` or `HEAD`: the runtime's own
-    /// proxy past its gate; a roll apps service through roll apps' proxy at its `url`, with the
-    /// preview's link token (`access`) as a visitor's cookie. `None` where this backend can't.
-    async fn fetch(&self, _preview: &str, _service: &str, _url: &str, _access: Option<&str>, _path: &str, _head: bool) -> anyhow::Result<Option<Fetched>> {
+    /// `path` of the service, read through roll's own way in, `GET` or `HEAD`, its body up to
+    /// `most` bytes ([`FETCH_MAX`] for a page): the runtime's own proxy past its gate; a roll
+    /// apps service through roll apps' proxy at its `url`, with the preview's link token
+    /// (`access`) as a visitor's cookie. `None` where this backend can't.
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch(&self, _preview: &str, _service: &str, _url: &str, _access: Option<&str>, _path: &str, _head: bool, _most: usize) -> anyhow::Result<Option<Fetched>> {
         Ok(None)
     }
     /// A request sent to the service as [`Self::fetch`] reads it (one replayed on a copy of the

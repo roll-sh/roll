@@ -2,7 +2,7 @@ import { ArrowUpRight, ExternalLink, Smartphone } from "lucide-react";
 import { useState } from "react";
 import type { PreviewEnvironment } from "@/lib/code-api";
 import type { PreviewKind } from "@/lib/previews-api";
-import { ApiBreaking, Endpoints, PhoneCode, PREVIEW_KIND_ICON, TextAgainst } from "../workspace/preview-sheet";
+import { ApiBreaking, Endpoints, PhoneCode, PREVIEW_KIND_ICON, TextAgainst } from "../workspace/preview-parts";
 import { FlowResults } from "../workspace/preview-flows";
 import { host, money, STATE_LABEL, StateDot } from "../workspace/previews-common";
 import { a11yWords, previewsApi, thanMain } from "@/lib/previews-api";

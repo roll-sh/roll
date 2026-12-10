@@ -507,6 +507,38 @@ CREATE TABLE IF NOT EXISTS sessions (
     PRIMARY KEY (preview_id, id)
 );
 CREATE INDEX IF NOT EXISTS sessions_project ON sessions (project_id, at);
+-- A replay's pictures and fonts (docs/previews.md, Its pictures and fonts, from roll): what the
+-- preview's service answered for the ones a kept recording lists, read when it was kept, once a
+-- preview whatever how many recordings show it. `digest`: HMAC-SHA-256 of its bytes under the
+-- preview's key (`replay_asset_keys`), so the digest says nothing of a picture to whoever reads
+-- only this database. `kind`: its type, as its bytes are. `size` its bytes, `stored` its sealed
+-- bytes (what's counted). Sealed with the deployment key, bound to (preview, digest). Gone in
+-- the write that drops the last recording using it (`replay_asset_uses`), and with the preview.
+CREATE TABLE IF NOT EXISTS replay_assets (
+    preview_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    stored INTEGER NOT NULL,
+    sealed TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (preview_id, digest)
+);
+-- Which recording shows which: `rec` a note's recording's token (`rrc_…`) or a kept session's id
+-- (`pvs_…`), `slot` its place in the recording's lists (`p3`: `pictures[3]`, `f0`: `fonts[0]`).
+CREATE TABLE IF NOT EXISTS replay_asset_uses (
+    preview_id TEXT NOT NULL,
+    rec TEXT NOT NULL,
+    slot TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    PRIMARY KEY (preview_id, rec, slot)
+);
+CREATE INDEX IF NOT EXISTS replay_asset_uses_digest ON replay_asset_uses (preview_id, digest);
+-- A preview's key for its replay assets' digests (32 random bytes, base64), sealed.
+CREATE TABLE IF NOT EXISTS replay_asset_keys (
+    preview_id TEXT NOT NULL PRIMARY KEY,
+    sealed TEXT NOT NULL
+);
 -- A note or a reply on a preview of no change (a branch's, main's, a Git URL service's): the
 -- preview's own, in the shape of a change's comment review (`notes::thread` reads both), gone with
 -- the preview. `outside`: a share link's guest's, or a fork's preview's page's words.
@@ -1189,6 +1221,17 @@ pub struct KeptSession {
     pub service: String,
 }
 
+/// A note's recording, opened ([`Store::note_recording`]).
+pub struct KeptNoteRecording {
+    pub json: String,
+    /// The service whose page sent it.
+    pub service: String,
+    /// Whose it is: `team`, or `share:<id>`.
+    pub owner: String,
+    /// Its row's token: what its replay assets are kept under.
+    pub token: String,
+}
+
 /// What a note's recording is sealed to: its preview and its row.
 fn recording_aad(preview: &str, token: &str) -> String {
     format!("preview-note-recording:{preview}:{token}")
@@ -1216,6 +1259,66 @@ fn flow_value_aad(project: &str, flow: &str, step: usize, sel: &str) -> String {
 
 fn session_aad(preview: &str, id: &str) -> String {
     format!("preview-session:{preview}:{id}")
+}
+
+fn replay_asset_aad(preview: &str, digest: &str) -> String {
+    format!("preview-replay-asset:{preview}:{digest}")
+}
+
+fn replay_asset_key_aad(preview: &str) -> String {
+    format!("preview-replay-asset-key:{preview}")
+}
+
+/// What keeping one of a recording's pictures or fonts came to ([`Store::keep_replay_asset`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum AssetKept {
+    /// Kept, new to the preview: its sealed bytes are counted.
+    New,
+    /// The preview had it already (another recording, or another place in this one): counted once.
+    Shared,
+    /// Past the project's [`crate::recording::PROJECT_SESSION_BYTES`] (a kept session's): not kept.
+    Over,
+    /// No such recording (gone since), or nothing is kept sealed here.
+    Gone,
+}
+
+/// The previews whose replay assets a write's deletions may leave unused: one preview, or a
+/// project's.
+enum Pruned<'a> {
+    Preview(&'a str),
+    Project(&'a str),
+}
+
+/// Every replay asset no recording uses any more, gone, with the uses of recordings that are:
+/// run in each write that deletes recordings, so an asset goes with the last one that shows it.
+fn prune_replay_assets(c: &Conn<'_>, of: Pruned<'_>) -> code_sql::Result<()> {
+    let (which, arg) = match of {
+        Pruned::Preview(p) => ("preview_id = ?1", p),
+        Pruned::Project(p) => ("preview_id IN (SELECT id FROM previews WHERE project_id = ?1)", p),
+    };
+    c.execute(
+        &format!(
+            "DELETE FROM replay_asset_uses WHERE {which} \
+             AND NOT EXISTS (SELECT 1 FROM note_recordings r WHERE r.preview_id = replay_asset_uses.preview_id AND r.token = replay_asset_uses.rec) \
+             AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.preview_id = replay_asset_uses.preview_id AND s.id = replay_asset_uses.rec)"
+        ),
+        [arg],
+    )?;
+    c.execute(&format!("DELETE FROM replay_assets WHERE {which} AND NOT EXISTS (SELECT 1 FROM replay_asset_uses u WHERE u.preview_id = replay_assets.preview_id AND u.digest = replay_assets.digest)"), [arg])?;
+    Ok(())
+}
+
+/// A project's kept sessions' sealed bytes, with those of the replay assets its sessions show,
+/// each once: what [`crate::recording::PROJECT_SESSION_BYTES`] bounds.
+fn project_session_bytes(c: &Conn<'_>, project: &str) -> code_sql::Result<i64> {
+    let sessions: i64 = c.query_row("SELECT COALESCE(SUM(stored), 0) FROM sessions WHERE project_id = ?", [project], |r| r.get(0))?;
+    let assets: i64 = c.query_row(
+        "SELECT COALESCE(SUM(a.stored), 0) FROM replay_assets a WHERE EXISTS (SELECT 1 FROM replay_asset_uses u JOIN sessions s ON s.preview_id = u.preview_id AND s.id = u.rec \
+         WHERE u.preview_id = a.preview_id AND u.digest = a.digest AND s.project_id = ?1)",
+        [project],
+        |r| r.get(0),
+    )?;
+    Ok(sessions + assets)
 }
 
 fn session_log_aad(preview: &str, id: &str) -> String {
@@ -1942,6 +2045,7 @@ impl Store {
             } else if s.sessions.days < before.sessions.days {
                 c.execute("DELETE FROM sessions WHERE project_id = ? AND at <= ?", params![project, now - days_ms(s.sessions.days)])?;
             }
+            prune_replay_assets(c, Pruned::Project(project))?;
             // A change of who may open its previews ends every signed-in visitor's session.
             if before.access != s.access {
                 c.execute("DELETE FROM visit_sessions WHERE project_id = ?", [project])?;
@@ -2172,7 +2276,7 @@ impl Store {
             if let Some((project, change, head)) = gone {
                 emit(c, now, "deleted", &project, id, change.as_deref(), &serde_json::json!({ "head": head }))?;
             }
-            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "sessions", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
+            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "sessions", "replay_asset_uses", "replay_assets", "replay_asset_keys", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
                 let col = if t == "previews" { "id" } else { "preview_id" };
                 c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
             }
@@ -3564,6 +3668,7 @@ impl Store {
             let n = c.execute("INSERT INTO resolved_notes (preview_id, review_id, by, at) VALUES (?, ?, ?, ?) ON CONFLICT (preview_id, review_id) DO NOTHING", params![preview, review, by, now])?;
             // Its session replay goes with it: nothing shows it once the note is dealt with.
             c.execute("DELETE FROM note_recordings WHERE preview_id = ? AND note_id = ?", params![preview, review])?;
+            prune_replay_assets(c, Pruned::Preview(preview))?;
             Ok::<_, Error>(n > 0)
         })
     }
@@ -4749,12 +4854,16 @@ impl Store {
         let token = format!("rrc_{}", new_token());
         let sealed = sealer.seal(&recording_aad(id, &token), &crate::recording::pack(json));
         self.db.write(|c| {
+            let stale: Vec<String> = c.query("SELECT DISTINCT preview_id FROM note_recordings WHERE note_id = '' AND at <= ?", [now - SCREEN_WAITS_MS], |r| r.get(0))?;
             c.execute("DELETE FROM note_recordings WHERE note_id = '' AND at <= ?", [now - SCREEN_WAITS_MS])?;
             c.execute("INSERT INTO note_recordings (preview_id, token, owner, visitor, service, size, sealed, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", params![id, token, owner, visitor, service, json.len() as i64, sealed, now])?;
             c.execute(
                 "DELETE FROM note_recordings WHERE preview_id = ? AND visitor = ? AND note_id = '' AND token NOT IN (SELECT token FROM note_recordings WHERE preview_id = ? AND visitor = ? AND note_id = '' ORDER BY at DESC, token LIMIT ?)",
                 params![id, visitor, id, visitor, crate::recording::WAITING as i64],
             )?;
+            for p in stale.iter().map(String::as_str).chain([id]) {
+                prune_replay_assets(c, Pruned::Preview(p))?;
+            }
             Ok::<_, Error>(())
         })?;
         Ok(Some(token))
@@ -4774,6 +4883,7 @@ impl Store {
                     "DELETE FROM note_recordings WHERE preview_id = ?1 AND note_id <> '' AND token NOT IN (SELECT token FROM note_recordings WHERE preview_id = ?1 AND note_id <> '' ORDER BY at DESC, token LIMIT ?2)",
                     params![id, crate::recording::KEPT as i64],
                 )?;
+                prune_replay_assets(c, Pruned::Preview(id))?;
             }
             Ok::<_, Error>(claimed)
         })
@@ -4785,17 +4895,116 @@ impl Store {
         Ok(ids.into_iter().collect())
     }
 
-    /// A note's recording, opened: its JSON, the service whose page sent it, and whose it is
-    /// (`team`, or `share:<id>`). `None` when there's none, or it doesn't open with this key.
-    pub fn note_recording(&self, id: &str, note: &str) -> Result<Option<(String, String, String)>> {
+    /// A note's recording, opened: its JSON, the service whose page sent it, whose it is (`team`,
+    /// or `share:<id>`), and its token (what its replay assets are kept under). `None` when
+    /// there's none, or it doesn't open with this key.
+    pub fn note_recording(&self, id: &str, note: &str) -> Result<Option<KeptNoteRecording>> {
         let row: Option<(String, String, String, String)> = self.db.read(|c| c.query_row("SELECT token, sealed, service, owner FROM note_recordings WHERE preview_id = ? AND note_id = ? AND note_id <> ''", [id, note], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional())?;
         let (Some((token, sealed, service, owner)), Some(sealer)) = (row, self.sealer.get()) else { return Ok(None) };
-        Ok(sealer.open(&recording_aad(id, &token), &sealed).and_then(|packed| crate::recording::unpack(&packed)).map(|json| (json, service, owner)))
+        Ok(sealer.open(&recording_aad(id, &token), &sealed).and_then(|packed| crate::recording::unpack(&packed)).map(|json| KeptNoteRecording { json, service, owner, token }))
     }
 
     /// A note's recording, gone (its note is: [`Store::resolve_note`] drops a resolved one's).
     pub fn drop_recording(&self, id: &str, note: &str) -> Result<()> {
-        self.db.write(|c| c.execute("DELETE FROM note_recordings WHERE preview_id = ? AND note_id = ? AND note_id <> ''", params![id, note]).map(drop).map_err(Error::from))
+        self.db.write(|c| {
+            c.execute("DELETE FROM note_recordings WHERE preview_id = ? AND note_id = ? AND note_id <> ''", params![id, note])?;
+            prune_replay_assets(c, Pruned::Preview(id)).map_err(Error::from)
+        })
+    }
+
+    /// Keep one of recording `rec`'s pictures or fonts (`slot`, [`crate::recording::assets::Kind::slot`]),
+    /// as its service answered it (`kind`: its type, checked: [`crate::recording::assets::served_as`]),
+    /// once a preview by its digest: a recording that shows one the preview has already shares
+    /// it, and nothing more is counted. A kept session's new one is counted against its
+    /// project's [`crate::recording::PROJECT_SESSION_BYTES`] with the sessions (each asset its
+    /// sessions show once), and isn't kept past it. Only while `rec` is kept, in the same write.
+    pub fn keep_replay_asset(&self, id: &str, rec: &str, slot: &str, kind: &str, bytes: &[u8]) -> Result<AssetKept> {
+        use hmac::Mac as _;
+        let Some(sealer) = self.sealer.get() else { return Ok(AssetKept::Gone) };
+        let Some(key) = self.replay_asset_key(id)? else { return Ok(AssetKept::Gone) };
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&key).map_err(|e| Error::Internal(e.to_string()))?;
+        mac.update(bytes);
+        let digest = hex::encode(mac.finalize().into_bytes());
+        let aad = replay_asset_aad(id, &digest);
+        let had: bool = self.db.read(|c| c.query_row("SELECT COUNT(*) FROM replay_assets WHERE preview_id = ? AND digest = ?", [id, &digest], |r| r.get::<_, i64>(0)))? > 0;
+        let sealed = (!had).then(|| sealer.seal_bytes(&aad, bytes));
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            let note: i64 = c.query_row("SELECT COUNT(*) FROM note_recordings WHERE preview_id = ? AND token = ?", [id, rec], |r| r.get(0))?;
+            let project: Option<String> = c.query_row("SELECT project_id FROM sessions WHERE preview_id = ? AND id = ?", [id, rec], |r| r.get(0)).optional()?;
+            if note == 0 && project.is_none() {
+                return Ok::<_, Error>(AssetKept::Gone);
+            }
+            let used: i64 = c.query_row("SELECT COUNT(*) FROM replay_asset_uses WHERE preview_id = ? AND rec = ? AND slot = ?", [id, rec, slot], |r| r.get(0))?;
+            if used > 0 {
+                return Ok(AssetKept::Shared);
+            }
+            let stored: Option<i64> = c.query_row("SELECT stored FROM replay_assets WHERE preview_id = ? AND digest = ?", [id, &digest], |r| r.get(0)).optional()?;
+            // Sealed again only when it went between the read and this write.
+            let sealed = match (&stored, &sealed) {
+                (None, None) => Some(sealer.seal_bytes(&aad, bytes)),
+                (None, Some(s)) => Some(s.clone()),
+                (Some(_), _) => None,
+            };
+            let adds = stored.unwrap_or_else(|| sealed.as_ref().map_or(0, |s| s.len() as i64));
+            if let Some(project) = &project {
+                let counted: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM replay_asset_uses u JOIN sessions s ON s.preview_id = u.preview_id AND s.id = u.rec WHERE u.preview_id = ? AND u.digest = ?",
+                    [id, &digest],
+                    |r| r.get(0),
+                )?;
+                if counted == 0 && project_session_bytes(c, project)? + adds > crate::recording::PROJECT_SESSION_BYTES as i64 {
+                    return Ok(AssetKept::Over);
+                }
+            }
+            if let Some(sealed) = &sealed {
+                c.execute(
+                    "INSERT INTO replay_assets (preview_id, digest, kind, size, stored, sealed, at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (preview_id, digest) DO NOTHING",
+                    params![id, digest, kind, bytes.len() as i64, sealed.len() as i64, sealed, now],
+                )?;
+            }
+            c.execute("INSERT INTO replay_asset_uses (preview_id, rec, slot, digest) VALUES (?, ?, ?, ?) ON CONFLICT (preview_id, rec, slot) DO NOTHING", params![id, rec, slot, digest])?;
+            Ok(if stored.is_some() { AssetKept::Shared } else { AssetKept::New })
+        })
+    }
+
+    /// The preview's key for its replay assets' digests, made the first time: `None` when it
+    /// doesn't open with this deployment key.
+    fn replay_asset_key(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        use base64::Engine as _;
+        let Some(sealer) = self.sealer.get() else { return Ok(None) };
+        let read = || self.db.read(|c| c.query_row("SELECT sealed FROM replay_asset_keys WHERE preview_id = ?", [id], |r| r.get::<_, String>(0)).optional());
+        let sealed = match read()? {
+            Some(s) => s,
+            None => {
+                let mut key = [0u8; 32];
+                getrandom::fill(&mut key).map_err(|e| Error::Internal(e.to_string()))?;
+                let fresh = sealer.seal(&replay_asset_key_aad(id), &base64::engine::general_purpose::STANDARD.encode(key));
+                self.db.write(|c| c.execute("INSERT INTO replay_asset_keys (preview_id, sealed) VALUES (?, ?) ON CONFLICT (preview_id) DO NOTHING", params![id, fresh]).map_err(Error::from))?;
+                read()?.ok_or_else(|| Error::Internal("no replay asset key".into()))?
+            }
+        };
+        Ok(sealer.open(&replay_asset_key_aad(id), &sealed).and_then(|k| base64::engine::general_purpose::STANDARD.decode(k).ok()).filter(|k| k.len() == 32))
+    }
+
+    /// The picture or font recording `rec` shows at `slot`, as kept: its type and bytes. `None`
+    /// when it has none kept there, or it doesn't open with this key.
+    pub fn replay_asset(&self, id: &str, rec: &str, slot: &str) -> Result<Option<(String, Vec<u8>)>> {
+        let row: Option<(String, String, String)> = self.db.read(|c| {
+            c.query_row(
+                "SELECT a.digest, a.kind, a.sealed FROM replay_asset_uses u JOIN replay_assets a ON a.preview_id = u.preview_id AND a.digest = u.digest WHERE u.preview_id = ? AND u.rec = ? AND u.slot = ?",
+                [id, rec, slot],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+        })?;
+        let (Some((digest, kind, sealed)), Some(sealer)) = (row, self.sealer.get()) else { return Ok(None) };
+        Ok(sealer.open_bytes(&replay_asset_aad(id, &digest), &sealed).map(|b| (kind, b)))
+    }
+
+    /// How many replay assets preview `id` keeps, and their sealed bytes.
+    pub fn replay_assets_kept(&self, id: &str) -> Result<(usize, i64)> {
+        Ok(self.db.read(|c| c.query_row("SELECT COUNT(*), COALESCE(SUM(stored), 0) FROM replay_assets WHERE preview_id = ?", [id], |r| Ok((r.get::<_, i64>(0)? as usize, r.get(1)?))))?)
     }
 
     /// A kept session's recording (`session` of preview `id`, kept after `since`) becomes `note`'s,
@@ -4818,10 +5027,16 @@ impl Store {
                 "INSERT INTO note_recordings (preview_id, token, owner, visitor, service, size, sealed, at, note_id) VALUES (?, ?, 'team', '', ?, ?, ?, ?, ?)",
                 params![id, token, kept.service, json.len() as i64, sealed, now, note],
             )?;
+            // It shows what the session shows: the same assets, kept once.
+            c.execute(
+                "INSERT INTO replay_asset_uses (preview_id, rec, slot, digest) SELECT preview_id, ?1, slot, digest FROM replay_asset_uses WHERE preview_id = ?2 AND rec = ?3 ON CONFLICT (preview_id, rec, slot) DO NOTHING",
+                params![token, id, session],
+            )?;
             c.execute(
                 "DELETE FROM note_recordings WHERE preview_id = ?1 AND note_id <> '' AND token NOT IN (SELECT token FROM note_recordings WHERE preview_id = ?1 AND note_id <> '' ORDER BY at DESC, token LIMIT ?2)",
                 params![id, crate::recording::KEPT as i64],
             )?;
+            prune_replay_assets(c, Pruned::Preview(id))?;
             Ok(true)
         })
     }
@@ -4864,15 +5079,18 @@ impl Store {
                 "DELETE FROM sessions WHERE preview_id = ?1 AND id NOT IN (SELECT id FROM sessions WHERE preview_id = ?1 ORDER BY why <> '' DESC, at DESC, id LIMIT ?2)",
                 params![k.preview, crate::recording::SESSIONS_KEPT as i64],
             )?;
-            // The project's bytes: the oldest go, sampled ones first, until it's under its cap.
-            let rows: Vec<(String, String, i64)> = c.query("SELECT preview_id, id, stored FROM sessions WHERE project_id = ? ORDER BY why <> '', at, id", [k.project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            let mut total: i64 = rows.iter().map(|(_, _, n)| n).sum();
-            for (preview, id, n) in rows {
+            prune_replay_assets(c, Pruned::Project(k.project))?;
+            // The project's bytes (its sessions', and the assets they show, each once): the oldest
+            // go, sampled ones first, until it's under its cap.
+            let rows: Vec<(String, String)> = c.query("SELECT preview_id, id FROM sessions WHERE project_id = ? ORDER BY why <> '', at, id", [k.project], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let mut total = project_session_bytes(c, k.project)?;
+            for (preview, id) in rows {
                 if total <= crate::recording::PROJECT_SESSION_BYTES as i64 {
                     break;
                 }
                 c.execute("DELETE FROM sessions WHERE preview_id = ? AND id = ?", [&preview, &id])?;
-                total -= n;
+                prune_replay_assets(c, Pruned::Preview(&preview))?;
+                total = project_session_bytes(c, k.project)?;
             }
             Ok(true)
         })?;
@@ -4963,11 +5181,13 @@ impl Store {
         for p in projects {
             let rule = self.settings(&p)?.sessions;
             gone += self.db.write(|c| {
-                Ok::<_, Error>(if rule.on {
+                let n = if rule.on {
                     c.execute("DELETE FROM sessions WHERE project_id = ? AND at <= ?", params![p, now - days_ms(rule.days)])?
                 } else {
                     c.execute("DELETE FROM sessions WHERE project_id = ?", [&p])?
-                })
+                };
+                prune_replay_assets(c, Pruned::Project(&p))?;
+                Ok::<_, Error>(n)
             })?;
         }
         Ok(gone)
@@ -6239,6 +6459,58 @@ mod tests {
         assert!(store.sessions(&a.id, since).unwrap().is_empty(), "off keeps nothing");
         let late = NewSession { preview: &a.id, project: "prj_1", user: "usr_ada", handle: "ada", service: "web", path: "/", why: &["error"], ms: 1, log: &Default::default() };
         assert_eq!(store.keep_session(&late, r#"{"v":1}"#).unwrap(), None, "an upload read while it was on keeps nothing once it's off");
+    }
+
+    /// A kept session's pictures and fonts count toward its project's `PROJECT_SESSION_BYTES`
+    /// with its sessions, each once however many sessions show it: a new one that would pass the
+    /// cap isn't kept, one the project counts already is, and a session pushed out by a newer one
+    /// takes with it the ones only it showed, in the same write.
+    #[test]
+    fn a_replays_assets_count_once_toward_the_projects_sessions() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        /// The deployment key, sealing a session's recording and an asset as big as the test wants.
+        struct Padded(AtomicUsize);
+        impl crate::ports::Sealer for Padded {
+            fn seal(&self, aad: &str, plain: &str) -> String {
+                let pad = if aad.starts_with("preview-session:") || aad.starts_with("preview-replay-asset:") { self.0.load(Ordering::SeqCst) } else { 0 };
+                format!("v1:{}|{}|{}", hex::encode(aad), hex::encode(plain), "x".repeat(pad))
+            }
+            fn open(&self, aad: &str, sealed: &str) -> Option<String> {
+                let rest = sealed.strip_prefix(&format!("v1:{}|", hex::encode(aad)))?;
+                String::from_utf8(hex::decode(rest.split('|').next()?).ok()?).ok()
+            }
+        }
+        let (_dir, store) = store();
+        store.set_sealer(std::sync::Arc::new(Padded(AtomicUsize::new(20 << 20)))).unwrap();
+        store.put_settings("prj_1", &crate::Settings { sessions: crate::settings::SessionsRule { on: true, days: 3 }, ..Default::default() }).unwrap();
+        let (a, _) = store.create(&new("chg_a")).unwrap();
+        let now = store.now_ms().unwrap();
+        let mut n = 0;
+        // Each session and each asset about 20 MiB sealed, against the project's 64.
+        let mut keep = || {
+            let k = NewSession { preview: &a.id, project: "prj_1", user: "usr_ada", handle: "ada", service: "web", path: "/", why: &["error"], ms: 1, log: &Default::default() };
+            let id = store.keep_session(&k, r#"{"v":1}"#).unwrap().unwrap();
+            n += 1;
+            store.db.write(|c| c.execute("UPDATE sessions SET at = ? WHERE id = ?", params![now - 100_000 + n, id]).map_err(Error::from)).unwrap();
+            id
+        };
+        let (s1, s2) = (keep(), keep());
+        assert_eq!(store.keep_replay_asset(&a.id, &s1, "p0", "image/png", b"hero").unwrap(), AssetKept::New);
+        assert_eq!(store.keep_replay_asset(&a.id, &s2, "p0", "image/png", b"hero").unwrap(), AssetKept::Shared, "counted once");
+        assert_eq!(store.keep_replay_asset(&a.id, &s2, "f0", "font/woff2", b"font").unwrap(), AssetKept::Over, "60 MiB and 20 more is past 64");
+        assert_eq!(store.replay_asset(&a.id, &s2, "p0").unwrap(), Some(("image/png".to_string(), b"hero".to_vec())));
+        assert_eq!(store.replay_asset(&a.id, &s2, "f0").unwrap(), None);
+        // A third: the oldest goes, and the picture it showed stays for the one that shows it still.
+        let s3 = keep();
+        let since = now - days_ms(3);
+        let left = |store: &Store| store.sessions(&a.id, since).unwrap().into_iter().map(|s| s.id).collect::<Vec<_>>();
+        assert_eq!(left(&store), [s3.clone(), s2.clone()]);
+        assert_eq!(store.replay_assets_kept(&a.id).unwrap().0, 1);
+        // A fourth: the next oldest goes, and with it the picture nothing else shows.
+        let s4 = keep();
+        assert_eq!(left(&store), [s4, s3]);
+        assert_eq!(store.replay_assets_kept(&a.id).unwrap(), (0, 0));
+        assert_eq!(store.keep_replay_asset(&a.id, &s2, "p0", "image/png", b"hero").unwrap(), AssetKept::Gone, "its session is gone");
     }
 
     fn store() -> (tempfile::TempDir, Store) {

@@ -51,13 +51,14 @@ impl Engine {
     /// is; the page's words masked too, and none of it kept when the masks can't be read
     /// ([`crate::recording::session_log`]). Its id, or `None` where none is kept.
     #[allow(clippy::too_many_arguments)]
-    pub async fn keep_session(&self, id: &str, user: &str, visitor: &str, service: &str, why: &str, bytes: Vec<u8>, lines: Vec<crate::RequestLine>, received: i64) -> Result<Option<String>> {
+    pub async fn keep_session(self: &Arc<Self>, id: &str, user: &str, visitor: &str, service: &str, why: &str, bytes: Vec<u8>, lines: Vec<crate::RequestLine>, received: i64) -> Result<Option<String>> {
         let r = self.store.row(id)?;
         if self.session_days(&r)?.is_none() {
             return Ok(None);
         }
         self.take_upload(id, None, visitor)?;
         let origin = self.service_origin(id, service)?;
+        let hosts = self.preview_origins(id)?;
         let handle = self.store.visit_handle(id, user)?;
         let canvas = self.store.settings(&r.project_id)?.replay_canvas;
         let masks = self.masks(id).await.ok();
@@ -74,17 +75,21 @@ impl Engine {
             None => Vec::new(),
         };
         let (store, id, service, user, why) = (self.store.clone(), id.to_string(), service.to_string(), user.to_string(), why.to_string());
-        tokio::task::spawn_blocking(move || {
-            let json = crate::recording::clean(&bytes, Some(&origin), canvas).map_err(Error::BadRequest)?;
+        let kept = tokio::task::spawn_blocking(move || {
+            let json = crate::recording::clean(&bytes, Some(&origin), &hosts, canvas).map_err(Error::BadRequest)?;
             let json = crate::recording::session_log(&json, masks.as_deref(), &lines, received);
             let (path, ms) = crate::recording::summary(&json);
             let log = crate::recording::log_summary(&json);
             let why = crate::recording::reasons(&why);
             let k = crate::store::NewSession { preview: &id, project: &r.project_id, user: &user, handle: &handle, service: &service, path: &path, why: &why, ms, log: &log };
-            store.keep_session(&k, &json)
+            store.keep_session(&k, &json).map(|sid| sid.map(|sid| (sid, json, id, service)))
         })
         .await
-        .map_err(|e| Error::Internal(format!("reading a session: {e}")))?
+        .map_err(|e| Error::Internal(format!("reading a session: {e}")))??;
+        Ok(kept.map(|(sid, json, id, service)| {
+            self.keep_assets(&id, &sid, &service, json);
+            sid
+        }))
     }
 
     /// The oldest a session may have been kept and still be read (ms): the project's `days` ago.
@@ -201,11 +206,11 @@ impl Engine {
         Ok(SessionRecording { json, origin })
     }
 
-    /// `GET …/sessions/{session}/pictures/{n}`: the `n`th picture a kept session's recording
-    /// lists, as a note's are served ([`Engine::note_picture`]).
-    pub async fn session_picture(self: &Arc<Self>, id: &str, session: &str, n: usize) -> Result<(String, Vec<u8>)> {
+    /// `GET …/sessions/{session}/pictures/{n}` and `…/fonts/{n}`: the `n`th picture or font a kept
+    /// session's recording lists, as a note's are served ([`Engine::note_asset`]).
+    pub async fn session_asset(self: &Arc<Self>, id: &str, session: &str, kind: crate::recording::assets::Kind, n: usize) -> Result<(String, Vec<u8>)> {
         let (json, service) = self.kept_session(id, session).await?;
-        self.replay_picture(id, &service, json, n).await
+        self.replay_asset(id, session, &service, json, kind, n).await
     }
 
     pub(super) async fn kept_session(&self, id: &str, session: &str) -> Result<(String, String)> {

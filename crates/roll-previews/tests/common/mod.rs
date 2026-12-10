@@ -619,7 +619,7 @@ impl Apps for FakeApps {
     async fn can_swap(&self, _: &str, _: &str) -> anyhow::Result<bool> {
         Ok(self.runtime.load(Ordering::SeqCst))
     }
-    async fn fetch(&self, preview: &str, service: &str, url: &str, _: Option<&str>, path: &str, _: bool) -> anyhow::Result<Option<roll_previews::ports::Fetched>> {
+    async fn fetch(&self, preview: &str, service: &str, url: &str, _: Option<&str>, path: &str, _: bool, _: usize) -> anyhow::Result<Option<roll_previews::ports::Fetched>> {
         // A runtime service that isn't up starts first, with what the engine gives it.
         if self.runtime.load(Ordering::SeqCst) {
             let source = self.env_source.lock().as_ref().and_then(|w| w.upgrade());
