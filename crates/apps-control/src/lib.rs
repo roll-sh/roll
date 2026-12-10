@@ -69,6 +69,7 @@ pub mod jobs;
 pub mod live;
 pub mod log_where;
 pub mod logs;
+pub mod mcp_env;
 pub mod metrics;
 pub mod model;
 pub mod net;
@@ -2964,6 +2965,16 @@ impl Apps {
         Ok(out)
     }
 
+    /// [`mcp_env::check_env`] for a service by id (one that isn't there is left to the caller's 404).
+    pub(crate) async fn refuse_mcp_env(self: &Arc<Self>, service: &str, env: &str) -> Result<()> {
+        let sid = service.to_string();
+        match self.db(move |s| s.service(&sid)).await {
+            Ok(row) => mcp_env::check_env(&row.name, env),
+            Err(Error::NotFound(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     pub async fn put_environment(self: &Arc<Self>, service: &str, env: &str, body: Value) -> Result<Environment> {
         self.put_environment_by(service, env, body, None).await
     }
@@ -2971,6 +2982,7 @@ impl Apps {
     /// [`Apps::put_environment`], `by` the person asking (who an egress change is recorded as:
     /// a closed environment's placeholders are made by them).
     pub async fn put_environment_by(self: &Arc<Self>, service: &str, env: &str, body: Value, by: Option<String>) -> Result<Environment> {
+        self.refuse_mcp_env(service, env).await?;
         let o = body.as_object().cloned().unwrap_or_default();
         only_fields(&o, &["branch", "ephemeral", "access", "variables_from", "wait_for_ci", "run", "follow_tag", "redeploy_on_secrets", "feedback", "maintenance", "pages", "allow_ips", "rate_limit", "firewall", "headers", "routes", "redirects", "checks", "heartbeats", "split", "mirror", "snippets", "config", "freeze", "pause_schedule", "paused", "held", "hostname", "traces", "egress", "vitals", "report", "preview_host", "log_retention_days", "keep_days", "approvals", "badge", "closed_by", "data", "scheduled", "attack_mode", "challenge_until", "preflight", "deploy_tags", "hsts", "csp_reports", "untrusted"])?;
         // The new settings are checked before anything is written: a 400 changes nothing.

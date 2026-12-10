@@ -1829,7 +1829,8 @@ impl apps_control::integrations::SshKeys for AccountsSsh {
 /// roll apps for the MCP gateway's stdio servers (docs/mcp.md, "stdio servers"): apps' own routes
 /// in process as the operator (the gate decided who may register the upstream in its project),
 /// but only the ones `narrow` lets through for that upstream's own service (the registry says
-/// which), and its waking proxy, which reaches a closed instance through apps' ingress.
+/// which), marked as the gateway's (`mcp_env::Gateway`: the only calls that change the `mcp`
+/// environment), and its waking proxy, which reaches a closed instance through apps' ingress.
 pub struct ForMcp {
     apps: Arc<Apps>,
     api: axum::Router,
@@ -1852,6 +1853,7 @@ impl roll_mcp::gateway::stdio::Apps for ForMcp {
                 Err(refused) => return *refused,
             };
             req.extensions_mut().insert(roll_auth::Operator);
+            req.extensions_mut().insert(apps_control::mcp_env::Gateway);
             api.oneshot(req).await.unwrap_or_else(|e| match e {})
         })
     }
@@ -1870,6 +1872,15 @@ impl roll_mcp::gateway::stdio::Apps for ForMcp {
         Box::pin(async move {
             let read = tokio::task::spawn_blocking(move || apps.store.services(Some(&project)).map(|all| all.into_iter().map(for_mcp).collect()));
             read.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+        })
+    }
+
+    fn live(&self, service: String, env: String) -> roll_mcp::gateway::stdio::BoxFuture<Result<Option<roll_mcp::gateway::stdio::Live>, String>> {
+        let apps = self.apps.clone();
+        Box::pin(async move {
+            let read = tokio::task::spawn_blocking(move || apps.store.live_deployment(&service, &env));
+            let live = read.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            Ok(live.map(|(id, key)| roll_mcp::gateway::stdio::Live { id, key }))
         })
     }
 }

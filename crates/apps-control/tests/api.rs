@@ -13717,3 +13717,46 @@ async fn an_image_in_rolls_registry_pulls_pinned_with_a_minted_login() {
     let d = settled(&w, &sid, "production", d["id"].as_str().unwrap()).await;
     assert_eq!(d["status"], "failed", "{d}");
 }
+
+/// The `mcp` environment (docs/apps/README.md, "The mcp environment"): only roll's MCP gateway
+/// makes an `mcp-` service or changes it, and the operator can't either. Reads stay open, and so
+/// does removing the service. Only `mcp-` services run in `mcp`, and they run nowhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_mcp_gateway_changes_the_mcp_environment() {
+    let w = world().await;
+    let gateway = |method: &str, path: String, body: Value| {
+        let req = Request::builder().method(method).uri(path).header("content-type", "application/json").extension(apps_control::mcp_env::Gateway).body(Body::from(body.to_string())).unwrap();
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(req).await.unwrap();
+            let status = resp.status();
+            (status, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let new = json!({ "project": w.project, "name": "mcp-tracker", "source": { "kind": "upload" } });
+    let (s, out) = call(&w.api, "POST", "/v1/apps/services", Some(new.clone())).await;
+    assert!(s == StatusCode::FORBIDDEN && out["error"].as_str().unwrap().contains("PATCH /v1/mcp/upstreams/{id}"), "{out}");
+    let (s, svc) = gateway("POST", "/v1/apps/services".into(), new).await;
+    assert_eq!(s, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let env = format!("/v1/apps/services/{id}/environments/mcp");
+    assert_eq!(gateway("PUT", env.clone(), json!({})).await.0, StatusCode::OK);
+    let vars = json!({ "set": { "TOKEN": "t0ken" }, "seal": ["TOKEN"] });
+    assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(vars.clone())).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(gateway("PATCH", format!("{env}/variables"), vars).await.0, StatusCode::OK);
+    assert_eq!(call(&w.api, "GET", &format!("{env}/variables"), None).await.0, StatusCode::OK);
+    assert_eq!(call(&w.api, "GET", &format!("{env}/variables/values"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&w.api, "POST", &format!("{env}/deploys"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({ "run": { "max_instances": 3 } }))).await.0, StatusCode::FORBIDDEN);
+    // It runs nowhere else, even deployed by the gateway.
+    let (s, out) = gateway("POST", format!("/v1/apps/services/{id}/environments/production/deploys"), json!({})).await;
+    assert!(s == StatusCode::FORBIDDEN && out["error"].as_str().unwrap().contains("runs only in its mcp environment"), "{out}");
+    // No other service runs in mcp, or is renamed into an mcp- one.
+    let (_, web) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "web", "source": { "kind": "upload" } }))).await;
+    let web = web["id"].as_str().unwrap().to_string();
+    let (s, out) = gateway("PUT", format!("/v1/apps/services/{web}/environments/mcp"), json!({})).await;
+    assert!(s == StatusCode::FORBIDDEN && out["error"].as_str().unwrap().contains("only a stdio MCP server's service"), "{out}");
+    assert_eq!(call(&w.api, "PATCH", &format!("/v1/apps/services/{web}"), Some(json!({ "name": "mcp-web" }))).await.0, StatusCode::FORBIDDEN);
+    // Removing it stays open.
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{id}"), None).await.0, StatusCode::NO_CONTENT);
+}
