@@ -213,17 +213,20 @@ impl roll_previews::ports::Apps for RollApps {
         // `report` (#249; then its deploys report as well as previews), `preview_host` (its
         // rolld preview URL still works), `closed_by` (its maker is who set the egress, as
         // before), `scheduled` (a preview's cron runs its schedule, as before) or `untrusted`
-        // (only `access.untrusted` says it there, as before). The environment is made without
-        // the fields it doesn't know.
+        // (`false` only: a fork's deploy fails on a node that can't be told, `droppable`). The
+        // environment is made without the fields it doesn't know.
         let mut made = self.api.call(Method::PUT, &path, Some(body.clone())).await;
         for _ in 0..4 {
             let unknown = match &made {
-                Err(e) => e.downcast_ref::<super::Refused>().filter(|r| r.status.as_u16() == 400).and_then(|r| droppable(&r.error)).map(str::to_string),
+                Err(e) => e.downcast_ref::<super::Refused>().filter(|r| r.status.as_u16() == 400).and_then(|r| droppable(&r.error, t.untrusted)).map(str::to_string),
                 Ok(_) => None,
             };
             let Some(field) = unknown else { break };
             body.as_object_mut().map(|o| o.remove(&field));
             made = self.api.call(Method::PUT, &path, Some(body.clone())).await;
+        }
+        if t.untrusted && made.as_ref().err().and_then(|e| e.downcast_ref::<super::Refused>()).is_some_and(|r| r.error.starts_with("unknown field untrusted")) {
+            anyhow::bail!("roll apps here doesn't take `untrusted` (it predates roll apps' #2176): a fork's code isn't deployed to it, as its environment would look like the repo's own");
         }
         let made = made?;
         // Roll only holds the build too: roll apps builds a closed environment without its secret
@@ -1304,16 +1307,23 @@ enum Already {
     No,
 }
 
+/// The field an older roll apps refused (`unknown field <name>: this takes …`), when it's one a
+/// preview's environment is made without. `untrusted: true` never is: a fork's environment made
+/// without it would look like the repo's own code on that node (roll apps takes it since its
+/// #2176), so the deploy fails there instead. Only `untrusted: false` is dropped.
+fn droppable(error: &str, untrusted: bool) -> Option<&str> {
+    let field = error.strip_prefix("unknown field ")?.split([':', ' ']).next()?;
+    let drops = match field {
+        "report" | "preview_host" | "closed_by" | "scheduled" => true,
+        "untrusted" => !untrusted,
+        _ => false,
+    };
+    drops.then_some(field)
+}
+
 /// A redeploy's idempotency key: what it deploys and the deployment it replaces. A crash's retry
 /// gets the same redeploy; variables back to an earlier set (v1 → v2 → v1) a new one, never the
 /// earlier, superseded one.
-/// The field an older roll apps refused (`unknown field <name>: this takes …`), when it's one a
-/// preview's environment is made without.
-fn droppable(error: &str) -> Option<&str> {
-    let field = error.strip_prefix("unknown field ")?.split([':', ' ']).next()?;
-    matches!(field, "report" | "preview_host" | "closed_by" | "scheduled" | "untrusted").then_some(field)
-}
-
 fn redeploy_key(key: &str, replaces: &str) -> String {
     format!("redeploy:{key}:{replaces}")
 }
@@ -1361,14 +1371,17 @@ fn loopback(mut addr: std::net::SocketAddr) -> std::net::SocketAddr {
 mod tests {
     /// A roll apps that doesn't know one of a preview's newer fields refuses it in its own words,
     /// and the environment is made again without it, whatever else the refusal lists; another
-    /// field it refuses fails the deploy.
+    /// field it refuses fails the deploy, and so does `untrusted` for a fork's code (only the repo's
+    /// own is made without it).
     #[test]
     fn an_older_roll_apps_refusing_a_newer_field_drops_only_that_field() {
         for f in ["report", "preview_host", "closed_by", "scheduled", "untrusted"] {
-            assert_eq!(super::droppable(&apps_control::unknown_field(f, &["branch", "ephemeral", "access"])), Some(f));
-            assert_eq!(super::droppable(&apps_control::unknown_field(f, &[])), Some(f));
+            assert_eq!(super::droppable(&apps_control::unknown_field(f, &["branch", "ephemeral", "access"]), false), Some(f));
+            assert_eq!(super::droppable(&apps_control::unknown_field(f, &[]), false), Some(f));
         }
-        assert_eq!(super::droppable(&apps_control::unknown_field("egress", &["branch", "access"])), None);
+        assert_eq!(super::droppable(&apps_control::unknown_field("egress", &["branch", "access"]), false), None);
+        assert_eq!(super::droppable(&apps_control::unknown_field("untrusted", &["branch", "access"]), true), None, "a fork's deploy fails");
+        assert_eq!(super::droppable(&apps_control::unknown_field("report", &["branch"]), true), Some("report"));
     }
 
     /// Every variable of a roll apps link to a branched resource comes from the branch, under

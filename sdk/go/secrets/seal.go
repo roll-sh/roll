@@ -12,10 +12,12 @@ import (
 	"strings"
 )
 
-// Sealed is a roll-seal-v1 box, as crates/roll-secrets/src/crypto.rs makes it: X25519 between a
-// fresh key pair and the recipient's key, HKDF-SHA256 with salt epk ‖ recipient and info
-// "roll-seal-v1" into an AES-256-GCM key, a random 12-byte nonce, and a context as the associated
-// data, so a box opens only for the purpose it was sealed for.
+// Sealed is a sealed box, as crates/roll-seal makes it: V 1 is roll-seal-v1, X25519 between a
+// fresh key pair and the recipient's 32-byte key; V 2 is roll-seal-v2-p256, ECDH on P-256 with the
+// recipient's 65-byte uncompressed point (what a FIPS build of rolld seals with). Both then take
+// HKDF-SHA256 with salt epk ‖ recipient and the format's name as info into an AES-256-GCM key, a
+// random 12-byte nonce, and a context as the associated data, so a box opens only for the purpose
+// it was sealed for.
 type Sealed struct {
 	V     int    `json:"v"`
 	EPK   string `json:"epk"`
@@ -25,27 +27,40 @@ type Sealed struct {
 
 var b64 = base64.RawURLEncoding
 
-// GenerateKey makes the X25519 key a sealed resolve is sealed to. Keep it in the process: its
-// public key (PublicKey) is all the server needs.
-func GenerateKey() (*ecdh.PrivateKey, error) {
+// KeyOptions says how GenerateKey makes a key: P256 for a P-256 key (roll-seal-v2-p256, which a
+// FIPS build of rolld needs); X25519 otherwise.
+type KeyOptions struct {
+	P256 bool
+}
+
+// GenerateKey makes the key a sealed resolve is sealed to: X25519, or P-256 with
+// KeyOptions{P256: true}. Keep it in the process: its public key (PublicKey) is all the server
+// needs.
+func GenerateKey(opts ...KeyOptions) (*ecdh.PrivateKey, error) {
+	for _, o := range opts {
+		if o.P256 {
+			return ecdh.P256().GenerateKey(rand.Reader)
+		}
+	}
 	return ecdh.X25519().GenerateKey(rand.Reader)
 }
 
-// PublicKey is the base64url form of key's public key, what Resolve's sealing takes.
+// PublicKey is the base64url form of key's public key, what Resolve's sealing takes: X25519's 32
+// bytes, or P-256's 65-byte uncompressed point.
 func PublicKey(key *ecdh.PrivateKey) string {
 	return b64.EncodeToString(key.PublicKey().Bytes())
 }
 
-func boxKey(shared, epk, recipient []byte) ([]byte, error) {
+func boxKey(info string, shared, epk, recipient []byte) ([]byte, error) {
 	zero := true
 	for _, b := range shared {
 		zero = zero && b == 0
 	}
 	if zero {
-		return nil, errors.New("not a usable X25519 key")
+		return nil, errors.New("not a usable key")
 	}
-	salt := append(append(make([]byte, 0, 64), epk...), recipient...)
-	return hkdf.Key(sha256.New, shared, salt, "roll-seal-v1", 32)
+	salt := append(append(make([]byte, 0, len(epk)+len(recipient)), epk...), recipient...)
+	return hkdf.Key(sha256.New, shared, salt, info, 32)
 }
 
 // sealContext is the associated data rolld seals a resolve's values with when asked for
@@ -59,19 +74,28 @@ func sealContext(project, env, path, consumer string) string {
 	return "roll-secrets:v2:" + project + ":" + env + ":" + folder + ":" + strings.TrimSpace(consumer)
 }
 
-// Open opens a box sealed to key for context.
+// Open opens a box sealed to key for context: a V 1 box with an X25519 key, a V 2 box with a P-256
+// one.
 func Open(box Sealed, key *ecdh.PrivateKey, context string) ([]byte, error) {
 	fail := errors.New("the box doesn't open")
-	if box.V != 1 {
+	curve, size, info := ecdh.X25519(), 32, "roll-seal-v1"
+	switch box.V {
+	case 1:
+	case 2:
+		curve, size, info = ecdh.P256(), 65, "roll-seal-v2-p256"
+	default:
+		return nil, fail
+	}
+	if key == nil || key.Curve() != curve {
 		return nil, fail
 	}
 	epk, err1 := b64.DecodeString(box.EPK)
 	nonce, err2 := b64.DecodeString(box.Nonce)
 	ct, err3 := b64.DecodeString(box.CT)
-	if err1 != nil || err2 != nil || err3 != nil || len(epk) != 32 || len(nonce) != 12 {
+	if err1 != nil || err2 != nil || err3 != nil || len(epk) != size || len(nonce) != 12 {
 		return nil, fail
 	}
-	pub, err := ecdh.X25519().NewPublicKey(epk)
+	pub, err := curve.NewPublicKey(epk)
 	if err != nil {
 		return nil, fail
 	}
@@ -79,7 +103,7 @@ func Open(box Sealed, key *ecdh.PrivateKey, context string) ([]byte, error) {
 	if err != nil {
 		return nil, fail
 	}
-	k, err := boxKey(shared, epk, key.PublicKey().Bytes())
+	k, err := boxKey(info, shared, epk, key.PublicKey().Bytes())
 	if err != nil {
 		return nil, fail
 	}

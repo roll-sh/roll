@@ -94,7 +94,7 @@ impl SshPolicy {
         }
         // A domain of the project's own, never a top-level or public one: a CA for `com` would
         // stand in for every .com host to whoever trusts it.
-        if let Some(d) = self.host_domains.iter().find(|d| !d.contains('.') || PUBLIC_SUFFIXES.contains(&d.as_str())) {
+        if let Some(d) = self.host_domains.iter().find(|d| public_domain(d)) {
             return Err(Error::BadRequest(format!("{d} is a top-level or public domain: give a domain of your own (svc.example.com)")));
         }
         if self.principals.is_empty() && self.host_domains.is_empty() {
@@ -419,6 +419,12 @@ impl<'a> Reader<'a> {
 }
 
 /// Public suffixes under which anyone can register a name (the common ones): no CA claims them.
+/// Whether `d` is a top-level domain or a public suffix (`com`, `co.uk`): never a CA's to sign
+/// under, since it would stand in for every name below it to whoever trusts the CA.
+pub(crate) fn public_domain(d: &str) -> bool {
+    !d.contains('.') || PUBLIC_SUFFIXES.contains(&d)
+}
+
 pub(crate) const PUBLIC_SUFFIXES: &[&str] = &[
     "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.nz", "co.jp", "ne.jp", "or.jp", "co.kr", "com.br", "com.cn", "com.mx", "co.in", "co.za", "com.tr",
     "com.sg", "com.hk", "com.tw", "github.io", "gitlab.io", "pages.dev", "workers.dev", "vercel.app", "netlify.app", "herokuapp.com", "fly.dev", "onrender.com", "web.app",

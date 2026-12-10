@@ -194,9 +194,10 @@ fn check_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A key sealed to one daemon (the `roll-seal-v1` box): X25519 between a fresh key pair of the
-/// sender's (`epk`) and the daemon's `seal_key`, HKDF-SHA256 (salt `epk ‖ seal_key`, info
-/// `roll-seal-v1`) to an AES-256-GCM key, a random 12-byte `nonce`, and the endpoint's id as the
+/// A key sealed to one daemon (crates/roll-seal's box): `roll-seal-v1` (`v: 1`) is X25519 between a
+/// fresh key pair of the sender's (`epk`) and the daemon's `seal_key`, `roll-seal-v2-p256` (`v: 2`)
+/// ECDH on P-256 with a daemon's P-256 `seal_key`; then HKDF-SHA256 (salt `epk ‖ seal_key`, info the
+/// format's name) to an AES-256-GCM key, a random 12-byte `nonce`, and the endpoint's id as the
 /// associated data (`roll-endpoint:<id>`), so the box opens only on that daemon and for that
 /// endpoint. All three are base64url without padding.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,21 +208,13 @@ pub struct SealedSecret {
     pub ct: String,
 }
 
-/// The version of [`SealedSecret`] this crate describes.
+/// The version of an X25519 [`SealedSecret`] (`roll-seal-v1`); a P-256 one's is 2.
 pub const SEAL_VERSION: u8 = 1;
 
 impl SealedSecret {
     /// Its shape (the version and lengths); only the daemon can tell whether it opens.
     pub fn check(&self) -> Result<(), String> {
-        let b64 = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        let ok = self.v == SEAL_VERSION
-            && self.epk.len() == 43
-            && self.nonce.len() == 16
-            && (24..=endpoint_limits::SEALED).contains(&self.ct.len())
-            && b64(&self.epk)
-            && b64(&self.nonce)
-            && b64(&self.ct);
-        if ok { Ok(()) } else { Err("the sealed key isn't a roll-seal-v1 box".into()) }
+        roll_seal::Sealed::from(self).check_shape(endpoint_limits::SEALED).map(|_| ()).map_err(|_| "the sealed key isn't a roll-seal-v1 or roll-seal-v2-p256 box".into())
     }
 
     /// The associated data a key for `endpoint` is sealed with.
@@ -402,7 +395,9 @@ mod tests {
         let s = SealedSecret { v: 1, epk: "A".repeat(43), nonce: "B".repeat(16), ct: "C".repeat(40) };
         assert!(s.check().is_ok());
         assert_eq!(format!("{s:?}"), "SealedSecret(v1, 40 bytes)");
-        assert!(SealedSecret { v: 2, ..s.clone() }.check().is_err());
+        assert!(SealedSecret { v: 2, ..s.clone() }.check().is_err(), "a P-256 box's epk is 87 characters");
+        assert!(SealedSecret { v: 2, epk: "A".repeat(87), ..s.clone() }.check().is_ok());
+        assert!(SealedSecret { v: 3, epk: "A".repeat(87), ..s.clone() }.check().is_err());
         assert!(SealedSecret { epk: "A".repeat(42), ..s.clone() }.check().is_err());
         assert!(SealedSecret { ct: "C+/=".repeat(10), ..s.clone() }.check().is_err());
         assert!(SealedSecret { ct: "C".repeat(endpoint_limits::SEALED + 1), ..s }.check().is_err());

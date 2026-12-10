@@ -196,7 +196,7 @@ function NoRuns({ hasChecks }: { hasChecks: boolean }) {
           : "roll CI runs the checks a repository declares in roll.toml at its root: each in a container of its own, on every change, in the merge queue and after a landing. Add one like this:"}
       </p>
       {!hasChecks && <pre className="mt-4 max-w-xl overflow-x-auto rounded-lg border border-line bg-bg px-4 py-3 font-mono text-[12px] leading-5">{EXAMPLE}</pre>}
-      <a href={DOCS} target="_blank" rel="noopener noreferrer" className="mt-4 inline-flex items-center gap-1 text-[13px] text-accent hover:underline">
+      <a href={DOCS} target="_blank" rel="noopener noreferrer" className="mt-4 inline-flex min-h-6 items-center gap-1 text-[13px] text-accent hover:underline">
         roll.toml&apos;s checks: paths, needs, secrets, sizes <ArrowRight className="size-3.5" />
       </a>
     </div>

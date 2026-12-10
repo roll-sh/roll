@@ -10,7 +10,6 @@ publish.workspace = true
 roll-crypto.workspace = true
 # The TLS provider (ring here; the FIPS one in a FIPS build).
 roll-tls.workspace = true
-aes-gcm.workspace = true
 agent-proto.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
@@ -18,12 +17,12 @@ axum.workspace = true
 base64.workspace = true
 # ACP registry archives (`registry/archive.rs`).
 bzip2.workspace = true
-curve25519-dalek.workspace = true
 diffy.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
 hex.workspace = true
-hkdf.workspace = true
+# The daemon's seal key (`endpoints.rs`): roll-seal-v1 and v2 (aws-lc; this isn't a FIPS build).
+roll-seal.workspace = true
 # Project logos (`logo.rs`): rasters shrunk to a small PNG.
 image = { workspace = true, features = ["ico"] }
 libc.workspace = true

@@ -77,6 +77,8 @@ impl CodeArgs {
         let id = r.node_id.unwrap_or_else(roll_cluster::ClusterConfig::random_node_id);
         let mut cluster = roll_cluster::ClusterConfig::new(id, url.trim_end_matches('/'), secret.into_bytes());
         cluster.zone = self.cluster.zone();
+        // The supervisor's next build: out of placement until it takes connections.
+        cluster.held = crate::listen::held();
         cluster.validate()?;
         config.cluster = Some(cluster);
         config.cluster_backend = self.cluster.code_backend(r.backend);

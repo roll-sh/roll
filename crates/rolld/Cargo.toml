@@ -77,6 +77,8 @@ instant-acme.workspace = true
 roll-workspace.workspace = true
 roll-billing.workspace = true
 roll-secrets.workspace = true
+# Its `fips` feature: no X25519 sealed box anywhere in a FIPS build (roll-secrets, agent-proto).
+roll-seal.workspace = true
 # The deployment key wrapped by a cloud KMS: the interface, its settings and Google Cloud KMS.
 roll-secrets-wrap.workspace = true
 roll-keyring.workspace = true
@@ -128,11 +130,11 @@ rdkafka = { workspace = true, optional = true }
 
 [features]
 fleet-e2e = ["dep:rdkafka"]
-# A FIPS build (docs/secrets.md, "A FIPS build"): TLS, roll secrets' keys and roll-crypto (every other
-# product's cryptography) on aws-lc's FIPS 140-3
-# module, checked at startup. Building it needs CMake and Go.
-# instant-acme (ACME accounts) goes to aws-lc too, which it prefers; roll-secrets' takes rcgen.
-fips = ["roll-tls/fips", "roll-secrets/fips", "instant-acme/fips"]
+# A FIPS build (docs/secrets.md, "A FIPS build"): TLS, roll secrets' keys, every sealed box (P-256
+# only: roll-seal) and roll-crypto (every other product's cryptography) on aws-lc's FIPS 140-3
+# module, checked at startup. Building it needs CMake and Go. instant-acme (ACME accounts) goes to
+# aws-lc too, which it prefers; roll-secrets' feature takes rcgen.
+fips = ["roll-tls/fips", "roll-secrets/fips", "roll-seal/fips", "instant-acme/fips"]
 
 [dev-dependencies]
 roll-gateway = { workspace = true, features = ["agent"] }

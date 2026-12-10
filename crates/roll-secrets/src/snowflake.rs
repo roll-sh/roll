@@ -14,6 +14,7 @@
 //! and every identifier are checked strictly before they're put in a URL or a statement.
 
 use crate::access::{Action, Caller, Scope};
+use crate::caller::{Registration, replace_registration_credential};
 use crate::crypto::Keyring;
 use crate::links::{Field, Issued, Link, LinkProvider, Mode};
 use crate::{Deliver, Error, Result, Secrets, Value, audit, names};
@@ -116,6 +117,46 @@ pub struct NewSnowflakeAccount {
     pub managed_user: Option<String>,
     #[serde(default)]
     pub roles: Vec<String>,
+}
+
+/// `PATCH …/snowflake-accounts/{id}`: a new private key for the admin user (PEM, PKCS#8
+/// unencrypted or PKCS#1), sealed, never shown again.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnowflakeAccountChange {
+    pub admin_private_key: Value,
+}
+
+const ACCOUNT_COLUMNS: &str = "id, name, account, host, admin_user, admin_role, admin_key_fp, auth, managed_user, roles, created_at, created_by";
+
+fn account_row(r: &code_sql::Row<'_>) -> code_sql::Result<SnowflakeAccount> {
+    Ok(SnowflakeAccount {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        account: r.get(2)?,
+        host: r.get(3)?,
+        admin_user: r.get(4)?,
+        admin_role: r.get(5)?,
+        admin_key_fp: r.get(6)?,
+        auth: Auth::parse(&r.get::<_, String>(7)?),
+        managed_user: r.get(8)?,
+        roles: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
+        created_at: r.get(10)?,
+        created_by: r.get(11)?,
+    })
+}
+
+/// The admin user's private key as a registration takes it: PKCS#8 DER and its public
+/// fingerprint.
+fn admin_key(pem: &Value) -> Result<(Zeroizing<Vec<u8>>, String)> {
+    if pem.expose().len() > 16 * 1024 {
+        return Err(Error::BadRequest("admin_private_key is an RSA private key, PEM".into()));
+    }
+    let key = parse_key(pem.expose())?;
+    let (_, fp) = public_key(&key)?;
+    use rsa::pkcs8::EncodePrivateKey;
+    let der = key.to_pkcs8_der().map_err(|_| Error::Internal("encoding the admin key".into()))?;
+    Ok((Zeroizing::new(der.as_bytes().to_vec()), fp))
 }
 
 /// Its key slots (or its one user, with passwords) take turns (turns.rs), named `login` in a
@@ -581,24 +622,48 @@ impl Secrets {
     pub fn snowflake_accounts(&self, project: &str, caller: &Caller) -> Result<Vec<SnowflakeAccount>> {
         caller.need(Action::Read, &Scope::project(project))?;
         self.project(project)?;
-        self.db.read(|c| {
-            Ok(c.query("SELECT id, name, account, host, admin_user, admin_role, admin_key_fp, auth, managed_user, roles, created_at, created_by FROM snowflake_accounts WHERE project_id = ? ORDER BY name", [project], |r| {
-                Ok(SnowflakeAccount {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    account: r.get(2)?,
-                    host: r.get(3)?,
-                    admin_user: r.get(4)?,
-                    admin_role: r.get(5)?,
-                    admin_key_fp: r.get(6)?,
-                    auth: Auth::parse(&r.get::<_, String>(7)?),
-                    managed_user: r.get(8)?,
-                    roles: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
-                    created_at: r.get(10)?,
-                    created_by: r.get(11)?,
-                })
-            })?)
-        })
+        self.db.read(|c| Ok(c.query(&format!("SELECT {ACCOUNT_COLUMNS} FROM snowflake_accounts WHERE project_id = ? ORDER BY name"), [project], account_row)?))
+    }
+
+    fn snowflake_account(&self, project: &str, id: &str) -> Result<SnowflakeAccount> {
+        self.db.read(|c| c.query_row(&format!("SELECT {ACCOUNT_COLUMNS} FROM snowflake_accounts WHERE id = ? AND project_id = ?"), [id, project], account_row).optional())?.ok_or_else(|| Error::NotFound(format!("no Snowflake account {id}")))
+    }
+
+    /// Replace an account's admin key (`PATCH …/snowflake-accounts/{id}`, project `admin`): roll
+    /// signs in with it first, outside the write, and finds the managed user and the roles as
+    /// registering does. The account is then the caller's (its maker moves to them); a key
+    /// Snowflake refuses changes nothing. Set the new public key on the admin user first
+    /// (`ALTER USER … SET RSA_PUBLIC_KEY_2 = …`), then unset the old one once this answers.
+    pub fn update_snowflake_account(&self, project: &str, id: &str, ch: SnowflakeAccountChange, caller: &Caller) -> Result<SnowflakeAccount> {
+        caller.need(Action::Admin, &Scope::project(project))?;
+        let deliver = self.deliver.clone().ok_or_else(|| Error::BadRequest("Snowflake accounts aren't on this server".into()))?;
+        let dek = self.project(project)?;
+        let by = self.replacer(caller)?;
+        let a = self.snowflake_account(project, id)?;
+        let (der, fp) = admin_key(&ch.admin_private_key)?;
+        let client = Client { deliver: deliver.as_ref(), host: a.host.clone(), account: jwt_account(&a.account), user: a.admin_user.clone(), role: a.admin_role.clone(), key: der.clone(), fp: fp.clone() };
+        let refused = |e: Error| Error::BadRequest(format!("roll couldn't use the account with the new key: {e}"));
+        if let Some(user) = &a.managed_user {
+            client.slots(user).map_err(refused)?;
+        }
+        for r in &a.roles {
+            if !client.role_exists(r).map_err(refused)? {
+                return Err(Error::BadRequest(format!("roll couldn't use the account with the new key: no role {r} (or the admin role can't see it)")));
+            }
+        }
+        let sealed = dek.seal(&aad(project, id), &Value::new(base64::engine::general_purpose::STANDARD.encode(der.as_slice())));
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            // The key was proven for this host and admin user: the row must still be the one checked.
+            let row: Option<(String, String, Option<String>)> = c.query_row("SELECT host, admin_user, admin_role FROM snowflake_accounts WHERE id = ? AND project_id = ?", [id, project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            if row != Some((a.host.clone(), a.admin_user.clone(), a.admin_role.clone())) {
+                return Err(Error::Conflict("changed", format!("Snowflake account {} changed meanwhile: try again", a.name)));
+            }
+            let moved = replace_registration_credential(c, Registration::SnowflakeKey, id, &sealed, &by)?;
+            c.execute("UPDATE snowflake_accounts SET admin_key_fp = ? WHERE id = ?", [fp.as_str(), id])?;
+            audit::record(c, self.keys()?, project, caller, "snowflake.update", None, None, &[], &format!("replaced Snowflake account {}'s admin key ({fp}){moved}", a.name), now)
+        })?;
+        self.snowflake_account(project, id)
     }
 
     /// Register an account, after signing in as its admin user and finding the managed user and
@@ -636,20 +701,11 @@ impl Secrets {
         if managed_user.as_ref() == Some(&admin_user) {
             return Err(Error::BadRequest("the admin user isn't one roll rotates: rotating it would lock roll out".into()));
         }
-        if n.admin_private_key.expose().len() > 16 * 1024 {
-            return Err(Error::BadRequest("admin_private_key is an RSA private key, PEM".into()));
-        }
-        let key = parse_key(n.admin_private_key.expose())?;
-        let (_, fp) = public_key(&key)?;
-        let der = {
-            use rsa::pkcs8::EncodePrivateKey;
-            key.to_pkcs8_der().map_err(|_| Error::Internal("encoding the admin key".into()))?
-        };
-        drop(key);
+        let (der, fp) = admin_key(&n.admin_private_key)?;
         let host = host(&account, n.privatelink);
         // Signing in proves the key; the managed user and the roles must exist (outside any
         // transaction).
-        let client = Client { deliver: deliver.as_ref(), host: host.clone(), account: jwt_account(&account), user: admin_user.clone(), role: admin_role.clone(), key: Zeroizing::new(der.as_bytes().to_vec()), fp: fp.clone() };
+        let client = Client { deliver: deliver.as_ref(), host: host.clone(), account: jwt_account(&account), user: admin_user.clone(), role: admin_role.clone(), key: der.clone(), fp: fp.clone() };
         let refused = |e: Error| Error::BadRequest(format!("roll couldn't use the account: {e}"));
         let mut first = 0;
         if let Some(user) = &managed_user {
@@ -666,7 +722,7 @@ impl Secrets {
         }
         let dek = self.project(project)?;
         let id = names::new_id("sfa", 16);
-        let sealed = dek.seal(&aad(project, &id), &Value::new(base64::engine::general_purpose::STANDARD.encode(der.as_bytes())));
+        let sealed = dek.seal(&aad(project, &id), &Value::new(base64::engine::general_purpose::STANDARD.encode(der.as_slice())));
         let now = self.db.now_ms()?;
         let a = SnowflakeAccount { id: id.clone(), name: n.name, account, host, admin_user, admin_role, admin_key_fp: fp, auth: n.auth, managed_user, roles, created_at: now, created_by: caller.made_by().to_string() };
         self.db.write(|c| {

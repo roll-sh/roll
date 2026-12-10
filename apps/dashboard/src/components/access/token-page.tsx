@@ -50,7 +50,7 @@ function Token({ id }: { id: string }) {
   return (
     <AccessShell tab="overview">
       <div className="space-y-6">
-        <Link href="/app/access" className="text-[12px] text-muted hover:text-fg">
+        <Link href="/app/access" className="inline-flex min-h-6 items-center text-[12px] text-muted hover:text-fg">
           ← Tokens and connections
         </Link>
         {g && error && <ErrorNote error={`Couldn't refresh this token (${error}): what's below may be out of date.`} />}
@@ -256,7 +256,7 @@ function AgentSeesPanel({ sees }: { sees: AgentSees }) {
           Connected over MCP with this token, an agent is offered {sees.tools.length} tools ({changes} that change things)
           {sees.prompts.length > 0 ? ` and ${sees.prompts.length} prompts` : ""}. Each call is still decided by its rules.
         </p>
-        <button onClick={() => setOpen((o) => !o)} className="text-[12px] text-accent hover:underline" aria-expanded={open}>
+        <button onClick={() => setOpen((o) => !o)} className="min-h-6 text-[12px] text-accent hover:underline" aria-expanded={open}>
           {open ? "Hide the list" : "Show the list"}
         </button>
         {open && (
@@ -419,7 +419,7 @@ function Proposed({
           <button onClick={() => void add("ask")} disabled={busy} className={btn}>
             Ask me each time
           </button>
-          <button onClick={dismiss} disabled={busy} className="text-[12px] text-muted hover:text-fg">
+          <button onClick={dismiss} disabled={busy} className="min-h-6 text-[12px] text-muted hover:text-fg">
             Not now
           </button>
         </div>

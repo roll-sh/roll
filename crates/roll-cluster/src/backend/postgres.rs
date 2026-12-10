@@ -73,7 +73,7 @@ impl Sql {
             // ?1 node_ttl ms
             live_nodes: format!("SELECT id, url, draining, zone FROM code_nodes WHERE heartbeat_at > {now} - CAST(?1 AS BIGINT) ORDER BY id"),
             // ?1 id, ?2 started_at
-            set_draining: "UPDATE code_nodes SET draining = 1 WHERE id = ?1 AND started_at = CAST(?2 AS BIGINT)".into(),
+            set_draining: "UPDATE code_nodes SET draining = ?3 WHERE id = ?1 AND started_at = CAST(?2 AS BIGINT)".into(),
             delete_node: "DELETE FROM code_nodes WHERE id = ?1 AND started_at = CAST(?2 AS BIGINT)".into(),
             // ?1 age ms
             delete_dead_nodes: format!("DELETE FROM code_nodes WHERE heartbeat_at < {now} - CAST(?1 AS BIGINT)"),
@@ -200,9 +200,9 @@ impl Backend for Postgres {
                 }
                 let started = prev.map_or(now, |(s, _)| now.max(s + 1));
                 c.execute(
-                    "INSERT INTO code_nodes (id, url, started_at, heartbeat_at, draining, zone) VALUES (?1, ?2, CAST(?3 AS BIGINT), CAST(?4 AS BIGINT), 0, ?5) \
-                     ON CONFLICT (id) DO UPDATE SET url = excluded.url, started_at = excluded.started_at, heartbeat_at = excluded.heartbeat_at, draining = 0, zone = excluded.zone",
-                    params![&reg.node_id, &reg.url, started, now, reg.zone.as_deref()],
+                    "INSERT INTO code_nodes (id, url, started_at, heartbeat_at, draining, zone) VALUES (?1, ?2, CAST(?3 AS BIGINT), CAST(?4 AS BIGINT), ?6, ?5) \
+                     ON CONFLICT (id) DO UPDATE SET url = excluded.url, started_at = excluded.started_at, heartbeat_at = excluded.heartbeat_at, draining = excluded.draining, zone = excluded.zone",
+                    params![&reg.node_id, &reg.url, started, now, reg.zone.as_deref(), reg.draining as i64],
                 )?;
                 // Expired leases a previous process with this id left behind: disown them, so
                 // taking one again counts as a change of holder (the epoch goes up).
@@ -248,8 +248,8 @@ impl Backend for Postgres {
         })?)
     }
 
-    fn set_draining(&self) -> Result<()> {
-        self.write(Isolation::ReadCommitted, |c| c.execute(&self.sql.set_draining, params![self.id(), self.me().started_at]))?;
+    fn set_draining(&self, draining: bool) -> Result<()> {
+        self.write(Isolation::ReadCommitted, |c| c.execute(&self.sql.set_draining, params![self.id(), self.me().started_at, draining as i64]))?;
         Ok(())
     }
 
