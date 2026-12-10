@@ -212,3 +212,4 @@ GET /v1/code/work/{id}/bot-sessions                                             
 GET /v1/code/work/{id}/comments                                                 no tool yet (comment_work posts)
 DELETE /v1/code/work/{id}/comments/{cid}                                        a person's: removing a comment on an issue
 PATCH /v1/code/work/{id}/comments/{cid}                                         a person's: editing their comment (a bot's tracking comment is edited by roll)
+GET /v1/code/review-requests                                                    a person's own inbox, read by the dashboard's Home; an agent reads a change's requests through get_change

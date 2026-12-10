@@ -115,6 +115,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/hosts/hooks/{repo}", post(host_webhook).layer(axum::extract::DefaultBodyLimit::max(25 << 20)))
         .route("/v1/code/repos", get(list_repos).post(create_repo))
         .route("/v1/code/search", get(search_documents))
+        .route("/v1/code/review-requests", get(my_review_requests))
         .route("/v1/code/documents/{id}", get(get_document))
         .route(&repo(""), get(get_repo).patch(update_repo).delete(delete_repo))
         .route(&repo("/transfer"), post(transfer_repo))
@@ -837,6 +838,11 @@ struct ChangesQuery {
     q: Option<String>,
     /// 1–200 (default 200).
     limit: Option<usize>,
+}
+
+/// The open changes waiting on the caller's review, across the repos they read.
+async fn my_review_requests(State(code): S, caller: Caller) -> Result<Json<Vec<serde_json::Value>>> {
+    Ok(Json(code.review_requests_for(&caller)?))
 }
 
 async fn list_changes(
