@@ -917,13 +917,21 @@ A service's staged variables (edits, new rows, a paste) outlive a tab or environ
 (`lib/drafts.ts`, memory only). While they or any Save bar's changes are unsaved, closing the tab
 asks first.
 
+## Pull requests by tab from the server (#2323)
+
+The repo's Pull requests page and the dashboard's Changes tab asked for the newest 200 of every
+state and filtered here, so past 200 an older open one wasn't in Open while the badge counted it.
+Each tab asks for its own states now (Open: open, queued and in conflict). Open's count is the
+repo's own, and a tab that fills a page says it shows the newest 200.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Pull requests past the newest 200.** The list is the newest 200 of every state, filtered in
-   the browser, so an older open one is missing from Open while the badge counts it. Ask per state,
-   page, and search, as GitHub does.
+1. **Pull requests page and search, in roll code.** #2323 asks per state, but a tab still shows
+   at most its newest 200, with no older page and no title search. Add `before=<number>` and
+   `q` to `GET …/changes` (docs/code/http-api.md, and code MCP's `list_changes` arguments), then
+   Older and a search box. It needs a Rust build: waiting for 70 GB free (67 at 12:20).
 2. **Review requests reach the reviewer.** Nobody is told a pull request waits on their review
    until they open the repo. This needs a by-reviewer route in roll code, then a pill on Home.
 3. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
