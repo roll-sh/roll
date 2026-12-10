@@ -33,14 +33,18 @@ describe("AddMachinePaths", () => {
     const h = agentsHarness({ machines: [], ctx: { services, sandboxes: st } });
     const onCreated = vi.fn();
     renderAgents(<AddMachinePaths onCreated={onCreated} />, h);
-    await userEvent.click(screen.getByRole("radio", { name: /large/ }));
-    expect(screen.getByLabelText("Price")).toHaveTextContent("$0.06 an hour while it runs. It sleeps when its agents are idle: then nothing.");
+    // One default, its power changed under "Change".
+    expect(screen.getByRole("group", { name: "Size" })).toHaveTextContent("Standard sandbox");
+    await userEvent.click(screen.getByRole("button", { name: "Change" }));
+    await userEvent.click(screen.getByRole("button", { name: /^Large/ }));
+    expect(screen.getByRole("group", { name: "Size" })).toHaveTextContent("Large sandbox");
+    expect(screen.getByLabelText("Price")).toHaveTextContent("$43.80 a month if it never sleeps. It sleeps when its agents are idle: then nothing.");
     // A name and keys are folded away: most people leave them.
     expect(screen.queryByRole("textbox", { name: "Sandbox name" })).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Name and API keys" }));
     await userEvent.type(screen.getByRole("textbox", { name: "Sandbox name" }), "scratch");
     await userEvent.type(screen.getByLabelText("Anthropic API key"), " sk-ant-test ");
-    await userEvent.click(screen.getByRole("button", { name: "Rent for $0.06/h" }));
+    await userEvent.click(screen.getByRole("button", { name: "Rent sandbox" }));
     await waitFor(() => expect(onCreated).toHaveBeenCalledWith(booting));
     expect(create).toHaveBeenCalledWith("acme", { name: "scratch", size: "large", env: { ANTHROPIC_API_KEY: "sk-ant-test" } });
     expect(h.client.data.machines.get("mch_new")?.value.sandbox?.status).toBe("creating");
@@ -69,23 +73,26 @@ describe("AddMachinePaths", () => {
 
     const full = agentsHarness({ ctx: { services: fakeServices(), sandboxes: state({ list: { sandboxes: [sandbox, sandbox, sandbox], sizes: [SIZE], max: 3, unlimited: false, enabled: true, local: true } }) } });
     renderAgents(<AddMachinePaths />, full);
-    expect(screen.getByRole("button", { name: "Rent for $0.03/h" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Rent sandbox" })).toBeDisabled();
     expect(screen.getByText(/Delete one to rent another/)).toBeInTheDocument();
   });
 
-  it("shows one price running and one asleep, never what it's made of, and says what a VM is", async () => {
+  it("shows a price an hour, a month never asleep and asleep, never what it's made of, and makes it dedicated with one switch", async () => {
     const shared = { ...SIZE, hourly: { running: { price_usd: 0.008416 }, stopped: { price_usd: 0.001184 } } };
     const vm = { ...SIZE, name: "vm", tier: "vm" as const, hourly: { running: { price_usd: 0.016438 }, stopped: { price_usd: 0.000986 } } };
     const h = agentsHarness({ ctx: { services: fakeServices(), sandboxes: state({ list: { sandboxes: [], sizes: [shared, vm], max: 3, unlimited: false, enabled: true, local: false } }) } });
     const { container } = renderAgents(<AddMachinePaths />, h);
-    expect(screen.getByLabelText("Price")).toHaveTextContent("$0.0084 an hour while it runs. It sleeps when its agents are idle: then $0.0012 an hour for its disk.");
+    expect(screen.getByRole("group", { name: "Size" })).toHaveTextContent("$0.0084an hour while it works");
+    expect(screen.getByLabelText("Price")).toHaveTextContent("$6.14 a month if it never sleeps. It sleeps when its agents are idle: then $0.0012 an hour for its disk.");
     // No supplier, cost or markup anywhere on it (the person's request).
     expect(container.textContent).not.toMatch(/%|\+ |agent37|markup|list price|provider's/i);
-    const option = screen.getByRole("radio", { name: /^vm/ });
-    expect(option.closest("label")).toHaveTextContent("VM");
-    await userEvent.click(option);
-    expect(screen.getByLabelText("Price")).toHaveTextContent("$0.0164 an hour while it runs.");
-    expect(screen.getByLabelText("Price")).toHaveTextContent("Docker runs natively");
+    await userEvent.click(screen.getByRole("button", { name: "Change" }));
+    // Never "VM" or "shared": the one question is whether it gets a machine of its own.
+    expect(container.textContent).not.toMatch(/\bVM\b|shared/);
+    await userEvent.click(screen.getByRole("switch", { name: /Dedicated sandbox/ }));
+    expect(screen.getByRole("group", { name: "Size" })).toHaveTextContent("Standard sandboxDedicated");
+    expect(screen.getByLabelText("Price")).toHaveTextContent("$12.00 a month if it never sleeps.");
+    await userEvent.click(screen.getByRole("button", { name: "Rent sandbox" }));
   });
 
   it("says a reached spend cap with its limit and a link to the org's billing, and makes nothing", async () => {
@@ -95,7 +102,7 @@ describe("AddMachinePaths", () => {
     });
     const h = agentsHarness({ machines: [], ctx: { services: fakeServices({ sandboxes: { create } }), sandboxes: state() } });
     renderAgents(<AddMachinePaths />, h);
-    await userEvent.click(screen.getByRole("button", { name: /^Rent for/ }));
+    await userEvent.click(screen.getByRole("button", { name: "Rent sandbox" }));
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("This month's spend cap is reached. Raise the cap, or wait for next month.");
     expect(within(alert).getByRole("link", { name: "Raise the cap" })).toHaveAttribute("href", "/dashboard/orgs/org_acme/billing");

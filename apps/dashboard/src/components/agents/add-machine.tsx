@@ -5,8 +5,8 @@ import { flushSync } from "react-dom";
 import { osName, type EndpointProfile, type InstallCode, type Machine } from "@/lib/agents-api";
 import { NewSandboxGatewayNotice } from "./gateway/machine";
 import { KIND_LABEL } from "@/lib/agents-endpoints";
-import { formatAsleep, formatHourly, formatRate, planLimitOf, tierNote, type PlanLimit, type SandboxOffer } from "@/lib/sandboxes-api";
-import type { SandboxPrice } from "@/lib/agents-api";
+import { planLimitOf, type PlanLimit } from "@/lib/sandboxes-api";
+import { SandboxSizePicker } from "./sandbox-size";
 import { PlanLimitNote, SandboxesProblem } from "./sandbox";
 import { Connecting, CopyButton, primary, useCopy } from "../ui";
 import { useAutomationsStore } from "./automations/shared";
@@ -402,13 +402,7 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
           }
         }}
       >
-        <fieldset className="min-w-0 space-y-1">
-          <legend className="sr-only">Size</legend>
-          {list.sizes.map((s) => (
-            <SizeOption key={s.name} size={s} checked={s.name === chosen?.name} onChange={() => setSize(s.name)} />
-          ))}
-        </fieldset>
-        {chosen && <PriceNote price={chosen.hourly} tier={chosen.tier} />}
+        <SandboxSizePicker sizes={list.sizes} value={chosen?.name ?? null} onChange={setSize} />
         {/* What most people leave alone, folded: a name (one is made), and API keys (logins from the canvas work too). */}
         <button type="button" aria-expanded={more} onClick={() => setMore((m) => !m)} className="inline-flex items-center gap-1 self-start text-[12px] text-muted transition-colors hover:text-fg">
           <ChevronRight className={`size-3.5 transition-transform duration-200 motion-reduce:transition-none ${more ? "rotate-90" : ""}`} /> Name and API keys
@@ -466,7 +460,7 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
         <NewSandboxGatewayNotice local={list.local} />
         <div className="flex items-center gap-2">
           <button type="submit" className={primary} disabled={busy || full || !chosen}>
-            {busy ? <span className="shimmer">Renting…</span> : `Rent for ${formatHourly(chosen?.hourly)}`}
+            {busy ? <span className="shimmer">Renting…</span> : "Rent sandbox"}
           </button>
           {!list.unlimited && (
             <span className="text-[11.5px] text-subtle">
@@ -531,60 +525,6 @@ function Applying({ pending: { machine, profile, state }, onDone }: { pending: {
         </button>
       )}
     </>
-  );
-}
-
-/**
- * What the chosen size is charged, under the sizes: an hour running, and an hour asleep (only its
- * disk). One price each, never what it's made of. The number on the button is the one people
- * check this against.
- */
-export function PriceNote({ price, tier }: { price: SandboxPrice; tier?: SandboxOffer["tier"] }) {
-  const mono = "font-mono text-muted";
-  const asleep = formatAsleep(price);
-  // A VM says what that buys, under its price.
-  const vm = tier === "vm" && <span className="mt-0.5 block">{tierNote(tier)}.</span>;
-  if (price.running.price_usd <= 0)
-    return (
-      <p className="text-[11.5px] text-subtle">
-        Free: this server doesn&apos;t charge for its sandboxes.{vm}
-      </p>
-    );
-  return (
-    <p className="text-[11.5px] leading-relaxed text-subtle" aria-label="Price">
-      <span className={mono}>{formatRate(price.running.price_usd)}</span> an hour while it runs. It sleeps when its agents are idle:{" "}
-      {asleep ? (
-        <>
-          then <span className={mono}>{formatRate(price.stopped.price_usd)}</span> an hour for its disk.
-        </>
-      ) : (
-        "then nothing."
-      )}
-      {vm}
-    </p>
-  );
-}
-
-/** One size, on one line: its name (VM marked), what it has, and its price running. */
-export function SizeOption({ size, checked, onChange }: { size: SandboxOffer; checked: boolean; onChange: () => void }) {
-  return (
-    <label
-      title={size.tier === "vm" ? tierNote(size.tier) : undefined}
-      className={`flex min-w-0 cursor-pointer items-center gap-2.5 rounded-lg border px-2.5 py-2 text-[12.5px] transition-colors duration-150 has-focus-visible:outline-2 has-focus-visible:outline-accent/70 ${checked ? "border-accent/45 bg-accent/[0.06]" : "border-line hover:border-line-2 hover:bg-fg/[0.03]"}`}
-    >
-      <input type="radio" name="sandbox-size" checked={checked} onChange={onChange} className="sr-only" />
-      <span aria-hidden className={`grid size-3.5 shrink-0 place-items-center rounded-full border transition-colors duration-150 ${checked ? "border-accent bg-accent" : "border-line-3"}`}>
-        <span className={`size-1.5 rounded-full bg-white transition-transform duration-150 ${checked ? "scale-100" : "scale-0"}`} />
-      </span>
-      <span className="min-w-0 flex-1 leading-tight">
-        <span className="block truncate font-[510]">{size.name}</span>
-        <span className="block truncate font-mono text-[11px] text-subtle">
-          {size.cpu} vCPU · {size.memory_gb} GB · {size.disk_gb} GB disk
-        </span>
-      </span>
-      {size.tier === "vm" && <span className="shrink-0 rounded border border-line-2 px-1 font-mono text-[10px] text-muted">VM</span>}
-      <span className="shrink-0 font-mono text-[11.5px]">{formatHourly(size.hourly)}</span>
-    </label>
   );
 }
 
