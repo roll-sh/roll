@@ -2544,13 +2544,16 @@ async fn a_previews_data_reset_empties_its_template_previews() {
     call(&w.api, "PUT", &format!("/v1/apps/services/{app_id}/links/service/{id}"), Some(json!({}))).await;
     let pv = format!("/v1/apps/services/{app_id}/environments/pv-1");
     assert_eq!(call(&w.api, "PUT", &pv, Some(json!({"ephemeral": true}))).await.0, StatusCode::OK);
-    let deploy = || async {
-        let (_, d) = call(&w.api, "POST", &format!("{pv}/deploys"), Some(json!({}))).await;
-        assert_eq!(settled(&w, &app_id, "pv-1", d["id"].as_str().unwrap()).await["status"], "active");
-        get_until(&w.api, &pv, |e| e["preview_seed"]["status"] == "succeeded").await;
+    let (wr, pvr, appr) = (&w, &pv, &app_id);
+    let deploy = || async move {
+        let (_, d) = call(&wr.api, "POST", &format!("{pvr}/deploys"), Some(json!({}))).await;
+        assert_eq!(settled(wr, appr, "pv-1", d["id"].as_str().unwrap()).await["status"], "active");
+        get_until(&wr.api, pvr, |e| e["preview_seed"]["status"] == "succeeded").await;
     };
     deploy().await;
-    let password = || async { call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/pv-1/variables/values"), None).await.1["MYSQL_PASSWORD"].clone() };
+    let values = format!("/v1/apps/services/{id}/environments/pv-1/variables/values");
+    let vr = &values;
+    let password = || async move { call(&wr.api, "GET", vr, None).await.1["MYSQL_PASSWORD"].clone() };
     let before = password().await;
     assert!(before.is_string(), "{before}");
     let volume = apps_control::volume_name(&id, "pv-1");
