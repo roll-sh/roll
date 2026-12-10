@@ -124,7 +124,7 @@ export function fakeServices(
   };
 }
 
-/** 3¢ an hour running; nothing asleep. */
+/** $0.03 an hour running; nothing asleep. */
 export const PRICE: SandboxPrice = { running: { price_usd: 0.03 }, stopped: { price_usd: 0 } };
 export const SIZE: SandboxOffer = { name: "standard", cpu: 2, memory_gb: 4, disk_gb: 20, tier: "shared", hourly: PRICE };
 export const NO_CHARGES: SandboxCharges = { running_ms: 0, running_hours: 0, stopped_ms: 0, stopped_hours: 0, price_usd: 0 };

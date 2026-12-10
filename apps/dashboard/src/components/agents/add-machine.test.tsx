@@ -34,13 +34,13 @@ describe("AddMachinePaths", () => {
     const onCreated = vi.fn();
     renderAgents(<AddMachinePaths onCreated={onCreated} />, h);
     await userEvent.click(screen.getByRole("radio", { name: /large/ }));
-    expect(screen.getByLabelText("Price")).toHaveTextContent("6¢ an hour while it runs. It sleeps when its agents are idle: then nothing.");
+    expect(screen.getByLabelText("Price")).toHaveTextContent("$0.06 an hour while it runs. It sleeps when its agents are idle: then nothing.");
     // A name and keys are folded away: most people leave them.
     expect(screen.queryByRole("textbox", { name: "Sandbox name" })).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Name and API keys" }));
     await userEvent.type(screen.getByRole("textbox", { name: "Sandbox name" }), "scratch");
     await userEvent.type(screen.getByLabelText("Anthropic API key"), " sk-ant-test ");
-    await userEvent.click(screen.getByRole("button", { name: "Rent for 6¢/h" }));
+    await userEvent.click(screen.getByRole("button", { name: "Rent for $0.06/h" }));
     await waitFor(() => expect(onCreated).toHaveBeenCalledWith(booting));
     expect(create).toHaveBeenCalledWith("acme", { name: "scratch", size: "large", env: { ANTHROPIC_API_KEY: "sk-ant-test" } });
     expect(h.client.data.machines.get("mch_new")?.value.sandbox?.status).toBe("creating");
@@ -69,7 +69,7 @@ describe("AddMachinePaths", () => {
 
     const full = agentsHarness({ ctx: { services: fakeServices(), sandboxes: state({ list: { sandboxes: [sandbox, sandbox, sandbox], sizes: [SIZE], max: 3, enabled: true, local: true } }) } });
     renderAgents(<AddMachinePaths />, full);
-    expect(screen.getByRole("button", { name: "Rent for 3¢/h" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Rent for $0.03/h" })).toBeDisabled();
     expect(screen.getByText(/Delete one to rent another/)).toBeInTheDocument();
   });
 
@@ -78,13 +78,13 @@ describe("AddMachinePaths", () => {
     const vm = { ...SIZE, name: "vm", tier: "vm" as const, hourly: { running: { price_usd: 0.016438 }, stopped: { price_usd: 0.000986 } } };
     const h = agentsHarness({ ctx: { services: fakeServices(), sandboxes: state({ list: { sandboxes: [], sizes: [shared, vm], max: 3, enabled: true, local: false } }) } });
     const { container } = renderAgents(<AddMachinePaths />, h);
-    expect(screen.getByLabelText("Price")).toHaveTextContent("0.84¢ an hour while it runs. It sleeps when its agents are idle: then 0.12¢ an hour for its disk.");
+    expect(screen.getByLabelText("Price")).toHaveTextContent("$0.0084 an hour while it runs. It sleeps when its agents are idle: then $0.0012 an hour for its disk.");
     // No supplier, cost or markup anywhere on it (the person's request).
     expect(container.textContent).not.toMatch(/%|\+ |agent37|markup|list price|provider's/i);
     const option = screen.getByRole("radio", { name: /^vm/ });
     expect(option.closest("label")).toHaveTextContent("VM");
     await userEvent.click(option);
-    expect(screen.getByLabelText("Price")).toHaveTextContent("1.64¢ an hour while it runs.");
+    expect(screen.getByLabelText("Price")).toHaveTextContent("$0.0164 an hour while it runs.");
     expect(screen.getByLabelText("Price")).toHaveTextContent("Docker runs natively");
   });
 
