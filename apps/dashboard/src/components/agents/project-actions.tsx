@@ -335,9 +335,11 @@ function PlaceRepo({ repo, name }: { repo: RepoRef; name: string }) {
           <button type="submit" className={primary} disabled={full || !chosen}>
             Rent for {formatHourly(chosen?.hourly)} and clone
           </button>
-          <span className="text-[11.5px] text-subtle">
-            {list.sandboxes.length} of {list.max} in use
-          </span>
+          {!list.unlimited && (
+            <span className="text-[11.5px] text-subtle">
+              {list.sandboxes.length} of {list.max} in use
+            </span>
+          )}
         </div>
         {full && <p className="text-[12px] text-muted">You have as many sandboxes as you can. Delete one to rent another.</p>}
       </form>,

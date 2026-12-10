@@ -75,7 +75,7 @@ describe("putting a project's repo on a machine or a new sandbox", () => {
       ctx: {
         startNew,
         services: fakeServices({ sandboxes: { create } }),
-        sandboxes: { list: { sandboxes: [], sizes: [SIZE], max: 5, enabled: true, local: true }, error: null, byMachine: new Map(), usage: new Map(), reload },
+        sandboxes: { list: { sandboxes: [], sizes: [SIZE], max: 5, unlimited: false, enabled: true, local: true }, error: null, byMachine: new Map(), usage: new Map(), reload },
       },
     });
     // Strict, as in development: effects run twice.

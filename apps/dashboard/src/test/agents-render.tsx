@@ -90,7 +90,7 @@ export function fakeServices(
   const profiles = memoryEndpoints(seed);
   return {
     sandboxes: {
-      list: vi.fn(async () => ({ sandboxes: [], sizes: [SIZE], max: 5, enabled: true, local: true })),
+      list: vi.fn(async () => ({ sandboxes: [], sizes: [SIZE], max: 5, unlimited: false, enabled: true, local: true })),
       create: vi.fn(),
       start: vi.fn(),
       stop: vi.fn(),

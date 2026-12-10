@@ -468,9 +468,11 @@ function RentSandbox({ onCreated, dialog }: { onCreated?: (m: Machine) => void; 
           <button type="submit" className={primary} disabled={busy || full || !chosen}>
             {busy ? <span className="shimmer">Renting…</span> : `Rent for ${formatHourly(chosen?.hourly)}`}
           </button>
-          <span className="text-[11.5px] text-subtle">
-            {used} of {list.max} in use
-          </span>
+          {!list.unlimited && (
+            <span className="text-[11.5px] text-subtle">
+              {used} of {list.max} in use
+            </span>
+          )}
         </div>
         {full && <p className="text-[12px] text-muted">You have as many sandboxes as you can. Delete one to rent another.</p>}
         {error && <p className="text-[12px] text-danger">{error}</p>}

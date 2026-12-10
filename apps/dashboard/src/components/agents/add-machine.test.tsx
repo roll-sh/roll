@@ -13,7 +13,7 @@ const LARGE = { name: "large", cpu: 4, memory_gb: 8, disk_gb: 40, tier: "shared"
 
 function state(over: Partial<SandboxesState> = {}): SandboxesState {
   return {
-    list: { sandboxes: [], sizes: [SIZE, LARGE], max: 3, enabled: true, local: true },
+    list: { sandboxes: [], sizes: [SIZE, LARGE], max: 3, unlimited: false, enabled: true, local: true },
     error: null,
     byMachine: new Map(),
     usage: new Map(),
@@ -48,7 +48,7 @@ describe("AddMachinePaths", () => {
   });
 
   it("says so when sandboxes are off, the caller can't rent, or the owner is at the limit", () => {
-    const h = agentsHarness({ ctx: { services: fakeServices(), sandboxes: state({ list: { sandboxes: [], sizes: [SIZE], max: 3, enabled: false, local: false } }) } });
+    const h = agentsHarness({ ctx: { services: fakeServices(), sandboxes: state({ list: { sandboxes: [], sizes: [SIZE], max: 3, unlimited: false, enabled: false, local: false } }) } });
     const { unmount } = renderAgents(<AddMachinePaths />, h);
     expect(screen.getByText("Sandboxes aren't on for this roll server.")).toBeInTheDocument();
     unmount();
@@ -67,7 +67,7 @@ describe("AddMachinePaths", () => {
     expect(broken.reload).toHaveBeenCalled();
     third.unmount();
 
-    const full = agentsHarness({ ctx: { services: fakeServices(), sandboxes: state({ list: { sandboxes: [sandbox, sandbox, sandbox], sizes: [SIZE], max: 3, enabled: true, local: true } }) } });
+    const full = agentsHarness({ ctx: { services: fakeServices(), sandboxes: state({ list: { sandboxes: [sandbox, sandbox, sandbox], sizes: [SIZE], max: 3, unlimited: false, enabled: true, local: true } }) } });
     renderAgents(<AddMachinePaths />, full);
     expect(screen.getByRole("button", { name: "Rent for $0.03/h" })).toBeDisabled();
     expect(screen.getByText(/Delete one to rent another/)).toBeInTheDocument();
@@ -76,7 +76,7 @@ describe("AddMachinePaths", () => {
   it("shows one price running and one asleep, never what it's made of, and says what a VM is", async () => {
     const shared = { ...SIZE, hourly: { running: { price_usd: 0.008416 }, stopped: { price_usd: 0.001184 } } };
     const vm = { ...SIZE, name: "vm", tier: "vm" as const, hourly: { running: { price_usd: 0.016438 }, stopped: { price_usd: 0.000986 } } };
-    const h = agentsHarness({ ctx: { services: fakeServices(), sandboxes: state({ list: { sandboxes: [], sizes: [shared, vm], max: 3, enabled: true, local: false } }) } });
+    const h = agentsHarness({ ctx: { services: fakeServices(), sandboxes: state({ list: { sandboxes: [], sizes: [shared, vm], max: 3, unlimited: false, enabled: true, local: false } }) } });
     const { container } = renderAgents(<AddMachinePaths />, h);
     expect(screen.getByLabelText("Price")).toHaveTextContent("$0.0084 an hour while it runs. It sleeps when its agents are idle: then $0.0012 an hour for its disk.");
     // No supplier, cost or markup anywhere on it (the person's request).
