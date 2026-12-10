@@ -59,6 +59,9 @@ pub struct Config {
     /// Where projects' networks take their addresses, a /26 each (rolld:
     /// `ROLL_PG_COMPUTE_NETWORKS`; [`crate::compute::NetworkPool`]).
     pub compute_networks: crate::compute::NetworkPool,
+    /// The pooled URL (`<endpoint>-pooler`, docs/postgres/pooled-url.md) and its limits; `None`
+    /// while it's off (rolld: `ROLL_PG_POOLER`, off by default).
+    pub pooler: Option<pg_proxy::pool::Limits>,
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +110,7 @@ impl Config {
             pricing: Pricing { usd_per_cu_hour: 0.0408, usd_per_gb_month: 0.08, usd_per_gb_month_s3: 0.023 },
             tenant_superuser: true,
             compute_networks: crate::compute::NETWORKS,
+            pooler: None,
         }
     }
 

@@ -64,6 +64,42 @@ pub struct Control {
     learning: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// This process's name in claims on learning an image.
     holder: String,
+    /// The pooled URL's pools (`Config::pooler`; docs/postgres/pooled-url.md).
+    pub pooler: Option<Arc<pg_proxy::pool::Pooler>>,
+    /// Pooled logins' reads of a role's verifier: one session of roll's own per endpoint, kept
+    /// between reads, one read at a time ([`Control::role_secret`]).
+    auth_reads: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<AuthSession>>>>>,
+}
+
+/// How long a pooled login waits for its verifier read: Postgres' `authentication_timeout`.
+const AUTH_READ_WAIT: Duration = Duration::from_secs(60);
+
+/// A session of roll's own on an endpoint's compute for pooled logins' verifier reads: opened as
+/// [`SqlAs::Internal`]'s are (the superuser, [`crate::roles::catalog_only`] at connect, the
+/// take-back with [`crate::roles::NO_TRIGGERS`] first), and kept, so a read is one query. Another
+/// address (a restart, a restore) or a broken session opens a new one.
+struct AuthSession {
+    addr: SocketAddr,
+    client: tokio_postgres::Client,
+}
+
+const ROLE_SECRET_SQL: &str = "SELECT rolpassword, rolcanlogin, coalesce(rolvaliduntil < pg_catalog.now(), false), rolsuper OR rolreplication \
+     FROM pg_catalog.pg_authid WHERE rolname = $1";
+
+/// Pooled backends count as the compute's connections ([`Control::connections`]).
+struct PoolHooks(std::sync::Weak<Control>);
+
+impl pg_proxy::pool::Hooks for PoolHooks {
+    fn opened(&self, endpoint: &str) {
+        if let Some(c) = self.0.upgrade() {
+            c.connection_opened(endpoint);
+        }
+    }
+    fn closed(&self, endpoint: &str) {
+        if let Some(c) = self.0.upgrade() {
+            c.connection_closed(endpoint);
+        }
+    }
 }
 
 /// A compute image's answers as learned from `image_id`: `None` when the decoy can't match them.
@@ -127,7 +163,10 @@ impl Control {
         let store = Store::open(&config.home.join("state.db"))?;
         let driver = DockerDriver::new(&config.home, crate::compute::WalRoute::new(&config.home, &config.internal_url)?, config.compute_networks).await?;
         let objects = Objects::new(&config.storage)?;
-        let control = Arc::new(Self {
+        let pooler_limits = config.pooler.clone();
+        let control = Arc::new_cyclic(|me| Self {
+            pooler: pooler_limits.map(|limits| pg_proxy::pool::Pooler::new(limits, PoolHooks(me.clone()))),
+            auth_reads: Mutex::default(),
             config,
             store,
             driver,
@@ -201,7 +240,7 @@ impl Control {
         // An ancestor's role came with the branch's copy and owns the tables there: this one takes
         // them. Only a branch's role that is in this data is found; none is a superuser.
         let others: Vec<String> = self.store.branches(&branch.project_id)?.into_iter().filter(|b| b.id != branch.id && b.app_password.is_some()).map(|b| b.id).collect();
-        self.query(&ep.id, &crate::roles::role_sql(&branch.id, &password, &others), SqlAs::Internal).await?;
+        self.query(&ep.id, &crate::roles::role_sql(&branch.id, &password, &others, &self.config.internal_token), SqlAs::Internal).await?;
         if branch.app_password.is_none() {
             self.store.set_app_password(&branch.id, &password)?;
         }
@@ -255,7 +294,7 @@ impl Control {
             "{}DO $roll$ BEGIN EXECUTE format('ALTER ROLE %I PASSWORD %L', {}::text, {}::text); END $roll$; {}",
             crate::roles::NO_TRIGGERS,
             quote(&branch.id),
-            quote(&crate::roles::scram_verifier(to)),
+            quote(&crate::roles::app_verifier(&branch.id, to, &self.config.internal_token)),
             crate::roles::FORGET_PASSWORDS
         );
         self.query(&ep.id, &sql, SqlAs::Internal).await?;
@@ -270,7 +309,9 @@ impl Control {
     /// End the sessions of the branch's role that began after `after` (if given) and before
     /// `before` (unix ms, the compute's clock; [`Control::swap_app_password`]): what logged in with
     /// a password it no longer has. On every running endpoint of the branch (its replicas take
-    /// the password from the primary); one that isn't running has none. How many were ended.
+    /// the password from the primary); one that isn't running has none. Pooled clients that
+    /// logged in then are ended too (`Pooler::end_clients`), wherever their compute is. How many
+    /// were ended.
     pub async fn end_app_sessions(self: &Arc<Self>, project_id: &str, branch_id: &str, after: Option<i64>, before: i64) -> Result<u64> {
         let branch = self.branch_in(project_id, branch_id)?;
         let since = after.map(|a| format!(" AND backend_start >= pg_catalog.to_timestamp({a}::float8 / 1000)")).unwrap_or_default();
@@ -279,8 +320,21 @@ impl Control {
             branch.id.replace('\'', "''")
         );
         let mut ended = 0;
-        for ep in self.store.endpoints(&branch.project_id)?.into_iter().filter(|e| e.branch_id == branch.id && e.state == EndpointState::Running) {
-            let r = self.query(&ep.id, &sql, SqlAs::Internal).await?;
+        for ep in self.store.endpoints(&branch.project_id)?.into_iter().filter(|e| e.branch_id == branch.id) {
+            // Pooled clients that logged in with the old password end here; the pool's backends
+            // are the same role's sessions and stay (a new login's key opens new ones).
+            if let Some(p) = &self.pooler {
+                ended += p.end_clients(&ep.id, &branch.id, after, before);
+            }
+            if ep.state != EndpointState::Running {
+                continue;
+            }
+            let pooled = self.pooler.as_ref().map(|p| p.backend_pids(&ep.id)).unwrap_or_default();
+            let keep = match pooled.is_empty() {
+                true => String::new(),
+                false => format!(" AND pid <> ALL('{{{}}}'::int4[])", pooled.iter().map(i32::to_string).collect::<Vec<_>>().join(",")),
+            };
+            let r = self.query(&ep.id, &format!("{sql}{keep}"), SqlAs::Internal).await?;
             ended += r.last().and_then(|r| r.rows.first()).and_then(|r| r.first().cloned().flatten()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         }
         Ok(ended)
@@ -1110,6 +1164,46 @@ impl Control {
         self.store.endpoint_for_branch(&root.id)?.ok_or_else(|| ControlError::NotFound("primary endpoint".into()))
     }
 
+    /// A role's verifier and login rights on the endpoint's compute, for a pooled login: one read
+    /// of `pg_authid` as roll's own SQL, on the endpoint's [`AuthSession`] (only the catalog's
+    /// names, no trigger), never through the proxy and never cached. The name is a parameter, so
+    /// nothing a client sends is ever SQL. `None`: no such role.
+    pub async fn role_secret(self: &Arc<Self>, endpoint: &str, role: &str) -> Result<Option<pg_proxy::pool::RoleSecret>> {
+        // Only a real endpoint gets a session, and the wait for it is bounded.
+        let ep = self.endpoint_or_404(endpoint)?;
+        let project = self.project_or_404(&ep.project_id)?;
+        // Woken before the line for the session: a cold start holds no other login up.
+        let mut addr = self.ensure_running(endpoint).await?;
+        let session = self.auth_reads.lock().unwrap().entry(endpoint.to_string()).or_default().clone();
+        let mut held = tokio::time::timeout(AUTH_READ_WAIT, session.lock())
+            .await
+            .map_err(|_| ControlError::Conflict("too many logins at once on the pooled URL; try again".into()))?;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                // A suspend may have come between: where the compute answers now.
+                addr = self.ensure_running(endpoint).await?;
+            }
+            if held.as_ref().is_none_or(|s| s.addr != addr || s.client.is_closed()) {
+                *held = Some(AuthSession { addr, client: auth_session(addr, &project.password, project.pg_version).await? });
+            }
+            let client = &held.as_ref().expect("opened").client;
+            match client.query_opt(ROLE_SECRET_SQL, &[&role]).await {
+                Ok(row) => {
+                    return Ok(row.map(|r| pg_proxy::pool::RoleSecret {
+                        password: r.get(0),
+                        can_login: r.get(1),
+                        expired: r.get(2),
+                        privileged: r.get(3),
+                    }));
+                }
+                // A session the compute dropped (a suspend, a restart): once more on a new one.
+                Err(e) if attempt == 0 && (e.is_closed() || e.as_db_error().is_none()) => *held = None,
+                Err(e) => return Err(ControlError::Internal(anyhow::anyhow!("reading a role for a pooled login: {}", pg_error_text(&e)))),
+            }
+        }
+        unreachable!("the second attempt returns")
+    }
+
     pub(crate) fn connection_opened(&self, endpoint: &str) {
         *self.connections.lock().unwrap().entry(endpoint.to_string()).or_default() += 1;
         let _ = self.store.touch_endpoint(endpoint);
@@ -1199,6 +1293,20 @@ async fn close(client: tokio_postgres::Client, connection: JoinHandle<Vec<String
     if let Some(notices) = notices {
         notices.extend(said);
     }
+}
+
+/// [`AuthSession`]'s client: the superuser, the catalog's names only, the take-back first.
+async fn auth_session(addr: SocketAddr, password: &str, pg_version: u32) -> Result<tokio_postgres::Client> {
+    let info = format!(
+        "host={} port={} user={SUPERUSER} password={password} dbname=main connect_timeout=10 application_name=roll-pooler options='{}'",
+        addr.ip(),
+        addr.port(),
+        crate::roles::catalog_only(pg_version)
+    );
+    let (client, connection) = tokio_postgres::connect(&info, tokio_postgres::NoTls).await.map_err(|e| ControlError::Internal(e.into()))?;
+    tokio::spawn(connection);
+    client.batch_execute(crate::roles::TAKE_BACK).await.map_err(|e| ControlError::Internal(anyhow::anyhow!("pinning roll's session: {}", pg_error_text(&e))))?;
+    Ok(client)
 }
 
 /// `sql` as the branch's own role ([`SqlAs::App`], [`SqlAs::AppOwner`]): its login, on the
@@ -1460,5 +1568,16 @@ impl Router for ProxyRouter {
 
     fn connection_closed(&self, endpoint: &str) {
         self.0.connection_closed(endpoint);
+    }
+
+    fn pooler(&self) -> Option<Arc<pg_proxy::pool::Pooler>> {
+        self.0.pooler.clone()
+    }
+
+    async fn role_secret(&self, endpoint: &str, role: &str) -> std::result::Result<Option<pg_proxy::pool::RoleSecret>, RouteError> {
+        self.0.role_secret(endpoint, role).await.map_err(|e| match e {
+            ControlError::NotFound(_) => RouteError::NotFound(format!("endpoint {endpoint} does not exist")),
+            e => RouteError::Unavailable(format!("endpoint {endpoint} is unavailable: {e}")),
+        })
     }
 }
