@@ -6,7 +6,7 @@ import { SkeletonPanel } from "../loading";
 import { onDemand, useWarm } from "../on-demand";
 import { OverviewTab } from "./overview";
 import { ActionsProvider, DetailProvider, useActions, type Detail } from "./ui";
-import { Connecting, Offline as SharedOffline } from "../ui";
+import { AdminsOnly, Connecting, Offline as SharedOffline } from "../ui";
 
 // Every tab but Overview, and the drawers a row opens, load when first shown or once the page is
 // idle.
@@ -39,7 +39,7 @@ export type Tab = (typeof TABS)[number]["id"];
 
 const HEALTH_MS = 5000;
 
-type Conn = "connecting" | "online" | "offline" | "unauthorized";
+type Conn = "connecting" | "online" | "offline" | "unauthorized" | "admins";
 
 export function Tasks() {
   return (
@@ -90,7 +90,7 @@ function TasksConsole() {
         setConn("online");
       } catch (e) {
         if (!alive) return;
-        setConn(e instanceof TasksApiError && e.status === 401 ? "unauthorized" : "offline");
+        setConn(e instanceof TasksApiError && e.status === 401 ? "unauthorized" : e instanceof TasksApiError && e.status === 403 ? "admins" : "offline");
       }
       if (alive) timer = setTimeout(loop, HEALTH_MS);
     };
@@ -145,7 +145,9 @@ function TasksConsole() {
         )}
 
         {/* Once it has loaded, the page keeps its data while rolld is away (the shell says so). */}
-        {conn === "offline" && !health ? (
+        {conn === "admins" ? (
+          <AdminsOnly what="Tasks" />
+        ) : conn === "offline" && !health ? (
           <Offline />
         ) : conn === "unauthorized" ? (
           <Unauthorized />

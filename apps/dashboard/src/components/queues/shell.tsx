@@ -7,7 +7,7 @@ import { AppShell } from "../app-shell";
 import { useMarkState } from "../mark-state";
 import { useLoadingMark } from "./hooks";
 import { ErrorNote } from "./ui";
-import { Connecting, Offline as SharedOffline } from "../ui";
+import { AdminsOnly, adminsOnlyText, Connecting, Offline as SharedOffline } from "../ui";
 
 const tabs = [
   { label: "Overview", href: "/dashboard/queues" },
@@ -70,7 +70,7 @@ export function QueuesShell({
 }) {
   useLoadingMark(loading && !offline);
   return (
-    <AppShell crumb={crumb ? `Queues / ${crumb}` : "Queues"} actions={offline ? undefined : actions}>
+    <AppShell crumb={crumb ? `Queues / ${crumb}` : "Queues"} actions={offline || adminsOnlyText(error) ? undefined : actions}>
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
           <h1 className="truncate text-2xl font-semibold tracking-[-0.04em]">{title}</h1>
@@ -79,17 +79,26 @@ export function QueuesShell({
         {meta && <div className="font-mono text-[11px] text-subtle">{meta}</div>}
       </div>
       <Tabs />
-      {error && (
-        <div className="mt-4">
-          <ErrorNote error={error} onClose={onDismissError} />
+      {/* A person roll's gate refuses: what's true, not its raw sentence over a console that can't work. */}
+      {adminsOnlyText(error) ? (
+        <div className="mt-6">
+          <AdminsOnly what="Queues" />
         </div>
-      )}
-      {offline ? (
-        <QueuesOffline />
-      ) : loading ? (
-        <Connecting shape="list" />
       ) : (
-        <div className="mt-6 space-y-4">{children}</div>
+        <>
+          {error && (
+            <div className="mt-4">
+              <ErrorNote error={error} onClose={onDismissError} />
+            </div>
+          )}
+          {offline ? (
+            <QueuesOffline />
+          ) : loading ? (
+            <Connecting shape="list" />
+          ) : (
+            <div className="mt-6 space-y-4">{children}</div>
+          )}
+        </>
       )}
     </AppShell>
   );
