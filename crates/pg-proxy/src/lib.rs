@@ -6,9 +6,18 @@
 //! Authentication is end-to-end between client and Postgres; the proxy only watches the
 //! handshake long enough to learn the backend's cancel key so `pg_cancel` keeps working. The
 //! exception is a decoy role ([`decoy`]): the proxy refuses its login itself, as Postgres would.
+//!
+//! An endpoint named with `-pooler` (`<id>-pooler`) is its pooled URL, when the router has a
+//! [`pool::Pooler`] (rolld's `ROLL_PG_POOLER`): the proxy checks the login itself ([`scram`]) and
+//! shares backends between the role's clients a transaction at a time ([`relay`],
+//! docs/postgres/pooled-url.md).
 
 pub mod decoy;
+pub mod pool;
+mod pooled;
 pub mod protocol;
+mod relay;
+pub mod scram;
 
 use bytes::BytesMut;
 use protocol::{Startup, error_response, read_message, read_startup, take_endpoint_option, write_all};
@@ -51,6 +60,17 @@ pub trait Router: Send + Sync + 'static {
     }
     fn connection_opened(&self, endpoint: &str);
     fn connection_closed(&self, endpoint: &str);
+    /// The pools behind the pooled URL; `None` while it's off (`<id>-pooler` is then just an
+    /// endpoint that doesn't exist).
+    fn pooler(&self) -> Option<Arc<pool::Pooler>> {
+        None
+    }
+    /// `role`'s verifier and login rights at `endpoint` as its compute has them now (woken if it
+    /// sleeps), for a pooled login: one read on each, never cached. `None`: no such role.
+    fn role_secret(&self, endpoint: &str, role: &str) -> impl Future<Output = Result<Option<pool::RoleSecret>, RouteError>> + Send {
+        let _ = (endpoint, role);
+        async { Ok(None) }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +155,7 @@ impl<R: Router> Proxy<R> {
         };
 
         let mut endpoint = None;
+        let mut named = named;
         if let Some(i) = params.iter().position(|(k, _)| k == "options") {
             let (ep, rest) = take_endpoint_option(&params[i].1);
             endpoint = ep;
@@ -142,6 +163,18 @@ impl<R: Router> Proxy<R> {
                 params.remove(i);
             } else {
                 params[i].1 = rest;
+            }
+        }
+        // `<id>-pooler` in either is the pooled URL of `<id>`, when there is one.
+        let pooler = self.router.pooler();
+        let mut pooled = false;
+        if pooler.is_some() {
+            for name in [&mut named, &mut endpoint].into_iter().flatten() {
+                let (id, p) = protocol::pooled(name);
+                if p {
+                    *name = id.to_string();
+                    pooled = true;
+                }
             }
         }
         if let (Some(named), Some(asked)) = (&named, &endpoint)
@@ -172,6 +205,9 @@ impl<R: Router> Proxy<R> {
             let warm = self.seen.lock().unwrap().get(&endpoint).and_then(|s| s.warm).unwrap_or(WARM_DEFAULT);
             decoy::refuse(&mut client, version, &params, user, &d, warm, answers).await?;
             return Ok(());
+        }
+        if let Some(pooler) = pooler.filter(|_| pooled) {
+            return self.serve_pooled(pooler, client, endpoint, version, params, peer).await;
         }
 
         let asked = Instant::now();
@@ -279,9 +315,11 @@ impl<R: Router> Proxy<R> {
     }
 
     async fn forward_cancel(&self, pid: i32, key: Vec<u8>) -> anyhow::Result<()> {
-        let addr = self.cancel_map.lock().unwrap().get(&(pid, key.clone())).copied();
+        let direct = self.cancel_map.lock().unwrap().get(&(pid, key.clone())).map(|addr| (*addr, pid, key.clone()));
+        // A pooled client's key: whatever backend it holds now, never pooled again after.
+        let target = direct.or_else(|| self.router.pooler()?.cancel(pid, &key));
         // Unknown keys are dropped silently, exactly like Postgres does.
-        if let Some(addr) = addr {
+        if let Some((addr, pid, key)) = target {
             let mut s = TcpStream::connect(addr).await?;
             write_all(&mut s, &protocol::encode_cancel(pid, &key)).await?;
         }
