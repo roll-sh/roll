@@ -605,6 +605,8 @@ impl Apps {
         }
         // And templates' rotated passwords, as their own (`template_rotate.rs`).
         self.template_revoke_pass(now).await;
+        // And template previews no preview links any more (`template_previews.rs`).
+        self.template_previews_pass().await;
         revoked
     }
 

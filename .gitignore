@@ -33,3 +33,4 @@ next-env.d.ts
 # Public CA certificates the code bundles (not secrets).
 !crates/roll-edge/src/cloudflare-origin-pull-ca.pem
 __pycache__/
+deploy/cloud/.prebuilt/

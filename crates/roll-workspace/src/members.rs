@@ -194,6 +194,11 @@ impl Actor {
         Actor { id: "operator".into(), ..Default::default() }
     }
 
+    /// The operator (its token, or an admin's session): no person, no grant.
+    pub fn is_operator(&self) -> bool {
+        self.user.is_none() && self.grant.is_none()
+    }
+
     /// Whether this actor manages `project`'s members: `admin` on the project itself. rolld's gate
     /// decided it already; checked again here, where nothing else stands in front.
     pub fn manages(&self, project: &str) -> bool {

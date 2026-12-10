@@ -403,7 +403,7 @@ export function Reveal({ load, may = true, className = "" }: { load: () => Promi
         </span>
       ) : (
         // The dots are a wider target for a pointer; the eye is the control.
-        <button onClick={toggle} aria-hidden tabIndex={-1} className="min-w-0 flex-1 overflow-hidden rounded px-1 py-0.5 text-left font-mono text-[12px] whitespace-nowrap text-subtle transition-colors hover:bg-fg/[0.04]">
+        <button onClick={toggle} aria-hidden tabIndex={-1} className="min-h-6 min-w-0 flex-1 overflow-hidden rounded px-1 py-0.5 text-left font-mono text-[12px] whitespace-nowrap text-subtle transition-colors hover:bg-fg/[0.04]">
           {busy ? <span className="shimmer">revealing…</span> : <span className="tracking-[0.12em]">••••••••••</span>}
         </button>
       )}
@@ -489,7 +489,7 @@ export function TotpCode({ load }: { load: () => Promise<Totp> }) {
     <span className="flex shrink-0 items-center gap-1">
       {shown ? (
         <>
-          <button onClick={show} aria-label="Hide the code" title="Hide" className="rounded px-1 py-0.5 font-mono text-[12px] tracking-[0.08em] text-fg tabular-nums transition-colors hover:bg-fg/[0.04]">
+          <button onClick={show} aria-label="Hide the code" title="Hide" className="min-h-6 rounded px-1 py-0.5 font-mono text-[12px] tracking-[0.08em] text-fg tabular-nums transition-colors hover:bg-fg/[0.04]">
             <span data-revealed>{shown.code}</span>
           </button>
           <svg viewBox="0 0 16 16" className="size-3.5 -rotate-90" role="img" aria-label={`${left} s left`}>

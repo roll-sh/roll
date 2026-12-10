@@ -642,24 +642,89 @@ databases at 390 px, the whole page (the check had looked at the first screen on
 - Recipe: `/tmp/polish-tour/data-all.mjs <path#tab…>` checks whole pages (`data-cls.mjs` prints
   each flagged control's class, to find it in the source). Products pick their tab from the hash.
 
+## Controls at 24 px, kept (#2233)
+
+`conventions.test.ts` fails on a `button`, `a`, `Link` or `SureButton` sized only by a small
+padding (`p-1`, `p-0.5`, `py-0.5`…) with nothing setting its height, and says what to add. With
+main's `access/builder.tsx` put back it failed at its five chips. A TypeScript AST codemod fixed
+the 75 it found (32 icons, 43 chips) by adding `min-h-6` (`min-w-6` for an icon; a link also needs
+`inline-flex items-center`). Not ruled: text buttons with no padding (74), many inside sentences,
+which WCAG exempts.
+
+## A label holds one control (#2241)
+
+Driving previews' "Flows in other browsers" (#2210) on the e2e rolld rebuilt from main: its
+Firefox and WebKit checkboxes were both named "Flows in other browsers", because a settings `Field`
+is a `<label>` around its children, and a label around labels names every control after the field.
+The screenshots' "Other browsers" had the same bug. Both are `<Field group>`, a group is a named
+`role=group`, and `conventions.test.ts` fails on a `<label>` (or a `Field` without `group`) holding
+a `<label>`. Real Firefox and WebKit runs weren't seen: main's preview was asleep, and waking it
+takes a push and three runs in Docker. #2210's tests cover the results.
+
+## The access pages on a phone (#2245)
+
+Caps per person (#2230) set from a phone through the policy's review sheet, then a token made in
+the builder.
+
+- **With a rate cap set, the builder couldn't make a token**: it sent no rate, and the API refused
+  ("set rate_per_minute to 60 or less") under a field that still said "No limit". It reads the
+  policy now: it sends the cap when none is typed, says it, refuses more before Create, and offers
+  only the lifetimes the policy allows (`expiriesUnder`). Only the operator can read the policy,
+  so a person's builder still meets the refusal (in #2245 for the access thread).
+- Seven small links and buttons on the access pages are 24 px.
+
+## roll code's pages on a phone (#2247)
+
+Twelve pages of `acme/web` at 390 px, whole page: the repo, a folder, files, changes and a change,
+commits, the queue, CI, work items, settings and search. A change's "Open on a phone" (a QR code)
+hides on a phone, where its link is the way there, as in the preview sheet (#2202). Its preview
+links, search's results and case toggle, the repo's latest changes, a folder's ".." and CI's docs
+link are 24 px. The rest read top to bottom as they were.
+
+## The account page on a phone (#2249)
+
+Ada's account, billing and invites at 390 px, whole page. The account page had no title on a
+phone (its "Account" was the header's crumb, which a phone doesn't show); it has an `<h1>` now.
+Deleting the account comes last, after an admin's sections too. "Add a passkey" no longer clips
+beside its note, and the email's Change is 24 px.
+
+## Light mode on a phone, and a password on Home (#2252)
+
+axe at 390 px in light and in dark, with WCAG 2.2 (`wcag22aa`), is clean on 26 pages
+(`/tmp/polish-tour/a11y-phone.mjs`). Home's agents prompt and Open agents are 24 px. Home showed
+a queue's `amqp://guest:guest@…` under "Not in a project": `maskUri` hid only `postgres://`
+passwords. It hides any scheme's now (`lib/mask-uri.test.ts` fails on main's).
+
+## Credentials, and a new install's first run (#2254)
+
+- **No credential shown where nobody asked:** 29 pages' text and attributes on the e2e rolld have
+  no URL with a password and no roll token outside a Reveal (`/tmp/polish-tour/creds.mjs`, proved
+  on planted values; it scans each text node, since joined text loses a token's word boundary).
+  The one leak was Home's `amqp://` (#2252).
+- **A brand-new install on a phone** (`start-rolld-fresh.sh`: rolld.new on an empty home, API
+  17311): empty Home, a first project, its first Redis, in a few taps. Home's agent ideas assumed a
+  repository ("Review my open pull requests"); without one they offer a project, a repository or
+  what roll can run. A project's canvas has no title, so on a phone its header shows the crumb
+  (`AppShell crumbOnPhone`), which opens its settings.
+- Left: "There's no owner on this roll yet" under Home's prompt names no step (the agents
+  thread's `use-connection.ts`).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A rule that keeps controls at 24 px.** The same few small classes were fixed in dozens of
-   files over #2197–#2229. `conventions.test.ts` should fail on a button or link whose padding
-   alone sizes it under 24 px (`p-1`, `py-0.5` with small text) and no size class sets it.
-2. **Previews' flows in Firefox and WebKit (#2210)**, driven: the flow settings' browsers, a flow's
-   results per browser, on a desktop and a phone.
-3. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+1. **The keyboard again.** The Tab sweep and focus return (`review-1206/focus-real.mjs`,
+   `focus-return.mjs`) last ran on 12-06; many controls changed since (#2197–#2254). Every page,
+   every popup, on the e2e rolld.
+2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-4. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-5. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),

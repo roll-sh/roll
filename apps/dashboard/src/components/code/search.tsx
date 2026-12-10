@@ -80,7 +80,7 @@ export function SearchForm({
           onClick={() => setCase((c) => !c)}
           aria-pressed={caseSensitive}
           title="Match case"
-          className={`rounded px-1 font-mono text-[11px] transition ${caseSensitive ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"}`}
+          className={`min-h-6 min-w-6 rounded px-1 font-mono text-[11px] transition ${caseSensitive ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"}`}
         >
           Aa
         </button>
@@ -89,7 +89,7 @@ export function SearchForm({
           onClick={() => setRegex((r) => !r)}
           aria-pressed={regex}
           title="Regular expression"
-          className={`rounded p-0.5 transition ${regex ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"}`}
+          className={`min-h-6 min-w-6 rounded p-0.5 transition ${regex ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"}`}
         >
           <Regex className="size-3.5" />
         </button>

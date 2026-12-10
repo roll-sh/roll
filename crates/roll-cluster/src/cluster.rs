@@ -113,6 +113,8 @@ struct State {
 struct Flags {
     stop: AtomicBool,
     draining: AtomicBool,
+    /// Joined held ([`ClusterConfig::held`]): out of placement until [`Cluster::serve`].
+    held: AtomicBool,
     left: AtomicBool,
     superseded: AtomicBool,
 }
@@ -271,7 +273,10 @@ impl Inner {
     }
 
     fn no_acquire(&self) -> bool {
-        self.flags.draining.load(Ordering::SeqCst) || self.flags.left.load(Ordering::SeqCst) || self.flags.superseded.load(Ordering::SeqCst)
+        self.flags.draining.load(Ordering::SeqCst)
+            || self.flags.held.load(Ordering::SeqCst)
+            || self.flags.left.load(Ordering::SeqCst)
+            || self.flags.superseded.load(Ordering::SeqCst)
     }
 
     pub(crate) fn wake_tick(&self) {
@@ -332,7 +337,7 @@ impl Inner {
 
     fn heartbeat(&self) -> Result<()> {
         let sent = clock::now();
-        match self.backend()?.heartbeat(self.flags.draining.load(Ordering::SeqCst)) {
+        match self.backend()?.heartbeat(self.flags.draining.load(Ordering::SeqCst) || self.flags.held.load(Ordering::SeqCst)) {
             Err(Error::Superseded) => {
                 self.supersede();
                 return Err(Error::Superseded);
@@ -884,7 +889,8 @@ impl Cluster {
     /// Blocks on the backend.
     pub fn join(backend: Box<dyn Backend>, cfg: ClusterConfig) -> Result<Arc<Cluster>> {
         cfg.validate()?;
-        let reg = Registration { node_id: cfg.node_id.clone(), url: cfg.advertise_url.clone(), zone: cfg.zone.clone() };
+        let cfg_held = cfg.held;
+        let reg = Registration { node_id: cfg.node_id.clone(), url: cfg.advertise_url.clone(), zone: cfg.zone.clone(), draining: cfg.held };
         backend.join(&reg, Timing { node_ttl: cfg.node_ttl, lease_ttl: cfg.lease_ttl, renew_every: cfg.renew_every })?;
         let http = reqwest::Client::builder()
             .no_proxy()
@@ -915,7 +921,7 @@ impl Cluster {
                 earliest: None,
             }),
             ops: Mutex::new(()),
-            flags: Flags::default(),
+            flags: Flags { held: AtomicBool::new(cfg_held), ..Flags::default() },
             faults: Faults::default(),
             counters: Counters::default(),
             health: Mutex::new(Health { heartbeat_ok: Some(now), renew_ok_sent: Some(now) }),
@@ -1227,6 +1233,51 @@ impl Cluster {
         h.heartbeat_ok.is_some_and(|t| now < t + inner.cfg.node_ttl) && h.renew_ok_sent.is_some_and(|t| now < t + inner.validity)
     }
 
+    /// A node that joined held ([`ClusterConfig::held`]) now answers on its advertised URL: the
+    /// other nodes may place keys on it, and it takes them. Marked in the backend before this
+    /// returns, so a node that drains after reads it into placement. Blocks on the backend.
+    pub fn serve(&self) -> Result<()> {
+        let inner = &self.inner;
+        if !inner.flags.held.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        // A node draining already stays marked so. One failed write retries: a transient error
+        // mustn't fail the handover.
+        if !inner.flags.draining.load(Ordering::SeqCst) {
+            let backend = inner.backend()?;
+            let mut tries = 0;
+            loop {
+                match backend.set_draining(false) {
+                    Ok(()) => break,
+                    Err(e) if tries < 3 => {
+                        tries += 1;
+                        tracing::warn!(node = %inner.me(), error = %e, "serving: marking this node failed; trying again");
+                        std::thread::sleep(Duration::from_millis(200 * tries));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            // A drain that started while that write was in flight wrote `draining` first and
+            // this write undid it: mark it again, so no node places keys on a node handing over.
+            if inner.flags.draining.load(Ordering::SeqCst) {
+                backend.set_draining(true)?;
+            }
+        }
+        inner.flags.held.store(false, Ordering::SeqCst);
+        // The backend says so already; the next heartbeat refreshes the view if this read fails.
+        if let Err(e) = inner.refresh_nodes() {
+            tracing::warn!(node = %inner.me(), error = %e, "serving: reading the nodes failed; the next heartbeat reads them");
+        }
+        inner.wake_tick();
+        tracing::info!(node = %inner.me(), "serving: keys may be placed here");
+        Ok(())
+    }
+
+    /// Whether this node joined held and doesn't serve yet.
+    pub fn is_held(&self) -> bool {
+        self.inner.flags.held.load(Ordering::SeqCst)
+    }
+
     /// Leave gracefully (SIGTERM): mark this node draining so no node picks it, hand every key
     /// off (each waits for its guards, up to `handoff_timeout`), and [`Cluster::leave`] once
     /// nothing is held or `timeout` has passed.
@@ -1241,7 +1292,7 @@ impl Cluster {
             inner.recompute_eligible(&mut st);
         }
         let i = inner.clone();
-        let marked = tokio::task::spawn_blocking(move || i.backend().and_then(|b| b.set_draining())).await;
+        let marked = tokio::task::spawn_blocking(move || i.backend().and_then(|b| b.set_draining(true))).await;
         if !matches!(marked, Ok(Ok(_))) {
             tracing::warn!(node = %inner.me(), "marking this node draining failed; handing off anyway");
         }

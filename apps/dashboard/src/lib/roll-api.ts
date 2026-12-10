@@ -375,6 +375,8 @@ export function formatUsd(n: number) {
 }
 
 /** Hide the password in a connection string. */
+/** A connection URL with its password hidden, whatever its scheme (`postgres://`, `amqp://`,
+ *  `redis://`…): only Postgres's was, so a queue's `amqp://user:pass@…` showed on Home. */
 export function maskUri(uri: string) {
-  return uri.replace(/(postgres:\/\/[^:]+:)[^@]+@/, "$1••••••••@");
+  return uri.replace(/^([a-z][a-z0-9+.-]*:\/\/[^:/?#@]*:)[^@/?#]+@/i, "$1••••••••@");
 }

@@ -130,10 +130,10 @@ function TermBars({ data, field, label, onFilter }: { data: ChartData; field: st
             {formatCount(b.count)} <span className="text-subtle/70">{pct(b.count, data.total)}</span>
           </span>
           <span className="flex">
-            <button type="button" onClick={() => onFilter(field, b.key, false)} className="rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter for ${label}: ${b.key}`}>
+            <button type="button" onClick={() => onFilter(field, b.key, false)} className="min-h-6 min-w-6 rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter for ${label}: ${b.key}`}>
               <Plus className="size-3.5" strokeWidth={1.5} />
             </button>
-            <button type="button" onClick={() => onFilter(field, b.key, true)} className="rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter out ${label}: ${b.key}`}>
+            <button type="button" onClick={() => onFilter(field, b.key, true)} className="min-h-6 min-w-6 rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter out ${label}: ${b.key}`}>
               <Minus className="size-3.5" strokeWidth={1.5} />
             </button>
           </span>

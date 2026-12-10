@@ -3104,6 +3104,21 @@ project, is theirs to make).
   cut at 48 KiB (inline in Claude Code, which moves an answer past 50,000 characters or
   its default 25,000 tokens to a file, even for dense JSON), saying so and that the tool can be asked for less. Binary content comes back base64 (`content_b64`). An image (a preview's screenshot: PNG, JPEG or WebP, up to
   4 MiB) comes back as MCP image content the agent can look at.
+- SQL answers (`postgres_query`, `postgres_execute`, `nosql_cql`: `text::SQL_TOOLS`) stay within a
+  budget of 200 rows, in the text and in `structuredContent` alike (code-mode clients and VS Code
+  read the structured answer; the whole result is one narrower query away). The text is a line per
+  statement (`2: 12 rows affected`; a statement's rows before the last one's say how many, not
+  shown) and the last statement's rows as a tab-separated table with a header row, ending after a
+  whole row within the 48 KiB cut; past the budget a note says `200 of 3000 rows: add LIMIT or WHERE
+  to narrow it` (a CQL page also suggests a smaller `page_size`), never an argument the tool doesn't
+  take. In the text a null is `NULL`, binary is its length (`<16 bytes>`: a Postgres `\x…` value,
+  a CQL `blob`), a cell past 200 characters ends in `…`, and a string that reads as one of those
+  markers is quoted (`"NULL"`). The structured answer keeps the same rows with every cell as the
+  database returned it, and says what was left out (`truncated: {"rows_total": 3000}` beside the
+  `rows` it cut); a CQL page cut that way leaves out its `page_state`, which would skip the rows
+  not shown. Other tools on the same routes (`postgres_explain`, `postgres_describe_schema`, …)
+  answer their own SQL and are answered as before. ES|QL's answers aren't cut this way: with
+  `columnar` the same shape holds columns instead of rows.
 - Characters a person can't see but a model reads are escaped in the `text` block: tag characters
   (ASCII smuggled as U+E0000–E007F), zero-width and bidi controls, and variation selectors. They
   appear as JSON escapes (`\u200b`), and `structuredContent` stays exact. Results carry other people's text (review comments, a

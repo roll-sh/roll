@@ -8,8 +8,9 @@ publish.workspace = true
 
 [features]
 # A FIPS build (docs/secrets.md, "A FIPS build"): the deployment key's, data keys' and values'
-# cryptography on aws-lc's FIPS 140-3 module (crypto.rs, `prim`). rolld's `fips` turns it on.
-fips = ["aws-lc-rs/fips"]
+# cryptography on aws-lc's FIPS 140-3 module (crypto.rs, `prim`), and sealed boxes only with P-256
+# (roll-seal). rolld's `fips` turns it on.
+fips = ["aws-lc-rs/fips", "roll-seal/fips"]
 
 [dependencies]
 aes-gcm.workspace = true
@@ -19,7 +20,6 @@ axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
 code-sql.workspace = true
-curve25519-dalek.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true
 hkdf.workspace = true
@@ -34,6 +34,7 @@ roll-keyshares.workspace = true
 roll-oidc.workspace = true
 roll-secrets-chain.workspace = true
 roll-secrets-ref.workspace = true
+roll-seal.workspace = true
 roll-workspace.workspace = true
 rcgen = { workspace = true, features = ["x509-parser"] }
 rsa.workspace = true

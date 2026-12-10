@@ -526,7 +526,7 @@ function ConnectPanel({ detail, busy, run, onSecret }: { detail: StreamDetail; b
                     run("delete-key", () => streams.deleteKey(detail.id, k.username));
                   }
                 }}
-                className="p-0.5 text-subtle opacity-0 transition group-hover:opacity-100 hover:text-danger"
+                className="min-h-6 min-w-6 p-0.5 text-subtle opacity-0 transition group-hover:opacity-100 hover:text-danger"
                 title="Revoke"
               >
                 <Trash2 className="size-3.5" />

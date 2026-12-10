@@ -222,7 +222,7 @@ export function SandboxesPanel({ service, env, runner }: { service: string; env:
                       <Play className="size-3.5" /> Run
                     </button>
                     <SureButton
-                      className="p-1 text-subtle hover:text-fg disabled:opacity-40"
+                      className="min-h-6 min-w-6 p-1 text-subtle hover:text-fg disabled:opacity-40"
                       label={`Stop and remove ${s.id}`}
                       title="Stop and remove it now"
                       sure="Sure? Remove"

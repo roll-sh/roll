@@ -114,7 +114,7 @@ export function DecoyDialog({ open, onClose, env, path, taken, onPlanted }: { op
         {problem && <p className="text-[11.5px] text-danger">{problem}</p>}
         <div className="flex flex-wrap gap-1.5">
           {about.suggest.filter((s) => !taken.has(s)).map((s) => (
-            <button key={s} className="rounded-md border border-line-2 px-1.5 py-0.5 font-mono text-[11px] text-muted transition-colors hover:border-accent/50 hover:text-fg" onClick={() => setKey(s)}>
+            <button key={s} className="min-h-6 rounded-md border border-line-2 px-1.5 py-0.5 font-mono text-[11px] text-muted transition-colors hover:border-accent/50 hover:text-fg" onClick={() => setKey(s)}>
               {s}
             </button>
           ))}
