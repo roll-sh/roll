@@ -98,9 +98,10 @@ struct Args {
     /// It must be one the host doesn't route (docs/cloud/README.md, "Postgres computes' networks").
     #[arg(long, env = "ROLL_PG_COMPUTE_NETWORKS", default_value = "10.251.0.0/16")]
     pg_compute_networks: pg_control::compute::NetworkPool,
-    /// Postgres' pooled URL: an endpoint named `<id>-pooler` on the proxy's port shares backends
-    /// between a role's clients a transaction at a time (docs/postgres/pooled-url.md). Off by
-    /// default: no connection string names it yet.
+    /// Postgres' pooled URL: an endpoint named `<id>-pooler` on the proxy's port goes to its
+    /// compute's pooler (PgBouncer in roll's compute image, sharing backends between a role's
+    /// clients a transaction at a time; docs/postgres/pooled-url.md, "Phase 2b"), and computes on
+    /// such an image run one. Off by default: no connection string names it yet.
     #[arg(long, env = "ROLL_PG_POOLER", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true", default_value = "false")]
     pg_pooler: bool,
     /// Redis (RESP) listen address.
@@ -1429,7 +1430,7 @@ async fn start_postgres(args: &Args, home: &std::path::Path, storage: &StorageCo
     config.tenant_superuser = args.postgres_tenant_superuser.unwrap_or_else(|| !auth::edge());
     config.compute_networks = args.pg_compute_networks;
     if args.pg_pooler {
-        config.pooler = Some(pg_proxy::pool::Limits::default());
+        config.pooler = Some(pg_control::config::Pooler::default());
         info!("postgres: the pooled URL is on (<endpoint>-pooler)");
     }
     if !config.tenant_superuser {

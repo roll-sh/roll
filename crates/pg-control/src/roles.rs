@@ -493,6 +493,90 @@ WHERE NOT (o.rolsuper OR o.rolcreaterole OR o.rolcreatedb OR o.rolreplication OR
   AND NOT EXISTS (SELECT 1 FROM pg_roles s WHERE (s.rolsuper OR s.rolname IN ('pg_execute_server_program', 'pg_read_server_files', 'pg_write_server_files'))
                   AND s.oid <> o.oid AND pg_has_role(o.oid, s.oid, 'MEMBER'))"#;
 
+/// The pooler's login lookup (docs/postgres/pooled-url.md, "Phase 2b", "Auth"): PgBouncer's
+/// `auth_query` calls `roll_pooler.lookup($1)` in the `postgres` database as `roll_pooler`, on
+/// every login, and checks the client's SCRAM proof against what it returns. Made as roll's own
+/// SQL ([`crate::SqlAs::Internal`], after [`no_triggers!`]) in that database, whose owner is the
+/// superuser (a branch's role owns `main`, never `postgres`), when a compute's pooler is first
+/// used; cheap when it's current. The pg-engine coordinator's rules (2026-12-10):
+/// - the function is `SECURITY DEFINER` with `search_path = pg_catalog, pg_temp`, and every name
+///   in it is the catalog's (operators too), so no owner of anything can redirect it;
+/// - its owner, `roll_pooler_owner`, is `NOLOGIN`, not a superuser, a member of nothing and with
+///   no members, and holds only `SELECT` on the six columns of `pg_authid` it reads;
+/// - `EXECUTE` is revoked from `PUBLIC` and granted only to `roll_pooler`, the pooler's login,
+///   which has no password (`pg_hba.conf`'s `peer` line on the socket is its only way in) and,
+///   from 17, `event_triggers = off`;
+/// - it returns exactly one row, always with a verifier: the role's own only when it can log in,
+///   isn't a superuser or a replication role, has a SCRAM verifier and hasn't passed `VALID
+///   UNTIL`; for every other name (no such role, `roll`, `roll_pooler`, a decoy) one no proof
+///   matches, the same each time for a name, keyed by a secret no tenant reads, so the pooler runs
+///   the whole exchange and every refusal is the same one. The secret is `roll_pooler_owner`'s own
+///   `rolpassword`: random, in `pg_authid`, and never a login (the role is `NOLOGIN`).
+pub const POOLER_SQL: &str = concat!(
+    no_triggers!(),
+    r#"DO $roll_pl$
+DECLARE
+  r record;
+  body text := $roll_body$
+  SELECT who, COALESCE(
+    (SELECT a.rolpassword FROM pg_catalog.pg_authid a
+      WHERE a.rolname OPERATOR(pg_catalog.=) who AND a.rolcanlogin AND NOT a.rolsuper AND NOT a.rolreplication
+        AND a.rolpassword OPERATOR(pg_catalog.~~) 'SCRAM-SHA-256$%'
+        AND (a.rolvaliduntil IS NULL OR a.rolvaliduntil OPERATOR(pg_catalog.>) pg_catalog.now())),
+    (SELECT 'SCRAM-SHA-256$4096:'
+        OPERATOR(pg_catalog.||) pg_catalog.encode(pg_catalog.substr(pg_catalog.sha256(pg_catalog.convert_to(k.rolpassword OPERATOR(pg_catalog.||) ':salt:' OPERATOR(pg_catalog.||) who, 'UTF8')), 1, 16), 'base64')
+        OPERATOR(pg_catalog.||) '$' OPERATOR(pg_catalog.||) pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(k.rolpassword OPERATOR(pg_catalog.||) ':stored:' OPERATOR(pg_catalog.||) who, 'UTF8')), 'base64')
+        OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(k.rolpassword OPERATOR(pg_catalog.||) ':server:' OPERATOR(pg_catalog.||) who, 'UTF8')), 'base64')
+      FROM pg_catalog.pg_authid k WHERE k.rolname OPERATOR(pg_catalog.=) 'roll_pooler_owner'))
+$roll_body$;
+BEGIN
+  IF current_database() <> 'postgres' THEN
+    RAISE EXCEPTION 'the pooler''s lookup is made in the postgres database, not %', current_database();
+  END IF;
+  -- Current already: nothing to write (this runs at each compute's first pooled login).
+  IF EXISTS (SELECT 1 FROM pg_proc p JOIN pg_roles o ON o.oid = p.proowner
+             WHERE p.oid = to_regprocedure('roll_pooler.lookup(text)') AND p.prosrc = body AND p.prosecdef
+               AND p.proconfig = ARRAY['search_path=pg_catalog, pg_temp'] AND o.rolname = 'roll_pooler_owner'
+               AND NOT o.rolcanlogin AND NOT o.rolsuper)
+     AND (SELECT rolpassword IS NOT NULL FROM pg_authid WHERE rolname = 'roll_pooler_owner')
+     AND NOT EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles o ON o.oid = m.roleid OR o.oid = m.member WHERE o.rolname = 'roll_pooler_owner') THEN
+    RETURN;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_namespace n JOIN pg_roles o ON o.oid = n.nspowner WHERE n.nspname = 'roll_pooler' AND NOT o.rolsuper) THEN
+    RAISE EXCEPTION 'schema roll_pooler is owned by a role that isn''t a superuser';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_pooler_owner') THEN
+    CREATE ROLE roll_pooler_owner NOLOGIN;
+  END IF;
+  ALTER ROLE roll_pooler_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+  FOR r IN SELECT m.roleid::regrole AS role, m.member::regrole AS member FROM pg_auth_members m JOIN pg_roles o ON o.oid = m.roleid OR o.oid = m.member
+           WHERE o.rolname = 'roll_pooler_owner' LOOP
+    EXECUTE format('REVOKE %s FROM %s', r.role, r.member);
+  END LOOP;
+  IF (SELECT rolpassword IS NULL FROM pg_authid WHERE rolname = 'roll_pooler_owner') THEN
+    EXECUTE format('ALTER ROLE roll_pooler_owner PASSWORD %L', encode(sha256(convert_to(gen_random_uuid()::text || gen_random_uuid()::text, 'UTF8')), 'hex'));
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_pooler') THEN
+    CREATE ROLE roll_pooler LOGIN;
+  END IF;
+  ALTER ROLE roll_pooler LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD NULL;
+  ALTER ROLE roll_pooler SET search_path = pg_catalog, pg_temp;
+  IF current_setting('server_version_num')::int >= 170000 THEN
+    ALTER ROLE roll_pooler SET event_triggers = off;
+  END IF;
+  CREATE SCHEMA IF NOT EXISTS roll_pooler;
+  REVOKE ALL ON SCHEMA roll_pooler FROM PUBLIC;
+  GRANT USAGE ON SCHEMA roll_pooler TO roll_pooler;
+  EXECUTE format('CREATE OR REPLACE FUNCTION roll_pooler.lookup(who text) RETURNS TABLE (usename text, passwd text) '
+                 'LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS %L', body);
+  ALTER FUNCTION roll_pooler.lookup(text) OWNER TO roll_pooler_owner;
+  REVOKE ALL ON FUNCTION roll_pooler.lookup(text) FROM PUBLIC;
+  GRANT EXECUTE ON FUNCTION roll_pooler.lookup(text) TO roll_pooler;
+  GRANT SELECT (rolname, rolpassword, rolcanlogin, rolsuper, rolreplication, rolvaliduntil) ON pg_catalog.pg_authid TO roll_pooler_owner;
+END
+$roll_pl$;"#
+);
+
 /// Startup options of every session roll opens for its own SQL as the project's superuser: it
 /// runs as the superuser, and only the catalog's names resolve. The database's owner is a role
 /// handed to customer code (a branch's app role, a writer through `roll_owner`), and an owner can
@@ -556,7 +640,36 @@ pub fn app_verifier(role: &str, password: &str, secret: &str) -> String {
     m.update(b"\0");
     m.update(password.as_bytes());
     let salt: [u8; 16] = m.finalize().into_bytes()[..16].try_into().unwrap();
-    pg_proxy::scram::verifier(password, &salt).unwrap_or_else(|| scram_verifier(password))
+    salted_verifier(password, &salt).unwrap_or_else(|| scram_verifier(password))
+}
+
+/// The verifier Postgres would store for `password` with `salt`, at its default 4,096
+/// iterations. Only for a password SASLprep leaves as it is (printable ASCII): `None` for any
+/// other.
+fn salted_verifier(password: &str, salt: &[u8; 16]) -> Option<String> {
+    use base64::Engine as _;
+    use hmac::Mac;
+    use sha2::Digest;
+    const ITERATIONS: u32 = 4096;
+    if !password.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return None;
+    }
+    let hmac = |key: &[u8], data: &[u8]| -> [u8; 32] {
+        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(key).expect("HMAC takes any key length");
+        m.update(data);
+        m.finalize().into_bytes().into()
+    };
+    // Hi(): PBKDF2 with HMAC-SHA-256, one block.
+    let mut u = hmac(password.as_bytes(), &[&salt[..], &1u32.to_be_bytes()].concat());
+    let mut salted = u;
+    for _ in 1..ITERATIONS {
+        u = hmac(password.as_bytes(), &u);
+        salted = std::array::from_fn(|i| salted[i] ^ u[i]);
+    }
+    let stored: [u8; 32] = sha2::Sha256::digest(hmac(&salted, b"Client Key")).into();
+    let server = hmac(&salted, b"Server Key");
+    let b64 = base64::engine::general_purpose::STANDARD;
+    Some(format!("SCRAM-SHA-256${ITERATIONS}:{}${}:{}", b64.encode(salt), b64.encode(stored), b64.encode(server)))
 }
 
 /// A SCRAM-SHA-256 verifier for `password` (RFC 5802/7677:
@@ -587,5 +700,36 @@ mod tests {
         assert_eq!(b64(salt), 16);
         let (stored, server) = keys.1.split_once(':').unwrap();
         assert_eq!((b64(stored), b64(server)), (32, 32));
+    }
+
+    /// A real client's proof (tokio-postgres' SCRAM) checks out against the verifier, as
+    /// Postgres checks it: `SHA-256(ClientProof XOR HMAC(StoredKey, AuthMessage)) = StoredKey`.
+    #[test]
+    fn a_salted_verifier_is_what_postgres_would_store() {
+        use base64::Engine as _;
+        use hmac::Mac;
+        use postgres_protocol::authentication::sasl::{ChannelBinding, ScramSha256};
+        use sha2::Digest;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let v = super::salted_verifier("s3cret-Pass_1", &[7; 16]).unwrap();
+        assert_eq!(super::salted_verifier("s3cret-Pass_1", &[7; 16]).as_ref(), Some(&v));
+        assert_eq!(super::salted_verifier("with space", &[7; 16]), None);
+        let (_, rest) = v.split_once(':').unwrap();
+        let (salt, keys) = rest.split_once('$').unwrap();
+        let stored = b64.decode(keys.split_once(':').unwrap().0).unwrap();
+        let mut client = ScramSha256::new(b"s3cret-Pass_1", ChannelBinding::unsupported());
+        let first = String::from_utf8(client.message().to_vec()).unwrap();
+        let first_bare = first.strip_prefix("n,,").unwrap();
+        let nonce = first_bare.split("r=").nth(1).unwrap();
+        let server_first = format!("r={nonce}server,s={salt},i=4096");
+        client.update(server_first.as_bytes()).unwrap();
+        let last = String::from_utf8(client.message().to_vec()).unwrap();
+        let (without_proof, proof) = last.rsplit_once(",p=").unwrap();
+        let auth = format!("{first_bare},{server_first},{without_proof}");
+        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&stored).unwrap();
+        m.update(auth.as_bytes());
+        let signature = m.finalize().into_bytes();
+        let key: Vec<u8> = b64.decode(proof).unwrap().iter().zip(signature).map(|(p, s)| p ^ s).collect();
+        assert_eq!(sha2::Sha256::digest(&key).to_vec(), stored);
     }
 }

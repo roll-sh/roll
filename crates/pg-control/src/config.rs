@@ -59,9 +59,36 @@ pub struct Config {
     /// Where projects' networks take their addresses, a /26 each (rolld:
     /// `ROLL_PG_COMPUTE_NETWORKS`; [`crate::compute::NetworkPool`]).
     pub compute_networks: crate::compute::NetworkPool,
-    /// The pooled URL (`<endpoint>-pooler`, docs/postgres/pooled-url.md) and its limits; `None`
-    /// while it's off (rolld: `ROLL_PG_POOLER`, off by default).
-    pub pooler: Option<pg_proxy::pool::Limits>,
+    /// The pooled URL (`<endpoint>-pooler`, docs/postgres/pooled-url.md, "Phase 2b"): computes on
+    /// an image with a pooler (`sh.roll.pooler`, `deploy/postgres`) run it, and the proxy routes
+    /// `-pooler` to it. `None` while it's off (rolld: `ROLL_PG_POOLER`, off by default).
+    pub pooler: Option<Pooler>,
+}
+
+/// The pooled URL's settings ([`Config::pooler`]).
+#[derive(Clone, Debug)]
+pub struct Pooler {
+    /// Prepared statements a pooler keeps on each server connection (PgBouncer's
+    /// `max_prepared_statements`); a client may prepare more, and pays parses, not errors.
+    pub max_prepared_statements: u32,
+    /// Servers a pool keeps, whatever the compute's size: `None` follows the size
+    /// ([`Config::pool_settings`]). Small in tests, so servers swap between clients.
+    pub pool_size: Option<u32>,
+}
+
+impl Default for Pooler {
+    fn default() -> Self {
+        Self { max_prepared_statements: 100, pool_size: None }
+    }
+}
+
+/// A compute's pooler settings at one size: PgBouncer's `default_pool_size` (each role and
+/// database), `max_db_connections` (all of them together) and `max_prepared_statements`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolSettings {
+    pub pool_size: u32,
+    pub max_db_connections: u32,
+    pub max_prepared_statements: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -138,5 +165,27 @@ impl Config {
 
     pub fn mem_mb(&self, cu: f64) -> u64 {
         (cu * self.mem_mb_per_cu as f64).round() as u64
+    }
+
+    /// The pooler's settings for a compute of `cu`, while the pooled URL is on. The pool is sized
+    /// for Postgres' memory, not for clients: `max(5, round(20 × CU))` servers a pool, at most 100,
+    /// and twice that for the compute, at most 100 (of `max_connections`' 200: the rest stay for
+    /// direct connections and roll's own).
+    pub fn pool_settings(&self, cu: f64) -> Option<PoolSettings> {
+        let p = self.pooler.as_ref()?;
+        let pool_size = p.pool_size.unwrap_or_else(|| ((20.0 * cu).round() as u32).max(5)).clamp(1, 100);
+        Some(PoolSettings { pool_size, max_db_connections: (2 * pool_size).min(100), max_prepared_statements: p.max_prepared_statements })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_pool_follows_the_computes_size() {
+        let mut c = super::Config::local("/tmp/x".into());
+        assert_eq!(c.pool_settings(1.0), None, "off");
+        c.pooler = Some(super::Pooler::default());
+        let sizes = |cu| c.pool_settings(cu).map(|s| (s.pool_size, s.max_db_connections));
+        assert_eq!([0.25, 0.5, 1.0, 2.0, 8.0].map(sizes), [Some((5, 10)), Some((10, 20)), Some((20, 40)), Some((40, 80)), Some((100, 100))]);
     }
 }

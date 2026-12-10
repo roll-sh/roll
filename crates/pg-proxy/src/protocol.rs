@@ -167,34 +167,12 @@ impl Inbox {
     }
 }
 
-/// `ReadyForQuery` with `status` (`I` idle, `T` in a transaction, `E` in a failed one).
-pub fn ready(status: u8) -> BytesMut {
-    message(b'Z', &[status])
-}
-
-/// `ParameterStatus`.
-pub fn parameter_status(name: &str, value: &str) -> BytesMut {
-    let mut body = BytesMut::with_capacity(name.len() + value.len() + 2);
-    body.put_slice(name.as_bytes());
-    body.put_u8(0);
-    body.put_slice(value.as_bytes());
-    body.put_u8(0);
-    message(b'S', &body)
-}
-
 /// A simple `Query`.
 pub fn query(sql: &str) -> BytesMut {
     let mut body = BytesMut::with_capacity(sql.len() + 1);
     body.put_slice(sql.as_bytes());
     body.put_u8(0);
     message(b'Q', &body)
-}
-
-/// A `ParameterStatus` body's name and value.
-pub fn parameter(body: &[u8]) -> (String, String) {
-    let mut parts = body.split(|&b| b == 0);
-    let mut next = || String::from_utf8_lossy(parts.next().unwrap_or_default()).into_owned();
-    (next(), next())
 }
 
 /// The code and message of an ErrorResponse's fields.
@@ -314,7 +292,7 @@ mod tests {
         let mut low = Inbox::default();
         assert!(low.next(&mut &[b'R', 0x80, 0, 0, 0][..], 1024).await.is_err());
         let mut two = query("SELECT 1");
-        two.extend_from_slice(&ready(b'I'));
+        two.extend_from_slice(&message(b'Z', b"I"));
         let mut inbox = Inbox::default();
         let mut r = &two[..];
         assert_eq!(inbox.next(&mut r, 1024).await.unwrap(), (b'Q', BytesMut::from(&b"SELECT 1\0"[..])));
