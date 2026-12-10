@@ -7,6 +7,7 @@ import { Connecting } from "@/components/loading";
 import { appsApi, type OpenAlert } from "@/lib/apps-api";
 import { ApiError } from "@/lib/roll-api";
 import { pageHead } from "@/lib/head";
+import { refreshNeedsYou } from "@/lib/needs-you";
 
 /**
  * An alert message's "Acknowledge" link (`?project=&alert=`): signed in to roll (the link holds no
@@ -43,7 +44,7 @@ export const Route = createFileRoute("/app/apps/alerts")({
       setAckError(null);
       appsApi
         .ackAlert(project, found.id)
-        .then(setFound, (e: unknown) => setAckError(e instanceof Error ? e.message : String(e)))
+        .then((a) => (setFound(a), void refreshNeedsYou()), (e: unknown) => setAckError(e instanceof Error ? e.message : String(e)))
         .finally(() => setBusy(false));
     };
     return (

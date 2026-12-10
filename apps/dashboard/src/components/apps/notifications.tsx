@@ -2,6 +2,7 @@ import { BellRing, Check, Plus, Send, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useSession } from "@/lib/accounts-api";
 import { appsApi, isOperatorOnly, type MyNotifications, type NotifyDelivery, type NotifyEmailTo, type NotifyEscalation, type NotifyEvent, type NotifyTarget, type OpenAlert } from "@/lib/apps-api";
+import { refreshNeedsYou } from "@/lib/needs-you";
 import { btn, CopyButton, input, LoadError, Panel, primary, useCopy } from "../ui";
 import { clock, lasted, message, since, SureButton, type Runner } from "./shared";
 
@@ -570,7 +571,7 @@ function OpenAlerts({ project, runner }: { project: string; runner: Runner }) {
       <p className="mb-2 text-[12px] font-medium text-muted">Open alerts</p>
       <ul className="space-y-1.5">
         {alerts.map((a) => (
-          <AlertRow key={a.id} alert={a} busy={runner.busy !== null} onAck={() => void runner.run("ack", () => appsApi.ackAlert(project, a.id)).then((r) => r && load())} />
+          <AlertRow key={a.id} alert={a} busy={runner.busy !== null} onAck={() => void runner.run("ack", () => appsApi.ackAlert(project, a.id)).then((r) => r && (load(), void refreshNeedsYou()))} />
         ))}
       </ul>
     </div>
