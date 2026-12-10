@@ -597,6 +597,26 @@ pub struct GithubRule {
     /// signs in with nothing: its code would get what's typed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<LoginRule>,
+    /// A sign-in for each service's flows, by the service's name (Meticulous's and Cypress's
+    /// per-app sessions): a page of that service's and its steps, as `login`'s, taken first by
+    /// every flows' run on that service (`<service>@flows`), sealed and masked as `login`'s are,
+    /// never on a fork's preview. The first service's flows sign in with `login` where it has
+    /// none here. Up to [`MAX_LOGINS`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub logins: BTreeMap<String, LoginRule>,
+}
+
+/// The most services `github.logins` signs in on.
+pub const MAX_LOGINS: usize = 10;
+
+/// What `github.logins.<service>`'s sealed steps are bound to.
+pub fn logins_scope(service: &str) -> String {
+    format!("github.logins.{service}")
+}
+
+/// A service's name as `github.logins` takes it: 1 to 63 of a-z, 0-9, `-` and `_`.
+fn service_name_ok(s: &str) -> bool {
+    (1..=63).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
 /// `github.login`: the page the app signs in on, and the steps that do it.
@@ -1323,7 +1343,7 @@ impl Default for SecretsRule {
 
 impl Default for GithubRule {
     fn default() -> Self {
-        GithubRule { comment: true, status: true, deployment: true, screenshot: false, baseline: true, pages: Vec::new(), hide: Vec::new(), budget: Budget::default(), visual_threshold: 0.0, widths: Vec::new(), openapi: None, endpoints: Vec::new(), states: Vec::new(), browsers: Vec::new(), flow_browsers: Vec::new(), storybook: None, story_runs: 1, modes: Vec::new(), login: None }
+        GithubRule { comment: true, status: true, deployment: true, screenshot: false, baseline: true, pages: Vec::new(), hide: Vec::new(), budget: Budget::default(), visual_threshold: 0.0, widths: Vec::new(), openapi: None, endpoints: Vec::new(), states: Vec::new(), browsers: Vec::new(), flow_browsers: Vec::new(), storybook: None, story_runs: 1, modes: Vec::new(), login: None, logins: BTreeMap::new() }
     }
 }
 
@@ -1414,6 +1434,12 @@ impl Settings {
         // that leaves `github.login` out, or sends what it read) is the one there was.
         if let (Some(new), Some(old)) = (&mut s.github.login, &self.github.login) {
             new.steps.keep(&old.steps);
+        }
+        // Each service's the same way, by its name.
+        for (svc, new) in s.github.logins.iter_mut() {
+            if let Some(old) = self.github.logins.get(svc) {
+                new.steps.keep(&old.steps);
+            }
         }
         s.check()?;
         Ok(s)
@@ -1651,6 +1677,18 @@ impl Settings {
                 return bad(format!("github.login: {MASKED} is how a typed value is answered, never the value: type it again (or $NAME, a variable of the preview's); it's kept only for a step that still types on the selector it had"));
             }
         }
+        if self.github.logins.len() > MAX_LOGINS {
+            return bad(format!("github.logins: at most {MAX_LOGINS} services"));
+        }
+        for (svc, l) in &self.github.logins {
+            let steps = l.steps.steps();
+            if !service_name_ok(svc) || !page_path_ok(&l.page) || steps.is_empty() || steps.len() > MAX_STEPS || !steps.iter().all(step_ok) {
+                return bad(format!("github.logins.{svc}: a service's name (a-z, 0-9, - and _), and a page of that service's and 1 to {MAX_STEPS} steps, as github.login's"));
+            }
+            if l.steps.typed().any(|t| t == MASKED) {
+                return bad(format!("github.logins.{svc}: {MASKED} is how a typed value is answered, never the value: type it again (or $NAME, a variable of the preview's); it's kept only for a step that still types on the selector it had"));
+            }
+        }
         if let Some(Err(m)) = self.replay_login.as_ref().map(ReplayLogin::check) {
             return bad(format!("replay_login: {m}"));
         }
@@ -1748,7 +1786,7 @@ fn merge(into: &mut Value, patch: &Value) {
                     // `resources`, `env`, `env_for`, `masking`, `subset` and `relations` are maps: a patch replaces them
                     // whole, so a key can be removed. `replay_login` is one request: replaced
                     // whole too, so its body never keeps a field of the one before.
-                    Some(slot) if v.is_object() && !matches!(k.as_str(), "resources" | "env" | "env_for" | "masking" | "subset" | "relations" | "routes" | "replay_login") => merge(slot, v),
+                    Some(slot) if v.is_object() && !matches!(k.as_str(), "resources" | "env" | "env_for" | "masking" | "subset" | "relations" | "routes" | "replay_login" | "logins") => merge(slot, v),
                     _ => {
                         a.insert(k.clone(), v.clone());
                     }

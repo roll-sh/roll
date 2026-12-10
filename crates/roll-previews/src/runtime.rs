@@ -4023,6 +4023,8 @@ fn page_shots<'a>(asked: &[&String], said: &str, pngs: impl Iterator<Item = &'a 
         #[serde(default)]
         sent_elsewhere: Vec<String>,
         #[serde(default)]
+        signin: bool,
+        #[serde(default)]
         step_ms: Option<f64>,
     }
     let said: Vec<Said> = serde_json::from_str(said.trim()).unwrap_or_default();
@@ -4042,6 +4044,8 @@ fn page_shots<'a>(asked: &[&String], said: &str, pngs: impl Iterator<Item = &'a 
                 step: s.step.map(|t| t.chars().filter(|c| !c.is_control()).take(200).collect()),
                 // Its failure was timing (as the browser saw the page): only with one.
                 timing: s.timing && step_at.is_some(),
+                // It failed at a page that asked to sign in: only with a failure.
+                signin: s.signin && step_at.is_some(),
                 step_at,
                 retried: None,
                 // Hosts the browser saw it write to (a host name's characters only), 5 at most.

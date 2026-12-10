@@ -114,6 +114,22 @@ it("tells a change's failed flow from one broken on main", () => {
   expect(lines[5]).toHaveTextContent("checkout flow in Firefox failed at step 1: click #add: nothing matched");
   rerender(<FlowResults branch="main" flows={[{ name: "signup", state: "passed" }]} />);
   expect(screen.queryByRole("list", { name: "Flows" })).toBeNull();
+  // One that stops at a sign-in on main too needs one, on its service; one in quarantine in an
+  // engine says so and why; an engine that didn't run this push says which and why.
+  rerender(
+    <FlowResults
+      branch="main"
+      missed={[{ engine: "webkit", why: "out_of_time" }]}
+      flows={[
+        { name: "users", state: "needs_sign_in", step: 1, why: "click #users: nothing matched", sign_in: "admin" },
+        { name: "cart", engine: "firefox", state: "failed", step: 2, why: "click #pay: nothing matched", quarantined: { flaky: 3, runs: 8 } },
+      ]}
+    />,
+  );
+  const said = screen.getAllByRole("listitem");
+  expect(said[0]).toHaveTextContent("Flows not replayed in WebKit at this push: the flows' 10 minutes ran out first. Nothing waits on it.");
+  expect(said[1]).toHaveTextContent("users flow stops at a sign-in on main too (step 1: click #users: nothing matched): admin has no sign-in for its flows");
+  expect(said[2]).toHaveTextContent("cart flow in Firefox failed at step 2: click #pay: nothing matched (in quarantine in Firefox: flaky in 3 of main's last 8 runs, so it holds nothing");
   // A flow not replayed at this head is said, though it passed: whose result it keeps.
   rerender(<FlowResults branch="main" flows={[{ name: "signup", engine: "webkit-phone", state: "passed", kept_from: "cs_abcdef123" }]} />);
   expect(screen.getByRole("listitem")).toHaveTextContent("signup flow in WebKit at a phone's size passed at cs_abcd, not replayed since: nothing its run starts from changed");

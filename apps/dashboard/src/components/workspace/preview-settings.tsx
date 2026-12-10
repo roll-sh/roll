@@ -27,6 +27,17 @@ function parseStates(text: string): PageState[] {
   }
 }
 
+/** The flows' sign-ins field's JSON (empty: none): service → {page, steps}. Anything that isn't an
+ * object goes to roll as one service with no steps, which roll refuses and says why. */
+export function parseLogins(text: string): Record<string, { page: string; steps: PageState["steps"] }> {
+  if (!text.trim()) return {};
+  try {
+    const v = JSON.parse(text);
+    if (v && typeof v === "object" && !Array.isArray(v)) return v;
+  } catch {}
+  return { "": { page: "", steps: [] } };
+}
+
 export function PreviewSettingsDialog({
   projectId,
   resources,
@@ -110,6 +121,9 @@ function Form({
   // Selectors can hold commas: one per line.
   const [hide, setHide] = useState((saved.github.hide ?? []).join("\n"));
   const [states, setStates] = useState(saved.github.states?.length ? JSON.stringify(saved.github.states, null, 2) : "");
+  // Each service's sign-in for its flows, as roll answers it (a typed value of its own as "***",
+  // which a save sends back to keep it).
+  const [logins, setLogins] = useState(Object.keys(saved.github.logins ?? {}).length ? JSON.stringify(saved.github.logins, null, 2) : "");
   const [env, setEnv] = useState<[string, string][]>(Object.entries(saved.env));
   // `bypass_issuers` as the switch for GitHub Actions in the project's repos, and other issuers' rows.
   const [ownRepos, setOwnRepos] = useState(() => issuerForm(saved.bypass_issuers).ownRepos);
@@ -166,7 +180,7 @@ function Form({
     );
   };
 
-  useEffect(() => setError(null), [s, branches, paths, ignorePaths, skipAuthors, pages, widths, openapi, storybook, endpoints, routeBudgets, states, hide, env, perBranch, ownRepos, issuerRows]);
+  useEffect(() => setError(null), [s, branches, paths, ignorePaths, skipAuthors, pages, widths, openapi, storybook, endpoints, routeBudgets, states, logins, hide, env, perBranch, ownRepos, issuerRows]);
 
   const next: PreviewSettings = {
     ...s,
@@ -185,6 +199,8 @@ function Form({
       endpoints: words(endpoints),
       budget: { ...(s.github.budget ?? { load_ms: 0, bytes: 0 }), routes: parseRouteBudgets(routeBudgets).routes },
       states: parseStates(states),
+      // Left out while there are none and were none, so an untouched form changes nothing.
+      ...(logins.trim() || saved.github.logins ? { logins: parseLogins(logins) } : {}),
       hide: hide
         .split("\n")
         .map((x) => x.trim())
@@ -754,6 +770,14 @@ function Form({
           </Field>
         )}
         {s.github.screenshot && <Flows projectId={projectId} />}
+        {s.github.screenshot && (
+          <Field
+            label="Flows' sign-ins"
+            note={`Each service's flows sign in first with its own (an admin or an API service), by the service's name: a JSON object of {page, steps}, as a page state's. A typed text may be $NAME, a variable of the preview's; any other is kept sealed and shown as "***", which saving keeps. Never on a fork's preview. The first service's flows use the screenshots' sign-in where they have none here.`}
+          >
+            <textarea aria-label="Flows' sign-ins" value={logins} onChange={(e) => setLogins(e.target.value)} rows={3} placeholder='{"admin": {"page": "/login", "steps": [{"type": ["#email", "$ADMIN_EMAIL"]}, {"type": ["#password", "$ADMIN_PASSWORD"]}, {"press": "Enter"}]}}' className={`${field} w-full py-1.5 font-mono text-[12px]`} spellCheck={false} />
+          </Field>
+        )}
         {s.github.screenshot && (
           <Field group label="Flows in other browsers" note="Each flow replayed in Firefox and WebKit too, or in WebKit at a phone's size, each browser in runs of its own on fresh copies of the data, its checkpoints compared with main's in that browser and size. The runs go side by side with Chromium's, so a browser adds little time; each run's containers are charged. At a phone's size a step on what only a desktop shows fails, saying so.">
             <div className="flex flex-wrap gap-x-4 gap-y-1">
