@@ -7306,7 +7306,12 @@ database, never production's:
   environment's lock (waiting out a restore in flight) and deletes it before it makes or changes
   its own environment, so the untrusted head never runs beside the data; the previews that link a
   template make theirs again, empty, and the PUT's own is made new if it was one. A restore that
-  finds its environment gone or made again when its write ends removes the volume it wrote. One
+  finds its environment gone or made again when its write ends removes the volume it wrote. The
+  delete isn't done until the volume is gone: roll apps' own helpers still mounting it (the
+  hourly usage `du`) are removed first, and while something else holds it (or Docker fails) the
+  PUT answers 409, which the node's log says. No environment is ever made over an earlier one's
+  volume: one left behind under its name is removed first, and the environment isn't made until
+  it is (409; its log says when one was removed). One
   whose service another node owns is deleted there by its pass (10 s), and the PUT answers 409
   until it's gone: roll previews' next try (15 s on) passes. Closing a preview's egress later
   refuses new seeds but doesn't drop what was seeded: only `untrusted: true` does. A deleted

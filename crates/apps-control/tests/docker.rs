@@ -937,7 +937,8 @@ async fn a_buildpacks_build_runs_on_the_pinned_builder() {
 }
 
 /// A volume's backup reads back as a tar that restores it; a cut-short backup restores nothing
-/// and leaves the volume as it was.
+/// and leaves the volume as it was. Removing it removes roll apps' own helper still mounting it
+/// (the hourly `du`), and fails while another container holds it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_volume_restores_from_its_tar_and_a_broken_one_changes_nothing() {
     use apps_control::runtime::Runtime;
@@ -965,7 +966,21 @@ async fn a_volume_restores_from_its_tar_and_a_broken_one_changes_nothing() {
     // Whole: exactly the backup's files.
     rt.write_volume(&vol, Box::new(std::io::Cursor::new(tar))).await.unwrap();
     assert_eq!(sh("ls -A /data && cat /data/a/f"), ".hidden\na\none\n");
-    rt.remove_volume(&vol).await;
+    let hold = format!("roll-apps-test-hold-{}", std::process::id());
+    let held = |label: &[&str]| {
+        let mount = format!("{vol}:/data:ro");
+        let out = std::process::Command::new("docker").args(["run", "-d", "--name", &hold]).args(label).args(["-v", &mount, "busybox:1.37", "sleep", "300"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    held(&["--label", "sh.roll.apps=usage"]);
+    assert!(rt.remove_volume(&vol).await.unwrap(), "removed, its usage helper with it");
+    assert!(!rt.remove_volume(&vol).await.unwrap(), "gone");
+    sh("true");
+    held(&[]);
+    let refused = rt.remove_volume(&vol).await;
+    let _ = std::process::Command::new("docker").args(["rm", "-f", &hold]).output();
+    assert!(refused.is_err(), "another's container still mounts it: it stays, and says so");
+    assert!(rt.remove_volume(&vol).await.unwrap());
 }
 
 /// MySQL from its template on real Docker (README, "MySQL"): it initializes on its volume and

@@ -242,7 +242,9 @@ impl Apps {
                     let same = this.db(move |s| Ok(s.environment(&sid, &e).ok().map(|r| r.created_at))).await.ok().flatten() == Some(made);
                     let written = match (written, same) {
                         (Ok(()), false) => {
-                            this.deps.runtime.remove_volume(&volume).await;
+                            if let Err(err) = this.deps.runtime.remove_volume(&volume).await {
+                                tracing::warn!(service = %service, env = %env, error = %format!("{err:#}"), "apps: a restore's volume stays after its environment went");
+                            }
                             Err(Error::Conflict(format!("{env} went while its volume was restored: what was written is removed")))
                         }
                         (w, _) => w,

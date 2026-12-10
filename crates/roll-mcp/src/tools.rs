@@ -2269,11 +2269,19 @@ pub const CODE_DATA: &[&str] = &["code_read_file", "code_search", "code_blame", 
 /// data all the same ([`answers_data`]).
 pub const WRITES_DATA: &[&str] = &["nosql_cql", "postgres_execute", "redis_command"];
 
-/// Whether `name` is roll's own tool whose answer is customer data ([`DATA`], [`WRITES_DATA`]):
-/// what it read comes back inside a per-call boundary (`text::fence`), and marks the grant both
-/// untrusted and private for the flow guard (docs/mcp.md, "Customer data is data").
+/// roll apps' tools whose answer is roll's own figures about a service but carries text that
+/// visitors, the app or a repo's authors wrote: paths and `utm_*` strings (analytics, vitals, route
+/// stats), span, metric and frame names and attributes the app sends (traces, metrics, profiles),
+/// commit messages, and a model's answer over a build log. A metadata-only connection still lists
+/// them (they're counts and timings), but their answers are fenced and mark the grant as
+/// [`DATA`]'s do ([`answers_data`]).
+pub const OTHERS_TEXT: &[&str] = &["apps_analytics", "apps_app_metrics", "apps_deploy_commits", "apps_explain_deploy", "apps_profiles", "apps_route_stats", "apps_traces", "apps_vitals"];
+
+/// Whether `name` is roll's own tool whose answer is customer data ([`DATA`], [`WRITES_DATA`],
+/// [`OTHERS_TEXT`]): what it read comes back inside a per-call boundary (`text::fence`), and marks
+/// the grant both untrusted and private for the flow guard (docs/mcp.md, "Customer data is data").
 pub fn answers_data(name: &str) -> bool {
-    DATA.contains(&name) || WRITES_DATA.contains(&name)
+    DATA.contains(&name) || WRITES_DATA.contains(&name) || OTHERS_TEXT.contains(&name)
 }
 
 /// Whether a metadata-only connection keeps `name` from the model ([`DATA`], [`CODE_DATA`]).
@@ -3311,6 +3319,9 @@ mod tests {
         }
         for n in WRITES_DATA {
             assert!(all().iter().any(|t| t.name == *n && !ro(t)), "{n} in WRITES_DATA isn't a tool that writes");
+        }
+        for n in OTHERS_TEXT {
+            assert!(all().iter().any(|t| t.name == *n) && !DATA.contains(n), "{n} in OTHERS_TEXT isn't a tool, or is DATA's already");
         }
         // A read-only tool that reveals (a value, a credential) is decided too, whatever its name.
         let undecided: Vec<&str> = all()

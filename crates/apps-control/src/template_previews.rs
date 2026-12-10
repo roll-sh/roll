@@ -93,9 +93,16 @@ impl Apps {
         // (Boxed: a delete's future inside its callers' would be past the compiler's depth.)
         let gone: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> = Box::pin(self.delete_environment(service, env, Some(audit)));
         match gone.await {
-            Ok(()) | Err(Error::NotFound(_)) => Ok(()),
-            Err(e) => Err(e),
+            Ok(()) | Err(Error::NotFound(_)) => {}
+            Err(e) => return Err(e),
         }
+        // Not done until its volume is gone: one that stays holds what was seeded (the
+        // environment made again would be refused over it anyway). The PUT is tried again.
+        if let Err(err) = self.deps.runtime.remove_volume(&crate::volume_name(service, env)).await {
+            tracing::warn!(service, env, error = %format!("{err:#}"), "apps: a trust drop's volume stays");
+            return Err(Error::Conflict(format!("{env}'s seeded volume couldn't be removed yet ({err:#}); try again")));
+        }
+        Ok(())
     }
 
     /// The template services of `svc`'s project it links (another service's URLs).

@@ -2752,7 +2752,14 @@ async fn a_preview_gets_a_database_of_its_own_from_a_template_it_links() {
     assert_eq!(call(&w.api, "PUT", &pv(&id, "pv-3"), Some(json!({"ephemeral": false}))).await.0, StatusCode::OK);
     assert_eq!(call(&w.api, "POST", &format!("{}/volume/backups/latest/restore", pv(&id, "pv-3")), Some(json!({"from": "production"}))).await.0, StatusCode::FORBIDDEN);
     // A preview that stops being the repo's own code loses what was seeded into it while it was:
-    // deleted before the answer, and made again empty.
+    // deleted before the answer, and made again empty. While its volume can't be removed
+    // (something still mounts it), the PUT is refused and nothing is made over its files.
+    let pv2_volume = apps_control::volume_name(&id, "pv-2");
+    w.fake.hold_volume(&pv2_volume, true);
+    let (st, e) = operator("PUT", pv(&app_id, "pv-2"), json!({"ephemeral": true, "untrusted": true})).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{e}");
+    assert_eq!(call(&w.api, "GET", &pv(&id, "pv-2"), None).await.0, StatusCode::NOT_FOUND, "not made again over production's rows");
+    w.fake.hold_volume(&pv2_volume, false);
     let (st, e) = operator("PUT", pv(&app_id, "pv-2"), json!({"ephemeral": true, "untrusted": true})).await;
     assert_eq!(st, StatusCode::OK, "{e}");
     let (_, again) = call(&w.api, "GET", &pv(&id, "pv-2"), None).await;

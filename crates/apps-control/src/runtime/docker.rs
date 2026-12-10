@@ -1363,8 +1363,23 @@ impl Runtime for Docker {
         }
     }
 
-    async fn remove_volume(&self, name: &str) {
-        let _ = docker(&["volume", "rm", "-f", name]).await;
+    async fn remove_volume(&self, name: &str) -> anyhow::Result<bool> {
+        if docker(&["volume", "inspect", name]).await.is_err() {
+            return Ok(false);
+        }
+        // `-f` leaves a volume in use: roll apps' own helpers mounting it go first (the hourly
+        // `du`, a backup's or a copy's), never another's container.
+        let (holds, ours) = (format!("volume={name}"), format!("label={LABEL}"));
+        if let Ok(out) = docker(&["ps", "-aq", "--filter", &holds, "--filter", &ours]).await {
+            for id in out.split_whitespace() {
+                let _ = docker(&["rm", "-f", id]).await;
+            }
+        }
+        let removed = docker(&["volume", "rm", "-f", name]).await;
+        if docker(&["volume", "inspect", name]).await.is_ok() {
+            bail!("volume {name} is still there: {}", removed.err().map_or_else(|| "in use".to_string(), |e| format!("{e:#}")));
+        }
+        Ok(true)
     }
 
     async fn ensure_peer(&self, spec: &super::PeerSpec) -> anyhow::Result<()> {

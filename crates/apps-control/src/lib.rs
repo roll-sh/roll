@@ -1495,6 +1495,22 @@ impl Apps {
         let ports = self.cfg.ports;
         let (sid, e) = (svc.id.clone(), env.to_string());
         let new = self.db(move |s| Ok(s.environment(&sid, &e).is_err())).await?;
+        // A new environment never starts on an earlier one's files: a volume of its name left
+        // behind (its delete couldn't remove it: something still mounted it, or Docker failed)
+        // goes first, and while it can't, the environment isn't made.
+        if new {
+            match self.deps.runtime.remove_volume(&volume_name(&svc.id, env)).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    tracing::warn!(service = %svc.id, env, "apps: an earlier environment's volume was still there: removed before this one was made");
+                    self.logs.sink(format!("env:{}/{env}", svc.id), crate::logs::Stream::System).line("an earlier environment of this name left its volume: removed before this one was made".to_string());
+                }
+                Err(err) => {
+                    tracing::warn!(service = %svc.id, env, error = %format!("{err:#}"), "apps: an environment isn't made over an earlier one's volume");
+                    return Err(Error::Conflict(format!("{env}'s earlier volume is still there and couldn't be removed ({err:#}): the environment isn't made over its files; try again")));
+                }
+            }
+        }
         let cap = (svc.template.is_some() && ephemeral == Some(true)).then(|| crate::store::PreviewCap { project: svc.project.clone(), cap: self.cfg.template_previews, mark });
         let row = self.db(move |s| s.put_environment_capped(&id, &env_s, branch.as_ref().map(|b| b.as_deref()), ephemeral, &slugs, ports, cap.as_ref())).await?;
         // A new environment's secrets have somewhere to go (best effort: none is no secrets).
@@ -2449,7 +2465,9 @@ impl Apps {
             if throwaway {
                 self.drop_backups(id, &e.name).await;
             }
-            self.deps.runtime.remove_volume(&volume_name(id, &e.name)).await;
+            if let Err(err) = self.deps.runtime.remove_volume(&volume_name(id, &e.name)).await {
+                tracing::warn!(service = %id, env = %e.name, error = %format!("{err:#}"), "apps: a deleted service's volume stays (an environment made again of its name removes it first, or is refused)");
+            }
         }
         for name in self.deps.runtime.list(Some(id)).await {
             self.deps.runtime.remove(&name).await;
@@ -4127,7 +4145,11 @@ impl Apps {
         if throwaway {
             self.drop_backups(service, env).await;
         }
-        self.deps.runtime.remove_volume(&volume_name(service, env)).await;
+        // One that stays (something still mounts it) is removed when an environment of its name is
+        // made again, which is refused until it's gone (`ensure_environment_as`).
+        if let Err(err) = self.deps.runtime.remove_volume(&volume_name(service, env)).await {
+            tracing::warn!(service, env, error = %format!("{err:#}"), "apps: a deleted environment's volume stays");
+        }
         let sid = service.to_string();
         if let Ok(svc) = self.db(move |s| s.service(&sid)).await {
             self.drop_network_if_unused(&svc.project, env, service).await;
