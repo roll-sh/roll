@@ -1660,9 +1660,15 @@ POST /v1/code/agents/login {name?, hostname?, os? /* what the machine says about
        /64; `X-Forwarded-For` only with trust_forwarded_for, as for event streams) are waiting; when
        10,000 are waiting in all, the oldest pending login of the address with the most goes to make
        room (never a refusal for everyone). 400 a non-string field.
-POST /v1/code/agents/login/poll {device_code} → LoginPoll
+POST /v1/code/agents/login/poll {device_code /* or an install code, rli_… */, name? /* an install code's machine name, ≤ 64; default "machine" */} → LoginPoll
        {status: "pending"} | {status: "approved", token /* rlm_…, handed out once */, machine /* mch_… */, owner}
-       | {status: "denied"} | {status: "expired"} /* also for an unknown code and after the token was handed out */
+       | {status: "denied"} | {status: "expired"} /* also for an unknown code, one past its 15 minutes, and after the token was handed out */
+POST /v1/code/agents/{owner}/install-codes → 201 {code /* rli_…, one use */, machine /* mch_…: the machine it becomes */,
+       expires_at, expires_in: 900}
+       "Connect your computer": a device login approved in advance, for the command the dashboard shows
+       (`install.sh … rli_…`, `roll agent login --code`). One `login/poll` with the code makes that machine
+       and hands out its token; it's looked up on every use and never cached. Past 20 live codes, the
+       owner's oldest goes. Code::manages (401 anonymous, 403 agent tokens and other owners).
 GET  /v1/code/agents/{owner}/login/{user_code} → PendingLogin {user_code, name, hostname?, os?, created_at, expires_at}
        which machine asks, shown before approving ("Approve ada-mbp (macOS)?")
 POST /v1/code/agents/{owner}/login/approve {user_code /* any case, dash optional */, name?} → 204
