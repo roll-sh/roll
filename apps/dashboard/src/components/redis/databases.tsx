@@ -14,8 +14,9 @@ import {
   type RedisSettings,
 } from "@/lib/redis-api";
 import { AppShell } from "../app-shell";
-import { btn, Connecting, EmptyPanel, ErrorNote, input, Meter, Offline, panel, primary, Stats } from "../ui";
+import { btn, Connecting, EmptyPanel, ErrorNote, input, Meter, Offline, panel, primary, StaleNote, Stats } from "../ui";
 import { POLL_MS, RedisStateDot, SettingsFields, stateLabel, useAction } from "./shared";
+import { usePollLoop } from "@/lib/use-poll-loop";
 
 /** Poll the control plane: Redis info and every database. */
 function useRedisList() {
@@ -34,19 +35,7 @@ function useRedisList() {
     }
   }, []);
 
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await refresh();
-      if (alive) timer = setTimeout(loop, POLL_MS);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [refresh]);
+  usePollLoop(refresh, POLL_MS);
 
   return { info, dbs, offline, refresh };
 }
@@ -97,6 +86,7 @@ export function RedisDatabases() {
         />
       )}
 
+      {offline && dbs !== null && <StaleNote onRetry={() => void refresh()} />}
       {offline && dbs === null ? (
         <Offline />
       ) : dbs === null || info === null ? (
