@@ -255,12 +255,12 @@ async fn a_new_sandbox_joins_the_gateway_on_its_hello() {
     let (host, host_token) = w.machine("studio").await;
     let (laptop, laptop_token) = w.machine("laptop").await;
     let (sandbox, sandbox_token) = w.machine("sandbox-1").await;
-    let info = json!({ "backend": "docker", "size": "small", "status": "running" });
+    let info = json!({ "local": true, "size": "small", "status": "running" });
     let n = w.a.code.db.sql().execute("UPDATE agent_machines SET sandbox = ? WHERE id = ?", code_sql::params![info.to_string(), sandbox]).unwrap();
     assert_eq!(n, 1);
-    // A sandbox roll hosts elsewhere (agent37) has no route to the gateway.
+    // A sandbox roll hosts (on roll's machines) has no route to the gateway.
     let (hosted, hosted_token) = w.machine("build-box").await;
-    let info = json!({ "backend": "agent37", "size": "small", "status": "running" });
+    let info = json!({ "size": "small", "status": "running" });
     w.a.code.db.sql().execute("UPDATE agent_machines SET sandbox = ? WHERE id = ?", code_sql::params![info.to_string(), hosted]).unwrap();
     let mut p = plan(&host, "http://gw.tailnet:8790");
     p["new_sandboxes"] = json!(true);

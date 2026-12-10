@@ -21,7 +21,7 @@ Metadata:
       - Label: { default: Slack }
         Parameters: [SlackClientId]
       - Label: { default: Isolated work }
-        Parameters: [PreviewPort, ChecksOnSpot, SandboxImage, Agent37Template]
+        Parameters: [PreviewPort, ChecksOnSpot, MachinesImage, MachinesUrl, SandboxImage]
 
 Parameters:
   ImageTag:
@@ -182,15 +182,19 @@ Parameters:
     Type: String
     Default: ""
     Description: >-
-      The agent sandbox image (deploy/agent/Dockerfile, arm64) for sandboxes as Fargate tasks.
-      Empty: no sandboxes on the fleet (unless Agent37Template is set).
-  Agent37Template:
+      The agent sandbox image (deploy/agent/Dockerfile, arm64) for sandboxes as Fargate tasks,
+      for a stack without roll's machines. Empty: no Fargate sandboxes (MachinesImage wins).
+  MachinesImage:
     Type: String
     Default: ""
     Description: >-
-      ROLL_AGENT37_TEMPLATE, the agent37 workspace template made from deploy/agent/Dockerfile
-      (amd64; e.g. roll-agent-sandbox): agent sandboxes run as agent37 instances, not Fargate
-      tasks. Put the API key in its Secrets Manager entry first. Empty: agent37 is off.
+      ROLL_MACHINES_IMAGE, the agent sandbox image (deploy/agent/Dockerfile) pinned by digest
+      (registry/repo@sha256:<64 hex>): agent sandboxes run on roll's machines. Put the tenant
+      API key in its Secrets Manager entry first. Empty: sandboxes don't run on machines.
+  MachinesUrl:
+    Type: String
+    Default: https://machines.roll.sh
+    Description: ROLL_MACHINES_URL, the machines service sandboxes run on (read only when MachinesImage is set).
   # Accounts and sign-in (docs/accounts.md). Each is off until set; put a provider's client
   # secret in its Secrets Manager entry before setting its client id.
   MailFrom:
@@ -239,7 +243,7 @@ Conditions:
   HasType3: !Not [!Equals [!Ref InstanceType3, ""]]
   UseEips: !Equals [!Ref UseElasticIps, "true"]
   HasSandboxes: !Not [!Equals [!Ref SandboxImage, ""]]
-  HasAgent37: !Not [!Equals [!Ref Agent37Template, ""]]
+  HasMachines: !Not [!Equals [!Ref MachinesImage, ""]]
   ChecksSpot: !Equals [!Ref ChecksOnSpot, "true"]
   CreateOidc: !Equals [!Ref GitHubOidcProviderArn, ""]
   HasMail: !Not [!Equals [!Ref MailFrom, ""]]
@@ -658,14 +662,15 @@ Resources:
       Description: ROLL_ACCOUNTS_GITHUB_CLIENT_SECRET, the GitHub OAuth app's client secret. Put the real value before setting GitHubOAuthClientId.
       KmsKeyId: !Ref Key
       SecretString: unset
-  # agent37's API key (docs/code/agents.md, "Sandboxes"): read only when Agent37Template is set.
-  Agent37Key:
+  # The machines service's tenant API key (docs/code/agents.md, "Sandboxes"): read only when
+  # MachinesImage is set.
+  MachinesKey:
     DeletionPolicy: Delete
     UpdateReplacePolicy: Delete
     Type: AWS::SecretsManager::Secret
     Properties:
-      Name: !Sub ${AWS::StackName}/agent37-api-key
-      Description: ROLL_AGENT37_API_KEY, agent37's Sandbox API key (sk_live_…). Put the real value before setting Agent37Template.
+      Name: !Sub ${AWS::StackName}/machines-api-key
+      Description: ROLL_MACHINES_API_KEY, a tenant API key of roll's machines (mk_…). Put the real value before setting MachinesImage.
       KmsKeyId: !Ref Key
       SecretString: unset
   # roll code's GitHub App (docs/code/github-app.md): read only when GitHubAppId is set (the
@@ -959,7 +964,7 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
-                Resource: [!Ref ClusterSecret, !Ref SecretKey, !Ref AdminToken, !Ref QueuesPassword, !Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret]
+                Resource: [!Ref ClusterSecret, !Ref SecretKey, !Ref AdminToken, !Ref QueuesPassword, !Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref MachinesKey, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret]
               - Effect: Allow
                 Action: kms:Decrypt
                 Resource: !GetAtt Key.Arn
@@ -1302,10 +1307,11 @@ Resources:
             - { Name: ROLL_CODE_FARGATE_CHECK_TASK, Value: !Sub "${AWS::StackName}-check" }
             - { Name: ROLL_CODE_FARGATE_PREVIEW_TASK, Value: !Sub "${AWS::StackName}-preview" }
             - !If [HasSandboxes, { Name: ROLL_CODE_FARGATE_SANDBOX_TASK, Value: !Sub "${AWS::StackName}-sandbox" }, !Ref AWS::NoValue]
-            # agent37 when its template is named (its instances keep their disk across a sleep),
+            # roll's machines when their image is named (a sandbox keeps its disk across a sleep),
             # else Fargate tasks when there's a sandbox image.
-            - { Name: ROLL_SANDBOX_BACKEND, Value: !If [HasAgent37, agent37, !If [HasSandboxes, fargate, none]] }
-            - !If [HasAgent37, { Name: ROLL_AGENT37_TEMPLATE, Value: !Ref Agent37Template }, !Ref AWS::NoValue]
+            - { Name: ROLL_SANDBOX_BACKEND, Value: !If [HasMachines, machines, !If [HasSandboxes, fargate, none]] }
+            - !If [HasMachines, { Name: ROLL_MACHINES_IMAGE, Value: !Ref MachinesImage }, !Ref AWS::NoValue]
+            - !If [HasMachines, { Name: ROLL_MACHINES_URL, Value: !Ref MachinesUrl }, !Ref AWS::NoValue]
             # No NAT: a public IP is a task's only way to the internet (nothing reaches it: the
             # security group admits nodes only).
             - { Name: ROLL_CODE_FARGATE_PUBLIC_IP, Value: "1" }
@@ -1334,7 +1340,7 @@ Resources:
             - { Name: ROLL_SYSTEM_DATABASE, ValueFrom: !Ref SystemDatabase }
             - !If [HasGitHubSignIn, { Name: ROLL_ACCOUNTS_GITHUB_CLIENT_SECRET, ValueFrom: !Ref GitHubOAuthSecret }, !Ref AWS::NoValue]
             - !If [HasGoogleSignIn, { Name: ROLL_ACCOUNTS_GOOGLE_CLIENT_SECRET, ValueFrom: !Ref GoogleOAuthSecret }, !Ref AWS::NoValue]
-            - !If [HasAgent37, { Name: ROLL_AGENT37_API_KEY, ValueFrom: !Ref Agent37Key }, !Ref AWS::NoValue]
+            - !If [HasMachines, { Name: ROLL_MACHINES_API_KEY, ValueFrom: !Ref MachinesKey }, !Ref AWS::NoValue]
             - !If [HasGitHubApp, { Name: ROLL_GITHUB_PRIVATE_KEY, ValueFrom: !Ref GitHubAppPrivateKey }, !Ref AWS::NoValue]
             - !If [HasGitHubApp, { Name: ROLL_GITHUB_WEBHOOK_SECRET, ValueFrom: !Ref GitHubAppWebhookSecret }, !Ref AWS::NoValue]
             - !If [HasGitHubAppOAuth, { Name: ROLL_GITHUB_CLIENT_SECRET, ValueFrom: !Ref GitHubAppClientSecret }, !Ref AWS::NoValue]
@@ -2218,7 +2224,7 @@ Resources:
               - Sid: SecretsFilled
                 Effect: Allow
                 Action: secretsmanager:ListSecretVersionIds
-                Resource: [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret]
+                Resource: [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref MachinesKey, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret]
 
 Outputs:
   LoadBalancerDnsName:
@@ -2251,8 +2257,8 @@ Outputs:
     Description: The alarms a canary's bake watches (and that roll a deploy back).
     Value: !Join [",", [!Ref CapacityAlarm, !Ref ResetsAlarm, !Ref TaskFailuresAlarm, !Ref ErrorsAlarm, !Ref LatencyAlarm, !Ref HandoffFailuresAlarm, !Ref TakeoversAlarm]]
   SuppliedSecrets:
-    Description: Secrets to fill in after creation (deploy/cloud/README.md); the OAuth ones before turning their sign-in on, agent37's before naming its template, the GitHub App's before setting GitHubAppId (its client secret before GitHubAppClientId), the Slack app's before setting SlackClientId.
-    Value: !Join [",", [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret]]
+    Description: Secrets to fill in after creation (deploy/cloud/README.md); the OAuth ones before turning their sign-in on, the machines key before setting MachinesImage, the GitHub App's before setting GitHubAppId (its client secret before GitHubAppClientId), the Slack app's before setting SlackClientId.
+    Value: !Join [",", [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref MachinesKey, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret]]
   MailDkimRecords:
     Description: The CNAMEs SES's Easy DKIM needs in the domain's DNS (name=value).
     Value: !Join

@@ -1,7 +1,7 @@
 import { ArrowUpRight, CircleAlert, CornerDownRight, FolderGit2, FolderPlus, GitBranch, GitFork, GitPullRequest, LogIn, MoreHorizontal, Plus, RefreshCw, Settings2, SquareTerminal } from "lucide-react";
 import { memo, useCallback, useMemo, useState, type ReactNode } from "react";
 import { useToolsArmed } from "./card-tools";
-import { coming, isBusy, isRunning, machineState, reachable, type IdentityColor, type Machine, type Node, type Project, type ProviderInfo, type Request, type Run, type Thread } from "@/lib/agents-api";
+import { coming, isBusy, isRunning, machineState, osName, reachable, type IdentityColor, type Machine, type Node, type Project, type ProviderInfo, type Request, type Run, type Thread } from "@/lib/agents-api";
 import { newestRuns, projectStats, type ProjectStats } from "@/lib/agents-graph";
 import { providersFor, waitingOnYou, type AgentsData } from "@/lib/agents-store";
 import { setAgentsView } from "@/lib/agents-surface";
@@ -21,6 +21,7 @@ import { MachineIcon, ProjectIcon, tint as tintStyle } from "./identity";
 import { machineColor, projectColor } from "@/lib/agents-identity";
 import { useAgents } from "./use-agents";
 import { MoreProjects } from "./machine-projects";
+import { useMachineActions } from "./machine-actions";
 import { useProjectActions } from "./project-actions";
 import { openMachineSettings, ProviderSetup } from "./provider-setup";
 import { SignInPanel, startSignIn, useSignIns } from "./sign-in";
@@ -173,17 +174,17 @@ function useRun() {
 
 // ── machine ──
 
-const OS_NAMES: Record<string, string> = { macos: "macOS", linux: "Linux", windows: "Windows" };
 
 export function MachineNode({ machine }: { machine: Machine }) {
   const { client, busy, error, run } = useRun();
   const { focus, startNew } = useAgents();
   // Adding a project is one dialog everywhere (project-new.tsx), never a form growing the card.
   const add = () => openProjectDialog({ kind: "add", machine: machine.id });
+  const actions = useMachineActions(machine);
   const info = machine.info;
   const sandbox = machine.sandbox;
   const projects = [...client.data.projects.values()].filter((r) => r.machine === machine.id).length;
-  const os = info ? `${OS_NAMES[info.os] ?? info.os} · ${info.arch} · roll ${info.version}` : sandbox ? null : "Never connected";
+  const os = info ? `${osName(info.os)} · ${info.arch} · roll ${info.version}` : sandbox ? null : "Never connected";
   // A sandbox that isn't connected isn't "offline": it's asleep, stopped, or on its way up.
   const state = machineState(machine);
   // Shown too while the daemon is still probing them (it says hello without waiting).
@@ -217,11 +218,13 @@ export function MachineNode({ machine }: { machine: Machine }) {
               <Plus />
             </Tool>
           )}
+          {reachable(machine) && (
+            <Tool label="Add a project" onClick={add}>
+              <FolderPlus />
+            </Tool>
+          )}
           {machine.online && (
             <>
-              <Tool label="Add a project" onClick={add}>
-                <FolderPlus />
-              </Tool>
               <Tool label="Open a terminal" disabled={busy !== null} onClick={openTerminal}>
                 <SquareTerminal />
               </Tool>
@@ -233,6 +236,7 @@ export function MachineNode({ machine }: { machine: Machine }) {
           <Tool label="Machine settings" onClick={() => setAgentsView({ kind: "settings", target: `m:${machine.id}` })}>
             <Settings2 />
           </Tool>
+          <Menu label="More for this machine" className="[&>button]:size-6" trigger={<MoreHorizontal className="size-3.5" />} items={actions} />
         </HoverActions>
       </TintedHeader>
       <div className="space-y-2.5 px-3 pt-2.5 pb-3">
@@ -303,7 +307,7 @@ export function MachineNode({ machine }: { machine: Machine }) {
         )}
         {!setup && signIns.map((s) => <SignInPanel key={s.key} s={s} client={client} focus={focus} />)}
         <MoreProjects machine={machine} onAdd={add} />
-        {machine.online && projects === 0 && (
+        {reachable(machine) && projects === 0 && (
           <button data-nodrag onClick={add} className={`${btn} w-full justify-center`}>
             <FolderPlus className="size-3.5" /> Add a project
           </button>

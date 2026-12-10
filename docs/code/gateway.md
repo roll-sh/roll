@@ -153,7 +153,7 @@ reach the gateway over a network the owner already has:
    unless the operator's firewall drops it (agents.md, "Sandboxes"). In that case, allow the
    gateway's port first.
 
-**Hosted sandboxes** (agent37) have no route to an owner's computer, and roll doesn't open one. This
+**Hosted sandboxes** (roll's machines) have no route to an owner's computer, and roll doesn't open one. This
 is a known gap. Its design, should it be built, is a **relay tunnel**:
 
 - The member's daemon would listen on loopback.
@@ -166,7 +166,7 @@ The gap is deliberate for now:
 
 - The tunnel puts every token of every request through roll's relay.
 - It adds a data plane that agents.md avoids.
-- agent37's own networking is unknown.
+- A hosted sandbox's egress is public addresses only: the machines service blocks private ones.
 
 Until then, a hosted sandbox uses an endpoint whose gateway is reachable from the internet (one
 the owner runs behind their own TLS and authentication), or its own keys or login.

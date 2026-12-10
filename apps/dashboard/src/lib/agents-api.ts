@@ -1323,22 +1323,19 @@ export const sandboxTierD = withDefault(literal("shared", "vm"), (): SandboxTier
 
 /** One hour of a sandbox, in US dollars (to the micro-dollar). */
 export interface HourlyPrice {
-  /** What its provider charges roll. */
-  cost_usd: number;
-  /** What it's charged: the cost plus roll's markup. */
   price_usd: number;
 }
 
-/** What an hour of a sandbox costs: what its provider charges roll, plus roll's markup. */
+/** What an hour of a sandbox is charged: one price, never what it's made of. */
 export interface SandboxPrice {
-  markup_percent: number;
   running: HourlyPrice;
-  /** Stopped or asleep: the provider's charge for keeping its disk (zero where it keeps nothing). */
+  /** Stopped or asleep: keeping its disk (zero where nothing is kept). */
   stopped: HourlyPrice;
 }
 
 export interface SandboxInfo {
-  backend: string;
+  /** It runs in the roll server's own Docker, so it reaches that server's network (a gateway there). */
+  local?: boolean;
   size: string;
   tier: SandboxTier;
   status: SandboxStatus;
@@ -1385,6 +1382,11 @@ export function machineState(m: Machine): MachineState {
 
 /** A command sent to the machine gets to it: now, or once its sandbox has woken. */
 export const reachable = (m: Machine | undefined): boolean => !!m && machineState(m) !== "offline";
+
+/** An operating system as people write it (`macos` → macOS); one roll doesn't know stays as sent. */
+export function osName(os: string): string {
+  return ({ macos: "macOS", linux: "Linux", windows: "Windows", freebsd: "FreeBSD" } as Record<string, string>)[os] ?? os;
+}
 
 /** On its way up: the canvas pulses it. */
 export const coming = (s: MachineState): boolean => s === "waking" || s === "booting" || s === "connecting";
@@ -2478,8 +2480,8 @@ const machineInfoD = obj<MachineInfo>({
   settings: opt(machineConfigD),
   seal_key: optional(str),
 });
-const hourlyPriceD = obj<HourlyPrice>({ cost_usd: num, price_usd: num });
-export const sandboxPriceD = obj<SandboxPrice>({ markup_percent: int, running: hourlyPriceD, stopped: hourlyPriceD });
+const hourlyPriceD = obj<HourlyPrice>({ price_usd: num });
+export const sandboxPriceD = obj<SandboxPrice>({ running: hourlyPriceD, stopped: hourlyPriceD });
 export const machineD = obj<Machine>({
   id: str,
   name: str,
@@ -2487,7 +2489,7 @@ export const machineD = obj<Machine>({
   info: opt(machineInfoD),
   sandbox: opt(
     obj<SandboxInfo>({
-      backend: str,
+      local: optional(bool),
       size: str,
       tier: sandboxTierD,
       status: literal("creating", "starting", "running", "stopped", "failed", "deleting"),
