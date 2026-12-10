@@ -174,9 +174,16 @@ async fn a_tenant_alone_writes_on_all_but_one_write_slot() {
 
 /// A write holds its slot while it waits: here on its own cluster's inference endpoint. One
 /// tenant's slow `semantic_text` bulks never hold the node's last write slot, so another tenant's
-/// write is served meanwhile.
+/// write is served meanwhile: on the fleet's 2-vCPU nodes (4 running slots, 2 for writes, as on
+/// main) and on 8 threads (16, 4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tenants_writes_waiting_on_its_endpoint_leave_a_write_slot() {
+    for max_running in [4, 16] {
+        writes_waiting_on_an_endpoint_leave_a_slot(max_running).await;
+    }
+}
+
+async fn writes_waiting_on_an_endpoint_leave_a_slot(max_running: usize) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     // An embeddings endpoint: the validation call is answered at once, every later one only once
     // `release` is set (one unit vector, base64 floats, as OpenAI answers).
@@ -203,7 +210,7 @@ async fn a_tenants_writes_waiting_on_its_endpoint_leave_a_write_slot() {
         }
     });
     let cfg = NodeConfig {
-        max_running: 16,
+        max_running,
         unsealed_secrets: true,
         node_settings: vec![("roll.inference.allow_private_hosts".into(), "true".into())],
         ..NodeConfig::default()
@@ -232,9 +239,10 @@ async fn a_tenants_writes_waiting_on_its_endpoint_leave_a_write_slot() {
     while writes.running() < writes.capacity() - 1 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    assert!(writes.capacity() >= 2, "{max_running} running slots: a write share of {}", writes.capacity());
     assert_eq!(writes.running(), writes.capacity() - 1, "c1's bulks hold all but one write slot");
     let r = tokio::time::timeout(Duration::from_secs(10), send(t.addr, "PUT", "/other/_doc/1", &[("Authorization", &a2), json], b"{}")).await;
-    let r = r.expect("c2's write waited behind c1's, which wait on c1's endpoint");
+    let r = r.unwrap_or_else(|_| panic!("{max_running} running slots: c2's write waited behind c1's, which wait on c1's endpoint"));
     assert_eq!(r.status, 201, "{}", r.text());
     release.send(true).unwrap();
     for s in slow {

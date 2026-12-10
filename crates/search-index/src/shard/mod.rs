@@ -1690,7 +1690,11 @@ impl Shard {
     }
 
     /// The throttle an index or delete op takes: one op at a time while merges can't keep up,
-    /// none otherwise. Recovery isn't throttled (`InternalEngine.index`'s `doThrottle`).
+    /// none otherwise. No `Origin::Replay` op is throttled: WAL recovery (Elasticsearch exempts
+    /// recovery too, `InternalEngine.index`'s `doThrottle`), but also index copies (clone,
+    /// shrink, split, restore: `search_es::write`) and replicated ops, which Elasticsearch would
+    /// throttle. That's harmless: a copy is bounded by its source, and a replicated op follows a
+    /// primary that is throttled itself.
     fn throttle(&self, origin: &Origin) -> Option<parking_lot::MutexGuard<'_, ()>> {
         if matches!(origin, Origin::Replay { .. }) || !self.inner.throttled.load(Ordering::Acquire) {
             return None;
@@ -3518,8 +3522,13 @@ mod tests {
         });
         in_flight(max - 1);
         assert!(!s.is_throttled());
-        let _held = s.inner.throttle.lock();
-        s.index(crate::IndexOp::new(doc(2))).unwrap();
+        // Off again: an index op doesn't wait for the throttle (a timeout, not a hang, if it did).
+        let held = s.inner.throttle.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shard = s.clone();
+        std::thread::spawn(move || tx.send(shard.index(crate::IndexOp::new(doc(2)))));
+        rx.recv_timeout(Duration::from_secs(10)).expect("an index op waited for the throttle after it was switched off").unwrap();
+        drop(held);
     }
 
     /// A merge that fails once its output is written leaves no `.seg.tmp`, shows in the stats,
