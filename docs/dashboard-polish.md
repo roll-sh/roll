@@ -765,13 +765,19 @@ way home. A link to a stream that isn't there silently showed another stream: it
 `usePoll` notes a 404 (`missing`), and the page says what may have happened. Left: change #999
 gets the general public 404, as GitHub's missing pull request does.
 
+## A hundred flows (#2275)
+
+Previews raised a project's flows from 20 to 100. The Flows list puts failing flows first (in any
+browser), then flaky ones, counts the failing in its header, and past eight has a search by name,
+page or service (`shownFlows`, tested).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A hundred flows.** Previews raised a project's flows from 20 to 100 (#2210's follow-ups);
-   the Flows list has no search and keeps failing flows among the rest. Find one by name or page,
-   and see the failing and flaky ones first.
+1. **Lists that grow.** What a team with a hundred of each sees: previews, notes, sessions,
+   members, work items, a bucket's objects, a project's secrets. Which have no search or filter,
+   and which load everything at once.
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
