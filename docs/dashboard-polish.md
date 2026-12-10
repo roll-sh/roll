@@ -778,13 +778,20 @@ Unanswered tabs. A project's members had nothing, and a repo's issues only state
 both have a search now (handle or address; title, number or label, on the list and the writers'
 board). `lib/find.ts` (`found`, `FIND_FROM`) is shared with the flows'.
 
+## ⌘K reaches everything (#2279)
+
+Typed in ⌘K: billing, invite, flows, tokens, organisation, notifications, alerts, passkey,
+sessions and spend limit found nothing (only the ask suggestions). `lib/jump.ts` has Billing,
+Invites, New organisation and a project's Notifications (`?settings=services`) now, and an `also`
+field of other words a page is found by ("tokens" for MCP and access, "passkeys" for Account,
+"flows" for a project's Previews), matched but not shown; a page's own name still ranks first.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **⌘K reaches everything.** This month added billing, account, invites, an org's settings,
-   access, a project's members and the previews settings: check ⌘K finds each by what a person
-   would type ("billing", "members", "invite", "flows", "tokens").
+1. **Keep ⌘K in step.** A conventions rule: every app route without a parameter is a ⌘K place
+   (`lib/jump.ts`'s pages) or is listed with why not, so a new page can't be missed again.
 2. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
