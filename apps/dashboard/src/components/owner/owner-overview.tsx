@@ -146,7 +146,7 @@ function AllRepos({ owner, repos, now }: { owner: string; repos: Repo[]; now: nu
         <h2 className={H2}>
           Repositories <span className="ml-1.5 font-mono text-[12.5px] font-normal text-subtle tabular-nums">{sorted.length}</span>
         </h2>
-        <Link href={`/${owner}?tab=repositories`} className="text-[12.5px] text-muted outline-none transition-colors duration-150 hover:text-fg focus-visible:underline">
+        <Link href={`/${owner}?tab=repositories`} className="inline-flex min-h-6 items-center text-[12.5px] text-muted outline-none transition-colors duration-150 hover:text-fg focus-visible:underline">
           Search and filter
         </Link>
       </div>
@@ -294,7 +294,7 @@ export function OrgOverview({
                     {latest.map((l, i) => (
                       <li key={`${l.repo}@${l.id}`} className="relative pb-6 pl-6 last:pb-1">
                         <span className={`absolute top-[7px] -left-[3.5px] size-1.5 rounded-full ${i === 0 && fresh(l.at, now) ? "bg-accent" : "bg-line-2"}`} />
-                        <Link href={`/${l.repo}/changeset/${l.id}`} className="block truncate text-[14px] hover:underline">
+                        <Link href={`/${l.repo}/changeset/${l.id}`} className="block truncate text-[14px] leading-6 hover:underline">
                           {firstLine(l.message) || "(no message)"}
                         </Link>
                         <p className="mt-1.5 truncate font-mono text-[11.5px] text-subtle">
