@@ -1493,12 +1493,12 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
     `account_suspended`, 402) is a plan limit ("Billing on roll's machines"). The key goes only to
     the service, never into `Debug`, a log or an error; every call has timeouts, follows no
     redirects and reads a bounded body. Tests use a mock service.
-    - The image: nothing in this repository publishes it yet. Build `deploy/agent/Dockerfile` for
-      the fleet's architecture (linux/amd64), push it where the fleet pulls from (e.g.
-      `ghcr.io/roll-sh/agent`), and set `ROLL_MACHINES_IMAGE=ghcr.io/roll-sh/agent@sha256:<digest>`
-      with the digest the push printed (`docker buildx build --platform linux/amd64 -f
-      deploy/agent/Dockerfile -t ghcr.io/roll-sh/agent:<tag> --push .`, then `docker buildx
-      imagetools inspect ghcr.io/roll-sh/agent:<tag>`). A new image is a new digest and a config
+    - The image: `.github/workflows/agent-image.yml` builds `deploy/agent/Dockerfile` for the
+      fleet's architecture (linux/amd64) and pushes it to roll cloud's public ECR repository
+      (`roll-agent`, the stack's `AgentImageRepo`), which machines pull anonymously. It runs on a
+      change to `deploy/agent/` and by hand (`gh workflow run agent-image.yml`); its summary
+      prints `MachinesImage=public.ecr.aws/<alias>/roll-agent@sha256:<digest>`, the value for the
+      stack's `MachinesImage` (`ROLL_MACHINES_IMAGE`). A new image is a new digest and a config
       change; machines already made keep theirs.
     - **Tiers**: a size is `shared` (gVisor, a shared kernel; every backend) or `vm` (a microVM with
       its own kernel, so Docker runs natively; this backend only). With it the default sizes are
