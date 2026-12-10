@@ -1,10 +1,10 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { Machine } from "@/lib/agents-api";
 import { ApiError } from "@/lib/code-call";
 import type { Sandbox } from "@/lib/sandboxes-api";
-import { AddMachinePaths } from "./add-machine";
+import { AddMachinePaths, connectCommand } from "./add-machine";
 import { type SandboxesState } from "./sandbox";
 import { machine } from "@/test/agents";
 import { agentsHarness, fakeServices, PRICE, renderAgents, SIZE } from "@/test/agents-render";
@@ -100,5 +100,38 @@ describe("AddMachinePaths", () => {
     expect(alert).toHaveTextContent("This month's spend cap is reached. Raise the cap, or wait for next month.");
     expect(within(alert).getByRole("link", { name: "Raise the cap" })).toHaveAttribute("href", "/dashboard/orgs/org_acme/billing");
     expect(h.client.data.machines.size).toBe(0);
+  });
+
+  it("shows one command with a fresh install code, then the computer it connects, and opens it", async () => {
+    const code = "rli_0123456789abcdef0123456789abcdef";
+    const installCode = vi.fn(async () => ({ code, machine: "mch_home", expires_at: Date.now() + 900_000 }));
+    const h = agentsHarness({ machines: [], ctx: { services: fakeServices({ machines: { installCode } }), sandboxes: state() } });
+    const onCreated = vi.fn();
+    renderAgents(<AddMachinePaths onCreated={onCreated} />, h);
+    // Made on opening, no click.
+    const command = await screen.findByLabelText("Command");
+    expect(installCode).toHaveBeenCalledWith("acme");
+    expect(command).toHaveTextContent(`/install.sh | sh -s -- ${code}`);
+    expect(screen.getByRole("status")).toHaveTextContent("Waiting for your computer");
+    await userEvent.click(screen.getByRole("button", { name: "Windows" }));
+    expect(screen.getByLabelText("Command")).toHaveTextContent(`$env:ROLL_AGENT_CODE="${code}"`);
+    expect(screen.getByLabelText("Command")).toHaveTextContent("/install.ps1 | iex");
+
+    // Another machine coming online isn't it; the code's machine is.
+    act(() => h.client.enqueue({ type: "machine", cursor: 1, machine: machine({ id: "mch_other", name: "other", online: true }) }));
+    expect(screen.queryByText(/is connected/)).toBeNull();
+    const home = machine({ id: "mch_home", name: "ada-mbp", online: true });
+    act(() => h.client.enqueue({ type: "machine", cursor: 2, machine: home }));
+    expect(await screen.findByText("ada-mbp is connected")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Open ada-mbp" }));
+    expect(onCreated).toHaveBeenCalledWith(expect.objectContaining({ id: "mch_home" }));
+  });
+
+  it("builds the command for each system, with the roll to connect to when it isn't the CLI's default", () => {
+    expect(connectCommand("unix", "https://roll.sh", "rli_x", "https://api.roll.sh")).toBe("curl -fsSL https://roll.sh/install.sh | sh -s -- rli_x --api https://api.roll.sh");
+    expect(connectCommand("windows", "https://roll.sh", "rli_x", "")).toBe('$env:ROLL_AGENT_CODE="rli_x"; irm https://roll.sh/install.ps1 | iex');
+    expect(connectCommand("windows", "http://localhost:3000", "rli_x", "http://10.0.0.2:7070")).toBe(
+      '$env:ROLL_AGENT_CODE="rli_x"; $env:ROLL_API_URL="http://10.0.0.2:7070"; $env:ROLL_INSTALL_ORIGIN="http://localhost:3000"; irm http://localhost:3000/install.ps1 | iex',
+    );
   });
 });

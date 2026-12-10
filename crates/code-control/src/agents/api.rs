@@ -38,6 +38,7 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/agents/login/poll", post(poll))
         .route("/v1/code/agents/connect", get(connect).delete(disconnect))
         .route("/v1/code/agents/shares/{id}", get(share::public))
+        .route("/v1/code/agents/{owner}/install-codes", post(install_code))
         .route("/v1/code/agents/{owner}/login/approve", post(approve))
         .route("/v1/code/agents/{owner}/login/deny", post(deny))
         .route("/v1/code/agents/{owner}/login/{user_code}", get(pending_login))
@@ -202,11 +203,14 @@ async fn login(State(code): S, parts: Parts, Body(b): Body) -> Result<Response> 
     Err(Error::Unavailable("couldn't pick a free login code; try again".into()))
 }
 
+/// `POST …/login/poll`: a device login's poll, or an install code's one exchange (the code as
+/// `device_code`, with the `name` the machine calls itself).
 async fn poll(State(code): S, Body(b): Body) -> Result<Json<LoginPoll>> {
     let device_code = b.get("device_code").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| Error::Invalid("device_code is required".into()))?;
+    let name = machine_name(b.get("name"), "machine")?;
     let minted = new_machine_token();
     let machine_id = crate::new_id("mch");
-    let (mut poll, added) = store::poll_login(code.db.sql(), &hash_token(device_code), &machine_id, &hash_token(&minted))?;
+    let (mut poll, added) = store::poll_login(code.db.sql(), &hash_token(device_code), &machine_id, &hash_token(&minted), &name)?;
     if let LoginPoll::Approved { token: t, .. } = &mut poll {
         *t = minted;
     }
@@ -216,6 +220,29 @@ async fn poll(State(code): S, Body(b): Body) -> Result<Json<LoginPoll>> {
         code.publish_machine(&m);
     }
     Ok(Json(poll))
+}
+
+/// An install code: `rli_` and 32 hex characters.
+fn new_install_code() -> String {
+    format!("rli_{}", random_hex(16))
+}
+
+/// `POST …/install-codes`: "Connect your computer" in the dashboard. A one-use code for the
+/// command it shows (`install.sh … rli_…`), good for [`store::LOGIN_TTL_S`]: a device login made
+/// already approved, which the machine exchanges once (`POST login/poll`) for its machine token.
+/// Its machine's id is chosen now, so the dashboard can watch for that machine. The code is the
+/// only thing shell history and `ps` see, never the long-lived `rlm_` token.
+async fn install_code(State(code): S, caller: Caller, Path(owner): Path<String>) -> Result<(StatusCode, Json<Value>)> {
+    let o = manageable(&code, &caller, &owner)?;
+    let machine = crate::new_id("mch");
+    for _ in 0..8 {
+        let install = new_install_code();
+        if store::create_install_code(code.db.sql(), &hash_token(&install), &new_user_code(), &o.id, &machine)? {
+            let expires_at = code_sql::now_ms() + store::LOGIN_TTL_S * 1000;
+            return Ok((StatusCode::CREATED, Json(json!({ "code": install, "machine": machine, "expires_at": expires_at, "expires_in": store::LOGIN_TTL_S }))));
+        }
+    }
+    Err(Error::Unavailable("couldn't pick a free code; try again".into()))
 }
 
 /// `GET …/login/{user_code}`: which machine a pending login is, before approving it.

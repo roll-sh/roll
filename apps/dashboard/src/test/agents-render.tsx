@@ -106,6 +106,7 @@ export function fakeServices(
       rename: vi.fn(async (_o: string, id: MachineId, name: string) => ({ ...machineFixture(), id, name })),
       style: vi.fn(async (_o: string, id: MachineId) => ({ ...machineFixture(), id })),
       remove: vi.fn(async () => {}),
+      installCode: vi.fn(async () => ({ code: "rli_0123456789abcdef0123456789abcdef", machine: "mch_new", expires_at: Date.now() + 900_000 })),
       ...machines,
     },
     canvas: { load: vi.fn(kept.load), save: vi.fn(kept.save), ...canvas },

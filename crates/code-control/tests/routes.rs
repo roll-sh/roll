@@ -917,7 +917,7 @@ async fn github_webhook_statuses() {
 /// (machines, state, events, shares) are the owner's tokens' (agents included) and 404 to
 /// everyone else; commands are the owner's tokens' too, 403/401 for others, and an agent's only
 /// drive threads (never terminals, files outside projects, approvals, projects, rollbacks or a
-/// higher mode: agents/policy.rs); managing machines, looking up and approving logins, making
+/// higher mode: agents/policy.rs); managing machines, making install codes, looking up and approving logins, making
 /// and revoking shares, arranging the canvas and changing the agents settings (reading them is a
 /// read), changing a machine's settings and its endpoints, and the owner's endpoint profiles (reading
 /// them is a read), is the owner's, not its agents'. Starting and polling a login and reading a share by its link look at no caller; bad
@@ -938,6 +938,7 @@ async fn agents_routes_follow_the_auth_matrix() {
         ("POST", format!("{base}/machines")),
         ("PATCH", format!("{base}/machines/{mid}")),
         ("DELETE", format!("{base}/machines/{mid}")),
+        ("POST", format!("{base}/install-codes")),
         ("POST", format!("{base}/login/approve")),
         ("POST", format!("{base}/login/deny")),
         ("GET", format!("{base}/login/BCDF-GHJK")),
@@ -1039,7 +1040,7 @@ async fn agents_routes_follow_the_auth_matrix() {
     // The owner manages (an unknown login code, thread or share is a 404 after the check).
     for (m, p) in &manages {
         let want = match (*m, p.as_str()) {
-            ("POST", p) if p.ends_with("/machines") => StatusCode::CREATED,
+            ("POST", p) if p.ends_with("/machines") || p.ends_with("/install-codes") => StatusCode::CREATED,
             ("PATCH", _) | ("PUT", _) => OK,
             // The profile the PUT before it made.
             ("DELETE", p) if p.contains("/machines/") || p.contains("/endpoints/") => StatusCode::NO_CONTENT,

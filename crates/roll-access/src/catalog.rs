@@ -2811,6 +2811,8 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/agents/{owner}/login/approve", "agents", ADMIN, one(&["owner"], "owner")),
     // Adding a machine mints its long-lived machine token, as approving a login does.
     row("POST", "/v1/code/agents/{owner}/machines", "agents", ADMIN, one(&["owner"], "owner")),
+    // An install code is a login approved in advance: one exchange makes a machine and its token.
+    row("POST", "/v1/code/agents/{owner}/install-codes", "agents", ADMIN, one(&["owner"], "owner")),
     // A share is an anonymous link to a copy of the thread (prompts, code, tool output): how its
     // content leaves the owner, as previews' and secrets' shares are.
     row("POST", "/v1/code/agents/{owner}/threads/{thread}/shares", "agents", REVEAL, one(&["owner"], "owner")),

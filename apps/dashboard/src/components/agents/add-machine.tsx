@@ -1,8 +1,8 @@
-import { ChevronRight, Cloud, KeyRound, Laptop } from "lucide-react";
+import { Check, ChevronRight, Cloud, Copy, KeyRound, Laptop } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Link } from "@/components/link";
 import { flushSync } from "react-dom";
-import type { EndpointProfile, Machine } from "@/lib/agents-api";
+import { osName, type EndpointProfile, type InstallCode, type Machine } from "@/lib/agents-api";
 import { NewSandboxGatewayNotice } from "./gateway/machine";
 import { KIND_LABEL } from "@/lib/agents-endpoints";
 import { formatAsleep, formatHourly, formatRate, planLimitOf, tierNote, type PlanLimit, type SandboxOffer } from "@/lib/sandboxes-api";
@@ -14,11 +14,12 @@ import { useInstallLine } from "@/lib/install-line";
 import { apiFlag } from "./connect";
 import { applyWhenReady, type PendingApply } from "./endpoint-settings";
 import { field } from "./settings-ui";
-import { Select } from "./ui";
+import { Segmented, Select } from "./ui";
+import { Collapse } from "./animated-height";
 import { Steps } from "./project-actions";
 import { SlidePages } from "./slide-pages";
 import { Dialog } from "./ui/dialog";
-import { useAgents } from "./use-agents";
+import { useAgents, useAgentsSnapshot } from "./use-agents";
 
 /** Provider keys a sandbox can be given at create (passed to the sandbox only, never shown again). */
 export const PROVIDER_KEYS = [
@@ -47,7 +48,7 @@ export function AddMachinePaths({ onCreated, dialog = false }: { onCreated?: (m:
   return (
     <div className="grid items-start gap-3 text-left sm:grid-cols-2">
       <RentSandbox onCreated={onCreated} dialog={dialog} />
-      <ConnectComputer />
+      <ConnectComputer onCreated={onCreated} />
     </div>
   );
 }
@@ -78,15 +79,192 @@ function Path({ icon, title, lead, page, children }: { icon: React.ReactNode; ti
   );
 }
 
-function ConnectComputer() {
-  const { copied, copy } = useCopy();
-  const steps = [useInstallLine(), `roll agent login${apiFlag()}`, "roll agent up"];
+/** Where the install code goes in the one command. */
+export type ConnectOs = "unix" | "windows";
+
+/**
+ * The one command that installs roll, connects this computer with `code` and keeps its agent
+ * running in the background (install.sh / install.ps1 from this web app). `api`: the roll to
+ * connect to when the CLI wouldn't find it on its own (`apiFlag`), else empty.
+ */
+export function connectCommand(os: ConnectOs, origin: string, code: string, api: string): string {
+  if (os === "unix") return `curl -fsSL ${origin}/install.sh | sh -s -- ${code}${api ? ` --api ${api}` : ""}`;
+  const env = [`$env:ROLL_AGENT_CODE="${code}"`, api && `$env:ROLL_API_URL="${api}"`, origin !== "https://roll.sh" && `$env:ROLL_INSTALL_ORIGIN="${origin}"`].filter(Boolean);
+  return `${env.join("; ")}; irm ${origin}/install.ps1 | iex`;
+}
+
+/** This web app's address (it serves the install scripts), once mounted. */
+function useOrigin(): string {
+  const [origin, setOrigin] = useState("https://roll.sh");
+  useEffect(() => setOrigin(window.location.origin), []);
+  return origin;
+}
+
+/**
+ * A one-use install code for the owner, made as soon as this mounts and again when it expires
+ * (15 minutes). `null` while it's made; an error when the caller can't make one (an agent token).
+ */
+function useInstallCode(): { code: InstallCode | null; error: string | null; retry: () => void } {
+  const { owner, services } = useAgents();
+  const [code, setCode] = useState<InstallCode | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [round, setRound] = useState(0);
+  useEffect(() => {
+    if (!services) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    setError(null);
+    services.machines.installCode(owner).then(
+      (c) => {
+        if (!live) return;
+        setCode(c);
+        // A fresh one when it runs out, so the command shown always works.
+        timer = setTimeout(() => setRound((r) => r + 1), Math.max(5_000, c.expires_at - Date.now()));
+      },
+      (e: unknown) => live && setError(e instanceof Error ? e.message : String(e)),
+    );
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [services, owner, round]);
+  return { code, error, retry: () => setRound((r) => r + 1) };
+}
+
+/** The machine an install code becomes, as the stream has it (`undefined` until it signs in). */
+function useWatched(id: string | undefined): Machine | undefined {
+  const { client } = useAgents();
+  const snap = useAgentsSnapshot(client);
+  return id ? snap?.data.machines.get(id)?.value : undefined;
+}
+
+/**
+ * Connect your own computer: one command (an install code in it, made when this opens) that
+ * installs roll, signs the machine in and keeps its agent running in the background. While it's
+ * shown, the machine the code becomes is watched for: once it's online this says so and opens it.
+ * The step-by-step way (the device code, a machine token) is folded under it.
+ */
+function ConnectComputer({ onCreated }: { onCreated?: (m: Machine) => void }) {
+  const { code, error, retry } = useInstallCode();
+  const [os, setOs] = useState<ConnectOs>(() => (typeof navigator !== "undefined" && /Windows/.test(navigator.userAgent) ? "windows" : "unix"));
+  const [manual, setManual] = useState(false);
+  const origin = useOrigin();
+  const api = apiFlag().replace(/^ --api /, "");
+  const machine = useWatched(code?.machine);
+  const icon = <Laptop className="size-4 text-muted" />;
+  const title = "Connect your computer";
+
+  if (machine?.online)
+    return (
+      <Path icon={icon} title={title} lead="Agents run on it with the logins already there (claude, codex). It connects out to roll: no ports, no tunnel." page="connected">
+        <Connected machine={machine} onOpen={() => onCreated?.(machine)} />
+      </Path>
+    );
+
+  const command = code && connectCommand(os, origin, code.code, api);
   return (
-    <Path
-      icon={<Laptop className="size-4 text-muted" />}
-      title="Connect your computer"
-      lead="Agents run on your machine with the logins already there (claude, codex). It connects out to roll: no ports, no tunnel."
-    >
+    <Path icon={icon} title={title} lead="Run this in a terminal on your computer. It installs roll, connects, and keeps the agent running in the background, from every login." page={code ? "ready" : error ? "error" : "loading"}>
+      {code && command ? (
+        <>
+          <Segmented
+            label="Your computer's system"
+            value={os}
+            onChange={setOs}
+            className="self-start"
+            options={[
+              { value: "unix", label: "macOS and Linux" },
+              { value: "windows", label: "Windows" },
+            ]}
+          />
+          <Command text={command} />
+          {os === "windows" && <p className="-mt-1 text-[11.5px] leading-relaxed text-subtle">In PowerShell. roll&apos;s agent runs on Linux, so this sets it up in WSL (with systemd on, as Ubuntu has it).</p>}
+          <Waiting machine={machine} />
+        </>
+      ) : error ? (
+        <div className="fade-in space-y-2" role="alert">
+          <p className="text-[12.5px] text-muted">Couldn&apos;t make a code for the command: {error}</p>
+          <button type="button" onClick={retry} className="text-[12.5px] text-accent hover:underline">
+            Try again
+          </button>
+        </div>
+      ) : (
+        <div className="text-[12.5px] text-subtle">
+          <Connecting shape="lines" rows={2} label="Making your command…" />
+        </div>
+      )}
+      <div>
+        <button type="button" aria-expanded={manual || !!error} onClick={() => setManual((m) => !m)} className="inline-flex items-center gap-1 text-[12px] text-muted transition-colors hover:text-fg">
+          <ChevronRight className={`size-3.5 transition-transform duration-200 motion-reduce:transition-none ${manual || error ? "rotate-90" : ""}`} /> Step by step instead
+        </button>
+        <Collapse open={manual || !!error}>
+          <ManualSteps />
+        </Collapse>
+      </div>
+    </Path>
+  );
+}
+
+/** The command, whole (it wraps), and its copy button. */
+function Command({ text }: { text: string }) {
+  const { copied, copy } = useCopy();
+  const done = copied === "command";
+  return (
+    <div className="flex items-start gap-2 rounded-lg border border-line-2 bg-fg/[0.03] py-2 pr-1.5 pl-3 inset-shadow-highlight">
+      <code className="min-w-0 flex-1 py-0.5 font-mono text-[11.5px] leading-relaxed break-all select-all" aria-label="Command">
+        {text}
+      </code>
+      <button
+        type="button"
+        onClick={() => copy("command", text)}
+        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line-2 bg-panel-2 px-2 py-1 text-[12px] font-[510] transition-[transform,background-color] duration-150 hover:bg-fg/[0.06] active:scale-[0.97]"
+      >
+        {done ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5 text-muted" />}
+        {done ? "Copied" : "Copy"}
+      </button>
+    </div>
+  );
+}
+
+/** What the dialog waits for: the computer to sign in, then its agent to come online. */
+function Waiting({ machine }: { machine: Machine | undefined }) {
+  return (
+    <div className="space-y-0.5">
+      <p className="flex items-center gap-2 text-[12.5px] text-muted" role="status">
+        <span aria-hidden className="size-1.5 shrink-0 animate-pulse rounded-full bg-accent motion-reduce:animate-none" />
+        <span className="shimmer">{machine ? `${machine.name} signed in: starting its agent…` : "Waiting for your computer…"}</span>
+      </p>
+      <p className="pl-3.5 text-[11.5px] text-subtle">The code in it works once, for 15 minutes.</p>
+    </div>
+  );
+}
+
+/** The computer is on: which one, and a way to it. */
+function Connected({ machine, onOpen }: { machine: Machine; onOpen: () => void }) {
+  const os = machine.info?.os ? osName(machine.info.os) : null;
+  return (
+    <>
+      <div className="flex items-center gap-3 rounded-lg border border-line bg-panel-2 px-3 py-3 inset-shadow-highlight" role="status">
+        <span aria-hidden className="grid size-8 shrink-0 place-items-center rounded-full border border-ok/50 bg-ok/12 text-ok">
+          <Check className="size-4" strokeWidth={2.25} />
+        </span>
+        <span className="min-w-0 leading-tight">
+          <span className="block truncate text-[13.5px] font-[590] tracking-[-0.01em]">{machine.name} is connected</span>
+          <span className="mt-0.5 block text-[12px] text-muted">{[os, "runs in the background, after a restart too"].filter(Boolean).join(" · ")}</span>
+        </span>
+      </div>
+      <button type="button" onClick={onOpen} className={`fade-in ${primary} self-start`}>
+        Open {machine.name}
+      </button>
+    </>
+  );
+}
+
+/** The three commands, for people who don't pipe to sh: a code to approve, the daemon in a terminal. */
+function ManualSteps() {
+  const { copied, copy } = useCopy();
+  const steps = [useInstallLine(), `roll agent login${apiFlag()}`, "roll agent service install"];
+  return (
+    <div className="space-y-2 pt-2.5">
       <ol className="space-y-1.5">
         {steps.map((cmd, i) => (
           <li key={cmd} className="flex items-center gap-1 rounded-lg border border-line bg-fg/[0.03] py-1.5 pr-1 pl-2.5">
@@ -99,12 +277,12 @@ function ConnectComputer() {
         ))}
       </ol>
       <p className="text-[12px] text-subtle">
-        <code className="font-mono">roll agent login</code> prints a code and opens a page to approve it. The machine shows up here when it&apos;s up.
+        <code className="font-mono">roll agent login</code> prints a code and opens a page to approve it. The last step keeps the agent running in the background; <code className="font-mono">roll agent up</code> runs it in the terminal instead.
       </p>
-      <Link href="/dashboard/agents/connect" className="mt-auto inline-flex items-center gap-0.5 text-[12.5px] text-accent hover:underline">
+      <Link href="/dashboard/agents/connect" className="inline-flex items-center gap-0.5 text-[12.5px] text-accent hover:underline">
         A code, or a machine token <ChevronRight className="size-3.5" />
       </Link>
-    </Path>
+    </div>
   );
 }
 
