@@ -21,7 +21,7 @@ import { useAgents, useAgentsSnapshot } from "./use-agents";
 import { EASE_OUT_SOFT } from "@/lib/agents-motion";
 
 /** The two ways to get a machine. */
-type Way = "sandbox" | "computer";
+export type Way = "sandbox" | "computer";
 
 /**
  * The two ways to get a machine on the canvas, as two tabs over one panel: rent a sandbox roll
@@ -32,10 +32,10 @@ type Way = "sandbox" | "computer";
  * `dialog`: closing it is the user's (an endpoint still waiting for the sandbox is given up, with a
  * notice); elsewhere the wait goes on after the paths go away (the canvas replaces them).
  */
-export function AddMachinePaths({ onCreated, dialog = false }: { onCreated?: (m: Machine) => void; dialog?: boolean }) {
+export function AddMachinePaths({ onCreated, dialog = false, initial }: { onCreated?: (m: Machine) => void; dialog?: boolean; /** The tab it opens on (the canvas's "+ Add" picked it). */ initial?: Way }) {
   const { sandboxes } = useAgents();
   const list = sandboxes?.list ?? null;
-  const [picked, setPicked] = useState<Way | null>(null);
+  const [picked, setPicked] = useState<Way | null>(initial ?? null);
   // Until one's picked: the sandbox, unless this server says it doesn't rent them.
   const way: Way = picked ?? ((list && !list.enabled) || (!list && sandboxes?.error) ? "computer" : "sandbox");
   const [seen, setSeen] = useState<ReadonlySet<Way>>(() => new Set([way]));
@@ -524,10 +524,10 @@ function Applying({ pending: { machine, profile, state }, onDone }: { pending: {
  * back; Escape or a press outside closes it, and it shrinks back out before it unmounts). It springs
  * in from what opened it, and its parts rise after it one by one (`entrance="spring"`).
  */
-export function AddMachineDialog({ open = true, onExited, onClose, onCreated }: { open?: boolean; onExited?: () => void; onClose: () => void; onCreated: (m: Machine) => void }) {
+export function AddMachineDialog({ open = true, onExited, onClose, onCreated, initial }: { open?: boolean; onExited?: () => void; onClose: () => void; onCreated: (m: Machine) => void; initial?: Way }) {
   return (
     <Dialog open={open} onClose={onClose} onExited={onExited} entrance="spring" className="sm:w-[min(580px,100%)]" title="Add a machine" lead="Where its agents run: a sandbox roll hosts for you, or your own computer.">
-      <AddMachinePaths onCreated={onCreated} dialog />
+      <AddMachinePaths onCreated={onCreated} dialog initial={initial} />
     </Dialog>
   );
 }

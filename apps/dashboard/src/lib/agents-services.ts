@@ -33,6 +33,7 @@ import { codeShell } from "./code-shell";
 import { checkEndpoint, ENDPOINT_LIMITS } from "./agents-endpoints";
 import type { AutomationsApi } from "./automations-api";
 import type { GatewayApi } from "./agents-gateway-api";
+import type { PoolSummary } from "./agents-access";
 import type { IntegrationsApi } from "./integrations-api";
 import type { LinearApi } from "./linear-api";
 import type { LookupApi } from "./lookup-api";
@@ -112,6 +113,11 @@ export interface AgentsServices {
   endpoints: EndpointProfiles;
   /** The owner's model gateway plan (docs/code/gateway.md); unset: the Gateway section says it isn't here. */
   gateway?: GatewayApi;
+  /**
+   * The org's CLIProxyAPI pool, read only (docs/code/bots.md, "The org's pool"): `null` when it has
+   * none or the caller can't see it. Unset: the canvas shows no pool card.
+   */
+  pool?: { get(owner: string): Promise<PoolSummary | null> };
   /** The rows pickers show for an integration's things (`lookup-api.ts`): the server looks them up with the owner's token. */
   lookup: LookupApi;
 }
@@ -281,6 +287,10 @@ export function httpServices(
     lookup: api.lookup,
     endpoints: { list: api.endpoints, save: api.saveEndpoint, remove: api.removeEndpoint },
     gateway: api.gateway,
+    pool: {
+      // An owner that isn't an org, or a caller who can't see its pool: no card, nothing said.
+      get: async (owner) => (await import("./bots-api")).viewerBots.pool(owner).catch(() => null),
+    },
   };
 }
 
