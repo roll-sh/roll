@@ -19,6 +19,7 @@ import { FleetPanel, LoosePanel, MonthPanel, NewProjectCard, NextSteps, Panel, P
 import { HomePrompt } from "./home-prompt";
 import { openNewProject } from "./new-project-open";
 import { ISSUE_TITLE } from "@/lib/secrets-issues";
+import { useShortcuts } from "@/lib/shortcuts";
 
 /**
  * `/dashboard`: the workspace at a glance. The top bar reads it out (projects, resources by state,
@@ -96,6 +97,8 @@ export function Home() {
               </Loaded>
             )}
           </section>
+
+          {!inOrg && <PinnedProjects />}
 
           {threads.length > 0 && (
             <Panel title="Agents" aside={threads.length}>
@@ -252,6 +255,34 @@ function RecentlyDeleted({ shows }: { shows: (project: string) => boolean }) {
               {busy === deletedKey(p) ? "Restoring…" : "Restore"}
             </button>
           </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+/**
+ * In the person's own Home: the projects they pinned from their orgs (docs/workspace.md,
+ * "Shortcuts"), each with the org it lives in. Nothing when there are none.
+ */
+function PinnedProjects() {
+  const ws = useWorkspace();
+  const orgs = useOrgs();
+  const s = useShortcuts([ws.projects, orgs.orgs]);
+  const pinned = s.list.flatMap((x) => {
+    const p = x.kind === "project" ? ws.projects.find((p) => p.id === x.ref) : undefined;
+    return p ? [{ p, org: x.org }] : [];
+  });
+  if (!pinned.length) return null;
+  return (
+    <section aria-label="Pinned from your organisations">
+      <div className="flex h-9 items-center gap-2 px-0.5">
+        <h2 className="text-[12.5px] font-semibold tracking-[-0.015em]">From your organisations</h2>
+        <span className="text-[11px] text-subtle">pinned · they stay the organisations&apos;</span>
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2">
+        {pinned.map(({ p, org }) => (
+          <ProjectCard key={p.id} project={p} ws={ws} lives={org} />
         ))}
       </div>
     </section>
