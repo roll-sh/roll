@@ -649,6 +649,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Billing (docs/billing.md): on with Stripe, else its routes answer 503.
     let billing = billing::start(&args, &home, workspace.clone(), cluster.clone())?;
     router = router.merge(billing.router);
+    let billing_orgs = billing.orgs;
     let billing = billing.billing;
     // roll previews: an environment per change of a project's repos (needs roll code).
     let mut previews_engine: Option<std::sync::Arc<roll_previews::Engine>> = None;
@@ -679,6 +680,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let accounts = accounts::open(&args, &home, code.as_ref().map(|c| c.code.clone()), !auth.enforcing()).await?;
     let sessions = accounts.sessions();
     auth.sessions(sessions.clone(), &accounts.config().api_url);
+    // Billing asks whether an account is an admin's (roll's own, billed nothing).
+    billing_orgs.set_accounts(accounts.clone());
     // roll apps emails a project's owner what needs them, through their account.
     if let Some(a) = &apps {
         a.apps.set_mailbox(std::sync::Arc::new(apps::AccountsMail(accounts.clone())));

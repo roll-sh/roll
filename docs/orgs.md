@@ -264,6 +264,9 @@ Billing is docs/billing.md (`crates/roll-billing`). What it keys on:
   (`Namespace::Person`, `Namespace::Org`, `Namespace::Operator`), and `Org::kind` says `org`.
 - A repo's account is its roll code owner's: kind `org` maps to the org that has that
   `code_owner`, kind `user` to the person whose `code_owner` it is.
+- roll's own accounts are free (docs/billing.md, "roll's own accounts"): the org holding roll's
+  own names, an org the operator made (`created_by` the operator, its token, or an admin now), and
+  an admin's own namespace; rolld's billing directory reads them here on every ask.
 - roll code's per-owner billing (`/v1/code/owners/{owner}/billing`) stays as it is; roll-billing
   will move it onto the account (docs/billing.md, "Products that plug in next").
 

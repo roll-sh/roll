@@ -5,7 +5,7 @@ import { Link } from "@/components/link";
 import { useSession } from "@/lib/accounts-session";
 import { billingApi, formatUsd, type BillingOwner, type BillingSummary, type CheckoutPlan, type Plan, type PlansAndPrices, type Statement } from "@/lib/billing-api";
 import { refreshBilling } from "@/lib/billing-summary";
-import { graceLeft, hasStatement, monthsBefore, planRows } from "@/lib/billing-view";
+import { graceLeft, hasStatement, INTERNAL_WHY, isInternal, monthsBefore, planLabel, planRows } from "@/lib/billing-view";
 import { managesOrg, orgsApi, type Org } from "@/lib/orgs-api";
 import { ApiError } from "@/lib/roll-api";
 import { useAction } from "../code/shared";
@@ -145,6 +145,8 @@ function Ready({
     void refreshBilling();
   };
   const name = org ? org.display_name || org.name : "Your account";
+  // roll's own: free, never charged, nothing to buy or cap. Its usage and statements still show.
+  const internal = isInternal(summary);
 
   return (
     <Frame
@@ -158,7 +160,7 @@ function Ready({
           {summary.subscribed ? `You're on ${summary.plan_name} now.` : "Payment taken. The plan changes here as soon as Stripe tells roll, usually within seconds."}
         </p>
       )}
-      <States summary={summary} now={now} manages={manages} onPortal={portal} />
+      {!internal && <States summary={summary} now={now} manages={manages} onPortal={portal} />}
       <div className="grid items-start gap-3 lg:grid-cols-12">
         <div className="flex min-w-0 flex-col gap-3 lg:col-span-8">
           <ThisMonth summary={summary} now={now} />
@@ -174,14 +176,22 @@ function Ready({
           )}
         </div>
         <div className="flex min-w-0 flex-col gap-3 lg:col-span-4">
-          <PlanCard plan={plan} summary={summary} manages={manages} busy={busy} onPortal={portal} />
-          <SpendCap owner={owner} summary={summary} manages={manages} onChanged={changed} />
+          {internal ? (
+            <InternalPlanCard summary={summary} />
+          ) : (
+            <>
+              <PlanCard plan={plan} summary={summary} manages={manages} busy={busy} onPortal={portal} />
+              <SpendCap owner={owner} summary={summary} manages={manages} onChanged={changed} />
+            </>
+          )}
         </div>
       </div>
       <ErrorNote error={error} />
-      <div className="mt-3">
-        <ComparePlans plans={plans.plans} summary={summary} manages={manages} busy={busy} onCheckout={checkout} onPortal={portal} />
-      </div>
+      {!internal && (
+        <div className="mt-3">
+          <ComparePlans plans={plans.plans} summary={summary} manages={manages} busy={busy} onCheckout={checkout} onPortal={portal} />
+        </div>
+      )}
     </Frame>
   );
 }
@@ -243,6 +253,23 @@ function PlanCard({ plan, summary, manages, busy, onPortal }: { plan: Plan | und
             )}
           </div>
         )}
+      </div>
+    </Card>
+  );
+}
+
+/** roll's own plan: free, and why it's roll's own. Nothing to buy, pay or cap. */
+function InternalPlanCard({ summary }: { summary: BillingSummary }) {
+  return (
+    <Card title="Plan" aside={summary.internal ? INTERNAL_WHY[summary.internal] : undefined}>
+      <div className="px-4 pb-4">
+        <div className="flex items-baseline justify-between gap-3">
+          <span className="text-[20px] font-semibold tracking-[-0.04em]">{planLabel(summary)}</span>
+          <span className="font-mono text-[13px] text-muted tabular-nums">{formatUsd("0")} / mo</span>
+        </div>
+        <p className="mt-1 text-[12.5px] leading-relaxed text-muted">
+          roll&apos;s own: never charged, no spend cap and no plan limits. Usage is still counted at list price, so you can see what it would cost.
+        </p>
       </div>
     </Card>
   );

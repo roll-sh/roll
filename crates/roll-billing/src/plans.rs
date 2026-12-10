@@ -107,6 +107,10 @@ pub struct Plan {
     /// Bought through Stripe Checkout (`ROLL_STRIPE_PRICE_<ID>`); the rest are the operator's to set.
     pub checkout: bool,
     pub quotas: Quotas,
+    /// roll's own use (`internal`): never charged, no cap, no plan limits. Billing gives it to
+    /// roll's own accounts by itself ([`crate::Billing::internal`]); nobody buys or picks it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub internal: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -166,6 +170,7 @@ impl Default for Plans {
             cap,
             checkout,
             quotas,
+            internal: false,
         };
         let disk = |gb: u32, q: Quotas| Quotas {
             max_disk_gb: Some(gb),
@@ -231,7 +236,27 @@ impl Default for Plans {
                 false,
                 disk(MAX_DISK_GB, Quotas::default()),
             ),
+            internal_plan(),
         ])
+    }
+}
+
+/// roll's own (docs/billing.md, "roll's own accounts"): free, with no cap and no plan limits:
+/// unset quotas are unlimited at machines, which still holds every machine to its own largest
+/// (16 vCPU / 64 GB, a 256 GB disk).
+pub fn internal_plan() -> Plan {
+    Plan {
+        id: "internal".into(),
+        name: "Internal".into(),
+        price_nanos: 0,
+        included_nanos: 0,
+        cap: CapDefault::None,
+        checkout: false,
+        quotas: Quotas {
+            max_disk_gb: Some(MAX_DISK_GB),
+            ..Quotas::default()
+        },
+        internal: true,
     }
 }
 
@@ -245,9 +270,16 @@ impl Plans {
         self.get("free").unwrap_or(&self.0[0])
     }
 
-    /// From `ROLL_BILLING_PLANS`' JSON: a list of plans, which must include `free`.
+    /// roll's own accounts' plan.
+    pub fn internal(&self) -> &Plan {
+        self.0.iter().find(|p| p.internal).unwrap_or(&self.0[0])
+    }
+
+    /// From `ROLL_BILLING_PLANS`' JSON: a list of plans, which must include `free`. roll's own
+    /// plan ([`internal_plan`]) is added when the list has none; one plan at most is internal, and
+    /// it's never sold.
     pub fn from_json(text: &str) -> Result<Plans, String> {
-        let list: Vec<Plan> =
+        let mut list: Vec<Plan> =
             serde_json::from_str(text).map_err(|e| format!("ROLL_BILLING_PLANS: {e}"))?;
         if !list.iter().any(|p| p.id == "free") {
             return Err("ROLL_BILLING_PLANS has no `free` plan".into());
@@ -262,6 +294,23 @@ impl Plans {
             p.quotas
                 .check()
                 .map_err(|e| format!("ROLL_BILLING_PLANS: plan {}: {e}", p.id))?;
+            if p.internal && (p.checkout || p.price_nanos != 0 || p.id == "free") {
+                return Err(format!(
+                    "ROLL_BILLING_PLANS: plan {} is roll's own (internal): free, and never sold",
+                    p.id
+                ));
+            }
+        }
+        match list.iter().filter(|p| p.internal).count() {
+            0 if list.iter().any(|p| p.id == "internal") => {
+                return Err(
+                    "ROLL_BILLING_PLANS: plan internal is roll's own: give it `\"internal\": true`"
+                        .into(),
+                );
+            }
+            0 => list.push(internal_plan()),
+            1 => {}
+            _ => return Err("ROLL_BILLING_PLANS: one internal plan at most".into()),
         }
         Ok(Plans(list))
     }

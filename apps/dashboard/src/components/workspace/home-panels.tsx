@@ -7,7 +7,7 @@ import { CARD_H, CARD_W, KIND_LABEL, missing, monthOf, projectMonth, resourceKey
 import { spendOf, type WorkspaceState } from "@/lib/workspace-store";
 import { formatUsd, type BillingSummary } from "@/lib/billing-api";
 import type { ContextBilling } from "@/lib/billing-summary";
-import { monthView, usdOf } from "@/lib/billing-view";
+import { isInternal, monthView, planLabel, usdOf } from "@/lib/billing-view";
 import { UsageMeter } from "../billing/billing-month";
 import { Skeleton } from "../loading";
 import { KIND_ICON, KindTile } from "./kind";
@@ -183,26 +183,28 @@ function BilledMonthPanel({ summary, href }: { summary: BillingSummary; href: st
   const now = Date.now();
   const v = monthView(summary, now);
   const month = monthOf(new Date(now));
+  // roll's own: its usage at list price, none of it charged.
+  const internal = isInternal(summary);
   return (
     <Panel
       id="usage"
       title={month.label}
       aside={
         <Link href={href} className="flex items-center gap-1 font-sans text-[11.5px] text-muted transition-colors hover:text-fg">
-          {summary.plan_name} · billing <ArrowUpRight className="size-3.5" />
+          {planLabel(summary)} · billing <ArrowUpRight className="size-3.5" />
         </Link>
       }
     >
       <div className="px-3.5 pb-3.5">
         <div className="flex h-8 items-baseline gap-2.5 font-mono">
           <span className="text-[24px] leading-8 font-semibold tracking-[-0.05em]">{formatUsd(summary.usage_usd)}</span>
-          <span className="font-sans text-[11.5px] text-subtle">of {formatUsd(summary.included_usd)} included</span>
+          <span className="font-sans text-[11.5px] text-subtle">{internal ? "used, never charged" : `of ${formatUsd(summary.included_usd)} included`}</span>
         </div>
-        <UsageMeter v={v} capped={summary.capped} />
+        {!internal && <UsageMeter v={v} capped={summary.capped} />}
         <dl className="mt-3 grid grid-cols-2 gap-2 text-[11.5px]">
           <div>
-            <dt className="text-subtle">Overage so far</dt>
-            <dd className="font-mono text-[12.5px] text-fg tabular-nums">{formatUsd(summary.overage_usd)}</dd>
+            <dt className="text-subtle">{internal ? "Due" : "Overage so far"}</dt>
+            <dd className="font-mono text-[12.5px] text-fg tabular-nums">{formatUsd(internal ? "0" : summary.overage_usd)}</dd>
           </div>
           <div>
             <dt className="text-subtle">By {month.end}</dt>
