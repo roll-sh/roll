@@ -1219,7 +1219,7 @@ mod pooler {
     fn show_clients_is_read_by_its_columns() {
         let out = "type\tuser\tdatabase\tstate\tconnect_time\tid\nC\tbr_a\tmain\tactive\t2026-12-10 06:39:23 UTC\t7\nC\tpostgres\tpgbouncer\tactive\t2026-12-10 06:39:24 UTC\t9\n(2 rows)";
         let got = super::parse_clients(out);
-        assert_eq!(got.iter().map(|c| (c.id, c.user.as_str(), c.connected)).collect::<Vec<_>>(), [(7, "br_a", 1_796_020_763), (9, "postgres", 1_796_020_764)]);
+        assert_eq!(got.iter().map(|c| (c.id, c.user.as_str(), c.connected)).collect::<Vec<_>>(), [(7, "br_a", 1_796_884_763), (9, "postgres", 1_796_884_764)]);
     }
 
     /// The image's build runs this check (deploy/postgres/Dockerfile): it fails on a `trust` line.

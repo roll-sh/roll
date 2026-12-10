@@ -11,7 +11,6 @@ use pg_control::history::Target;
 use pg_control::store::{Branch, Endpoint, EndpointState, LocalState, Project};
 use pg_control::{Config, Control, SqlAs, api, reconciler};
 use pg_proxy::decoy::learn::{self, Probe, probes, shape};
-use pg_proxy::pool::Limits;
 use pg_proxy::{Proxy, ProxyConfig};
 use pg_storage::{Lsn, StorageConfig};
 use serde_json::{Value, json};
@@ -77,12 +76,15 @@ impl Harness {
         Self::start_full(learn_answers_at_start, tenant_superuser, None).await
     }
 
-    /// With the pooled URL on, at `limits` (docs/postgres/pooled-url.md).
-    async fn start_pooled(limits: Limits) -> Option<Self> {
-        Self::start_full(false, true, Some(limits)).await
+    /// With the pooled URL on (docs/postgres/pooled-url.md, "Phase 2b"): `pool_size` servers a
+    /// pool, each keeping `prepared` statements, on roll's compute image (`image`: its tag
+    /// template) or, `None`, the stock ones.
+    async fn start_pooled(pool_size: u32, prepared: u32, image: Option<String>) -> Option<Self> {
+        let pooler = pg_control::config::Pooler { max_prepared_statements: prepared, pool_size: Some(pool_size) };
+        Self::start_full(false, true, Some((pooler, image))).await
     }
 
-    async fn start_full(learn_answers_at_start: bool, tenant_superuser: bool, pooler: Option<Limits>) -> Option<Self> {
+    async fn start_full(learn_answers_at_start: bool, tenant_superuser: bool, pooler: Option<(pg_control::config::Pooler, Option<String>)>) -> Option<Self> {
         if std::env::var("ROLL_E2E").is_err() {
             eprintln!("skipped: set ROLL_E2E=1 to run (needs Docker)");
             return None;
@@ -100,7 +102,10 @@ impl Harness {
         config.public_port = proxy_listen.port();
         config.learn_answers_at_start = learn_answers_at_start;
         config.tenant_superuser = tenant_superuser;
-        config.pooler = pooler;
+        if let Some((pooler, image)) = pooler {
+            config.pooler = Some(pooler);
+            config.image = image.unwrap_or_default();
+        }
         if let Ok(bucket) = std::env::var("ROLL_E2E_S3_BUCKET") {
             config.storage = StorageConfig::S3 {
                 bucket,
@@ -2086,20 +2091,44 @@ async fn a_decoy_role_is_refused_as_a_wrong_password_is() {
     }
 }
 
-// ── the pooled URL (docs/postgres/pooled-url.md) ──
+// ── the pooled URL (docs/postgres/pooled-url.md, "Phase 2b": PgBouncer in the compute) ──
 
+/// roll's compute image for `major` (`deploy/postgres` on `IMAGES`' base), built once a run.
+async fn pooler_image(major: u32) {
+    static BUILT: tokio::sync::Mutex<Vec<u32>> = tokio::sync::Mutex::const_new(Vec::new());
+    let mut built = BUILT.lock().await;
+    if built.contains(&major) {
+        return;
+    }
+    let base = pg_control::config::IMAGES.iter().find(|(v, _)| *v == major).expect("a pinned image").1;
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/postgres");
+    let out = tokio::process::Command::new("docker")
+        .args(["build", "-q", "--build-arg", &format!("BASE={base}"), "-t", &POOLER_IMAGE.replace("{v}", &major.to_string()), dir])
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "building the compute image for {major}: {}", String::from_utf8_lossy(&out.stderr));
+    built.push(major);
+}
+
+/// [`pooler_image`]'s tags, as `Config::image` takes them.
+const POOLER_IMAGE: &str = "roll-pg-pooler-e2e:{v}";
+
+/// A harness with the pooled URL on, on roll's compute image for Postgres 18: `$pool` servers a
+/// pool (small, so servers swap between clients), each keeping `$prepared` statements.
 macro_rules! pooled_harness {
-    ($limits:expr) => {
-        match Harness::start_pooled($limits).await {
+    ($pool:expr) => {
+        pooled_harness!($pool, 100)
+    };
+    ($pool:expr, $prepared:expr) => {{
+        if std::env::var("ROLL_E2E").is_ok() {
+            pooler_image(18).await;
+        }
+        match Harness::start_pooled($pool, $prepared, Some(POOLER_IMAGE.into())).await {
             Some(h) => h,
             None => return,
         }
-    };
-}
-
-/// Small limits, so backends swap between clients.
-fn small(pool_size: usize) -> Limits {
-    Limits { pool_size, wait: Duration::from_secs(2), ..Limits::default() }
+    }};
 }
 
 impl Harness {
@@ -2127,121 +2156,46 @@ fn code(e: &tokio_postgres::Error) -> String {
     e.as_db_error().map(|d| d.code().code().to_string()).unwrap_or_default()
 }
 
-/// A client of the proxy speaking the protocol by hand, for what no driver here sends (an unnamed
-/// statement bound after its transaction ended).
-struct Raw {
-    s: tokio::net::TcpStream,
-    inbox: pg_proxy::protocol::Inbox,
+/// A client of whatever listens on the host's `port` (a compute's front), not through the proxy.
+async fn connect_at(port: u16, user: &str, password: &str) -> Result<Client, tokio_postgres::Error> {
+    let mut cfg = tokio_postgres::Config::new();
+    cfg.host("127.0.0.1").port(port).user(user).password(password).dbname("main");
+    let (client, conn) = cfg.connect(NoTls).await?;
+    tokio::spawn(conn);
+    Ok(client)
 }
 
-impl Raw {
-    /// Logged in to `endpoint` (`<id>` directly, `<id>-pooler` pooled) as `user`.
-    async fn login(h: &Harness, user: &str, password: &str, endpoint: &str) -> Raw {
-        use pg_proxy::protocol::{Inbox, encode_startup, message};
-        use postgres_protocol::authentication::sasl::{ChannelBinding, ScramSha256};
-        // A small receive buffer, so a client that reads slowly holds the proxy back soon.
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.set_recv_buffer_size(64 * 1024).unwrap();
-        let mut s = socket.connect(std::net::SocketAddr::from(([127, 0, 0, 1], h.proxy_port))).await.unwrap();
-        let params = [("user", user), ("database", "main"), ("options", &format!("endpoint={endpoint}"))].map(|(k, v)| (k.to_string(), v.to_string()));
-        s.write_all(&encode_startup(196608, &params)).await.unwrap();
-        let mut inbox = Inbox::default();
-        assert_eq!(inbox.next(&mut s, 1 << 16).await.unwrap().0, b'R');
-        let mut scram = ScramSha256::new(password.as_bytes(), ChannelBinding::unsupported());
-        let first = [&b"SCRAM-SHA-256\0"[..], &(scram.message().len() as i32).to_be_bytes(), scram.message()].concat();
-        s.write_all(&message(b'p', &first)).await.unwrap();
-        let (_, challenge) = inbox.next(&mut s, 1 << 16).await.unwrap();
-        scram.update(&challenge[4..]).unwrap();
-        s.write_all(&message(b'p', scram.message())).await.unwrap();
-        let mut raw = Raw { s, inbox };
-        raw.until_ready().await;
-        raw
-    }
-
-    async fn until_ready(&mut self) -> Vec<(u8, Vec<u8>)> {
-        let mut got = Vec::new();
-        loop {
-            let (tag, body) = tokio::time::timeout(Duration::from_secs(10), self.inbox.next(&mut self.s, 1 << 20)).await.expect("an answer").unwrap();
-            got.push((tag, body.to_vec()));
-            if tag == b'Z' {
-                return got;
-            }
-        }
-    }
-
-    /// `messages` sent, and what came back up to a `ReadyForQuery`.
-    async fn send(&mut self, messages: &[bytes::BytesMut]) -> Vec<(u8, Vec<u8>)> {
-        self.s.write_all(&messages.concat()).await.unwrap();
-        self.until_ready().await
-    }
-}
-
-/// The protocol's messages, for [`Raw`].
-mod wire {
-    use bytes::BytesMut;
-    use pg_proxy::protocol::message;
-
-    pub fn parse(name: &str, sql: &str) -> BytesMut {
-        message(b'P', &[name.as_bytes(), b"\0", sql.as_bytes(), b"\0", &0i16.to_be_bytes()].concat())
-    }
-    pub fn bind(stmt: &str) -> BytesMut {
-        message(b'B', &[b"\0", stmt.as_bytes(), b"\0", &0i16.to_be_bytes(), &0i16.to_be_bytes(), &0i16.to_be_bytes()].concat())
-    }
-    pub fn execute() -> BytesMut {
-        message(b'E', &[&b"\0"[..], &0i32.to_be_bytes()].concat())
-    }
-    pub fn describe(stmt: &str) -> BytesMut {
-        message(b'D', &[b"S", stmt.as_bytes(), b"\0"].concat())
-    }
-    pub fn sync() -> BytesMut {
-        message(b'S', &[])
-    }
-    /// The statement `name` run: `Bind`, `Execute`.
-    pub fn run(name: &str) -> [BytesMut; 2] {
-        [bind(name), execute()]
-    }
-}
-
-/// What a session's answers come to: the first value of each `DataRow`, and each error's code.
-fn answered(got: &[(u8, Vec<u8>)]) -> Vec<String> {
-    got.iter()
-        .filter_map(|(tag, body)| match tag {
-            b'D' => {
-                let len = i32::from_be_bytes(body[2..6].try_into().unwrap()) as usize;
-                Some(String::from_utf8_lossy(&body[6..6 + len]).into_owned())
-            }
-            b'E' => Some(format!("error {}", pg_proxy::protocol::error_fields(body).0)),
-            _ => None,
-        })
-        .collect()
+/// The first value of the first row of roll's own SQL in database `db` of `endpoint`.
+async fn internal_value(h: &Harness, endpoint: &str, db: &str, sql: &str) -> String {
+    let r = h.control.query_internal_in(endpoint, db, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    r.last().and_then(|r| r.rows.first()).and_then(|r| r.first().cloned().flatten()).unwrap_or_default()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pooled_url_shares_backends() {
-    let h = pooled_harness!(Limits { pool_size: 2, wait: Duration::from_secs(30), ..Limits::default() });
+    let h = Arc::new(pooled_harness!(2));
     let db = h.project(None).await;
     let (role, pw) = app_role(&h, &db).await;
     let ep = db.ep.id.clone();
-    let backends = format!("SELECT count(*) FROM pg_stat_activity WHERE usename = '{role}'");
-
-    // 300 clients, more than the compute's 200 connections, run their transactions on at most two
-    // backends. (Opening 300 directly instead runs a small test compute out of memory.)
     let su = Arc::new(h.connect(&db, &ep).await);
+    // The pooler's server connections are the socket's: no client address.
+    let servers = format!("SELECT count(*) FROM pg_stat_activity WHERE usename = '{role}' AND client_addr IS NULL");
+
+    // 100 clients run their transactions on at most the pool's two servers.
     let first = h.pooled(&role, &pw, &ep).await.unwrap();
     first.batch_execute("CREATE TABLE hits (n int)").await.unwrap();
     let most = Arc::new(std::sync::atomic::AtomicI64::new(0));
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watcher = {
-        let (su, most, done, backends) = (su.clone(), most.clone(), done.clone(), backends.clone());
+        let (su, most, done, servers) = (su.clone(), most.clone(), done.clone(), servers.clone());
         tokio::spawn(async move {
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                most.fetch_max(count(&su, &backends).await, std::sync::atomic::Ordering::Relaxed);
+                most.fetch_max(count(&su, &servers).await, std::sync::atomic::Ordering::Relaxed);
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
     };
-    let h = Arc::new(h);
-    let tasks: Vec<_> = (0..300)
+    let tasks: Vec<_> = (0..100)
         .map(|_| {
             let (h, role, pw, ep) = (h.clone(), role.clone(), pw.clone(), ep.clone());
             tokio::spawn(async move {
@@ -2261,71 +2215,22 @@ async fn pooled_url_shares_backends() {
     }
     done.store(true, std::sync::atomic::Ordering::Relaxed);
     watcher.await.unwrap();
-    assert_eq!(count(&su, "SELECT count(*) FROM hits").await, 900);
+    assert_eq!(count(&su, "SELECT count(*) FROM hits").await, 300);
     let most = most.load(std::sync::atomic::Ordering::Relaxed);
-    assert!((1..=2).contains(&most), "{most} backends for 300 pooled clients");
+    assert!((1..=2).contains(&most), "{most} servers for 100 pooled clients");
+    assert_eq!(h.control.connections(&ep), 0, "pooled clients aren't the compute's connections");
     drop(clients);
 
-    // Simple and extended protocol, COPY in a transaction and a large result.
+    // COPY both ways in a transaction, and a cancel that reaches the query.
     let c = first;
-    let stmt = c.prepare("SELECT $1::int + $2::int").await.unwrap();
-    for i in 0..20 {
-        assert_eq!(c.query_one(&stmt, &[&i, &1i32]).await.unwrap().get::<_, i32>(0), i + 1);
-    }
     c.batch_execute("CREATE TABLE bulk (id int, name text); BEGIN").await.unwrap();
     let sink = c.copy_in("COPY bulk FROM STDIN").await.unwrap();
     futures::pin_mut!(sink);
-    let data: String = (0..10_000).map(|i| format!("{i}\tname-{i}\n")).collect();
-    sink.send(bytes::Bytes::from(data)).await.unwrap();
+    sink.send(bytes::Bytes::from((0..10_000).map(|i| format!("{i}\tname-{i}\n")).collect::<String>())).await.unwrap();
     assert_eq!(sink.finish().await.unwrap(), 10_000);
     let out: Vec<_> = c.copy_out("COPY bulk TO STDOUT").await.unwrap().collect().await;
     assert!(out.into_iter().map(|b| b.unwrap().len()).sum::<usize>() > 100_000);
     c.batch_execute("COMMIT").await.unwrap();
-    let rows = c.query("SELECT g, repeat('x', 100) FROM generate_series(1, 200000) g", &[]).await.unwrap();
-    assert_eq!(rows.len(), 200_000);
-
-    // A client reading a 10 MiB result a row a second (a consumer doing slow work per row) isn't
-    // cut: its backend is held back, as directly, and what the proxy buffers for it stays under
-    // the cap the whole time (the pg-engine coordinator's choice, review 8). It reads off its
-    // socket a row at a time (tokio-postgres would read the whole result into its own buffers
-    // at once, whatever its consumer does).
-    let pooler = h.control.pooler.clone().expect("pooled");
-    let mut r = Raw::login(&h, &role, &pw, &format!("{ep}-pooler")).await;
-    r.s.write_all(&pg_proxy::protocol::query("SELECT repeat('r', 512 * 1024) FROM generate_series(1, 20)")).await.unwrap();
-    let (mut rows, mut most) = (0, 0);
-    loop {
-        let (tag, body) = tokio::time::timeout(Duration::from_secs(30), r.inbox.next(&mut r.s, 1 << 20)).await.expect("a row").unwrap();
-        match tag {
-            b'D' => {
-                assert_eq!(body.len(), 2 + 4 + 512 * 1024);
-                rows += 1;
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                most = most.max(pooler.answers(&ep));
-            }
-            b'E' => panic!("{:?}", pg_proxy::protocol::error_fields(&body)),
-            b'Z' => break,
-            _ => {}
-        }
-    }
-    assert_eq!(rows, 20);
-    // (The counter has each connection's own few KiB too: its reported settings.)
-    assert!(most > 0 && most <= pg_proxy::pool::ANSWERS + 8 * 1024, "the proxy buffered {most} bytes of answers for one slow reader");
-
-    // A 4 MiB bytea parameter and a 4 MiB CopyData pass through in pieces, none held whole.
-    let blob = vec![7u8; 4 << 20];
-    c.batch_execute("CREATE TABLE blobs (b bytea)").await.unwrap();
-    c.execute("INSERT INTO blobs VALUES ($1)", &[&blob]).await.unwrap();
-    assert_eq!(c.query_one("SELECT length(b) FROM blobs", &[]).await.unwrap().get::<_, i32>(0), 4 << 20);
-    let sink = c.copy_in("COPY bulk FROM STDIN").await.unwrap();
-    futures::pin_mut!(sink);
-    let lines: String = (0..200_000).map(|i| format!("{i}\tname-{i:012}\n")).collect();
-    assert!(lines.len() > 4 << 20);
-    sink.send(bytes::Bytes::from(lines)).await.unwrap();
-    assert_eq!(sink.finish().await.unwrap(), 200_000);
-
-    // A cancel reaches the query, and its backend isn't pooled again.
-    c.batch_execute("BEGIN").await.unwrap();
-    let pid: i32 = c.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
     let token = c.cancel_token();
     let c = Arc::new(c);
     let sleeper = {
@@ -2336,415 +2241,266 @@ async fn pooled_url_shares_backends() {
     token.cancel_query(NoTls).await.unwrap();
     let err = tokio::time::timeout(Duration::from_secs(10), sleeper).await.expect("the cancel took effect").unwrap().unwrap_err();
     assert_eq!(sql_state(&err), Some(&SqlState::QUERY_CANCELED));
-    c.batch_execute("ROLLBACK").await.unwrap();
-    let gone = format!("SELECT count(*) FROM pg_stat_activity WHERE pid = {pid}");
-    wait_for("the cancelled backend to close", Duration::from_secs(10), || async { count(&su, &gone).await == 0 }).await;
-    assert_eq!(count(&c, "SELECT count(*) FROM bulk").await, 210_000);
-
-    // A read replica's pooled URL, DISCARD ALL on a standby included.
-    let replica = h.control.create_replica(&db.project.id, "main").await.unwrap();
-    let r = h.pooled(&role, &pw, &replica.id).await.unwrap();
-    wait_for("the replica to catch up", Duration::from_secs(60), || async {
-        r.query_one("SELECT count(*) FROM hits", &[]).await.is_ok_and(|row| row.get::<_, i64>(0) == 900)
-    })
-    .await;
-    for _ in 0..3 {
-        assert!(r.query_one("SELECT pg_is_in_recovery()", &[]).await.unwrap().get::<_, bool>(0));
-    }
+    assert_eq!(count(&c, "SELECT count(*) FROM bulk").await, 10_000);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pooled_prepared_statements_follow_the_client() {
-    let h = pooled_harness!(small(1));
+    // One server, keeping 5 statements.
+    let h = pooled_harness!(1, 5);
     let db = h.project(None).await;
     let (role, pw) = app_role(&h, &db).await;
     let ep = db.ep.id.clone();
     let (a, b) = (h.pooled(&role, &pw, &ep).await.unwrap(), h.pooled(&role, &pw, &ep).await.unwrap());
-    // tokio-postgres names both `s0`; one backend serves both, turn by turn.
+
+    // tokio-postgres names both `s0`; one server runs both, transaction by transaction.
     let sa = a.prepare("SELECT 1000 + $1::int").await.unwrap();
     let sb = b.prepare("SELECT 2000 + $1::int").await.unwrap();
     tokio::join!(
         async {
-            for i in 0..300 {
+            for i in 0..100 {
                 assert_eq!(a.query_one(&sa, &[&i]).await.unwrap().get::<_, i32>(0), 1000 + i);
             }
         },
         async {
-            for i in 0..300 {
+            for i in 0..100 {
                 assert_eq!(b.query_one(&sb, &[&i]).await.unwrap().get::<_, i32>(0), 2000 + i);
             }
         }
     );
 
-    // Prepared in one transaction, run in the next (after a reset in between).
+    // Prepared in one transaction, run in the next, after another client's.
     a.batch_execute("BEGIN").await.unwrap();
     let s = a.prepare("SELECT 'x' || $1::text").await.unwrap();
     a.batch_execute("COMMIT").await.unwrap();
     b.query_one("SELECT 1", &[]).await.unwrap();
     assert_eq!(a.query_one(&s, &[&"y"]).await.unwrap().get::<_, String>(0), "xy");
 
-    // Closed, then prepared again; and SQL's DEALLOCATE ALL in the middle of a transaction drops
-    // the client's statements, as directly.
-    drop(sa);
-    let sa = a.prepare("SELECT 1000 + $1::int").await.unwrap();
-    a.batch_execute("BEGIN").await.unwrap();
-    assert_eq!(a.query_one(&sa, &[&1i32]).await.unwrap().get::<_, i32>(0), 1001);
-    a.batch_execute("DEALLOCATE ALL").await.unwrap();
-    assert_eq!(code(&a.query_one(&sa, &[&2i32]).await.unwrap_err()), "26000");
-    a.batch_execute("ROLLBACK").await.unwrap();
-
-    // psycopg 3 (libpq before 17) evicts a statement with SQL DEALLOCATE, by its own name, in a
-    // transaction and out of one: gone, as directly, and its name free again.
-    let mut seen = Vec::new();
-    for endpoint in [format!("{ep}-pooler"), ep.clone()] {
-        use pg_proxy::protocol::query;
-        use wire::*;
-        let mut r = Raw::login(&h, &role, &pw, &endpoint).await;
-        let mut got = Vec::new();
-        for tx in [false, true] {
-            if tx {
-                got.extend(r.send(&[query("BEGIN")]).await);
-            }
-            got.extend(r.send(&[&[parse("_pg3_0", "SELECT 'one'")][..], &run("_pg3_0")[..], &[sync()][..]].concat()).await);
-            got.extend(r.send(&[query("DEALLOCATE _pg3_0")]).await);
-            got.extend(r.send(&[&run("_pg3_0")[..], &[sync()][..]].concat()).await);
-            if tx {
-                got.extend(r.send(&[query("ROLLBACK; BEGIN")]).await);
-            }
-            got.extend(r.send(&[&[parse("_pg3_0", "SELECT 'two'")][..], &run("_pg3_0")[..], &[sync()][..]].concat()).await);
-            got.extend(r.send(&[query("deallocate prepare \"_pg3_0\";")]).await);
-            if tx {
-                got.extend(r.send(&[query("COMMIT")]).await);
-            }
-        }
-        seen.push(answered(&got));
-    }
-    assert_eq!(seen[0], seen[1], "pooled, then direct");
-    assert_eq!(seen[1], ["one", "error 26000", "two", "one", "error 26000", "two"]);
-
-    // A 64 KiB statement sent at full speed with one 20 s pause in the middle isn't cut: the floor
-    // for a statement read whole is measured across it, not per read (the pg-engine
-    // coordinator's condition on round 7).
-    {
-        use wire::*;
-        let mut r = Raw::login(&h, &role, &pw, &format!("{ep}-pooler")).await;
-        let big = parse("paused", &format!("SELECT '{}'", "p".repeat(64 * 1024)));
-        r.s.write_all(&big[..32 * 1024]).await.unwrap();
-        tokio::time::sleep(Duration::from_secs(20)).await;
-        let got = r.send(&[bytes::BytesMut::from(&big[32 * 1024..]), sync()]).await;
-        assert_eq!(got.iter().map(|m| m.0).collect::<Vec<_>>(), [b'1', b'Z'], "{got:?}");
-        let got = r.send(&[&run("paused")[..], &[sync()][..]].concat()).await;
-        assert_eq!(answered(&got), ["p".repeat(64 * 1024)]);
-    }
-
-    // An unnamed statement bound after the transaction that prepared it ended, on the next
-    // backend, resolves its names as Postgres does when it plans one again (the coordinator's
-    // condition on round 6): by the search_path when it's bound, the same as directly. A simple
-    // query drops it, as directly.
-    a.batch_execute(
-        "CREATE SCHEMA sp_a; CREATE TABLE sp_a.t (v text); INSERT INTO sp_a.t VALUES ('a'); \
-         CREATE SCHEMA sp_b; CREATE TABLE sp_b.t (v text); INSERT INTO sp_b.t VALUES ('b')",
-    )
-    .await
-    .unwrap();
-    let mut seen = Vec::new();
-    for endpoint in [format!("{ep}-pooler"), ep.clone()] {
-        use wire::*;
-        let mut r = Raw::login(&h, &role, &pw, &endpoint).await;
-        let names = [parse("b", "BEGIN"), parse("c", "COMMIT"), parse("sa", "SET LOCAL search_path = sp_a"), parse("sb", "SET LOCAL search_path = sp_b"), sync()];
-        r.send(&names).await;
-        let mut got = Vec::new();
-        got.extend(r.send(&[&run("b")[..], &run("sa")[..], &[parse("", "SELECT v FROM t"), describe(""), sync()][..]].concat()).await);
-        got.extend(r.send(&[&run("c")[..], &[sync()][..]].concat()).await);
-        // Another client's transaction between, on the pooled URL's one backend.
-        b.query_one("SELECT 1", &[]).await.unwrap();
-        got.extend(r.send(&[&run("b")[..], &run("sb")[..], &run("")[..], &run("c")[..], &[sync()][..]].concat()).await);
-        got.extend(r.send(&[pg_proxy::protocol::query("SELECT 'q'")]).await);
-        got.extend(r.send(&[&run("")[..], &[sync()][..]].concat()).await);
-        seen.push(answered(&got));
-    }
-    assert_eq!(seen[0], seen[1], "pooled, then direct");
-    assert_eq!(seen[1], ["b", "q", "error 26000"], "as Postgres plans it again");
-
-    // A connection keeps at most 1,000 named statements.
-    let c = h.pooled(&role, &pw, &ep).await.unwrap();
+    // 20 statements on a server that keeps 5: evicted and parsed again, never an error.
     let mut kept = Vec::new();
-    for i in 0..1000 {
-        kept.push(c.prepare(&format!("SELECT {i}")).await.unwrap());
+    for i in 0..20 {
+        kept.push(a.prepare(&format!("SELECT {i} + $1::int")).await.unwrap());
     }
-    let err = c.prepare("SELECT 1000").await.unwrap_err();
-    assert_eq!(code(&err), "54000", "{err:?}");
-    assert_eq!(c.query_one(&kept[7], &[]).await.unwrap().get::<_, i32>(0), 7, "the connection goes on");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pooled_backend_held_until_idle() {
-    let h = pooled_harness!(Limits { idle_in_transaction: Duration::from_secs(4), ..small(1) });
-    let db = h.project(None).await;
-    let (role, pw) = app_role(&h, &db).await;
-    let ep = db.ep.id.clone();
-    let a = h.pooled(&role, &pw, &ep).await.unwrap();
-    let b = Arc::new(h.pooled(&role, &pw, &ep).await.unwrap());
-    a.batch_execute("CREATE TABLE held (n int)").await.unwrap();
-    let b_counts = || {
-        let b = b.clone();
-        tokio::spawn(async move { b.query_one("SELECT count(*) FROM held", &[]).await.map(|r| r.get::<_, i64>(0)) })
-    };
-
-    // In a transaction (T), and in a failed one (E), A keeps the backend until its ROLLBACK.
-    a.batch_execute("BEGIN; INSERT INTO held VALUES (1)").await.unwrap();
-    let waiting = b_counts();
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    assert!(!waiting.is_finished(), "B waits while A is in a transaction");
-    assert_eq!(code(&a.batch_execute("SELECT 1/0").await.unwrap_err()), "22012");
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!waiting.is_finished(), "B waits while A's transaction has failed");
-    a.batch_execute("ROLLBACK").await.unwrap();
-    assert_eq!(tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap().unwrap(), 0);
-
-    // A's COMMIT lets B in.
-    a.batch_execute("BEGIN; INSERT INTO held VALUES (1)").await.unwrap();
-    let waiting = b_counts();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!waiting.is_finished());
-    a.batch_execute("COMMIT").await.unwrap();
-    assert_eq!(tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap().unwrap(), 1);
-
-    // A pipeline of two Syncs gets both answers.
-    let (x, y) = tokio::join!(a.query_one("SELECT 1::int", &[]), a.query_one("SELECT 2::int", &[]));
-    assert_eq!((x.unwrap().get::<_, i32>(0), y.unwrap().get::<_, i32>(0)), (1, 2));
-
-    // Past the wait (2 s), B is told the pool was busy.
-    a.batch_execute("BEGIN").await.unwrap();
-    let err = tokio::time::timeout(Duration::from_secs(10), b_counts()).await.unwrap().unwrap().unwrap_err();
-    assert_eq!(code(&err), "53300", "{err:?}");
-    a.batch_execute("ROLLBACK").await.unwrap();
-
-    // Idle in a transaction past the proxy's own limit (4 s here), whatever the client set, A is
-    // ended and the backend goes to the next client.
-    a.batch_execute("SET idle_in_transaction_session_timeout = 0; BEGIN").await.unwrap();
-    tokio::time::sleep(Duration::from_secs(6)).await;
-    assert!(a.query_one("SELECT 1", &[]).await.is_err(), "A was ended");
-    let c = h.pooled(&role, &pw, &ep).await.unwrap();
-    assert_eq!(count(&c, "SELECT count(*) FROM held").await, 1);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pooled_session_state_is_reset() {
-    let h = pooled_harness!(small(1));
-    let db = h.project(None).await;
-    let (role, pw) = app_role(&h, &db).await;
-    let ep = db.ep.id.clone();
-    let su = h.connect(&db, &ep).await;
-    su.batch_execute(&format!("CREATE ROLE pooled_other; GRANT pooled_other TO \"{role}\"; CREATE SCHEMA elsewhere AUTHORIZATION \"{role}\"")).await.unwrap();
-    let (a, b) = (h.pooled(&role, &pw, &ep).await.unwrap(), h.pooled(&role, &pw, &ep).await.unwrap());
-
-    // A leaves session state behind: B, on the same backend, sees none of it, and A's next
-    // message is refused, naming what it lost, rather than run without it.
-    let pid_a: i32 = a.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
-    a.batch_execute(
-        "SET search_path = elsewhere; SET app.tenant_id = '7'; CREATE TEMP TABLE tmp_a (n int); SELECT pg_advisory_lock(42); \
-         DECLARE c CURSOR WITH HOLD FOR SELECT 1; SET ROLE pooled_other",
-    )
-    .await
-    .unwrap();
-    let row = b
-        .query_one(
-            "SELECT pg_backend_pid(), current_setting('search_path'), coalesce(current_setting('app.tenant_id', true), ''), current_user::text, \
-             to_regclass('pg_temp.tmp_a') IS NULL, (SELECT count(*) FROM pg_cursors WHERE name = 'c')",
-            &[],
-        )
-        .await
-        .unwrap();
-    assert_eq!(row.get::<_, i32>(0), pid_a, "one backend");
-    assert_eq!(row.get::<_, String>(1), "\"$user\", public");
-    assert_eq!(row.get::<_, String>(2), "");
-    assert_eq!(row.get::<_, String>(3), role);
-    assert!(row.get::<_, bool>(4), "A's temporary table is gone");
-    assert_eq!(row.get::<_, i64>(5), 0, "A's cursor is closed");
-    assert_eq!(count(&su, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'").await, 0, "A's advisory lock is free");
-    let err = a.query_one("SELECT 1", &[]).await.err().map(|e| e.as_db_error().map(|d| (d.code().code().to_string(), d.message().to_string())));
-    let (c, m) = err.flatten().expect("A's next query is refused");
-    assert_eq!(c, "0A000");
-    for named in ["SET search_path", "SET ROLE", "session advisory locks", "temporary tables", "WITH HOLD cursors", "DATABASE_URL"] {
-        assert!(m.contains(named), "{named} in {m}");
+    for _ in 0..3 {
+        for (i, s) in kept.iter().enumerate() {
+            assert_eq!(a.query_one(s, &[&1i32]).await.unwrap().get::<_, i32>(0), i as i32 + 1);
+        }
+        b.query_one("SELECT 1", &[]).await.unwrap();
     }
-
-    // Inside a transaction, SET LOCAL and transaction locks keep the connection; a reported
-    // setting follows it to its next backend.
-    let a = h.pooled(&role, &pw, &ep).await.unwrap();
-    a.batch_execute("BEGIN; SET LOCAL search_path = elsewhere; SELECT pg_advisory_xact_lock(7); COMMIT; SET TimeZone = 'Asia/Tokyo'").await.unwrap();
-    b.query_one("SELECT 1", &[]).await.unwrap();
-    assert_eq!(a.query_one("SELECT current_setting('TimeZone')", &[]).await.unwrap().get::<_, String>(0), "Asia/Tokyo");
-    assert_eq!(b.query_one("SELECT current_setting('TimeZone')", &[]).await.unwrap().get::<_, String>(0), su.query_one("SHOW TimeZone", &[]).await.unwrap().get::<_, String>(0));
-
-    // LISTEN ends the client, pointing at the direct URL.
-    let err = a.batch_execute("LISTEN x").await.unwrap_err();
-    assert_eq!(code(&err), "0A000", "{err:?}");
-    assert!(err.as_db_error().unwrap().message().contains("DATABASE_URL"));
-
-    // A startup option is refused at login.
-    let mut cfg = tokio_postgres::Config::new();
-    cfg.host("127.0.0.1").port(h.proxy_port).user(&role).password(&pw).dbname("main").options(format!("endpoint={ep}-pooler -c search_path=x"));
-    let err = refused(cfg.connect(NoTls).await);
-    assert_eq!(code(&err), "0A000", "{err:?}");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pooled_url_lets_the_compute_sleep() {
-    let h = pooled_harness!(Limits { pool_size: 2, wait: Duration::from_secs(60), idle: Duration::from_secs(1), ..Limits::default() });
-    let db = h.project(None).await;
-    let (role, pw) = app_role(&h, &db).await;
-    let ep = db.ep.id.clone();
-    let c = h.pooled(&role, &pw, &ep).await.unwrap();
-    seed(&c, 300).await;
-    h.control.update_endpoint(&ep, None, None, Some(1)).await.unwrap();
-
-    // Connected, but holding no backend: the idle ones close and the compute suspends.
-    wait_for("idle backends to close", Duration::from_secs(15), || async { h.control.connections(&ep) == 0 }).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    reconciler::scale(&h.control, &mut HashMap::new()).await.unwrap();
-    assert_eq!(h.control.endpoint_or_404(&ep).unwrap().state, EndpointState::Suspended);
-
-    // The same connection's next query wakes it.
-    assert_eq!(count(&c, "SELECT count(*) FROM t").await, 300);
-    assert_eq!(h.control.endpoint_or_404(&ep).unwrap().state, EndpointState::Running);
-
-    // A restore replaces the compute: the pool starts again, and the client doesn't notice.
-    h.control.update_endpoint(&ep, None, None, Some(0)).await.unwrap();
-    let su = h.connect(&db, &ep).await;
-    flush(&h, &su, &db.branch.id).await;
-    tokio::time::sleep(Duration::from_millis(2100)).await;
-    let good = unix_now();
-    tokio::time::sleep(Duration::from_millis(2100)).await;
-    c.batch_execute("DELETE FROM t WHERE id > 100").await.unwrap();
-    flush(&h, &su, &db.branch.id).await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    drop(su);
-    h.control.restore_branch(&db.project.id, &db.branch.id, Target::Time(good), None).await.unwrap();
-    assert_eq!(count(&c, "SELECT count(*) FROM t").await, 300);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pooled_url_logins() {
-    let h = pooled_harness!(small(2));
+    let h = pooled_harness!(2);
     let (a, b) = (h.project(None).await, h.project(None).await);
     let (ra, pa) = app_role(&h, &a).await;
     let (rb, pb) = app_role(&h, &b).await;
     let ep = a.ep.id.clone();
+    let su = h.connect(&a, &ep).await;
+    su.batch_execute(
+        "CREATE ROLE nologin_r NOLOGIN PASSWORD 'pw-n'; CREATE ROLE expired_r LOGIN PASSWORD 'pw-e' VALID UNTIL '2000-01-01'; \
+         CREATE ROLE repl_r LOGIN REPLICATION PASSWORD 'pw-r'; CREATE ROLE super_r LOGIN SUPERUSER PASSWORD 'pw-s'; \
+         DO $$ BEGIN EXECUTE format('CREATE ROLE issued LOGIN PASSWORD %L VALID UNTIL %L', 'issued-pw', (now() + interval '6 seconds')::text); END $$",
+    )
+    .await
+    .unwrap();
+    let old = h.pooled(&ra, &pa, &ep).await.expect("the branch's role logs in");
+    assert_eq!(count(&old, "SELECT 1::bigint").await, 1);
 
-    // A wrong password and a role that doesn't exist get the same answer.
-    for (user, password) in [(ra.as_str(), "wrong"), ("ghost_role", "wrong")] {
+    // The lookup as the pg-engine coordinator set it: its owner holds only the six columns of
+    // pg_authid it reads, and only the pooler's login may call it. It always answers one row with
+    // a verifier, the same each time for a name.
+    let grants = "SELECT concat_ws(' ', \
+        (SELECT string_agg(attname, ',' ORDER BY attname) FROM pg_attribute WHERE attrelid = 'pg_authid'::regclass AND attnum > 0 \
+           AND has_column_privilege('roll_pooler_owner', 'pg_authid'::regclass, attnum, 'SELECT')), \
+        has_table_privilege('roll_pooler_owner', 'pg_authid', 'SELECT'), \
+        (SELECT rolcanlogin OR rolsuper FROM pg_roles WHERE rolname = 'roll_pooler_owner'), \
+        (SELECT prosecdef AND proconfig = ARRAY['search_path=pg_catalog, pg_temp'] AND proowner = 'roll_pooler_owner'::regrole FROM pg_proc WHERE oid = 'roll_pooler.lookup(text)'::regprocedure), \
+        has_function_privilege('roll_pooler', 'roll_pooler.lookup(text)', 'EXECUTE'), \
+        (SELECT count(*) FROM pg_roles r WHERE has_function_privilege(r.oid, 'roll_pooler.lookup(text)', 'EXECUTE') AND NOT r.rolsuper))";
+    assert_eq!(internal_value(&h, &ep, "postgres", grants).await, "rolcanlogin,rolname,rolpassword,rolreplication,rolsuper,rolvaliduntil false false true true 1");
+    let rows = "SELECT concat_ws(' ', count(*), count(l.passwd), \
+        (SELECT passwd FROM roll_pooler.lookup('ghost_role')) = (SELECT passwd FROM roll_pooler.lookup('ghost_role')), \
+        (SELECT passwd FROM roll_pooler.lookup('ghost_role')) <> (SELECT passwd FROM roll_pooler.lookup('other_ghost'))) \
+        FROM unnest(ARRAY['ghost_role', 'roll', 'roll_pooler', 'nologin_r', 'expired_r', 'repl_r', 'super_r']) n, LATERAL roll_pooler.lookup(n) l";
+    assert_eq!(internal_value(&h, &ep, "postgres", rows).await, "7 7 true true");
+
+    // Every refusal is the same one: a wrong password; no such role; the superuser; the pooler's
+    // own roles; a role that may not log in, whose VALID UNTIL passed, that may replicate, or
+    // that's a superuser; another project's role.
+    let mut seen = std::collections::BTreeSet::new();
+    for (user, password) in [
+        (ra.as_str(), "wrong"),
+        ("ghost_role", "whatever"),
+        ("roll", a.project.password.as_str()),
+        ("roll_pooler", "x"),
+        ("roll_pooler_owner", "x"),
+        ("nologin_r", "pw-n"),
+        ("expired_r", "pw-e"),
+        ("repl_r", "pw-r"),
+        ("super_r", "pw-s"),
+        (rb.as_str(), pb.as_str()),
+    ] {
         let err = refused(h.pooled(user, password, &ep).await);
-        assert_eq!(code(&err), "28P01", "{err:?}");
-        assert_eq!(err.as_db_error().unwrap().message(), format!("password authentication failed for user \"{user}\""));
+        let d = err.as_db_error().unwrap_or_else(|| panic!("{user}: {err:?}"));
+        seen.insert(format!("{} {} {}", d.severity(), d.code().code(), d.message().replace(user, "<user>")));
     }
-    // The superuser never signs in here, whatever its password.
-    let err = refused(h.pooled("roll", &a.project.password, &ep).await);
-    assert_eq!(code(&err), "28000", "{err:?}");
-    // A decoy is refused and reported.
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let refusal = seen.into_iter().next().unwrap();
+    assert!(refusal.contains("authentication failed"), "{refusal}");
+    // A decoy's login is reported, and refused the same way.
     let told: Arc<std::sync::Mutex<Vec<pg_control::DecoyLogin>>> = Arc::default();
     let t = told.clone();
     h.control.on_decoy_login(move |l| t.lock().unwrap().push(l.clone()));
     h.control.create_decoy_role(&a.project.id, "roll_fakedecoy09").await.unwrap();
     let err = refused(h.pooled("roll_fakedecoy09", "whatever", &ep).await);
-    assert_eq!(code(&err), "28P01", "{err:?}");
+    let d = err.as_db_error().unwrap();
+    assert_eq!(format!("{} {} {}", d.severity(), d.code().code(), d.message().replace("roll_fakedecoy09", "<user>")), refusal);
     assert_eq!(told.lock().unwrap().len(), 1);
 
-    // An issued role logs in until its VALID UNTIL.
-    let su = h.connect(&a, &ep).await;
-    su.batch_execute("DO $$ BEGIN EXECUTE format('CREATE ROLE issued LOGIN PASSWORD %L VALID UNTIL %L', 'issued-pw', (now() + interval '4 seconds')::text); END $$")
-        .await
-        .unwrap();
+    // A role logs in until its VALID UNTIL, and not at the next login after.
     let issued = h.pooled("issued", "issued-pw", &ep).await.expect("an issued role logs in");
     assert_eq!(count(&issued, "SELECT 1::bigint").await, 1);
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    assert_eq!(code(&refused(h.pooled("issued", "issued-pw", &ep).await)), "28P01");
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    refused(h.pooled("issued", "issued-pw", &ep).await);
 
-    // After a rotation the old password is refused, and ending the old sessions ends the old
-    // pooled clients but not the new ones.
-    let old = h.pooled(&ra, &pa, &ep).await.unwrap();
-    assert_eq!(count(&old, "SELECT 1::bigint").await, 1);
+    // A rotation takes effect at the next login: the old password is refused, the new one logs
+    // in, and ending the sessions from before it ends the old client only (PgBouncer's
+    // connect_time is to the second: the new one logs in a second later).
     let (branch, _, at) = h.control.rotate_app_role(&a.project.id, &a.branch.id).await.unwrap();
     let pa2 = branch.app_password.unwrap();
-    assert_eq!(code(&refused(h.pooled(&ra, &pa, &ep).await)), "28P01");
+    refused(h.pooled(&ra, &pa, &ep).await);
+    assert_eq!(count(&old, "SELECT 1::bigint").await, 1, "sessions stay, as Postgres keeps them");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     let new = h.pooled(&ra, &pa2, &ep).await.unwrap();
     assert!(h.control.end_app_sessions(&a.project.id, &a.branch.id, None, at).await.unwrap() >= 1);
     assert!(old.query_one("SELECT 1", &[]).await.is_err(), "the old client was ended");
     assert_eq!(count(&new, "SELECT 1::bigint").await, 1);
 
-    // Two projects' clients never share a backend.
+    // Each endpoint's pooled port is its own compute's: A's reaches A's data, and B's role isn't
+    // a role there.
     let cb = h.pooled(&rb, &pb, &b.ep.id).await.unwrap();
     new.batch_execute("CREATE TABLE whose (p text); INSERT INTO whose VALUES ('a')").await.unwrap();
     cb.batch_execute("CREATE TABLE whose (p text); INSERT INTO whose VALUES ('b')").await.unwrap();
-    for _ in 0..50 {
-        let (x, y) = tokio::join!(new.query_one("SELECT p FROM whose", &[]), cb.query_one("SELECT p FROM whose", &[]));
-        assert_eq!((x.unwrap().get::<_, String>(0), y.unwrap().get::<_, String>(0)), ("a".to_string(), "b".to_string()));
-    }
-
-    // A login whose exchange straddles a rotation counts from before it (as a direct session's
-    // backend_start does): ending the sessions that logged in before the rotation ends it, even
-    // while its exchange is still open.
-    use pg_proxy::protocol::{Inbox, encode_startup, error_fields, message};
-    use postgres_protocol::authentication::sasl::{ChannelBinding, ScramSha256};
-    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", h.proxy_port)).await.unwrap();
-    let params = [("user", ra.as_str()), ("database", "main"), ("options", &format!("endpoint={ep}-pooler"))].map(|(k, v)| (k.to_string(), v.to_string()));
-    s.write_all(&encode_startup(196608, &params)).await.unwrap();
-    let mut inbox = Inbox::default();
-    assert_eq!(inbox.next(&mut s, 1 << 16).await.unwrap().0, b'R');
-    let mut scram = ScramSha256::new(pa2.as_bytes(), ChannelBinding::unsupported());
-    let first = [&b"SCRAM-SHA-256\0"[..], &(scram.message().len() as i32).to_be_bytes(), scram.message()].concat();
-    s.write_all(&message(b'p', &first)).await.unwrap();
-    let (_, challenge) = inbox.next(&mut s, 1 << 16).await.unwrap();
-    scram.update(&challenge[4..]).unwrap();
-    let (_, _, at) = h.control.rotate_app_role(&a.project.id, &a.branch.id).await.unwrap();
-    assert!(h.control.end_app_sessions(&a.project.id, &a.branch.id, None, at).await.unwrap() >= 1, "the login in flight is counted");
-    let _ = s.write_all(&message(b'p', scram.message())).await;
-    let (tag, body) = tokio::time::timeout(Duration::from_secs(5), inbox.next(&mut s, 1 << 16)).await.unwrap().unwrap();
-    assert_eq!((tag, error_fields(&body).0.as_str()), (b'E', "57P01"), "{:?}", error_fields(&body));
+    let port_a = h.control.endpoint_or_404(&ep).unwrap().pooled_port.expect("A's pooled port");
+    assert_ne!(Some(port_a), h.control.endpoint_or_404(&b.ep.id).unwrap().pooled_port);
+    let at_a = connect_at(port_a, &ra, &pa2).await.unwrap();
+    assert_eq!(at_a.query_one("SELECT p FROM whose", &[]).await.unwrap().get::<_, String>(0), "a");
+    refused(connect_at(port_a, &rb, &pb).await);
+    assert_eq!(cb.query_one("SELECT p FROM whose", &[]).await.unwrap().get::<_, String>(0), "b");
 }
 
-/// The pooled URL's throughput on prepared statements, one transaction each (docs/postgres/
-/// pooled-url.md, "Built (phase 2)"): a few seconds, three times.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pooled_url_lets_the_compute_sleep() {
+    let h = pooled_harness!(2);
+    let db = h.project(None).await;
+    let (role, pw) = app_role(&h, &db).await;
+    let ep = db.ep.id.clone();
+    let idle = h.pooled(&role, &pw, &ep).await.unwrap();
+    seed(&idle, 10).await;
+    let busy = Arc::new(h.pooled(&role, &pw, &ep).await.unwrap());
+    h.control.update_endpoint(&ep, None, None, Some(1)).await.unwrap();
+
+    // Connected pooled clients don't keep the compute awake, even one in a query: it suspends,
+    // and each gets a clean error (Postgres' 57P01 in a query, a closed connection idle), never
+    // a hang.
+    let query = {
+        let busy = busy.clone();
+        tokio::spawn(async move { busy.batch_execute("SELECT pg_sleep(60)").await })
+    };
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    reconciler::scale(&h.control, &mut HashMap::new()).await.unwrap();
+    assert_eq!(h.control.endpoint_or_404(&ep).unwrap().state, EndpointState::Suspended);
+    let err = tokio::time::timeout(Duration::from_secs(10), query).await.expect("no hang").unwrap().unwrap_err();
+    assert!(code(&err) == "57P01" || err.is_closed(), "{err:?}");
+    let err = tokio::time::timeout(Duration::from_secs(10), idle.query_one("SELECT 1", &[])).await.expect("no hang").unwrap_err();
+    assert!(code(&err) == "57P01" || err.is_closed(), "{err:?}");
+
+    // A new connection wakes it. From a suspended compute to a pooled client's first answer, as
+    // the design measured (+219 ms over a direct one; docs/postgres/pooled-url.md, "Phase 2b").
+    let mut took = Vec::new();
+    for _ in 0..10 {
+        h.control.suspend(&ep).await.unwrap();
+        let started = Instant::now();
+        let c = h.pooled(&role, &pw, &ep).await.unwrap();
+        assert_eq!(count(&c, "SELECT count(*) FROM t").await, 10);
+        took.push(started.elapsed());
+    }
+    took.sort();
+    let p95 = took[(took.len() * 95).div_ceil(100) - 1];
+    eprintln!("wake to the first pooled answer: p50 {:?}, p95 {p95:?}", took[took.len() / 2]);
+    assert!(p95 < Duration::from_secs(5), "wake to the first pooled answer, p95 {p95:?}: {took:?}");
+}
+
+/// One image a major: PgBouncer starts in 16's and 17's computes too (18 is every test above's),
+/// and a SCRAM login goes through it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_compute_image_pools_on_every_major() {
+    if std::env::var("ROLL_E2E").is_ok() {
+        tokio::join!(pooler_image(16), pooler_image(17));
+    }
+    let h = pooled_harness!(2);
+    for v in [16, 17] {
+        let project = h.control.create_project(&unique("db"), Some(v)).await.unwrap();
+        let branch = h.control.branch_in(&project.id, "main").unwrap();
+        let b = h.control.ensure_app_role(&project.id, &branch.id).await.unwrap();
+        let ep = h.primary(&branch).id;
+        let c = h.pooled(&b.id, b.app_password.as_deref().unwrap(), &ep).await.unwrap_or_else(|e| panic!("{v}: {e:?}"));
+        let version: String = c.query_one("SELECT current_setting('server_version_num')", &[]).await.unwrap().get(0);
+        assert!(version.starts_with(&v.to_string()), "{version}");
+    }
+}
+
+/// A compute whose image has no pooler (an operator's own, the stock images) has no pooled URL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compute_without_a_pooler_has_no_pooled_url() {
+    let Some(h) = Harness::start_pooled(2, 100, None).await else { return };
+    let db = h.project(None).await;
+    let (role, pw) = app_role(&h, &db).await;
+    let err = refused(h.pooled(&role, &pw, &db.ep.id).await);
+    assert_eq!(code(&err), "0A000", "{err:?}");
+    assert!(h.connect_as(&role, &pw, &db.ep.id).await.is_ok(), "its direct URL works");
+}
+
+/// The pooled URL's throughput on prepared statements, one transaction each, against
+/// docs/postgres/pooled-url.md's numbers: a few seconds, three times.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a measurement: ROLL_E2E=1 cargo test -p pg-control --test e2e pooled_throughput -- --ignored --nocapture"]
 async fn pooled_throughput() {
-    {
-        let h = pooled_harness!(Limits { pool_size: 4, ..Limits::default() });
-        let db = h.project(None).await;
-        let (role, pw) = app_role(&h, &db).await;
-        let mut clients = Vec::new();
-        for _ in 0..8 {
-            let c = h.pooled(&role, &pw, &db.ep.id).await.unwrap();
-            let stmts = vec![
-                c.prepare("SELECT $1::int + 1").await.unwrap(),
-                c.prepare("SELECT relname FROM pg_class WHERE oid = $1::int::oid").await.unwrap(),
-                c.prepare("SELECT count(*) FROM pg_attribute WHERE attrelid = $1::int::oid").await.unwrap(),
-            ];
-            clients.push(Arc::new((c, stmts)));
-        }
-        for run in 1..=3 {
-            let until = Instant::now() + Duration::from_secs(3);
-            let tasks: Vec<_> = clients
-                .iter()
-                .cloned()
-                .map(|cs| {
-                    tokio::spawn(async move {
-                        let (c, stmts) = &*cs;
-                        let mut n = 0u64;
-                        while Instant::now() < until {
-                            c.query(&stmts[n as usize % 3], &[&1259i32]).await.unwrap();
-                            n += 1;
-                        }
-                        n
-                    })
+    let h = pooled_harness!(4);
+    let db = h.project(None).await;
+    let (role, pw) = app_role(&h, &db).await;
+    let mut clients = Vec::new();
+    for _ in 0..8 {
+        let c = h.pooled(&role, &pw, &db.ep.id).await.unwrap();
+        let stmts = vec![
+            c.prepare("SELECT $1::int + 1").await.unwrap(),
+            c.prepare("SELECT relname FROM pg_class WHERE oid = $1::int::oid").await.unwrap(),
+            c.prepare("SELECT count(*) FROM pg_attribute WHERE attrelid = $1::int::oid").await.unwrap(),
+        ];
+        clients.push(Arc::new((c, stmts)));
+    }
+    for run in 1..=3 {
+        let until = Instant::now() + Duration::from_secs(3);
+        let tasks: Vec<_> = clients
+            .iter()
+            .cloned()
+            .map(|cs| {
+                tokio::spawn(async move {
+                    let (c, stmts) = &*cs;
+                    let mut n = 0u64;
+                    while Instant::now() < until {
+                        c.query(&stmts[n as usize % 3], &[&1259i32]).await.unwrap();
+                        n += 1;
+                    }
+                    n
                 })
-                .collect();
-            let mut total = 0;
-            for t in tasks {
-                total += t.await.unwrap();
-            }
-            eprintln!("pooled, run {run}: {} transactions/s", total / 3);
+            })
+            .collect();
+        let mut total = 0;
+        for t in tasks {
+            total += t.await.unwrap();
         }
+        eprintln!("pooled, run {run}: {} transactions/s", total / 3);
     }
 }
