@@ -579,6 +579,13 @@ enum Kind {
     /// [`AHEAD`]; never read. What the proxy keeps of its own answers for it, uncharged and
     /// untimed.
     FatAnswers,
+    /// Review 10. `Cache`'s statements, the same texts, from another role on the endpoint (a
+    /// migration or a reporting role): it binds them once and goes, while the app keeps them.
+    CacheOther,
+    /// Review 10. As `SmallTrickle`, but at the small-partial floor round 9 added: named `Parse`s
+    /// of 30 KiB (under [`AHEAD`], so not admitted) sent 8 KiB every idle limit, just over a
+    /// quarter of the message a minute, one after another.
+    SmallPaced,
 }
 
 /// The clients that must complete.
@@ -879,6 +886,26 @@ impl Client {
                 segments.push_back((msg[..head].to_vec(), Wait::Nothing));
                 segments.push_back((msg[head..].to_vec(), Wait::Ready(1)));
             }
+            Kind::CacheOther => {
+                let mut prepare = Vec::new();
+                for i in 0..200 {
+                    let name = format!("o{id}_{i}");
+                    prepare.extend(p(&name, &format!("SELECT {i}, '{}' WHERE x = $1 -- CACHE", "c".repeat(2048))));
+                    if i % 20 == 0 {
+                        prepare.extend(b(&name, 8));
+                        prepare.extend(e());
+                    }
+                }
+                prepare.extend(s());
+                segments.push_back((prepare, Wait::Ready(1)));
+                segments.push_back((m(b'X', &[]), Wait::Nothing));
+            }
+            Kind::SmallPaced => {
+                for k in 0..6 {
+                    let name = format!("sp{id}_{k}");
+                    segments.push_back(([p(&name, &"q".repeat(30 * 1024 - name.len() - 16)), s()].concat(), Wait::Ready(1)));
+                }
+            }
             Kind::SmallTrickle => {
                 let claim: i32 = 30 * 1024;
                 segments.push_back(([&b"P"[..], &claim.to_be_bytes(), format!("st{id}\0").as_bytes()].concat(), Wait::Nothing));
@@ -1148,6 +1175,16 @@ fn run_pool(seed: u64, mixes: &[(Kind, usize)], later: u64, size: usize, steps: 
             assert!(c.client.wrong.is_none(), "seed {seed}: a {:?} client was answered {:?}, which Postgres directly wouldn't (a wrong answer)", c.client.kind, c.client.wrong);
         }
     }
+    // Review 10: once every connection has gone, the endpoint's budget is back to nothing: every
+    // shared text's count reached zero, and every charge was given back exactly once.
+    for c in conns.iter_mut() {
+        c.relay = None;
+    }
+    assert_eq!(
+        (budget.used(), budget.kept_bytes(), budget.shared_texts(), budget.answers()),
+        (0, 0, 0, 0),
+        "seed {seed}: the endpoint's budget (used, kept, shared texts, answers) once every connection went"
+    );
 }
 
 /// One step of one connection. As in `pooled.rs`'s loop, a connection does anything only when
@@ -1192,10 +1229,12 @@ fn step(c: &mut Conn, now: u64, rng: &mut Rng, pool: &mut Pool) {
     // A paced statement sends 32 KiB (two reads) every idle limit, at the floor.
     let floor = matches!(c.client.kind, Kind::Paced | Kind::PacedApp) && c.client.total >= 12;
     let slow_big = c.client.kind == Kind::SlowBig;
+    // Review 10: 8 KiB every idle limit, just over the small-partial floor.
+    let small_paced = c.client.kind == Kind::SmallPaced;
     // A warm cache stays connected, idle, before its transaction (a pool's connection between
     // requests).
     let cache_idle = c.client.kind == Kind::Cache && c.client.segments.len() <= 4 && now < CACHE_IDLE;
-    let paced = !cache_idle && (!drip || now.is_multiple_of(IDLE - 10)) && (!steady || now.is_multiple_of(IDLE / 12)) && (!floor || now % (IDLE - 10) < 2) && (!slow_big || now.is_multiple_of(20));
+    let paced = !cache_idle && (!drip || now.is_multiple_of(IDLE - 10)) && (!steady || now.is_multiple_of(IDLE / 12)) && (!floor || now % (IDLE - 10) < 2) && (!slow_big || now.is_multiple_of(20)) && (!small_paced || now.is_multiple_of(IDLE - 10));
     let client_ready = active && plan.client > 0 && !c.client.pending().is_empty() && paced;
     let client_gone = c.client.kind == Kind::Drop && c.client.segments.is_empty() && c.client.sent == c.client.sending.len();
     let cout_ready = !r.cout.is_empty() && c.client.reads().is_some();
@@ -1221,7 +1260,7 @@ fn step(c: &mut Conn, now: u64, rng: &mut Rng, pool: &mut Pool) {
     if client_ready {
         let room = plan.client.min(READ_CHUNK);
         let ready = c.client.pending();
-        let n = ready.len().min(room).min(if drip { 1 } else if steady { 1024 } else { usize::MAX });
+        let n = ready.len().min(room).min(if drip { 1 } else if steady { 1024 } else if small_paced { 8 * 1024 } else { usize::MAX });
         r.cin.extend_from_slice(&ready[..n]);
         c.client.sent += n;
         c.client.total += n;
@@ -1628,4 +1667,20 @@ fn idle_clients_and_warm_caches_dont_stall_new_statements() {
 #[test]
 fn small_trickles_dont_starve_the_endpoint() {
     scenario("30 KiB statements a byte a minute", &[(Kind::Normal, 12), (Kind::Orm, 4), (Kind::SmallTrickle, 200)], 30);
+}
+
+/// Review 10: the app's warm caches and another role's, the same texts, stored once on the
+/// endpoint: the other role's connections go while the app's keep them, and the app's must still
+/// complete with their own statements (the end of every run checks the counts come back to zero).
+#[test]
+fn caches_of_two_roles_share_texts_and_give_them_back() {
+    scenario("the same 200 statements in two roles", &[(Kind::Cache, 8), (Kind::CacheOther, 8), (Kind::Normal, 4)], 0);
+}
+
+/// Review 10: small partial messages at round 9's floor (a quarter of the message a minute),
+/// from another role: 200 of them hold the reads' share as the 1-byte trickle did, at 8 KiB a
+/// minute each. The well-behaved, of the app's role, must still complete.
+#[test]
+fn small_partials_at_the_floor_dont_starve_other_roles() {
+    scenario("30 KiB statements at a quarter a minute", &[(Kind::Normal, 12), (Kind::Orm, 4), (Kind::HeldOrm, 4), (Kind::SmallPaced, 200)], 30);
 }

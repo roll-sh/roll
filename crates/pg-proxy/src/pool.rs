@@ -120,6 +120,17 @@ impl Budget {
         self.used.get()
     }
 
+    /// Review 10: what's charged to the kept statements' half now, and how many texts are shared.
+    #[cfg(test)]
+    pub(crate) fn kept_bytes(&self) -> usize {
+        self.kept.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_texts(&self) -> usize {
+        self.texts.lock().unwrap().len()
+    }
+
     /// The answers the endpoint's connections buffer for their clients now (allocated).
     pub fn answers(&self) -> usize {
         self.answers.get()

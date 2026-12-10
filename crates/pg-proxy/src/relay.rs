@@ -2045,6 +2045,258 @@ mod tests {
         assert_eq!(sent.iter().map(|m| m.0).collect::<Vec<_>>(), [b'P', b'B', b'S']);
     }
 
+    fn close_stmt(name: &str) -> BytesMut {
+        msg(b'C', &[b"S", name.as_bytes(), b"\0"])
+    }
+
+    /// Review 10: statements prepared on a backend that then goes back, as a pool's connection
+    /// between requests.
+    fn prepared(r: &mut Relay, stmts: &[(&str, &str)]) {
+        let mut input: Vec<BytesMut> = stmts.iter().map(|(n, t)| parse(n, t)).collect();
+        input.push(sync());
+        assert_eq!(feed(r, &input), Flow::NeedBackend);
+        r.attach(BackendState::default());
+        r.client().unwrap();
+        r.held.as_mut().unwrap().bout.clear();
+        let mut answers: Vec<BytesMut> = stmts.iter().map(|_| msg(b'1', &[])).collect();
+        answers.push(ready(b'I'));
+        backend_says(r, &answers);
+        assert!(r.releasable());
+        r.detach();
+        r.cout.clear();
+    }
+
+    /// Review 10: the client's `Bind`s of `names` in one pipeline on a fresh backend, answered:
+    /// the text each `Bind`'s statement was prepared with on that backend, in order.
+    fn rebound(r: &mut Relay, names: &[&str]) -> Vec<String> {
+        let mut input: Vec<BytesMut> = names.iter().map(|n| bind(n)).collect();
+        input.push(sync());
+        assert_eq!(feed(r, &input), Flow::NeedBackend);
+        r.attach(BackendState::default());
+        r.client().unwrap();
+        let mut texts: HashMap<Vec<u8>, String> = HashMap::new();
+        let (mut out, mut answers) = (Vec::new(), Vec::new());
+        for (tag, body) in split(std::mem::take(&mut r.held.as_mut().unwrap().bout)) {
+            let parts: Vec<&[u8]> = body.split(|&b| b == 0).collect();
+            match tag {
+                b'P' => {
+                    texts.insert(parts[0].to_vec(), String::from_utf8(parts[1].to_vec()).unwrap());
+                    answers.push(msg(b'1', &[]));
+                }
+                b'B' => {
+                    out.push(texts[parts[1]].clone());
+                    answers.push(msg(b'2', &[]));
+                }
+                _ => {}
+            }
+        }
+        answers.push(ready(b'I'));
+        backend_says(r, &answers);
+        assert!(r.releasable());
+        r.detach();
+        r.cout.clear();
+        out
+    }
+
+    /// Review 10: texts are stored and charged once per endpoint, whoever keeps them (an
+    /// endpoint's budget is shared by its roles and databases). A fresh backend is given the text
+    /// the client itself prepared under each name, never another connection's statement of that
+    /// name, and a text stays for a connection still keeping it after the one that kept it first
+    /// has gone.
+    #[test]
+    fn a_shared_text_never_stands_in_for_another_connections_statement() {
+        let budget = Budget::new(64 << 20);
+        let (t1, t2) = ("SELECT * FROM a.t WHERE id = $1", "SELECT * FROM b.t WHERE id = $1");
+        let body = |t: &str| t.len() + 3;
+        let mut alice = Relay::new(10, Ledger::new(budget.clone(), 1 << 20, "alice"));
+        let mut bob = Relay::new(10, Ledger::new(budget.clone(), 1 << 20, "bob"));
+        prepared(&mut alice, &[("s", t1)]);
+        assert_eq!(budget.kept_bytes(), 1 + STMT_COST + body(t1));
+        prepared(&mut bob, &[("s", t2), ("t", t1)]);
+        assert_eq!(budget.shared_texts(), 2);
+        assert_eq!(budget.kept_bytes(), 3 * (1 + STMT_COST) + body(t1) + body(t2), "t1 is charged once");
+        assert_eq!(bob.ledger.kept(), 2 * (1 + STMT_COST) + body(t1) + body(t2), "bob's own half counts all of it");
+        assert_eq!(rebound(&mut alice, &["s"]), [t1]);
+        drop(alice);
+        assert_eq!(budget.shared_texts(), 2, "bob's t keeps t1");
+        assert_eq!(budget.kept_bytes(), 2 * (1 + STMT_COST) + body(t1) + body(t2));
+        assert_eq!(rebound(&mut bob, &["s", "t", "s"]), [t2, t1, t2]);
+        drop(bob);
+        assert_eq!((budget.shared_texts(), budget.kept_bytes(), budget.used()), (0, 0, 0));
+    }
+
+    /// Review 10: every way a client's statement goes (a `Close` and a `DEALLOCATE` with no
+    /// backend, `DEALLOCATE ALL` on one, an error skipping it, the unnamed one replaced and then
+    /// dropped by a simple query, the connection going with one kept before a backend came) gives
+    /// its share of a text back, while another connection keeps the same texts throughout.
+    #[test]
+    fn every_way_a_statement_goes_gives_its_shared_text_back() {
+        let budget = Budget::new(64 << 20);
+        let (t, u) = ("SELECT $1 -- t", "SELECT $1 -- u");
+        let mut keeper = Relay::new(10, Ledger::new(budget.clone(), 1 << 20, "keeper"));
+        prepared(&mut keeper, &[("k1", t), ("k2", u)]);
+        let base = (2, budget.kept_bytes());
+        let settled = |b: &Budget, what: &str| assert_eq!((b.shared_texts(), b.kept_bytes()), base, "after {what}");
+        let mut r = Relay::new(10, Ledger::new(budget.clone(), 1 << 20, "r"));
+
+        prepared(&mut r, &[("c", t)]);
+        assert_eq!(feed(&mut r, &[close_stmt("c"), sync()]), Flow::More);
+        r.cout.clear();
+        settled(&budget, "a Close with no backend");
+
+        prepared(&mut r, &[("d", u)]);
+        assert_eq!(feed(&mut r, &[query("DEALLOCATE d")]), Flow::More);
+        r.cout.clear();
+        settled(&budget, "a DEALLOCATE with no backend");
+
+        prepared(&mut r, &[("a1", t), ("a2", u), ("a3", "SELECT 3")]);
+        assert_eq!(feed(&mut r, &[query("DEALLOCATE ALL")]), Flow::NeedBackend);
+        r.attach(BackendState::default());
+        r.client().unwrap();
+        r.held.as_mut().unwrap().bout.clear();
+        backend_says(&mut r, &[msg(b'C', &[b"DEALLOCATE ALL\0"]), ready(b'I')]);
+        r.detach();
+        r.cout.clear();
+        settled(&budget, "DEALLOCATE ALL");
+
+        assert_eq!(feed(&mut r, &[parse("e", t), sync()]), Flow::NeedBackend);
+        r.attach(BackendState::default());
+        r.client().unwrap();
+        r.held.as_mut().unwrap().bout.clear();
+        backend_says(&mut r, &[error_with("ERROR", "42601", "syntax error"), ready(b'I')]);
+        r.detach();
+        r.cout.clear();
+        settled(&budget, "a Parse Postgres refused");
+
+        prepared(&mut r, &[("", t)]);
+        prepared(&mut r, &[("", u)]);
+        assert_eq!(feed(&mut r, &[query("SELECT 1")]), Flow::NeedBackend);
+        r.attach(BackendState::default());
+        r.client().unwrap();
+        r.held.as_mut().unwrap().bout.clear();
+        backend_says(&mut r, &[msg(b'C', &[b"SELECT 1\0"]), ready(b'I')]);
+        r.detach();
+        r.cout.clear();
+        settled(&budget, "the unnamed statement replaced, then dropped by a simple query");
+
+        prepared(&mut r, &[("z1", t)]);
+        assert_eq!(feed(&mut r, &[parse("z2", u)]), Flow::NeedBackend, "kept before a backend is asked for");
+        drop(r);
+        settled(&budget, "the connection going");
+
+        drop(keeper);
+        assert_eq!((budget.shared_texts(), budget.kept_bytes(), budget.used()), (0, 0, 0));
+    }
+
+    /// Review 10: connections of two roles keeping and dropping one text at once, and texts of
+    /// their own, on one endpoint: the count of each text and the charges stay exact.
+    #[test]
+    fn connections_keeping_one_text_at_once_balance() {
+        let budget = Budget::new(64 << 20);
+        let shared = vec![b'x'; 4096];
+        std::thread::scope(|s| {
+            for id in 0..8u8 {
+                let (budget, shared) = (budget.clone(), &shared);
+                s.spawn(move || {
+                    let mut l = Ledger::new(budget, 1 << 20, &format!("r{}", id % 2));
+                    let own = vec![id; 1024];
+                    for _ in 0..2000 {
+                        let a = l.keep_statement(STMT_COST, shared).unwrap();
+                        let b = l.keep_statement(STMT_COST, &own).unwrap();
+                        assert_eq!(&a[..], &shared[..]);
+                        l.unkeep_statement(STMT_COST, &a);
+                        l.unkeep_statement(STMT_COST, &b);
+                    }
+                });
+            }
+        });
+        assert_eq!((budget.shared_texts(), budget.kept_bytes(), budget.used()), (0, 0, 0));
+    }
+
+    /// Review 10, measured (`--ignored --nocapture`): how long the endpoint's `texts` lock is held
+    /// to keep and to drop one statement of 16 MiB that another connection keeps too (hashed
+    /// twice and compared under the lock to keep, hashed twice to drop). The lock is a
+    /// `std::sync::Mutex` taken on a Tokio worker: every connection of the endpoint that keeps or
+    /// drops a statement meanwhile parks its worker.
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_a_large_shared_text_holds_the_endpoints_lock() {
+        let budget = Budget::new(1 << 30);
+        let text = vec![b'x'; 16 << 20];
+        let mut first = Ledger::new(budget.clone(), 64 << 20, "a");
+        let kept = first.keep_statement(STMT_COST, &text).unwrap();
+        let mut other = Ledger::new(budget.clone(), 64 << 20, "b");
+        let (mut keep, mut drop_) = (Vec::new(), Vec::new());
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let again = other.keep_statement(STMT_COST, &text).unwrap();
+            keep.push(t.elapsed());
+            let t = std::time::Instant::now();
+            other.unkeep_statement(STMT_COST, &again);
+            drop_.push(t.elapsed());
+        }
+        first.unkeep_statement(STMT_COST, &kept);
+        eprintln!("MEASURE 16 MiB shared text: keep {keep:?}, drop {drop_:?}");
+    }
+
+    /// Review 10: the copy reserved before a backend is asked for is the first statement's only.
+    /// A pipeline binding two statements the fresh backend must be given again (pgx's batch, any
+    /// driver's cache after a release) waits for the second copy's room holding the backend, and
+    /// the wait is timed as the client's: with the reads' share full for the idle limit it's cut
+    /// with `25P03`, though it sent everything (review 9's finding 2, for a pipeline).
+    #[test]
+    fn a_pipelines_second_copy_isnt_timed_as_the_clients_wait() {
+        let budget = Budget::new(1 << 20);
+        let mut r = Relay::new(10, Ledger::new(budget.clone(), 256 * 1024, "r"));
+        prepared(&mut r, &[("s1", &"a".repeat(2048)), ("s2", &"b".repeat(20 * 1024))]);
+        let mut hog = Ledger::new(budget.clone(), 1 << 20, "h");
+        let mut held = 0;
+        while hog.reserve(1024) {
+            held += 1024;
+        }
+        // Room frees for the first copy while the client waits...
+        hog.settle(held - 8 * 1024, 0);
+        assert_eq!(feed(&mut r, &[bind("s1"), bind("s2"), sync()]), Flow::NeedBackend);
+        // ...and others take it again before the backend comes.
+        while hog.reserve(256) {}
+        r.attach(BackendState::default());
+        assert_eq!(r.client().unwrap(), Flow::More, "the second copy waits for room");
+        assert!(r.held.is_some() && !r.releasable());
+        let plan = r.plan();
+        assert!(plan.retry);
+        assert!(!plan.timer, "a held backend waiting for the proxy's room runs the client's idle limit: 25P03");
+    }
+
+    /// Review 10: a client that pipelines and reads slowly (the coordinator's rule since review 8:
+    /// slow readers are held back, never cut). Its backend goes back once the first query is
+    /// answered, with the next message partly in and up to 32 KiB more answers than the proxy
+    /// reads past; the proxy reads the client no further till those are taken, and since review 9
+    /// the client taking them doesn't start the clock: `08P01` at the idle limit.
+    #[test]
+    fn a_slow_reader_with_a_message_partly_in_isnt_cut() {
+        let mut r = relay();
+        assert_eq!(feed(&mut r, &[query("SELECT rows")]), Flow::NeedBackend);
+        r.attach(BackendState::default());
+        r.client().unwrap();
+        r.held.as_mut().unwrap().bout.clear();
+        let mut next = parse("", &"n".repeat(4096));
+        assert_eq!(feed(&mut r, &[next.split_to(2048)]), Flow::More, "the next message, partly in");
+        let row = || msg(b'D', &[&1i16.to_be_bytes(), &1000i32.to_be_bytes(), &[b'r'; 1000]]);
+        // What one read takes while the client's output is under 32 KiB, twice.
+        backend_says(&mut r, &(0..31).map(|_| row()).collect::<Vec<_>>());
+        assert!(r.cout.len() < AHEAD && r.plan().backend > 0);
+        let mut rest: Vec<BytesMut> = (0..31).map(|_| row()).collect();
+        rest.extend([msg(b'C', &[b"SELECT 62\0"]), ready(b'I')]);
+        backend_says(&mut r, &rest);
+        assert!(r.cout.len() > AHEAD + 28 * 1024, "{}", r.cout.len());
+        assert!(r.releasable(), "nothing of the next message went to it");
+        r.detach();
+        let plan = r.plan();
+        assert_eq!(plan.client, 0, "the proxy reads no more of it while its output is full");
+        r.client_wrote(1448);
+        assert!(!plan.timer || r.moved(1448), "the client is taking its answers and the proxy isn't reading it, yet the idle limit runs and taking them doesn't restart it");
+    }
+
     #[test]
     fn a_parse_in_pieces_asks_for_no_backend_until_its_whole() {
         let mut r = relay();
