@@ -295,7 +295,10 @@ async fn info(
     })))
 }
 
-async fn check_name(State(code): S, caller: Caller, Path(name): Path<String>) -> Result<Json<Value>> {
+/// Needs no caller: a name check runs before sign-in, often with a stale token in the browser, so a bad
+/// token is an anonymous one here and never a 401. Only an admin learns that roll's own names are theirs.
+async fn check_name(State(code): S, caller: std::result::Result<Caller, Error>, Path(name): Path<String>) -> Result<Json<Value>> {
+    let caller = caller.unwrap_or(Caller::Anonymous);
     Ok(Json(code.check_name(&caller, &name)?))
 }
 
